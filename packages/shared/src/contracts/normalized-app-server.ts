@@ -1477,6 +1477,14 @@ export type AppServerThreadReplayPagination = {
   supportsPagination: boolean;
   hasPreviousPage: boolean;
   previousCursor?: string;
+  /** A bounded remote view. Only full replay supplies detailed rows and media. */
+  window?: {
+    membership: string;
+    deferred: boolean;
+    /** Local handles for checking individual messages without moving the live page. */
+    points?: { id: string; turnId: string; cursor: string }[];
+    fragments: { id: string; turnId: string; bytes: number; trailingBytes: number; partial: boolean }[];
+  };
 };
 
 export type AppServerThreadReplay = {

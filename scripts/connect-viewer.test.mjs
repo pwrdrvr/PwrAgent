@@ -53,14 +53,18 @@ async function handshake(grantReduced, navigation = 4) {
     provisioned: true, protocol: 3 }, { socket, key: device.key, sign: async data => device.sign(data) },
     new AbortController().signal, changed, disconnected, grantReduced);
   const init = decodeClientInit(await take());
-  expect(init.features).toBe(0x120n);
+  expect(init.features).toBe(0x51a0n);
+  expect(init.profiles.get(2)).toBe(2);
+  expect(init.profiles.get(5)).toBe(2);
+  expect(init.profiles.get(10)).toBe(1);
   expect(init.profiles.get(1)).toBe(5);
   expect(init.profiles.get(3)).toBe(1);
   // Every view of a paired computer offers CONNECT. A thread view that did not
   // told the reader to update a current computer to open its localhost links.
-  expect(init.profiles.get(13)).toBe(16);
+  expect(init.profiles.get(13)).toBe(17);
   expect(init.pq).toBeUndefined();
-  const server = respond(host, init, { ...init, profiles: new Map([[1, navigation], [2, 1]]) });
+  // Exercise the original navigation and thread dialect on today's viewer.
+  const server = respond(host, init, { ...init, features: 0x120n, scopes: 15n, profiles: new Map([[1, navigation], [2, 1]]) });
   deliver(encodeServerAccept(server.reply));
   const session = server.complete({ finish: decodeClientFinish(await take()).auth,
     pins: [{ id: "device-" + device.key.toString("base64url"), key: device.key, scopes: 7n }] });
@@ -493,13 +497,14 @@ it("allows successive subsets and closes on regrant", async () => {
   try {
     peer.send(frame(1, 10, 7)); // Repeating the current grant is not a reduction.
     let seq = 0;
-    for (const grant of [5, 1, 0, 1]) {
+    for (const grant of [3, 1, 0, 1]) {
       peer.send(frame(1, 10, grant));
       peer.send(update(seq++));
     }
     await vi.waitFor(() => expect(peer.closed).toHaveBeenCalled());
-    expect(peer.changed).toHaveBeenCalledTimes(3);
-    expect(grants).toEqual([5, 1, 0]);
+    // Only the first subset still lets this device read the transcript.
+    expect(peer.changed).toHaveBeenCalledTimes(1);
+    expect(grants).toEqual([3, 1, 0]);
   } finally { peer.close(); }
 });
 

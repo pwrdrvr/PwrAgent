@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { FEDERATION_CAPABILITIES, type FederationCapability } from "@pwragent/shared/contracts/federation";
-import { Pwf3GrantScope, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CoreFeature, Pwf3GrantScope, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { authorizeNative } from "@pwragent/federation/pwf3-transport/native-rpc";
 import { decodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { decodeWireError } from "@pwragent/federation/pwf3/codec";
@@ -57,7 +57,7 @@ it.each([
       app = bindApplication(policy, config, {
         originRoot: join(directory, "origins"), capabilities: () => undefined, callbacks: () => ({}), directory: () => [],
       } as unknown as Parameters<typeof bindApplication>[2]);
-      expect(config.features).toBe(uncompressed ? 0xdecn : 0xdedn);
+      expect(config.features).toBe(uncompressed ? 0x2decn : 0x2dedn);
     }
     const close = vi.fn();
     const queue: (() => void)[] = [];
@@ -93,11 +93,11 @@ it.each([
         await Promise.resolve();
       } while (queue.length);
       const common = new Map(Array.from({ length: 13 }, (_, i) => [
-        i + 1, i === 1 ? (current ? 19 : 2) : i === 0 && current ? 2
-          : i === 10 && current ? 4 : i === 6 && current ? 3 : i === 12 ? (current ? 16 : scenario.startsWith("v1.6.33") ? 3 : 1) : 1,
+        i + 1, i === 1 ? (current ? 19 : 2) : (i === 0 || i === 4) && current ? 2
+          : i === 10 && current ? 4 : i === 6 && current ? 3 : i === 12 ? (current ? 17 : scenario.startsWith("v1.6.33") ? 3 : 1) : 1,
       ] as const));
       for (const session of [client, server]) {
-        expect(session.features).toBe(!current ? 0x1e8n : bare ? 0x1adn : uncompressed ? 0xdecn : 0xdedn);
+        expect(session.features).toBe(!current ? 0x1e8n : bare ? 0x1adn : uncompressed ? 0x2decn : 0x2dedn);
         expect(session.profiles).toEqual(common);
       }
       expect(client.peerRole).toBe(4);
@@ -145,6 +145,10 @@ it.each([
 // misses the document leaves it describing a build that nobody ships.
 it("makes the desktop and verified phone offers listed in RFC 6.1", async () => {
   const rfc = readFileSync(new URL("../../../../../docs/rfc/pwragent-federation-protocol-v3.md", import.meta.url), "utf8");
+  const assigned = Array.from(rfc.matchAll(/^\| `(\d+)` \| `(CORE_[A-Z0-9_]+)` \|/gm),
+    ([, bit, name]) => [name, 1n << BigInt(bit)]);
+  expect(assigned).toEqual(Object.entries(Pwf3CoreFeature));
+  expect(rfc).toContain("| `" + assigned.length + "..63` | Reserved |");
   const listed = Object.fromEntries(Array.from(
     rfc.matchAll(/^\| (Current desktop|Verified phone) \| `(0x[\da-f]+)` \| `\{([\d:,]+)\}` \| (\d+) \|$/gm),
     ([, name, features, profiles, scopes]) => [name, {
@@ -164,6 +168,8 @@ it("makes the desktop and verified phone offers listed in RFC 6.1", async () => 
   }, "host", directory, [], pin => pin)!;
   const app = bindApplication(policy, config, {
     originRoot: join(directory, "origins"), capabilities: () => undefined, callbacks: () => ({}), directory: () => [],
+    historySearch: () => { throw new Error("An offer cannot read history"); },
+    routing: { local: "host" }, connectThreads: { threads: {}, onChanged: () => () => {} },
   } as unknown as Parameters<typeof bindApplication>[2]);
   try {
     expect(offer(config)).toEqual(listed["Current desktop"]);
@@ -171,14 +177,17 @@ it("makes the desktop and verified phone offers listed in RFC 6.1", async () => 
 
     const identity = Pwf3IdentityKeyStore.fromPem(randomUUID(), keys.privateKeyPem);
     const ingress = (verified: boolean) => phoneOptions({
-      identity, origin: "null", signal: abort.signal, dashboard: true, handle: async () => {},
+      identity, origin: "null", signal: abort.signal, dashboard: true, historyWindow: true, services: true, handle: async () => {},
       local: { pins: () => [], pairing: () => false, observe() {}, subscribe: () => () => {} },
     }, () => [], verified);
     expect(offer(ingress(true))).toEqual(listed["Verified phone"]);
-    // Without verified Access the gateway withholds CONNECT alone.
+    // Verified ingress is required for delegated reads and negotiated windows.
     const unverified = new Map(listed["Verified phone"].profiles);
+    unverified.set(2, 1);
+    unverified.delete(5);
+    unverified.delete(10);
     unverified.delete(13);
-    expect(offer(ingress(false))).toEqual({ ...listed["Verified phone"], profiles: unverified });
+    expect(offer(ingress(false))).toEqual({ profiles: unverified, features: 0x120n, scopes: 15n });
 
     const sent = Promise.withResolvers<Uint8Array>();
     const phone = phoneIdentity();

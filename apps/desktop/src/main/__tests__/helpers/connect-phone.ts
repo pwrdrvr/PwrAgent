@@ -39,7 +39,7 @@ export async function connectPhone(gateway: Gateway, reads: ConnectReads, scopes
   });
   const options = phoneOptions({
     identity: gateway.identity, origin: "null", signal: abort.signal, dashboard: true,
-    handle: reads.handle, closed: reads.closed,
+    handle: reads.handle, closed: reads.closed, historyWindow: reads.historyWindow, services: reads.services,
     connected(session) { gateway.connectBridge.phone(session); bound.resolve(); },
     local: { pins: () => [pin], pairing: () => false, observe() {}, subscribe: () => () => {} },
   }, () => [pin], verified);

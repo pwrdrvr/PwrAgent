@@ -2,6 +2,7 @@ import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { gitOperations } from "@pwragent/federation/pwf3-client/git";
 import { serveThreadGitActionsForPeer } from "../app-server/thread-git-actions-federation";
 import { SqliteOverlayStore } from "../storage/overlay-store-sqlite";
 import { createTestDesktopBackendRegistry, MockBackendClient } from "./helpers/backend-registry-fixture";
@@ -52,15 +53,23 @@ async function gitOwner(routed: boolean) {
   // Supply a provider thread, then let the production peer adapter and
   // registry resolve and reserve its checkout and run Git.
   const overlayStore = new SqliteOverlayStore(graph.db);
-  const registry = createTestDesktopBackendRegistry({
-    overlayStore,
-    codexClient: new MockBackendClient({ threads: [{
-      id: thread.threadId, source: thread.backend, title: "Git", titleSource: "explicit", updatedAt: 1,
-      projectKey: checkout, linkedDirectories: [{ id: checkout, path: checkout, label: "repo", kind: "local" }],
-    }] }),
+  const summary = {
+    id: thread.threadId, source: thread.backend, title: "Git", titleSource: "explicit", updatedAt: 1,
+    projectKey: checkout, linkedDirectories: [{ id: checkout, path: checkout, label: "repo", kind: "local" }],
+  } as const;
+  const codexClient = new MockBackendClient({ threads: [{ ...summary, linkedDirectories: [...summary.linkedDirectories] }] });
+  // A cold navigation index can consult only an already-running server.
+  Object.assign(codexClient, {
+    hasAppServerProcess: () => true,
+    readThreadSummary: async () => summary,
+    readArchivedThreadMembership: async () => ({ threadIds: new Set(), isCurrent: () => true }),
   });
+  const registry = createTestDesktopBackendRegistry({ overlayStore, codexClient });
   onTestFinished(() => registry.close());
   Object.assign(graph.owner.desktop.backend, serveThreadGitActionsForPeer(() => registry));
+  Object.assign(graph.owner.desktop.registry, {
+    readViewerWorkspace: (ref: typeof thread) => registry.readViewerWorkspace(ref),
+  });
   return { graph, local, bare, main, base, checkout, file, overlayStore };
 }
 
@@ -91,6 +100,18 @@ it.each(["direct", "routed"])("switches once and recovers the actual pushed comm
 
   // A tag arriving between plan and execution cannot rename the destination.
   await local("tag", "feature", main);
+  const selected = { thread, selected: true } as const;
+  const current = await client.read({ tag: "git.workingState", selector: selected });
+  if (!("workspace" in current)) throw Error("No workspace");
+  expect(current.workspace).toMatchObject({
+    branch: "feature", head: base, staged: 0, unstaged: 1, untracked: 1, conflicts: 0, partial: false,
+  });
+  const diff = await client.read({ tag: "git.diff", selector: { ...selected, revision: current.workspace.revision } });
+  if (!("patch" in diff)) throw Error("No tracked diff");
+  expect(diff.patch).toContain("-base\n+edited");
+  expect(diff.patch).not.toContain("new.txt");
+  expect(diff.truncated).toBe(false);
+  expect(await local("rev-parse", "refs/tags/feature")).toBe(main);
   const push = pushRequest();
   const start = methods.length;
   const held = first.holdReply();
@@ -231,4 +252,27 @@ it("keeps the local commit and its refusal receipt when the bare branch advances
   expect(await local("status", "--porcelain")).toBe(" M tracked.txt");
   expect(await bare("rev-parse", "refs/heads/feature")).toBe(main);
   expect(graph.legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("replays Git changes between snapshot and ACK before painting (routed %s)", async routed => {
+  const { graph, checkout, file } = await gitOwner(routed);
+  const { client, owner } = graph;
+  const git = gitOperations(client, code => new Error(String(code)), (...args) => {
+    writeFileSync(file, "after read\n");
+    for (const fn of owner.listeners) fn({ backend: "codex", notification: {
+      method: "navigation/threadGitWorkingState/updated", params: { worktreePath: checkout, gitWorkingState: null, fetchedAt: 1 },
+    } });
+    client.watchGit(...args);
+  });
+  const states: number[] = [], errors: unknown[] = [];
+  const view = git.watch(thread, new AbortController().signal, {
+    apply: state => { states.push(state.unstaged); },
+    failed: error => { errors.push(error); },
+  });
+  onTestFinished(() => view.close());
+  await vi.waitFor(() => {
+    expect(errors).toEqual([]);
+    expect(states.at(-1)).toBe(1);
+  }, { timeout: 3000, interval: 10 });
+  expect(states).toEqual([1]);
 });

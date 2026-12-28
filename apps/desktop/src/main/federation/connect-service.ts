@@ -9,6 +9,7 @@ import type {
   CloudflareSetupRequest, CloudflareSetupStatus, ConnectGatewayReadiness,
 } from "@pwragent/shared/contracts/federation-cloudflare";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
+import { deviceScopes, pairedDevice, phonePermissions, phoneScope } from "@pwragent/shared/contracts/pwf3-phone";
 import { FALLBACK_LOCAL_MACHINE_LABEL, sanitizeMachineDisplayName } from "@pwragent/shared/connect-display-labels";
 import { navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
@@ -150,7 +151,7 @@ interface Service {
   identity: ReturnType<typeof Pwf3IdentityKeyStore.fromPem>;
   current: () => boolean;
   /** What both routes share, so that neither can grant more than the other. */
-  options: () => Pick<ConnectHostOptions, "identity" | "origin" | "connected" | "dashboard" | "handle" | "closed">;
+  options: () => Pick<ConnectHostOptions, "identity" | "origin" | "connected" | "dashboard" | "historyWindow" | "services" | "handle" | "closed">;
   stop: () => void;
 }
 
@@ -165,6 +166,9 @@ class ManagedConnect {
   private service?: Service;
   /** Phones removed in this run. An older copy of the approvals must not bring one back. */
   private readonly removed = new Set<string>();
+  // A check or an earlier queued approval must never reopen a permission
+  // withdrawn while saving. Keep the last withdrawal until its save succeeds.
+  private readonly withdrawn = new Map<string, object>();
   /** Unlinks that have not run yet. A check queued before one must not let the phones back in. */
   private unlinking = 0;
   private controller?: AbortController;
@@ -201,6 +205,43 @@ class ManagedConnect {
   }
 
   run(request: Action) {
+    if (request.action === "connect-permission") {
+      const { key, permission, allow } = request;
+      if (!phonePermissions.includes(permission) || typeof allow !== "boolean") return Promise.reject(new Error("Invalid phone permission."));
+      if (!this.registration?.devices.some(device => device.key === key && device.send) || this.removed.has(key)) {
+        return Promise.reject(new Error("Choose a paired phone with sending enabled."));
+      }
+      const id = key + ":" + permission;
+      if (!allow) {
+        this.withdrawn.set(id, request);
+        this.setRegistration(this.registration);
+        this.refreshPhones();
+      }
+      const withdrawal = this.withdrawn.get(id);
+      const job = this.work.then(async () => {
+        const record = this.registration;
+        const current = record?.devices.find(device => device.key === key);
+        if (this.stopped || this.unlinking || !record || !current?.send || this.removed.has(key)
+          || !this.service?.current() || !getRuntimeLeaseManager().snapshot("federation").leaseHeld
+          || (allow && (!this.held || !this.active?.() || this.controller?.signal.aborted))) throw new Error("Connect is offline.");
+        const permissions = new Set(current.permissions);
+        if (allow && permission === "merge" && (!permissions.has("git") || this.withdrawn.has(key + ":git"))) {
+          throw new Error("Allow Git reads before enabling merge.");
+        }
+        if (allow) permissions.add(permission);
+        else permissions.delete(permission);
+        const device = pairedDevice({ ...current, permissions: [...permissions] });
+        const updated = { ...record, devices: record.devices.map(entry => entry === current ? device : entry) };
+        await saveConnectRegistration(updated);
+        if (this.withdrawn.get(id) === withdrawal) this.withdrawn.delete(id);
+        if (this.registration === record) {
+          this.setRegistration(updated);
+          this.refreshPhones();
+        }
+      });
+      this.work = job.catch(() => {});
+      return job;
+    }
     if (request.action === "connect-unlink") {
       this.cancel();
       this.withdraw();
@@ -246,9 +287,15 @@ class ManagedConnect {
   private setRegistration(record?: ConnectRegistration) {
     // Session refresh still checks every pin. Decode the keys once and
     // preserve pin identity for the verifier's per-pin ID digest cache.
-    this.pins = (record?.devices ?? []).filter(({ key }) => !this.removed.has(key)).map(({ key, send }) => ({
-      id: "device-" + key, key: Buffer.from(key, "base64url"), scopes: send ? 15n : 3n,
-    }));
+    this.pins = (record?.devices ?? []).filter(({ key }) => !this.removed.has(key)).map(device => {
+      const { key } = device;
+      let scopes = deviceScopes(device);
+      for (const permission of phonePermissions) {
+        if (this.withdrawn.has(key + ":" + permission)) scopes &= ~phoneScope[permission];
+      }
+      if (!(scopes & phoneScope.git)) scopes &= ~phoneScope.merge;
+      return { id: "device-" + key, key: Buffer.from(key, "base64url"), scopes };
+    });
     this.registration = record;
   }
 
@@ -446,7 +493,8 @@ class ManagedConnect {
     const options: Service["options"] = () => {
       const answers = reads ??= this.read(open, signal);
       return {
-        identity, origin: "null", connected: getConnectOwner().connectBridge?.phone, dashboard: true,
+        identity, origin: "null", connected: getConnectOwner().connectBridge?.phone, dashboard: true, historyWindow: answers.historyWindow,
+        services: answers.services,
         // Requests arrive only after the session role exchange, so the phone
         // making one is running a compatible build. It speaks for no other phone.
         handle: (frame, abort, session) => {
@@ -539,6 +587,7 @@ class ManagedConnect {
     const runtime = getConnectOwner();
     let name = ownerName();
     const reads = new ConnectReads({
+      resources: () => runtime.phoneResources?.(), operations: () => runtime.phoneOperations?.(),
       ownerName,
       gateway: {
         local: () => runtime.localFederationInstanceId(),

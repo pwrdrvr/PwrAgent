@@ -306,3 +306,27 @@ it("names the computer that needs an update", async () => {
   expect(page.voice.textContent).toContain("Update PwrAgent on Studio to use voice.");
   expect(page.sound.native).toEqual([]);
 });
+
+it.each([undefined, mini])("uses the native command for a tap on a voice prompt from %s", async owner => {
+  const page = await phone({ version: 17 });
+  const open = page.fleet.openViewer;
+  const requests = [];
+  page.fleet.openViewer = async (...args) => Object.assign(await open(...args), {
+    decisions: true, decisionOrigin: "paired", operations(remote) {
+      const peer = remote ?? studio;
+      return {
+        peer, async command({ tag, requestId, payloadHash, target, typedInput }) {
+          requests.push([tag, peer, typedInput.value.choice]);
+          return { tag, owner: peer, requestId, payloadHash, target, state: "completed", outcome: "completed",
+            result: { kind: "decide", value: { outcome: "answered" } } };
+        },
+      };
+    },
+  });
+  await page.call();
+  await page.tell(ask(owner ? { key: "m1", owner } : {}));
+  await page.press("Approve once", page.voice.querySelector(".voice-ask"));
+  expect(requests).toEqual([["operator.respond", owner ?? studio, "accept"]]);
+  expect(decided(page)).toEqual([]);
+  expect(page.line.pushes).toContainEqual({ dismiss: 1 });
+});

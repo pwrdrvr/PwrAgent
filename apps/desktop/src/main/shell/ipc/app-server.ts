@@ -85,7 +85,7 @@ import type {
 
 import { listingDiagnostics, listingRequestFields } from "../../diagnostics/listing-diagnostics";
 
-import { navigationIpcFailure } from "../../../shared/navigation-ipc-result";
+import { navigationIpcFailure, typedNavigationCode, type ThreadReadIpcResult } from "../../../shared/navigation-ipc-result";
 import { WireErrorCode, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { NavigationAttentionViewLeases } from "../../app-server/navigation-attention-view-leases";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
@@ -107,7 +107,6 @@ import {
   type PersistThreadUsageActivityRequest,
   type PersistThreadUsageActivityResponse,
   type AppServerReadThreadRequest,
-  type AppServerReadThreadResponse,
   type GetThreadFileDiffRequest,
   type GetThreadFileDiffResponse,
   type HandoffThreadWorkspaceRequest,
@@ -772,15 +771,22 @@ export function registerAppServerIpcHandlers(
     async (
       _event,
       request: AppServerReadThreadRequest
-    ): Promise<AppServerReadThreadResponse> => {
-      return await timeStartupProfileOperation({
-        type: "ipc-main:readThread",
-        detail: {
-          backend: request.backend,
-          threadId: request.threadId,
-        },
-        operation: async () => await appServerService.readThread(request),
-      });
+    ): Promise<ThreadReadIpcResult> => {
+      try {
+        return await timeStartupProfileOperation({
+          type: "ipc-main:readThread",
+          detail: {
+            backend: request.backend,
+            threadId: request.threadId,
+          },
+          operation: async () => await appServerService.readThread(request),
+        });
+      } catch (error) {
+        // Electron drops custom Error fields. Preserve a remote owner's
+        // refusal through both bridges, without guessing from the message.
+        if (request.federationTarget?.scope !== "remote" || typedNavigationCode(error) === undefined) throw error;
+        return navigationIpcFailure(error);
+      }
     }
   );
   ipcMain.removeHandler(WORKFLOW_CHANNEL);

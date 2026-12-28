@@ -92,7 +92,7 @@ export function workflowFleet(machines, options = {}) {
       const thread = machine.threads.find(({ id }) => id === params.get(6).get(1));
       machine.sent.push({ thread: thread.id, text: input.get(1) });
       (thread.turns ??= []).push({ id: "sent-" + machine.sent.length, items: [{ id: "u" + machine.sent.length, role: "user", text: input.get(1) }] });
-      const made = receipt(undefined, "dispatched");
+      const made = receipt(tuple(thread.turns.at(-1).id), "dispatched");
       fleet.touch(machine, thread);
       return made;
     }
@@ -145,6 +145,10 @@ export function workflowFleet(machines, options = {}) {
   }
 
   const fleet = inboxFleet(machines, { version: 16, ...options, answer });
+  if (machines[0].tools) {
+    const open = fleet.openViewer;
+    fleet.openViewer = async (...args) => Object.assign(await open(...args), machines[0].tools);
+  }
   /** A thread moved, which is what makes the phone read its computer again. */
   fleet.touch = (machine, thread) => {
     if (thread) thread.updatedAt = Date.now();

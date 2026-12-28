@@ -7,14 +7,18 @@ import type { NavigationQueryIndex as Inventory } from "@pwragent/owner-core/nav
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { eventFields, subscriptionReset } from "@pwragent/federation/pwf3-transport/subscriptions";
 import { Pwf3CollectionId as Id, Pwf3FrameType, Pwf3PeerRole, Pwf3ProfileId, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
-import { route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
+import { phoneGit, phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
+import { isResourceMethod, route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
-import { actionRefusal, ConnectActions, isConnectAction, type ConnectActionsPort } from "./connect-actions";
-import { ConnectFeed } from "./connect-feed";
+import { ConnectActions, type ConnectActionsPort } from "./connect-actions";
+import { viewerService, type ConnectOperations } from "./connect-operations";
+import { viewerCommand } from "./viewer-command";
+import { ConnectFeed, ConnectReaders } from "./connect-feed";
+import { readPhoneWindow } from "./connect-window";
 import { ConnectImages, ImageRefusal } from "./connect-images";
 import { ConnectInbox, InboxRefusal } from "./connect-inbox";
 import { ConnectPictures } from "./connect-pictures";
-import { imageDestination, readConnectHistory, readConnectPicture, refusal, refusalCode, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
+import { imageDestination, readConnectHistory, readConnectPicture, refusal, refusalCode, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
 import { deviceCallerNamespace } from "./pwf3-thread-authority";
 
 type Route = Infer<typeof routeSchema>;
@@ -42,6 +46,7 @@ function originates(value: DetCbor | undefined) {
  */
 export class ConnectDelegation {
   private readonly feeds = new Map<Session, Map<string, ConnectFeed>>();
+  private readonly readers = new ConnectReaders();
   private readonly changed = new Set<string>();
   private all = false;
   private pending?: NodeJS.Timeout;
@@ -55,29 +60,19 @@ export class ConnectDelegation {
 
   constructor(private readonly port: {
     threads: ConnectThreadOwner & ConnectActionsPort;
+    resources?(): import("./pwf3-resource-rpc").ResourceRpc;
+    operations?(): ConnectOperations;
     /** This owner's live policy for the gateway link, before its wire grants. */
     grant(session: Session): number;
     /** Whether that policy also lets the gateway answer requests. */
     decides(session: Session): boolean;
   }) {
     this.actions = new ConnectActions(port.threads, (...thread) => this.invalidate(...thread));
-    this.stopLive = port.threads.live?.follow({
-      interested: thread => [...this.open()].some(feed => feed.thread === thread),
-      deliver: (thread, piece) => {
-        for (const feed of this.open()) if (feed.thread === thread) feed.push(piece);
-      },
-      stepped: thread => {
-        for (const feed of this.open()) if (feed.thread === thread) feed.stepped();
-      },
-    });
+    this.stopLive = port.threads.live?.follow(this.readers);
     if (port.threads.images) this.images = new ConnectImages(port.threads.images);
     if (port.threads.pictures) this.pictures = new ConnectPictures(port.threads.pictures);
     const { inbox, todos } = port.threads;
     if (inbox && todos) this.inbox = new ConnectInbox(inbox, todos, signal => port.threads.index(signal));
-  }
-
-  private *open() {
-    for (const feeds of this.feeds.values()) yield* feeds.values();
   }
 
   private admit(session: Session, route: Route) {
@@ -114,7 +109,7 @@ export class ConnectDelegation {
       if (!admitted) return;
       const { backend, threadId } = scope as { backend: string; threadId: string };
       return { caller, grants: backend === thread[0] && threadId === thread[1] ? admitted.grants() : 0n };
-    } });
+    } }, this.readers);
     feeds.delete(key);
     feeds.set(key, feed);
     if (feeds.size > maxFeeds) {
@@ -139,13 +134,14 @@ export class ConnectDelegation {
       return true;
     }
     this.active++;
+    let selection: ConnectFeed | undefined;
     try {
       const method = envelope.get(1);
       const version = connectCallVersion(method, envelope.get(3));
       const principal = this.admit(session, decodeValue(routeSchema, envelope.get(5)!));
       if (!principal || !version || connectVersion(session) < version) throw refusal(E.ERR_SCOPE_DENIED);
       const caller: ConnectCaller = {
-        owner: session.localId,
+        owner: session.localId, origin: session.peer,
         // Another gateway cannot read or occupy this one's receipts, even
         // when it attests the same phone.
         receipts: principal.caller + "@" + session.peer,
@@ -154,6 +150,21 @@ export class ConnectDelegation {
         allows: mask => (principal.grants() & mask) === mask,
       };
       if (method === "collection.read") return await this.read(frame, envelope, signal, session, caller);
+      if (viewerService(method, envelope.get(3)) && typeof method === "string") {
+        const operations = this.port.operations?.();
+        if (!operations) throw refusal(E.ERR_PROFILE_UNSUPPORTED);
+        const result = await operations.request(session, caller, method, envelope.get(3)!, envelope.get(5), signal,
+          Number(envelope.get(2)), imageDestination(this.port.threads, signal), () => this.port.decides(session));
+        reply(2, fields(result));
+        return true;
+      }
+      if (isResourceMethod(method)) {
+        const resources = this.port.resources?.();
+        if (!resources) throw refusal(E.ERR_PROFILE_UNSUPPORTED);
+        reply(2, fields(await resources.phoneRequest(session, caller, method, envelope.get(3)!, envelope.get(5), signal,
+          imageDestination(this.port.threads, signal))));
+        return true;
+      }
       if (method === "connect.image") {
         const params = envelope.get(3)!, reads = record(params).get(1) === "get";
         if (reads ? !this.pictures : !this.images) throw refusal(E.ERR_SCOPE_DENIED);
@@ -167,26 +178,27 @@ export class ConnectDelegation {
         return true;
       }
       const args = record(envelope.get(3));
-      const tag = args.get(1);
-      if (method === "thread.history") {
+
+      if (method === "thread.history" || method === "thread.window") {
         if (!caller.allows(3n)) throw refusal(E.ERR_SCOPE_DENIED);
         const target = record(args.get(1));
-        const feed = this.feed(session, principal.caller, [String(target.get(2)), String(target.get(1))]);
-        await readConnectHistory(this.port.threads, args, feed, caller, signal, page => reply(2, fields(page)), this.pictures);
-      } else if (isConnectAction(tag)) {
-        try {
-          const receipt = await this.actions.command(tag, method === "command.dispatch", args, caller);
-          if (!caller.allows(15n)) throw refusal(E.ERR_INTERNAL);
-          reply(2, fields(receipt));
-        } catch (error) {
-          const { code, message } = actionRefusal(error);
-          reply(3, encodeWireError({ code, retryable: wireRetryable[code], ...(message && { message }) }));
+        const feed = selection = this.feed(session, principal.caller, [String(target.get(2)), String(target.get(1))]);
+        if (method === "thread.window") {
+          await readPhoneWindow(this.port.threads, args, feed, caller, session, signal, page => reply(2, fields(page)));
+        } else {
+          await readConnectHistory(this.port.threads, args, feed, caller, signal, page => reply(2, fields(page)), this.pictures);
         }
-      } else {
-        const dispatch = method === "command.dispatch";
-        reply(2, fields(await replyConnect(this.port.threads, dispatch ? "command.dispatch" : "command.receipt", args, caller, signal, this.images)));
-      }
+      } else if (method === "command.dispatch" || method === "command.receipt") {
+        const answer = await viewerCommand({ ingress: "delegated", threads: this.port.threads,
+          actions: this.actions, images: this.images, resources: this.port.resources?.() },
+          caller, session, signal, method, args);
+        if (answer.refused) {
+          const { code, message } = answer.refused;
+          reply(3, encodeWireError({ code, retryable: wireRetryable[code], ...(message && { message }) }));
+        } else reply(2, fields(answer.receipt));
+      } else throw refusal(E.ERR_SCOPE_DENIED);
     } catch (error) {
+      selection?.abandon(signal);
       const code = refusalCode(error);
       reply(3, encodeWireError({ code, retryable: wireRetryable[code], ...((error instanceof ImageRefusal || error instanceof InboxRefusal) && { message: error.message }) }));
     } finally {
@@ -222,6 +234,13 @@ export class ConnectDelegation {
       return true;
     };
     const principal = this.admit(session, decodeValue(routeSchema, params.get(5)!));
+    if (principal && (params.get(2) === "terminal" || params.get(2) === "git")) {
+      const required = params.get(2) === "git" ? phoneGit : phoneTerminal;
+      if ((principal.grants() & required) !== required) return refuse(E.ERR_SCOPE_DENIED);
+      const operations = this.port.operations?.();
+      if (!operations) return refuse(E.ERR_PROFILE_UNSUPPORTED);
+      return operations.subscribe(frame, signal, session, principal.caller + "@" + session.peer);
+    }
     if (!principal || params.get(2) !== "thread" || (principal.grants() & 3n) !== 3n) return refuse(E.ERR_SCOPE_DENIED);
     const thread = record(params.get(3));
     const key = JSON.stringify([principal.caller, String(thread.get(2)), String(thread.get(1))]);
@@ -244,9 +263,7 @@ export class ConnectDelegation {
       const changed = new Set(this.changed);
       this.changed.clear();
       this.all = false;
-      for (const feeds of this.feeds.values()) for (const feed of feeds.values()) {
-        if (feed.thread && (all || changed.has(feed.thread))) feed.log.rotate();
-      }
+      this.readers.invalidate(all ? undefined : changed);
     }, 300).unref();
   }
 

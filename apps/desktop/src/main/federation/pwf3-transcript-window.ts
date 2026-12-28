@@ -1,11 +1,12 @@
 import { decodeEntry, entrySegments } from "./pwf3-history-entry";
+import type { TailCandidate, TailRow } from "@pwragent/owner-core/history-tail";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { ReplayCursor } from "@pwragent/shared/contracts/pwf3-registry";
 import { historySegments, type HistorySegment, type HistorySnapshot } from "../app-server/pwf3-history-projection";
 
 type Pending = { itemId: string };
-type Item = { offset: number; chunks?: string[]; prefix?: "missing" | "recovered"; finished?: true };
+type Item = { offset: number; chunks?: string[]; prefix?: "missing" | "recovered"; finished?: true; seeded?: true | "provisional" };
 
 // A provider page may contain some, all or none of the dirty run. Expose
 // only committed bytes. The very next log record then starts at precisely
@@ -16,6 +17,10 @@ export class TranscriptWindow {
   private readonly budget = 256 * 1024;
 
   private anchored = false;
+
+  get hasCommittedOffsets() {
+    return this.anchored && this.items.size > 0;
+  }
 
   clear(observedStart = false) {
     this.anchored = observedStart;
@@ -51,6 +56,7 @@ export class TranscriptWindow {
     if (this.retained + Buffer.byteLength(rest) > this.budget) return;
     const offset = rest ? this.store(itemId, rest) : item.offset;
     item.finished = true;
+    delete item.seeded;
     return { offset, text: rest };
   }
 
@@ -62,6 +68,7 @@ export class TranscriptWindow {
     const item: Item = this.items.get(itemId) ?? { offset: 0, chunks: [] };
     if (!this.items.has(itemId) && this.items.size >= 512) throw new CommandError(E.ERR_CURSOR_EXPIRED);
     if (missingPrefix) item.prefix = "missing";
+    delete item.seeded;
     const offset = item.offset;
     const bytes = Buffer.byteLength(delta);
     if (item.chunks && this.retained + bytes > this.budget) this.release(itemId);
@@ -89,8 +96,7 @@ export class TranscriptWindow {
     }
   }
 
-  capture(view: HistorySnapshot, snapshot: ReplayCursor, turnId?: string, pending?: Pending): HistorySnapshot {
-    if (!turnId) return { ...view, snapshot };
+  private checkPrefix(pending?: Pending) {
     // An unversioned page cannot tell us how much of a racing run it
     // includes, even if multiple reads agree. Leave this feed uninstalled
     // until completion resolves each affected item or the turn changes.
@@ -101,6 +107,66 @@ export class TranscriptWindow {
         if (item.prefix === "missing") throw new CommandError(E.ERR_CURSOR_EXPIRED);
       }
     }
+  }
+
+  private seed(id: string, text: string, provisional = false) {
+    this.store(id, text);
+    this.items.get(id)!.seeded = provisional ? "provisional" : true;
+  }
+
+  // A viewport contains only the newest owner rows. A provider-only
+  // offset is useful for the next delta, but never evidence that an older
+  // item belongs at the new tail. Only an observed live run can add one.
+  join(rows: readonly TailRow[], turnId: string, pending?: Pending): readonly TailCandidate[] {
+    this.checkPrefix(pending);
+    const visible = new Map<string, TailRow>();
+    for (const row of rows) {
+      if (row.turnId === turnId && row.type === "message" && row.role === "assistant") visible.set(row.id, row);
+    }
+    for (const [id, item] of this.items) {
+      if (!item.seeded) continue;
+      const row = visible.get(id);
+      if (row?.type === "message" && !row.start && (pending?.itemId === id || row.text === item.chunks?.join(""))) continue;
+      if (item.chunks) this.retained -= item.offset;
+      this.items.delete(id);
+    }
+    for (const [id, row] of visible) {
+      if (!this.items.has(id) && row.type === "message" && !row.start) {
+        this.seed(id, pending?.itemId === id ? "" : row.text);
+      }
+    }
+    this.anchored = true;
+    let joined: TailCandidate[] | undefined;
+    for (const [id, item] of this.items) {
+      const provider = visible.get(id);
+      if (provider && item.seeded && pending?.itemId !== id) continue;
+      if (!item.offset && pending?.itemId === id) {
+        if (provider) joined = (joined ?? rows).filter(entry => entry !== provider);
+        continue;
+      }
+      const text = item.chunks?.join("");
+      if (text === undefined) {
+        if (!provider || provider.start || provider.bytes !== item.offset) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+        continue;
+      }
+      if (provider?.type === "message") {
+        if (provider.start) {
+          if (text.length !== provider.length || !text.endsWith(provider.text)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+        } else if (provider.text !== text) {
+          joined ??= rows.slice();
+          joined[joined.indexOf(provider)] = { ...provider, text };
+        }
+      } else if (text) {
+        joined ??= rows.slice();
+        joined.push({ type: "message", role: "assistant", status: "in_progress", id, turnId, text });
+      }
+    }
+    return joined ?? rows;
+  }
+
+  capture(view: HistorySnapshot, snapshot: ReplayCursor, turnId?: string, pending?: Pending, provisional = false): HistorySnapshot {
+    if (!turnId) return { ...view, snapshot };
+    this.checkPrefix(pending);
     const position = view.indexOf(turnId);
     const index = position < 0 ? view.length : position;
     const original = position < 0 ? [] : view.at(index).items;
@@ -113,10 +179,14 @@ export class TranscriptWindow {
       parts.push(item.content);
       provider.set(item.itemId, parts);
     }
-    // A first read can join an already-running turn. Seed its byte offsets
-    // exactly once. Subsequent reads never advance a live cursor.
+    // A completion can overtake the last provider read. Treat those
+    // draft offsets as provisional until the next observation. A pending
+    // or committed delta always owns its offset, even on a lagging page.
+    for (const [id, item] of this.items) {
+      if (item.seeded === "provisional" && id !== pending?.itemId) this.complete(id);
+    }
     for (const [id, parts] of provider) {
-      if (!this.items.has(id)) this.store(id, pending?.itemId === id ? "" : parts.join(""));
+      if (!this.items.has(id)) this.seed(id, pending?.itemId === id ? "" : parts.join(""), provisional);
     }
     this.anchored = true;
 

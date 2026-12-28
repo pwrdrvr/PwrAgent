@@ -406,3 +406,29 @@ it("can take a phone away while a check runs", async () => {
   check.resolve();
   await waitFor(() => expect(screen.getByRole("button", { name: "Retry Connect" })).toBeEnabled());
 });
+
+it("edits attachments only for the chosen sending phone and allows withdrawal during a route check", async () => {
+  const readOnly = { key: "B".repeat(43), send: false };
+  const check = Promise.withResolvers<void>();
+  let enabled = false;
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (request.action === "connect-retry") await check.promise;
+    if (request.action === "connect-permission") enabled = request.allow;
+    return { ...linked, connect: { linked: true, state: enabled ? "failed" : "online",
+      devices: [{ ...phone, ...(enabled && { permissions: ["attachments" as const] }) }, readOnly] } };
+  });
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  const attachments = await screen.findByRole("checkbox", { name: /Attach files.*AAAAAAAA/ });
+  expect(screen.getAllByRole("checkbox", { name: /Attach files/ })).toHaveLength(1);
+  expect(attachments).not.toBeChecked();
+  fireEvent.click(attachments);
+  fireEvent.click(await screen.findByRole("button", { name: "Retry Connect" }));
+  expect(attachments).toBeChecked();
+  expect(attachments).toBeEnabled();
+  fireEvent.click(attachments);
+  await waitFor(() => expect(attachments).not.toBeChecked());
+  check.resolve();
+  await waitFor(() => expect(attachments).toBeEnabled());
+  expect(configure.mock.calls.map(([call]) => call).filter(call => call.action === "connect-permission"))
+    .toEqual([true, false].map(allow => ({ action: "connect-permission", permission: "attachments", key: phone.key, allow })));
+});

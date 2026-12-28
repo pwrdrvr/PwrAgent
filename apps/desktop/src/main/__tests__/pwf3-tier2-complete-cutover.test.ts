@@ -15,7 +15,7 @@ import { network } from "./helpers/pwf3-desktop-network";
 
 it("checks registry size and production Outpost and to-do bindings", () => {
   expect(Object.keys(queries)).toHaveLength(87);
-  expect(Object.keys(commands)).toHaveLength(167);
+  expect(Object.keys(commands)).toHaveLength(168);
   const noop = vi.fn(async () => ({})) as unknown as never;
   const ports = buildDesktopPlatformServices({
     owner: "owner",

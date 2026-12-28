@@ -1,5 +1,6 @@
 import { prepareSteerFallback, prepareThreadFiles, stageThreadFiles, sweepThreadInbox, turnControlInputIdentity, verifiedThreadFilePrompt, type StagedThreadFiles } from "./thread-file-delivery";
 import type { ThreadFileSource } from "@pwragent/shared/contracts/thread-orchestration-tools";
+import { checkTailBounds, replayTail, type TailRequest, type TailResult } from "@pwragent/owner-core/history-tail";
 import {
   latestRecordedFailure, latestReplayError, providerReplayCursor, recordedTurnError, terminalTurnError, withTurnFailures, type ThreadTurnError,
 } from "@pwragent/shared/turn-error";
@@ -5600,6 +5601,25 @@ export class DesktopBackendRegistry {
     return this.setupApprovalKeys.has(buildThreadIdentityKey(ref.backend, ref.threadId)) || !!this.getPendingRequestForThread(ref);
   }
 
+  /** A viewer selects a thread, never a path, repository or Git ref.
+   * Resolve just its active checkout and authoritative attachments, even
+   * before the navigation index is warm. No provider listing or forge read. */
+  async readViewerWorkspace(ref: { backend: AppServerBackendKind; threadId: string }) {
+    const observed = this.getCachedNavigationThread(ref);
+    const result = observed
+      ? { thread: observed, overlay: await this.overlayStore.getThreadOverlayState(ref) }
+      : await this.readOwnedSummary(ref, true);
+    if (!result || result.overlay?.archiveTombstonedAt !== undefined) return;
+    const { thread, overlay } = result;
+    if (thread.id !== ref.threadId || thread.source !== ref.backend) return;
+    const paths = threadWorkspacePaths(thread, overlay?.extraLinkedDirectories);
+    const path = matchThreadWorkspacePath(paths, resolveThreadWorkingStatePath(thread) ?? paths[0]);
+    if (!path) return;
+    const attached = overlay?.prs ?? [];
+    const prs = attached.length ? await this.canonicalizeNavigationPullRequests(attached.slice(0, 8), undefined, false) : [];
+    return { path, prs, morePulls: attached.length > prs.length };
+  }
+
   async inspectOwnedThread(ref: { backend: AppServerBackendKind; threadId: string }, git: boolean) {
     const result = await this.readOwnedSummary(ref, true);
     if (!result) return undefined;
@@ -10492,6 +10512,37 @@ export class DesktopBackendRegistry {
       filePath,
       options,
     );
+  }
+
+  // Passive slices do not use the display hydration path. That path can
+  // import reviews, reconcile status and attach account or usage records.
+  async readHistoryTail(request: TailRequest): Promise<TailResult> {
+    this.assertNotBootstrap("readHistoryTail");
+    const { backend, threadId, signal } = request;
+    this.assertOrdinaryThread(backend, threadId);
+    checkTailBounds(request);
+    if (backend === "codex") {
+      if (!this.codexClient.readHistoryTail) return { kind: "unavailable", reason: "unsupported" };
+      return withCodexRequestActivity({ countsAsActivity: false }, () => this.codexClient.readHistoryTail!(request));
+    }
+    // ACP owns normalized replay. Selection is bounded, but a cold ACP
+    // provider may still materialize its replay first.
+    if (isAcpBackendId(backend)) {
+      const session = this.acpBackend.getSession(backend, threadId);
+      if (!session || session.hidden) return { kind: "unavailable", reason: "denied" };
+      const replay = await this.acpBackend.readReplay(backend, threadId, { allowProviderWake: false, includeTurns: true });
+      signal.throwIfAborted();
+      const current = this.acpBackend.getSession(backend, threadId);
+      if (!current || current.hidden) return { kind: "unavailable", reason: "denied" };
+      if (replay.pagination.hasPreviousPage) return { kind: "unavailable", reason: "unsupported" };
+      return replayTail(request, replay.entries);
+    }
+    // A subagent transcript may need a separate SDK reader process. It
+    // remains on its existing explicit read path.
+    if (backend !== "claude" || parseClaudeSubAgentTranscriptThreadId(threadId)) {
+      return { kind: "unavailable", reason: "unsupported" };
+    }
+    return this.claudeBackend.readHistoryTail(request);
   }
 
   async readThread(request: RegistryReadThreadRequest): Promise<AppServerReadThreadResponse> {

@@ -1,6 +1,6 @@
 import { Pwf3CoreFeature, Pwf3ProfileId, WireErrorCode as E, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import {
-  authorizePwf3Operation, getPwf3Operation, PeerRole, route as routeSchema,
+  authorizePwf3Operation, getPwf3Operation, phoneService, PeerRole, route as routeSchema,
   validatePwf3Request, validatePwf3Response, validatePwf3StreamItem,
   type Operation, type Dispatch, type Lookup, type DomainRead, type Receipt,
   type describe, type detail, type history, type latestHistoryWindow,
@@ -10,12 +10,14 @@ import { decodeValue, encodeValue, projectValue, type Infer } from "@pwragent/sh
 import { failure } from "../pwf3/cbor";
 import { connectLeg, connectLinkScopes, connectNavigationVersion } from "./connect-route";
 import type { Session } from "./session";
+import type { WindowRequest, WindowReply } from "@pwragent/shared/contracts/pwf3-history-window";
 
 type Direction = "incoming" | "outgoing";
 export type NativeRoute = Infer<typeof routeSchema>;
 interface Contracts {
   "thread.describe": [Infer<typeof describe>, Infer<typeof detail>];
   "thread.history": [Infer<typeof history>, Infer<typeof latestHistoryWindow>];
+  "thread.window": [WindowRequest, WindowReply];
   "command.dispatch": [Dispatch, Receipt];
   "command.receipt": [Lookup, Receipt];
   "domain.read": [DomainRead, unknown];
@@ -106,12 +108,13 @@ function decodeConnect(session: Session, direction: Direction, method: string, p
   const navigationVersion = connectNavigationVersion;
   const resolved = family(method)?.resolve(params, navigationVersion);
   if (!resolved) return failure(E.ERR_INVALID_REQUEST);
-  const { requiredGrantScopes: scopes } = resolved;
+  const scopes = resolved.requiredGrantScopes | (phoneService(method, params) ?? 0n);
   const code = connect === "phone" ? authorizeNative(session, direction, method, params)
     : session.features & Pwf3CoreFeature.CORE_NATIVE ? undefined : E.ERR_UNSUPPORTED_VERSION;
   if (code) return failure(code);
+  if (resolved.coreFeatureBits & ~session.features) return failure(E.ERR_PROFILE_UNSUPPORTED);
   if ((grants & scopes) !== scopes) return failure(E.ERR_SCOPE_DENIED);
-  const operation = connect === "phone" ? resolved : {
+  const operation = connect === "phone" ? { ...resolved, requiredGrantScopes: scopes } : {
     ...resolved, profileId: Pwf3ProfileId.CONNECT, profileVersion: version, additionalProfiles: [],
     requiredGrantScopes: connectLinkScopes(scopes),
   };
@@ -131,7 +134,8 @@ export function decodeNativeRequest(session: Session, direction: Direction, meth
     if (connect) return connect;
     const navigationVersion = wireRoute === undefined ? session.profiles?.get(1) : undefined;
     const threadsVersion = session.profiles?.get(Pwf3ProfileId.THREADS_CORE) ?? 0;
-    const operation = family(method)?.resolve(params, navigationVersion);
+    const operation = family(method)?.resolve(params, navigationVersion,
+      session.authenticatedConnectIngress ? undefined : session.features);
     if (operation?.lane !== 2) return failure(E.ERR_INVALID_REQUEST);
     if (wireRoute !== undefined && (operation.requiresConnectIngress || operation.requiresConnectOwner)) return failure(E.ERR_SCOPE_DENIED);
     const route = wireRoute !== undefined && domainMethod(method) ? decodeValue(routeSchema, wireRoute) : undefined;

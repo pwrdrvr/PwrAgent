@@ -7,6 +7,7 @@ import { body } from "@pwragent/federation/pwf3-navigation/wire";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { FEDERATION_EVENT_STREAM_METHOD } from "../federation/federation-event-stream";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
+import { snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { network } from "./helpers/pwf3-desktop-network";
 
@@ -124,6 +125,10 @@ function gates() {
 it.each([false, true])("starts a fresh native recovery read after a new stream epoch during a delayed owner reply (gateway %s)", async routed => {
   const graph = await owner(routed);
   const { acknowledge, read, recovery } = viewer(graph, routed);
+  // The initial compatibility acknowledgement fences pending reads but
+  // cannot retire a previous epoch or count as a native SUB_RESET.
+  expect(snapshotPwf3Telemetry().history["viewer.reset"]).toBeUndefined();
+  expect(snapshotPwf3Telemetry().history["viewer.legacyReset"]).toBeUndefined();
   const replies = gates();
   graph.delayReplies(replies.wait);
   const earlier = read();
@@ -135,6 +140,8 @@ it.each([false, true])("starts a fresh native recovery read after a new stream e
   acknowledge("second");
   // A duplicate acknowledgement leaves the recovery read shareable.
   acknowledge("second");
+  expect(snapshotPwf3Telemetry().history["viewer.legacyReset"]).toBe(1);
+  expect(snapshotPwf3Telemetry().history["viewer.reset"]).toBeUndefined();
   const later = read();
   await settle(() => graph.requests.length === 2);
   replies.release(first);

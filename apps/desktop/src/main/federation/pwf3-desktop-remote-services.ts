@@ -19,6 +19,7 @@ import type { ServiceLinkDeclaration, ServiceThread, ThreadService } from "@pwra
 import { destinationCall, unpackDestination } from "./pwf3-destinations";
 import type { FederationMessagingDestinationOperation, FederationMessagingDestinationResult } from "./federation-messaging-tools";
 import { omitUndefinedFields } from "./pwf3-desktop-domain-adapter";
+import { countHistory } from "./pwf3-telemetry";
 
 type NativeClient = {
   peer: string;
@@ -611,8 +612,9 @@ type ThreadSubClient = {
     thread: ThreadKey,
     changed: (turn: ThreadEvent) => void,
     failed: (error: unknown) => void,
-    install?: () => void,
-    acknowledged?: () => void,
+    install: () => void,
+    acknowledged: () => void,
+    mode: "invalidate",
   ): { suspend(): void; resume(): Promise<void> };
 };
 
@@ -653,6 +655,7 @@ export class NativeEventSubscriptionManager {
     this.peers.set(peerId, existing);
     for (const [key, thread] of wanted) {
       if (existing.has(key)) continue;
+      let installed = false;
       let refusals = 0;
       let retry: ReturnType<typeof setTimeout> | undefined;
       const shown = () => this.peers.get(peerId) === existing && existing.get(key) === stream;
@@ -707,6 +710,10 @@ export class NativeEventSubscriptionManager {
         failed,
         () => {
           if (!shown()) return;
+          // Count only accepted snapshots. A reset can reinstall the same
+          // cursor, and an acknowledgement alone never refreshes history.
+          countHistory(installed ? "viewer.reset" : "viewer.install");
+          installed = true;
           // A one-turn snapshot cannot replace the renderer's transcript.
           // Invalidate only this thread's cached view before committing its cursor;
           // navigation, todo, and operator streams run on independent PWF3 topics,
@@ -730,6 +737,7 @@ export class NativeEventSubscriptionManager {
           refusals = 0;
           this.hooks.onStreamReady(peerId);
         },
+        "invalidate",
       );
       const stream = {
         suspend() {

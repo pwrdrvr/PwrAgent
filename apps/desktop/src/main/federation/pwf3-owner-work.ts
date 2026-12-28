@@ -10,6 +10,7 @@ import {
 import type { DesktopEngineServices } from "./pwf3-desktop-owner-bindings";
 import { omitUndefinedFields as clean } from "./pwf3-desktop-domain-adapter";
 import { runWithTodoBeforeWrite } from "../thread-todos/thread-todo-runtime";
+import { InboxRefusal } from "./connect-inbox";
 
 const completed = { state: "completed", outcome: "completed" } as const;
 const failed = { state: "completed", outcome: "failed" } as const;
@@ -92,7 +93,7 @@ function cardReader(desktop: Pick<DesktopEngineServices, "reviews">): OwnerQueri
   };
 }
 
-export function ownerWork(desktop: Pick<DesktopEngineServices, "registry" | "reviews" | "questions" | "research" | "notices">) {
+export function ownerWork(desktop: Pick<DesktopEngineServices, "registry" | "reviews" | "questions" | "research" | "notices" | "decisions">) {
   const reads: Pick<OwnerQueries, "todoCards" | "operatorQueue" | "researchRecords" | "notificationsInbox" | "setupProposals"> = {
     todoCards: cardReader(desktop),
     async operatorQueue(input) {
@@ -175,9 +176,27 @@ export function ownerWork(desktop: Pick<DesktopEngineServices, "registry" | "rev
         throw error;
       }
     },
-    async operatorRespond(_, input, caller) {
+    async operatorRespond(target, input, caller) {
       caller.recheck?.();
       switch (input.kind) {
+        case "decide": {
+          if (target.operatorAction !== "decide" || !desktop.decisions) return failed;
+          try {
+            const value = await desktop.decisions.answer(input.value, {
+              thread: target.thread, itemKind: target.itemKind,
+              recheck() {
+                try { caller.recheck?.(); }
+                catch { throw new InboxRefusal(E.ERR_SCOPE_DENIED, "Access changed."); }
+              },
+            });
+            return { ...completed, result: { kind: input.kind, value } };
+          } catch (error) {
+            if (!(error instanceof InboxRefusal)) throw error;
+            const refused = error.code === E.ERR_SCOPE_DENIED ? "denied" : error.code === E.ERR_RESOURCE_NOT_FOUND ? "gone"
+              : error.code === E.ERR_CONFLICT ? "changed" : "invalid";
+            return { ...failed, result: { kind: input.kind, value: { refused } } };
+          }
+        }
         case "reply":
           return { ...completed, result: { kind: input.kind, value: clean(await desktop.questions.reply(input.value)) } };
         case "markSeen":

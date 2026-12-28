@@ -37,7 +37,7 @@ function profile() {
   const file = join(directory, "state.db");
   let db: StateDb;
   onTestFinished(() => {
-    if (db.raw.open) db.close();
+    if (db?.raw.open) db.close();
     rmSync(directory, { recursive: true, force: true });
   });
   return (options: Partial<DesktopDomainOptions> = {}, platform?: DesktopPlatformServices) => {
@@ -145,7 +145,7 @@ it("denies every registered operation without its feature or grants", async () =
   const open = profile();
   const denied = { code: E.ERR_SCOPE_DENIED };
   expect(Object.keys(queries)).toHaveLength(87);
-  expect(Object.keys(commands)).toHaveLength(167);
+  expect(Object.keys(commands)).toHaveLength(168);
   for (const grants of [8191n, 0n]) {
     const owner = open({ capabilities: () => grants ? [] : FEDERATION_CAPABILITIES });
     const caller = { ...context, grants };

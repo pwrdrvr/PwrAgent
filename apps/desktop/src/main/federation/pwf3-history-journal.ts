@@ -65,7 +65,7 @@ function changedTurn({ method, params }: AgentEvent["notification"]) {
   return !method.startsWith("turn/") && "turnId" in params && typeof params.turnId === "string" ? params.turnId : undefined;
 }
 
-type Entry = { epoch: bigint; seq: bigint; earlier: bigint };
+type Entry = { epoch: bigint; seq: bigint; earlier: bigint; barrier: bigint; completing?: string };
 
 /**
  * Numbers every change to each thread's transcript, and remembers the last one
@@ -80,7 +80,7 @@ export function createHistoryJournal(activeTurn: (thread: { backend: AppServerBa
   const key = (backend: string, id: string) => JSON.stringify([backend, id]);
   function entry({ backend, threadId }: ThreadKey) {
     const id = key(backend, threadId);
-    const value = entries.get(id) ?? { epoch: randomBytes(8).readBigUInt64BE(), seq: 0n, earlier: 0n };
+    const value = entries.get(id) ?? { epoch: randomBytes(8).readBigUInt64BE(), seq: 0n, earlier: 0n, barrier: 0n };
     entries.delete(id);
     if (entries.size >= 512) entries.delete(entries.keys().next().value!);
     entries.set(id, value);
@@ -90,6 +90,12 @@ export function createHistoryJournal(activeTurn: (thread: { backend: AppServerBa
     cursor(thread: ThreadKey): ReplayCursor {
       const { epoch, seq } = entry(thread);
       return { epoch, seq };
+    },
+    // Only a live head, never an anchor, may finish across a run of
+    // completed items. A different writer or a replacement epoch breaks it.
+    completionsOnly(thread: ThreadKey, since: ReplayCursor, turn: string) {
+      const value = entry(thread);
+      return value.epoch === since.epoch && value.seq > since.seq && value.barrier <= since.seq && value.completing === turn;
     },
     earlierRevision(thread: ThreadKey): ReplayCursor {
       const { epoch, earlier } = entry(thread);
@@ -105,6 +111,10 @@ export function createHistoryJournal(activeTurn: (thread: { backend: AppServerBa
       const turn = changedTurn(notification);
       if (active && (method === "thread/subAgents/updated" || (method === "item/started" && (turn ?? active) === active))) return;
       current.seq++;
+      const completion = active && turn === active && method === "item/completed"
+        && params.item && typeof params.item === "object" && "id" in params.item && typeof params.item.id === "string";
+      if (!completion || (current.completing && current.completing !== turn)) current.barrier = current.seq;
+      current.completing = completion ? turn : undefined;
       if (stateMethods.has(method)) return;
       if (!active || turn !== active) current.earlier = current.seq;
     },

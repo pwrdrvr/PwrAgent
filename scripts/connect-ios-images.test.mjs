@@ -14,6 +14,9 @@ import { ConnectImages, ImageRefusal } from "../apps/desktop/src/main/federation
 import { connectOwnerPort } from "../apps/desktop/src/main/federation/connect-owner";
 import { ConnectLive } from "../apps/desktop/src/main/federation/connect-live";
 import { memoryActionReceipts } from "../apps/desktop/src/main/__tests__/helpers/connect-receipts";
+import { runIsolatedGit } from "../apps/desktop/src/main/__tests__/helpers/isolated-git";
+import * as gitRunner from "../apps/desktop/src/main/app-server/git-executable";
+import { ownerPty } from "../apps/desktop/src/main/__tests__/helpers/phone-terminal";
 import { phoneIdentity } from "../apps/desktop/src/main/__tests__/helpers/connect-phone";
 import { gatewayId, link, topology } from "../apps/desktop/src/main/__tests__/helpers/connect-topology";
 
@@ -98,6 +101,7 @@ function desk(id) {
       const entries = messages.flatMap(message => [...desk.before.get(message.id) ?? [], { ...message, type: "message" }]);
       return { replay: { messages, entries: [...entries, ...desk.after ?? []], pagination: { hasPreviousPage: false } } };
     },
+    stageFile: owner.stageFile,
     images: {
       async refusal({ backend, model }) {
         desk.asked.push(model);
@@ -126,6 +130,7 @@ function desk(id) {
         const seeds = request.input.filter(item => item.type === "localImage")
           .map(item => seed(desk.stored.find(bytes => item.path.endsWith(createHash("sha256").update(bytes).digest("hex")))));
         const text = request.input.filter(item => item.type === "text").map(item => item.text).join("");
+        desk.input = request.input;
         desk.turns.push({ thread: request.threadId, text, images: seeds });
         desk.messages.set(request.threadId, [...desk.messages.get(request.threadId) ?? [],
           { id: clientRequest.id, role: "user", text, parts: seeds.map(seed => ({ type: "image", url: "image:" + seed, width: 300, height: 200 })) }]);
@@ -142,9 +147,10 @@ function desk(id) {
   return desk;
 }
 
-async function network({ box = 14 } = {}) {
+async function network({ box = 14, attachments = false, shells = false, git = false } = {}) {
   const desks = { [gatewayId]: desk(gatewayId), [boxId]: desk(boxId) };
-  const t = await topology(gatewayId, [boxId], id => desks[id].port);
+  const t = await topology(gatewayId, [boxId], id => desks[id].port, undefined, undefined, shells || git);
+  const terminals = shells && [ownerPty(t.gateway), ownerPty(t.owners[0])];
   desks[gatewayId].changed = () => t.reads.invalidate();
   desks[boxId].changed = () => t.owners[0].state.changed();
   t.gateway.grants.set(boxId, 7);
@@ -159,8 +165,10 @@ async function network({ box = 14 } = {}) {
     items: desks[boxId].threads.map((thread, i) => tuple(thread, undefined, undefined, thread + " on " + boxId, undefined, 1, undefined, 1000 - i)
       .set(17, "codex").set(18, "recent").set(19, false)),
   } })), threads);
+  t.gateway.state.files = t.owners[0].state.files = attachments;
+  t.gateway.state.git = t.owners[0].state.git = git;
   if (box) await link(t.gateway, t.owners[0], box);
-  return { ...t, studio: desks[gatewayId], box: desks[boxId], user: phoneIdentity(), scopes: 15n, keychain: new Map(), files: new Map(), clipboard: [] };
+  return { ...t, terminals, studio: desks[gatewayId], box: desks[boxId], user: phoneIdentity(), scopes: 15n, keychain: new Map(), files: new Map(), clipboard: [] };
 }
 
 /** The page, on one launch of the app. Swift's storage outlives it. */
@@ -214,6 +222,7 @@ async function launch(net, { frame, version } = {}) {
       const options = phoneOptions({
         identity: net.gateway.identity, origin: "null", signal: life.signal, dashboard: true,
         handle: net.reads.handle, closed: net.reads.closed, connected: net.gateway.connectBridge.phone,
+        services: net.reads.services,
         local: { pins: () => [pin], pairing: () => false, observe() {}, subscribe: () => () => {} },
       }, () => [{ ...pin, scopes: net.scopes }], true);
       if (version) options.profiles = new Map(options.profiles).set(13, version);
@@ -288,7 +297,9 @@ async function launch(net, { frame, version } = {}) {
   const $$ = selector => [...window.document.querySelectorAll(selector)];
   const page = {
     $, $$, posted, urls, blobs, window,
+    dials: () => sockets.size,
     drop: () => { for (const socket of sockets.values()) socket.session.close(); },
+    refresh: () => { for (const socket of sockets.values()) socket.session.refresh(); },
     /** What WebKit dispatches: one file per clipboard item, then its text. */
     paste(target, { files = [], text = "", uri = "" }) {
       const types = [...(files.length ? ["Files"] : []), ...(text ? ["text/plain"] : []), ...(uri ? ["text/uri-list"] : [])];
@@ -2347,3 +2358,331 @@ it.each([["an older computer behind the gateway", { box: 13 }, {}, boxId], ["an 
     await vi.waitFor(() => expect(page.$("#detail-main").textContent).toContain("The lock file is stale."), 5000);
     expect(page.$("#detail-main :is(.day, time, .worked, .recent)")).toBeNull();
   }, 20_000);
+
+function chooseFiles(page, box, files) {
+  const button = page.$(box + " button.add-files");
+  expect(button.hidden).toBe(false);
+  expect(button.disabled).toBe(false);
+  button.click();
+  const picker = page.$(box + ' input[type="file"]');
+  Object.defineProperty(picker, "files", { configurable: true, value: files });
+  picker.dispatchEvent(new window.Event("change"));
+}
+
+it.each([false, true])("stages a restored photo, a file and a second photo through Send (routed=%s)", async routed => {
+  const root = await mkdtemp(join(tmpdir(), "phone-file-spec-"));
+  vi.stubEnv("PWRAGENT_HOME", root);
+  vi.stubEnv("PWRAGENT_PROFILE", "compose");
+  onTestFinished(async () => {
+    vi.unstubAllEnvs();
+    await rm(root, { force: true, recursive: true });
+  });
+  const net = await network({ attachments: true, box: 17 });
+  net.scopes = 527n;
+  const destination = routed ? net.box : net.studio;
+  let page = await launch(net);
+  const row = "same on " + destination.id;
+  page.paste(await page.thread(row), { files: [png(1)] });
+  await page.ready(composer, 1);
+  await settled();
+  page = await launch(net);
+  const editor = await page.thread(row);
+  await page.ready(composer, 1);
+  const contents = Buffer.alloc(98305, 73);
+  chooseFiles(page, composer, [file("proof.txt", "text/plain", contents), png(3)]);
+  await page.ready(composer, 3);
+  expect(page.shots(composer)[1].textContent).toContain("proof.txt");
+  expect(note(page, composer)).toBe("3 attachments");
+  expect(destination.stored).toEqual([]);
+  page.type(editor, "Please read all three");
+  page.$("#send").click();
+  page.$("#send").click();
+  await vi.waitFor(() => expect(destination.turns).toHaveLength(1), 5000);
+  await said(page, "Sent");
+  expect(destination.turns[0].images).toEqual([1, 3]);
+  expect(destination.input.map(item => item.type)).toEqual(["text", "localImage", "localFile", "localImage"]);
+  expect(destination.input[2].path.startsWith(root)).toBe(true);
+  expect(readFileSync(destination.input[2].path).equals(contents)).toBe(true);
+  expect(page.shots(composer)).toHaveLength(0);
+  expect(puts()).toBe(0);
+  expect((routed ? net.studio : net.box).turns).toHaveLength(0);
+});
+
+it.each([[16, 527n], [17, 15n]])("hides the file picker if owner v%s or phone grant %s cannot stage files", async (version, scopes) => {
+  const net = await network({ box: version, attachments: true });
+  net.scopes = scopes;
+  const page = await launch(net);
+  await page.thread("same on " + boxId);
+  expect(page.$("#composer button.add-files").hidden).toBe(true);
+  expect(page.$("#photos").hidden).toBe(false);
+});
+
+it.each([false, true])("phone terminal belongs to one foreground attachment through a real route (routed %s)", async routed => {
+  const net = await network({ box: 17, shells: true });
+  net.scopes = 79n;
+  const page = await launch(net);
+  const { $, window } = page;
+  const command = net.terminals[Number(routed)];
+  const untouched = net.terminals[Number(!routed)];
+  const composer = await page.thread("same on " + (routed ? boxId : gatewayId));
+  page.type(composer, "draft stays here");
+  expect($("#thread-terminal").hidden).toBe(false);
+  $("#thread-terminal").click();
+  await vi.waitFor(() => expect($(".shell-new")?.disabled).toBe(false), 4000);
+  expect(command.processes).toHaveLength(0);
+  $(".shell-new").click();
+  await vi.waitFor(() => expect($(".shell-keyboard")?.disabled).toBe(false), 4000);
+  const child = command.processes[0];
+  const input = $(".shell-keyboard");
+  const key = value => input.dispatchEvent(new window.KeyboardEvent("keydown", { key: value, cancelable: true }));
+  input.focus();
+  input.value += "pwd";
+  input.dispatchEvent(new window.InputEvent("input", { inputType: "insertText" }));
+  key("Enter");
+  $(".shell-keys [aria-label=Ctrl-C]").click();
+  await vi.waitFor(() => expect(child.pty.write.mock.calls).toEqual([["pwd"], ["\r"], ["\x03"]]));
+  child.output("\x1b[31mhello\x1b[0m 💡\x1b[6n");
+  await vi.waitFor(() => expect($(".shell-output").textContent).toContain("hello 💡"), 4000);
+  expect($(".shell-output span[style*='color']")).toBeTruthy();
+  expect(child.pty.write).toHaveBeenCalledTimes(3);
+  const display = $(".shell-output");
+  Object.defineProperties(display, { clientWidth: { value: 640 }, clientHeight: { value: 540 } });
+  window.dispatchEvent(new window.Event("resize"));
+  await vi.waitFor(() => expect(child.pty.resize).toHaveBeenCalledWith(80, 30));
+  const hide = hidden => {
+    Object.defineProperty(document, "hidden", { value: hidden, configurable: true });
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  };
+  hide(true);
+  await pass(300);
+  expect($(".shell-output")).toBeNull();
+  child.output("background");
+  key("Enter");
+  hide(false);
+  await vi.waitFor(() => expect($(".shell-output")?.textContent).toContain("background"), 4000);
+  await vi.waitFor(() => expect($(".shell-keyboard")?.disabled).toBe(false));
+  expect(child.pty.write).toHaveBeenCalledTimes(3);
+  expect(command.processes).toHaveLength(1);
+  $(".shell-end").click();
+  expect(child.pty.kill).not.toHaveBeenCalled();
+  expect($(".shell-live").hasAttribute("inert")).toBe(true);
+  $(".shell-cancel").click();
+  expect($(".shell-live").hasAttribute("inert")).toBe(false);
+  $(".shell-done").click();
+  await vi.waitFor(() => expect($(".shell-sheet")).toBeNull());
+  expect(composer.value).toBe("draft stays here");
+  expect(command.history.save).not.toHaveBeenCalled();
+  expect(untouched.processes).toHaveLength(0);
+  expect(command.notifications).not.toHaveBeenCalled();
+});
+
+it.each([[17, 15n, gatewayId], [17, 15n, boxId], [16, 79n, boxId]])(
+  "phone terminal requires owner support and a separate pairing grant (%i, %s, %s)", async (version, scopes, owner) => {
+    const net = await network({ box: version, shells: true });
+    net.scopes = scopes;
+    const page = await launch(net);
+    await page.thread("same on " + owner);
+    expect(page.$("#thread-terminal").hidden).toBe(true);
+    expect(net.terminals.flatMap(host => host.processes)).toEqual([]);
+  },
+);
+
+it.each([false, true])("phone terminal reclaims only the chosen process and clears the pane on revocation (routed %s)", async routed => {
+  const net = await network({ box: 17, shells: true });
+  net.scopes = 79n;
+  const page = await launch(net);
+  const { $, window } = page;
+  await page.thread("same on " + (routed ? boxId : gatewayId));
+  $("#thread-terminal").click();
+  const host = net.terminals[Number(routed)];
+  await vi.waitFor(() => expect($(".shell-new")).toBeTruthy());
+  const start = $(".shell-new");
+  start.click();
+  start.click();
+  await vi.waitFor(() => expect($(".shell-keyboard")?.disabled).toBe(false), 5000);
+  const child = host.processes[0];
+  const stale = $(".shell-keyboard");
+  child.output("retained once");
+  await vi.waitFor(() => expect($(".shell-output").textContent).toContain("retained once"));
+  page.drop();
+  await pass(2000);
+  await vi.waitFor(() => expect($(".shell-keyboard")?.disabled).toBe(false), 5000);
+  expect($(".shell-keyboard")).not.toBe(stale);
+  await vi.waitFor(() => expect($(".shell-output").textContent.split("retained once")).toHaveLength(2));
+  expect(host.processes).toHaveLength(1);
+  const active = $(".shell-keyboard");
+  page.type(stale, "stale");
+  page.paste(active, { text: "command 1\ncommand 2" });
+  page.type(active, "valid");
+  await vi.waitFor(() => expect(child.pty.write.mock.calls).toEqual([["valid"]]));
+  net.scopes = 15n;
+  page.refresh();
+  await vi.waitFor(() => expect($(".shell-sheet")).toBeNull());
+  expect($("#thread-terminal").hidden).toBe(true);
+  active.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter" }));
+  await pass(500);
+  expect(child.pty.write.mock.calls).toEqual([["valid"]]);
+  expect($("footer").hidden).toBe(false);
+});
+
+it("phone terminal closes a live shell only after confirmation and never resubmits that close", async () => {
+  const net = await network({ box: 17, shells: true });
+  net.scopes = 79n;
+  const page = await launch(net);
+  const { $ } = page;
+  await page.thread("same on " + boxId);
+  $("#thread-terminal").click();
+  await vi.waitFor(() => expect($(".shell-new")).toBeTruthy());
+  $(".shell-new").click();
+  await vi.waitFor(() => expect($(".shell-keyboard")?.disabled).toBe(false), 4000);
+  const host = net.terminals[1];
+  const close = vi.spyOn(host.service, "close");
+  $(".shell-end").click();
+  expect($(".shell-confirm").hidden).toBe(false);
+  expect($(".shell-live").hasAttribute("inert")).toBe(true);
+  expect(close).not.toHaveBeenCalled();
+  const end = $(".shell-terminate");
+  end.click();
+  expect($(".shell-confirm").hidden).toBe(true);
+  end.click();
+  await vi.waitFor(() => expect($(".shell-new")).toBeTruthy(), 4000);
+  expect(close).toHaveBeenCalledTimes(1);
+  expect(close.mock.calls[0][1].retainHistory).toBe(false);
+  expect($(".shell-session")).toBeNull();
+  expect(host.history.save).not.toHaveBeenCalled();
+});
+
+async function workspacePage(routed, options = {}) {
+  const net = await network({ box: 17, git: true, ...options });
+  net.scopes = 23n;
+  const [owner, other] = routed ? [net.owners[0], net.gateway] : [net.gateway, net.owners[0]];
+  const root = owner.profile.root;
+  const path = join(root, "checkout");
+  const file = join(path, "readme");
+  const cmd = (...args) => runIsolatedGit(path, args);
+  await runIsolatedGit(root, ["init", "--template=", "-b", "work", path]);
+  await cmd("config", "user.name", "Test owner");
+  await cmd("config", "user.email", "owner@example.invalid");
+  await writeFile(file, "base\n");
+  await cmd("add", "readme");
+  await cmd("commit", "-m", "base");
+  await writeFile(file, "private-change <script> me\n");
+  const pr = { url: "https://github.com/demo/repo/pull/9", title: "Fix navigation" };
+  const inspect = vi.fn(async () => ({ path, prs: [pr], morePulls: false }));
+  const unrelated = vi.fn();
+  Object.assign(owner.registry, { readViewerWorkspace: inspect });
+  Object.assign(other.registry, { readViewerWorkspace: unrelated });
+  const run = vi.spyOn(gitRunner, "runGitCommand");
+  onTestFinished(() => run.mockRestore());
+  const page = await launch(net);
+  const composer = await page.thread("same on " + (routed ? boxId : gatewayId));
+  const starts = () => run.mock.calls.filter(([cwd, args]) => cwd === path && args.includes("status")).length;
+  const patches = () => run.mock.calls.filter(([cwd, args]) => cwd === path && args.includes("diff")).length;
+  return { net, page, composer, starts, patches, owner, other, path, file, inspect, unrelated };
+}
+
+it.each([false, true])("phone Git paints only a selected workspace and explicitly requested diff (routed %s)", async routed => {
+  const { page, composer, owner, other, file, path, unrelated, net, starts, patches } = await workspacePage(routed);
+  const { $, window } = page;
+  page.type(composer, "my local draft");
+  expect($("#thread-git")?.hidden).toBe(false);
+  expect($("#thread-terminal").hidden).toBe(true);
+  expect(starts()).toBe(0);
+  $("#thread-git").click();
+  await vi.waitFor(() => expect($(".git-branch")?.textContent).toBe("work"), 4000);
+  expect($(".git-counts").textContent).toContain("Unstaged1");
+  expect($(".git-review").textContent).toContain("#9 Fix navigation");
+  expect([starts(), patches()]).toEqual([1, 0]);
+  $(".git-show").click();
+  await vi.waitFor(() => expect($(".git-patch")?.textContent).toContain("+private-change <script> me"), 4000);
+  expect($(".git-patch script")).toBeNull();
+  expect($(".git-sheet").textContent).not.toContain(path);
+  other.changedWorkspace(path);
+  owner.changedWorkspace(path + "-outside");
+  await pass(200);
+  expect([starts(), patches()]).toEqual([2, 1]);
+  await writeFile(file, "edited again\n");
+  for (let n = 0; n < 8; n++) owner.changedWorkspace(path);
+  await vi.waitFor(() => expect($(".git-patch")).toBeNull());
+  await vi.waitFor(() => expect($(".git-branch")?.textContent).toBe("work"), 4000);
+  expect([starts(), patches()]).toEqual([3, 1]);
+  $(".git-show").click();
+  await vi.waitFor(() => expect($(".git-patch")?.textContent).toContain("+edited again"), 4000);
+  const hide = hidden => {
+    Object.defineProperty(document, "hidden", { value: hidden, configurable: true });
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  };
+  hide(true);
+  await pass(250);
+  expect($(".git-patch")).toBeNull();
+  expect($(".git-review")).toBeNull();
+  owner.changedWorkspace(path);
+  await pass(250);
+  expect([starts(), patches()]).toEqual([4, 2]);
+  hide(false);
+  await vi.waitFor(() => expect($(".git-branch")?.textContent).toBe("work"), 4000);
+  expect($(".git-patch")).toBeNull();
+  $(".git-done").click();
+  await pass(250);
+  expect($(".git-sheet")).toBeNull();
+  expect(document.activeElement).toBe($("#thread-git"));
+  owner.changedWorkspace(path);
+  await pass(250);
+  expect([starts(), patches()]).toEqual([5, 2]);
+  expect(unrelated).not.toHaveBeenCalled();
+  expect(composer.value).toBe("my local draft");
+  expect([...net.keychain.values()].join(" ")).not.toContain("private-change");
+});
+
+it.each([false, true])("phone Git drops a lost link and erases all rows at grant removal (routed %s)", async routed => {
+  const { page, net, patches, owner, path, starts } = await workspacePage(routed);
+  const { $ } = page;
+  $("#thread-git").click();
+  await vi.waitFor(() => expect($(".git-branch")).toBeTruthy(), 4000);
+  $(".git-show").click();
+  await vi.waitFor(() => expect($(".git-patch")).toBeTruthy(), 4000);
+  page.drop();
+  await pass(2000);
+  await vi.waitFor(() => expect($(".git-branch")?.textContent).toBe("work"), 4000);
+  expect($(".git-patch")).toBeNull();
+  const stale = $(".git-show");
+  net.scopes = 7n;
+  page.refresh();
+  await vi.waitFor(() => expect($(".git-sheet")).toBeNull());
+  expect($("#thread-git").hidden).toBe(true);
+  const count = starts();
+  stale.click();
+  owner.changedWorkspace(path);
+  await pass(500);
+  expect(starts()).toBe(count);
+  expect(patches()).toBe(1);
+});
+
+it.each([[16, 23n, true], [17, 7n, true], [17, 23n, false]])(
+  "phone Git requires version, device and owner coverage (%i, %s, %s)", async (box, scopes, git) => {
+    const net = await network({ box, git });
+    net.scopes = scopes;
+    const page = await launch(net);
+    await page.thread("same on " + boxId);
+    expect(page.$("#thread-git")?.hidden).toBe(true);
+  },
+);
+
+it("uses one gateway connection across A–B–A, including identical thread ids and a hidden edit", async () => {
+  const net = await network();
+  const write = (desk, text) => desk.messages.set("same", [{ id: "answer", role: "assistant", text }]);
+  write(net.studio, "Studio before");
+  write(net.box, "Other desk");
+  const page = await launch(net);
+  const open = async (owner, message) => {
+    await page.thread("same on " + owner);
+    await vi.waitFor(() => expect(page.$$("#detail-main .message-body").map(el => el.textContent)).toEqual([message]), 5000);
+  };
+  await open(gatewayId, "Studio before");
+  page.$("#back").click();
+  await open(boxId, "Other desk");
+  write(net.studio, "Changed off screen");
+  page.$("#back").click();
+  await open(gatewayId, "Changed off screen");
+  expect(page.dials()).toBe(1);
+}, 20000);

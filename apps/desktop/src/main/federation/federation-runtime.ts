@@ -35,6 +35,7 @@ import type {
 import type { TelemetryExportStatusRequest } from "@pwragent/shared/otlp-export";
 import { formatPwf3CoreFeatures, Pwf3LiveSessions, sessionPath } from "./pwf3-live-sessions";
 import { Pwf3ObservabilityHub, pwf3WireErrorName } from "./pwf3-observability";
+import { countHistory } from "./pwf3-telemetry";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices, type DesktopNativeClient } from "./pwf3-desktop-engine";
@@ -1744,13 +1745,14 @@ export class DesktopFederationRuntime {
     request: SubmitDurableTurnRequest,
     target?: FederationRemoteTarget,
     nativePayloadHash?: string,
+    current?: () => boolean,
   ): Promise<DurableTurnReceipt> {
     if (target) {
       this.assertDurableTurnPeer(target);
       return this.remoteBackend(target).submitTurnRequest({ ...request, callerScope });
     }
     return localEngine(this.ensureLocalInstanceId(), ownerCapabilities(getDesktopBackendRegistry()), undefined, {
-      inbox: this.durableTurnRequestService(), nativePayloadHash,
+      inbox: this.durableTurnRequestService(), nativePayloadHash, current,
     }).turns.submit({ ...request, callerScope });
   }
 
@@ -3276,6 +3278,8 @@ export class DesktopFederationRuntime {
   }
 
   readonly connectBridge = new ConnectBridge();
+  phoneResources() { return this.application?.resources; }
+  phoneOperations() { return this.application?.operations; }
 
   connectGateway(listenPort: number) {
     if (this.stopping || this.loopbackListenPort() !== listenPort
@@ -7331,7 +7335,16 @@ export class DesktopFederationRuntime {
               },
             },
             routedThreadsVersion: peer => this.routedProfileVersion(peer, Pwf3ProfileId.THREADS_CORE),
+            routedHistory: (peer, via) => {
+              if (this.remotePeerRoutes.get(peer) !== via || this.remotePeerSources.get(peer) !== via) return;
+              const row = this.remotePeerDirectoriesBySource.get(via)?.get(peer);
+              if (!row || row.status !== "connected") return;
+              const revision = this.advertisedRevision.get(row);
+              const features = this.advertisedSupport.get(row)?.coreFeatures;
+              if (revision && features !== undefined) return { revision, features };
+            },
             routedTcpVersion: (peer, via) => this.routedProfileVersion(peer, Pwf3ProfileId.REALTIME_TCP, via),
+            routedGitVersion: (peer, via) => this.routedProfileVersion(peer, Pwf3ProfileId.WORKSPACE_GIT, via),
             routing: {
               local: localInstanceId,
               revoked: id => this.isPeerLocallyRevoked(id),
@@ -9239,6 +9252,9 @@ export class DesktopFederationRuntime {
         "exitCode" in params && typeof params.exitCode === "number" ? params.exitCode : null);
       if (this.application?.navigation(peerId) || this.application?.reader(peerId)) return true;
     }
+    // Paired viewers only have a credit-controlled native stream and an
+    // attached terminal subscription, including while the shell is reaping.
+    if (peerId.startsWith("phone:")) return true;
     try {
       this.sendEnvelopeToTarget(peerId, {
         id: `federation-pty:${randomUUID()}`,
@@ -9942,7 +9958,13 @@ export class DesktopFederationRuntime {
       }
       yield {
         peer, via, source, routeRevision, carrier: link ? link.wireVersion : undefined,
-        features: support?.features ?? remote?.coreFeatures ?? 0n,
+        // A downstream owner can implement the viewport through an old
+        // relay that cannot forward it. Intersect this optional bit on each
+        // hop without changing the advertised meaning of unrelated bits.
+        features: support?.features ?? ((remote?.coreFeatures ?? 0n) & (
+          via && via === source && ((this.application?.directorySupport(via)?.features ?? 0n) & Pwf3CoreFeature.CORE_HISTORY_WINDOW)
+            ? -1n : ~Pwf3CoreFeature.CORE_HISTORY_WINDOW
+        )),
         profiles,
       };
     }
@@ -12566,6 +12588,7 @@ export class DesktopFederationRuntime {
         || !desired || desired.id !== params.subscriptionId) return true;
       const previous = this.receivedEventStreams.get(envelope.sourceInstanceId);
       if (previous?.epoch === params.epoch) return true;
+      if (previous) countHistory("viewer.legacyReset");
       const navigationContinuous = previous && previous.epoch === params.previousNavigationCursor?.epoch
         && previous.sequence === params.previousNavigationCursor.sequence;
       this.receivedEventStreams.set(envelope.sourceInstanceId, {

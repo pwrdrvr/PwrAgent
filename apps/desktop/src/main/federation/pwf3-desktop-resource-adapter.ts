@@ -17,6 +17,7 @@ import { checkHostFilePathSafety, readSafeRegularFileBounded, resolveCanonicalPw
 import { parseSupportedImageDataUrl, readTranscriptImageProtocolRequest, toTranscriptImageProtocolUrl } from "../transcript-images";
 import { filePushLifetime, filePushQuota, sourceDigest, type UploadSource } from "./pwf3-file-stage";
 import type { FilePushResult } from "@pwragent/federation/federation-file-push";
+import { uploadResource, verifyCommit } from "@pwragent/federation/pwf3-client/resources";
 import { reconnectUpload, type ResourceHost, type ResourceRpc, type UploadProgress } from "./pwf3-resource-rpc";
 
 type Resources = NonNullable<ResourceHost["resources"]>;
@@ -198,7 +199,7 @@ function messagingTarget(destination: Destination) {
 async function verifiedCommit(client: Client, ref: ResourceRef, bytes: UploadSource, signal?: AbortSignal, report?: UploadProgress) {
   signal?.throwIfAborted();
   if (BigInt(bytes.length) !== ref.length || !sourceDigest(bytes).equals(ref.digest)) fail(E.ERR_CONFLICT);
-  const committed = await client.commit(ref, signal).catch(async error => {
+  return verifyCommit(ref, () => client.commit(ref, signal), async error => {
     // A reply can be lost after the owner crossed the commit barrier. Check
     // the exact reference without replaying a potentially durable publish.
     signal?.throwIfAborted();
@@ -208,13 +209,8 @@ async function verifiedCommit(client: Client, ref: ResourceRef, bytes: UploadSou
       status = await reconnectUpload(client, ref, report, signal);
       if (status.state === "committed" && status.verifiedOffset === ref.length) report.progress(bytes.length, bytes.length);
     }
-    if (status?.state !== "committed" || status.verifiedOffset !== ref.length) throw error;
-    return ref;
+    return status;
   });
-  if (committed.transferId !== ref.transferId || committed.owner !== ref.owner || committed.purpose !== ref.purpose
-    || committed.length !== ref.length || committed.name !== ref.name || committed.mediaType !== ref.mediaType
-    || committed.lifetime !== ref.lifetime || !Buffer.from(committed.digest).equals(ref.digest)) fail(E.ERR_CONFLICT);
-  return committed;
 }
 
 // ResourceRpc selects the direct or routed session. Neither path serializes
@@ -233,22 +229,15 @@ export function desktopTransfers(client: Client, owner: string) {
     if (request.purpose === "threadFile" && request.target.kind !== "thread") fail();
     if (request.purpose === "turnInput" && request.target.kind === "owner") fail();
     const name = request.purpose === "filePush" ? pushName(request.name) : sanitizeTurnAttachmentName(request.name);
-    const { ref } = await client.prepare(owner, {
+    return uploadResource(owner, {
       ...request, name, direction: "upload", requestedLifetime: request.purpose === "filePush" ? BigInt(filePushLifetime) : 600000n,
       digest: sourceDigest(bytes), length: BigInt(bytes.length),
+    }, {
+      prepare: metadata => client.prepare(owner, metadata, signal),
+      transfer: ref => client.upload(ref, bytes, 0, signal, report),
+      finish: ref => verifiedCommit(client, ref, bytes, signal, report),
+      release: releaseUpload,
     }, signal);
-    try {
-      if (ref.owner !== owner || ref.purpose !== request.purpose || ref.name !== name || ref.mediaType !== request.mediaType) {
-        fail(E.ERR_CONFLICT);
-      }
-      await client.upload(ref, bytes, 0, signal, report);
-      const saved = await verifiedCommit(client, ref, bytes, signal, report);
-      signal?.throwIfAborted();
-      return saved;
-    } catch (error) {
-      await releaseUpload(ref);
-      throw error;
-    }
   }
 
   async function download(request: Omit<Download, "direction">, signal?: AbortSignal, expected?: ResourceRef) {

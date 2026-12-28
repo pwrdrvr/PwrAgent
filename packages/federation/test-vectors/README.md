@@ -29,7 +29,7 @@ CONNECT v10 adds no operation. It adds the optional `launch` field to the PROJEC
 
 CONNECT v11 adds the `connect.inbox` family, and an optional `inbox` field to the dashboard coverage and to the metadata of the `connect-owner` page. The vectors predate all of them.
 
-CONNECT v12 adds no operation. It adds the optional `connectSteer` field to `turn.start` and the optional `working` field to `thread.history`. Both suffixes are removed for the historical comparison. [The steering test](../../../apps/desktop/src/main/__tests__/connect-steer.property.test.ts) runs the phone's request through the owner's inbox and queue, and [the page tests](../../../scripts/connect-ios.test.mjs) check that neither field reaches a computer on v11.
+CONNECT v12 adds no operation. It adds the optional `joinRunning` field (key 25, previously named `connectSteer`) to `turn.start` and the optional `working` field to `thread.history`. Both suffixes are removed for the historical comparison. [The steering test](../../../apps/desktop/src/main/__tests__/connect-steer.property.test.ts) runs the phone's request through the owner's inbox and queue, and [the page tests](../../../scripts/connect-ios.test.mjs) check that neither field reaches a computer on v11. Desktop peers that negotiate core bit 13 also use key 25 with the same digest. The client and owner check the native grants independently. The [turn binding oracle](../../../apps/desktop/src/main/__tests__/connect-turn-binding.oracle.test.ts) pins the original CONNECT bytes.
 
 CONNECT v13 adds the `get` variant of `connect.image` and the optional `pictures` field of `thread.history`. The compatibility test removes that field and finds the published signatures.
 

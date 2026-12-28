@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { InboxCall, InboxReply, InboxWireItem, VoiceAsk, VoiceEvent, VoiceThread } from "@pwragent/shared/contracts/pwf3-registry";
+import type { ViewerInboxCall as InboxCall } from "@pwragent/federation/pwf3-client/operator";
+import type { InboxReply, InboxWireItem, VoiceAsk, VoiceEvent, VoiceThread } from "@pwragent/shared/contracts/pwf3-registry";
 import { getMainLogger } from "../log";
 import { phoneDirectorInstructions, phoneDirectorSpec, phoneDirectorTools, PHONE_VOICE_LABEL, type PhoneDirector, type PhoneToolCall } from "./phone-director";
 import { SpokenConsent, type ConsentEffect, type PhoneSound } from "./spoken-consent";
@@ -379,7 +380,9 @@ export class PhoneVoiceCall {
         return { id: String(id ?? ""), values: Array.isArray(values) ? values.map(String) : [], ...(typeof text === "string" && text.trim() ? { text } : {}) };
       });
       if (!answers.length) throw new Refusal("Pass the person’s answer.");
-      const { outcome } = await this.surely(({ id }) => this.reach.inbox(owner, { tag: "decide", requestId: id, key, digest: seen.digest, choice: "submit", answers }));
+      const { outcome } = await this.surely(attempt => this.reach.inbox(owner, {
+        tag: "decide", attempt, item: seen.item, answer: { key, digest: seen.digest, choice: "submit", answers },
+      }));
       this.read.delete(JSON.stringify([owner ?? null, key]));
       return { outcome, thread: seen.item.threadTitle ?? "Untitled thread" };
     }
@@ -492,7 +495,7 @@ export class PhoneVoiceCall {
         }
         const id = plan.by !== "voice" ? undefined : choice === "allow" ? plan.allow : plan.decline;
         if (!id) throw new Refusal("Use the buttons for this one.");
-        await this.reach.inbox(owner, { tag: "decide", requestId: as.id, key, digest, choice: id });
+        await this.reach.inbox(owner, { tag: "decide", attempt: as, item, answer: { key, digest, choice: id } });
       }),
     };
     this.asked = asked;

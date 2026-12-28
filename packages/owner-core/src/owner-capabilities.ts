@@ -1,4 +1,6 @@
 import { OwnerDirectory } from "./owner-directory";
+import { OwnerHistoryTail, type TailProvider } from "./history-tail";
+import { OwnerTailIndex } from "./history-tail-index";
 import { OwnerTranscripts, type TranscriptSource } from "./owner-transcripts";
 import type { NavigationQueueProjection, ThreadQueuedTurnSummary, NavigationQueryPage, NavigationQueryRequest, NavigationSelectedDetailRequest, NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import { projectNavigationQuery, type NavigationQueryIndex, type NavigationQueryMaterialization } from "./navigation-query-projection";
@@ -272,14 +274,20 @@ export class OwnerTurns {
   }
 }
 
-export interface HistorySource {
+export interface HistorySource extends Partial<TailProvider> {
   readThread(request: AppServerReadThreadRequest & { preserveAutomaticArchive?: true }): Promise<AppServerReadThreadResponse>;
 }
 
 // Display reads retain the caller's enrichment policy. Snapshot reads are
 // observations, including every provider continuation during a capture.
 export class OwnerHistory {
-  constructor(private readonly source: HistorySource) {}
+  readonly tail: OwnerHistoryTail;
+  readonly windows: OwnerTailIndex;
+
+  constructor(private readonly source: HistorySource) {
+    this.tail = new OwnerHistoryTail(source);
+    this.windows = new OwnerTailIndex(this.tail);
+  }
 
   readThread(request: AppServerReadThreadRequest) {
     const { backend = "codex", federationTarget: _target, ...fields } = request;

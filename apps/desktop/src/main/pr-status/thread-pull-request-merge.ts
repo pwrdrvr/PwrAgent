@@ -21,6 +21,18 @@ export type ThreadPullRequestMergeResult = { summary: string } & (
   | { queued: true; mergedUrl?: never }
 );
 
+/** Supplied by the owner locally. No client-provided callback or policy. */
+export type ThreadMergeOptions = {
+  deadlineAt?: number;
+  expectedHeadSha?: string;
+  condition?: {
+    /** Compare the original head, base and branches with the current forge view. */
+    refresh(): Promise<void>;
+    /** Make the last synchronous authorization check before the write. */
+    admit(queue: boolean): void;
+  };
+};
+
 /**
  * Everything a PR card's merge touches outside this module. The desktop
  * wires them to the overlay, the project's merge-method store, the Continue
@@ -49,6 +61,7 @@ export type ThreadPullRequestMergeDeps = {
     pullRequest: string;
     method: ThreadTodoMergeMethod;
     assertCanMerge: (url: string) => void;
+    beforeConditionalMerge?: (url: string, queue?: boolean) => Promise<void>;
     deadlineAt?: number;
     expectedHeadSha?: string;
     /** Operator explicitly chose to bypass branch protection / required checks (`--admin`). */
@@ -126,13 +139,17 @@ export async function readThreadPullRequestMerge(
 export async function mergeThreadPullRequest(
   deps: ThreadPullRequestMergeDeps,
   request: unknown,
-  options?: { deadlineAt?: number; expectedHeadSha?: string },
+  options?: ThreadMergeOptions,
 ): Promise<MergeThreadPullRequestResponse> {
   const thread = readTarget(request);
   const { url, method, rememberMethod, bypassChecks, mergeOpenLayersBelow } = (request ?? {}) as Partial<MergeThreadPullRequestRequest>;
   if (!isThreadTodoMergeMethod(method)) throw new Error("Choose squash, rebase or merge.");
   const bypass = bypassChecks === true;
   const layersBelow = readMergeOpenLayersBelow(mergeOpenLayersBelow);
+  const condition = options?.condition;
+  if (condition && (bypass || layersBelow || !options.expectedHeadSha?.trim())) {
+    throw new Error("A guarded merge requires one exact head and ordinary branch protection.");
+  }
   const reference = typeof url === "string" ? parsePullRequestReferenceUrl(url) : undefined;
   const identity = typeof url === "string" ? pullRequestIdentity(url) : undefined;
   if (!reference || !identity) throw new Error("That is not a pull request URL.");
@@ -151,16 +168,19 @@ export async function mergeThreadPullRequest(
   if (bypass && layersBelow?.length) {
     throw new Error("Bypassing branch protection checks is not supported for GitHub stack merges.");
   }
-  const attached = deps.readThreadPullRequestUrls(thread)
-    .find((candidate) => pullRequestIdentity(candidate) === identity);
-  if (!attached) throw new Error(`#${reference.number} is not attached to this thread.`);
-  const never = deps.neverMergePolicy?.(thread);
-  // The base comes from this owner's PR status, never the request: a PR
-  // whose base was not read counts as one the project does not merge into.
-  if (never && !never.mergeBranches.includes(deps.readPullRequestBase?.(thread, attached)?.trim() ?? "")) {
-    throw new Error(buildProjectNeverMergeError(never));
-  }
-  deps.assertNotHeld(thread, attached);
+  const checkAttachment = () => {
+    const attached = deps.readThreadPullRequestUrls(thread)
+      .find((candidate) => pullRequestIdentity(candidate) === identity);
+    if (!attached) throw new Error(`#${reference.number} is not attached to this thread.`);
+    const never = deps.neverMergePolicy?.(thread);
+    // The owner's observation, never a client-supplied branch name.
+    if (never && !never.mergeBranches.includes(deps.readPullRequestBase?.(thread, attached)?.trim() ?? "")) {
+      throw new Error(buildProjectNeverMergeError(never));
+    }
+    deps.assertNotHeld(thread, attached);
+    return attached;
+  };
+  const attached = checkAttachment();
   // GitHub lands the chosen layers below with this one, so a wait that holds
   // any of them holds this merge too.
   for (const layer of layersBelow ?? []) {
@@ -176,6 +196,14 @@ export async function mergeThreadPullRequest(
     pullRequest: attached,
     method,
     assertCanMerge: (target) => deps.assertNotHeld(thread, target),
+    ...(condition && {
+      beforeConditionalMerge: async (target: string, queue = false) => {
+        if (pullRequestIdentity(target) !== identity) throw new Error("The pull request was redirected. Check its new destination.");
+        await condition.refresh();
+        checkAttachment();
+        condition.admit(queue);
+      },
+    }),
     ...(options?.expectedHeadSha ? { expectedHeadSha: options.expectedHeadSha } : {}),
     ...(options?.deadlineAt !== undefined ? { deadlineAt: options.deadlineAt } : {}),
     ...(bypass ? { bypassChecks: true } : {}),

@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SubAgentTranscriptWindow } from "../SubAgentTranscriptWindow";
 import { THREAD_HISTORY_PAGE_LIMIT } from "../../../lib/thread-history-limits";
@@ -11,6 +11,28 @@ describe("SubAgentTranscriptWindow", () => {
     delete (window as Window & { pwragent?: unknown }).pwragent;
     window.location.hash = originalHash;
     vi.restoreAllMocks();
+  });
+
+  it("recovers a refused remote child read without changing owner or opening a writable session", async () => {
+    const diagnostic = "Error invoking remote method 'app-server:read-thread': Error: PWF3 request failed (260)";
+    const readThread = vi.fn().mockRejectedValueOnce(new Error(diagnostic)).mockResolvedValue({
+      backend: "codex", threadId: "child", fetchedAt: 123, replay: {
+        entries: [{ id: "a", type: "message", role: "user", text: "Recovered child" }],
+        messages: [], pagination: { supportsPagination: false, hasPreviousPage: false },
+      },
+    });
+    (window as Window & { pwragent?: unknown }).pwragent = { readThread };
+    window.location.hash = "#sub-agent/codex/child/Preview/pwr_remote";
+    const { container } = render(<SubAgentTranscriptWindow />);
+    await waitFor(() => expect(readThread).toHaveBeenCalledTimes(1));
+    expect(container.textContent).not.toMatch(/read-thread|260|PWF3/);
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Recovered child")).toBeInTheDocument();
+    expect(readThread).toHaveBeenCalledTimes(2);
+    expect(readThread.mock.calls[1]).toEqual(readThread.mock.calls[0]);
+    expect(readThread.mock.calls[1]![0]).toMatchObject({
+      viewOnly: true, threadId: "child", federationTarget: { scope: "remote", instanceId: "pwr_remote" },
+    });
   });
 
   it("opens a Claude child transcript instead of rejecting its address", async () => {

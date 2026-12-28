@@ -1,4 +1,6 @@
 import { expect, it } from "vitest";
+import fc from "fast-check";
+import { dstRunCount } from "./helpers/dst-kit";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { createHistoryJournal } from "../federation/pwf3-history-journal";
 
@@ -35,4 +37,27 @@ it("gives an evicted thread a new epoch, so its old revision never matches", () 
   const before = journal.earlierRevision(thread);
   for (let i = 0; i < 512; i++) journal.cursor({ ...thread, threadId: String(i) });
   expect(journal.earlierRevision(thread).epoch).not.toBe(before.epoch);
+});
+
+it("permits a cut only across completed items from the same running writer", () => {
+  fc.assert(fc.property(fc.array(fc.constantFrom("start", "complete", "other", "unknown", "delta", "status", "rewind", "observe"),
+    { maxLength: 48 }), steps => {
+    const journal = createHistoryJournal(() => "running");
+    let cut = journal.cursor(thread);
+    // The oracle keeps the full intervening path, independent of cursor math.
+    const seen: string[] = [];
+    for (const step of steps) {
+      if (step === "observe") {
+        cut = journal.cursor(thread);
+        seen.length = 0;
+      } else {
+        const method = step === "start" ? "turn/started" : step === "rewind" ? "thread/rewound"
+          : step === "delta" ? "item/agentMessage/delta" : step === "status" ? "thread/status/changed" : "item/completed";
+        const turnId = step === "other" ? "previous" : step === "unknown" ? undefined : "running";
+        journal.record("claude", { method, params: { threadId: "t", turnId, item: { id: "i" } } } as AgentEvent["notification"]);
+        if (step !== "delta") seen.push(step);
+      }
+      expect(journal.completionsOnly(thread, cut, "running")).toBe(seen.length > 0 && seen.every(s => s === "complete"));
+    }
+  }), { numRuns: dstRunCount(40) });
 });

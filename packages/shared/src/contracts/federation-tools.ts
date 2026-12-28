@@ -529,6 +529,10 @@ export type FederationTelemetryWindowSummary = {
 };
 
 export type Pwf3TelemetryCounterSnapshot = {
+  /** Process totals. Older hosts do not expose stage counts. */
+  history?: Record<string, number>;
+  /** Owner attempts and elapsed microseconds, independent of request lifetimes. */
+  historyTiming?: Record<string, number>;
   selections: Record<string, number>;
   emissions: Record<string, number>;
   profiles: Record<string, number>;

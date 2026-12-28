@@ -11,13 +11,14 @@ import {
   sanitizeUserVisibleErrorText,
 } from "../../packages/shared/src/connect-display-labels";
 import {
-  ReadError, createThreadDispatch, createThreadLookup, imageRefusal, inventory, openViewer, projectTargets, readHistory, readPicture, readSteps, selectedReview, selectedRow,
+  ReadError, answerInbox, startViewerThread, imageRefusal, inventory, openViewer, projectTargets, readHistory, readPicture, readSteps, selectedReview, selectedRow,
   lookupTurn, prepareTurn, sendImage, threadTodos, transcriptItems, tuple, type LiveChange, type PhoneIdentity,
 } from "../../packages/federation/relay/viewer";
 import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
+import { messageDecision } from "../../packages/federation/src/pwf3-client/messages";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import {
-  activityField, connectActivityVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectPictureVersion, connectReopenVersion, connectSteerVersion, createdSetupFailureField, workingField,
+  activityField, connectActivityVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectPictureVersion, connectReopenVersion, connectSteerVersion, workingField,
 } from "../../packages/federation/src/pwf3-transport/connect-route";
 import type { OpenReview, ReviewLink } from "./forge-links";
 import { operatorTodoItemKey } from "../../packages/shared/src/contracts/operator-requests";
@@ -30,15 +31,22 @@ import { parseThreadUrl, type ThreadLinkRef } from "../../packages/shared/src/co
 import { messageArticle } from "./transcript";
 import { Pictures, pictures } from "./pictures";
 import { composerCap, grow, pillLabel, receiptLine, SEND_ARC, SEND_ARROW, sendBlocker, type Icon, type Tone } from "./composer";
-import { counted, DraftImages, drawImages, icon, imageBytes, imageCount, insertText, pasted, photosButton, type ImageStore, type StoredImage, type Strip } from "./images";
+import { attachmentCount, DraftImages, drawImages, filePicker, icon, imageBytes, imageCount, insertText, pasted, photosButton,
+  type ImageStore, type StoredAttachment, type Strip } from "./images";
+import { canAttach, confirmFiles, draftFiles } from "./draft-files";
+import { threadTools } from "./thread-tools";
+import type { Asset } from "../../packages/federation/src/pwf3-client/resources";
 import { connectKey, hostId } from "../../packages/federation/src/connect";
 import { bindBack, bindSheetDismiss, chooseProject, listControls, openModalDialog, reducedMotion } from "./list-controls";
 import type { Way } from "./carriers";
-import { DashboardSupervisor, hiddenGrace, RetrySchedule } from "./connection-supervisor";
+import { DashboardSupervisor, hiddenGrace } from "./connection-supervisor";
+import { ViewerRoute } from "../../packages/federation/src/pwf3-client/session";
 import { DashboardState, type Tab } from "./dashboard-state";
 import { stepCount, stepList, stepRows, stepsBefore, stepSummary } from "./steps";
 import { timeMarks } from "./times";
 import { turnState } from "./turn-state";
+import { windowBounds } from "../../packages/shared/src/contracts/pwf3-history-window";
+import { ViewerHistory, type VerifiedWindow } from "../../packages/federation/src/pwf3-client/history";
 import { gatewaySession, type GatewayWindow, type RemoteOwner } from "./gateway";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
 import { awayLimit, belongs, combine, linked, pairedWith, serves, through } from "./combined";
@@ -53,7 +61,7 @@ import { ThreadStrip } from "./thread-strip";
 import { hideToast, toast } from "./toast";
 import { mergeState, renderTodoCard, reviewFor } from "./todo-card";
 import { forgetOffers, type UndoPort } from "./todo-undo";
-import { followStart, LaunchControls, launchState, launchValues, lostAnswer, lostMisses, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
+import { LaunchControls, launchState, launchValues, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
 import { ModelPicker } from "./model-picker";
 import { recentRows, rememberRecent, storedRecents, type Recent } from "./recents";
 import { appFacts, type PhoneApp } from "./build";
@@ -133,6 +141,8 @@ const footer = document.querySelector("footer")!;
 const editor = document.querySelector("textarea")!;
 const replyImages: Strip = { list: byId("shots") as HTMLUListElement, note: byId("shots-note"), field: editor,
   photos: byId("photos") as HTMLButtonElement };
+const replyFiles = filePicker();
+replyImages.photos.after(replyFiles.button, replyFiles.input);
 const send = byId("send") as HTMLButtonElement;
 const readOnlyLabel = document.querySelector("#read-only span")!;
 // The keyboard leaves less room: five lines instead of six. Refit a grown
@@ -163,6 +173,27 @@ let signingIn: AbortSignal | undefined;
 let dashboardSupervisor: DashboardSupervisor | undefined;
 /** What this iPhone shows without a connection. */
 const saved = new Saved();
+// These verified fragments live only while the paired app is active. The
+// protected saved-copy store retains its own smaller per-thread policy.
+const historyWindows = new ViewerHistory();
+function dropWindows(host: Computer, owner?: string) {
+  historyWindows.retire(scope => scope.profile === host.id && (!owner || scope.owner === owner));
+}
+
+function compactRows(page: VerifiedWindow): Row[] {
+  const rows: Row[] = [];
+  for (const item of page.entries) {
+    if (item.type !== "message") continue;
+    // Live writers address the tail by its real item identity. The older
+    // parts of a giant message use distinct display keys.
+    rows.push({
+      key: item.trailingBytes ? "pwf3:piece:" + item.key : item.id,
+      role: item.origin === "thinking" ? "tool" : item.role,
+      origin: item.origin, text: item.text, at: item.createdAt,
+    });
+  }
+  return rows;
+}
 /** What covers the list, as it needs to know that the app went away and came back. */
 type OpenView = {
   /** Enough to open it again after iOS ends the app. */
@@ -199,6 +230,8 @@ type ActiveDashboard = {
   flushReceipts(): void;
   purge(host: Computer, threadKey?: string): void;
   reconnect(host: Computer): void;
+  route(host: Computer): ViewerRoute<Viewer> | undefined;
+  signIn(host: Computer): void;
   /** The live session with a paired computer. */
   viewer(host: Computer): Viewer | undefined;
   /** Its own ID, and how many other computers it carries for this iPhone. */
@@ -431,7 +464,7 @@ async function readLocal(host: Computer) {
     const entries: [string, string][] = local.drafts.filter(([key]: [string, string]) => JSON.parse(key)[0] === host.id);
     for (const key of keys) watched.add(key);
     for (const [key, text] of entries) drafts.set(key, text);
-    const images: [string, StoredImage[]][] = local.images ?? [];
+    const images: [string, StoredAttachment[]][] = local.images ?? [];
     for (const [key, stored] of images) {
       if (JSON.parse(key)[0] === host.id) imagesOf(host, key).reopen(stored);
     }
@@ -463,11 +496,28 @@ function pendingTurn(host: Computer, { thread, id }: Pending) {
   };
 }
 
-function prepareReply(host: Computer, item: Pending) {
-  return prepareTurn({
-    ...pendingTurn(host, item), created: item.created, text: item.text, steer: item.steer,
-    images: item.images?.map(({ digest, type }) => ({ digest: imageBytes(digest), type })),
-  });
+const preparedReplies = new WeakMap<Pending, ReturnType<typeof prepareTurn>>();
+
+function prepareReply(host: Computer, item: Pending, assets?: Asset[]) {
+  check(item.device === host.device && item.host === host.id);
+  let prepared = preparedReplies.get(item);
+  if (!prepared) {
+    prepared = prepareTurn({
+      ...pendingTurn(host, item), created: item.created, text: item.text, steer: item.steer,
+      assets,
+      images: assets ? undefined : item.images?.map(({ digest, type }) => {
+        check(type !== "application/octet-stream");
+        return { digest: imageBytes(digest), type };
+      }),
+    });
+    preparedReplies.set(item, prepared);
+  }
+  return prepared;
+}
+
+async function recoverReply(host: Computer, item: Pending) {
+  const hash = item.payloadHash === undefined ? (await prepareReply(host, item)).payloadHash : from64(item.payloadHash);
+  return lookupTurn(pendingTurn(host, item), hash);
 }
 
 /**
@@ -481,9 +531,11 @@ async function carry(host: Computer, item: Pending) {
   try {
     check(!!session && (session.scopes & 7) === 7);
     const send = await prepareReply(host, item);
-    const { state, outcome, queueEntryId } = await send(session, thread.remote);
-    if (state === "accepted" && queueEntryId !== undefined) return toast("Queued · " + thread.title, { action });
-    check(state === "dispatched" || state === "completed" && outcome !== "failed" && outcome !== "cancelled");
+    await confirmFiles(item, session);
+    check(activeDashboard?.viewer(host) === session && (session.scopes & 7) === 7);
+    const { kind } = messageDecision(await send(session, thread.remote));
+    if (kind === "queued") return toast("Queued · " + thread.title, { action });
+    check(kind === "sent" || kind === "completed");
     // Its own screen can be back, and have settled it first.
     if (replies(host).has(item)) await replies(host).change(item, "release").catch(() => {});
     if (item.images) void sweepImages(host).catch(() => {});
@@ -509,6 +561,7 @@ async function sendLeft(host: Computer, thread: Thread, text: string) {
   try {
     check(!!activeDashboard?.viewer(host));
     await readPending(host);
+    item.payloadHash = to64((await prepareReply(host, item)).payloadHash);
     // It was edited, or sent by a screen that opened since.
     if (drafts.get(key) !== text) return;
     await replies(host).change(item, "hold");
@@ -855,6 +908,7 @@ function accessDenied(error: unknown) {
 }
 
 type Owner = {
+  route: ViewerRoute<Viewer>;
   window?: GatewayWindow;
   observations: Map<string, Observation>;
   host: Computer;
@@ -1044,7 +1098,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   if (filter && !computers.some(host => host.id === filter || dashboard.range(host).window?.owners.has(filter))) filter = "";
   const owners: Owner[] = computers.map(host => {
     const range = dashboard.range(host);
-    return { host, state: "Connecting", ...range, observations: new Map(),
+    return { host, route: new ViewerRoute<Viewer>(), state: "Connecting", ...range, observations: new Map(),
       ...(range.depth && { lost: Date.now(), lastSeen: range.updated }) };
   });
   const supervisor = dashboardSupervisor = new DashboardSupervisor(signal, owners);
@@ -1376,10 +1430,11 @@ function openDashboard(returnTo?: ReviewReturn) {
     promptInput.value = draft.text;
     const list = document.createElement("ul");
     list.className = "shots";
-    list.setAttribute("aria-label", "Images in this message");
+    list.setAttribute("aria-label", "Attachments in this message");
     const note = document.createElement("p");
     note.setAttribute("role", "status");
     const photos = photosButton();
+    const files = filePicker();
     const strip: Strip = { list, note, field: promptInput, photos };
     const setting = (picks: LaunchPicks) => {
       userPickedBackend = true;
@@ -1424,7 +1479,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     const dot = element("span", "", "dot");
     submitBtn.append(dot);
     const tools = element("div", "", "new-with");
-    tools.append(photos, model.node, submitBtn);
+    tools.append(photos, files.button, files.input, model.node, submitBtn);
     const box = element("div", "", "compose-box");
     box.append(list, note, promptInput, tools);
     const clear = button("Clear", () => {
@@ -1515,15 +1570,18 @@ function openDashboard(returnTo?: ReviewReturn) {
 
     const outdated = () => imagesNeedUpdate(selected.owner.host, selected.owner.viewer, selected.remote,
       selected.owner.window?.owners.get(selected.remote ?? ""), selected.name);
+    const fileAccess = () => canAttach(selected.owner.viewer, selected.remote,
+      selected.owner.window?.owners.get(selected.remote ?? ""));
     const blockedImages = () => !draft.images.count ? undefined
+      : draft.images.stored.some(item => item.name) && !fileAccess() ? "This computer doesn’t allow attachments. Remove the files or choose another computer."
       : outdated() ?? (refusedImages && refusedImages + " Remove them or pick another model.");
     // What this Start would ask for.
     const wanted = () => {
       const message = promptInput.value.trim(), state = settings();
-      const title = message ? message.split(/\r?\n/, 1)[0]!.slice(0, 80) : undefined;
+      const title = message ? message.split(/\r?\n/, 1)[0]!.slice(0, 80).replace(/[\uD800-\uDBFF]$/, "") : undefined;
       const choice = state && launchValues(state, picksOf());
       const { model, effort, speed, access } = picksOf(), { workspace, environment } = placeOf();
-      return { title, choice, asks: JSON.stringify([selected.id, backend, projectSelect.value, title]),
+      return { title, choice, asks: JSON.stringify([selected.owner.host.device, selected.id, backend, projectSelect.value, title]),
         picks: JSON.stringify([model, effort, speed, access, workspace, environment]) };
     };
     // An unconfirmed Start is repeated exactly while the person asks for the
@@ -1542,6 +1600,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     const draw = () => {
       const starting = !!draft.starting;
       drawImages(strip, draft.images, starting, blockedImages());
+      files.draw(fileAccess(), starting || !!draft.images.converting);
       clear.hidden = starting || !(draft.images.count || promptInput.value);
       promptInput.readOnly = starting;
       // An unconfirmed Start is shown as it was sent, to be repeated.
@@ -1582,7 +1641,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       const ask = ++asked, viewer = selected.owner.viewer;
       refusedImages = undefined;
       draw();
-      if (!viewer || !cachedTargets || !backend || !draft.images.count || outdated()) return;
+      if (!viewer || !cachedTargets || !backend || !draft.images.stored.some(item => !item.name) || outdated()) return;
       const state = settings();
       if (state?.gone.includes("model")) return;
       const refusal = await imageRefusal(viewer, { backend, model: state ? state.model?.id : provider()?.defaultModel }, selected.remote);
@@ -1607,6 +1666,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     };
     promptInput.onpaste = event => void pasteImages(event, promptInput, draft.images, () => !draft.starting);
     photos.onclick = () => void pickPhotos(draft.images, outdated());
+    files.bind(draft.images, () => !signal.aborted && !draft.starting && fileAccess());
 
     const showProject = (targets: ConnectLaunchTargets) => {
       const projects = targets.projects.length ? targets.projects : [{ key: "scratch", label: "Scratch" }];
@@ -1725,18 +1785,15 @@ function openDashboard(returnTo?: ReviewReturn) {
       let problem: string | undefined, stale = false;
       try {
         // A thread that cannot take its first message should never start.
-        if (draft.images.count) {
+        if (draft.images.stored.some(item => !item.name)) {
           refusedImages = await imageRefusal(viewer, { backend: asking, model }, remote);
           // This model never got as far as a thread. Ask with the next default.
           if (refusedImages) draft.request = undefined;
           if (signal.aborted || refusedImages) return;
         }
-        const req = await createThreadDispatch(
-          remote ?? owner.host.id, reqId, created, asking, projectKey, model, titleHint, sent,
-        );
-        const lookup = createThreadLookup(remote ?? owner.host.id, reqId);
-        // The session can be another one by now, or none for a while.
-        const ask = () => activeDashboard?.viewer(owner.host)?.read("command.receipt", lookup, remote);
+        const device = owner.host.device;
+        const paired = () => !forgotten.has(owner.host) && owner.host.device === device
+          && computers.some(host => host.id === owner.host.id && host.device === device);
         // From here the Start has a life of its own, and New is free for another.
         const slow = () => {
           if (draft.following) return;
@@ -1744,25 +1801,15 @@ function openDashboard(returnTo?: ReviewReturn) {
           if (newThread === draft) newThread = emptyThread();
           draft.show?.();
         };
-        let receiptPage = await viewer.read("command.dispatch", req, remote).catch((error: unknown) => {
-          // An iPhone locked right after Start loses the answer, not the thread.
-          if (!sent || !lostAnswer(error)) throw error;
-          return followStart(ask, slow, lostMisses);
-        });
-        if (receiptPage.get(4) === "dispatching") {
-          slow();
-          receiptPage = await followStart(ask);
-        }
+        const result = await startViewerThread({
+          selected: viewer, remote, current: () => paired() ? activeDashboard?.viewer(owner.host) : undefined,
+        }, {
+          kind: "foreground", visible: () => !document.hidden, starting: slow, followLoss: !!sent, pause,
+        }, remote ?? owner.host.id, reqId, created, asking, projectKey, model, titleHint, sent);
         // The list can be another one by now, as this iPhone may have slept.
         const list = await listShown(draft);
-        if (!computers.some(({ id }) => id === owner.host.id)) throw new Error(name + " is no longer paired with this iPhone.");
-        check(receiptPage.get(1) === reqId && receiptPage.get(2) === (remote ?? owner.host.id));
-        const result = receiptPage.get(9);
-        if (!(result instanceof Map)) throw new Error("Unexpected response from computer.");
-        const createdThreadId = String(result.get(1) ?? "");
-        const createdBackend = String(result.get(2) ?? asking);
-        check(createdBackend === asking);
-        if (!createdThreadId) throw new Error("Computer returned no thread ID.");
+        if (!paired()) throw new Error(name + " is no longer paired with this iPhone.");
+        const { backend: createdBackend, threadId: createdThreadId } = result;
         newThreadSheet.close();
         if (newThread === draft) newThread = emptyThread();
         list.reconnect(owner.host);
@@ -1780,10 +1827,10 @@ function openDashboard(returnTo?: ReviewReturn) {
           void draft.images.keep(imageStore(owner.host)).catch(storageFailure);
         }
         // An agent must not begin in a workspace that is not ready. The message waits for the person.
-        const failed = result.get(createdSetupFailureField);
-        const why = failed instanceof Map
+        const failed = result.codexEnvironmentStartupFailure;
+        const why = failed
           ? "Setup failed on " + name + ". " + (initialPrompt || images ? "Your message wasn’t sent. " : "")
-            + sanitizeUserVisibleErrorText(String(failed.get(1))) : undefined;
+            + sanitizeUserVisibleErrorText(failed.message) : undefined;
         connect(owner.host, thread, undefined, undefined, !why && (initialPrompt || images) ? initialPrompt : undefined, why);
       } catch (error) {
         // Keep the request ID after any failure. Access can change after the
@@ -2229,6 +2276,8 @@ function openDashboard(returnTo?: ReviewReturn) {
       inbox.reopened(listed.id, "todo:" + id);
     },
     inboxRoute: (host, remote) => inboxes.find(entry => remote ? entry.id === remote : entry.host === host && !entry.remote),
+    route: host => byHost.get(host)?.route.shared(),
+    signIn: host => byHost.get(host)?.redial?.(true),
     viewer: host => byHost.get(host)?.viewer,
     gateway: host => {
       const reach = byHost.get(host)?.window;
@@ -2827,10 +2876,13 @@ function inboxRoutes(owners: Owner[], routes: ReturnType<typeof through<Owner>>,
     : state === "Connecting" || state === "Catching up" ? "connecting"
       : state === "Access removed" || state === "Identity changed" ? "denied" : "offline";
   const found = new Map<string, InboxRoute>();
-  const add = (owner: Owner, state: InboxRoute["state"], route: Omit<InboxRoute, "host" | "session" | "state" | "read">) => {
+  const add = (owner: Owner, state: InboxRoute["state"], route: Omit<InboxRoute, "host" | "session" | "state" | "read" | "decide">, version?: number) => {
     const { host, viewer } = owner, { remote } = route;
     found.set(route.id, { host, session: viewer, state,
-      ...(viewer && { read: params => viewer.read("connect.inbox", params, remote) }), ...route });
+      ...(viewer && {
+        read: params => viewer.read("connect.inbox", params, remote),
+        decide: (attempt, item, answer) => answerInbox(viewer, remote, version, attempt, item, answer),
+      }), ...route });
   };
   const manages = (owner: Owner) => ((owner.viewer?.scopes ?? 0) & 15) === 15;
   for (const [id, { view, owner }] of routes) {
@@ -2839,7 +2891,7 @@ function inboxRoutes(owners: Owner[], routes: ReturnType<typeof through<Owner>>,
     add(view, up !== "live" ? up : owner.state === "not-responding" ? "offline" : owner.state === "needs-update" ? "update"
       : owner.state !== "included" ? "connecting" : !owner.access ? "denied" : current ? "live" : "update",
     { id, remote: id, name, writable: manages(view) && owner.access === 7, count: owner.inbox?.count, revision: owner.inbox?.revision,
-      todos: serves(owner), ...(view.viewer && !view.viewer.inbox && { outdated: displayName(view.host) }) });
+      todos: serves(owner), ...(view.viewer && !view.viewer.inbox && { outdated: displayName(view.host) }) }, owner.version);
   }
   for (const owner of owners) {
     const id = owner.window?.local ?? "pairing:" + owner.host.id, up = link(owner);
@@ -3032,7 +3084,7 @@ function listLive(owner: Owner) {
 function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor: DashboardSupervisor,
   routes: () => ReturnType<typeof through<Owner>>) {
   const { host } = owner;
-  const schedule = new RetrySchedule();
+  const { schedule } = owner.route;
   let changes = ways.changes;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let update: ReturnType<typeof setTimeout> | undefined;
@@ -3060,6 +3112,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
     clearTimeout(retry);
     owner.reconnect = owner.retry = undefined;
     owner.state = "Connecting";
+    owner.route.publish({ kind: "connecting" });
     render();
     supervisor.enqueue(() => dial(interactive));
   };
@@ -3106,9 +3159,12 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       // expired sign-in does not.
       if (state === "Access removed" || state === "Identity changed") {
         purgeProjection();
+        dropWindows(host);
         void saved.drop(host);
       } else if (owner.depth) armLapse(owner, render);
       owner.state = state;
+      owner.route.publish({ kind: state === "Access removed" || state === "Identity changed" ? "removed"
+        : state === "Sign in" ? "signin" : "offline" });
       supervisor.recheck.settle(owner);
       socket.close();
       render();
@@ -3117,6 +3173,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
         clearTimeout(retry);
         owner.reconnect = owner.retry = undefined;
         owner.state = "Connecting";
+        owner.route.publish({ kind: "connecting" });
         render();
         supervisor.enqueue(dial);
       };
@@ -3356,6 +3413,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
             return range.saved && range.window && range;
           },
           invalidate() {
+            owner.route.publish({ kind: "connecting" });
             purgeProjection();
             owner.state = "Catching up";
             render();
@@ -3372,7 +3430,9 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
             for (const [id, remote] of view.owners) {
               cache.record(id, remote.name);
               // It is still there, and no longer lets this iPhone read it.
-              if (remote.state === "included" && !remote.access && owner.window?.owners.get(id)?.access) void saved.drop(host, id);
+              const previous = owner.window?.owners.get(id);
+              if (previous?.access && remote.access !== previous.access) dropWindows(host, id);
+              if (remote.state === "included" && !remote.access && previous?.access) void saved.drop(host, id);
             }
             // A computer that left takes its live results along with its rows.
             for (const [key, { remote }] of owner.observations) {
@@ -3383,6 +3443,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
             }
             owner.window = view;
             remoteAccessChanged?.(host);
+            owner.route.publish({ kind: "ready", viewer });
             owner.items = view.items;
             owner.depth = view.depth;
             owner.coverage = view.partial ? "degraded" : undefined;
@@ -3400,6 +3461,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
         owner.reading = session.reading;
         await session.start();
       } else {
+        owner.route.publish({ kind: "legacy" });
         if (owner.window) {
           dashboard.purge(host);
           owner.window = undefined;
@@ -3433,6 +3495,7 @@ async function forgetComputer(host: Computer) {
   recents.delete(host.id);
   filter = "";
   // Ask for this first, so that a page that opens now counts what is left.
+  dropWindows(host);
   const deleted = saved.forget(host);
   // First end its connection. A retry after the deletion would make a new key for it.
   activeDashboard?.forgotten(host);
@@ -3460,7 +3523,7 @@ const settingsPort = {
     return JSON.parse(await vault("accessStatus", id, "", { host: host.hostname, team: host.team })) as SavedSignIn;
   },
   savedSize: () => saved.size(),
-  clearSaved: () => saved.clear(),
+  clearSaved: () => { historyWindows.clear(); return saved.clear(); },
   copy: (text: string) => window.webkit.messageHandlers.phone.postMessage({ action: "copy", data: text }),
   storageFailed: storageFailure,
   async account(action: "status" | "signIn" | "signOut") {
@@ -3719,6 +3782,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const backLabel = opens.back ? "‹ Back" : selected ? "‹ " + (returnTo?.label ?? tab) : "Back";
   const signal = pushView(selected?.title ?? displayName(host), onBack, backLabel);
   if (selected) voice.viewing(host, selected, signal);
+  let shared = selected && !invite ? activeDashboard?.route(host) : undefined;
   let viewer: Viewer | undefined;
   let revision = 0, attempts = 0, dials = 0, loading = false, dirty = false, submitting = false;
   let retry: ReturnType<typeof setTimeout> | undefined;
@@ -3786,6 +3850,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // Pages to read without being asked, to close a gap or check what is in
   // view, and whether the person asked for what is above the first message.
   let closing = gapPages, climbing = false;
+  let windowed = false, offerDetails = false, manualPages = false, changedBytes = true;
   // An older page failed. The same read again would most likely fail as well,
   // so it waits for the person, or for something else to succeed.
   let stalled = false;
@@ -3795,18 +3860,25 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const draftKey = (thread: Thread) => route(host, thread);
   const store = selected && saved.thread(host, draftKey(selected), remote);
   const shots = selected && imagesOf(host, draftKey(selected));
+  const files = selected && shots && draftFiles(shots, host, selected);
   let refusedImages: string | undefined, asked = 0;
   const behind = () => remote ? activeDashboard?.remote(host, remote) : undefined;
   const takesSteer = (session = viewer) => !!session?.steer && (!remote || (behind()?.version ?? 0) >= connectSteerVersion);
   const steerable = () => working && !away && replyScope && takesSteer();
-  const blockedImages = () => !shots?.count ? undefined : imagesNeedUpdate(host, viewer, remote, behind(), named())
-    ?? (refusedImages && refusedImages + " Remove them to send.");
+  const fileAccess = () => canAttach(viewer, remote, behind());
+  const tools = selected && threadTools(selected, named, signal, () => ({
+    session: connected && !pairing && !away ? viewer : undefined, owner: behind(), denied: denied || refused,
+  }));
+  const blockedImages = () => !shots?.count ? undefined
+    : shots.stored.some(item => item.name) && !fileAccess() ? "This computer doesn’t allow attachments. Your files are still on this iPhone."
+    : fileAccess() ? undefined : imagesNeedUpdate(host, viewer, remote, behind(), named())
+      ?? (refusedImages && refusedImages + " Remove them to send.");
   // Ask when an image arrives, not after a message is written around it.
   async function askImages() {
     const ask = ++asked, session = viewer;
     refusedImages = undefined;
     updateSend();
-    if (!session || !selected || !shots?.count || !replyable() || blockedImages()) return;
+    if (!session || !selected || !shots?.count || !replyable() || fileAccess() || blockedImages()) return;
     const refusal = await imageRefusal(session, { thread: selected }, remote);
     if (ask !== asked || signal.aborted || session !== viewer) return;
     refusedImages = refusal;
@@ -4003,12 +4075,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // freshness. aria-disabled is presentation; send.onclick re-checks.
   function updateSend() {
     if (signal.aborted) return;
+    tools?.update();
     if (viewer) replyScope = replyable();
     const open = !denied && !!selected && !pairing && connected;
     footer.hidden = !open;
     footer.classList.toggle("read-only", !replyScope);
     readOnlyLabel.textContent = "Read only · " + named();
     drawImages(replyImages, shots, submitting, blockedImages());
+    replyFiles.draw(!!shots && replyable() && fileAccess(), submitting || !!shots?.converting);
     drawDelivery();
     editor.readOnly = submitting && !!shots?.count;
     const reason = blocker();
@@ -4179,7 +4253,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const text = first.text.trim().replace(/\s+/g, " ");
     const preview = text.length > 48 ? text.slice(0, 47) + "…" : text;
     line(undefined, "clock", [(items.length > 1 ? items.length + " replies queued on " : "Queued on ") + named(), preview,
-      first.images && counted(first.images.length)].filter(Boolean).join(" · "), checkButton());
+      first.images && attachmentCount(first.images)].filter(Boolean).join(" · "), checkButton());
     queuedLine = receipt.firstChild;
   }
   /** Drop a passing notice. A held reply keeps its own line. */
@@ -4239,7 +4313,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       recheck();
     }));
     if (item.text) receipt.append(original);
-    if (item.images) receipt.append(imageCount(item.images.length));
+    if (item.images) receipt.append(imageCount(item.images.length, attachmentCount(item.images)));
     if (!hasDraft()) {
       receipt.append(button("Restore draft", () => void resolve(true)));
     } else receipt.append(element("span", item.images ? "Send or clear your newer draft to restore this one."
@@ -4287,7 +4361,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   async function ask(session: Viewer, item: Pending, submit: boolean): Promise<Answer | undefined> {
     const stale = () => signal.aborted || viewer !== session || (session.scopes & 7) !== 7;
     try {
-      const call = submit ? await prepareReply(host, item) : lookupTurn(pendingTurn(host, item));
+      const call = submit ? await prepareReply(host, item) : await recoverReply(host, item);
       if (signal.aborted) {
         if (submit) void carry(host, item);
         return;
@@ -4296,11 +4370,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (submit && (stale() || !replyable() || held().some(({ id }) => id !== item.id && !queued.has(id)))) return "unsent";
       if (stale()) return;
       const asked = era;
-      const { state, outcome, queueEntryId } = await call(session, item.thread.remote);
+      const { kind } = messageDecision(await call(session, item.thread.remote));
       if (stale()) return;
-      if (state === "completed" && (outcome === "failed" || outcome === "cancelled")) return outcome;
-      if (state === "dispatched" || state === "completed") return "sent";
-      if (state !== "accepted" || queueEntryId === undefined) return "unknown";
+      if (kind !== "queued") return kind === "completed" ? "sent" : kind;
       if (asked === era) return "queued";
       askAgain = true;
       return "unknown";
@@ -4408,7 +4480,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   signal.addEventListener("abort", () => clearTimeout(nextCheck), { once: true });
 
   /** Send a new reply once its receipt is durable. */
-  async function dispatch(item: Pending) {
+  async function dispatch(item: Pending, assets?: Asset[]) {
     if (!same(item.thread) || submitting || resolving || !viewer || !replyable() || signal.aborted) return;
     submitting = true;
     line(undefined, "clock", "Sending…");
@@ -4416,7 +4488,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     try {
       check(item.device === host.device && item.host === host.id);
       try {
+        item.payloadHash = to64((await prepareReply(host, item, assets)).payloadHash);
         await replies(host).change(item, "hold", queued);
+        if (assets) files!.held(item, assets);
       } catch (error) {
         if (!signal.aborted) {
           if (unsettled()) showHeld();
@@ -4466,36 +4540,41 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     // The choice on screen at the tap. The turn may end while images upload.
     // The owner then starts a turn with the reply.
     const steer = steerable() && choice === "steer";
-    let images: StoredImage[] | undefined;
+    let images: StoredAttachment[] | undefined, assets: Asset[] | undefined;
     if (shots?.count) {
       const stop = new AbortController();
       const abort = () => stop.abort();
       signal.addEventListener("abort", abort, { once: true });
       submitting = true;
       const going = shots.list.map(() => 0);
-      let why = "The images didn’t reach " + named() + ".";
-      line(undefined, "clock", "Sending " + counted(shots.count) + "…", button("Stop", abort));
+      const native = fileAccess();
+      const kind = native ? "attachments" : "images";
+      let why = "The " + kind + " didn’t reach " + named() + ".";
+      line(undefined, "clock", "Sending " + attachmentCount(shots.stored) + "…", button("Stop", abort));
       updateSend();
       try {
         // The model can change on the computer after the image was pasted.
-        refusedImages = await imageRefusal(session, { thread }, remote);
+        refusedImages = native ? undefined : await imageRefusal(session, { thread }, remote);
         stop.signal.throwIfAborted();
         if (refusedImages) return clearNotice();
         // A new thread's images can still be on their way to this iPhone's
         // storage. A refused message comes back from there.
         await shots.saved().catch(error => {
-          why = "The images couldn’t be saved on this iPhone.";
+          why = "The " + kind + " couldn’t be saved on this iPhone.";
           throw error;
         });
         stop.signal.throwIfAborted();
-        for (const [i, { stored, bytes }] of shots.list.entries()) {
-          await sendImage(session, { digest: imageBytes(stored!.digest), type: stored!.type, bytes: bytes! }, remote, stop.signal, sent => {
-            going[i] = sent / stored!.size;
+        if (native) {
+          assets = await files!.stage(session, stop.signal, () => session === viewer && replyable() && fileAccess());
+        } else for (const [i, { stored, bytes }] of shots.list.entries()) {
+          check(stored && stored.type !== "application/octet-stream");
+          await sendImage(session, { digest: imageBytes(stored.digest), type: stored.type, bytes: bytes! }, remote, stop.signal, sent => {
+            going[i] = sent / stored.size;
             shots.progress(going);
           });
         }
         stop.signal.throwIfAborted();
-        check(session === viewer && replyable());
+        check(session === viewer && replyable() && (!native || fileAccess()));
         images = shots.stored;
       } catch (error) {
         if (signal.aborted) return;
@@ -4512,7 +4591,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
     }
     void dispatch({ id: crypto.randomUUID(), created: Date.now(), text, ...(images && { images }), ...(steer && { steer }),
-      thread, device: host.device, host: host.id });
+      thread, device: host.device, host: host.id }, assets);
   }
 
   function clearUpdate() {
@@ -4956,6 +5035,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   // Apply one pushed change in place. Returning false asks the viewer to
   // stop this binding and recover with a single coalesced snapshot read.
   function applyLive(change: LiveChange) {
+    if (change.kind === "item") changedBytes = true;
     const follow = stick;
     if (change.kind === "turn") {
       // Turn boundaries complete every streamed message: render Markdown.
@@ -5052,6 +5132,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     detailContent.replaceChildren();
   }
 
+  // An explicit request can still show the provider's work and pictures.
+  // A refresh of the head returns to the compact projection.
+  const details = button("Load details", () => { if (!loading) void load(undefined, true); });
   const more = button("Earlier messages", () => {
     climbing = true;
     void load(copy.next);
@@ -5077,7 +5160,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const last = copy.rows.findLastIndex(isAnswer);
     const nodes: HTMLElement[] = [], next = new Map<string, MessageEntry>();
     if (copy.earlier && !from) nodes.push(more);
-    more.disabled = !viewer || away;
+    if (offerDetails) nodes.push(details);
+    details.disabled = more.disabled = !viewer || away;
     for (const [i, row] of copy.rows.entries()) {
       if (i < from) continue;
       if (row.gap) nodes.push(gapNote());
@@ -5090,7 +5174,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       next.set(row.key, entry);
       nodes.push(entry.node);
     }
-    if (!copy.rows.length && !copy.earlier && confirmed !== undefined) nodes.push(element("p", "No messages yet.", "empty-transcript"));
+    if (!copy.rows.length && !copy.earlier && !offerDetails && confirmed !== undefined) nodes.push(element("p", "No messages yet.", "empty-transcript"));
     if (recent && !nodes.includes(recent.node)) nodes.push(recent.node);
     if (signInNote.isConnected) nodes.push(signInNote);
     displayed = next;
@@ -5118,6 +5202,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const note = element("div", "", "gap");
     note.setAttribute("role", "note");
     if (!viewer || away) note.append(element("span", "Messages are missing here. They load when " + named() + " is back."));
+    else if (manualPages) note.append(button("Load missing messages", () => void load(copy.next)));
     else if (closing > 0) note.append(element("span", "Loading missing messages…"));
     else note.append(button("Load missing messages", () => {
       closing = gapPages;
@@ -5133,7 +5218,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
    * messages that are in view, and to reach what the person asked for.
    */
   function readInView() {
-    if (loading || stalled || !viewer || away || copy.next === undefined || signal.aborted) return;
+    if (manualPages || loading || stalled || !viewer || away || copy.next === undefined || signal.aborted) return;
     const gap = closing > 0 && copy.rows.some(row => row.gap);
     const top = copy.fresh > 0 ? inView() : undefined;
     const unchecked = top && copy.rows.findIndex(row => row.key === top.key) < copy.fresh;
@@ -5224,9 +5309,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     };
     editor.onpaste = event => void pasteImages(event, editor, shots, () => !signal.aborted && !editor.readOnly);
     replyImages.photos.onclick = () => void pickPhotos(shots, imagesNeedUpdate(host, viewer, remote, behind(), named()));
+    replyFiles.bind(shots, () => !signal.aborted && !editor.readOnly && replyable() && fileAccess());
+    const removed = shots.removed = id => files?.remove(viewer, id);
+    signal.addEventListener("abort", () => { if (shots.removed === removed) shots.removed = undefined; }, { once: true });
   }
 
-  async function load(cursor?: Cursor) {
+  async function load(cursor?: Cursor, showDetails = false) {
     if (signal.aborted || !viewer || !selected || route(host, selected) !== expectedKey) return;
     if (loading) {
       // A second tap on the in-flight cursor must not reset paged history.
@@ -5240,6 +5328,13 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const version = ++revision;
     const thread = selected;
     const session = viewer;
+    const compact = cursor ? windowed : !showDetails && session.historyWindow && (!remote || !!behind()?.historyWindow);
+    const access = () => {
+      if (signal.aborted || revision !== version || session !== viewer || denied) return 0;
+      if (!remote) return session.scopes;
+      const target = behind();
+      return target?.historyWindow ? target.access ?? 0 : 0;
+    };
     let received = false;
     // Promise.all reports only the first rejection. A later refusal from
     // either read still revokes this snapshot, even after a transient error.
@@ -5269,22 +5364,32 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const carries = remote ? behind()?.version ?? 0 : connectActivityVersion;
       const images = session.pictures && carries >= connectPictureVersion ? "name"
         : session.images && carries >= connectImageVersion ? "count" : undefined;
-      const page = await readHistory(session, thread, cursor, images, takesSteer(session),
-        session.activity && carries >= connectActivityVersion).catch(handleRefusal);
+      if (compact && cursor instanceof Uint8Array) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
+      // Rehash only a screen of displayed messages, never the composer,
+      // attachments, other saved threads or any old provider cursor.
+      const end = cursor ? copy.fresh : copy.rows.length;
+      const savedRows = compact && end && (cursor || changedBytes || !windowed || link !== "live")
+        ? copy.rows.slice(Math.max(0, end - windowBounds("compact").items), end)
+          .map(({ key, role, text, origin }) => ({ key, role, text, origin }))
+        : undefined;
+      const page = await (compact
+        ? session.readWindow(historyWindows, thread, typeof cursor === "string" ? cursor : undefined, access, savedRows)
+        : readHistory(session, thread, cursor, images, takesSteer(session),
+          session.activity && carries >= connectActivityVersion)).catch(handleRefusal);
       if (signal.aborted || revision !== version) return;
       if (!cursor) {
-        working = page.get(workingField) === true;
+        working = page instanceof Map ? page.get(workingField) === true : page.working === true;
         unread = false;
       }
       away = false;
       awayAttempts = 0;
-      const rows = transcriptItems(page.get(1));
+      const rows = page instanceof Map ? transcriptItems(page.get(1)) : [];
       await restored;
       if (signal.aborted || revision !== version) return;
       received = true;
       stalled = false;
       retryPage = undefined;
-      const seen = new Set<string>(), fresh: Row[] = [];
+      const seen = new Set<string>(), fresh: Row[] = page instanceof Map ? [] : compactRows(page);
       for (const row of rows) {
         const key = String(row.get(1)), origin = row.get(4), images = row.get(6), at = row.get(7), steps = stepCount(row.get(8));
         if (seen.has(key)) continue;
@@ -5294,10 +5399,15 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
           ...(Array.isArray(images) ? { images: pictures(key, images) } : typeof images === "number" && { images }),
           ...(at !== undefined && { at: Number(at) }), ...(steps && { steps }) });
       }
-      const next = page.get(2) as Cursor | undefined;
+      const next = page instanceof Map ? page.get(2) as Cursor | undefined : page.before;
       const shown = new Set(displayed.keys()), above = copy.fresh;
       if (cursor) copy.older(fresh, next);
       else {
+        // Never send a continuation to a different operation family.
+        if (windowed !== !!compact) copy.disconnect();
+        offerDetails = windowed = !!compact;
+        manualPages = windowed || showDetails;
+        changedBytes = false;
         const gaps = new Set(copy.rows.filter(({ gap }) => gap).map(({ key }) => key));
         copy.head(fresh, next, stick ? mostRows : undefined);
         // Follow a new gap to where the saved copy ends, within reason. A busy
@@ -5311,7 +5421,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // draw() measures immediately before it commits the response.
       if (!cursor && !stick && shown.size) arrived += fresh.filter(({ key }) => !shown.has(key)).length;
       if (!cursor) {
-        const activity = page.get(activityField) as ReadonlyMap<number, DetCbor> | undefined, done = stepCount(activity?.get(2));
+        const activity = (page instanceof Map ? page.get(activityField) : undefined) as ReadonlyMap<number, DetCbor> | undefined;
+        const done = stepCount(activity?.get(2));
         const latest = stepRows(activity?.get(3)), started = activity?.get(1);
         since = started === undefined ? undefined : Number(started);
         recent = undefined;
@@ -5388,7 +5499,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
           : code === WireErrorCode.ERR_DEADLINE_EXCEEDED ? "History timed out · Try again"
           : "Couldn’t load these messages · Try again") + kept);
         paintTurn();
-        if (copy.rows.some(row => row.gap)) draw();
+        if (compact && !cursor && code === WireErrorCode.ERR_PROFILE_UNSUPPORTED) offerDetails = true;
+        if (offerDetails || copy.rows.some(row => row.gap)) draw();
         if (!received && error instanceof ReadError) {
           const offline = !!remote && error.code === WireErrorCode.ERR_PEER_OFFLINE;
           // Reread only the newest page, and only after a passing failure. A
@@ -5429,6 +5541,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   function denyRead(threadOnly = false, update?: string) {
     if (denied || signal.aborted) return;
     denied = true;
+    dropWindows(host, threadOnly ? remote : undefined);
     strip?.clear();
     // It said that this iPhone may not read this. An old build said nothing.
     if (!update) void (threadOnly && selected ? saved.drop(host, remote, draftKey(selected)) : saved.drop(host));
@@ -5453,7 +5566,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     // A thread refusal still permits local recovery. No network actions remain.
     forget();
     if (threadOnly && held().length && viewer && (viewer.scopes & 7) === 7) showHeld();
-    viewer?.close();
+    if (shared) connection.abort();
+    else viewer?.close();
     viewer = undefined;
   }
   // This phone still reaches the gateway. Only the thread's owner is away, so
@@ -5490,6 +5604,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         paintLink();
         updateSend();
       }
+      // Services such as a terminal can change independently of reply access.
+      tools?.update();
+      if (owner?.state === "included" && !owner.access && activeDashboard?.viewer(host)?.routing) return denyRead(true);
       if (!owner || next === access && !refused) return;
       const before = replyable();
       access = next;
@@ -5534,8 +5651,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }, { once: true });
   openView = {
     place: () => selected && !pairing ? { thread: { host: host.id, thread: selected, returnTo: returnTo && "reviewKey" in returnTo ? savedReturn(returnTo) : undefined } } : {},
-    hide() { keepCopy(0); },
-    leave() { keepCopy(0); },
+    hide() { tools?.hide(); keepCopy(0); },
+    leave() { tools?.hide(); keepCopy(0); },
     suspend() {
       if (suspended || denied) return;
       suspended = true;
@@ -5543,6 +5660,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       offline();
     },
     resume() {
+      tools?.resume();
       if (!suspended) return wake();
       suspended = false;
       attempts = dials = 0;
@@ -5569,7 +5687,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     // Reconnecting recovers an outstanding receipt without submitting again.
     if (pairing) say("Waiting for approval…");
     else paintLink("offline");
-    if (suspended) return;
+    if (suspended || shared) return;
     const soon = Date.now() - prompt < 4000;
     prompt = 0;
     dialIn(pairing ? 1500 : soon ? 0 : Math.min(30000, 1000 * 2 ** Math.min(5, Math.max(0, attempts - 1))));
@@ -5588,10 +5706,87 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     detailContent.append(signInNote);
     if (stick) toBottom();
   }
+  async function readSelection(own: AbortController, opened: Viewer) {
+    if (!selected) return;
+    // The store keeps the receipt of a submission around this read. The stored
+    // copy can predate its write or its clearing, and never replaces it.
+    const busy = submitting;
+    await Promise.all([loadLocal(host), readPending(host), restored]);
+    if (own.signal.aborted || viewer !== opened) return;
+    if (held().length) pendingInitialPrompt = undefined;
+    // A reply tapped during the read is still sending and shows its own line.
+    if (held().length && (busy || !submitting) && (viewer.scopes & 7) === 7) showHeld();
+    attempts = dials = 0;
+    refresh.hidden = false;
+    paintLink("reading");
+    editor.value = drafts.get(draftKey(selected)) ?? "";
+    // The composer does not wait for the transcript read.
+    connected = true;
+    updateSend();
+    fit();
+    void load();
+    if (shots?.count) {
+      void shots.load();
+      void askImages().catch(() => {});
+    }
+  }
+
+  function observeRoute(state: ReturnType<ViewerRoute<Viewer>["state"]>) {
+    if (!shared || signal.aborted || denied) return;
+    if (state.kind === "removed") return denyRead();
+    if (suspended) return;
+    if (state.kind === "legacy") {
+      // A pre-dashboard peer dedicates the live subscription to the lens.
+      shared = undefined;
+      void dial();
+      return;
+    }
+    if (state.kind !== "ready") {
+      connection.abort();
+      if (viewer || state.kind === "offline") offline();
+      if (state.kind === "signin") signInRequired();
+      if (state.kind === "connecting") {
+        // Protected data can become available before the next handshake.
+        void openDraft();
+        paintLink("connecting");
+      }
+      return;
+    }
+    const opened = state.viewer;
+    if (viewer === opened) return;
+    connection.abort();
+    clearTimeout(retry);
+    retry = undefined;
+    const own = connection = new AbortController();
+    if ((opened.scopes & 3) !== 3) return denyRead();
+    if (remote && !opened.routing) return denyRead(true, "Update PwrAgent on " + displayName(host) + " to open this thread");
+    const owner = behind();
+    if (owner?.state === "included" && !owner.access) return denyRead(true);
+    if (remote) access = owner?.access ?? 0;
+    viewer = opened;
+    signInNote.remove();
+    opened.focusThread(own.signal, changed, scopes => {
+      if ((scopes & 3) !== 3) denyRead();
+      else changed();
+    });
+    void readSelection(own, opened).catch(() => {
+      if (own.signal.aborted || viewer !== opened) return;
+      connection.abort();
+      offline();
+      // Protected local storage can be briefly unavailable after waking.
+      // Retry this view without redialling the healthy gateway.
+      dialIn(2000);
+    });
+  }
   // Until the computer's owner approves it, a new iPhone is also not known there.
   const removed = (socket: PhoneSocket) => socket.removed && !pairing;
   async function dial(interactive = false) {
     if (signal.aborted) return;
+    if (shared) {
+      if (interactive) activeDashboard?.signIn(host);
+      else observeRoute(shared.state());
+      return;
+    }
     if (pairing && Date.now() >= pairing.expires) {
       detailStatus.textContent = "Pairing expired. Scan a new code.";
       return;
@@ -5672,27 +5867,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         home();
         return;
       }
-      // The store keeps the receipt of a submission around this read. The stored
-      // copy can predate its write or its clearing, and never replaces it.
-      const busy = submitting;
-      await Promise.all([loadLocal(host), readPending(host), restored]);
-      if (own.signal.aborted || !viewer) return;
-      if (held().length) pendingInitialPrompt = undefined;
-      // A reply tapped during the read is still sending and shows its own line.
-      if (held().length && (busy || !submitting) && (viewer.scopes & 7) === 7) showHeld();
-      attempts = dials = 0;
-      refresh.hidden = false;
-      paintLink("reading");
-      editor.value = drafts.get(draftKey(selected)) ?? "";
-      // The composer does not wait for the transcript read.
-      connected = true;
-      updateSend();
-      fit();
-      void load();
-      if (shots?.count) {
-        void shots.load();
-        void askImages().catch(() => {});
-      }
+      await readSelection(own, opened);
     } catch {
       const refused = removed(socket);
       socket.close();
@@ -5704,7 +5879,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
   if (selected) paintLink("connecting");
   else say("Connecting…");
-  void dial(!selected);
+  if (shared) {
+    shared.observe(signal, observeRoute);
+  } else void dial(!selected);
 }
 
 let away: { at: number; timer: ReturnType<typeof setTimeout> } | undefined;
@@ -5733,7 +5910,7 @@ const voice = new VoiceScreen({
       const viewer = await openViewer(host, { socket, key: from64(key), sign: async data => from64(await vault("sign", host.id, to64(data))) },
         signal, () => {}, lost);
       socket.ready();
-      return voiceLine(viewer);
+      return voiceLine(viewer, remote => activeDashboard?.remote(host, remote)?.version);
     } catch (error) {
       socket.close();
       throw error;
@@ -5767,7 +5944,10 @@ document.addEventListener("visibilitychange", () => {
     openView?.hide?.();
     void saved.flush();
     dashboardSupervisor?.hide();
-    away = { at: Date.now(), timer: setTimeout(() => openView?.suspend?.(), hiddenGrace) };
+    away = { at: Date.now(), timer: setTimeout(() => {
+      historyWindows.clear();
+      openView?.suspend?.();
+    }, hiddenGrace) };
     return;
   }
   if (away) {
@@ -5775,6 +5955,7 @@ document.addEventListener("visibilitychange", () => {
     clearTimeout(away.timer);
     away = undefined;
     if (elapsed < 0 || elapsed >= hiddenGrace) {
+      historyWindows.clear();
       openView?.suspend?.();
       // The person may have turned the other way on meanwhile.
       ways.clear();

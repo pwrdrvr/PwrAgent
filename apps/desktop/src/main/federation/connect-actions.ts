@@ -2,17 +2,21 @@ import { createHash } from "node:crypto";
 import { hostId } from "@pwragent/federation/connect";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import type { Read } from "@pwragent/federation/pwf3-navigation/rpc";
-import { createdSetupFailureField, lastPlainLaunchField, launchFields, todoReopenField } from "@pwragent/federation/pwf3-transport/connect-route";
+import { todoReopenField } from "@pwragent/federation/pwf3-transport/connect-route";
+import { commandIdentity } from "@pwragent/federation/pwf3-client/commands";
 import { record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import { actionIdentity, connectActionTags, connectLifetimeMs, type ConnectActionReceipts, type ConnectActionRequest } from "@pwragent/owner-core/connect-action-receipts";
 import { CommandError, type CommandWork, type ConnectRefusal } from "@pwragent/owner-core/pwf3-command-receipts";
-import { commandSchemas, type Receipt } from "@pwragent/shared/contracts/pwf3-registry";
-import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import {
+  commandSchemas, commands, dispatchHashInput, dispatchKeys, lookupKeys, validatePwf3Request, type Dispatch, type Receipt,
+} from "@pwragent/shared/contracts/pwf3-registry";
+import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { commandHandlers } from "../app-server/pwf3-domain-dispatch";
 import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
 import { isAppServerBackendKind, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { AppServerBackendKind, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
-import { Pwf3CollectionId as Id, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId as Id, Pwf3PeerRole, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import {
   forgeMergeMethods,
   settleMergeMethod,
@@ -154,27 +158,23 @@ export function isConnectAction(tag: unknown): tag is ConnectActionTag {
   return (connectActionTags as readonly unknown[]).includes(tag);
 }
 
-const launchInputs = new Set<number>(Object.values(launchFields));
+type CreateInput = Extract<Dispatch, { tag: "thread.create" }>["typedInput"];
+const launchOptions = new Set<string>([
+  "backend", "projectKey", "model", "title", "executionMode", "serviceTier", "reasoningEffort",
+  "fastMode", "workMode", "codexEnvironmentRuntime",
+] satisfies (keyof CreateInput)[]);
 
-/** The settings in a v10 request. An older phone sends none. */
-function launchChoice(input: ReturnType<typeof record>): ConnectLaunchChoice | undefined {
-  if (![...launchInputs].some(field => input.has(field))) return;
-  const text = (field: number) => input.has(field) ? string(input.get(field)) : undefined;
-  const fastMode = input.get(launchFields.fastMode);
-  // An environment is an ID and nothing else. Its commands come from the project's own files.
-  const environment = input.has(launchFields.environment) ? record(input.get(launchFields.environment)) : undefined;
-  if (environment && (environment.get(3) !== "local" || [...environment.keys()].some(key => key !== 1 && key !== 3))) {
+/** Resolve an opaque project at the owner. A remote environment only selects its ID. */
+function launchChoice(input: CreateInput): ConnectLaunchChoice | undefined {
+  if (Object.keys(input).some(key => !launchOptions.has(key))) throw refusal(E.ERR_SCOPE_DENIED);
+  const { executionMode, serviceTier, reasoningEffort, fastMode, workMode, codexEnvironmentRuntime: environment } = input;
+  if ([executionMode, serviceTier, reasoningEffort, fastMode, workMode, environment].every(v => v === undefined)) return;
+  if (environment && (environment.executionTarget !== "local"
+    || Object.keys(environment).some(key => key !== "environmentId" && key !== "executionTarget"))) {
     throw refusal(E.ERR_INVALID_REQUEST);
   }
-  if (fastMode !== undefined && typeof fastMode !== "boolean") throw refusal(E.ERR_INVALID_REQUEST);
-  return {
-    executionMode: text(launchFields.executionMode) as ThreadExecutionMode | undefined,
-    serviceTier: text(launchFields.serviceTier),
-    reasoningEffort: text(launchFields.reasoningEffort),
-    fastMode,
-    workMode: text(launchFields.workMode) as ConnectLaunchChoice["workMode"],
-    ...(environment ? { environment: environment.has(1) ? string(environment.get(1)) : null } : {}),
-  };
+  return { executionMode, serviceTier, reasoningEffort, fastMode, workMode,
+    ...(environment && { environment: environment.environmentId ?? null }) };
 }
 
 /** A start that takes longer is answered as still running. The phone then asks for its receipt. */
@@ -626,21 +626,24 @@ export class ConnectActions {
 
   /** Run one action at most once per request ID, or look up its receipt. */
   async command(tag: ConnectActionTag, dispatch: boolean, args: ReturnType<typeof record>, caller: ConnectCaller) {
-    if (!this.port.actionReceipts || !caller.allows(15n) || args.get(1) !== tag || args.get(2) !== caller.owner || args.has(dispatch ? 8 : 5)
+    if (!this.port.actionReceipts || !caller.allows(15n)
       || (tag === "thread.create" ? !this.port.prepareThread || !this.port.backends : !this.port.todos)) {
       throw refusal(E.ERR_SCOPE_DENIED);
     }
-    const requestId = string(args.get(3));
+    const command = dispatch ? validatePwf3Request("command.dispatch", args) : undefined;
+    const identity = command ? commandIdentity(command) : validatePwf3Request("command.receipt", args);
+    if (identity.tag !== tag || identity.callerScope !== undefined || identity.owner !== caller.owner) throw refusal(E.ERR_SCOPE_DENIED);
+    const request: ConnectActionRequest = identity;
+    const { requestId } = request;
     if (!hostId.test(requestId)) throw refusal(E.ERR_INVALID_REQUEST);
-    const target = record(args.get(dispatch ? 6 : 4));
-    const request = decodeValue(commandSchemas(tag).lookup, tuple(tag, caller.owner, requestId, target)) as ConnectActionRequest;
+    const target = record(args.get((dispatch ? dispatchKeys : lookupKeys).target));
     const cacheKey = actionIdentity(caller.receipts, request);
     const receipts = receiptOperation(() => this.port.actionReceipts!());
     const pending = this.inFlight.get(cacheKey);
     const targetBytes = Buffer.from(encodeCbor(target));
     if (pending && !pending.target.equals(targetBytes)) throw refusal(E.ERR_CONFLICT);
     const failed = this.refused.get(cacheKey);
-    if (!dispatch) {
+    if (!command) {
       if (pending?.running) return pending.running();
       const existing = receiptOperation(() => receipts.lookup(cacheKey, request));
       if (existing) {
@@ -657,15 +660,10 @@ export class ConnectActions {
       if (failed && failed.expires > Date.now()) throw failed.error;
       throw refusal(E.ERR_RESOURCE_NOT_FOUND);
     }
-    const createdAt = args.get(4);
-    const hash = args.get(5);
-    const input = record(args.get(7));
-    const digest = createHash("sha256").update(encodeCbor(tuple(tag, caller.owner,
-      undefined, undefined, undefined, target, input))).digest();
-    if (!(hash instanceof Uint8Array) || !digest.equals(hash)
-      || typeof createdAt !== "number" || !Number.isSafeInteger(createdAt)) {
-      throw refusal(E.ERR_INVALID_REQUEST);
-    }
+    const createdAt = Number(command.createdAtMs);
+    const input = record(args.get(dispatchKeys.typedInput));
+    const digest = createHash("sha256").update(encodeCbor(dispatchHashInput(command))).digest();
+    if (!digest.equals(command.payloadHash) || !Number.isSafeInteger(createdAt)) throw refusal(E.ERR_INVALID_REQUEST);
     if (pending && !pending.hash.equals(digest)) throw refusal(E.ERR_CONFLICT);
     if (pending) return this.answer(pending, caller);
     const lookup = () => receiptOperation(() => receipts.lookup(cacheKey, request, digest));
@@ -673,7 +671,8 @@ export class ConnectActions {
     if (existing) return recovered(existing);
     if (failed && failed.expires > Date.now() && !failed.hash.equals(digest)) throw refusal(E.ERR_CONFLICT);
     // A phone that chooses its settings also follows a slow start's receipt.
-    const follows = tag === "thread.create" && [...launchInputs].some(field => input.has(field));
+    const choice = command.tag === "thread.create" ? launchChoice(command.typedInput) : undefined;
+    const follows = choice !== undefined;
     if (this.inFlight.size >= maxActions) {
       if (!follows) throw refusal(E.ERR_OVERLOADED_BUSY);
       throw Object.assign(new Error("This computer is busy with other actions. Try again shortly."),
@@ -709,28 +708,16 @@ export class ConnectActions {
     };
     const complete = (result: Map<number, DetCbor>) => recovered(receipts.complete(work!, { result }));
     const execute = async (): Promise<Map<number, DetCbor>> => {
-      if (tag === "thread.create") {
-        // Target must be this exact owner. Input may only specify backend,
-        // projectKey (or "scratch"), model, optional title, and from v10 the
-        // launch settings that `admitLaunch` checks. Never cwd.
-        if (target.size !== 1 || target.get(1) !== caller.owner) {
-          throw Object.assign(new Error("Owner target mismatch"), { wireCode: E.ERR_SCOPE_DENIED });
-        }
-        for (const key of input.keys()) {
-          if ((key < 1 || key > lastPlainLaunchField) && !launchInputs.has(key)) {
-            throw Object.assign(new Error("Disallowed thread creation option"), { wireCode: E.ERR_SCOPE_DENIED });
-          }
-        }
-        const backendRaw = string(input.get(1));
+      if (command.tag === "thread.create") {
+        if (command.target.owner !== caller.owner) throw refusal(E.ERR_SCOPE_DENIED);
+        const { backend: backendRaw, projectKey: projectKeyRaw } = command.typedInput;
         const availableBackends = await this.port.backends!();
         opSignal.throwIfAborted();
         if (!isAppServerBackendKind(backendRaw) || !availableBackends.some(b => b.id === backendRaw)) {
           throw Object.assign(new Error("Selected provider is unavailable on this computer."), { wireCode: E.ERR_INVALID_REQUEST });
         }
-        const projectKeyRaw = input.has(2) ? string(input.get(2)) : undefined;
-        const model = input.has(3) ? string(input.get(3)).trim() || undefined : undefined;
-        const title = input.has(4) ? string(input.get(4)).trim().slice(0, 200) || undefined : undefined;
-        const choice = launchChoice(input);
+        const model = command.typedInput.model?.trim() || undefined;
+        const title = boundedText(command.typedInput.title?.trim() ?? "", 200) || undefined;
         const worktree = choice?.workMode === "worktree";
         let cwd: string | undefined;
         let project: { key: string; label?: string } | undefined;
@@ -764,21 +751,35 @@ export class ConnectActions {
         });
         const prior = claim();
         if (prior) return prior;
-        const created = await start();
+        // Use the same typed owner handler as native peers with only the prepared
+        // creation port installed. Retain the principal's original durable claim.
+        const progress = await commandHandlers["thread.create"]({
+          async threadCreate(_target, _input, context) {
+            context.recheck?.();
+            const { threadId, backend, executionMode, setupFailure } = await start();
+            return { state: "completed", outcome: "completed", result: {
+              threadId, backend, executionMode,
+              ...(setupFailure && { codexEnvironmentStartupFailure: {
+                ...setupFailure, message: boundedText(setupFailure.message, 500) || "Setup failed.",
+              } }),
+            } };
+          },
+        }, command, {
+          authenticatedOrigin: caller.origin ?? caller.receipts, callerNamespace: caller.receipts,
+          grants: 15n, role: Pwf3PeerRole.client,
+          recheck() { if (!caller.allows(15n)) throw refusal(E.ERR_SCOPE_DENIED); },
+        }, work!);
         this.changed();
-        const result = tuple(created.threadId, created.backend, created.executionMode);
-        if (created.setupFailure) {
-          const { message, phase, worktreeCleanupAvailable } = created.setupFailure;
-          const detail = boundedText(message, 500) || "Setup failed.";
-          result.set(createdSetupFailureField, tuple(detail, phase, worktreeCleanupAvailable));
-          const receipt = receipts.complete(work!, { result });
-          if (following) {
-            this.setupMessages.set(cacheKey, { threadId: created.threadId, message: detail, expires: receipt.expiresAtMs });
-            if (this.setupMessages.size > 128) this.setupMessages.delete(this.setupMessages.keys().next().value!);
-          }
-          return recovered(receipt);
+        const created = progress.result;
+        if (!created || progress.state !== "completed" || progress.outcome !== "completed") throw unconfirmed();
+        const result = encodeValue(commands["thread.create"].result, created);
+        const receipt = receipts.complete(work!, { result });
+        if (following && created.codexEnvironmentStartupFailure) {
+          this.setupMessages.set(cacheKey, { threadId: created.threadId,
+            message: created.codexEnvironmentStartupFailure.message, expires: receipt.expiresAtMs });
+          if (this.setupMessages.size > 128) this.setupMessages.delete(this.setupMessages.keys().next().value!);
         }
-        return complete(result);
+        return recovered(receipt);
       }
 
       // All to-do commands must bind a verified local thread scope.

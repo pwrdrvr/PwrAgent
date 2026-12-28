@@ -15,6 +15,7 @@ import {
   requestNativeOperatorQuestionOperation as operator, requestNativeAgentNotifications as notices,
 } from "../federation/pwf3-desktop-remote-services";
 import { NativeEventSubscriptionManager } from "../federation/pwf3-desktop-remote-services";
+import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 import { FederationShutdown } from "../federation/federation-shutdown";
 import { network } from "./helpers/pwf3-desktop-network";
 
@@ -227,6 +228,7 @@ it.each([false, true])("delivers scoped owner changes only while authorized and 
 });
 
 it("invalidates history before readiness and fences snapshot callbacks from replaced sessions", () => {
+  resetPwf3Telemetry();
   const order: string[] = [];
   const manager = new NativeEventSubscriptionManager({
     onEvent: event => order.push(event.notification.method),
@@ -252,6 +254,7 @@ it("invalidates history before readiness and fences snapshot callbacks from repl
   const old = link();
   old.install!();
   expect(order).toEqual(["federation/eventStream/changed"]);
+  expect(snapshotPwf3Telemetry().history).toEqual({ "viewer.install": 1 });
   old.ack!();
   const current = link();
   expect(old.suspend).toHaveBeenCalledOnce();
@@ -262,7 +265,12 @@ it("invalidates history before readiness and fences snapshot callbacks from repl
   current.install!();
   current.ack!();
   expect(order).toEqual(["federation/eventStream/changed", "ready"]);
+  expect(snapshotPwf3Telemetry().history).toEqual({ "viewer.install": 2 });
+  current.install!();
+  current.ack!();
   manager.clearAll();
+  current.install!();
+  expect(snapshotPwf3Telemetry().history).toEqual({ "viewer.install": 2, "viewer.reset": 1 });
   expect(current.suspend).toHaveBeenCalledOnce();
 });
 

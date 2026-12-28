@@ -223,6 +223,19 @@ export class StreamRelay {
     }
   }
 
+  // The CONNECT caller is authenticated separately on each leg. It is never
+  // a mesh peer. Reuse the normal lifetime, FIFO credit and cancellation.
+  phonePty(session: Session, id: number, viewer: string, allowed: () => boolean, owner?: Session) {
+    const direct = session.authenticatedConnectIngress;
+    if (id < base || id > 0x7fffffff || !Number.isInteger(id) || !supported(session)
+      || id % 2 !== (direct ? 1 : Number(!this.host.upstream(session)))
+      || (owner && (!direct || !supported(owner)))) throw error(E.ERR_SCOPE_DENIED);
+    const next = owner && { session: owner, id: this.allocate(owner, true) };
+    const setup = new AbortController();
+    const stop = this.bind({ session, id }, viewer, "relay.pty", allowed, setup, next);
+    return { stop, signal: setup.signal, id: next?.id ?? id };
+  }
+
   async open(session: Session, id: number, peer: string, kind: Kind) {
     if (!session.profiles?.get(profile(kind))) throw error(E.ERR_PROFILE_UNSUPPORTED);
     if (session.peer === peer) return id;

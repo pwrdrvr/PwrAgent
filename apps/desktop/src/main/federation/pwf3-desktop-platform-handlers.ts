@@ -202,6 +202,8 @@ export interface DesktopPlatformServices extends DesktopServices {
     watch: BackendOperation<"manageThreadPrWatchesV1">;
     automation: BackendOperation<"setProjectForgeAutomation">;
     resolveWake: BackendOperation<"resolveProjectHeldWakeups">;
+    merge(request: Infer<(typeof commands)["git.merge"]["target"]> & Input<"git.merge">,
+      caller: Write): Promise<Result<"git.merge">>;
     squashMerge(request: Infer<(typeof commands)["git.squashMerge"]["target"]> & Input<"git.squashMerge">,
       caller: Write): Promise<Result<"git.squashMerge"> | undefined>;
     expectBranch: BackendOperation<"updateThreadExpectedBranch">;
@@ -407,7 +409,7 @@ async function terminalSnapshot(d: DesktopPlatformServices, viewer: string, sess
   const outputSeq = BigInt(seq);
   const { screen, clipped } = terminalScreen(data, pendingEscape);
   return {
-    session: omitUndefinedFields({ sessionId, lease, columns: cols, rows, outputSeq, cwd: result.cwd,
+    session: omitUndefinedFields({ sessionId, lease, columns: cols, rows, thread: result.thread, outputSeq, cwd: result.cwd,
       shell: result.shell, foregroundCommand: result.foregroundCommand, status: result.status }),
     screen, reset: last !== outputSeq, timestamp, truncated: clipped || truncated, ...(pendingEscape !== undefined && { pendingEscape }),
   };
@@ -733,6 +735,7 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       return { items: [], worktreeCommits: omitUndefinedFields(worktreeCommits) };
     },
     async gitDiff(s, c) {
+      if ("selected" in s) reject(E.ERR_PROFILE_UNSUPPORTED);
       if (!s.unpublished) return page([...await git.diff(s.dirId, s.base, s.head, c)], s);
       const { thread, ...bounds } = s.unpublished;
       const worktreeDiff = await git.patch({ ...local(thread), worktreePath: s.dirId, commitSha: s.head, path: s.base, ...bounds });
@@ -1390,6 +1393,9 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       if (!("resolutions" in i)) return failed;
       const { results } = omitUndefinedFields(await git.resolveWake({ directoryKey: t.projectKey, resolutions: i.resolutions }));
       return { ...completed, result: { revision: revision(results), results } };
+    },
+    async gitMerge(t, i, c, w) {
+      return { ...completed, result: await git.merge({ ...t, ...i }, { ...c, ...w }) };
     },
     async gitSquashMerge(t, i, c, w) {
       const result = await git.squashMerge({ ...t, ...i }, { ...c, ...w });

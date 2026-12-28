@@ -11,6 +11,7 @@ import { CloseIcon } from "../../icons";
 import { formatBackendLabel } from "../../lib/backend-label";
 import { useDesktopApi } from "../../lib/desktop-api";
 import { THREAD_HISTORY_PAGE_LIMIT } from "../../lib/thread-history-limits";
+import { failedTranscriptRead, type FailedTranscriptRead } from "../../lib/transcript-read-failure";
 import { TranscriptList } from "./TranscriptList";
 import { BrandLockup } from "../chrome/BrandLockup";
 import { WindowControls } from "../chrome/WindowControls";
@@ -25,7 +26,7 @@ type SubAgentTranscriptTarget = {
 };
 
 type LoadState = {
-  error?: string;
+  error?: string | FailedTranscriptRead;
   loading: boolean;
   loadingMore: boolean;
   response?: AppServerReadThreadResponse;
@@ -101,7 +102,7 @@ export function SubAgentTranscriptWindow() {
       } catch (error) {
         setState((current) => ({
           ...current,
-          error: error instanceof Error ? error.message : "Transcript could not be loaded.",
+          error: failedTranscriptRead(error, "latest", target.federationTarget?.scope === "remote"),
           loading: false,
         }));
       }
@@ -123,7 +124,7 @@ export function SubAgentTranscriptWindow() {
       return;
     }
 
-    setState((current) => ({ ...current, loadingMore: true }));
+    setState((current) => ({ ...current, error: undefined, loadingMore: true }));
     try {
       const olderResponse = await reader({
         backend: target.backend,
@@ -148,14 +149,21 @@ export function SubAgentTranscriptWindow() {
     } catch (error) {
       setState((current) => ({
         ...current,
-        error: error instanceof Error ? error.message : "Older transcript could not be loaded.",
+        error: failedTranscriptRead(error, "older", target.federationTarget?.scope === "remote"),
         loadingMore: false,
       }));
     }
   }, [desktopApi?.readThread, state.loadingMore, state.response?.replay.pagination.previousCursor, target]);
 
   const threadStatus = state.response?.threadStatus ?? state.response?.replay.threadStatus;
-  const isLive = threadStatus === "active";
+  const failure = typeof state.error === "object" ? state.error : undefined;
+  const isLive = threadStatus === "active" && (!failure || failure.action === "latest");
+  const retry = failure?.action && !state.loadingMore ? async () => {
+    if (failure.action === "older") return loadOlder();
+    if (failure.action === "restart") loadedOlderRef.current = false;
+    setState(current => ({ ...current, error: undefined, loading: true }));
+    await refresh();
+  } : undefined;
 
   useEffect(() => {
     if (!isLive) {
@@ -220,7 +228,7 @@ export function SubAgentTranscriptWindow() {
             inspectionOnly
             desktopApi={desktopApi}
             entries={entries}
-            error={state.error}
+            error={failure ? { ...failure, retry } : state.error}
             loading={state.loading}
             loadingMore={state.loadingMore}
             pagination={state.response?.replay.pagination}

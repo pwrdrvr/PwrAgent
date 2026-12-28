@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { JSDOM } from "jsdom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ReadError } from "../packages/federation/relay/viewer";
+import { answerInbox, ReadError } from "../packages/federation/relay/viewer";
 import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
 import { encodeInboxReply } from "../packages/shared/src/contracts/pwf3-registry";
 import { InboxReads } from "../apps/ios/inbox-reads";
@@ -56,14 +56,20 @@ class Phone {
   follow() {
     const { session } = this;
     this.reads.follow([{ id: "a", host: {}, name: "Mac", writable: true, state: this.state, session, revision: this.revision,
-      ...(this.state === "live" && { read: call => new Promise((resolve, reject) => {
-        const entry = { resolve, reject, session, call };
-        if (call.get(1) === "decide") entry.pressed = this.presses.at(-1);
-        // The owner acts when the call arrives. Only its reply can be late.
-        try { entry.reply = this.answer(call); } catch (error) { entry.error = error; }
-        if (entry.pressed) expect(version(call.get(4))).toBe(entry.pressed);
-        this.pending.push(entry);
-      }) }) }], true);
+      ...(this.state === "live" && {
+        decide(attempt, item, answer) {
+          return answerInbox({ read: (_, params) => this.read(params) }, undefined, undefined, attempt, item, answer);
+        },
+        read: call => new Promise((resolve, reject) => {
+          const entry = { resolve, reject, session, call };
+          if (call.get(1) === "decide") entry.pressed = this.presses.at(-1);
+          // The owner acts when the call arrives. Only its reply can be late.
+          try { entry.reply = this.answer(call); } catch (error) { entry.error = error; }
+          if (entry.pressed) expect(version(call.get(4))).toBe(entry.pressed);
+          this.pending.push(entry);
+        }),
+      }),
+    }], true);
     this.render();
   }
   shownVersion() { return Number(/version (\d+)/.exec(this.detail.textContent)?.[1] ?? 0); }
@@ -199,4 +205,30 @@ it.each([2, 6])("draws 50 rows for each update, whatever %i computers sent", asy
   }
   expect([...list.querySelectorAll("button")].some(node => node.textContent === "Show more")).toBe(false);
   stop.abort();
+});
+
+it.each(["replace", "revoke", "supersede"])("drops a late detail reply when the inbox connection changes (%s)", async change => {
+  const phone = new Phone();
+  phone.follow();
+  await phone.run(answer(0));
+  await phone.run({ type: "open" });
+  expect(phone.pending[0].call.get(1)).toBe("item");
+  phone.id = 2;
+  if (change === "replace") phone.session = {};
+  if (change === "revoke") phone.state = "denied";
+  if (change === "supersede") phone.revision = phone.now();
+  phone.follow();
+  await phone.run(answer(0));
+  expect(phone.shownVersion()).toBe(0);
+  expect(phone.button("Approve")).toBeUndefined();
+  if (change === "revoke") expect(phone.detail.textContent).toContain("can’t read");
+  phone.state = "live";
+  phone.follow();
+  await phone.drain();
+  expect(phone.shownVersion()).toBe(2);
+  phone.state = "denied";
+  phone.follow();
+  expect(phone.shownVersion()).toBe(0);
+  phone.stop.abort();
+  phone.page.abort();
 });

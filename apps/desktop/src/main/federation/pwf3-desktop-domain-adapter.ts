@@ -31,7 +31,7 @@ import {
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { projectCodexEnvironmentRuntimeForWire, projectCreatedThread } from "../app-server/pwf3-owner-projections";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
-import { commandHandlers, DomainDispatcher, type OwnerCommands, type OwnerContext, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
+import { commandHandlers, DomainDispatcher, startOwnedThread, type OwnerCommands, type OwnerContext, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
 import { type FederationServices, ServiceLinkRefusal } from "./federation-services";
 import { SERVICE_LEASE_MS } from "./federation-service-socket";
 import type { FederationPtyService } from "./federation-pty-service";
@@ -219,6 +219,7 @@ const commandBindings = {
   "git.watch": ["gitWatch", "thread_pr_watch_control_v1"],
   "git.automation": ["gitAutomation", "project_forge_automation"],
   "git.resolveWake": ["gitResolveWake", "thread_git_actions_v1"],
+  "git.merge": ["gitMerge", "thread_pull_request_merge_v1"],
   "git.squashMerge": ["gitSquashMerge", "thread_pull_request_merge_v1"],
   "git.expectedBranch": ["gitExpectedBranch", "thread_git_actions_v1"],
   "git.retainDrift": ["gitRetainDrift", "thread_git_actions_v1"],
@@ -345,6 +346,10 @@ export type DesktopDomainOptions = Policy & {
   messagingPlatforms?: () => Promise<MessagingPlatformStatus[]>;
   factoryProjects?: (viewer: string, request?: import("@pwragent/shared/factory-projection").FactoryPeerProjectsRequest) => Promise<FactoryPeerProjectsResponse>;
   // An immutable, viewer-filtered navigation observation and its owner cursor.
+  workspaceGit?: {
+    working(thread: ThreadKey, context: Parameters<OwnerQueries["gitWorkingState"]>[1]): ReturnType<OwnerQueries["gitWorkingState"]>;
+    patch(thread: ThreadKey, revision: Uint8Array, context: Parameters<OwnerQueries["gitDiff"]>[1]): ReturnType<OwnerQueries["gitDiff"]>;
+  };
   gitRefresh?: Partial<Pick<import("./federation-backend-bridge").FederationBackendOperations,
     "refreshDirectoryGitStatuses" | "refreshThreadGitWorkingState" | "refreshThreadPullRequests">>;
   inventory?(viewer: string, signal: AbortSignal): Promise<{
@@ -664,11 +669,12 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
         if (cwd && cwd !== project.path) return failed;
         cwd = project.path;
       }
-      if (!options.recordCreation || !context.threadAuthority) return failed;
-      const created = await registry.startThread({ ...settings, backend, cwd, directoryKey: projectKey, rejectExecutionModePromotion: true });
-      const result = { backend: created.backend, threadId: created.threadId };
-      options.recordCreation(context.threadAuthority, result);
-      if (title !== undefined) await registry.renameThread({ ...result, name: title });
+      const { threadAuthority } = context;
+      if (!options.recordCreation || !threadAuthority) return failed;
+      const recordCreation = options.recordCreation.bind(options);
+      const created = await startOwnedThread(registry, { ...settings, backend, cwd, directoryKey: projectKey }, {
+        title, recheck: () => context.recheck?.(), created({ backend, threadId }) { recordCreation(threadAuthority, { backend, threadId }); },
+      });
       return { ...completed, result: omitUndefinedFields(projectCreatedThread("thread.create", created)) };
     },
     async threadFork(thread, { turnId, title, projectKey, ...settings }, context) {
@@ -757,9 +763,10 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
         }
       };
       const { queuePolicy, input: _text, resources: _refs, messageOrigin: claimed, messagingOrigin, mountCreatedThreads: _mount,
-        acpRuntime, clearDeveloperInstructions, collaborationMode, ...rest } = message;
+        acpRuntime, clearDeveloperInstructions, collaborationMode, joinRunning, ...rest } = message;
       const settings = {
         ...rest,
+        ...(joinRunning && { delivery: "steer" as const }),
         ...(collaborationMode && { collaborationMode: clearDeveloperInstructions ? {
           mode: collaborationMode.mode, settings: { ...collaborationMode.settings, developerInstructions: null },
         } : collaborationMode }),
@@ -848,7 +855,8 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
           ...target, messageOrigin, input: request.input, origin, queueEntryId: work.workId,
         }, turnInputSource));
         return queued.status === "queued"
-          ? { state: "accepted", result: { turnId: "", disposition: "queued", queueEntryId: queued.entry.id } }
+          // The queue ID is the provisional turn identity, as in local queue admission.
+          ? { state: "accepted", result: { turnId: queued.entry.id, disposition: "queued", queueEntryId: queued.entry.id } }
           : { state: "dispatched", result: { turnId: queued.turnId, disposition: "started" } };
       }
     },
@@ -888,6 +896,7 @@ function bindGit(options: DesktopDomainOptions, reads: Partial<OwnerQueries>) {
     return { typedState: summary(directory), snapshot };
   };
   reads.gitWorkingState = async (selector, context) => {
+    if ("selected" in selector) return options.workspaceGit?.working(selector.thread, context) ?? deny(E.ERR_PROFILE_UNSUPPORTED);
     if (selector.refreshTrigger) {
       if (!options.gitRefresh?.refreshThreadGitWorkingState) deny(E.ERR_PROFILE_UNSUPPORTED);
       const { scheduled } = await options.gitRefresh.refreshThreadGitWorkingState({
@@ -1150,9 +1159,12 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   const target = read ? request.selector : request.target;
   const viewerAdmin = viewerDesktopAdminPolicy(request);
   const mask = request.tag === "operator.respond" && request.target.operatorAction === "markSeen" ? 3n
+    : request.tag === "operator.respond" && request.target.operatorAction === "decide" ? 7n
     : viewerAdmin ? viewerAdmin.mask
     : read ? queries[request.tag].mask : commands[request.tag].mask;
   const capability = request.tag === "operator.queue" && request.selector.kind === "listDismissed" ? "operator_questions"
+    : request.tag === "operator.respond" && request.target.operatorAction === "decide"
+      ? request.target.itemKind === "question" ? "operator_questions" : "pending_request_control"
     : request.tag === "operator.respond" && request.target.operatorAction === "dismiss" ? "operator_questions"
     : request.tag === "thread.admission" && request.selector.ownerAdmission ? "messaging_route"
     : request.tag === "search.metadata" && request.selector.jump ? "thread_navigation"
@@ -1416,6 +1428,10 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
   const ownsLease = options.tcp && bindTcp(options.tcp, reads, writes);
   if (options.pty) bindPty(options.pty, writes);
   Object.assign(reads, options.reads);
+  const compare = reads.gitDiff;
+  reads.gitDiff = async (selector, context) => "selected" in selector
+    ? options.workspaceGit?.patch(selector.thread, selector.revision, context) ?? deny(E.ERR_PROFILE_UNSUPPORTED)
+    : compare?.(selector, context) ?? unsupported();
   Object.assign(writes, options.writes);
   const handlers = Object.fromEntries(Object.values(queryBindings).map(([method]) =>
     [method, reads[method] ?? unsupported])) as OwnerQueries;

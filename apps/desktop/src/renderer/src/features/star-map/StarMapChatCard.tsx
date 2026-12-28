@@ -2332,7 +2332,8 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
             desktopApi={desktopApi}
             directoryPaths={transcriptDirectoryPaths(thread)}
             entries={transcriptWindow.visibleEntries}
-            error={session.error}
+            error={session.readFailure ?? session.error}
+            onRetryLoad={session.reload}
             launchedThreads={selectedConfiguration?.launchedThreadLog ?? thread.launchedThreadLog}
             launchedTodos={launchedTodos}
             loading={session.loading}

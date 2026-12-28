@@ -135,6 +135,7 @@ it.each(offers.flatMap(published => [false, true].map(routed => ({ routed, publi
     const leg = published.side === "owner" ? graph.last : graph.first;
     expect(leg.server.profiles?.get(ProfileId.CONNECT)).toBe(published.connect);
     expect(leg.client.profiles?.get(ProfileId.THREADS_CORE)).toBe(2);
+    expect(leg.client.profiles?.get(ProfileId.WORKSPACE_GIT)).toBe(1);
   }
   for (const node of [graph.viewer, graph.gateway, graph.owner]) {
     if (!node) continue;
@@ -175,7 +176,7 @@ it.each(offers.flatMap(published => [false, true].map(routed => ({ routed, publi
       expect(calls).toEqual([]);
       continue;
     }
-    if (published && (tag === "tcp.declareLink" || tag === "tcp.stopServer" || tag === "messaging.unbind"
+    if (published && (tag === "git.merge" || tag === "tcp.declareLink" || tag === "tcp.stopServer" || tag === "messaging.unbind"
       || tag === "todo.change" || tag === "operator.respond" || tag === "research.apply"
       || tag === "notifications.change" || tag === "setup.decide")) {
       expect(receipt, tag).toMatchObject({ ok: false, error: { code: E.ERR_PROFILE_UNSUPPORTED } });

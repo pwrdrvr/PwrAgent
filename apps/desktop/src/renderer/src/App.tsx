@@ -4727,7 +4727,7 @@ function DesktopAppShell(props: {
         transcriptEntries: session.entries,
         // The connection banner owns expected peer outages. Independent detail
         // and queue readiness still gate actions without replacing the transcript.
-        transcriptError: session.error ?? (remoteReadsSuspended ? undefined
+        transcriptError: session.readFailure ?? session.error ?? (remoteReadsSuspended ? undefined
           : navigation.selectedThreadConfigurationError ?? selectedQueue.error),
         expandedTranscriptActivityIds: session.expandedTranscriptActivityIds,
         expandedTranscriptWorkPhaseGroupIds:
@@ -4825,6 +4825,7 @@ function DesktopAppShell(props: {
           && (!activeFederationTarget || navigation.selectedThread.federation?.capabilities?.includes("turn_control"))
           ? handleRestoreArchivedThread : undefined,
         onLoadOlder: session.loadOlder,
+        onLoadThreadDetails: session.loadDetails,
         onLiveTranscriptEntry: session.upsertLiveTranscriptEntry,
         onCancelLaunchpad: handleCancelLaunchpad,
         launchpadCancelRequest,

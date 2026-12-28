@@ -101,6 +101,7 @@ import {
 export { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
 import { ForgeReadError, type ForgeReadRequest } from "../pr-status/forge-tool-contract";
 import { THREAD_PR_WATCHES_UNSUPPORTED_MESSAGE } from "../pr-status/thread-pr-watches-federation";
+import type { ThreadMergeOptions } from "../pr-status/thread-pull-request-merge";
 import {
   THREAD_PULL_REQUEST_MERGE_FORBIDDEN_MESSAGE,
   THREAD_PULL_REQUEST_MERGE_UNSUPPORTED_MESSAGE,
@@ -1346,7 +1347,7 @@ export type FederationBackendOperations = NavigationBackendOperations & DirectBa
   ): Promise<ReadThreadPullRequestMergeResponse>;
   mergeThreadPullRequestV1?(
     request: unknown,
-    rpcOptions?: FederationRpcRequestOptions & { expectedHeadSha?: string },
+    rpcOptions?: FederationRpcRequestOptions & ThreadMergeOptions,
   ): Promise<FederationMergeThreadPullRequestResultV1>;
   /**
    * Optional on owner adapters so a viewer of an older owner receives

@@ -24,12 +24,27 @@ export function setSharedGitLabPrFetcher(reader: SharedGitLabPrFetcherReader | u
   readMergeDirectories = directories;
 }
 
+/** GitLab MR summaries carry the target branch but not its current tip.
+ * diff_refs.base_sha is the merge base, which can survive a moving target. */
+export async function readGitLabMergeTip(provider: string, project: string, branch: string, signal?: AbortSignal) {
+  const fetcher = readSharedGitLabPrFetcher?.();
+  if (!fetcher) throw new ForgeReadError("unavailable", "GitLab project settings unavailable.");
+  const target = await fetcher.readApi<{ name?: string; commit?: { id?: string } }>(provider,
+    `projects/${encodeURIComponent(project)}/repository/branches/${encodeURIComponent(branch)}`, signal);
+  const tip = target?.commit?.id;
+  if (target?.name !== branch || !tip || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(tip)) {
+    throw new ForgeReadError("unavailable", "Could not verify the GitLab target branch.");
+  }
+  return tip;
+}
+
 export async function mergeForgePullRequest(params: {
   cwd?: string;
   pullRequest: string;
   method: ThreadTodoMergeMethod;
   thread?: ThreadPullRequestMergeTarget;
   assertCanMerge?: (url: string) => void;
+  beforeConditionalMerge?: (url: string, queue?: boolean) => Promise<void>;
   checkStackOrder?: boolean;
   expectedHeadSha?: string;
   commitTitle?: string;
@@ -58,6 +73,7 @@ export async function mergeForgePullRequest(params: {
       method: params.method,
       ...(params.thread ? { thread: params.thread } : {}),
       ...(params.assertCanMerge ? { assertCanMerge: params.assertCanMerge } : {}),
+      ...(params.beforeConditionalMerge ? { beforeConditionalMerge: params.beforeConditionalMerge } : {}),
       ...(params.checkStackOrder !== undefined ? { checkStackOrder: params.checkStackOrder } : {}),
       ...(stackCatalogs.length ? { stackCatalogs } : {}),
       ...(params.expectedHeadSha ? { expectedHeadSha: params.expectedHeadSha } : {}),

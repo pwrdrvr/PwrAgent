@@ -677,19 +677,21 @@ async function readDuringUpdates(routed: boolean, updates: LateUpdate[], reread?
       ? expect(installed.mock.calls.length).toBeGreaterThan(installs)
       : expect(received.mock.calls.length + installed.mock.calls.length).toBeGreaterThan(batches + installs));
     if (reread) {
-      const read = owner.desktop.registry.readThread.bind(owner.desktop.registry);
-      vi.spyOn(owner.desktop.registry, "readThread").mockImplementation(async request => {
-        const page = await read(request);
-        if (reread === "withdrawn") {
+      if (reread === "refused") {
+        // Exercise the old owner's explicit refusal independently of how
+        // newer owners take a snapshot during a burst of completed items.
+        vi.spyOn(owner.desktop.registry, "readThread").mockRejectedValue(
+          Object.assign(new Error("Busy owner"), { code: E.ERR_CONFLICT }),
+        );
+      } else {
+        const read = owner.desktop.registry.readThread.bind(owner.desktop.registry);
+        vi.spyOn(owner.desktop.registry, "readThread").mockImplementation(async request => {
+          const page = await read(request);
           viewer.routes.delete("owner");
           viewer.engine.refreshNative();
-        } else {
-          // Every later capture sees another finished item, so the owner never
-          // gets a stable page and answers each one with a conflict.
-          emit({ method: "item/completed", params: { threadId: "t", turnId: "active", item: { id: "busy", type: "commandExecution" } } } as never);
-        }
-        return page;
-      });
+          return page;
+        });
+      }
     }
     return value;
   });

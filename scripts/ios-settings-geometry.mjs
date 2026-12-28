@@ -33,7 +33,7 @@ export async function openViewer(host, identity, signal, changed, offline) {
   if (scene.removed) setTimeout(() => offline(new ReadError(0x0203)), 60);
   return {
     navigation: 5, todos: 0, scopes: scene.scopes ?? 15, connect: scene.connect ?? 12, dashboard: !!scene.others, actions: true, routing: true, images: true, launch: true, steer: true,
-    checkLiveness: noop, closeDashboard: noop, followThread: noop, followText: noop, close: () => identity.socket.close(),
+    checkLiveness: noop, focusThread: noop, closeDashboard: noop, followThread: noop, followText: noop, close: () => identity.socket.close(),
     followDashboard: (_, listener) => listener.ready(),
     async read() {
       if (!scene.others) return new Map([[6, []], [10, tuple("complete", host.label)]]);

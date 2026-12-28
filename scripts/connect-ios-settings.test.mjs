@@ -113,7 +113,7 @@ async function phone({ hosts = [studio], preferences, grants = new Map(hosts.map
     signal.addEventListener("abort", () => { if (truth.sessions.get(host.id) === session) truth.sessions.delete(host.id); });
     const viewer = {
       navigation: truth.navigation, todos: 0, scopes: truth.scopes, connect: truth.connect, dashboard, actions: truth.connect >= 7, routing: true, images: true, launch: true,
-      inbox: false, steer: true, checkLiveness() {}, closeDashboard() {}, followThread() {}, followText() {}, close: () => socket.close(),
+      inbox: false, steer: true, checkLiveness() {}, closeDashboard() {}, focusThread() {}, followThread() {}, followText() {}, close: () => socket.close(),
       followDashboard: (_cursor, listener) => listener.ready(),
       async read(method, params) {
         const given = truth.answer?.(method, params);

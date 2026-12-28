@@ -4,7 +4,7 @@ import { expect, it } from "vitest";
 import { type DetCbor, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import {
   authorizePwf3Operation, connectCallVersion, CORE_NATIVE, describePwf3Operation, getPwf3Operation,
-  PeerRole, ProfileId, pwf3Operations, validatePwf3Request,
+  PeerRole, phoneService, ProfileId, pwf3Operations, validatePwf3Request,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { SchemaError } from "@pwragent/shared/contracts/pwf3-schema";
 import { tuple } from "../../pwf3-navigation/wire";
@@ -38,9 +38,24 @@ function fingerprint(key: string, requests: string[]) {
 }
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
-  expect(Object.keys(baseline)).toHaveLength(191);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(642);
+  expect(Object.keys(baseline)).toHaveLength(193);
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(660);
+  // Only the route descriptor is new for these published selectors.
+  const legacyRoutes = new Map<string, [number, string]>([
+    ["domain.read/git.preflight", [3, "ghKpGXWiCqL+L1eOvZSUDbxO6rCrkKahWsVbTXUbNdU="]],
+    ["domain.read/git.diff", [2, "MR3Bu2FEFxk/9PYevNxR2s2AEF48IRwhxvF+MpqHRe0="]],
+    ["domain.read/git.workingState", [2, "6vBlWyAsRXho17qVaX7W1kK/LZBAk5ArTKm8ANoqk7w="]],
+  ]);
   for (const [key, [expected, ...requests]] of Object.entries(baseline)) {
+    const legacy = legacyRoutes.get(key);
+    if (legacy) {
+      const published = requests.slice(0, legacy[0]).map(request => {
+        const previous = resolve(key, Buffer.from(request, "base64"));
+        expect(previous.phone).toBeUndefined();
+        return [request, { ...previous, admission: { ...previous.admission, phone: undefined } }];
+      });
+      expect(hash(published)).toBe(legacy[1]);
+    }
     expect(fingerprint(key, requests), key).toBe(expected);
   }
 });
@@ -58,6 +73,13 @@ function pinPage(base?: string) {
 // Keep the first witness of each distinct decision per variant, including
 // its minimum for comparison. Do not silently drop a published witness on
 // regeneration. Review changes alongside the application revision.
+function decisionTarget() {
+  return tuple("owner", "decide", tuple("thread", "codex"), "request");
+}
+function decisionDispatch() {
+  return tuple("operator.respond", "owner", "req", 1, new Uint8Array(32), decisionTarget(),
+    tuple("decide", tuple("item", new Uint8Array(32), "allow")));
+}
 function* candidates(op: (typeof pwf3Operations)[number]) {
   if (op.method === "thread.describe") yield tuple(tuple("t", "codex"), true);
   for (const value of choices(op.requestSchema.describe())) {
@@ -67,6 +89,9 @@ function* candidates(op: (typeof pwf3Operations)[number]) {
     if (op.method === "thread.describe" && value instanceof Map && value.has(3)) {
       yield tuple(tuple("t", "codex"), true, value.get(3));
     }
+  }
+  if (op.method === "domain.read" && op.variant === "git.preflight") {
+    yield tuple("git.preflight", tuple(tuple("thread", "codex"), "https://github.com/example/repo/pull/7").set(5, true));
   }
   if (op.method === "domain.read" && op.variant === "navigation.workspace") {
     yield pinPage();
@@ -80,6 +105,20 @@ function* candidates(op: (typeof pwf3Operations)[number]) {
     yield tuple(thread, 10).set(7, true).set(9, true);
     yield tuple(thread, 10).set(7, true).set(9, true).set(10, true);
     yield tuple(thread, 1, "earlier").set(11, true);
+  }
+  // An action and its target move together. A single-field walk cannot
+  // exercise these dispatches, even when it covers the lookup.
+  if (op.method === "command.dispatch" && op.variant === "turn.start") {
+    yield stagedTurn("queue", false);
+    yield stagedTurn("queue", true);
+  }
+  if (op.method === "command.dispatch" && op.variant === "operator.respond") {
+    yield tuple("operator.respond", "owner", "req", 1, new Uint8Array(32),
+      tuple("owner", "markSeen"), tuple("markSeen", tuple([])));
+    yield decisionDispatch();
+  }
+  if (op.method === "events.subscribe" && op.variant === "command") {
+    yield tuple(0, "command", tuple("operator.respond", "owner", "req", decisionTarget()), tuple(0, 0));
   }
 }
 
@@ -119,7 +158,7 @@ function discover() {
 
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
-  expect(nonMinimal).toBe(4337);
+  expect(nonMinimal).toBe(4367);
   expect(result).toEqual(baseline);
 });
 
@@ -199,6 +238,27 @@ it("keeps desktop history at v4 and requires v16 for its earlier revision cursor
   expect(hash(earlier)).toBe("nX7Zimpkmc5zvwqxuYQDQFLAFQEKIVp8f5I5++MEVXQ=");
 });
 
+function stagedTurn(policy: "queue" | "reject", join: boolean) {
+  const attachment = tuple("id", new Uint8Array(32), 1, "note", "text/plain", "owner", 30000, "turnInput");
+  const input = tuple("hello", [attachment], policy);
+  if (join) input.set(25, true);
+  return tuple("turn.start", "owner", "request", 123, new Uint8Array(32), tuple("thread", "codex"), input);
+}
+
+it("raises only the queued attachment route without changing earlier desktop admission", () => {
+  const key = "command.dispatch/turn.start";
+  // A published desktop request has a resource and rejects a busy turn.
+  // The verified viewer only stages references with the queue policy.
+  const published = resolve(key, Buffer.from(baseline[key][3], "base64"));
+  const ordinary = resolve(key, encodeBytes(stagedTurn("reject", false)));
+  const queued = resolve(key, encodeBytes(stagedTurn("queue", false)));
+  const joined = resolve(key, encodeBytes(stagedTurn("queue", true)));
+  expect([published.phone, ordinary.phone, queued.phone, joined.phone]).toEqual([5, 5, 17, 17]);
+  expect(ordinary.admission).toEqual(published.admission);
+  expect(queued.admission).toEqual(ordinary.admission);
+  expect(joined.admission).toMatchObject({ grants: "519", connectIngress: true, additional: [[13, 17], [2, 2]] });
+});
+
 it("requires steering admission even when a turn also supplies phone images", () => {
   const input = tuple("hello", undefined, "queue").set(23, [tuple(new Uint8Array(32), "image/png")]);
   const request = tuple("turn.start", "owner", "request", 123, new Uint8Array(32), tuple("thread", "codex"), input);
@@ -236,4 +296,28 @@ it("pins negotiated navigation replies and the stream selected by collection sub
     inventoryStream: ["lBJ6rUY7u+XrQQbWnomOuGERv6vd+QlJMCPRF8OJ2VM=", "DLqLqmkfjvgJzgCHJ7CW0ADvoO6rhz0/f8cHBaU+spk="],
     projectStream: ["vmMuhZOCZDFN4DpIjSNF/p0o/FyMpvqucltFFJd8t4k=", "nn8jft8rvBGr5iPgRRtSE/EHFdxwHHyeYDMAlfD3SoU="],
   });
+});
+
+it("binds only the compact decision to verified phone routes and gates desktop subscriptions too", () => {
+  const receipt = tuple("operator.respond", "owner", "req", decisionTarget());
+  const dispatch = decisionDispatch();
+  for (const [method, query] of [
+    ["command.dispatch", dispatch], ["command.receipt", receipt],
+    ["events.subscribe", tuple(0, "command", receipt, tuple(0, 0))],
+  ] as const) {
+    const gate = (features: bigint, grants = 7n) => authorizePwf3Operation(PeerRole.client, {
+      coreFeatureBits: features, profiles: new Map([[ProfileId.THREADS_CORE, 2]]),
+    }, grants, method, query);
+    expect(connectCallVersion(method, query)).toBe(method === "events.subscribe" ? undefined : 17);
+    expect(phoneService(method, query)).toBe(method === "events.subscribe" ? undefined : 15n);
+    expect(gate(CORE_NATIVE)).toBe(WireErrorCode.ERR_PROFILE_UNSUPPORTED);
+    expect(gate(CORE_NATIVE | 16384n, 3n)).toBe(WireErrorCode.ERR_SCOPE_DENIED);
+    expect(gate(CORE_NATIVE | 16384n)).toBeUndefined();
+  }
+  for (const kind of ["dismiss", "markSeen", "reply"]) {
+    const key = tuple("owner", kind);
+    expect(phoneService("command.receipt", new Map(receipt).set(4, key))).toBeUndefined();
+    expect(phoneService("command.dispatch", new Map(dispatch).set(6, key))).toBeUndefined();
+    expect(() => getPwf3Operation("command.dispatch")!.resolve(new Map(dispatch).set(6, key))).toThrow();
+  }
 });

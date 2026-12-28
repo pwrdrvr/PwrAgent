@@ -40,7 +40,7 @@ it("offers voice on the paired gateway without forwarding it to the desktop owne
   const gateway = await voiceGateway();
   const phone = await gateway.dial(3n);
   expect(phone.viewer.voice).toBe(true);
-  expect(phone.session.profiles?.get(13)).toBe(16);
+  expect(phone.session.profiles?.get(13)).toBe(17);
   expect(gateway.peer.client.profiles?.get(13)).toBe(14);
   await expect(phone.viewer.read("connect.voice", new Map([[1, "status"]]), gateway.remote)).rejects.toThrow("Invalid PWF3 value");
   expect(await send(phone, { tag: "status" })).toMatchObject({ state: "ready" });
@@ -66,8 +66,8 @@ it("carries the offer, the answer, the words and the end of one call", async () 
 
 // The gateway's own request, and one that waits on another computer.
 describe.each([["its own computer", gatewayId], ["another computer", "remote"]] as const)("an approval on %s", (_name, place) => {
-  const setup = async (command?: string, scopes?: bigint) => {
-    const gateway = await voiceGateway();
+  const setup = async (command?: string, scopes?: bigint, native = false) => {
+    const gateway = await voiceGateway(7, native);
     const id = place === gatewayId ? gatewayId : gateway.remote;
     const target = gateway.desks.get(id)!;
     target.state.serverRequests.push(approval("one", command));
@@ -76,6 +76,23 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
     const key = await waitingKey(gateway, "approval");
     return { gateway, target, line, phone, key, where: at(gateway, id) };
   };
+
+  it("records one native decision on the selected owner for a spoken approval", async () => {
+    const { gateway, target, line, key, where } = await setup(undefined, 15n, true);
+    const { value } = await gateway.voice.tool("ask_for_approval", { key, ...where });
+    await readOut(gateway, line, value.say);
+    await vi.waitFor(() => expect(line.state()).toBe("listening"));
+    await person(gateway, line, "Yes.");
+    await vi.waitFor(() => expect(line.state()).toBe("allowed"));
+    expect(target.respond).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requestId: "one", response: { decision: "accept" } }));
+    for (const host of [gateway.gateway, gateway.owners[0]!]) {
+      const rows = host.db!.raw.prepare(`
+        SELECT receipt_json FROM pwf3_command_events WHERE json_extract(receipt_json, '$.tag') = 'operator.respond'
+          AND json_extract(receipt_json, '$.state') = 'completed'
+      `).all();
+      expect(rows).toHaveLength((host.id === gatewayId) === (place === gatewayId) ? 1 : 0);
+    }
+  });
 
   it("is allowed by a yes that follows the whole question, once, for exactly that request", async () => {
     const { gateway, target, line, key, where } = await setup();

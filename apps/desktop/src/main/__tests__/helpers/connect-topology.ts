@@ -7,9 +7,11 @@ import { onTestFinished, vi } from "vitest";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { DurableTurnReceipt } from "@pwragent/shared/contracts/durable-turn-requests";
 import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import type { FederationPtyService } from "../../federation/federation-pty-service";
 import type { ConnectActionsPort } from "../../federation/connect-actions";
 import { ThreadTodoError } from "../../thread-todos/thread-todo-service";
 import type { ConnectThreadOwner } from "../../federation/connect-threads";
@@ -18,6 +20,7 @@ import { bindApplication } from "../../federation/pwf3-application";
 import { ProductionPolicy } from "../../federation/pwf3-production-policy";
 
 import { bindDesktopEngine, DesktopThreadServices } from "../../federation/pwf3-desktop-engine";
+import { attachSqliteWriteMetrics } from "@pwragent/sqlite-storage/sqlite-write-metrics";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
 
@@ -32,11 +35,15 @@ export const review: PrSummary = {
 export const observedAt = 1_800_000_000_000;
 export type Grant = 0 | 3 | 7;
 
-/** A real encrypted computer. Only the provider and its receipt table are fakes. */
-export async function computer(id: string, extend: Partial<ConnectThreadOwner & ConnectActionsPort> = {}, preview = false) {
-  const root = mkdtempSync(join(tmpdir(), "connect-threads-"));
+function profile() {
+  return { root: mkdtempSync(join(tmpdir(), "connect-threads-")), keys: generateKeyPairSync("ed25519"), paired: new Set<string>() };
+}
+
+/** A real encrypted computer. The desktop fixture also has a real SQLite command store. */
+export async function computer(id: string, extend: Partial<ConnectThreadOwner & ConnectActionsPort> = {}, preview = false,
+  saved?: ReturnType<typeof profile>) {
+  const { root, keys, paired } = saved ?? profile();
   const policy = new ProductionPolicy();
-  const keys = generateKeyPairSync("ed25519");
   const carrier = policy.build({
     readSecretStorageState: () => ({ available: true, encrypted: true, backend: "file-key" }),
     getOrCreateFederationIdentityKeyPair: async () => ({
@@ -50,7 +57,8 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
   const submitted: string[] = [];
   const created: string[] = [], dismissed: string[] = [];
   // Answering another computer's requests is a permission of its own on a link.
-  const state = { text: "Hello from " + id, listed: true, decides: true, changed: () => {}, indexed: async () => {} };
+  const state = { terminals: undefined as FederationPtyService | undefined, text: "Hello from " + id, listed: true, decides: true,
+    files: false, git: false, changed: () => {}, indexed: async () => {} };
   const owner: ConnectThreadOwner & ConnectActionsPort = {
     async index() {
       await state.indexed();
@@ -112,31 +120,55 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
     scheduleReap: () => () => {},
   }) : undefined;
   const db = preview ? StateDb.open(join(root, "preview.db")) : undefined;
+  if (db) attachSqliteWriteMetrics({ db: db.raw, dbPath: db.raw.name });
   const host = {
-    connectBridge, originRoot: root, full: () => true, directory: () => [],
+    connectBridge, originRoot: join(root, "thread-origins"), full: () => true, directory: () => [],
     capabilities: (peer: string) => {
       const grant = grants.get(peer) ?? 0;
       return [...(grant === 7 && state.decides ? [...capabilities[7], "pending_request_control"] : capabilities[grant]),
+        ...(grant === 7 && state.files ? ["turn_input_blobs"] : []),
+        ...(grant === 7 && state.git ? ["thread_git_actions_v1", "thread_pull_request_merge_v1"] : []),
+        ...(grant === 7 && permissions.remoteShells ? ["remote_pty"] : []),
         ...(preview && grant === 7 ? ["service_forward_v1", "service_forward_v2"] : [])];
     },
     permissions: () => permissions,
-    services: () => services, pty: () => undefined, resourceCheckoutProtocol: () => undefined,
+    services: () => services, pty: () => state.terminals, resourceCheckoutProtocol: () => undefined,
     connected() {}, disconnected() {}, callbacks: () => ({ onEnvelope() {} }),
     connectThreads: { threads: owner, onChanged(listener: () => void) { state.changed = listener; return () => {}; } },
     routing: { local: id, next: (peer: string) => peer, source: () => [], revoked: () => false },
   } as unknown as Parameters<typeof bindApplication>[2];
+  const backend = {};
+  const events = new Set<(event: AgentEvent) => void>();
+  const registry = {
+    onEvent(fn: (event: AgentEvent) => void) {
+      events.add(fn);
+      return () => events.delete(fn);
+    },
+    resolveThread: async () => ({ id: thread.id, source: thread.backend, linkedDirectories: [] }),
+  };
+  const changedWorkspace = (worktreePath: string) => {
+    for (const fn of events) fn({ backend: "codex", notification: {
+      method: "navigation/threadGitWorkingState/updated", params: { worktreePath, gitWorkingState: null, fetchedAt: Date.now() },
+    } });
+  };
   const app = preview ? bindDesktopEngine(policy, carrier, { ...host, desktop: {
-    store: new SqliteCommandReceiptStore(db!), backend: {}, overlay: {},
-    registry: { onEvent: () => () => {}, resolveThread: async () => ({ id: thread.id, source: thread.backend, linkedDirectories: [] }) },
+    store: new SqliteCommandReceiptStore(db!), backend, overlay: {}, registry,
   } } as unknown as Parameters<typeof bindDesktopEngine>[2]) : bindApplication(policy, carrier, host);
-  onTestFinished(() => {
+  let stopped = false;
+  async function stop() {
+    if (stopped) return;
+    stopped = true;
     app.dispose();
+    await state.terminals?.disposeAll();
     services?.dispose();
     db?.close();
-    rmSync(root, { recursive: true, force: true });
+  }
+  onTestFinished(async () => {
+    await stop();
+    if (!saved) rmSync(root, { recursive: true, force: true });
   });
-  return { id, app, carrier, preview, permissions, services, namedPorts, namesPort, paired: new Set<string>(), connectBridge, grants, owner, receipts, submitted, created, dismissed, state,
-    identity: await carrier.keys.loadOrCreate() };
+  return { id, app, carrier, preview, db, permissions, services, namedPorts, namesPort, paired, connectBridge, grants, owner, receipts, submitted, created, dismissed, state, backend, registry, changedWorkspace,
+    identity: await carrier.keys.loadOrCreate(), stop, profile: { root, keys, paired } };
 }
 export type Computer = Awaited<ReturnType<typeof computer>>;
 
@@ -150,7 +182,9 @@ function port(remote: () => Session) {
 }
 
 export async function link(gateway: Computer, owner: Computer, version: number) {
-  const scopes = gateway.preview && owner.preview ? 135n : 7n;
+  const scopes = (gateway.preview && owner.preview ? 135n : 7n) | (gateway.state.files && owner.state.files ? 512n : 0n)
+    | (gateway.state.git && owner.state.git ? 48n : 0n)
+    | (gateway.permissions.remoteShells && owner.permissions.remoteShells ? 64n : 0n);
   const pin = ({ identity }: Computer) => ({ ...identity, name: identity.id, scopes });
   // A pairing outlives its connection.
   if (!gateway.paired.has(owner.id)) {
@@ -178,12 +212,14 @@ export const ownerIds = ["00000000-0000-4000-8000-000000000001", "00000000-0000-
 
 export async function topology(id = gatewayId, ids: readonly string[] = ownerIds,
   extend?: (id: string) => Partial<ConnectThreadOwner & ConnectActionsPort>,
-  extra?: Partial<ConstructorParameters<typeof ConnectReads>[0]>, names?: readonly string[], preview = false) {
-  const gateway = await computer(id, extend?.(id), preview);
-  const owners = await Promise.all(ids.map((owner, index) => computer(owner, extend?.(owner), preview && index === 0)));
+  extra?: Partial<ConstructorParameters<typeof ConnectReads>[0]>, names?: readonly string[], preview = false,
+  saved?: ReadonlyMap<string, ReturnType<typeof profile>>) {
+  const gateway = await computer(id, extend?.(id), preview, saved?.get(id));
+  const owners = await Promise.all(ids.map((owner, index) => computer(owner, extend?.(owner), preview && index === 0, saved?.get(owner))));
   const { connectBridge: bridge } = gateway;
   const reads = new ConnectReads({
     ...gateway.owner,
+    resources: () => gateway.app.resources, operations: () => gateway.app.operations,
     gateway: {
       local: () => gateway.id, owners: active => bridge.summaryOwners(active),
       access: active => bridge.threadAccess(active), threads: (active, owner) => bridge.ownerThreads(active, owner),

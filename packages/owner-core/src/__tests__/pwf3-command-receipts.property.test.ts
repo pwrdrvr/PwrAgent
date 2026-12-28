@@ -5,8 +5,17 @@ import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf
 import type { Dispatch, Lookup, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import type { DurableRequestReceipt } from "../durable-turn-request-storage";
 import {
-  CommandReceipts, commandHash, type CommandProgress, type CommandReceiptStore, type CommandWork, type ReplyDrift, type StoredCommand,
+  CommandError, CommandReceipts, commandHash, type CommandProgress, type CommandReceiptStore, type CommandWork, type ReplyDrift, type StoredCommand,
 } from "../pwf3-command-receipts";
+
+it("identifies a failed PWF3 read even after IPC drops the numeric field", () => {
+  for (const code of [E.ERR_CONFLICT, E.ERR_CURSOR_EXPIRED, E.ERR_DEADLINE_EXCEEDED, E.ERR_OVERLOADED_BUSY]) {
+    const error = new CommandError(code);
+    expect(error.code).toBe(code);
+    expect(error.message).toBe(`PWF3 request failed (${code})`);
+    expect(new CommandError(code, "Owner changed").message).toBe("Owner changed");
+  }
+});
 
 const caller = { authenticatedOrigin: "phone", callerNamespace: "phone:device-key", grants: 7n };
 const target = { backend: "codex", threadId: "t" };
@@ -485,4 +494,26 @@ it("never fails, repeats or misreports a creation while retries and restarts rac
   await fc.assert(fc.asyncProperty(fc.scheduler(), fc.constantFrom(...Object.keys(replies) as (keyof typeof replies)[]), fc.boolean(),
     fc.array(fc.constantFrom<LaunchStep>("dispatch", "lookup", "restart", "step"), { maxLength: 12, size: "max" }), replayLaunch),
   { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
+
+it("publishes a start queue identity only after the owner confirms enqueue, including crash recovery", async () => {
+  const f = fixture("accepted");
+  const request: Dispatch = { ...await command(), tag: "turn.start", typedInput: { input: "join", joinRunning: true, queuePolicy: "queue" } };
+  request.payloadHash = await commandHash(request, encode);
+  const key = { ...lookup, tag: "turn.start" as const };
+  const enqueue = vi.fn(async (_work: CommandWork) => ({ state: "accepted" } as const));
+  await expect(f.engine.dispatch(caller, request, enqueue)).rejects.toThrow("crash after commit");
+  expect(enqueue).not.toHaveBeenCalled();
+  const reopened = f.restart();
+  const saved = [...f.rows.values()][0]!;
+  expect(f.events[0]?.queueEntryId).toBeUndefined();
+  // A previous binary wrote its internal work ID on initial acceptance.
+  saved.receipt.queueEntryId = saved.workId;
+  const admission = reopened.lookup(caller, key);
+  expect(admission.state).toBe("accepted");
+  expect(admission.queueEntryId).toBeUndefined();
+  const queued = await reopened.dispatch(caller, request, enqueue);
+  expect(enqueue).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ workId: saved.workId }), request);
+  expect(queued).toMatchObject({ state: "accepted", queueEntryId: saved.workId });
+  expect(reopened.lookup(caller, key).queueEntryId).toBe(saved.workId);
 });

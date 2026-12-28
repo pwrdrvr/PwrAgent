@@ -111,7 +111,10 @@ export type FederationPtyOpenRequest = {
   resumeSessionId?: string;
 };
 
+type TerminalThread = Pick<FederationPtyOpenRequest, "threadId" | "backend">;
+
 export type FederationPtyOpenResponse = {
+  thread?: TerminalThread;
   sessionId: string;
   cwd: string;
   shell: string;
@@ -216,7 +219,7 @@ export type FederationPtyAuditEntry = {
 };
 
 type FederationPtyServiceOptions = {
-  historyStore?: TerminalHistoryStore;
+  historyStore?: Pick<TerminalHistoryStore, "load" | "save" | "remove">;
   allowOpen?: () => boolean;
   /** Spawns the shell. The desktop runtime passes the shared
    *  integrated-terminal spawn core; harnesses inject their own. */
@@ -255,10 +258,13 @@ export type RawOutput = {
   drained?(): Promise<void> | undefined;
   /** The stream ended, so its viewer may be gone. */
   closed?(): boolean;
+  /** A verified client can recover this screen only for the lifetime of this owner. */
+  transient?: boolean;
 };
 
 type FederationPtySession = {
   rawOutput?: RawOutput;
+  volatileThread?: TerminalThread;
   /** Output waiting behind a recovery snapshot that is still being read. */
   heldOutput?: FederationPtyOutputParams[];
   /** Settles once that snapshot and the held output are sent. */
@@ -329,7 +335,7 @@ export class FederationPtyService {
   private disposePromise: Promise<void> | undefined;
   /** Viewer removal does not release ownership of a still-exiting PTY. */
   private readonly closing = new Set<Promise<void>>();
-  private readonly archived = new Map<string, TerminalHistoryRecord>();
+  private readonly archived = new Map<string, TerminalHistoryRecord & { volatileThread?: TerminalThread }>();
   private readonly ready: Promise<void>;
   /** In-flight checkpoints by session id. A snapshot waits only for its own
    *  session's, so one peer's large saves never delay another's reattach. */
@@ -428,7 +434,8 @@ export class FederationPtyService {
     await Promise.all([...this.checkpoints.get(request.sessionId) ?? []]);
     if (this.options.allowOpen?.() === false) throw new Error("Remote shells are disabled.");
     const record = this.archived.get(request.sessionId);
-    if (record?.peerId === peerId) return { ...record.summary, snapshot: record.snapshot };
+    if (record?.peerId === peerId) return { ...record.summary, snapshot: record.snapshot,
+      ...(record.volatileThread && { thread: record.volatileThread }) };
     const session = this.requireSession(peerId, request.sessionId);
     if (session.reapReason === "close") throw new Error("Remote terminal session not found for this peer.");
     if (rawOutput && !session.ended) {
@@ -448,6 +455,7 @@ export class FederationPtyService {
     const snapshot = await session.replay.snapshot();
     if (returned) this.settleExit(session);
     return { sessionId: session.sessionId, cwd: session.cwd, shell: session.shell,
+      ...(session.volatileThread && { thread: session.volatileThread }),
       foregroundCommand: session.foregroundCommand, status: this.liveStatus(session, rawOutput), snapshot };
   }
 
@@ -458,7 +466,7 @@ export class FederationPtyService {
     const record = this.archived.get(request.sessionId);
     if (record?.peerId === peerId) {
       record.summary.name = name;
-      void this.options.historyStore?.save(record).catch(() => undefined);
+      if (!record.volatileThread) void this.options.historyStore?.save(record).catch(() => undefined);
       return;
     }
     const session = this.requireSession(peerId, request.sessionId);
@@ -489,10 +497,11 @@ export class FederationPtyService {
       const record: TerminalHistoryRecord = { version: 1, peerId: session.peerId,
         summary: { ...this.summary(session), status, exitCode }, snapshot: { ...snapshot, pendingEscape: undefined }, savedAt: this.now() };
       if (!this.sessionsById.has(session.sessionId)) {
-        this.archived.set(session.sessionId, record);
+        const { volatileThread } = session;
+        this.archived.set(session.sessionId, volatileThread ? { ...record, volatileThread } : record);
         while (this.archived.size > 64) this.archived.delete(this.archived.keys().next().value!);
       }
-      await this.options.historyStore?.save(record);
+      if (!session.volatileThread) await this.options.historyStore?.save(record);
     }).catch((error) => this.options.log?.warn("terminal history save failed", { error: String(error) }));
     const pending = this.checkpoints.get(session.sessionId) ?? new Set<Promise<void>>();
     pending.add(saving);
@@ -593,6 +602,7 @@ export class FederationPtyService {
     const sessionId = resumed?.summary.sessionId ?? randomUUID();
     const session: FederationPtySession = {
       rawOutput,
+      ...(rawOutput?.transient && { volatileThread: { backend: request.backend, threadId } }),
       sessionId,
       peerId,
       backend: request.backend,
@@ -726,7 +736,7 @@ export class FederationPtyService {
     if (record?.peerId === peerId) {
       if (!request.retainHistory) {
         this.archived.delete(request.sessionId);
-        void this.options.historyStore?.remove(request.sessionId).catch(() => undefined);
+        if (!record.volatileThread) void this.options.historyStore?.remove(request.sessionId).catch(() => undefined);
       }
       if (!this.sessionsById.has(request.sessionId)) return;
     }
@@ -741,6 +751,14 @@ export class FederationPtyService {
       if (session.peerId === peerId) count += 1;
     }
     return count;
+  }
+
+  /** A viewer-only client has no notification route. Keep its muted sink
+   * until reattachment so late output cannot enter the legacy transport. */
+  suspendRawOutput(peerId: string, sessionId: string, output: RawOutput): void {
+    const session = this.sessionsById.get(sessionId);
+    if (session?.peerId !== peerId || session.rawOutput !== output) return;
+    this.scheduleReap(session, "disconnect");
   }
 
   detachRawOutput(peerId: string, sessionId: string, output: RawOutput): void {
@@ -1072,6 +1090,19 @@ export class FederationPtyService {
     for (const frame of held) this.options.sendNotification(session.peerId, FEDERATION_PTY_OUTPUT_METHOD, frame);
   }
 
+  private releaseListeners(session: FederationPtySession): void {
+    for (const disposable of session.disposables.splice(0)) {
+      try {
+        disposable.dispose();
+      } catch (error) {
+        this.options.log?.warn("remote pty listener dispose failed", {
+          error: error instanceof Error ? error.message : String(error),
+          sessionId: session.sessionId,
+        });
+      }
+    }
+  }
+
   private handleExit(
     session: FederationPtySession,
     exitCode: number | undefined,
@@ -1079,6 +1110,8 @@ export class FederationPtyService {
   ): void {
     if (this.sessionsById.get(session.sessionId) !== session || session.ended) return;
     session.ended = (hold) => this.finishExit(session, exitCode, signal, hold);
+    // Reconnect grace can retain an exited screen, never its process listeners.
+    this.releaseListeners(session);
     // A paced resize must not reach a PTY that is gone.
     session.resizes.dispose();
     this.settleExit(session);
@@ -1126,7 +1159,7 @@ export class FederationPtyService {
     if (!sent && hold && !session.reapReason) return this.scheduleReap(session, "disconnect");
     if (session.reapReason === "close") {
       this.archived.delete(session.sessionId);
-      void this.options.historyStore?.remove(session.sessionId).catch(() => undefined);
+      if (!session.volatileThread) void this.options.historyStore?.remove(session.sessionId).catch(() => undefined);
     } else {
       this.checkpoint(session, "exited", exitCode);
     }
@@ -1148,7 +1181,7 @@ export class FederationPtyService {
       signal: null,
     } satisfies FederationPtyExitParams);
     if (reason !== "close") this.checkpoint(session);
-    else void this.options.historyStore?.remove(session.sessionId).catch(() => undefined);
+    else if (!session.volatileThread) void this.options.historyStore?.remove(session.sessionId).catch(() => undefined);
     // Drop the session first so the kill's own exit event can't re-notify.
     const replayDisposed = this.deleteSession(session, reason);
     void this.terminatePty(session.pty, replayDisposed).catch((error) => {
@@ -1170,7 +1203,7 @@ export class FederationPtyService {
       sessionId: session.sessionId, exitCode: null, signal: null,
     } satisfies FederationPtyExitParams);
     const replayDisposed = this.deleteSession(session, "worktree_archive");
-    void this.options.historyStore?.remove(session.sessionId).catch(() => undefined);
+    if (!session.volatileThread) void this.options.historyStore?.remove(session.sessionId).catch(() => undefined);
     await this.terminatePty(session.pty, replayDisposed);
   }
 
@@ -1218,16 +1251,7 @@ export class FederationPtyService {
       clearTimeout(session.foregroundSettleTimer);
       session.foregroundSettleTimer = undefined;
     }
-    for (const disposable of session.disposables.splice(0)) {
-      try {
-        disposable.dispose();
-      } catch (error) {
-        this.options.log?.warn("remote pty listener dispose failed", {
-          error: error instanceof Error ? error.message : String(error),
-          sessionId: session.sessionId,
-        });
-      }
-    }
+    this.releaseListeners(session);
     this.sessionsById.delete(session.sessionId);
     this.options.log?.info("remote pty closed", {
       peerId: session.peerId,

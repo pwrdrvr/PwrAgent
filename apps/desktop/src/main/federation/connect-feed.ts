@@ -1,11 +1,40 @@
 import { liveAuthor } from "./connect-activity";
 import type { HistoryPosition } from "./connect-history";
-import type { LivePiece } from "./connect-live";
+import type { LivePiece, LiveSink } from "./connect-live";
 import { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
 import { ReplayLog } from "@pwragent/federation/pwf3-transport/replay-log";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import type { SubscriptionPolicy } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
 import { Pwf3CollectionId } from "@pwragent/shared/contracts/pwf3";
+
+/** Index by provider and thread. A delta visits only the phones that asked
+ * for that transcript, independent of the number of other open links. */
+export class ConnectReaders implements LiveSink {
+  private readonly readers = new Map<string, Set<ConnectFeed>>();
+
+  join(key: string, feed: ConnectFeed) {
+    const readers = this.readers.get(key) ?? new Set<ConnectFeed>();
+    readers.add(feed);
+    this.readers.set(key, readers);
+    return () => {
+      if (readers.delete(feed) && !readers.size) this.readers.delete(key);
+    };
+  }
+
+  interested(key: string) { return this.readers.has(key); }
+
+  deliver(key: string, piece: LivePiece) {
+    this.readers.get(key)?.forEach(feed => feed.push(piece));
+  }
+
+  stepped(key: string) {
+    this.readers.get(key)?.forEach(feed => feed.stepped());
+  }
+
+  invalidate(changed?: ReadonlySet<string>) {
+    for (const key of changed ?? this.readers.keys()) this.readers.get(key)?.forEach(feed => feed.log.rotate());
+  }
+}
 
 // The navigation index reports changed keys, not replayable provider edits.
 // Rotate the projection when it changes. SUB_RESET forces a bounded reread
@@ -82,12 +111,75 @@ export class ConnectFeed {
 
   stepsPage(key: string, id: string) { return key === this.thread ? this.steps.get(id) : undefined; }
 
+  // Capture pushes from the authorized head read through SUB_OPEN. An old
+  // SUB_CLOSE may race a refresh for the very same thread. The refresh owns
+  // a separate pending claim, so it cannot lose the bytes after its cut.
+  private pending?: { signal?: AbortSignal; release(): void };
+  private leave?: () => void;
+  private readonly followers = new Set<AbortSignal>();
+
+  private reserve(key: string, signal?: AbortSignal) {
+    if (!this.readers) return;
+    this.pending?.release();
+    this.leave ??= this.readers.join(key, this);
+    const expire = () => {
+      if (this.pending?.release !== release) return;
+      release();
+      this.idle();
+    };
+    const timer = setTimeout(expire, 30000).unref();
+    const release = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", expire);
+      this.pending = undefined;
+    };
+    this.pending = { signal, release };
+    signal?.addEventListener("abort", expire, { once: true });
+  }
+
+  holds(signal: AbortSignal) {
+    return this.pending?.signal === signal && !signal.aborted;
+  }
+
+  abandon(signal: AbortSignal) {
+    if (this.pending?.signal !== signal) return;
+    this.pending.release();
+    this.idle();
+  }
+
+  private idle() {
+    if (this.followers.size || this.pending || !this.leave) return;
+    this.leave();
+    this.leave = undefined;
+    this.live = false;
+    this.thinking = this.missing = undefined;
+    // An expired claim no longer has continuous coverage. A late opener
+    // must take a new snapshot. Drop any retained live text at once.
+    this.log.rotate();
+  }
+
+  private source() {
+    const { log } = this;
+    const follow: typeof log.follow = (after, signal, ...callbacks) => {
+      if (this.leave && !signal.aborted && after.epoch === log.current.epoch) {
+        this.pending?.release();
+        this.followers.add(signal);
+        signal.addEventListener("abort", () => {
+          this.followers.delete(signal);
+          this.idle();
+        }, { once: true });
+      }
+      log.follow(after, signal, ...callbacks);
+    };
+    return { get current() { return log.current; }, follow };
+  }
+
   // A direct phone owns its session. A routed phone shares a gateway link,
   // so its feed is bound to the caller that link attested instead.
   constructor(private readonly session: Session, private readonly routed?: {
     caller: string;
     authorize: SubscriptionPolicy["authorize"];
-  }) {
+  }, private readonly readers?: ConnectReaders) {
     this.server = new NativeSubscriptionServer({
       localId: session.localId,
       authorize: routed?.authorize ?? ((link, path) => link === session && link.peer && path.length === 1 && path[0] === link.peer
@@ -96,8 +188,13 @@ export class ConnectFeed {
   }
 
   close(reason?: Parameters<NonNullable<typeof this.remove>>[0]) {
+    this.pending?.release();
+    this.leave?.();
+    this.leave = undefined;
     this.remove?.(reason);
     this.remove = undefined;
+    this.thread = undefined;
+    this.log.rotate();
     this.head = undefined;
     this.earlier = undefined;
     this.forget();
@@ -110,23 +207,21 @@ export class ConnectFeed {
     this.steps.clear();
   }
 
-  select(thread?: { threadId: string; backend: string }) {
+  select(thread?: { threadId: string; backend: string }, head = true, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const key = thread && JSON.stringify([thread.backend, thread.threadId]);
     if (!this.remove || key !== this.thread) {
-      this.remove?.();
+      this.close();
       this.thread = key;
-      this.head = undefined;
-      this.earlier = undefined;
-      this.forget();
-      this.log.rotate();
       this.remove = this.server.register(this.routed?.caller ?? this.session.peer!, {
         owner: this.session.localId, topic: thread ? "thread" : "collection",
         scope: thread ?? {
           collectionId: Pwf3CollectionId.THREAD_LIST, pageLimit: 50,
           scope: { kind: "lens", projection: "summary", selector: { lensId: "inventory" } },
         },
-      }, this.log);
+      }, thread && this.readers ? this.source() : this.log);
     }
+    if (key && head) this.reserve(key, signal);
     return this.log.current;
   }
 }

@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { drainSchedulerUntil, dstRunCount } from "../apps/desktop/src/main/__tests__/helpers/dst-kit";
 import { DraftImages } from "../apps/ios/images";
+import { draftFiles } from "../apps/ios/draft-files";
 
 // The codec is a stand-in: byte 0 says which picture it is, and 0 is damaged.
 // Nothing leaves the scheduler: a real Blob and a real digest use other threads.
@@ -198,4 +199,101 @@ it("puts saved images before those added since, once each, and does not save", (
 
 it("keeps every image a person pasted until they remove or send it", async () => {
   await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 2, maxLength: 16, size: "max" }), fc.scheduler(), replay), { numRuns: dstRunCount(5) });
+});
+
+it("keeps a restored picture, a picked file and a new picture in order even when the read finishes last", async () => {
+  decoding = async work => work();
+  urls = new Set();
+  const cold = Promise.withResolvers();
+  const files = new Map();
+  const draft = new DraftImages({ read: () => cold.promise, write: async (id, data) => files.set(id, data), save() {} });
+  const stored = { id: "cold", type: "image/png", size: 2, digest: "AQI=" };
+  draft.reopen([stored, stored]);
+  const read = draft.load();
+  const added = Object.assign(picture(new Uint8Array([3, 4]), "text/plain"), { name: "post.txt" });
+  draft.addFiles([added, picture(new Uint8Array([5, 6]), "image/png")]);
+  await new Promise(resolve => setImmediate(resolve));
+  expect(files.size).toBe(2);
+  expect(draft.waiting).toBe(true);
+  cold.resolve(new Uint8Array([1, 2]));
+  await read;
+  expect(draft.stored.map(entry => entry.name ?? entry.type)).toEqual(["image/png", "post.txt", "image/png"]);
+  expect(draft.list.map(({ bytes: data }) => [...data])).toEqual([[1, 2], [3, 4], [5, 6]]);
+  expect(draft.stored.map(entry => entry.digest)).toEqual(["AQI=", "AwQ=", "BQY="]);
+  expect(draft.list[1].url).toBeUndefined();
+  expect(draft.waiting).toBe(false);
+  draft.clear();
+  expect(urls.size).toBe(0);
+});
+
+it("refuses an empty or oversized file before reading or saving it", async () => {
+  const write = vi.fn(), arrayBuffer = vi.fn();
+  const draft = new DraftImages({ write, save() {} });
+  for (const size of [0, 5 * 1024 * 1024 + 1]) {
+    draft.addFiles([{ type: "text/plain", name: "out.txt", size, arrayBuffer }]);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(draft.count).toBe(0);
+    expect(draft.problem).toBeTruthy();
+  }
+  expect(arrayBuffer).not.toHaveBeenCalled();
+  expect(write).not.toHaveBeenCalled();
+});
+
+it("retains a mixed cold draft across a lost commit and a different owner with the same thread ID", async () => {
+  urls = new Set();
+  decoding = async work => work();
+  const draft = new DraftImages({ read: async () => new Uint8Array([1]), write: async () => {}, save() {} });
+  const host = { id: "gateway", device: "paired" };
+  const thread = { remote: "A", backend: "codex", id: "same" };
+  const scope = draftFiles(draft, host, thread);
+  draft.reopen([{ id: "old", type: "image/png", size: 1, digest: "AQ==" }]);
+  draft.addFiles([Object.assign(picture(new Uint8Array([2]), "text/plain"), { name: "post.txt" }),
+    picture(new Uint8Array([3]), "image/png")]);
+  await draft.load();
+  await new Promise(resolve => setImmediate(resolve));
+  const ids = draft.ids;
+  const waiting = new Map();
+  const transfers = [], committed = [];
+  const prove = Promise.withResolvers();
+  const session = { attachments: owner => ({
+    async upload(target, input, options) {
+      const id = input.bytes[0];
+      if (options.previous) {
+        expect(options.previous.ref.owner).toBe(owner);
+        expect(options.previous.ref.transferId).toBe(String(id));
+        if (id === 1) await prove.promise;
+        if (id === 3) prove.resolve();
+        return options.previous;
+      }
+      transfers.push([owner, id]);
+      const asset = { target, ref: { owner, purpose: "turnInput", transferId: String(id) } };
+      options.pending(asset);
+      const result = Promise.withResolvers();
+      waiting.set(id, result);
+      await result.promise;
+      committed.push(id);
+      if (id === 1) throw Error("commit answer lost");
+      return asset;
+    },
+  }) };
+  const signal = new AbortController().signal;
+  const attempt = scope.stage(session, signal, () => true);
+  const lost = expect(attempt).rejects.toThrow("commit answer lost");
+  expect(transfers).toEqual([["A", 1], ["A", 2]]);
+  for (const n of [2, 3, 1]) {
+    waiting.get(n).resolve();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  await lost;
+  expect(committed).toEqual([2, 3, 1]);
+  expect(draft.ids).toEqual(ids);
+  expect(draft.list.map(item => item.bytes[0])).toEqual([1, 2, 3]);
+  const other = draftFiles(draft, host, { ...thread, remote: "B" });
+  await expect(other.stage(session, signal, () => true)).rejects.toThrow("destination changed");
+  const retry = draftFiles(draft, host, thread);
+  const result = await retry.stage(session, signal, () => true);
+  expect(result.map(item => item.ref.transferId)).toEqual(["1", "2", "3"]);
+  expect(transfers).toEqual([["A", 1], ["A", 2], ["A", 3]]);
+  expect(draft.ids).toEqual(ids);
+  draft.clear();
 });

@@ -13,6 +13,7 @@ import {
 } from "@pwragent/shared/contracts/thread-todos";
 import { acpImageInputUnviewable } from "../acp/acp-image-input";
 import type { getDesktopBackendRegistry } from "../app-server/backend-registry";
+import { startOwnedThread } from "../app-server/pwf3-domain-dispatch";
 import { listBackgroundCodexEnvironmentOptions, listCodexEnvironmentOptions } from "../app-server/codex-environment-config";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { ownOperatorRequests } from "../app-server/thread-dependency-operator-requests";
@@ -28,6 +29,7 @@ import {
   type ConnectProjectEnvironments,
 } from "./connect-launch";
 import { ConnectLive } from "./connect-live";
+import { ownerHistory } from "../app-server/owner-capabilities";
 import type { ConnectThreadOwner } from "./connect-threads";
 import { normalizeFederationImage } from "./federation-image-normalization";
 import { materializeTranscriptImagesForPeer } from "./federation-owner-thread-reads";
@@ -61,7 +63,9 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
   };
   const pictureThread = ({ backend, threadId }: PictureThread) => ({ backend: backend as AppServerBackendKind, threadId });
   return {
-    live: new ConnectLive(listener => registry.onEvent(listener)),
+    live: new ConnectLive(listener => registry.onEvent(listener), Date.now,
+      thread => registry.getActiveTurnForThread?.(thread)?.turnId),
+    windows: ownerHistory(registry).windows,
     canonicalReview: async (pr, signal) => {
       // The overlay owns membership. Consult the status registry without
       // triggering checkout discovery or any additional forge work.
@@ -88,7 +92,12 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
     replies: {
       ownerId: () => runtime.localFederationInstanceId(),
       get: (scope, lookup) => runtime.getDurableTurnRequest(scope, lookup),
-      submit: (scope, request, digest) => runtime.submitDurableTurnRequest(scope, request, undefined, digest),
+      submit: (scope, request, digest, current) => runtime.submitDurableTurnRequest(scope, request, undefined, digest, current),
+    },
+    stageFile: async (data, name, mimeType) => {
+      const staged = await stageTurnInputAttachment({ type: "localFile", data, name, mimeType });
+      if (staged.type !== "localFile") throw new Error("Expected a file");
+      return staged;
     },
     images: {
       // The composer's rule: a model or agent has to say it cannot see images.
@@ -180,7 +189,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       }
       const worktree = choice?.workMode === "worktree";
       return async () => {
-        const created = await registry.startThread({
+        const created = await startOwnedThread(registry, {
           backend,
           cwd,
           directoryKey: projectKey,
@@ -211,21 +220,15 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
             },
           } : {}),
           executionMode: choice?.executionMode ?? "default",
-          // Only a person who chose Full Access gets it.
-          rejectExecutionModePromotion: true,
-        });
-        if (choice) {
-          await registry.rememberPhoneLaunchSettings(created.backend, {
+        }, {
+          title, optionalTitle: true,
+          created: choice ? thread => registry.rememberPhoneLaunchSettings(thread.backend, {
             executionMode: choice.executionMode ?? "default",
             model, reasoningEffort: choice.reasoningEffort, serviceTier: choice.serviceTier, fastMode: choice.fastMode,
             workMode: choice.workMode,
           }, projectKey && cwd && choice.environment !== undefined
-            ? { key: projectKey, label: projectLabel ?? projectKey, path: cwd, environmentId: environment?.id } : undefined);
-        }
-        if (title) {
-          await registry.renameThread({ backend: created.backend, threadId: created.threadId, name: title })
-            .catch(() => {});
-        }
+            ? { key: projectKey, label: projectLabel ?? projectKey, path: cwd, environmentId: environment?.id } : undefined) : undefined,
+        });
         return {
           backend: created.backend, threadId: created.threadId, executionMode: created.executionMode,
           ...(created.codexEnvironmentStartupFailure ? { setupFailure: created.codexEnvironmentStartupFailure } : {}),

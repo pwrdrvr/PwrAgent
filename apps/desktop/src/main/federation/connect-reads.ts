@@ -1,22 +1,27 @@
 import { createHash } from "node:crypto";
-import { Pwf3CollectionId as Id, Pwf3FrameType, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId as Id, Pwf3ConnectVersion, Pwf3FrameType, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
+import { phoneRouteVersion } from "@pwragent/shared/contracts/pwf3-phone";
 import { inventoryScope, project, threadRow, withInbox } from "./connect-inventory";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import { encodeWireError } from "@pwragent/federation/pwf3/codec";
 import { CollectionRpc } from "@pwragent/federation/pwf3-navigation/rpc";
-import { actionRefusal, ConnectActions, deniedSources, isConnectAction, type ConnectActionsPort } from "./connect-actions";
+import { ConnectActions, deniedSources, type ConnectActionsPort } from "./connect-actions";
+import { viewerCommand } from "./viewer-command";
 import { ConnectDashboard, type DashboardGateway } from "./connect-dashboard";
 import { DashboardStreams } from "./connect-dashboard-streams";
-import { ConnectFeed } from "./connect-feed";
+import { ConnectFeed, ConnectReaders } from "./connect-feed";
+import { readPhoneWindow } from "./connect-window";
 import { ConnectImages, ImageRefusal } from "./connect-images";
 import { ConnectInbox, InboxRefusal } from "./connect-inbox";
 import { ConnectPictures } from "./connect-pictures";
 import { ConnectLinks, type ConnectLinksPort } from "./connect-links";
+import { viewerService, type ConnectOperations } from "./connect-operations";
 import { ConnectRelay } from "./connect-relay";
 import { ConnectVoice, type ConnectVoicePort } from "./connect-voice";
 import { phoneReach } from "./connect-voice-reach";
-import { imageDestination, readConnectHistory, readConnectPicture, refusalCode, replyConnect, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
+import { imageDestination, readConnectHistory, readConnectPicture, refusalCode, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
 import { body, record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import { connectCallVersion, isResourceMethod } from "@pwragent/shared/contracts/pwf3-registry";
 import { connectInboxVersion } from "@pwragent/federation/pwf3-transport/connect-route";
 import { fields, type Options, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
@@ -25,7 +30,9 @@ import { createCollectionService, MAX_PWF3_PROJECTION_BYTES, projectCollection }
 interface Owner extends ConnectThreadOwner, ConnectActionsPort {
   ownerName?(): string;
   gateway?: DashboardGateway;
+  operations?(): ConnectOperations | undefined;
   links?: ConnectLinksPort;
+  resources?(): import("./pwf3-resource-rpc").ResourceRpc | undefined;
   voice?: ConnectVoicePort;
 }
 
@@ -34,6 +41,7 @@ export class ConnectReads {
   private readonly collections = createCollectionService();
   private readonly rpc = new CollectionRpc(() => { throw new Error("Owner cannot initiate viewer requests"); });
   private readonly feeds = new Map<Session, ConnectFeed>();
+  private readonly readers = new ConnectReaders();
   private readonly actions: ConnectActions;
   private sequence = 1n;
   private busy = 0;
@@ -47,22 +55,18 @@ export class ConnectReads {
   private readonly stopLive?: () => void;
   private readonly voice?: ConnectVoice;
 
+  get historyWindow() { return !!this.owner.windows; }
+  get services() { return !!this.owner.resources?.(); }
+
   constructor(private readonly owner: Owner) {
     const { gateway } = owner;
     this.actions = new ConnectActions(owner, (backend, threadId) =>
       this.invalidate(backend && threadId ? new Set([JSON.stringify([backend, threadId])]) : undefined));
     if (gateway?.threads) this.relay = new ConnectRelay({
-      local: () => gateway.local(), threads: (phone, target) => gateway.threads!(phone, target),
+      local: () => gateway.local(), threads: (phone, target) => gateway.threads!(phone, target), resources: () => owner.resources?.(),
+      operations: () => owner.operations?.(),
     });
-    this.stopLive = owner.live?.follow({
-      interested: thread => [...this.feeds.values()].some(feed => feed.thread === thread),
-      deliver: (thread, piece) => {
-        for (const feed of this.feeds.values()) if (feed.thread === thread) feed.push(piece);
-      },
-      stepped: thread => {
-        for (const feed of this.feeds.values()) if (feed.thread === thread) feed.stepped();
-      },
-    });
+    this.stopLive = owner.live?.follow(this.readers);
     if (owner.images) this.images = new ConnectImages(owner.images);
     if (owner.pictures) this.pictures = new ConnectPictures(owner.pictures);
     if (owner.inbox && owner.todos) this.inbox = new ConnectInbox(owner.inbox, owner.todos, signal => this.inventory(signal));
@@ -71,6 +75,11 @@ export class ConnectReads {
     if (owner.voice && gateway && inbox && relay) {
       this.voice = new ConnectVoice(owner.voice, session => phoneReach({
         session, gateway, inbox, relay, actions: this.actions, caller: this.caller, name: () => owner.ownerName?.() ?? "This computer",
+        localCommand: async (phone, method, params, signal, budget) => {
+          const operations = this.owner.operations?.();
+          if (!operations) throw new Error("Owner unavailable");
+          return operations.request(phone, this.caller(phone), method, params, undefined, signal, budget, imageDestination(this.owner, signal));
+        },
       }));
     }
     if (owner.gateway) this.aggregate = new DashboardStreams(new ConnectDashboard(owner.gateway, async (session, cursor, signal, knownRev) => {
@@ -92,10 +101,12 @@ export class ConnectReads {
   }
 
   private readonly caller = (session: Session): ConnectCaller => ({
-    owner: session.localId, receipts: `phone:${session.peer}`,
+    owner: session.localId, origin: session.peer, receipts: `phone:${session.peer}`,
     allows(mask) {
       session.refresh();
-      return !!session.peer && (session.scopes & mask) === mask;
+      // Closing a session retires the authority of delayed callbacks too.
+      // Its last negotiated mask remains available for diagnostics.
+      return !session.signal.aborted && !!session.peer && (session.scopes & mask) === mask;
     },
   });
 
@@ -141,12 +152,15 @@ export class ConnectReads {
     this.aggregate?.dispose();
     this.links?.dispose();
     this.stopLive?.();
+    for (const feed of this.feeds.values()) feed.close();
+    this.feeds.clear();
     this.voice?.dispose();
     this.images?.dispose();
     this.pictures?.dispose();
   }
 
   closed = (session: Session) => {
+    this.feeds.get(session)?.close();
     this.feeds.delete(session);
     this.relay?.closed(session);
     this.aggregate?.closed(session);
@@ -158,10 +172,20 @@ export class ConnectReads {
       if (!signal.aborted) session.send({ lane: 2, flags: 0, streamId, frameType: 3,
         payload: encodeWireError({ code, retryable: wireRetryable[code], ...(message ? { message } : {}) }) });
     };
+    if (frame.lane === 4) {
+      const operations = this.owner.operations?.();
+      if (!operations) return session.close();
+      return operations.bytes(session, frame);
+    }
+    if (frame.lane === 5) {
+      const resources = this.owner.resources?.();
+      if (!resources) return session.close();
+      return resources.phoneBytes(session, frame, signal);
+    }
     const envelope = body(frame.payload);
     let feed = this.feeds.get(session);
     if (!feed) {
-      feed = new ConnectFeed(session);
+      feed = new ConnectFeed(session, undefined, this.readers);
       this.feeds.set(session, feed);
     }
     if (frame.lane === 3) {
@@ -171,6 +195,13 @@ export class ConnectReads {
       }
       if (envelope.has(5) && this.relay && frame.frameType === Pwf3FrameType.EventStream.SUB_OPEN) {
         return this.relay.open(frame, signal, session);
+      }
+      if (!envelope.has(5) && (envelope.get(2) === "terminal" || envelope.get(2) === "git") && frame.frameType === Pwf3FrameType.EventStream.SUB_OPEN) {
+        const operations = this.owner.operations?.();
+        if (operations) {
+          await operations.subscribe(frame, signal, session, this.caller(session).receipts);
+          return;
+        }
       }
       if (envelope.has(5) || !await feed.server.handle(frame, signal, session)) session.close();
       return;
@@ -182,14 +213,40 @@ export class ConnectReads {
     // A page keeps one call waiting. It must not use up a slot for reads.
     if (method === "connect.link" && this.links) return this.links.handle(frame, signal, session);
     if (method === "connect.voice" && this.voice) return this.voice.handle(frame, signal, session);
-    if (method !== "collection.read" && method !== "thread.history"
+    const service = viewerService(method, envelope.get(3));
+    if (!service && method !== "collection.read" && method !== "thread.history" && method !== "thread.window"
       && method !== "command.dispatch" && method !== "command.receipt"
       && !(method === "connect.image" && (this.images || this.pictures))
-      && !(method === "connect.inbox" && this.inbox)) return refuse(E.ERR_SCOPE_DENIED);
+      && !isResourceMethod(method) && !(method === "connect.inbox" && this.inbox)) return refuse(E.ERR_SCOPE_DENIED);
     if (this.busy >= 8) return refuse(E.ERR_OVERLOADED_BUSY);
     this.busy++;
     try {
       const caller = this.caller(session);
+      if (service && typeof method === "string") {
+        const operations = this.owner.operations?.();
+        if (!operations) return refuse(E.ERR_PROFILE_UNSUPPORTED);
+        const result = await operations.request(session, caller, method, envelope.get(3)!, undefined, signal,
+          Number(envelope.get(2)), imageDestination(this.owner, signal));
+        if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(result) });
+        return;
+      }
+      if (isResourceMethod(method)) {
+        // The same restricted subset as a delegated call, even for a
+        // gateway-local owner. A desktop resource type is not phone access.
+        if (!connectCallVersion(method, envelope.get(3)!)) return refuse(E.ERR_SCOPE_DENIED);
+        const resources = this.owner.resources?.();
+        if (!resources) return refuse(E.ERR_PROFILE_UNSUPPORTED);
+        const reply = await resources.phoneRequest(session, caller, method, envelope.get(3)!, undefined,
+          signal, imageDestination(this.owner, signal));
+        if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(reply) });
+        return;
+      }
+      if (method === "thread.window") {
+        if (!session.authenticatedConnectIngress) return refuse(E.ERR_SCOPE_DENIED);
+        return await readPhoneWindow(this.owner, envelope.get(3)!, feed, caller, session, signal, page => {
+          session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(page) });
+        });
+      }
       if (await this.rpc.handle(session, frame, signal, async (request, abort, page) => {
         const scope = request.scope_params;
 
@@ -254,38 +311,30 @@ export class ConnectReads {
         return;
       }
       if (method === "connect.inbox") {
-        // A phone paired here answers for its operator, as the desktop does.
+        // Select the compatibility adapter at the authenticated ingress.
+        // A current route must not let the sender opt out of durable receipts.
+        if (record(envelope.get(3)).get(1) === "decide"
+          && phoneRouteVersion(session.features, session.profiles) >= Pwf3ConnectVersion.viewer) {
+          return refuse(E.ERR_PROFILE_UNSUPPORTED);
+        }
         const reply = await this.inbox!.call(envelope.get(3)!, { ...caller, decides: () => true }, signal);
         if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(reply) });
         return;
       }
       const args = record(envelope.get(3));
-      const dispatch = method === "command.dispatch";
-      const reply = method !== "thread.history";
-      if (reply) {
-        const tag = args.get(1);
-        if (isConnectAction(tag)) {
-          if ((session.profiles?.get(1) ?? 0) < 5 || (tag !== "thread.create" && (session.profiles?.get(3) ?? 0) < 1)) {
-            return refuse(E.ERR_SCOPE_DENIED);
-          }
-          try {
-            const receipt = await this.actions.command(tag, dispatch, args, caller);
-            if (!caller.allows(15n)) return refuse(E.ERR_INTERNAL);
-            if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(receipt) });
-          } catch (error) {
-            const { code, message } = actionRefusal(error);
-            refuse(code, message);
-          }
-          return;
-        }
-        const snapshot = await replyConnect(this.owner, dispatch ? "command.dispatch" : "command.receipt", args, caller, signal, this.images);
-        session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(snapshot) });
+      if (method === "command.dispatch" || method === "command.receipt") {
+        const answer = await viewerCommand({ ingress: "paired", threads: this.owner, actions: this.actions,
+          images: this.images, resources: this.owner.resources?.() },
+          caller, session, signal, method, args);
+        if (answer.refused) return refuse(answer.refused.code, answer.refused.message);
+        if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(answer.receipt) });
         return;
       }
       await readConnectHistory(this.owner, args, feed, caller, signal, page => {
         session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(page) });
       }, this.pictures);
     } catch (error) {
+      feed.abandon(signal);
       refuse(refusalCode(error), error instanceof ImageRefusal || error instanceof InboxRefusal ? error.message : undefined);
     } finally {
       this.busy--;

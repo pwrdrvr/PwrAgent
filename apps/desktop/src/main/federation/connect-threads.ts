@@ -4,28 +4,36 @@ import { CborSizeError, encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import type { DurableTurnPayload, DurableTurnReceipt, GetDurableTurnRequest, SubmitDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
-import type { AppServerReadThreadRequest, AppServerThreadReplay } from "@pwragent/shared/contracts/normalized-app-server";
+import { phoneUpload } from "@pwragent/shared/contracts/pwf3-phone";
+import type { ResourceRef, ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
+import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import type { ResourceRpc } from "./pwf3-resource-rpc";
+import type { AppServerReadThreadRequest, AppServerThreadReplay, AppServerLocalFileInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import {
-  activityField, historyActivityField, historyImagesField, historyPicturesField, historyStepsField, historyWorkingField, stepsField, turnImagesField, turnSteerField, workingField,
+  activityField, historyActivityField, historyImagesField, historyPicturesField, historyStepsField, historyWorkingField, stepsField, workingField,
 } from "@pwragent/federation/pwf3-transport/connect-route";
-import type { ConnectImageType } from "@pwragent/shared/contracts/pwf3-registry";
+import { dispatchHashInput, turnCommand, validatePwf3Request } from "@pwragent/shared/contracts/pwf3-registry";
+import { encodeValue, recordKeys } from "@pwragent/shared/contracts/pwf3-schema";
 import type { ConnectFeed } from "./connect-feed";
-import { ImageRefusal, type ConnectImageDestination, type ConnectImages, type ConnectImagesPort, type TurnImage } from "./connect-images";
+import { ImageRefusal, stagePhoneImage, type ConnectImageDestination, type ConnectImages, type ConnectImagesPort, type TurnImage } from "./connect-images";
 import { liveAuthor, stepsBefore, threadActivity, withLive } from "./connect-activity";
 import { historyPage } from "./connect-history";
 import type { ConnectLive, LiveText } from "./connect-live";
 import type { ConnectPictures, ConnectPicturesPort, PictureThread } from "./connect-pictures";
 
 export interface ConnectThreadOwner {
+  windows?: import("@pwragent/owner-core/history-tail-index").OwnerTailIndex;
   index(signal: AbortSignal): Promise<Inventory>;
   read(request: AppServerReadThreadRequest & { preserveAutomaticArchive: true }): Promise<{ replay?: AppServerThreadReplay }>;
   replies?: {
     ownerId(): string;
-    submit(scope: string, submission: SubmitDurableTurnRequest, digest: string): Promise<DurableTurnReceipt>;
+    submit(scope: string, submission: SubmitDurableTurnRequest, digest: string, current: () => boolean): Promise<DurableTurnReceipt>;
     get(scope: string, lookup: GetDurableTurnRequest): Promise<DurableTurnReceipt | null>;
   };
+  /** Materialize only a verified resource at turn redemption, never an arbitrary supplied path. */
+  stageFile?(data: Buffer, name: string, mimeType: string): Promise<AppServerLocalFileInputItem>;
   /** Absent where this owner cannot take images from a phone. */
   images?: ConnectImagesPort;
   /** Absent where this owner cannot show a phone the images of a message. */
@@ -38,6 +46,8 @@ export interface ConnectThreadOwner {
 export interface ConnectCaller {
   /** The owner identity this caller must name in every command. */
   owner: string;
+  /** Authenticated first hop, distinct from a delegated caller. */
+  origin?: string;
   /** Durable receipt namespace. Bind every authority that attested the phone. */
   receipts: string;
   /** Recheck live authority. A grant can narrow during any awaited step. */
@@ -92,13 +102,7 @@ function page({ backend, threadId }: PictureThread, limit: number, before?: stri
   } as const;
 }
 
-function turnImages(input: Fields): TurnImage[] {
-  const rows = input.get(turnImagesField);
-  return !Array.isArray(rows) ? [] : rows.map(row => {
-    const image = record(row);
-    return { digest: image.get(1) as Uint8Array, type: image.get(2) as ConnectImageType };
-  });
-}
+const receiptKeys = recordKeys(turnCommand.receipt, "snapshot");
 
 /** Read one bounded page of messages. Never marks seen or resumes a provider. */
 export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields, feed: ConnectFeed,
@@ -112,7 +116,9 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
   if (args.has(3) && !position) throw refusal(E.ERR_CURSOR_EXPIRED);
   const thread = findLocalNavigationThread(await inventory(owner, signal), source, id);
   if (!thread) throw refusal(E.ERR_SCOPE_DENIED);
-  const capture = feed.select({ threadId: id, backend: source });
+  signal.throwIfAborted();
+  if (position && feed.thread !== key) throw refusal(E.ERR_CURSOR_EXPIRED);
+  const capture = feed.select({ threadId: id, backend: source }, !position, signal);
   const limit = Math.min(10, Number(args.get(2)));
   const active = args.has(historyActivityField);
   const cached = position?.cache;
@@ -124,6 +130,7 @@ export async function readConnectHistory(owner: ConnectThreadOwner, args: Fields
   signal.throwIfAborted();
   const latest = findLocalNavigationThread(await inventory(owner, signal), source, id);
   if (!caller.allows(3n) || !latest || signal.aborted) throw refusal(E.ERR_SCOPE_DENIED);
+  if (feed.thread !== key) throw refusal(E.ERR_CURSOR_EXPIRED);
   const working = latest.threadStatus === "active";
   // From here to the reply nothing waits, so the page holds exactly the text
   // that was pushed up to its cursor.
@@ -200,78 +207,113 @@ async function readSteps(owner: ConnectThreadOwner, args: Fields, feed: ConnectF
   throw refusal(E.ERR_RESOURCE_NOT_FOUND);
 }
 
-/** Submit or look up one turn: its text, and images this phone already sent. */
+type Uploads = { rpc: ResourceRpc; session: Session };
+
+async function turnFiles(owner: ConnectThreadOwner, caller: ConnectCaller, transfer: Uploads | undefined,
+  thread: ThreadKey, model: string | undefined, refs: ResourceRef[], authorize: () => void) {
+  if (!transfer || !owner.stageFile) throw refusal(E.ERR_PROFILE_UNSUPPORTED);
+  const image = refs.some(ref => ref.mediaType.trim().toLowerCase().startsWith("image/"));
+  if (image) {
+    if (!owner.images) throw refusal(E.ERR_PROFILE_UNSUPPORTED);
+    const reason = await owner.images.refusal({ ...thread, model });
+    if (reason) throw new ImageRefusal(E.ERR_PROFILE_UNSUPPORTED, reason);
+  }
+  authorize();
+  const { attachments } = await transfer.rpc.redeemPhone(transfer.session, caller, thread, refs);
+  const items = [];
+  for (const { ref, bytes } of attachments) {
+    authorize();
+    const mime = ref.mediaType.trim().toLowerCase();
+    items.push(mime === "image/png" || mime === "image/jpeg"
+      ? await stagePhoneImage(owner.images!, bytes, mime, authorize)
+      : await owner.stageFile(bytes, ref.name, mime));
+  }
+  return items;
+}
+
+/** Submit or look up one turn. Prior paired image identities remain recoverable. */
 export async function replyConnect(owner: ConnectThreadOwner, method: "command.dispatch" | "command.receipt",
-  args: Fields, caller: ConnectCaller, signal: AbortSignal, uploads?: ConnectImages) {
-  const dispatch = method === "command.dispatch";
-  const target = record(args.get(dispatch ? 6 : 4));
-  const id = string(target.get(1)), source = string(target.get(2));
+  args: Fields, caller: ConnectCaller, signal: AbortSignal, uploads?: ConnectImages, transfer?: Uploads) {
+  const command = validatePwf3Request(method, args);
   const commands = owner.replies;
-  if (!commands || !caller.allows(7n) || args.get(1) !== "turn.start" || target.size !== 2
-    || args.get(2) !== caller.owner || args.has(dispatch ? 8 : 5)) throw refusal(E.ERR_SCOPE_DENIED);
-  const requestId = string(args.get(3));
+  if (!commands || !caller.allows(7n) || command.tag !== "turn.start" || Object.keys(command.target).length !== 2
+    || command.owner !== caller.owner || command.callerScope !== undefined) throw refusal(E.ERR_SCOPE_DENIED);
+  const { requestId, target } = command;
+  const refs = "typedInput" in command ? command.typedInput.resources : undefined;
+  const required = refs ? phoneUpload : 7n;
+  const authorize = () => {
+    signal.throwIfAborted();
+    if (!caller.allows(required)) throw refusal(E.ERR_SCOPE_DENIED);
+  };
+  authorize();
+  const { threadId: id, backend: source } = target;
   if (!hostId.test(requestId)) throw refusal(E.ERR_INVALID_REQUEST);
   const thread = findLocalNavigationThread(await inventory(owner, signal), source, id);
-  const permitted = caller.allows(7n);
+  const permitted = caller.allows(required);
   signal.throwIfAborted();
   if (!thread || !permitted) throw refusal(E.ERR_SCOPE_DENIED);
   // Keep the existing durable identity and canonical local payload hash
   // so an interrupted submission survives the wire protocol upgrade.
   let receipt: DurableTurnReceipt | null;
-  if (dispatch) {
-    const input = record(args.get(7));
-    if (input.has(2) || input.get(3) !== "queue") throw refusal(E.ERR_SCOPE_DENIED);
-    const createdAt = args.get(4);
-    const images = turnImages(input);
-    // An image can be the whole message.
-    const text = images.length ? String(input.get(1) ?? "") : string(input.get(1));
-    const digest = createHash("sha256").update(encodeCbor(tuple("turn.start", caller.owner,
-      undefined, undefined, undefined, target, input))).digest();
-    const hash = args.get(5);
-    if (!(hash instanceof Uint8Array) || !digest.equals(hash) || typeof createdAt !== "number"
-      || !Number.isSafeInteger(createdAt) || (!text.trim() && !images.length) || Buffer.byteLength(text) > 16384) {
+  if ("typedInput" in command) {
+    const input = command.typedInput;
+    if (input.queuePolicy !== "queue" || (refs && (!refs.length || input.connectImages)) || Object.keys(input).some(k =>
+      !["input", "queuePolicy", "connectImages", "resources", "joinRunning"].includes(k))) throw refusal(E.ERR_SCOPE_DENIED);
+    const createdAt = Number(command.createdAtMs);
+    const images = (input.connectImages ?? []).map(({ digest, mediaType }) => ({ digest, type: mediaType }));
+    const text = input.input;
+    const digest = createHash("sha256").update(encodeCbor(dispatchHashInput(command))).digest();
+    if (!digest.equals(command.payloadHash) || !Number.isSafeInteger(createdAt)
+      || (!text.trim() && !images.length && !refs) || Buffer.byteLength(text) > 16384) {
       throw refusal(E.ERR_INVALID_REQUEST);
     }
-    const known = images.length ? await repeated(commands, caller, uploads, images, digest,
+    const known = images.length || refs ? await repeated(commands, caller, refs ? undefined : uploads, images, digest,
       { id: requestId, backend: thread.source, threadId: thread.id }) : undefined;
     if (known) receipt = known;
     else {
       // Construct a local turn. No caller-selected modes, tools, paths, owner
       // override or arbitrary backend request fields. The files are ours.
-      const attached = !images.length ? [] : uploads ? await uploads.stage(caller.receipts, images,
+      const attached = refs ? await turnFiles(owner, caller, transfer, target, thread.model, refs, authorize)
+        : !images.length ? [] : uploads ? await uploads.stage(caller.receipts, images,
         { backend: thread.source, threadId: thread.id, model: thread.model })
         : (() => { throw new ImageRefusal(E.ERR_PROFILE_UNSUPPORTED, "That computer cannot take images."); })();
-      signal.throwIfAborted();
-      if (!caller.allows(7n)) throw refusal(E.ERR_SCOPE_DENIED);
+      authorize();
       const request: DurableTurnPayload = {
         backend: thread.source, threadId: thread.id,
         input: [...(text.trim() ? [{ type: "text" as const, text }] : []), ...attached],
-        ...(input.has(turnSteerField) ? { delivery: "steer" as const } : {}),
+        ...(input.joinRunning ? { delivery: "steer" as const } : {}),
       };
       const clientRequest = { version: 1 as const, id: requestId, createdAt };
       const canonical = canonicalDurableTurnRequest(commands.ownerId(), { clientRequest, request });
       const payloadHash = createHash("sha256").update(canonical).digest("hex");
-      receipt = await commands.submit(caller.receipts, { request, clientRequest: { ...clientRequest, payloadHash } }, digest.toString("hex"));
+      receipt = await commands.submit(caller.receipts, { request, clientRequest: { ...clientRequest, payloadHash } },
+        digest.toString("hex"), () => !signal.aborted && caller.allows(required));
       uploads?.release(caller.receipts, images);
     }
   } else {
     receipt = await commands.get(caller.receipts, { id: requestId, backend: thread.source, threadId: thread.id });
   }
-  const current = caller.allows(7n);
+  const current = caller.allows(required);
   signal.throwIfAborted();
   if (!current) throw refusal(E.ERR_SCOPE_DENIED);
   if (!receipt) throw refusal(E.ERR_RESOURCE_NOT_FOUND);
   if (receipt.id !== requestId || receipt.threadId !== id || receipt.backend !== source
     || receipt.ownerInstanceId !== commands.ownerId()) throw refusal(E.ERR_SCOPE_DENIED);
-  const result = receipt.result?.turnId ? tuple(receipt.result.turnId) : undefined;
-  const queued = receipt.result?.queueStatus === "queued";
-  const hash = dispatch ? args.get(5) : Buffer.from(receipt.nativePayloadHash ?? receipt.payloadHash, "hex");
-  const snapshot = tuple(requestId, caller.owner, hash, receipt.state, receipt.acceptedAt, receipt.updatedAt,
-    receipt.expiresAt, queued ? receipt.queueEntryId : undefined, result, receipt.outcome, "turn.start", target);
-  // Receipt lookup has no replay stream. Each immutable receipt version
-  // has its own epoch, independent of navigation and connection changes.
+  const hash = Buffer.from(receipt.nativePayloadHash ?? receipt.payloadHash, "hex");
+  if ("payloadHash" in command && receipt.nativePayloadHash && !hash.equals(command.payloadHash)) throw refusal(E.ERR_CONFLICT);
+  const snapshot = new Map(record(encodeValue(turnCommand.receipt, {
+    tag: "turn.start", target, owner: caller.owner, requestId,
+    payloadHash: "payloadHash" in command ? command.payloadHash : hash,
+    state: receipt.state, ...(receipt.outcome && { outcome: receipt.outcome }),
+    acceptedAtMs: BigInt(receipt.acceptedAt), updatedAtMs: BigInt(receipt.updatedAt), expiresAtMs: BigInt(receipt.expiresAt),
+    ...(receipt.result?.queueStatus === "queued" && { queueEntryId: receipt.queueEntryId }),
+    ...(receipt.result?.turnId && { result: { turnId: receipt.result.turnId } }),
+    snapshot: { epoch: 0n, seq: 0n },
+  })));
+  // Preserve the original epoch over the immutable projection without its cursor.
+  snapshot.delete(receiptKeys.snapshot);
   const epoch = createHash("sha256").update(encodeCbor(snapshot)).digest().readBigUInt64BE();
-  snapshot.set(13, tuple(epoch, 0n));
+  snapshot.set(receiptKeys.snapshot, tuple(epoch, 0n));
   return snapshot;
 }
 

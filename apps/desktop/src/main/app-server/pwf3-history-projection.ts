@@ -5,6 +5,7 @@ import {
   history, resourceRef, type latestHistoryWindow, type ReplayCursor, type ThreadKey,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
+import { countHistory } from "../federation/pwf3-telemetry";
 
 export type HistoryRequest = Infer<typeof history>;
 export type HistoryWindow = Infer<typeof latestHistoryWindow>;
@@ -37,6 +38,10 @@ export interface HistorySelection {
   beforeTurnId?: string;
   desktop?: boolean;
   gap?: boolean;
+  /** Owner-local permission for the last live attempt, never a wire field. */
+  completing?: () => boolean;
+  /** A continuation may use this exact cached index, never extend it. */
+  retained?: Pick<HistorySnapshot, "snapshot" | "snapshotId">;
 }
 export type CaptureHistory = (thread: ThreadKey, signal: AbortSignal, latestLimit?: number, selection?: HistorySelection) => Promise<HistorySnapshot | undefined>;
 
@@ -101,9 +106,9 @@ interface Gap extends Position {
 
 // Upper bound for the map, five integer keys, text length prefixes and u32.
 // Reserve a separate 4 KiB for the window, cursors and RPC_OK wrapper.
-function cost(item: HistorySegment) {
+function cost(item: HistorySegment, textBytes: number) {
   return 40 + (item.entry?.length ?? 0) + Buffer.byteLength(item.itemId) + Buffer.byteLength(item.role) + Buffer.byteLength(item.origin)
-    + (typeof item.content === "string" ? Buffer.byteLength(item.content) : encodeCbor(encodeValue(resourceRef, item.content)).length);
+    + (typeof item.content === "string" ? textBytes : encodeCbor(encodeValue(resourceRef, item.content)).length);
 }
 
 // Scope one projection to one authenticated viewer and owner grant lifetime.
@@ -176,6 +181,8 @@ export class HistoryProjection {
     }
 
     let remaining = 252 * 1024;
+    let textBytes = 0;
+    let entryBytes = 0;
     while (index > 0 && window.turns.length < limit) {
       const { turnId, items, revision } = view.at(index - 1);
       if (gap && gap.turnId !== turnId) return failure(E.ERR_CURSOR_EXPIRED);
@@ -187,23 +194,34 @@ export class HistoryProjection {
       if (end > items.length) return failure(E.ERR_CURSOR_EXPIRED);
       let left = start;
       let right = end;
+      let turnText = 0;
+      let turnEntries = 0;
       // Alternate ends for the initial view. Fill the interior strictly from
       // the left so repeated fills splice into one gap in delivery order.
       while (left < right && left - start + end - right < this.segmentLimit) {
         const front = gap || left - start <= end - right;
-        const bytes = cost(items[front ? left : right - 1]!);
+        const item = items[front ? left : right - 1]!;
+        const text = typeof item.content === "string" ? Buffer.byteLength(item.content) : 0;
+        const bytes = cost(item, text);
         if (bytes > remaining) break;
         remaining -= bytes;
+        turnText += text;
+        turnEntries += item.entry?.length ?? 0;
         if (front) left++;
         else right--;
       }
       // Only split a turn if it cannot fit even on its own page.
       if (left < right && window.turns.length) break;
+      textBytes += turnText;
+      entryBytes += turnEntries;
       const turn: Turn = { turnId, items: items.slice(start, left).concat(items.slice(right, end)) };
       window.turns.push(turn);
       index--;
       if (left < right) {
-        if (left === start || (!gap && right === end)) return failure(E.ERR_ITEM_TOO_LARGE);
+        if (left === start || (!gap && right === end)) {
+          countHistory("tooLarge.page");
+          return failure(E.ERR_ITEM_TOO_LARGE);
+        }
         // The registered interiorGap vector uses the splice position after the prefix.
         turn.gapAfterOffset = left;
         const token = randomBytes(24);
@@ -225,6 +243,12 @@ export class HistoryProjection {
       if (this.anchors.size >= 256) this.anchors.delete(this.anchors.keys().next().value!);
       this.anchors.set(anchor, { thread: { ...thread }, index, snapshotId: view.snapshotId, snapshot: { ...snapshot } });
     }
+    // Selected payload, before framing or compression. Never count a turn
+    // tentatively costed above and deferred to the next window.
+    const kind = gap ? "gap" : beforeTurnId !== undefined ? "earlier" : "head";
+    countHistory(`${kind}.pages`);
+    countHistory(`${kind}.textBytes`, textBytes);
+    countHistory(`${kind}.entryBytes`, entryBytes);
     return { ok: true, value: window };
   }
 

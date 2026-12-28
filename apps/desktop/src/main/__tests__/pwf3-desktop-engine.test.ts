@@ -2051,7 +2051,7 @@ it.each([false, true])("carries migrated SCOPE_GIT_WRITE bidirectionally on full
   const ownerMerge = vi.fn(async () => ({ ok: true as const, summary: "Rebased and merged #9" }));
   const viewerMerge = vi.fn(async () => ({ ok: true as const, summary: "Merged #10" }));
   const pr = {
-    provider: "github.com", org: "p", repo: "r", number: 9, headSha: "a", baseSha: "b",
+    provider: "github.com", org: "p", repo: "r", number: 9, headSha: "a", baseSha: "b", headRefName: "work", baseRefName: "main",
     viewerCanMerge: true, checkState: "passing", mergeState: "mergeable", lifecycleState: "open",
     allowedMergeMethods: ["squash", "merge", "rebase"],
   };
@@ -2109,5 +2109,54 @@ it.each([false, true])("keeps SCOPE_GIT_WRITE fail-closed in both directions via
   await expect(reverse.switchThreadBranch({ ...thread, branch: "feat/denied" })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   expect(ownerSwitch).not.toHaveBeenCalled();
   expect(viewerSwitch).not.toHaveBeenCalled();
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("freezes the delivery and original target before staging a message (gateway %s)", async routed => {
+  const { backend, submitTurn, legacy } = await network(routed);
+  const request = { ...thread, input: [{ type: "text" as const, text: "first" }], model: "initial" };
+  const sent = backend.startTurn(request);
+  request.model = "late";
+  request.input[0]!.text = "later";
+  await sent;
+  expect(submitTurn.mock.calls[0]![0]).toMatchObject({ model: "initial", input: [{ type: "text", text: "first" }] });
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("joins at admission without selecting a particular turn (gateway %s)", async routed => {
+  const { backend, submitTurn, legacy } = await network(routed);
+  const message = { ...thread, input: [{ type: "text" as const, text: "join or start" }], delivery: "steer" as const };
+  await expect(backend.startTurn(message)).resolves.toMatchObject({ queueStatus: "started", turnId: "next" });
+  expect(submitTurn).toHaveBeenCalledOnce();
+  expect(submitTurn.mock.calls[0]![0]).toMatchObject({ delivery: "steer", input: message.input });
+  await expect(backend.startTurn({ ...message, model: "not-a-join" })).rejects.toThrow();
+  expect(submitTurn).toHaveBeenCalledOnce();
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("does not downgrade a join into a new message on a previous owner (gateway %s)", async routed => {
+  const { backend, submitTurn, legacy } = await network(routed, false, undefined, undefined, undefined, false, false,
+    undefined, undefined, undefined, undefined, 0x1fffn);
+  await expect(backend.startTurn({ ...thread, input: [{ type: "text", text: "join" }], delivery: "steer" })).rejects.toThrow();
+  expect(submitTurn).not.toHaveBeenCalled();
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("reports one queued fallback when the exact turn expires during the steer (gateway %s)", async routed => {
+  const { owner, client, submitTurn, legacy } = await network(routed, true);
+  const steer = vi.spyOn(owner.desktop.registry, "steerTurn").mockRejectedValue(new Error("no active turn to steer"));
+  const command = {
+    tag: "turn.steer", owner: "owner", requestId: "fallback", createdAtMs: BigInt(Date.now()),
+    target: thread, payloadHash: new Uint8Array(32),
+    typedInput: { input: "only once", fallback: "queue", expectedTurnId: "active" },
+  } as const;
+  const receipt = await client.command(command);
+  const entryId = submitTurn.mock.calls[0]?.[0].queueEntryId;
+  expect(entryId).toBeTruthy();
+  expect(receipt).toMatchObject({ state: "accepted", queueEntryId: entryId,
+    result: { disposition: "queued", turnId: entryId, queueEntryId: entryId } });
+  expect(await client.command(command)).toEqual(receipt);
+  expect(steer).toHaveBeenCalledOnce();
+  expect(submitTurn).toHaveBeenCalledOnce();
   expect(legacy).not.toHaveBeenCalled();
 });

@@ -142,7 +142,7 @@ async function replay(steps, scheduler) {
     socket.addEventListener("close", finish);
     signal.addEventListener("abort", finish);
     return { navigation: 5, todos: 0, scopes: 15, connect: 12, dashboard: true, actions: true, routing: true, images: true, launch: true, inbox: false, steer: true,
-      checkLiveness() {}, closeDashboard() {}, followThread() {}, followText() {}, close: () => socket.close(), followDashboard: (_cursor, listener) => listener.ready(),
+      checkLiveness() {}, closeDashboard() {}, focusThread() {}, followThread() {}, followText() {}, close: () => socket.close(), followDashboard: (_cursor, listener) => listener.ready(),
       async read() {
         world.busy++;
         try { await world.wait("read"); } finally { world.busy--; }

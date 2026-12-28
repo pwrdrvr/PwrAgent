@@ -19,7 +19,7 @@ export function fingerprints(operations: readonly Operation[], portable = false)
       // Strip only the negotiated tail for the historical comparison.
       // The unmodified descriptor is independently pinned in extensions.
       const tail = ["tcp.declareLink", "tcp.stopServer", "todo.change", "operator.respond", "research.apply", "notifications.change",
-        "messaging.unbind", "setup.decide"];
+        "messaging.unbind", "setup.decide", "git.merge"];
       if (key === "events.subscribe/command" && value?.kind === "tagged" && value.name === "tag"
         && tail.every((tag, i) => value.cases.at(i - tail.length)?.[0] === tag)) {
         return { ...value, cases: value.cases.slice(0, -tail.length) };
@@ -40,6 +40,15 @@ export function fingerprints(operations: readonly Operation[], portable = false)
       if (value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "authorityOutcome"
         && (key.includes("/checkout.") || key === "events.subscribe/command")) return value.variants[0];
+      if ((key === "domain.read/git.workingState" || key === "domain.read/git.diff" || key === "events.subscribe/git")
+        && value?.kind === "union" && value.variants.length === 2) {
+        const fields = value.variants[1].fields;
+        if (fields?.[1]?.name === "selected" || fields?.[0]?.name === "workspace" || fields?.[0]?.name === "patch"
+          || (key === "events.subscribe/git" && fields?.[2]?.name === "thread")) return value.variants[0];
+      }
+      if (key === "domain.read/git.preflight" && value?.kind === "union"
+        && (value.variants[1]?.type?.fields?.[0]?.name === "gitThread"
+          || (value.variants.length === 3 && value.variants[2]?.fields?.[1]?.name === "proposal"))) return value.variants[0];
       if ((key.includes("/git.") || key === "events.subscribe/command") && value?.kind === "union"
         && value.variants.length === 2 && ["scheduledCount", "gitThread", "gitPolicy", "gitMerge", "gitAction", "gitResult", "fingerprint", "watchCommand", "automation", "resolutions"].includes(
           value.variants[1].fields?.[0]?.name,
@@ -95,7 +104,7 @@ const optionalSuffixes = new Map([
   ["collection.read/6", ["inspect/4", "inspection/10"]],
   ["collection.read/13", ["desktop/6"]],
   ["directory", ["desktop/6"]],
-  ["command.dispatch/turn.start", ["durableFiles/4", "refusalReason/5", "durableFiles/22", "connectImages/23", "messagingOrigin/24", "connectSteer/25", "causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
+  ["command.dispatch/turn.start", ["durableFiles/4", "refusalReason/5", "durableFiles/22", "connectImages/23", "messagingOrigin/24", "joinRunning/25", "causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
   ["command.dispatch/todo.resolve", ["reopen/3"]],
   ["command.dispatch/turn.steer", ["messagingOrigin/9", "causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
   ["command.dispatch/turn.queue", ["causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
@@ -103,6 +112,7 @@ const optionalSuffixes = new Map([
   ["command.receipt/turn.start", ["durableFiles/4", "refusalReason/5"]],
   ["domain.read/git.status", ["directoryRefresh/2"]],
   ["domain.read/git.pullRequests", ["refreshIntent/4", "pullRefresh/3"]],
+  ["events.subscribe/git", []],
   ["domain.read/git.workingState", ["refreshTrigger/4", "scheduled/3"]],
   ["domain.read/git.forge", ["forgeRead/4", "forgeReply/3"]],
   ["domain.read/git.commits", ["unpublished/4", "worktreeCommits/3"]],

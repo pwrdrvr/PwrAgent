@@ -5,6 +5,7 @@ import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf
 import { desktopEntry } from "@pwragent/shared/contracts/pwf3-history-entry";
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { HistorySegment } from "../app-server/pwf3-history-projection";
+import { countHistory } from "./pwf3-telemetry";
 
 // Text occupies the low half of the item's byte offsets and is still
 // reconciled by TranscriptWindow. Metadata occupies the high half. Keep
@@ -15,6 +16,11 @@ const maxEntry = 16 * 1024 * 1024;
 
 function invalid(): never {
   throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+}
+
+function tooLarge(stage: "header" | "record"): never {
+  countHistory(`tooLarge.${stage}`);
+  throw new CommandError(E.ERR_ITEM_TOO_LARGE);
 }
 
 function mapLeaves(value: DetCbor, visit: (leaf: DetCbor) => DetCbor): DetCbor {
@@ -82,7 +88,8 @@ function encodeRecord(metadata: DetCbor, compact: boolean) {
     if (/[\uD800-\uDFFF]/u.test(value)) invalid();
     length += bytes;
     fields.push(value);
-    if (length > maxEntry || fields.length * 5 > 256 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+    if (length > maxEntry) tooLarge("record");
+    if (fields.length * 5 > 256 * 1024) tooLarge("header");
     const count = Buffer.alloc(4);
     count.writeUInt32BE(bytes);
     return count;
@@ -94,7 +101,7 @@ function encodeRecord(metadata: DetCbor, compact: boolean) {
     if (error instanceof CborSizeError) return undefined;
     throw error;
   }
-  if (length + header.length > maxEntry) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+  if (length + header.length > maxEntry) tooLarge("record");
   // Only copy the body once, after the header fits. Keep field order even
   // when newly extracted strings precede the original long fields.
   const data = Buffer.alloc(length + header.length);
@@ -124,7 +131,7 @@ export function entrySegments(entry: AppServerThreadEntry): HistorySegment[] {
   mapImageSlots(copy, (_, slot) => String(slot));
   const metadata = desktopEntry.parse(copy, "encode", []).wire;
   const data = encodeRecord(metadata, false) ?? encodeRecord(metadata, true);
-  if (!data) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+  if (!data) tooLarge("header");
   const pieces: HistorySegment[] = [];
   for (let start = 0; start < data.length; start += chunk) {
     pieces.push({ itemId: entry.id, role: "tool", origin: "desktop", offset: base + start,

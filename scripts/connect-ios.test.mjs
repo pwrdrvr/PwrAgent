@@ -115,14 +115,27 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       signal.addEventListener("abort", () => set.delete(fn), { once: true });
     };
     addListener(failures, offline);
-    addListener(changes, invalidate);
-    invalidated = invalidate;
+    let foreground;
+    addListener(changes, () => {
+      invalidate();
+      foreground?.changed();
+    });
+    invalidated = () => (foreground?.changed ?? invalidate)(true);
     downgrade = (scopes = 3) => {
       active.scopes = scopes;
+      foreground?.reduced(scopes);
       grantReduced(scopes, offline);
     };
     identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
     active = {
+      invalidateThread: invalidated,
+      focusThread(lifetime, changed, reduced) {
+        const selected = foreground = { changed, reduced };
+        lifetime.addEventListener("abort", () => {
+          if (foreground !== selected) return;
+          foreground = live = undefined;
+        }, { once: true });
+      },
       // Like the viewer, a refused change stops the binding and invalidates.
       followThread(_page, apply) { live = apply; },
       // The previous binding: one assistant append at a time, anything else
@@ -1075,10 +1088,10 @@ it("isolates remote summaries and resumes only the applied dashboard membership"
 // Two more computers behind the paired one. calls records each read with the
 // owner it was addressed to, and answer decides what that owner returns.
 async function remotePhone({ access = [7, 7], versions = [5, 5], names = ["Laptop", "Office"], answer, reviews = [], scopes = 7, todos = 0,
-  steer = versions.some(version => version >= 12), ...options } = {}) {
+  steer = versions.some(version => version >= 12), windowReader, advertised = [], ...options } = {}) {
   const remotes = ["remote-a", "remote-b"];
   const coverage = grants => tuple([tuple("local", "included"),
-    ...remotes.map((id, i) => tuple(id, "included", grants[i], names[i], grants[i] && versions[i]))], 90, "local", "Studio");
+    ...remotes.map((id, i) => tuple(id, "included", grants[i], names[i], grants[i] && versions[i], undefined, advertised[i]))], 90, "local", "Studio");
   const row = (owner, title, time) => tuple(owner, tuple("same", undefined, undefined, title, undefined, 1, undefined, time)
     .set(17, "codex").set(18, "recent").set(19, false).set(21, owner === "local" ? [] : reviews));
   const rows = [row("remote-a", "Task A", 3), row("remote-b", "Task B", 2), row("local", "Task L", 1)];
@@ -1091,11 +1104,15 @@ async function remotePhone({ access = [7, 7], versions = [5, 5], names = ["Lapto
   const result = await phone({ page, followDashboard: follow, ...options, configureViewer(viewer) {
     viewer.routing = true;
     viewer.actions = versions.some(version => version >= 7);
+    if (windowReader) {
+      viewer.historyWindow = true;
+      viewer.readWindow = windowReader;
+    }
     viewer.scopes = scopes;
     viewer.steer = steer;
     if (todos) viewer.todos = todos;
     const read = viewer.read, close = viewer.close;
-    changed = openViewer.mock.calls.at(-1)[3];
+    changed = viewer.invalidateThread;
     viewer.close = () => { closes.push(1); close(); };
     viewer.read = async (method, params, owner) => {
       if (method === "collection.read" && !owner && params.get(1) !== 11) return read(method, params);
@@ -1613,6 +1630,28 @@ it("does not open or send to a thread from a mismatched create receipt", async (
   });
   expect(commands(routed)).toEqual([["thread.create", "remote-a", "remote-a"]]);
   expect(document.getElementById("new-thread-sheet").open).toBe(true);
+});
+
+it("keeps the prompt local if a launch lookup returns the same key with another payload", async () => {
+  const answer = actionsAnswer({});
+  let dispatched;
+  const { routed, tick } = await startOnLaptop(async (method, owner, params) => {
+    if (params.get(1) !== "thread.create") return answer(method, owner, params);
+    if (method === "command.dispatch") {
+      dispatched = params;
+      return tuple(params.get(3), owner, params.get(5), "dispatching", 1, 1, 3,
+        undefined, undefined, undefined, "thread.create", params.get(6), tuple(1n, 0n));
+    }
+    const other = new Uint8Array(dispatched.get(5));
+    other[0] ^= 1;
+    return settled(dispatched, tuple("wrong", "codex", "default")).set(3, other);
+  });
+  await tick(3100);
+  expect(routed.filter(([method]) => method === "command.receipt")).toHaveLength(1);
+  expect(commands(routed)).toEqual([["thread.create", "remote-a", "remote-a"]]);
+  const sheet = document.getElementById("new-thread-sheet");
+  expect(sheet.open).toBe(true);
+  expect(sheet.querySelector("textarea").value).toBe("First message");
 });
 
 it("never repeats the first message when manually sent before history arrives", async () => {
@@ -5719,8 +5758,15 @@ async function replayQueued(steps) {
       else await phone.boundary();
       recheck();
     } else if (step.op === "reconnect") {
+      const follows = phone.follow.mock.calls.length;
       phone.disconnect(ownerId);
-      await phone.tick(3100);
+      expect(sendBlocked()).toBe(true);
+      // The detail now shares the gateway's flapping-link backoff. Observe
+      // the next dashboard subscription within its 30 s retry ceiling.
+      for (let ms = 0; phone.follow.mock.calls.length === follows && ms < 30000; ms += 500) {
+        await phone.tick(500);
+      }
+      expect(phone.follow.mock.calls).toHaveLength(follows + 1);
       recheck();
     } else {
       back();
@@ -5743,6 +5789,12 @@ async function replayQueued(steps) {
     }
   }
 }
+it("rechecks queued replies on the shared route after repeated short connections", async () => {
+  await replayQueued([
+    { op: "send", choice: "queue", answer: "queued" }, { op: "draft" },
+    ...Array(5).fill({ op: "reconnect" }), { op: "send", choice: "steer", answer: "dispatched" },
+  ]);
+});
 it("models several queued replies on two computers against their owners' answers", async () => {
   await fc.assert(fc.asyncProperty(fc.array(queuedStep, { minLength: 6, maxLength: 24, size: "max" }), replayQueued),
     { numRuns: Number(process.env.MBT_RUNS ?? 5) });
@@ -5926,6 +5978,9 @@ it("sends nothing on a stale confirmation while links, access, owners and the Ke
 // that opened Send after it; and an owner that came back from being away.
 const queuedReply = { op: "send", choice: "queue", answer: "queued" };
 it.each([
+  ["the owner returns before a link drops during a receipt write", [
+    { op: "send", choice: "steer", answer: "dispatched" }, { op: "owner", nth: 0, state: "missing" },
+    { op: "away", away: true }, { op: "away", away: false }, { op: "link" }, { op: "step" }]],
   ["access changes while the next receipt is being saved", [
     queuedReply, { op: "settle" }, queuedReply, { op: "access", access: 3 }, { op: "access", access: 7 }, { op: "settle" }]],
   ["the link drops while the next receipt is being saved", [
@@ -7195,3 +7250,122 @@ it("never says a thread works, or rests, unless its owner says so now", async ()
     [[{ state: "recent" }]],
   ] });
 }, 60_000);
+
+const compactPage = (id, text, before) => ({
+  kind: "replace", entries: [
+    { type: "deferred", id: "work-" + id, count: 3, kind: "activity" },
+    { type: "message", role: "assistant", text, id, trailingBytes: 0 },
+  ], before,
+});
+
+it.each([false, true])("uses one bounded window per user request, including empty pages (routed=%s)", async routed => {
+  const windowReader = vi.fn(async (_cache, thread, before, access) => {
+    expect(thread.remote).toBe(routed ? "remote-a" : undefined);
+    expect(access()).toBe(7);
+    if (before === "work") return { entries: [{ type: "deferred", kind: "activity" }], before: "earlier" };
+    if (before === "earlier") return compactPage("first", "Earlier text");
+    return compactPage("last", "Last text", "work");
+  });
+  const app = routed ? await remotePhone({ windowReader, advertised: [true] }) : await phone({
+    configureViewer(viewer) { viewer.historyWindow = true; viewer.readWindow = windowReader; },
+  });
+  (routed ? app.thread("Task A") : app.main.querySelector(".thread")).click();
+  await app.tick(500);
+  expect(app.detail.textContent).toContain("Last text");
+  const button = name => [...app.detail.querySelectorAll("button")].find(node => node.textContent === name);
+  expect(windowReader).toHaveBeenCalledOnce();
+  button("Earlier messages").click();
+  button("Earlier messages").click();
+  await app.tick(500);
+  expect(windowReader).toHaveBeenCalledTimes(2);
+  expect(app.detail.textContent).toContain("Last text");
+  button("Earlier messages").click();
+  await app.tick(500);
+  expect(windowReader.mock.calls.map(args => args[2])).toEqual([undefined, "work", "earlier"]);
+  expect([...app.detail.querySelectorAll("article")].map(node => node.dataset.key)).toEqual(["first", "last"]);
+  const count = () => (app.routed ?? app.reads).filter(([method]) => method === "thread.history").length;
+  expect(count()).toBe(0);
+  button("Load details").click();
+  await app.tick(500);
+  expect(count()).toBe(1);
+});
+
+it("chooses the older reader before dispatch when an owner lacks the feature", async () => {
+  const windowReader = vi.fn();
+  const app = await remotePhone({ windowReader, advertised: [true, false] });
+  app.thread("Task B").click();
+  await app.tick();
+  expect(windowReader).not.toHaveBeenCalled();
+  expect(app.routed.map(([method, owner]) => [method, owner])).toEqual([["thread.history", "remote-b"]]);
+});
+
+it("never retries an unsupported provider automatically", async () => {
+  const windowReader = vi.fn(async () => { throw new ReadError(WireErrorCode.ERR_PROFILE_UNSUPPORTED); });
+  const app = await remotePhone({ windowReader, advertised: [true] });
+  app.thread("Task A").click();
+  await app.tick(500);
+  expect(windowReader).toHaveBeenCalledOnce();
+  expect(app.routed).toHaveLength(0);
+  expect(app.detail.textContent).toContain("Load details");
+});
+
+it("reuses only saved transcript rows on a cold compact open and drops them after refusal", async () => {
+  const store = savedStore();
+  const first = await phone({ store });
+  first.main.querySelector(".thread").click();
+  await first.tick(10);
+  type("Private unsent draft");
+  visibility(true);
+  await first.tick(10);
+  resetPage();
+  const reader = vi.fn(async () => compactPage("2", "2", "work"));
+  const next = await phone({ store, configureViewer(viewer) { viewer.historyWindow = true; viewer.readWindow = reader; } });
+  await next.tick(10);
+  expect(reader).toHaveBeenCalledOnce();
+  const [cache, , , , saved] = reader.mock.calls[0];
+  expect(saved.map(row => row.text)).toEqual(["0", "1", "2"]);
+  expect(JSON.stringify(saved)).not.toContain("Private unsent draft");
+  const retire = vi.spyOn(cache, "retire");
+  reader.mockRejectedValueOnce(new ReadError(WireErrorCode.ERR_SCOPE_DENIED));
+  next.invalidate();
+  await next.tick(500);
+  expect(retire).toHaveBeenCalled();
+  expect(next.detail.querySelectorAll("article")).toHaveLength(0);
+  expect(onDisk(store)).not.toContain("pwf3:window");
+});
+
+it("keeps the original pending steer through a lost answer and a different payload for the same target", async () => {
+  let accepted, matching = false, live = true;
+  const { thread, tick, receipt, routed, invalidateThread } = await remotePhone({ versions: [12, 12], durableVault: true,
+    answer(method, owner, params) {
+      if (method === "thread.history") return historyPage(owner, live);
+      if (method === "command.dispatch") {
+        accepted = params;
+        throw Error("Lost reply");
+      }
+      if (method === "command.receipt") {
+        expect(owner).toBe("remote-a");
+        const answer = turnReceipt(accepted, owner, "dispatched");
+        return matching ? answer : answer.set(3, new Uint8Array(32).fill(42));
+      }
+    } });
+  thread("Task A").click();
+  await tick();
+  type("Only join A");
+  document.getElementById("send").click();
+  await tick();
+  const pending = receipt();
+  expect(pending.id).toBe(accepted.get(3));
+  expect(accepted.get(7).get(25)).toBe(true);
+  live = false;
+  invalidateThread();
+  await tick(400);
+  expect(routed.filter(([method]) => method === "command.receipt")).toHaveLength(1);
+  expect(receipt()).toEqual(pending);
+  expect(document.getElementById("receipt").textContent).toContain("Reply not confirmed");
+  matching = true;
+  invalidateThread();
+  await tick(400);
+  expect(receipt()).toBeUndefined();
+  expect(commands(routed)).toEqual([["turn.start", "remote-a", "remote-a"]]);
+});

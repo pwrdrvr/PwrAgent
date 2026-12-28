@@ -1,5 +1,7 @@
 import { inboxLimits } from "../action-inbox";
 import { nil } from "./pwf3-history-entry";
+import { phoneExtras } from "./pwf3-phone";
+import { validWindowReply, windowCursor, windowReply, windowRequest, windowThread, type WindowReply, type WindowRequest } from "./pwf3-history-window";
 import * as ownerWork from "./pwf3-owner-work";
 import { forgeRead, forgeReply } from "./pwf3-forge-reads";
 import * as observations from "./pwf3-host-observations";
@@ -20,7 +22,8 @@ import {
   Pwf3ConnectVersion as Connect, Pwf3PeerRole, Pwf3ProfileId, PWF3_CONNECT_NAVIGATION_VERSION,
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
   PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
-  PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, PWF3_LINK_REFUSAL_VERSION, WireErrorCode as E, wireRetryable,
+  PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, PWF3_LINK_REFUSAL_VERSION, PWF3_GIT_WORKSPACE_VERSION,
+  WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
 import {
@@ -114,7 +117,7 @@ export const wireError = refine(row({
 }), "registered retry policy", e => wireRetryable[e.code] === e.retryable
   && (e.retryable || e.retryAfterMs === undefined));
 
-export const threadKey = row({ threadId: id, backend: id });
+export const threadKey = windowThread;
 export type ThreadKey = Infer<typeof threadKey>;
 const project = row({ kind: lit("project"), projectKey: text(4106, 1) });
 const ownerTarget = row({ owner: peer });
@@ -200,6 +203,7 @@ const ownerInterestGate = (interest: OwnerEvent["interest"]) => {
 const factoryScope = row({ owner: peer, projectKey: id });
 const checkoutScope = row({ owner: peer, resourceId: id });
 export const subscriptionChanges = {
+  git: row({ owner: peer, kind: lit("updated"), thread: threadKey }),
   operator: row({ owner: peer, kind: one("requests", "questions", "seen"), thread: opt(threadKey) }),
   notifications: row({ owner: peer, kind: lit("updated"), thread: opt(threadKey) }),
   factory: row({ owner: peer, projectKey: id, kind: one("items", "prStates", "policies") }),
@@ -547,25 +551,33 @@ const inventoryLinkRow = refine(inventoryRow, "list links omit review details", 
 const dashboardKey = row({ owner: peer, backend: id, threadId: id });
 export const dashboardItem = row({ owner: peer, summary: inventoryLinkRow });
 export type DashboardItem = Infer<typeof dashboardItem>;
-export const dashboardMetadata = row({
-  coverage: array(row({
-    owner: peer, state: one("included", "catching-up", "not-responding", "needs-update"),
-    // CONNECT v5: what this phone may do with the owner's threads through
-    // the gateway. Absent means its summaries are read-only.
-    access: opt(one(3, 7)), name: opt(units(64)),
-    // CONNECT v7: the version this phone's calls to the owner can use, when
-    // that is at least v7. It adds to-dos, new threads and review checks.
-    version: opt(integer(7, 255)),
-    inbox: opt(inboxSummary),
-  }), 32),
-  graceSeconds: lit(90),
-  gatewayOwner: opt(peer),
-  gatewayName: opt(units(64)),
-});
-export const dashboardChange = row({
-  collectionRev: digest, order: array(dashboardKey, 50), upserts: array(dashboardItem, 50),
-  metadata: dashboardMetadata, nextCursor: opt(cursor),
-});
+const dashboardOwner = {
+  owner: peer, state: one("included", "catching-up", "not-responding", "needs-update"),
+  // CONNECT v5: absent access means summaries only. v7 adds owner actions.
+  access: opt(one(3, 7)), name: opt(units(64)), version: opt(integer(7, 255)), inbox: opt(inboxSummary),
+};
+const historyOwner = { ...dashboardOwner, historyWindow: opt(lit(true)) };
+const serviceOwner = row({ ...historyOwner, services: opt(refine(u16, "optional phone operations",
+  value => value > 0 && !(value & ~Number(phoneExtras)))) });
+function coverageMetadata(owner: Schema<Infer<typeof serviceOwner>>) {
+  return row({ coverage: array(owner, 32), graceSeconds: lit(90), gatewayOwner: opt(peer), gatewayName: opt(units(64)) });
+}
+const portableDashboard = coverageMetadata(row(dashboardOwner));
+const windowDashboard = coverageMetadata(row(historyOwner));
+const servicesDashboard = coverageMetadata(refine(serviceOwner, "without window coverage", entry => !entry.historyWindow));
+export const dashboardMetadata = coverageMetadata(serviceOwner);
+function dashboardFor(features: bigint) {
+  const windows = !!(features & Feature.CORE_HISTORY_WINDOW);
+  if (features & Feature.CORE_PHONE_OPERATIONS) return windows ? dashboardMetadata : servicesDashboard;
+  return windows ? windowDashboard : portableDashboard;
+}
+function changeSchema(metadata: typeof dashboardMetadata) {
+  return row({
+    collectionRev: digest, order: array(dashboardKey, 50), upserts: array(dashboardItem, 50),
+    metadata, nextCursor: opt(cursor),
+  });
+}
+export const dashboardChange = changeSchema(dashboardMetadata);
 export type DashboardChange = Infer<typeof dashboardChange>;
 
 function dashboardBefore(a: DashboardItem, b: DashboardItem) {
@@ -582,8 +594,9 @@ function dashboardBefore(a: DashboardItem, b: DashboardItem) {
 function validDashboard(metadata: Infer<typeof dashboardMetadata>,
   items: DashboardItem[], order?: DashboardChange["order"]) {
   const coverage = new Map<string, boolean>();
-  for (const { owner, state, access, version } of metadata.coverage) {
-    if (coverage.has(owner) || (version !== undefined && access === undefined)) return false;
+  for (const { owner, state, access, version, historyWindow, services } of metadata.coverage) {
+    if (services && (access !== 7 || (version ?? 0) < Connect.viewer)) return false;
+    if (coverage.has(owner) || ((version !== undefined || historyWindow) && access === undefined)) return false;
     if (access !== undefined && (owner === metadata.gatewayOwner || (state !== "included" && state !== "catching-up"))) return false;
     coverage.set(owner, state === "included" || state === "catching-up");
   }
@@ -707,7 +720,7 @@ export const collections = {
   [Id.PEER_DIRECTORY]: collection(1, 1n, row({ kind: lit("visible") }), peerSummary),
 } satisfies Record<Id, ReturnType<typeof collection>>;
 
-export const replayCursor = row({ epoch: u64, seq: u64 });
+export const replayCursor = windowCursor;
 export type ReplayCursor = Infer<typeof replayCursor>;
 const paging = {
   cursor: opt(cursor), pageLimit: opt(limit),
@@ -943,6 +956,48 @@ const mergeSummary = row({
   fallback: prMethod, remembered: opt(prMethod), neverMergeProject: opt(label), mergeBranches: opt(array(label, 256)),
 });
 const mergeOutcome = union(row({ ok: lit(true), summary: body, queued: opt(bool) }), row({ ok: lit(false), message: body }));
+const selectedWorkspace = row({ thread: threadKey, selected: lit(true) });
+const selectedDiff = row({ thread: threadKey, selected: lit(true), revision });
+const workspaceScope = row({ thread: threadKey, selected: lit(true), owner: peer });
+const workspaceScopes = Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_TRANSCRIPT_READ | Pwf3GrantScope.SCOPE_GIT_READ;
+const workspaceOffer = row({
+  workspace: row({
+    revision, branch: opt(id), head: opt(id), upstream: opt(id), ahead: opt(u32), behind: opt(u32),
+    staged: u32, unstaged: u32, untracked: u32, conflicts: u32, partial: bool,
+    pulls: array(row({ url: text(1024, 1), number: integer(1, 0xffffffff), title: text(512) }), 8), morePulls: bool,
+  }),
+  snapshot: replayCursor,
+});
+export type ViewerWorkspace = Infer<typeof workspaceOffer>["workspace"];
+export const workspacePatchLimit = 48 * 1024;
+const selectedPatch = row({ patch: text(workspacePatchLimit), truncated: bool, revision });
+const previousWorkingState = row({ items: array(gitSummary, 200), nextCursor: opt(cursor), scheduled: opt(bool) });
+const previousDiff = row({ items: array(row({ path: id, patch: body }), 200), nextCursor: opt(cursor),
+  worktreeDiff: opt(row({ detail: opt(activityDetail) })) });
+const workspaceRoute = (within: number) => ({
+  within, cases: [{ version: Connect.viewer, equals: [[recordKeys(selectedWorkspace, "selected").selected, true] as const] }],
+});
+
+export function workspaceInterestKey(owner: string, thread: ThreadKey) {
+  return JSON.stringify([owner, thread.backend, thread.threadId]);
+}
+
+const previousPreflight = [
+  row({ head: id, base: id, mergeable: bool, checksPassed: bool }),
+  row({ gitPolicy: mergeSummary, snapshot: opt(row({ repository: id, pr: u32, head: id, base: id, ready: bool })) }),
+] as const;
+const mergeTarget = row({ gitThread: threadKey, url: text(1024, 1) });
+const mergeExpected = row({ head: id, base: id, sourceBranch: id, targetBranch: id, queue: bool });
+const mergeProposal = row({ gitPolicy: mergeSummary, proposal: row({
+  expected: mergeExpected, methods: array(prMethod, 3),
+}) });
+const mergeSelector = row({
+  gitThread: threadKey, url: opt(label), method: opt(prMethod), bypassChecks: opt(bool), proposal: opt(lit(true)),
+});
+const guardedMerge = refine(mergeSelector, "only the attached URL and thread select a merge proposal",
+  s => !s.proposal || (!!s.url && !("method" in s) && !("bypassChecks" in s)));
+const mergeScopes = Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_TRANSCRIPT_READ
+  | Pwf3GrantScope.SCOPE_THREAD_OPERATE | Pwf3GrantScope.SCOPE_GIT_READ | Pwf3GrantScope.SCOPE_GIT_WRITE;
 const pull = row({ repository: id, pr: integer(1, 0xffffffff) });
 const run = row({ runId: id });
 const service = row({ serviceId: id });
@@ -1239,10 +1294,7 @@ function buildQueries() {
     "files.browse": sensitive(row({ thread: threadKey, path: id, ...page }), list(file)),
     "git.forge": git(row({ projectKey: id, ...page, forgeRead: opt(forgeRead) }),
       row({ items: array(pr, 200), nextCursor: opt(cursor), forgeReply: opt(forgeReply) })),
-    "git.preflight": git(union(pull, row({ gitThread: threadKey, url: opt(label), method: opt(prMethod), bypassChecks: opt(bool) })), union(
-      row({ head: id, base: id, mergeable: bool, checksPassed: bool }),
-      row({ gitPolicy: mergeSummary, snapshot: opt(row({ repository: id, pr: u32, head: id, base: id, ready: bool })) }),
-    )),
+    "git.preflight": git(union(pull, guardedMerge), union(...previousPreflight, mergeProposal)),
     "git.heldWakes": git(row({ projectKey: id, ...page, detailed: opt(lit(true)) }),
       row({ items: array(state, 200), nextCursor: opt(cursor), wakeups: opt(array(heldWake, 200)) })),
     "git.drift": git(union(directory, row({ gitThread: threadKey, expectedBranch: opt(id) })),
@@ -1252,12 +1304,12 @@ function buildQueries() {
       row({ items: array(pr, 200), nextCursor: opt(cursor), pullRefresh: opt(pullRefresh) })),
     "git.status": git(row({ dirId: text(4106, 1), directoryRefresh: opt(row({ additional: array(pickerKey, 511), force: opt(bool) })) }),
       union(atomic(gitSummary), row({ scheduledCount: u32 }))),
-    "git.workingState": git(row({ thread: threadKey, ...page, refreshTrigger: opt(one("scheduled", "user")) }),
-      row({ items: array(gitSummary, 200), nextCursor: opt(cursor), scheduled: opt(bool) })),
+    "git.workingState": git(union(row({ thread: threadKey, ...page, refreshTrigger: opt(one("scheduled", "user")) }),
+      selectedWorkspace), union(previousWorkingState, workspaceOffer)),
     "git.commits": git(row({ dirId: id, ...page, unpublished: opt(row({ thread: threadKey, maxCommits: opt(u32), maxFilesPerCommit: opt(u32) })) }),
       row({ items: array(commit, 200), nextCursor: opt(cursor), worktreeCommits: opt(worktreeCommits) })),
-    "git.diff": git(row({ dirId: id, base: id, head: id, ...page, unpublished: opt(row({ thread: threadKey, maxBytes: opt(u32) })) }),
-      row({ items: array(row({ path: id, patch: body }), 200), nextCursor: opt(cursor), worktreeDiff: opt(row({ detail: opt(activityDetail) })) })),
+    "git.diff": git(union(row({ dirId: id, base: id, head: id, ...page, unpublished: opt(row({ thread: threadKey, maxBytes: opt(u32) })) }),
+      selectedDiff), union(previousDiff, selectedPatch)),
     "git.lock": git(union(directory, row({ gitThread: threadKey, worktreePath: id })),
       union(row({ holder: opt(threadKey), revision }), row({ gitResult: lockState }))),
     "pty.state": query(10, 64n)(terminalScope, atomic(terminalState)),
@@ -1450,7 +1502,40 @@ function command(profileId: ProfileId, mask: bigint, phoneVersion?: number) {
   return define;
 }
 
+const operatorDecision = row({ owner: peer, operatorAction: lit("decide"), thread: threadKey, itemKind: one("question", "request") });
+const decisionKey = /* @__PURE__ */ recordKeys(operatorDecision, "operatorAction").operatorAction;
 const bindingId = integer(1, 0x7fffffff);
+const resourcePurposeKey = /* @__PURE__ */ recordKeys(resourceRef, "purpose").purpose;
+const resourceOpen = refine(row({
+  ref: resourceRef, direction: one("upload", "download"), streamId: bindingId,
+  verifiedOffset: u64, prefixDigest: opt(digest),
+}), "direction and verified prefix", v =>
+  (v.direction === "download") === isResourceDownload(v.ref.purpose)
+  && v.verifiedOffset <= v.ref.length && (!v.verifiedOffset || !!v.prefixDigest));
+const resourceOpened = row({ acceptedOffset: u64, streamId: bindingId });
+const resourcePrepared = row({
+  ref: resourceRef, status,
+  media: opt(tagged("kind", 1, [
+    ["pdf", row({ kind: lit("pdf"), offset: u53, totalBytes: u53, fileVersion: opt(id) })],
+    ["pdfCover", row({ kind: lit("pdfCover"), width: u32, height: u32, pageCount: u32 })],
+    ["image", row({ kind: lit("image"), preview: opt(lit(true)) })],
+  ] as const)),
+});
+const releaseResource = row({ ref: resourceRef, release: opt(lit(true)) });
+export const resourceOperations = {
+  "resource.prepare": { request: prepare, reply: resourcePrepared },
+  "resource.open": { request: resourceOpen, reply: resourceOpened },
+  "resource.commit": { request: ref, reply: resourceRef },
+  "resource.status": { request: ref, reply: status },
+  "resource.abort": { request: releaseResource, reply: status },
+} as const;
+export type ResourceMethod = keyof typeof resourceOperations;
+export function isResourceMethod(method: unknown): method is ResourceMethod {
+  return typeof method === "string" && Object.hasOwn(resourceOperations, method);
+}
+function isResourceDownload(purpose: ResourceRef["purpose"]) {
+  return purpose === "filePull" || purpose === "transcriptMedia" || purpose === "preview";
+}
 // Consumption belongs to one live terminal binding. It has no request ID,
 // receipt, replay or retry after a stream replacement.
 export const ptyStreamAck = row({ sessionId: id, lease: id, streamId: bindingId, bytes: integer(1, 0xffffffff) });
@@ -1475,7 +1560,7 @@ function buildCommands() {
   const unbind = command(7, Pwf3GrantScope.SCOPE_THREAD_OPERATE | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE);
   const build = command(8, 1024n);
   const investigate = command(9, 1028n);
-  const shell = command(10, 64n);
+  const shell = command(10, 64n, Connect.viewer);
   const forward = command(11, 128n);
   const checkout = command(12, 1024n);
   const host = command(1, 4096n);
@@ -1522,7 +1607,7 @@ function buildCommands() {
     connectImages: opt(array(row({ digest, mediaType: connectImageType }), maxConnectImages, 1)),
     messagingOrigin: opt(messagingOrigin),
     // CONNECT v12. Join the running turn, or start one when none runs.
-    connectSteer: opt(lit(true)),
+    joinRunning: opt(lit(true)),
   });
   const pushedFile = (sizeBytes: Schema<number>) => row({ path: text(4096, 1), sizeBytes, sha256: text(64, 64) });
   const receiveHandoff = command(2, Pwf3GrantScope.SCOPE_THREAD_MANAGE | Pwf3GrantScope.SCOPE_THREAD_OPERATE
@@ -1847,7 +1932,7 @@ function buildCommands() {
       union(changed, row({ gitResult: row({ results: array(removed, 256) }) }))),
     "pty.open": shell(ownerTarget, row({ ...size, dirId: opt(id), thread: opt(threadKey),
       streamId: opt(bindingId), resumeSessionId: opt(id) }), pty),
-    "pty.resize": shell(terminal, row({ ...binding, ...size })),
+    "pty.resize": command(10, 64n)(terminal, row({ ...binding, ...size })),
     "pty.detach": shell(terminal, row(binding)),
     "pty.reattach": shell(terminal, row({ lease: opt(id), streamId: bindingId, lastOutputSeq: u64 }), snapshot),
     "pty.close": shell(terminal, union(row({ lease: id, retainHistory: opt(bool), streamId: opt(bindingId) }),
@@ -1909,7 +1994,7 @@ function buildCommands() {
       // resource.prepare requires CORE_BULK_WINDOW for the second size range.
       pushedFile(union(u32, integer(2 ** 32, Number.MAX_SAFE_INTEGER)))),
     "messaging.exportOriginal": deliver(originalContext, row({ attachmentId: id, receiptId: id }), original),
-    "pty.rename": shell(terminal, row({ lease: id, name: label })),
+    "pty.rename": command(10, 64n)(terminal, row({ lease: id, name: label })),
     "messaging.upload": deliver(destination, ref),
     "factory.step": build(project, union(row({ projectKey: id, runId: id, step: id, generation: u64, dispatch: opt(fleetDispatch) }),
       row({ factoryAction: factoryV2.advance })), row({ revision, dispatched: opt(fleetDispatched), factoryReply: opt(factoryV2.advanced) })),
@@ -1970,7 +2055,7 @@ function buildCommands() {
       union(threadService, row({ refusalReason: one("port_unmentioned", "forwarding_disabled") }, { refusalReason: 13 }))),
     "tcp.stopServer": forward(threadKey, row(serverIdentity)),
     "todo.change": todos(ownerTarget, ownerWork.todoChangeRequest, ownerWork.todoChangeReply),
-    "operator.respond": operate(row({ owner: peer, operatorAction: one("reply", "markSeen", "dismiss") }),
+    "operator.respond": operate(union(row({ owner: peer, operatorAction: one("reply", "markSeen", "dismiss") }), operatorDecision),
       ownerWork.operatorRespondRequest, ownerWork.operatorRespondReply),
     "research.apply": investigate(ownerTarget, ownerWork.researchApplyRequest, ownerWork.researchApplyReply),
     "notifications.change": operate(ownerTarget, ownerWork.notificationsChangeRequest, ownerWork.notificationsChangeReply),
@@ -1979,6 +2064,8 @@ function buildCommands() {
     "messaging.unbind": unbind(threadKey, row({ bindingId: text(1024, 1), connectionId: opt(text(1024, 1)) }),
       row({ outcome: one("revoked", "not_found"), notifiedPlatform: bool })),
     "setup.decide": operate(ownerTarget, ownerWork.setupDecideRequest, ownerWork.setupDecideReply),
+    "git.merge": command(5, mergeScopes, Connect.viewer)(mergeTarget,
+      row({ expected: mergeExpected, method: prMethod, rememberMethod: opt(bool) }), mergeOutcome),
   });
   return { ...placementCommands(), ...turnCommands(), ...workspaceCommands(), ...administration() };
 }
@@ -1993,6 +2080,16 @@ type CommandValue<S extends "dispatch" | "lookup" | "receipt"> = {
 export type Dispatch = CommandValue<"dispatch">;
 export type Lookup = CommandValue<"lookup">;
 export type Receipt = CommandValue<"receipt">;
+
+export const staleDispatchMs = 5n * 60_000n;
+
+/**
+ * The owner's work ended without an outcome, so no later read can add one. An
+ * uncertain receipt that only went stale can still be completed by its work.
+ */
+export function endedUncertain({ state, acceptedAtMs, updatedAtMs }: Pick<Receipt, "state" | "acceptedAtMs" | "updatedAtMs">) {
+  return state === "uncertain" && updatedAtMs - acceptedAtMs < staleDispatchMs;
+}
 
 type HashInput<D> = D extends Dispatch ? Pick<D, "tag" | "owner" | "target" | "typedInput"> : never;
 export function dispatchHashInput(dispatch: HashInput<Dispatch>): DetCbor {
@@ -2030,6 +2127,14 @@ function commandRecords<K extends string, T extends Schema, I extends Schema, R 
     queueEntryId: opt(id), result: opt(result), outcome: opt(one("completed", "failed", "cancelled")),
     tag: lit(tag), target, snapshot: replayCursor,
   }), "owner receipt lifecycle", v => {
+    if (tag === "operator.respond") {
+      const { target, result } = v as { target: { operatorAction: string }; result?: Infer<typeof ownerWork.operatorRespondReply> };
+      if (target.operatorAction === "decide" || result?.kind === "decide") {
+        if (target.operatorAction !== "decide") return false;
+        if (!result && v.outcome === "completed") return false;
+        if (result && (result.kind !== "decide" || v.outcome !== ("refused" in result.value ? "failed" : "completed"))) return false;
+      }
+    }
     const r = v as { result?: unknown; target?: unknown };
     return (v.state === "completed") === (v.outcome !== undefined)
       && v.acceptedAtMs <= v.updatedAtMs && v.updatedAtMs <= v.expiresAtMs
@@ -2086,7 +2191,7 @@ const imageCalls = {
 // share of the action inbox: a page of what waits on the operator, everything
 // about one item, and the operator's decision on a request. A to-do's own
 // action still runs through the v7 commands.
-const inboxKey = text(1024, 1), inboxText = text(3 * 65536);
+const inboxKey = ownerWork.inboxKey, inboxText = text(3 * 65536);
 const inboxProjectKey = text(64, 1);
 export const inboxPageLimit = 50;
 const inboxItem = row({
@@ -2145,13 +2250,8 @@ const inboxCalls = {
       v => (v.item.kind === "todo") === !!v.todo && !v.request === !!v.todo),
   ],
   decide: [
-    row({
-      tag: lit("decide"), requestId: id, key: inboxKey, digest, choice: inboxKey,
-      answers: opt(array(row({
-        id: inboxKey, values: array(text(inboxLimits.answerBytes), inboxLimits.options), text: opt(text(inboxLimits.answerBytes)),
-      }), inboxLimits.fields, 1)),
-    }),
-    row({ outcome: one("answered", "replied", "dismissed") }),
+    row({ tag: lit("decide"), requestId: id, ...ownerWork.decisionFields }),
+    ownerWork.decisionOutcome,
   ],
 } as const;
 type InboxCalls = typeof inboxCalls;
@@ -2306,7 +2406,7 @@ interface PhoneRoute {
   within?: number;
   cases: readonly {
     version: number;
-    equals?: readonly [number, string][];
+    equals?: readonly (readonly [number, string | boolean])[];
     has?: number;
     after?: number;
   }[];
@@ -2324,7 +2424,7 @@ export interface Operation extends Gate {
   responseSchema: Schema;
   streamItemSchema?: Schema;
   errorCodes: readonly E[];
-  resolve: (request: DetCbor, navigationVersion?: number) => Operation;
+  resolve: (request: DetCbor, navigationVersion?: number, features?: bigint) => Operation;
 }
 export const turnCommand = /* @__PURE__ */ commandSchemas("turn.start");
 export const dispatchKeys = /* @__PURE__ */ recordKeys(turnCommand.dispatch,
@@ -2332,7 +2432,7 @@ export const dispatchKeys = /* @__PURE__ */ recordKeys(turnCommand.dispatch,
 export const lookupKeys = /* @__PURE__ */ recordKeys(turnCommand.lookup, "tag", "owner", "requestId", "target");
 const receiptKeys = /* @__PURE__ */ recordKeys(turnCommand.receipt, "requestId", "owner", "payloadHash", "target");
 export const todoReopenField = /* @__PURE__ */ recordKeys(commands["todo.resolve"].input, "reopen").reopen;
-export const turnKeys = /* @__PURE__ */ recordKeys(commands["turn.start"].input, "connectImages", "connectSteer");
+export const turnKeys = /* @__PURE__ */ recordKeys(commands["turn.start"].input, "connectImages", "joinRunning", "resources", "queuePolicy");
 export const historyKeys = /* @__PURE__ */ recordKeys(history, "images", "working", "pictures", "activity", "steps");
 export const activityField = /* @__PURE__ */ recordKeys(activityHistory, "activity").activity;
 export const stepsField = /* @__PURE__ */ recordKeys(stepHistory, "steps").steps;
@@ -2382,7 +2482,7 @@ function buildRegistry() {
 
   function register<T>(
     method: string, profileId: ProfileId, mask: bigint, requestSchema: Schema<T>, responseSchema: Schema,
-    options: Options = {}, specialize?: (request: T, navigationVersion?: number) =>
+    options: Options = {}, specialize?: (request: T, navigationVersion?: number, features?: bigint) =>
       Partial<Gate & Pick<Operation, "responseSchema" | "streamItemSchema" | "allowedCallerRoles">>,
   ) {
     const operation: Operation = {
@@ -2390,9 +2490,9 @@ function buildRegistry() {
       allowedCallerRoles: requesters, allowedResponderRoles: mask === 4096n ? servers : owners,
       requiredGrantScopes: mask, requestSchema, responseSchema, errorCodes: errors, ...options,
       coreFeatureBits: CORE_NATIVE | (options.coreFeatureBits ?? 0n),
-      resolve(request, navigationVersion) {
+      resolve(request, navigationVersion, features) {
         const value = decodeValue(requestSchema, request);
-        return specialize ? { ...operation, ...specialize(value, navigationVersion) } : operation;
+        return specialize ? { ...operation, ...specialize(value, navigationVersion, features) } : operation;
       },
     };
     const family = variants.get(method) ?? new Map();
@@ -2404,13 +2504,15 @@ function buildRegistry() {
   function subscription<S>(topic: string, scope: Schema<S>) {
     return row({ subId: u32, topic: lit(topic), scope, resume: replayCursor, route: opt(route) });
   }
+  const viewerRoute = { cases: [{ version: Connect.viewer }] };
   function subscribe<S, T>(
     topic: string, profile: ProfileId, mask: bigint, scope: Schema<S>, event: Schema<T>,
     matches?: (scope: S, event: T) => boolean,
   ) {
     register(topic === "thread" ? "thread.subscribe" : "events.subscribe", profile, mask,
       subscription(topic, scope), ack,
-      { variant: topic, lane: 3, streaming: "server_stream", streamItemSchema: eventBatch(event) },
+      { variant: topic, lane: 3, streaming: "server_stream", streamItemSchema: eventBatch(event),
+        ...(topic === "terminal" && { phoneRoute: viewerRoute }) },
       matches ? request => ({
         streamItemSchema: eventBatch(refine(event, "matching subscription scope", v => matches(request.scope, v))),
       }) : undefined);
@@ -2422,7 +2524,7 @@ function buildRegistry() {
     register("collection.read", profileId, mask, request, collectionResponse<unknown>(item), {
       variant: key, phoneRoute: collectionPhoneRoute(key, request), additionalProfiles: profileId === 1 ? [] : [[1, 1]],
       allowedResponderRoles: key === Id.PEER_DIRECTORY ? gateways : owners,
-    }, (value, navigationVersion) => {
+    }, (value, navigationVersion, features = CORE_NATIVE) => {
       let projection: Schema = item;
       let metadata: Schema | undefined;
       let profileVersion = 1;
@@ -2471,7 +2573,7 @@ function buildRegistry() {
           return {
             requiredGrantScopes: 3n, profileVersion: 3, additionalProfiles: [[ProfileId.CONNECT, 2]] as const,
             allowedCallerRoles: [PeerRole.client], requiresConnectIngress: true,
-            responseSchema: refine(collectionResponse(dashboardItem, dashboardMetadata), "authorized dashboard", response =>
+            responseSchema: refine(collectionResponse(dashboardItem, dashboardFor(features)), "authorized dashboard", response =>
               response.kind === 3 && response.items.length <= (value.pageLimit ?? 50)
               && response.totalHint === undefined && response.stringTable === undefined && !!response.metadata
               && validDashboard(response.metadata, response.items)),
@@ -2556,6 +2658,9 @@ function buildRegistry() {
     responseSchema: descriptionFor(request),
     ...(request.selection?.inspection && { requiredGrantScopes: 3n, coreFeatureBits: CORE_NATIVE | Feature.CORE_THREAD_INSPECTION }),
   }));
+  register("thread.window", ProfileId.THREADS_CORE, 3n, windowRequest, windowReply, {
+    coreFeatureBits: Feature.CORE_HISTORY_WINDOW, phoneRoute: { cases: [{ version: Connect.threads }] },
+  });
   // First match selects both the delegated route floor and the owner's reply.
   // Activity also asks for pictures and working state, in that order of precedence.
   const phoneHistory = [
@@ -2625,7 +2730,7 @@ function buildRegistry() {
       continue;
     }
     if (tag === "pty.list") {
-      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, phoneRoute: viewerRoute }, ({ selector }) =>
         selector.background ? { additionalProfiles: [[2, 5]], requiredGrantScopes: q.mask | 1n } : {});
       continue;
     }
@@ -2635,10 +2740,21 @@ function buildRegistry() {
       continue;
     }
     if (tag === "git.preflight") {
-      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
-        "gitThread" in selector
-          ? { additionalProfiles: [[2, ("method" in selector || "bypassChecks" in selector) ? 11 : 5] as const] }
-          : {});
+      const request = queryRequest(tag);
+      register("domain.read", q.profileId, q.mask, request, q.result, {
+        variant: tag, phoneRoute: {
+          within: recordKeys(request, "selector").selector,
+          cases: [{ version: Connect.viewer, has: recordKeys(mergeSelector, "proposal").proposal }],
+        },
+      }, ({ selector }) => {
+        if ("gitThread" in selector && selector.proposal) return {
+          profileVersion: PWF3_GIT_WORKSPACE_VERSION, requiredGrantScopes: mergeScopes, responseSchema: mergeProposal,
+        };
+        return {
+          ...("gitThread" in selector && { additionalProfiles: [[2, ("method" in selector || "bypassChecks" in selector) ? 11 : 5] as const] }),
+          responseSchema: union(...previousPreflight),
+        };
+      });
       continue;
     }
     if (tag === "git.drift" || tag === "git.plan" || tag === "git.lock") {
@@ -2651,10 +2767,24 @@ function buildRegistry() {
         selector.forgeRead ? { requiredGrantScopes: q.mask | 2n, additionalProfiles: [[2, 5]] } : {});
       continue;
     }
-    if (tag === "git.status" || tag === "git.pullRequests" || tag === "git.workingState" || tag === "git.commits" || tag === "git.diff") {
+    if (tag === "git.workingState" || tag === "git.diff") {
+      const request = queryRequest(tag);
+      register("domain.read", q.profileId, q.mask, request, q.result, {
+        variant: tag, phoneRoute: workspaceRoute(recordKeys(request, "selector").selector),
+      }, ({ selector }) => "selected" in selector ? {
+        profileVersion: PWF3_GIT_WORKSPACE_VERSION, requiredGrantScopes: workspaceScopes,
+        responseSchema: tag === "git.workingState" ? workspaceOffer : selectedPatch,
+      } : {
+        responseSchema: tag === "git.workingState" ? previousWorkingState : previousDiff,
+        ...("unpublished" in selector ? { requiredGrantScopes: q.mask | 2n, additionalProfiles: [[2, 5]] as const }
+          : "refreshTrigger" in selector ? { additionalProfiles: [[2, 5]] as const } : {}),
+      });
+      continue;
+    }
+    if (tag === "git.status" || tag === "git.pullRequests" || tag === "git.commits") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         "unpublished" in selector ? { requiredGrantScopes: q.mask | 2n, additionalProfiles: [[2, 5]] }
-          : "refreshIntent" in selector || "refreshTrigger" in selector || "directoryRefresh" in selector
+          : "refreshIntent" in selector || "directoryRefresh" in selector
             ? { additionalProfiles: [[2, 5]] } : {});
       continue;
     }
@@ -2746,7 +2876,9 @@ function buildRegistry() {
       }));
       continue;
     }
-    register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag });
+    register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, {
+      variant: tag, ...((tag === "pty.snapshot" || tag === "pty.state") && { phoneRoute: viewerRoute }),
+    });
   }
 
   function attached(input: unknown): boolean {
@@ -2766,6 +2898,12 @@ function buildRegistry() {
   for (const tag of Object.keys(commands) as CommandTag[]) {
     const { profileId, mask, phoneVersion } = commands[tag];
     const { dispatch, lookup, receipt } = commandSchemas(tag);
+    if (tag === "git.merge") {
+      const options = { variant: tag, profileVersion: PWF3_GIT_WORKSPACE_VERSION, phoneRoute: viewerRoute };
+      register("command.dispatch", profileId, mask, dispatch, receipt, options);
+      register("command.receipt", profileId, mask, lookup, receipt, options);
+      continue;
+    }
     const additionalProfiles: Gate["additionalProfiles"] =
       tag === "tcp.declareLink" || tag === "tcp.stopServer" || tag === "messaging.unbind"
       || tag === "todo.change" || tag === "operator.respond" || tag === "research.apply"
@@ -2776,7 +2914,16 @@ function buildRegistry() {
       ...((tag === "tcp.stopServer" || tag === "messaging.unbind") && { profileVersion: 3 }),
       coreFeatureBits: tag === "pty.reattach" ? relayFeature : 0n,
     };
+    function commandRoute(within: number): PhoneRoute | undefined {
+      return tag === "operator.respond"
+        ? { within, cases: [{ equals: [[decisionKey, "decide"]], version: Connect.viewer }] }
+        : shared.phoneRoute;
+    }
     function turnGate(target: object) {
+      if (tag === "operator.respond" && "operatorAction" in target && target.operatorAction === "decide") {
+        return { profileVersion: 2, requiredGrantScopes: 7n, additionalProfiles: [],
+          coreFeatureBits: CORE_NATIVE | Feature.CORE_PHONE_OPERATIONS };
+      }
       if (tag === "tcp.declareLink" && "refusalReason" in target) {
         return { profileVersion: PWF3_LINK_REFUSAL_VERSION };
       }
@@ -2888,7 +3035,7 @@ function buildRegistry() {
         || "recoverNow" in v.typedInput || "compactDetails" in v.typedInput) return { profileVersion: 5 };
       if ("messagingOrigin" in v.typedInput) {
         if (["messageOrigin", "followUp", "executionMode", "approvalPolicy", "sandbox", "boundedStart", "factoryBuilderIsolation",
-          "durableFiles", "connectImages", "connectSteer"].some(key => key in v.typedInput)
+          "durableFiles", "connectImages", "joinRunning"].some(key => key in v.typedInput)
           // A steer that starts a turn would skip the access check of turn.start.
           || ("fallback" in v.typedInput && v.typedInput.fallback !== "none")
           || "factoryAdmission" in v.target || "durableFiles" in v.target) {
@@ -2901,11 +3048,18 @@ function buildRegistry() {
         };
       }
       const gate = turnGate(v.target);
-      if ("connectImages" in v.typedInput || "connectSteer" in v.typedInput) {
-        // Only a phone uploads this way. Another caller would name images
-        // that its owner never received. Computers steer with turn.steer.
+      if ("connectImages" in v.typedInput || "joinRunning" in v.typedInput) {
+        // Previous paired sessions authorize key 25 under CONNECT 12. Their
+        // staged images remain private to the authenticated device.
+        if (!gate && "joinRunning" in v.typedInput && !("connectImages" in v.typedInput) && attached(v.typedInput)
+          && v.typedInput.queuePolicy === "queue" && Object.keys(v.typedInput).every(key =>
+            ["input", "resources", "queuePolicy", "joinRunning"].includes(key))) {
+          return { additionalProfiles: [[ProfileId.CONNECT, Connect.viewer], [2, 2]] as const,
+            requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_BLOB_WRITE, coreFeatureBits: CORE_NATIVE | Feature.CORE_PHONE_OPERATIONS,
+            requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
+        }
         if (gate || attached(v.typedInput)) throw new SchemaError("constraint", ["typedInput"], "one kind of attachment");
-        return { additionalProfiles: [[ProfileId.CONNECT, "connectSteer" in v.typedInput ? Connect.steer : Connect.images]] as const,
+        return { additionalProfiles: [[ProfileId.CONNECT, "joinRunning" in v.typedInput ? Connect.steer : Connect.images]] as const,
           requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
       }
       // Only a phone asks this way. Another computer's request would dismiss
@@ -2936,7 +3090,8 @@ function buildRegistry() {
       };
     };
     const inputFloors: PhoneRoute["cases"] = tag === "turn.start" ? [
-      { has: turnKeys.connectSteer, version: Connect.steer },
+      { has: turnKeys.resources, equals: [[turnKeys.queuePolicy, "queue"]], version: Connect.viewer },
+      { has: turnKeys.joinRunning, version: Connect.steer },
       { has: turnKeys.connectImages, version: Connect.images },
     ] : tag === "thread.create" ? [
       { after: lastPlainLaunchField, version: Connect.launch },
@@ -2948,8 +3103,19 @@ function buildRegistry() {
       phoneRoute: phoneVersion && inputFloors.length ? {
         within: dispatchKeys.typedInput,
         cases: [...inputFloors, { version: phoneVersion }],
-      } : shared.phoneRoute,
-    }, v => {
+      } : commandRoute(dispatchKeys.target),
+    }, (v, _navigation, features = CORE_NATIVE) => {
+      if ("joinRunning" in v.typedInput && !("connectImages" in v.typedInput) && (features & Feature.CORE_JOIN_RUNNING)) {
+        // No mode changes, attributed contacts, durable-file or Factory targets
+        // can turn a join into an ordinary queued start under different access.
+        if (v.typedInput.queuePolicy !== "queue" || turnGate(v.target) || "refusalReason" in v.target
+          || Object.keys(v.typedInput).some(k => !["input", "resources", "queuePolicy", "joinRunning", "mountCreatedThreads"].includes(k))) {
+          throw new SchemaError("constraint", ["typedInput"], "join without changes to turn settings");
+        }
+        return { coreFeatureBits: CORE_NATIVE | Feature.CORE_JOIN_RUNNING, ...attached(v.typedInput) && {
+          requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_BLOB_WRITE, additionalProfiles: [[2, 2]] as const,
+        } };
+      }
       const gate = dispatchGate(v);
       if (tag === "launchpad.materialize" && "pwragentOrigin" in v.typedInput) {
         if ("messageOrigin" in v.typedInput) throw new SchemaError("constraint", ["typedInput"], "one launch origin");
@@ -2970,7 +3136,7 @@ function buildRegistry() {
           | (origin.causalMessagingSource ? Pwf3GrantScope.SCOPE_MESSAGING_MANAGE : 0n),
       };
     });
-    register("command.receipt", profileId, mask, lookup, receipt, shared, v =>
+    register("command.receipt", profileId, mask, lookup, receipt, { ...shared, phoneRoute: commandRoute(lookupKeys.target) }, v =>
       "creationKey" in v.target ? { profileVersion: 5 }
         : "gitThread" in v.target ? { additionalProfiles: [[2, 5]] as const }
           : "viewer" in v.target && v.target.viewer
@@ -2978,7 +3144,9 @@ function buildRegistry() {
             : turnGate(v.target) ?? {});
   }
 
-  const bulk = { profileVersion: 2 };
+  const bulk = { profileVersion: 2, phoneRoute: {
+    within: 1, cases: [{ version: Connect.viewer, equals: [[resourcePurposeKey, "turnInput"]] }],
+  } } as const;
   // Earlier hops validate file.push receipts as u32. A reconnect may change
   // routes between prepare, resume, commit and the one-shot delivery command.
   function resourceFeatures(ref: { purpose: ResourceRef["purpose"]; length?: bigint }) {
@@ -2986,7 +3154,7 @@ function buildRegistry() {
   }
   function resourceGate(ref: { purpose: ResourceRef["purpose"]; length?: bigint }, resume = false) {
     const { purpose } = ref;
-    const read = purpose === "filePull" || purpose === "transcriptMedia" || purpose === "preview";
+    const read = isResourceDownload(purpose);
     return {
       requiredGrantScopes: (read ? 256n : 512n)
         | (purpose === "transcriptMedia" || purpose === "preview" ? 3n : 0n)
@@ -2996,14 +3164,9 @@ function buildRegistry() {
     };
   }
 
-  register("resource.prepare", 2, 512n, prepare, row({
-    ref: resourceRef, status,
-    media: opt(tagged("kind", 1, [
-      ["pdf", row({ kind: lit("pdf"), offset: u53, totalBytes: u53, fileVersion: opt(id) })],
-      ["pdfCover", row({ kind: lit("pdfCover"), width: u32, height: u32, pageCount: u32 })],
-      ["image", row({ kind: lit("image"), preview: opt(lit(true)) })],
-    ] as const)),
-  }), bulk, v => {
+  register("resource.prepare", 2, 512n, prepare, resourcePrepared, {
+    profileVersion: 2, phoneRoute: { cases: [{ version: Connect.viewer, equals: [[1, "upload"], [7, "turnInput"]] }] },
+  }, v => {
     const gate = resourceGate(v);
     if (v.direction === "download" && "url" in v.selector) {
       const { preview, offset, maxBytes, kind } = v.selector;
@@ -3015,23 +3178,16 @@ function buildRegistry() {
     }
     return gate;
   });
-  const open = refine(row({
-    ref: resourceRef, direction: one("upload", "download"), streamId: bindingId,
-    verifiedOffset: u64, prefixDigest: opt(digest),
-  }), "direction and verified prefix", v =>
-    (v.direction === "download") === !!(resourceGate(v.ref).requiredGrantScopes & 256n)
-    && v.verifiedOffset <= v.ref.length && (!v.verifiedOffset || !!v.prefixDigest));
-  const opened = row({ acceptedOffset: u64, streamId: bindingId });
-  register("resource.open", 2, 512n, open, opened,
+  register("resource.open", 2, 512n, resourceOpen, resourceOpened,
     { ...bulk, streaming: "bulk_lane5", streamItemSchema: bytes(262144, 8) },
     v => ({
       ...resourceGate(v.ref, !!v.verifiedOffset),
-      responseSchema: refine(opened, "offset within resource", reply => reply.acceptedOffset <= v.ref.length),
+      responseSchema: refine(resourceOpened, "offset within resource", reply => reply.acceptedOffset <= v.ref.length),
     }));
   // A normal abort preserves a committed receipt for recovery. A failed
   // upload batch can explicitly surrender unclaimed staging reservations.
   // Cleanup needs no delivery receipt, even on a downgraded route.
-  register("resource.abort", 2, 512n, row({ ref: resourceRef, release: opt(lit(true)) }), status, bulk,
+  register("resource.abort", 2, 512n, releaseResource, status, bulk,
     v => resourceGate({ purpose: v.ref.purpose }));
   for (const method of ["resource.status", "resource.commit"]) {
     register(method, 2, 512n, ref, method === "resource.commit" ? resourceRef : status, bulk,
@@ -3040,6 +3196,7 @@ function buildRegistry() {
   for (const [method, profile, grant] of [["relay.pty", 10, 64n], ["relay.tcp", 11, 128n]] as const) {
     register(method, profile, grant, relay, relayed, {
       streaming: "duplex_lane4", coreFeatureBits: relayFeature, streamItemSchema: bytes(65536),
+      ...(method === "relay.pty" && { phoneRoute: viewerRoute }),
     });
   }
 
@@ -3074,13 +3231,16 @@ function buildRegistry() {
       variant: tag, profileVersion: Connect.voice, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
     });
   }
+  const dashboardStream = (event: typeof dashboardChange) => dashboardBatch(refine(event, "matching dashboard", change =>
+    validDashboard(change.metadata, change.upserts, change.order)));
+  const dashboards = new Map([portableDashboard, windowDashboard, servicesDashboard, dashboardMetadata]
+    .map(metadata => [metadata, dashboardStream(changeSchema(metadata))] as const));
   register("events.subscribe", ProfileId.CONNECT, 3n,
     refine(subscription("dashboard", dashboardScope), "direct dashboard", v => !v.route), ack, {
       variant: "dashboard", lane: 3, streaming: "server_stream", profileVersion: 2, requiresConnectIngress: true,
       additionalProfiles: [[ProfileId.NAVIGATION, 3]], allowedCallerRoles: [PeerRole.client],
-      streamItemSchema: dashboardBatch(refine(dashboardChange, "matching dashboard", event =>
-        validDashboard(event.metadata, event.upserts, event.order))),
-    });
+      streamItemSchema: dashboards.get(portableDashboard)!,
+    }, (_, _navigation, features = CORE_NATIVE) => ({ streamItemSchema: dashboards.get(dashboardFor(features))! }));
   register("events.subscribe", 2, 1n, subscription("owner", watchScope), ack, {
     variant: "owner", profileVersion: 5, lane: 3, streaming: "server_stream", streamItemSchema: eventBatch(ownerEvent),
   }, request => ({
@@ -3088,7 +3248,17 @@ function buildRegistry() {
     streamItemSchema: eventBatch(refine(ownerEvent, "matching owner interest", event => event.interest === request.scope.interest)),
   }));
   subscribe("thread", 2, 3n, threadKey, threadEvent);
-  subscribe("git", 5, 17n, directory, gitSummary, (scope, event) => event.dirId === scope.dirId);
+  const gitOpen = subscription("git", union(directory, workspaceScope));
+  register("events.subscribe", 5, 17n, gitOpen, ack, {
+    variant: "git", lane: 3, streaming: "server_stream", phoneRoute: workspaceRoute(recordKeys(gitOpen, "scope").scope),
+    streamItemSchema: eventBatch(union(gitSummary, subscriptionChanges.git)),
+  }, ({ scope }) => "selected" in scope ? {
+    profileVersion: PWF3_GIT_WORKSPACE_VERSION, requiredGrantScopes: workspaceScopes,
+    streamItemSchema: eventBatch(refine(subscriptionChanges.git, "matching workspace", change =>
+      change.owner === scope.owner && change.thread.backend === scope.thread.backend && change.thread.threadId === scope.thread.threadId)),
+  } : {
+    streamItemSchema: eventBatch(refine(gitSummary, "matching subscription scope", event => event.dirId === scope.dirId)),
+  });
   subscribe("terminal", 10, 64n, terminalScope, terminalState, (scope, event) => event.sessionId === scope.sessionId);
   subscribe("research", 9, 3n, run, researchItem, (scope, event) => event.runId === scope.runId);
   const operator = queries["operator.state"];
@@ -3174,7 +3344,7 @@ export function describePwf3Operation(op: Operation) {
 export function getPwf3Operation(method: string, variant: string | number): Operation | undefined;
 export function getPwf3Operation(method: string): {
   method: string; variants: Operation[]; requestSchema: Schema;
-  resolve: (request: DetCbor, navigationVersion?: number) => Operation;
+  resolve: (request: DetCbor, navigationVersion?: number, features?: bigint) => Operation;
 } | undefined;
 export function getPwf3Operation(method: string, variant?: string | number) {
   const family = variants.get(method);
@@ -3187,7 +3357,7 @@ export function getPwf3Operation(method: string, variant?: string | number) {
     method, variants: entries,
     requestSchema: entries.length === 1 ? entries[0].requestSchema
       : tagged(name, key, entries.map(v => [v.variant!, v.requestSchema] as const)),
-    resolve: (request: DetCbor, navigationVersion?: number) => resolveOperation(method, request, navigationVersion),
+    resolve: (request: DetCbor, navigationVersion?: number, features?: bigint) => resolveOperation(method, request, navigationVersion, features),
   };
 }
 
@@ -3220,6 +3390,16 @@ export function connectCallVersion(method: unknown, params: DetCbor | undefined)
   }
 }
 
+/** Explicitly opted-in shared viewer services. A route floor never grants access on its own. */
+export function phoneService(method: unknown, params: DetCbor | undefined) {
+  if (typeof method !== "string" || !(params instanceof Map)) return;
+  const spec = findOperation(method, params);
+  if (!spec?.phoneRoute || !connectCallVersion(method, params)) return;
+  if (spec.variant === "operator.respond") return 15n;
+  if (!(spec.requiredGrantScopes & phoneExtras)) return;
+  return 7n | (method === "domain.read" ? spec.resolve(params).requiredGrantScopes : spec.requiredGrantScopes);
+}
+
 /** Image reads and uploads share a method but require different delegated grants. */
 export function connectImageScopes(request: DetCbor) {
   return operationFor("connect.image", request).requiredGrantScopes;
@@ -3231,14 +3411,16 @@ function operationFor(method: string, request: DetCbor) {
   return op;
 }
 
-function resolveOperation(method: string, request: DetCbor, navigationVersion?: number) {
-  return operationFor(method, request).resolve(request, navigationVersion);
+function resolveOperation(method: string, request: DetCbor, navigationVersion?: number, features?: bigint) {
+  return operationFor(method, request).resolve(request, navigationVersion, features);
 }
 
 export function validatePwf3Request(method: "command.dispatch", request: DetCbor): Dispatch;
 export function validatePwf3Request(method: "command.receipt", request: DetCbor): Lookup;
+export function validatePwf3Request(method: "command.dispatch" | "command.receipt", request: DetCbor): Dispatch | Lookup;
 export function validatePwf3Request(method: "domain.read", request: DetCbor): DomainRead;
 export function validatePwf3Request(method: "thread.describe", request: DetCbor): Infer<typeof describe>;
+export function validatePwf3Request(method: "thread.window", request: DetCbor): WindowRequest;
 export function validatePwf3Request(method: "thread.history", request: DetCbor): Infer<typeof history>;
 export function validatePwf3Request(method: string, request: DetCbor): unknown;
 export function validatePwf3Request(method: string, request: DetCbor) {
@@ -3258,6 +3440,7 @@ function sameValue(a: DetCbor, b: DetCbor): boolean {
   return a === b;
 }
 
+export function validatePwf3Response(method: "thread.window", request: DetCbor, response: DetCbor, features: bigint): WindowReply;
 export function validatePwf3Response(
   method: "command.dispatch" | "command.receipt", request: DetCbor, response: DetCbor, features?: bigint,
 ): Receipt;
@@ -3266,8 +3449,12 @@ export function validatePwf3Response(method: string, request: DetCbor, response:
   const operation = operationFor(method, request);
   const portableDirectory = method === "collection.read" && operation.variant === Id.PEER_DIRECTORY
     && !(features & Feature.CORE_PEER_DIR_DELTA);
-  const op = operation.resolve(request, portableDirectory ? undefined : navigationVersion);
+  const op = operation.resolve(request, portableDirectory ? undefined : navigationVersion, features);
   const result = decodeValue(op.responseSchema, response);
+  if (method === "thread.window" && (!(features & Feature.CORE_HISTORY_WINDOW)
+    || !validWindowReply(decodeValue(windowRequest, request), result as WindowReply))) {
+    throw new SchemaError("constraint", [method], "negotiated window matching the request and coverage");
+  }
   if (request instanceof Map && response instanceof Map) {
     if (method === "command.dispatch" || method === "command.receipt") {
       const dispatch = method === "command.dispatch";
@@ -3301,7 +3488,7 @@ export function validatePwf3StreamItem(method: string, request: DetCbor, item: D
 // attached to that request, including the ID and nested response bindings.
 // Live authorization and grant revocation remain the session's responsibility.
 export function resolvePwf3Stream(method: string, request: DetCbor, features: bigint, navigationVersion?: number) {
-  const op = resolveOperation(method, request, navigationVersion);
+  const op = resolveOperation(method, request, navigationVersion, features);
   function validate(item: DetCbor) {
     if (!op.streamItemSchema || (op.coreFeatureBits & ~features)) {
       throw new SchemaError("constraint", [method], "negotiated stream");
@@ -3332,7 +3519,7 @@ export function authorizePwf3Operation(
   if (!(support.coreFeatureBits & CORE_NATIVE)) return E.ERR_UNSUPPORTED_VERSION;
   let op: Operation;
   try {
-    op = resolveOperation(method, request);
+    op = resolveOperation(method, request, undefined, support.authenticatedConnectIngress ? undefined : support.coreFeatureBits);
   } catch (error) {
     if (error instanceof SchemaError) return E.ERR_INVALID_REQUEST;
     throw error;
@@ -3344,18 +3531,31 @@ export function authorizePwf3Operation(
     || op.additionalProfiles.some(([key, version]) => !((support.profiles.get(key) ?? 0) >= version))) {
     return E.ERR_PROFILE_UNSUPPORTED;
   }
+  if (interest && !matchesPwf3Interest(method, op.variant, request, interest, authenticatedOwner)) return E.ERR_SCOPE_DENIED;
+  if (grants < 0n || grants > 8191n || (op.requiredGrantScopes & ~grants)) return E.ERR_SCOPE_DENIED;
+}
+
+export function matchesPwf3Interest(
+  method: string, variant: string | number | undefined, request: DetCbor, interest: SubscriptionInterestPolicy, authenticatedOwner?: string,
+): boolean {
   // Transport support and grants can be checked independently at setup.
   // Supply the current viewer's interest again at delivery time.
-  if (interest && method === "thread.subscribe" && request instanceof Map) {
+  if (method === "thread.subscribe" && request instanceof Map) {
     const thread = decodeValue(threadKey, request.get(3));
     if (!authenticatedOwner || !interest.liveTranscriptsLru.some(live =>
       live.owner === authenticatedOwner && live.thread.threadId === thread.threadId
-      && live.thread.backend === thread.backend)) return E.ERR_SCOPE_DENIED;
+      && live.thread.backend === thread.backend)) return false;
   }
-  if (interest && method === "events.subscribe" && request instanceof Map) {
+  if (method === "events.subscribe" && request instanceof Map) {
     const scope = request.get(3);
-    if (scope instanceof Map && ((op.variant === "git" && !interest.watchedWorkspaces.has(scope.get(1)))
-      || (op.variant === "terminal" && !interest.attachedTerminals.has(scope.get(1))))) return E.ERR_SCOPE_DENIED;
+    if (scope instanceof Map && variant === "git") {
+      const selected = decodeValue(union(directory, workspaceScope), scope);
+      if ("selected" in selected) {
+        if (selected.owner !== authenticatedOwner
+          || !interest.watchedWorkspaces.has(workspaceInterestKey(selected.owner, selected.thread))) return false;
+      } else if (!interest.watchedWorkspaces.has(selected.dirId)) return false;
+    }
+    if (scope instanceof Map && variant === "terminal" && !interest.attachedTerminals.has(scope.get(1))) return false;
   }
-  if (grants < 0n || grants > 8191n || (op.requiredGrantScopes & ~grants)) return E.ERR_SCOPE_DENIED;
+  return true;
 }

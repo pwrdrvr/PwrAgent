@@ -1,0 +1,261 @@
+# Measuring PWF3 history reads
+
+Use the same sequence of explicit reads before and after a history change.
+The probe exercises the desktop remote backend, authorizing owner, history
+projection and encrypted sessions in one process. A synthetic provider supplies
+the rows. No installed device or account is involved.
+
+Reserve [local CPU capacity](local-cpu-checkout.md), then run the probe from
+the repository root.
+
+```sh
+PWRAGENT_MEASURE_HISTORY=1 pnpm exec vitest run --config vitest.workspace.mts \
+  --maxWorkers=4 --silent=false --reporter=verbose pwf3-history-wire-measurement.test.ts
+```
+
+## Reading the results
+
+Each append adds one new 16 KiB assistant message to the same running turn
+and triggers a read. The independent source list must match every returned
+entry in order. The reports at 16, 32 and 64 are cumulative. The unchanged
+reopen starts a fresh measurement. The settled run uses a separate graph.
+
+* `newBytes` is the known input. The probe calculates `repeatedBytes` only
+  for this append-only workload. Production telemetry never retains text,
+  content hashes or inventories to estimate uniqueness.
+* `viewerPayload` and `gatewayPayload` measure decoded Lane 2 success payloads
+  received at each hop. `viewerRecords` and `ownerRecords` measure all
+  return-direction writes at the encrypted transport after setup. On a
+  direct link the probe reports that link once. Compare the repeated and
+  variable ASCII runs to see how compression affects these counts.
+* `lastReadMs` measures the last backend call through reconstruction. It does
+  not measure screen paint, mobile radio delay or how often a UI refreshes.
+
+## Encrypted viewport and full replay control
+
+The same command runs the original full read as a comparison and selects
+`thread.window` for an ordinary deferred desktop view. Look for
+`"viewport":true` in the report. The test counts the returned text inside
+decoded replies independently of owner counters. It also checks record
+writes on each encrypted leg. A forwarded byte crosses two links.
+
+| Workload | Cumulative full text | Cumulative viewport text |
+| --- | ---: | ---: |
+| 16 appends | 2.125 MiB | 256 KiB |
+| 32 appends | 8.25 MiB | 512 KiB |
+| 64 appends | 32.5 MiB | 1 MiB |
+| Reopen the verified active or settled head | | 0 |
+
+These bounds apply to message bodies. At 64 appends one variable ASCII
+sample used 1,110,497 bytes of decoded Lane 2 payload and 913,243 encrypted
+return bytes per link. Metadata and compression affect the totals. The
+1,024-message case requests every hole explicitly. Its six-message first
+screen takes one request and all 16 MiB take 171 pages. The 32 MiB item
+case requests four consecutive 16 KiB pieces, then stops.
+
+## Verified phone viewport
+
+Run the following after checking out local CPU capacity.
+
+```sh
+pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 \
+  pwf3-phone-window.test.ts scripts/connect-ios.test.mjs
+```
+
+The first fixture runs the shipped viewer, encrypted sessions, gateway
+and owner with a synthetic provider. On both paths it checks 256 KiB,
+512 KiB and 1 MiB of cumulative body bytes at 16, 32 and 64 appends,
+one provider read per request and zero body bytes for the verified reopen.
+It also checks an earlier page after the reopen, removal during a read,
+new text during the final inventory check, a multibyte live writer, a
+previous-generation owner and unverified ingress. The second fixture
+checks the screen separately in a DOM. One explicit tap loads one page,
+including when that page contains only work. Neither fixture measures
+WebKit paint or cellular network performance.
+
+## Sparse history and restart
+
+`pwf3-viewer-window.dst.property.test.ts` holds only messages 1–25, 27,
+57–100 and four 16 KiB pieces of message 103. The next open sends
+16 KiB for an 80 KiB answer. It checks 27 independently, changes that item,
+rewinds and attempts to publish a delayed reply. The 1,000-range case
+restarts the owner cache around a live Claude index. Reading one, two or
+four selected points visits one, two or four source rows. Requests stay
+under 8 KiB and at most 32 hints. A lost private seek hint on a provider
+without a matching row returns an expired position. The caller must leave
+that region unconfirmed.
+
+`pwf3-desktop-window.test.ts` and `pwf3-phone-window.test.ts` exercise
+point reads through encrypted sessions. Neither moves the head. For a
+fresh phone cache, 500 available saved rows produce at most one compact
+screen of claims. The four-message example transfers 10 of 19 UTF-8
+bytes after a six-byte edit and a four-byte append.
+
+## Passive owner window
+
+To measure the owner independently of the wire, reserve CPU as above and run
+
+```sh
+PWRAGENT_MEASURE_HISTORY=1 pnpm exec vitest run --config vitest.workspace.mts \
+  --maxWorkers=4 --silent=false --reporter=verbose pwf3-owner-tail-measurement.test.ts
+```
+
+This fixture calls the owner index with a synthetic ordered replay. Each
+request allows 32 items and 96 KiB of text. Six 16 KiB messages fill the
+window. The test checks every visible ID, writer, offset and body against
+the input, then reopens the same cut. See `pwf3-owner-tail.dst.property.test.ts`
+for gap filling against an independent replay.
+
+| Appends | Shared calls | Source rows visited | Text selected (bytes) | Pieces materialized | New text hashed (bytes) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 16 | 81 | 1,327,104 | 16 | 262,144 |
+| 32 | 32 | 177 | 2,899,968 | 32 | 524,288 |
+| 64 | 64 | 369 | 6,045,696 | 64 | 1,048,576 |
+
+These counts held for one, two and four simultaneous viewers, including
+four different identities with four requests each. A new flight revalidates
+the bounded slice even on the same journal sequence. The unchanged reopen
+made one more source call and hashed zero new body bytes. A warm first screen
+visited six rows for 16, 32, 64, 512, 1,024 and 2,048 source messages.
+A single 32 MiB answer returned a 16 KiB suffix and an earlier continuation.
+An activity with 100,000 details permitted only a count lookup.
+
+`pieceBytes` charges UTF-8 text, index keys and metadata. `cursorBytes`
+charges serialized provider positions. The index is memory-only and bounds
+both bytes and entry counts. These counters exclude JS object overhead and
+the provider's own storage. A source call in this test is one replay lookup.
+Use the encrypted viewport probe above to measure network bytes separately.
+
+## A busy Codex owner
+
+Run the following with a CPU checkout to count individual App Server calls
+through the production Codex client and a controlled transport.
+
+```sh
+PWRAGENT_MEASURE_HISTORY=1 pnpm exec vitest run --config vitest.workspace.mts \
+  --maxWorkers=2 codex-client.test.ts -t 'bounds Codex RPCs'
+```
+
+The fixture starts with 1,024 messages in one live turn and adds 256 after
+each provider page is captured, before returning it to the owner. Each
+message contains 16 KiB. On both direct and routed links, two attempts
+issue two descending turn queries without items and two queries for the
+newest 16 items. The first screen ends at message 1,791. After the burst,
+one more query pair brings the screen to message 2,047. The first read
+never claims the later completions. The fixture tests ordering and work
+counts. It cannot measure the latency of a running App Server.
+
+Run `pwf3-history-busy.test.ts` for the same race on the original history
+operation, including simultaneous windows with different turn limits and
+the cases where the owner must refuse the read.
+
+## Busy viewport reads
+
+Run the following with a CPU checkout to check the negotiated operation.
+
+```sh
+MBT_RUNS=500 pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=2 \
+  history-window-retry.dst.property.test.ts pwf3-desktop-window.test.ts pwf3-phone-window.test.ts
+```
+
+A retryable 772 on `thread.window` allows up to three retries of the same
+position. The next request waits at least the owner's hint and the current
+backoff, starting at 250 ms and doubling with each retry. Jitter spreads
+the requests. The desktop keeps one 30-second budget across route changes.
+The phone sends the remaining portion of its 10-second request budget.
+The client checks time, selection and authority before sending again.
+
+The desktop case opens two windows, then requests one earlier page. With
+one refusal for each page the owner sees four requests. The routed case
+also delivers four to the gateway. The phone case checks both pages and
+both routes. Neither client switches to full history on a busy response.
+
+## Provider observations
+
+On December 28, 2026 I exercised Codex App Server 0.180.0 with an isolated
+home, an empty workspace and a synthetic loopback Responses provider. The
+fixture completed one turn, then held the next turn at its last text delta.
+It queried through App Server both before and after the final item completed.
+
+* `thread/turns/list` with descending order, limit one and `itemsView` set
+  to `notLoaded` returned the latest turn, an empty item array and an older
+  cursor. `thread/items/list` scoped to that turn returned the newest stored
+  items first. The unfinished final delta became a stored item at settlement.
+  Keep the live feed for in-progress text.
+* A descending limit of two with an item cursor pointing at the third
+  fixture message returned the second and first messages in both states.
+  A completed `printf` command included its output by default and omitted
+  the fixture text with `deferOutput.commandExecution` enabled.
+* An ephemeral thread reported paginated history in metadata. It refused
+  both the turn list and a full read with -32600 and did not support the
+  item list. The passive port reports unsupported and does no eager retry.
+
+A fresh local Codex thread can have a confirmed start and no materialized
+turns yet. The four-node fixture checks that subscribing at that point
+works before the first turn. The owner uses the empty start result for a
+head read only. Older positions expire, forks still read inherited items,
+and an ephemeral start remains unsupported.
+
+Codex limits the number of items. A single provider response can still
+contain a large answer before the owner selects a piece. Claude seeks the
+existing ordered index including memory-only sessions. A cold Claude store
+may have to build that index. A separate SDK subagent reader is outside the
+passive path. ACP selects from authorized replay with provider wake disabled.
+Its cold replay can still materialize the whole source. The only positions
+available to viewers are opaque, short-lived handles bound to the principal,
+grant generation, session, thread, projection and revision.
+
+## Diagnosing a running host
+
+Compare two snapshots of `get_federation_telemetry` with counters included.
+`pwf3Counters.history` totals are process-wide, with zero counts omitted.
+Use an isolated workload if you need attribution. Older hosts omit this group.
+
+| Observation | Meaning |
+| --- | --- |
+| `viewer.latest`, `viewer.earlier`, `viewer.joined` | Desktop reads requested and callers that joined an existing read |
+| `viewer.warm`, `viewer.cold` | Presence of a latest-page entry on the current viewer session at read start. A hit still requires owner validation. |
+| `viewer.install`, `viewer.reset` | First accepted snapshot for a native thread subscription and subsequent reinstalls on that subscription, even when the cursor stays the same |
+| `viewer.legacyReset` | A previously established compatibility stream changed epoch. First and duplicate acknowledgements do not count. |
+| `viewer.retry`, `viewer.reconnect` | Snapshot retry and retry on a re-resolved route |
+| `viewer.disconnect`, `viewer.deadline` | Desktop read attempts returning 770 or 260 |
+| `provider.calls`, `provider.rows` | Owner snapshot calls and rows in the accepted provider pages, before filtering, including lookbehind |
+| `capture.live`, `capture.cached`, `capture.busy` | Live owner builds, satisfied index lookups and concurrent capture budget refusals |
+| `window.latest`, `window.earlier`, `window.cut` | Bounded head, explicit hole and body-free subscription installs |
+| `window.replace`, `window.delta`, `window.unchanged`, `window.kept` | Viewport outcomes and retained UTF-8 bytes proved by the owner |
+| `window.items`, `window.indexed`, `window.replay` | Provider selection through a page, an ordered index or an existing replay |
+| `head.*`, `earlier.*`, `gap.*` | Owner projection counts for latest, earlier and interior pages. `textBytes` counts UTF-8 content and `entryBytes` counts encoded entry metadata. These count selections before transport admission. |
+| `tooLarge.*` | Local 1026 guard at provider, raw row reservation, entry header or record, turn index, page selection, response encoding, gap assembly, viewer accumulation or media |
+
+The two endpoints can have different evidence. A viewer can see a 1026
+reply before it receives a page. Check the owner counters to distinguish raw
+capture from indexing. A cached owner projection can avoid a provider read
+while still sending a full page. The counters create no durable writes.
+
+### Locating a slow or refused owner read
+
+`pwf3Counters.historyTiming` separates provider latency from time spent
+constructing the owner result. Compare the owner's counters around an
+isolated direct or routed read. The gateway and the viewer have their own
+process totals. Each stage exposes `.started`, `.finished`, `.totalUs`
+and `.maxUs`. Missing keys are zero on hosts with this group.
+
+| Stage | Timed work |
+| --- | --- |
+| `snapshot` | One history provider page, including a rejected page |
+| `capture` | A physical history build including its provider pages, reservation and indexing. Cache hits and shared waiters do not count again. |
+| `tail` | A physical request to the bounded provider tail |
+| `window` | One attempt to open the owner window, including selection, freshness checks and any shared tail wait |
+
+Divide the difference in total microseconds by the difference in finished
+attempts for the interval mean. The maximum is since reset. Durations nest
+and can overlap. A cancelled caller can leave a provider running, so
+`.started` may exceed `.finished`. Late finishes stay in the epoch that
+started the work. No timing includes the return trip to the viewer.
+
+During a burst of completions on the same active turn, the first strict read
+can lose the race. The second may return a consistent earlier cut while the
+stream catches up. A distinct turn, old-item edit, reset or permission change
+invalidates that exception. Check `capture.busy` before attributing 772 to the
+owner budget. A viewer's 772 alone cannot distinguish that from admission
+on either hop.

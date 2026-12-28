@@ -375,7 +375,12 @@ it("projects a confirmed queue entry only after the owner's queue result, on sub
 
 it.each([false, true])("only permits exact text turns from a locally approved sender (send=%s)", async send => {
   const id = randomUUID(), createdAt = Date.now();
-  const submit = vi.fn(async () => { throw new Error("fixture refuses dispatch"); });
+  type Submit = NonNullable<ConstructorParameters<typeof ConnectReads>[0]["replies"]>["submit"];
+  const admitted: boolean[] = [];
+  const submit = vi.fn<Submit>(async (_scope, _input, _digest, current) => {
+    admitted.push(current());
+    throw new Error("fixture refuses dispatch");
+  });
   const get = vi.fn(async () => null);
   const f = await fixture(async () => empty, { ownerId: () => owner.id, submit, get }, send);
   try {
@@ -394,10 +399,11 @@ it.each([false, true])("only permits exact text turns from a locally approved se
       await f.call("command.dispatch", dispatchParams("a", "codex", id, createdAt, "Hello").set(field, value));
     }
     expect(submit).toHaveBeenCalledTimes(Number(send));
+    expect(admitted).toEqual(send ? [true] : []);
     if (send) expect(submit).toHaveBeenCalledWith("phone:device-" + key, {
       clientRequest: { id, createdAt, version: 1, payloadHash: expect.stringMatching(/^[0-9a-f]{64}$/) },
       request: { backend: "codex", threadId: "a", input: [{ type: "text", text: "Hello" }] },
-    }, expect.stringMatching(/^[0-9a-f]{64}$/));
+    }, expect.stringMatching(/^[0-9a-f]{64}$/), expect.any(Function));
     await f.call("command.receipt", lookup(id));
     expect(get).toHaveBeenCalledTimes(Number(send));
     for (const method of ["thread.interrupt", "pty.open", "workspace.transfer", "federation.envelope"]) {
@@ -405,6 +411,7 @@ it.each([false, true])("only permits exact text turns from a locally approved se
     }
     f.revoke();
     await f.peer.closed;
+    if (send) expect(submit.mock.calls[0]![3]()).toBe(false);
   } finally { f.close(); }
 });
 

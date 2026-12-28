@@ -1,6 +1,7 @@
 import { decideThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import type { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
 import type { FederationProtocolEngine, TurnEngine } from "../federation/owner-operations";
+import { timeHistory } from "../federation/pwf3-telemetry";
 import { getDesktopNavigationQueryStore } from "./navigation-query-store";
 import { isExplicitSettledPrRequest, navigationPullRequestProjection } from "./navigation-query-source";
 import { createOwnerCapabilitiesHost, OwnerHistory, OwnerNavigationService, type SidebarContext, type SidebarSource, type OwnerCapabilitiesHost } from "@pwragent/owner-core/owner-capabilities";
@@ -25,13 +26,17 @@ export function localSidebarContext(owner: string, signal?: AbortSignal, deadlin
 }
 
 type Registry = Pick<DesktopBackendRegistry, "renameThread"> & Partial<Pick<DesktopBackendRegistry, "onEvent" | "readThread">>;
-type HistoryPort = Partial<Pick<DesktopBackendRegistry, "readThread">>;
+type HistoryPort = Partial<Pick<DesktopBackendRegistry, "readThread" | "readHistoryTail">>;
 const histories = new WeakMap<HistoryPort, OwnerHistory>();
 
 export function ownerHistory(registry: HistoryPort) {
   let service = histories.get(registry);
   if (!service) {
     service = new OwnerHistory({
+      async readHistoryTail(request) {
+        if (!registry.readHistoryTail) return { kind: "unavailable", reason: "unsupported" };
+        return timeHistory("tail", () => registry.readHistoryTail!(request));
+      },
       readThread(request) {
         if (!registry.readThread) throw new Error("Missing owner history port");
         return registry.readThread(request);
@@ -74,10 +79,12 @@ export function localEngine(owner: string, host: OwnerCapabilitiesHost, source?:
   inbox?: DurableTurnRequestService;
   start?: TurnEngine["start"];
   nativePayloadHash?: string;
+  /** A paired or delegated writer can lose its authority inside inbox admission. */
+  current?: () => boolean;
 }): FederationProtocolEngine {
   const context = (delegatedNamespace?: string) => ({
     owner, principal: owner, route: [owner], delegatedNamespace, allows: () => true,
-    current: () => ({ control: true, durable: true, attachments: true }),
+    current: () => ports?.current && !ports.current() ? undefined : { control: true, durable: true, attachments: true },
   });
   return {
     history: request => host.history.readThread(request),

@@ -120,6 +120,7 @@ it.each([false, true])("preserves owner PR identity, automation and stale merge 
   const set = vi.fn(async () => toggle);
   const policy = { fallback: "merge", remembered: "squash", neverMergeProject: "app", mergeBranches: ["main"] };
   const pr = { provider: "github.com", org: "p", repo: "r", number: 8, headSha: "a", baseSha: "b",
+    headRefName: "feature", baseRefName: "main", allowedMergeMethods: ["squash"],
     viewerCanMerge: true, checkState: "passing", mergeState: "mergeable", lifecycleState: "open" };
   const refresh = vi.fn(async () => ({ ...thread, provider: "github.com", prs: [pr] }));
   const merge = vi.fn(async () => ({ ok: true, summary: "Queued #8", queued: true }));
@@ -822,6 +823,7 @@ it.each([false, true])("rechecks forge freshness and owner merge holds before su
   const url = "https://github.com/p/r/pull/8";
   const request = { ...thread, url, method: "squash" } as const;
   const pr = { provider: "github.com", org: "p", repo: "r", number: 8, headSha: "a", baseSha: "b",
+    headRefName: "feature", baseRefName: "main", allowedMergeMethods: ["squash"],
     viewerCanMerge: true, checkState: "passing", mergeState: "mergeable", lifecycleState: "open" };
   const snapshot = { ...thread, provider: "github.com", prs: [pr], ghAvailable: true };
   const refresh = vi.fn(async (): Promise<object> => snapshot);
@@ -851,7 +853,7 @@ it.each([false, true])("rechecks forge freshness and owner merge holds before su
 });
 
 it.each([false, true])("supports squash, merge, rebase, and permitted bypassChecks over PWF3 v11 (routed %s)", async routed => {
-  const { backend, owner, viewer, gateway, legacy } = await network(routed);
+  const { backend, owner, viewer, gateway, legacy } = await network(routed, false, undefined, undefined, 11, false, true, { side: "owner", git: 1 });
   for (const node of [owner, viewer, gateway]) node?.caps.push("thread_git_actions_v1", "thread_pull_request_merge_v1");
   const thread = { backend: "codex", threadId: "t" } as const;
   const url = "https://github.com/p/r/pull/12";
@@ -902,7 +904,7 @@ it.each([false, true])("supports squash, merge, rebase, and permitted bypassChec
 });
 
 it("refuses merge/rebase/bypassChecks cleanly against THREADS_CORE v10 owners while keeping squash working", async () => {
-  const { backend, owner, viewer, legacy } = await network(false, false, undefined, undefined, 10, false, true);
+  const { backend, owner, viewer, legacy } = await network(false, false, undefined, undefined, 10, false, true, { side: "owner", git: 1 });
   for (const node of [owner, viewer]) node.caps.push("thread_pull_request_merge_v1");
   const thread = { backend: "codex", threadId: "t" } as const;
   const url = "https://github.com/p/r/pull/15";

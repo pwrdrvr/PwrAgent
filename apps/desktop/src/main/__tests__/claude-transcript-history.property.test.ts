@@ -240,6 +240,22 @@ async function replayHistory(operations: readonly HistoryOperation[], limit: num
         observed = await observe();
         if (rewoundId) expect(observed.full.entries.map((entry) => entry.id)).not.toContain(rewoundId);
       }
+      // An independent store supplies the full, ungrouped order. A passive
+      // window carries each tool as a locator rather than rendering a group.
+      const expectedRows = await writer.entries(id);
+      const input = { threadId: id, backend: "claude", items: limit + 1, bytes: 1024, signal: new AbortController().signal } as const;
+      let part = await backend.readHistoryTail(input);
+      let end = expectedRows.length;
+      for (;;) {
+        if (part.kind !== "page") throw new Error(part.reason);
+        const start = Math.max(0, end - input.items);
+        expect(part.entries.map(row => [row.id, row.turnId, row.type === "message" ? row.text : row.kind]))
+          .toEqual(expectedRows.slice(start, end).map(row => [row.id, row.turn?.id ?? row.id, row.type === "message" ? row.text : row.type]));
+        expect(Boolean(part.before)).toBe(start > 0);
+        if (!part.before) break;
+        end = start;
+        part = await backend.readHistoryTail({ ...input, before: part.before });
+      }
       return observed;
     } finally {
       await backend.close();

@@ -1,5 +1,8 @@
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import type { ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { firstPartId, historyUnits } from "./connect-history";
+import { createHistoryJournal } from "./pwf3-history-journal";
 
 /** Text of a running turn that its provider is still writing, under the row `id` that shows it. */
 export type LiveText = { item: string; id: string; kind: "message" | "thinking"; text: string; order: number };
@@ -73,9 +76,33 @@ export class ConnectLive {
   private timer?: NodeJS.Timeout;
   private readonly stepped = new Set<string>();
   private stepTimer?: NodeJS.Timeout;
+  private readonly captures = new Map<string, { readers: number; journal: ReturnType<typeof createHistoryJournal> }>();
 
   constructor(private readonly onEvent: (listener: (event: AgentEvent) => void) => () => void,
-    private readonly now = Date.now) {}
+    private readonly now = Date.now,
+    private readonly activeTurn?: Parameters<typeof createHistoryJournal>[0]) {}
+
+  // A refresh can retire the subscription while a provider is still reading.
+  // Prove that only the selected writer advanced, even on a late attach.
+  beginWindow({ backend, threadId }: ThreadKey) {
+    const active = this.activeTurn;
+    if (!active || !this.stop || !isAppServerBackendKind(backend)) return;
+    const thread = { backend, threadId };
+    const turn = active(thread);
+    if (!turn) return;
+    const key = liveThreadKey(backend, threadId);
+    const group = this.captures.get(key) ?? { readers: 0, journal: createHistoryJournal(active) };
+    this.captures.set(key, group);
+    group.readers++;
+    const start = group.journal.cursor(thread);
+    return {
+      progressed: () => this.captures.get(key) === group && group.journal.completionsOnly(thread, start, turn)
+        && active(thread) === turn,
+      release: () => {
+        if (--group.readers === 0 && this.captures.get(key) === group) this.captures.delete(key);
+      },
+    };
+  }
 
   follow(sink: LiveSink) {
     this.sinks.add(sink);
@@ -84,6 +111,7 @@ export class ConnectLive {
       if (!this.sinks.delete(sink) || this.sinks.size) return;
       this.stop?.();
       this.stop = undefined;
+      this.captures.clear();
       clearTimeout(this.timer);
       clearTimeout(this.stepTimer);
       this.timer = this.stepTimer = undefined;
@@ -94,13 +122,16 @@ export class ConnectLive {
   }
 
   /** Publish what is pending, then say what the sinks now have. */
-  read(thread: string) {
+  read(thread: string, committed?: Map<string, number>) {
     this.flush(thread);
     const state = this.threads.get(thread);
     const texts: LiveText[] = [];
-    for (const { live, sent, ended } of state?.writers.values() ?? []) {
+    for (const { live, sent, bytes, ended } of state?.writers.values() ?? []) {
       if (ended) texts.push({ ...ended, text: whole(ended.text) });
-      if (live && sent) texts.push({ ...live, text: whole(live.text.slice(0, sent)) });
+      if (live && sent) {
+        committed?.set(live.id, bytes);
+        texts.push({ ...live, text: whole(live.text.slice(0, sent)) });
+      }
     }
     // Two turns can start writing in a different order than they started.
     texts.sort((a, b) => b.order - a.order);
@@ -165,6 +196,7 @@ export class ConnectLive {
     const { threadId } = notification.params as { threadId?: unknown };
     if (typeof threadId !== "string") return;
     const key = liveThreadKey(event.backend, threadId);
+    this.captures.get(key)?.journal.record(event.backend, notification);
     switch (notification.method) {
       case "turn/started": {
         // An agent can replace a pending turn with its own, and a review can

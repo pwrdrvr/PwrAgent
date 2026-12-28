@@ -3,6 +3,7 @@ import { ownerAccess } from "./pwf3-full-access";
 import { forgeReply } from "@pwragent/shared/contracts/pwf3-forge-reads";
 import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-contract";
 import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
+import { readGitLabMergeTip } from "../pr-status/forge-thread-pull-request-merge";
 import { isCelestialIconId } from "@pwragent/shared/contracts/celestial";
 import { authenticateMessageOrigin, authenticateMessagingOrigin } from "@pwragent/federation/federation-message-origin";
 import { authenticateClaudeReviewSource } from "./review-source";
@@ -95,6 +96,7 @@ export interface DesktopEngineServices extends Pick<DesktopServices,
 > {
   registry: DesktopBackendRegistry;
   launchpadAuthority: Pick<import("./pwf3-thread-origins").ThreadOrigins, "launchpad">;
+  decisions?: Pick<import("./connect-inbox").ConnectInbox, "answer">;
   overlay: DesktopPlatformServices["overlay"] & Pick<import("../storage/desktop-overlay-store").DesktopOwnerStorage, "readThreadPricing"> & {
     getDirectoryLaunchpad?: (request: { directoryKey: string }) => Promise<{ codexEnvironmentId?: string } | undefined>;
   };
@@ -255,11 +257,7 @@ export function bindDesktopFiles(desktop: DesktopEngineServices): DesktopPlatfor
 
 function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["git"] {
   const { registry, backend } = desktop;
-  async function snapshot(
-    thread: ReturnType<typeof local>,
-    url: string,
-    options?: { method?: "squash" | "merge" | "rebase"; bypassChecks?: boolean },
-  ) {
+  async function observe(thread: ReturnType<typeof local>, url: string) {
     const ref = parsePullRequestReferenceUrl(url);
     if (!ref) throw new CommandError(E.ERR_CONFLICT);
     const refreshed = await requireFn(backend.refreshThreadPullRequests)({
@@ -267,8 +265,39 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
     });
     const pr = refreshed.prs.find(p => p.provider === ref.provider && p.org === ref.org
       && p.repo === ref.repo && p.number === ref.number);
-    if (!pr?.headSha || !pr.baseSha || refreshed.backend !== thread.backend || refreshed.threadId !== thread.threadId
+    if (!pr?.headSha || refreshed.backend !== thread.backend || refreshed.threadId !== thread.threadId
       || refreshed.providerAvailable === false) throw new CommandError(E.ERR_CONFLICT);
+    const ready = refreshed.provider === ref.provider && !refreshed.skippedReason && !refreshed.shortCircuited
+      && refreshed.refreshStarted !== false && (ref.kind !== "github" || refreshed.ghAvailable !== false)
+      && pr.lifecycleState === "open" && pr.reviewState !== "draft" && pr.mergeState === "mergeable"
+      && pr.viewerCanMerge === true;
+    return { ref, pr, ready, head: pr.headSha };
+  }
+  async function proposal(thread: ReturnType<typeof local>, url: string, signal?: AbortSignal) {
+    const { ref, pr, ready, head } = await observe(thread, url);
+    const { headRefName: sourceBranch, baseRefName: targetBranch } = pr;
+    if (!sourceBranch || !targetBranch || (ref.kind !== "github" && ref.kind !== "gitlab")) throw new CommandError(E.ERR_CONFLICT);
+    const base = ref.kind === "gitlab"
+      ? await readGitLabMergeTip(ref.provider, ref.org + "/" + ref.repo, targetBranch, signal)
+      : pr.baseSha;
+    if (!base) throw new CommandError(E.ERR_CONFLICT);
+    const queue = !!pr.mergeQueue && pr.mergeQueue.state !== "merged_by_queue";
+    const available = ready && pr.checkState === "passing" && !pr.checksStillRunning && !pr.checksAllSkipped
+      && (!pr.mergeProtectionBlocked || queue) && !pr.githubStack;
+    // GitHub selects the method for the queue. The write guard requires
+    // an actual enqueue before it can use this wider set of requests.
+    const choices = queue && ref.kind === "github" ? (["squash", "merge", "rebase"] as const) : pr.allowedMergeMethods ?? [];
+    const methods = available ? choices.filter(method =>
+      ref.kind !== "gitlab" || method !== "rebase") : [];
+    return { expected: { head, base, sourceBranch, targetBranch, queue }, methods };
+  }
+  async function snapshot(
+    thread: ReturnType<typeof local>,
+    url: string,
+    options?: { method?: "squash" | "merge" | "rebase"; bypassChecks?: boolean },
+  ) {
+    const { ref, pr, ready, head } = await observe(thread, url);
+    if (!pr.baseSha) throw new CommandError(E.ERR_CONFLICT);
     const method = options?.method ?? "squash";
     const bypass = options?.bypassChecks === true;
     const queueEnqueue = !bypass && Boolean(pr.mergeQueue && pr.mergeQueue.state !== "merged_by_queue");
@@ -279,11 +308,8 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
       ? ref.kind === "github" && !pr.githubStack && pr.viewerCanMergeAsAdmin === true
       : pr.mergeProtectionBlocked !== true || queueEnqueue;
     return {
-      repository: ref.org + "/" + ref.repo, pr: ref.number, head: pr.headSha, base: pr.baseSha,
-      ready: refreshed.provider === ref.provider && !refreshed.skippedReason && !refreshed.shortCircuited
-        && refreshed.refreshStarted !== false && (ref.kind !== "github" || refreshed.ghAvailable !== false)
-        && pr.lifecycleState === "open" && pr.reviewState !== "draft" && pr.mergeState === "mergeable"
-        && pr.viewerCanMerge === true && methodAllowed && protectionReady,
+      repository: ref.org + "/" + ref.repo, pr: ref.number, head, base: pr.baseSha,
+      ready: ready && methodAllowed && protectionReady,
     };
   }
   return {
@@ -321,10 +347,11 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
           return [{ org, repo, number, title: title ?? "" }];
         }));
     },
-    async preflight(request) {
+    async preflight(request, caller) {
       if (!("gitThread" in request)) unsupported();
       const thread = local(request.gitThread);
       const gitPolicy = omitUndefinedFields(await requireFn(backend.readThreadPullRequestMergeV1)(thread));
+      if (request.proposal && request.url) return { gitPolicy, proposal: await proposal(thread, request.url, caller.signal) };
       return {
         gitPolicy,
         ...(request.url && {
@@ -362,6 +389,40 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
     watch: request => requireFn(backend.manageThreadPrWatchesV1)(request),
     automation: request => requireFn(backend.setProjectForgeAutomation)(request),
     resolveWake: request => requireFn(backend.resolveProjectHeldWakeups)(request),
+    async merge({ gitThread, url, expected, method, rememberMethod }, caller) {
+      const thread = local(gitThread);
+      let published = false;
+      const condition = {
+        async refresh() {
+          caller.recheck?.();
+          const current = await proposal(thread, url, caller.signal);
+          const next = current.expected;
+          if (!current.methods.includes(method) || next.head !== expected.head || next.base !== expected.base || next.queue !== expected.queue
+            || next.sourceBranch !== expected.sourceBranch || next.targetBranch !== expected.targetBranch) {
+            throw new Error("Pull request changed or is no longer ready for this merge method.");
+          }
+        },
+        admit(queue: boolean) {
+          caller.recheck?.();
+          if (queue !== expected.queue) throw new Error("Merge queue requirements changed.");
+          if (published) throw new Error("Check the previous merge before retrying.");
+          published = true;
+        },
+      };
+      try {
+        await condition.refresh();
+        caller.recheck?.();
+      } catch {
+        return { ok: false, message: "Could not confirm this revision and its merge permissions. Refresh before merging." };
+      }
+      const result = await requireFn(backend.mergeThreadPullRequestV1)({
+        ...thread, url, method, ...(rememberMethod !== undefined && { rememberMethod }),
+      }, { deadlineAt: wallDeadline(caller), expectedHeadSha: expected.head, condition });
+      // The peer bridge reports an error as a refusal. After the write may
+      // have left the owner, a lost answer cannot authorize another effect.
+      if (!result.ok && published) throw new Error("The forge has not confirmed this merge.");
+      return omitUndefinedFields(result);
+    },
     async squashMerge(request, caller) {
       if (!("gitThread" in request)) return undefined;
       const method = request.method ?? request.strategy;

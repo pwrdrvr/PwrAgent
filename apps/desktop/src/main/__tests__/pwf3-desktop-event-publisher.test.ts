@@ -1281,3 +1281,93 @@ it("keeps a streaming answer readable after earlier completions fill the live wi
     publisher.dispose();
   }
 });
+
+it("holds one cut across a slow provider, then invalidates once without waiting for another item", async () => {
+  vi.useFakeTimers();
+  const { publisher, watch, signal } = fixture();
+  try {
+    const feed = publisher.thread("a", thread, signal, "live");
+    let id = 0;
+    const tool = () => publisher.agent("a", { backend: "codex", notification: {
+      method: "item/completed", params: { threadId: thread.threadId, turnId: "live",
+        item: { id: String(++id), type: "commandExecution", command: "cmd", status: "completed" } },
+    } });
+    tool();
+    tool();
+    const start = feed.cursor();
+    const viewer = await watch("a", "thread", thread, start);
+    const first = feed.finishRead("live")!;
+    const second = feed.finishRead("live")!;
+    for (let i = 0; i < 16; i++) {
+      vi.advanceTimersByTime(101);
+      tool();
+    }
+    expect(feed.cursor()).toEqual(start);
+    first.release();
+    second.release();
+    vi.advanceTimersByTime(749);
+    expect(viewer.types()).toEqual([SUB_ACK]);
+    vi.advanceTimersByTime(1);
+    expect(viewer.types()).toEqual([SUB_ACK, SUB_RESET]);
+    const reset = feed.cursor();
+    expect(reset.epoch).not.toBe(start.epoch);
+    vi.advanceTimersByTime(5000);
+    expect(feed.cursor()).toEqual(reset);
+  } finally {
+    publisher.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it("does not carry an unfinished reader's hold past a turn boundary", () => {
+  const { publisher, signal } = fixture();
+  try {
+    const feed = publisher.thread("a", thread, signal, "old");
+    const finish = feed.finishRead("old")!;
+    const emit = (method: string, params: object) => publisher.agent("a", { backend: thread.backend,
+      notification: { method, params: { threadId: thread.threadId, ...params } } } as AgentEvent);
+    emit("item/completed", { turnId: "old", item: { id: "first", type: "commandExecution" } });
+    const initial = feed.cursor();
+    emit("turn/completed", { turnId: "old", turn: { id: "old", status: "completed", output: [] } });
+    expect(feed.cursor().epoch).not.toBe(initial.epoch);
+    expect(feed.finishRead("old")).toBeUndefined();
+    emit("turn/started", { turn: { id: "next" } });
+    const next = feed.cursor();
+    emit("item/completed", { turnId: "next", item: { id: "second", type: "commandExecution" } });
+    expect(feed.cursor().epoch).not.toBe(next.epoch);
+    const after = feed.cursor();
+    finish.release();
+    expect(feed.cursor()).toEqual(after);
+  } finally {
+    publisher.dispose();
+  }
+});
+
+it("keeps followers moving when later reads continuously overlap an older cut", () => {
+  vi.useFakeTimers();
+  const { publisher, signal } = fixture();
+  try {
+    const feed = publisher.thread("a", thread, signal, "live");
+    const initial = feed.cursor();
+    let release = feed.finishRead("live")!;
+    for (let i = 0; i < 12; i++) {
+      publisher.agent("a", { backend: "codex", notification: {
+        method: "item/completed", params: { threadId: thread.threadId, turnId: "live",
+          item: { id: String(i), type: "commandExecution", command: "cmd", status: "completed" } },
+      } });
+      vi.advanceTimersByTime(250);
+      const later = feed.finishRead("live")!;
+      expect(release.epoch).toBe(feed.cursor().epoch);
+      release.release();
+      release = later;
+    }
+    expect(feed.cursor().epoch).not.toBe(initial.epoch);
+    const beforeLast = feed.cursor();
+    release.release();
+    vi.advanceTimersByTime(750);
+    expect(feed.cursor().epoch).not.toBe(beforeLast.epoch);
+  } finally {
+    publisher.dispose();
+    vi.useRealTimers();
+  }
+});

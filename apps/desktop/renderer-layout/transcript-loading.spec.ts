@@ -54,3 +54,28 @@ for (const theme of ["dark", "light"] as const) {
     }))).toEqual([]);
   });
 }
+
+for (const theme of ["dark", "light"] as const) {
+  test(`keeps a refused read actionable in a narrow ${theme} pane`, async ({ page }) => {
+    await page.goto(`/transcript-loading.html?theme=${theme}&failure`);
+    await expect(page.getByRole("alert")).toHaveText(/owner is busy/i);
+    await expect(page.getByTestId("pane")).not.toContainText("772");
+    const retry = page.getByRole("button", { name: "Retry" });
+    await page.keyboard.press("Tab");
+    await expect(retry).toBeFocused();
+    for (const width of [220, 320, 800]) {
+      await page.setViewportSize({ width, height: 520 });
+      const measurement = await page.evaluate(async () => {
+        await document.fonts.ready;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return window.measureTranscriptRefusal();
+      });
+      expect(measurement).toEqual({ reads: 1, controls: 2, hits: 2, violations: [] });
+    }
+    const { violations } = await runAxeAudit(page, ".transcript-error");
+    expect(violations.map(v => v.id)).toEqual([]);
+    await page.keyboard.press("Enter");
+    await expect(page.getByText("Recovered message")).toBeVisible();
+    await expect(retry).toHaveCount(0);
+  });
+}

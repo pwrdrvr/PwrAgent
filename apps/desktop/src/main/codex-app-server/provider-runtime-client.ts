@@ -94,6 +94,7 @@ export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   readThreadActivity: "thread",
   readThreadName: "threadId",
   readThreadSummary: "threadId",
+  readHistoryTail: "thread",
   listBackgroundTerminals: "threadId",
   terminateBackgroundTerminal: "threadId",
   cleanBackgroundTerminals: "threadId",
@@ -261,6 +262,16 @@ export function createProviderRuntimeClient(
   const dispatch = async (method: Method, route: Route, args: unknown[]): Promise<unknown> => {
     const startedAtGeneration = generation;
     const params = record(args[0]);
+    if (method === "readHistoryTail" && typeof params?.threadId === "string") {
+      // All runtimes can see persisted history. A passive read can use an
+      // active owner but must not discover, create or remember a new one.
+      const id = params.threadId;
+      const existing = () => runtimes.get(providerForThread(id) ?? "") ?? primary;
+      const client = existing();
+      const result = await invoke(client, method, args);
+      return generation === startedAtGeneration && client === existing()
+        ? result : { kind: "unavailable", reason: "changed" };
+    }
     const titleHelper = method === "generateTitle" || (method === "resolveHelperModelSelection" && params?.helper === "thread_titles");
     const configuredModel = typeof params?.model === "string" ? params.model : undefined;
     const selection = configuredModel ? parseCodexProviderModelId(configuredModel) : undefined;

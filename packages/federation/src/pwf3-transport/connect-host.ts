@@ -1,5 +1,7 @@
-import { PWF3_CONNECT_NAVIGATION_VERSION, PWF3_CONNECT_PHONE_VERSION, Pwf3PeerRole, Pwf3ProfileId as Profile } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_CONNECT_NAVIGATION_VERSION, PWF3_CONNECT_PHONE_VERSION, PWF3_GIT_WORKSPACE_VERSION, Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId as Profile } from "@pwragent/shared/contracts/pwf3";
 import { createServer, type IncomingMessage } from "node:http";
+import { isResourceMethod } from "@pwragent/shared/contracts/pwf3-registry";
+import { phoneExtras } from "@pwragent/shared/contracts/pwf3-phone";
 import type { Duplex } from "node:stream";
 import { Socket } from "node:net";
 import { once } from "node:events";
@@ -68,6 +70,8 @@ export type ConnectHostOptions = {
   };
   handle: Options["handle"];
   dashboard?: boolean;
+  historyWindow?: boolean;
+  services?: boolean;
   connected?: (session: Session) => void;
   closed?: (session: Session) => void;
   signal: AbortSignal;
@@ -83,14 +87,24 @@ export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"],
   const verifiedConnectIngress = verified && !!options.local;
   const dashboard = verifiedConnectIngress && !!options.dashboard;
   if (dashboard) profiles.set(Profile.CONNECT, PWF3_CONNECT_PHONE_VERSION);
+  const window = dashboard && options.historyWindow;
+  const services = dashboard && options.services;
+  if (services) {
+    profiles.set(Profile.THREADS_CORE, 2);
+    profiles.set(Profile.WORKSPACE_GIT, PWF3_GIT_WORKSPACE_VERSION);
+    profiles.set(Profile.REALTIME_PTY, 1);
+  }
   return {
     // Only the verified dashboard ingress can name another owner.
-    identity: options.identity, role: dashboard ? Pwf3PeerRole.dual : Pwf3PeerRole.owner, features: 0x120n, profiles, scopes: options.local ? 15n : 3n,
-    supportsNative: method => method === "collection.read" || method === "thread.history"
+    identity: options.identity, role: dashboard ? Pwf3PeerRole.dual : Pwf3PeerRole.owner, profiles, scopes: services ? 15n | phoneExtras : options.local ? 15n : 3n,
+    features: Pwf3CoreFeature.CORE_NATIVE | Pwf3CoreFeature.CORE_RPC_CANCEL | (window ? Pwf3CoreFeature.CORE_HISTORY_WINDOW : 0n)
+      | (services ? Pwf3CoreFeature.CORE_PHONE_OPERATIONS | Pwf3CoreFeature.CORE_STREAM_RELAY : 0n),
+    supportsNative: method => method === "collection.read" || method === "thread.history" || (!!window && method === "thread.window")
       || method === "events.subscribe" || method === "thread.subscribe"
       || (!!options.local && (method === "command.dispatch" || method === "command.receipt"))
+      || (!!services && (isResourceMethod(method) || method === "domain.read" || method === "relay.pty"))
       || (dashboard && (method === "connect.link" || method === "connect.image" || method === "connect.inbox" || method === "connect.voice")),
-    pins, verifiedConnectIngress,
+    pins, verifiedConnectIngress, directionalStreams: !!services,
     ready: !dashboard ? options.connected : session => {
       enableSubscriptionRouting(session);
       options.connected?.(session);
@@ -100,7 +114,12 @@ export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"],
     async handle(frame, abort, active) {
       active.refresh();
       abort.throwIfAborted();
-      if (frame.route || !(frame.lane === 3 || (frame.lane === 2 && frame.frameType === 1))) return active.close();
+      const bulk = services && frame.lane === 5 && frame.frameType !== 1 && frame.streamId >= 0x40000000
+        && !!(active.features & Pwf3CoreFeature.CORE_PHONE_OPERATIONS);
+      const terminal = services && frame.lane === 4 && frame.streamId >= 0x40000000
+        && (frame.frameType === 1 || frame.frameType === 2 || frame.frameType === 6)
+        && !!(active.features & Pwf3CoreFeature.CORE_PHONE_OPERATIONS) && !!(active.features & Pwf3CoreFeature.CORE_STREAM_RELAY);
+      if (frame.route || !(bulk || terminal || frame.lane === 3 || (frame.lane === 2 && frame.frameType === 1))) return active.close();
       await options.handle(frame, abort, active);
     },
   };

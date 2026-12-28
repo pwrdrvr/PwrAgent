@@ -4,6 +4,7 @@ import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-c
 import { dependency, dependencyMetadata, dependencyMutation, dependencySelection } from "@pwragent/shared/contracts/pwf3-dependencies";
 import { projectChildSummary } from "../app-server/pwf3-owner-projections";
 import { buildDesktopPlatformServices, readCheckoutViews, type DesktopEngineServices } from "./pwf3-desktop-owner-bindings";
+import { ConnectInbox } from "./connect-inbox";
 import type { FederationNavigationPagePatch, NavigationRow } from "@pwragent/shared/contracts/navigation";
 import { collections, commands, fullRow, queries, scheduleMetadata, type scheduleSelection } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
@@ -13,8 +14,12 @@ import { Pwf3DesktopNavigation, type Reader } from "./pwf3-desktop-navigation";
 const emptyRev = () => new Uint8Array(16);
 import type { EngineResolver, TurnEngine } from "./federation-coordinator";
 import { createHistoryJournal } from "./pwf3-history-journal";
+import { countHistory } from "./pwf3-telemetry";
 import { durableFileGrants, durableFileLayout, receiveDurableFiles } from "./pwf3-durable-turn";
 import { ownerCapabilities } from "../app-server/owner-capabilities";
+import { readOwnerWindow } from "./pwf3-owner-window";
+import { requestHistoryWindow, ViewerHistory } from "@pwragent/federation/pwf3-client/history";
+import type { VerifiedWindow } from "@pwragent/federation/pwf3-client/history";
 import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE } from "@pwragent/shared/contracts/remote-projects";
 import { steerInputOutcome } from "./turn-input-viewers";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -25,9 +30,15 @@ import { checkHostFilePathSafety } from "../host-path-safety";
 import type { FederationPtyExitParams, FederationRemotePtyOperations } from "./federation-pty-service";
 import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import { FederationServices } from "./federation-services";
-import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
+import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
-import { CommandError, commandHash, endedUncertain, type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
+import { deliverCommand, prepareCommand, threadCreation } from "@pwragent/federation/pwf3-client/commands";
+import { messageCommand, messageDecision, type Delivery } from "@pwragent/federation/pwf3-client/messages";
+import { phoneGit } from "@pwragent/shared/contracts/pwf3-phone";
+import { viewerWorkspaces } from "./pwf3-git-workspace";
+import { gitOperations, type GitInterest } from "@pwragent/federation/pwf3-client/git";
+import { terminalOperations } from "@pwragent/federation/pwf3-client/terminal";
+import { CommandError, commandHash, type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import {
@@ -39,7 +50,7 @@ import {
   MESSAGING_BINDING_REVOKE_FORBIDDEN_MESSAGE, MESSAGING_BINDING_REVOKE_UNCONFIRMED_MESSAGE, MESSAGING_BINDING_REVOKE_UNSUPPORTED_MESSAGE,
 } from "@pwragent/shared/contracts/messaging-binding-revoke";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import { Pwf3GrantScope, Pwf3ProfileId, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CoreFeature, Pwf3GrantScope, Pwf3ProfileId, PWF3_GIT_WORKSPACE_VERSION, WireErrorCode as E, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { type Dispatch, type DomainRead, type Lookup, type Receipt, type ReplayCursor, type ResourceRef, type SubscriptionChange, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import type { AppServerThreadEntry, AppServerThreadMessage, AppServerThreadMessageOrigin, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import { qualifyThreadUrlsInText } from "@pwragent/shared/contracts/thread-link";
@@ -91,7 +102,9 @@ type DesktopHost = Omit<Host, "domain" | "nativeScopes" | "historySearch" | "res
   exited?(peer: string, event: FederationPtyExitParams): void;
   queueOutcome?(event: AgentEvent): void;
   routedThreadsVersion?(peer: string): number | undefined;
+  routedHistory?(peer: string, via: string): { features: bigint; revision: string } | undefined;
   routedTcpVersion?(peer: string, via: string): number | undefined;
+  routedGitVersion?(peer: string, via: string): number | undefined;
   draining?(): boolean;
   allowPeerAdmin?: (viewer: string, target: string) => boolean;
   /** The access levels this owner's configuration allows. Undefined allows all. */
@@ -253,7 +266,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   type Producer = ThreadFeed & {
     users: number;
     liveEdge?: { epoch: ReplayCursor["epoch"]; turnId: string; previous: string };
-    lastCut?: { cursor: ReplayCursor; history: ReplayCursor };
+    lastCut?: { cursor: ReplayCursor; history: ReplayCursor; snapshotId: string; active?: string };
   };
   type Producers = { all: Map<string, Producer>; idle: Set<string> };
   const feeds = new Map<string, Producers>();
@@ -273,6 +286,29 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     };
   }
   const sessions = new Map<string, Session>();
+  function acquire(viewer: string, thread: ThreadKey) {
+    const link = ingress(viewer);
+    if (!link || !visible(viewer, thread) || !isAppServerBackendKind(thread.backend)) return;
+    if (sessions.get(viewer) !== link) {
+      for (const old of feeds.get(viewer)?.all.values() ?? []) old.close();
+      feeds.delete(viewer);
+      sessions.set(viewer, link);
+      link.signal.addEventListener("abort", () => {
+        if (sessions.get(viewer) === link) {
+          sessions.delete(viewer);
+          feeds.delete(viewer);
+        }
+      }, { once: true });
+    }
+    const id = key(thread.backend, thread.threadId);
+    const group = feeds.get(viewer) ?? { all: new Map<string, Producer>(), idle: new Set<string>() };
+    feeds.set(viewer, group);
+    const active = registry.getActiveTurnForThread?.({ backend: thread.backend, threadId: thread.threadId })?.turnId;
+    const feed: Producer = group.all.get(id) ?? { ...publisher.thread(viewer, thread, link.signal, active, (link.profiles?.get(2) ?? 0) >= 5), users: 0 };
+    group.all.set(id, feed);
+    const release = retain(group, id, feed);
+    return { link, group, feed, release, id };
+  }
   const historySearch: NonNullable<Host["historySearch"]> = viewer => {
     const source = projections(viewer);
     if (!source) return;
@@ -312,41 +348,84 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (seen.size === request.limit) return;
         }
       },
-      async capture(thread, signal, latestLimit, selection) {
-        const link = ingress(viewer);
-        if (!link || !visible(viewer, thread) || !isAppServerBackendKind(thread.backend)) return;
-        if (sessions.get(viewer) !== link) {
-          for (const old of feeds.get(viewer)?.all.values() ?? []) old.close();
-          feeds.delete(viewer);
-          sessions.set(viewer, link);
-          link.signal.addEventListener("abort", () => {
-            if (sessions.get(viewer) === link) {
-              sessions.delete(viewer);
-              feeds.delete(viewer);
+      async window(request, signal) {
+        const { thread } = request;
+        const lease = acquire(viewer, thread);
+        if (!lease || !isAppServerBackendKind(thread.backend)) return failure(E.ERR_SCOPE_DENIED);
+        const { link, group, feed, id, release } = lease;
+        const { backend, threadId } = thread;
+        const turn = () => registry.getActiveTurnForThread?.({ backend, threadId })?.turnId;
+        try {
+          for (let attempt = 0; ; attempt++) {
+            const epoch = feed.cursor().epoch;
+            const start = cursor(thread);
+            const active = !request.before && !request.at && turn();
+            const finish = attempt === 1 && active ? feed.finishRead(active) : undefined;
+            const completes = () => !!active && turn() === active && journal.completionsOnly(thread, start, active);
+            try {
+              const result = await readOwnerWindow(ownerCapabilities(registry).history.windows, request, signal, {
+                session: link.signal,
+                current() {
+                  if (ingress(viewer) !== link || !visible(viewer, thread) || group.all.get(id) !== feed
+                    || (link.receiveScopes & 3n) !== 3n) return;
+                  // Name the cut we actually read. A later completion must
+                  // never make a continuation valid for the new revision.
+                  const value = finish && completes() ? start : cursor(thread);
+                  const currentEpoch = feed.cursor().epoch;
+                  const revision = String(value.epoch) + "/" + value.seq + "/" + (currentEpoch === finish?.epoch ? epoch : currentEpoch);
+                  return { subject: viewer, generation: String(link.receiveScopes), projection: "transcript", revision };
+                },
+                join(rows) {
+                  if (feed.cursor().epoch !== (finish?.epoch ?? epoch)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+                  return feed.join(rows, turn());
+                },
+              });
+              if (!attempt && !result.ok && result.error.code === E.ERR_CURSOR_EXPIRED && !signal.aborted
+                && !link.signal.aborted && cursor(thread).seq !== start.seq && completes()) continue;
+              return result;
+            } finally {
+              finish?.release();
             }
-          }, { once: true });
+          }
+        } finally {
+          release();
         }
-        const id = key(thread.backend, thread.threadId);
-        const group = feeds.get(viewer) ?? { all: new Map<string, Producer>(), idle: new Set<string>() };
-        feeds.set(viewer, group);
-        const active = registry.getActiveTurnForThread?.({ backend: thread.backend, threadId: thread.threadId })?.turnId;
-        const feed: Producer = group.all.get(id) ?? { ...publisher.thread(viewer, thread, link.signal, active, (link.profiles?.get(2) ?? 0) >= 5), users: 0 };
-        group.all.set(id, feed);
-        const release = retain(group, id, feed);
+      },
+      async capture(thread, signal, latestLimit, selection) {
+        const lease = acquire(viewer, thread);
+        if (!lease || !isAppServerBackendKind(thread.backend)) return;
+        const { link, group, feed, release, id } = lease;
         try {
           const maxLiveRetries = 1;
           for (let attempt = 0; ; attempt++) {
             const snapshot = feed.cursor();
             const historyBefore = { ...cursor(thread) };
-            const live = !selection?.beforeTurnId && !selection?.gap
-              && Boolean(registry.getActiveTurnForThread?.({ backend: thread.backend, threadId: thread.threadId }));
+            const key = { backend: thread.backend, threadId: thread.threadId };
+            const active = registry.getActiveTurnForThread?.(key)?.turnId;
+            const continuation = selection?.beforeTurnId || selection?.gap;
+            const live = !!active && !continuation;
+            const finish = attempt === maxLiveRetries && latestLimit && live ? feed.finishRead(active) : undefined;
+            const completes = (since: ReplayCursor) => !!active && journal.completionsOnly(thread, since, active)
+              && registry.getActiveTurnForThread?.(key)?.turnId === active;
+            const cut = continuation && feed.lastCut;
+            const retained = cut && cut.active === active && cut.cursor.epoch === snapshot.epoch && completes(cut.history)
+              ? { snapshot: cut.history, snapshotId: cut.snapshotId } : undefined;
+            const options = finish ? { ...selection, completing: () => completes(historyBefore) }
+              : retained ? { ...selection, retained } : selection;
             const edge = feed.liveEdge?.epoch === snapshot.epoch && feed.liveEdge.turnId === selection?.beforeTurnId
               ? feed.liveEdge : undefined;
             let result: HistorySnapshot | undefined;
             try {
               result = edge
                 ? await source.capture(thread, signal, latestLimit && latestLimit + 1, { ...selection, beforeTurnId: undefined })
-                : await source.capture(thread, signal, latestLimit, selection);
+                : await source.capture(thread, signal, latestLimit, options);
+              if (result) {
+                const latest = cursor(thread);
+                const fromCut = retained && cut === feed.lastCut && retained.snapshotId === result.snapshotId
+                  && retained.snapshot.epoch === result.snapshot.epoch && retained.snapshot.seq === result.snapshot.seq;
+                if (latest.epoch !== result.snapshot.epoch || (latest.seq !== result.snapshot.seq
+                  && !((finish || fromCut) && completes(result.snapshot)))) throw new CommandError(E.ERR_CONFLICT);
+              }
             } catch (error) {
               const isConflict = error instanceof Error && "code" in error && error.code === E.ERR_CONFLICT;
               const historyAfter = cursor(thread);
@@ -359,11 +438,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
                 continue;
               }
               throw error;
+            } finally {
+              finish?.release();
             }
             signal.throwIfAborted();
             if (link.signal.aborted || ingress(viewer) !== link || group.all.get(id) !== feed || !result
               || !visible(viewer, thread) || !isAppServerBackendKind(thread.backend)) return;
-            if (feed.cursor().epoch !== snapshot.epoch) {
+            if (feed.cursor().epoch !== (finish?.epoch ?? snapshot.epoch)) {
               if (live && attempt < maxLiveRetries && !signal.aborted) continue;
               throw new CommandError(E.ERR_CURSOR_EXPIRED);
             }
@@ -386,9 +467,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             // Re-read the active turn after source.capture so a turn that ended
             // while reading is never resurrected in the thread feed.
             const currentActive = registry.getActiveTurnForThread?.({ backend: thread.backend, threadId: thread.threadId })?.turnId;
-            const joined = feed.capture(result, currentActive);
+            const joined = feed.capture(result, currentActive, result.snapshot.seq !== cursor(thread).seq);
             if (!selection?.gap) {
-              feed.lastCut = { cursor: { ...joined.snapshot }, history: { ...result.snapshot } };
+              feed.lastCut = { cursor: { ...joined.snapshot }, history: { ...result.snapshot }, snapshotId: result.snapshotId, active: currentActive };
             }
             if (result.length && joined.length > result.length) {
               feed.liveEdge = { epoch: joined.snapshot.epoch, turnId: joined.at(result.length).turnId,
@@ -446,15 +527,19 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   }, ingress, desktop.push);
   const filePushEnabled = (viewer: string, caps: readonly FederationCapability[] = capabilities(viewer)) => !!filePush
     && host.permissions().filePush && caps.includes("file_push");
-  const terminals = terminalLeases(host, ingress, () => publisher);
+  const terminalIngress = (viewer: string): Session | undefined =>
+    app.operations.source(viewer) ? app.operations.terminal(viewer) : ingress(viewer);
+  const terminals = terminalLeases(host, terminalIngress, () => publisher);
   // The adapter shares one lease table across commands and asks for
   // threads(viewer) during admission. Scope the lookup to this dispatch
   // across asynchronous receipt handling, including concurrent leases.
   const leaseTarget = new AsyncLocalStorage<string>();
   let acknowledge: ReturnType<typeof createDesktopPlatformHandlers>["acknowledgePty"];
   function dispatcher() {
+    const source = host.connectThreads?.threads;
+    const decisions = source?.inbox && source.todos ? new ConnectInbox(source.inbox, source.todos, signal => source.index(signal)) : undefined;
     const ports = buildDesktopPlatformServices({
-      owner, desktop: { ...desktop, launchpadAuthority: app.origins }, services: host.services(),
+      owner, desktop: { ...desktop, decisions, launchpadAuthority: app.origins }, services: host.services(),
       workspaceSession: viewer => ingress(viewer)?.signal,
       isThreadServices: (service): service is DesktopThreadServices => service instanceof DesktopThreadServices,
       pty: terminals.ports, leaseTarget,
@@ -484,7 +569,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       return { state: "completed", outcome: "completed", result: { reactions } };
     };
     terminals.ports.open = async ({ thread, columns, rows, streamId, resumeSessionId, dirId }, { authenticatedOrigin: viewer }) => {
-      const session = ingress(viewer);
+      const session = terminalIngress(viewer);
       if (!session?.peer || !streamId || (!thread && dirId === undefined)) throw new CommandError(E.ERR_INVALID_REQUEST);
       let resolved = thread;
       if (!resolved && dirId !== undefined) {
@@ -497,7 +582,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       const result = await app.openRaw(viewer, {
         ...local(resolved), cols: columns, rows, pwf3StreamId: streamId, resumeSessionId,
       }, session.peer);
-      if (!result.snapshot || session !== ingress(viewer)) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+      if (!result.snapshot || session !== terminalIngress(viewer)) throw new CommandError(E.ERR_PEER_DISCONNECTED);
       const running = result.status !== "exited";
       if (running) terminals.attach(viewer, session, streamId, result.sessionId, result.snapshot);
       const lease = running ? terminals.lease(viewer, result.sessionId, streamId) : terminals.history(viewer, result.sessionId, session);
@@ -509,19 +594,19 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       });
     };
     handlers.writes.ptyReattach = async ({ sessionId }, { streamId, lease, lastOutputSeq }, { authenticatedOrigin: viewer }) => {
-      const session = ingress(viewer);
+      const session = terminalIngress(viewer);
       if (!session?.peer || (lease && !terminals.ports.owns(viewer, sessionId, lease))) throw new CommandError(E.ERR_SCOPE_DENIED);
       // A surviving process has no live lease on a new connection. Only
       // snapshot(viewer, id) can prove ownership and install a new writer.
       const result = await app.openRaw(viewer, { sessionId, pwf3StreamId: streamId }, session.peer);
-      if (!result.snapshot || session !== ingress(viewer) || result.sessionId !== sessionId) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+      if (!result.snapshot || session !== terminalIngress(viewer) || result.sessionId !== sessionId) throw new CommandError(E.ERR_PEER_DISCONNECTED);
       const { cols, rows, data, pendingEscape, seq, timestamp, truncated } = result.snapshot;
       const { screen, clipped } = terminalScreen(data, pendingEscape);
       if (result.status === "running") terminals.attach(viewer, session, streamId, sessionId, result.snapshot);
       const next = result.status === "running" ? terminals.lease(viewer, sessionId, streamId) : terminals.history(viewer, sessionId, session);
       if (!next) throw new CommandError(E.ERR_PEER_DISCONNECTED);
       return { state: "completed", outcome: "completed", result: {
-        session: omitUndefinedFields({ sessionId, lease: next, columns: cols, rows, outputSeq: BigInt(seq), cwd: result.cwd,
+        session: omitUndefinedFields({ sessionId, lease: next, columns: cols, rows, thread: result.thread, outputSeq: BigInt(seq), cwd: result.cwd,
           shell: result.shell, status: result.status, foregroundCommand: result.foregroundCommand }),
         screen, reset: lastOutputSeq !== BigInt(seq), timestamp, truncated: clipped || truncated, ...(pendingEscape !== undefined && { pendingEscape }),
       } };
@@ -544,7 +629,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         return omitUndefinedFields({ items: [], nextCursor, inventory: { supported, terminals: items } });
       }
       if (selector.thread) {
-        const session = ingress(viewer);
+        const session = terminalIngress(viewer);
         const service = host.pty();
         if (!session || !service) throw new CommandError(E.ERR_PEER_DISCONNECTED);
         const thread = local(selector.thread);
@@ -555,7 +640,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (summary.threadKey !== thread.backend + ":" + thread.threadId) throw new CommandError(E.ERR_SCOPE_DENIED);
           const { sessionId, createdAt, shell, cwd, status, panelHidden, exitCode, pid, name } = summary;
           const { snapshot } = service.describe(viewer, { sessionId });
-          if (!snapshot || session !== ingress(viewer)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          if (!snapshot || session !== terminalIngress(viewer)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
           const lease = terminals.current(viewer, sessionId) ?? terminals.history(viewer, sessionId, session);
           items.push(omitUndefinedFields({ thread, sessionId, lease, createdAt, shell, cwd, status, panelHidden,
             exitCode: exitCode ?? undefined, ...(exitCode === null && { unknownExit: true as const }), pid, name, columns: snapshot.cols, rows: snapshot.rows, outputSeq: BigInt(snapshot.seq) }));
@@ -589,7 +674,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     handlers.reads.ptyState = async ({ sessionId, lease }, context) =>
       terminals.ports.state(context.authenticatedOrigin, sessionId, lease);
     return createDesktopDomainDispatcher({
-      ...ports, ...handlers, owner, capabilities, gitRefresh: desktop.backend,
+      ...ports, ...handlers, owner, capabilities, gitRefresh: desktop.backend, workspaceGit,
       threadService: ownerCapabilities(desktop.registry).threads,
       turnService: ownerCapabilities(desktop.registry).turns,
       accepted: (...args) => desktop.turnViewers.accepted(...args),
@@ -689,7 +774,12 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (context.callerNamespace || !caps.includes("thread_detail") || projectKey !== forgeRead.threadId
             || limit !== undefined || cursor !== undefined || !visible(context.authenticatedOrigin, forgeRead)) return false;
         }
-        if ((request.tag === "git.commits" || request.tag === "git.diff") && request.selector.unpublished
+        if ((request.tag === "git.workingState" || request.tag === "git.diff") && "selected" in request.selector) {
+          const { thread } = request.selector;
+          if (context.callerNamespace || !isAppServerBackendKind(thread.backend) || !caps.includes("thread_detail")
+            || !canWatchGit(context.authenticatedOrigin, thread)) return false;
+        }
+        if ((request.tag === "git.commits" || request.tag === "git.diff") && "unpublished" in request.selector && request.selector.unpublished
           && (context.callerNamespace || !visible(context.authenticatedOrigin, request.selector.unpublished.thread))) return false;
         if ((request.tag === "mcp.call" || request.tag === "mcp.app") && (!caps.includes("thread_detail") || context.callerNamespace)) return false;
         if (request.tag === "mcp.configure" && context.callerNamespace) return false;
@@ -778,6 +868,11 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (context.callerNamespace || request.target.owner !== owner) return false;
           if (request.tag === "operator.respond" && "typedInput" in request
             && request.target.operatorAction !== request.typedInput.kind) return false;
+          if (request.tag === "operator.respond" && request.target.operatorAction === "decide") {
+            const { backend, threadId } = request.target.thread;
+            if (!decisions || !caps.includes("thread_detail") || !caps.includes("turn_control")
+              || !context.threadAuthority?.allows(() => [app.origins.get(backend, threadId)])) return false;
+          }
           if ("typedInput" in request) {
             const { kind, value } = request.typedInput;
             if (!caps.includes(kind === "markSeen" ? "thread_detail" : "turn_control")) return false;
@@ -815,9 +910,15 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             || !("threadId" in target.gitThread) || typeof target.gitThread.threadId !== "string" || typeof target.gitThread.backend !== "string") return false;
           const { backend, threadId } = target.gitThread;
           if (context.callerNamespace || !isAppServerBackendKind(backend) || !caps.includes("turn_control")) return false;
+          const merge = request.tag === "git.merge" || (request.tag === "git.preflight" && "proposal" in target && target.proposal);
+          if (merge && (!caps.includes("thread_git_actions_v1") || !caps.includes("thread_pull_request_merge_v1")
+            || !caps.includes("thread_detail"))) return false;
           if ("selector" in request) {
             const capability = request.tag === "git.preflight" ? "thread_pull_request_merge_v1" : "thread_git_actions_v1";
-            if (!caps.includes(capability) || !visible(viewer, { backend, threadId })) return false;
+            if (!caps.includes(capability)) return false;
+            if (merge && app.operations.source(viewer)) {
+              if (!authority?.allows(() => [app.origins.get(backend, threadId)])) return false;
+            } else if (!visible(viewer, { backend, threadId })) return false;
           } else if (!authority?.allows(() => [app.origins.get(backend, threadId)])) {
             throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
           }
@@ -884,7 +985,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
           }
         }
-        return host.full(viewer) && !routing.revoked(viewer);
+        return app.operations.source(viewer) ? app.operations.authorized(context) : host.full(viewer) && !routing.revoked(viewer);
       },
     });
   }
@@ -1010,8 +1111,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     },
     consumedPty(viewer, session, streamId, sessionId, bytes) {
       const lease = terminals.lease(viewer, sessionId, streamId);
-      if (!lease || !session.peerRole || session !== ingress(viewer) || !host.permissions().remoteShells
-        || !capabilities(viewer).includes("remote_pty") || !(session.receiveScopes & Pwf3GrantScope.SCOPE_PTY_OPERATE)) return;
+      if (!lease || !session.peerRole || session !== terminalIngress(viewer) || !host.permissions().remoteShells
+        || (!app.operations.terminal(viewer) && !capabilities(viewer).includes("remote_pty")) || !(session.receiveScopes & Pwf3GrantScope.SCOPE_PTY_OPERATE)) return;
       get();
       acknowledge({ sessionId, lease, streamId, bytes }, {
         authenticatedOrigin: viewer, role: session.peerRole, grants: session.receiveScopes & Pwf3GrantScope.SCOPE_PTY_OPERATE,
@@ -1106,8 +1207,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     if (!session.peer || links.get(session.peer)?.session !== session) track(session, true);
     return client;
   };
-  const unsubscribe = registry.onEvent(({ backend, notification, federationTarget }) => {
+  const unsubscribe = registry.onEvent(event => {
+    const { backend, notification, federationTarget } = event;
     if (federationTarget) return;
+    if (notification.method === "navigation/threadGitWorkingState/updated" && typeof notification.params.worktreePath === "string") {
+      workspaceGit.invalidate(notification.params.worktreePath);
+    }
+    publisher.gitChanged(event);
     if (!desktop.durableTurns && notification.method === "thread/turnQueue/updated") {
       const { threadId, queueEntryId, status, turnId } = notification.params;
       if (typeof queueEntryId === "string" && typeof threadId === "string" && typeof status === "string") {
@@ -1116,6 +1222,14 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     }
     journal.record(backend, notification);
   });
+  function canWatchGit(viewer: string, thread: ThreadKey) {
+    if (!isAppServerBackendKind(thread.backend)) return false;
+    const actor = app.operations.source(viewer);
+    if (actor) return !!actor.allowed.get(phoneGit)?.()
+      && !!actor.gitAuthority?.allows(() => [app.origins.get(thread.backend, thread.threadId)]);
+    return host.full(viewer) && !routing.revoked(viewer) && visible(viewer, thread)
+      && capabilities(viewer).includes("thread_navigation");
+  }
   const publisher = createDesktopEventPublisher({
     owner, transcripts: ownerCapabilities(registry).transcripts,
     interestWatched(interest, watched) {
@@ -1123,7 +1237,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     },
     server: {
       register(viewer, target, source) {
-        const unregister = app.subscriptions.register(viewer, target, {
+        const actor = app.operations.source(viewer);
+        const register = actor ? actor.server.register.bind(actor.server) : app.subscriptions.register;
+        const unregister = register(actor?.caller ?? viewer, target, {
           get current() { return source.current; },
           authorized: source.authorized?.bind(source),
           follow(after, abort, ack, deliver, expired) {
@@ -1176,7 +1292,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       },
     },
     authorized(viewer, target) {
-      const caps = capabilities(viewer);
+      const caps: readonly FederationCapability[] = app.operations.terminal(viewer) ? ["remote_pty"] : capabilities(viewer);
       switch (target.topic) {
         case "owner": {
           if (!caps.includes("thread_navigation") || target.scope.owner !== owner || !host.full(viewer)) return false;
@@ -1216,10 +1332,14 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           && host.allowPeerAdmin?.(viewer, owner) === true;
         case "factory":
         case "checkout": return caps.includes("factory_federation_v2");
+        case "git": return target.scope.owner === owner && canWatchGit(viewer, target.scope.thread);
         case "terminal": return caps.includes("remote_pty") && host.permissions().remoteShells
           && terminals.canReplay(viewer, target.scope.sessionId, target.scope.lease);
       }
     },
+  });
+  const workspaceGit = viewerWorkspaces({
+    owner, registry, publisher, lifetime: viewer => (app.operations.source(viewer)?.session ?? ingress(viewer))?.signal,
   });
   // Different desktop windows obtain different backend objects. Coalesce
   // only outstanding reads on this engine and authenticated route.
@@ -1265,6 +1385,22 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   };
 
   const reads = nativeHistoryReads(ingress);
+  const windows = new ViewerHistory();
+  function viewport(peer: string, link?: Session) {
+    if (!link?.peer || link.signal.aborted || !(link.features & Pwf3CoreFeature.CORE_HISTORY_WINDOW)) return;
+    const via = link.peer;
+    const route = via !== peer ? host.routedHistory?.(peer, via) : undefined;
+    if (via !== peer && (!route || !(route.features & Pwf3CoreFeature.CORE_HISTORY_WINDOW))) return;
+    const grants = link.peerReceiveScopes;
+    const current = () => {
+      if (link.signal.aborted || ingress(peer) !== link || grants !== link.peerReceiveScopes
+        || (grants & 3n) !== 3n || !capabilities(peer).includes("thread_detail")) return false;
+      if (peer === via) return true;
+      const now = host.routedHistory?.(peer, via);
+      return !!now && now.revision === route?.revision && !!(now.features & Pwf3CoreFeature.CORE_HISTORY_WINDOW);
+    };
+    return { windows, current, identity: { profile: owner, viewer: owner, owner: peer, grants: String(grants) } };
+  }
   const contactQueues = createContactQueueTracker({
     client: peer => engine.client(peer),
     nextHop: peer => routing.next(peer),
@@ -1364,24 +1500,18 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           const lease = catalog.get(key(sessionId));
           return live ?? (!liveOnly && lease && { lease });
         }
+        const control = terminalOperations(client, code => new CommandError(code));
         return app.remotePty(peer, () => ({
           async open({ backend, threadId, cols, rows, pwf3StreamId, resumeSessionId }) {
             if (!pwf3StreamId) throw new CommandError(E.ERR_PEER_DISCONNECTED);
-            const receipt = await client.command({
-              ...admission(client), tag: "pty.open", target: { owner: peer },
-              typedInput: { thread: { backend, threadId }, columns: cols, rows, streamId: pwf3StreamId,
-                ...(resumeSessionId !== undefined && { resumeSessionId }) },
+            const terminal = await control.open({
+              thread: { backend, threadId }, columns: cols, rows, streamId: pwf3StreamId,
+              ...(resumeSessionId !== undefined && { resumeSessionId }),
             });
-            if (receipt.tag !== "pty.open" || receipt.outcome !== "completed" || !receipt.result) {
-              throw new Error(`Terminal open was not confirmed (${receipt.state}, ${receipt.outcome ?? "pending"}).`);
-            }
-            remember(receipt.result);
-            const { sessionId, lease, cwd, shell, foregroundCommand, status } = receipt.result;
-            const { session, screen, timestamp, truncated, pendingEscape } = await client.read({
-              tag: "pty.snapshot", selector: { sessionId, lease, lastOutputSeq: 0n },
-            });
-            if (cwd === undefined || shell === undefined || timestamp === undefined || truncated === undefined
-              || session.sessionId !== sessionId || session.lease !== lease || session.outputSeq > Number.MAX_SAFE_INTEGER) {
+            remember(terminal);
+            const { sessionId, cwd, shell, foregroundCommand, status } = terminal;
+            const { session, screen, timestamp, truncated, pendingEscape } = await control.snapshot(terminal);
+            if (cwd === undefined || shell === undefined || timestamp === undefined || truncated === undefined) {
               throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
             }
             if (status === "running") trackViewerTerminal(client, sessionId, session.lease);
@@ -1392,12 +1522,11 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             } };
           },
           async list(thread) {
-            const result = await client.read({ tag: "pty.list", selector: { thread } });
-            if (result.nextCursor) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
-            return result.items.map(item => {
+            return (await control.list(thread)).map(item => {
               const { sessionId, shell, cwd, status, name, pid, panelHidden, createdAt, exitCode } = item;
-              if (shell === undefined || cwd === undefined || createdAt === undefined || panelHidden === undefined
-                || item.thread?.threadId !== thread.threadId || item.thread.backend !== thread.backend) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+              if (shell === undefined || cwd === undefined || createdAt === undefined || panelHidden === undefined) {
+                throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+              }
               remember(item);
               return omitUndefinedFields({ sessionId, shell, cwd, status, name, pid, panelHidden, createdAt, exitCode: item.unknownExit ? null : exitCode,
                 threadKey: thread.backend + ":" + thread.threadId });
@@ -1408,25 +1537,16 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
               if (!pwf3StreamId) {
                 const terminal = await binding(sessionId, true);
                 if (!terminal) throw new CommandError(E.ERR_PEER_DISCONNECTED);
-                return client.read({ tag: "pty.snapshot", selector: { sessionId, lease: terminal.lease, lastOutputSeq: 0n } });
+                return control.snapshot({ sessionId, lease: terminal.lease });
               }
-              // The owner proves ownership from the viewer and session id.
-              // Looking up a lease would list every terminal once per
-              // reattach, and it can be replaced before the owner checks it.
-              const receipt = await client.command({
-                ...admission(client), tag: "pty.reattach", target: { sessionId },
-                typedInput: { streamId: pwf3StreamId, lastOutputSeq: 0n },
-              });
-              if (receipt.tag !== "pty.reattach" || receipt.outcome !== "completed" || !receipt.result) {
-                throw new Error("Terminal reattachment was not confirmed.");
-              }
-              return receipt.result;
+              return control.reattach(sessionId, pwf3StreamId);
             };
             const { session, screen, timestamp, truncated, pendingEscape } = await capture();
             remember(session);
             const { cwd, shell, foregroundCommand, status } = session;
-            if (cwd === undefined || shell === undefined || timestamp === undefined || truncated === undefined
-              || session.sessionId !== sessionId || session.outputSeq > Number.MAX_SAFE_INTEGER) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+            if (cwd === undefined || shell === undefined || timestamp === undefined || truncated === undefined) {
+              throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
+            }
             if (status === "running") trackViewerTerminal(client, sessionId, session.lease);
             else untrackViewerTerminal(peer, sessionId);
             return { sessionId, cwd, shell, foregroundCommand, status, snapshot: {
@@ -1445,11 +1565,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           async close({ sessionId, retainHistory }) {
             const terminal = await binding(sessionId);
             if (!terminal) throw new CommandError(E.ERR_RESOURCE_NOT_FOUND);
-            const result = await client.command({
-              ...admission(client), tag: "pty.close", target: { sessionId },
-              typedInput: { lease: terminal.lease, ...(retainHistory !== undefined && { retainHistory }) },
-            });
-            if (result.outcome !== "completed") throw new Error("Terminal close was not confirmed.");
+            await control.close({ sessionId, lease: terminal.lease }, retainHistory);
             untrackViewerTerminal(peer, sessionId);
           },
           async input() { throw new CommandError(E.ERR_PEER_DISCONNECTED); },
@@ -1475,6 +1591,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       // Re-evaluate sharing on every grant refresh, even if thread
       // detail remains available through the very same gateway.
       reads.retire(retired, "refresh");
+      windows.retire(({ owner, grants }) => {
+        const link = ingress(owner);
+        // A temporary outage is not a revocation. A change of access,
+        // including a loss followed by restoration, retires the bytes.
+        return routing.revoked(owner) || !!link && !link.signal.aborted
+          && (retired(owner, link) || String(link.peerReceiveScopes) !== grants);
+      });
       for (const { session } of links.values()) {
         const pages = nativeLatestPages.get(session.signal);
         if (pages) for (const [id, page] of pages) if (retired(page.peer, session)) pages.delete(id);
@@ -1493,6 +1616,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     // that a pending capture missed. Recovery reads must not join it.
     retireReads(peer: string) {
       reads.retire(owner => owner === peer);
+      windows.interrupt(peer);
       const session = ingress(peer);
       const pages = session && nativeLatestPages.get(session.signal);
       if (pages) for (const [id, page] of pages) if (page.peer === peer) pages.delete(id);
@@ -1519,11 +1643,17 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         return Math.min(current.profiles?.get(Pwf3ProfileId.REALTIME_TCP) ?? 0,
           current.peer === peer ? Infinity : host.routedTcpVersion?.(peer, current.peer) ?? 0);
       };
+      const gitVersion = () => {
+        const current = ingress(peer);
+        if (!current?.peer || current.signal.aborted) return 0;
+        return Math.min(current.profiles?.get(Pwf3ProfileId.WORKSPACE_GIT) ?? 0,
+          current.peer === peer ? Infinity : host.routedGitVersion?.(peer, current.peer) ?? 0);
+      };
       const hasScope = (scope: bigint) => {
         const current = ingress(peer);
         return !!current && !current.signal.aborted && (current.peerReceiveScopes & scope) === scope;
       };
-      return desktopClient(app, peer, owner, digests, threadsVersion, tcpVersion, hasScope, session?.signal, session && (session.profiles?.get(2) ?? 0) >= 3
+      return desktopClient(app, peer, owner, digests, threadsVersion, tcpVersion, gitVersion, hasScope, session?.signal, session && (session.profiles?.get(2) ?? 0) >= 3
         ? (phase = "staging") => {
           const current = ingress(peer);
           if (!current || current.signal.aborted || (phase === "staging" && current !== session)) throw new CommandError(E.ERR_PEER_DISCONNECTED);
@@ -1531,7 +1661,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
             throw new CommandError(E.ERR_SCOPE_DENIED);
           }
           return current;
-        } : undefined, reads.forPeer(peer, session), refusesUnchanged, (receipt, client) => contactQueues.watch(peer, receipt, client));
+        } : undefined, { ...reads.forPeer(peer, session), viewport: () => viewport(peer, session) },
+        refusesUnchanged, (receipt, client) => contactQueues.watch(peer, receipt, client));
     },
     dispose() {
       contactQueues.dispose();
@@ -1539,6 +1670,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       exitWatches.clear();
       viewerTerminals.clear();
       reads.retire(() => true);
+      windows.clear();
       leaseTarget.disable();
       terminals.dispose();
       unsubscribe();
@@ -1556,7 +1688,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
 
 type ThreadRead = ReturnType<Backend["readThread"]>;
 type HistoryCut = { snapshot: ReplayCursor; earlier?: ReplayCursor; turns: DecodedNativeTurn[] };
-type CommitRead = (cut: HistoryCut, response: Awaited<ThreadRead>) => void;
+type CommitRead = (cut: HistoryCut | undefined, response: Awaited<ThreadRead>, authorized?: () => boolean) => void;
 
 // The owner answered, but the thread changed before the viewer took the page.
 // "accept" takes the page after all, if only streamed text has passed it.
@@ -1566,6 +1698,10 @@ class HistoryMoved extends CommandError {
   }
 }
 type HistoryReads = {
+  viewport?: () => {
+    windows: ViewerHistory; current: () => boolean;
+    identity: { profile: string; owner: string; viewer: string; grants: string };
+  } | undefined;
   shareRead: (request: Input<"readThread">, load: (commit?: CommitRead) => ThreadRead) => ThreadRead;
   observed(thread: ThreadKey, snapshot: ReplayCursor, source: "install" | "batch"): void;
 };
@@ -1674,6 +1810,7 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
       }
       const prior = pending.get(id);
       if (prior?.group === group && group.watermark.canJoin(prior.baseline)) {
+        countHistory("viewer.joined");
         // This may join a reread that falls back to its first page, which
         // the owner captured before this caller asked. Ask again then.
         const asked = prior.baseline;
@@ -1683,9 +1820,13 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
       const baseline = group.watermark.generation;
       group.users++;
       const current = () => !link.signal.aborted && ingress(peer) === link && groups.get(key) === group;
-      const attempt = (from: number, behindText: boolean) => load((cut, response) => {
+      const attempt = (from: number, behindText: boolean) => load((cut, response, authorized) => {
+        if (!cut) {
+          if (!current() || !group.watermark.canJoin(from)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          return;
+        }
         const commit = (behindText: boolean) => {
-          if (!current()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          if (!current() || (authorized && !authorized())) throw new CommandError(E.ERR_CURSOR_EXPIRED);
           return group.watermark.commit(from, cut, !!request.before, group.users > 1, behindText);
         };
         if (!commit(behindText)) throw new HistoryMoved(() => commit(true) ? response : undefined);
@@ -1760,10 +1901,11 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
 }
 
 type HostLifecycle = QueryResult<"admin.shutdown">["typedState"];
+type StateChangeTopic = Exclude<keyof SubscriptionChange, "git">;
 type ChangeInterest = {
-  [K in keyof SubscriptionChange]: { topic: K } & (K extends "factory" ? { projectKey: string }
+  [K in StateChangeTopic]: { topic: K } & (K extends "factory" ? { projectKey: string }
     : K extends "checkout" ? { resourceId: string } : object)
-}[keyof SubscriptionChange];
+}[StateChangeTopic];
 
 // A read has no effects. When its link is replaced, or its peer moves to a
 // better path, ask again on the route that is there now. A new connection can
@@ -1780,7 +1922,7 @@ async function acrossRoutes<R, T>(first: R, route: () => R | undefined, signal: 
   return result;
 }
 
-function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, tcpVersion: () => number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, reads: HistoryReads, refusesUnchanged: Map<string, string>, watchContactQueue?: (receipt: Extract<Receipt, { tag: "turn.start" }>, client: ContactQueueWatchClient) => void) {
+function desktopClient(app: Application, peer: string, localInstanceId: string, digests: SubmissionDigests, threadsVersion: number, tcpVersion: () => number, gitVersion: () => number, hasScope: (scope: bigint) => boolean, sessionSignal: AbortSignal | undefined, fileSession: ((phase?: "staging" | "delivery") => Session) | undefined, reads: HistoryReads, refusesUnchanged: Map<string, string>, watchContactQueue?: (receipt: Extract<Receipt, { tag: "turn.start" }>, client: ContactQueueWatchClient) => void) {
   const domains = () => app.domain(peer);
   const histories = () => app.history(peer);
   const readers = () => app.navigation(peer) ?? app.reader(peer);
@@ -1831,7 +1973,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
     }
   }
   return {
-    assertAccessSupported, peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, tcpVersion, hasScope, navigation, transfers, shareRead: reads.shareRead, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
+    assertAccessSupported, peer, localInstanceId, sessionSignal, domain, history, desktopHistory: threadsVersion >= 4, threadsVersion, tcpVersion, gitVersion, hasScope, navigation, transfers, shareRead: reads.shareRead, viewport: reads.viewport, digests, fileSession, resources: app.resources, subscriptions: app.subscriptions,
     watchContactQueue(receipt: Extract<Receipt, { tag: "turn.start" }>) {
       watchContactQueue?.(receipt, this);
     },
@@ -1992,6 +2134,22 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         },
       });
     },
+    watchGit: ((scope, snapshot, signal, listener) => {
+      let initial = true;
+      const watch = app.subscriptions.create<null, SubscriptionChange["git"]>({
+        owner: peer, topic: "git", scope,
+        async read() {
+          if (!initial) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+          initial = false;
+          return { cursor: snapshot, state: null };
+        },
+        failed: reason => listener.reset(reason),
+        caughtUp: () => listener.ready(),
+        apply() { listener.changed(); return null; },
+      });
+      signal.addEventListener("abort", () => watch.suspend(), { once: true });
+      void watch.resume().catch(reason => listener.reset(reason));
+    }) satisfies GitInterest,
     subscribeTerminal(scope: { sessionId: string; lease: string },
       changed: (state: TerminalState) => void, failed: (error: unknown) => void) {
       return app.subscriptions.create<TerminalState, TerminalState>({
@@ -2034,12 +2192,25 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       });
     },
     subscribeThread(thread: ThreadKey, changed: (turn: import("@pwragent/shared/contracts/pwf3-registry").ThreadEvent) => void, failed: (error: unknown) => void,
-      install?: (page: HistoryWindow) => void, acknowledged?: () => void) {
+      ...handler: [install?: (page: HistoryWindow) => void, acknowledged?: () => void]
+        | [install: () => void, acknowledged: () => void, mode: "invalidate"]) {
+      const [install, acknowledged] = handler;
+      const invalidate = handler.length === 3 ? handler[0] : undefined;
       return app.subscriptions.create<null, import("@pwragent/shared/contracts/pwf3-registry").ThreadEvent>({
         owner: peer, topic: "thread", scope: thread, failed, acknowledged,
         async read(signal) {
           const current = app.history(peer);
           if (!current) throw new CommandError(E.ERR_PEER_DISCONNECTED);
+          const binding = reads.viewport?.();
+          if (invalidate && binding) {
+            if (!binding.current()) throw new CommandError(E.ERR_SCOPE_DENIED);
+            const page = unwrap(await current.window({ thread, screen: "wide", cursorOnly: true }, 5000, signal));
+            signal.throwIfAborted();
+            if (!binding.current() || !page.snapshot) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+            reads.observed(thread, page.snapshot, "install");
+            invalidate();
+            return { cursor: page.snapshot, state: null };
+          }
           const page = unwrap(await current.read({ thread, limit: 1 }, 5000, signal));
           signal.throwIfAborted();
           reads.observed(thread, page.snapshot, "install");
@@ -2102,72 +2273,33 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         || input.tag === "todo.change" && (input.typedInput.kind === "runAction" || input.typedInput.kind === "reviewCiDeployment")
         || input.tag === "research.apply" && (input.typedInput.kind === "update" || input.typedInput.kind === "harnessStart"
           || input.typedInput.kind === "harnessReconcile");
-      const budget = input.tag === "git.squashMerge" ? MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS
+      const budget = input.tag === "git.merge" || input.tag === "git.squashMerge" ? MERGE_THREAD_PULL_REQUEST_TIMEOUT_MS
         : long ? 600000 : input.tag === "git.clone" ? 300000 : input.tag === "outpost.update" ? 130000
         : input.tag === "turn.start" || input.tag.startsWith("review.") ? START_TURN_TIMEOUT_MS
         : input.tag === "thread.archive" || input.tag === "factory.step" ? 120000 : 60000;
       const started = performance.now();
       const deadline = AbortSignal.timeout(budget);
       const active = signal ? AbortSignal.any([signal, deadline]) : deadline;
-      // Hash, dispatch and recover the same payload even if the caller edits
-      // its nested command fields while the digest is pending.
-      const request = structuredClone(input);
-      if (request.owner !== peer) throw new CommandError(E.ERR_SCOPE_DENIED);
-      const access = requestedAccess(request);
+      if (input.owner !== peer) throw new CommandError(E.ERR_SCOPE_DENIED);
+      const access = requestedAccess(input);
       assertAccessSupported(access);
-      // THREADS_CORE v3 uses the V1 inbox hash, verified over reconstructed
-      // bytes at the owner. Transient resource handles never enter identity.
-      const payloadHash = request.tag === "turn.start" && request.target.durableFiles && request.typedInput.durableFiles
-        ? request.payloadHash : await commandHash(request, encodeCbor);
+      const request = await prepareCommand(input);
       // A synchronous route check must not yield again before selecting the dispatch path.
       const preparation = beforeDispatch?.();
       if (preparation) await preparation;
       if (!domains()) throw new CommandError(E.ERR_PEER_DISCONNECTED);
       const abortCode = () => active.reason?.name === "TimeoutError" ? E.ERR_DEADLINE_EXCEEDED : E.ERR_CANCELLED;
       if (active.aborted) throw new CommandError(abortCode());
-      const result = await domain.dispatch({ ...request, payloadHash }, budget, active);
+      const result = await deliverCommand(request, {
+        dispatch: command => domain.dispatch(command, budget, active),
+        receipt: (key, ms) => domains()?.receipt(key, ms, active),
+      }, {
+        kind: "deadline", long, signal: active, remaining: () => budget - (performance.now() - started),
+        pause: ms => waitForReceipt(ms, undefined, { signal: active }),
+      });
       if (result.ok) return result.value;
-      // Any code can hide finished work: an older owner refuses its own reply
-      // after the effect. Recover by identity only. A refusal before admission
-      // leaves no receipt, so a matching one means that the owner took the work.
-      let admitted = false;
-      const { owner, tag, target, requestId, callerScope } = request;
-      const identity = { owner, tag, target, requestId, ...(callerScope && { callerScope }) } as Lookup;
-      for (let delay = 100; !active.aborted; delay = Math.min(delay * 2, 2000)) {
-        const remaining = Math.floor(budget - (performance.now() - started));
-        if (remaining <= 0) break;
-        const found = await app.domain(peer)?.receipt(identity, Math.min(5000, remaining), active);
-        if (!found?.ok) {
-          // A reply that could not be read can have a receipt that cannot be
-          // read either. Only a missing receipt proves that nothing ran.
-          admitted ||= replyCodes.has(result.error.code) && found?.error.code !== E.ERR_RESOURCE_NOT_FOUND;
-          break;
-        }
-        if (!Buffer.from(payloadHash).equals(found.value.payloadHash)) break;
-        const { state, result: value, queueEntryId } = found.value;
-        // The owner can still be starting it. Calling that a failure invites
-        // the operator to send the same message twice.
-        const running = state === "dispatching" || (state === "accepted" && !value && !queueEntryId);
-        if (long ? state === "completed" || value || endedUncertain(found.value) : !running) return found.value;
-        admitted = true;
-        // A running receipt is not a final answer. Follow it only when the
-        // reply was lost. Otherwise the owner has already stopped answering.
-        if (!result.error.retryable) break;
-        try {
-          await waitForReceipt(delay, undefined, { signal: active });
-        } catch (error) {
-          if (!active.aborted) throw error;
-          break;
-        }
-      }
-      // Wire retryability applies to recovery reads. A lost dispatch
-      // response without matching evidence is not permission to repeat it.
-      // A local deadline (including time spent staging) aborts the same
-      // RPC signal as explicit cancellation. Only the latter is cancelled.
-      const error = active.aborted ? { code: abortCode(), retryable: false } : result.error;
-      const { code } = error;
-      if (admitted || code === E.ERR_PEER_DISCONNECTED || code === E.ERR_PEER_OFFLINE || code === E.ERR_DEADLINE_EXCEEDED
-        || code === E.ERR_INTERNAL || code === E.ERR_STORAGE_IO || code === E.ERR_BACKEND_UNAVAILABLE) {
+      const { error } = result, { code } = error;
+      if (result.uncertain) {
         throw Object.assign(new Error("PWF3 command outcome unknown (" + code + "). Check the original receipt before retrying."), {
           code, requestId: request.requestId, uncertain: true, retryable: false,
         });
@@ -2389,7 +2521,7 @@ function wireWorkspaceQuery(query: Parameters<Backend["getNavigationQueryPage"]>
   return query;
 }
 
-const replyCodes: ReadonlySet<E> = new Set([E.ERR_INVALID_REQUEST, E.ERR_ITEM_TOO_LARGE, E.ERR_FRAME_TOO_LARGE]);
+
 
 // A window echoes the mode of its last-read row with every reply. The owner
 // stores an explicit mode on the thread, so a stale window could change it. An
@@ -2480,8 +2612,8 @@ function composerSettings(client: Client, request: Input<"startTurn">) {
   const { backend: _backend, threadId: _thread, queueEntryId: _queue, input: _input,
     acpRuntime, collaborationMode, messageOrigin: _origin, boundedStart: _bounded,
     factoryBuilderIsolation: _isolation, federationTarget: _target, delivery, ...settings } = pickFederatedStartTurnIngress(request, [], undefined);
-  // Computers steer with turn.steer. Never turn a steer into a queued turn.
-  if (delivery === "steer") unsupported();
+  // A join has its own admission rule. Callers must select it before projecting settings.
+  if (delivery === "steer") throw new CommandError(E.ERR_INVALID_REQUEST);
   const origin = request.messageOrigin;
   const mode = collaborationMode?.settings;
   const { developerInstructions, ...modeSettings } = mode ?? {};
@@ -2502,6 +2634,23 @@ function composerSettings(client: Client, request: Input<"startTurn">) {
       ...runtime, ...(configValues && { configValues: Object.entries(configValues).map(([key, value]) => ({ key, value })) }),
     } }),
   };
+}
+
+function startDelivery(client: Client, request: Input<"startTurn">,
+  contact?: ReturnType<typeof contactOrigin>): Extract<Delivery, { kind: "join" | "submit" }> {
+  if (request.delivery === "steer") {
+    const { mountCreatedThreads, ...settings } = composerSettings(client, { ...request, delivery: undefined });
+    if (contact || request.boundedStart || request.factoryBuilderIsolation || Object.values(settings).some(value => value !== undefined)) {
+      throw new CommandError(E.ERR_INVALID_REQUEST);
+    }
+    return { kind: "join", mountCreatedThreads };
+  }
+  return { kind: "submit", busy: request.boundedStart ? "reject" : "queue", settings: {
+    ...composerSettings(client, request),
+    ...(contact && { messagingOrigin: contact }),
+    ...(request.boundedStart && { boundedStart: request.boundedStart }),
+    ...(request.factoryBuilderIsolation && { factoryBuilderIsolation: request.factoryBuilderIsolation }),
+  } };
 }
 
 function steerRecovery(client: Client, request: Input<"steerTurn">) {
@@ -2773,11 +2922,10 @@ async function submitFiles(client: Client, submission: Input<"submitTurnRequest"
     const resources = await staged.upload(client.resources, client.peer, identity(request));
     try {
       client.fileSession?.();
-      const command: Dispatch = {
-        owner: client.peer, requestId: id, payloadHash: Buffer.from(payloadHash, "hex"),
-        createdAtMs: BigInt(createdAt), target: { ...identity(request), durableFiles: true },
-        tag: "turn.start", typedInput: { ...composerSettings(client, request), input: text, queuePolicy: "queue", resources, durableFiles },
-      };
+      const command = messageCommand({
+        owner: client.peer, requestId: id, createdAtMs: BigInt(createdAt), target: { ...identity(request), durableFiles: true },
+      }, { input: text, resources }, { kind: "submit", busy: "queue", settings: { ...composerSettings(client, request), durableFiles } });
+      command.payloadHash = Buffer.from(payloadHash, "hex");
       if (!saved) await client.digests.save(record, payloadHash, command);
       client.fileSession?.();
       return await client.command(command, deadline);
@@ -2835,13 +2983,9 @@ async function submitDurable(client: Client, submission: Durable) {
     ...identity(request), ...(callerScope === FACTORY_ADMISSION_CALLER_SCOPE && { factoryAdmission: true as const }),
   },
     ...(callerScope !== undefined && { callerScope }) };
-  const command: Dispatch = "expectedTurnId" in request
-    ? { ...key, tag: "turn.steer", typedInput: { input: item.text, expectedTurnId: request.expectedTurnId, fallback: "none" } }
-    : { ...key, tag: "turn.start", typedInput: {
-      ...composerSettings(client, request), input: item.text, queuePolicy: request.boundedStart ? "reject" : "queue",
-      ...(request.boundedStart && { boundedStart: request.boundedStart }),
-      ...(request.factoryBuilderIsolation && { factoryBuilderIsolation: request.factoryBuilderIsolation }),
-    } };
+  const command = "expectedTurnId" in request
+    ? messageCommand(key, { input: item.text }, { kind: "steer", expectedTurnId: request.expectedTurnId, fallback: "none" })
+    : messageCommand(key, { input: item.text }, startDelivery(client, request));
   try {
     const key = client.digests.key(command);
     const shared = command.tag === "turn.start" && callerScope === undefined;
@@ -2870,6 +3014,41 @@ async function readAccounting(client: Client, thread: ThreadKey, signal: AbortSi
 }
 
 const historyPrefix = "pwf3:turn:";
+const windowPrefix = "pwf3:window:";
+const pointPrefix = windowPrefix + "point:";
+
+function displayViewport(page: VerifiedWindow) {
+  const entries: AppServerThreadEntry[] = [];
+  const messages: AppServerThreadMessage[] = [];
+  const fragments: { id: string; turnId: string; bytes: number; trailingBytes: number; partial: boolean }[] = [];
+  const points: { id: string; turnId: string; cursor: string }[] = [];
+  let deferred = false;
+  for (const item of page.entries) {
+    const { id, turnId, rootTurnId, status, createdAt } = item;
+    const turn = { id: turnId, ...(rootTurnId && { rootTurnId }), ...(status && { status }) };
+    const times = createdAt === undefined ? {} : { createdAt };
+    if (item.type === "message") {
+      const { role, text, phase, bytes, trailingBytes } = item;
+      // Separate older slices in the renderer index. The live tail keeps
+      // the provider ID for event reconciliation. Its earlier slices have
+      // stable local keys and carry the original ID in the page descriptor.
+      const displayId = trailingBytes ? "pwf3:piece:" + item.key : id;
+      const origin = item.origin && item.origin !== "thinking" ? { kind: item.origin } : undefined;
+      const message = { id: displayId, role, text, ...times, ...(origin && { origin }) };
+      entries.push({ type: "message", ...message, turn, ...(phase && { phase }) });
+      messages.push(message);
+      if (item.attachments) deferred = true;
+      if (!trailingBytes && bytes) points.push({ id, turnId, cursor: pointPrefix + item.key });
+      if (item.partial || trailingBytes) fragments.push({ id, turnId, bytes, trailingBytes, partial: !!item.partial });
+    } else {
+      deferred = true;
+      const labels = { activity: "Activity", plan: "Plan", reasoning: "Reasoning", review: "Review", message: "Message" };
+      const summary = labels[item.kind] + (item.count > 1 ? " (" + item.count + ")" : "");
+      entries.push({ type: "activity", id, turn, ...times, summary, details: [] });
+    }
+  }
+  return { entries, messages, window: { membership: page.membership, deferred, fragments, points } };
+}
 const terminalTurnStatuses = new Set(["completed", "failed", "interrupted", "cancelled"]);
 const NATIVE_LATEST_CACHE_MAX_THREADS = 16;
 const NATIVE_LATEST_CACHE_MAX_BYTES = 64 * 1024 * 1024;
@@ -3003,7 +3182,10 @@ async function loadTranscript(client: Client, thread: ThreadKey, turnId: string,
     for (const [slot, ref] of resources) {
       let url = downloaded.get(ref.transferId);
       if (!url) {
-        const { bytes } = await client.transfers.transcriptMedia(thread, turnId, ref, signal);
+        const { bytes } = await client.transfers.transcriptMedia(thread, turnId, ref, signal).catch((error: unknown) => {
+          if (error instanceof Error && "code" in error && error.code === E.ERR_ITEM_TOO_LARGE) countHistory("tooLarge.media");
+          throw error;
+        });
         url = "data:" + ref.mediaType + ";base64," + Buffer.from(bytes).toString("base64");
         downloaded.set(ref.transferId, url);
       }
@@ -3321,10 +3503,9 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.startThread(request);
     const { directoryKey, ...settings } = pickFederatedStartThreadIngress(request);
-    const receipt = await client.command({
-      ...admission(client), tag: "thread.create", target: { owner: client.peer },
-      typedInput: { ...settings, ...(directoryKey !== undefined && { projectKey: directoryKey }) },
-    }, AbortSignal.timeout(600000));
+    const receipt = await client.command(threadCreation(admission(client), {
+      ...settings, ...(directoryKey !== undefined && { projectKey: directoryKey }),
+    }), AbortSignal.timeout(600000));
     if (receipt.tag !== "thread.create" || receipt.outcome !== "completed" || !receipt.result) {
       throw unconfirmedCreation("Thread creation was not confirmed.", receipt);
     }
@@ -3402,18 +3583,24 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async readThread(request: Input<"readThread">): ReturnType<Backend["readThread"]> {
     const selected = this.engines().available();
     if (selected) return selected.history(request);
-    if (request.before?.startsWith(historyPrefix)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+    if (request.before?.startsWith(historyPrefix) || request.before?.startsWith(windowPrefix)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
     return super.readThread(request);
   }
 
   protected override nativeHistory(client: Client) {
     return async (request: Input<"readThread">) => {
-      const anchored = request.before?.startsWith(historyPrefix);
+      const partial = request.before?.startsWith(windowPrefix);
+      const anchored = partial || request.before?.startsWith(historyPrefix);
+      const offered = partial || (!request.before && request.readReason === "thread-view" && request.display?.resource === "transcript"
+        && request.display.deferActivityDetails && !request.includeAccounting && !request.includeAllToolInvocations);
+      const bounded = offered && !!client.viewport?.();
+      if (partial && !bounded) throw new CommandError(E.ERR_CURSOR_EXPIRED);
       if (!client.desktopHistory) throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
       if (request.before !== undefined && !anchored) throw new CommandError(E.ERR_CURSOR_EXPIRED);
       if (request.limit !== undefined && (!Number.isInteger(request.limit) || request.limit < 1 || request.limit > 200)) {
         throw new CommandError(E.ERR_INVALID_REQUEST);
       }
+      countHistory(anchored ? "viewer.earlier" : "viewer.latest");
       const startedAt = performance.now();
       // One budget for the whole read, so rereads and routes cannot multiply
       // the retries sent to an owner that is already struggling.
@@ -3421,18 +3608,74 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       let current = client;
       for (let moves = 0; ; moves++) {
         try {
-          return await current.shareRead(request, commit => this.readNativeThread(current, request, startedAt, retries, commit));
+          return await current.shareRead(request, commit => bounded
+            ? this.readViewport(current, request, startedAt, retries, commit)
+            : this.readNativeThread(current, request, startedAt, retries, commit));
         } catch (error) {
+          if (error instanceof Error && "code" in error) {
+            if (error.code === E.ERR_DEADLINE_EXCEEDED) countHistory("viewer.deadline");
+            if (error.code === E.ERR_PEER_DISCONNECTED) countHistory("viewer.disconnect");
+          }
           // A successful old-session reply fails commit with CURSOR_EXPIRED.
           // An owner link or downstream path can change behind the same
           // gateway. Re-resolve the peer even if our first hop is intact.
           if (moves >= 2 || !(error instanceof Error && "code" in error && error.code === E.ERR_PEER_DISCONNECTED)) throw error;
           const next = this.native();
           if (!next?.desktopHistory || next.peer !== current.peer) throw error;
+          countHistory("viewer.reconnect");
           current = next;
         }
       }
     };
+  }
+
+  private async readViewport(client: Client, request: Input<"readThread">, startedAt: number,
+    retries: { used: number }, commit?: CommitRead): ThreadRead {
+    const thread = { backend: request.backend ?? "codex", threadId: request.threadId };
+    const binding = client.viewport?.();
+    if (!binding || !binding.current()) throw new CommandError(E.ERR_SCOPE_DENIED);
+    const point = request.before?.startsWith(pointPrefix);
+    const at = point ? binding.windows.focus(binding.identity, thread, "wide", request.before!.slice(pointPrefix.length)) : undefined;
+    const before = point ? undefined : request.before?.slice(windowPrefix.length);
+    if (request.before && !before && !at) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+    const pending = binding.windows.prepare(binding.identity, thread, "wide", before, binding.current, at);
+    if (!request.before) countHistory(pending.request.coverage ? "viewer.warm" : "viewer.cold");
+    const budget = 30000 - Math.floor(performance.now() - startedAt);
+    if (budget <= 0) throw new CommandError(E.ERR_DEADLINE_EXCEEDED);
+    const signal = AbortSignal.timeout(budget);
+    const reply = await requestHistoryWindow({
+      deadline: startedAt + 30000, retries, current: pending.current,
+      signal: client.sessionSignal ? AbortSignal.any([signal, client.sessionSignal]) : signal,
+      stopped: code => new CommandError(client.sessionSignal?.aborted ? E.ERR_PEER_DISCONNECTED
+        : signal.aborted ? E.ERR_DEADLINE_EXCEEDED : code),
+      async read(remaining, repeated) {
+        if (repeated) countHistory("viewer.retry");
+        return unwrap(await client.history.window(pending.request, remaining, signal));
+      },
+    });
+    const verified = await pending.verify(reply).catch(() => {
+      throw new CommandError(pending.current() ? E.ERR_PROTOCOL_VIOLATION : E.ERR_CURSOR_EXPIRED);
+    });
+    const page = verified.page;
+    const { entries, messages, window } = displayViewport(page);
+    const threadStatus = page.working === undefined ? undefined : page.working ? "active" as const : "idle" as const;
+    const response = await this.transformReadThreadResponse({
+      ...thread, fetchedAt: Date.now(), ...(threadStatus && { threadStatus }),
+      replay: {
+        entries, messages, ...(threadStatus && { threadStatus }),
+        lastUserMessage: messages.findLast(m => m.role === "user")?.text,
+        lastAssistantMessage: messages.findLast(m => m.role === "assistant")?.text,
+        pagination: { window, supportsPagination: true, hasPreviousPage: !!page.before,
+          ...(page.before && { previousCursor: windowPrefix + page.before }) },
+      },
+    });
+    if (signal.aborted) throw new CommandError(E.ERR_DEADLINE_EXCEEDED);
+    if (!pending.current()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+    // Only the authorized newest screen can join the live stream. An older
+    // fragment neither installs nor advances a turn-complete watermark.
+    commit?.(page.snapshot ? { snapshot: page.snapshot, turns: [] } : undefined, response, binding.current);
+    if (!verified.commit()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+    return response;
   }
 
   private async readNativeThread(client: Client, request: Input<"readThread">, startedAt: number, retries: { used: number }, commit?: CommitRead): ThreadRead {
@@ -3445,6 +3688,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const limit = request.limit ?? 20;
     const cacheKey = JSON.stringify([client.peer, backend, request.threadId]);
     const cache = !request.before && client.sessionSignal ? nativeLatestPages.get(client.sessionSignal) : undefined;
+    if (!request.before) countHistory(cache?.has(cacheKey) ? "viewer.warm" : "viewer.cold");
     const maxRetries = 3;
     let rawTurns: { turnId: string; items: HistorySegment[]; bytes: number }[] = [];
     let reusedTurns: DecodedNativeTurn[] | undefined;
@@ -3515,7 +3759,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
                   throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
                 }
               }
-              if (bytes > 32 * 1024 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+              if (bytes > 32 * 1024 * 1024) {
+                countHistory("tooLarge.viewer");
+                throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+              }
             }
             rawTurns.push({ turnId: turn.turnId, items, bytes: bytes - bytesBefore });
           }
@@ -3586,6 +3833,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
           if (delay >= remainingBudgetMs()) throw error;
           await waitForReceipt(delay);
         }
+        countHistory("viewer.retry");
       }
     }
     const turns: DecodedNativeTurn[] = reusedTurns ?? [];
@@ -3689,22 +3937,23 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const contact = messagingOrigin && { messagingOrigin };
     const signal = AbortSignal.timeout(expectedTurnId === undefined ? START_TURN_TIMEOUT_MS : 60000);
     const sender = this.localId?.();
-    const staged = await prepareDesktopTurnInput(request.input.map(item =>
-      sender && item.type === "text" ? { ...item, text: qualifyThreadUrlsInText(item.text, sender) } : item), this.roots(), signal);
     const threadTarget = identity(request);
     const target = {
       ...threadTarget,
       ...(expectedTurnId === undefined && messagingOrigin && client.threadsVersion >= 10 && { refusalReason: true as const }),
     };
     const base = { ...admission(client, requestId), target };
-    const command: Dispatch = expectedTurnId === undefined
-      ? { ...base, tag: "turn.start", typedInput: { ...composerSettings(client, replyTurn(request as Input<"startTurn">)), input: staged.input, queuePolicy: "queue", ...contact } }
-      : { ...base, tag: "turn.steer", typedInput: {
-        input: staged.input, expectedTurnId, ...steerRecovery(client, request as Input<"steerTurn">), ...contact,
+    const staged = await prepareDesktopTurnInput(request.input.map(item =>
+      sender && item.type === "text" ? { ...item, text: qualifyThreadUrlsInText(item.text, sender) } : item), this.roots(), signal);
+    const body = { input: staged.input };
+    const command = expectedTurnId === undefined
+      ? messageCommand(base, body, startDelivery(client, replyTurn(request as Input<"startTurn">), messagingOrigin))
+      : messageCommand(base, body, {
+        kind: "steer", expectedTurnId, ...steerRecovery(client, request as Input<"steerTurn">), ...contact,
         ...("delivery" in request && request.delivery && request.delivery !== "new_turn" && request.delivery !== "steer"
           && { delivery: request.delivery }),
         ...(request.mountCreatedThreads === false && { mountCreatedThreads: false }),
-      } };
+      });
     if (!staged.fingerprints.length) return client.command(command, signal);
     const upload = async () => {
       command.typedInput.resources = await staged.upload(client.resources, client.peer, threadTarget);
@@ -3735,7 +3984,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   protected override nativeTurns(client: Client, _legacy: TurnEngine): TurnEngine {
     return {
-      start: request => this.nativeStart(client, request),
+      start: request => this.nativeStart(client, structuredClone(request)),
       submit: async input => {
         const request = structuredClone(input);
         const layout = client.fileSession && durableFileLayout(request);
@@ -3816,11 +4065,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (contact && result.outcome === "failed") {
       throw new Error("The machine that owns this thread refused the message. Check the thread's access there, then send the message again.");
     }
-    const turnId = result.tag === "turn.start" && result.result && "turnId" in result.result
-      ? result.result.turnId : undefined;
-    if (result.tag !== "turn.start" || result.outcome === "failed" || result.outcome === "cancelled"
-      || (!turnId && !(result.state === "accepted" && result.queueEntryId))) throw new Error("Turn submission was not confirmed.");
-    if (contact && !turnId && result.state === "accepted" && result.queueEntryId && result.target.refusalReason) {
+    if (result.tag !== "turn.start") throw new Error("Turn submission was not confirmed.");
+    const decision = messageDecision(result);
+    const turnId = "turnId" in decision ? decision.turnId : undefined;
+    if (!turnId && decision.kind !== "queued") throw new Error("Turn submission was not confirmed.");
+    if (contact && decision.kind === "queued" && result.target.refusalReason) {
       client.watchContactQueue(result);
     }
     return { backend: request.backend, threadId: request.threadId, turnId: turnId ?? "",
@@ -3830,6 +4079,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async steerTurn(request: Input<"steerTurn"> & { messageOrigin?: AppServerThreadMessageOrigin }): ReturnType<Backend["steerTurn"]> {
     const client = this.native();
     if (!client) return super.steerTurn(request);
+    request = structuredClone(request);
     const result = await this.submitInput(client, request, request.requestId, request.expectedTurnId).catch((error: unknown) => {
       throw request.messageOrigin?.kind === "messaging" ? contactRefusal(error, false) : error;
     });
@@ -5048,6 +5298,19 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async mergeThreadPullRequestV1(request: Input<"mergeThreadPullRequestV1">) {
     const client = this.native();
     if (!client) return super.mergeThreadPullRequestV1(request);
+    if (client.gitVersion() >= PWF3_GIT_WORKSPACE_VERSION && !request.bypassChecks) {
+      const git = gitOperations(client, code => new CommandError(code));
+      const offer = await git.preflight({ gitThread: identity(request), url: request.url });
+      if (!offer.proposal.methods.includes(request.method)) {
+        return { ok: false as const, message: "Pull request is not ready for the selected merge method." };
+      }
+      const receipt = await git.dispatch(git.prepare(offer, request.method, request.rememberMethod));
+      if (receipt.state !== "completed" || receipt.outcome !== "completed" || !receipt.result) {
+        throw Object.assign(new Error("Merge not confirmed. Check the original receipt."), { requestId: receipt.requestId });
+      }
+      return receipt.result;
+    }
+    // Compatibility for Git v1 and the explicit desktop-only admin action.
     if ((request.method !== "squash" || request.bypassChecks === true) && client.threadsVersion < 11) {
       return {
         ok: false as const,
@@ -5273,7 +5536,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const client = this.native();
     if (!client) return super.refreshThreadGitWorkingState(request);
     const result = await client.read({ tag: "git.workingState", selector: { thread: identity(request), refreshTrigger: request.trigger } });
-    if (result.scheduled === undefined) unsupported();
+    if (!("scheduled" in result) || result.scheduled === undefined) unsupported();
     return { scheduled: result.scheduled };
   }
 
@@ -5296,7 +5559,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const result = await client.read({ tag: "git.diff", selector: {
       dirId: worktreePath, base: path, head: commitSha, unpublished: omitUndefinedFields({ thread: { backend, threadId }, maxBytes }),
     } });
-    return result.worktreeDiff ?? unsupported();
+    return "worktreeDiff" in result ? result.worktreeDiff ?? unsupported() : unsupported();
   }
 
   override async handoffThreadWorkspace(request: Input<"handoffThreadWorkspace">) {

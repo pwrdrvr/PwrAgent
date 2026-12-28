@@ -43,7 +43,7 @@ describe("shipping phone graph (separate from full graph contract client)", () =
         { repository: "repo", pr: 1 }, { expectedHead: "head", expectedBase: "base", strategy: "squash" }),
       ui: "to-do action is a separate operation", route: "unsupported" },
       { name: "PTY", method: "command.dispatch", input: command("pty.open", { owner }, { columns: 80, rows: 24 }),
-        ui: "no terminal screen", route: "unsupported" },
+        ui: "explicit terminal access required", route: "scope 7 cannot open" },
       { name: "generic TCP", method: "command.dispatch", input: command("tcp.open", { serviceId: "service" },
         { lease: "lease", streamId: 1, port: 8080, expiresAtMs: 1000n }),
       ui: "no arbitrary TCP UI", route: "unsupported" },
@@ -88,7 +88,7 @@ describe("shipping phone graph (separate from full graph contract client)", () =
     expect(unverified.wire.bytes.up).toBe(before);
   });
 
-  it.each([12, 14])("recovers a withheld delegated reply with CONNECT 16 to owner %i and ignores the old answer", async ownerVersion => {
+  it.each([12, 14])("recovers a withheld delegated reply with CONNECT 17 to owner %i and ignores the old answer", async ownerVersion => {
     // Only this named dashboard debounce example uses fake timers. Generated
     // ordering cases do not advance time with frozen production deadlines.
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -97,7 +97,7 @@ describe("shipping phone graph (separate from full graph contract client)", () =
     const [owner, unrelated] = g.owners;
     const active = g.phone;
     const versions = (phone: typeof active) => {
-      expect(phone.session.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(16);
+      expect(phone.session.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(17);
       expect(g.links[0]!.client.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(ownerVersion);
       expect(g.links[0]!.server.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(ownerVersion);
       expect(phone.pin.scopes).toBe(7n);

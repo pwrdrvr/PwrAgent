@@ -38,6 +38,12 @@ const phoneConsumers = new Map<string, "direct" | "direct and delegated">([
   ["connect.inbox/decide", "direct and delegated"],
 ]);
 
+// ConnectOperations validates the selector, admission and paired principal
+// before forwarding these to the shared owner services. A tag identifies
+// the consumer. Only the supported request shapes may reach it.
+const serviceQueries = new Set(["git.workingState", "git.diff", "git.preflight", "pty.list", "pty.state", "pty.snapshot"]);
+const serviceCommands = new Set(["git.merge", "operator.respond", "pty.open", "pty.reattach", "pty.detach", "pty.close"]);
+
 // Classify the consumer boundary, not the permissions or services installed on
 // a particular machine. Desktop platform handler tests partition the domain
 // ports (including Outpost-only ports) and tier2-dispatch exercises each tag.
@@ -53,9 +59,12 @@ function consumers({ method, variant, phoneRoute, requiresConnectIngress }: Oper
   const direct = phone !== undefined;
   if (!native && !direct) throw Error("no consumer for " + key);
   if (direct !== !!requiresConnectIngress) throw Error("wrong phone ingress");
-  const delegated = command ? variant === "turn.start" || isConnectAction(variant)
+  const delegated = command ? variant === "turn.start" || isConnectAction(variant) || serviceCommands.has(String(variant))
+    : method === "domain.read" ? serviceQueries.has(String(variant))
+    : method === "events.subscribe" ? variant === "git" || variant === "terminal"
     : method === "collection.read" ? variant === Id.PROJECT_DIRS || variant === Id.THREAD_LIST || variant === Id.THREAD_TODOS
-    : phone === "direct and delegated" || method === "thread.history";
+    : ["resource.prepare", "resource.open", "resource.status", "resource.commit", "resource.abort"].includes(method)
+      || method === "relay.pty" || phone === "direct and delegated" || method === "thread.history" || method === "thread.window";
   if (delegated !== !!phoneRoute) throw Error("wrong delegated RPC consumer for " + method + "/" + variant);
   return {
     localOwner: direct ? "verified Connect ingress" : "native owner or transport service",
@@ -71,6 +80,13 @@ it("requires a consumer decision for every registered variant", () => {
   expect(ingress.map(op => op.method + "/" + op.variant).sort()).toEqual([...phoneConsumers.keys()].sort());
   for (const op of pwf3Operations) consumers(op);
   expect(() => consumers({ ...pwf3Operations[0]!, method: "future.read" })).toThrow("no consumer");
+});
+
+it("detects both a lost viewer command and an accidental new phone route", () => {
+  const known = getPwf3Operation("command.receipt", "git.merge")!;
+  const desktop = getPwf3Operation("command.receipt", "git.squashMerge")!;
+  expect(() => consumers({ ...known, phoneRoute: undefined })).toThrow("wrong delegated RPC consumer");
+  expect(() => consumers({ ...desktop, phoneRoute: known.phoneRoute })).toThrow("wrong delegated RPC consumer");
 });
 
 it.each([
@@ -132,9 +148,9 @@ it("translates direct and delegated replies and recovers each terminal result th
           acceptedAtMs: 17n, updatedAtMs: 38n, expiresAtMs: 9999n });
         expect(receipt.result).toEqual(steer ? { turnId: "turn-47" } : undefined);
         expect(receipt.queueEntryId).toBeUndefined();
-        expect(await lookupTurn(identity)(phone.viewer, via)).toEqual(receipt);
+        expect(await lookupTurn(identity, send.payloadHash)(phone.viewer, via)).toEqual(receipt);
       }
-      await expect(lookupTurn({ target, owner, requestId: requestId(97) })(phone.viewer, via)).rejects.toBeInstanceOf(ReadError);
+      await expect(lookupTurn({ target, owner, requestId: requestId(97) }, new Uint8Array(32))(phone.viewer, via)).rejects.toBeInstanceOf(ReadError);
     }
     expect(delivered).toHaveLength(6);
   } finally {
@@ -179,4 +195,60 @@ it("preserves every phone launch setting including explicit false and the enviro
   } });
   expect(connectCallVersion("command.dispatch", launch)).toBe(10);
   expect(connectCallVersion("command.dispatch", await createThreadDispatch("owner", "req", 456, "codex"))).toBe(7);
+});
+
+it.each([false, true])("follows a join by digest after a new selection, lost answer and replacement, routed %s", async routed => {
+  const graph = await topology();
+  const { gateway, owners: [first, other], reads } = graph;
+  const owner = routed ? first! : gateway;
+  const remote = routed ? owner.id : undefined;
+  const connect = async (peer: typeof gateway) => {
+    gateway.grants.set(peer.id, 7);
+    peer.grants.set(gateway.id, 7);
+    const connection = await link(gateway, peer, 12);
+    graph.refresh();
+    return connection;
+  };
+  let original = await connect(first!);
+  const sibling = await connect(other!);
+  let phone = await connectPhone(gateway, reads, 15n);
+  const old = phone;
+  const requestId = "10000000-0000-4000-8000-000000000001";
+  const target = { threadId: thread.id, backend: thread.backend };
+  const identity = { owner: owner.id, target, requestId };
+  const decision = vi.spyOn(owner.owner.replies!, "submit");
+  try {
+    const send = await prepareTurn({ ...identity, created: Date.now(), text: "original", steer: true });
+    // Drop only the final response to the viewer. The owner has run.
+    await expect(send({ async read(method, params, via) {
+      const reply = await old.viewer.read(method, params, via);
+      expect(reply.get(4)).toBe("dispatched");
+      throw new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
+    } }, remote)).rejects.toMatchObject({ code: WireErrorCode.ERR_PEER_DISCONNECTED });
+    expect(decision).toHaveBeenCalledOnce();
+    expect(decision.mock.calls[0]![1].request.delivery).toBe("steer");
+    const hash = send.payloadHash.slice();
+    // No receipt at an unrelated owner with the same conversation ID.
+    await expect(lookupTurn({ ...identity, owner: other!.id }, hash)(phone.viewer, other!.id))
+      .rejects.toMatchObject({ code: WireErrorCode.ERR_RESOURCE_NOT_FOUND });
+    if (routed) {
+      original.close();
+      original = await connect(first!);
+      expect(phone.session.signal.aborted).toBe(false);
+    } else {
+      phone.close();
+      phone = await connectPhone(gateway, reads, 15n, old.user);
+    }
+    const check = lookupTurn(identity, hash);
+    hash.fill(0);
+    const proof = await check(phone.viewer, remote);
+    expect(proof).toMatchObject({ ...identity, payloadHash: send.payloadHash, result: { turnId: "turn" } });
+    expect(decision).toHaveBeenCalledOnce();
+    expect(other!.submitted).toEqual([]);
+    expect(owner.submitted).toEqual(["original"]);
+  } finally {
+    phone.close();
+    original.close();
+    sibling.close();
+  }
 });

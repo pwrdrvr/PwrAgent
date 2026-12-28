@@ -1,4 +1,5 @@
 import type { InboxChoice } from "../../packages/shared/src/action-inbox";
+import type { DecisionAttempt } from "../../packages/federation/src/pwf3-client/operator";
 import type { InboxReply, VoiceAsk, VoiceThread } from "../../packages/shared/src/contracts/pwf3-registry";
 import type { Computer } from "./dashboard";
 import { section } from "./inbox";
@@ -99,7 +100,7 @@ export class VoiceScreen {
   private place?: { host: Computer; owner?: string; thread: { backend: string; threadId: string } };
   private redialed = -Infinity;
   /** `sent` is the person's own tap. After it, nothing that the voice says about this request counts. */
-  private request?: { ask: number; element: HTMLElement; busy: boolean; sent?: { id: string; choice: string } };
+  private request?: { ask: number; element: HTMLElement; busy: boolean; sent?: DecisionAttempt & { choice: string } };
   private drawn: { threads?: unknown; words?: unknown; state?: string } = {};
   private readonly threads = el("section", "", "voice-threads");
   private readonly words = el("section", "", "voice-words");
@@ -354,28 +355,32 @@ export class VoiceScreen {
       press(choice.label, () => void this.decide(ask, shown, detail, choice), choice.role === "primary" ? "primary" : "")));
   }
 
-  private async decide(ask: VoiceAsk, shown: NonNullable<VoiceScreen["request"]>, { digest, item }: InboxReply<"item">, choice: InboxChoice) {
+  private async decide(ask: VoiceAsk, shown: NonNullable<VoiceScreen["request"]>, { digest, item }: Pick<InboxReply<"item">, "digest" | "item">, choice: InboxChoice) {
     const { call } = this;
     if (shown.busy || !call || !this.view?.ask || (!shown.sent && settled(this.view.ask))) return;
     shown.busy = true;
-    // The same tap again repeats the same answer, in case the first one arrived.
-    if (shown.sent?.choice !== choice.id) shown.sent = { id: crypto.randomUUID(), choice: choice.id };
+    if (shown.sent?.checking && shown.sent.choice !== choice.id) { shown.busy = false; return; }
+    if (shown.sent?.choice !== choice.id) shown.sent = { id: crypto.randomUUID(), at: Date.now(), choice: choice.id };
     const status = shown.element.querySelector<HTMLElement>(".voice-ask-state")!;
     const buttons = [...shown.element.querySelectorAll<HTMLButtonElement>(".voice-ask-choices button")];
     for (const button of buttons) button.setAttribute("aria-disabled", "true");
-    status.textContent = "Sending your answer…";
+    status.textContent = shown.sent.checking ? "Checking answer…" : "Sending your answer…";
     // The tap is the answer now. Nothing that is said after it counts.
-    call.dismiss(ask.ask);
+    if (!shown.sent.checking) call.dismiss(ask.ask);
     let text: string;
     try {
-      await call.request(ask.owner, { tag: "decide", requestId: shown.sent.id, key: ask.key, digest, choice: choice.id });
+      await call.request(ask.owner, { tag: "decide", attempt: shown.sent, item, answer: { key: ask.key, digest, choice: choice.id } });
       text = choice.label + ". " + ask.computer + " has your answer.";
       shown.element.querySelector(".voice-ask-choices")!.replaceChildren();
     } catch (error) {
       const refused = error instanceof VoiceRefused, host = this.host!;
       text = refused ? error.message : "Couldn’t send your answer to " + ask.computer + ". Check it in the inbox.";
       // The same answer would be refused again. The inbox has what is true now.
-      if (refused) shown.element.querySelector(".voice-ask-choices")!.replaceChildren(press("Open it", () => { this.hide(); this.port.openTodo(host, ask, item); }, "primary"));
+      if (shown.sent.checking) {
+        text = ask.computer + " didn’t confirm your answer.";
+        shown.element.querySelector(".voice-ask-choices")!.replaceChildren(press("Check answer",
+          () => void this.decide(ask, shown, { digest, item }, choice), "primary"));
+      } else if (refused || shown.sent.checking === false) shown.element.querySelector(".voice-ask-choices")!.replaceChildren(press("Open it", () => { this.hide(); this.port.openTodo(host, ask, item); }, "primary"));
       for (const button of buttons) button.removeAttribute("aria-disabled");
       shown.busy = false;
     }

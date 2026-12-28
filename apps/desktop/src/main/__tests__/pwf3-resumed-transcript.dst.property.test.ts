@@ -8,6 +8,7 @@ import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { expect, it, vi } from "vitest";
 import { DesktopRemoteBackend, type DesktopNativeClient } from "../federation/pwf3-desktop-engine";
+import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 import { network } from "./helpers/pwf3-desktop-network";
 import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount, SimulatedEnvelopeQueue } from "./helpers/dst-kit";
@@ -128,6 +129,7 @@ it("bounds owner work by the running turn across fresh backends", async () => {
     cost();
     await read();
     const cold = cost();
+    resetPwf3Telemetry();
     for (let i = 1; i <= updates; i++) {
       clock.advance(800);
       entries[settled] = progress(i);
@@ -135,6 +137,13 @@ it("bounds owner work by the running turn across fresh backends", async () => {
       await read();
     }
     const warm = cost();
+    // The settled prefix contains messages and media. Only a tool changes,
+    // so replaying even one message body on refresh violates the cut.
+    const work = snapshotPwf3Telemetry().history;
+    expect(work["viewer.warm"]).toBe(updates);
+    expect(work["head.textBytes"] ?? 0).toBe(0);
+    expect(work["head.entryBytes"]).toBeGreaterThan(0);
+    expect(work["gap.pages"] ?? 0).toBe(0);
     graph.first.disconnect();
     await graph.reconnect();
     await read();
@@ -293,6 +302,13 @@ it.each([
 ])("keeps the newer of two overlapping reads across $deltas deltas", async ({ version, deltas, order }) => {
   const graph = await network(false, false, undefined, undefined, version);
   await replay(graph, fc.schedulerFor([...order, ...Array.from({ length: 64 }, (_, i) => order.length + i + 1)]), Array<Operation>(deltas).fill("delta"), 1);
+});
+
+// The first capture joins an already running turn. A duplicate start between
+// two deltas must not restart the item at byte zero.
+it.each([undefined, 15])("keeps the captured turn's prefix through a late start (version %s)", async version => {
+  const graph = await network(false, false, undefined, undefined, version);
+  await replay(graph, fc.schedulerFor(Array.from({ length: 40 }, (_, i) => i + 1)), ["delta", "duplicate", "delta"], 1);
 });
 
 it.each([undefined, 15])("converges across scheduled owner writes and late history replies (version %s)", async version => {
@@ -465,8 +481,10 @@ it.each(["none", "before", "after"].flatMap(retire =>
     return release.promise;
   });
   Object.assign(graph.owner.reads, { has: () => true, get: capture });
+  resetPwf3Telemetry();
   const readers = Promise.allSettled([graph.backend.readThread(thread), graph.openBackend().readThread(thread)]);
   await started.promise;
+  expect(snapshotPwf3Telemetry().history).toMatchObject({ "viewer.latest": 2, "viewer.joined": 1 });
   if (retire === "before") graph.viewer.engine.retireReads("owner");
   replacement.select();
   graph.viewer.engine.refreshNative();
@@ -504,8 +522,12 @@ it("bounds repeated downstream disconnects by the original read budget", async (
       clock.advance(8000);
       throw Object.assign(new Error("disconnected"), { code: E.ERR_PEER_DISCONNECTED });
     });
+    resetPwf3Telemetry();
     await expect(reader(graph, graph.client).readThread(thread)).rejects.toMatchObject({ code: E.ERR_PEER_DISCONNECTED });
     expect(read.mock.calls.map(([, budget]) => budget)).toEqual([30000, 22000, 14000]);
+    expect(snapshotPwf3Telemetry().history).toMatchObject({
+      "viewer.latest": 1, "viewer.disconnect": 3, "viewer.reconnect": 2,
+    });
   } finally {
     monotonic.mockRestore();
     clock.restore();

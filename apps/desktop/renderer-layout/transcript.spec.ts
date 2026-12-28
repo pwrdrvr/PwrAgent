@@ -2,6 +2,7 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 import fc from "fast-check";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { TranscriptUpdate } from "./transcript-fixture";
+import { runAxeAudit } from "./axe-audit";
 
 const BUNDLED_TRANSCRIPT_FONTS = [
   '400 13px "Geist Sans"',
@@ -2189,4 +2190,33 @@ test("an unavailable rewind is a ghost at rest and answers the pointer without t
   const copyHovered = await look(copy);
   expect(rewindHovered.border, "not Copy's accent").not.toBe(copyHovered.border);
   expect(rewindHovered.color, "not Copy's accent").not.toBe(copyHovered.color);
+});
+
+test("fills a bounded history gap only on demand and keeps both actions reachable", async ({ page }) => {
+  await open(page);
+  const earlier = page.getByRole("button", { name: "Load earlier" });
+  for (const [width, theme] of [[650, "dark"], [1440, "light"]] as const) {
+    await page.setViewportSize({ width, height: 720 });
+    await page.evaluate(async theme => {
+      window.transcriptLayout.renderEntries([
+        { type: "message", role: "assistant", text: "Answer", id: "one" },
+      ], { gap: true, theme });
+      document.querySelector<HTMLElement>(".transcript-panel")!.style.width = theme === "dark" ? "296px" : "750px";
+      await document.fonts.ready;
+      await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    }, theme);
+    expect(await page.evaluate(() => window.transcriptLayout.reads())).toEqual([]);
+    await page.getByRole("list").focus();
+    await page.keyboard.press("Tab");
+    await expect(earlier).toBeFocused();
+    const { hits, overflow, focus } = await page.evaluate(() => window.transcriptLayout.controls());
+    expect(hits.checked).toBe(2);
+    expect(overflow.checkedControls).toBeGreaterThan(0);
+    expect([...hits.violations, ...overflow.violations, ...focus]).toEqual([]);
+    const audit = await runAxeAudit(page, ".transcript-list__gaps");
+    expect(audit.violations.map(rule => rule.id)).toEqual([]);
+  }
+  await page.keyboard.press("Enter");
+  await page.getByRole("button", { name: "Load details" }).click();
+  expect(await page.evaluate(() => window.transcriptLayout.reads())).toEqual(["older", "details"]);
 });

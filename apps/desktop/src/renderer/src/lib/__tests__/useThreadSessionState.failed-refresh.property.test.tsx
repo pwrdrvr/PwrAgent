@@ -90,6 +90,7 @@ for (const trigger of triggers) {
       expect(real.readThread).toHaveBeenCalledTimes(2);
       expect(real.result.current.error).toBe(LOGGED_OUT);
       expect(real.result.current.loading).toBe(false);
+      expect(real.result.current.readFailure?.message).toBe(LOGGED_OUT);
       expect(real.result.current.messages.map((entry) => entry.id)).toEqual(["retained-message"]);
       real.rerenderSummary();
       await act(async () => {});

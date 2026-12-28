@@ -41,7 +41,9 @@ class World {
     const reach: PhoneReach = {
       local: () => "gateway", computers: () => [{ label: "Studio" }, { owner: mini, label: "Mini" }],
       access: () => this.access, shares: async () => true, todo: async () => {},
-      inbox: (async (owner: string | undefined, call: { tag: string; key: string; digest: Uint8Array; choice: string; requestId: string }) => {
+      inbox: (async (owner: string | undefined, request: Parameters<PhoneReach["inbox"]>[1]) => {
+        if (request.tag === "list") throw new Error("Unexpected listing");
+        const call = request.tag === "item" ? request : { tag: request.tag, ...request.answer, requestId: request.attempt.id };
         if (call.tag === "decide" && this.ended) this.afterEnd++;
         await hop();
         const item = this.items.get(owner)!.find(({ key }) => key === call.key)!;
