@@ -637,3 +637,174 @@ it("handles live streaming deltas and concurrent user messages over the full PWF
   expect(providerSpy).toHaveBeenCalledTimes(1);
   providerSpy.mockRestore();
 });
+
+// Rule: streamed text that arrives after the owner answered never turns a
+// completed read into an error. The viewer rereads once, then takes the page,
+// because a busy turn can always publish before the next commit. A finished
+// item reinstalls the stream's own page, so the viewer rereads until it is as
+// new, within a bound.
+type LateUpdate = "delta" | "item" | "none";
+type Reread = "refused" | "withdrawn";
+async function readDuringUpdates(routed: boolean, updates: LateUpdate[], reread?: Reread) {
+  const { owner, client, backend, methods, viewer } = await network(routed);
+  const emit = (notification: AgentEvent["notification"]) => {
+    for (const listener of owner.listeners) void listener({ backend: "codex", notification });
+  };
+  const stream = ownerCapabilities(owner.desktop.registry).transcripts.stream;
+  Object.assign(owner.desktop.registry, { getActiveTurnForThread: () => ({ turnId: "active" }) });
+  const installed = vi.fn();
+  const received = vi.fn();
+  const sub = client.subscribeThread(thread, received, vi.fn(), installed);
+  await sub.resume();
+  await vi.waitFor(() => expect(installed).toHaveBeenCalledTimes(1));
+  emit({ method: "turn/started", params: { threadId: "t", turn: { id: "active" } } } as never);
+  let attempt = 0;
+  // Origin hydration runs after the reply and before the viewer commits it.
+  const seam = backend as unknown as { transformReadThreadResponse(value: AppServerReadThreadResponse): Promise<AppServerReadThreadResponse> };
+  vi.spyOn(seam, "transformReadThreadResponse").mockImplementation(async value => {
+    const update = updates[attempt++] ?? updates.at(-1)!;
+    if (update === "none") return value;
+    const batches = received.mock.calls.length;
+    const installs = installed.mock.calls.length;
+    if (update === "item") {
+      owner.entries.push(makeMessage("tool-" + attempt, "active", "output"));
+      emit({ method: "item/completed", params: { threadId: "t", turnId: "active", item: { id: "tool-" + attempt, type: "commandExecution" } } } as never);
+    }
+    emit({ method: "item/agentMessage/delta", params: { threadId: "t", turnId: "active", itemId: "m1", delta: "more " } } as never);
+    stream.flush();
+    // A finished item resets the stream, which then installs a new page.
+    await vi.waitFor(() => update === "item"
+      ? expect(installed.mock.calls.length).toBeGreaterThan(installs)
+      : expect(received.mock.calls.length + installed.mock.calls.length).toBeGreaterThan(batches + installs));
+    if (reread) {
+      const read = owner.desktop.registry.readThread.bind(owner.desktop.registry);
+      vi.spyOn(owner.desktop.registry, "readThread").mockImplementation(async request => {
+        const page = await read(request);
+        if (reread === "withdrawn") {
+          viewer.routes.delete("owner");
+          viewer.engine.refreshNative();
+        } else {
+          // Every later capture sees another finished item, so the owner never
+          // gets a stable page and answers each one with a conflict.
+          emit({ method: "item/completed", params: { threadId: "t", turnId: "active", item: { id: "busy", type: "commandExecution" } } } as never);
+        }
+        return page;
+      });
+    }
+    return value;
+  });
+  methods.length = 0;
+  try {
+    return { result: await backend.readThread({ ...thread, limit: 20 }), attempts: () => attempt };
+  } finally {
+    sub.suspend();
+  }
+}
+
+it.each([[false, ["delta"]], [true, ["delta"]], [false, ["item", "none"]], [true, ["item", "none"]]] as const)(
+  "returns a completed read while the running turn publishes (gateway %s, %j)", async (routed, updates) => {
+    const { result, attempts } = await readDuringUpdates(routed, [...updates]);
+    // The owner joins text it already streamed onto the page it rereads.
+    expect(result.replay.entries.map(entry => entry.id)).toEqual(updates[0] === "item" ? ["msg", "tool-1", "m1"] : ["msg", "m1"]);
+    expect(attempts()).toBe(2);
+  });
+
+it("never returns a page older than one the stream already installed", async () => {
+  await expect(readDuringUpdates(false, ["item"])).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+});
+
+it("returns the completed page when the owner refuses the reread", async () => {
+  const { result, attempts } = await readDuringUpdates(false, ["delta"], "refused");
+  expect(result.replay.entries[0]!.id).toBe("msg");
+  expect(attempts()).toBe(1);
+});
+
+it("never returns the completed page once the owner's route is withdrawn during the reread", async () => {
+  await expect(readDuringUpdates(true, ["delta"], "withdrawn")).rejects.toThrow();
+});
+
+it("never returns a page older than one another window already took", async () => {
+  const { owner, client, backend, openBackend } = await network(false);
+  const emit = (method: string, params: object) => {
+    const event = { backend: "codex", notification: { method, params: { threadId: "t", turnId: "active", ...params } } } as AgentEvent;
+    for (const listener of owner.listeners) void listener(event);
+  };
+  Object.assign(owner.desktop.registry, { getActiveTurnForThread: () => ({ turnId: "active" }) });
+  const installed = vi.fn();
+  const received = vi.fn();
+  const sub = client.subscribeThread(thread, received, vi.fn(), installed);
+  await sub.resume();
+  await vi.waitFor(() => expect(installed).toHaveBeenCalledTimes(1));
+  let attempt = 0;
+  let other: AppServerReadThreadResponse | undefined;
+  const seam = backend as unknown as { transformReadThreadResponse(value: AppServerReadThreadResponse): Promise<AppServerReadThreadResponse> };
+  vi.spyOn(seam, "transformReadThreadResponse").mockImplementation(async value => {
+    attempt++;
+    if (attempt === 1) {
+      emit("item/completed", { item: { id: "tool", type: "commandExecution" } });
+      await vi.waitFor(() => expect(installed).toHaveBeenCalledTimes(2));
+    } else if (attempt === 2) {
+      // This reread has no text yet. The other window takes a page that does.
+      expect(value.replay.entries.map(entry => entry.id)).toEqual(["msg"]);
+      emit("item/agentMessage/delta", { itemId: "m1", delta: "more" });
+      ownerCapabilities(owner.desktop.registry).transcripts.stream.flush();
+      await vi.waitFor(() => expect(received).toHaveBeenCalled());
+      other = await openBackend().readThread({ ...thread, limit: 10 });
+    }
+    return value;
+  });
+  try {
+    const result = await backend.readThread({ ...thread, limit: 20 });
+    expect(other?.replay.entries.map(entry => entry.id)).toEqual(["msg", "m1"]);
+    expect(result.replay.entries.map(entry => entry.id)).toEqual(["msg", "m1"]);
+    expect(attempt).toBe(3);
+  } finally {
+    sub.suspend();
+  }
+});
+
+it("model: a read completes unless every bounded reread is overtaken by an installed page", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.array(fc.constantFrom<LateUpdate>("delta", "item", "none"), { minLength: 4, maxLength: 4 }), async updates => {
+      // The first page needs a quiet commit. Rereads only need no reinstall.
+      const expected = updates.findIndex((update, i) => update === "none" || (i > 0 && update === "delta"));
+      const outcome = await readDuringUpdates(false, updates).then(({ result, attempts }) => {
+        const tools = updates.slice(0, expected).flatMap((update, i) => update === "item" ? ["tool-" + (i + 1)] : []);
+        expect(result.replay.entries.map(entry => entry.id)).toEqual(["msg", ...tools, ...(expected ? ["m1"] : [])]);
+        return attempts() - 1;
+      }, (error: { code?: number }) => {
+        expect(error.code).toBe(E.ERR_CURSOR_EXPIRED);
+        return -1;
+      });
+      expect(outcome).toBe(expected);
+    }), { numRuns: 3, examples: [[["item", "item", "item", "item"]], [["item", "delta", "none", "none"]]] });
+});
+
+// Rule: a busy owner is asked again while the read has time, and only then.
+it("counterexample: a transient busy refusal does not fail the read", async () => {
+  const stack = createInMemoryStack({
+    entries: () => [makeMessage("m1", "t1", "hello")],
+    cursor: () => ({ epoch: 1n, seq: 1n }),
+    activeTurnId: () => undefined,
+    interceptHistoryRead: (index, _request, next) => index < 2 ? Promise.resolve(failure(E.ERR_OVERLOADED_BUSY)) : next(),
+  });
+  const result = await stack.backend.readThread({ ...thread, limit: 10 });
+  expect(result.replay.entries.map(entry => entry.id)).toEqual(["m1"]);
+  expect(stack.historyReadCalls).toBe(3);
+});
+
+it("reports a busy owner after a bounded number of spaced attempts", async () => {
+  const at: number[] = [];
+  const stack = createInMemoryStack({
+    entries: () => [],
+    cursor: () => ({ epoch: 1n, seq: 1n }),
+    activeTurnId: () => undefined,
+    interceptHistoryRead: async () => {
+      at.push(performance.now());
+      return failure(E.ERR_OVERLOADED_BUSY);
+    },
+  });
+  await expect(stack.backend.readThread({ ...thread, limit: 10 })).rejects.toMatchObject({ code: E.ERR_OVERLOADED_BUSY });
+  expect(at).toHaveLength(4);
+  for (let i = 1; i < at.length; i++) expect(at[i]! - at[i - 1]!).toBeGreaterThanOrEqual(240 * 2 ** (i - 1));
+});
