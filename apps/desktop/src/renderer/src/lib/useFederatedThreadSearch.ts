@@ -71,6 +71,9 @@ export function useFederatedThreadSearch(params: {
       return retained.length === current.length ? current : retained;
     });
     setLoading(true);
+    // Progress replaces `results` before this query settles. Left in place, the
+    // last settled query would claim those rows if the operator typed it again.
+    setSettledQuery("");
     setNotes([]);
     setCompletedPeerCount(0);
     setTotalPeerCount(0);

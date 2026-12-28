@@ -3,7 +3,8 @@ import { describe, expect, it } from "vitest";
 import { cssRuleBody } from "./css-rule-body";
 
 /**
- * Pins the `#` picker's Agent, Thread, and PR badges to the row's right edge.
+ * Pins the `#` picker's Agent and PR badges, and a thread's age, to the row's
+ * right edge.
  *
  * The badge follows the title label inside one flex row, and the label is
  * `flex: 0 1 auto` so it can shrink to an ellipsis. That made the badge's
@@ -25,9 +26,17 @@ describe("hash reference badge contract", () => {
       ".composer__autocomplete--hash-references :is(.composer__autocomplete-source, .chip--agent)",
     );
     expect(badge).toMatch(/margin-left:\s*auto\s*;/);
-    // The badge is the row's only classifier, so the label still absorbs
-    // any shortfall rather than the badge.
+    // The label absorbs any shortfall rather than the badge.
     expect(badge).toMatch(/flex:\s*none\s*;/);
+  });
+
+  it("pushes the thread's age to the same edge, after an Agent badge or alone", () => {
+    const age = cssRuleBody(".composer__autocomplete-time");
+    expect(age).toMatch(/margin-left:\s*auto\s*;/);
+    expect(age).toMatch(/flex:\s*none\s*;/);
+    // Two auto margins would split the free space and strand the badge
+    // halfway between the title and the age.
+    expect(cssRuleBody(".chip--agent + .composer__autocomplete-time")).toMatch(/margin-left:\s*0\s*;/);
   });
 
   it("still has a shrink-wrapping label for the badge to follow", () => {

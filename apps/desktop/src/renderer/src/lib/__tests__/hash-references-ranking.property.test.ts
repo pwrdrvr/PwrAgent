@@ -6,6 +6,7 @@ import {
   type PrSummary,
 } from "@pwragent/shared/contracts/navigation";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
+import { rankThreadJumpMatches } from "@pwragent/shared/thread-jump-match";
 import {
   buildHashReferenceOptions,
   filterHashReferenceCandidates,
@@ -161,6 +162,57 @@ describe("hash-references identity, determinism, and numeric-order properties", 
         },
       ),
     );
+  });
+
+  it("lists each section's threads in ⌘K order: exact PR match, then most recently updated", () => {
+    fc.assert(
+      fc.property(
+        fc.array(threadArb, { minLength: 2, maxLength: 10, size: "max" }).map(dedupeByIdentity),
+        fc.array(threadArb, { minLength: 0, maxLength: 10, size: "max" }).map(dedupeByIdentity),
+        fc.constantFrom("12345", "123", "42", "fix", "release", "#", ""),
+        fc.constantFrom<HashReferenceNumericOrder>("prs-first", "threads-first"),
+        (localThreads, remoteThreads, query, numericOrder) => {
+          const options = buildHashReferenceOptions({ localThreads, numericOrder, query, remoteThreads });
+          const section = (remote: boolean) => options.flatMap((option) =>
+            option.kind === "thread" && option.remote === remote ? [option.thread] : []);
+          for (const threads of [section(false), section(true)]) {
+            const facts = threads.map((thread) => ({
+              exactPr: (thread.prs ?? []).some((pr) => String(pr.number) === query),
+              updatedAt: thread.updatedAt ?? 0,
+            }));
+            facts.slice(1).forEach((next, index) => {
+              const previous = facts[index]!;
+              expect(Number(previous.exactPr)).toBeGreaterThanOrEqual(Number(next.exactPr));
+              if (previous.exactPr === next.exactPr) {
+                expect(previous.updatedAt).toBeGreaterThanOrEqual(next.updatedAt);
+              }
+            });
+          }
+          // The two surfaces agree row for row, tiebreaks included.
+          if (query) {
+            expect(section(false).map(hashReferenceThreadIdentity)).toEqual(
+              rankThreadJumpMatches(localThreads, query).slice(0, 8).map(hashReferenceThreadIdentity),
+            );
+          }
+        },
+      ),
+    );
+  });
+
+  it("does not lead with an old title-prefix match over a recent one (pinned counterexample)", () => {
+    const named = (id: string, title: string, updatedAt: number) => ({
+      id, source: "codex" as const, title, titleSource: "explicit" as const, linkedDirectories: [], updatedAt,
+    });
+    const options = buildHashReferenceOptions({
+      localThreads: [
+        named("old-exact", "Audit", 100),
+        named("old-prefix", "Audit access blocking", 200),
+        named("recent", "Rust settings audit", 300),
+      ],
+      query: "audit",
+    });
+    expect(options.map((option) => option.kind === "thread" && option.thread.id))
+      .toEqual(["recent", "old-prefix", "old-exact"]);
   });
 
   it("never lets an incidental substring PR on currentThread outrank an exact PR match in either order", () => {

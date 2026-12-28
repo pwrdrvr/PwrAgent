@@ -8,7 +8,7 @@ import type { FederationInstanceId, FederationThreadSelection, ReadOutpostHostPo
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { ThreadEvent } from "@pwragent/shared/contracts/pwf3-registry";
 import { ServiceLinkRefusal } from "./federation-services";
-import { PWF3_LINK_REFUSAL_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_LINK_REFUSAL_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
 import { type Dispatch, type DomainRead, type Lookup, type Receipt, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
@@ -656,10 +656,31 @@ export class NativeEventSubscriptionManager {
     for (const [key, thread] of wanted) {
       if (existing.has(key)) continue;
       let installed = false;
+      let refusals = 0;
+      let retry: ReturnType<typeof setTimeout> | undefined;
+      const shown = () => this.peers.get(peerId) === existing && existing.get(key) === stream;
+      // The viewer asks for a stream only when the threads it shows change.
+      // A busy owner can refuse one it would serve a moment later, so ask
+      // again here, or the open transcript stays frozen.
+      const failed = (error: unknown) => {
+        if (!shown()) return;
+        const code = typeof error === "number" ? error
+          : error instanceof Error && "code" in error && typeof error.code === "number" ? error.code : undefined;
+        const transient = code !== undefined && Object.hasOwn(wireRetryable, code) && wireRetryable[code as E];
+        if (transient && !client.sessionSignal?.aborted) {
+          const delay = Math.min(30_000, 1000 * 2 ** refusals++) * (1 + Math.random() / 2);
+          clearTimeout(retry);
+          retry = setTimeout(() => {
+            if (shown() && !client.sessionSignal?.aborted) void sub.resume().catch(failed);
+          }, delay);
+          retry.unref?.();
+        } else existing.delete(key);
+        this.hooks.onStreamCleared(peerId);
+      };
       const sub = client.subscribeThread(
         { backend: thread.backend, threadId: thread.threadId },
         turn => {
-          if (this.peers.get(peerId) !== existing || existing.get(key) !== sub) return;
+          if (!shown()) return;
           if (turn.status) {
             this.hooks.onEvent({
               backend: thread.backend,
@@ -686,13 +707,9 @@ export class NativeEventSubscriptionManager {
             }
           }
         },
+        failed,
         () => {
-          if (this.peers.get(peerId) !== existing || existing.get(key) !== sub) return;
-          existing.delete(key);
-          this.hooks.onStreamCleared(peerId);
-        },
-        () => {
-          if (this.peers.get(peerId) !== existing || existing.get(key) !== sub) return;
+          if (!shown()) return;
           // Count only accepted snapshots. A reset can reinstall the same
           // cursor, and an acknowledgement alone never refreshes history.
           countHistory(installed ? "viewer.reset" : "viewer.install");
@@ -716,16 +733,20 @@ export class NativeEventSubscriptionManager {
           });
         },
         () => {
-          if (this.peers.get(peerId) === existing && existing.get(key) === sub) this.hooks.onStreamReady(peerId);
+          if (!shown()) return;
+          refusals = 0;
+          this.hooks.onStreamReady(peerId);
         },
         "invalidate",
       );
-      existing.set(key, sub);
-      void sub.resume().catch(() => {
-        if (this.peers.get(peerId) !== existing || existing.get(key) !== sub) return;
-        existing.delete(key);
-        this.hooks.onStreamCleared(peerId);
-      });
+      const stream = {
+        suspend() {
+          clearTimeout(retry);
+          sub.suspend();
+        },
+      };
+      existing.set(key, stream);
+      void sub.resume().catch(failed);
     }
   }
 

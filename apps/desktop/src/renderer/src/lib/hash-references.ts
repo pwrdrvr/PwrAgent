@@ -9,6 +9,7 @@ import { graphemePrefix } from "@pwragent/shared/text-graphemes";
 import {
   createThreadJumpMatcher,
   parseCanonicalPrNumberQuery,
+  sortThreadJumpMatches,
   threadHasExactPrNumberMatch,
   type ThreadJumpCandidate,
 } from "@pwragent/shared/thread-jump-match";
@@ -278,7 +279,11 @@ function collectCurrentThreadRepoNames(
 
 /**
  * The inline sibling of Cmd+K: filter the same thread population with the
- * shared matcher, then add repository-scoped PR choices when the query is
+ * shared matcher and list it in the shared order (an exact PR match, then the
+ * most recently updated), so one query never ranks two ways. Owners and peers
+ * answer with pages already cut in that order; a rank of our own here would
+ * only reshuffle whichever threads made the page.
+ * Then add repository-scoped PR choices when the query is
  * a canonical positive number (`1`–`9999999`). A PR attached to several threads
  * appears once.
  */
@@ -289,36 +294,9 @@ export function filterHashReferenceCandidates(
   options?: HashReferenceFilterOptions,
 ): HashReferenceCandidates {
   const trimmed = query.trim();
-  const normalized = trimmed.toLowerCase();
   const matchingThreads = ownerMatched || !trimmed
-    ? [...threads] : threads.filter(createThreadJumpMatcher(trimmed));
-  const threadCandidates = matchingThreads
-    .sort((left, right) => {
-      const exactPrDifference =
-        Number(threadHasExactPrNumberMatch(right, trimmed))
-        - Number(threadHasExactPrNumberMatch(left, trimmed));
-      if (exactPrDifference !== 0) {
-        return exactPrDifference;
-      }
-
-      const titleDifference =
-        threadTitleMatchRank(left.title, normalized)
-        - threadTitleMatchRank(right.title, normalized);
-      if (titleDifference !== 0) {
-        return titleDifference;
-      }
-
-      const timeDifference =
-        (right.updatedAt ?? right.createdAt ?? 0)
-        - (left.updatedAt ?? left.createdAt ?? 0);
-      if (timeDifference !== 0) {
-        return timeDifference;
-      }
-
-      return hashReferenceThreadIdentity(left).localeCompare(
-        hashReferenceThreadIdentity(right),
-      );
-    })
+    ? threads : threads.filter(createThreadJumpMatcher(trimmed));
+  const threadCandidates = sortThreadJumpMatches(matchingThreads, trimmed)
     .slice(0, THREAD_CANDIDATE_LIMIT);
 
   const canonicalNumber = parseCanonicalPrNumberQuery(trimmed);
@@ -482,20 +460,24 @@ export function buildHashReferenceOptions(params: {
   const attachedKeys = new Set(attachedPullRequests.map(buildPullRequestStatusKey));
   const hasQuery = Boolean(query.trim());
   const matchesQuery = createThreadJumpMatcher(query);
+  // A page's row wins over the window's live copy, as in ⌘K. `updatedAt` moves
+  // with every streamed item, and a list that followed it would trade rows
+  // under the pointer while threads run.
   const localMatches = localThreads.filter((thread) => !isCurrentThread(thread)
     && (!hasQuery || params.localOwnerMatched || matchesQuery(thread)));
-  const localThreadKeys = new Set(localMatches.map(hashReferenceThreadIdentity));
-  // Use rows already visible on this owner while its bounded search page
-  // catches up. Keep bare `#` on the owner's recent-results page.
+  const localMatchKeys = new Set(localMatches.map(hashReferenceThreadIdentity));
+  // Rows the window already holds answer before any search does, a peer's
+  // included, and rank with this owner's as they do in ⌘K. Keep bare `#` on
+  // the owner's recent-results page.
   if (hasQuery && params.loadedThreads) {
     for (const thread of params.loadedThreads) {
-      const target = thread.federation?.ref.target;
-      const instanceId = target?.scope === "remote" ? target.instanceId : undefined;
-      if (instanceId !== params.viewerInstanceId || thread.archivedAt !== undefined
+      // A viewer's link must name its owner: never offer an unqualified row there.
+      if ((params.viewerInstanceId !== undefined && thread.federation?.ref.target.scope !== "remote")
+        || thread.archivedAt !== undefined
         || thread.codexNativeSubAgent !== undefined) continue;
       const key = hashReferenceThreadIdentity(thread);
-      if (key === currentThreadKey || localThreadKeys.has(key) || !matchesQuery(thread)) continue;
-      localThreadKeys.add(key);
+      if (key === currentThreadKey || localMatchKeys.has(key) || !matchesQuery(thread)) continue;
+      localMatchKeys.add(key);
       localMatches.push(thread);
     }
   }
@@ -503,11 +485,16 @@ export function buildHashReferenceOptions(params: {
     excludePrKeys: attachedKeys,
     preferredRepoNames,
   });
+  // Only a row listed above is a duplicate below. One the cap cut may still
+  // be among a peer's best matches.
+  const localThreadKeys = new Set(localCandidates.threads.map(hashReferenceThreadIdentity));
   const localPullRequestKeys = new Set(
     [...attachedKeys, ...localCandidates.pullRequests.map(buildPullRequestStatusKey)],
   );
+  // Peers are never asked about a bare `#`. Rows left from the query before it
+  // are not its answer.
   const remoteCandidates = filterHashReferenceCandidates(
-    (params.remoteThreads ?? []).filter(
+    (hasQuery ? params.remoteThreads ?? [] : []).filter(
       (thread) =>
         thread.federation?.ref.target.scope === "remote"
         && !isCurrentThread(thread)
@@ -585,21 +572,4 @@ export function buildHashReferenceOptions(params: {
     ...remoteThreadOptions,
     ...remoteSubstringPrs,
   ];
-}
-
-function threadTitleMatchRank(title: string, query: string): number {
-  if (!query) {
-    return 0;
-  }
-  const normalizedTitle = title.toLowerCase();
-  if (normalizedTitle === query) {
-    return 0;
-  }
-  if (normalizedTitle.startsWith(query)) {
-    return 1;
-  }
-  if (normalizedTitle.includes(query)) {
-    return 2;
-  }
-  return 3;
 }

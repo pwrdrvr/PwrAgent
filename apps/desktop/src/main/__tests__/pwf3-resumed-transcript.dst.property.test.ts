@@ -301,7 +301,7 @@ it.each([
   { version: 15, deltas: 3, order: [1, 2, 3, 4, 6, 8, 5, 9, 7, 10, 13, 12, 14, 11, 15] },
 ])("keeps the newer of two overlapping reads across $deltas deltas", async ({ version, deltas, order }) => {
   const graph = await network(false, false, undefined, undefined, version);
-  await replay(graph, fc.schedulerFor([...order, ...Array.from({ length: 8 }, (_, i) => order.length + i + 1)]), Array<Operation>(deltas).fill("delta"), 1);
+  await replay(graph, fc.schedulerFor([...order, ...Array.from({ length: 64 }, (_, i) => order.length + i + 1)]), Array<Operation>(deltas).fill("delta"), 1);
 });
 
 // The first capture joins an already running turn. A duplicate start between
@@ -351,7 +351,7 @@ it.each(["rewind", "delta"])("fences the full page when resume replays a %s", as
     // while the obsolete page is still in flight.
     const fresh = graph.openBackend().readThread(thread);
     deliver();
-    await expect(late).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+    expect((await late).replay.entries).toEqual(owner.entries);
     expect((await fresh).replay.entries).toEqual(owner.entries);
   } finally {
     sub.suspend();
@@ -382,7 +382,7 @@ it.each([undefined, 15].flatMap(version => [
   { version, from: "latest", to: "before" },
   { version, from: "before", to: "before" },
   { version, from: "latest", to: "latest" },
-]))("expires a late $from page after a $to page shows the new approval (version $version)", async ({ version, from, to }) => {
+]))("rereads a late $from page after a $to page shows the new approval (version $version)", async ({ version, from, to }) => {
   const clock = createSimulatedClock(Date.now());
   try {
     const { graph, decide, read, cursor } = await decisions(version);
@@ -392,7 +392,8 @@ it.each([undefined, 15].flatMap(version => [
     expect(fresh.replay.entries).toEqual(to === "before" ? [approval("denied")] : [approval("denied"), row("active", true)]);
     expect((await read(1)).replay.entries).toEqual([row("active", true)]);
     deliver();
-    await expect(late).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+    // The held page still says "approved".
+    expect((await late).replay.entries).toEqual(from === "before" ? [approval("denied")] : [approval("denied"), row("active", true)]);
   } finally {
     clock.restore();
   }
@@ -407,7 +408,7 @@ it("retains an updated shared suffix when a shorter latest page arrives on v15",
     decide("denied");
     expect((await read(2)).replay.entries).toEqual([approval("denied"), row("active", true)]);
     deliver();
-    await expect(late).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+    expect((await late).replay.entries).toEqual([row("first"), approval("denied"), row("active", true)]);
   } finally {
     clock.restore();
   }
@@ -443,7 +444,9 @@ it("does not join a pre-edit read after a subscription installs the same cursor"
       slow.deliver();
       const results = await Promise.allSettled([fresh, held.late, slow.late]);
       expect(results[0]).toMatchObject({ status: "fulfilled", value: { replay: { entries: [approval("denied"), row("active", true)] } } });
-      for (const result of results.slice(1)) expect(result).toMatchObject({ status: "rejected", reason: { code: E.ERR_CURSOR_EXPIRED } });
+      for (const result of results.slice(1)) {
+        expect(result).toMatchObject({ status: "fulfilled", value: { replay: { entries: [approval("denied"), row("active", true)] } } });
+      }
     } finally {
       sub.suspend();
     }
