@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.47 - 2026-12-28
+- Federation History - Load remote threads during active turns and keep their transcripts live. Desktop and iPhone can fetch smaller history pages and load older messages as needed.
+- Thread Navigation - Sort the # picker like Cmd+K, show each thread's age, and surface scheduled check-ins on thread rows.
+- Messaging - Reconnect after a platform fails to start and resume paused platforms without asking for another acknowledgement.
+- Daybreak - Keep threads usable until Codex reports that access has been refused.
+- GitHub and MCP - Keep merges, CI artifact downloads, and log reads working on slow networks. Reuse MCP tool catalogs across overlapping requests.
+
 ## v1.6.46 - 2026-12-28
 - iPhone Connect - Reach approved computers through the PwrDrvr Connect relay, switch to native QUIC when available, and see which route is in use. Reconnect through either route after a drop.
 - iPhone To-dos - Undo a dismissal and keep confirmations tied to the current card and its blocking steps.
