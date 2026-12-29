@@ -342,7 +342,7 @@ it("carries on in a new call only when the sound broke", async () => {
   await tick(5_000);
   expect(broken.call.view.state).toBe("listening");
   broken.sound.peers[0].become("disconnected");
-  await tick(5_100);
+  await tick(15_000);
   expect(broken.call.view).toMatchObject({ dropped: true, state: "ended" });
   await gone(broken);
   const over = await running();
@@ -351,4 +351,54 @@ it("carries on in a new call only when the sound broke", async () => {
   expect(over.call.view).toMatchObject({ reason: "Voice stopped: Limit reached." });
   expect(over.call.view.dropped).toBeUndefined();
   await gone(over);
+});
+
+it("gives every interruption its own full grace period, even across a lock and a line change", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom(100, 2_000, 4_900, 10_000, 14_999), { minLength: 2, maxLength: 5, size: "max" }), async gaps => {
+    const it = await running(), { sound, line, state, call } = it;
+    for (const ms of gaps) {
+      sound.peers[0].become("disconnected");
+      call.visible(!(state.hidden = !state.hidden));
+      line.cut();
+      await tick(ms);
+      expect(call.view.state).toBe("lost");
+      sound.peers[0].become("connected");
+      await tick(100);
+      expect(call.view.state).toBe("listening");
+    }
+    expect(line.tags.filter(tag => tag === "start")).toHaveLength(1);
+    expect(sound.opened).toBe(1);
+    call.end();
+    await gone(it);
+  }), { numRuns: 5 });
+});
+
+it("does not let the timer from a healed gap end a second gap", async () => {
+  const it = await running(), { sound, call } = it;
+  const peer = sound.peers[0];
+  peer.become("disconnected");
+  await tick(2_000);
+  peer.become("connected");
+  await tick(2_900);
+  peer.become("disconnected");
+  await tick(14_999);
+  expect(call.view.state).toBe("lost");
+  await tick(1);
+  expect(call.view.dropped).toBe(true);
+  await gone(it);
+});
+
+it("survives a ten-second gap followed by two brief gaps in the same call", async () => {
+  const it = await running(), { sound, line, call } = it;
+  for (const duration of [10_000, 100, 100]) {
+    sound.peers[0].become("disconnected");
+    line.cut();
+    await tick(duration);
+    sound.peers[0].become("connected");
+    await tick(100);
+    expect(call.view.state).toBe("listening");
+  }
+  expect(call.diagnostics()).toContain("gaps 3, last recovery 100 ms");
+  call.end();
+  await gone(it);
 });

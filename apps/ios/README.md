@@ -250,8 +250,20 @@ locked or another app is in front, and it keeps the screen from locking by itsel
 A locked iPhone cannot approve by voice or open a thread. It also cannot sign in again, so
 a call whose connection breaks then ends. A phone call or Siri turns the microphone
 off until it is over. A muted or interrupted call ends 30 seconds after its last
-answer, and a silent one after five minutes. When the network changes, the call
-starts again once by itself, without its earlier conversation.
+answer, and a silent one after five minutes.
+
+Each WebRTC disconnect gets up to 15 seconds to heal. A failed peer ends that
+wait immediately. The control line can reconnect to the same call for up to
+20 seconds. When only sound fails, the app can start one new call per minute
+on the same computer while in front. It tries to open the line up to three
+times within 20 seconds, before sending a single start. Mute carries over. Old
+words stay on the screen only. If an action or question was outstanding, check
+the result before asking again. Leave a dropped call alone until parked.
+
+With the call's audio context running, two falling tones signal a break, two
+rising tones signal the same call returning, and three rising tones signal a
+new call with no earlier conversation. iOS can silence these cues. A tone
+doesn't confirm that a request went through.
 
 When a computer connects or disconnects, only its rows come and go. The rest
 of the list stays on screen. This needs CONNECT v6 on both the phone and the
@@ -476,6 +488,16 @@ is saved from every computer, and keeps pairings, sign-ins, drafts and stars. Se
 
 **Copy diagnostics** copies the states, addresses, versions and last problems.
 It never holds a key, a token, a message or a draft.
+
+For a parked test, copy diagnostics during a call and again after a break.
+Record the network and lock state separately. The computer's **Route** is for
+app data. The **Voice call** section shows its own control socket, the selected
+WebRTC audio pair's candidate types and protocols, round-trip time, inbound
+jitter and cumulative packet counts. WebRTC samples are up to five seconds
+apart while running. Missing measurements stay unknown. The last iOS session
+port types observed during capture don't prove which microphone WebKit used.
+Share just the voice section for audio troubleshooting. The rest includes
+computer names and addresses.
 
 Preferences are kept in the app’s user defaults, which updates keep. Without a
 saved choice, everything behaves as it did before Settings had them. They cover the

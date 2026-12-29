@@ -4116,7 +4116,11 @@ const settingsPort = {
   },
   savedSize: () => saved.size(),
   clearSaved: () => { historyWindows.clear(); return saved.clear(); },
-  copy: (text: string) => window.webkit.messageHandlers.phone.postMessage({ action: "copy", data: text }),
+  copy(text: string) {
+    const snapshot = voice.diagnostics();
+    return window.webkit.messageHandlers.phone.postMessage({ action: "copy", data: snapshot ? text + "\n\n" + snapshot : text,
+      ...(snapshot ? { voiceRoute: "include" } : {}) });
+  },
   storageFailed: storageFailure,
   async account(action: "status" | "signIn" | "signOut") {
     // The system's sign-in sheet hides this page, as it does for Cloudflare Access.
@@ -6589,7 +6593,7 @@ const voice = new VoiceScreen({
       const viewer = await openViewer(host, { socket, key: from64(key), sign: async data => from64(await vault("sign", host.id, to64(data))) },
         signal, () => {}, lost);
       socket.ready();
-      return voiceLine(viewer, remote => activeDashboard?.remote(host, remote)?.version);
+      return { ...voiceLine(viewer, remote => activeDashboard?.remote(host, remote)?.version), way: () => socket.way };
     } catch (error) {
       socket.close();
       throw error;

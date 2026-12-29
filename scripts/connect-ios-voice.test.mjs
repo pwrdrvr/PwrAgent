@@ -29,11 +29,16 @@ const machines = () => [
 
 /** What the shipped page finds in WebKit, with this test's sound hardware behind it. */
 function webkitSound({ platform }) {
-  const engine = { running: false };
+  const engine = { running: false, tones: [] };
   vi.stubGlobal("RTCPeerConnection", function() { return platform.peer(); });
   vi.stubGlobal("Audio", function() { return platform.audio(); });
   vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: () => platform.microphone() } });
   vi.stubGlobal("AudioContext", class {
+    currentTime = 0;
+    createGain() { return { gain: { setValueAtTime() {}, linearRampToValueAtTime() {} }, connect() {} }; }
+    createOscillator() {
+      return { frequency: {}, connect() {}, start() { engine.tones.push(this.frequency.value); }, stop() {} };
+    }
     async resume() { engine.running = true; }
     async suspend() { engine.running = false; }
     createAnalyser() { return { getByteTimeDomainData(samples) { samples.fill(128 + this.meter.read() * 127); } }; }
@@ -329,4 +334,127 @@ it.each([undefined, mini])("uses the native command for a tap on a voice prompt 
   expect(requests).toEqual([["operator.respond", owner ?? studio, "accept"]]);
   expect(decided(page)).toEqual([]);
   expect(page.line.pushes).toContainEqual({ dismiss: 1 });
+});
+
+it("signals one sustained loss, then the return of the same call, without duplicating an event", async () => {
+  const page = await phone();
+  await page.call();
+  const peer = page.sound.peers[0];
+  peer.become("disconnected");
+  await page.tick(300);
+  peer.become("connected");
+  expect(page.engine.tones).toEqual([]);
+  peer.become("disconnected");
+  await page.tick(2_000);
+  expect(page.engine.tones).toEqual([660, 440]);
+  page.line.repeats = 1;
+  page.line.cut();
+  await page.tick(8_000);
+  peer.become("connected");
+  await page.tick();
+  expect(page.engine.tones).toEqual([660, 440, 440, 660]);
+  expect(page.sound.opened).toBe(1);
+});
+
+it("retries only the connection before a fresh call, closing unfinished words locally", async () => {
+  const page = await phone();
+  await page.call();
+  await page.tell({ kind: "said", role: "user", text: "First" });
+  page.line.refuse = new Error("offline");
+  page.sound.peers[0].become("failed");
+  await page.tick(1_000);
+  expect(page.sound.live).toBe(0);
+  page.line.refuse = undefined;
+  await page.tick(2_000);
+  await page.tell({ kind: "answer", sdp: "v=0" }, { kind: "live" }, { kind: "said", role: "user", text: "Next", done: true });
+  expect(page.state()).toBe("Listening");
+  expect(page.voice.querySelector(".voice-words").textContent).toMatch(/^First.*new call.*Next/u);
+  expect(page.engine.tones.slice(-3)).toEqual([440, 550, 660]);
+  expect(page.line.tags.filter(tag => tag === "start")).toHaveLength(2);
+  expect(decided(page)).toEqual([]);
+});
+
+it("never starts a replacement when the phone is hidden or a tool outcome is unknown", async () => {
+  const page = await phone();
+  await page.call();
+  await page.tell({ kind: "tool", use: 1, tool: "send_message_to_thread", state: "running" });
+  page.sound.peers[0].become("failed");
+  await page.tick(60_000);
+  expect(page.voice.querySelector("[data-part=detail]").textContent).toContain("Check");
+  expect(page.line.tags.filter(tag => tag === "start")).toHaveLength(1);
+  await page.press("Talk again");
+  await page.tell({ kind: "answer", sdp: "v=0" }, { kind: "live" });
+  await page.leave(true);
+  page.sound.peers.at(-1).become("failed");
+  await page.tick(60_000);
+  expect(page.line.tags.filter(tag => tag === "start")).toHaveLength(2);
+  expect(page.sound.live).toBe(0);
+});
+
+it("copies only allowlisted voice measurements and the voice socket route", async () => {
+  const page = await phone();
+  await page.call();
+  await page.tell({ kind: "said", role: "user", text: "PRIVATE", done: true });
+  const peer = page.sound.peers[0];
+  peer.getStats = async () => new Map([
+    ["transport", { type: "transport", selectedCandidatePairId: "pair" }],
+    ["unused", { type: "candidate-pair", nominated: true, state: "succeeded", currentRoundTripTime: 9 }],
+    ["pair", { type: "candidate-pair", localCandidateId: "here", remoteCandidateId: "there", currentRoundTripTime: .125 }],
+    ["here", { type: "local-candidate", candidateType: "host", protocol: "udp", address: "PRIVATE" }],
+    ["there", { type: "remote-candidate", candidateType: "srflx", protocol: "PRIVATE", url: "PRIVATE" }],
+    ["audio", { type: "inbound-rtp", kind: "audio", jitter: .012, packetsReceived: 97, packetsLost: 3, trackIdentifier: "PRIVATE" }],
+  ]);
+  await page.tick(5_500);
+  await page.press("Hide the call");
+  await page.settings("Copy diagnostics");
+  const copy = page.window.webkit.messageHandlers.phone.postMessage.mock.calls.find(([msg]) => msg.action === "copy")[0];
+  const voice = copy.data.split("Voice call").at(-1);
+  for (const fact of ["Control: cloudflare", "host/udp", "srflx/unknown", "RTT 125 ms", "jitter 12 ms", "lost 3", "received 97"]) expect(voice).toContain(fact);
+  expect(voice).not.toMatch(/PRIVATE|studio|v=0/iu);
+  expect(copy.voiceRoute).toBe("include");
+});
+
+it.each(["end", "hide", "offline"])("bounds retries and never reopens the microphone after %s", async outcome => {
+  const page = await phone();
+  await page.call();
+  page.line.refuse = new Error("Offline");
+  page.sound.peers[0].become("failed");
+  await page.tick(1_000);
+  expect(page.state()).toBe("Connecting…");
+  const attempts = openViewer.mock.calls.length;
+  if (outcome === "end") await page.press("End call");
+  if (outcome === "hide") await page.leave(true);
+  if (outcome !== "offline") page.line.refuse = undefined;
+  await page.tick(60_000);
+  expect(page.sound.live).toBe(0);
+  expect(page.sound.opened).toBe(1);
+  expect(page.line.tags.filter(tag => tag === "start")).toHaveLength(1);
+  expect(openViewer.mock.calls.length - attempts).toBe(outcome === "offline" ? 2 : 0);
+});
+
+it("cancels automatic startup if the page hides while the replacement waits for its answer", async () => {
+  const page = await phone();
+  await page.call();
+  page.sound.peers[0].become("failed");
+  await page.tick();
+  await page.leave(true);
+  await page.tell({ kind: "answer", sdp: "v=0" }, { kind: "live" });
+  expect(page.sound.opened).toBe(1);
+  expect(page.state()).toBe("Call ended");
+});
+
+it("does not submit an answer again when sound and control fail together", async () => {
+  const page = await phone();
+  await page.call();
+  page.fleet.machines[0].loses = 1;
+  await page.tell(ask());
+  await page.press("Decline");
+  page.line.refuse = new Error("Offline");
+  page.line.cut();
+  page.sound.peers[0].become("failed");
+  await page.tick(60_000);
+  expect(page.state()).toBe("Call ended");
+  expect(page.voice.querySelector("[data-part=detail]").textContent).toContain("Check");
+  expect(decided(page)).toHaveLength(1);
+  expect(page.line.tags.filter(tag => tag === "start")).toHaveLength(1);
 });
