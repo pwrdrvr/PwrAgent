@@ -89,6 +89,10 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
     && row.name !== "automation_dreaming_schedule"
     && row.name !== "dreaming_corrections"
     && row.name !== "dreaming_reviews"
+    && row.name !== "dreaming_builds"
+    && row.name !== "dreaming_guidance"
+    && row.tbl_name !== "factory_portfolios"
+    && row.tbl_name !== "factory_portfolio_efforts"
     && row.tbl_name !== "turn_routing_rules"
     && row.tbl_name !== "turn_routing_receipts"
     && row.tbl_name !== "factory_admission"
@@ -322,6 +326,7 @@ const upgrades = [
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE assigned_agents; DROP TABLE assigned_dispatches; DROP TABLE assigned_waiters; DROP TABLE assigned_isolated_starts; DROP TABLE assigned_threads; DROP TABLE task_edges; DROP TRIGGER task_handoff_insert; DROP TRIGGER task_handoff_update; DROP TRIGGER task_handoff_delete; DROP VIEW task_handoff_source; DROP TABLE task_handoffs" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE automation_savings; DROP VIEW automation_savings_usage; DROP INDEX automation_runs_completed; DROP INDEX automation_dreaming_schedule; ALTER TABLE factory_workflow_runs DROP COLUMN turn_ids_json" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP INDEX dreaming_corrections; DROP INDEX dreaming_reviews" },
+  { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP INDEX dreaming_builds; DROP INDEX dreaming_guidance; DROP TABLE factory_portfolio_efforts; DROP TABLE factory_portfolios" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE thread_tool_turn_summaries; ALTER TABLE thread_tool_invocations DROP COLUMN incident_only" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE workflow_graph_versions; DROP TABLE workflow_graph_runs; DROP TABLE workflow_graph_steps" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE workflow_forge_admissions; DROP TABLE workflow_forge_bindings; DROP TABLE workflow_setup_history; DROP TABLE workflow_bindings" },

@@ -142,9 +142,13 @@ it("takes an ordinary MCP request through a durable one-use approval and reports
       const [commit, investigate, review, , , publish] = saved.workflow.steps;
       expect(commit).toMatchObject({ autoCommitIdleMin: null });
       expect(investigate).toMatchObject({ when: "always" });
-      expect(investigate?.kind === "prompt" && investigate.text?.match(/`[^`]+`/g)).toEqual([
-        "`model-based-bug-hunt`", "`ge-deterministic-simulation-testing`", "`ge-scaling-audit`",
-      ]);
+      // A newly discovered repository can supply a more specific skill set
+      // by dispatch time. The saved instruction must not hard-code fallback names.
+      expect(investigate?.kind === "prompt" && investigate.text).toContain("three selected project audits");
+      expect(pending!.plan.info).toContainEqual({
+        setting: "Project audit catalog",
+        value: expect.stringContaining("missing model-based-bug-hunt, ge-deterministic-simulation-testing, ge-scaling-audit"),
+      });
       expect(investigate?.kind === "prompt" && investigate.text).toContain("commit signed fixes locally");
       expect(review).toMatchObject({ resolveFindings: true, fixRounds: 2 });
       expect(publish).toMatchObject({ draft: false });
