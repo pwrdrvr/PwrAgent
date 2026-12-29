@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
@@ -291,6 +291,20 @@ it("runs both job groups for every shared input to the actual Safari bundle on P
     const expected = { ios: true, fullCi: true };
     expect(await classify([{ filename }]), filename).toMatchObject(expected);
     expect(await classifyReleasePush([filename], { forced: false }), filename).toMatchObject(expected);
+  }
+});
+
+it("runs each Connect iOS suite in the iPhone job even when the workspace tests are skipped", async () => {
+  const suites = readdirSync(resolve(root, "scripts"))
+    .filter(name => name.startsWith("connect-ios") && name.endsWith(".test.mjs"))
+    .map(name => "scripts/" + name);
+  const command = jobSection("ios").split("pnpm exec vitest run")[1].split("\n      - name:")[0];
+  const args = new Set(command.split(/\s+/));
+  expect(suites).toContain("scripts/connect-ios.test.mjs");
+  expect(suites.filter(path => !args.has(path))).toEqual([]);
+  for (const filename of suites) {
+    expect(await classify([{ filename }]), filename).toMatchObject({ ios: true });
+    expect(await classifyReleasePush([filename], { forced: false }), filename).toMatchObject({ ios: true });
   }
 });
 
