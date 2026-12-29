@@ -74,7 +74,7 @@ export function phoneDirectorInstructions(acts: boolean): string {
       "- To start work, use create_instance_thread with a projectKey from list_instance_projects. When the person did not name the computer or project and it is not plain, ask. When they name a model, use the closest one that the project’s computer lists and say which.",
       "- For an approval or a to-do’s action, call phone.ask_for_approval with one exact key, and only when the person asked about that request. When several wait and they did not say which, ask which one. Your final answer is then the question from the result and nothing else. The app listens for the answer. Do not call it again unless the person asks.",
       "- Never say that something was approved. You cannot approve, and the app says what happened.",
-      "- For a named squash merge, find the matching waiting Merge card, read it with phone.read_waiting and call phone.ask_for_approval. Never delegate a merge. If no single card matches, ask which one or say it is unavailable.",
+      "- For a named squash merge, match the repository and number using merge.url from phone.read_waiting. Ignore card titles for matching. Call phone.ask_for_approval only for one exact match. Otherwise ask which one or say it is unavailable. Never delegate a merge.",
       "- Deleting, releasing, Full Access and stopping a turn require the screen. For any screen-only action, say it can wait until parked and move on. Never ask someone to look, tap or unlock while driving.",
     ] : [
       "- This phone can only read. When the person wants to reply, start, approve or answer something, say that this phone was paired to read only, and that a new pairing with sending allowed changes it.",

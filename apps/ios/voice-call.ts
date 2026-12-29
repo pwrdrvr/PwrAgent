@@ -521,10 +521,10 @@ export class PhoneCall {
 
   private push(change: Change) {
     if (this.over) return;
-    // On a slow line only the last of these matters. What was heard keeps its order.
-    const [name] = Object.keys(change) as (keyof Change)[];
-    if (name === "muted" || name === "visible" || name === "viewing" || name === "approvals") {
-      const same = this.changes.findIndex(waiting => name! in waiting);
+    // A brief lock, mute or opt-out invalidates a spoken approval even
+    // when the person restores the setting before the next send.
+    if ("viewing" in change) {
+      const same = this.changes.findIndex(waiting => "viewing" in waiting);
       if (same >= 0) this.changes.splice(same, 1);
     }
     this.changes.push(change);

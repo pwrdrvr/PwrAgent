@@ -9,7 +9,7 @@ import { phoneMerge, phoneRouteVersion } from "@pwragent/shared/contracts/pwf3-p
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { commandSchemas, decodeInboxReply, encodeInboxCall, validatePwf3Response, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
 import { UnansweredError, type PhoneReach } from "../native-voice/phone-voice-call";
-import { prepareVoiceMerge } from "./connect-voice-merge";
+import { prepareVoiceMerge, VoiceMergeNotSent } from "./connect-voice-merge";
 import type { ConnectActions } from "./connect-actions";
 import type { DashboardGateway } from "./connect-dashboard";
 import type { ConnectInbox } from "./connect-inbox";
@@ -116,10 +116,10 @@ export function phoneReach({ session, gateway, inbox, relay, actions, caller, na
     },
     inbox: async <K extends ViewerInboxCall["tag"]>(owner: string | undefined, call: Extract<ViewerInboxCall, { tag: K }>) =>
       await request(owner, call) as InboxReply<K>,
-    prepareMerge: async (owner, target, signal) => {
+    prepareMerge: async (owner, target, signal, card) => {
       const phone = session(), peer = owner ?? phone.localId;
       if (!peer || !phone.authenticatedConnectIngress) return;
-      return prepareVoiceMerge(peer, target, async (method, params) => {
+      return prepareVoiceMerge(peer, target, card, async (method, params) => {
         // A replacement line can only learn the outcome of this exact command.
         const lookup = method === "command.receipt";
         // Cancellation drops the relay's reply immediately, even when the
@@ -131,7 +131,7 @@ export function phoneReach({ session, gateway, inbox, relay, actions, caller, na
         const required = phoneMerge | 15n;
         if ((!lookup && (current !== phone || signal.aborted)) || !current.authenticatedConnectIngress
           || current.peer !== phone.peer || current.localId !== phone.localId || current.signal.aborted || (current.scopes & required) !== required) {
-          throw new Error("This phone can’t approve that merge now.");
+          throw new VoiceMergeNotSent("This phone can’t approve that merge now.");
         }
         const budget = method === "command.dispatch" ? MERGE_MS : BUDGET_MS;
         const active = AbortSignal.any([current.signal, AbortSignal.timeout(budget), ...lookup ? [] : [signal]]);

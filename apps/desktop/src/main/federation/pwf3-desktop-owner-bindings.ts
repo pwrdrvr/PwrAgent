@@ -96,7 +96,7 @@ export interface DesktopEngineServices extends Pick<DesktopServices,
 > {
   registry: DesktopBackendRegistry;
   launchpadAuthority: Pick<import("./pwf3-thread-origins").ThreadOrigins, "launchpad">;
-  decisions?: Pick<import("./connect-inbox").ConnectInbox, "answer">;
+  decisions?: Pick<import("./connect-inbox").ConnectInbox, "answer" | "voiceMergeGuard">;
   overlay: DesktopPlatformServices["overlay"] & Pick<import("../storage/desktop-overlay-store").DesktopOwnerStorage, "readThreadPricing"> & {
     getDirectoryLaunchpad?: (request: { directoryKey: string }) => Promise<{ codexEnvironmentId?: string } | undefined>;
   };
@@ -389,9 +389,10 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
     watch: request => requireFn(backend.manageThreadPrWatchesV1)(request),
     automation: request => requireFn(backend.setProjectForgeAutomation)(request),
     resolveWake: request => requireFn(backend.resolveProjectHeldWakeups)(request),
-    async merge({ gitThread, url, expected, method, rememberMethod }, caller) {
+    async merge({ gitThread, url, expected, method, rememberMethod, voiceCard }, caller) {
       const thread = local(gitThread);
       let published = false;
+      let guard: (() => void) | undefined;
       const condition = {
         async refresh() {
           caller.recheck?.();
@@ -404,12 +405,20 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
         },
         admit(queue: boolean) {
           caller.recheck?.();
+          guard?.();
           if (queue !== expected.queue) throw new Error("Merge queue requirements changed.");
           if (published) throw new Error("Check the previous merge before retrying.");
           published = true;
         },
       };
       try {
+        if (voiceCard) {
+          if (!desktop.decisions || !caller.signal || method !== "squash" || expected.queue || rememberMethod !== undefined) {
+            throw new Error("Invalid voice merge");
+          }
+          guard = await desktop.decisions.voiceMergeGuard(voiceCard, { gitThread, url, head: expected.head }, caller.signal);
+          guard();
+        }
         await condition.refresh();
         caller.recheck?.();
       } catch {

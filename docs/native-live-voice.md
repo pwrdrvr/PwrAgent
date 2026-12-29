@@ -327,8 +327,12 @@ The app reads the repository, PR number, target branch, short commit and a
 fresh code. The sole approving reply is the requested phrase, for example
 “Squash merge PR 42 code 1234”. A plain yes cannot approve a merge. Losing
 the connection, locking the phone or typing during the question invalidates
-it. The app checks the card again and submits the method and full revision
-through `git.merge` once. A lost reply permits only an original receipt lookup.
+it. The phone preserves each lock, mute and approval change on a busy line.
+The app checks the card again and submits its key and digest with the method
+and full revision through `git.merge` once. The owner checks the open card
+and live forge policy at the conditional write. A lost reply permits only an
+original receipt lookup. An already merged PR does not prove which method
+was used, so the voice reports only that the PR is merged.
 The ordinary PR status update retires the card after a confirmed merge.
 When screen review is needed, the voice leaves the item waiting and says
 it can wait until parked.

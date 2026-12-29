@@ -33,7 +33,8 @@ export type PhoneReach = {
   inbox<K extends InboxCall["tag"]>(owner: string | undefined, call: Extract<InboxCall, { tag: K }>): Promise<InboxReply<K>>;
   /** Runs one action of a to-do card, exactly as its button on the phone does. */
   todo(owner: string | undefined, item: InboxReply<"item">, action: "done" | "run", as: ActionId): Promise<void>;
-  prepareMerge?(owner: string | undefined, target: MergeTarget, signal: AbortSignal): Promise<VoiceMerge | undefined>;
+  prepareMerge?(owner: string | undefined, target: MergeTarget, signal: AbortSignal,
+    card: { key: string; digest: Uint8Array }): Promise<VoiceMerge | undefined>;
 };
 
 type Detail = InboxReply<"item">;
@@ -488,14 +489,16 @@ export class PhoneVoiceCall {
       return part;
     };
     const plan = this.plan(detail, owner);
+    const merge = mergeCard(detail);
     return {
       key: item.key, kind: item.kind, title: item.title, thread: item.threadTitle, computer: this.label(owner),
+      ...(merge ? { merge: { url: merge.target.url, method: "squash" } } : {}),
       parts: [...(request?.sections ?? []), ...(todo?.sections ?? [])].filter(() => left > 0).map(({ kind, label, text }) => ({ kind, label, text: cut(text) })),
       ...(todo?.prompt ? { prompt: cut(todo.prompt) } : {}),
       ...(request ? { questions: request.fields.map(({ id, label, description, kind, options, other }) => ({ id, label, description, kind, other,
         options: options?.map(({ value, label: name, description: about }) => ({ value, label: name, description: about })) })) } : {}),
       note: request?.note,
-      how: plan.by === "answer" ? "Send the person’s answer with answer_question." : plan.by === "voice" || mergeCard(detail)
+      how: plan.by === "answer" ? "Send the person’s answer with answer_question." : plan.by === "voice" || merge
         ? "Call ask_for_approval when the person wants to decide." : PARKED,
     };
   }
@@ -522,7 +525,7 @@ export class PhoneVoiceCall {
     let merge: VoiceMerge | undefined;
     if (card && before && sameMergeCard(before, detail) && this.spoken && this.approvalsConfirmed && this.visibleConfirmed && !this.muted
       && !signal.aborted && this.asked?.consent?.state !== "deciding") {
-      const offer = await this.reach.prepareMerge?.(owner, card.target, signal).catch(() => undefined);
+      const offer = await this.reach.prepareMerge?.(owner, card.target, signal, { key, digest: detail.digest }).catch(() => undefined);
       if (signal.aborted) throw new Refusal("Ask again for a fresh merge confirmation.");
       const code = 1000 + (this.firstCode + this.mergeCount) % 9000;
       const spoken = offer && this.mergeCount < 9000 && mergeQuestion(card, offer, code);
@@ -546,7 +549,9 @@ export class PhoneVoiceCall {
       act: merge ? async choice => {
         if (choice !== "allow") return;
         this.allow(owner, MANAGE);
-        const current = await this.reach.inbox(owner, { tag: "item", key });
+        const current = await this.reach.inbox(owner, { tag: "item", key }).catch(() => {
+          throw new Refusal("I couldn’t verify the merge request.");
+        });
         this.allow(owner, MANAGE);
         if (signal.aborted || this.asked !== asked || !this.spoken || !this.visibleConfirmed || this.muted
           || !sameMergeCard(detail, current)) throw new Refusal("That merge request changed or expired.");
@@ -620,7 +625,7 @@ export class PhoneVoiceCall {
     this.finish(asked.consent!.decided(!failure, choice, failure));
     if (asked.what === "merge") {
       this.say(unknown ? "I don’t know whether it merged. Verify the pull request when parked."
-        : failure ? "The merge was refused. I’ll leave it for when you’re parked." : "Squash merge confirmed.");
+        : failure ? "The merge was refused. I’ll leave it for when you’re parked." : "The pull request is merged.");
       return;
     }
     this.say(unknown ? "I don’t know whether that went through. Check it when parked." : failure ? `That did not go through. ${failure}` : choice === "allow" ? "Approved." : asked.what === "todo" ? "Left as it is." : "Declined.");

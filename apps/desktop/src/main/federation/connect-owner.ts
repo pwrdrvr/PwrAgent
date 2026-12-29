@@ -250,15 +250,13 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       replied: repliedQuestions,
       todos: () => getThreadTodoService().list({ status: "open" }),
       todo: async card => (await getThreadTodoService().withDispatchDefaults([card]))[0]!,
-      permitsVoiceMerge: async card => {
-        if (card.action?.type !== "merge_pull_request") return false;
+      prepareVoiceMergePolicy: async card => {
+        if (card.action?.type !== "merge_pull_request") throw new Error("Not a merge");
         const ref = parsePullRequestReferenceUrl(card.action.pullRequest);
-        if (ref?.kind !== "github" || ref.provider !== "github.com") return false;
-        const check = await registry.prepareOperatorPullRequestPolicy(card.threadId, {
+        if (ref?.kind !== "github" || ref.provider !== "github.com") throw new Error("Unsupported merge host");
+        return registry.prepareOperatorPullRequestPolicy(card.threadId, {
           provider: "github", host: ref.provider, owner: ref.org, repo: ref.repo,
         }, card.backend, "approve_merge");
-        check();
-        return true;
       },
       entries: async ({ backend, threadId }) => (await registry.readThread({
         backend, threadId, limit: 10, viewOnly: true, includeTurns: true, countsAsActivity: false,

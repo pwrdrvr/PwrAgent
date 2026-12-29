@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { phoneMerge, phoneScope } from "@pwragent/shared/contracts/pwf3-phone";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
+import { UnansweredError } from "../native-voice/phone-voice-call";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { connectPhone } from "./helpers/connect-phone";
 import { gatewayId, link, ownerIds, topology } from "./helpers/connect-topology";
@@ -17,7 +18,10 @@ afterEach(() => { vi.useRealTimers(); });
 const scopes = phoneMerge | 15n;
 async function setup(routed = false, grant = scopes) {
   const voice = fakeVoice(), inbox = desk();
-  inbox.inbox.permitsVoiceMerge = async () => true;
+  const policy = { enabled: true };
+  inbox.inbox.prepareVoiceMergePolicy = async () => () => {
+    if (!policy.enabled) throw new Error("Merge disabled");
+  };
   const id = routed ? ownerIds[0] : gatewayId;
   const { gateway, owners: [peer], reads } = await topology(gatewayId, [ownerIds[0]],
     node => ({ inbox: node === id ? inbox.inbox : desk().inbox }), { voice: voice.port }, ["Studio"], true);
@@ -52,8 +56,62 @@ async function setup(routed = false, grant = scopes) {
     await line.say({ hearing: false });
     voice.said("user", text);
   }
-  return { git, card, inbox, line, phone, voice, args, ask, hear, answer, gateway, reads };
+  return { git, card, inbox, line, phone, voice, args, ask, hear, answer, gateway, reads, policy };
 }
+
+it("identifies a PR by its validated action even when its title names another PR", async () => {
+  const { voice, args } = await setup();
+  expect((await voice.tool("read_waiting", args)).value.merge).toEqual({ url: mergeTarget.url, method: "squash" });
+});
+
+it.each(["dismiss", "policy", "revision", "method"])("checks the card at owner admission after the forge gate (%s)", async cause => {
+  const { ask, hear, answer, line, git, inbox, policy, card } = await setup(true);
+  const gate = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  git.state.pause = async at => {
+    if (at !== "gate") return;
+    gate.resolve();
+    await resume.promise;
+  };
+  const { say } = await ask();
+  await hear(say);
+  await answer(confirmation(say));
+  await gate.promise;
+  if (cause === "dismiss") inbox.state.todos = [];
+  if (cause === "policy") policy.enabled = false;
+  if (cause === "revision") card.updatedAt++;
+  if (cause === "method") card.action = undefined;
+  resume.resolve();
+  await vi.waitFor(() => expect(["allowed", "closed"]).toContain(line.state()));
+  expect(git.writes).toHaveLength(0);
+  expect(line.state()).toBe("closed");
+});
+
+it("reports an already merged PR without claiming to know the method", async () => {
+  const { ask, hear, answer, line, git, voice } = await setup();
+  git.state.alreadyMerged = true;
+  const { say } = await ask();
+  await hear(say);
+  await answer(confirmation(say));
+  await vi.waitFor(() => expect(line.state()).toBe("allowed"));
+  expect(voice.speak).toHaveBeenCalledWith("The pull request is merged.");
+  expect(git.writes).toHaveLength(1);
+});
+
+it.each(["read", "grant"])("reports a failed final precondition as a refusal before dispatch (%s)", async cause => {
+  const { ask, hear, answer, line, git, inbox, voice, phone } = await setup();
+  const { say } = await ask();
+  await hear(say);
+  inbox.inbox.todo = async card => {
+    if (cause === "read") throw new UnansweredError("No answer");
+    phone.pin.scopes = 15n;
+    phone.session.refresh();
+    return card;
+  };
+  await answer(confirmation(say));
+  await vi.waitFor(() => expect(line.state()).toBe("closed"));
+  expect(voice.speak).toHaveBeenCalledWith(expect.stringContaining("refused"));
+  expect(git.merge).not.toHaveBeenCalled();
+});
 
 function confirmation(question: string) {
   expect(question).toContain("fixture slash git");
@@ -134,7 +192,7 @@ it.each(["lock", "reconnect"])("recovers an in-flight routed receipt after %s", 
     }
   } finally { finish.resolve(); }
   await vi.waitFor(() => expect(voice.speak).toHaveBeenCalled(), { timeout: 4_000 });
-  expect(voice.speak).toHaveBeenCalledWith("Squash merge confirmed.");
+  expect(voice.speak).toHaveBeenCalledWith("The pull request is merged.");
   expect(git.writes).toHaveLength(1);
 });
 
@@ -157,7 +215,7 @@ it("can recover only the original receipt after a lost dispatch reply and reconn
   const { say } = await ask();
   await hear(say);
   await answer(confirmation(say));
-  await vi.waitFor(() => expect(voice.speak).toHaveBeenCalledWith("Squash merge confirmed."));
+  await vi.waitFor(() => expect(voice.speak).toHaveBeenCalledWith("The pull request is merged."));
   expect(requests.mock.calls.map(args => args[2])).toEqual(["domain.read", "command.dispatch", "command.receipt"]);
   expect(requests.mock.calls[1]![6]).toBe(180_000);
   expect(git.writes).toHaveLength(1);
@@ -175,11 +233,11 @@ it("needs fresh owner policy evidence and never drops even an empty custom commi
   const { say } = await ask();
   await hear(say);
   await vi.waitFor(() => expect(line.state()).toBe("listening"));
-  inbox.inbox.permitsVoiceMerge = async () => false;
+  inbox.inbox.prepareVoiceMergePolicy = async () => { throw new Error("Merge disabled"); };
   await answer(confirmation(say));
   await vi.waitFor(() => expect(line.state()).toBe("closed"));
   expect(git.merge).not.toHaveBeenCalled();
-  delete inbox.inbox.permitsVoiceMerge;
+  delete inbox.inbox.prepareVoiceMergePolicy;
   expect(await ask()).toMatchObject({ needsTap: true });
 });
 

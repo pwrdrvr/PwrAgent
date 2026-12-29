@@ -7,10 +7,14 @@ import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { UnansweredError } from "../native-voice/phone-voice-call";
 import type { VoiceMerge } from "../native-voice/voice-merge";
 
+/** The gateway refused the command before handing it to either transport. */
+export class VoiceMergeNotSent extends Error {}
+
 /** Same owner checks, conditional write and receipt binding as a paired phone.
  * Never use todo.action here. It can choose a default method and has no head guard. */
 export async function prepareVoiceMerge(
   peer: string, target: MergeRequest["target"],
+  voiceCard: NonNullable<MergeRequest["typedInput"]["voiceCard"]>,
   send: (method: string, params: DetCbor) => Promise<DetCbor>,
 ): Promise<VoiceMerge | undefined> {
   const schemas = commandSchemas("git.merge");
@@ -38,6 +42,7 @@ export async function prepareVoiceMerge(
   const { expected, methods } = offer.proposal;
   if (expected.queue || !methods.includes("squash")) return;
   const command = git.prepare(offer, "squash");
+  command.typedInput.voiceCard = voiceCard;
   let spent = false;
   return {
     head: expected.head, branch: expected.targetBranch,
@@ -45,7 +50,10 @@ export async function prepareVoiceMerge(
       if (spent) throw rejected();
       spent = true;
       const unknown = () => new UnansweredError("I don’t know whether it merged. Verify the pull request when parked.");
-      const receipt = await git.dispatch(command).catch(() => git.recover(command)).catch(() => { throw unknown(); });
+      const receipt = await git.dispatch(command).catch(error => {
+        if (error instanceof VoiceMergeNotSent) throw rejected();
+        return git.recover(command).catch(() => { throw unknown(); });
+      });
       if (receipt.state !== "completed" || !receipt.result) throw unknown();
       if (!receipt.result.ok) throw rejected();
       if (receipt.outcome !== "completed" || receipt.result.queued) throw unknown();

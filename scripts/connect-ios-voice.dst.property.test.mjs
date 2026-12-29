@@ -11,9 +11,9 @@ const studio = "00000000-0000-4000-8000-000000000001";
 
 function rig({ fleet: options, sound: heard, approvals = true } = {}) {
   const fleet = voiceFleet([{ id: studio, name: "Studio" }], options), sound = phoneSound(heard);
-  const state = { hidden: false, blocked: undefined, dials: 0, opened: [], sockets: [], views: 0, wrong: undefined };
+  const state = { hidden: false, approvals, blocked: undefined, dials: 0, opened: [], sockets: [], views: 0, wrong: undefined };
   const call = new PhoneCall({
-    ...sound.platform, hidden: () => state.hidden, approvals: () => approvals, now: () => performance.now(),
+    ...sound.platform, hidden: () => state.hidden, approvals: () => state.approvals, now: () => performance.now(),
     async dial(signal, lost) {
       state.dials++;
       await state.slow;
@@ -22,7 +22,9 @@ function rig({ fleet: options, sound: heard, approvals = true } = {}) {
       state.sockets.push(socket);
       // The app's own socket closes with the signal, whatever is still on its way.
       signal.addEventListener("abort", () => socket.close(), { once: true });
-      return voiceLine(await fleet.openViewer({ id: studio }, { socket }, signal, () => {}, lost));
+      const line = voiceLine(await fleet.openViewer({ id: studio }, { socket }, signal, () => {}, lost));
+      state.line = line;
+      return line;
     },
   }, view => {
     state.views++;
@@ -210,6 +212,34 @@ it("gives up an attempt that hangs on the network it left, and tries again", asy
   line.tell(said("Still here."));
   await tick();
   expect(call.view.words.at(-1).text).toBe("Still here.");
+  call.end();
+  await gone(it);
+});
+
+it("keeps cancellation edges when a busy phone immediately restores its settings", async () => {
+  const it = await running(), { call, line, state } = it;
+  line.pushes.length = 0;
+  const gate = Promise.withResolvers();
+  const send = state.line.call;
+  state.line.call = async request => {
+    if (request.dismiss) await gate.promise;
+    return send(request);
+  };
+  // Occupy all three sends until both settings samples have been taken.
+  for (const id of [1, 2, 3]) call.dismiss(id);
+  call.visible(false);
+  call.visible(true);
+  call.mute(true);
+  call.mute(false);
+  state.approvals = false;
+  await tick(300);
+  state.approvals = true;
+  await tick(300);
+  gate.resolve();
+  await tick();
+  expect(line.pushes.slice(3)).toEqual([
+    { visible: false }, { visible: true }, { muted: true }, { muted: false }, { approvals: false }, { approvals: true },
+  ]);
   call.end();
   await gone(it);
 });

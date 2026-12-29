@@ -2072,7 +2072,8 @@ function buildCommands() {
       row({ outcome: one("revoked", "not_found"), notifiedPlatform: bool })),
     "setup.decide": operate(ownerTarget, ownerWork.setupDecideRequest, ownerWork.setupDecideReply),
     "git.merge": command(5, mergeScopes, Connect.viewer)(mergeTarget,
-      row({ expected: mergeExpected, method: prMethod, rememberMethod: opt(bool) }), mergeOutcome),
+      row({ expected: mergeExpected, method: prMethod, rememberMethod: opt(bool),
+        voiceCard: opt(row({ key: ownerWork.inboxKey, digest })) }), mergeOutcome),
   });
   return { ...placementCommands(), ...turnCommands(), ...workspaceCommands(), ...administration() };
 }
