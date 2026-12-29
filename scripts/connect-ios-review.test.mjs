@@ -29,7 +29,8 @@ async function phone(lab = false, services = 48, version = 19) {
   const fleet = workflowFleet([{ id: host, name: "Desk", threads: lab ? [] : [thread] },
     { id: remote, name: "Mini", threads: lab ? [thread] : [] }], { version, scopes: 63 });
   const state = { services, auth: "approved", lost: false, expected: {
-    head: selected.get(12), base: "b".repeat(40), sourceBranch: "fix/7", targetBranch: "main", queue: false,
+    // A GitLab comparison base is not necessarily the target branch tip.
+    head: selected.get(12), base: (lab ? "c" : "b").repeat(40), sourceBranch: "fix/7", targetBranch: "main", queue: false,
   } };
   const saved = new Map([["read:hosts", JSON.stringify([{ id: host, hostname: "desk.example.com", label: "Desk",
     key, team: "team.cloudflareaccess.com", device: key, protocol: 3, provisioned: true }])]]);
@@ -99,6 +100,30 @@ async function phone(lab = false, services = 48, version = 19) {
   const reopen = async () => { document.querySelector("#main .review").click(); await tick(); };
   return { tap, tick, body, find, fleet, read, bridge, command, receipt, state, saved, back, reopen, selected };
 }
+
+it("derives review access from both ends and never reports merge without read", async () => {
+  const { reviewAccess } = await import("../apps/ios/review-actions");
+  const permissions = [0, 16, 32, 48];
+  const mismatches = [];
+  for (const connect of [18, 19]) for (const gitVersion of [2, 3]) for (const scopes of [3, 7, 15]) {
+    for (const services of permissions) {
+      const viewer = { connect, gitVersion, scopes, services };
+      const canRead = connect >= 19 && gitVersion >= 3 && scopes >= 7 && [16, 48].includes(services);
+      const local = reviewAccess(viewer, {});
+      if (local !== (canRead ? services : 0)) mismatches.push({ viewer, local });
+      for (const state of ["included", "offline"]) for (const version of [18, 19]) for (const access of [3, 7]) {
+        for (const granted of permissions) {
+          const owner = { state, version, access, services: granted };
+          const read = canRead && state === "included" && version >= 19 && access === 7 && [16, 48].includes(granted);
+          const expected = !read ? 0 : services === 48 && granted === 48 ? 48 : 16;
+          const actual = reviewAccess(viewer, { remote }, owner);
+          if (expected !== actual) mismatches.push({ viewer, owner, expected, actual });
+        }
+      }
+    }
+  }
+  expect(mismatches).toEqual([]);
+});
 
 it.each([false, true])("inspects only the selected PR/MR and recovers the exact lost merge after reconnect (GitLab routed %s)", async lab => {
   const { tap, tick, body, find, fleet, read, bridge, command, receipt, state, saved } = await phone(lab);

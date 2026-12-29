@@ -15,12 +15,14 @@ const methods = { merge: "Merge", squash: "Squash", rebase: "Rebase" } satisfies
 const commit = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 
 export function reviewAccess(viewer: Viewer, thread: Thread, remote?: RemoteOwner) {
-  const services = (viewer.services ?? 0) & Number(phoneScope.git | phoneScope.merge);
+  let services = (viewer.services ?? 0) & Number(phoneScope.git | phoneScope.merge);
   if (!(viewer.connect >= Pwf3ConnectVersion.review && viewer.gitVersion >= PWF3_GIT_REVIEW_VERSION)
-    || (viewer.scopes & 7) !== 7 || !(services & Number(phoneScope.git))) return 0;
-  if (!thread.remote) return services;
-  return remote?.state === "included" && remote.access === 7 && (remote.version ?? 0) >= Pwf3ConnectVersion.review
-    ? services & (remote.services ?? 0) : 0;
+    || (viewer.scopes & 7) !== 7) return 0;
+  if (thread.remote) {
+    if (remote?.state !== "included" || remote.access !== 7 || (remote.version ?? 0) < Pwf3ConnectVersion.review) return 0;
+    services &= remote.services ?? 0;
+  }
+  return services & Number(phoneScope.git) ? services : 0;
 }
 
 function node<K extends keyof HTMLElementTagNameMap>(tag: K, text = "") {
@@ -226,6 +228,8 @@ export function showReviewActions(parent: HTMLElement, host: Computer, thread: T
       const offer = await git.preflight({ gitThread, url }, lifetime);
       if (!writable()) return;
       const { expected, methods: allowed } = offer.proposal;
+      // GitLab compares against the merge base. Confirmation must pin the
+      // live target tip from preflight, which can differ from that base.
       if (offer.owner !== owner || offer.target.url !== url || expected.sourceBranch !== pr.head
         || expected.targetBranch !== pr.base || expected.head !== pr.sha || !commit.test(expected.base)
         || !lab && expected.base !== pr.baseSha) return note("This review changed. Check it again.");
