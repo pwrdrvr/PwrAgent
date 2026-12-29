@@ -1,3 +1,5 @@
+import { FederationShutdown } from "../federation/federation-shutdown";
+import { PhonePlacement } from "../native-voice/phone-placement";
 import { threadTodoStartUnconfirmedMessage } from "@pwragent/shared/contracts/thread-todos";
 import { buildPwrAgentFederationToolDefinitions, normalizePwrAgentFederationRequest } from "../agent-tools/pwragent-federation-agent-tools";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -625,6 +627,46 @@ describe("federation agent tools service", () => {
     });
   });
 
+  it("prefers the gateway's default profile over a LAN development profile on the same machine", async () => {
+    const handler = createFederationAgentToolsHandler({
+      collectHostInfo: async () => localHostInfo,
+      collectLoadStatus: async () => { throw new Error("Unknown"); },
+      runtime: buildRuntime({
+        canObserveRemoteLoadStatus: () => false,
+        health: async () => buildHealth({
+          localProfileName: "default",
+          activeConnections: [{ peerId: "pwr_dev", direction: "outgoing", path: { kind: "direct-lan" } }],
+          peers: [{
+            id: "pwr_dev", label: "Dev", role: "client", status: "connected", profileName: "dev", host: localHostInfo,
+            capabilities: ["thread_navigation", "turn_control", "launchpad_metadata"],
+          }],
+        }),
+      }),
+    });
+    const response = await handler({ operation: "list_federation_instances", context, args: { includeLoad: true } });
+    if (!response.ok || !("instances" in response.data) || !("totalCount" in response.data)) throw new Error("Expected a listing");
+    const page = new PhonePlacement().page(response.data.instances, () => true, Date.now());
+    expect(page.instances.every(row => row.placement.eligible)).toBe(true);
+    expect(page.suggestedInstanceIds).toEqual(["pwr_local"]);
+    expect(page.instances.find(row => row.isLocal)?.profileName).toBe("default");
+  });
+
+  it("retains the gateway with its own live quit notice, independent of peer snapshots", async () => {
+    const shutdown = new FederationShutdown({ instanceId: () => "pwr_local", connections: () => [], label: id => id, changed: () => {} });
+    const handler = createFederationAgentToolsHandler({
+      runtime: buildRuntime({ shutdown, health: async () => buildHealth() }),
+      collectHostInfo: async () => localHostInfo,
+      collectLoadStatus: async () => { throw new Error("Unknown"); },
+    });
+    const list = (includeLoad: boolean) => handler({ operation: "list_federation_instances", context, args: { includeLoad } });
+    shutdown.begin(null);
+    for (const includeLoad of [true, false]) {
+      expect(await list(includeLoad)).toMatchObject({ data: { instances: [{ isLocal: true, shutdown: "scheduled" }] } });
+    }
+    shutdown.cancel();
+    expect(await list(true)).not.toHaveProperty("data.instances.0.shutdown");
+  });
+
   it("attaches live load readings only to instances that answer includeLoad", async () => {
     const localLoad: FederationLoadStatus = {
       loadAvg1: 0.5,
@@ -659,6 +701,12 @@ describe("federation agent tools service", () => {
       runtime: buildRuntime({
         health: async () =>
           buildHealth({
+            activeConnections: [
+              { peerId: "pwr_studio", direction: "outgoing", path: { kind: "direct-lan", vpn: true }, endpoint: "private" },
+              { peerId: "pwr_slow", direction: "incoming", path: { kind: "direct-wan" } },
+              { peerId: "pwr_slow", direction: "outgoing", path: { kind: "connect-relay" } },
+            ],
+            shutdownNotices: [{ instanceId: "pwr_slow", label: "Mini", shutdownId: "q", state: "scheduled", reason: "quit", deadlineAt: null, revision: 1 }],
             peers: [
               {
                 id: "pwr_studio",
@@ -708,6 +756,10 @@ describe("federation agent tools service", () => {
       data.instances.map((instance) => [instance.instanceId, instance]),
     );
     expect(byId.get("pwr_local")?.load).toEqual(localLoad);
+    expect(byId.get("pwr_studio")).toMatchObject({ connection: { kind: "direct-lan", vpn: true } });
+    expect(JSON.stringify(data)).not.toContain("private");
+    expect(byId.get("pwr_slow")).not.toHaveProperty("connection");
+    expect(byId.get("pwr_slow")).toMatchObject({ shutdown: "scheduled" });
     expect(byId.get("pwr_studio")?.load).toEqual(studioLoad);
     // Timed-out, capability-less, and disconnected peers degrade to no
     // load block — the listing itself never fails.

@@ -85,6 +85,7 @@ export function phoneReach({ session, gateway, inbox, relay, actions, caller, na
   const shares = new Map<string, { until: number; answer: Promise<boolean> }>();
   return {
     local: () => gateway.local(),
+    localStartDestination: card => inbox.startDestination(card) ?? gateway.local(),
     computers: () => [{ label: name() }, ...[...gateway.labels?.() ?? []].map(([owner, label]) => ({ owner, label }))],
     access: owner => {
       const phone = session();
