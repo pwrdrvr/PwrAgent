@@ -62,7 +62,7 @@ function fixture(database?: StateDb, tokenMiserStore?: TokenMiserStore) {
     ...registryContextStandIn(),
     stores: { usage: store, subAgents: store, toolAccounting: store }, lifecycle: { closed: false },
     emit: async () => {},
-  } as unknown as RegistryContext, {} as never, () => ({
+  } as unknown as RegistryContext, { managedReviewService: {} } as never, () => ({
     runtimeInstanceId: "fixture-owner", registrySessionId: "fixture-session", invalidateThreadListCache: () => {},
     tokenMiserStore,
   }) as unknown as ThreadUsageLedgerHost);
@@ -155,6 +155,92 @@ async function checkOverlappingFlushes(retrievedCharacters: number, failFirst: b
 }
 
 describe("Token Miser persistence work budgets", () => {
+  it.each(["during", "after"] as const)(
+    "does not requeue a gate when live pricing arrives %s the terminal save",
+    ownLedgerTest(async (timing) => {
+      const { db, store, ledger, internals } = fixture();
+      const entry = gate(1);
+      const entered = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<ThreadUsageLineRecord[]>();
+      vi.spyOn(store, "readTokenMiserGatePricingLines").mockImplementationOnce(() => {
+        entered.resolve();
+        return reply.promise;
+      });
+      ledger.rememberPendingTokenMiserInterception(entry);
+      const publishing = ledger.publishLiveTokenMiserLedgerEntryInOrder(entry);
+      if (timing === "during") {
+        // Terminal usage has drained. Finish the live read before the card write.
+        const getMany = store.getThreadSubAgents.bind(store);
+        vi.spyOn(store, "getThreadSubAgents").mockImplementationOnce(async (params) => {
+          reply.resolve([]);
+          await publishing;
+          return getMany(params);
+        });
+      }
+      try {
+        await entered.promise;
+        await ledger.flushPendingTokenMiserLedger({ threadId: THREAD });
+        reply.resolve([]);
+        await publishing;
+        expect(await store.listThreadSubAgents({ backend: "codex", threadId: THREAD })).toHaveLength(1);
+        expect({
+          cards: internals.liveTokenMiserSubAgents.size,
+          lines: internals.liveTokenMiserUsageLines.size,
+          buffered: ledger.pendingLiveThreadUsageLineRecords.size,
+        }).toEqual({ cards: 0, lines: 0, buffered: 0 });
+      } finally {
+        reply.resolve([]);
+        await publishing;
+        await ledger.flushLiveThreadUsageLines({ force: true });
+        db.close();
+      }
+    }),
+  );
+
+  it("prices a burst of gates without walking the growing pending usage buffer per card", ownLedgerTest(async () => {
+    const { db, ledger } = fixture();
+    const pending = ledger.pendingLiveThreadUsageLineRecords;
+    const scans = vi.spyOn(pending, "values");
+    try {
+      for (let i = 0; i < 16; i++) {
+        const entry = gate(i);
+        ledger.rememberPendingTokenMiserInterception(entry);
+        await ledger.publishLiveTokenMiserLedgerEntryInOrder(entry);
+      }
+      expect(pending.size).toBe(16);
+      expect(scans).not.toHaveBeenCalled();
+    } finally {
+      await ledger.flushLiveThreadUsageLines({ force: true });
+      db.close();
+    }
+  }));
+
+  it("uses the pending parent model only for the matching backend and turn", ownLedgerTest(async () => {
+    const { db, ledger, internals } = fixture();
+    const entry = gate(1);
+    const parent = line(0, { usageTurnId: entry.turnId, model: "gpt-5.4" });
+    const readModel = async () => {
+      await ledger.publishLiveTokenMiserLedgerEntryInOrder(entry);
+      return internals.liveTokenMiserSubAgents.get(THREAD)?.get("system:token-miser:gate-1")
+        ?.tokenMiserAccounting?.originalModel;
+    };
+    try {
+      ledger.setPendingLiveThreadUsageLine("peer", {
+        backend: "acp:antigravity", line: { ...parent, backend: "acp:antigravity", usageLineId: "peer" }, observationSequence: 1,
+      });
+      expect(await readModel()).toBe(entry.parentModel);
+      ledger.setPendingLiveThreadUsageLine(parent.usageLineId, { backend: "codex", line: parent, observationSequence: 2 });
+      expect(await readModel()).toBe(parent.model);
+      ledger.setPendingLiveThreadUsageLine(parent.usageLineId, {
+        backend: "codex", line: { ...parent, usageTurnId: "another-turn" }, observationSequence: 3,
+      });
+      expect(await readModel()).toBe(entry.parentModel);
+    } finally {
+      await ledger.flushLiveThreadUsageLines({ force: true });
+      db.close();
+    }
+  }));
+
   it("restores completed gates and pricing without process ownership or archived objects", ownLedgerTest(async () => {
     const temp = createTempStateDb("pwragent-archived-gates-");
     const thread = { backend: "codex" as const, threadId: THREAD };

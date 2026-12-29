@@ -470,7 +470,29 @@ export class ThreadUsageLedger {
 
   /** Replaces a pending live usage line; the hub stamps a terminal turn's end on it. */
   setPendingLiveThreadUsageLine(usageKey: string, line: PendingLiveThreadUsageLine): void {
+    const scope = this.pendingPricingScope(line);
+    const previous = this.pendingLiveThreadUsageLines.get(usageKey);
+    if (previous && this.pendingPricingScope(previous) !== scope) {
+      this.removePendingLiveThreadUsageLine(usageKey);
+    }
     this.pendingLiveThreadUsageLines.set(usageKey, line);
+    const index = this.pendingPricingByScope.get(scope) ?? new LivePricingLines();
+    index.set(usageKey, line.line);
+    this.pendingPricingByScope.set(scope, index);
+  }
+
+  private pendingPricingScope({ backend, line }: PendingLiveThreadUsageLine): string {
+    return JSON.stringify([backend, line.parentThreadId ?? line.threadId]);
+  }
+
+  private removePendingLiveThreadUsageLine(usageKey: string): void {
+    const previous = this.pendingLiveThreadUsageLines.get(usageKey);
+    if (!previous) return;
+    this.pendingLiveThreadUsageLines.delete(usageKey);
+    const scope = this.pendingPricingScope(previous);
+    const index = this.pendingPricingByScope.get(scope);
+    index?.delete(usageKey);
+    if (!index?.size) this.pendingPricingByScope.delete(scope);
   }
 
   /** Holds a gate's metadata until its usage is recorded; the Token Miser store reports each update. */
@@ -727,6 +749,8 @@ export class ThreadUsageLedger {
     PendingLiveThreadUsageLine
   >();
 
+  private readonly pendingPricingByScope = new Map<string, LivePricingLines>();
+
   private readonly pendingTokenMiserInterceptions = new Map<
     string,
     TokenMiserObjectMetadata
@@ -781,6 +805,7 @@ export class ThreadUsageLedger {
    * for this, so gate cards update in the order the store reported them.
    */
   private tokenMiserLivePublishChain: Promise<void> = Promise.resolve();
+  private savingTokenMiserGates?: ReadonlySet<string>;
   private tokenMiserLedgerPersistenceChain: Promise<void> = Promise.resolve();
 
   private readonly tokenMiserHistoryRepairs = new Map<string | undefined, Promise<void>>();
@@ -2756,7 +2781,7 @@ export class ThreadUsageLedger {
         && pending.line.threadId === params.threadId
         && (params.turnId === undefined || pending.line.turnId === params.turnId)
       ) {
-        this.pendingLiveThreadUsageLines.delete(usageLineId);
+        this.removePendingLiveThreadUsageLine(usageLineId);
       }
     }
   }
@@ -2771,10 +2796,7 @@ export class ThreadUsageLedger {
       !existing
       || pending.observationSequence > existing.observationSequence
     ) {
-      this.pendingLiveThreadUsageLines.set(
-        pending.line.usageLineId,
-        pending,
-      );
+      this.setPendingLiveThreadUsageLine(pending.line.usageLineId, pending);
     }
     this.scheduleLiveThreadUsageFlush();
   }
@@ -2880,7 +2902,7 @@ export class ThreadUsageLedger {
         continue;
       }
       pending.push(entry);
-      this.pendingLiveThreadUsageLines.delete(usageLineId);
+      this.removePendingLiveThreadUsageLine(usageLineId);
     }
     if (this.pendingLiveThreadUsageLines.size > 0) {
       this.scheduleLiveThreadUsageFlush();
@@ -2970,10 +2992,7 @@ export class ThreadUsageLedger {
       !newer
       || pending.observationSequence > newer.observationSequence
     ) {
-      this.pendingLiveThreadUsageLines.set(
-        pending.line.usageLineId,
-        pending,
-      );
+      this.setPendingLiveThreadUsageLine(pending.line.usageLineId, pending);
     }
     this.scheduleLiveThreadUsageFlush();
   }
@@ -5382,8 +5401,9 @@ export class ThreadUsageLedger {
   publishLiveTokenMiserLedgerEntryInOrder(
     entry: TokenMiserObjectMetadata,
   ): Promise<void> {
+    const tracked = this.pendingTokenMiserInterceptions.has(entry.objectId);
     const publish = this.tokenMiserLivePublishChain.then(() =>
-      this.publishLiveTokenMiserLedgerEntry(entry),
+      this.publishLiveTokenMiserLedgerEntry(entry, tracked),
     );
     this.tokenMiserLivePublishChain = publish.catch(() => undefined);
     return publish;
@@ -5391,6 +5411,7 @@ export class ThreadUsageLedger {
 
   private async publishLiveTokenMiserLedgerEntry(
     entry: TokenMiserObjectMetadata,
+    tracked: boolean,
   ): Promise<void> {
     if (this.context.lifecycle.closed) {
       return;
@@ -5412,9 +5433,18 @@ export class ThreadUsageLedger {
             threadId: entry.threadId,
           })
         : undefined;
-    const linesById = new Map(storedLines.map((line) => [line.usageLineId, line]));
-    for (const { backend, line } of this.pendingLiveThreadUsageLines.values()) {
-      if (backend === entryBackend && (line.parentThreadId ?? line.threadId) === entry.threadId) linesById.set(line.usageLineId, line);
+    // A terminal save can retire this gate during either read or while
+    // the publish is queued. Never put a settled card back in the live rail.
+    const retired = () => tracked && !this.pendingTokenMiserInterceptions.has(entry.objectId);
+    if (retired()) return;
+    const pending = this.pendingPricingByScope.get(JSON.stringify([entryBackend, entry.threadId]));
+    // Keep stored ordering on replacement, then append only the two rows
+    // that can price this gate. Other buffered helpers are unrelated.
+    const linesById = new Map(storedLines.map((line) =>
+      [line.usageLineId, pending?.get(line.usageLineId) ?? line] as const,
+    ));
+    for (const line of [pending?.forSource(monitorId), pending?.forParent(entry.threadId, entry.turnId)]) {
+      if (line) linesById.set(line.usageLineId, line);
     }
     const scopeKey = this.liveTokenMiserScopeKey(entry.threadId, entryBackend);
     const live = this.liveTokenMiserUsageLines.get(scopeKey);
@@ -5433,6 +5463,9 @@ export class ThreadUsageLedger {
     });
     if (
       artifact.gateUsageLine
+      // Once the terminal drain starts it owns the durable helper line.
+      // Do not queue a second write behind that drain.
+      && !this.savingTokenMiserGates?.has(entry.objectId)
       && !storedLines.some((line) =>
         line.usageLineId === artifact.gateUsageLine?.usageLineId
       )
@@ -5450,6 +5483,7 @@ export class ThreadUsageLedger {
         await this.context.stores.usage.upsertThreadUsageLine({
           line: artifact.gateUsageLine,
         });
+        if (retired()) return;
         logUnpricedThreadUsageLine(artifact.gateUsageLine);
       }
     }
@@ -5605,9 +5639,15 @@ export class ThreadUsageLedger {
     // Pacing lets later flushes arrive before an earlier batch writes. Keep
     // their database writes in call order, independently of the live publish
     // chain. A failed batch rejects its caller without blocking the next one.
-    const persisted = this.tokenMiserLedgerPersistenceChain.then(() =>
-      this.writeTokenMiserLedgerEntries(metadata, options),
-    );
+    const persisted = this.tokenMiserLedgerPersistenceChain.then(async () => {
+      if (options.historical || !metadata.length) return this.writeTokenMiserLedgerEntries(metadata, options);
+      this.savingTokenMiserGates = new Set(metadata.map((entry) => entry.objectId));
+      try {
+        return await this.writeTokenMiserLedgerEntries(metadata, options);
+      } finally {
+        this.savingTokenMiserGates = undefined;
+      }
+    });
     this.tokenMiserLedgerPersistenceChain = persisted.then(() => undefined, () => undefined);
     return persisted;
   }
