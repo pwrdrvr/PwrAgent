@@ -200,7 +200,12 @@ it.each([false, true])("follows a multibyte writer beyond the first displayed fr
   const initial = "λ".repeat(9000);
   delta(initial);
   const page = await g.open();
-  expect(page.entries).toMatchObject([{ type: "message", id: "growing", partial: true, liveEnd: Buffer.byteLength(initial) }]);
+  // The tail is under one piece, so the screen also holds the piece before
+  // it. Only the tail carries the writer's offset.
+  expect(page.entries).toMatchObject([
+    { type: "message", id: "growing", trailingBytes: Buffer.byteLength(initial) - size },
+    { type: "message", id: "growing", partial: true, liveEnd: Buffer.byteLength(initial) },
+  ]);
   const changes: string[] = [];
   const applied = Promise.withResolvers<void>();
   g.phone.viewer.followThread(page, change => {
@@ -216,9 +221,25 @@ it.each([false, true])("follows a multibyte writer beyond the first displayed fr
   expect(changes).toEqual(["🪟"]);
   const refreshed = await g.open();
   expect(bytes(refreshed)).toBe(4);
-  const earlier = await g.open(refreshed.before);
-  const text = [earlier, refreshed].flatMap(p => p.entries.map(row => row.type === "message" ? row.text : "")).join("");
-  expect(text).toBe(initial + "🪟");
+  expect(refreshed.before).toBeUndefined();
+  expect(refreshed.entries.map(row => row.type === "message" ? row.text : "").join("")).toBe(initial + "🪟");
+});
+
+it.each([false, true])("shows the piece before a one-byte tail within the phone's budget (routed=%s)", async routed => {
+  const { open, rows, full, physical } = await graph(routed);
+  const text = "a".repeat(size) + "Z";
+  rows.push(message(0, "question"), message(1, text));
+  const page = await open();
+  expect(page.entries.map(row => row.type === "message" && [row.id, row.bytes, row.trailingBytes]))
+    .toEqual([["m0", 8, 0], ["m1", size, 1], ["m1", 1, 0]]);
+  expect(page.entries.slice(1).map(row => row.type === "message" && row.text).join("")).toBe(text);
+  expect(page.before).toBeUndefined();
+  expect(bytes(page)).toBe(8 + size + 1);
+  expect(physical).toHaveBeenCalledTimes(2);
+  const same = await open();
+  expect(same.entries.map(row => row.type === "message" && row.text)).toEqual(page.entries.map(row => row.type === "message" && row.text));
+  expect(bytes(same)).toBe(0);
+  expect(full).not.toHaveBeenCalled();
 });
 
 it.each([false, true])("offers a routed viewport only on a supporting owner session (older=%s)", async older => {

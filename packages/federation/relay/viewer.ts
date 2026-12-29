@@ -26,6 +26,7 @@ import { codexSpeedSettings, type CodexSpeed } from "@pwragent/shared/codex-spee
 import type { ThreadStartupStage } from "@pwragent/shared/contracts/agent";
 import { windowThread, windowRequest, windowReply } from "@pwragent/shared/contracts/pwf3-history-window";
 import { requestHistoryWindow, type HistoryFocus, type SavedText, type ViewerHistory, type VerifiedWindow } from "../src/pwf3-client/history";
+import { fillHistoryScreen } from "../src/pwf3-client/history-screen";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
 import { connectKey, hostId } from "../src/connect";
 import {
@@ -1241,18 +1242,26 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
       try {
         if (saved?.length) await pending.restore(saved);
         if (!pending.current()) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
-        const params = fields(encodeValue(windowRequest, pending.request));
         const selectedSignal = focus ? AbortSignal.any([signal, focus.abort.signal]) : signal;
-        const reply = await requestHistoryWindow({
-          deadline: performance.now() + 10000, retries: { used: 0 }, current: pending.current, signal: selectedSignal,
-          stopped: code => new ReadError(code),
-          read: async budget => decodeValue(windowReply, await this.read("thread.window", params, remote, selectedSignal, budget)),
-        });
-        const verified = await pending.verify(reply).catch(() => {
-          throw new ReadError(pending.current() ? WireErrorCode.ERR_PROTOCOL_VIOLATION : WireErrorCode.ERR_CURSOR_EXPIRED);
-        });
-        if (!verified.commit()) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
-        const { page } = verified;
+        // One deadline and retry budget cover a first screen's own pieces.
+        const deadline = performance.now() + 10000, retries = { used: 0 };
+        const open = async (part: typeof pending) => {
+          const params = fields(encodeValue(windowRequest, part.request));
+          const reply = await requestHistoryWindow({
+            deadline, retries, current: part.current, signal: selectedSignal,
+            stopped: code => new ReadError(code),
+            read: async budget => decodeValue(windowReply, await this.read("thread.window", params, remote, selectedSignal, budget)),
+          });
+          const verified = await part.verify(reply).catch(() => {
+            throw new ReadError(part.current() ? WireErrorCode.ERR_PROTOCOL_VIOLATION : WireErrorCode.ERR_CURSOR_EXPIRED);
+          });
+          if (!verified.commit()) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
+          return verified.page;
+        };
+        const latest = await open(pending);
+        const page = head ? await fillHistoryScreen(latest,
+          handle => open(cache.prepare(identity, thread, "compact", handle, authorized))) : latest;
+        if (!pending.current()) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
         if (page.snapshot) {
           // Commit the verified projection before publishing its cut. Never
           // let a hole read replace the selected subscription.

@@ -209,12 +209,16 @@ it("delivers a long message through individually addressable pieces without losi
   const value = "💬".repeat(12000) + "tail";
   graph.owner.entries.splice(0, graph.owner.entries.length, message(33, value));
   const first = await graph.backend.readThread(view);
-  const pieces = [first.replay.entries[0]!];
+  // The tail alone is under one piece, so the first screen adds the piece
+  // before it. Every piece of the message still names the provider item.
+  const pieces = [...first.replay.entries];
+  expect(pieces.length).toBe(2);
+  expect(first.replay.pagination.window?.fragments.map(part => part.id)).toEqual(["33", "33"]);
   let cursor = first.replay.pagination.previousCursor;
   while (cursor) {
     const part = await graph.backend.readThread({ ...view, before: cursor });
     expect(part.replay.pagination.window?.fragments[0]).toMatchObject({ id: "33", turnId: "active" });
-    pieces.unshift(part.replay.entries[0]!);
+    pieces.unshift(...part.replay.entries);
     cursor = part.replay.pagination.previousCursor;
     expect(pieces.length).toBeLessThanOrEqual(4);
   }
@@ -222,6 +226,41 @@ it("delivers a long message through individually addressable pieces without losi
   expect(new Set(pieces.map(x => x.id)).size).toBe(pieces.length);
   expect(pieces.map(x => x.type === "message" && x.text).join("")).toBe(value);
   expect(graph.legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("paints a whole piece when the newest message ends one byte past a boundary (relay=%s)", async routed => {
+  const calls: unknown[] = [];
+  const graph = await network(routed, false, undefined, (receiver, _, frame) => {
+    if (receiver === "owner" && frame.lane === 2 && frame.frameType === 1) calls.push(body(frame.payload).get(1));
+  });
+  const { owner, openBackend, legacy } = graph;
+  const text = "a".repeat(size) + "Z";
+  owner.entries.splice(0, owner.entries.length, message(1, "question"), message(2, text));
+  const painted = async () => {
+    resetPwf3Telemetry();
+    const { replay } = await openBackend().readThread(view);
+    const { history } = snapshotPwf3Telemetry();
+    return { replay, sent: (history["head.textBytes"] ?? 0) + (history["earlier.textBytes"] ?? 0), history };
+  };
+  const cold = await painted();
+  // The tail keeps the provider's item for live text. Nothing is left above.
+  expect(cold.replay.messages.map(row => row.text.length)).toEqual([8, size, 1]);
+  expect(cold.replay.messages.slice(1).map(row => row.text).join("")).toBe(text);
+  expect(cold.replay.entries.map(row => row.id.replace(/^pwf3:piece:.*/, "piece"))).toEqual(["1", "piece", "2"]);
+  expect(cold.replay.pagination.hasPreviousPage).toBe(false);
+  expect(cold.sent).toBe(8 + size + 1);
+  expect(cold.history).toMatchObject({ "viewer.latest": 1, "viewer.screen": 1, "window.latest": 1, "window.earlier": 1 });
+  expect(calls).toEqual(["thread.window", "thread.window"]);
+  const warm = await painted();
+  expect(warm.replay.entries).toEqual(cold.replay.entries);
+  expect(warm.sent).toBe(0);
+  // One more byte extends the same tail. The piece before it is not resent.
+  owner.entries[1] = message(2, text + "!");
+  const grown = await painted();
+  expect(grown.replay.messages.map(row => row.text.length)).toEqual([8, size, 2]);
+  expect(grown.replay.entries.slice(0, 2)).toEqual(cold.replay.entries.slice(0, 2));
+  expect(grown.sent).toBe(1);
+  expect(legacy).not.toHaveBeenCalled();
 });
 
 it.each([false, true])("renews a single saved item and refuses a stale position (relay=%s)", async routed => {

@@ -147,6 +147,55 @@ four-view rule over generated opens, edits, rewinds, grant changes and
 resets, against an independent replay, and schedules revocation between a
 request and its commit.
 
+## A message that ends just past a piece
+
+The owner cuts a message over 16 KiB on a fixed grid from its start, so
+that a growing tail keeps its key and sends only new bytes. The last piece
+can then be one byte. Before this check, cold-opening one active
+16,385-byte answer painted the single letter after the boundary under
+**Load earlier**, on desktop and iPhone, direct and routed. The reply
+validator in 1.6.47 allows one piece of an item in a newest page, so the
+owner cannot add the piece before it to that reply.
+
+The viewer reads on instead. When the newest message's tail is under one
+piece, it asks for the owner's own continuation until the screen holds
+one whole piece of that message or reaches its start. That is one more
+request for ASCII and at most two when a block of wide text also ends in a
+short piece. The owner charges those requests to the same screen: a
+32,767-byte answer below an 8-byte prompt fills a phone screen with
+32,767 bytes, where separate budgets sent 32,775. Every other gap stays
+explicit.
+
+`pwf3-first-screen.dst.property.test.ts` runs the shipping owner index,
+projection and viewer store against the source rows as the oracle. It
+covers one, two and three pieces minus one byte, exactly, and plus one;
+two-byte, three-byte and paired characters on the boundary; growth;
+rewinds; and a grant withdrawn between the two requests. Its model holds
+the byte ranges the viewer already has, and a read may send only what its
+screen shows outside them. The scheduler case races one append, rewind or
+withdrawal against the provider's answers. A changed message leaves the
+tail alone above an explicit gap, and a withdrawn grant fails the read.
+
+| Case | Requests | Body bytes |
+| --- | ---: | ---: |
+| 16,385 bytes, cold, before | 1 | 1 |
+| 16,385 bytes, cold | 2 | 16,385 |
+| Unchanged reopen | 2 | 0 |
+| One byte appended | 2 | 1 |
+| 1, 64 or 1,024 pieces plus one byte, cold | 2 | 16,385 |
+
+The encrypted cases in `pwf3-desktop-window.test.ts`,
+`pwf3-phone-window.test.ts` and the `edge-cold` and `edge-warm` lines of
+the wire measurement give the same counts on both routes. The largest
+reply payload is 16,592 bytes cold and 263 bytes warm. A message of 1,024
+pieces reads two provider pages and hashes 16,385 bytes, as a message of
+one piece does.
+
+An owner on 1.6.47 does not charge the continuation, so a first screen
+from it can exceed the budget by less than one piece. Sending both pieces
+in one reply needs a reply shape that 1.6.47 viewers reject, and so a
+negotiated capability.
+
 ## Passive owner window
 
 To measure the owner independently of the wire, reserve CPU as above and run

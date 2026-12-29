@@ -22,6 +22,8 @@ export interface TailPosition {
     readonly nextEnd: number;
     readonly seam: string;
     readonly trailingBytes: number;
+    /** What the reader's first screen already holds of this message. */
+    readonly screen?: { readonly bytes: number; readonly pages: number };
   };
 }
 
@@ -152,7 +154,13 @@ export function selectTail(request: TailRequest, page: TailSourcePage): TailResu
   let next: TailPosition | undefined;
   const partial = request.before?.partial;
   if (partial && !page.length) return { kind: "unavailable", reason: "changed" };
-  for (let i = 0; i < Math.min(page.length, request.items); i++) {
+  // A newest message can end one byte past a piece. A reader then asks for
+  // the pieces before it until its first screen holds a whole one. Those
+  // requests share one budget. Never shrink a page below an aligned piece.
+  const screen = partial?.screen && request.bytes - partial.screen.bytes >= tailPieceBytes ? partial.screen : undefined;
+  const budget = request.bytes - (screen?.bytes ?? 0);
+  const items = Math.max(1, request.items - (screen?.pages ?? 0));
+  for (let i = 0; i < Math.min(page.length, items); i++) {
     request.signal.throwIfAborted();
     const row = page.at(i);
     if (!row) return { kind: "unavailable", reason: "changed" };
@@ -181,7 +189,7 @@ export function selectTail(request: TailRequest, page: TailSourcePage): TailResu
         return { kind: "unavailable", reason: "changed" };
       }
     }
-    const remaining = request.bytes - textBytes;
+    const remaining = budget - textBytes;
     // Do not split another row just to use the remainder of a page.
     if (i && (end > remaining || end > tailPieceBytes)) break;
     const piece = suffix(text, end, Math.min(remaining, tailPieceBytes));
@@ -196,13 +204,16 @@ export function selectTail(request: TailRequest, page: TailSourcePage): TailResu
     entries.push(Object.freeze({ ...row, ...(row.type === "message" && { text: piece.body }),
       start: piece.start, length: text.length, bytes: piece.size, trailingBytes }));
     if (piece.start) {
+      // Only the newest page or its own continuation extends a first screen.
+      const shown = !request.before && !request.at ? piece.size : screen ? screen.bytes + piece.size : tailPieceBytes;
       next = { ...page.before(i), partial: Object.freeze({
         id: row.id, turnId: row.turnId, rootTurnId: row.rootTurnId, length: text.length,
         end: piece.start, nextEnd: end, seam: tailDigest(piece.body), trailingBytes: trailingBytes + piece.size,
+        ...(shown < tailPieceBytes && { screen: Object.freeze({ bytes: shown, pages: (screen?.pages ?? 0) + 1 }) }),
       }) };
       break;
     }
-    if (textBytes === request.bytes) break;
+    if (textBytes === budget) break;
   }
   next ??= page.before(entries.length, entries.at(-1));
   return Object.freeze({
