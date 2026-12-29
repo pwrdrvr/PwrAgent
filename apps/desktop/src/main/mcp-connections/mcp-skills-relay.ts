@@ -76,7 +76,11 @@ export const MAX_GATEWAY_SKILLS_BYTES = MAX_SKILLS_INDEX_CHARS;
 function readSkill(entry: unknown): IndexedSkill | undefined {
   if (!entry || typeof entry !== "object") return undefined;
   const { uri, frontmatter } = entry as { uri?: unknown; frontmatter?: unknown };
-  if (typeof uri !== "string" || !uri.startsWith("skill://") || uri.length > MAX_URI_CHARS || /\s/u.test(uri)) {
+  // skills/list is authoritative. A server may use its native scheme,
+  // e.g. github://owner/repo/skills/refunds/SKILL.md. Preserve the exact
+  // resource identifier for resources/read; never resolve its authority.
+  if (typeof uri !== "string" || uri.length > MAX_URI_CHARS || /[\s\p{Cc}]/u.test(uri)
+    || !uri.endsWith("/SKILL.md") || !URL.canParse(uri)) {
     return undefined;
   }
   const { name, description } = frontmatter && typeof frontmatter === "object"
@@ -89,9 +93,8 @@ function readSkill(entry: unknown): IndexedSkill | undefined {
 }
 
 /**
- * The skills a server listed that can be named: each one has a `skill://`
- * URI and a name, cleaned to one line. A skill repeated across overlapping
- * pages is kept once, in the order first listed.
+ * Each named skill has a resource URI and a name, cleaned to one line.
+ * A skill repeated across overlapping pages is kept once in listing order.
  */
 function cleanListedSkills(listed: { skills?: unknown } | undefined): IndexedSkill[] {
   const entries = Array.isArray(listed?.skills) ? listed.skills : [];
@@ -104,13 +107,13 @@ function cleanListedSkills(listed: { skills?: unknown } | undefined): IndexedSki
 }
 
 function listedEverything(listed: { nextCursor?: unknown } | undefined): boolean {
-  return typeof listed?.nextCursor !== "string" || listed.nextCursor === "";
+  return typeof listed?.nextCursor !== "string";
 }
 
 /**
  * A server's skills as structured data, for a thread that reaches the server
  * through the gateway and never sees its instructions. The entries follow
- * the index's rules: only listed skills with a `skill://` URI and a name, one
+ * the index's rules: only listed skills with a resource URI and a name, one
  * line each, each once. They fill at most `maxBytes` of JSON, and `complete`
  * is false when any listed skill, or an unread page, is left out.
  */
@@ -140,7 +143,7 @@ export function listedMcpSkills(
  *
  * - The server's own instructions, unchanged, whenever it sent any.
  * - Otherwise, when it listed skills, an index of them within
- *   `MAX_SKILLS_INDEX_CHARS`. An entry without a `skill://` URI or a name is
+ *   `MAX_SKILLS_INDEX_CHARS`. An entry without a resource URI or a name is
  *   left out rather than guessed at.
  * - Otherwise nothing.
  */

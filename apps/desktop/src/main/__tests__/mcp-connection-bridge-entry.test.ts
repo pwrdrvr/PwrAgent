@@ -85,20 +85,20 @@ describe("native bridge catalog continuations", () => {
     expect(order.slice(0, 2)).toEqual(["attach", "describe"]);
   });
 
-  it("isolates overlapping reads with identical upstream cursors and out-of-order responses", async () => {
+  it.each(["same-upstream-cursor", ""])("isolates overlapping reads with upstream cursor %j and out-of-order responses", async (cursor) => {
     const releases: Array<() => void> = [];
     const gates = [0, 1].map(() => new Promise<void>((resolve) => { releases.push(resolve); }));
     const initialDeadlines: number[] = [];
     const continuationDeadlines: number[] = [];
     bridge.request.mockImplementation(async (operation: string, params?: { cursor?: string }, _signal?: AbortSignal, deadlineAt?: number) => {
       if (operation === "describe") return { tools: true };
-      if (!params?.cursor) {
+      if (params?.cursor === undefined) {
         const index = initialDeadlines.length;
         initialDeadlines.push(deadlineAt!);
         await gates[index];
-        return { tools: [], nextCursor: "same-upstream-cursor" };
+        return { tools: [], nextCursor: cursor };
       }
-      expect(params.cursor).toBe("same-upstream-cursor");
+      expect(params.cursor).toBe(cursor);
       continuationDeadlines.push(deadlineAt!);
       return tail;
     });
@@ -115,6 +115,7 @@ describe("native bridge catalog continuations", () => {
       const firstPage = await first;
       expect(firstPage.nextCursor).toBeDefined();
       expect(secondPage.nextCursor).toBeDefined();
+      expect(firstPage.nextCursor).not.toBe(secondPage.nextCursor);
       now += 10_000;
       await expect(Promise.all([
         client.listTools({ cursor: firstPage.nextCursor }),

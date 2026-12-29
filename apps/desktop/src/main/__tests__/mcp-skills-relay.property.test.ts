@@ -16,10 +16,12 @@ import {
  */
 
 const text = fc.string({ unit: "binary", maxLength: 400 });
-const skillUri = fc.stringMatching(/^skill:\/\/[a-z0-9.]{1,20}\/[a-z0-9-]{1,40}\/SKILL\.md$/u);
+const skillUri = fc.tuple(fc.constantFrom("skill", "github", "team+docs"),
+  fc.stringMatching(/^[a-z0-9.]{1,20}\/[a-z0-9-]{1,40}\/SKILL\.md$/u))
+  .map(([scheme, path]) => `${scheme}://${path}`);
 const entry = fc.oneof(
   { weight: 6, arbitrary: fc.record({ uri: skillUri, frontmatter: fc.record({ name: text, description: text }) }) },
-  // What a server might also send: a wrong scheme, no name, or no object at all.
+  // What a server might also send: a broken URI, no name, or no object at all.
   { weight: 1, arbitrary: fc.record({ uri: text, frontmatter: fc.record({ name: text }) }) },
   { weight: 1, arbitrary: fc.record({ uri: skillUri }) },
   { weight: 1, arbitrary: fc.anything() },
@@ -38,7 +40,7 @@ function namedUris(skills: unknown[]): Set<string> {
     if (!skill || typeof skill !== "object") continue;
     const { uri, frontmatter } = skill as { uri?: unknown; frontmatter?: { name?: unknown } };
     const name = frontmatter && typeof frontmatter === "object" ? frontmatter.name : undefined;
-    if (typeof uri === "string" && uri.startsWith("skill://") && !/\s/u.test(uri)
+    if (typeof uri === "string" && /^(skill|github|team\+docs):\/\/\S+\/SKILL\.md$/u.test(uri)
       && typeof name === "string" && name.replace(/[\p{Cc}\s\p{Zl}\p{Zp}]/gu, "") !== "") uris.add(uri);
   }
   return uris;
@@ -66,7 +68,7 @@ describe("skills-aware instructions", () => {
       const lines = rest.at(-1) === MORE ? rest.slice(0, -1) : rest;
       expect(lines.length).toBeGreaterThan(0);
       for (const line of lines) {
-        const uri = /\((skill:\/\/\S+)\)$/u.exec(line)?.[1];
+        const uri = /\(([a-z+]+:\/\/\S+)\)$/u.exec(line)?.[1];
         expect(uri && valid.has(uri), line).toBe(true);
         expect(line).not.toMatch(/[\p{Cc}\p{Zl}\p{Zp}]/u);
       }
@@ -76,7 +78,7 @@ describe("skills-aware instructions", () => {
   it("names each skill at most once", () => {
     fc.assert(fc.property(listed, (page) => {
       const uris = (skillsAwareInstructions({ listed: page }) ?? "").split("\n")
-        .map((line) => /\((skill:\/\/\S+)\)$/u.exec(line)?.[1])
+        .map((line) => /\(([a-z+]+:\/\/\S+)\)$/u.exec(line)?.[1])
         .filter((uri) => uri !== undefined);
       expect(new Set(uris).size).toBe(uris.length);
     }));
@@ -91,7 +93,7 @@ describe("skills-aware instructions", () => {
         return;
       }
       const shown = index.split("\n").filter((line) => line.startsWith("- ")).length;
-      const partial = shown < valid.size || (typeof page.nextCursor === "string" && page.nextCursor !== "");
+      const partial = shown < valid.size || typeof page.nextCursor === "string";
       expect(index.endsWith(`\n${MORE}`)).toBe(partial);
     }));
   });
@@ -109,7 +111,7 @@ describe("skills-aware instructions", () => {
  */
 describe("structured skills for gateway search", () => {
   const indexUris = (index: string | undefined): string[] => (index ?? "").split("\n")
-    .map((line) => /\((skill:\/\/\S+)\)$/u.exec(line)?.[1])
+    .map((line) => /\(([a-z+]+:\/\/\S+)\)$/u.exec(line)?.[1])
     .filter((uri) => uri !== undefined);
 
   it("agrees with the instructions index on which skills come first", () => {
@@ -140,13 +142,24 @@ describe("structured skills for gateway search", () => {
     fc.assert(fc.property(listed, fc.integer({ min: 2, max: MAX_GATEWAY_SKILLS_BYTES }), (page, maxBytes) => {
       const { skills, complete } = listedMcpSkills(page, maxBytes);
       expect(Buffer.byteLength(JSON.stringify(skills))).toBeLessThanOrEqual(maxBytes);
-      const unread = typeof page.nextCursor === "string" && page.nextCursor !== "";
+      const unread = typeof page.nextCursor === "string";
       expect(complete).toBe(!unread && skills.length === namedUris(page.skills).size);
     }));
   });
 });
 
 describe("skills extension detection", () => {
+  it("preserves listed resource identities across schemes and keeps empty continuations", () => {
+    const uri = "github://Org/repo/skills/refunds/SKILL.md";
+    const listed = {
+      skills: [uri, "relative/refunds/SKILL.md", "git://bad\nname/SKILL.md", "git://bad\0name/SKILL.md", "github://Org/refunds/help.md"]
+        .map((uri) => ({ uri, frontmatter: { name: "refunds" } })),
+      nextCursor: "",
+    };
+    expect(listedMcpSkills(listed)).toEqual({ skills: [{ name: "refunds", uri }], complete: false });
+    expect(skillsAwareInstructions({ listed })).toContain(`- refunds (${uri})\n${MORE}`);
+  });
+
   it("relays only a server that advertises the extension", () => {
     expect(offersMcpSkills({ extensions: { "io.modelcontextprotocol/skills": {} } })).toBe(true);
     expect(offersMcpSkills({ extensions: { "io.modelcontextprotocol/other": {} } })).toBe(false);

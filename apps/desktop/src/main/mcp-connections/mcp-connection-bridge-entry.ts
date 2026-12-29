@@ -119,20 +119,20 @@ async function main(): Promise<void> {
     const continuations = new Map<string, { upstreamCursor: string; deadlineAt: number }>();
     server.setRequestHandler(ListToolsRequestSchema, async (request, extra) => {
       const cursor = request.params?.cursor;
-      const continuation = cursor ? continuations.get(cursor) : undefined;
-      if (cursor && (!continuation || continuation.deadlineAt <= Date.now())) {
+      const continuation = cursor !== undefined ? continuations.get(cursor) : undefined;
+      if (cursor !== undefined && (!continuation || continuation.deadlineAt <= Date.now())) {
         continuations.delete(cursor);
         throw new Error("MCP catalog cursor expired. Restart discovery.");
       }
-      const deadlineAt = (cursor ? continuation?.deadlineAt : firstCatalogDeadlineAt)
+      const deadlineAt = (cursor !== undefined ? continuation?.deadlineAt : firstCatalogDeadlineAt)
         ?? Date.now() + MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS;
       firstCatalogDeadlineAt = undefined;
-      if (cursor) continuations.delete(cursor);
+      if (cursor !== undefined) continuations.delete(cursor);
       const params = continuation ? { ...request.params, cursor: continuation.upstreamCursor } : request.params;
       const result = await rpc.request("tools/list", params, extra.signal, deadlineAt) as { nextCursor?: string };
       // Bound abandoned cursor chains without storing catalog contents.
       for (const [key, read] of continuations) if (read.deadlineAt <= Date.now()) continuations.delete(key);
-      if (result.nextCursor) {
+      if (typeof result.nextCursor === "string") {
         if (continuations.size >= 20) throw new Error("Too many incomplete MCP catalog reads. Restart discovery.");
         const nextCursor = randomUUID();
         continuations.set(nextCursor, { upstreamCursor: result.nextCursor, deadlineAt });

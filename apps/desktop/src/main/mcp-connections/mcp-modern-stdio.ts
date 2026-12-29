@@ -1,7 +1,11 @@
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { Transport, TransportSendOptions } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage, JSONRPCRequest, RequestId, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { MCP_SKILLS_EXTENSION } from "./mcp-skills-relay";
 import { MAX_MCP_CONTEXT_RESULT_BYTES } from "./mcp-gateway-context";
+import { validateJsonSchemaValue } from "./mcp-gateway-catalog";
+import { McpInitializationTransport } from "./mcp-initialization-transport";
+import { loadedMcpTypes } from "./mcp-sdk";
 
 const PREFIX = "io.modelcontextprotocol/";
 const EVENTS = PREFIX + "events";
@@ -36,32 +40,64 @@ const eventTools: Tool[] = [
 ];
 
 type EventRead = { method: "events/list" } | { method: "events/poll"; name: string; limit: number };
-type Pending = { method: "tools/list" } | { method: "tools/call" } | (EventRead & { withProgress: boolean });
+type Pending = { method: "tools/list"; generation: number; cursor: unknown }
+  | { method: "tools/call"; schema?: Record<string, unknown> }
+  | (EventRead & { withProgress: boolean });
+
+// Client.listTools compiles draft-07 validators, replaces them on every
+// page and applies them even to errors. Keep the SDK's wire parser, but
+// let the modern transport validate the original (unwrapped) JSON value.
+export async function listUpstreamTools(
+  client: Client, ...[params, options]: Parameters<Client["listTools"]>
+): ReturnType<Client["listTools"]> {
+  const transport = client.transport instanceof McpInitializationTransport ? client.transport.inner : client.transport;
+  if (transport instanceof McpModernStdioTransport && transport.eventDiscovery !== "legacy") {
+    return await client.request({ method: "tools/list", params }, loadedMcpTypes().ListToolsResultSchema, options);
+  }
+  return await client.listTools(params, options);
+}
 
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
+// The v1 SDK parses each top-level property as an object, even though
+// JSON Schema also permits true (any instance) and false (no instance).
+function legacyProperties(schema: unknown): unknown {
+  if (!record(schema) || !record(schema.properties)) return schema;
+  const properties = Object.entries(schema.properties);
+  if (!properties.some(([, value]) => typeof value === "boolean")) return schema;
+  return {
+    ...schema,
+    properties: Object.fromEntries(properties.map(([name, value]) =>
+      [name, value === true ? {} : value === false ? { not: {} } : value])),
+  };
+}
+
 // The v1 SDK requires an object at both boundaries. Keep object results
 // unchanged, including those allowed by a union with other JSON values.
 function legacyTool(tool: unknown): unknown {
-  if (!record(tool) || !record(tool.outputSchema) || tool.outputSchema.type === "object") return tool;
-  const { $defs, definitions, $id, ...schema } = tool.outputSchema;
+  if (!record(tool)) return tool;
+  const inputSchema = legacyProperties(tool.inputSchema);
+  if (!record(tool.outputSchema)) return inputSchema === tool.inputSchema ? tool : { ...tool, inputSchema };
+  if (tool.outputSchema.type === "object") return { ...tool, inputSchema, outputSchema: legacyProperties(tool.outputSchema) };
+  const { $defs, definitions, $id, $schema, ...schema } = tool.outputSchema;
   // Keep local definition references relative to the document root.
   const root = {
     type: "object",
     ...($defs !== undefined ? { $defs } : {}),
     ...(definitions !== undefined ? { definitions } : {}),
     ...($id !== undefined ? { $id } : {}),
+    ...($schema !== undefined ? { $schema } : {}),
   };
   const wrapped = { required: ["value"], properties: { value: schema } };
   const outputSchema = typeof schema.type === "string"
     ? { ...root, ...wrapped }
     : { ...root, anyOf: [schema, { required: ["value"], properties: { value: { $ref: "#/anyOf/0" } } }] };
-  return { ...tool, outputSchema };
+  return { ...tool, inputSchema, outputSchema };
 }
 
-function failure(id: RequestId, message: string, code = -32603): JSONRPCMessage {
+function failure(id: RequestId, message: string, code = -32603): Extract<JSONRPCMessage, { error: unknown }> {
   return { jsonrpc: "2.0", id, error: { code, message } };
 }
 
@@ -142,6 +178,11 @@ export class McpModernStdioTransport implements Transport {
   private upstreamTools = false;
   private metadata: Record<string, unknown> = {};
   private readonly pending = new Map<RequestId, Pending>();
+  private readonly outputs = new Map<string, Record<string, unknown>>();
+  private outputBytes = 0;
+  private nextGeneration = 0;
+  private catalogGeneration = 0;
+  private continuation?: string;
 
   constructor(private readonly inner: Transport, private readonly deadline = probeDeadline) {}
 
@@ -160,6 +201,9 @@ export class McpModernStdioTransport implements Transport {
     this.probe?.stop();
     this.probe = undefined;
     this.pending.clear();
+    this.outputs.clear();
+    this.outputBytes = 0;
+    this.continuation = undefined;
   }
 
   async close(): Promise<void> {
@@ -226,6 +270,24 @@ export class McpModernStdioTransport implements Transport {
     if (message.id === undefined) return;
     const id = message.id;
     const pending = this.pending.get(id);
+    if (pending?.method === "tools/call" && pending.schema && "result" in message
+      && message.result.isError !== true && (message.result.resultType === undefined || message.result.resultType === "complete")) {
+      const value = message.result.structuredContent;
+      if (value === undefined) {
+        return this.complete(id, pending, failure(id, "Missing structured content for a tool with an output schema.", -32600));
+      }
+      // A cancellation, close or a replacement request can retire this
+      // ID while the validator is loading. Never deliver its late result.
+      void validateJsonSchemaValue(pending.schema, value).then(
+        () => { if (this.pending.get(id) === pending) this.complete(id, pending, message); },
+        (error) => {
+          if (this.pending.get(id) === pending) {
+            this.complete(id, pending, failure(id, "Structured content does not match the output schema: " + String(error), -32602));
+          }
+        },
+      ).catch((error) => this.onerror?.(error));
+      return;
+    }
     // The SDK queues progress handlers but removes them synchronously on
     // completion. Let earlier notifications from the same stdout chunk run
     // first. A cancellation or close can still retire the pending read.
@@ -252,14 +314,39 @@ export class McpModernStdioTransport implements Transport {
     if (!pending) return this.onmessage?.(message);
     if (pending.method === "tools/list") {
       if (!Array.isArray(result.tools)) return this.onmessage?.(failure(id, "Invalid MCP tool list."));
+      // Overlapping reads can finish in either order. Only the newest
+      // successful chain supplies schemas for subsequent calls.
+      const first = pending.cursor === undefined;
+      const current = first ? pending.generation > this.catalogGeneration
+        : pending.generation === this.catalogGeneration && pending.cursor === this.continuation;
       const tools: unknown[] = [];
+      const outputs = new Map<string, Record<string, unknown>>();
+      let bytes = first ? 0 : this.outputBytes;
       for (const tool of result.tools) {
-        if (this.events && record(tool) && (tool.name === LIST || tool.name === POLL)) continue;
+        const name = record(tool) ? tool.name : undefined;
+        if (this.events && (name === LIST || name === POLL)) continue;
+        if (current && typeof name === "string" && record(tool) && record(tool.outputSchema)) {
+          // The bridge can receive arbitrary pages outside gateway search.
+          // Apply the same catalog limits to retained validation metadata.
+          bytes += Buffer.byteLength(JSON.stringify([name, tool.outputSchema]));
+          if (outputs.size + (first ? 0 : this.outputs.size) >= 2_000 || bytes > 2 * 1024 * 1024) {
+            return this.onmessage?.(failure(id, "The MCP output schemas exceed the discovery size limit."));
+          }
+          outputs.set(name, tool.outputSchema);
+        }
         tools.push(legacyTool(tool));
       }
-      if (this.events && !result.nextCursor) tools.push(...eventTools);
+      if (current) {
+        if (first) this.outputs.clear();
+        for (const [name, schema] of outputs) this.outputs.set(name, schema);
+        this.outputBytes = bytes;
+        this.catalogGeneration = pending.generation;
+        this.continuation = typeof result.nextCursor === "string" ? result.nextCursor : undefined;
+      }
+      if (this.events && (result.nextCursor === undefined || result.nextCursor === null)) tools.push(...eventTools);
       const ttlMs = count(result.ttlMs) ? result.ttlMs : 0;
-      return this.onmessage?.({ ...message, result: { ...result, tools, ttlMs } });
+      const { nextCursor, ...page } = result;
+      return this.onmessage?.({ ...message, result: { ...page, tools, ttlMs, ...(nextCursor != null ? { nextCursor } : {}) } });
     }
     if (pending.method === "tools/call") {
       const value = result.structuredContent;
@@ -299,7 +386,8 @@ export class McpModernStdioTransport implements Transport {
     let { method, params = {} } = message;
     if (method === "tools/list") {
       if (this.events && !this.upstreamTools) return this.onmessage?.({ jsonrpc: "2.0", id, result: { tools: eventTools } });
-      this.pending.set(id, { method });
+      const generation = params.cursor === undefined ? ++this.nextGeneration : this.catalogGeneration;
+      this.pending.set(id, { method, cursor: params.cursor, generation });
     } else if (this.events && method === "tools/call" && (params.name === LIST || params.name === POLL)) {
       const args = params.arguments === undefined ? {} : params.arguments;
       const read = eventRead(params.name, args);
@@ -315,7 +403,8 @@ export class McpModernStdioTransport implements Transport {
         ...(progressToken !== undefined ? { _meta: { progressToken } } : {}),
       };
     } else if (method === "tools/call") {
-      this.pending.set(id, { method });
+      const schema = typeof params.name === "string" ? this.outputs.get(params.name) : undefined;
+      this.pending.set(id, { method, schema });
     }
     try {
       await this.inner.send({ ...message, method, params: { ...params, _meta: { ...params._meta, ...this.metadata } } }, options);
