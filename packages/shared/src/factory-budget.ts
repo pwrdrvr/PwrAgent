@@ -72,7 +72,10 @@ export function classifyFactoryCodingSubscription(
   if (!account || !accountId || !planType) {
     return { eligible: false, reason: "Account identity and subscription plan are unverified." };
   }
-  if (account.type === "apiKey" || account.requiresOpenaiAuth === true) {
+  // Codex reports the provider's auth requirement even after ChatGPT sign-in.
+  // Only a typed ChatGPT account with a workspace and recognized plan qualifies.
+  if (account.type === "apiKey" || (account.requiresOpenaiAuth === true
+    && !(backend.kind === "codex" && account.type === "chatgpt"))) {
     return { eligible: false, reason: "API-key accounts are metered and cannot disable the coding dollar limit." };
   }
   if (backend.kind === "codex" && account.type !== "chatgpt") {
@@ -108,25 +111,13 @@ export function classifyFactoryCodingSubscription(
   const paidCreditsRows = limits.filter((limit) => isCredits(limit) && limit.hasCredits === true && limit.unlimited !== true);
   const subscriptionWindows = limits.filter((limit) => !isOverage(limit) && !isCredits(limit) && !limit.expires && limit.usedPercent !== undefined);
   const quotaExhausted = subscriptionWindows.some((limit) => !Number.isFinite(limit.usedPercent) || (limit.usedPercent as number) >= 100);
-  if (overageRows.length > 0) {
-    const overageActiveOrUnverified = overageRows.some((row) => !Number.isFinite(row.usedPercent) || (row.usedPercent as number) > 0);
-    if (overageActiveOrUnverified || subscriptionWindows.length === 0 || quotaExhausted) {
-      return { eligible: false, reason: "Paid extra usage or overage may be billed; unlimited coding covers only included subscription quota." };
-    }
-    return {
-      eligible: true, plan: planType,
-      disclosure: "Extra usage is present on this account; unlimited coding stops if included subscription quota is exhausted and never authorizes paid overages.",
-    };
-  }
-  if (backend.kind === "claude" && backend.claudeExtraUsage?.enabled === true) {
-    const { usedCredits, usedPercent } = backend.claudeExtraUsage;
-    const creditsDefined = usedCredits !== undefined && usedCredits !== null;
-    const percentDefined = usedPercent !== undefined && usedPercent !== null;
-    const creditsActiveOrInvalid = creditsDefined && (!Number.isFinite(usedCredits) || usedCredits > 0);
-    const percentActiveOrInvalid = percentDefined && (!Number.isFinite(usedPercent) || usedPercent > 0);
-    const verifiedZero = (creditsDefined && Number.isFinite(usedCredits) && usedCredits === 0)
-      || (percentDefined && Number.isFinite(usedPercent) && usedPercent === 0);
-    if (creditsActiveOrInvalid || percentActiveOrInvalid || !verifiedZero || subscriptionWindows.length === 0 || quotaExhausted) {
+  const extra = backend.kind === "claude" ? backend.claudeExtraUsage : undefined;
+  if (overageRows.length || extra?.enabled) {
+    // The display row may be rounded to zero while the SDK reports paid credits.
+    const readings = extra?.enabled ? [extra.usedCredits, extra.usedPercent].filter(value => value != null) : [];
+    if (overageRows.some(row => row.usedPercent !== 0)
+      || (extra?.enabled && (!readings.length || readings.some(value => value !== 0)))
+      || subscriptionWindows.length === 0 || quotaExhausted) {
       return { eligible: false, reason: "Paid extra usage or overage may be billed; unlimited coding covers only included subscription quota." };
     }
     return {

@@ -266,7 +266,7 @@ describe("subscription unlimited coding mode", () => {
     // Fail closed for API keys, OpenCode, unverified accounts, metered plans, and unavailable harnesses.
     for (const ineligible of [
       { kind: "codex" as const, available: true, account: { type: "apiKey" as const, accountId: "a", planType: "pro" } },
-      { kind: "codex" as const, available: true, account: { type: "chatgpt" as const, accountId: "a", planType: "pro", requiresOpenaiAuth: true } },
+      { kind: "codex" as const, available: true, account: { accountId: "a", planType: "pro", requiresOpenaiAuth: true } },
       { kind: "codex" as const, available: true, account: { type: "provider" as const, accountId: "a", planType: "pro" } },
       { kind: "codex" as const, available: true, codexOpenAiProviderEnabled: false, account: { type: "chatgpt" as const, accountId: "a", planType: "pro" } },
       { kind: "claude" as const, available: true, account: { accountId: "a", planType: "max" }, claude: { authMethod: "api-key" as const, authStatus: "signed-in" as const } },
@@ -303,6 +303,24 @@ describe("subscription unlimited coding mode", () => {
         { name: "5-hour", usedPercent: 100 },
         { name: "Credits", windowKey: "credits", hasCredits: true, unlimited: false },
       ],
+    }).eligible).toBe(false);
+  });
+
+  it.each([true, false, undefined])("recognizes a verified ChatGPT workspace independently of requiresOpenaiAuth=%s", requiresOpenaiAuth => {
+    const account = { accountId: "workspace", planType: "pro", requiresOpenaiAuth };
+    for (const type of ["chatgpt", "apiKey", undefined] as const) {
+      expect(classifyFactoryCodingSubscription({
+        kind: "codex", available: true, account: { ...account, type },
+      }).eligible).toBe(type === "chatgpt");
+    }
+  });
+
+  it("does not let a zero overage row hide paid Claude usage reported by the SDK", () => {
+    expect(classifyFactoryCodingSubscription({
+      kind: "claude", available: true, account: { accountId: "a", planType: "max" },
+      claude: { authMethod: "claude-account", authStatus: "signed-in" },
+      rateLimits: [{ name: "Weekly", usedPercent: 30 }, { name: "Extra usage", usedPercent: 0 }],
+      claudeExtraUsage: { enabled: true, usedCredits: 1, usedPercent: 0 },
     }).eligible).toBe(false);
   });
 
