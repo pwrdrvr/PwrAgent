@@ -4,7 +4,7 @@ import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { DreamingActor } from "@pwragent/shared/automation-savings";
 import {
   DREAMING_EVALUATION_DAYS, dreamingActor, dreamingExitLabel, dreamingProposal, dreamingRunBlock,
-  evaluationChangePct, evaluationDaysLeft,
+  dreamingSchedule, evaluationChangePct, evaluationDaysLeft,
 } from "../savings-dreaming";
 
 /** The card text the Dreaming workflow writes (dreamingCards in main). */
@@ -82,6 +82,15 @@ const actor = fc.record({ backend: fc.constantFrom("codex", "claude"), threadId:
 const day = 86_400_000;
 
 describe("Dreaming controls", () => {
+  it("shows the exact saved project or explicit destination after a scheduling action and nothing private", () => {
+    fc.assert(fc.property(fc.constantFrom("projectKey", "targetProjectKey"), fc.string({ minLength: 1 }), (field, name) => {
+      const scope = { [field]: "directory:/work/" + name };
+      const summary = { id: "one", threadId: "owner", backend: "codex", status: "enabled" } as const;
+      const detail = { ...summary, taskPrompt: "Private", scriptInput: { ...scope, secretNote: "Private" } };
+      expect(dreamingSchedule(detail)).toEqual({ ...summary, ...scope });
+    }));
+  });
+
   it("runs in the scheduled thread, else the chosen Agent, else the last run's", () => {
     fc.assert(fc.property(fc.option(actor, { nil: undefined }), fc.option(actor, { nil: undefined }),
       fc.option(actor, { nil: undefined }), (schedule, chosen, last) => {

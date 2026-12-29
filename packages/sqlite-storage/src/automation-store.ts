@@ -50,7 +50,7 @@ import {
   buildLegacyEncodedThreadIdentityKey,
   buildThreadIdentityKey,
 } from "@pwragent/shared/contracts/navigation";
-import type { DreamingSchedule } from "@pwragent/shared/automation-savings";
+import { dreamingScheduleSummary, type DreamingSchedule } from "@pwragent/shared/automation-savings";
 import { prepareSqliteRead } from "./sqlite-prepared-read";
 import type { StateDb } from "./state-db.js";
 import { mergeTranscriptEvents } from "@pwragent/owner-core/automation-transcript-merge";
@@ -475,8 +475,7 @@ export class AutomationStore implements AutomationStorage {
     for (const row of this.stateDb.raw.prepare(dreamingScheduleSql).iterate()) {
       const record = this.recordFromRow(row as AutomationRow);
       if (!record?.schedule || record.executionMode !== "script") continue;
-      const { backend, threadId, status, nextRunAt, lastRunAt, lastRunStatus } = record;
-      return { id: record.id, backend, threadId, status, schedule: record.schedule, nextRunAt, lastRunAt, lastRunStatus };
+      return dreamingScheduleSummary(record);
     }
     return undefined;
   }

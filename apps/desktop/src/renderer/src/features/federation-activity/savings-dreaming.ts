@@ -1,6 +1,5 @@
-import type { AutomationDetail } from "@pwragent/shared/contracts/automations";
-import type {
-  DreamingActor, DreamingEvaluation, DreamingResult, DreamingSchedule,
+import {
+  dreamingScheduleSummary, type DreamingActor, type DreamingEvaluation, type DreamingResult,
 } from "@pwragent/shared/automation-savings";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 
@@ -131,10 +130,7 @@ export function dreamingExitLabel(exit: string, proposals: number): string {
 }
 
 /** The schedule fields the Savings view shows, from a mutation response. */
-export function dreamingSchedule(automation: AutomationDetail): DreamingSchedule {
-  const { id, backend, threadId, status, schedule, nextRunAt, lastRunAt, lastRunStatus } = automation;
-  return { id, backend, threadId, status, schedule, nextRunAt, lastRunAt, lastRunStatus };
-}
+export const dreamingSchedule = dreamingScheduleSummary;
 
 /** Whole days left in an evaluation's 7-day after window, 0 once it closes. */
 export function evaluationDaysLeft(evaluation: Pick<DreamingEvaluation, "startedAt">, now: number): number {

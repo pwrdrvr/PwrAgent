@@ -66,6 +66,22 @@ it("reads just the preferred Dreaming schedule without hydrating unrelated autom
   expect(store.dreamingSchedule()).toMatchObject({ threadId: "2", status: "paused" });
 });
 
+it("keeps the exact Dreaming scope through pause and reopen without exposing the rest of the script input", () => {
+  const store = new AutomationStore(db);
+  const schedule = { kind: "interval", every: 24, unit: "hours" } as const;
+  const projectKey = "directory:/work/Code with spaces";
+  const record = store.createAutomation({
+    backend: "codex", threadId: "local", name: "Optimize", taskPrompt: "private", schedule,
+    executionMode: "script", scriptSlug: "dreaming", scriptInput: { projectKey, privateNote: "hidden" }, now,
+  });
+  const expected = { id: record.id, backend: record.backend, threadId: record.threadId, schedule, projectKey };
+  expect(store.dreamingSchedule()).toEqual({ ...expected, status: "enabled" });
+  store.pauseAutomation(record.id, now + 1);
+  db.close();
+  db = StateDb.open(dbPath);
+  expect(new AutomationStore(db).dreamingSchedule()).toEqual({ ...expected, status: "paused" });
+});
+
 it("expires the oldest 1024 receipts per sweep, preserves the entire 90th UTC day and leaves idle sweeps clean", async () => {
   const plan = db.raw.prepare("EXPLAIN QUERY PLAN " + expireSavingsSql).all(first) as { detail: string }[];
   expect(plan.map(p => p.detail).filter(detail => detail.includes("automation_savings"))).toEqual([

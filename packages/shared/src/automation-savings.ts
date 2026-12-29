@@ -1,7 +1,19 @@
 import type { AutomationDetail } from "./contracts/automations";
 
-export type DreamingSchedule = Pick<AutomationDetail,
+type ScheduleFields = Pick<AutomationDetail,
   "id" | "backend" | "threadId" | "status" | "schedule" | "nextRunAt" | "lastRunAt" | "lastRunStatus">;
+export type DreamingSchedule = ScheduleFields & { projectKey?: string; targetProjectKey?: string };
+
+/** Project the same public fields from an owner read and a mutation response. */
+export function dreamingScheduleSummary(automation: ScheduleFields & Pick<AutomationDetail, "scriptInput">): DreamingSchedule {
+  const { id, backend, threadId, status, schedule, nextRunAt, lastRunAt, lastRunStatus, scriptInput } = automation;
+  const { projectKey, targetProjectKey } = scriptInput ?? {};
+  return {
+    id, backend, threadId, status, schedule, nextRunAt, lastRunAt, lastRunStatus,
+    ...(typeof projectKey === "string" ? { projectKey } : {}),
+    ...(typeof targetProjectKey === "string" ? { targetProjectKey } : {}),
+  };
+}
 
 export type DreamingActor = Pick<DreamingSchedule, "backend" | "threadId">;
 export type DreamingCandidate = { source: string; slug: string; runs: number; micros: number; tokens: number };
