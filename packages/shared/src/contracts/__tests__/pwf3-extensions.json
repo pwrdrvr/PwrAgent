@@ -279,6 +279,7 @@
   "command.dispatch/admin.peerPolicy": "dQIpy7ZsIIL/V+2fsecp1ThnPrKeaWxtEe0aINderKM=",
   "command.receipt/admin.membership": "4rwNhsXsKiH4VNH9MEPtd2KFUnT/NMLnJVlXLglIfVo=",
   "domain.read/git.forge": "i/0cfGWcouJ4hx8weHJxi50U8u1brrDs8WcQQpS0D8c=",
+  "domain.read/git.review": "ST7VYplXTF3nxY4pdMXRtmbrl0Pb0KA32Tlophq1GMc=",
   "command.dispatch/tcp.stopServer": "pnSpltFTRCUjSeg1s1juLRED54iDn9LwMc2LqnpyqZM=",
   "command.receipt/tcp.stopServer": "41aVM4tCKK0KaAPHm8qw0N8DEK2cFwyS7iH0YqUmKpU=",
   "command.dispatch/messaging.unbind": "D5/cA9piIDBHDtu3NP5/lNLumfhQsfhpqpTLXXPH+5g=",
