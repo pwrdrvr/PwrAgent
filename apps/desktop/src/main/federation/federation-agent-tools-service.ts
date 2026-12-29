@@ -393,11 +393,28 @@ async function listFederationInstances(
 
   const health = await runtime.health();
   const local = await localInstanceDescriptor(health, collectHostInfo);
+  // Index observations once. A relayed owner's last leg is unknown, and
+  // competing sessions cannot tell us which path a new request will use.
+  const paths = new Map<string, FederationInstanceDescriptor["connection"]>();
+  const quitting = new Map<string, FederationInstanceDescriptor["shutdown"]>();
+  // The health snapshot contains only notices received from peers.
+  const state = runtime.shutdown?.localNotice().notice?.state;
+  if (state === "scheduled" || state === "exiting") local.shutdown = state;
+  for (const notice of health.shutdownNotices ?? []) {
+    if (notice.state !== "cancelled") quitting.set(notice.instanceId, notice.state);
+  }
+  if (args.includeLoad) {
+    for (const { peerId, path } of health.activeConnections ?? []) {
+      paths.set(peerId, paths.has(peerId) ? undefined : path);
+    }
+  }
   const peers = health.peers.map((peer): FederationInstanceDescriptor => ({
     instanceId: peer.id,
     label: formatFederationPeerDisplayLabel(peer),
     isLocal: false,
     status: peer.status,
+    ...(peer.status === "connected" && !peer.viaPeerId && paths.get(peer.id) ? { connection: paths.get(peer.id) } : {}),
+    ...(quitting.has(peer.id) ? { shutdown: quitting.get(peer.id) } : {}),
     capabilities: [...peer.capabilities],
     role: peer.role,
     notes: peer.notes,
@@ -1371,6 +1388,7 @@ async function localInstanceDescriptor(
     label:
       federation.instanceLabel?.trim() || defaultInstanceLabel(),
     isLocal: true,
+    profileName: health.localProfileName,
     // Reachable by definition; health.status describes the federation
     // listener, not this instance's ability to take work.
     status: "connected",

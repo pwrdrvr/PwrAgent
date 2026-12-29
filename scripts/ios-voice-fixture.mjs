@@ -112,7 +112,6 @@ export function phoneSound({ allow = "granted" } = {}) {
   }
   return Object.assign(sound, {
     platform: {
-      tones: () => { sound.cues = (sound.cues ?? 0) + 1; },
       native: async action => { sound.native.push(action); return action === "begin" ? sound.allow : ""; },
       peer: () => new Peer(),
       async microphone() {

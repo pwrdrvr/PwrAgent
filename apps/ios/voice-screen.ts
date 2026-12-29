@@ -124,6 +124,7 @@ export class VoiceScreen {
   private view?: VoiceView;
   private place?: { host: Computer; owner?: string; thread: { backend: string; threadId: string } };
   private redialed = -Infinity;
+  private previous?: string;
   /** `sent` is the person's own tap. After it, nothing that the voice says about this request counts. */
   private request?: { ask: number; element: HTMLElement; busy: boolean; sent?: DecisionAttempt & { choice: string } };
   private drawn: { threads?: unknown; words?: unknown; state?: string } = {};
@@ -153,6 +154,10 @@ export class VoiceScreen {
   }
 
   private part(name: string) { return this.page.querySelector<HTMLElement>(`[data-part=${name}]`)!; }
+  diagnostics() {
+    const current = this.call?.diagnostics();
+    return current && this.previous ? "Before the drop (snapshot at disconnect)\n" + this.previous + "\nAutomatic replacement\n" + current : current;
+  }
   get running() { return !!this.call && !this.call.over; }
 
   /** Whether the buttons that start a call are there. */
@@ -188,7 +193,8 @@ export class VoiceScreen {
 
   private start(earlier?: Pick<VoiceView, "words" | "muted">) {
     if (this.running) return this.show();
-    const host = this.port.computer();
+    this.previous = earlier ? this.call?.diagnostics() : undefined;
+    const host = earlier && this.host ? this.host : this.port.computer();
     this.request = this.problem = undefined;
     this.drawn = {};
     this.asks.replaceChildren();
@@ -200,19 +206,19 @@ export class VoiceScreen {
     this.host = host;
     const call: PhoneCall = this.call = new PhoneCall({ ...this.platform, dial: (signal, lost) => this.port.dial(host, signal, lost), approvals: this.port.approvals },
       view => { if (this.call === call) this.changed(view); }, thread => this.open(thread));
-    if (earlier) call.view.words = earlier.words;
+    if (earlier) call.view.words = earlier.words.map(word => ({ ...word, done: true }));
     else this.show();
     // Only the person turns the microphone on again.
     if (earlier?.muted) call.mute(true);
     this.paint(call.view);
     call.viewing(this.placeNow());
-    void call.start();
+    void call.start(!!earlier);
   }
 
   private changed(view: VoiceView) {
-    if (view.dropped && performance.now() - this.redialed > REDIAL_MS) {
+    if (view.dropped && !this.platform.hidden() && performance.now() - this.redialed > REDIAL_MS) {
       this.redialed = performance.now();
-      const note = { role: "assistant" as const, text: "The network changed, so this is a new call. It doesn’t remember what you said before.", done: true };
+      const note = { role: "assistant" as const, text: "The network changed. A new call won’t remember earlier words. An action may have finished. Check before asking again.", done: true };
       return this.start({ words: [...view.words, note], muted: view.muted });
     }
     // An end that the person did not ask for must be seen, not only stop.

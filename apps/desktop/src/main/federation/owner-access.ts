@@ -295,7 +295,10 @@ export type ThreadToolsOwner = Port<
   | "readFederationTelemetry" | "remoteNavigationLaunchpadConfig"
   | "remoteNavigationQueryPage" | "remoteNavigationSelectedDetail"
   | "requireThreadFileRoute" | "threadServices"
-> & Remote<keyof ThreadToolBackend | "readThreadMetadata"> & { localBackend(): ThreadToolBackend };
+> & Remote<keyof ThreadToolBackend | "readThreadMetadata"> & {
+  localBackend(): ThreadToolBackend;
+  shutdown?: Pick<DesktopFederationRuntime["shutdown"], "localNotice">;
+};
 export const getThreadToolsOwner = (): ThreadToolsOwner => getDesktopFederationRuntime();
 
 export function threadCommands(target: FederationTarget | undefined,

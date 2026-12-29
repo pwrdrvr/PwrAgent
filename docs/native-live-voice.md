@@ -273,13 +273,18 @@ The phone's worker differs from the desktop Director's:
   the call is refused unless Codex reports the empty list back. An older Codex
   ignores the field, so the person is told to update it.
 - It gets a short list of ordinary tools and a `phone` namespace: `list_waiting`,
-  `read_waiting`, `ask_for_approval`, `answer_question` and `mark_todo_done`. It
+  `read_waiting`, `ask_for_approval`, `answer_question`, `mark_todo_done` and
+  `set_computer_use`. It
   has no tool to stop a thread, merge, or run Factory. A phone that is paired to
   read only gets no tool that acts.
 - Every call passes [`PhoneVoiceCall`](../apps/desktop/src/main/native-voice/phone-voice-call.ts).
   It checks the phone's live grant on the named computer, passes only listed
   arguments, starts threads with default access, and leaves out computers that
   do not share their threads with this phone.
+- An exclusion applies to new starts on every known profile of that machine
+  for the call, including a brief reconnect. The final page of a machine
+  listing recommends one eligible profile per host. A missing measurement
+  stays unknown. A reported LAN path says nothing about Wi-Fi.
 - Each action is logged with `source: "phone-voice"` and a short hash of the
   phone's key. Messages it sends show “Phone voice” as their origin.
 
