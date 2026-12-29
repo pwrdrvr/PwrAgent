@@ -233,6 +233,16 @@ function contract(): Contract {
     }
   }
   const routes: Contract["routes"] = {};
+  const declared = new Map(pwf3Operations.map(op => [nameOf(op), op]));
+  const hashes = new WeakMap<Operation["responseSchema"], string>();
+  function schemaHash(schema: Operation["responseSchema"]) {
+    let hash = hashes.get(schema);
+    if (!hash) {
+      hash = fingerprint(schema.describe());
+      hashes.set(schema, hash);
+    }
+    return hash;
+  }
   function gate(selected: Operation) {
     const a = describePwf3Operation(selected).admission;
     const floors = [[a.profile, a.minimum], ...a.additional].map(([id, version]) => id + "@" + version);
@@ -245,14 +255,22 @@ function contract(): Contract {
     const request = decode(encoded);
     const selected = op.resolve(request, navigation, features);
     const phone = connectCallVersion(op.method, request);
-    let key = requestGate(nameOf(op), encoded);
-    let decision = gate(selected) + (phone ? " phone=" + phone : "");
-    if (navigation !== undefined || features !== undefined) {
-      key += features === undefined ? " navigation=" + navigation : " features=" + features;
-      decision += " response=" + fingerprint(selected.responseSchema.describe());
-      if (selected.streamItemSchema) decision += " stream=" + fingerprint(selected.streamItemSchema.describe());
+    const name = nameOf(op);
+    const base = declared.get(name)!;
+    let key = requestGate(name, encoded);
+    let decision = gate(selected);
+    const negotiated = navigation !== undefined || features !== undefined;
+    if (negotiated) key += features === undefined ? " navigation=" + navigation : " features=" + features;
+    // A legitimate extension can change the aggregate shape hash. Keep the
+    // projection chosen for each older selector independently comparable.
+    const { responseSchema, streamItemSchema } = selected;
+    if (negotiated || schemaHash(responseSchema) !== schemaHash(base.responseSchema)) {
+      decision += " response=" + schemaHash(responseSchema);
     }
-    gates[key] = decision;
+    if (streamItemSchema && (negotiated || !base.streamItemSchema || schemaHash(streamItemSchema) !== schemaHash(base.streamItemSchema))) {
+      decision += " stream=" + schemaHash(streamItemSchema);
+    }
+    gates[key] = decision + (phone ? " phone=" + phone : "");
   }
   for (const op of pwf3Operations) {
     const name = nameOf(op);
@@ -427,7 +445,7 @@ it("accepts an output-only revision and protects both encodings from later chang
   }
 });
 
-it("allows new CONNECT routing rules only for the exact witnessed selectors", () => {
+function activityExtension() {
   const next = approvedContract();
   const method = "thread.history";
   for (const floor of Object.keys(next.revisions)) {
@@ -441,6 +459,31 @@ it("allows new CONNECT routing rules only for the exact witnessed selectors", ()
   for (const key of Object.keys(prior.gates)) {
     if (key.startsWith(method + " ") && prior.gates[key].includes("phone=14")) delete prior.gates[key];
   }
+  return { prior, next, method, route };
+}
+
+it("keeps published picture replies pinned when adding activity to the same operation", () => {
+  const { prior, next, method } = activityExtension();
+  prior.shapes[method] = "before-activity";
+  expect(checkIntegration(prior, next)).toEqual([]);
+  const id = requestGate(method, wire(pictures));
+  const history = getPwf3Operation(method)!;
+  const old = fingerprint(history.resolve(pictures).responseSchema.describe());
+  const changed = fingerprint(history.resolve(activity).responseSchema.describe());
+  expect(old).not.toBe(changed);
+  next.gates[id] = next.gates[id].replace(old, changed);
+  expect(checkIntegration(prior, next)).toContainEqual(expect.stringContaining("gates " + id));
+});
+
+it("pins the stream selected by a conditional command subscription", () => {
+  const w = links(true)[2];
+  const id = requestGate("events.subscribe/command", wire(w.request));
+  const selected = getPwf3Operation(w.method)!.resolve(w.request);
+  expect(approvedContract().gates[id]).toContain("stream=" + fingerprint(selected.streamItemSchema!.describe()));
+});
+
+it("allows new CONNECT routing rules only for the exact witnessed selectors", () => {
+  const { prior, next, method, route } = activityExtension();
   expect(checkIntegration(prior, next)).toEqual([]);
   next.routes[method] = { cases: [{ version: 14, has: 12 }, ...route.cases] };
   expect(checkIntegration(prior, next)).toContainEqual(expect.stringContaining("unwitnessed route"));
@@ -450,4 +493,19 @@ it("allows new CONNECT routing rules only for the exact witnessed selectors", ()
   const oldKey = requestGate(method, wire(pictures));
   next.gates[oldKey] = next.gates[oldKey].replace("phone=13", "phone=14");
   expect(checkIntegration(prior, next)).toContainEqual(expect.stringContaining("gates " + oldKey));
+});
+
+it("indexes the requirements of a batched revision once across all witnesses", () => {
+  const { prior, next } = activityExtension();
+  const revision = next.revisions["13@14"];
+  let reads = 0;
+  // Include array reads inside Array.includes, not just explicit loop iterations.
+  revision.requires = new Proxy(revision.requires, {
+    get(target, key, receiver) {
+      if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  expect(checkIntegration(prior, next)).toEqual([]);
+  expect(reads).toBe(revision.requires.length);
 });

@@ -57,14 +57,14 @@ export function checkIntegration(target: Contract, next: Contract) {
   const errors: string[] = [];
   const additions = new Set<string>();
   const versions = new Map<string, number>();
-  const changes = new Set<string>();
+  const owners = new Map<string, string>();
   for (const [key, revision] of Object.entries(next.revisions)) {
     const [id, version] = key.split("@");
     if (Number(version) !== (versions.get(id) ?? 0) + 1) errors.push("gap or duplicate " + key);
     versions.set(id, Number(version));
     for (const change of revision.requires) {
-      if (changes.has(change)) errors.push("duplicate requirement " + change);
-      changes.add(change);
+      if (owners.has(change)) errors.push("duplicate requirement " + change);
+      owners.set(change, key);
     }
     if (!target.revisions[key]) additions.add(key);
   }
@@ -91,7 +91,7 @@ export function checkIntegration(target: Contract, next: Contract) {
   }
   for (const [key, witness] of Object.entries(next.witnesses)) {
     const [floor, change] = key.split(" ");
-    if (!next.revisions[floor]?.requires.includes(change)) {
+    if (owners.get(change) !== floor) {
       errors.push("unowned witness " + key);
       continue;
     }
@@ -141,10 +141,8 @@ export function checkIntegration(target: Contract, next: Contract) {
     if (pairs.has(pair)) owned.add(id);
   }
   checkRoutes(target, next, selected, errors);
-  for (const floor of additions) {
-    for (const change of next.revisions[floor].requires) {
-      if (!witnessed.has(change)) errors.push("missing wire witness for " + floor + " " + change);
-    }
+  for (const [change, floor] of owners) {
+    if (additions.has(floor) && !witnessed.has(change)) errors.push("missing wire witness for " + floor + " " + change);
   }
   // A negotiated suffix may change a shared descriptor. Only an explicitly
   // witnessed new revision of that operation can account for that change.

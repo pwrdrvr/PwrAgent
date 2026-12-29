@@ -40,8 +40,10 @@ does not change branch protection, grant policy or the carrier.
 4. Review [the diff](../packages/federation/test-vectors/pwf3-revisions.json).
    `id@version` identifies a revision. The witness rows contain base64 CBOR.
    Gate rows name the operation, request size and SHA-256, required profiles,
-   caller and responder roles, features, grants and phone routing. Negotiated
-   navigation and dashboard rows pin the selected reply and stream schemas. Keep old
+   caller and responder roles, features, grants and phone routing. Each
+   conditional request that selects a specialized reply or stream pins that
+   schema, even when a new revision changes the overall descriptor. Negotiated
+   navigation and dashboard rows also pin both projections. Keep old
    route rules in order. Each inserted rule needs a CONNECT witness that
    selects it first and resolves to its advertised version. Shape rows
    pin the static and conditional fingerprints. An extended descriptor needs
