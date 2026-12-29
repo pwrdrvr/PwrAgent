@@ -325,15 +325,19 @@ permissions as well as spoken approvals, an unmuted microphone and a visible
 call. The owner must confirm that its forge settings allow this thread to
 merge in this repository. The card stays in the Inbox if either connection
 lacks WORKSPACE_GIT 3 support for the card binding. Ordinary phone merges
-still use WORKSPACE_GIT 2. The owner runs the phone's guarded Git preflight. The card must offer
-squash, and any expected commit on the card must match the current full head.
-Queues, warnings, errors and custom commit text require screen review.
+still use WORKSPACE_GIT 2. The director must read the current card with
+`read_waiting` before asking. The owner runs the phone's guarded Git preflight.
+The card must offer squash, and any expected commit must match the current
+full head. Queues, warnings, errors, custom commit text and target branches
+with uppercase letters require screen review.
 
 The app reads the repository, PR number, target branch, short commit and a
 fresh code. The sole approving reply is the requested phrase, for example
 “Squash merge PR 42 code 1234”. A plain yes cannot approve a merge. Losing
-the connection, locking the phone or typing during the question invalidates
-it. On a busy line the phone sends pending locks, mutes and opt-outs first,
+the connection, locking the phone, typing or speaking before the question
+finishes invalidates it. Turning spoken approvals off also cancels the
+question, even if they are turned back on between microphone samples.
+On a busy line the phone sends pending locks, mutes and opt-outs first,
 then restores the latest settings.
 The app checks the card again and submits its key and digest with the method
 and full revision through `git.merge` once. The owner checks the open card

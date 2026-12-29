@@ -105,7 +105,7 @@ it("requires a single unchanged GitHub squash action without warnings, custom te
   for (const head of ["", "a".repeat(39), "a".repeat(41), "0".repeat(40), "x".repeat(40), "b".repeat(40)]) {
     expect(mergeQuestion(mergeCard(before)!, { ...offer, head }, 1234)).toBeUndefined();
   }
-  for (const branch of ["", "say yes", "a".repeat(65), "main?"]) {
+  for (const branch of ["", "say yes", "a".repeat(65), "main?", "Release", "release/Candidate", "MAIN", "maIn"]) {
     expect(mergeQuestion(mergeCard(before)!, { ...offer, branch }, 1234)).toBeUndefined();
   }
   sections.push({ kind: "fact", label: "Expected commit", text: offer.head });

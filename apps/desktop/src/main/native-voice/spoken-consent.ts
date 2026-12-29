@@ -239,6 +239,9 @@ export class SpokenConsent {
 
   private settle(): ConsentEffect[] {
     const { speaking, hearing, visible, working } = this.sound;
+    // An overlapping answer can be transcribed long after the mic goes
+    // quiet. A later noise must never make that answer fresh.
+    if (this.request.reply && this.early !== undefined) return this.to("tap");
     if (this.request.reply && (this.at - this.startedAt >= READ_MS
       || (this.state === "listening" && this.at - this.listeningSince >= LISTEN_MS))) return this.to("tap");
     if (this.state === "listening") {

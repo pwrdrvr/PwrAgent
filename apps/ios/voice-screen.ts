@@ -160,6 +160,8 @@ export class VoiceScreen {
   }
   get running() { return !!this.call && !this.call.over; }
 
+  approvalChanged() { this.call?.approvalChanged(); }
+
   /** Whether the buttons that start a call are there. */
   offer(on: boolean) {
     for (const button of this.starters) button.hidden = !on || this.running;

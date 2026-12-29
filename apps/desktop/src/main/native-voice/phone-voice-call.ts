@@ -496,7 +496,10 @@ export class PhoneVoiceCall {
     const { key } = args;
     if (tool === "read_waiting") {
       this.allow(owner, READ);
-      return this.describe(await this.item(owner, key), owner);
+      const detail = await this.reach.inbox(owner, { tag: "item", key });
+      const description = this.describe(detail, owner);
+      this.read.set(JSON.stringify([owner ?? null, key]), detail);
+      return description;
     }
     if (!this.port.acts) throw new Refusal("This phone was paired to read only.");
     this.allow(owner, MANAGE);
@@ -539,12 +542,6 @@ export class PhoneVoiceCall {
 
   private placeOf(item: InboxWireItem, owner: string | undefined) {
     return { computer: this.label(owner), title: item.threadTitle ?? "Untitled thread" };
-  }
-
-  private async item(owner: string | undefined, key: string) {
-    const detail = await this.reach.inbox(owner, { tag: "item", key });
-    this.read.set(JSON.stringify([owner ?? null, key]), detail);
-    return detail;
   }
 
   private async waiting() {
@@ -613,7 +610,8 @@ export class PhoneVoiceCall {
   private async askFor(owner: string | undefined, key: string) {
     const { signal } = this.mergeLife;
     const before = this.read.get(JSON.stringify([owner ?? null, key]));
-    const detail = await this.item(owner, key);
+    // Revalidation cannot stand in for an explicit read of the current card.
+    const detail = await this.reach.inbox(owner, { tag: "item", key });
     if (this.ended) throw new Refusal("The call ended.");
     // A card's title says little about its prompt, which an agent wrote.
     if (detail.todo && !(before && Buffer.from(before.digest).equals(detail.digest))) {

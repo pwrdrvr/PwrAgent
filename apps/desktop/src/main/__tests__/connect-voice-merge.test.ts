@@ -64,6 +64,29 @@ it("identifies a PR by its validated action even when its title names another PR
   expect((await voice.tool("read_waiting", args)).value.merge).toEqual({ url: mergeTarget.url, method: "squash" });
 });
 
+it.each(["unread", "revised"])("requires an explicit read of the current card despite repeated asks (%s)", async cause => {
+  const { voice, args, card, git, ask } = await setup(true);
+  if (cause === "revised") {
+    expect((await voice.tool("read_waiting", args)).ok).toBe(true);
+    card.updatedAt++;
+  }
+  for (let i = 0; i < 3; i++) {
+    expect(await voice.tool("ask_for_approval", args)).toMatchObject({
+      ok: false, value: { message: expect.stringContaining("read_waiting") },
+    });
+  }
+  expect(git.refresh).not.toHaveBeenCalled();
+  confirmation((await ask()).say);
+});
+
+it("leaves case-sensitive branch distinctions for screen review", async () => {
+  const { git, ask } = await setup();
+  git.state.pr.baseRefName = "Release";
+  expect(await ask()).toMatchObject({ needsTap: true, say: expect.stringContaining("parked") });
+  git.state.pr.baseRefName = "release";
+  expect((await ask()).say).toContain("into release at commit");
+});
+
 it.each(["dismiss", "policy", "revision", "method"])("checks the card at owner admission after the forge gate (%s)", async cause => {
   const { ask, hear, answer, line, git, inbox, policy, card } = await setup(true);
   const gate = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
@@ -156,6 +179,22 @@ it("does not transfer a correct but late answer to another question about the sa
   await answer(confirmation(prior.say));
   await vi.waitFor(() => expect(line.state()).toBe("tap"));
   expect(git.writes).toEqual([]);
+});
+
+it("rejects a delayed transcript from the readback even after a new microphone edge", async () => {
+  const { ask, voice, line, git, answer } = await setup(true);
+  const { say } = await ask();
+  await line.say({ speaking: true });
+  voice.said("assistant", say);
+  vi.advanceTimersByTime(4_000);
+  await line.say({ hearing: true });
+  await line.say({ hearing: false });
+  vi.advanceTimersByTime(5_000);
+  await line.say({ speaking: false });
+  await answer(confirmation(say));
+  await vi.waitFor(() => expect(["allowed", "tap", "closed"]).toContain(line.state()));
+  expect(git.writes).toEqual([]);
+  expect(line.state()).not.toBe("allowed");
 });
 
 it("requires fresh sound after a pause in the final audio of the readback", async () => {
@@ -340,7 +379,10 @@ it.each(["lock", "mute", "disable", "dismiss", "end", "revoke", "hold", "detach"
     await vi.waitFor(() => expect(line.state()).toBe("listening"));
     if (cause === "lock") await line.say({ visible: false });
     if (cause === "mute") await line.say({ muted: true });
-    if (cause === "disable") await line.say({ approvals: false });
+    if (cause === "disable") {
+      await line.say({ approvals: false });
+      await line.say({ approvals: true });
+    }
     if (cause === "dismiss") await line.say({ dismiss: line.asks().at(-1)!.ask });
     if (cause === "revoke") {
       phone.pin.scopes = 15n;

@@ -45,8 +45,9 @@ export function sameMergeCard(before: Detail, after: Detail) {
 }
 
 export function mergeQuestion(card: NonNullable<ReturnType<typeof mergeCard>>, offer: VoiceMerge, code: number): SpokenRequest | undefined {
+  // Git refs are case-sensitive. Speech cannot distinguish Release from release.
   if (!sha.test(offer.head) || (card.expected && card.expected !== offer.head.toLowerCase())
-    || !/^[a-z0-9][a-z0-9._/-]{0,63}$/iu.test(offer.branch)) return;
+    || !/^[a-z0-9][a-z0-9._/-]{0,63}$/u.test(offer.branch)) return;
   const reply = `Squash merge PR ${card.number} code ${code}`;
   const question = `On GitHub, squash merge PR ${card.number} in ${card.repository} into ${spoken(offer.branch)} at commit ${offer.head.slice(0, 8)}. The code is ${code}. To approve, say squash merge PR, the number, then code and the four digits.`;
   return { question, exact: question, again: question, reply };

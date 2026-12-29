@@ -194,6 +194,13 @@ export class PhoneCall {
     throw new Error("Disconnected");
   }
 
+  /** Settings calls this synchronously, even for a brief opt-out between audio samples. */
+  approvalChanged() {
+    if (this.over) return;
+    const approvals = this.platform.approvals();
+    if (approvals !== this.facts.approvals) this.push({ approvals: this.facts.approvals = approvals });
+  }
+
   mute(muted: boolean) {
     if (this.over || this.facts.muted === muted) return;
     this.facts.muted = muted;
@@ -471,9 +478,7 @@ export class PhoneCall {
   private sample() {
     this.timer(() => {
       for (const meter of this.meters) meter.read();
-      // Settings can change it during the call.
-      const approvals = this.platform.approvals();
-      if (approvals !== this.facts.approvals) this.push({ approvals: this.facts.approvals = approvals });
+      this.approvalChanged();
       const now = this.platform.now();
       this.sound("speaking", now - this.heardAt.speaking < SPEAKING_END_MS && !this.interrupted);
       this.sound("hearing", now - this.heardAt.hearing < HEARING_END_MS);

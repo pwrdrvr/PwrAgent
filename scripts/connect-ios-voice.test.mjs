@@ -278,6 +278,21 @@ it("tells the computer when the person turns spoken approvals off during a call"
   expect(Object.assign({}, ...page.line.pushes).approvals).toBe(false);
 });
 
+it("delivers a voice approval opt-out and restore between consecutive microphone samples", async () => {
+  const page = await phone();
+  await page.call();
+  await page.press("Hide the call");
+  await page.settings();
+  page.line.pushes.length = 0;
+  const approval = () => page.document.querySelector("[aria-label='Approve by voice']");
+  approval().click();
+  expect(approval().checked).toBe(false);
+  approval().click();
+  expect(approval().checked).toBe(true);
+  await page.tick();
+  expect(page.line.pushes.filter(change => "approvals" in change)).toEqual([{ approvals: false }, { approvals: true }]);
+});
+
 it("keeps in sight why a thread did not open", async () => {
   const page = await phone();
   await page.call();
