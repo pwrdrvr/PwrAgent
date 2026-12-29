@@ -40,13 +40,14 @@ it("turns recurring low-cost failures into one isolated operator start across sc
   const store = new Observed(db, path.join(tempDir, "graphs"), builtinWorkflows);
   const records = new ThreadTodoStore(db);
   let terminal = Promise.withResolvers<WorkflowRun>();
-  const project = { key: "directory:" + tempDir, path: tempDir, label: "Fixture", kind: "directory" as const };
+  const project = { key: "directory:" + tempDir, path: tempDir, label: "Fixture", kind: "directory" as const,
+    repositoryKey: "github.com/fixture/original" };
   const projectKey = project.key;
   const startThread = vi.fn(async () => ({ threadId: "repair", backend: "codex" as const }));
-  let available = false;
+  let available: typeof project | undefined;
   const runners = {
     startThread: async ({ claimBuilder }) => {
-      claimBuilder?.(available ? project : undefined);
+      claimBuilder?.(available);
       return startThread();
     },
   } as ThreadTodoActionRunners;
@@ -181,7 +182,10 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     expect(() => todos.resolve({ id: card!.id, status: "done", resolution: "sent_here" })).toThrow();
     expect(await todos.runAction(card!.id)).toMatchObject({ status: "open", error: expect.stringMatching(/no longer available/) });
     expect(startThread).not.toHaveBeenCalled();
-    available = true;
+    available = { ...project, repositoryKey: "github.com/fixture/replacement" };
+    expect(await todos.runAction(card!.id)).toMatchObject({ status: "open", error: expect.stringMatching(/no longer available/) });
+    expect(startThread).not.toHaveBeenCalled();
+    available = project;
     const { writes: launch } = await measureSqliteWrites(async () => {
       await Promise.allSettled([todos.runAction(card!.id), todos.runAction(card!.id)]);
     });
