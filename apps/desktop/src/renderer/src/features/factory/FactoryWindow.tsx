@@ -641,9 +641,9 @@ export function FactoryWindow() {
         ) : projects || listError ? (
           <>
             {emptyDreaming ? <>
-              <div className="factory-dream__line">
-                <button className="button button--secondary" onClick={() => { returnToProjects.current = true; setEmptyDreaming(false); }}>Back to projects</button>
-                <div role="tablist" aria-label="Factory views">
+              <div className="factory-dream__line factory-dream__first">
+                <button type="button" className="button button--secondary factory-btn--sm" onClick={() => { returnToProjects.current = true; setEmptyDreaming(false); }}>Back to projects</button>
+                <div className="factory-segmented" role="tablist" aria-label="Factory views">
                   <button type="button" role="tab" aria-selected="true" ref={focusFirstRunTab}>Dreaming</button>
                 </div>
               </div>
@@ -5264,7 +5264,7 @@ function FactoryWorkspace(props: {
               }}
             />
           ) : null}
-          {visitedDreaming && api && <FactoryDreaming scopeIdentity={scopeIdentity} api={api} projects={props.projects}
+          {visitedDreaming && api && <FactoryDreaming pickerProjects={props.pickerProjects} scopeIdentity={scopeIdentity} api={api} projects={props.projects}
             active={homeView === "dreaming"} initialScope={initialDreamingScope} onCount={setDreamingBadge}
             current={scopedProjects} focusCard={dreamingCard} backends={backendCatalogs.local} failures={projectReadErrors} />}
         </div>

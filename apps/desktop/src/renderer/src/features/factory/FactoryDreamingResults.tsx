@@ -29,6 +29,7 @@ const primary = "button button--primary factory-btn--sm";
 type Props = {
   api: DreamingApi;
   projects: ReadonlyMap<string, FactoryProjectOption>;
+  untracked?: ReadonlyMap<string, string>;
   projectKey?: string;
   targetProjectKey?: string;
   data: DreamingSnapshot;
@@ -90,7 +91,7 @@ export function DreamingResults(props: Props) {
   const tracking = new Set(evaluations.map(item => item.id));
   const scoped = supportsScopedDreaming(api);
   const resolveSources = reviewEvidence(result?.reviewSources);
-  const savedCards = new Map(data.scan?.open.map(item => [item.todoId, item]));
+  const savedCards = new Map((data.scan?.open ?? data.reviewOnly)?.map(item => [item.todoId, item]));
   function inScan(card: ThreadTodo) {
     const saved = savedCards.get(card.id);
     return !!saved && saved.key === card.key && saved.actor.backend === card.backend && saved.actor.threadId === card.threadId;
@@ -185,9 +186,10 @@ export function DreamingResults(props: Props) {
         {data.scan.open.length ? count + " open from the latest saved scan."
           : "No open reviews from this scan."}
         {partial && " Partial scan. Some work wasn’t read."}
-        {old && " Out of date. Refresh or preview again."}
+        {old && (data.statusUnavailable ? " Out of date. Refresh to try again." : " Out of date. Preview or run again.")}
       </p> : <p>{data.statusUnavailable ? "Couldn’t read results. Refresh to try again."
         : "No saved scan for this scope. Preview recurring spend and failures before drafting fixes."}</p>}
+      {!!data.reviewOnly?.length && <p>Includes open review-only to-dos from the last saved scan.</p>}
       {eligible.length > 0 && <p>Each run drafts up to 3 repairs. {partial ? "At least " : ""}{eligible.length}
         {eligible.length === 1 ? " qualifies." : " qualify."}
         {eligible.length > 3 && " " + (eligible.length - 3) + " more outside the first three."}</p>}
@@ -219,7 +221,7 @@ export function DreamingResults(props: Props) {
           <Evidence candidate={candidate} />
         </div>)}
       </details>}
-      {preview && !preview.candidates.length && !preview.proposals?.length && !preview.guidance?.length
+      {preview && !data.reviewOnly?.length && !preview.candidates.length && !preview.proposals?.length && !preview.guidance?.length
         && <p>{complete ? "No recurring work found." : "No match in the available evidence."} Preview again after more runs.</p>}
       {visible.map(({ proposal, card }, index) => {
         const target = card && threadTodoActionProject(card);
@@ -241,17 +243,20 @@ export function DreamingResults(props: Props) {
           ?? worktreeBlock(card, projects)
           ?? (proposal && destination !== target?.key ? "Project mismatch. Refresh and check the original to-do." : undefined));
         const actor = card ? { backend: card.backend, threadId: card.threadId } : proposal?.actor;
-        const label = destination ? projects.get(destination)?.label ?? "Scope unavailable" : target?.label;
+        const key = destination ?? target?.key;
+        const label = key ? projects.get(key)?.label ?? props.untracked?.get(key)
+          ?? (target?.key === key ? target.label : "Scope unavailable") : target?.label;
+        const title = card?.key?.startsWith("correction-") ? legacy?.slug ?? card.title : proposal?.title ?? card?.title;
         const rowKey = card ? "card:" + card.id : JSON.stringify([
           actor?.backend, actor?.threadId, proposal?.todoId, destination, proposal?.key,
         ]);
         return <Fragment key={rowKey}>
-          {index === ranked.length && <><h3>Not counted</h3>
+          {index === ranked.length && <><h3 className="factory-dream__older">Not counted</h3>
             <p>{data.scan || preview ? "These open to-dos are outside the latest scan for this scope."
               : "These open to-dos have no matching scan for this scope."}</p></>}
           <div className="factory-dream__row">
           <div className="factory-dream__line">
-            <strong>{proposal && (index + 1) + ". "}{proposal?.title ?? card?.title}</strong>
+            <strong>{proposal && (index + 1) + ". "}{title}</strong>
             <span>{proposal?.kind ?? legacy?.kind ?? "Worktree"} · {proposal?.status === "done" ? (proposal.launched ? "Started" : "Closed")
               : proposal?.status === "new" ? "Suggested" : build && !reason && !checkPreview ? "Ready to start" : "For review"}</span>
           </div>
@@ -261,7 +266,7 @@ export function DreamingResults(props: Props) {
           <button type="button" className={secondary} onClick={() => { props.clearFeedback?.(); select(rowKey); }}>
             Review {card ? "to-do" : "proposal"}
           </button>
-          {props.active && selected === rowKey && <FactorySlideover title={proposal?.title ?? card?.title ?? "Finding"}
+          {props.active && selected === rowKey && <FactorySlideover title={title ?? "Finding"}
             titleId="dreaming-finding" returnFocus={heading} onClose={() => { if (!busy) select(undefined); }}
             footer={props.feedback.text ? <span role={props.feedback.failed ? "alert" : "status"}>{props.feedback.text}</span> : undefined}>
             <div className="factory-dream__review">
@@ -360,8 +365,8 @@ export function DreamingResults(props: Props) {
         const thread = row.startedThread ?? fixes.get(row.id)?.startedThread;
         const key = row.projectKey ?? row.targetProjectKey;
         const project = key && projects.get(key);
-        const scope = project && !project.remoteOnly
-          ? (row.targetProjectKey ? "Unassigned → " : "") + project.label : "Scope unavailable";
+        const name = project && !project.remoteOnly ? project.label : key && props.untracked?.get(key);
+        const scope = name ? (row.targetProjectKey ? "Unassigned → " : "") + name : "Scope unavailable";
         const failure = isFailureShare(row.metric);
         const amount = (n: number) => failure ? failurePercent(n) : row.metric === "usd" ? dollars(n) : n.toLocaleString() + " tokens";
         const days = evaluationDaysLeft(row, Date.now());

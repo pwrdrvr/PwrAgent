@@ -317,3 +317,34 @@ it("keeps older reviews outside the latest count and distinguishes every empty s
   expect(reviewSummary({ ...valid, result: { evaluations: [], last: { ...failure, projectKey: project.key } } }, now + 2).label).toBe("Old");
   expect(reviewSummary({ ...valid, statusUnavailable: true }, now).label).toBe("Old");
 });
+
+it("retains a saved correction across previews, without reviving old builders or closed cards", async () => {
+  const reviewer = { ...actor, threadId: "reviewer" };
+  const row = { actor: reviewer, key: "correction-" + "c".repeat(64), todoId: "rule" };
+  const repair = { actor, key: proposal.key, todoId: card.id };
+  const reader = new DreamingReader();
+  let open = [row, repair];
+  let at = 1;
+  const api = fixture({
+    dreaming: async ({ action }: { action: string }) => ({
+      evaluations: [], scans: [{ at, actor, open, sampled: false, projectKey: "a" }],
+      preview: action === "preview" ? { projectKey: "a", sampled: false, estimatedUsd: 0, candidates: [],
+        coverage: { eligible: 1, read: 1, failed: 0, omitted: 0 } } : undefined,
+    }),
+    listThreadTodos: async ({ threadId }: { threadId: string }) => ({
+      todos: threadId === reviewer.threadId
+        ? [{ ...reviewer, id: row.todoId, key: row.key, title: "Correction", status: "open" }] : [card],
+    }),
+  });
+  const read = (scan: boolean) => reader.load(api, scan, "a", () => {});
+  expect(reviewSummary(await read(false), 1).label).toBe("2");
+  const preview = await read(true);
+  expect(preview.cards.map(item => item.id)).toContain(row.todoId);
+  expect(reviewSummary(preview, Date.now()).label).toBe("1");
+  expect(reviewSummary(await read(false), Date.now()).label).toBe("1");
+  at = Date.now() + 1;
+  open = [row];
+  expect(reviewSummary(await read(false), at).label).toBe("1");
+  open = [];
+  expect(reviewSummary(await read(false), at).label).toBe("0");
+});

@@ -396,12 +396,16 @@ test("a saved correction shows the comparison and only verified sources before i
       openFactoryThread: async (url: string) => { host.opened.push(url); },
       resolveThreadTodo: async () => { throw new Error("Unexpected dismiss"); },
       dreaming: async ({ action }: { action: string }) => {
-        if (action !== "status") throw new Error("Unexpected scan");
+        if (action !== "status" && action !== "preview") throw new Error("Unexpected mutation");
         return {
-          scans: [{ at: Date.now(), sampled: false, actor, open: [review] }],
-          evaluations: [{ id: "ci", startedAt: 1, status: "improved", metric: "failurePct", slug: "ci-checks",
+          preview: action === "preview" ? { sampled: false, estimatedUsd: 0, candidates: [],
+            coverage: { eligible: 12, read: 12, omitted: 0, failed: 0 } } : undefined,
+          scans: [{ at: Date.now() - 3600000, sampled: false, actor, open: [review] }],
+          evaluations: [{ id: "untracked", projectKey: "directory:/Users/harold/pwrdrvr/pwragent-site",
+            startedAt: 1, status: "improved", metric: "tokens", slug: "ci-checks", before: 1300, after: 510,
+            beforeRuns: 3, afterRuns: 8 }, { id: "ci", startedAt: 1, status: "improved", metric: "failurePct", slug: "ci-checks",
             targetProjectKey: "directory:/Users/harold/pwrdrvr/PwrAgnt", before: 60, after: 15, beforeRuns: 10, afterRuns: 20, sampled: true }],
-          reviewSources: [{ ...review, unavailable: 1, sources: Array.from({ length: 5 }, (_, i) =>
+          reviewSources: [{ ...review, unavailable: 1, sources: Array.from({ length: 3 }, (_, i) =>
             ({ backend: "codex", threadId: "checked-" + i, title: "Source thread " + (i + 1) })) }],
         };
       },
@@ -425,7 +429,7 @@ test("a saved correction shows the comparison and only verified sources before i
   await expect(review).toContainText("3 repeats in 12 threads");
   await expect(review).not.toContainText("private-reference");
   await expect(review).toContainText("1 source is no longer available");
-  await expect(review.getByRole("button", { name: /Open source/i })).toHaveCount(4);
+  await expect(review.getByRole("button", { name: /Open source/i })).toHaveCount(3);
   await expect(review.getByRole("button", { name: /Start in worktree|Mark live|Test draft/ })).toHaveCount(0);
   for (const theme of ["light", "dark"] as const) {
     await page.evaluate(value => window.factoryInvariants!.setTheme(value), theme);
@@ -437,7 +441,7 @@ test("a saved correction shows the comparison and only verified sources before i
       }));
       expect(check.violations).toEqual([]);
       if (process.env.FACTORY_DREAMING_CAPTURE) await page.screenshot({
-        path: resolve(process.env.FACTORY_DREAMING_CAPTURE, theme + "-" + width + "-correction.png"),
+        animations: "disabled", path: resolve(process.env.FACTORY_DREAMING_CAPTURE, theme + "-" + width + "-correction.png"),
       });
     }
   }
@@ -445,19 +449,111 @@ test("a saved correction shows the comparison and only verified sources before i
   await expect.poll(() => page.evaluate(() => (window as unknown as { opened: string[] }).opened)).toEqual([expect.stringContaining("checked-0")]);
   await page.keyboard.press("Escape");
   await expect(tab).toContainText("Not counted");
+  await expect(tab).toContainText("pwragent-site · Not tracked");
+  await expect(tab).toContainText("Run the focused tests before publishing.");
   await expect(tab).toContainText("Unassigned → PwrAgnt · Partial sample");
   if (process.env.FACTORY_DREAMING_CAPTURE) {
     for (const theme of ["light", "dark"] as const) {
       await page.evaluate(value => window.factoryInvariants!.setTheme(value), theme);
       for (const width of [650, 1100]) {
         await page.setViewportSize({ width, height: 900 });
-        await tab.getByText("Tracked repairs").scrollIntoViewIfNeeded();
+        await tab.getByText("Tracked repairs").evaluate(node => node.scrollIntoView({ block: "center" }));
         await page.evaluate(() => window.factoryInvariants!.waitSettled());
-        await page.screenshot({ path: resolve(process.env.FACTORY_DREAMING_CAPTURE, theme + "-" + width + "-study.png") });
+        await page.screenshot({ animations: "disabled", path: resolve(process.env.FACTORY_DREAMING_CAPTURE, theme + "-" + width + "-study.png") });
       }
     }
   }
   await tab.getByRole("button", { name: "Review to-do" }).last().click();
   await expect(review).toContainText("Source threads weren’t saved");
   await expect(review.getByRole("button", { name: /Open source/i })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await tab.getByRole("button", { name: "Preview scan" }).click();
+  await expect(tab).toContainText("Includes open review-only to-dos");
+  await expect(tab).not.toContainText("No recurring work found");
+  await expect(trigger).toContainText("1");
+  await page.setViewportSize({ width: 650, height: 900 });
+  await tab.getByText("To review").evaluate(node => node.scrollIntoView({ block: "center" }));
+  await captureState(page, "correction-after-preview");
+});
+
+async function captureState(page: import("@playwright/test").Page, name: string) {
+  await page.evaluate(() => window.factoryInvariants!.waitSettled());
+  if (process.env.FACTORY_DREAMING_CAPTURE) await page.screenshot({
+    animations: "disabled", path: resolve(process.env.FACTORY_DREAMING_CAPTURE, name + "-650.png"),
+  });
+}
+
+test("first run moves focus both ways and remote-only projects leave scanning opt-in", async ({ page }) => {
+  await page.setViewportSize({ width: 650, height: 900 });
+  await page.goto("/factory-v3-1.html?dreamingProjects=first");
+  const setup = () => page.evaluate(() => {
+    Object.assign((window as unknown as { pwragent: object }).pwragent, {
+      readFactoryPortfolios: async () => ({ groups: [] }),
+      readDreamingSchedules: async () => ({ schedules: [], truncated: false }),
+      dreaming: async () => ({ evaluations: [] }),
+      readAutomationSavings: async () => ({ savedUsd: { low: 0, p50: 0, high: 0 }, estimatedUsd: 0, measuredUsd: 0 }),
+    });
+  });
+  const launch = page.getByRole("button", { name: "Dreaming" });
+  await launch.focus();
+  await setup();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("tab", { name: "Dreaming" })).toBeFocused();
+  await captureState(page, "first-run");
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Enter");
+  await expect(launch).toBeFocused();
+  await page.goto("/factory-v3-1.html?dreamingProjects=remote");
+  await setup();
+  await page.getByRole("tab", { name: /^Dreaming/ }).click();
+  await expect(page.getByText("Choose what to scan", { exact: false })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Preview scan|Run now/ })).toHaveCount(0);
+  await captureState(page, "remote-only");
+});
+
+test("zero states and new repair limits are explicit at narrow widths", async ({ page }) => {
+  await page.setViewportSize({ width: 650, height: 900 });
+  await page.goto("/factory-v3-1.html?theme=light");
+  const trigger = page.getByRole("tab", { name: /^Dreaming/ });
+  await expect(trigger).toBeVisible();
+  await page.evaluate(() => {
+    const host = window as unknown as { pwragent: object; state: string };
+    const actor = { backend: "codex", threadId: "reviewer" };
+    Object.assign(host.pwragent, {
+      readFactoryPortfolios: async () => ({ groups: [] }),
+      readDreamingSchedules: async () => ({ schedules: [], truncated: false }),
+      listThreadTodos: async () => ({ todos: [] }),
+      readAutomationSavings: async () => ({ savedUsd: { low: 8, p50: 10, high: 12 }, estimatedUsd: 5, measuredUsd: 14 }),
+      dreaming: async ({ action }: { action: string }) => ({
+        evaluations: [], scans: !host.state ? [] : [{ actor, open: [], sampled: host.state === "partial",
+          at: Date.now() - (host.state === "old" ? 8 : 1) * 86400000 }],
+        preview: action === "preview" ? { sampled: false, estimatedUsd: 0, candidates: [],
+          coverage: { eligible: 2, read: 2, omitted: 0, failed: 0 },
+          proposals: ["build", "install", "check", "lint", "format"].map((slug, index) => ({
+            key: "dream-build-" + String(index).repeat(64), kind: "script", title: "Reduce retries in " + slug,
+            projectKey: "directory:/Users/harold/pwrdrvr/pwragent-site", slug, runs: 6, failures: 2, status: "new",
+            source: "workflow", tokens: 12000, micros: 1500000,
+          })) } : undefined,
+      }),
+    });
+  });
+  await trigger.click();
+  const tab = page.getByRole("tabpanel", { name: "Dreaming" });
+  for (const [state, expected] of [["unknown", "–"], ["old", "Old"], ["partial", "Partial"], ["complete", "0"], ["limit", "0"]] as const) {
+    if (state === "unknown") await expect(tab).toContainText("No saved scan");
+    else if (state === "limit") {
+      await tab.getByRole("button", { name: "Preview scan" }).click();
+      await expect(tab).toContainText("5 qualify. 2 more");
+      await expect(tab.getByText("pwragent-site · Not tracked")).toHaveCount(5);
+    } else {
+      await page.evaluate(value => { (window as unknown as { state: string }).state = value; }, state);
+      await tab.getByRole("button", { name: "Refresh" }).click();
+    }
+    await expect(trigger.locator(".factory-segmented__count")).toHaveText(expected);
+    await captureState(page, state);
+    const check = await page.evaluate(() => window.factoryInvariants!.checkSurface({
+      rootSelector: ".factory-dream--tab", surface: "Dreaming reviews",
+    }));
+    expect(check.violations).toEqual([]);
+  }
 });

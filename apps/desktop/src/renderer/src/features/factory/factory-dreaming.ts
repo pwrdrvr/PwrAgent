@@ -128,6 +128,7 @@ export function reviewEvidence(records?: readonly ReviewSources[]) {
 
 export type DreamingSnapshot = {
   scan?: DreamingScan;
+  reviewOnly?: DreamingScan["open"];
   statusUnavailable?: boolean;
   scannedAt?: number;
   schedule?: ScopedSchedule;
@@ -156,7 +157,8 @@ export function reviewSummary(data: DreamingSnapshot, now: number) {
     && (coverage.failed || coverage.omitted || coverage.read !== coverage.eligible)));
   const old = !!scannedAt && oldDreamingScan(scannedAt, now, schedule,
     statusUnavailable || newerFailure({ ...preview, at: scannedAt }, last));
-  const count = dreamingCount(data.cards, preview.proposals ?? [], preview.projectKey, preview.targetProjectKey);
+  const count = dreamingCount(data.cards, preview.proposals ?? [], preview.projectKey, preview.targetProjectKey)
+    + new Set(data.reviewOnly?.map(row => row.key)).size;
   const unknown = !coverage || preview.sampled === undefined || data.errors.some(error => error.startsWith("Proposals ")
     || error.startsWith("Partial review list"));
   const label = !count && unknown && !partial && !old ? "–" : reviewCountLabel(count, partial || unknown, old);
@@ -215,7 +217,12 @@ export async function readFactoryDreaming(
   // last run and actors named by the bounded preview, once per Agent.
   const owners = new Map<string, DreamingActor>();
   const receipt = preview ? undefined : saved;
+  // The preview ranks builders only. Keep the last run’s review-only cards
+  // for this exact scope, rechecking native state before counting them.
+  const carry = preview ? (saved?.open ?? (!result?.scans ? previous?.scan?.open ?? previous?.reviewOnly : undefined))
+    ?.filter(row => /^(?:correction-[a-f0-9]{64}|reflection-[a-f0-9]{16})$/.test(row.key)) : undefined;
   for (const actor of [focusOwner, schedule, result?.last?.actor, receipt?.actor,
+    ...(carry ?? []).map(item => item.actor),
     ...(preview?.proposals ?? []).map(p => p.actor), ...(receipt?.open ?? []).map(item => item.actor)]) {
     if (actor && owners.size >= 8 && !owners.has(dreamingActorKey(actor))) {
       errors.push("Partial review list. Open the other Agents’ to-dos to inspect all findings.");
@@ -226,9 +233,14 @@ export async function readFactoryDreaming(
   const pages = await Promise.all([...owners.values()].map(owner =>
     read("Proposals", () => readAgentCards(api, owner))));
   const cards = pages.flatMap(page => page ?? []);
+  const byId = carry?.length ? new Map(cards.map(card => [card.id, card])) : undefined;
+  const reviewOnly = carry?.filter(row => {
+    const card = byId?.get(row.todoId);
+    return card && card.key === row.key && !card.action && dreamingActorKey(row.actor) === dreamingActorKey(card);
+  });
   return {
     schedule, schedules, truncated, result: result ?? previous?.result, statusUnavailable: !result,
-    preview, savings, cards, scan: receipt,
+    preview, savings, cards, scan: receipt, reviewOnly,
     scannedAt: result?.preview && preview ? Date.now() : preview ? previous?.scannedAt : undefined,
     errors: [...new Set(errors)], scheduleKnown,
   };

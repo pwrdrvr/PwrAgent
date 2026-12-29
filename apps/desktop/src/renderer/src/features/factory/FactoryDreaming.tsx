@@ -17,6 +17,7 @@ import "./factory-dreaming.css";
 type Props = {
   api: DreamingApi;
   projects: readonly FactoryProjectOption[];
+  pickerProjects?: readonly FactoryProjectOption[];
   current: readonly FactoryProjectOption[];
   focusCard?: DreamingActor & { id: string; projectKey?: string };
   backends?: readonly BackendSummary[];
@@ -55,7 +56,7 @@ export function FactoryDreaming(props: Props) {
     feedback={feedback} setFeedback={setFeedback} />;
 }
 
-function DreamingScopePanel({ api, projects, current, backends, failures, active, initialScope, onCount, focusCard,
+function DreamingScopePanel({ api, projects, pickerProjects, current, backends, failures, active, initialScope, onCount, focusCard,
   busy, setBusy, feedback, setFeedback }: Props & {
   busy: boolean;
   setBusy: (value: boolean) => void;
@@ -81,6 +82,9 @@ function DreamingScopePanel({ api, projects, current, backends, failures, active
     setTarget(undefined);
   }, [busy, current, focusCard, scoped]);
   useEffect(() => () => onCount?.(undefined), [onCount]);
+  // Picker-only entries can name evidence but never authorize a target.
+  const untracked = useMemo(() => new Map(pickerProjects?.filter(row => !row.remoteOnly && row.tracked === false)
+    .map(row => [row.key, row.label + " · Not tracked"])), [pickerProjects]);
   const byKey = useMemo(() => new Map(projects.map(project => [project.key, project])), [projects]);
   useEffect(() => {
     if (!scoped || !api.readFactoryPortfolios) return;
@@ -163,16 +167,17 @@ function DreamingScopePanel({ api, projects, current, backends, failures, active
             onClick={() => setScope("")}>Use entire local profile</button>}
         </section>
         {feedback.text && <div className="factory-dream__feedback" role={feedback.failed ? "alert" : "status"}>{feedback.text}</div>}
-        {!invalid && <DreamingSession key={JSON.stringify([key, target])} active={active} onCount={onCount} feedback={feedback} api={api} projects={byKey} projectKey={key} targetProjectKey={target}
+        {!invalid && <DreamingSession untracked={untracked} key={JSON.stringify([key, target])} active={active} onCount={onCount} feedback={feedback} api={api} projects={byKey} projectKey={key} targetProjectKey={target}
           setBusy={setBusy} focusCard={focusCard} backends={backends} setFeedback={setFeedback} refreshGroups={() => setRevision(value => value + 1)} />}
       </div>
     </div>
   );
 }
 
-function DreamingSession({ active, onCount, feedback, api, projects, projectKey, targetProjectKey, setBusy, refreshGroups, backends, setFeedback, focusCard }: {
+function DreamingSession({ active, untracked, onCount, feedback, api, projects, projectKey, targetProjectKey, setBusy, refreshGroups, backends, setFeedback, focusCard }: {
   api: DreamingApi;
   projects: ReadonlyMap<string, FactoryProjectOption>;
+  untracked: ReadonlyMap<string, string>;
   projectKey?: string;
   targetProjectKey?: string;
   focusCard?: Props["focusCard"];
@@ -224,8 +229,9 @@ function DreamingSession({ active, onCount, feedback, api, projects, projectKey,
   const block = dreamingRunBlock({ now: Date.now(), actor, last, nextAllowedAt: result?.nextAllowedAt });
   const toggle = schedule?.status === "enabled" ? api.pauseAutomation : api.resumeAutomation;
   const scope = projectKey ? { projectKey } : targetProjectKey ? { targetProjectKey } : {};
-  const describe = (row: ScopedSchedule) => row.projectKey ? projects.get(row.projectKey)?.label ?? row.projectKey
-    : row.targetProjectKey ? "Unassigned → " + (projects.get(row.targetProjectKey)?.label ?? row.targetProjectKey)
+  const projectLabel = (key: string) => projects.get(key)?.label ?? untracked.get(key) ?? "Scope unavailable";
+  const describe = (row: ScopedSchedule) => row.projectKey ? projectLabel(row.projectKey)
+    : row.targetProjectKey ? "Unassigned → " + projectLabel(row.targetProjectKey)
       : "Entire local profile";
   const busy = Boolean(pending);
   const canSchedule = data?.scheduleKnown && !data.statusUnavailable && Boolean(result) && actor && !busy;
@@ -265,7 +271,7 @@ function DreamingSession({ active, onCount, feedback, api, projects, projectKey,
 
   if (!data) return <p role="status">Reading Dreaming on this machine…</p>;
   const lastKey = last?.projectKey ?? last?.targetProjectKey;
-  const lastScope = lastKey ? (last?.targetProjectKey ? "Unassigned → " : "") + (projects.get(lastKey)?.label ?? lastKey) : "Profile";
+  const lastScope = lastKey ? (last?.targetProjectKey ? "Unassigned → " : "") + projectLabel(lastKey) : "Profile";
   return <>
     <section className="factory-dream__schedule">
       {data.scan && <p>Saved scan · {timeLabel(data.scan.at)} · {data.scan.sampled ? "Partial" : "Complete"}
@@ -352,7 +358,7 @@ function DreamingSession({ active, onCount, feedback, api, projects, projectKey,
       {data.statusUnavailable && data.result && <p role="status">Showing the last known results. Refresh to confirm the current state.</p>}
       {data.errors.map(message => <p key={message} role="alert">{message}</p>)}
     </section>
-    <DreamingResults summary={summary} active={active} feedback={feedback} clearFeedback={() => setFeedback({ text: "" })} api={api} focusId={focusCard?.id} backends={backends} data={data} projects={projects} projectKey={projectKey} targetProjectKey={targetProjectKey} busy={busy}
+    <DreamingResults untracked={untracked} summary={summary} active={active} feedback={feedback} clearFeedback={() => setFeedback({ text: "" })} api={api} focusId={focusCard?.id} backends={backends} data={data} projects={projects} projectKey={projectKey} targetProjectKey={targetProjectKey} busy={busy}
       act={act} openThread={openThread} />
   </>;
 }
