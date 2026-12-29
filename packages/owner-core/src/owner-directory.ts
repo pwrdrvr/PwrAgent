@@ -21,6 +21,8 @@ export interface DirectoryChange {
 export interface DirectorySink {
   principal: string;
   binding: object;
+  // A recipient can change encoding on the same authenticated connection.
+  projection?: string;
   visible(row: DirectoryRow): boolean;
   deliver(change: DirectoryChange, snapshot: () => IterableIterator<DirectoryRow>): void;
   failed(error: unknown): void;
@@ -28,6 +30,7 @@ export interface DirectorySink {
 
 interface View {
   binding: object;
+  projection?: string;
   rows: Map<string, DirectoryRow>;
 }
 
@@ -218,19 +221,23 @@ export class OwnerDirectory {
         stale.delete(id);
         const previous = this.views.get(id);
         const initial = previous?.binding !== sink.binding;
+        const reproject = !initial && previous.projection !== sink.projection;
         const rows = initial ? new Map<string, DirectoryRow>() : previous.rows;
         const upserts: DirectoryRow[] = [];
         const removes: string[] = [];
         try {
-          for (const key of initial ? next.keys() : changed) {
+          // Keep the old membership so withdrawals in this same batch are
+          // delivered alongside the updated encoding of retained entries.
+          const keys = reproject ? new Set([...rows.keys(), ...changed]) : initial ? next.keys() : changed;
+          for (const key of keys) {
             const row = next.get(key);
             if (row && sink.visible(row)) {
               const old = rows.get(key);
               rows.set(key, row);
-              if (!old || content.has(key)) upserts.push(row);
+              if (!old || reproject || content.has(key)) upserts.push(row);
             } else if (rows.delete(key)) removes.push(key);
           }
-          this.views.set(id, { binding: sink.binding, rows });
+          this.views.set(id, { binding: sink.binding, projection: sink.projection, rows });
           if (initial || upserts.length || removes.length) {
             sink.deliver({ initial, upserts, removes }, () => rows.values());
           }
