@@ -500,6 +500,8 @@ test("first run moves focus both ways and remote-only projects leave scanning op
   await page.keyboard.press("Enter");
   await expect(page.getByRole("tab", { name: "Dreaming" })).toBeFocused();
   await captureState(page, "first-run");
+  expect(await page.locator(".factory-dream__first").evaluate(row => row.getBoundingClientRect().height))
+    .toBeLessThan(60);
   await page.keyboard.press("Shift+Tab");
   await page.keyboard.press("Enter");
   await expect(launch).toBeFocused();
