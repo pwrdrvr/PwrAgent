@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { ChildProcess, execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { appendFile, chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -151,7 +151,7 @@ function openCodeFixture(scenario: Scenario) {
 // OpenCode 1.19.6 replaces session/new errors with a generic ACP service
 // failure. Its structured log has the cause. The adjacent raw request dump
 // includes the MCP gateway Authorization header and must stay out of CI.
-function openCodeStartDiagnostics() {
+function openCodeStartDiagnostics(spawnChild: AcpStdioSpawn = spawn) {
   let errors = "";
   function listen(stderr: Readable) {
     const lines = createInterface({ input: stderr });
@@ -162,8 +162,8 @@ function openCodeStartDiagnostics() {
     });
   }
   const spawnWithLogs: AcpStdioSpawn = (command, args, options) => {
-    const child = spawn(command, args, options);
-    listen(child.stderr);
+    const child = spawnChild(command, args, options);
+    if (child.stderr) listen(child.stderr);
     return child;
   };
   return {
@@ -2123,6 +2123,13 @@ const pinnedAdditionalAcp = [
 ] as const;
 
 describe("acp:opencode MCP gateway and Chat Completions accounting", () => {
+  it("returns a child without stderr so the transport can handle the spawn error", () => {
+    // EMFILE can leave the child without pipes before its asynchronous error.
+    const child = new ChildProcess();
+    const diagnostics = openCodeStartDiagnostics(() => child);
+    expect(diagnostics.spawn("opencode", ["acp"], {})).toBe(child);
+  });
+
   it("reports the OpenCode cause across pipe reads without the rejected request's headers", () => {
     const record = "timestamp=2026-12-29T16:00:02Z level=ERROR run=fixture message=failed "
       + 'error="SQLiteError: fixture storage unavailable"';
