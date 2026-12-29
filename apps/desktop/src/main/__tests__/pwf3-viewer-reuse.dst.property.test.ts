@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { ViewerHistory } from "@pwragent/federation/pwf3-client/history";
+import { fillHistoryScreen } from "@pwragent/federation/pwf3-client/history-screen";
 import { OwnerHistoryTail, replayTail } from "@pwragent/owner-core/history-tail";
 import { OwnerTailIndex } from "@pwragent/owner-core/history-tail-index";
 import { projectHistoryWindow } from "@pwragent/owner-core/history-window";
@@ -42,11 +43,11 @@ function world(perView?: number) {
       text: (n + " ").padEnd(size, String.fromCharCode(97 + n % 26)),
       turn: { id: "turn", rootTurnId: "root", status: "in_progress" } });
   };
-  function begin(v: View, before?: string) {
+  function begin(v: View, before?: string, focus?: ReturnType<ViewerHistory["focus"]>) {
     const granted = grant(v.owner);
     const key = id(v);
     const pending = cache.prepare(identity(v), { threadId: thread(v), backend: "codex" }, v.screen, before,
-      () => grant(v.owner) === granted);
+      () => grant(v.owner) === granted, focus);
     // Only this view's own verified pieces may be offered for it.
     for (const claim of pending.request.coverage ?? []) expect(held.get(key)?.has(claim.key)).toBe(true);
     expect(pending.request.coverage?.length ?? 0).toBeLessThanOrEqual(historyClaimLimit);
@@ -72,8 +73,10 @@ function world(perView?: number) {
       expect(row.text === full.slice(end - row.bytes, end)).toBe(true);
       window.set(row.id + ":" + row.trailingBytes, row.text);
     }
-    return { reply, window, bytes: sent(reply), commit() {
+    return { reply, window, page: verified.page, bytes: sent(reply), commit() {
       if (!verified.commit()) return false;
+      // An accepted page never displaces the selection that carried it.
+      expect(read.current()).toBe(true);
       const keys = held.get(read.key) ?? held.set(read.key, new Set()).get(read.key)!;
       for (const row of reply.entries) if (row.type === "message") keys.add(row.key);
       return true;
@@ -84,6 +87,26 @@ function world(perView?: number) {
     const result = await settle(read, await answer(read.request));
     expect(result.commit()).toBe(true);
     return result;
+  }
+  // The newest screen as both clients read it: the head, then the piece
+  // before a short tail, then one more look at the selection.
+  async function screen(v: View, pause: (step: string) => Promise<unknown> = async () => {}, last = () => {}) {
+    const read = begin(v);
+    const expired = () => new Error("expired");
+    await pause("answer");
+    const head = await settle(read, await answer(read.request)).catch(() => { throw expired(); });
+    await pause("commit");
+    if (!head.commit()) throw expired();
+    const page = await fillHistoryScreen(head.page, async handle => {
+      const part = begin(v, handle);
+      await pause("earlier");
+      const next = await settle(part, await answer(part.request)).catch(() => { throw expired(); });
+      if (!next.commit()) throw expired();
+      return next.page;
+    });
+    last();
+    if (!read.current()) throw expired();
+    return { read, page };
   }
   // Follow every earlier page, as an operator scrolling to the start would.
   async function drain(v: View) {
@@ -101,7 +124,15 @@ function world(perView?: number) {
     expect(now.views).toBeLessThanOrEqual(4 * cap / Math.min(piece, cap));
     return now;
   }
-  return { cache, rows, thread, grants, grant, id, identity, add, begin, answer, settle, open, drain, bounded, held };
+  // One saved message, checked again on its own. A piece of a longer
+  // message has no address of its own and is skipped.
+  const point = (v: View, keys: readonly string[]) => {
+    for (const key of keys) {
+      const focus = cache.focus(identity(v), { threadId: thread(v), backend: "codex" }, v.screen, key);
+      if (focus) return begin(v, undefined, focus);
+    }
+  };
+  return { cache, rows, thread, grants, grant, id, identity, add, begin, point, answer, settle, open, screen, drain, bounded, held };
 }
 
 async function cycle(views: number, size = piece, perView?: number) {
@@ -156,11 +187,12 @@ it("makes room when a page lands, not only when a view opens", async () => {
 });
 
 it("counts saved positions against the same four-view ceiling", async () => {
-  // Bytes alone never fill here. Each read of a thread longer than a
-  // screen saves one position, up to 128 for a view and 512 in all.
+  // Bytes alone never fill here. Each read that leaves text above its
+  // screen saves one position, up to 128 for a view and 512 in all. A
+  // message one byte past a piece does that with a single entry.
   const w = world();
   for (let i = 0; i < 5; i++) {
-    for (let n = 0; n < 9; n++) w.add(view(i, "a", "compact"), 1);
+    w.add(view(i, "a", "compact"), piece + 1);
     for (let n = 0; n < 128; n++) await w.open(view(i, "a", "compact"));
     expect(w.bounded()).toMatchObject({ positions: Math.min(i + 1, 4) * 128, views: Math.min(i + 1, 4) });
   }
@@ -190,6 +222,33 @@ it("drops whole views oldest first once the shared bytes run out", async () => {
   }
 });
 
+it("never displaces a thread with its own page", async () => {
+  // Five threads fill all but one piece. A sixth is requested, the five
+  // refresh while it is in flight, and its three pieces then arrive. The
+  // sixth was opened least recently, and it is the one being read.
+  const w = world(4 * piece);
+  for (let i = 0; i <= 5; i++) for (let n = 0; n < 3; n++) w.add(view(i), piece);
+  for (let i = 1; i <= 5; i++) await w.open(view(i));
+  const read = w.begin(view(0));
+  for (let i = 1; i <= 5; i++) w.begin(view(i));
+  const staged = await w.settle(read, await w.answer(read.request));
+  expect(staged.commit()).toBe(true);
+  expect(w.bounded()).toMatchObject({ bytes: 15 * piece, views: 5 });
+  expect((await w.open(view(0))).bytes).toBe(0);
+  // The same on a first screen that needs the piece before a short tail.
+  const long = world(4 * piece);
+  for (let i = 1; i <= 5; i++) {
+    for (let n = 0; n < 3; n++) long.add(view(i), piece);
+    await long.open(view(i));
+  }
+  long.add(view(0), 2 * piece + 1);
+  const shown = await long.screen(view(0), async step => {
+    if (step === "answer") for (let i = 1; i <= 5; i++) long.begin(view(i));
+  });
+  expect(shown.page.entries.map(row => row.type === "message" && row.bytes)).toEqual([piece, 1]);
+  long.bounded();
+});
+
 it("keeps two owners apart and forgets only the one that was revoked", async () => {
   const w = world();
   const all = ["a", "b"].flatMap(owner => Array.from({ length: 4 }, (_, i) => view(i, owner)));
@@ -210,34 +269,47 @@ it("keeps two owners apart and forgets only the one that was revoked", async () 
 });
 
 type Step =
-  | { kind: "open"; view: number }
+  | { kind: "open" | "earlier" | "point"; view: number }
   | { kind: "append" | "edit" | "rewind"; view: number; size: number }
   | { kind: "retire" | "regrant" | "interrupt"; owner: number }
   | { kind: "clear" };
 const owners = ["a", "b"];
-const sizes = fc.constantFrom(8, 4096, piece, 40000);
+const sizes = fc.constantFrom(8, 4096, piece, piece, 40000, 40000);
 const step: fc.Arbitrary<Step> = fc.oneof(
   { weight: 12, arbitrary: fc.record({ kind: fc.constant("open" as const), view: fc.nat(11) }) },
-  { weight: 4, arbitrary: fc.record({ kind: fc.constantFrom("append" as const, "edit" as const, "rewind" as const),
-    view: fc.nat(11), size: sizes }) },
+  { weight: 5, arbitrary: fc.record({ kind: fc.constantFrom("earlier" as const, "point" as const), view: fc.nat(11) }) },
+  { weight: 6, arbitrary: fc.record({ kind: fc.constantFrom("append" as const, "append" as const, "append" as const,
+    "edit" as const, "rewind" as const), view: fc.nat(11), size: sizes }) },
   { weight: 1, arbitrary: fc.record({ kind: fc.constantFrom("retire" as const, "regrant" as const, "interrupt" as const),
     owner: fc.nat(1) }) },
   { weight: 1, arbitrary: fc.constant({ kind: "clear" as const }) },
 );
-const pick = (i: number) => view(i % 6, owners[Math.floor(i / 6) % 2], i % 3 ? "wide" : "compact");
+const place = (i: number) => view(i % 6, owners[Math.floor(i / 6) % 2], i % 3 ? "wide" : "compact");
 
 // The reference is the four-slot rule this replaced. Whatever it would
 // still hold must reopen for no more than the pieces that changed. While
 // everything opened so far fits the shared bytes, that holds for every
 // view. The oracle never asks the store what it kept.
-async function replay(steps: readonly Step[], perView = 8 * piece) {
+async function replay(steps: readonly Step[], perView = 6 * piece) {
   const w = world(perView);
+  // A view never trims its own newest screen: six pieces wide, two compact.
+  const pick = (i: number): View => perView < 6 * piece ? { ...place(i), screen: "compact" } : place(i);
   const floor = Math.min(piece, perView);
   let recent: string[] = [], overflowed = false, reused = 0;
   const windows = new Map<string, Map<string, string>>();
   const charge = new Map<string, Set<string>>();
+  const heads = new Map<string, { before?: string; keys: string[]; version: number }>();
+  const versions = new Map<string, number>();
+  const pages = new Map<string, string>();
+  const version = (v: View) => versions.get(w.thread(v)) ?? 0;
+  const weigh = (set: Iterable<string>) => {
+    let bytes = 0;
+    for (const entry of set) bytes += entry.length;
+    return bytes;
+  };
   const forget = (gone: (key: string) => boolean) => {
     recent = recent.filter(key => !gone(key));
+    for (const key of [...heads.keys()]) if (gone(key)) heads.delete(key);
     for (const key of [...windows.keys()]) if (gone(key)) windows.delete(key);
     for (const key of [...charge.keys()]) if (gone(key)) charge.delete(key);
     for (const key of [...w.held.keys()]) if (gone(key)) w.held.delete(key);
@@ -256,16 +328,39 @@ async function replay(steps: readonly Step[], perView = 8 * piece) {
       }
       recent = [...recent.filter(other => other !== key), key];
       windows.set(key, result.window);
+      heads.set(key, { before: result.reply.before, version: version(v),
+        keys: result.reply.entries.flatMap(row => row.type === "message" ? [row.key] : []) });
       const seen = charge.get(key) ?? charge.set(key, new Set()).get(key)!;
       for (const [slot, text] of result.window) seen.add(slot + text);
       // An upper bound on what each view can hold, taken from the replay.
       let total = 0;
-      for (const set of charge.values()) {
-        let bytes = 0;
-        for (const entry of set) bytes += entry.length;
-        total += Math.max(Math.min(bytes, perView), floor);
-      }
+      for (const set of charge.values()) total += Math.max(Math.min(weigh(set), perView), floor);
       overflowed ||= total > 4 * perView;
+    } else if (item.kind === "earlier" || item.kind === "point") {
+      // An explicit gap or one saved message, from the last head read.
+      const v = pick(item.view), key = w.id(v), head = heads.get(key);
+      if (!head) continue;
+      const same = head.version === version(v);
+      const read = item.kind === "earlier" ? head.before && w.begin(v, head.before) : w.point(v, head.keys);
+      if (!read) continue;
+      const kept = recent.slice(-4).includes(key) || !overflowed;
+      recent = [...recent.filter(other => other !== key), key];
+      const reply = await w.answer(read.request).catch(() => undefined);
+      // Only a thread that changed since its head was read may refuse.
+      if (!reply) {
+        expect(same).toBe(false);
+        continue;
+      }
+      const result = await w.settle(read, reply);
+      expect(result.commit()).toBe(true);
+      const seen = charge.get(key) ?? charge.set(key, new Set()).get(key)!;
+      const place = item.kind + head.before + "@" + head.version;
+      // A held message checks for nothing. So does a gap read twice, while
+      // the view kept everything it was sent.
+      if (same && item.kind === "point") expect(result.bytes).toBe(0);
+      if (same && kept && pages.get(key) === place && weigh(seen) <= perView) expect(result.bytes).toBe(0);
+      pages.set(key, place);
+      for (const [slot, text] of result.window) seen.add(slot + text);
     } else if (item.kind === "clear") {
       w.cache.clear();
       forget(() => true);
@@ -282,6 +377,7 @@ async function replay(steps: readonly Step[], perView = 8 * piece) {
       }
     } else {
       const v = pick(item.view), list = w.rows(w.thread(v));
+      versions.set(w.thread(v), version(v) + 1);
       if (item.kind === "append") w.add(v, item.size);
       else if (item.kind === "rewind") list.pop();
       else if (list.length) {
@@ -302,8 +398,10 @@ it("reuses a fifth view that four slots displaced", async () => {
 });
 
 it("never reuses less than four slots did, within the same bytes", async () => {
-  await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 12, maxLength: 48, size: "max" }),
-    fc.constantFrom(8 * piece, 2 * 1024 * 1024), async (steps, perView) => { await replay(steps, perView); }),
+  // The small allowance is eight pieces, so five two-piece phone screens
+  // already pass it and the four-slot reference takes over.
+  await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 12, maxLength: 64, size: "max" }),
+    fc.constantFrom(2 * piece, 6 * piece, 2 * 1024 * 1024), async (steps, perView) => { await replay(steps, perView); }),
   { numRuns: dstRunCount(5) });
 });
 
@@ -314,38 +412,42 @@ const fault: fc.Arbitrary<Fault> = fc.oneof(
   fc.record({ kind: fc.constant("again" as const), read: fc.nat(9) }),
 );
 
-// Every read pauses before the owner answers and again before it commits.
+// Every read is the whole client sequence. It pauses before the owner
+// answers, before it commits and before the piece ahead of a short tail.
 // Revocation, a new grant, a stream reset, a clear and a newer selection
 // land anywhere in between, and other views' commits can displace it.
 async function race(scheduler: fc.Scheduler, views: number[], faults: Fault[], warm: boolean) {
-  const w = world(2 * piece);
+  const cap = 2 * piece;
+  const w = world(cap);
   const distinct = [...new Set(views)];
+  let charged = 0;
   for (const i of distinct) {
-    w.add(pick(i), piece);
-    if (warm) await w.open(pick(i));
+    // Some threads end one byte past a piece and need the second read.
+    const size = i % 4 === 1 ? piece + 1 : piece;
+    w.add(place(i), size);
+    charged += Math.max(size, piece);
+    if (warm) await w.screen(place(i));
   }
   let clock = 0, pending = views.length + faults.length;
   const fences: { at: number; hits: (v: View, key: string) => boolean }[] = [];
-  const outcomes: boolean[] = [];
   const failures: unknown[] = [];
   const finish = (task: Promise<unknown>) => void task.catch(error => failures.push(error)).finally(() => { pending--; });
   for (const i of views) {
-    const v = pick(i), read = w.begin(v), started = ++clock;
-    fences.push({ at: started, hits: (_, key) => key === read.key });
-    finish(scheduler.schedule(Promise.resolve(), "answer " + i)
-      .then(() => w.answer(read.request))
-      .then(async reply => {
-        const staged = await w.settle(read, reply).catch(() => undefined);
-        await scheduler.schedule(Promise.resolve(), "commit " + i);
-        const fenced = fences.some(fence => fence.at > started && fence.hits(v, read.key));
-        const committed = staged?.commit() ?? false;
-        // A fenced read never installs. With four views or fewer nothing
-        // is displaced, so every other read must install.
-        if (fenced) expect(committed).toBe(false);
-        else if (distinct.length <= 4) expect(committed).toBe(true);
-        outcomes.push(committed);
-        w.bounded();
-      }));
+    const v = place(i), key = w.id(v), started = ++clock;
+    let ended = 0;
+    const read = w.screen(v, step => scheduler.schedule(Promise.resolve(), step + " " + i), () => { ended = clock; });
+    fences.push({ at: started, hits: (_, other) => other === key });
+    finish(read.then(() => true, error => {
+      if (!(error instanceof Error) || error.message !== "expired") throw error;
+      return false;
+    }).then(shown => {
+      const since = fences.filter(fence => fence.at > started && fence.hits(v, key));
+      // A fenced read never reaches the screen. While every thread fits
+      // the shared bytes, nothing else may stop one.
+      if (shown) expect(since.filter(fence => fence.at <= ended)).toEqual([]);
+      else if (charged <= 4 * cap) expect(since.length).toBeGreaterThan(0);
+      w.bounded();
+    }));
   }
   for (const item of faults) {
     finish(scheduler.schedule(Promise.resolve(), item.kind).then(() => {
@@ -355,15 +457,14 @@ async function race(scheduler: fc.Scheduler, views: number[], faults: Fault[], w
         w.held.clear();
         fences.push({ at, hits: () => true });
       } else if (item.kind === "again") {
-        const v = pick(views[item.read % views.length]!);
+        const v = place(views[item.read % views.length]!);
         const key = w.begin(v).key;
         fences.push({ at, hits: (_, other) => other === key });
       } else {
         const owner = owners[item.owner]!;
         fences.push({ at, hits: v => v.owner === owner });
         if (item.kind === "interrupt") return w.cache.interrupt(owner);
-        const before = w.grant(owner);
-        if (item.kind === "regrant") w.grants.set(owner, before + 1);
+        if (item.kind === "regrant") w.grants.set(owner, w.grant(owner) + 1);
         w.cache.retire(scope => scope.owner === owner);
         for (const key of [...w.held.keys()]) if (JSON.parse(key)[0] === owner) w.held.delete(key);
       }
@@ -374,10 +475,9 @@ async function race(scheduler: fc.Scheduler, views: number[], faults: Fault[], w
   if (failures.length) throw failures[0];
   // Whatever happened, each thread still opens to the owner's text, and
   // the four most recently opened reopen without a body.
-  for (const i of distinct) await w.open(pick(i));
-  for (const i of distinct.slice(-4)) expect((await w.open(pick(i))).bytes).toBe(0);
+  for (const i of distinct) await w.screen(place(i));
+  for (const i of distinct.slice(-4)) expect((await w.open(place(i))).bytes).toBe(0);
   w.bounded();
-  return outcomes;
 }
 
 it("fences a read that lost its view or its grant while it was in flight", async () => {

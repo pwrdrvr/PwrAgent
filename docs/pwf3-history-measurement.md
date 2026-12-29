@@ -127,8 +127,9 @@ A store holds at most 8 MiB of text, 8,192 pieces, 1,024 pages and 512
 saved positions, which is what four full views held before. Each view is
 still limited to 2 MiB. A view is charged its text or one 16 KiB piece,
 whichever is larger, so a store has at most 512 views. When a limit is
-reached the least recently opened view leaves whole. The four most recently
-opened always fit. A read in flight on a view that leaves ends with an
+reached the least recently opened view leaves whole. The view being read
+never leaves, and it always fits beside the three opened most recently
+before it. A read in flight on another view that leaves ends with an
 expired position.
 
 With 1 MiB read into each view, eight reopen with no body. A ninth sends
@@ -143,8 +144,10 @@ it can no longer be claimed. It used to leave after four further opens and
 now stays until a limit needs its place.
 
 `pwf3-viewer-reuse.dst.property.test.ts` compares the store with the
-four-view rule over generated opens, edits, rewinds, grant changes and
-resets, against an independent replay, and schedules revocation between a
+four-view rule over generated opens, gap reads, single-message checks,
+edits, rewinds, grant changes and resets, against an independent replay.
+It also runs whole first-screen reads against each other, with revocation,
+a new grant, a stream reset and a newer selection scheduled between a
 request and its commit.
 
 ## A message that ends just past a piece

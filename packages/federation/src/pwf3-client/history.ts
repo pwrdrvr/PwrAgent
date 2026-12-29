@@ -174,16 +174,18 @@ export class ViewerHistory {
 
   // Reuse depends on the bytes held, not on how many threads are open or
   // subscribed. A view is charged its text or one piece, whichever is
-  // larger, which also bounds the number of views. The four most recently
-  // opened always fit. The least recently opened leave first, and a read
-  // still in flight on one of them expires as it did before.
-  private admit() {
+  // larger, which also bounds the number of views. The view being read
+  // never leaves, and it always fits beside the three opened most recently
+  // before it. The least recently opened leave first, and a read still in
+  // flight on one of them expires as it did before.
+  private admit(reading: Inventory) {
     const floor = Math.min(historyPieceSize, this.perViewBytes);
     let { bytes, pieces, pages, positions } = this.pressure();
     for (const view of this.inventories.values()) bytes += Math.max(floor - view.bytes, 0);
     for (const [key, view] of this.inventories) {
       if (bytes <= viewSlots * this.perViewBytes && pieces <= viewSlots * viewPieces
         && pages <= viewSlots * viewPages && positions <= viewSlots * viewPositions) return;
+      if (view === reading) continue;
       this.inventories.delete(key);
       bytes -= Math.max(view.bytes, floor);
       pieces -= view.pieces.size;
@@ -212,7 +214,7 @@ export class ViewerHistory {
     };
     this.inventories.delete(key);
     this.inventories.set(key, inventory);
-    this.admit();
+    this.admit(inventory);
     const generation = before || focus ? inventory.generation : ++inventory.generation;
     const current = () => this.inventories.get(key) === inventory && inventory.generation === generation && authorized();
     // A point validation owns its own membership and has no live cut.
@@ -273,7 +275,7 @@ export class ViewerHistory {
           // Handles live only on this connection. They select claim hints,
           // never permission to serve a page or to advance the live cursor.
           if (reply.before) retain(inventory.positions, reply.before, edge(entries[0]!), viewPositions);
-          this.admit();
+          this.admit(inventory);
           return true;
         } };
       },
