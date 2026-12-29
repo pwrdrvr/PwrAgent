@@ -33,7 +33,7 @@ async function service(rate = 4_000_000) {
   const dropped: Buffer[] = [];
   let ended: string | undefined;
   let silent = false;
-  const capacity = Math.max(rate * 2, 131072);
+  const capacity = Math.max(rate * 2, 2 * 131072);
   let bucket = { tokens: capacity, at: performance.now() };
   const tell = (socket: WebSocket | undefined, message: object) => socket?.send(JSON.stringify(message));
   function end(reason: string) {
@@ -361,6 +361,7 @@ it("sends more than the burst without reaching the service's limit", async () =>
 it.each([
   ["an unencrypted remote address", { url: "ws://connect.example.com/socket" }],
   ["no relay allowance", { relay: null }],
+  ["a relay rate of zero", { relay: { maxFrameBytes: 131072, bytesPerSecond: 0 } }],
 ])("refuses %s before connecting", async (_, change) => {
   const room = await service();
   await expect(openRelay({ ...room.join("viewer"), ...change }, {} as never, new AbortController().signal))

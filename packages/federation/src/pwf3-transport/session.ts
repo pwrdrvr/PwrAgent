@@ -309,6 +309,12 @@ export class Session {
   private closed?: E;
   get closeCode() { return this.closed; }
   private ping?: number;
+  /** When the carrier took the ping, which waits behind the frame being sent. On the timer's clock. */
+  private pinged?: number;
+  /** Something arrived from the peer since the last check. */
+  private heard = false;
+  /** The carrier took something since the last check. */
+  private moved = false;
   private running = new Map<number, {
     task: AbortController; required: bigint; native?: NativeCall; routed?: boolean;
     streamed?: StreamedReplyState; onReplySettled?: () => void;
@@ -334,8 +340,18 @@ export class Session {
     if (pin && !established) this.client = crypto.initiate(options.identity, options, pin);
     this.timer = setInterval(() => {
       if (this.keys && !this.remoteRole) return this.close(protocol);
-      if (!this.keys || this.ping !== undefined) return this.close();
+      // A slow carrier can take longer than this over one frame. The ping waits
+      // behind the frame being sent and its answer behind the one the peer is
+      // sending, whose records prove as much as the answer would. So the
+      // session ends when nothing arrived since the last check, and the ping
+      // left in time to be answered or the carrier took nothing either.
+      const silent = this.ping !== undefined && !this.heard
+        && (this.pinged === undefined ? !this.moved : performance.now() - this.pinged >= 10000);
+      if (!this.keys || silent) return this.close();
+      this.heard = this.moved = false;
+      if (this.ping !== undefined) return;
       this.ping = Math.floor(options.now());
+      this.pinged = undefined;
       this.send(control(3, this.ping));
     }, 20000);
     if (this.client) port.write(crypto.encodeClientInit(this.client.init), () => {});
@@ -980,6 +996,8 @@ export class Session {
     }
     const size = bytes.length;
     const written = () => {
+      this.moved = true;
+      if (frame.lane === 1 && frame.frameType === 3) this.pinged = performance.now();
       this.observer?.sent(frame.lane, frame.frameType, size, method, sentMeta);
       item.complete?.(true);
       this.scheduleFlush();
@@ -1001,8 +1019,12 @@ export class Session {
     const write = () => {
       if (this.closed) return;
       const record = records.shift();
-      if (record) this.port.write(record, write);
-      else {
+      if (record) {
+        this.port.write(record, () => {
+          this.moved = true;
+          write();
+        });
+      } else {
         this.writing = false;
         written();
       }
@@ -1018,6 +1040,7 @@ export class Session {
       if (bytes.readBigUInt64BE() !== this.expected) throw protocol;
       const part = this.rx.receive(bytes);
       this.expected++;
+      this.heard = true;
       // The count-based rotation can land between consecutive fragments.
       if (this.partial && this.expected === BigInt(PWF3_REKEY_RECORDS) + 1n) {
         const update = unwrap(Pwf3Codec.decode(part, this.codec));
@@ -1056,6 +1079,7 @@ export class Session {
     if (this.closed) return;
     try {
       const frame = unwrap(Pwf3Codec.decode(data, this.codec));
+      this.heard = true;
       if (!this.remoteRole && (frame.lane !== 1 || frame.frameType !== Pwf3FrameType.Control.SESSION_ROLE)) throw protocol;
       if (frame.lane === 1) {
         if (this.observer && frame.frameType === Pwf3FrameType.Control.PEER_DIR_DELTA) {

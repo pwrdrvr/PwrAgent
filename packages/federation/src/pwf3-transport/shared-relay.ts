@@ -16,7 +16,9 @@ const sessionProtocol = "pwrconnect.session.v1";
 const ticketPrefix = "pwrconnect-ticket.";
 const recordLimit = 65559;
 // Both directions share the service's rate, and going over it ends the session.
-// Each side stays below half of the rate and below half of the burst.
+// Each side stays below half of the rate and below half of the burst. The burst
+// is two seconds' worth and never less than two frames, so the one record that
+// a side may always send fits at any rate.
 const rateShare = 0.45;
 const burstSeconds = 0.75;
 const keepaliveMs = 30000;
@@ -129,6 +131,8 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
     const local = url.hostname === "127.0.0.1" || url.hostname === "[::1]";
     if (url.protocol !== "wss:" && !(local && url.protocol === "ws:")) throw new RelayError("unavailable");
     if (!join.relay || join.relay.maxFrameBytes < recordLimit) throw new RelayError("unavailable");
+    // Nothing could be sent after the first burst, and no wait for it would end.
+    if (!(join.relay.bytesPerSecond > 0)) throw new RelayError("unavailable");
     const pace = new RelayPace(join.relay.bytesPerSecond);
     const socket = new WebSocket(url, [sessionProtocol, ticketPrefix + join.ticket], {
       perMessageDeflate: false, maxPayload: join.relay.maxFrameBytes, followRedirects: false, handshakeTimeout: 10000,
