@@ -1309,9 +1309,9 @@ export function createFactoryAgentToolsHandler(
     for (const item of locals?.slice(0, limit) ?? []) {
       const { disposition } = item;
       const next = disposition.nextStep;
-      const hold = factoryLocalHold(item.run, now);
+      const hold = !item.agentRunning && next && next.status !== "running" ? factoryLocalHold(item.run, now) : undefined;
       if (hold) queueHeldCount += 1;
-      const rerun = next?.stale ? factoryReceiptStaleReason(item.run?.done.find((receipt) => receipt.stepId === next.step.id), {
+      const rerun = next?.stale ? factoryReceiptStaleReason(item.run?.done.findLast((receipt) => receipt.stepId === next.step.id), {
         headOid: item.headOid, baseOid: item.git.baseTipCommit, policyKey: item.policyKey,
       }) : undefined;
       // Only PR Late's coding steps reserve from the daily budget.

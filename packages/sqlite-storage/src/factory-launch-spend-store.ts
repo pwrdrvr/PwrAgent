@@ -68,8 +68,8 @@ export class SqliteFactoryLaunchSpendStore {
         .get(project, plan);
       if (excess) throw new Error("This provider plan exceeded its bound. Review its cost guarantee before using a new plan.");
       const total = this.used(project, day) + reserved;
-      if (reserved > limit) throw refused("One turn can cost more than the daily limit", "turn", total - reserved);
       const used = Math.max(total - reserved, readUsed?.() ?? 0);
+      if (reserved > limit) throw refused("One turn can cost more than the daily limit", "turn", used);
       if (used + reserved > limit) throw refused("Factory daily budget exceeded", "spent", used);
       const prior = this.state.raw.prepare("SELECT turns, decisions FROM factory_launch_threads WHERE project = ? AND day = ? AND thread = ?")
         .get(project, day, thread) as { turns: number; decisions: number } | undefined;

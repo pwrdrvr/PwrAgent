@@ -1261,6 +1261,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   const now = options.now ?? Date.now;
   // The newest policy read. The limits in settings are read again at each use, so a change applies at once.
   const policyReads = new Map<string, { read: number; policy: FactoryPolicy; repositoryKey?: string }>();
+  const coldPolicyReads = new Map<string, Promise<ParsedFactoryPolicy>>();
   let policyReadCount = 0;
   function dailyLimits(projectKey: string, savedUsd = Infinity): FactoryDailyLimit[] {
     const known = policyReads.get(projectKey);
@@ -1320,7 +1321,14 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
 
   async function readBudget(projectKey: string): Promise<FactoryDayBudget> {
     // The limits are named from the newest policy read. Without one, the repository's limit is unknown.
-    if (!policyReads.has(projectKey)) await readPolicy(projectKey);
+    if (!policyReads.has(projectKey)) {
+      let pending = coldPolicyReads.get(projectKey);
+      if (!pending) {
+        pending = readPolicy(projectKey).finally(() => { coldPolicyReads.delete(projectKey); });
+        coldPolicyReads.set(projectKey, pending);
+      }
+      await pending;
+    }
     return factoryDayBudget(engine.readDayCost(projectKey), dailyLimits(projectKey));
   }
 

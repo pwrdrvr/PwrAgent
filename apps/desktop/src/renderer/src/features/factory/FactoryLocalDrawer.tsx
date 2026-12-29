@@ -115,10 +115,12 @@ function FactoryLocalDrawerSheet(props: {
   const ahead = item.git.baseAheadCommitCount ?? item.git.unpushedCommits;
   const behind = item.git.baseBehindCommitCount ?? (item.git.isBehindBase ? 1 : 0);
   const overrideInfo = useMemo(() => inspectOpenPrNowOverride(item.plan), [item.plan]);
-  const isHeld = Boolean(item.run?.heldUntil && item.run.heldUntil > Date.now());
+  const now = Date.now();
+  const localHold = factoryLocalHold(item.run, now);
+  const isHeld = Boolean(localHold);
   const continuation = item.continuation;
   const continuationLoopEnabled = continuation?.loopEnabled ?? item.continuationLoopEnabled ?? false;
-  const continuationPaused = Boolean(continuation?.pausedUntil && continuation.pausedUntil > Date.now());
+  const continuationPaused = Boolean(continuation?.pausedUntil && continuation.pausedUntil > now);
 
   const resolvedNextPrompt = nextStep?.step.kind === "prompt"
     ? resolveStepPromptText(nextStep.step, item.projectKey, snippets)
@@ -699,7 +701,7 @@ function FactoryLocalDrawerSheet(props: {
             {protectedLate ? (
               <>
                 <span>
-                  {isHeld ? factoryHeldStepReason(factoryLocalHold(item.run, Date.now()), nextStep?.step.id) ?? "This thread is paused."
+                  {isHeld ? factoryHeldStepReason(localHold, nextStep?.step.id) ?? "This thread is paused."
                     : stoppedTurn && nextStep
                       ? `The last turn in this thread ${stoppedTurn.status === "failed" ? "failed" : "was stopped"}, so Factory is waiting. `
                         + `It continues after another turn completes${decision ? `, or ${item.run?.running ? "continue" : "start"} ${nextStep.step.label} now` : ""}.`

@@ -17,7 +17,7 @@ import { mergeFactoryGithubHead } from "./factory-pull-request-actions";
 import { getDesktopConfigStore } from "../settings/desktop-settings-singleton";
 import { readOwnerFactoryCost } from "./factory-cost";
 import { createFactoryDeliveryLoopStorage } from "../storage/factory-admission-storage";
-import { dedupeProjectSkills } from "@pwragent/shared/factory-workflow";
+import { BUILTIN_PR_LATE_WORKFLOW_ID, dedupeProjectSkills } from "@pwragent/shared/factory-workflow";
 import { readFactoryRepoSkills } from "./factory-local-threads";
 import type { FactoryDeliveryLoopRuntime } from "./factory-delivery-loop-runtime";
 import type { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
@@ -765,8 +765,8 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
       const assignment = getDesktopConfigStore().read("factory").workflowLibrary?.assignments[projectKey];
       return {
         budget: await factoryAutopilot.readBudget(projectKey),
-        // Without confirmed costs and a daily limit in Project setup, no coding turn is reserved at all.
-        ...(assignment?.attestedPlanDigest && (assignment.automation?.spendUsd ?? 0) > 0
+        // Without confirmed costs and a daily limit in PR Late Project setup, no coding turn is reserved at all.
+        ...(assignment?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && assignment.attestedPlanDigest && (assignment.automation?.spendUsd ?? 0) > 0
           ? { turnMaxUsd: assignment.automation?.turnMaxUsd } : {}),
       };
     },

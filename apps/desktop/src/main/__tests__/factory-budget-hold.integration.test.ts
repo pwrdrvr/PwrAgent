@@ -1,6 +1,9 @@
+import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readFactoryCost, type FactoryLaunchTurn } from "@pwragent/owner-core/factory-day-cost";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { FACTORY_RUN_NOTE_MAX_LENGTH, factoryBudgetOutlook } from "@pwragent/shared/factory-budget";
+import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import {
   BUILTIN_FACTORY_WORKFLOWS, BUILTIN_PR_LATE_WORKFLOW_ID, deriveLocalPrePrPlan, disposeLocalThread,
@@ -9,6 +12,7 @@ import {
 } from "@pwragent/shared/factory-workflow";
 import { SqliteFactoryWorkflowRunStore } from "@pwragent/sqlite-storage/factory-workflow-run-store";
 import { createFactoryAgentToolsHandler } from "../factory/factory-agent-tools-service";
+import { drainSchedulerUntil } from "./helpers/dst-kit";
 import { budgetMachine, projectKey, T0, threadRef, type BudgetMachine } from "./helpers/factory-budget-machine";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
@@ -166,5 +170,103 @@ describe("a branch held by the daily limit", () => {
     expect(factoryDailyLimitReason(refused, ", then resume")).toBe("One turn needs $35.00, over the $20.00 daily limit (this machine). "
       + "Raise daily_spend_usd in this machine’s config.toml, then resume.");
     expect(m.today().usedUsd).toBe(0);
+  });
+
+  it("reports true remaining balance and neutral advice when a machine limit drops mid-flight beside Autopilot usage", async () => {
+    const settings = { setupUsd: 500, machineUsd: undefined as number | undefined };
+    let dropMidFlight = false;
+    const m = budgetMachine(openInMemoryStateDb(), settings, async (label) => {
+      if (label === "setup" && dropMidFlight) settings.machineUsd = 20;
+    });
+    cleanups.push(() => m.db.close());
+    // Autopilot spent $15 on an attached PR outside the launch ledger.
+    await m.attach(1);
+    m.bind(1, "builder", "autopilot-builder");
+    m.usage("autopilot-builder", 15, T0);
+    expect(m.today().usedUsd).toBe(15);
+
+    dropMidFlight = true;
+    const refused = await refusal(m.reserve("investigate", TURN_USD, "pwr-1044"));
+    expect(refused).toMatchObject({
+      dollars: "turn",
+      refusal: { needUsd: 35, remainingUsd: 5, limitUsd: 20 },
+    });
+    expect(refused.refusal?.source).toBeUndefined();
+    const reason = factoryDailyLimitReason(refused, ", then resume");
+    expect(reason).not.toContain("Project setup");
+    expect(reason).toContain("One turn needs $35.00, over the $20.00 daily limit.");
+  });
+
+  it("deduplicates cold-start policy reads across concurrent readBudget calls", async () => {
+    await fc.assert(fc.asyncProperty(fc.scheduler(), fc.integer({ min: 2, max: 8 }), async (scheduler, concurrency) => {
+      let policyReads = 0;
+      const m = budgetMachine(openInMemoryStateDb(), { setupUsd: 500 }, async (label) => {
+        if (label === "policy") {
+          policyReads += 1;
+          await scheduler.schedule(Promise.resolve(), `policy-${policyReads}`);
+        }
+      });
+      try {
+        let settled = false;
+        const all = Promise.all(Array.from({ length: concurrency }, () => m.runtime.readBudget(projectKey)))
+          .finally(() => { settled = true; });
+        await drainSchedulerUntil(scheduler, () => settled);
+        const budgets = await all;
+        expect(policyReads).toBe(1);
+        for (const b of budgets) expect(b.limitUsd).toBe(60);
+      } finally {
+        m.db.close();
+      }
+    }), { numRuns: 5 });
+  });
+
+  it("does not count an actively running thread as held in read_factory_state even if an older heldUntil remains", async () => {
+    const m = machine();
+    await m.reserve("investigate", TURN_USD, "pwr-1044");
+    const run = holdReview(m, await refusal(m.reserve("review", TURN_USD, "pwr-1044", "review")));
+    const runningItem: FactoryLocalItem = {
+      ...localItem(run, base),
+      agentRunning: true,
+      disposition: disposeLocalThread({
+        plan: localItem(run, base).plan, autopilotMode: "semi_auto", headOid: head, agentRunning: true, now: T0, run,
+      }),
+    };
+    const state = await readState(m, [runningItem]);
+    expect(state.queue.summary.heldCount).toBe(0);
+    expect(state.queue.needsYou).toEqual([]);
+  });
+
+  it("scans each launch turn once across threads in readFactoryCost (O(T + L), not O(T * L))", () => {
+    const probe = (threads: number, turns: number) => {
+      let threadRefReads = 0;
+      const runs = Array.from({ length: threads }, (_, i) => ({
+        threads: { builder: threadRef(`builder-${i}`) },
+        steps: [],
+        review: {},
+      })) as unknown as FactoryRun[];
+      const launchTurns: FactoryLaunchTurn[] = Array.from({ length: turns }, (_, i) => {
+        const ref = threadRef(`builder-${i % threads}`);
+        return {
+          get threadRef() {
+            threadRefReads += 1;
+            return ref;
+          },
+          day: Math.floor(T0 / 86_400_000),
+          at: T0,
+          micros: 1_000_000,
+        };
+      });
+      readFactoryCost({
+        listRunsUpdatedSince: () => runs,
+        readLaunchCharges: () => ({ usedMicros: turns * 1_000_000, heldMicros: 0, turns: launchTurns }),
+        readThreadUsage: () => new Map(),
+      }, projectKey, T0);
+      return threadRefReads;
+    };
+    const small = probe(50, 50);
+    const large = probe(100, 100);
+    // Linear indexing visits each launch turn once (50 -> 100), not T * L (2,500 -> 10,000).
+    expect(small).toBeLessThanOrEqual(50);
+    expect(large).toBeLessThanOrEqual(100);
   });
 });

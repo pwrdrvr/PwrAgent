@@ -47,7 +47,11 @@ const usd = (value: number) => "$" + value.toFixed(2);
 /** The limit in force. Later entries win a tie only when they are lower. */
 export function effectiveFactoryDailyLimit(limits: readonly FactoryDailyLimit[]): FactoryDailyLimit | undefined {
   return limits.reduce<FactoryDailyLimit | undefined>(
-    (lowest, limit) => !lowest || limit.usd < lowest.usd ? limit : lowest, undefined);
+    (lowest, limit) => !lowest || limit.usd < lowest.usd
+      || (limit.usd === lowest.usd && lowest.source === "setup" && limit.source !== "setup")
+      ? limit : lowest,
+    undefined,
+  );
 }
 
 /**
@@ -89,7 +93,7 @@ export function factoryDailyLimitRefusalReason(refusal: FactoryDailyLimitRefusal
   const from = source ? ` (${factoryDailyLimitSources[source]})` : "";
   const need = cents(refusal.needUsd, Math.ceil);
   const limit = cents(refusal.limitUsd, Math.floor);
-  const action = raiseHeldLimit[source ?? "setup"];
+  const action = source ? raiseHeldLimit[source] : "raise the daily limit";
   const amounts = waits
     ? `Needs ${need}; ${cents(refusal.remainingUsd, Math.floor)} left of ${limit}${from}.`
     : `One turn needs ${need}, over the ${limit} daily limit${from}.`;

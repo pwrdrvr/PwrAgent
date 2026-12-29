@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
+  effectiveFactoryDailyLimit,
   FACTORY_RUN_NOTE_MAX_LENGTH,
   factoryBudgetOutlook,
   factoryDailyLimitRefusalReason,
@@ -80,6 +81,25 @@ describe("a daily limit refusal", () => {
     // $24.999 is left and $25.00 is needed.
     expect(factoryDailyLimitRefusalReason({ needUsd: 25, remainingUsd: 24.999, limitUsd: 60 }, true))
       .toContain("Needs $25.00; $24.99 left of $60.00.");
+  });
+
+  it("never points to Project setup when the binding limit source is unknown", () => {
+    const usd = fc.integer({ min: 1, max: 500_000 }).map((cents) => cents / 100);
+    fc.assert(fc.property(usd, usd, usd, fc.boolean(), fc.constantFrom("", ", then resume"), (needUsd, remainingUsd, limitUsd, waits, then) => {
+      const reason = factoryDailyLimitRefusalReason({ needUsd, remainingUsd, limitUsd }, waits, then);
+      expect(reason.length).toBeLessThanOrEqual(FACTORY_RUN_NOTE_MAX_LENGTH);
+      expect(reason).not.toContain("Project setup");
+    }));
+  });
+
+  it("never blames Project setup when a higher-level or default limit ties at the lowest cap", () => {
+    const nonSetup = fc.constantFrom("default" as const, "repository" as const, "machine" as const, "fleet" as const);
+    const usd = fc.integer({ min: 1, max: 500_000 }).map((cents) => cents / 100);
+    fc.assert(fc.property(usd, nonSetup, (cap, other) => {
+      const tied: FactoryDailyLimit[] = [{ source: "setup", usd: cap }, { source: other, usd: cap }];
+      expect(effectiveFactoryDailyLimit(tied)).toEqual({ source: other, usd: cap });
+      expect(factoryBudgetOutlook(budget(0, 0, tied), 35).limitSource).toBe(other);
+    }));
   });
 
   it("keeps the wording of a refusal that carries no amounts", () => {
