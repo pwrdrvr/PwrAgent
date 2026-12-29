@@ -13,6 +13,28 @@ const detail = (): InboxReply<"item"> => ({
     action: { type: "merge_pull_request", mergeMethod: "squash", pullRequest: "https://github.com/example/widgets/pull/42" } } },
 });
 
+it("binds the card to its thread and reads repository punctuation unambiguously", () => {
+  const before = detail();
+  expect(mergeCard({ ...before, todo: undefined })).toBeUndefined();
+  const incomplete = detail();
+  Object.assign(incomplete.todo!, { todo: undefined });
+  expect(mergeCard(incomplete)).toBeUndefined();
+  for (const change of [{ backend: "claude" }, { threadId: "other" }]) {
+    const after = detail();
+    Object.assign(after.item, change);
+    Object.assign(after.todo!.todo, change);
+    expect(sameMergeCard(before, after)).toBe(false);
+  }
+  const candidate = detail();
+  const url = "https://github.com/example-org/some_widgets.js/pull/42";
+  candidate.todo!.todo.action!.pullRequest = url;
+  expect(mergeCard(candidate)).toMatchObject({
+    target: { gitThread: thread, url }, repository: "example dash org slash some underscore widgets dot js",
+  });
+  Object.assign(candidate.item, { kind: "approval" });
+  expect(mergeCard(candidate)).toBeUndefined();
+});
+
 it("requires a single unchanged GitHub squash action without warnings, custom text, or unresolved work", () => {
   const before = detail();
   for (const method of ["squash", "merge", "rebase", undefined] as const) {
@@ -55,11 +77,22 @@ it("requires a single unchanged GitHub squash action without warnings, custom te
   after.item.key = "other";
   expect(sameMergeCard(before, after)).toBe(false);
   const sections = before.todo!.sections;
+  for (const section of [
+    { kind: "code", label: "Project", text: "Wait" },
+    { kind: "fact", label: "Commit title", text: "f".repeat(40) },
+  ] as const) {
+    sections.push(section);
+    expect(mergeCard(before)).toBeUndefined();
+    sections.pop();
+  }
   sections.push({ kind: "warning", text: "Wait" });
   expect(mergeCard(before)).toBeUndefined();
   sections.pop();
   sections.pop();
   expect(mergeCard(before)).toBeUndefined();
+  sections.push({ kind: "fact", label: "Commit title", text: "Squash merge" });
+  expect(mergeCard(before)).toBeUndefined();
+  sections.pop();
   sections.push({ kind: "fact", label: "Voice confirmation", text: "Merge" });
   expect(mergeCard(before)).toBeUndefined();
   sections.pop();
