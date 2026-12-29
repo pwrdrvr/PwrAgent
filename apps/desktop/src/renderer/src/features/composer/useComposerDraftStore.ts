@@ -26,6 +26,7 @@ import type {
   ReviewAfterAction,
   ReviewRunMode,
 } from "@pwragent/shared/contracts/agent";
+import type { ClaudeCodeReviewLevel } from "@pwragent/shared/review-command";
 import type { ComposerSkillToken } from "./ComposerInputTypes";
 import {
   createComposerErrorDismissalRegistry,
@@ -106,6 +107,8 @@ export type ComposerQueuedTurnSnapshot = {
     displayText: string;
     runMode?: ReviewRunMode;
     afterReview?: ReviewAfterAction;
+    continuation?: string;
+    codeReviewLevel?: ClaudeCodeReviewLevel;
     target: AppServerReviewTarget;
     /**
      * Reviewer picked when the review was queued. Carried here because a

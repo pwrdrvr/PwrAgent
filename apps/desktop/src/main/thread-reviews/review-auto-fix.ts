@@ -58,6 +58,12 @@ export class ReviewAutoFixArming {
   /** Turns that ended while a start on the same thread had no turn id yet. */
   private readonly endedWhilePending = new Map<string, Map<string, boolean>>();
 
+  /**
+   * Called with the next step of a review that completed without a result.
+   * Nothing will send it, so the operator has to.
+   */
+  onStepUnsent: (thread: ReviewAutoFixThread, step: string) => void = () => {};
+
   /** Called when a thread's armed reviews change, so viewers can refresh. */
   constructor(private readonly onArmedChange: (thread: ReviewAutoFixThread) => void = () => {}) {}
 
@@ -71,12 +77,22 @@ export class ReviewAutoFixArming {
       .map((start) => start.turnId!);
   }
 
-  /** Turns Auto-fix off for one running review. False when it is not armed. */
+  /** The next instruction of each running review, by turn id. */
+  nextSteps(thread: ReviewAutoFixThread): Record<string, string> {
+    return Object.fromEntries((this.starts.get(threadKey(thread)) ?? [])
+      .flatMap((start) => start.turnId && start.continuation ? [[start.turnId, start.continuation]] : []));
+  }
+
+  /**
+   * Turns Auto-fix off for one running review and drops its next step. Once
+   * the review lands its fix is on the way, so only the step can be dropped.
+   * False when there is nothing to stop.
+   */
   disarm(thread: ReviewAutoFixThread, turnId: string): boolean {
     const start = (this.starts.get(threadKey(thread)) ?? [])
-      .find((entry) => entry.turnId === turnId && entry.autoFix && !entry.landed);
+      .find((entry) => entry.turnId === turnId && ((entry.autoFix && !entry.landed) || entry.continuation));
     if (!start) return false;
-    start.autoFix = false;
+    if (!start.landed) start.autoFix = false;
     // Do not proceed past a repair the operator explicitly stopped.
     start.continuation = undefined;
     this.onArmedChange(thread);
@@ -85,9 +101,10 @@ export class ReviewAutoFixArming {
 
   /** Runs a change and reports it when the thread's armed reviews moved. */
   private tracking<T>(thread: ReviewAutoFixThread, change: () => T): T {
-    const before = this.armedTurnIds(thread).join("\0");
+    const seen = () => JSON.stringify([this.armedTurnIds(thread), this.nextSteps(thread)]);
+    const before = seen();
     const result = change();
-    if (this.armedTurnIds(thread).join("\0") !== before) this.onArmedChange(thread);
+    if (seen() !== before) this.onArmedChange(thread);
     return result;
   }
 
@@ -123,9 +140,7 @@ export class ReviewAutoFixArming {
           // instead of arming a dead turn.
           const remaining = current.filter((entry) => entry !== start);
           this.replace(key, remaining);
-          if (ended.get(turnId)) {
-            start.onSuccess?.(start.continuation, start.autoFix);
-          }
+          if (ended.get(turnId)) this.finish(thread, start);
           return;
         }
         // This review is now the thread's one running review, so earlier
@@ -209,8 +224,13 @@ export class ReviewAutoFixArming {
         this.endedWhilePending.set(key, ended);
       }
       this.replace(key, remaining);
-      if (succeeded && finished) finished.onSuccess?.(finished.continuation, finished.autoFix);
+      if (succeeded && finished) this.finish(thread, finished);
     });
+  }
+
+  private finish(thread: ReviewAutoFixThread, start: Start): void {
+    if (start.landed) start.onSuccess?.(start.continuation, start.autoFix);
+    else if (start.continuation) this.onStepUnsent(thread, start.continuation);
   }
 
   onThreadArchived(thread: ReviewAutoFixThread): void {
@@ -350,7 +370,12 @@ export function setReviewAutoFixListener(next: (thread: ReviewAutoFixThread) => 
 
 /** A thread's Auto-fix state for its viewers. */
 export function readReviewAutoFixStatus(thread: ReviewAutoFixThread): ReviewAutoFixStatus {
-  return { armedTurnIds: getReviewAutoFixArming().armedTurnIds(thread), runs: getReviewAutoFixRuns().of(thread) };
+  const nextSteps = getReviewAutoFixArming().nextSteps(thread);
+  return {
+    armedTurnIds: getReviewAutoFixArming().armedTurnIds(thread),
+    runs: getReviewAutoFixRuns().of(thread),
+    ...(Object.keys(nextSteps).length > 0 ? { nextSteps } : {}),
+  };
 }
 
 export function resetReviewAutoFixArmingForTests(): void {

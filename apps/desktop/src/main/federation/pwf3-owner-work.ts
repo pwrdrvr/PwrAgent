@@ -11,10 +11,18 @@ import type { DesktopEngineServices } from "./pwf3-desktop-owner-bindings";
 import { omitUndefinedFields as clean } from "./pwf3-desktop-domain-adapter";
 import { runWithTodoBeforeWrite } from "../thread-todos/thread-todo-runtime";
 import { InboxRefusal } from "./connect-inbox";
+import type { ReviewAutoFixStatus } from "@pwragent/shared/contracts/thread-reviews";
 
 const completed = { state: "completed", outcome: "completed" } as const;
 const failed = { state: "completed", outcome: "failed" } as const;
 class PreWriteRevokedError extends Error {}
+
+/** Released viewers reject an Auto-fix status with a field they do not know. */
+function wireAutoFix<T extends { status: ReviewAutoFixStatus }>(result: T): T {
+  const { nextSteps: _nextSteps, ...status } = result.status;
+  return { ...result, status };
+}
+
 type Cards = QueryResult<"todo.cards">;
 
 // Materialize each owner read once. Continuations consume a single page,
@@ -70,7 +78,7 @@ function cardReader(desktop: Pick<DesktopEngineServices, "reviews">): OwnerQueri
         }
         case "listProjects": return { kind: input.kind, value: clean(await service.listProjects(input.value)) };
         case "listDispatchEnvironments": return { kind: input.kind, value: clean(await service.listDispatchEnvironments(input.value)) };
-        case "readReviewAutoFix": return { kind: input.kind, value: clean(service.readReviewAutoFix(input.value)) };
+        case "readReviewAutoFix": return { kind: input.kind, value: clean(wireAutoFix(service.readReviewAutoFix(input.value))) };
       }
       entry = { scope, pages: pages.reverse(), expires: Date.now() + 60_000, bytes };
     }
@@ -165,7 +173,7 @@ export function ownerWork(desktop: Pick<DesktopEngineServices, "registry" | "rev
           case "raisePlan":
             return { ...completed, result: { kind: input.kind, value: clean(await runWithTodoBeforeWrite(beforeWrite, () => desktop.reviews.raisePlan(input.value))) } };
           case "disarmReviewAutoFix":
-            return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.disarmReviewAutoFix(input.value)) } };
+            return { ...completed, result: { kind: input.kind, value: clean(wireAutoFix(await desktop.reviews.disarmReviewAutoFix(input.value))) } };
           case "reviewCiDeployment":
             return { ...completed, result: { kind: input.kind, value: clean(await desktop.reviews.reviewCiDeployment(input.value)) } };
           case "viewerStart":

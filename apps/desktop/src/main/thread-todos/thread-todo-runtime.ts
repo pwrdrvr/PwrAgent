@@ -114,6 +114,7 @@ import {
   reviewAutoFixMessage,
   setReviewAutoFixListener,
   type ReviewAutoFixDispatcherDeps,
+  type ReviewAutoFixThread,
 } from "../thread-reviews/review-auto-fix";
 
 const threadTodoLog = getMainLogger("pwragent:thread-todos");
@@ -474,10 +475,18 @@ export function installThreadTodoRuntime(params: {
       return undefined;
     }
   };
+  // The warning keeps the instruction in the thread for the operator to send.
+  const warnContinuationBlocked = ({ backend, threadId }: ReviewAutoFixThread, message: string) => {
+    void registry.publishLocalEvent({
+      backend, notification: { method: "warning", params: { threadId, message } },
+    }).catch((error) => threadTodoLog.warn("could not publish review continuation warning", { threadId, error }));
+  };
   // A review started with auto-fix hands its open findings to the thread's
   // own agent as soon as it lands. Its own queue turn takes precedence over
   // pending messages at the review-to-fix boundary.
   const reviewAutoFix = getReviewAutoFixArming();
+  reviewAutoFix.onStepUnsent = (thread, step) => warnContinuationBlocked(thread,
+    `The review ended without a result, so its next step was not sent. Send this instruction manually: ${step}`);
   const reviewAutoFixRuns = getReviewAutoFixRuns();
   // Viewers read the armed reviews and each run from the owner; a change
   // reaches them on the to-do change event they already reload on.
@@ -504,11 +513,7 @@ export function installThreadTodoRuntime(params: {
     submitTurnIfIdle: (request) => registry.submitTurnIfIdle(request),
     recordRun: (thread, reviewId, event) => reviewAutoFixRuns.record(thread, reviewId, event),
     onHeld: (thread, reason) => threadTodoLog.debug("review Auto-fix held", { threadId: thread.threadId, reason }),
-    onContinuationBlocked: ({ backend, threadId }, message) => {
-      void registry.publishLocalEvent({
-        backend, notification: { method: "warning", params: { threadId, message } },
-      }).catch((error) => threadTodoLog.warn("could not publish review continuation warning", { threadId, error }));
-    },
+    onContinuationBlocked: warnContinuationBlocked,
     onSendFailed: (thread, error) => threadTodoLog.warn("could not send a review's auto-fix", { error, threadId: thread.threadId }),
   });
   readDefaultMergeMethod = params.readDefaultMergeMethod;

@@ -17880,7 +17880,7 @@ export class DesktopBackendRegistry {
 
   async startFactoryLaunchReview(
     params: StartReviewRequest,
-    launch: NonNullable<Parameters<ManagedReviewService["startReview"]>[6]>,
+    launch: NonNullable<Parameters<ManagedReviewService["startReview"]>[5]>,
   ): Promise<StartReviewResponse> {
     let submitting = false;
     try {
@@ -17888,7 +17888,7 @@ export class DesktopBackendRegistry {
         throw new Error("Factory requires a fresh independent managed review with bounded Auto-fix.");
       }
       await this.assertThreadCodexInferenceAvailable(params);
-      return await this.managedReviewService.startReview(params, false, undefined, undefined, undefined, undefined, {
+      return await this.managedReviewService.startReview(params, false, undefined, undefined, undefined, {
         ...launch,
         authorize: async (reservation) => {
           await launch.authorize(reservation);

@@ -514,6 +514,13 @@ export type StartReviewRequest = {
    * the `reviewAutoFix` capability.
    */
   afterReview?: ReviewAfterAction;
+  /**
+   * The thread's next instruction, e.g. "Make a PR". The owner sends it once
+   * after a successful review and any Auto-fix turn that review started. It
+   * belongs to the thread and never reaches the reviewer. Local owners only:
+   * Federation does not carry it.
+   */
+  continuation?: string;
   /** Omitted legacy requests use native review unless provider/workspace constraints require managed review. */
   runMode?: ReviewRunMode;
   backend: AppServerBackendKind;

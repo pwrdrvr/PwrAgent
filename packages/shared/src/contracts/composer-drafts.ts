@@ -66,6 +66,7 @@ export type ComposerTokenMiserSend =
       displayText: string;
       runMode?: ReviewRunMode;
       afterReview?: ReviewAfterAction;
+      continuation?: string;
       codeReviewLevel?: ClaudeCodeReviewLevel;
       target: AppServerReviewTarget;
       reviewer?: ReviewerSettings;

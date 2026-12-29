@@ -455,19 +455,30 @@ export function ReviewStatusRow(props: {
 }
 
 /**
- * A running review that will auto-fix when it lands. Don't auto-fix turns
- * that off for this review only.
+ * What a running review leads to: Auto-fix, the operator's next step, or
+ * both. The button stops all of it, for this review only.
  */
-export function ReviewAutoFixArmedRow(props: { busy: boolean; error?: string; onDisarm: () => void }) {
+export function ReviewAutoFixArmedRow(props: {
+  autoFix: boolean;
+  nextStep?: string;
+  busy: boolean;
+  error?: string;
+  onDisarm: () => void;
+}) {
+  const { autoFix, nextStep } = props;
   return (
     <>
       <div className="review-status" data-status="armed">
         <span className="review-status__state" data-status="armed">
           <PendingSpinner pairing="paired" size="sm" />
-          Auto-fix armed
+          {autoFix ? "Auto-fix armed" : "Next step armed"}
         </span>
         <span className="review-status__note">
-          This thread&apos;s agent settles the findings when the review ends.
+          {!autoFix
+            ? `When the review ends: ${nextStep}`
+            : nextStep
+              ? `This thread's agent settles the findings, then: ${nextStep}`
+              : "This thread's agent settles the findings when the review ends."}
         </span>
         <div className="review-status__actions">
           <button
@@ -476,7 +487,7 @@ export function ReviewAutoFixArmedRow(props: { busy: boolean; error?: string; on
             disabled={props.busy}
             onClick={props.onDisarm}
           >
-            Don&apos;t auto-fix
+            {!autoFix ? "Cancel next step" : nextStep ? "Don't fix or continue" : "Don't auto-fix"}
           </button>
         </div>
       </div>

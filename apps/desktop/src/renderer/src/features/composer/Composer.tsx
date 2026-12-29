@@ -304,6 +304,7 @@ import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../l
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
 import { prefersClaudeCodeReview, resolveReviewRunMode } from "../../lib/review-run-mode";
 import { ReviewAutoFixSwitch } from "./ReviewAutoFixSwitch";
+import { REVIEW_NEXT_STEP_OPEN_FINDINGS, ReviewNextStepField } from "./ReviewNextStepField";
 import {
   orderReviewPullRequests,
   ReviewPullRequestPicker,
@@ -1166,6 +1167,8 @@ type QueuedTurnDraft = {
     displayText: string;
     runMode?: ReviewRunMode;
     afterReview?: ReviewAfterAction;
+    continuation?: string;
+    codeReviewLevel?: ClaudeCodeReviewLevel;
     target: AppServerReviewTarget;
   };
   text: string;
@@ -1260,6 +1263,8 @@ type ReviewConfigState = {
    * for this one review.
    */
   waitAfterReview?: boolean;
+  /** What the thread does after this review, as typed. */
+  nextStep?: string;
   target?: ReviewTargetChoice;
   workspaceCwd?: string;
 };
@@ -1760,7 +1765,11 @@ function createReviewConfig(params: {
   thread?: NavigationThreadSummary;
   reviewCommand?: {
     cwd?: string;
+    runMode?: ReviewRunMode;
     afterReview?: ReviewAfterAction;
+    continuation?: string;
+    codeReviewLevel?: ClaudeCodeReviewLevel;
+    reviewer?: ReviewerSettings;
     target: AppServerReviewTarget;
   };
 }): ReviewConfigState {
@@ -1771,11 +1780,15 @@ function createReviewConfig(params: {
     branchSource: "auto",
     commit: "",
     customInstructions: "",
-    runMode: "codex-sub-agent",
-    // A review rebuilt from its command keeps the choice it was queued with.
+    // A review rebuilt from its command keeps the choices it was queued with.
+    runMode: params.reviewCommand?.runMode ?? "codex-sub-agent",
+    ...(params.reviewCommand?.runMode ? { runModeChosen: true } : {}),
+    ...(params.reviewCommand?.reviewer ? { reviewer: params.reviewCommand.reviewer } : {}),
+    ...(params.reviewCommand?.codeReviewLevel ? { codeReviewLevel: params.reviewCommand.codeReviewLevel } : {}),
     ...(params.reviewCommand?.afterReview
       ? { waitAfterReview: params.reviewCommand.afterReview === "wait" }
       : {}),
+    ...(params.reviewCommand?.continuation ? { nextStep: params.reviewCommand.continuation } : {}),
     target: "baseBranch",
     workspaceCwd: params.reviewCommand?.cwd ?? (
       preferredWorkspaceCwd ??
@@ -2031,7 +2044,8 @@ function buildConfiguredReviewCommand(
 
 function formatDraftPreview(draft: QueuedTurnDraft): string {
   if (draft.reviewCommand) {
-    return draft.reviewCommand.displayText;
+    const { displayText, continuation } = draft.reviewCommand;
+    return continuation ? `${displayText}, then: ${continuation}` : displayText;
   }
 
   const text = draft.text.trim();
@@ -6973,10 +6987,15 @@ function useComposerController(props: ComposerProps) {
   // Together needs an owner that takes a combined target.
   const reviewPullRequestSetSupported =
     reviewThreadOwnerSummary?.capabilities.reviewPullRequestSet === true;
+  // Only the machine that owns the thread can take a next step: Federation
+  // does not carry it.
+  const reviewNextStepSupported = Boolean(props.thread)
+    && (reviewThreadFederationTarget ?? rendererFederationTarget)?.scope !== "remote";
   const reviewPullRequestsTogether = reviewPullRequestBatch
     && reviewPullRequestSetSupported
     && selectedReviewPullRequests.length <= PULL_REQUEST_SET_MAX
     && reviewConfig?.pullRequestsTogether === true;
+  const reviewSeparateBatch = reviewPullRequestBatch && !reviewPullRequestsTogether;
   /**
    * Together runs on the PwrAgent Sub Agent, or as Claude Code's command. A
    * reviewer that runs neither reviews the checked pull requests separately,
@@ -8063,6 +8082,7 @@ function useComposerController(props: ComposerProps) {
     displayText: string;
     runMode?: ReviewRunMode;
     afterReview?: ReviewAfterAction;
+    continuation?: string;
     codeReviewLevel?: ClaudeCodeReviewLevel;
     target: AppServerReviewTarget;
     reviewer?: ReviewerSettings;
@@ -8241,6 +8261,7 @@ function useComposerController(props: ComposerProps) {
         delivery: "inline",
         ...(reviewCommand.runMode ? { runMode: reviewCommand.runMode } : {}),
         ...(reviewCommand.afterReview ? { afterReview: reviewCommand.afterReview } : {}),
+        ...(reviewCommand.continuation ? { continuation: reviewCommand.continuation } : {}),
         ...(reviewCommand.cwd ? { cwd: reviewCommand.cwd } : {}),
         ...(claudeCodeReview
           ? reviewCommand.codeReviewLevel ? { reasoningEffort: reviewCommand.codeReviewLevel } : {}
@@ -8762,6 +8783,10 @@ function useComposerController(props: ComposerProps) {
               : "auto-fix" as const,
           }
         : {}),
+      // Each of several separate reviews would run the step again.
+      ...(reviewNextStepSupported && config?.nextStep?.trim() && !(pullRequestBatch && !pullRequestsTogether)
+        ? { continuation: config.nextStep.trim() }
+        : {}),
     };
     if (pullRequestBatch && !pullRequestsTogether) {
       // One review per pull request, in list order. The owner's queue starts
@@ -8950,7 +8975,8 @@ function useComposerController(props: ComposerProps) {
   const handleReviewConfigKeyDown = (
     event: ReactKeyboardEvent<HTMLFieldSetElement>,
   ): void => {
-    if (event.key !== "Escape") {
+    // Escape closes an input method's candidates before it closes the panel.
+    if (event.key !== "Escape" || event.nativeEvent.isComposing || event.keyCode === 229) {
       return;
     }
     const targetElement =
@@ -9732,6 +9758,7 @@ function useComposerController(props: ComposerProps) {
       displayText: string;
       runMode?: ReviewRunMode;
       afterReview?: ReviewAfterAction;
+      continuation?: string;
       codeReviewLevel?: ClaudeCodeReviewLevel;
       target: AppServerReviewTarget;
       reviewer?: ReviewerSettings;
@@ -9819,6 +9846,7 @@ function useComposerController(props: ComposerProps) {
           delivery: "inline",
           ...(reviewCommand.runMode ? { runMode: reviewCommand.runMode } : {}),
           ...(reviewCommand.afterReview ? { afterReview: reviewCommand.afterReview } : {}),
+          ...(reviewCommand.continuation ? { continuation: reviewCommand.continuation } : {}),
           cwd: reviewCommand.cwd,
           // Carry the picked reviewer through the queue so releasing it later
           // does not silently fall back to the thread's own provider. Claude
@@ -14954,11 +14982,21 @@ function useComposerController(props: ComposerProps) {
                     if (hasComposerDraftSnapshotContent(currentDraft)) {
                       draftStore.pushDraft(queuedScopeKey, currentDraft);
                     }
-                    setComposerDraftFromCanonical(editable.text);
                     setImageAttachments(editable.imageAttachments);
                     setFileAttachments(editable.fileAttachments);
                     setScheduledDraftSendAt(scheduledSendAt);
                     setScheduleArmed(true);
+                    // `/review` text cannot say what follows the review.
+                    if (queued.reviewCommand?.continuation) {
+                      setReviewConfig(createReviewConfig({
+                        directory: props.directory,
+                        reviewCommand: queued.reviewCommand,
+                        thread: props.thread,
+                      }));
+                      updateVisibleDraft("/review");
+                      return;
+                    }
+                    setComposerDraftFromCanonical(editable.text);
                     requestAnimationFrame(() => inputRef.current?.focus());
                   };
                   if (!backendOwned) {
@@ -15712,6 +15750,23 @@ function useComposerController(props: ComposerProps) {
               }}
             />
           ) : null}
+          {reviewNextStepSupported ? (
+            <ReviewNextStepField
+              value={reviewConfig?.nextStep ?? ""}
+              autoFix={reviewAutoFixSupported && reviewAutoFixChecked && !reviewPullRequestBatch}
+              disabled={reviewSeparateBatch}
+              suggestPullRequest={reviewConfig?.target !== "pullRequest" && !props.thread?.prs?.length}
+              onChange={(nextStep) => {
+                setReviewConfig((current) => ({
+                  ...(current ?? createReviewConfig({ directory: props.directory, thread: props.thread })),
+                  nextStep,
+                }));
+              }}
+              onSubmit={() => {
+                if (!reviewStartDisabled) void submitConfiguredReviewComposer();
+              }}
+            />
+          ) : null}
           <div className="composer__review-action-buttons">
             <button
               type="button"
@@ -15742,9 +15797,17 @@ function useComposerController(props: ComposerProps) {
           <p className="composer__review-note">
             {reviewPullRequestsTogether
               ? "Auto-fix is off for a combined review: its findings belong to different branches, and this checkout is on at most one of them."
-              : "Auto-fix is off while several pull requests are selected: fixes land in this one checkout, which is on at most one of their branches."}
+              : reviewNextStepSupported
+                ? "Auto-fix and the next step are off while several pull requests are selected: fixes land in this one checkout, which is on at most one of their branches."
+                : "Auto-fix is off while several pull requests are selected: fixes land in this one checkout, which is on at most one of their branches."}
           </p>
         ) : null}
+        {reviewNextStepSupported
+          && reviewConfig?.nextStep?.trim()
+          && !reviewSeparateBatch
+          && (!reviewAutoFixSupported || !reviewAutoFixChecked || reviewPullRequestBatch) ? (
+            <p aria-hidden="true" className="composer__review-note">{REVIEW_NEXT_STEP_OPEN_FINDINGS}</p>
+          ) : null}
         {reviewAutoFixSupported
           && reviewAutoFixChecked
           && !reviewPullRequestBatch

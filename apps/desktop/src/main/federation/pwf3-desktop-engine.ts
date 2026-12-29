@@ -2723,15 +2723,20 @@ function nativeDurable({ request }: Durable, steer: boolean) {
 
 // No released schema carries the field. An owner that never saw it would run
 // the review without the operator's choice.
-function refuseRemoteReviewAccess(program: Input<"startReview">["cyberAccessProgram"]): void {
-  if (program) {
+function refuseOwnerOnlyReviewOptions(
+  { cyberAccessProgram, continuation }: Pick<Input<"startReview">, "cyberAccessProgram" | "continuation">,
+): void {
+  if (cyberAccessProgram) {
     throw new Error("Cyber access for one review can only be chosen on the machine that owns the thread. Change it on the thread instead.");
+  }
+  if (continuation) {
+    throw new Error("A next step after review can only be set on the machine that owns the thread. Start the review there, or leave the next step out.");
   }
 }
 
 function scheduledReviewInput(review: Input<"createScheduledThreadAction">["review"]) {
   if (!review) return;
-  refuseRemoteReviewAccess(review.cyberAccessProgram);
+  refuseOwnerOnlyReviewOptions(review);
   const { target } = review;
   if (target.type === "commit") return { ...review, target: { ...target, title: target.title ?? undefined } };
   if (target.type === "pullRequest") return { ...review, target: { type: target.type, url: target.url } };
@@ -4837,7 +4842,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   }
 
   override async startReview(request: Input<"startReview">) {
-    refuseRemoteReviewAccess(request.cyberAccessProgram);
+    refuseOwnerOnlyReviewOptions(request);
     const client = this.native();
     if (!client) return super.startReview(request);
     const thread = identity(request);

@@ -81,6 +81,51 @@ it("matches the accepted turn once across competing responses and archive delive
   }), { numRuns: dstRunCount(8) });
 });
 
+// A completed review's next step has one fate, in every order the owner can
+// observe the start, the result, the terminal and the operator's cancel:
+// sent once, handed back once because no result came, or cancelled.
+it("never loses or repeats a next step", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.boolean(), fc.boolean(), fc.boolean(),
+    async (scheduler, autoFix, reports, cancels) => {
+      const arming = new ReviewAutoFixArming();
+      const sent: string[] = [];
+      const handedBack: string[] = [];
+      let cancelled = false;
+      arming.onStepUnsent = (_thread, text) => handedBack.push(text);
+      const start = arming.starting(thread, autoFix ? "auto-fix" : "wait", "resume");
+      const step = async (label: string, apply: () => void) => {
+        await scheduler.schedule(Promise.resolve(), label);
+        apply();
+      };
+      const steps = [
+        step("accept", () => start.accepted("result")),
+        (reports
+          ? step("artifact", () => {
+            arming.takeOnCompletion(thread, "result", undefined, (text) => { if (text) sent.push(text); });
+          })
+          : Promise.resolve()
+        ).then(() => step("terminal", () => arming.turnEnded(thread, "result", true))),
+      ];
+      if (cancels) {
+        steps.push(step("cancel", () => {
+          const shown = arming.nextSteps(thread).result !== undefined;
+          cancelled = arming.disarm(thread, "result");
+          expect(cancelled).toBe(shown);
+        }));
+      }
+      let done = false;
+      const result = Promise.all(steps).then(() => undefined, (error: unknown) => error).finally(() => { done = true; });
+      await drainSchedulerUntil(scheduler, () => done);
+      const error = await result;
+      if (error) throw error;
+      expect({ sent, handedBack }).toEqual({
+        sent: reports && !cancelled ? ["resume"] : [],
+        handedBack: !reports && !cancelled ? ["resume"] : [],
+      });
+      expect(arming.nextSteps(thread)).toEqual({});
+    }), { numRuns: dstRunCount(40) });
+});
+
 async function archiveWork(size: number) {
   const clock = createSimulatedClock();
   const reviews = new Map<string, ThreadReview>();
