@@ -28,6 +28,20 @@ describe("the Settings search index", () => {
     ).toBe(true);
   });
 
+  it("routes MCP Events to managed connections before a local command editor is open", () => {
+    const items = buildSettingsSearchItems({
+      index: SETTINGS_SEARCH_INDEX,
+      sections: [{ id: "plugins", label: "Plugins & MCPs", category: "Agents" }],
+      pages: () => [],
+      agentPages: [],
+      requirements: {},
+    });
+    expect(searchSettings(items, "MCP Events").results[0]?.target).toMatchObject({
+      section: "plugins",
+      reveal: { kind: "section", sectionSlug: "managed-mcp-connections" },
+    });
+  });
+
   it.each(["Outpost model proxies", "host keeps the key"])("finds provider sharing by %s", (query) => {
     const items = buildSettingsSearchItems({
       index: SETTINGS_SEARCH_INDEX,
