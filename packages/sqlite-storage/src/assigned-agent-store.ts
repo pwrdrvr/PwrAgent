@@ -722,17 +722,23 @@ export class AssignedAgentStore {
   }
 
   tools(ref: TaskThread, options?: { liveAssignment: boolean }): string[] | undefined {
+    if (options?.liveAssignment) return this.liveAccess(ref).tools;
     const data = this.state.raw.prepare("SELECT tools FROM assigned_threads WHERE backend = ? AND thread = ?")
       .pluck().get(ref.backend, ref.threadId);
     const saved = typeof data === "string" ? JSON.parse(data) as string[] : undefined;
-    if (!options?.liveAssignment) return saved;
+    return saved;
+  }
+
+  /** Resolve identity and its effective ceiling from the same task edge. */
+  liveAccess(ref: TaskThread): { role?: AssignedAgent; tools?: string[] } {
+    const saved = this.tools(ref);
 
     // A worker's creation-time ceiling survives role edits. Recheck its current
     // role by immutable id, including workers that started unrestricted.
     const raw = this.state.raw.prepare(`SELECT metadata FROM task_edges
       WHERE backend = ? AND thread = ? AND json_extract(metadata, '$.agentMode') IS NOT NULL
       ORDER BY json_extract(metadata, '$.startedAt') DESC LIMIT 1`).pluck().get(ref.backend, ref.threadId);
-    if (typeof raw !== "string") return saved ? [] : undefined;
+    if (typeof raw !== "string") return { tools: saved ? [] : undefined };
     const edge = JSON.parse(raw) as TaskEdge;
     // A legacy singleton can still prove ownership by its active binding.
     // A role name on its own cannot identify an isolated or replaced worker.
@@ -742,15 +748,15 @@ export class AssignedAgentStore {
           AND json_extract(definition, '$.activeSingletonThreadRef.backend') = ?
           AND json_extract(definition, '$.activeSingletonThreadRef.threadId') = ?`)
         .pluck().get(edge.roleSlug ?? "", ref.backend, ref.threadId);
-    if (typeof definition !== "string") return [];
+    if (typeof definition !== "string") return { tools: [] };
     const role = JSON.parse(definition) as AssignedAgent;
     const bound = role.activeSingletonThreadRef;
     if (role.paused || role.mode !== edge.agentMode || (role.mode === "singleton"
-      && (bound?.backend !== ref.backend || bound.threadId !== ref.threadId))) return [];
-    if (!role.toolAllowlist) return saved;
-    if (!saved) return role.toolAllowlist;
+      && (bound?.backend !== ref.backend || bound.threadId !== ref.threadId))) return { tools: [] };
+    if (!role.toolAllowlist) return { role, tools: saved };
+    if (!saved) return { role, tools: role.toolAllowlist };
     const current = new Set(role.toolAllowlist);
-    return saved.filter(name => current.has(name));
+    return { role, tools: saved.filter(name => current.has(name)) };
   }
 
   start(edge: TaskEdge, onRecorded?: () => void) {
