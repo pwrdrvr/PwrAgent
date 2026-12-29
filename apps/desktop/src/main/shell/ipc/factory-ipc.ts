@@ -71,6 +71,7 @@ import {
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
   FACTORY_PROJECT_SETUP_CHANNEL,
   FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL,
+  FACTORY_READ_PORTFOLIOS_CHANNEL,
   FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_READ_FEDERATION_POLICIES_CHANNEL,
   FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL,
@@ -125,6 +126,7 @@ const channels = [
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL,
   FACTORY_PROJECT_SETUP_CHANNEL,
   FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL,
+  FACTORY_READ_PORTFOLIOS_CHANNEL,
   FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
   FACTORY_READ_FEDERATION_POLICIES_CHANNEL,
   FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL,
@@ -149,7 +151,7 @@ function isLocalFactoryWindow(event: IpcMainInvokeEvent): boolean {
     && isFactoryWindowWebContents(event.sender);
 }
 
-function isLocalFactoryOperator(event: IpcMainInvokeEvent): boolean {
+export function isLocalFactoryOperator(event: IpcMainInvokeEvent): boolean {
   return isTopFrame(event)
     && !federationTargetForChannelSubscriber(event.sender)
     && !isFederationWindowWebContents(event.sender)
@@ -185,6 +187,7 @@ export function registerFactoryIpcHandlers(
     listFactoryProjectSkills?(request: FactoryListProjectSkillsRequestPayload): Promise<FactoryProjectSkillsResponse>;
     factoryProjectSetup?(request: FactoryProjectSetupRequest): Promise<FactoryProjectSetupSnapshot>;
     readFactoryWorkflowLibrary?(): Promise<FactoryWorkflowLibrarySnapshot>;
+    readFactoryPortfolios?(): Promise<import("@pwragent/shared/factory-portfolio").DreamingPortfolios>;
     saveFactoryWorkflowLibrary?(library: FactoryWorkflowLibrarySnapshot): Promise<FactoryWorkflowLibrarySnapshot>;
     readFactoryFederationPolicies?(
       request: FactoryReadFederationPoliciesRequest,
@@ -334,6 +337,11 @@ export function registerFactoryIpcHandlers(
       return owner[method](request);
     });
   }
+  ipcMain.handle(FACTORY_READ_PORTFOLIOS_CHANNEL, (event) => {
+    if (!isLocalFactoryOperator(event)) throw new Error("Factory actions require the local operator window.");
+    if (!owner.readFactoryPortfolios) throw new Error("Factory requires an active owner profile.");
+    return owner.readFactoryPortfolios();
+  });
   ipcMain.handle(FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL, (event) => {
     if (!isLocalFactoryOperator(event)) {
       throw new Error("Factory actions require the local operator window.");

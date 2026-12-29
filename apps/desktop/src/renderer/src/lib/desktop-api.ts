@@ -1849,6 +1849,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   listFactoryProjectSkills?: (request: FactoryListProjectSkillsRequestPayload) => Promise<FactoryProjectSkillsResponse>;
   factoryProjectSetup?: (request: FactoryProjectSetupRequest) => Promise<FactoryProjectSetupSnapshot>;
   readFactoryWorkflowLibrary?: () => Promise<FactoryWorkflowLibrarySnapshot>;
+  readFactoryPortfolios?: () => Promise<import("@pwragent/shared/factory-portfolio").DreamingPortfolios>;
   saveFactoryWorkflowLibrary?: (library: FactoryWorkflowLibrarySnapshot) => Promise<FactoryWorkflowLibrarySnapshot>;
   readFactoryFederationPolicies?: (
     request: import("@pwragent/shared/factory-refinery").FactoryReadFederationPoliciesRequest,

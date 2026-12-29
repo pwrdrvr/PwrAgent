@@ -189,6 +189,7 @@ import {
   FACTORY_READ_LOCAL_ITEMS_CHANNEL, FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, FACTORY_OPEN_LOCAL_PR_CHANNEL,
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL, FACTORY_PROJECT_SETUP_CHANNEL, FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL, FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
+  FACTORY_READ_PORTFOLIOS_CHANNEL,
   FACTORY_READ_FEDERATION_POLICIES_CHANNEL, FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, FACTORY_SET_REFINERY_HOST_CHANNEL,
 } from "../shared/ipc";
 import type { FactoryAutopilotCommand, FactoryAutopilotCommandResult } from "@pwragent/shared/factory-autopilot";
@@ -3362,6 +3363,7 @@ const desktopApi = Object.freeze({
     ipcRenderer.invoke(FACTORY_PROJECT_SETUP_CHANNEL, request),
   readFactoryWorkflowLibrary: (): Promise<FactoryWorkflowLibrarySnapshot> =>
     ipcRenderer.invoke(FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL),
+  readFactoryPortfolios: () => ipcRenderer.invoke(FACTORY_READ_PORTFOLIOS_CHANNEL),
   saveFactoryWorkflowLibrary: (library: FactoryWorkflowLibrarySnapshot): Promise<FactoryWorkflowLibrarySnapshot> =>
     ipcRenderer.invoke(FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL, library),
   readFactoryFederationPolicies: (

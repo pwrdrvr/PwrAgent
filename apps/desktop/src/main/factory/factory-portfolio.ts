@@ -10,7 +10,8 @@ import {
 } from "@pwragent/owner-core/factory-portfolio";
 import type { PwrAgentFactoryContext, PwrAgentFactoryRequest, PwrAgentFactoryResponse } from "@pwragent/shared/contracts/factory-tools";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
-import type { FactoryPortfolioRead, FactoryPortfolioStatus, FactoryPortfolioWrite } from "@pwragent/shared/factory-portfolio";
+import type { DreamingPortfolios, FactoryPortfolioRead, FactoryPortfolioStatus, FactoryPortfolioWrite } from "@pwragent/shared/factory-portfolio";
+import type { ThreadTodoProjectCandidate } from "../thread-todos/thread-todo-projects";
 import { factorySettingsRevision, setupDigest, type FactorySetupConfig } from "../settings/factory-project-automation";
 import { createFactoryPortfolioStorage, createFactoryWorkItemDagStorage } from "../storage/factory-admission-storage";
 import { hasFactoryLaunchGrant, isFactoryProjectTracked } from "./factory-local-authority";
@@ -22,6 +23,27 @@ export function portfolioStorage() {
     if (dagStore.getNode(projectKey, issue.id)) throw new PortfolioError("Brief identity already exists in Factory.");
     syncMutatedDeliveryLoopIssuesToDag({ projectKey, dagStore, issues: [issue], now: issue.updatedAt });
   });
+}
+
+/** Resolve the bounded group inventory once. Never inspect setup or start a tick per member. */
+export async function readDreamingPortfolios(
+  store: Pick<FactoryPortfolioStore, "list">,
+  listProjects: () => Promise<readonly ThreadTodoProjectCandidate[]>,
+): Promise<DreamingPortfolios> {
+  const groups = store.list();
+  if (!groups.length) return { groups: [] };
+  const local = new Set((await listProjects()).filter(p =>
+    p.kind === "directory" && p.path && p.localAvailability !== "unconfigured").map(p => p.key));
+  return { groups: groups.map(group => {
+    let partial = false;
+    const members = group.members.flatMap(({ projectKey, dreaming }) => {
+      if (!(dreaming ?? group.defaults.dreaming)) return [];
+      if (local.has(projectKey)) return [{ projectKey }];
+      partial = true;
+      return [];
+    });
+    return { name: group.name, revision: group.revision, members, partial };
+  }) };
 }
 
 interface Readiness {

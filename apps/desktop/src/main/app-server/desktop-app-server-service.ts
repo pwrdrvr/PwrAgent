@@ -7,6 +7,7 @@ import { observeWorkflowCondition } from "../workflows/workflow-evidence";
 import type { WorkflowForgeEvent } from "@pwragent/shared/workflow-setup";
 import type { ForgeDelivery } from "../workflows/forge-delivery";
 import { WorkflowService } from "../workflows/workflow-service";
+import { portfolioStorage, readDreamingPortfolios } from "../factory/factory-portfolio";
 import { createFactoryStoppedTurns, type FactoryLaunchSelection } from "../factory/factory-stopped-turns";
 import { createFactoryLaunchRecovery, type FactoryRecoveryOwnerPorts } from "../factory-launch-recovery";
 import { createFactoryRecoveryAdmission, type FactoryThreadHold } from "../factory/factory-recovery-admission";
@@ -5213,6 +5214,11 @@ class DesktopAppServerService {
       environment: (key, origin) => this.readFactorySetupEnvironment(key, origin),
       saveAssignment: (...args) => this.saveFactorySetupAssignment(...args),
     }, request);
+  }
+
+  async readFactoryPortfolios() {
+    if (getAppStateMode() !== "active-profile") throw new Error("Open Factory on the active profile owner.");
+    return readDreamingPortfolios(portfolioStorage(), listThreadTodoProjectCandidates);
   }
 
   async readFactoryWorkflowLibrary(): Promise<FactoryWorkflowLibrarySnapshot> {

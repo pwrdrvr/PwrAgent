@@ -1304,6 +1304,7 @@ export const FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL = "factory:controlThrea
 export const FACTORY_LIST_PROJECT_SKILLS_CHANNEL = "factory:listProjectSkills";
 export const FACTORY_PROJECT_SETUP_CHANNEL = "factory:projectSetup";
 export const FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL = "factory:readWorkflowLibrary";
+export const FACTORY_READ_PORTFOLIOS_CHANNEL = "factory:readPortfolios";
 export const FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL = "factory:saveWorkflowLibrary";
 export const FACTORY_READ_FEDERATION_POLICIES_CHANNEL = "factory:readFederationPolicies";
 export const FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL = "factory:setPeerAutopilotMode";

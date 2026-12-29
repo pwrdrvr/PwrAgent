@@ -22,6 +22,16 @@ export interface FactoryPortfolioGroup {
   members: FactoryPortfolioMember[];
 }
 
+/** Read-only navigation. Membership carries no scheduling or launch authority. */
+export type DreamingPortfolios = {
+  groups: {
+    name: string;
+    revision: number;
+    members: { projectKey: string }[];
+    partial: boolean;
+  }[];
+};
+
 export interface FactoryPortfolioStep {
   projectKey: string;
   title: string;

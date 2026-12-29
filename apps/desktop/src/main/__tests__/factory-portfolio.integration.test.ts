@@ -6,7 +6,7 @@ import { SqliteFactoryWorkItemDagStore } from "@pwragent/sqlite-storage/factory-
 import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { setupOwner } from "./helpers/factory-setup";
-import { handleFactoryPortfolio, portfolioAuthorized, portfolioReadiness, type PortfolioPorts } from "../factory/factory-portfolio";
+import { handleFactoryPortfolio, portfolioAuthorized, portfolioReadiness, readDreamingPortfolios, type PortfolioPorts } from "../factory/factory-portfolio";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
 import { syncMutatedDeliveryLoopIssuesToDag } from "../factory/factory-work-item-dag-hydration";
 import { createFactoryPortfolioStorage } from "../storage/factory-admission-storage";
@@ -20,6 +20,30 @@ import { buildPwrAgentFactoryToolDefinitions } from "../agent-tools/pwragent-fac
 const reader = "read_factory_portfolio";
 const manager = "manage_factory_portfolio";
 const context = { backend: "codex", threadId: "operator", turnId: "plan", transport: "mcp" } as const;
+
+it("uses one inventory across groups and exposes only opted-in installed Dreaming projects", async () => {
+  const a = "directory:/fixture/library";
+  const b = "directory:/fixture/app";
+  const c = "directory:/fixture/docs";
+  for (const count of [16, 32, 64]) {
+    const groups = Array.from({ length: count }, (_, i) => ({
+      name: "package-" + i, revision: 3, createdRevision: 1,
+      defaults: { coordinate: true, dreaming: true },
+      members: [{ projectKey: a }, { projectKey: b, dreaming: false }, { projectKey: c }, { projectKey: "repo:other" }],
+    }));
+    const list = vi.fn(() => groups);
+    const projects = vi.fn(async () => [a, b, c].map((key, i) => ({
+      kind: "directory" as const, key, label: "Private", path: key.slice(10),
+      ...(i === 2 ? { localAvailability: "unconfigured" as const } : {}),
+    })));
+    const read = await readDreamingPortfolios({ list }, projects);
+    expect(read.groups).toEqual(groups.map(({ name, revision }) => ({
+      name, revision, members: [{ projectKey: a }], partial: true,
+    })));
+    expect(projects).toHaveBeenCalledTimes(1);
+    expect(list).toHaveBeenCalledTimes(1);
+  }
+});
 
 it("exposes a read-only plan and rejects mutations or implicit project scope before the handler", async () => {
   const handler = vi.fn();
