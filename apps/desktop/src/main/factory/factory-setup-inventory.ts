@@ -1,3 +1,4 @@
+import { factoryPeerDenialGuidance } from "./factory-peer-access";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryRepoThread } from "@pwragent/shared/factory-delivery-loop";
@@ -7,12 +8,6 @@ const WIRE_ERROR_NAME_BY_CODE = new Map<number, string>(
   Object.entries(WireErrorCode).map(([name, code]) => [code, name]),
 );
 
-const DENIED_WIRE_CODES = new Set<number>([
-  WireErrorCode.ERR_SCOPE_DENIED,
-  WireErrorCode.ERR_PEER_REVOKED,
-  WireErrorCode.ERR_AUTH_FAILED,
-  WireErrorCode.ERR_LINK_ORIGIN_FENCED,
-]);
 const UNSUPPORTED_WIRE_CODES = new Set<number>([
   WireErrorCode.ERR_PROFILE_UNSUPPORTED,
   WireErrorCode.ERR_UNSUPPORTED_VERSION,
@@ -44,8 +39,9 @@ export function describeFactoryPeerInventoryError(label: string, error: unknown)
   if (typeof code === "number") {
     const wireName = WIRE_ERROR_NAME_BY_CODE.get(code);
     if (wireName) {
-      if (DENIED_WIRE_CODES.has(code)) {
-        return `Factory ownership inventory from ${label} was denied (${wireName}). Ensure both machines run a matching PwrAgent version with full Factory federation access and reconnect.`;
+      const guidance = factoryPeerDenialGuidance(code);
+      if (guidance) {
+        return `Factory ownership inventory from ${label} was denied (${wireName}). ${guidance}`;
       }
       if (UNSUPPORTED_WIRE_CODES.has(code)) {
         return `Factory ownership inventory from ${label} is unsupported (${wireName}). Update PwrAgent on ${label}.`;
@@ -69,7 +65,7 @@ export function describeFactoryPeerInventoryError(label: string, error: unknown)
     return `Factory ownership inventory from ${label} is unsupported (method_not_found). Update PwrAgent on ${label}.`;
   }
   if (code === "capability_denied" || code === "forbidden") {
-    return `Factory ownership inventory from ${label} was denied (${code}). Ensure both machines run a matching PwrAgent version with full Factory federation access and reconnect.`;
+    return `Factory ownership inventory from ${label} was denied (${code}). ${factoryPeerDenialGuidance(code)}`;
   }
   if (code === "deadline_expired" || code === "timeout" || name === "TimeoutError") {
     return `Factory ownership inventory from ${label} timed out (${typeof code === "string" ? code : "timeout"}).`;

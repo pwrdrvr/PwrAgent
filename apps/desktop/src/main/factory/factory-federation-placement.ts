@@ -1,3 +1,4 @@
+import { factoryPeerDenialGuidance } from "./factory-peer-access";
 import { randomUUID } from "node:crypto";
 import type { FactoryLeaseRealityCheck } from "@pwragent/owner-core/factory-leases";
 import {
@@ -359,17 +360,8 @@ export function classifyFactoryPeerFailure(
         detail: `Its PwrAgent version does not support Factory federation (${wireName}). Update PwrAgent on that machine.`,
       };
     }
-    if (
-      wireCode === WireErrorCode.ERR_SCOPE_DENIED
-      || wireCode === WireErrorCode.ERR_PEER_REVOKED
-      || wireCode === WireErrorCode.ERR_AUTH_FAILED
-      || wireCode === WireErrorCode.ERR_LINK_ORIGIN_FENCED
-    ) {
-      return {
-        reach: "denied",
-        detail: `Its owner has not granted this machine Factory access (${wireName}). Update PwrAgent and reconnect the peer.`,
-      };
-    }
+    const guidance = factoryPeerDenialGuidance(wireCode);
+    if (guidance) return { reach: "denied", detail: `The peer refused Factory access (${wireName}). ${guidance}` };
     if (wireCode === WireErrorCode.ERR_DEADLINE_EXCEEDED) {
       return {
         reach: "stale",
@@ -407,7 +399,7 @@ export function classifyFactoryPeerFailure(
   if (hasFederationErrorCode(error, "capability_denied") || hasFederationErrorCode(error, "forbidden")) {
     return {
       reach: "denied",
-      detail: "Its owner has not granted this machine Factory access.",
+      detail: `The peer refused Factory access. ${factoryPeerDenialGuidance("capability_denied")}`,
     };
   }
   return {
