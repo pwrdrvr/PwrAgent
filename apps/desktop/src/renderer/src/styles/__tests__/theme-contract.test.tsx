@@ -506,24 +506,23 @@ describe("Tangerine Terminal theme contract", () => {
         ".thread-row__time-lane > .thread-row__time,\n.thread-row__time-lane > .thread-row__overflow-button",
       ),
     ).toMatch(/grid-area:\s*1 \/ 1;/);
-    // At rest the hover controls must have zero area, not merely zero
-    // opacity: axe's target-size rule measures invisible controls, and a
-    // border left on a zero-width chip is a 2px target.
-    expect(extractRuleBody(css, ".thread-row__pin-button")).toMatch(
-      /width:\s*0;[\s\S]*border-width:\s*0;/,
+    // The hover-only controls stay out of flow at their full >= 24px WCAG
+    // 2.5.8 target size so hovering rows during sidebar scroll only fades
+    // opacity and never animates or toggles layout properties (`width`,
+    // `margin-right`, `border-width`).
+    const pinButtonRule = extractRuleBody(css, ".thread-row__pin-button");
+    expect(pinButtonRule).toMatch(/position:\s*absolute;/);
+    expect(pinButtonRule).toMatch(/width:\s*24px;/);
+    expect(pinButtonRule).not.toMatch(/transition:[^;]*(?:width|margin)/);
+    const addReactionRule = extractRuleBody(
+      css,
+      ".thread-row__actions .thread-row__chip--add-reaction",
     );
-    expect(
-      extractRuleBody(css, ".thread-row__actions .thread-row__chip.thread-row__chip--add-reaction"),
-    ).toMatch(/border-width:\s*0;/);
-    // The hover controls grow from zero width; caught mid-growth they are
-    // under 24px. Reduced motion (which the a11y gate emulates) must drop
-    // the size transition so they open at full size.
-    const reducedMotionGrowth = css.match(
-      /@media \(prefers-reduced-motion: reduce\) \{\s*\.thread-row__actions \.thread-row__chip--add-reaction,\s*\.thread-row__pin-button \{([^}]*)\}/,
-    )?.[1];
-    expect(reducedMotionGrowth).toBeDefined();
-    expect(reducedMotionGrowth).toMatch(/transition-property:/);
-    expect(reducedMotionGrowth).not.toMatch(/width|margin/);
+    expect(addReactionRule).toMatch(/position:\s*absolute;/);
+    expect(addReactionRule).toMatch(/width:\s*30px;/);
+    expect(addReactionRule).not.toMatch(/transition:[^;]*(?:width|margin)/);
+    expect(extractRuleBody(css, ".path-copy-target:hover")).not.toMatch(/filter:/);
+    expect(extractRuleBody(css, ".turn-outline__tick")).not.toMatch(/transition:[^;]*width/);
     // The 24px controls give their overhang back at every title notch, so
     // revealing them never changes the card's height.
     expect(extractRuleBody(css, ".thread-row__actions")).toMatch(

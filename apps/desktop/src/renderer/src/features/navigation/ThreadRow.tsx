@@ -715,7 +715,13 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
               unpinned row) open toward the title instead. It used to
               follow the title, where a hover reserve slid it left under
               the pointer and turned a click on the title into an unpin. */}
-          <span className="thread-row__actions">
+          <span
+            className={`thread-row__actions${
+              !hasPinMark && onSetThreadPin && !props.nested
+                ? " thread-row__actions--with-pin-button"
+                : ""
+            }`}
+          >
             {canReact ? (
               <AddReactionChip
                 anchorRef={addReactionRef}

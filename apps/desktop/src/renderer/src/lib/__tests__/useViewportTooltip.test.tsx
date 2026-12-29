@@ -1735,4 +1735,138 @@ describe("observeTooltipAnchor native geometry", () => {
       else document.documentElement.dataset.platform = previousPlatform;
     }
   });
+
+  it("mounts no anchor observers and causes no owner re-renders while a hover delay waits or cancels on scroll", () => {
+    vi.useFakeTimers();
+    let resizeConstructions = 0;
+    let intersectionConstructions = 0;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor() { resizeConstructions += 1; }
+      observe(): void {}
+      disconnect(): void {}
+    });
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor() { intersectionConstructions += 1; }
+      observe(): void {}
+      disconnect(): void {}
+    });
+    let renders = 0;
+    function DelayProbe() {
+      renders += 1;
+      const tooltip = useViewportTooltip({
+        className: "pr-status-card",
+        interactive: { onPointerEnter: () => {}, onPointerLeave: () => {} },
+      });
+      return (
+        <div data-testid="lane">
+          <button
+            type="button"
+            onMouseEnter={(event) => tooltip.showAfterDelay(event.currentTarget, "Row card")}
+          >
+            Row
+          </button>
+          {tooltip.tooltipNode}
+        </div>
+      );
+    }
+    render(<DelayProbe />);
+    const lane = screen.getByTestId("lane");
+    const button = screen.getByRole("button", { name: "Row" });
+    let top = 120;
+    button.getBoundingClientRect = () => rectangle({ left: 20, top, width: 160, height: 32 });
+    lane.getBoundingClientRect = () => rectangle({ width: 300, height: 400 });
+
+    const rendersAfterMount = renders;
+    fireEvent.mouseMove(button, { clientX: 60, clientY: 130 });
+    fireEvent.mouseEnter(button);
+    // Scroll moves the button out from under the stationary pointer, cancelling the delay.
+    top = 40;
+    fireEvent.scroll(lane);
+    act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS * 2));
+
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    expect(renders).toBe(rendersAfterMount);
+    expect(resizeConstructions).toBe(0);
+    expect(intersectionConstructions).toBe(0);
+  });
+
+  it("follows a held trigger across scroll steps without re-rendering its owner or recreating observers", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom("pointer" as const, "focus" as const),
+        fc.array(fc.integer({ min: 1, max: 6 }), { minLength: 2, maxLength: 6 }),
+        (heldBy, deltas) => {
+          mockAnchorRectangleFromLayout();
+          let resizeConstructions = 0;
+          let resizeDisconnects = 0;
+          vi.stubGlobal("ResizeObserver", class {
+            constructor() { resizeConstructions += 1; }
+            observe(): void {}
+            disconnect(): void { resizeDisconnects += 1; }
+          });
+          vi.stubGlobal("IntersectionObserver", class {
+            observe(): void {}
+            disconnect(): void {}
+          });
+          let renders = 0;
+          function FollowProbe() {
+            renders += 1;
+            const tooltip = useViewportTooltip({
+              className: "pinned-card",
+              interactive: { onPointerEnter: () => {}, onPointerLeave: () => {} },
+            });
+            return (
+              <div data-testid="lane">
+                <button
+                  type="button"
+                  onClick={(event) => tooltip.show(event.currentTarget, "Stack")}
+                >
+                  Stack
+                </button>
+                {tooltip.tooltipNode}
+              </div>
+            );
+          }
+          render(<FollowProbe />);
+          try {
+            const lane = screen.getByTestId("lane");
+            const anchor = screen.getByRole("button", { name: "Stack" });
+            lane.style.overflowY = "hidden";
+            let anchorTop = 100;
+            anchor.getBoundingClientRect = () => rectangle({ left: 20, top: anchorTop, width: 160, height: 60 });
+            lane.getBoundingClientRect = () => rectangle({ width: 300, height: 400 });
+
+            fireEvent.click(anchor);
+            if (heldBy === "focus") {
+              act(() => anchor.focus());
+            } else {
+              fireEvent.mouseMove(anchor, { clientX: 50, clientY: 155 });
+            }
+            const card = screen.getByRole("tooltip");
+            const initialTop = Number.parseFloat(card.style.top);
+            const rendersBeforeScroll = renders;
+            const resizesBeforeScroll = resizeConstructions;
+            const disconnectsBeforeScroll = resizeDisconnects;
+
+            let moved = 0;
+            for (const delta of deltas) {
+              moved += delta;
+              anchorTop = 100 + moved;
+              fireEvent.scroll(lane);
+              expect(card.style.top).toBe(`${initialTop + moved}px`);
+            }
+
+            expect(renders).toBe(rendersBeforeScroll);
+            expect(resizeConstructions).toBe(resizesBeforeScroll);
+            expect(resizeDisconnects).toBe(disconnectsBeforeScroll);
+          } finally {
+            cleanup();
+            vi.restoreAllMocks();
+            vi.unstubAllGlobals();
+          }
+        },
+      ),
+      { numRuns: 5 },
+    );
+  });
 });

@@ -2752,3 +2752,54 @@ it("sends the sidebar selection only the steps its PRs need, with its own note, 
   }
   expect(dialog.getAllByText("Queued in thread")).toHaveLength(2);
 });
+
+it("does not synchronously mount a card for each row crossed during continuous scrolling", () => {
+  vi.useFakeTimers();
+  vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+  renderSidebar({
+    threads: [
+      thread("a", { updatedAt: 30 }),
+      thread("b", { updatedAt: 20 }),
+      thread("c", { updatedAt: 10 }),
+    ],
+  });
+  const sidebar = document.querySelector<HTMLElement>(".sidebar")!;
+  const rowA = row("a");
+  const rowB = row("b");
+  const rowC = row("c");
+  let activeRow: HTMLElement = rowA;
+  const mockRect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (this === sidebar) return new DOMRect(0, 0, 340, 800);
+    if (this === activeRow) return new DOMRect(12, 120, 300, 48);
+    if (this === rowA || this === rowB || this === rowC) return new DOMRect(12, 220, 300, 48);
+    return new DOMRect(350, 120, 300, 200);
+  });
+  try {
+    // Open card for row A via hover rest.
+    fireEvent.mouseOver(rowA, { clientX: 80, clientY: 140 });
+    fireEvent.mouseMove(rowA, { clientX: 80, clientY: 140 });
+    act(() => vi.advanceTimersByTime(600));
+    expect(document.querySelector(".sidebar-thread-card")?.textContent).toContain("Thread a");
+
+    // Continuous scroll moves row B under the stationary pointer, then row C.
+    activeRow = rowB;
+    fireEvent.mouseOut(rowA, { relatedTarget: rowB, clientX: 80, clientY: 140 });
+    fireEvent.mouseOver(rowB, { relatedTarget: rowA, clientX: 80, clientY: 140 });
+    fireEvent.scroll(sidebar);
+    // Mid-scroll must NOT synchronously mount Thread b's card.
+    expect(document.querySelector(".sidebar-thread-card")?.textContent ?? "").not.toContain("Thread b");
+
+    act(() => vi.advanceTimersByTime(16));
+    activeRow = rowC;
+    fireEvent.mouseOut(rowB, { relatedTarget: rowC, clientX: 80, clientY: 140 });
+    fireEvent.mouseOver(rowC, { relatedTarget: rowB, clientX: 80, clientY: 140 });
+    fireEvent.scroll(sidebar);
+    expect(document.querySelector(".sidebar-thread-card")?.textContent ?? "").not.toContain("Thread c");
+
+    // Once scrolling stops and the pointer rests on row C, its card opens.
+    act(() => vi.advanceTimersByTime(600));
+    expect(document.querySelector(".sidebar-thread-card")?.textContent).toContain("Thread c");
+  } finally {
+    mockRect.mockRestore();
+  }
+});

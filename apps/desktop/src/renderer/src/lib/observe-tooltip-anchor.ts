@@ -21,6 +21,16 @@ export function anchorRectsMatch(current: AnchorRect, remembered: AnchorRect): b
     && Math.abs(current.left - remembered.left) <= roundoff;
 }
 
+export type TooltipAnchorObserver = (() => void) & {
+  /**
+   * Move the watched anchor rectangle without tearing down `MutationObserver`
+   * or `ResizeObserver`. Re-creates only `IntersectionObserver` once on the
+   * next animation frame, so continuous scrolling neither rebuilds observers
+   * nor reads layout metrics synchronously during scroll events.
+   */
+  updateBaseline: (nextBaseline: AnchorRect) => void;
+};
+
 /**
  * Observe the anchor's owned DOM path, not streaming siblings' subtrees.
  * IntersectionObserver supplies post-layout rectangles for movement caused by
@@ -37,11 +47,13 @@ export function observeTooltipAnchor(
   baseline: AnchorRect,
   tooltip: () => HTMLElement | null,
   check: (rect?: DOMRectReadOnly) => void,
-): () => void {
+): TooltipAnchorObserver {
   let disposed = false;
+  let currentBaseline = baseline;
   // Set once both native observers are watching the anchor's box.
   let nativeGeometry = false;
   let frame: number | undefined;
+  let reobserveFrame: number | undefined;
   const schedule = (): void => {
     if (disposed || frame !== undefined) return;
     if (!target.isConnected) {
@@ -120,12 +132,21 @@ export function observeTooltipAnchor(
   resize?.observe(target);
 
   let intersection: IntersectionObserver | undefined;
-  if (typeof IntersectionObserver !== "undefined"
-    && baseline.right > baseline.left && baseline.bottom > baseline.top) {
+  const startIntersectionObserver = (nextBaseline: AnchorRect): void => {
+    intersection?.disconnect();
+    intersection = undefined;
+    if (
+      disposed
+      || typeof IntersectionObserver === "undefined"
+      || nextBaseline.right <= nextBaseline.left
+      || nextBaseline.bottom <= nextBaseline.top
+    ) {
+      return;
+    }
     const root = document.documentElement;
     // Tighten the viewport to the remembered anchor rectangle. Crossing any
     // edge changes the intersection even when the anchor's size is unchanged.
-    const rootMargin = `${-baseline.top}px ${baseline.right - root.clientWidth}px ${baseline.bottom - root.clientHeight}px ${-baseline.left}px`;
+    const rootMargin = `${-nextBaseline.top}px ${nextBaseline.right - root.clientWidth}px ${nextBaseline.bottom - root.clientHeight}px ${-nextBaseline.left}px`;
     let initial = true;
     const observe = (threshold: number): void => {
       const thresholds = threshold === 1 ? [0, 1] : [0,
@@ -151,16 +172,35 @@ export function observeTooltipAnchor(
       intersection.observe(target);
     };
     observe(1);
-  }
+  };
+  startIntersectionObserver(currentBaseline);
+
   // ResizeObserver reports no box for an inline element, so its content could
   // shrink it unseen. Such an anchor keeps the frame for its own updates.
   nativeGeometry = resize !== undefined && intersection !== undefined
     && getComputedStyle(target).display !== "inline";
-  return () => {
+  const stop = (() => {
     disposed = true;
     mutations.disconnect();
     resize?.disconnect();
     intersection?.disconnect();
     if (frame !== undefined) window.cancelAnimationFrame(frame);
+    if (reobserveFrame !== undefined) window.cancelAnimationFrame(reobserveFrame);
+  }) as TooltipAnchorObserver;
+  stop.updateBaseline = (nextBaseline: AnchorRect): void => {
+    if (disposed) return;
+    currentBaseline = nextBaseline;
+    // Keep the current IntersectionObserver attached until the next frame
+    // replaces its rootMargin so same-frame relocations cannot slip through a
+    // disconnected gap. Any callback already compares against the updated
+    // baseline in the caller.
+    if (reobserveFrame !== undefined) return;
+    reobserveFrame = window.requestAnimationFrame(() => {
+      reobserveFrame = undefined;
+      if (!disposed && target.isConnected) {
+        startIntersectionObserver(currentBaseline);
+      }
+    });
   };
+  return stop;
 }
