@@ -142,6 +142,13 @@ export const ROLE_CONFIGURABLE_TOOLS: readonly PersonaToolOption[] = [
     category: "factory",
   },
   {
+    name: "dreaming_preview",
+    label: "Preview Dreaming",
+    description: "Inspect recurring work and suggested repairs. Project roles can preview only their own project. Requires Full access.",
+    category: "factory",
+    requiresFullAccess: true,
+  },
+  {
     name: "read_factory_portfolio",
     label: "Read Factory groups",
     description: "Preview project dependencies and read coordinated work.",

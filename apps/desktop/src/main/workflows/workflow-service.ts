@@ -289,6 +289,17 @@ export class WorkflowService {
     return { ...await readDreaming(savings, false, undefined, undefined, this.projectFor), test };
   }
 
+  private checkDreamingAccess(actor: WorkflowActor, projectKey: unknown, tool: "dreaming_preview" | "workflow_trigger") {
+    const access = this.host.assignedAgents?.store.liveAccess(actor);
+    workflowCheck(!access?.tools || access.tools.includes(tool), "Dreaming is outside this role");
+    const role = access?.role;
+    if (role?.scope === "project") {
+      // A target is the destination for profile evidence, never a scope filter.
+      workflowCheck(role.projectKey && role.projectKey === projectKey, "Choose the assigned Dreaming project");
+    }
+    return role?.id;
+  }
+
   private async authorize(
     actor: WorkflowActor, args: WorkflowData = {},
     snapshot?: ThreadOverlayState,
@@ -495,7 +506,8 @@ export class WorkflowService {
   readonly handle: WorkflowHandler = async (operation, args, caller) => {
     workflowCheck(!this.stopped, "owner stopped");
     // Retry a failed terminal write on demand if SQLite was also unavailable.
-    if (operation !== "workflow_setup" || !["read", "catalog", "validate", "preview"].includes(String(args.action))) {
+    if (operation !== "dreaming_preview"
+      && (operation !== "workflow_setup" || !["read", "catalog", "validate", "preview"].includes(String(args.action)))) {
       for (const id of this.pending.keys()) this.reconcile(id);
     }
     const actor = { backend: caller.backend, threadId: caller.threadId, turnId: caller.turnId ?? randomUUID() };
@@ -504,9 +516,15 @@ export class WorkflowService {
     switch (operation) {
       case "dreaming_preview": {
         await this.authorize(actor);
+        const role = this.checkDreamingAccess(actor, args.projectKey, operation);
         const result = await this.dreaming({ action: "preview", projectKey: args.projectKey as string | undefined,
           targetProjectKey: args.targetProjectKey as string | undefined }, () => undefined);
-        return { proposals: result.preview!.proposals, guidance: result.preview!.guidance, sampled: result.preview!.sampled };
+        await this.authorize(actor);
+        workflowCheck(!this.stopped && !caller.signal?.aborted
+          && role === this.checkDreamingAccess(actor, args.projectKey, operation), "Dreaming access changed");
+        const { projectKey, targetProjectKey, proposals, guidance, sampled, coverage, omittedFindings,
+          estimatedUsd, candidates } = result.preview!;
+        return { projectKey, targetProjectKey, proposals, guidance, sampled, coverage, omittedFindings, estimatedUsd, candidates };
       }
       case "automation_savings_summary": return readAutomationSavings(args, this.store.savings());
       case "workflow_list": return this.store.list();
@@ -798,8 +816,10 @@ export class WorkflowService {
   private async trigger(actor: WorkflowActor, slug: string, version: number | undefined, input: WorkflowData,
     expectedRevision?: unknown) {
     if (slug === "dreaming") {
+      const role = this.checkDreamingAccess(actor, input.projectKey, "workflow_trigger");
       const { scope } = await dreamingScope(input, this.directories);
       workflowCheck(!this.stopped, "owner stopped");
+      workflowCheck(this.checkDreamingAccess(actor, scope.projectKey, "workflow_trigger") === role, "Dreaming access changed");
       if (version !== 1) input = { scope };
       else workflowCheck(!Object.keys(scope).length, "Version 1 does not support project selection");
     }

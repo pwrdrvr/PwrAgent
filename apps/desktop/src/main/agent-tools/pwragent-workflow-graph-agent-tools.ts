@@ -61,7 +61,7 @@ const graph = {
   },
 };
 const operations = {
-  dreaming_preview: ["Preview ranked Dreaming repairs without launching a thread or invoking a model. Supply an exact registered directory key to filter the sample.", {
+  dreaming_preview: ["Inspect sampled failures, retries, costs, proposed repairs and scan coverage without launching or invoking a model. Requires a Full Access Agent. Use the exact registered projectKey for one project (required for project roles). Use targetProjectKey alone for unassigned work, or neither for this profile.", {
     projectKey: { type: "string", maxLength: 1024 },
     targetProjectKey: { type: "string", maxLength: 1024 },
   }, []],
