@@ -111,7 +111,9 @@ decision. A request or outcome describing a fix still counts. Concurrent
 owners use the first stored answer for the same evidence. For different
 evidence, the later evaluation start wins. If two processes start in the same
 millisecond, an answer that considered post-review turns outranks one for the
-same change without them, whichever finishes first.
+same change without them, whichever finishes first. When a stored decision
+outranks an owner's late answer, that owner reads the turn history again
+before it answers, without another model call.
 
 The strictest setting wins: Settings → Factory "Require review strictly on
 the exact final commit" (`[factory] require_exact_head_review` in the

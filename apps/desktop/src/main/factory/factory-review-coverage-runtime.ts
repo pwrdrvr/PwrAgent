@@ -219,6 +219,8 @@ type ModelVerdict = {
   reason: string;
   /** Set on unavailable answers so they are retried later. */
   retryAt?: number;
+  /** The store kept a different decision over this one. Never cached. */
+  outranked?: boolean;
 };
 
 // Different owners in one host can start in the same clock tick. Preserve
@@ -304,7 +306,10 @@ export class FactoryReviewCoverageRuntime {
   }
 
   async evaluate(request: ReviewCoverageRequest): Promise<FactoryReviewCoverageSummary> {
-    const startedAt = evaluationStart(this.ports.now?.() ?? performance.timeOrigin + performance.now());
+    // Other processes compare this with their own starts, so it must be the
+    // wall clock. The performance clock keeps its offset from process start
+    // through clock corrections and, on Linux, falls behind during suspend.
+    const startedAt = evaluationStart(this.now());
     const currentHead = request.currentHead.toLowerCase();
     const policy = await this.policy(request.projectDir);
     const mode = this.resolveMode(policy.coverage);
@@ -502,14 +507,21 @@ export class FactoryReviewCoverageRuntime {
       const known = this.knownVerdict(request.prKey, cacheKey);
       if (known) return known;
     }
-    const pending = this.judgments.get(cacheKey);
-    if (pending) return pending;
-    if (request.readOnly) {
-      return { verdict: "needs_review", reasonCode: "decision_model_pending", reason: "Review coverage needs evaluation" };
+    let job = this.judgments.get(cacheKey);
+    if (!job) {
+      if (request.readOnly) {
+        return { verdict: "needs_review", reasonCode: "decision_model_pending", reason: "Review coverage needs evaluation" };
+      }
+      job = this.judge(request, input, cacheKey, startedAt).finally(() => this.judgments.delete(cacheKey));
+      this.judgments.set(cacheKey, job);
     }
-    const job = this.judge(request, input, cacheKey, startedAt).finally(() => this.judgments.delete(cacheKey));
-    this.judgments.set(cacheKey, job);
-    return job;
+    const answer = await job;
+    if (!answer.outranked || !this.ports.readPostReviewTurns) return answer;
+    // Another owner stored a newer decision while the model answered. Read
+    // the history again so an approval that predates a repair is not returned
+    // over the repair's verdict. Read-only: this never asks the model again,
+    // and unchanged evidence returns the answer just cached.
+    return this.evaluateEvidence({ ...request, readOnly: true }, since, input, scopeKey, readKey, startedAt);
   }
 
   private async judge(
@@ -559,6 +571,7 @@ export class FactoryReviewCoverageRuntime {
     const verdict: ModelVerdict = persist
       ? combined
       : { ...combined, retryAt: this.now() + UNAVAILABLE_RETRY_MS };
+    let outranked = false;
     if (persist) {
       try {
         const recorded = this.ports.verdicts?.record({
@@ -575,6 +588,7 @@ export class FactoryReviewCoverageRuntime {
         if (recorded === false) {
           const winner = this.knownVerdict(request.prKey, cacheKey);
           if (winner) return winner;
+          outranked = true;
         }
       } catch (error) {
         this.ports.log?.("review coverage verdict not stored", {
@@ -583,7 +597,7 @@ export class FactoryReviewCoverageRuntime {
       }
     }
     boundedSet(this.verdicts, cacheKey, verdict, MAX_VERDICT_CACHE_ENTRIES);
-    return verdict;
+    return outranked ? { ...verdict, outranked } : verdict;
   }
 }
 
