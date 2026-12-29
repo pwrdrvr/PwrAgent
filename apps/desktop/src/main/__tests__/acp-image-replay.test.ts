@@ -12,7 +12,11 @@ import { AcpAgentClient } from "../acp/acp-client";
 import { sameAcpVisibleHistory } from "../acp/acp-history-parity";
 import { ACP_CLIENT_TERMINAL_SNAPSHOT, AcpRolloutStore, type AcpRolloutRecord } from "../acp/acp-rollout-store";
 import { verifyAntigravityRolloutReplay } from "../../../scripts/antigravity-rollout-replay";
-import { AcpSessionReplayNormalizer, acpReplayPromptTextDigest } from "../acp/acp-session-normalizer";
+import {
+  AcpSessionReplayNormalizer,
+  acpReplayPromptTextDigest,
+  type AcpReplayTurnOutcome,
+} from "../acp/acp-session-normalizer";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { AcpSessionStore } from "../storage/acp-session-store";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
@@ -1801,6 +1805,153 @@ describe("ACP image storage and session/load replay integration", () => {
     } finally {
       await client.dispose();
       stateDb.close();
+    }
+  });
+
+  it("recovers local timestamps when Antigravity replays a steer ahead of its root prompt (27a0dd74 regression)", async () => {
+    const sessionId = "swapped-steer-replay";
+    const t0 = 1_797_041_043_000;
+    const t1 = 1_797_041_364_000;
+    const t1Steer = 1_797_041_440_519;
+    const t2 = 1_797_041_557_000;
+    const t3 = 1_798_521_491_000;
+    const reloadAt = 1_798_554_033_000;
+    const records: AcpRolloutRecord[] = [
+      { type: "update", receivedAt: t0, update: { kind: "pwragent_user_prompt", turnId: "turn-250", prompt: "Before swap", pwragentAntigravityProviderHistory: true } },
+      { type: "update", receivedAt: t0 + 1_000, update: { kind: "turn_finished", turnId: "turn-250" } },
+      { type: "update", receivedAt: t1, update: { kind: "pwragent_user_prompt", turnId: "turn-251", prompt: "Full screen viewer bug", pwragentAntigravityProviderHistory: true } },
+      { type: "update", receivedAt: t1Steer, update: { kind: "pwragent_steered_user_prompt", turnId: "turn-251", messageId: "user:turn-251:steer:1", prompt: "PwrAgent resumed PWR-541", pwragentAntigravityProviderHistory: true } },
+      { type: "update", receivedAt: t1Steer + 2, update: { kind: "turn_finished", turnId: "turn-251" } },
+      { type: "update", receivedAt: t2, update: { kind: "pwragent_user_prompt", turnId: "turn-253", prompt: "PwrAgent resumed PWR-544", pwragentAntigravityProviderHistory: true } },
+      { type: "update", receivedAt: t2 + 2_000, update: { kind: "turn_finished", turnId: "turn-253" } },
+      { type: "update", receivedAt: t3, update: { kind: "pwragent_user_prompt", turnId: "turn-944", prompt: "Hand this off to Fable", pwragentAntigravityProviderHistory: true } },
+      { type: "update", receivedAt: t3 + 5_000, update: { kind: "turn_finished", turnId: "turn-944" } },
+    ];
+    const transport = new FakeAcpAgentTransport({
+      initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+    });
+    const request = transport.request.bind(transport);
+    transport.request = async (method, params, timeoutMs) => {
+      if (method !== "session/load") return await request(method, params, timeoutMs);
+      for (const [sessionUpdate, text] of [
+        ["user_message_chunk", "Before swap"],
+        ["agent_message_chunk", "Reply 250"],
+        // Antigravity replayed the steer before its parent prompt on a 400 turn.
+        ["user_message_chunk", "PwrAgent resumed PWR-541"],
+        ["user_message_chunk", "Full screen viewer bug"],
+        ["agent_message_chunk", "INVALID_ARGUMENT (code 400)"],
+        ["user_message_chunk", "PwrAgent resumed PWR-544"],
+        ["agent_message_chunk", "Reply 253"],
+        ["user_message_chunk", "Hand this off to Fable"],
+        ["agent_message_chunk", "Handed off PWR-1132"],
+      ] as const) {
+        transport.emitSessionUpdate(sessionId, { sessionUpdate, content: { type: "text", text } });
+      }
+      return {};
+    };
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const metadata = {
+      backendId: "acp:antigravity" as const,
+      sessionId,
+      cwd: testRoot,
+      title: "Swapped steer",
+      executionMode: "default" as const,
+      status: "idle" as const,
+      createdAt: t0,
+      updatedAt: t3 + 5_000,
+      hasConversationHistory: true as const,
+    };
+    store.upsertSession(metadata);
+    const client = new AcpAgentClient({
+      backendId: metadata.backendId,
+      store,
+      transport,
+      now: () => reloadAt,
+      rolloutStore: { appendUpdate() {}, readUpdates: () => records },
+    });
+    try {
+      await client.initialize();
+      const replay = await client.loadSession(metadata);
+      // No message should fall back to the reload wall-clock time.
+      for (const message of replay.messages) {
+        expect(message.createdAt).toBeLessThan(reloadAt);
+      }
+      // No duplicate user messages should be merged in from local history.
+      expect(replay.messages.filter((m) => m.role === "user").map((m) => m.id)).toEqual([
+        "user:turn-250",
+        "user:turn-251:steer:1",
+        "user:turn-251",
+        "user:turn-253",
+        "user:turn-944",
+      ]);
+      const reply251 = replay.entries.find((e) => e.type === "message" && e.text === "INVALID_ARGUMENT (code 400)");
+      const reply253 = replay.entries.find((e) => e.type === "message" && e.text === "Reply 253");
+      const reply944 = replay.entries.find((e) => e.type === "message" && e.text === "Handed off PWR-1132");
+      expect(reply251).toMatchObject({ createdAt: t1, turn: { id: "turn-251", completedAt: t1Steer + 2 } });
+      expect(reply253).toMatchObject({ createdAt: t2, turn: { id: "turn-253", completedAt: t2 + 2_000 } });
+      expect(reply944).toMatchObject({ createdAt: t3, turn: { id: "turn-944", completedAt: t3 + 5_000 } });
+    } finally {
+      await client.dispose();
+      db.close();
+    }
+  });
+
+  it("resynchronizes untimestamped replay across omitted non-failed prompts and large gaps without jumping on unrecorded duplicates", () => {
+    const baseAt = 1_795_600_000_000;
+    const reloadAt = 1_798_554_033_000;
+    const prompts = Array.from({ length: 20 }, (_, index) => ({
+      turnId: `turn-${index}`,
+      receivedAt: baseAt + index * 60_000,
+      textDigest: acpReplayPromptTextDigest(index === 19 ? "Continue" : `Prompt ${index}`),
+    }));
+    const outcomes = new Map<string, AcpReplayTurnOutcome>(
+      prompts.map((p) => [p.turnId, { status: "completed", completedAt: p.receivedAt + 5_000 }]),
+    );
+    const normalizer = new AcpSessionReplayNormalizer({ antigravity: true });
+    normalizer.beginProviderPromptReplay(prompts, true, outcomes);
+    let clock = reloadAt;
+    const emit = (sessionUpdate: string, text: string) => normalizer.apply({
+      sessionId: "gap-resync",
+      receivedAt: clock++,
+      update: { sessionUpdate, content: { type: "text", text } },
+    });
+
+    // Turn 0 matches, then an unrecorded duplicate "Continue" (which only
+    // exists far away at turn 19) must not skip turns 1..18.
+    emit("user_message_chunk", "Prompt 0");
+    emit("agent_message_chunk", "Reply 0");
+    emit("user_message_chunk", "Continue");
+    emit("agent_message_chunk", "Unrecorded reply");
+    // Turn 1 is omitted (short gap <= 4): turn 2 resyncs immediately.
+    emit("user_message_chunk", "Prompt 2");
+    emit("agent_message_chunk", "Reply 2");
+    // Turns 3..14 are omitted (12-prompt gap > local window): turn 15 + turn 16
+    // confirm distant resync and clamp turn 15 below turn 16's timestamp.
+    for (const index of [15, 16, 17, 18, 19]) {
+      emit("user_message_chunk", index === 19 ? "Continue" : `Prompt ${index}`);
+      emit("agent_message_chunk", `Reply ${index}`);
+    }
+    normalizer.endProviderPromptReplay(undefined);
+
+    const replies = normalizer.replay().entries.filter(
+      (entry) => entry.type === "message" && entry.role === "assistant" && entry.text !== "Unrecorded reply",
+    );
+    for (const reply of replies) {
+      expect(reply.createdAt).toBeLessThan(reloadAt);
+    }
+    expect(replies.find((e) => e.type === "message" && e.text === "Reply 2")).toMatchObject({
+      createdAt: prompts[2]!.receivedAt,
+      turn: { id: "turn-2" },
+    });
+    expect(replies.find((e) => e.type === "message" && e.text === "Reply 15")?.createdAt).toBeLessThanOrEqual(
+      prompts[16]!.receivedAt,
+    );
+    for (const index of [16, 17, 18, 19]) {
+      expect(replies.find((e) => e.type === "message" && e.text === `Reply ${index}`)).toMatchObject({
+        createdAt: prompts[index]!.receivedAt,
+        turn: { id: `turn-${index}` },
+      });
     }
   });
 });

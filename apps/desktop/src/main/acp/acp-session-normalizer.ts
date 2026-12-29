@@ -92,6 +92,14 @@ import {
 export const MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES = 256 * 1024;
 const MAX_ACP_NORMALIZER_TOOL_OUTPUT_CHARS = 256 * 1024;
 const MAX_ACP_NORMALIZER_COMPACTION_SUMMARY_CHARS = 64 * 1024;
+/** Maximum unmatched non-failed rollout prompts skipped during local untimestamped replay resync. */
+const MAX_ACP_UNTIMESTAMPED_LOCAL_RESYNC_SKIP = 4;
+/** Keep unmatched prompts within this lag behind the latest match so swapped prompt/steer pairs still bind. */
+const MAX_ACP_UNTIMESTAMPED_REORDER_LAG = 4;
+/** Maximum consecutive pending user chunks joined when recovering a multi-block prompt after a mismatch. */
+const MAX_ACP_UNTIMESTAMPED_PENDING_JOIN_BLOCKS = 4;
+/** Bounded two-pointer step cap for confirming a distant resync pair across duplicate digests. */
+const MAX_ACP_UNTIMESTAMPED_DISTANT_PAIR_STEPS = 256;
 
 function appendBoundedTailText(existing: string | undefined, chunk: string, maxChars: number): string {
   const combined = `${existing ?? ""}${chunk}`;
@@ -711,6 +719,8 @@ export class AcpSessionReplayNormalizer {
   private lastAppliedReasoningDelta?: AcpSessionReasoningDelta;
   private assistantMessageSequence = 0;
   private reasoningSequence = 0;
+  private sessionAssistantMessageSequence = 0;
+  private sessionReasoningSequence = 0;
   private generatedMessageSequence = 0;
   private readonly knownToolCallIds = new Set<string>();
   private readonly grokExitPlan = new GrokExitPlanTracker();
@@ -742,9 +752,14 @@ export class AcpSessionReplayNormalizer {
     attachmentIndexesByDigest: Map<string, number[]>;
     nextAttachmentFrom: Int32Array;
     nextUnrejectedPromptFrom: Int32Array;
+    matchedPrompts: Uint8Array;
+    rejectedPrompts: Uint8Array;
     useLocalTimestamps: boolean;
     localPromptAt?: number;
+    lastMatchedIndex?: number;
+    lastMatchedPromptAt?: number;
     ambiguousThrough?: number;
+    pendingResyncDigest?: string;
     pendingText?: Array<{ update: AcpSessionUpdate; createdAt: number; text: string }>;
   };
   /** Filename from a preceding synthetic image-annotation chunk, for a following image chunk. */
@@ -790,6 +805,8 @@ export class AcpSessionReplayNormalizer {
     const attachmentIndexesByDigest = new Map<string, number[]>();
     const nextAttachmentFrom = new Int32Array(prompts.length + 1);
     const nextUnrejectedPromptFrom = new Int32Array(prompts.length + 1);
+    const matchedPrompts = new Uint8Array(prompts.length);
+    const rejectedPrompts = new Uint8Array(prompts.length);
     let nextAttachment = prompts.length;
     let nextUnrejected = prompts.length;
     for (let index = prompts.length - 1; index >= 0; index -= 1) {
@@ -797,7 +814,11 @@ export class AcpSessionReplayNormalizer {
       if (prompt.attachmentParts?.length) {
         nextAttachment = index;
       }
-      if (outcomes?.get(prompt.turnId)?.status !== "failed") nextUnrejected = index;
+      if (outcomes?.get(prompt.turnId)?.status === "failed") {
+        rejectedPrompts[index] = 1;
+      } else {
+        nextUnrejected = index;
+      }
       nextAttachmentFrom[index] = nextAttachment;
       nextUnrejectedPromptFrom[index] = nextUnrejected;
     }
@@ -829,6 +850,8 @@ export class AcpSessionReplayNormalizer {
       attachmentIndexesByDigest,
       nextAttachmentFrom,
       nextUnrejectedPromptFrom,
+      matchedPrompts,
+      rejectedPrompts,
       useLocalTimestamps,
     };
     this.pendingUserImageAlt = undefined;
@@ -841,6 +864,7 @@ export class AcpSessionReplayNormalizer {
 
   endProviderPromptReplay(completedAt: number | undefined): void {
     this.flushProviderPromptText();
+    const lastMatchedPromptAt = this.providerPromptReplay?.lastMatchedPromptAt;
     completedAt ??= this.providerPromptReplay?.localPromptAt;
     this.providerPromptReplay = undefined;
     this.pendingUserImageAlt = undefined;
@@ -849,7 +873,7 @@ export class AcpSessionReplayNormalizer {
     this.absorbedProviderImages.clear();
     this.overlayImageParts.clear();
     this.matchedImageAnnotations.clear();
-    if (completedAt !== undefined) {
+    if (completedAt !== undefined || lastMatchedPromptAt !== undefined) {
       this.clampNonMonotonicTimestamps();
     }
     if (this.currentTurnId && completedAt !== undefined) {
@@ -1709,11 +1733,66 @@ export class AcpSessionReplayNormalizer {
     if (!pending) return;
     replay.pendingText = undefined;
     const { update, createdAt } = pending[0]!;
-    if (pending.length > 1 && this.applyProviderPromptIdentity(
-      update, createdAt, pending.map(({ text }) => text).join("\n"),
-    )) return;
-    this.finishProviderTurnBeforeUnboundPrompt(update, createdAt);
-    for (const block of pending) this.appendUnboundUserText(block.update, block.createdAt, block.text);
+    let joinedText: string | undefined;
+    if (pending.length > 1) {
+      joinedText = pending.map(({ text }) => text).join("\n");
+      if (this.applyProviderPromptIdentity(update, createdAt, joinedText)) return;
+      if (this.applyProviderPromptIdentity(update, createdAt, joinedText, { allowResync: true })) return;
+    }
+    if (
+      pending.length === 1
+      && replay.ambiguousThrough !== undefined
+      && replay.ambiguousThrough === this.nextUnrejectedPromptIndex(replay.nextIndex)
+    ) {
+      this.finishProviderTurnBeforeUnboundPrompt(update, createdAt);
+      this.appendUnboundUserText(update, createdAt, pending[0]!.text);
+      return;
+    }
+    let pos = 0;
+    let matchedAny = false;
+    while (pos < pending.length) {
+      const block = pending[pos]!;
+      if (this.applyProviderPromptIdentity(block.update, block.createdAt, block.text)) {
+        matchedAny = true;
+        pos += 1;
+        continue;
+      }
+      let joinedEnd = -1;
+      const maxEnd = Math.min(pending.length - 1, pos + MAX_ACP_UNTIMESTAMPED_PENDING_JOIN_BLOCKS - 1);
+      if (maxEnd > pos) {
+        for (const allowResync of [false, true]) {
+          for (let end = pos + 1; end <= maxEnd; end += 1) {
+            const sliceText = pending.slice(pos, end + 1).map(({ text }) => text).join("\n");
+            if (this.applyProviderPromptIdentity(block.update, block.createdAt, sliceText, { allowResync })) {
+              joinedEnd = end;
+              break;
+            }
+          }
+          if (joinedEnd !== -1) break;
+        }
+      }
+      if (joinedEnd !== -1) {
+        matchedAny = true;
+        pos = joinedEnd + 1;
+        continue;
+      }
+      if (this.applyProviderPromptIdentity(block.update, block.createdAt, block.text, { allowResync: true })) {
+        matchedAny = true;
+        pos += 1;
+        continue;
+      }
+      const digest = acpReplayPromptTextDigest(block.text);
+      replay.pendingResyncDigest = replay.indexesByDigest.has(digest) ? digest : undefined;
+      this.finishProviderTurnBeforeUnboundPrompt(block.update, block.createdAt);
+      this.appendUnboundUserText(block.update, block.createdAt, block.text);
+      pos += 1;
+    }
+    if (!matchedAny && joinedText !== undefined && replay.pendingResyncDigest === undefined) {
+      const joinedDigest = acpReplayPromptTextDigest(joinedText);
+      if (replay.indexesByDigest.has(joinedDigest)) {
+        replay.pendingResyncDigest = joinedDigest;
+      }
+    }
   }
 
   private finishProviderTurnBeforeUnboundPrompt(update: AcpSessionUpdate, createdAt: number): void {
@@ -2104,12 +2183,17 @@ export class AcpSessionReplayNormalizer {
   ): string | undefined {
     const replay = this.providerPromptReplay;
     if (!replay?.useLocalTimestamps || readAcpUpdateTimestamp(update.update) !== undefined) return undefined;
-    const index = this.findUntimestampedPrompt(acpReplayPromptTextDigest(""));
+    const matchesAttachment = (prompt: AcpReplayPromptIdentity) => Boolean(
+      prompt.attachmentParts?.some((part) =>
+        (part.type === "image" && (!fileName || !part.alt || part.alt === fileName))
+        || (part.type === "file" && part.name === fileName)),
+    );
+    const index = this.findUntimestampedPrompt(acpReplayPromptTextDigest(""), {
+      allowResync: true,
+      predicate: matchesAttachment,
+    });
     if (index === undefined) return undefined;
     const prompt = replay.prompts[index]!;
-    if (!prompt.attachmentParts?.some((part) =>
-      (part.type === "image" && (!fileName || !part.alt || part.alt === fileName))
-      || (part.type === "file" && part.name === fileName))) return undefined;
     this.bindProviderPrompt(update.sessionId, createdAt, "", index, true);
     return prompt.steerMessageId ?? `user:${prompt.turnId}`;
   }
@@ -2149,7 +2233,12 @@ export class AcpSessionReplayNormalizer {
     return undefined;
   }
 
-  private applyProviderPromptIdentity(update: AcpSessionUpdate, createdAt: number, text: string): boolean {
+  private applyProviderPromptIdentity(
+    update: AcpSessionUpdate,
+    createdAt: number,
+    text: string,
+    options?: { allowResync?: boolean },
+  ): boolean {
     const replay = this.providerPromptReplay;
     const timestamped = readAcpUpdateTimestamp(update.update) !== undefined;
     if (!replay) return false;
@@ -2158,7 +2247,7 @@ export class AcpSessionReplayNormalizer {
     const isInterjection = isAcpInterjectionUpdate(update.update);
     const textDigest = acpReplayPromptTextDigest(text);
     if (useLocalTimestamp) {
-      const index = this.findUntimestampedPrompt(textDigest);
+      const index = this.findUntimestampedPrompt(textDigest, options);
       if (index === undefined) return false;
       this.bindProviderPrompt(update.sessionId, createdAt, text, index, true);
       return true;
@@ -2201,41 +2290,197 @@ export class AcpSessionReplayNormalizer {
     return true;
   }
 
-  private findUntimestampedPrompt(digest: string): number | undefined {
+  private nextUnrejectedPromptIndex(fromIndex: number): number {
+    const replay = this.providerPromptReplay!;
+    let index = Math.min(fromIndex, replay.prompts.length);
+    while (index < replay.prompts.length) {
+      index = replay.nextUnrejectedPromptFrom[index]!;
+      if (index < replay.prompts.length && replay.matchedPrompts[index] === 1) {
+        index += 1;
+        continue;
+      }
+      break;
+    }
+    return index;
+  }
+
+  private isUntimestampedPromptEligible(
+    index: number,
+    allowReorderedSteer: boolean,
+    predicate?: (prompt: AcpReplayPromptIdentity) => boolean,
+  ): boolean {
+    const replay = this.providerPromptReplay!;
+    if (replay.matchedPrompts[index] === 1) return false;
+    const identity = replay.prompts[index]!;
+    if (predicate && !predicate(identity)) return false;
+    if (!identity.steerMessageId || identity.turnId === this.currentTurnId) return true;
+    if (!allowReorderedSteer) return false;
+    // Allow a steer replayed ahead of its own turn's root prompt (for example,
+    // an Antigravity turn that errored right after a steer) while that root
+    // prompt is still unmatched nearby.
+    const scanFloor = Math.max(replay.nextIndex, index - 32);
+    for (let rootIndex = index - 1; rootIndex >= scanFloor; rootIndex -= 1) {
+      if (replay.matchedPrompts[rootIndex] === 1) continue;
+      const root = replay.prompts[rootIndex]!;
+      if (!root.steerMessageId && root.turnId === identity.turnId) return true;
+    }
+    return false;
+  }
+
+  private nextEligibleDigestBucket(
+    indexes: readonly number[],
+    fromIndex: number,
+    allowReorderedSteer: boolean,
+    predicate?: (prompt: AcpReplayPromptIdentity) => boolean,
+  ): number | undefined {
+    for (let bucketIndex = lowerBound(indexes, fromIndex); bucketIndex < indexes.length; bucketIndex += 1) {
+      if (this.isUntimestampedPromptEligible(indexes[bucketIndex]!, allowReorderedSteer, predicate)) {
+        return bucketIndex;
+      }
+    }
+    return undefined;
+  }
+
+  private findConfirmedDistantResyncIndex(
+    indexes: readonly number[],
+    searchFrom: number,
+    predicate?: (prompt: AcpReplayPromptIdentity) => boolean,
+  ): { currIdx: number; prevIdx: number } | undefined {
+    const replay = this.providerPromptReplay!;
+    const prevDigest = replay.pendingResyncDigest;
+    if (!prevDigest) return undefined;
+    const prevIndexes = replay.indexesByDigest.get(prevDigest);
+    if (!prevIndexes) return undefined;
+    let prevPos = lowerBound(prevIndexes, searchFrom);
+    let currPos = lowerBound(indexes, searchFrom);
+    let steps = 0;
+    while (
+      prevPos < prevIndexes.length
+      && currPos < indexes.length
+      && steps < MAX_ACP_UNTIMESTAMPED_DISTANT_PAIR_STEPS
+    ) {
+      steps += 1;
+      const prevIdx = prevIndexes[prevPos]!;
+      if (replay.matchedPrompts[prevIdx] === 1) {
+        prevPos += 1;
+        continue;
+      }
+      const currIdx = indexes[currPos]!;
+      if (!this.isUntimestampedPromptEligible(currIdx, true, predicate)) {
+        currPos += 1;
+        continue;
+      }
+      if (currIdx > prevIdx && currIdx - prevIdx <= MAX_ACP_UNTIMESTAMPED_LOCAL_RESYNC_SKIP + 1) {
+        return { currIdx, prevIdx };
+      }
+      if (prevIdx > currIdx && prevIdx - currIdx <= MAX_ACP_UNTIMESTAMPED_REORDER_LAG) {
+        return { currIdx, prevIdx };
+      }
+      if (prevIdx < currIdx) {
+        prevPos += 1;
+      } else {
+        currPos += 1;
+      }
+    }
+    return undefined;
+  }
+
+  private findUntimestampedPrompt(
+    digest: string,
+    options?: { allowResync?: boolean; predicate?: (prompt: AcpReplayPromptIdentity) => boolean },
+  ): number | undefined {
     const replay = this.providerPromptReplay!;
     const indexes = replay.indexesByDigest.get(digest);
     if (!indexes) return undefined;
-    let bucketIndex = lowerBound(indexes, replay.nextIndex);
-    let index = indexes[bucketIndex];
-    let boundary = replay.nextUnrejectedPromptFrom[replay.nextIndex]!;
+    const allowResync = options?.allowResync === true;
+    const predicate = options?.predicate;
+    let searchFrom = replay.nextIndex;
+    let boundary = this.nextUnrejectedPromptIndex(searchFrom);
+    let bucketIndex = this.nextEligibleDigestBucket(indexes, searchFrom, false, predicate);
+    let index = bucketIndex === undefined ? undefined : indexes[bucketIndex];
     // One echo can be ambiguous between a failed prompt and its retry. Only
     // pass that boundary when a following echo matches a later prompt.
     if ((index === undefined || index > boundary) && replay.ambiguousThrough === boundary) {
-      bucketIndex = lowerBound(indexes, boundary + 1);
-      index = indexes[bucketIndex];
-      boundary = replay.nextUnrejectedPromptFrom[boundary + 1]!;
+      searchFrom = boundary + 1;
+      boundary = this.nextUnrejectedPromptIndex(searchFrom);
+      bucketIndex = this.nextEligibleDigestBucket(indexes, searchFrom, false, predicate);
+      index = bucketIndex === undefined ? undefined : indexes[bucketIndex];
     }
-    if (index === undefined || index > boundary) return undefined;
-    if (index < boundary && (indexes[bucketIndex + 1] ?? Infinity) <= boundary) {
-      if (replay.ambiguousThrough !== boundary || indexes[bucketIndex + 1] !== boundary) {
-        replay.ambiguousThrough = boundary;
-        return undefined;
+    if (index !== undefined && index <= boundary) {
+      if (index < boundary) {
+        const nextBucket = this.nextEligibleDigestBucket(indexes, index + 1, false, predicate);
+        if (nextBucket !== undefined && indexes[nextBucket]! <= boundary) {
+          if (replay.ambiguousThrough !== boundary || indexes[nextBucket] !== boundary) {
+            replay.ambiguousThrough = boundary;
+            return undefined;
+          }
+          index = boundary;
+        }
       }
-      index = boundary;
+      return index;
     }
-    const identity = replay.prompts[index]!;
-    if (identity.steerMessageId && identity.turnId !== this.currentTurnId) return undefined;
-    return index;
+    if (!allowResync || replay.ambiguousThrough === boundary) return undefined;
+    // Allow local resynchronization across swapped prompt/steer pairs or a
+    // short run of provider-omitted prompts without letting a single far-future
+    // duplicate skip intervening turns.
+    let localLimit = Math.max(boundary, replay.lastMatchedIndex ?? -1);
+    for (
+      let skipped = 0;
+      skipped < MAX_ACP_UNTIMESTAMPED_LOCAL_RESYNC_SKIP && localLimit < replay.prompts.length;
+      skipped += 1
+    ) {
+      localLimit = this.nextUnrejectedPromptIndex(localLimit + 1);
+    }
+    const localBucket = this.nextEligibleDigestBucket(indexes, searchFrom, true, predicate);
+    if (localBucket !== undefined && indexes[localBucket]! <= localLimit) {
+      return indexes[localBucket];
+    }
+    // Larger gaps (e.g., server-side history truncation) resync once two
+    // consecutive prompts agree on a later position in the rollout.
+    const confirmed = this.findConfirmedDistantResyncIndex(indexes, searchFrom, predicate);
+    if (confirmed !== undefined) {
+      if (confirmed.prevIdx > confirmed.currIdx) {
+        replay.matchedPrompts[confirmed.prevIdx] = 1;
+      }
+      replay.nextIndex = confirmed.currIdx;
+      return confirmed.currIdx;
+    }
+    return undefined;
   }
 
   private bindProviderPrompt(sessionId: string, createdAt: number, text: string, matchIndex: number, useLocalTimestamp: boolean): void {
     const replay = this.providerPromptReplay!;
     const identity = replay.prompts[matchIndex]!;
-    replay.nextIndex = matchIndex + 1;
+    replay.matchedPrompts[matchIndex] = 1;
+    const resolvedAmbiguous = replay.ambiguousThrough;
+    replay.ambiguousThrough = undefined;
+    replay.pendingResyncDigest = undefined;
+    if (useLocalTimestamp) {
+      replay.lastMatchedIndex = Math.max(replay.lastMatchedIndex ?? -1, matchIndex);
+      replay.lastMatchedPromptAt = identity.receivedAt;
+      while (replay.nextIndex < replay.prompts.length) {
+        if (replay.matchedPrompts[replay.nextIndex] === 1) {
+          replay.nextIndex += 1;
+          continue;
+        }
+        const behindMatch = replay.nextIndex < matchIndex;
+        if (
+          behindMatch
+          && (replay.rejectedPrompts[replay.nextIndex] === 1
+            || (resolvedAmbiguous !== undefined && replay.nextIndex <= resolvedAmbiguous)
+            || matchIndex - replay.nextIndex > MAX_ACP_UNTIMESTAMPED_REORDER_LAG)
+        ) {
+          replay.nextIndex += 1;
+          continue;
+        }
+        break;
+      }
+    } else if (matchIndex >= replay.nextIndex) {
+      replay.nextIndex = matchIndex + 1;
+    }
     if (matchIndex >= replay.attachmentNextIndex) {
       replay.attachmentNextIndex = matchIndex + 1;
     }
-    replay.ambiguousThrough = undefined;
     const parts = (replay.useLocalTimestamps ? identity.recordedParts : undefined)
       ?? (identity.attachmentParts?.length
         ? [...(text ? [{ type: "text" as const, text }] : []), ...identity.attachmentParts]
@@ -2248,13 +2493,38 @@ export class AcpSessionReplayNormalizer {
       receivedAt: useLocalTimestamp ? identity.receivedAt : createdAt,
     };
     if (identity.steerMessageId) {
+      if (this.currentTurnId !== identity.turnId) {
+        if (this.currentTurnId) {
+          this.recordTurnFinished(this.currentTurnId, replay.localPromptAt ?? createdAt);
+        }
+        this.beginTurn(identity.turnId, params.receivedAt);
+      }
       this.recordSteeredUserPrompt({ ...params, messageId: identity.steerMessageId });
       this.recordOverlayImageParts(identity.steerMessageId, identity.attachmentParts);
     } else {
-      if (this.currentTurnId) {
+      if (this.currentTurnId && this.currentTurnId !== identity.turnId) {
         this.recordTurnFinished(this.currentTurnId, replay.localPromptAt ?? createdAt);
       }
-      this.recordUserPrompt(params);
+      if (this.currentTurnId === identity.turnId && !this.messageIndexes.has(`user:${identity.turnId}`)) {
+        // The turn's steer arrived ahead of its root prompt during replay;
+        // record the root user message without resetting assistant numbering.
+        const normalizedPrompt = normalizeUserPrompt(params.prompt, params.parts);
+        this.endActiveModelResponse(params.receivedAt);
+        this.currentTurnStartedAt = Math.min(
+          this.currentTurnStartedAt ?? params.receivedAt,
+          params.receivedAt,
+        );
+        this.upsertMessage({
+          id: `user:${identity.turnId}`,
+          role: "user",
+          text: normalizedPrompt.text,
+          ...(normalizedPrompt.parts?.length ? { parts: normalizedPrompt.parts } : {}),
+          createdAt: params.receivedAt,
+        });
+        this.status = "active";
+      } else {
+        this.recordUserPrompt(params);
+      }
       this.recordOverlayImageParts(`user:${identity.turnId}`, identity.attachmentParts);
     }
     replay.localPromptAt = useLocalTimestamp ? identity.receivedAt : undefined;
@@ -2279,7 +2549,9 @@ export class AcpSessionReplayNormalizer {
     let id = targetId;
     if (!id) {
       id = this.providerMessageId(
-        `reasoning:${this.currentTurnId ?? update.sessionId}:${this.reasoningSequence++}`,
+        this.currentTurnId
+          ? `reasoning:${this.currentTurnId}:${this.reasoningSequence++}`
+          : `reasoning:${update.sessionId}:${this.sessionReasoningSequence++}`,
       );
     } else if (scopedExplicitId && scopedExplicitId !== this.currentResponseReasoningId) {
       this.completeActiveReasoning(createdAt, { keepResponseReasoning: false });
@@ -2408,7 +2680,9 @@ export class AcpSessionReplayNormalizer {
     }
     if (!this.activeAssistantMessageId) {
       this.activeAssistantMessageId = this.providerMessageId(
-        `assistant:${this.currentTurnId ?? update.sessionId}:${this.assistantMessageSequence++}`,
+        this.currentTurnId
+          ? `assistant:${this.currentTurnId}:${this.assistantMessageSequence++}`
+          : `assistant:${update.sessionId}:${this.sessionAssistantMessageSequence++}`,
       );
     }
     return this.activeAssistantMessageId;
