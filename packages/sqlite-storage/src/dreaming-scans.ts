@@ -82,13 +82,14 @@ export function saveDreamingScan(state: StateDb, id: string,
   const open = [...openBuilders(state, result.keys), ...cards.map(card => ({ ...card, actor }))];
   const prior = recent(state);
   const saved = new Map(prior.flatMap(scan => scan.open.map(row => [reviewId(row), row.citations] as const)));
-  // A repeat drops out of ranking once offered. Preserve outstanding reviews
-  // only for the same scope, original actor, card and key.
+  // Guidance and corrections drop out of ranking once offered. Preserve
+  // outstanding reviews only for the same scope, original actor, card and key.
   const previous = prior.find(s => s.projectKey === scope.projectKey && s.targetProjectKey === scope.targetProjectKey);
-  if (previous?.open.some(row => row.key.startsWith("correction-"))) {
+  const outstanding = previous?.open.filter(row => /^(correction|reflection)-/.test(row.key));
+  if (previous && outstanding?.length) {
     const seen = new Set(open.map(reviewId));
-    for (const review of reconcileScans(state, [previous])[0]!.open) {
-      if (review.key.startsWith("correction-") && !seen.has(reviewId(review))) open.push(review);
+    for (const review of reconcileScans(state, [{ ...previous, open: outstanding }])[0]!.open) {
+      if (!seen.has(reviewId(review))) open.push(review);
     }
   }
   const scan: StoredScan = { ...scope, actor, at, sampled: result.sampled || open.length > 40, open: open.slice(0, 40).map(row => {

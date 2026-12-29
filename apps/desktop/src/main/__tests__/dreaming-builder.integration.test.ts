@@ -343,6 +343,10 @@ it("offers review-only guidance once for an enrolled project and never submits t
     terminal = Promise.withResolvers<WorkflowRun>();
     await service.dreaming({ action: "run", actor, projectKey }, () => undefined);
     expect(await terminal.promise).toMatchObject({ exit: "no_waste", micros: 0 });
+    // No new guidance does not settle the original operator review.
+    expect(store.savings().dreamingStatus().scans).toMatchObject([{ projectKey,
+      open: [{ key: card!.key, todoId: card!.id, actor: { threadId: actor.threadId } }] }]);
+    new ThreadTodoStore(db).setStatus({ id: card!.id, status: "dismissed", now: Date.now() });
     expect(store.savings().dreamingStatus().scans).toMatchObject([{ projectKey, open: [] }]);
     expect(tools).toHaveBeenCalledTimes(1);
     expect(await readFile(file, "utf8")).toEqual(original);
