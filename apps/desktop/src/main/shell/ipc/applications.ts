@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { access, open, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { resolveDefaultCodexHome } from "@pwrdrvr/codex-discovery";
+import { getDesktopSettingsService } from "../../settings/desktop-settings-singleton";
+import { isThreadVisualizationOutput } from "../../visualization-outputs";
+import { withVisualizationRuntime } from "../../visualization-runtime";
 import { openPath } from "../open-external";
 import {
   type ListThreadArtifactsRequest,
@@ -147,12 +151,13 @@ async function revealExactPath(target: string): Promise<OpenPathResponse> {
 async function resolveApprovedThreadRootsForTarget(
   target: string,
   threadRef: ReadMarkdownFileRequest["thread"] | undefined,
+  requireOwner = false,
 ): Promise<{
   approvedRoots: string[];
   resolvedThread: Awaited<ReturnType<typeof resolveFilePullThread>>;
   threadLookedUp: boolean;
 }> {
-  if (!threadRef || (!/^[\\/]{2}/.test(target) && !/^file:/i.test(target))) {
+  if (!threadRef || (!requireOwner && !/^[\\/]{2}/.test(target) && !/^file:/i.test(target))) {
     return { approvedRoots: [], resolvedThread: undefined, threadLookedUp: false };
   }
   try {
@@ -178,6 +183,30 @@ async function resolveApprovedThreadRootsForTarget(
 async function readMarkdownFile(
   request: ReadMarkdownFileRequest,
 ): Promise<ReadMarkdownFileResponse> {
+  if (!request.inlineVisualization) return readPreviewFile(request);
+  const path = request.path;
+  const remote = request.federationTarget && isRemoteFederationTarget(request.federationTarget);
+  if (!request.thread?.threadId || !/\.html$/i.test(path) || (!remote && !isAbsolute(path))) {
+    return { path, error: "Select an HTML file in this thread’s workspace." };
+  }
+  const file = await readPreviewFile(request);
+  if (typeof file.content !== "string" || file.error) {
+    return { path, error: remote ? "Could not load the visualization from its owner."
+      : file.error ?? "Visualization file unavailable." };
+  }
+  if (!file.content.trim() || Buffer.byteLength(file.content) > MAX_VISUALIZATION_BYTES) {
+    return { path, error: "The visualization is empty or exceeds 1 MiB." };
+  }
+  try {
+    return { path, content: await withVisualizationRuntime(file.content) };
+  } catch {
+    return { path, error: "Could not load the chart library." };
+  }
+}
+
+const MAX_VISUALIZATION_BYTES = 1024 * 1024;
+
+async function readPreviewFile(request: ReadMarkdownFileRequest): Promise<ReadMarkdownFileResponse> {
   if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
     try {
       // A peer's say-so never makes its page the viewer's own work.
@@ -200,7 +229,11 @@ async function readMarkdownFile(
   const { approvedRoots, resolvedThread, threadLookedUp } = await resolveApprovedThreadRootsForTarget(
     target,
     request.thread,
+    request.inlineVisualization,
   );
+  if (request.inlineVisualization && !resolvedThread) {
+    return { path: target, error: "The thread that owns this visualization is unavailable." };
+  }
 
   const preCheck = checkHostFilePathSafety(target, { approvedRoots });
   if (!preCheck.ok) {
@@ -227,11 +260,6 @@ async function readMarkdownFile(
     }
 
     const html = filePreviewKind(resolved) === "html";
-    const maxBytes = html
-      ? MAX_HTML_PREVIEW_FILE_BYTES
-      : MAX_TEXT_FILE_PREVIEW_BYTES;
-    const { bytes } = await readSafeRegularFileBounded(resolved, { maxBytes });
-    const content = bytes.toString("utf8");
     const isWorkspaceHtml = request.thread && html
       ? threadLookedUp
         ? (resolvedThread
@@ -239,6 +267,27 @@ async function readMarkdownFile(
             : false)
         : await readsThreadWorkspaceFile(resolved, request.thread, canonicalPwragentRoots)
       : false;
+    if (request.inlineVisualization && !/\.html$/i.test(resolved)) {
+      return { path: target, error: "Visualizations must be HTML files." };
+    }
+    if (request.inlineVisualization && !isWorkspaceHtml) {
+      const thread = request.thread;
+      if (!thread || !await isThreadVisualizationOutput(resolved, thread, {
+        codexHome: thread.backend === "codex" && basename(dirname(resolved)) === thread.threadId
+          ? getDesktopSettingsService().resolveStartupCodexHome() ?? resolveDefaultCodexHome()
+          : undefined,
+        agentSessionId: thread.backend === "acp:antigravity"
+          ? getDesktopBackendRegistry().getAntigravityAgentSessionId(thread.threadId)
+          : undefined,
+      })) {
+        return { path: target, error: "This visualization is outside the thread’s folders." };
+      }
+    }
+    const maxBytes = request.inlineVisualization
+      ? MAX_VISUALIZATION_BYTES
+      : html ? MAX_HTML_PREVIEW_FILE_BYTES : MAX_TEXT_FILE_PREVIEW_BYTES;
+    const { bytes } = await readSafeRegularFileBounded(resolved, { maxBytes });
+    const content = bytes.toString("utf8");
     return {
       path: target,
       content,
@@ -250,10 +299,12 @@ async function readMarkdownFile(
         return { path: target, error: `Path is not a file: ${target}` };
       }
       if (error.code === "too-large") {
-        return { path: target, error: "File is too large to preview." };
+        return { path: target, error: request.inlineVisualization
+          ? "This visualization exceeds 1 MiB."
+          : "File is too large to preview." };
       }
     }
-    return { path: target, error: `Path does not exist: ${target}` };
+    return { path: target, error: request.inlineVisualization ? "Visualization not found." : `Path does not exist: ${target}` };
   }
 }
 

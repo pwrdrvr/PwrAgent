@@ -82,6 +82,7 @@ export function buildPwrAgentCapabilityOrientation(
       : []),
     searchInstructions[route],
     ...(has(READ_TOOL_GUIDE) ? ["Use read_tool_guide for workflow guidance."] : []),
+    "For an inline chart, save self-contained offline .html in the workspace. On its own line write ::visualize immediately followed by JSON with absolute path and optional title.",
     ...(skills && has(READ_TOOL_GUIDE) ? [skills] : []),
   ].join(" ");
 }

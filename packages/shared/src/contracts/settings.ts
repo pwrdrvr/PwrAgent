@@ -3639,6 +3639,8 @@ export type SaveMarkdownCopyRequest = {
 
 export type ReadMarkdownFileRequest = {
   path: string;
+  /** Automatic inline reads require an owning thread and bounded HTML. */
+  inlineVisualization?: boolean;
   federationTarget?: FederationTarget;
   thread?: { backend: AppServerBackendKind; threadId: string };
 };

@@ -68,7 +68,16 @@ export function stripCodexGitActionDirectives(text: string): string {
   return output.join(lineEnding);
 }
 
-function classifyLines(lines: string[]): ClassifiedLine[] {
+/** Text-only surfaces must not relay a visualization's executor-side path,
+ * including when the latest streamed line still contains partial JSON. */
+export function assistantTextWithoutVisualizations(text: string): string {
+  if (!text.includes("\ue200") && !text.includes("::visualize")) return text;
+  return classifyLines(text.split(/\r?\n/), true)
+    .map((line) => line.text)
+    .join(text.includes("\r\n") ? "\r\n" : "\n");
+}
+
+function classifyLines(lines: string[], textOnly = false): ClassifiedLine[] {
   const classified: ClassifiedLine[] = [];
   let fenceCharacter: "`" | "~" | undefined;
   let fenceLength = 0;
@@ -95,6 +104,10 @@ function classifyLines(lines: string[]): ClassifiedLine[] {
       continue;
     }
 
+    if (textOnly && !fenceCharacter && /^ {0,3}(?:\ue200visualize\ue202|::visualize\{)/.test(line)) {
+      classified.push({ kind: "content", text: "Interactive visualization · Open in PwrAgent Desktop" });
+      continue;
+    }
     if (
       !fenceCharacter
       && isCodexGitActionDirectiveLine(line, index === lines.length - 1)

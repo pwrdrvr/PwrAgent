@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { stripCodexGitActionDirectives } from "@pwragent/shared/codex-git-action-directives";
+import { assistantTextWithoutVisualizations, stripCodexGitActionDirectives } from "@pwragent/shared/codex-git-action-directives";
 import type {
   AppServerBackendKind,
   ThreadIdentifier,
@@ -430,9 +430,7 @@ export class MessagingOutboundDelivery {
         await this.context.markWorkingCardWaiting(binding);
       }
     }
-    const displayIntent = binding?.backend === "codex"
-      ? stripCodexGitActionDirectivesFromMessagingIntent(intent)
-      : intent;
+    const displayIntent = assistantDisplayIntent(intent, binding?.backend === "codex");
     if (!displayIntent) {
       return {
         channel: binding?.channel.channel ?? this.options.channel ?? "telegram",
@@ -923,16 +921,18 @@ function shouldFlushToolUpdatesBeforeIntent(intent: MessagingSurfaceIntent): boo
   return true;
 }
 
-function stripCodexGitActionDirectivesFromMessagingIntent(
+function assistantDisplayIntent(
   intent: MessagingSurfaceIntent,
+  codex: boolean,
 ): MessagingSurfaceIntent | undefined {
+  const display = (text: string) => assistantTextWithoutVisualizations(codex ? stripCodexGitActionDirectives(text) : text);
   if (intent.kind === "message" && intent.role === "assistant") {
     let changed = false;
     const parts = intent.parts.map((part) => {
       if (part.type !== "text") {
         return part;
       }
-      const text = stripCodexGitActionDirectives(part.text);
+      const text = display(part.text);
       if (text === part.text) {
         return part;
       }
@@ -949,7 +949,7 @@ function stripCodexGitActionDirectivesFromMessagingIntent(
   }
 
   if (intent.kind === "stream_update" && intent.role === "assistant") {
-    const text = stripCodexGitActionDirectives(intent.text);
+    const text = display(intent.text);
     if (text === intent.text) {
       return intent;
     }

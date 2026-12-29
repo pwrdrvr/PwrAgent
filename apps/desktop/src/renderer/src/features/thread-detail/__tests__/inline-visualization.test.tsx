@@ -1,0 +1,85 @@
+import "@testing-library/jest-dom/vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import type { ReadMarkdownFileRequest } from "@pwragent/shared/contracts/settings";
+import { TranscriptMessage } from "../TranscriptMessage";
+
+afterEach(cleanup);
+
+const path = "/work/target/comp-long/results/bbr-comparison.html";
+const marker = `\ue200visualize\ue202${JSON.stringify({ path })}\ue201`;
+const portable = `::visualize${JSON.stringify({ path, title: "BBR comparison", mode: "wide" })}`;
+
+function message(text: string, backend: AppServerBackendKind, role: "assistant" | "user" = "assistant", remote = false) {
+  const thread = { backend, threadId: "bbr" };
+  const federationTarget = remote ? { scope: "remote" as const, instanceId: "peer" } : undefined;
+  const readMarkdownFile = vi.fn(async (request: ReadMarkdownFileRequest) => ({
+    path: request.path, content: "<h3>Throughput</h3>", threadWorkspace: true,
+  }));
+  const element = (
+    <TranscriptMessage
+      parentThreadId={thread.threadId}
+      parentThreadBackend={backend}
+      fileViewerContext={{ key: "bbr", title: "Files", projectPath: "/work", thread, federationTarget }}
+      skills={[]}
+      desktopApi={{ copyText: async () => undefined, readMarkdownFile }}
+      message={{ type: "message", id: "test", role, text, parts: [{ type: "text", text }] }}
+      onOpenImage={() => undefined}
+    />
+  );
+  return { element, thread, readMarkdownFile, federationTarget };
+}
+
+describe("inline visualizations", () => {
+  // Oracle: only an explicit assistant reference produces one isolated frame,
+  // in source order, read for the same owner regardless of the harness.
+  it.each([
+    ["codex", marker],
+    ["claude", portable],
+    ["acp:antigravity", portable],
+    ["acp:grok", portable],
+  ] as const)("renders an assistant chart in place on %s", async (backend, reference) => {
+    const { element, thread, readMarkdownFile } = message(`Before\n\n${reference}\n\nAfter`, backend);
+    const { container } = render(element);
+    expect(container.textContent).not.toContain(path);
+    const frame = await screen.findByTitle(reference === marker ? "bbr-comparison.html" : "BBR comparison");
+    expect(frame.tagName).toBe("IFRAME");
+    expect(frame).toHaveAttribute("sandbox", "allow-scripts");
+    expect(frame.getAttribute("srcdoc")).toContain("Throughput");
+    expect(screen.getByText("Before").compareDocumentPosition(frame) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByText("After").compareDocumentPosition(frame) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    expect(readMarkdownFile.mock.calls).toEqual([[{ path, thread, inlineVisualization: true }]]);
+  });
+
+  it("requires an explicit Run before reading from another machine", async () => {
+    const { element, thread, readMarkdownFile, federationTarget } = message(portable, "acp:grok", "assistant", true);
+    render(element);
+    expect(readMarkdownFile).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Run" }));
+    expect(await screen.findByTitle("BBR comparison")).toHaveAttribute("sandbox", "allow-scripts");
+    expect(readMarkdownFile.mock.calls).toEqual([[{ path, thread, federationTarget, inlineVisualization: true }]]);
+  });
+
+  it("keeps user-supplied references literal", () => {
+    const { element, readMarkdownFile } = message(marker, "codex", "user");
+    const { container } = render(element);
+    expect(container.textContent).toContain(marker);
+    expect(readMarkdownFile).not.toHaveBeenCalled();
+  });
+
+  it("retains the frame as the answer grows and reads again on reload", async () => {
+    const { element, readMarkdownFile } = message(portable, "claude");
+    const { rerender } = render(element);
+    const frame = await screen.findByTitle("BBR comparison");
+    const later = message(portable + "\nFurther results", "claude");
+    rerender(later.element);
+    expect(screen.getByTitle("BBR comparison")).toBe(frame);
+    expect(screen.getByText("Further results")).toBeVisible();
+    expect(readMarkdownFile).toHaveBeenCalledTimes(1);
+    expect(later.readMarkdownFile).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /Reload visualization/ }));
+    expect(await screen.findByTitle("BBR comparison")).not.toBe(frame);
+    expect(later.readMarkdownFile).toHaveBeenCalledTimes(1);
+  });
+});

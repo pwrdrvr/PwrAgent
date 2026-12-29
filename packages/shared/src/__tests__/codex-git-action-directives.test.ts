@@ -1,5 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { stripCodexGitActionDirectives } from "../codex-git-action-directives";
+import { assistantTextWithoutVisualizations, stripCodexGitActionDirectives } from "../codex-git-action-directives";
+
+it("keeps paths off text-only surfaces throughout streaming, preserving fenced examples", () => {
+  for (const prefix of ["\ue200visualize\ue202", "::visualize"]) {
+    const line = prefix + '{"path":"/work/chart.html"}' + (prefix.startsWith(":") ? "" : "\ue201");
+    for (let end = 1; end <= line.length; end += 1) {
+      expect(assistantTextWithoutVisualizations(line.slice(0, end))).not.toContain("/work");
+    }
+    const example = "~~~\n" + line + "\n~~~";
+    expect(assistantTextWithoutVisualizations(example)).toBe(example);
+    expect(assistantTextWithoutVisualizations(line)).toContain("Interactive visualization");
+  }
+});
 
 describe("stripCodexGitActionDirectives", () => {
   it("removes every Codex Desktop git action directive", () => {

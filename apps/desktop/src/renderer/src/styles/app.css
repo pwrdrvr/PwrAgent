@@ -40216,6 +40216,108 @@ button.inbox-entry__thread:focus-visible {
   margin-top: 0;
 }
 
+.visualization {
+  margin: 0;
+  width: min(100%, 736px);
+  min-width: 0;
+  /* Clip, not hidden: focus inside a hidden box can still scroll it. */
+  overflow: clip;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+
+.visualization[data-wide="true"] {
+  width: min(100%, 1024px);
+}
+
+.visualization__header,
+.visualization__status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.visualization__header {
+  min-height: 34px;
+  padding: 2px 6px 2px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.visualization__header span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.visualization button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  width: 28px;
+  height: 28px;
+  cursor: pointer;
+}
+
+.visualization__status button {
+  width: auto;
+  margin-left: auto;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+}
+
+.visualization:focus-visible,
+.visualization button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.visualization button:hover {
+  color: var(--text-primary);
+  background: var(--bg-panel-hover);
+}
+
+.visualization__loading {
+  min-height: 320px;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.visualization > iframe {
+  display: block;
+  width: 100%;
+  border: 0;
+  color-scheme: inherit;
+}
+
+.markdown-document-modal__content.visualization--expanded {
+  width: 100%;
+  height: 100%;
+  max-height: 100%;
+}
+
+.visualization--expanded > :not(iframe) {
+  flex: none;
+}
+
+.visualization--expanded > iframe {
+  flex: 1;
+  min-height: 0;
+}
+
 .transcript-message--table-wide {
   width: 100%;
   max-width: 100%;
