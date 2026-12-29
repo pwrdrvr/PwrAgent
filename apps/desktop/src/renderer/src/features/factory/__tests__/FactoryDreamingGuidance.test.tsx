@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "../../../test/phase-probes";
+import { cleanup, fireEvent, render, screen, waitFor } from "../../../test/phase-probes";
 import { DreamingResults } from "../FactoryDreamingResults";
 import type { DreamingApi, DreamingPreview } from "../factory-dreaming";
 
@@ -20,6 +20,33 @@ it("opens a previously tracked repair without offering a second launch after a r
   expect(screen.queryByRole("button", { name: /Start|Mark live/ })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Open fix thread" }));
   expect(openThread).toHaveBeenCalledWith(startedThread);
+});
+
+it("hides a dismissed proposal only until the owner reports it open again", async () => {
+  const card = {
+    id: "card", backend: "codex" as const, threadId: "agent", status: "open" as const, kind: "handoff" as const,
+    key: "dream-build-" + "a".repeat(64), createdAt: 1, updatedAt: 2, title: "Fix repeated checks",
+    targetProject: { key: projectKey, path: "/example", label: "Example" },
+    action: { type: "start_thread" as const, prompt: "Check", workMode: "worktree" as const, executionMode: "default" as const },
+  };
+  const api = {
+    readFactoryPortfolios: vi.fn(), readDreamingSchedules: vi.fn(),
+    listThreadTodos: async () => ({ todos: [card] }),
+    resolveThreadTodo: async () => ({ todo: { ...card, status: "dismissed", updatedAt: 3 } }),
+  } as unknown as DreamingApi;
+  const view = (updatedAt: number) => <DreamingResults
+    active feedback={{ text: "" }} api={api} projects={new Map()} projectKey={projectKey} busy={false}
+    openThread={vi.fn()} act={async (_, task) => { await task(); }}
+    data={{ schedules: [], truncated: false, scheduleKnown: true, cards: [{ ...card, updatedAt }], errors: [] }}
+  />;
+  const { rerender } = render(view(2));
+  fireEvent.click(screen.getByRole("button", { name: "Review to-do" }));
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+  await waitFor(() => expect(screen.queryByText(card.title)).toBeNull());
+  rerender(view(2));
+  expect(screen.queryByText(card.title)).toBeNull();
+  rerender(view(4));
+  expect(screen.getByText(card.title)).toBeInTheDocument();
 });
 
 function show(preview: Partial<DreamingPreview>) {

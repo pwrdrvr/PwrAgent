@@ -58,7 +58,7 @@ export function DreamingResults(props: Props) {
   const [started, setStarted] = useState<StartedFix[]>([]);
   const heading = useRef<HTMLHeadingElement>(null);
   const [selected, select] = useState<string>();
-  const [removed, setRemoved] = useState<Set<string>>(() => new Set());
+  const [dismissed, setDismissed] = useState<Map<string, number>>(() => new Map());
   useEffect(() => {
     if (props.focusId) select("card:" + props.focusId);
   }, [props.focusId]);
@@ -70,8 +70,12 @@ export function DreamingResults(props: Props) {
   const rows = dreamingRows(scoped ? cards : cards.filter(card => dreamingProposal(card)), scoped ? preview?.proposals ?? [] : []);
   const trackable = new Set(result?.startedFixes?.map(fix => fix.todoId));
   const fixes = new Map([...started, ...result?.startedFixes ?? []].map(fix => [fix.todoId, fix]));
+  const launched = new Set(started.map(fix => fix.todoId));
   const visible = rows.filter(({ proposal, card }) => {
-    if (removed.has(card?.id ?? proposal?.todoId ?? "") || proposal?.status === "dismissed") return false;
+    const id = card?.id ?? proposal?.todoId;
+    if (proposal?.status === "dismissed" || (id && launched.has(id))) return false;
+    const dismissedAt = id ? dismissed.get(id) : undefined;
+    if (dismissedAt !== undefined && (!card || card.status !== "open" || card.updatedAt <= dismissedAt)) return false;
     if (card && (card.id === props.focusId || (card.key && savedCards.get(card.id)?.key === card.key))) return true;
     if (targetProjectKey) return proposal?.targetProjectKey === targetProjectKey && !proposal.projectKey;
     if (projectKey) return (proposal ? proposal.projectKey : card && threadTodoActionProject(card)?.key) === projectKey;
@@ -103,7 +107,6 @@ export function DreamingResults(props: Props) {
         throw new Error(todo.error || "Start unconfirmed. Check the Agent’s to-dos before retrying.");
       }
       select(undefined);
-      setRemoved(previous => new Set(previous).add(current.id));
       setStarted(previous => [...previous, {
         todoId: current.id, title: current.title, actor: { backend: current.backend, threadId: current.threadId },
         projectKey: proposal?.projectKey ?? projectKey, targetProjectKey: proposal?.targetProjectKey ?? targetProjectKey, startedThread: todo.startedThread,
@@ -269,7 +272,7 @@ export function DreamingResults(props: Props) {
                   await recheckCard(api, card);
                   const { todo } = await api.resolveThreadTodo!({ id: card.id, status: "dismissed" });
                   if (todo.id !== card.id || todo.status !== "dismissed") throw new Error("Dismissal unconfirmed. Refresh to check.");
-                  setRemoved(previous => new Set(previous).add(card.id));
+                  setDismissed(previous => new Map(previous).set(card.id, todo.updatedAt));
                   select(undefined);
                   return "Dismissed · " + card.title;
                 })}>Dismiss</button>}
