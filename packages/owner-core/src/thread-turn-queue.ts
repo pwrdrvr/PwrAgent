@@ -1326,6 +1326,84 @@ export class ThreadTurnQueue {
     };
   }
 
+  /** Only individual agent reports are visible. Other rows still occupy
+   * positions and fence the selection, including operator-paused work. */
+  *inboundAgentMessages(target: Pick<ThreadTurnQueueEntry, "backend" | "threadId">) {
+    const key = this.keyFor(target);
+    const queue = this.queuedEntries.get(key)?.entries ?? [];
+    const blockerFor = this.queueBlockers(queue);
+    const firstSize = queue.length ? this.firstDeliverySize(queue, 0) : 0;
+    let barrier: string | undefined;
+    let skipped = 0;
+    for (const [index, entry] of queue.entries()) {
+      if (skipsComposerPosition(entry)) skipped++;
+      const origin = entry.messageOrigin;
+      if (origin?.kind !== "agent" || !origin.sourceThread || entry.operatorEdited || origin.operatorApproved
+        || entry.agentMessages || entry.agentMessageOrigins || origin.deliveredMessages || origin.threadTodo
+        || origin.reviewAutoFix || origin.prAutomation || origin.messaging || entry.reviewFix || entry.projectHold
+        || entry.restartContinuation || entry.automationRunId || origin.dependencyId || origin.systemReason
+        || origin.causalMessagingSource || origin.causalMessagingAmbiguous || this.dispatchGuards.has(entry.id)) {
+        barrier ??= "protected_entry";
+        continue;
+      }
+      const queueBlocker = blockerFor(entry, index);
+      barrier ??= queueBlocker
+        ?? (index >= firstSize ? "earlier_turn" : undefined)
+        ?? (!isCombinableEntry(entry) || TURN_SETTING_FIELDS.some(field => entry[field] !== undefined)
+          ? "separate_turn" : undefined)
+        ?? (this.closed || this.options.isAdmissionHeld?.() || this.isQuotaHeld(entry)
+          || !this.options.canSteerThread?.(entry) ? "dispatch_unavailable" : undefined);
+      yield {
+        entry, sender: origin.sourceThread, position: index + 1,
+        ...(skipped && !entry.paused ? { sendPosition: index + 1 - skipped } : {}),
+        ...(queueBlocker ? { queueBlocker } : {}),
+        ...(barrier ? { blockedBy: barrier } : {}),
+      };
+    }
+  }
+
+  /** The tool result itself delivers the selection. Revalidate the live head,
+   * retire any checkpoint, then claim every member before an observer runs. */
+  async handleInboundAgentMessages(
+    target: { backend: AppServerBackendKind; threadId: string; turnId: string },
+    action: "accept" | "dismiss",
+    ids: ReadonlySet<string>,
+    retireCheckpoint: (ids: readonly string[]) => void,
+  ): Promise<boolean> {
+    const key = this.keyFor(target);
+    const fifo = this.queuedEntries.get(key);
+    if (!fifo || !ids.size || ids.size > COMBINED_DELIVERY_MAX_MESSAGES) return false;
+    const selected: ThreadTurnQueueEntry[] = [];
+    const positions: number[] = [];
+    for (const { entry, position, blockedBy } of this.inboundAgentMessages(target)) {
+      if (blockedBy) break;
+      if (ids.has(entry.id)) {
+        selected.push(entry);
+        positions.push(position - 1);
+      }
+    }
+    if (selected.length !== ids.size) return false;
+    retireCheckpoint(selected.map(entry => entry.id));
+    const resume = this.suspendDispatch(target);
+    try {
+      for (const index of positions.reverse()) fifo.remove(index, 1);
+      if (!fifo.entries.length) this.queuedEntries.delete(key);
+      for (const entry of selected) {
+        this.heldAdmissionReasons.delete(entry.id);
+        if (action === "accept") this.rememberAdmittedEntry({ entryId: entry.id, turnId: target.turnId });
+        this.options.providerConcurrency?.cancelWait(entry.id);
+      }
+      // A publication error after retirement must not suppress the tool
+      // result. The recipient would lose the only copy of accepted input.
+      await this.emitForMembers(selected, entry => action === "accept"
+        ? { type: "started", entry, turnId: target.turnId }
+        : { type: "cancelled", entry, reason: "Already handled by the receiving thread." }).catch(() => undefined);
+      return true;
+    } finally {
+      resume();
+    }
+  }
+
   /** Recovery is keyed by the sending thread, never its transient turn or tool call. */
   pendingAgentMessages(
     target: Pick<ThreadTurnQueueEntry, "backend" | "threadId">,
@@ -1917,7 +1995,8 @@ export class ThreadTurnQueue {
     backend: AppServerBackendKind;
     threadId: ThreadIdentifier;
   }): void {
-    this.scheduleDrain(this.keyFor(params));
+    const key = this.keyFor(params);
+    if (this.queuedEntries.get(key)?.entries.length) this.scheduleDrain(key);
   }
 
   async releaseThread(params: ThreadTurnQueueReleaseParams): Promise<void> {

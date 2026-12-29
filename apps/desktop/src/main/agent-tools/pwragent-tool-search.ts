@@ -120,6 +120,8 @@ const SEARCH_ALIASES: Record<string, string> = {
   send_private_response: "telegram discord slack line lark feishu mattermost message private reply dm",
   send_messaging_file: "telegram discord slack line lark feishu mattermost send attachment file",
   list_messaging_attachments: "telegram discord slack line lark feishu mattermost received original attachment file pdf list save copy download",
+  list_pending_thread_messages: "inbox inbound queue queued steers reports sender attachments blocked persistent recipient inspect",
+  handle_pending_thread_messages: "inbox queued steers consume accept dismiss remove bulk reports current context",
   export_thread_message: "save download copy file workspace full exact original text markdown long transcript reply answer truncated",
   export_messaging_attachment: "telegram discord slack line lark feishu mattermost received original attachment file pdf save copy download export bytes folder",
   // Registered OpenAI Decisions. People ask for "a decision model", "a

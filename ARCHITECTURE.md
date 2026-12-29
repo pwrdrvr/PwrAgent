@@ -722,6 +722,22 @@ the old FIFO and provider wait slots with a fresh ID. A checkpointed row
 changes identity in one write before the old acceptance is retired. A stale
 ID never appends work.
 
+The receiving turn can page its own agent reports with
+`list_pending_thread_messages`. The caller has no target selector.
+`handle_pending_thread_messages` accepts selected IDs through the tool result
+or dismisses reports already handled. Only unprotected agent rows in the
+first compatible delivery qualify. The owner rechecks membership before
+retiring any restored rows in one transaction, removes the selection before
+publishing lifecycle events and leaves other IDs in order. An accepted
+selection never calls the provider a second time.
+
+A Codex context compaction inside a live turn gates FIFO steering until its
+completion. A late rejection from the old attempt cannot close that gate
+again. Compaction release, turn registration, approval resolution and
+successful direct steering recheck waiting work. Provider acknowledgement
+of one queued batch releases the next. A sender receipt for admission alone
+does not establish that the model has seen the input.
+
 **Combined deliveries.** Combining happens at dispatch, never at admission. When
 the FIFO head is such a message, `planQueuedDeliveries` takes the contiguous run
 behind it that shares its turn terms (requested settings and operator

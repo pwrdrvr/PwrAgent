@@ -49,7 +49,8 @@ async function fixture(restartContinuationStore?: RestartContinuationStore, runt
     return async (tool: string, args: Record<string, unknown> = {}, success = true) => {
       const callId = `tool-${++calls}`;
       const result = await codexClient.emitRequest({ method: "item/tool/call", params: {
-        threadId, turnId, callId, requestId: callId, namespace: "pwragent", tool, arguments: { ...target, ...args },
+        threadId, turnId, callId, requestId: callId, namespace: "pwragent", tool,
+        arguments: tool.endsWith("_pending_thread_messages") ? args : { ...target, ...args },
       } } as AppServerPendingRequestNotification) as { success: boolean; contentItems: { text: string }[] };
       expect(result.success, result.contentItems[0]!.text).toBe(success);
       return JSON.parse(result.contentItems[0]!.text);
@@ -92,6 +93,7 @@ it("reports Auto-fix isolation, preserves the operator head and replaces only th
   await waitForCondition(() => Object.values(readReviewAutoFixStatus(target).runs)[0]?.phase === "running");
   expect(codexClient.startTurnCalls[0]!.input[0]).toMatchObject({ text: expect.stringContaining("Retain the edit") });
   await emitStartedTurn(registry, "codex", "worker", "fix");
+  await actor("worker", "fix")("list_pending_thread_messages", {}, false);
   const first = await caller("send_message_to_thread", { prompt: "Separate task" });
   const steer = await caller("steer_thread", { prompt: "Initial guidance", requestId: "s1", expectedTurnId: "fix" });
   const peer = await actor("peer", "peer")("send_message_to_thread", { prompt: "Peer evidence" });
@@ -204,6 +206,101 @@ it("recovers only the restarted coordinator's waiting references from the restor
   });
 });
 
+
+it("keeps request retries scoped to each author through a live compaction and an approval", async () => {
+  db = StateDb.open(":memory:");
+  onTestFinished(() => db.close());
+  const { registry, actor, codexClient } = await fixture();
+  const turnId = "persistent";
+  const self = actor("worker", turnId);
+  await emitStartedTurn(registry, "codex", "worker", turnId);
+  const params = { threadId: "worker", turnId, item: { id: "compacting", type: "contextCompaction" } };
+  await codexClient.emit({ method: "item/started", params });
+  const send = (who: string) => actor(who, who)("steer_thread", { prompt: who, requestId: "progress-1" });
+  const a = await send("coordinator");
+  const b = await send("peer");
+  expect(b.queueEntryId).not.toBe(a.queueEntryId);
+  expect(await send("peer")).toMatchObject({ idempotentReplay: true, queueEntryId: b.queueEntryId });
+  expect((await self("get_thread_status")).thread.pendingMessages).toEqual([]);
+  expect((await self("list_pending_thread_messages")).messages).toMatchObject([
+    { queueEntryId: a.queueEntryId, text: "coordinator", blockedBy: "compaction" },
+    { queueEntryId: b.queueEntryId, text: "peer", blockedBy: "compaction" },
+  ]);
+  const approval = vi.spyOn(registry, "getPendingRequestForThread").mockReturnValue({
+    method: "item/commandExecution/requestApproval", params: { threadId: "worker", requestId: "approval", turnId },
+  } as AppServerPendingRequestNotification);
+  await codexClient.emit({ method: "item/completed", params });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(codexClient.lastSteerTurnParams).toBeUndefined();
+  await self("handle_pending_thread_messages", { action: "accept", queueEntryIds: [a.queueEntryId] }, false);
+  approval.mockRestore();
+  await codexClient.emit({ method: "serverRequest/resolved", params: { threadId: "worker", requestId: "approval", turnId } });
+  await waitForCondition(() => !!codexClient.lastSteerTurnParams);
+  expect(codexClient.lastSteerTurnParams?.input).toMatchObject([
+    { text: expect.stringContaining("2 messages") }, { text: expect.any(String) }, { text: "coordinator" },
+    { text: expect.any(String) }, { text: "peer" },
+  ]);
+  expect((await self("list_pending_thread_messages")).messages).toEqual([]);
+});
+
+it("delivers selected restored reports only in the receiving tool result and retires their checkpoints", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const temp = createTempStateDb("recipient-queue-");
+  db = StateDb.open(temp.dbPath);
+  onTestFinished(() => {
+    db.close();
+    removeTempStateDbDir(temp.tempDir);
+    vi.unstubAllEnvs();
+  });
+  const store = new RestartContinuationStore(db.raw, { processAlive: () => false });
+  const long = "  exact\n" + "x".repeat(2050) + "  ";
+  store.saveAll("old", [long, "already handled", "other report", "operator", "behind operator"].map((body, i) => ({
+    ...target, kind: "queued", id: `row-${i}`, createdAt: 100 + i,
+    input: i === 0 ? [...text(body), { type: "image", name: "proof.png", url: "private-image-data" }] : text(body),
+    ...(i === 3 ? {} : { messageOrigin: { kind: "agent", sourceThread: { backend: "codex", threadId: i ? "peer" : "coordinator" } } }),
+    queued: { position: i, origin: "manual", ...(i === 3 ? {} : { delivery: "queued-steer" }) },
+  })));
+  const { registry, actor, codexClient } = await fixture(store, "restored");
+  // Model a provider without live steering. The current tool call is the delivery channel.
+  vi.spyOn(registry, "listBackends").mockResolvedValue({ backends: [], fetchedAt: 0 });
+  await emitStartedTurn(registry, "codex", "worker", "persistent");
+  const self = actor("worker", "persistent");
+  const list = "list_pending_thread_messages";
+  const handle = "handle_pending_thread_messages";
+  const first = await self(list, { limit: 1 });
+  expect(first).toMatchObject({ nextAfterQueueEntryId: "row-0", messages: [{
+    queueEntryId: "row-0", position: 1, createdAt: 100, sender: { threadId: "coordinator" },
+    nextTextOffset: 2000, attachments: [{ name: "proof.png" }],
+  }] });
+  expect(JSON.stringify(first)).not.toContain("private-image-data");
+  const rest = await self(list, { queueEntryId: "row-0", textOffset: first.messages[0].nextTextOffset });
+  expect(first.messages[0].text + rest.messages[0].text).toBe(long);
+  const page = await self(list, { afterQueueEntryId: first.nextAfterQueueEntryId });
+  expect(page.messages).toMatchObject([{ position: 2 }, { position: 3 }, { position: 5, blockedBy: expect.any(String) }]);
+  expect((await actor("peer", "restored")(list)).messages).toEqual([]);
+  await self(list, { threadId: "peer" }, false);
+  await self(handle, { action: "dismiss", queueEntryIds: ["row-1", "row-4"] }, false);
+  await self(handle, { action: "accept", queueEntryIds: ["row-0", "missing"] }, false);
+  await self(handle, { action: "accept", queueEntryIds: ["row-0", "row-0"] }, false);
+  const selection = { action: "accept", queueEntryIds: ["row-2", "row-0"] };
+  const failed = vi.spyOn(store, "removeQueued").mockImplementationOnce(() => { throw new Error("checkpoint refused"); });
+  await self(handle, selection, false);
+  failed.mockRestore();
+  expect(registry.getQueuedTurnsForThread(target)).toHaveLength(5);
+  const { result, writes } = await measureSqliteWrites(() => self(handle, selection));
+  expect(result).toMatchObject({ accepted: ["row-0", "row-2"], messages: [{ text: long }, { text: "other report" }] });
+  await self(handle, selection, false);
+  expect(await self(handle, { action: "dismiss", queueEntryIds: ["row-1"] }))
+    .toMatchObject({ messages: [], dismissed: ["row-1"] });
+  expect(codexClient.lastSteerTurnParams).toBeUndefined();
+  await registry.close();
+  const next = await fixture(store, "again");
+  expect(next.registry.getQueuedTurnsForThread(target).map(row => row.displayText)).toEqual(["operator", "behind operator"]);
+  expectSqliteWriteBudget({
+    budgetFile: "desktop-replacement-review-write-budgets.json", scenario: "restored-recipient-acceptance",
+    note: "Accept two restored reports in the current turn", writes,
+  });
+});
 
 it("reports backend acceptance with a message link for immediate delivery", async () => {
   db = StateDb.open(":memory:");

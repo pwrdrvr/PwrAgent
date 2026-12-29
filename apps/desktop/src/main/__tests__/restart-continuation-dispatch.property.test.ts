@@ -103,6 +103,10 @@ function createMemoryRestartContinuationStore(
       rows.delete(oldId);
       rows.set(entry.id, { owner: instanceId, entry });
     },
+    removeQueued(instanceId, ids) {
+      if (ids.some(id => rows.get(id)?.owner !== instanceId)) throw new Error("Checkpoint owner changed");
+      for (const id of ids) rows.delete(id);
+    },
     remove(entryId) {
       rows.delete(entryId);
     },
