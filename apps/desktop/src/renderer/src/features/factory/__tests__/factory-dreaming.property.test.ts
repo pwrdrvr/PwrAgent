@@ -20,7 +20,7 @@ const proposal: RankedProposal = {
 };
 
 it("never broadens a project selection to the profile", () => {
-  const choices = [project, { ...project, key: "remote", remoteOnly: true }, { ...project, key: "b" }];
+  const choices = [project, { ...project, key: "remote", remoteOnly: true as const }, { ...project, key: "b" }];
   fc.assert(fc.property(fc.shuffledSubarray(["a", "remote", "b", "missing"]), include => {
     const selected = dreamingScope(choices, include.length ? { include, exclude: [] } : undefined);
     expect(selected).toEqual(!include.length ? "" : include.length === 1 && ["a", "b"].includes(include[0]!) ? include[0] : undefined);

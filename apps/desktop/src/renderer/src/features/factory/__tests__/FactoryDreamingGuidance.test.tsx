@@ -1,4 +1,5 @@
 import "@testing-library/jest-dom/vitest";
+import { fireEvent } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import { cleanup, render, screen } from "../../../test/phase-probes";
 import { DreamingResults } from "../FactoryDreamingResults";
@@ -9,7 +10,7 @@ afterEach(cleanup);
 const projectKey = "directory:/example";
 function show(preview: Partial<DreamingPreview>) {
   render(<DreamingResults
-    api={{} as DreamingApi} projects={new Map()} projectKey={projectKey} busy={false}
+    api={{} as DreamingApi} projects={new Map()} projectKey={projectKey} busy={false} active feedback={{ text: "" }}
     openThread={() => { throw new Error("Unexpected navigation"); }}
     act={async () => { throw new Error("Unexpected dispatch"); }}
     data={{ schedules: [], truncated: false, scheduleKnown: true, cards: [], errors: [],
@@ -23,6 +24,8 @@ it("shows the review and byte change without a launch action or empty result", (
     plan: "Keep line 6. Remove line 8.", verification: ["Check instruction limits."], citations: [] }] });
   expect(screen.getByText("Trim a duplicate instruction")).toBeInTheDocument();
   expect(screen.getByText(/805 → 405 bytes/)).toBeInTheDocument();
+  expect(screen.queryByText(/Keep line 6/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Review instructions" }));
   expect(screen.getByText(/Keep line 6/)).toBeInTheDocument();
   expect(screen.queryByText(/No recurring work/)).toBeNull();
   expect(screen.queryByRole("button", { name: /Start|Track|Test draft/ })).toBeNull();
