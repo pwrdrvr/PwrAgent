@@ -20,6 +20,7 @@ final class VoiceAudio: NSObject, @preconcurrency CXCallObserverDelegate {
     switch action {
     case "begin": return await begin(view)
     case "end": end()
+    case "latency": return active ? String(AVAudioSession.sharedInstance().outputLatency) : ""
     case "settings":
       if let url = URL(string: UIApplication.openSettingsURLString) { await UIApplication.shared.open(url) }
     default: return "invalid"

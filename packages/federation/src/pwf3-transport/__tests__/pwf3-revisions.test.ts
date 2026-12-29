@@ -124,6 +124,10 @@ const witnesses: Witness[] = [
   { ...phone, change: "pictureDownload", floor: 13, method: "connect.image", request: download, reply: piece },
   { ...phone, change: "activity", floor: 14, request: activity, reply: live },
   { ...phone, change: "steps", floor: 14, request: tuple(thread, 1, "earlier").set(11, true), reply: steps },
+  { ...phone, change: "voiceEnding", floor: 19, method: "connect.voice", request: tuple("startPlayback", "xxxxxxxx", "x"), reply: tuple() },
+  { ...phone, change: "voiceEnding", floor: 19, method: "connect.voice", request: tuple("resume", "xxxxxxxx", 0, 1), reply: tuple() },
+  { ...phone, change: "voiceEnding", floor: 19, method: "connect.voice", request: tuple("listen", "xxxxxxxx", 0, 0),
+    reply: tuple([tuple(2, tuple("closing", 1, "The work is running."))]) },
   { ...phone, change: "voice", floor: 15, method: "connect.voice", request: tuple("status"), reply: tuple("ready") },
   {
     change: "phoneOperations", profile: 13, floor: 17, grant: 519n, features: Pwf3CoreFeature.CORE_PHONE_OPERATIONS,

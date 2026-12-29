@@ -269,6 +269,39 @@ rising tones signal the same call returning, and three rising tones signal a
 new call with no earlier conversation. iOS can silence these cues. A tone
 doesn't confirm that a request went through.
 
+### Finishing a voice call
+
+With CONNECT v19 at both ends, say “end the call”, “hang up”, or “after this,
+let’s end the call”. Goodbye alone does nothing. Speak again while the
+summary is being prepared or spoken to stay on the line. Ending leaves work running and unanswered
+approvals in Inbox. With an older phone or computer, wait until parked
+before tapping **End call**.
+
+The coordinator can call tools only before it gives the live voice its final
+answer. Its last tool, `phone.end_call`, returns the one summary to read and
+sends the phone a `closing` event tied to the numbered user transcript.
+The phone sends the usual `end` after playback. Both peers must understand
+the `startPlayback` offer. A legacy `start` always keeps manual hang-up,
+even if a development build advertises the same CONNECT version.
+
+The phone matches the WebRTC output transcript and buffer start and stop by
+response ID. While waiting for the gateway, it keeps evidence for up to four
+responses and the last unmatched assistant transcript in memory for up to
+35 seconds. Replaying an earlier “Goodbye” cannot erase newer audio. The
+phone excludes playback already accounted for by a previous assistant turn.
+Only the finished user request and its matching `closing` authorize ending.
+If speech interrupts early output, the phone cancels a delayed closing
+that matches the interrupted response's words. An audio interruption also
+cancels a request delivered while paused.
+A server stop only means the server drained its buffer. The
+phone also waits for audio on the incoming stream and a quiet interval that
+includes the output route's reported latency. If that evidence never comes,
+the phone ends 35 seconds after arming. A single short chime marks completion
+on the existing audio context when available and uninterrupted. The phone
+never activates a route to play the chime. A control-line break during the
+summary does not trigger a redial. Speaking again cancels the ending and
+allows recovery to resume.
+
 When a computer connects or disconnects, only its rows come and go. The rest
 of the list stays on screen. This needs CONNECT v6 on both the phone and the
 gateway. With an older one, the list clears and loads again when a computer

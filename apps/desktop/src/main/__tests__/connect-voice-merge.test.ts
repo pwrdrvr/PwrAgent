@@ -170,6 +170,26 @@ it.each([[false, 4], [true, 4], [true, 8], [true, 16]] as const)("only the named
   expectSqliteWriteBudget({ scenario: "connect-git-merge-first", note: "First guarded phone merge through a gateway", writes });
 });
 
+it("ends the call instead of answering a spoken Merge question and leaves its card open", async () => {
+  const { ask, hear, answer, voice, line, git, inbox, card } = await setup(true);
+  const { say } = await ask();
+  const words = confirmation(say);
+  await hear(say);
+  await vi.waitFor(() => expect(line.state()).toBe("listening"));
+  expect(line.asks().at(-1)?.note).toContain(words);
+  await answer("End the call.");
+  const { ok, value } = await voice.tool("end_call", { summary: "The task is running." });
+  expect(ok).toBe(true);
+  expect(value.say).toBe("The task is running. Check your inbox for the decision we left open.");
+  await vi.waitFor(() => expect(line.events).toContainEqual(expect.objectContaining({ kind: "closing", summary: value.say })));
+  expect(line.state()).toBe("closed");
+  await line.end();
+  expect(voice.speak).not.toHaveBeenCalled();
+  expect(git.merge).not.toHaveBeenCalled();
+  expect(git.writes).toEqual([]);
+  expect(inbox.state.todos).toEqual([expect.objectContaining({ id: card.id, status: "open" })]);
+});
+
 it("does not transfer a correct but late answer to another question about the same PR", async () => {
   const { ask, hear, answer, git, line } = await setup();
   const prior = await ask();

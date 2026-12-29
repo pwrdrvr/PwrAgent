@@ -2,6 +2,10 @@ import type { InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
 import type { SpokenRequest } from "./spoken-consent";
 
 type Item = InboxReply<"item">;
+export function isVoiceApproval(kind: Item["item"]["kind"]) {
+  return kind === "approval" || kind === "mcp-approval";
+}
+
 export type VoiceRequestPlan =
   /** Can be read out whole, and allows one thing once. */
   | { by: "voice"; spoken: SpokenRequest; allow: string; decline?: string }
@@ -38,7 +42,7 @@ export function planVoiceRequest(item: Item, place: { computer: string; title: s
   const allows = request.choices.filter(({ role, effect }) => role === "primary" && effect === "allow");
   const allow = allows[0];
   if (!allow || allows.length !== 1) return tap(request.note ?? "This one can’t be allowed from here.");
-  if (kind !== "approval" && kind !== "mcp-approval") return tap("This one needs a tap.");
+  if (!isVoiceApproval(kind)) return tap("This one needs a tap.");
   if (!ONCE.test(allow.label.trim())) return tap("This one allows more than one action, so it needs a tap.");
   const { sections } = request;
   if (sections.some(({ kind: section }) => section === "warning")) return tap("This one has a warning to read, so it needs a tap.");

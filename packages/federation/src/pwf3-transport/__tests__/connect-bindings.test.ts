@@ -64,7 +64,7 @@ it("advertises the implemented CONNECT floors separately for desktop and verifie
   expect(PWF3_CONNECT_DESKTOP_VERSION).toBe(18);
   expect(Math.max(...floors)).toBe(PWF3_CONNECT_DESKTOP_VERSION);
   const direct = pwf3Operations.filter(op => op.profileId === ProfileId.CONNECT && op.requiresConnectIngress);
-  expect(PWF3_CONNECT_PHONE_VERSION).toBe(18);
+  expect(PWF3_CONNECT_PHONE_VERSION).toBe(19);
   expect(Math.max(...floors, ...direct.map(op => op.profileVersion))).toBe(PWF3_CONNECT_PHONE_VERSION);
 });
 

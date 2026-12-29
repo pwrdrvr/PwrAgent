@@ -42,7 +42,7 @@ it("offers voice on the paired gateway without forwarding it to the desktop owne
   const gateway = await voiceGateway();
   const phone = await gateway.dial(3n);
   expect(phone.viewer.voice).toBe(true);
-  expect(phone.session.profiles?.get(13)).toBe(18);
+  expect(phone.session.profiles?.get(13)).toBe(19);
   expect(gateway.peer.client.profiles?.get(13)).toBe(14);
   await expect(phone.viewer.read("connect.voice", new Map([[1, "status"]]), gateway.remote)).rejects.toThrow("Invalid PWF3 value");
   expect(await send(phone, { tag: "status" })).toMatchObject({ state: "ready" });
@@ -165,7 +165,7 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
       expect((await gateway.voice.tool(tool, { key, ...where, choice: "accept", answers: [{ id: "0", values: ["yes"] }] })).ok).toBe(false);
     }
     expect(target.respond).not.toHaveBeenCalled();
-    expect(gateway.voice.state.director!.spec.tools.map(({ name }) => name)).toEqual(["list_waiting", "read_waiting", "set_computer_use", "ask_for_approval", "answer_question", "mark_todo_done"]);
+    expect(gateway.voice.state.director!.spec.tools.map(({ name }) => name)).toEqual(["list_waiting", "read_waiting", "end_call", "set_computer_use", "ask_for_approval", "answer_question", "mark_todo_done"]);
   });
 
   it("asks again when the request changed under the same name", async () => {
@@ -244,7 +244,7 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
   it("does nothing for a phone that may only read", async () => {
     const { gateway, target, line, key, where } = await setup(undefined, 3n);
     expect(gateway.voice.state.director!.tools).not.toContain("send_message_to_thread");
-    expect(gateway.voice.state.director!.spec.tools.map(({ name }) => name)).toEqual(["list_waiting", "read_waiting"]);
+    expect(gateway.voice.state.director!.spec.tools.map(({ name }) => name)).toEqual(["list_waiting", "read_waiting", "end_call"]);
     // A worker can still name a tool it was never given.
     for (const tool of ["ask_for_approval", "answer_question", "mark_todo_done"]) {
       expect((await gateway.voice.state.director!.call({ own: true, tool, arguments: { key, ...where, answers: [{ id: "0" }] } }, async () => ({ success: true })) as { success: boolean }).success).toBe(false);
@@ -524,4 +524,69 @@ it("says why voice cannot start", async () => {
   // An older gateway never offered it.
   const old = await gateway.dial(15n, phoneIdentity(), 14);
   expect(old.viewer.voice).toBe(false);
+});
+
+it.each([
+  "After this, let's end the call.", "Okay, hang up.", "Yes, end the call.",
+])("leaves an unanswered approval in Inbox without repeating it for %s", async words => {
+  const gateway = await voiceGateway();
+  const desk = gateway.desks.get(gatewayId)!;
+  desk.state.serverRequests.push(approval("wait"));
+  const phone = await gateway.dial();
+  const line = await talk(phone);
+  const key = await waitingKey(gateway, "approval");
+  const question = await gateway.voice.tool("ask_for_approval", { key });
+  await readOut(gateway, line, question.value.say);
+  await vi.waitFor(() => expect(line.state()).toBe("listening"));
+  await person(gateway, line, words);
+  const { ok, value } = await gateway.voice.tool("end_call", { summary: "Your build is running." });
+  expect(ok).toBe(true);
+  expect(value.say).toMatch(/Your build is running.*approval.*inbox/iu);
+  await vi.waitFor(() => expect(line.events).toContainEqual(expect.objectContaining({ kind: "closing", summary: value.say })));
+  expect(line.state()).toBe("closed");
+  expect(gateway.voice.speak).not.toHaveBeenCalled();
+  expect(gateway.voice.state.live).toBe(1);
+  await line.end();
+  expect(desk.state.serverRequests).toHaveLength(1);
+  expect(desk.respond).not.toHaveBeenCalled();
+});
+
+it("reminds the person about an open spoken card decision without answering or repeating it", async () => {
+  const gateway = await voiceGateway();
+  const { state } = gateway.desks.get(gatewayId)!;
+  state.todos = [{ id: "card", backend: "codex", threadId: "same", title: "Audit the importer", kind: "handoff", status: "open",
+    createdAt: 1, updatedAt: 1, action: { type: "start_thread", prompt: "Audit it.", executionMode: "default" } } as ThreadTodo];
+  const run = vi.spyOn(gateway.gateway.owner.todos!, "runAction");
+  const line = await talk(await gateway.dial());
+  const key = await waitingKey(gateway, "todo");
+  await gateway.voice.tool("read_waiting", { key });
+  const question = await gateway.voice.tool("ask_for_approval", { key });
+  await readOut(gateway, line, question.value.say);
+  await vi.waitFor(() => expect(line.state()).toBe("listening"));
+  await person(gateway, line, "End the call.");
+  const { value } = await gateway.voice.tool("end_call", { summary: "The task is running." });
+  expect(value.say).toBe("The task is running. Check your inbox for the decision we left open.");
+  expect(gateway.voice.speak).not.toHaveBeenCalled();
+  expect(run).not.toHaveBeenCalled();
+  await line.end();
+});
+
+it("keeps CONNECT 18 on manual hang-up", async () => {
+  const gateway = await voiceGateway();
+  const phone = await gateway.dial(15n, phoneIdentity(), 18);
+  const line = await talk(phone);
+  await person(gateway, line, "Hang up.");
+  expect(gateway.voice.state.director!.spec.tools.map(tool => tool.name)).not.toContain("end_call");
+  expect(gateway.voice.state.director!.instructions).toContain("parked");
+  await line.end();
+});
+
+it("requires a playback offer even if another development build advertises the same version", async () => {
+  const gateway = await voiceGateway();
+  const phone = await gateway.dial();
+  const call = randomUUID();
+  await send(phone, { tag: "start", call, sdp: offer });
+  await vi.waitFor(() => expect(gateway.voice.state.director).toBeDefined());
+  expect(gateway.voice.state.director!.spec.tools.map(tool => tool.name)).not.toContain("end_call");
+  await send(phone, { tag: "end", call });
 });

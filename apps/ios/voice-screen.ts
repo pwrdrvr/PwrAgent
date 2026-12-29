@@ -17,7 +17,7 @@ export type VoiceScreenPort = {
   openTodo(host: Computer, ask: VoiceAsk, item: InboxReply<"item">["item"]): void;
   approvals(): boolean;
 };
-type Native = (action: "begin" | "end" | "settings") => Promise<string>;
+type Native = (action: "begin" | "end" | "latency" | "settings") => Promise<string>;
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className = "") {
   const node = document.createElement(tag);
