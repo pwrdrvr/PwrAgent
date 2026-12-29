@@ -109,6 +109,29 @@ lifecycle events. An external unarchive/rearchive entirely while PwrAgent is
 offline cannot be reconstructed from an unchanged timestamp-free archive
 listing. The UI therefore explicitly describes the first-confirmation rule.
 
+## Archived Token Miser cards
+
+Removing a settled Token Miser object leaves its completed card in
+`thread_sub_agents`. The monitor ID links the card to the usage line and
+`parentTurnId` groups it under the parent turn. Pricing uses the card's
+`tokenMiserAccounting` and the totals maintained by SQLite triggers when
+the original object is gone. Even an unpriced card contributes to the gate
+count. The restored Sub-agents panel uses the task, message, helper identity,
+model, usage, timing and completion fields.
+
+Token Miser creates each card already complete. Orphan recovery only checks
+unfinished work, so new gate cards omit the process and registry owner IDs.
+Older cards keep those IDs until the ledger needs to replace the card for
+an accounting or parent-turn change. There is no archive-time rewrite.
+
+On a disposable copy, 53,236 successful cards on 1,108 threads had archive
+receipts at least seven days old and no matching object. Of those cards,
+52,967 carried pricing data. Stripping both owner IDs reduced the JSON by
+7.06 MiB but wrote 106.3 MiB of WAL and freed zero pages. Even inserting
+the smaller cards into a fresh copy of the table in rowid order saved only
+60 pages of 4 KiB each. The experiment used stored receipts to measure the
+cohort. They do not replace fresh archive discovery for actual cleanup.
+
 ## Work and disk bounds
 
 Existing Antigravity rollouts have a one-time, automatic pass through this

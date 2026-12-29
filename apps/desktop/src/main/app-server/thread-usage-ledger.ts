@@ -228,7 +228,6 @@ export interface ThreadUsageLedgerHost extends Pick<RegistryHostPorts,
   | "turnLimitObservation"
 > {
   readonly codexBackendSummary: BackendSummary | undefined;
-  readonly registrySessionId: string;
   readonly registrySessionStartedAt: number;
   readonly resolveCodexLocalModelIdsFn: () => string[];
   readonly resolveTokenMiserEnabledFn: () => boolean;
@@ -5331,11 +5330,11 @@ export class ThreadUsageLedger {
           : entry.disposition === "passed_through"
             ? `Evaluate ${entry.toolName} output`
           : `Gate ${entry.toolName} output`,
+        // Gates are terminal at creation. Only unfinished work needs process
+        // and registry IDs for orphan recovery on the next startup.
         status: "success",
         createdAt: entry.createdAt,
         updatedAt: entry.createdAt,
-        ownerRuntimeInstanceId: this.host().runtimeInstanceId,
-        ownerRegistrySessionId: this.host().registrySessionId,
         backend: tokenMiserMetadataBackend(entry),
         agentName: "Token Miser",
         ...(entry.helperUsage?.model
@@ -5700,8 +5699,8 @@ export class ThreadUsageLedger {
           });
           const existingSubAgent = existingSubAgents.get(tokenMiserMonitorId(entry));
           // Compare the same stable projection before building display text.
-          // Owner ids change every process; parentTurnId still participates
-          // so old cards acquire the rail's turn nesting on reconciliation.
+          // Leave older cards with owner IDs alone unless their accounting
+          // or the rail's parent-turn nesting actually changes.
           if (
             !options.chargesOnly && (!existingSubAgent
             || tokenMiserSubAgentProjectionChanged(
