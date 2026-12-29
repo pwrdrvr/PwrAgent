@@ -384,6 +384,7 @@ test("a saved review stays on its original Agent through navigation and a pendin
 // evidence and a rule to check, whereas a new correction carries a patch.
 async function sharedRepeat() {
   const now = Date.now();
+  const adoptedAt = now - 86_400_000;
   const threads = Array.from({ length: 12 }, (_, i) => ({
     backend: "codex", threadId: i === 3 ? "private-reference" : "checked-" + i,
   }));
@@ -393,7 +394,7 @@ async function sharedRepeat() {
       linkedDirectories: [{ path: index(threadId) < 3 ? "/app" : "/library" }],
     }),
     readDreamingEntries: async ({ threadId }: { threadId: string }) =>
-      [now - 3000, now - 1000].flatMap((at, period) => [
+      [adoptedAt - 3000, now - 1000].flatMap((at, period) => [
         { type: "message", role: "assistant", id: "a" + period, createdAt: at - 1 },
         { type: "message", role: "user", id: "b" + period, createdAt: at,
           text: index(threadId) < (period ? 4 : 6) ? "Always run tests before publishing." : "Thanks." },
@@ -402,11 +403,12 @@ async function sharedRepeat() {
   const scan = (adopted?: string) => dreamingBatch(host, {
     correctionSources: () => ({ threads, reviews: [], hasAdoptions: !!adopted }),
     correctionOutcomes: (keys: string[]) => adopted && keys.includes(adopted)
-      ? [{ key: adopted, at: now - 2000, status: "adopted", todoId: "first" }] : [],
-  } as unknown as Parameters<typeof dreamingBatch>[1], now, new AbortController().signal, [],
-  undefined, new Set(["directory:/app", "directory:/library"]));
+      ? [{ key: adopted, at: adoptedAt, status: "adopted", todoId: "first" }] : [],
+  } as unknown as Parameters<typeof dreamingBatch>[1], adopted ? now : adoptedAt - 1,
+    new AbortController().signal, [], undefined, new Set(["directory:/app", "directory:/library"]));
   const [item] = (await scan()).inputs;
   if (!item || !("rule" in item)) throw new Error("No shared correction");
+  expect(item).toMatchObject({ runs: 6, projectRuns: [3, 3] });
   const [repeat] = (await scan(item.key)).repeats;
   if (!repeat || repeat.citations.length !== 4) throw new Error("Missing shared repeat evidence");
   return repeat;
