@@ -80,6 +80,7 @@ export class McpStdioLaunchError extends Error {
 }
 
 export type NormalizedStdioInput = {
+  mcpEvents?: boolean;
   command: string;
   args: string[];
   cwd?: string;
@@ -142,7 +143,7 @@ export function normalizeStdioLaunchInput(input: unknown): NormalizedStdioInput 
     if (!secret && text === undefined) invalid(`${name} needs a value.`);
     return { name, secret, ...(text === undefined ? {} : { value: text }) };
   });
-  return { command, args: [...args], ...(cwd ? { cwd } : {}), env };
+  return { command, args: [...args], ...(cwd ? { cwd } : {}), env, ...(value.mcpEvents === true ? { mcpEvents: true } : {}) };
 }
 
 /**

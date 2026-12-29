@@ -11,6 +11,7 @@ import {
 import type { ParsedMcpStdioDraft } from "@pwragent/shared/mcp-paste-parser";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { SecretStatusLine } from "./SecretStatusLine";
+import { SettingsSwitch } from "./SettingsSwitch";
 import { describeFormSecret, secretStoreState } from "./secret-field-state";
 
 /**
@@ -37,6 +38,7 @@ export type LocalCommandEnvDraft = {
  */
 export type LocalCommandDraft = {
   commandLine: string;
+  mcpEvents?: boolean;
   cwd: string;
   env: LocalCommandEnvDraft[];
 };
@@ -54,6 +56,7 @@ export function emptyLocalCommandDraft(): LocalCommandDraft {
 export function localCommandDraftFromLaunch(launch: McpStdioLaunch): LocalCommandDraft {
   return {
     commandLine: formatMcpCommandLine(launch),
+    ...(launch.mcpEvents ? { mcpEvents: true } : {}),
     cwd: launch.cwd ?? "",
     env: launch.env.map((entry) => ({
       key: nextEnvKey(),
@@ -162,6 +165,7 @@ export function localCommandLaunchInput(draft: LocalCommandDraft): McpStdioLaunc
   return {
     command: argv[0] ?? "",
     args: argv.slice(1),
+    ...(draft.mcpEvents ? { mcpEvents: true } : {}),
     ...(draft.cwd.trim() ? { cwd: draft.cwd.trim() } : {}),
     env: draft.env
       .filter((entry) => entry.name.trim() || entry.value)
@@ -284,6 +288,21 @@ export function LocalCommandFields(props: {
         </span>
       </div>
       <div className="settings-mcp-local__field">
+        <span className="settings-mcp-local__label">MCP Events</span>
+        <span className="settings-mcp-local__control settings-mcp-local__control--row">
+          <SettingsSwitch
+            label="MCP Events"
+            describedBy={`${id}-events-hint`}
+            checked={draft.mcpEvents === true}
+            disabled={disabled}
+            onChange={(mcpEvents) => change({ mcpEvents })}
+          />
+          <span className="settings-mcp-local__hint" id={`${id}-events-hint`}>
+            Try modern discovery and let agents list and poll events on request. No background polling.
+          </span>
+        </span>
+      </div>
+      <div className="settings-mcp-local__field">
         <span className="settings-mcp-local__label" id={`${id}-env`}>
           Environment
           <small>Overrides inherited variables</small>
@@ -400,6 +419,9 @@ export function LocalCommandTestResult(props: { result: TestMcpStdioConnectionRe
       <p className="settings-mcp-probe settings-mcp-probe--ok" role="status">
         Started {name} in {(result.elapsedMs / 1_000).toFixed(1)} s and read {result.toolCount}{" "}
         {result.toolCount === 1 ? "tool" : "tools"}, then stopped it. Nothing is saved yet.
+        {result.eventDiscovery === "available" && " MCP Events tools are available."}
+        {result.eventDiscovery === "unavailable" && " The server did not advertise MCP Events."}
+        {result.eventDiscovery === "legacy" && " The server used the legacy handshake. MCP Events are unavailable."}
         {" "}This test used a separate session; existing thread sessions were not reconnected.
       </p>
     );

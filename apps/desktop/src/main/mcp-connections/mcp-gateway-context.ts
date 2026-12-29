@@ -1,5 +1,5 @@
 import type { ServerCapabilities } from "@modelcontextprotocol/sdk/types.js";
-import { MCP_SKILLS_METHODS, offersMcpSkills } from "./mcp-skills-relay";
+import { MCP_SKILLS_METHODS, mcpSkillsMethods, offersMcpSkills } from "./mcp-skills-relay";
 
 const RESOURCE_METHODS = ["resources/list", "resources/templates/list", "resources/read"] as const;
 const PROMPT_METHODS = ["prompts/list", "prompts/get"] as const;
@@ -11,7 +11,7 @@ export const MAX_MCP_CONTEXT_RESULT_BYTES = 256 * 1024;
 export function mcpContextMethods(capabilities: ServerCapabilities | undefined): McpContextMethod[] {
   return [
     ...(capabilities?.resources ? RESOURCE_METHODS : []),
-    ...(offersMcpSkills(capabilities) ? MCP_SKILLS_METHODS : []),
+    ...(offersMcpSkills(capabilities) ? mcpSkillsMethods(capabilities) : []),
     ...(capabilities?.prompts ? PROMPT_METHODS : []),
   ];
 }
