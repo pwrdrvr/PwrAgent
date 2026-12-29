@@ -10,7 +10,7 @@ import {
 } from "@pwragent/owner-core/workflow-graph-engine";
 import { validateWorkflowGraph, type WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import { AutomationSavingsStore } from "./automation-savings-store";
-import { completedDreamingScan, saveDreamingScan } from "./dreaming-scans";
+import { completedDreamingScan, deliveryCitations, saveDreamingScan } from "./dreaming-scans";
 import type { WorkflowTaskDetail, WorkflowTaskStatus } from "@pwragent/shared/workflow-setup";
 import type { WorkflowAccounting } from "@pwragent/owner-core/workflow-graph-engine";
 import type { StateDb } from "./state-db";
@@ -330,6 +330,12 @@ export class WorkflowGraphStore implements WorkflowStore {
     ) as { file: string } | undefined;
     if (!row) throw new Error("Unknown workflow version");
     return validateWorkflowGraph(this.read(row.file));
+  }
+
+  dreamingReviewCitations(actor: WorkflowActor, runId: string, key: string) {
+    const frame = this.load(actor, runId).frames[0];
+    if (frame?.slug !== "dreaming" || !frame.outputs.scan) throw new Error("Missing Dreaming scan");
+    return deliveryCitations(this.read(frame.outputs.scan), key);
   }
 
   readonly savings = () => new AutomationSavingsStore(this.state);

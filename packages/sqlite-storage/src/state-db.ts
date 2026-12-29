@@ -3439,6 +3439,9 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     if (!tableColumnExists(db, "factory_workflow_runs", "turn_ids_json")) {
       db.exec("ALTER TABLE factory_workflow_runs ADD COLUMN turn_ids_json TEXT NOT NULL DEFAULT '[]'");
     }
+    if (!tableColumnExists(db, "thread_todos", "dreaming_review_json")) {
+      db.exec("ALTER TABLE thread_todos ADD COLUMN dreaming_review_json TEXT");
+    }
     db.exec(AUTOMATION_SAVINGS_SCHEMA);
     if (!tableColumnExists(db, "automation_savings", "cache_saved")) {
       db.exec("ALTER TABLE automation_savings ADD COLUMN cache_saved INTEGER");

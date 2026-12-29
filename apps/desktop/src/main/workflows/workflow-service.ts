@@ -978,10 +978,13 @@ export class WorkflowService {
                 if (!await deliverable()) return { skipped: true, omitted: true };
                 if (!savings.repeatAvailable(key, root, todoId, at)) return { duplicate: true };
                 try {
-                  await correctionOffer.run({ actor, key, claim: id => savings.claimRepeat(key, root, todoId, at, id) },
-                    () => this.host.callScriptTool(actor, node.name, {
-                      key, title: card.title, detail: card.detail, ...(project ? { project } : {}),
-                    }, signal));
+                  const citations = this.store.dreamingReviewCitations(actor, origin.runId, key);
+                  await correctionOffer.run({
+                    actor, key, claim: id => savings.claimRepeat(key, root, todoId, at, id),
+                    delivery: { runId: origin.runId, root, projectKey: project ?? undefined, citations },
+                  }, () => this.host.callScriptTool(actor, node.name, {
+                    key, title: card.title, detail: card.detail, ...(project ? { project } : {}),
+                  }, signal));
                 } catch (error) {
                   signal.throwIfAborted();
                   if (!await deliverable()) return { skipped: true, omitted: true };
@@ -1003,7 +1006,8 @@ export class WorkflowService {
                 signal.throwIfAborted();
                 if (!options.isRegistered(projectKey) || savings.guidanceOutcomes([key]).size) return { skipped: true };
                 const { title, detail } = guidanceOffer(fresh);
-                await this.host.callScriptTool(actor, node.name, { key, project: projectKey, title, detail }, signal);
+                await correctionOffer.run({ actor, key, delivery: { runId: origin.runId, projectKey } },
+                  () => this.host.callScriptTool(actor, node.name, { key, project: projectKey, title, detail }, signal));
                 return { offered: true };
               }
               if (savings.builderOutcomes([key]).length) return { duplicate: true };
@@ -1026,6 +1030,9 @@ export class WorkflowService {
                     signal.throwIfAborted();
                     card.project = projectKey;
                   }
+                  const citations = this.store.dreamingReviewCitations(actor, origin.runId, card.key);
+                  return correctionOffer.run({ actor, key: card.key, delivery: { runId: origin.runId, citations } },
+                    () => this.host.callScriptTool(actor, node.name, card, signal));
                 }
               }
             }

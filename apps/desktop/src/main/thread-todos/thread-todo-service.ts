@@ -573,8 +573,8 @@ export class ThreadTodoService {
     mayReplace?: (open: ThreadTodo) => boolean;
   }): { todo: ThreadTodo; created: boolean } {
     const { backend, threadId, input, sourceProject } = params;
-    const repeat = correctionOffer.getStore();
-    if (repeat && (repeat.key !== input.key || repeat.actor.backend !== backend || repeat.actor.threadId !== threadId
+    const review = correctionOffer.getStore();
+    if (review && (review.key !== input.key || review.actor.backend !== backend || review.actor.threadId !== threadId
       || input.action || input.items?.length || input.prerequisites?.length)) {
       throw new ThreadTodoError("conflict", "Dreaming corrections are for review only.");
     }
@@ -618,7 +618,7 @@ export class ThreadTodoService {
         ? this.store.findOpenByKey({ backend, threadId, key: input.key })
         : undefined;
       if (existing) {
-        if (offer || repeat || correctionReview(existing)) throw new ThreadTodoError("conflict", "Dreaming has already offered this proposal.");
+        if (offer || review || correctionReview(existing)) throw new ThreadTodoError("conflict", "Dreaming has already offered this proposal.");
         const prior = existing.action?.type === "start_thread" ? existing.action.directorDestination : undefined;
         const next = action?.type === "start_thread" ? action.directorDestination : undefined;
         if ((prior || next) && (prior?.instanceId !== next?.instanceId || prior?.isLocal !== next?.isLocal
@@ -661,12 +661,13 @@ export class ThreadTodoService {
         );
       }
       const id = this.newId();
-      repeat?.claim(id);
+      review?.claim?.(id);
       const todo = this.store.insert({
         id,
         backend,
         threadId,
         key: input.key,
+        dreamingReview: review?.delivery,
         kind,
         title: input.title,
         detail: input.detail,
@@ -1190,8 +1191,12 @@ export class ThreadTodoService {
         ? { result: { result: THREAD_TODO_RESOLUTION_RESULTS[params.resolution] } }
         : {}),
     });
-    const todo = params.seenUpdatedAt === undefined ? write() : this.store.transaction(() => {
-      assertSeen(this.require(params.id), params.seenUpdatedAt);
+    const todo = params.seenUpdatedAt === undefined && !correctionReview(current) ? write() : this.store.transaction(() => {
+      const fresh = this.require(params.id);
+      assertSeen(fresh, params.seenUpdatedAt);
+      if (correctionReview(fresh) && fresh.status === "done" && this.store.hasDreamingSuccessor?.(fresh)) {
+        throw new ThreadTodoError("conflict", "This adoption has a newer review. Resolve that review instead.");
+      }
       return write();
     });
     this.syncOpenPrCard(todo);

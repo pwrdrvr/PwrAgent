@@ -27,6 +27,9 @@ export const AUTOMATION_SAVINGS_SCHEMA = `
     WHERE todo_key GLOB 'dream-build-*';
   CREATE INDEX IF NOT EXISTS dreaming_guidance ON thread_todos(todo_key)
     WHERE todo_key GLOB 'reflection-*';
+  CREATE INDEX IF NOT EXISTS dreaming_open_reviews ON thread_todos(
+    json_extract(dreaming_review_json, '$.scope'), created_at DESC, todo_id
+  ) WHERE status = 'open' AND dreaming_review_json IS NOT NULL;
   CREATE INDEX IF NOT EXISTS dreaming_reviews ON thread_reviews(updated_at DESC, review_id);
   CREATE INDEX IF NOT EXISTS automation_dreaming_schedule ON automations(status, updated_at DESC, automation_id)
     WHERE status IN ('enabled', 'paused')

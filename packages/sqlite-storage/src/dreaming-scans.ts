@@ -26,6 +26,14 @@ function citationsOf(value: unknown): DreamingActor[] {
   return refs;
 }
 
+// Recover evidence before dispatch from the admitted scan output. The
+// classifier, card text and the calling Agent cannot supply source addresses.
+export function deliveryCitations(output: unknown, key: string) {
+  const scan = output as { cards?: Evidence[]; inputs?: Evidence[] };
+  const item = [...scan.cards ?? [], ...scan.inputs ?? []].find(entry => entry.key === key);
+  return citationsOf(item?.citations ?? item?.evidence?.citations);
+}
+
 function reviewId({ actor, todoId, key }: Review) {
   return JSON.stringify([actor.backend, actor.threadId, todoId, key]);
 }
@@ -67,6 +75,26 @@ function openBuilders(state: StateDb, keys: string[]): StoredReview[] {
         projectKey: receipt.projectKey ?? undefined }] : []);
 }
 
+const reviewLimit = 40;
+
+// The native insert can outlive a failed workflow. Read one more than
+// the display limit from the open-only scope index on every successful run.
+function outstandingReviews(state: StateDb, scope: string): StoredReview[] {
+  const rows = state.raw.prepare(`SELECT todo_id AS todoId, backend, thread_id AS threadId,
+      todo_key AS key, dreaming_review_json AS receipt
+    FROM thread_todos WHERE status = 'open' AND dreaming_review_json IS NOT NULL
+      AND json_extract(dreaming_review_json, '$.scope') = ? AND action_json IS NULL
+      AND backend = json_extract(dreaming_review_json, '$.backend')
+      AND thread_id = json_extract(dreaming_review_json, '$.threadId')
+      AND todo_key = json_extract(dreaming_review_json, '$.key')
+    ORDER BY created_at DESC, todo_id LIMIT ?`).all(scope, reviewLimit + 1) as
+      (DreamingActor & { todoId: string; key: string; receipt: string })[];
+  return rows.map(({ todoId, key, backend, threadId, receipt }) => {
+    const { projectKey, citations } = JSON.parse(receipt);
+    return { todoId, key, actor: { backend, threadId }, projectKey, citations: citationsOf(citations) };
+  });
+}
+
 // Commit with the run, so a stale checkpoint cannot replace another scan.
 export function saveDreamingScan(state: StateDb, id: string,
   result: NonNullable<ReturnType<typeof completedDreamingScan>>) {
@@ -81,7 +109,13 @@ export function saveDreamingScan(state: StateDb, id: string,
   const cards = reviews.length ? state.raw.prepare(`SELECT todo_id AS todoId, todo_key AS key FROM thread_todos
     WHERE backend = ? AND thread_id = ? AND status = 'open' AND todo_key IN (SELECT value FROM json_each(?))`)
     .all(actor.backend, actor.threadId, JSON.stringify(reviews)) as Omit<Review, "actor">[] : [];
-  const open = [...openBuilders(state, result.keys), ...cards.map(card => ({ ...card, actor }))];
+  const open = new Map<string, StoredReview>();
+  for (const row of [...openBuilders(state, result.keys), ...cards.map(card => ({ ...card, actor }))]) {
+    open.set(reviewId(row), row);
+  }
+  if (!scope.targetProjectKey) {
+    for (const row of outstandingReviews(state, scope.projectKey ?? "")) open.set(reviewId(row), row);
+  }
   const prior = recent(state);
   const saved = new Map(prior.flatMap(scan => scan.open.map(row => [reviewId(row), row.citations] as const)));
   // Guidance and corrections drop out of ranking once offered. Preserve
@@ -89,15 +123,19 @@ export function saveDreamingScan(state: StateDb, id: string,
   const previous = prior.find(s => s.projectKey === scope.projectKey && s.targetProjectKey === scope.targetProjectKey);
   const outstanding = previous?.open.filter(row => /^(correction|reflection)-/.test(row.key));
   if (previous && outstanding?.length) {
-    const seen = new Set(open.map(reviewId));
-    for (const review of reconcileScans(state, [{ ...previous, open: outstanding }])[0]!.open) {
-      if (!seen.has(reviewId(review))) open.push(review);
+    const live = new Set(reconcileScans(state, [{ ...previous, open: outstanding }])[0]!.open.map(reviewId));
+    for (const row of outstanding) {
+      const identity = reviewId(row);
+      if (live.has(identity) && !open.has(identity)) open.set(identity, row);
     }
   }
-  const scan: StoredScan = { ...scope, actor, at, sampled: result.sampled || open.length > 40, open: open.slice(0, 40).map(row => {
-    const citations = saved.get(reviewId(row)) ?? result.citations.get(row.key);
-    return citations ? { ...row, citations } : row;
-  }) };
+  const scan: StoredScan = {
+    ...scope, actor, at, sampled: result.sampled || open.size > reviewLimit,
+    open: [...open.values()].slice(0, reviewLimit).map(row => {
+      const citations = row.citations ?? saved.get(reviewId(row)) ?? result.citations.get(row.key);
+      return citations ? { ...row, citations } : row;
+    }),
+  };
   const others = prior.filter(s => s.projectKey !== scope.projectKey || s.targetProjectKey !== scope.targetProjectKey);
   state.setMeta(recentKey, JSON.stringify([scan, ...others.slice(0, scopeLimit - 1)]));
 }

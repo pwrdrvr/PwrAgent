@@ -1,5 +1,6 @@
+import { repeatKey } from "@pwragent/owner-core/dreaming-corrections";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
+import { dreamingScopeFields, isDreamingBuilderKey, type DreamingActor } from "@pwragent/shared/automation-savings";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { DIRECTOR_TODO_OWNER_PREFIX } from "@pwragent/shared/contracts/thread-todos";
@@ -154,14 +155,49 @@ export class ThreadTodoStore implements ThreadTodoStorage {
     });
   }
 
+  // Each generation points at the same root. Never let an older decision
+  // change out from under its successor, even after a second adoption.
+  hasDreamingSuccessor(todo: ThreadTodo) {
+    if (!todo.key || todo.resolvedAt === undefined) return false;
+    const row = this.stateDb.raw.prepare(`SELECT json_extract(dreaming_review_json, '$.root') AS root
+      FROM thread_todos WHERE todo_id = ?`).get(todo.id) as { root?: string };
+    const root = row.root ?? todo.key;
+    const key = repeatKey(root, todo.id, todo.resolvedAt);
+    // A matching user-supplied key alone cannot lock an adoption. Older
+    // deliveries without a receipt still have the generation pointer.
+    return !!this.stateDb.raw.prepare(`SELECT 1 FROM thread_todos
+      WHERE todo_key GLOB 'correction-*' AND todo_key = ? AND action_json IS NULL
+        AND (json_extract(dreaming_review_json, '$.root') = ?
+          OR todo_id = (SELECT json_extract(value, '$.id') FROM meta WHERE key = ?))
+      LIMIT 1`).get(key, root, "dreaming.repeat." + root);
+  }
+
+  private reviewReceipt(record: InsertThreadTodoRecord) {
+    const delivery = record.dreamingReview;
+    if (!delivery) return null;
+    const latest = JSON.parse(this.stateDb.getMeta("dreaming.latest") ?? "null") as {
+      id: string; actor: DreamingActor; scope?: unknown;
+    } | null;
+    const scope = dreamingScopeFields(latest?.scope);
+    if (!latest || latest.id !== delivery.runId || !scope || scope.targetProjectKey || record.action
+      || latest.actor.backend !== record.backend || latest.actor.threadId !== record.threadId) {
+      throw new Error("Dreaming review owner or scope changed.");
+    }
+    return JSON.stringify({
+      scope: scope.projectKey ?? "", projectKey: delivery.projectKey ?? scope.projectKey,
+      backend: record.backend, threadId: record.threadId, key: record.key,
+      root: delivery.root, citations: delivery.citations,
+    });
+  }
+
   insert(record: InsertThreadTodoRecord): ThreadTodo {
     this.stateDb.raw
       .prepare(
         `INSERT INTO thread_todos (
           todo_id, backend, thread_id, todo_key, kind, status, title, detail,
           action_json, cwd, result_json, error, created_at, updated_at, resolved_at,
-          source_project_json, target_project_json, items_json, dependency_id
-        ) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?)`,
+          source_project_json, target_project_json, items_json, dependency_id, dreaming_review_json
+        ) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.id,
@@ -179,6 +215,7 @@ export class ThreadTodoStore implements ThreadTodoStorage {
         projectJson(record.targetProject),
         itemsJson(record.items),
         record.dependencyId ?? null,
+        this.reviewReceipt(record),
       );
     return this.require(record.id);
   }

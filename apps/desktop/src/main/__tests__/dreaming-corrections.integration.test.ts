@@ -1,6 +1,8 @@
 import { readdirSync } from "node:fs";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
+import { repeatKey } from "@pwragent/owner-core/dreaming-corrections";
+import { correctionOffer } from "../thread-todos/dreaming-offer";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
 import type { WorkflowRun, WorkflowStep } from "@pwragent/owner-core/workflow-graph-engine";
 import { parseOpenAIDecisionAdHocDefinition } from "@pwragent/shared/openai-decisions";
@@ -347,6 +349,48 @@ it("reserves spend slots and reports partial correction coverage independent of 
   expect(replay).toHaveBeenCalledTimes(24);
 });
 
+it("rechecks adoption under the insert lock and rolls the generation back with a failed insert", () => {
+  const { dbPath, tempDir } = createTempStateDb("repeat-race-");
+  const db = StateDb.open(dbPath);
+  const peer = StateDb.open(dbPath);
+  try {
+    const actor = { backend: "codex" as const, threadId: "agent" };
+    const root = "correction-" + "a".repeat(64);
+    const store = new ThreadTodoStore(db);
+    const todos = new ThreadTodoService({ store });
+    const ledger = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), builtinWorkflows).savings();
+    const parent = todos.add({ ...actor, input: { title: "Adopt", key: root } }).todo;
+    const other = new ThreadTodoService({ store: new ThreadTodoStore(peer) });
+    const at = other.resolve({ id: parent.id, status: "done" }).resolvedAt!;
+    const key = repeatKey(root, parent.id, at);
+    const deliver = () => correctionOffer.run({
+      actor, key, claim: id => ledger.claimRepeat(key, root, parent.id, at, id),
+    }, () => todos.add({ ...actor, input: { title: "Review", key } }));
+    expect(ledger.repeatAvailable(key, root, parent.id, at)).toBeTruthy();
+    const insert = vi.spyOn(store, "insert").mockImplementationOnce(() => {
+      expect(db.getMeta("dreaming.repeat." + root)).toBeTruthy();
+      throw new Error("insert failed");
+    });
+    expect(deliver).toThrow("insert failed");
+    insert.mockRestore();
+    expect(db.getMeta("dreaming.repeat." + root)).toBeFalsy();
+    expect(ledger.repeatAvailable(key, root, parent.id, at)).toBeTruthy();
+    other.resolve({ id: parent.id, status: "open" });
+    expect(deliver).toThrow(/correction changed/);
+    expect(db.getMeta("dreaming.repeat." + root)).toBeFalsy();
+    expect(todos.list().map(row => row.id)).toEqual([parent.id]);
+
+    const adopted = other.resolve({ id: parent.id, status: "done" });
+    const copiedKey = repeatKey(root, parent.id, adopted.resolvedAt!);
+    other.add({ ...actor, threadId: "unrelated", input: { key: copiedKey, title: "Unverified" } });
+    expect(other.resolve({ id: parent.id, status: "open" }).status).toBe("open");
+  } finally {
+    peer.close();
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
 it("delivers one inert recurrence per adoption across schedule, restart, partial rescan and decline", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const { dbPath, tempDir } = createTempStateDb("repeat-");
@@ -358,6 +402,8 @@ it("delivers one inert recurrence per adoption across schedule, restart, partial
   let archived = false;
   let revokeOnRead = false;
   let registered = true;
+  let sourcePath = tempDir;
+  let failClassification = false;
   let repeatAt = adoption + 1;
   const deliveries: Record<string, unknown>[] = [];
   const start = () => {
@@ -380,7 +426,7 @@ it("delivers one inert recurrence per adoption across schedule, restart, partial
       resolveThreadFileAccessRoots: async () => [tempDir], resolveAgentCallerExecutionMode: async () => "full-access",
       getThreadAgentMetadata: async () => ({}),
       getCachedThreadSummary: ({ backend, threadId }: { backend: string; threadId: string }) => ({
-        source: backend, id: threadId, linkedDirectories: [{ path: tempDir }], ...(archived ? { archivedAt: now } : {}),
+        source: backend, id: threadId, linkedDirectories: [{ path: sourcePath }], ...(archived ? { archivedAt: now } : {}),
       }),
       readDreamingEntries: async ({ threadId }: { threadId: string }) => {
         if (revokeOnRead) registered = false;
@@ -389,11 +435,15 @@ it("delivers one inert recurrence per adoption across schedule, restart, partial
           { type: "message", id: "a" + at, role: "assistant", text: "private", createdAt: at },
           { type: "message", id: "u" + at, role: "user", text: "Prefer pnpm.", createdAt: at },
         ];
-        return [...pair(adoption - 500), ...(threadId === "a"
+        return [...pair(adoption - 500), ...(failClassification ? [
+          { type: "message", id: "more", role: "assistant", createdAt: now - 2 },
+          { type: "message", id: "extra", role: "user", text: "Always run lint before pushing.", createdAt: now - 1 },
+        ] : []), ...(threadId === "a"
           ? [...pair(adoption + 1), ...(repeatAt > adoption + 1 ? pair(repeatAt) : [])] : [])];
       },
       callScriptTool: async (_caller: unknown, name: string, args: Record<string, unknown>) => {
         if (name === "workflow_trigger") return service.handle(name, args, { ...actor, transport: "mcp" });
+        if (failClassification && name === "decisions_invoke") throw new Error("classifier unavailable");
         if (name !== "add_todo") throw new Error("Unexpected inference or action " + name);
         deliveries.push(args);
         expect(args.project).toBe(projectKey);
@@ -405,15 +455,15 @@ it("delivers one inert recurrence per adoption across schedule, restart, partial
     const script = new ScriptService(host, new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), builtinScripts, compileScript));
     const service: WorkflowService = new WorkflowService(host, async () => { throw new Error(); }, () => false,
       String, store, script, async () => registered ? [project] : []);
-    const run = async (scheduled = false) => {
+    const run = async (scheduled = false, profile = false) => {
       terminal = Promise.withResolvers<WorkflowRun>();
       if (scheduled) {
         const binding = await script.bind(actor, { executionMode: "script", scriptSlug: "dreaming", scriptInput: { projectKey } });
         const input = { backend: actor.backend, threadId: actor.threadId, ...binding };
         await script.automate(input as Parameters<ScriptService["automate"]>[0], new AbortController().signal);
-      } else await service.dreaming({ action: "run", actor, projectKey }, () => undefined);
+      } else await service.dreaming({ action: "run", actor, projectKey: profile ? undefined : projectKey }, () => undefined);
       const result = await terminal.promise;
-      if (result.status === "failed") throw new Error(JSON.stringify(result));
+      if (!failClassification && result.status === "failed") throw new Error(JSON.stringify(result));
       return result;
     };
     const status = (viewer?: "operator") => service.dreaming({ action: "status" }, () => undefined, viewer);
@@ -464,15 +514,37 @@ it("delivers one inert recurrence per adoption across schedule, restart, partial
     unavailable = false;
     expect(await owner.run()).toMatchObject({ status: "succeeded", micros: 0 });
     expect(deliveries).toHaveLength(1);
+    expect(() => owner.todos.resolve({ id: root.id, status: "open" })).toThrow(/newer review/);
+    owner.todos.dismissOpenForThread(actor);
+    actor.threadId = "profile";
+    expect(await owner.run(false, true)).toMatchObject({ exit: "improvements_ready" });
+    sourcePath = "/moved";
+    expect.soft((await owner.status("operator")).reviewSources).toMatchObject([{ sources: [], unavailable: 1 }]);
+    sourcePath = tempDir;
     owner.todos.dismissOpenForThread(actor);
     actor.threadId = "replacement";
-    expect(await owner.run(true)).toMatchObject({ exit: "improvements_ready", micros: 0 });
+    // A profile run commits the local repeat, then fails in classification.
+    failClassification = true;
+    expect(await owner.run(false, true)).toMatchObject({ status: "failed" });
+    failClassification = false;
     const [replacement] = owner.todos.list();
+    expect(replacement?.targetProject?.key).toBe(projectKey);
+    owner.close();
+    owner = start();
+    vi.useFakeTimers({ toFake: ["Date"], now: now + 25 * 3_600_000 });
+    expect(await owner.run(false, true)).toMatchObject({ exit: "no_waste" });
+    expect(receipt()?.projectKey).toBeUndefined();
     expect(replacement!.id).not.toBe(repeat!.id);
     expect(receipt()?.open).toMatchObject([{ key: repeat!.key, todoId: replacement!.id, actor: { threadId: "replacement" } }]);
     expect((await owner.status("operator")).reviewSources).toMatchObject([{
       todoId: replacement!.id, actor: { threadId: "replacement" }, sources: [{ threadId: "a" }],
     }]);
+    expect(await owner.run(false, true)).toMatchObject({ exit: "no_waste" });
+    sourcePath = "/moved";
+    expect((await owner.status("operator")).reviewSources).toMatchObject([{
+      todoId: replacement!.id, sources: [], unavailable: 1,
+    }]);
+    sourcePath = tempDir;
     owner.records.setStatus({ id: replacement!.id, now: adoption + 100, status: "done" });
     expect((await owner.status("operator")).reviewSources ?? []).toEqual([]);
     expect(await owner.run()).toMatchObject({ exit: "no_waste" });
@@ -488,6 +560,7 @@ it("delivers one inert recurrence per adoption across schedule, restart, partial
     for (const item of full) owner.records.setStatus({ id: item.id, now, status: "done" });
     expect(await owner.run(true)).toMatchObject({ exit: "improvements_ready", micros: 0 });
     const [next] = owner.todos.list();
+    expect(() => owner.todos.resolve({ id: replacement!.id, status: "open" })).toThrow(/newer review/);
     expect(next!.key).not.toBe(repeat!.key);
     expect(next!.detail).toContain("Before 1 correction / 1 thread read · After 1 correction / 1 thread read");
     expect(receipt()?.open).toHaveLength(1);
@@ -495,9 +568,10 @@ it("delivers one inert recurrence per adoption across schedule, restart, partial
     repeatAt += 600;
     expect(await owner.run()).toMatchObject({ exit: "no_waste" });
     expect(receipt()?.open).toEqual([]);
-    expect(deliveries).toHaveLength(3);
+    expect(deliveries).toHaveLength(4);
   } finally {
     owner.close();
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     removeTempStateDbDir(tempDir);

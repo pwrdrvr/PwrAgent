@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { DreamingReviewDelivery } from "@pwragent/owner-core/thread-todo-storage";
 import type { DreamingActor } from "@pwragent/shared/automation-savings";
 
 // The workflow still passes through the normal add_todo permission check
@@ -10,10 +11,11 @@ export const dreamingOffer = new AsyncLocalStorage<{
   evidence: unknown;
 }>();
 
-// Only the workflow can attach a generation check to an inert review.
-// Execute it inside the same transaction that inserts the native card.
+// Only the workflow can attach source evidence to an inert review. A
+// repeat also claims its generation inside the native insert transaction.
 export const correctionOffer = new AsyncLocalStorage<{
   actor: DreamingActor;
   key: string;
-  claim: (id: string) => void;
+  delivery?: DreamingReviewDelivery;
+  claim?: (id: string) => void;
 }>();

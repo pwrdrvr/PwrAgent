@@ -424,6 +424,49 @@ it("keeps one completed scan per exact scope, retains the offering Agent and nev
   }
 });
 
+it("keeps overflow partial across empty scans and restores exact coverage as reviews close", () => {
+  const { dbPath, tempDir } = createTempStateDb("scan-overflow-");
+  const db = StateDb.open(dbPath);
+  try {
+    const store = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), builtinWorkflows);
+    const todos = new ThreadTodoStore(db);
+    const scan = (threadId: string, count: number) => {
+      const actor = { backend: "codex" as const, threadId, turnId: threadId };
+      const run: WorkflowRun = {
+        id: threadId, actor, count: 1, micros: 0, revision: 0, status: "running",
+        frames: [{ slug: "dreaming", version: 2, input: store.write({ scope: {} }), outputs: {},
+          trail: [], cycles: {}, count: 1, micros: 0, node: "scan" }],
+      };
+      store.save(run);
+      const cards = Array.from({ length: count }, (_, i) => {
+        const id = threadId + "-" + i;
+        const key = "correction-" + (threadId + i).padStart(64, "0");
+        const record = { ...actor, id, key, title: "Review", kind: "reminder" as const, now: 1,
+          dreamingReview: { runId: run.id } };
+        todos.insert(record);
+        return { key };
+      });
+      run.frames[0]!.outputs.scan = store.write({ openKeys: [], cards, sampled: false });
+      run.status = "succeeded";
+      run.exit = "improvements_ready";
+      store.save(run);
+      return store.savings().dreamingStatus().scans![0]!;
+    };
+    for (const agent of ["a", "b", "c", "d", "e"]) scan(agent, 8);
+    expect(scan("f", 1).sampled).toBe(true);
+    const carried = scan("next", 0);
+    expect(carried.open).toHaveLength(40);
+    expect(carried.sampled).toBe(true);
+    todos.setStatus({ id: "f-0", now: 2, status: "dismissed" });
+    const complete = scan("last", 0);
+    expect(complete.sampled).toBe(false);
+    expect(complete.open).toHaveLength(40);
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
 it("rolls back an incomplete offer and fences a lost acknowledgement across independent SQLite owners", async () => {
   const { dbPath, tempDir } = createTempStateDb("builder-claims-");
   const first = StateDb.open(dbPath);
