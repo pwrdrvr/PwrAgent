@@ -33,7 +33,7 @@ async function service(rate = 4_000_000) {
   const dropped: Buffer[] = [];
   let ended: string | undefined;
   let silent = false;
-  const capacity = Math.max(rate * 2, 131072);
+  const capacity = Math.max(rate * 2, 2 * 131072);
   let bucket = { tokens: capacity, at: performance.now() };
   const tell = (socket: WebSocket | undefined, message: object) => socket?.send(JSON.stringify(message));
   function end(reason: string) {

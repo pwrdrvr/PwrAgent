@@ -16,7 +16,9 @@ const sessionProtocol = "pwrconnect.session.v1";
 const ticketPrefix = "pwrconnect-ticket.";
 const recordLimit = 65559;
 // Both directions share the service's rate, and going over it ends the session.
-// Each side stays below half of the rate and below half of the burst.
+// Each side stays below half of the rate and below half of the burst. The burst
+// is two seconds' worth and never less than two frames, so the one record that
+// a side may always send fits at any rate.
 const rateShare = 0.45;
 const burstSeconds = 0.75;
 const keepaliveMs = 30000;
