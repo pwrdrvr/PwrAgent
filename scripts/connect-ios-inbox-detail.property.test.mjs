@@ -181,6 +181,7 @@ it.each(["offline", "connecting"])("reads again when its computer comes back on 
   phone.stop.abort();
   phone.page.abort();
 });
+it("says again that its request ended once access that was withdrawn is back", () => replay([close, away, answer(3), link("denied")]));
 it("writes nothing over the next screen from an item that was left", () => replay([announce, away, answer(3), link("denied")]));
 
 it.each([2, 6])("draws 50 rows for each update, whatever %i computers sent", async count => {
