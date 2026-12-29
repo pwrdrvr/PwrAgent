@@ -47,12 +47,31 @@ and binding. The salt changes with the binding. No raw hop ID is added. The mark
 desktop directory path and is absent from portable projections, legacy output,
 storage and telemetry.
 
-A second modern hop drops the mark because the next view might hide the
-participant. A single opaque hop in a triangle is covered. Arbitrary longer
-cycles through opaque relays, multiple opaque relays and asymmetric permissions
-are outside the convergence guarantee. A future fail-closed design could
-require negotiated path support for cyclic transit and retain older peers on
-acyclic branches. No such policy is enabled here.
+A later hop never forwards the received mark. It can generate a fresh mark
+after recognizing the source against a live route. This mark also requires
+the existing ranked binding for that source, including its random nonce.
+On the outward arm the sender supplies the binding. On the return arm it
+uses the announcement from the next relay. Knowing only a candidate ID
+no longer suffices. A route replacement makes the new binding a mismatch.
+An ordinary client gets only the unmarked revision.
+
+Each new marked binding tests at most four candidates from each of two
+advertising neighbors and eight entries from the local binding cache. On
+a miss the latter batch rotates to the back of the cache. Route selection
+and subscriber order are independent of the cache. Without a match, the
+hop sends the ordinary rank. No per-destination search runs on unmarked
+routes or on an unchanged binding.
+
+Withdrawal and reachability are separate. On AB, BC, CD, DA with B treating
+revisions as opaque, B can keep A as its route to D while D selects C for
+B. The receiver correctly refuses an origin on the unexpected arm. One
+reproduction used weights 4, 8, 1 and 2 in alphabetical order. The all-modern
+six-node ring with artificial character-code weights also has an exact
+tie between A + F and C + D. Neither result relaxes the origin check.
+Arbitrary cycles with opaque relays, incomplete binding visibility or
+asymmetric permissions have no convergence guarantee. A future negotiated
+transit policy could restrict older peers to acyclic branches. No such
+restriction is enabled here.
 
 ## Evidence
 
@@ -76,3 +95,14 @@ republish with zero additional packets.
 The counters bound these schedules. They do not bound arbitrary churn or
 wall-clock convergence. Initial full directories still fan out to each eligible
 neighbor. A withdrawal need only update the affected rows.
+
+With an opaque B, AB, BC, CD, DA and leaf BX, the first-hop-only mark
+was still circulating after 24 rounds (74 packets, 99 row edits). With
+the new binding check this trace completed in 30 packets and 55 edits,
+including setup. When D had 4, 8, 16, 32 or 64 additional direct peers
+before the ring connected, the withdrawal alone cost 9, 13, 21, 37 or
+69 row edits and the same number of packets. All five traces reached the
+idle check after three delivery rounds. A six-relay ring with the same
+extra peers took five rounds and 13, 17, 25, 41 or 73 row edits. These
+counts concern withdrawal only. They do not assert that an opaque relay
+can use every live path.

@@ -13,16 +13,69 @@ export interface RouteRank {
   reflection?: { salt: string; digest: string };
 }
 
-function fingerprint(salt: string, destination: string, source: string) {
-  return createHash("sha256").update(JSON.stringify([salt, destination, source])).digest("hex").slice(0, 24);
+function fingerprint(salt: string, destination: string, source: string, binding?: string) {
+  const input = binding ? [salt, destination, source, binding] : [salt, destination, source];
+  return createHash("sha256").update(JSON.stringify(input)).digest("hex").slice(0, 24);
 }
 
-export function reflects(rank: RouteRank, destination: string, recipient: string) {
+export function reflects(rank: RouteRank, destination: string, recipient: string, binding?: string) {
   const tag = rank.reflection;
-  return tag && fingerprint(tag.salt, destination, recipient) === tag.digest;
+  if (!tag || rank.links > 2 && !binding?.startsWith("m1.")) return false;
+  return fingerprint(tag.salt, destination, recipient, rank.links === 2 ? undefined : binding) === tag.digest;
 }
 
-export function nativeRouteRevision(weight: bigint, upstream: RouteRank | undefined, destination: string, via?: string) {
+export interface ReflectionWitness {
+  source: string;
+  binding: string;
+}
+
+// Search only when a changed native binding carries a mark. Split horizon
+// often omits a large local star on one arm, so try the first few rows of
+// both arms before the rotating batch. Never rotate a route selection map.
+export function findReflectionWitness<T>(
+  via: string,
+  directories: ReadonlyMap<string, { keys(): Iterable<string> }>,
+  bindings: Map<string, T>,
+  match: (source: string, route: T) => ReflectionWitness | undefined,
+) {
+  const probe = (peer: string) => {
+    let checked = 0;
+    for (const source of directories.get(peer)?.keys() ?? []) {
+      if (++checked > 4) break;
+      const route = bindings.get(source);
+      if (!route) continue;
+      const found = match(source, route);
+      if (found) return found;
+    }
+  };
+  const upstream = probe(via);
+  if (upstream) return upstream;
+  for (const peer of directories.keys()) {
+    if (peer === via) continue;
+    const alternate = probe(peer);
+    if (alternate) return alternate;
+    break;
+  }
+  // No per-peer scan on each update. Retrying a circulating binding
+  // advances the search even when the source was outside both prefixes.
+  const missed: string[] = [];
+  for (const [source, route] of bindings) {
+    const found = match(source, route);
+    if (found) return found;
+    missed.push(source);
+    if (missed.length === 8) break;
+  }
+  if (bindings.size > missed.length) {
+    for (const source of missed) {
+      const route = bindings.get(source)!;
+      bindings.delete(source);
+      bindings.set(source, route);
+    }
+  }
+}
+
+export function nativeRouteRevision(weight: bigint, upstream: RouteRank | undefined, destination: string, via?: string,
+  witness?: ReflectionWitness) {
   const nonce = randomBytes(16);
   // Count at least the last link behind an opaque relay. No claim about
   // its other hops. Never copy a received fingerprint into another view.
@@ -31,20 +84,25 @@ export function nativeRouteRevision(weight: bigint, upstream: RouteRank | undefi
   const salt = nonce.toString("hex");
   // 63 ASCII bytes at most. Do not truncate the independent binding nonce.
   const revision = `m1.${links}.${sum.toString(16)}.${salt}`;
-  if (!via || upstream) return { revision };
-  // The first modern relay sees the opaque source directly. Only peers
-  // already entitled to see that source may get the alternate encoding.
-  const bytes = Buffer.from(salt + weight.toString(16).padStart(24, "0") + fingerprint(salt, destination, via), "hex");
-  return { revision, transit: "m2.2." + bytes.toString("base64url") };
+  if (!via || links > 7 || upstream && (!upstream.reflection || !witness)) return { revision };
+  // Only the first modern relay has a directly visible source. Farther
+  // along the route a candidate ID alone must not reveal a match.
+  const digest = fingerprint(salt, destination, witness?.source ?? via, witness?.binding);
+  const bytes = Buffer.from(salt + sum.toString(16).padStart(links === 2 ? 24 : 26, "0") + digest, "hex");
+  return { revision, transit: `m2.${links}.` + bytes.toString("base64url") };
 }
 
 export function routeRank(revision: string): RouteRank | undefined {
-  if (/^m2\.2\.[A-Za-z0-9_-]{54}$/.test(revision)) {
+  if (/^m2\.(?:2\.[A-Za-z0-9_-]{54}|[3-7]\.[A-Za-z0-9_-]{55})$/.test(revision)) {
     const bytes = Buffer.from(revision.slice(5), "base64url");
     if (bytes.toString("base64url") !== revision.slice(5)) return;
+    const links = Number(revision[3]);
+    const end = bytes.length - 12;
+    const weight = BigInt("0x" + bytes.toString("hex", 16, end));
+    if (weight > BigInt(links - 1) * ((1n << 96n) - 1n)) return;
     return {
-      links: 2, weight: BigInt("0x" + bytes.toString("hex", 16, 28)),
-      reflection: { salt: bytes.toString("hex", 0, 16), digest: bytes.toString("hex", 28) },
+      links, weight,
+      reflection: { salt: bytes.toString("hex", 0, 16), digest: bytes.toString("hex", end) },
     };
   }
   const match = /^m1\.([1-7])\.(0|[1-9a-f][0-9a-f]{0,24})\.[0-9a-f]{32}$/.exec(revision);

@@ -1,7 +1,7 @@
 import { OWNER_INTEREST_VERSIONS, type OwnerEvent } from "@pwragent/shared/contracts/pwf3-registry";
 import { isDeepStrictEqual } from "node:util";
 import { OwnerDirectory, type DirectoryRow, type DirectorySink } from "@pwragent/owner-core/owner-directory";
-import { nativeRouteRevision, preferRoute, reflects, relayWeight, routeRank, type RouteRank } from "./pwf3-route-rank";
+import { findReflectionWitness, nativeRouteRevision, preferRoute, reflects, relayWeight, routeRank, type RouteRank } from "./pwf3-route-rank";
 import { directorySummary } from "./pwf3-directory";
 import { LegacyDirectoryReceivers, type LegacyPeer, directoryDelta, directoryPage as FEDERATION_PEER_DIRECTORY_PAGE_METHOD } from "./legacy-directory";
 import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
@@ -9901,9 +9901,31 @@ export class DesktopFederationRuntime {
     // to older readers or to checkout consumers of the raw gateway rows.
     const advertised = via && this.remotePeerDirectoriesBySource.get(via)?.get(peer.id);
     const rank = advertised && this.routeRanks.get(advertised);
-    if (rank && (rank.links === 7 || reflects(rank, peer.id, recipient))) return false;
+    if (rank && via && (rank.links === 7 || this.reflectsTo(rank, peer.id, via, recipient))) return false;
     return via !== recipient && this.remotePeerSources.get(peer.id) !== recipient
       && (via !== undefined || !this.remotePeerDirectoriesBySource.get(recipient)?.has(peer.id));
+  }
+
+  private reflectsTo(rank: RouteRank, destination: string, via: string, candidate: string) {
+    if (!rank.reflection) return false;
+    if (rank.links === 2) return reflects(rank, destination, candidate);
+    const announced = this.remotePeerDirectoriesBySource.get(via)?.get(candidate);
+    return reflects(rank, destination, candidate, this.routeRevisions.get(candidate)?.revision)
+      || !!announced && reflects(rank, destination, candidate, this.advertisedRevision.get(announced));
+  }
+
+  // Rebind a recognized mark to an existing route revision for the opaque
+  // peer. On the outward arm we announce that binding, on the return arm
+  // the next relay supplied it. A third party cannot test an ID alone.
+  private reflectionWitness(rank: RouteRank | undefined, destination: string, via: string) {
+    if (!rank?.reflection || rank.links >= 7) return;
+    return findReflectionWitness(via, this.remotePeerDirectoriesBySource, this.routeRevisions, (source, route) => {
+      if (source === destination || route.link.wireVersion !== 3
+        || this.router?.getConnection(route.link.peerId) !== route.link
+        || !this.reflectsTo(rank, destination, via, source)) return;
+      const binding = route.link.peerId === via ? route.revision : route.upstream;
+      if (binding?.startsWith("m1.") && routeRank(binding)) return { source, binding };
+    });
   }
 
   private canOriginateNotification(method: string): boolean {
@@ -9959,9 +9981,10 @@ export class DesktopFederationRuntime {
         if (prior?.link === link && prior.upstream === upstream) {
           routeRevision = prior.revision;
         } else {
+          const rank = advertised ? this.routeRanks.get(advertised) : undefined;
           const binding = link.wireVersion === 3
-            ? nativeRouteRevision(this.relayWeight, advertised ? this.routeRanks.get(advertised) : undefined,
-              peer.id, advertised ? via : undefined)
+            ? nativeRouteRevision(this.relayWeight, rank, peer.id, advertised ? via : undefined,
+              this.reflectionWitness(rank, peer.id, link.peerId))
             : { revision: randomUUID() };
           this.routeRevisions.set(peer.id, { link, upstream, ...binding });
           routeRevision = binding.revision;

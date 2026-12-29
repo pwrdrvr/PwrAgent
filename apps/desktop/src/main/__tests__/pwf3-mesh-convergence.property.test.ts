@@ -14,7 +14,7 @@ import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import type { FederationGatewayConnection } from "../federation/federation-transport";
 import { nativeEntry } from "../federation/pwf3-directory";
 import { nativeApplication } from "../federation/pwf3-native-application";
-import { reflects, routeRank } from "../federation/pwf3-route-rank";
+import { findReflectionWitness, nativeRouteRevision, reflects, routeRank } from "../federation/pwf3-route-rank";
 
 vi.mock("../settings/desktop-settings-singleton", () => ({
   getDesktopSettingsService: () => ({
@@ -500,6 +500,76 @@ it("carries both directions on two duals without a gateway", () => {
   net.settle();
   expect(net.at("X").next("Y")).toBe("A");
   expect(net.at("Y").next("X")).toBe("B");
+});
+
+it("drains both arms of a four-relay ring when an opaque peer loses its leaf", () => {
+  const star = "abcdefghijklmnop";
+  const net = mesh("ABCDX" + star, "B");
+  for (const id of star) net.connect("D" + id);
+  net.settle();
+  for (const edge of ["AB", "BC", "CD", "DA"]) net.connect(edge);
+  const close = net.connect("BX");
+  const before = net.settle();
+  close();
+  const { round, rows } = net.settle();
+  expect(round).toBeLessThanOrEqual(8);
+  expect(rows - before.rows).toBeLessThanOrEqual(star.length + 8);
+  for (const id of "ABCD") expect(net.at(id).next("X"), id).toBeUndefined();
+});
+
+it("requires a current route binding to recognize a mark beyond the first relay", () => {
+  const net = mesh("ABCDXY", "B");
+  for (const edge of ["BA", "AC", "CD"]) net.connect(edge);
+  net.connect("CY", "Y");
+  net.settle();
+  net.connect("BX");
+  net.settle();
+  const rank = routeRank(net.delivered("CD", "X")!)!;
+  const prior = net.delivered("CD", "B")!;
+  expect(rank.links).toBe(3);
+  expect(reflects(rank, "X", "B")).toBe(false);
+  expect(reflects(rank, "X", "B", prior)).toBe(true);
+  expect(reflects(rank, "X", "B", net.delivered("AC", "B"))).toBe(false);
+  expect(reflects(rank, "X", "A", prior)).toBe(false);
+  expect(routeRank(net.delivered("CY", "X")!)?.reflection).toBeUndefined();
+  net.connect("BA");
+  net.settle();
+  const fresh = net.delivered("CD", "B")!;
+  expect(fresh).not.toBe(prior);
+  expect(reflects(rank, "X", "B", fresh)).toBe(false);
+});
+
+it("bounds reflection candidates per binding and eventually probes beyond both directory prefixes", () => {
+  const bindings = new Map(Array.from({ length: 128 }, (_, i) => [String(i), { i }] as const));
+  const before = new Map(bindings);
+  const directories = new Map([["A", before], ["C", before]]);
+  const hits = new Set<number>();
+  for (let attempt = 0; attempt < 16; attempt++) {
+    let visits = 0;
+    findReflectionWitness("A", directories, bindings, (_, route) => {
+      visits++;
+      hits.add(route.i);
+      return undefined;
+    });
+    expect(visits).toBeLessThanOrEqual(16);
+  }
+  expect(hits.size).toBe(bindings.size);
+  for (const [id, route] of before) expect(bindings.get(id)).toBe(route);
+});
+
+it("fits the largest marked sum without wrapping or recognizing impossible ranks", () => {
+  const max = (1n << 96n) - 1n;
+  const { revision: binding } = nativeRouteRevision(max, undefined, "B");
+  let route = nativeRouteRevision(max, undefined, "X", "B");
+  for (let links = 2; links <= 7; links++) {
+    const rank = routeRank(route.transit!)!;
+    expect(rank.weight).toBe(BigInt(links - 1) * max);
+    expect(route.transit!.length).toBeLessThanOrEqual(64);
+    expect(routeRank(route.transit! + "=")).toBeUndefined();
+    route = nativeRouteRevision(max, rank, "X", "A", { source: "B", binding });
+  }
+  expect(route.transit).toBeUndefined();
+  expect(routeRank("m2.3." + Buffer.alloc(41, 255).toString("base64url"))).toBeUndefined();
 });
 
 it("ignores relayed ranks from contained sources and after local revocation", async () => {
