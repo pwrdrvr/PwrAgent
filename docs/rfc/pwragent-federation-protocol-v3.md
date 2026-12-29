@@ -554,7 +554,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x7ded` | `{1:2,2:21,3:1,4:1,5:3,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:18}` | 8191 |
+| Current desktop | `0x7ded` | `{1:2,2:21,3:1,4:1,5:3,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:20}` | 8191 |
 | Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:3,10:1,13:19}` | 639 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x7dec`). Set bit 9 only while a native QUIC link is available (`0x7fed` with compression).
@@ -1595,7 +1595,7 @@ With CONNECT 17 and bit 14 on the required legs, use `command.dispatch` with tag
 * *Refusals.* A receipt in any other state, one that answers a dispatch, and one that answers a lookup without field 6 must not carry field 14.
 * *Versions.* Links between computers offer v18. A caller never sends field 6 on a lower version, on any leg, and the phone then shows only that the start is running.
 
-**Dreaming and Factory (CONNECT ≥19, verified phone ingress).** The phone requests `collection.read` for THREAD_TODOS with scope `{kind:"feed",feedId:"connect-factory"}` and mask 3. Both legs must negotiate v19. This is a separate projection from the ordinary `connect` feed. An earlier phone never requests it and an earlier computer keeps its existing to-dos.
+**Dreaming and Factory (CONNECT ≥19, verified phone ingress).** The phone requests `collection.read` for THREAD_TODOS with scope `{kind:"feed",feedId:"connect-factory"}` and mask 3. The phone requires NAVIGATION ≥5 and THREAD_TODOS ≥1. Both legs must negotiate CONNECT ≥19. This is a separate projection from the ordinary `connect` feed. An earlier phone never requests it and an earlier computer keeps its existing to-dos.
 
 The owner joins open Dreaming cards, Factory notices and the 100 most recent workflow runs to its own visible threads. The page holds up to 100 rows within a 180 KiB row budget. Metadata field 1 counts matching rows before truncation. A row carries kind, title, optional opaque project key and label, update time, optional evidence or hold summary, optional to-do ID, state, up to eight step summaries and optional hold expiry. A repair names its target project. Sampled evidence can cover the owner's profile. The projection contains no action prompt, transcript or raw log. Review uses the full Inbox item. The existing command, grant, reviewed prompt, access, revision and durable receipt checks still apply. No Factory mutation or Dreaming run is available here.
 

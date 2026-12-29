@@ -2585,7 +2585,7 @@ function buildRegistry() {
         if (selected.kind === "feed" && selected.feedId === "connect-factory") {
           return {
             requiredGrantScopes: 3n, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
-            additionalProfiles: [[ProfileId.CONNECT, Connect.factoryFeed]] as const,
+            additionalProfiles: [[ProfileId.NAVIGATION, PWF3_CONNECT_NAVIGATION_VERSION], [ProfileId.CONNECT, Connect.factoryFeed]] as const,
             responseSchema: collectionResponse(connectFactoryRow, connectFactoryMetadata),
           };
         }

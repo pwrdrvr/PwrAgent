@@ -2,14 +2,13 @@ import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { threadTodoActionProject, threadTodoBlockingItems, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { factoryLocalHold, type FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
-import { sanitizeUserVisibleErrorText } from "@pwragent/shared/connect-display-labels";
 import { boundedText, inventoryThreads, threadProject } from "./connect-inventory";
 import type { ConnectFactoryRow } from "@pwragent/shared/contracts/pwf3-registry";
 
 // Only published cards and progress on threads this phone can already inspect.
 // No preview scan, transcript read, log bodies, paths, prompts or launch parameters.
 export function factoryFeed(index: NavigationQueryIndex, cards: readonly ThreadTodo[], runs: readonly FactoryWorkflowRun[],
-  running: (id: string) => boolean, opaqueKey: (key: string) => string, now: number) {
+  running: (id: string) => boolean, opaqueKey: (key: string) => string, now: number, viewerOnly = false) {
   const threads = inventoryThreads(index);
   const rows: ConnectFactoryRow[] = [];
   function place(project: ReturnType<typeof threadProject>) {
@@ -26,12 +25,17 @@ export function factoryFeed(index: NavigationQueryIndex, cards: readonly ThreadT
     const named = threadTodoActionProject(card);
     const project = named || kind === "notice" ? threadProject(thread, index, named) : undefined;
     const other = card.action?.type === "start_thread" && (card.action.directorDestination || card.dispatchDefaults?.startThroughViewer);
-    const blocked = repair && (!named || other);
+    const blocked = repair && (!named || other || viewerOnly);
+    // A legacy draft appends executable arguments after the sampled totals.
+    // Match the evidence itself, never an arbitrary prefix of its prompt.
+    const summary = kind === "draft"
+      ? card.detail?.match(/^[\w.-]+ · \d+ sampled runs in 7 days · \d+\.\d{2} USD · \d+ tokens\./u)?.[0]
+      : card.detail;
     const state = blocked ? "desktop" : running(card.id) ? "running" : card.error ? "failed"
       : threadTodoBlockingItems(card).length ? "held" : "open";
     rows.push({
       kind, title: boundedText(card.title, 200), ...place(project), updatedAt: card.updatedAt,
-      detail: card.detail ? boundedText(card.detail, 1000) : undefined, todoId: blocked ? undefined : card.id, state,
+      detail: summary ? boundedText(summary, 1000) : undefined, todoId: blocked ? undefined : card.id, state,
       steps: card.items?.slice(0, 8).map(step =>
         boundedText((step.checked ? "Done · " : step.prerequisite ? "Required · " : "Next · ") + step.text, 120)),
       until: undefined,
@@ -43,11 +47,16 @@ export function factoryFeed(index: NavigationQueryIndex, cards: readonly ThreadT
     const hold = factoryLocalHold(run, now);
     const log = run.log ?? [];
     const state = hold ? "held" : run.running ? "running" : run.failed ? "failed" : "recent";
-    const reason = hold ? [hold.stepLabel, hold.reason].filter(Boolean).join(" · ") : run.failed?.reason;
+    // A hold note or exception may include command output. Only expose
+    // the state category and the configured step label.
+    const pause = !hold?.stepId ? "Autopilot paused"
+      : /budget|daily limit|spending limit/iu.test(hold.reason ?? "") ? "Waiting for budget" : "Step paused";
+    const reason = hold ? [hold.stepLabel, pause].filter(Boolean).join(" · ")
+      : state === "failed" ? "Step failed. Check the workflow on this computer for details." : undefined;
     rows.push({
       kind: "workflow", title: boundedText(thread.title || "Factory workflow", 200),
       ...place(threadProject(thread, index)), updatedAt: run.updatedAt,
-      detail: reason ? boundedText(sanitizeUserVisibleErrorText(reason), 300) : undefined,
+      detail: reason ? boundedText(reason, 300) : undefined,
       todoId: undefined, state, until: hold?.until,
       steps: log.slice(-8).map(step => boundedText(step.stepLabel, 92) + " · " + step.event.replace("_", " ")),
     });

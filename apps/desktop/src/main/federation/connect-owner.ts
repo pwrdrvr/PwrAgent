@@ -22,6 +22,8 @@ import { stageTurnInputAttachment } from "../app-server/turn-input-attachment-fi
 import { localOperatorQuestionOperations, readLocalOperatorQueue } from "../operator-requests/operator-request-runtime";
 import type { ForgeObservation } from "../pr-status/forge-read-service";
 import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
+import { getOptionalOwnerHostServices } from "../owner-host";
+import { localMemberRole } from "../member-containment";
 import { createFactoryWorkflowRunStorage } from "../storage/factory-admission-storage";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
@@ -270,6 +272,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       queued: thread => registry.queuedTexts(thread),
       dismiss: request => localOperatorQuestionOperations.dismiss(request),
     },
+    startsThroughViewer: () => !!getOptionalOwnerHostServices()?.runtimePolicy && localMemberRole() === "contained",
     factoryRuns: () => createFactoryWorkflowRunStorage().list(100),
     todos: {
       list: async thread => {
