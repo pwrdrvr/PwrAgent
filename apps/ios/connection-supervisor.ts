@@ -8,7 +8,62 @@ type Route = {
   /** Give up the connection, and dial again only when told to. */
   drop?: () => void;
   load?: () => Promise<void>;
+  wakeRead?: (manual?: boolean) => boolean;
 };
+
+/** One delayed read. A new network can shorten our wait, never the owner's. */
+export class ReadRetry {
+  private timer?: ReturnType<typeof setTimeout>;
+  private failures = 0;
+  private due = 0;
+  private earliest = 0;
+  private read?: () => void;
+
+  get pending() { return this.read !== undefined; }
+  get waitingForOwner() { return this.pending && performance.now() < this.earliest; }
+
+  clear() {
+    clearTimeout(this.timer);
+    this.read = undefined;
+  }
+
+  reset() {
+    this.clear();
+    this.failures = 0;
+  }
+
+  private arm(delay: number) {
+    clearTimeout(this.timer);
+    this.due = performance.now() + delay;
+    this.timer = setTimeout(() => {
+      const read = this.read;
+      this.read = undefined;
+      read?.();
+    }, Math.min(0x7fffffff, delay));
+  }
+
+  schedule(read: () => void, hint = 0, initial = 2000) {
+    // An expired continuation can also request a head retry. Coalescing
+    // the work must preserve the owner's wait on the first request.
+    const now = performance.now();
+    this.earliest = Math.max(this.pending ? this.earliest : 0, now + hint);
+    this.read = read;
+    this.arm(Math.max(this.earliest - now, Math.min(30000, initial * 2 ** Math.min(5, this.failures++))));
+  }
+
+  wake = (manual = false) => {
+    if (!this.read) return false;
+    this.failures = 0;
+    const now = performance.now();
+    const delay = Math.max(this.earliest - now, manual ? 0 : 1000);
+    if (manual && !delay) {
+      const read = this.read;
+      this.clear();
+      read();
+    } else if (now + delay < this.due) this.arm(delay);
+    return true;
+  };
+}
 
 /** How long a hidden app keeps its connections. Its content stays either way. */
 export const hiddenGrace = 5000;
@@ -45,6 +100,7 @@ export class DashboardRecheck {
     for (const observer of this.observers) observer(true);
     for (const route of this.waiting) {
       if (route.reconnect) route.reconnect();
+      else if (route.wakeRead?.(true)) continue;
       // A failed private page can leave an issue while still catching up.
       // Otherwise a connecting route already has a read under way.
       else if (route.state === "Live" || route.issue) void route.load?.();
@@ -127,7 +183,10 @@ export class DashboardSupervisor {
     this.trailingProbe = undefined;
     this.lastWake = now;
     this.probeLive(now);
-    for (const route of this.routes) if (route.state === "Offline") route.reconnect?.();
+    for (const route of this.routes) {
+      if (route.state === "Offline") route.reconnect?.();
+      else route.wakeRead?.();
+    }
     this.drain();
   };
 
