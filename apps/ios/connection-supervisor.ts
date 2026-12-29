@@ -43,9 +43,12 @@ export class ReadRetry {
   }
 
   schedule(read: () => void, hint = 0, initial = 2000) {
+    // An expired continuation can also request a head retry. Coalescing
+    // the work must preserve the owner's wait on the first request.
+    const now = performance.now();
+    this.earliest = Math.max(this.pending ? this.earliest : 0, now + hint);
     this.read = read;
-    this.earliest = performance.now() + hint;
-    this.arm(Math.max(hint, Math.min(30000, initial * 2 ** Math.min(5, this.failures++))));
+    this.arm(Math.max(this.earliest - now, Math.min(30000, initial * 2 ** Math.min(5, this.failures++))));
   }
 
   wake = (manual = false) => {

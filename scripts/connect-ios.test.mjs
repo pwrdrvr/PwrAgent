@@ -8237,16 +8237,35 @@ it("preserves a permanent head failure through a lost earlier page and its retry
   expect([heads, older]).toEqual([2, 2]);
 });
 
+it("keeps the head retry deadline when an earlier cursor expires", async () => {
+  const reads = [];
+  const app = await remotePhone({ advertised: [true], windowReader: async (_cache, _thread, before) => {
+    reads.push(before ?? "head");
+    if (before) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
+    if (reads.length === 2) throw new ReadError(WireErrorCode.ERR_RATE_LIMITED, undefined, true, 10000);
+    return compactPage("last", "Last answer", "older");
+  } });
+  app.thread("Task A").click();
+  await app.tick();
+  document.getElementById("refresh").click();
+  await app.tick();
+  [...app.detail.querySelectorAll("button")].find(node => node.textContent === "Earlier messages").click();
+  await app.tick(9999);
+  expect(reads).toEqual(["head", "head", "older"]);
+  await app.tick(1);
+  expect(reads).toEqual(["head", "head", "older", "head"]);
+});
+
 it.each(["head", "older"])("preserves both reads when the %s times out across another request", async first => {
   const reads = [];
-  let lost = false;
+  let lost = false, handle = 0;
   const app = await remotePhone({ advertised: [true], windowReader: async (_cache, _thread, before) => {
     reads.push(before ?? "head");
     if (reads.length === 2) {
       lost = true;
       throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
     }
-    return before ? compactPage("first", "Earlier answer") : compactPage("last", lost ? "Updated answer" : "Original answer", "older");
+    return before ? compactPage("first", "Earlier answer") : compactPage("last", lost ? "Updated answer" : "Original answer", "older-" + ++handle);
   } });
   app.thread("Task A").click();
   await app.tick();
@@ -8258,8 +8277,9 @@ it.each(["head", "older"])("preserves both reads when the %s times out across an
   if (first === "head") older();
   await app.tick(1500);
   if (first === "head") expect(app.detailStatus.textContent).not.toContain("Up to date");
-  expect(reads.filter(read => read === first)).toHaveLength(first === "head" ? 2 : 1);
+  expect(reads.filter(read => read.startsWith(first))).toHaveLength(first === "head" ? 2 : 1);
   await app.tick(5000);
+  expect(reads.filter(read => read !== "head")).toEqual(first === "older" ? ["older-1", "older-2"] : ["older-1"]);
   expect(app.detail.textContent).toContain("Earlier answer");
   expect(app.detail.textContent).toContain("Updated answer");
   expect(app.detailStatus.textContent).toContain("Up to date");

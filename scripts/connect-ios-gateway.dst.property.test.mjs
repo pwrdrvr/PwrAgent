@@ -28,7 +28,16 @@ class Gateway {
   row({ id, time, owner }) { return tuple(owner, new Map([[1, id], [4, id + "@" + time], [8, BigInt(time)], [17, "codex"]])); }
   coverage() { return tuple([tuple("studio", "included", 7), tuple("mini", this.shares ? "included" : "unavailable", 7)], undefined, "studio"); }
   revision() { return Uint8Array.of(this.seq >> 8, this.seq & 255); }
-  cursor(from) { return new TextEncoder().encode(this.seq + ":" + from); }
+  // One live 32-byte checkpoint per history. Encode the offset only so
+  // the request log can identify an expired handle without accepting it.
+  epoch = 0; serial = 0;
+  cursor(from) {
+    const token = new Uint8Array(32), fields = new DataView(token.buffer);
+    fields.setUint32(0, ++this.serial);
+    fields.setUint32(4, from);
+    this.checkpoint = token;
+    return token;
+  }
 
   /** Changes leave together, a moment after the first. A page asked for in that moment is already refused. */
   publish() {
@@ -36,8 +45,9 @@ class Gateway {
     if (!this.leaving) return;
     this.leaving = undefined;
     this.seq++;
+    this.checkpoint = undefined;
     const head = this.sorted().slice(0, size);
-    this.log.push(new Map([[2, BigInt(this.seq - 1)], [3, BigInt(this.seq)], [6, 1n], [4, [new Map([
+    this.log.push(new Map([[2, BigInt(this.seq - 1)], [3, BigInt(this.seq)], [6, BigInt(this.epoch)], [4, [new Map([
       [1, this.revision()], [2, head.map(({ id, owner }) => tuple(owner, "codex", id))], [3, head.map(row => this.row(row))], [4, this.coverage()],
       ...(this.sorted().length > size ? [[5, this.cursor(size)]] : [])])]]]));
     this.follower?.();
@@ -62,6 +72,9 @@ class Gateway {
         };
         setTimeout(() => {
           if (!active()) return;
+          if (Number(cursor.get(1)) !== this.epoch) {
+            return port.reset(new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED));
+          }
           this.follower = send;
           if (replayFirst) send();
           setTimeout(() => { if (active()) port.ready(); }, rtt / 2);
@@ -69,25 +82,35 @@ class Gateway {
         }, rtt / 2);
       },
       read: async (_method, params) => {
-        const cursor = params.get(3) && new TextDecoder().decode(params.get(3)).split(":").map(Number);
+        const cursor = params.get(3), from = cursor ? new DataView(cursor.buffer, cursor.byteOffset).getUint32(4) : 0;
         this.requests++;
         this.charge(params);
-        this.reads.push({ at: Date.now(), below: !!cursor, from: cursor?.[1] ?? 0 });
+        this.reads.push({ at: Date.now(), below: !!cursor, from });
         await new Promise(resolve => setTimeout(resolve, rtt / 2));
         if (!up()) throw new Error("Connection lost");
         const reply = () => {
-          if (cursor && (cursor[0] !== this.seq || this.leaving)) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
+          // A rejected or missing request never advances the checkpoint.
+          const rejection = this.rejectRequest?.(from);
+          if (rejection) throw rejection;
+          if (cursor && (this.leaving || !this.checkpoint || !cursor.every((byte, i) => byte === this.checkpoint[i]))) {
+            throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
+          }
           this.publish();
-          const all = this.sorted(), from = cursor?.[1] ?? 0, rows = all.slice(from, from + size);
-          return new Map([[2, this.revision()], [3, tuple(1, this.seq)], [6, rows.map(row => this.row(row))],
+          if (!cursor) {
+            this.epoch++;
+            this.seq = 0;
+            this.log = [];
+          }
+          // A lost reply, on the other hand, has already spent the token.
+          this.checkpoint = undefined;
+          const all = this.sorted(), rows = all.slice(from, from + size);
+          return new Map([[2, this.revision()], [3, tuple(this.epoch, this.seq)], [6, rows.map(row => this.row(row))],
             ...(from + size < all.length ? [[7, this.cursor(from + size)]] : []), [10, this.coverage()]]);
         };
         let answer, error;
         try { answer = reply(); } catch (cause) { error = cause; }
         await new Promise(resolve => setTimeout(resolve, rtt / 2));
         if (!up() || error) throw error ?? new Error("Connection lost");
-        const loss = this.loss?.(cursor?.[1] ?? 0);
-        if (loss) throw loss;
         this.charge(answer);
         return answer;
       } };
@@ -168,7 +191,51 @@ it("resumes only the missing page after a drop and spends one cursor on a clean 
     return [gateway.requests, gateway.bytes, gateway.reads.map(read => read.from)];
   };
   const interrupted = await reconnect(), unchanged = await reconnect();
-  expect({ interrupted, unchanged }).toEqual({ interrupted: [2, 219, [9]], unchanged: [1, 5, []] });
+  expect({ interrupted, unchanged }).toEqual({ interrupted: [2, 278, [9]], unchanged: [1, 5, []] });
+});
+
+it("rebuilds when the reply was lost after the gateway consumed its checkpoint", async () => {
+  const gateway = await scrolled(4);
+  gateway.restart();
+  await vi.advanceTimersByTimeAsync(4 * rtt + rtt / 2 + 1);
+  gateway.requests = gateway.bytes = 0;
+  gateway.reads = [];
+  gateway.connect();
+  await gateway.quiet();
+  gateway.whole();
+  expect(gateway.shown.items.size).toBe(4 * size);
+  // The first refusal could race a feed update. A second forces a new head.
+  expect(gateway.reads.map(read => read.from)).toEqual([9, 9, 0, 3, 6, 9]);
+  expect([gateway.requests, gateway.bytes]).toEqual([8, 1192]);
+});
+
+it.each([1, 3])("resumes a replacement prefix in its new replay epoch after %i pages", async pages => {
+  const gateway = await scrolled(4);
+  const shown = gateway.shown;
+  void gateway.session.load();
+  // Drop during the subscription handshake or while requesting page four.
+  await vi.advanceTimersByTimeAsync((pages === 1 ? 1 : 4) * rtt + 1);
+  expect(gateway.shown).toBe(shown);
+  gateway.reads = [];
+  gateway.connect();
+  await gateway.quiet();
+  gateway.whole();
+  expect(gateway.shown.items.size).toBe(4 * size);
+  expect(gateway.reads.map(read => read.from)).toEqual([0, 3, 6, 9].slice(pages));
+  expect(gateway.shown.epoch).not.toBe(shown.epoch);
+});
+
+it("holds a queued refresh until the gateway retry hint expires", async () => {
+  const gateway = await scrolled(1);
+  gateway.reads = [];
+  gateway.rejectRequest = () => gateway.reads.length === 1 ? new ReadError(WireErrorCode.ERR_RATE_LIMITED, undefined, true, 5000) : undefined;
+  gateway.more();
+  void gateway.session.load();
+  await vi.advanceTimersByTimeAsync(rtt + 4999);
+  expect(gateway.reads.map(read => read.from)).toEqual([3]);
+  await gateway.quiet();
+  gateway.whole();
+  expect(gateway.reads.map(read => read.from)).toEqual([3, 0, 3]);
 });
 
 it("keeps the prefix through an interrupted recheck while the last page times out", async () => {
@@ -178,11 +245,11 @@ it("keeps the prefix through an interrupted recheck while the last page times ou
   gateway.connect();
   await vi.advanceTimersByTimeAsync(rtt + 1);
   expect(gateway.reads.at(-1).from).toBe(9);
-  gateway.loss = () => new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+  gateway.rejectRequest = () => new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
   void gateway.session.load();
   await vi.advanceTimersByTimeAsync(rtt);
   expect(gateway.reads.at(-1).from).toBe(0);
-  gateway.loss = undefined;
+  gateway.rejectRequest = undefined;
   gateway.reads = [];
   gateway.connect();
   await gateway.quiet();
@@ -195,7 +262,7 @@ it("backs off on one lost page without dropping a healthy feed or replaying its 
   const gateway = await scrolled(4);
   gateway.reads = [];
   let missed = 0;
-  gateway.loss = from => from === 6 && missed++ < 3
+  gateway.rejectRequest = from => from === 6 && missed++ < 3
     ? new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED, undefined, true, 1200) : undefined;
   gateway.restart();
   await vi.advanceTimersByTimeAsync(5 * rtt);
@@ -210,7 +277,7 @@ it("backs off on one lost page without dropping a healthy feed or replaying its 
 
 it("keeps a slow gateway connected while backing off a failed first page", async () => {
   const gateway = new Gateway();
-  gateway.loss = () => gateway.reads.length <= 2 ? new ReadError(WireErrorCode.ERR_OVERLOADED_BUSY) : undefined;
+  gateway.rejectRequest = () => gateway.reads.length <= 2 ? new ReadError(WireErrorCode.ERR_OVERLOADED_BUSY) : undefined;
   gateway.connect();
   await gateway.quiet();
   gateway.whole();
@@ -226,7 +293,7 @@ it("finishes the requested range after bursts of loss without fetching confirmed
       const gateway = await scrolled(pages);
       gateway.reads = [];
       const confirmed = [];
-      gateway.loss = from => {
+      gateway.rejectRequest = from => {
         if (gateway.reads.length === 1 || losses[gateway.reads.length - 2]) {
           return new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
         }
@@ -246,7 +313,7 @@ it("publishes a replayed head before a lost lower page on a retained range", asy
   await fc.assert(fc.asyncProperty(fc.integer({ min: 2, max: 4 }), fc.array(fc.nat(12), { minLength: 1, maxLength: 6, size: "max" }),
     async (pages, edits) => {
       const gateway = await scrolled(pages);
-      gateway.loss = from => from ? new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED) : undefined;
+      gateway.rejectRequest = from => from ? new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED) : undefined;
       for (const edit of edits) {
         gateway.link++;
         gateway.touch(edit);
@@ -256,7 +323,7 @@ it("publishes a replayed head before a lost lower page on a retained range", asy
         expect(gateway.titles()[0]).toBe(gateway.sorted()[0].id + "@" + gateway.clock);
         expect(gateway.shown.depth).toBe(pages);
       }
-      gateway.loss = undefined;
+      gateway.rejectRequest = undefined;
       await gateway.quiet();
       gateway.whole();
       expect(gateway.failed).toBe(0);

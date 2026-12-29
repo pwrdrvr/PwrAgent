@@ -179,22 +179,23 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
     settleAt = performance.now() + settling;
   }
 
-  function follow(start: GatewayWindow, resuming = false) {
-    const epoch = start.epoch;
+  function follow(start: GatewayWindow, retained?: GatewayWindow) {
     const current = ++generation;
     const active = () => current === generation && port.active();
     viewer.followDashboard(tuple(start.epoch, start.seq), {
       ready() {
         if (!active()) return;
-        if (resuming && port.retained()?.epoch !== epoch) return rebuild();
+        if (retained && port.retained() !== retained) return rebuild();
         live = true;
         // The shared thread can use this authorized connection as soon as
         // replay is complete, even if a lower list page keeps timing out.
-        if (resuming && view?.next && view.depth < depth) {
+        if (retained && view?.next && view.depth < depth) {
           const shown = above(view);
           partial.set(shown, { prefix: view, depth });
           port.publish(shown, true);
         }
+        // The feed can outlive the displayed range by hours.
+        retained = undefined;
         advance();
       },
       batch(batch) {
@@ -278,7 +279,7 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
       // Keep the committed range and its applied cursor intact until the
       // replacement reaches the prior depth or the end of the collection.
       if (!view.next || view.depth >= depth) {
-        retry.reset();
+        if (!retry.waitingForOwner) retry.reset();
         partial.delete(view);
         rebuilding = false;
         depth = view.depth;
@@ -298,7 +299,7 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
         }
       }
     }
-    if (refreshRequested) {
+    if (refreshRequested && !retry.waitingForOwner) {
       refreshRequested = false;
       void load();
     }
@@ -325,7 +326,9 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
     const current = generation;
     const prior = cursor ? view : undefined;
     const shown = port.retained();
-    if (prior && shown && shown.epoch === prior.epoch && shown.seq === prior.seq) {
+    // A replacement head starts its own epoch. Keep its verified pages
+    // with the exact displayed range until its own feed confirms replay.
+    if (prior && shown) {
       partial.set(shown, { prefix: prior, depth });
     }
     reading = true;
@@ -337,6 +340,9 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
       retry.reset();
       if (!prior) {
         withhold(view);
+        // The link can break during the handshake, before the next read.
+        const retained = port.retained();
+        if (retained && view.next && depth > 1) partial.set(retained, { prefix: view, depth });
         follow(view);
       }
     } catch (error) {
@@ -374,7 +380,7 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
 
   return {
     async load(cursor?: string | Uint8Array) {
-      if (cursor && retry.pending) return;
+      if (cursor ? retry.pending : retry.waitingForOwner) return;
       // The next page is the one after what is on screen, however often a
       // change comes first. Pages between that are not current are read on the way.
       const shown = port.retained();
@@ -396,12 +402,12 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
         depth = port.saved?.()?.depth ?? 1;
         return load();
       }
-      const pending = partial.get(view);
+      const retained = view, pending = partial.get(retained);
       depth = pending?.depth ?? view.depth;
       // Resume the feed before reading more. A batch replaces the prefix.
       if (pending) view = pending.prefix;
       else if (view.behind) view = { ...view, items: index(view.head), depth: 1, behind: undefined };
-      follow(view, true);
+      follow(view, retained);
     },
   };
 }

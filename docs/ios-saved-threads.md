@@ -158,14 +158,17 @@ They are saved like any others, and never count as complete.
 During that catch-up, a timeout on one page leaves the feed and any open
 thread connected. The phone waits before asking for the missing page again.
 If the connection itself breaks, the phone resumes the feed first. It can
-continue from the pages already checked against that same revision. A change
-to the head replaces that starting point. Losing the pairing or its read
+continue from the pages already checked against that same revision, even
+during a refresh that started a new feed. If the gateway has already spent
+the page cursor and the reply was lost, the phone rebuilds from the head.
+A change to the head replaces the starting point. Losing the pairing or its read
 access discards it. The phone never writes this position to disk.
 
 The title and messages of an open thread can arrive separately. If only the
 title times out, the messages stay live while the phone checks the title
 again. A timeout while reading earlier messages retries that page on the
-same connection. A new connection must confirm the newest messages before
+same connection, using the current compact history cursor if a refresh
+replaced it. A new connection must confirm the newest messages before
 it can go further back. None of these reads resubmits a reply.
 
 ## Checks
@@ -176,14 +179,20 @@ The phone reconnects to the same revision. The figures count the resume
 cursor, collection read parameters and returned pages encoded as CBOR.
 They exclude authentication, framing, encryption and lower network layers.
 
-| Pages in view | Requests and bytes at `fc269fbb0d` | Requests and bytes with resume |
-| --- | --- | --- |
-| 4 | 4 requests, 645 bytes | 2 requests, 219 bytes |
-| 8 | 8 requests, 1,507 bytes | 2 requests, 220 bytes |
-| 16 | 16 requests, 3,231 bytes | 2 requests, 220 bytes |
+The fixture issues a fresh 32-byte continuation for each page. If the
+last request never reached the gateway, the phone can resume with that
+continuation. If only the reply was lost, the gateway has already replaced
+it. The phone allows for a racing feed update before rebuilding on a second
+refusal. The original version rebuilt in both cases.
+
+| Pages in view | Either loss at `fc269fbb0d` | Lost request with resume | Lost reply with resume |
+| --- | --- | --- | --- |
+| 4 | 8 requests, 1,192 bytes | 2 requests, 278 bytes | 8 requests, 1,192 bytes |
+| 8 | 12 requests, 2,286 bytes | 2 requests, 278 bytes | 12 requests, 2,286 bytes |
+| 16 | 20 requests, 4,474 bytes | 2 requests, 278 bytes | 20 requests, 4,474 bytes |
 
 With nothing missing, both versions send one five-byte cursor at all three
-depths. The four-page case checks both budgets on every run. These counts
+depths. The four-page case checks all three budgets on every run. These counts
 cover the list alone. An open thread verifies its text separately. The
 fixture drops replies and connections at the viewer boundary and cannot
 measure cellular packet loss or behavior on a locked device.

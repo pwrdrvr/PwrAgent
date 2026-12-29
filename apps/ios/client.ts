@@ -4468,7 +4468,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const remoteActions = () => !!remote && !refused && !!viewer?.actions && serves(activeDashboard?.remote(host, remote));
   let refused = false, away = false, titleChanged = true, readingOlder = false;
   const headRetry = new ReadRetry(), olderRetry = new ReadRetry(), titleRetry = new ReadRetry();
-  let owedOlder: Cursor | undefined;
+  let owedOlder: { cursor: Cursor; compact: boolean } | undefined;
   function clearReadRetries() {
     headRetry.reset();
     olderRetry.reset();
@@ -5926,14 +5926,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
    * messages that are in view, and to reach what the person asked for.
    */
   function readInView() {
-    // A feed refresh can overtake a delayed Earlier request. Only resume
-    // it if the refreshed transcript kept that same continuation.
+    // A head refresh can rotate the compact handle for the same position.
+    // Keep the request for earlier messages within its operation family.
     if (owedOlder && !loading) {
-      if (owedOlder !== copy.next) {
+      if (copy.next === undefined || owedOlder.compact !== windowed || !windowed && owedOlder.cursor !== copy.next) {
         owedOlder = undefined;
         olderRetry.reset();
       } else {
-        if (!olderRetry.pending) void load(owedOlder);
+        if (!olderRetry.pending) void load(copy.next);
         return;
       }
     }
@@ -6252,7 +6252,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         if (error instanceof ReadError) {
           const offline = !!remote && error.code === WireErrorCode.ERR_PEER_OFFLINE;
           if (earlier) {
-            owedOlder = cursor;
+            owedOlder = { cursor, compact: !!compact };
             olderRetry.schedule(readInView, error.retry_after_ms);
           } else if (offline || transient) ownerAway(offline, showDetails, error.retry_after_ms);
         }
