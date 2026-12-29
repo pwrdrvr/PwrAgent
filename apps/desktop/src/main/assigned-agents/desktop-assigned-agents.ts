@@ -56,6 +56,14 @@ function projectKeyIdentity(raw: string, ignoreCase = process.platform === "win3
   return identity ? "directory:" + identity : "";
 }
 
+function selectedRoleTemplate(receipt: PromptReceipt, projectKey?: string): TaskEdge["roleTemplate"] {
+  // The first selection is the rendered template. Subsequent entries are fragments.
+  const selected = receipt.selections[0];
+  if (receipt.skipped || selected?.scope !== "repository" || !selected.project || !projectKey
+    || projectKeyIdentity(selected.project) !== projectKeyIdentity(projectKey)) return;
+  return { key: selected.key, version: selected.version };
+}
+
 function sameWorkspacePath(left: string, right: string): boolean {
   const ignoreCase = process.platform === "win32";
   if (navigationPathIdentity(left, ignoreCase) === navigationPathIdentity(right, ignoreCase)) return true;
@@ -358,6 +366,7 @@ export class DesktopAssignedAgents {
       return mode;
     };
     let prompt = task;
+    let roleTemplate: TaskEdge["roleTemplate"];
     const routing = {
       callerKind: script ? "script" : admitted ? "handoff" : callerKind,
       ...(selection?.worker?.kind === "role" ? { role: slug } : {}),
@@ -397,6 +406,7 @@ export class DesktopAssignedAgents {
         if (!this.host.turnRouting) throw new Error("Turn routing unavailable");
         const allowed = this.store.tools(actor, { liveAssignment: true });
         prompt = task;
+        roleTemplate = undefined;
         if (agent.instructionsTemplateId) {
           let service: PromptTemplateService;
           if (!allowed || allowed.includes("prompt_template_render")) {
@@ -417,6 +427,7 @@ export class DesktopAssignedAgents {
           let role: PromptReceipt | undefined;
           prompt = (await service.render(agent.instructionsTemplateId, { vars, record(receipt) {
             role = receipt;
+            roleTemplate = selectedRoleTemplate(receipt, project);
             if (receipt.skipped && workflow?.prompt) {
               Object.assign(workflow.prompt, promptReceipt("", [...selections, ...receipt.selections], true));
             }
@@ -508,7 +519,7 @@ export class DesktopAssignedAgents {
           if (turn === "busy") return turn;
           return {
             parent: actor, child: { ...ref, turnId: turn.turnId }, projectKey: project, workflow: workflow?.origin,
-            roleName: agent.name, roleSlug: slug, roleId: agent.id, agentMode: agent.mode,
+            roleName: agent.name, roleSlug: slug, roleId: agent.id, agentMode: agent.mode, roleTemplate,
             model: effective?.model ?? selected?.model ?? agent.defaultModel, startedAt, status: "running", title: title ?? agent.name,
             startedByLabel: this.host.getCachedThreadSummary(actor)?.title,
           };
@@ -758,6 +769,7 @@ export class DesktopAssignedAgents {
     const parentActor: TaskActor = origin ?? { backend: role.defaultBackend, threadId: `operator:${role.id}` };
     const signal = this.shutdown.signal;
     let prompt = task;
+    let roleTemplate: TaskEdge["roleTemplate"];
 
     const verifyLiveRole = (): AssignedAgent => {
       const live = this.store.getById(role.id);
@@ -797,13 +809,16 @@ export class DesktopAssignedAgents {
                 const live = verifyLiveRole();
                 if (live.id !== agent.id) throw new Error("Role changed during dispatch.");
                 prompt = task;
+                roleTemplate = undefined;
                 if (live.instructionsTemplateId) {
                   const templateService = new PromptTemplateService(
                     options.pwragentRoot ?? this.pwragentRoot ?? resolvePwragentRoot(),
                     { projectPath, repo: { name: path.basename(projectPath), path: projectPath } },
                   );
                   try {
-                    const rendered = await templateService.render(live.instructionsTemplateId);
+                    const rendered = await templateService.render(live.instructionsTemplateId, {
+                      record(receipt) { roleTemplate = selectedRoleTemplate(receipt, effectiveProjectKey); },
+                    });
                     prompt = rendered + "\n\n" + task;
                   } catch (error) {
                     if (!(error instanceof PromptSkipped)) throw error;
@@ -887,7 +902,7 @@ export class DesktopAssignedAgents {
                     return turn;
                   }
                   return {
-                    parent: parentActor, projectKey: effectiveProjectKey,
+                    parent: parentActor, projectKey: effectiveProjectKey, roleTemplate,
                     child: { ...ref, turnId: turn.turnId },
                     roleName: agent.name,
                     roleSlug: agent.slug,

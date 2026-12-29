@@ -1,3 +1,7 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
+import { promptVersion } from "../saved-prompts/prompt-history";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
@@ -166,6 +170,35 @@ function createHarness(db: StateDb, tempDir: string, options?: { turnPrefix?: st
     },
   };
 }
+
+it("records the selected repository role version at operator admission", async () => {
+  const { dbPath, tempDir } = createTempStateDb("role-receipt-");
+  const db = StateDb.open(dbPath);
+  const harness = createHarness(db, tempDir);
+  try {
+    const projectKey = "directory:" + canonicalizeNavigationPath(tempDir);
+    const folder = path.join(tempDir, ".agents", "prompts");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(path.join(folder, "triage.md"), CHIEF_INSTRUCTION);
+    const definition = { name: "Lead", slug: "lead", description: "Triage", mode: "singleton",
+      scope: "project", projectKey, defaultBackend: "codex", defaultModel: "test-model",
+      defaultReasoningEffort: "medium", instructionsTemplateId: "triage" } as const;
+    const role = harness.store.upsert({ ...definition, toolAllowlist: [] });
+    await harness.service.dispatchOperator({
+      requestId: "receipt", roleId: role.id, updatedAt: role.updatedAt, task: "Check the release", projectKey,
+    }, { registeredProjects: [projectKey], pwragentRoot: tempDir });
+    await harness.service.waitForDispatch("receipt");
+    harness.store.upsert({ ...definition, toolAllowlist: [], instructionsTemplateId: "replacement" });
+    expect(harness.store.reflectionOutcomes(projectKey, Date.now())).toMatchObject([
+      { template: "triage", templateVersion: promptVersion(CHIEF_INSTRUCTION) },
+    ]);
+    expect(JSON.stringify(db.raw.prepare("SELECT metadata FROM task_edges").all())).not.toContain(CHIEF_INSTRUCTION);
+  } finally {
+    harness.service.stop();
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
 
 it("executes the full BB-6 Chief of Staff journey with instructions, Reviewer delegation, exactly-once delivery, restart follow-up, and write budgets", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
@@ -436,7 +469,8 @@ it("executes the full BB-6 Chief of Staff journey with instructions, Reviewer de
       .toEqual([PROJECT_A, PROJECT_A]);
     const workerSummary = harness.threadSummaries.get("codex:worker-1")!;
     harness.threadSummaries.set("codex:worker-1", { ...workerSummary, projectKey: PROJECT_B });
-    expect(harness.store.reflectionOutcomes(PROJECT_A, Date.now())).toHaveLength(2);
+    // Global templates cannot authorize reading same-named repository files.
+    expect(harness.store.reflectionOutcomes(PROJECT_A, Date.now()).map(row => row.template)).toEqual([null, null]);
     expect(harness.store.reflectionOutcomes(PROJECT_B, Date.now())).toEqual([]);
     harness.threadSummaries.set("codex:worker-1", workerSummary);
 

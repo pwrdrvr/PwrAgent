@@ -211,13 +211,14 @@ export class AssignedAgentStore {
       )
       SELECT e.id, e.backend, e.thread AS threadId, json_extract(e.metadata, '$.child.turnId') AS turnId,
         a.id AS roleId, a.slug AS role,
-        json_extract(a.definition, '$.instructionsTemplateId') AS template,
+        json_extract(e.metadata, '$.roleTemplate.key') AS template,
+        json_extract(e.metadata, '$.roleTemplate.version') AS templateVersion,
         CASE WHEN json_extract(e.metadata, '$.parent.turnId') <> ''
           THEN json_array(e.parent_backend, e.parent_thread, json_extract(e.metadata, '$.parent.turnId')) END AS parent,
         json_extract(e.metadata, '$.workflow.runId') AS run,
         json_extract(e.metadata, '$.workflow.nodeId') AS node,
         json_extract(e.metadata, '$.workflow.itemIndex') AS item,
-        json_extract(e.metadata, '$.workflow.iteration') AS iteration,
+        j.task AS task, prior.task AS retryTask,
         json_extract(e.metadata, '$.startedAt') AS startedAt,
         json_extract(e.metadata, '$.finishedAt') AS finishedAt,
         json_extract(e.metadata, '$.status') AS status,
@@ -225,6 +226,17 @@ export class AssignedAgentStore {
         turns.dispatch
       FROM turns CROSS JOIN task_edges e ON e.id = turns.id
       CROSS JOIN assigned_agents a ON a.id = json_extract(e.metadata, '$.roleId')
+      LEFT JOIN workflow_action_journal j ON j.task = json_extract(e.metadata, '$.workflow.taskId')
+        AND j.run = json_extract(e.metadata, '$.workflow.runId')
+        AND j.scope = json_array(e.parent_backend, e.parent_thread)
+      LEFT JOIN workflow_graph_runs r ON r.id = j.run AND r.scope = j.scope
+      -- The journal identity pins the qualified step, visit, item and attempt.
+      -- Change only the run component, then require the same rendered input.
+      LEFT JOIN workflow_action_journal prior ON prior.scope = j.scope
+        AND prior.identity = json_set(j.identity, '$[0]', json_extract(r.summary, '$.retryOf'))
+        AND prior.run = json_extract(r.summary, '$.retryOf')
+        AND json_extract(prior.metadata, '$.version') = json_extract(j.metadata, '$.version')
+        AND json_extract(prior.metadata, '$.evidence.prompts[0].digest') = json_extract(j.metadata, '$.evidence.prompts[0].digest')
       WHERE a.id = turns.role AND a.project IN ('', @project)
         AND coalesce(json_extract(e.metadata, '$.projectKey'), nullif(a.project, ''), turns.project_key) = @project
         AND startedAt BETWEEN @since AND @now AND finishedAt BETWEEN startedAt AND @now

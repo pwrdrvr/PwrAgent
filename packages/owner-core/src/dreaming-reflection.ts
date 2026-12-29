@@ -8,8 +8,8 @@ import { studyWindow } from "./dreaming-study";
 /** Private owner inputs. Never serialize the rows or source text into a workflow. */
 export type ReflectionOutcome = {
   id: string; backend: string; threadId: string; turnId: string;
-  roleId: string; role: string; template?: string | null; parent?: string | null;
-  run?: string | null; node?: string | null; item?: number | null; iteration?: number | null;
+  roleId: string; role: string; template?: string | null; templateVersion?: string | null; parent?: string | null;
+  run?: string | null; node?: string | null; item?: number | null; task?: string | null; retryTask?: string | null;
   startedAt: number; finishedAt: number; status: string; failure?: string | null;
   dispatch?: string | null;
 };
@@ -62,18 +62,20 @@ function attempts(rows: ReflectionOutcome[], now: number) {
   }
 
   const ordered = [...unique.values()].sort((a, b) => a.startedAt - b.startedAt || a.id.localeCompare(b.id));
-  const previous = new Map<string, Attempt>();
+  const byTask = new Map<string, Attempt>();
   for (const row of ordered) {
-    // Singleton queues can serialize unrelated work from one parent turn.
-    if (!row.run || !row.node || row.iteration == null) continue;
-    const key = JSON.stringify([row.roleId, row.run, row.node, row.item]);
-    const prior = previous.get(key);
-    if (prior && prior.finishedAt <= row.startedAt && taskPhase(prior.status) === "failed"
-      && row.iteration > prior.iteration! && (prior.signal || !prior.failure)) {
-      prior.retried = true;
-      prior.signal ??= "rework";
-    }
-    previous.set(key, row);
+    if (row.task) byTask.set(row.task, row);
+  }
+  for (const row of ordered) {
+    // Only the journal can identify an explicit retry. A foreach may
+    // revisit an item position with different work in the same run.
+    if (!row.run || !row.task || !row.retryTask) continue;
+    const prior = byTask.get(row.retryTask);
+    if (!prior?.run || prior.run === row.run || prior.roleId !== row.roleId
+      || prior.finishedAt > row.startedAt || taskPhase(prior.status) !== "failed"
+      || (!prior.signal && prior.failure)) continue;
+    prior.retried = true;
+    prior.signal ??= "rework";
   }
   return ordered.reverse();
 }
@@ -100,6 +102,7 @@ type Edit = { after: string; plan: string; identity: string; title: string };
 function trimDuplicate(text: string): Edit | undefined {
   const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
   const seen = new Map<string, number>();
+  const setext = /^(?:=+|-+)$/;
   let header = lines[0]?.trim() === "---";
   let fence = "";
   let best: { start: number; end: number; keep: number; bytes: number; identity: string } | undefined;
@@ -115,10 +118,17 @@ function trimDuplicate(text: string): Edit | undefined {
       continue;
     }
     fence = /^(\x60{3,}|~{3,})/.exec(value)?.[1] ?? "";
-    if (fence || /^#/.test(value)) seen.clear();
+    if (fence || /^#/.test(value) || setext.test(value)) seen.clear();
     if (fence || !/^(?:[-*] )?\p{L}/u.test(line)) continue;
     let end = start + 1;
     while (end < lines.length && lines[end]!.trim() && !/^(?:[-*] |#|\s*(?:\x60{3,}|~{3,}))/.test(lines[end]!)) end++;
+    // A Setext underline can be consumed as part of a multiline
+    // paragraph. Neither the heading nor prior sections are candidates.
+    if (lines.slice(start, end).some(part => setext.test(part.trim()))) {
+      seen.clear();
+      start = end - 1;
+      continue;
+    }
     // Some files repeat one long line verbatim without a paragraph break.
     if (end === start + 2 && lines[start + 1]!.trim() === value) end--;
     const block = lines.slice(start, end).join("");
@@ -206,8 +216,11 @@ export async function reflectProject(projectKey: string, ports: ReflectionPorts)
   const rows = attempts(ports.outcomes(projectKey, now), now);
   const groups = recurring(rows);
   const templates = new Set<string>();
-  for (const { template } of rows) {
-    if (template && safeName(template)) templates.add(template);
+  const versions = new Map<string, string>();
+  for (const { template, templateVersion } of rows) {
+    if (!template || !safeName(template) || !templateVersion || templates.has(template)) continue;
+    templates.add(template);
+    versions.set(template, templateVersion);
     if (templates.size === 8) break;
   }
   const sources = await ports.sources(templates, groups.length > 0);
@@ -220,6 +233,7 @@ export async function reflectProject(projectKey: string, ports: ReflectionPorts)
     const skill = /^\.agents\/skills\/([a-z0-9-]+)\/SKILL\.md$/.exec(file)?.[1];
     const prompt = /^\.agents\/prompts\/([a-z0-9_.-]+)\.md$/.exec(file)?.[1];
     if (file !== "AGENTS.md" && !(skill && safeName(skill)) && !(prompt && templates.has(prompt))) continue;
+    if (prompt && versions.get(prompt) !== createHash("sha256").update(text).digest("hex")) continue;
     const trim = trimDuplicate(text);
     if (trim) candidates.push(proposal(projectKey, source, trim, [], 0));
     if (!skill) targets.set(file, source);
@@ -227,9 +241,8 @@ export async function reflectProject(projectKey: string, ports: ReflectionPorts)
 
   for (const [signal, group] of groups) {
     const name = group[0]!.template;
-    // Never open personal or profile prompts. A matching repository file
-    // can be shadowed, so require the reviewer to confirm actual selection.
-    const shared = name && group.every(row => row.template === name)
+    // Do not transfer failures across a rebind or a file revision.
+    const shared = name && group.every(row => row.template === name && row.templateVersion === versions.get(name))
       ? targets.get(`.agents/prompts/${name}.md`) : undefined;
     const target = shared ?? targets.get("AGENTS.md");
     if (!target) continue;

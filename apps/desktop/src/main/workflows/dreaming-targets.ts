@@ -43,8 +43,11 @@ export async function validSkill(text: string, name: string) {
   const header = /^---\n([\s\S]+?)\n---\n/.exec(text);
   if (!header || sensitive(text)) return false;
   try {
-    const { parse } = await import("yaml");
-    const fields = parse(header[1]!, { maxAliasCount: 0 });
+    // parse() emits warnings with snippets of the untrusted source.
+    const { parseDocument } = await import("yaml");
+    const document = parseDocument(header[1]!, { logLevel: "error", prettyErrors: false });
+    if (document.errors.length || document.warnings.length) return false;
+    const fields = document.toJS({ maxAliasCount: 0 });
     return fields?.name === name && typeof fields.description === "string" && !!fields.description.trim();
   } catch {
     return false;

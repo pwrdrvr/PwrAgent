@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { reflectProject, type ReflectionOutcome } from "@pwragent/owner-core/dreaming-reflection";
@@ -103,17 +104,22 @@ it("finds recurring rework across roles without inferring a cause from an unclas
   ]);
   expect(await scan(rows)).toEqual([]);
   const iterations = rows.map((row, i) => ({ ...row, run: row.parent, node: "step", item: 0, iteration: i % 2 + 1 }));
-  expect(await scan(iterations)).toMatchObject([{ retries: 3, title: expect.stringContaining("rework") }]);
+  expect(await scan(iterations)).toEqual([]);
+  const retried = rows.map((row, i) => ({
+    ...row, run: i % 2 ? "new-" + row.parent : row.parent, task: row.id,
+    retryTask: i % 2 ? rows[i - 1]!.id : null, node: "step", item: 0, iteration: 1,
+  }));
+  expect(await scan(retried.reverse())).toMatchObject([{ retries: 3, title: expect.stringContaining("rework") }]);
 });
 
-it("distinguishes workflow item retries from parallel items and intentional loops", async () => {
+it("does not treat a collecting foreach revisiting an item as a retry", async () => {
   const first = sample.map((row, i) => ({
     ...row, run: "workflow", node: "step", item: i, iteration: 1,
   }));
   const second = first.map((row, i) => ({
     ...row, ...attempt(i + 5, row.role, "completed"), iteration: 2, item: i === 2 ? 9 : i,
   }));
-  expect(await scan([...first, ...second])).toMatchObject([{ retries: 2 }]);
+  expect(await scan([...first, ...second])).toMatchObject([{ retries: 0 }]);
 });
 
 it("proposes a byte-exact trim without copying prompt material, only on stable sources", async () => {
@@ -191,9 +197,29 @@ it("offers the next ranked source after suppression and validates its snapshot",
 
 it("prefers a shared repository template and does not claim that a personal override loaded it", async () => {
   const file = ".agents/prompts/guide.md";
+  const templateVersion = createHash("sha256").update("Review the task.").digest("hex");
   const [card] = await reflectProject(projectKey, {
-    now, isRegistered: () => true, outcomes: () => sample.map(row => ({ ...row, template: "guide" })),
+    now, isRegistered: () => true, outcomes: () => sample.map(row => ({ ...row, template: "guide", templateVersion })),
     sources: async () => [source, { file, text: "Review the task." }], reread: async () => "Review the task.",
   });
   expect(card).toMatchObject({ file, edit: "clause", plan: expect.stringContaining("confirming") });
+});
+
+it.each(["----------", "=========="])("preserves separate Setext scopes under %s", async underline => {
+  const block = "Validate the release evidence. ".repeat(10) + "\n";
+  const text = `Deployment\n${underline}\n\n${block}\nRollback\n${underline}\n\n${block}`;
+  expect(await reflectProject(projectKey, {
+    now, isRegistered: () => true, outcomes: () => [], sources: async () => [{ ...source, text }],
+    reread: async () => text,
+  })).toEqual([]);
+});
+
+it("does not blame a replacement version of the same template", async () => {
+  const file = ".agents/prompts/guide.md";
+  const text = "New rules.";
+  expect(await reflectProject(projectKey, {
+    now, isRegistered: () => true,
+    outcomes: () => sample.map(row => ({ ...row, template: "guide", templateVersion: "a".repeat(64) })),
+    sources: async () => [{ file, text }], reread: async () => text,
+  })).toEqual([]);
 });
