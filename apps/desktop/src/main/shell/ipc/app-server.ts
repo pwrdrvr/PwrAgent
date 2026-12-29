@@ -796,19 +796,20 @@ export function registerAppServerIpcHandlers(
     }
     return appServerService.workflow(request);
   });
+  const localDreaming = async <T>(event: IpcMainInvokeEvent, read: () => T) => {
+    const frame = event.senderFrame;
+    if (!isLocalFactoryOperator(event)) throw new Error("Open Dreaming in the local operator window.");
+    const result = await read();
+    if (frame !== event.senderFrame || !isLocalFactoryOperator(event)) throw new Error("Dreaming window changed.");
+    return result;
+  };
   ipcMain.removeHandler(DREAMING_CHANNEL);
   ipcMain.handle(DREAMING_CHANNEL, (event, request: import("@pwragent/shared/automation-savings").DreamingRequest) => {
-    const local = isLocalFactoryOperator(event);
-    if (!local && ("projectKey" in request || "targetProjectKey" in request)) {
-      throw new Error("Select a Dreaming project in the owner's Factory window.");
-    }
-    return appServerService.dreaming(request, local ? "operator" : undefined);
+    return localDreaming(event, () => appServerService.dreaming(request, "operator"));
   });
   ipcMain.removeHandler(DREAMING_SCHEDULE_CHANNEL);
   ipcMain.handle(DREAMING_SCHEDULE_CHANNEL, (event, action?: unknown) => {
-    if (action !== "list") return readDreamingSchedule();
-    if (!isLocalFactoryOperator(event)) throw new Error("Open schedules in the owner's Factory window.");
-    return readDreamingSchedules();
+    return localDreaming(event, () => action === "list" ? readDreamingSchedules() : readDreamingSchedule());
   });
   ipcMain.removeHandler(AUTOMATION_SAVINGS_CHANNEL);
   ipcMain.handle(AUTOMATION_SAVINGS_CHANNEL, (_event, request: unknown) => readAutomationSavings(request));
