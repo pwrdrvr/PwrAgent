@@ -323,6 +323,7 @@ it("delivers one inert recurrence per adoption across schedule, restart, partial
   const now = Date.now();
   const adoption = now - 50_000;
   let unavailable = false;
+  let archived = false;
   let repeatAt = adoption + 1;
   const deliveries: Record<string, unknown>[] = [];
   const start = () => {
@@ -340,7 +341,9 @@ it("delivers one inert recurrence per adoption across schedule, restart, partial
     const host = {
       resolveThreadFileAccessRoots: async () => [tempDir], resolveAgentCallerExecutionMode: async () => "full-access",
       getThreadAgentMetadata: async () => ({}),
-      getCachedThreadSummary: () => ({ linkedDirectories: [{ path: tempDir }] }),
+      getCachedThreadSummary: ({ backend, threadId }: { backend: string; threadId: string }) => ({
+        source: backend, id: threadId, linkedDirectories: [{ path: tempDir }], ...(archived ? { archivedAt: now } : {}),
+      }),
       readDreamingEntries: async ({ threadId }: { threadId: string }) => {
         if (unavailable) throw new Error("missing");
         const pair = (at: number) => [
@@ -370,7 +373,8 @@ it("delivers one inert recurrence per adoption across schedule, restart, partial
       if (result.status === "failed") throw new Error(JSON.stringify(result));
       return result;
     };
-    return { db, store, records, todos, host, run, close() { service.stop(); db.close(); } };
+    const status = (viewer?: "operator") => service.dreaming({ action: "status" }, () => undefined, viewer);
+    return { db, store, records, todos, host, run, status, close() { service.stop(); db.close(); } };
   };
   let owner = start();
   try {
@@ -405,10 +409,19 @@ it("delivers one inert recurrence per adoption across schedule, restart, partial
     unavailable = true;
     expect(await owner.run(true)).toMatchObject({ status: "succeeded", micros: 0 });
     expect(receipt()).toMatchObject({ sampled: true, open: [{ todoId: repeat!.id }] });
+    expect((await owner.status()).reviewSources).toBeUndefined();
+    const ref = { key: repeat!.key, todoId: repeat!.id, actor: { backend: "codex", threadId: actor.threadId } };
+    expect((await owner.status("operator")).reviewSources).toMatchObject([{
+      ...ref, sources: [{ backend: "codex", threadId: "a" }], unavailable: 0,
+    }]);
+    archived = true;
+    expect((await owner.status("operator")).reviewSources).toMatchObject([{ ...ref, sources: [], unavailable: 1 }]);
+    archived = false;
     unavailable = false;
     expect(await owner.run()).toMatchObject({ status: "succeeded", micros: 0 });
     expect(deliveries).toHaveLength(1);
     owner.records.setStatus({ id: repeat!.id, now: adoption + 100, status: "done" });
+    expect((await owner.status("operator")).reviewSources ?? []).toEqual([]);
     expect(await owner.run()).toMatchObject({ exit: "no_waste" });
     repeatAt += 200;
     expect(await owner.run(true)).toMatchObject({ exit: "improvements_ready", micros: 0 });
