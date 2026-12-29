@@ -762,6 +762,11 @@ function FactoryWorkspace(props: {
   onFactoryFocusChange: (snapshot: OperatorFocusSnapshot) => void;
   onRegisterCommandRunner: (runner: ((command: FactoryUiCommand) => Promise<FactoryUiCommandResult>) | null) => void;
 }) {
+  const [dreamingCard, setDreamingCard] = useState<Pick<ThreadTodo, "id" | "backend" | "threadId">>();
+  const openDreaming = (card?: ThreadTodo) => {
+    setDreamingCard(card && { id: card.id, backend: card.backend, threadId: card.threadId });
+    props.setOverlay("dreaming");
+  };
   const api = useDesktopApi();
   const initialPrefs = useMemo(() => readFactoryViewPreferences(), []);
 
@@ -4327,7 +4332,7 @@ function FactoryWorkspace(props: {
           onSelectHomeView={handleSelectHomeView}
           queueCount={openQueueCount}
           backlogCount={backlogCount}
-          onOpenDreaming={() => props.setOverlay("dreaming")}
+          onOpenDreaming={() => openDreaming()}
           onOpenBrief={canStart && props.submit && briefProject ? () => openBriefForProject() : undefined}
           observedAt={oldestObservedAt}
           readHealth={readHealth.health}
@@ -5149,7 +5154,7 @@ function FactoryWorkspace(props: {
               }}
               onDeliveryLoopCommand={props.deliveryLoop ? deliveryLoopState.runCommandResult : undefined}
               desktopApi={api ?? undefined}
-              onOpenDreaming={() => props.setOverlay("dreaming")}
+              onOpenDreaming={openDreaming}
               onPromoteToBrief={canStart && props.submit ? handlePromoteBacklogToBrief : undefined}
               onOpenThread={(ref) => void props.openThread(ref)}
               onTodosRefresh={federationTodos.sharedTodos.refresh}
@@ -5228,7 +5233,7 @@ function FactoryWorkspace(props: {
 
         {props.overlay === "dreaming" && api ? (
           <FactoryDreaming api={api} projects={props.projects} current={scopedProjects}
-            backends={backendCatalogs.local} failures={projectReadErrors} onClose={props.closeOverlay} />
+            focusCard={dreamingCard} backends={backendCatalogs.local} failures={projectReadErrors} onClose={props.closeOverlay} />
         ) : null}
 
         {props.overlay === "brief" && briefProject && api ? (

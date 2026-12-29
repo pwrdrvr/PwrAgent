@@ -300,7 +300,7 @@ export interface FactoryBacklogViewProps {
     command: FactoryDeliveryLoopCommand,
   ) => Promise<FactoryDeliveryLoopCommandOutcome | boolean | void>;
   desktopApi?: DesktopApi;
-  onOpenDreaming?: () => void;
+  onOpenDreaming?: (card: ThreadTodo) => void;
   onPromoteToBrief?: (card: ThreadTodo) => void;
   onOpenThread: (reference: string) => void;
   onTodosRefresh?: () => void;
@@ -1872,7 +1872,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                         row.todo?.federationTarget || !props.onOpenDreaming ? (
                           <span className="factory-context">Review in Dreaming on the owner</span>
                         ) : (
-                          <button type="button" className="button button--secondary factory-btn--sm" onClick={props.onOpenDreaming}>
+                          <button type="button" className="button button--secondary factory-btn--sm" onClick={() => props.onOpenDreaming?.(row.todo!)}>
                             Review in Dreaming
                           </button>
                         )

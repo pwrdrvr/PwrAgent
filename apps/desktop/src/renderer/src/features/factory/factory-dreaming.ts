@@ -68,7 +68,9 @@ export type DreamingSnapshot = {
 
 // The last run can belong to an Agent other than the scheduled one. Never
 // query the entire to-do inventory, or treat a viewer copy as a local card.
-export async function readFactoryDreaming(api: DreamingApi, scan: boolean, projectKey?: string, targetProjectKey?: string): Promise<DreamingSnapshot> {
+export async function readFactoryDreaming(
+  api: DreamingApi, scan: boolean, projectKey?: string, targetProjectKey?: string, focusOwner?: DreamingActor,
+): Promise<DreamingSnapshot> {
   const errors: string[] = [];
   async function read<T>(name: string, load: () => Promise<T>) {
     try {
@@ -112,7 +114,7 @@ export async function readFactoryDreaming(api: DreamingApi, scan: boolean, proje
   // The list of projects can be large. Read only the selected schedule,
   // last run and actors named by the bounded preview, once per Agent.
   const owners = new Map<string, DreamingActor>();
-  for (const actor of [schedule, result?.last?.actor, ...(preview?.proposals ?? []).map(p => p.actor)]) {
+  for (const actor of [schedule, result?.last?.actor, focusOwner, ...(preview?.proposals ?? []).map(p => p.actor)]) {
     if (actor) owners.set(dreamingActorKey(actor), { backend: actor.backend, threadId: actor.threadId });
   }
   const pages = await Promise.all([...owners.values()].map(owner =>
@@ -188,10 +190,10 @@ export class DreamingReader {
 
   async load(
     api: DreamingApi, scan: boolean, projectKey: string | undefined,
-    publish: (data: DreamingSnapshot) => void, targetProjectKey?: string,
+    publish: (data: DreamingSnapshot) => void, targetProjectKey?: string, focusOwner?: DreamingActor,
   ) {
     const ticket = ++this.revision;
-    const data = await readFactoryDreaming(api, scan, projectKey, targetProjectKey);
+    const data = await readFactoryDreaming(api, scan, projectKey, targetProjectKey, focusOwner);
     if (ticket === this.revision) publish(data);
     return data;
   }

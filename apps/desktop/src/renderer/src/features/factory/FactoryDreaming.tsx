@@ -19,6 +19,7 @@ type Props = {
   api: DreamingApi;
   projects: readonly FactoryProjectOption[];
   current: readonly FactoryProjectOption[];
+  focusCard?: DreamingActor & { id: string };
   backends?: readonly BackendSummary[];
   failures?: ReadonlyMap<string, string>;
   onClose: () => void;
@@ -34,7 +35,7 @@ function cadenceLabel(schedule: DreamingSchedule["schedule"]) {
   return "Every " + schedule.every + " " + schedule.unit;
 }
 
-export function FactoryDreaming({ api, projects, current, backends, failures, onClose }: Props) {
+export function FactoryDreaming({ api, projects, current, backends, failures, onClose, focusCard }: Props) {
   const [groups, setGroups] = useState<Portfolio[]>([]);
   const [groupError, setGroupError] = useState<string>();
   const [revision, setRevision] = useState(0);
@@ -42,7 +43,7 @@ export function FactoryDreaming({ api, projects, current, backends, failures, on
   const [target, setTarget] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; failed?: boolean; writing?: boolean }>({ text: "" });
-  const [key, setKey] = useState(api.readFactoryPortfolios && current.length === 1 && !current[0]?.remoteOnly
+  const [key, setKey] = useState(!focusCard && api.readFactoryPortfolios && current.length === 1 && !current[0]?.remoteOnly
     ? current[0]?.key : undefined);
   const byKey = useMemo(() => new Map(projects.map(project => [project.key, project])), [projects]);
   useEffect(() => {
@@ -114,17 +115,18 @@ export function FactoryDreaming({ api, projects, current, backends, failures, on
             {current.length > 4 && " and " + (current.length - 4) + " more"} · Project scans require an updated owner.</p>}
         </section>
         {!invalid && <DreamingSession key={JSON.stringify([key, target])} api={api} projects={byKey} projectKey={key} targetProjectKey={target}
-          setBusy={setBusy} backends={backends} setFeedback={setFeedback} refreshGroups={() => setRevision(value => value + 1)} />}
+          setBusy={setBusy} focusCard={!key && !target ? focusCard : undefined} backends={backends} setFeedback={setFeedback} refreshGroups={() => setRevision(value => value + 1)} />}
       </div>
     </FactorySlideover>
   );
 }
 
-function DreamingSession({ api, projects, projectKey, targetProjectKey, setBusy, refreshGroups, backends, setFeedback }: {
+function DreamingSession({ api, projects, projectKey, targetProjectKey, setBusy, refreshGroups, backends, setFeedback, focusCard }: {
   api: DreamingApi;
   projects: ReadonlyMap<string, FactoryProjectOption>;
   projectKey?: string;
   targetProjectKey?: string;
+  focusCard?: Props["focusCard"];
   setBusy: (busy: boolean) => void;
   backends?: readonly BackendSummary[];
   setFeedback: (feedback: { text: string; failed?: boolean; writing?: boolean }) => void;
@@ -136,7 +138,9 @@ function DreamingSession({ api, projects, projectKey, targetProjectKey, setBusy,
   const [hours, setHours] = useState("24");
   const [pending, setPending] = useState("");
   const locked = useRef(false);
-  const load = useCallback((scan: boolean) => reader.load(api, scan, projectKey, setData, targetProjectKey), [api, reader, projectKey, targetProjectKey]);
+  const load = useCallback((scan: boolean) =>
+    reader.load(api, scan, projectKey, setData, targetProjectKey, focusCard),
+  [api, reader, projectKey, targetProjectKey, focusCard]);
   useEffect(() => {
     void load(false);
     return () => reader.cancel();
@@ -273,7 +277,7 @@ function DreamingSession({ api, projects, projectKey, targetProjectKey, setBusy,
         This is not a spending cap. Only you start a fix.</p>
       {data.errors.map(message => <p key={message} role="alert">{message}</p>)}
     </section>
-    <DreamingResults api={api} backends={backends} data={data} projects={projects} projectKey={projectKey} targetProjectKey={targetProjectKey} busy={busy}
+    <DreamingResults api={api} focusId={focusCard?.id} backends={backends} data={data} projects={projects} projectKey={projectKey} targetProjectKey={targetProjectKey} busy={busy}
       act={act} openThread={openThread} />
   </>;
 }

@@ -162,3 +162,17 @@ it("does not attach a changed Agent's card to a matching to-do id and proposal k
   const redirected = { ...proposal, actor: { ...actor, threadId: "other" } };
   expect(dreamingRows([card], [redirected])).toEqual([{ proposal: redirected }]);
 });
+
+it("brings the Backlog card’s owner into view when neither the schedule nor last run references it", async () => {
+  const seen: object[] = [];
+  const api = fixture({
+    readDreamingSchedule: async () => undefined,
+    listThreadTodos: async (request: object) => {
+      seen.push(request);
+      return { todos: [card] };
+    },
+  });
+  const data = await readFactoryDreaming(api, false, undefined, undefined, card);
+  expect(seen).toEqual([{ ...actor, status: "open" }]);
+  expect(data.cards).toEqual([card]);
+});

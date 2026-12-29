@@ -29,6 +29,7 @@ type Props = {
   data: DreamingSnapshot;
   backends?: readonly BackendSummary[];
   busy: boolean;
+  focusId?: string;
   act: (label: string, task: () => Promise<string>, refresh?: boolean) => Promise<void>;
   openThread: (target: DreamingActor & { instanceId?: string }) => void;
 };
@@ -110,6 +111,9 @@ export function DreamingResults(props: Props) {
     {gate.fullAccessRiskDialog}
     <section>
       <h3>Recurring work</h3>
+      {props.focusId && !cards.some(card => card.id === props.focusId)
+        && !fixes.has(props.focusId) && !tracking.has(props.focusId)
+        && <p>The selected to-do is no longer open here. Check its status in To-dos.</p>}
       {preview ? <p>{partial ? "Partial scan · Older runs may be missing" : "Complete scan · Last 7 days"}
         {" · Estimated run cost " + dollars(preview.estimatedUsd)}</p> : <p>Preview recurring spend and failures before drafting fixes.</p>}
       {coverage && <p>Correction threads · {coverage.read} of {coverage.eligible} read · {coverage.failed} failed · {coverage.omitted} omitted</p>}
@@ -149,7 +153,7 @@ export function DreamingResults(props: Props) {
           </div>
           {label && <p>{label}</p>}
           {proposal && <Evidence candidate={proposal} proposal={proposal} />}
-          <details>
+          <details open={card && props.focusId === card.id ? true : undefined}>
             <summary>Review {card ? "to-do" : "proposal"}</summary>
             <div className="factory-dream__review">
             <p><strong>Why</strong> · {proposal?.detail ?? legacy?.evidence ?? card?.detail}</p>
@@ -174,7 +178,8 @@ export function DreamingResults(props: Props) {
               <strong>Prompt for the new thread</strong>
               <pre>{build.prompt}</pre></>}
             {legacy?.draft && <pre>{legacy.draft}</pre>}
-            {checkPreview && <p>Preview this scope to verify the proposal.</p>}
+            {checkPreview && <p>{preview ? "Outside this ranking. Review the original card in To-dos to start it."
+              : "Preview this scope to verify the proposal."}</p>}
             {reason && <p role="alert">{reason}</p>}
             {card?.error && <p role="alert">{card.error}</p>}
             <div className="factory-dream__line">

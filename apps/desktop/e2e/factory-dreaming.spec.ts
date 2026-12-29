@@ -44,9 +44,19 @@ test("Factory previews recurring work from the owner without running or enrollin
     await expect(trigger).toBeVisible();
     await trigger.click();
     const dialog = page.getByRole("dialog", { name: "Dreaming" });
+    // The ledger entries have no project. Newer owners offer project
+    // selection and default to the board's single checkout.
+    await expect(dialog).toBeVisible();
+    const scope = dialog.getByRole("combobox", { name: "Scan scope" });
+    if (await scope.count()) {
+      await scope.click();
+      await page.getByRole("option", { name: "Entire local profile" }).click();
+    }
     await expect(dialog).toContainText("Paused");
     await dialog.getByRole("button", { name: "Preview scan" }).click();
     await expect(dialog).toContainText("release-checks");
+    const evidence = dialog.locator("details:not([open]) > summary").filter({ hasText: "Scan evidence" });
+    if (await evidence.count()) await evidence.click();
     await expect(dialog).toContainText("4 runs");
     await expect(dialog).toContainText("$1.40");
     await expect(dialog).toContainText("Paused");
