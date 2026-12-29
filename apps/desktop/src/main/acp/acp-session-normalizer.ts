@@ -1734,10 +1734,14 @@ export class AcpSessionReplayNormalizer {
     replay.pendingText = undefined;
     const { update, createdAt } = pending[0]!;
     let joinedText: string | undefined;
+    let joinedDigest: string | undefined;
     if (pending.length > 1) {
       joinedText = pending.map(({ text }) => text).join("\n");
-      if (this.applyProviderPromptIdentity(update, createdAt, joinedText)) return;
-      if (this.applyProviderPromptIdentity(update, createdAt, joinedText, { allowResync: true })) return;
+      joinedDigest = acpReplayPromptTextDigest(joinedText);
+      if (replay.indexesByDigest.has(joinedDigest)) {
+        if (this.applyProviderPromptIdentity(update, createdAt, joinedText, { digest: joinedDigest })) return;
+        if (this.applyProviderPromptIdentity(update, createdAt, joinedText, { allowResync: true, digest: joinedDigest })) return;
+      }
     }
     if (
       pending.length === 1
@@ -1752,7 +1756,9 @@ export class AcpSessionReplayNormalizer {
     let matchedAny = false;
     while (pos < pending.length) {
       const block = pending[pos]!;
-      if (this.applyProviderPromptIdentity(block.update, block.createdAt, block.text)) {
+      const blockDigest = acpReplayPromptTextDigest(block.text);
+      const blockInRollout = replay.indexesByDigest.has(blockDigest);
+      if (blockInRollout && this.applyProviderPromptIdentity(block.update, block.createdAt, block.text, { digest: blockDigest })) {
         matchedAny = true;
         pos += 1;
         continue;
@@ -1760,11 +1766,20 @@ export class AcpSessionReplayNormalizer {
       let joinedEnd = -1;
       const maxEnd = Math.min(pending.length - 1, pos + MAX_ACP_UNTIMESTAMPED_PENDING_JOIN_BLOCKS - 1);
       if (maxEnd > pos) {
+        // Hash each candidate multi-block slice at most once across strict and resync passes.
+        const candidates: Array<{ end: number; text: string; digest: string }> = [];
+        let sliceText = block.text;
+        for (let end = pos + 1; end <= maxEnd; end += 1) {
+          sliceText = `${sliceText}\n${pending[end]!.text}`;
+          const sliceDigest = acpReplayPromptTextDigest(sliceText);
+          if (replay.indexesByDigest.has(sliceDigest)) {
+            candidates.push({ end, text: sliceText, digest: sliceDigest });
+          }
+        }
         for (const allowResync of [false, true]) {
-          for (let end = pos + 1; end <= maxEnd; end += 1) {
-            const sliceText = pending.slice(pos, end + 1).map(({ text }) => text).join("\n");
-            if (this.applyProviderPromptIdentity(block.update, block.createdAt, sliceText, { allowResync })) {
-              joinedEnd = end;
+          for (const candidate of candidates) {
+            if (this.applyProviderPromptIdentity(block.update, block.createdAt, candidate.text, { allowResync, digest: candidate.digest })) {
+              joinedEnd = candidate.end;
               break;
             }
           }
@@ -1776,22 +1791,18 @@ export class AcpSessionReplayNormalizer {
         pos = joinedEnd + 1;
         continue;
       }
-      if (this.applyProviderPromptIdentity(block.update, block.createdAt, block.text, { allowResync: true })) {
+      if (blockInRollout && this.applyProviderPromptIdentity(block.update, block.createdAt, block.text, { allowResync: true, digest: blockDigest })) {
         matchedAny = true;
         pos += 1;
         continue;
       }
-      const digest = acpReplayPromptTextDigest(block.text);
-      replay.pendingResyncDigest = replay.indexesByDigest.has(digest) ? digest : undefined;
+      replay.pendingResyncDigest = blockInRollout ? blockDigest : undefined;
       this.finishProviderTurnBeforeUnboundPrompt(block.update, block.createdAt);
       this.appendUnboundUserText(block.update, block.createdAt, block.text);
       pos += 1;
     }
-    if (!matchedAny && joinedText !== undefined && replay.pendingResyncDigest === undefined) {
-      const joinedDigest = acpReplayPromptTextDigest(joinedText);
-      if (replay.indexesByDigest.has(joinedDigest)) {
-        replay.pendingResyncDigest = joinedDigest;
-      }
+    if (!matchedAny && joinedDigest !== undefined && replay.pendingResyncDigest === undefined && replay.indexesByDigest.has(joinedDigest)) {
+      replay.pendingResyncDigest = joinedDigest;
     }
   }
 
@@ -2237,7 +2248,7 @@ export class AcpSessionReplayNormalizer {
     update: AcpSessionUpdate,
     createdAt: number,
     text: string,
-    options?: { allowResync?: boolean },
+    options?: { allowResync?: boolean; digest?: string },
   ): boolean {
     const replay = this.providerPromptReplay;
     const timestamped = readAcpUpdateTimestamp(update.update) !== undefined;
@@ -2245,7 +2256,7 @@ export class AcpSessionReplayNormalizer {
     const useLocalTimestamp = !timestamped && replay.useLocalTimestamps;
     if (!timestamped && !useLocalTimestamp && !this.options.workspaceSessionId) return false;
     const isInterjection = isAcpInterjectionUpdate(update.update);
-    const textDigest = acpReplayPromptTextDigest(text);
+    const textDigest = options?.digest ?? acpReplayPromptTextDigest(text);
     if (useLocalTimestamp) {
       const index = this.findUntimestampedPrompt(textDigest, options);
       if (index === undefined) return false;
@@ -2330,11 +2341,16 @@ export class AcpSessionReplayNormalizer {
   private nextEligibleDigestBucket(
     indexes: readonly number[],
     fromIndex: number,
+    maxIndex: number,
     allowReorderedSteer: boolean,
     predicate?: (prompt: AcpReplayPromptIdentity) => boolean,
   ): number | undefined {
     for (let bucketIndex = lowerBound(indexes, fromIndex); bucketIndex < indexes.length; bucketIndex += 1) {
-      if (this.isUntimestampedPromptEligible(indexes[bucketIndex]!, allowReorderedSteer, predicate)) {
+      const candidateIndex = indexes[bucketIndex]!;
+      if (candidateIndex > maxIndex) {
+        return undefined;
+      }
+      if (this.isUntimestampedPromptEligible(candidateIndex, allowReorderedSteer, predicate)) {
         return bucketIndex;
       }
     }
@@ -2396,20 +2412,20 @@ export class AcpSessionReplayNormalizer {
     const predicate = options?.predicate;
     let searchFrom = replay.nextIndex;
     let boundary = this.nextUnrejectedPromptIndex(searchFrom);
-    let bucketIndex = this.nextEligibleDigestBucket(indexes, searchFrom, false, predicate);
+    let bucketIndex = this.nextEligibleDigestBucket(indexes, searchFrom, boundary, false, predicate);
     let index = bucketIndex === undefined ? undefined : indexes[bucketIndex];
     // One echo can be ambiguous between a failed prompt and its retry. Only
     // pass that boundary when a following echo matches a later prompt.
-    if ((index === undefined || index > boundary) && replay.ambiguousThrough === boundary) {
+    if (index === undefined && replay.ambiguousThrough === boundary) {
       searchFrom = boundary + 1;
       boundary = this.nextUnrejectedPromptIndex(searchFrom);
-      bucketIndex = this.nextEligibleDigestBucket(indexes, searchFrom, false, predicate);
+      bucketIndex = this.nextEligibleDigestBucket(indexes, searchFrom, boundary, false, predicate);
       index = bucketIndex === undefined ? undefined : indexes[bucketIndex];
     }
-    if (index !== undefined && index <= boundary) {
+    if (index !== undefined) {
       if (index < boundary) {
-        const nextBucket = this.nextEligibleDigestBucket(indexes, index + 1, false, predicate);
-        if (nextBucket !== undefined && indexes[nextBucket]! <= boundary) {
+        const nextBucket = this.nextEligibleDigestBucket(indexes, index + 1, boundary, false, predicate);
+        if (nextBucket !== undefined) {
           if (replay.ambiguousThrough !== boundary || indexes[nextBucket] !== boundary) {
             replay.ambiguousThrough = boundary;
             return undefined;
@@ -2431,8 +2447,8 @@ export class AcpSessionReplayNormalizer {
     ) {
       localLimit = this.nextUnrejectedPromptIndex(localLimit + 1);
     }
-    const localBucket = this.nextEligibleDigestBucket(indexes, searchFrom, true, predicate);
-    if (localBucket !== undefined && indexes[localBucket]! <= localLimit) {
+    const localBucket = this.nextEligibleDigestBucket(indexes, searchFrom, localLimit, true, predicate);
+    if (localBucket !== undefined) {
       return indexes[localBucket];
     }
     // Larger gaps (e.g., server-side history truncation) resync once two
@@ -2475,10 +2491,15 @@ export class AcpSessionReplayNormalizer {
         }
         break;
       }
+      if (replay.nextIndex > replay.attachmentNextIndex) {
+        replay.attachmentNextIndex = replay.nextIndex;
+      }
     } else if (matchIndex >= replay.nextIndex) {
       replay.nextIndex = matchIndex + 1;
-    }
-    if (matchIndex >= replay.attachmentNextIndex) {
+      if (matchIndex >= replay.attachmentNextIndex) {
+        replay.attachmentNextIndex = matchIndex + 1;
+      }
+    } else if (matchIndex >= replay.attachmentNextIndex) {
       replay.attachmentNextIndex = matchIndex + 1;
     }
     const parts = (replay.useLocalTimestamps ? identity.recordedParts : undefined)

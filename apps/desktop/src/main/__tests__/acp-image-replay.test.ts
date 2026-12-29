@@ -15,6 +15,7 @@ import { verifyAntigravityRolloutReplay } from "../../../scripts/antigravity-rol
 import {
   AcpSessionReplayNormalizer,
   acpReplayPromptTextDigest,
+  type AcpReplayPromptIdentity,
   type AcpReplayTurnOutcome,
 } from "../acp/acp-session-normalizer";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
@@ -1953,5 +1954,63 @@ describe("ACP image storage and session/load replay integration", () => {
         turn: { id: `turn-${index}` },
       });
     }
+  });
+
+  it("bounds untimestamped digest bucket scans to the local resync window when many prompts share a digest", () => {
+    const count = 400;
+    const baseAt = 1_795_600_000_000;
+    const reloadAt = 1_798_554_033_000;
+    const sharedDigest = acpReplayPromptTextDigest("Continue");
+    let counting = false;
+    let eligibilityChecks = 0;
+    const prompts: AcpReplayPromptIdentity[] = [];
+    for (let index = 0; index < count; index += 1) {
+      const turnId = `turn-${index}`;
+      prompts.push({
+        turnId,
+        receivedAt: baseAt + index * 2_000,
+        textDigest: acpReplayPromptTextDigest(`Prompt ${index}`),
+      });
+      const steerMessageId = `user:${turnId}:steer:1`;
+      const steer: AcpReplayPromptIdentity = {
+        turnId,
+        receivedAt: baseAt + index * 2_000 + 500,
+        textDigest: sharedDigest,
+      };
+      Object.defineProperty(steer, "steerMessageId", {
+        enumerable: true,
+        get: () => {
+          if (counting) eligibilityChecks += 1;
+          return steerMessageId;
+        },
+      });
+      prompts.push(steer);
+    }
+    const normalizer = new AcpSessionReplayNormalizer({ antigravity: true });
+    normalizer.beginProviderPromptReplay(prompts, true);
+    counting = true;
+    let clock = reloadAt;
+    // Emit 20 swapped steer/prompt turns sharing the exact same steer digest.
+    // An unbounded scan of the 400-entry digest bucket would inspect ~8,000
+    // entries; bounding scans to boundary/localLimit inspects O(1) per prompt.
+    for (let i = 0; i < 20; i += 1) {
+      normalizer.apply({
+        sessionId: "bounded-scan",
+        receivedAt: clock++,
+        update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "Continue" } },
+      });
+      normalizer.apply({
+        sessionId: "bounded-scan",
+        receivedAt: clock++,
+        update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: `Prompt ${i}` } },
+      });
+      normalizer.apply({
+        sessionId: "bounded-scan",
+        receivedAt: clock++,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Reply ${i}` } },
+      });
+    }
+    normalizer.endProviderPromptReplay(undefined);
+    expect(eligibilityChecks).toBeLessThan(20 * 15);
   });
 });
