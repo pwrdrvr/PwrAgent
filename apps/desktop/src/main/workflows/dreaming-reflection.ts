@@ -1,4 +1,5 @@
 import { lstat, open, opendir, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 import { reflectProject, type ReflectionProposal, type ReflectionSource } from "@pwragent/owner-core/dreaming-reflection";
 import { sensitive } from "@pwragent/owner-core/dreaming-corrections";
@@ -51,9 +52,13 @@ async function skillFiles(root: string) {
   const files: string[] = [];
   const dir = await localDirectory(root, ".agents/skills");
   if (!dir) return files;
+  const personal = await realpath(path.join(homedir(), ".agents", "skills")).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (dir === personal) return files;
   let visited = 0;
   for await (const entry of await opendir(dir)) {
-    if (++visited > 128) break;
+    if (++visited > 128) return [];
     if (entry.isDirectory() && /^[a-z0-9-]{1,63}$/.test(entry.name) && !sensitive(entry.name)) {
       files.push(`.agents/skills/${entry.name}/SKILL.md`);
     }
