@@ -74,7 +74,7 @@ function rank(candidates: Candidates, limit: number) {
 
 export class KnowledgeService {
   constructor(
-    private readonly store: Pick<KnowledgeStore, "read" | "change"> & Partial<Pick<KnowledgeStore, "purgeRole">> = new KnowledgeStore(),
+    private readonly store: Pick<KnowledgeStore, "read" | "change" | "observe" | "purgeRole" | "reconcileRoles"> = new KnowledgeStore(),
     private readonly embeddings?: EmbeddingService,
     private readonly assertOwner: () => void = () => {},
     private readonly now = Date.now,
@@ -82,9 +82,16 @@ export class KnowledgeService {
 
   async inspect(identity: KnowledgeIdentity, scope: KnowledgeScope, guard: KnowledgeGuard, citation?: string) {
     this.assertOwner();
-    const notes = await this.store.read(identity, scope);
-    await guard();
-    this.assertOwner();
+    const watch = this.store.observe(identity, [scope]);
+    let notes: KnowledgeNote[];
+    try {
+      notes = await this.store.read(identity, scope);
+      await guard();
+      this.assertOwner();
+      if (!watch.current()) return citation !== undefined ? { status: "gone" } : { scope, notes: [], status: "changed" };
+    } finally {
+      watch.release();
+    }
     if (citation !== undefined) {
       const note = notes.find(item => item.citation === citation);
       if (!note) return { status: "gone" };
@@ -105,12 +112,34 @@ export class KnowledgeService {
 
   async purgeRole(roleId: string) {
     this.assertOwner();
-    await this.store.purgeRole?.(roleId);
+    await this.store.purgeRole(roleId, this.assertOwner);
+  }
+
+  async reconcileRoles(roleIds: () => string[]) {
+    this.assertOwner();
+    await this.store.reconcileRoles(roleIds, this.assertOwner);
   }
 
   /** Trusted owner API. Tools must derive identity from the live caller.
    * An explicit project is mandatory even for a profile-wide role. */
   async recall(request: KnowledgeRequest, authorize?: KnowledgeGuard, signal?: AbortSignal) {
+    const { projectKey, roleId, scope } = request;
+    const identity = { projectKey, roleId };
+    const scopes: KnowledgeScope[] = scope ? [scope] : roleId ? ["project", "role"] : ["project"];
+    const watch = this.store.observe(identity, scopes);
+    try {
+      const result = await this.search(request, watch.current, authorize, signal);
+      if (watch.current()) return result;
+      return {
+        ...result, mode: "lexical" as const, fallback: "evidence_changed" as const,
+        hits: [], coverage: { project: undefined, role: undefined, withheld: 0 },
+      };
+    } finally {
+      watch.release();
+    }
+  }
+
+  private async search(request: KnowledgeRequest, current: () => boolean, authorize?: KnowledgeGuard, signal?: AbortSignal) {
     const { projectKey, roleId, scope, limit = 5, semantic = false } = request;
     const identity = { projectKey, roleId };
     const query = cleanText(request.query, 512);
@@ -156,15 +185,15 @@ export class KnowledgeService {
     const space = describe();
     if (!service || space?.locality !== "local") return result("lexical", candidates, "local_unavailable");
     const changed = async () => {
-      const current = await snapshot();
-      return JSON.stringify(notes) === JSON.stringify(current)
-        ? undefined : result("lexical", lexical(current, query, this.now()), "evidence_changed");
+      const latest = await snapshot();
+      return JSON.stringify(notes) === JSON.stringify(latest)
+        ? undefined : result("lexical", lexical(latest, query, this.now()), "evidence_changed");
     };
     const deadline = AbortSignal.timeout(3000);
     const cancel = signal ? AbortSignal.any([deadline, signal]) : deadline;
     const embed = async (purpose: "query" | "document", inputs: string[]) => {
       try {
-        if (cancel.aborted || describe()?.id !== space.id) return;
+        if (cancel.aborted || describe()?.id !== space.id || !current()) return;
         cost.embeddingCalls++;
         if (purpose === "document") cost.embeddedNotes += inputs.length;
         const response = await service.embed({ purpose, inputs, expectedSpaceId: space.id }, cancel);

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, open, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, opendir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
 import { resolveActiveProfileDir } from "../profile";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 
@@ -12,6 +13,9 @@ export type KnowledgeChange = { action: "save"; text: string; author?: string } 
 export const NOTE_LIMIT = 64;
 const FILE_BYTES = 128 * 1024;
 const locks = new PerKeyAsyncLock();
+// All store instances on the active owner share these revisions. Keep only
+// buckets with in-flight reads. Invalidation is constant work per mutation.
+const revisions = new Map<string, { readers: number }>();
 
 export class KnowledgeError extends Error {
   constructor(readonly code: "forbidden" | "invalid_arguments" | "capacity", reason: string) {
@@ -19,12 +23,14 @@ export class KnowledgeError extends Error {
   }
 }
 
-export function projectIdentity(key: string) {
+export function projectIdentity(key: string, windows = process.platform === "win32") {
   const raw = key.replace(/^directory:/u, "");
   if (!raw || raw !== raw.trim() || /\p{Cc}/u.test(raw) || raw.length > 4096) {
     throw new KnowledgeError("invalid_arguments", "Use one explicit project.");
   }
-  return "directory:" + (path.isAbsolute(raw) ? path.resolve(raw) : raw);
+  const paths = windows ? path.win32 : path.posix;
+  const resolved = paths.isAbsolute(raw) ? paths.resolve(raw) : raw;
+  return "directory:" + (windows ? navigationPathIdentity(resolved, true) : resolved);
 }
 
 // Adapted from #5517's sanitizeMemory. Suppress the entire tail of a PEM
@@ -133,21 +139,77 @@ export class KnowledgeStore {
     private readonly now = Date.now,
   ) {}
 
+  observe(identity: KnowledgeIdentity, scopes: KnowledgeScope[]) {
+    const keys = scopes.flatMap(scope => {
+      const { key, roleId, lock } = bucket(identity, scope);
+      // A role purge invalidates every project, an ordinary note edit only one.
+      return roleId ? [path.join(this.root, key), path.join(this.root, lock)] : [path.join(this.root, key)];
+    });
+    const versions = keys.map(key => {
+      const version = revisions.get(key) ?? { readers: 0 };
+      version.readers++;
+      revisions.set(key, version);
+      return version;
+    });
+    return {
+      current: () => keys.every((key, i) => revisions.get(key) === versions[i]),
+      release: () => keys.forEach((key, i) => {
+        const version = versions[i]!;
+        if (--version.readers === 0 && revisions.get(key) === version) revisions.delete(key);
+      }),
+    };
+  }
+
   read(identity: KnowledgeIdentity, scope: KnowledgeScope) {
     const target = bucket(identity, scope);
     return locks.run(target.lock, () => load(this.root, target));
   }
 
-  async purgeRole(id: string) {
+  async purgeRole(id: string, assertOwner: () => void) {
     if (!id) throw new KnowledgeError("invalid_arguments", "A role identity is required.");
-    await locks.run(roleDirectory(id), async () => {
+    await this.removeRoleDirectory(roleDirectory(id), assertOwner);
+  }
+
+  private async removeRoleDirectory(name: string, assertOwner: () => void) {
+    await locks.run(name, async () => {
       try {
-        const dir = await directory(this.root, false, id);
+        const dir = path.join(await directory(this.root, false), name);
+        if (!(await lstat(dir)).isDirectory()) throw Error("Invalid role knowledge directory.");
+        assertOwner();
+        revisions.delete(path.join(this.root, name));
         await rm(dir, { recursive: true, force: true });
       } catch (error) {
         if (!missing(error)) throw error;
       }
     });
+  }
+
+  /** Role IDs are immutable. Enumerate directories first so a role created
+   * during the scan cannot be mistaken for an interrupted removal. */
+  async reconcileRoles(roleIds: () => string[], assertOwner: () => void) {
+    const pending = new Set<string>();
+    try {
+      const dir = await opendir(await directory(this.root, false));
+      for await (const entry of dir) {
+        if (entry.isDirectory() && /^role-[a-f0-9]{64}$/u.test(entry.name)) pending.add(entry.name);
+      }
+    } catch (error) {
+      if (missing(error)) return;
+      throw error;
+    }
+    if (!pending.size) return;
+    assertOwner();
+    for (const id of roleIds()) pending.delete(roleDirectory(id));
+    let failed = false;
+    for (const name of pending) {
+      assertOwner();
+      try {
+        await this.removeRoleDirectory(name, assertOwner);
+      } catch {
+        failed = true;
+      }
+    }
+    if (failed) throw Error("Some retired role notes could not be removed.");
   }
 
   async change(identity: KnowledgeIdentity, scope: KnowledgeScope, change: KnowledgeChange, guard: KnowledgeGuard) {
@@ -180,6 +242,7 @@ export class KnowledgeStore {
       try {
         await writeFile(temporary, data, { flag: "wx", mode: 0o600, flush: true });
         await guard();
+        revisions.delete(path.join(this.root, key));
         await rename(temporary, target);
       } finally {
         await rm(temporary, { force: true });

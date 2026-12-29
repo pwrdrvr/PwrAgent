@@ -3956,6 +3956,11 @@ export class DesktopBackendRegistry {
 
   private knowledgeService?: KnowledgeService;
 
+  async reconcileRoleKnowledge(): Promise<void> {
+    const store = this.assignedAgents?.store;
+    if (store) await this.knowledgeService?.reconcileRoles(() => store.roleIds());
+  }
+
   async purgeRoleKnowledge(id: string): Promise<void> {
     await this.knowledgeService?.purgeRole(id);
   }

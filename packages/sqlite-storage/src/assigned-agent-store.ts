@@ -232,6 +232,10 @@ export class AssignedAgentStore {
     }).immediate();
   }
 
+  roleIds(): string[] {
+    return this.state.raw.prepare("SELECT id FROM assigned_agents").pluck().all() as string[];
+  }
+
   list(projectKey?: string): AssignedAgent[] {
     return (this.state.raw.prepare("SELECT definition FROM assigned_agents WHERE project IN ('', ?) ORDER BY slug, project")
       .pluck().all(projectKey ?? "") as string[]).map((data) => JSON.parse(data) as AssignedAgent);
