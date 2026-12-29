@@ -7879,4 +7879,27 @@ describe("TranscriptList unified live thinking surface", () => {
       vi.useRealTimers();
     }
   });
+
+  it("keeps remote gap actions accessible instead of showing an empty state when deferred items were omitted", () => {
+    render(
+      <TranscriptList
+        entries={[]}
+        loading={false}
+        loadingMore={false}
+        pagination={{
+          supportsPagination: true,
+          hasPreviousPage: true,
+          previousCursor: "pwf3:window:older",
+          window: { membership: "now", deferred: true, fragments: [] },
+        }}
+        threadId="thread-remote-all-deferred"
+        onLoadDetails={async () => undefined}
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    expect(screen.queryByText("No thread history yet.")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Load earlier" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Load details" })).toBeInTheDocument();
+  });
 });

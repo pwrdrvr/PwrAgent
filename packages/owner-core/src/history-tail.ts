@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { historyPieceSize, type WindowAddress } from "@pwragent/shared/contracts/pwf3-history-window";
+import { historyPieceSize, historySummaryBytes, type WindowAddress } from "@pwragent/shared/contracts/pwf3-history-window";
 import type {
   AppServerBackendKind, AppServerThreadEntry, AppServerThreadMessageOriginKind, AppServerThreadTurnStatus, AppServerTranscriptPhase,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -56,6 +56,8 @@ export type TailCandidate = Identity & ({
   readonly type: "deferred";
   readonly kind: "activity" | "review" | "plan" | "reasoning" | "message";
   readonly count: number;
+  /** Short single-line summary (<= 160 UTF-8 bytes) for remote desktop views. */
+  readonly summary?: string;
 });
 
 // start and length locate a slice within a JS string. Body budgets and
@@ -83,6 +85,44 @@ export const tailPieceBytes = historyPieceSize;
 export const tailMaxItems = 32;
 export const tailMaxBytes = 96 * 1024;
 
+/**
+ * Normalizes a deferred item label to a single well-formed UTF-8 line bounded
+ * by `historySummaryBytes` (160 bytes) so remote desktop windows can display
+ * real command/file summaries without sending heavy tool output or diffs.
+ */
+export function compactWindowSummary(raw: string | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  // Normalize unpaired UTF-16 surrogates via UTF-8 round-trip so PWF3's
+  // strict Unicode text schema always accepts the bounded summary.
+  const wellFormed = /[\uD800-\uDFFF]/u.test(raw) ? Buffer.from(raw).toString("utf8") : raw;
+  const singleLine = wellFormed.replace(/\s+/gu, " ").trim();
+  if (!singleLine) return undefined;
+  if (singleLine.length <= historySummaryBytes && Buffer.byteLength(singleLine) <= historySummaryBytes) {
+    return singleLine;
+  }
+  const ellipsis = "…";
+  const maxBodyBytes = historySummaryBytes - Buffer.byteLength(ellipsis);
+  let bytes = 0;
+  let out = "";
+  for (const ch of singleLine) {
+    const chBytes = Buffer.byteLength(ch);
+    if (bytes + chBytes > maxBodyBytes) break;
+    out += ch;
+    bytes += chBytes;
+  }
+  const trimmed = out.trimEnd();
+  return trimmed ? trimmed + ellipsis : undefined;
+}
+
+function firstNonEmptyLine(text: string | undefined): string | undefined {
+  if (typeof text !== "string") return undefined;
+  for (const line of text.split(/\r?\n/u)) {
+    const trimmed = line.trim();
+    if (trimmed) return trimmed;
+  }
+  return undefined;
+}
+
 export function checkTailBounds({ items, bytes, signal, threadId, backend }: TailRequest) {
   signal.throwIfAborted();
   if (!threadId || threadId.length > 512 || !backend || backend.length > 512) throw new RangeError("Invalid history target");
@@ -98,7 +138,20 @@ export function tailCandidate(row: AppServerThreadEntry): TailCandidate {
     ...(row.createdAt !== undefined && { createdAt: row.createdAt }),
   };
   if (row.type !== "message") {
-    return { ...id, type: "deferred", kind: row.type, count: row.type === "activity" ? row.details.length : 1 };
+    const summary = row.type === "activity"
+      ? compactWindowSummary(row.summary)
+      : row.type === "review"
+        ? compactWindowSummary(row.displayText ?? row.review)
+        : row.type === "plan"
+          ? compactWindowSummary(firstNonEmptyLine(row.explanation ?? row.markdown))
+          : compactWindowSummary(row.summary?.find((line) => line.trim().length > 0));
+    return {
+      ...id,
+      type: "deferred",
+      kind: row.type,
+      count: row.type === "activity" ? row.details.length : 1,
+      ...(summary && { summary }),
+    };
   }
   const attachments = row.parts && row.parts.length > tailMaxItems ? "unknown"
     : row.parts?.some(part => part.type !== "text") ? "deferred" : undefined;

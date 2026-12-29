@@ -270,3 +270,30 @@ it.each([false, true])("keeps before cursors valid while the active turn emits t
   await setImmediate();
   await expect(backend.readThread({ ...view, before })).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
 });
+
+it("surfaces real bounded activity summaries on v20 peers and omits empty Activity/Reasoning stubs", async () => {
+  const graph = await network(false);
+  const { owner, backend } = graph;
+  owner.entries.splice(
+    0,
+    owner.entries.length,
+    { type: "message", role: "user", id: "u-1", text: "Check latency", turn: { id: "active", status: "in_progress" } },
+    { type: "activity", id: "act-1", summary: "Ran cargo test -p riser", details: [], turn: { id: "active", status: "in_progress" } },
+    { type: "reasoning", id: "rs-empty", summary: [], content: ["hidden body"], turn: { id: "active", status: "in_progress" } },
+    { type: "reasoning", id: "rs-headed", summary: ["Checking QUIC pacing loop"], content: ["hidden body"], turn: { id: "active", status: "in_progress" } },
+  );
+
+  const result = await backend.readThread(view);
+  expect(result.replay.pagination.window?.deferred).toBe(true);
+  expect(result.replay.entries.map((entry) => ({
+    id: entry.id,
+    type: entry.type,
+    summary: entry.type === "activity" ? entry.summary : undefined,
+  }))).toEqual([
+    { id: "u-1", type: "message", summary: undefined },
+    { id: "act-1", type: "activity", summary: "Ran cargo test -p riser" },
+    { id: "rs-headed", type: "activity", summary: "Checking QUIC pacing loop" },
+  ]);
+  // Empty reasoning never produces a bare "Reasoning" or "Activity" stub row.
+  expect(result.replay.entries.some((entry) => entry.id === "rs-empty")).toBe(false);
+});

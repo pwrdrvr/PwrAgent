@@ -2303,7 +2303,10 @@ export function TranscriptList(props: TranscriptListProps) {
       syncScrollState,
     };
   }, [requestOlderPageIfUnderflowing, scrollToBottom, syncScrollState]);
-  const hasScrollContainer = hasTranscriptContent || hasPendingContent;
+  const hasRemoteHistoryGap = Boolean(
+    windowedHistory && (canLoadOlder || (windowedHistory.deferred && props.onLoadDetails)),
+  );
+  const hasScrollContainer = hasTranscriptContent || hasPendingContent || hasRemoteHistoryGap;
 
   useEffect(() => {
     const content = scrollContentRef.current;
@@ -2451,7 +2454,7 @@ export function TranscriptList(props: TranscriptListProps) {
     return <TranscriptError desktopApi={props.desktopApi} text={props.error} />;
   }
 
-  if (!hasTranscriptContent && !hasPendingContent) {
+  if (!hasTranscriptContent && !hasPendingContent && !hasRemoteHistoryGap) {
     return (
       <TranscriptPlaceholderFrame>
         <p className="transcript-empty">No thread history yet.</p>
