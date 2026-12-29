@@ -31,7 +31,7 @@ import {
   checkPeerApplicationWorkspace,
   readPeerApplications,
 } from "../../renderer/src/lib/useDesktopApplications";
-import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
+import { dstRunCount } from "./helpers/dst-kit";
 import { network } from "./helpers/pwf3-desktop-network";
 
 const ALL_ADMIN_CAPS: readonly FederationCapability[] = [
@@ -146,20 +146,17 @@ describe("PWF3 git-write, PR merge, and viewer desktop peer ops (MBT, DST, scali
             }, owned, options)),
         });
 
-        let mergeResult: { ok: boolean } | undefined;
-        let done = false;
-        const mergePromise = scheduler.schedule(Promise.resolve(), "merge-call").then(async () => {
-          mergeResult = await backend.mergeThreadPullRequestV1({
+        const mergePromise = scheduler.schedule(Promise.resolve(), "merge-call").then(() =>
+          backend.mergeThreadPullRequestV1({
             ...thread,
             url,
             method,
             ...(bypassChecks ? { bypassChecks: true } : {}),
-          });
-          done = true;
-        });
+          }));
 
+        let mutation: Promise<void> | undefined;
         if (midFlightMutation !== "none") {
-          void scheduler.schedule(Promise.resolve(), `mutate:${midFlightMutation}`).then(() => {
+          mutation = scheduler.schedule(Promise.resolve(), `mutate:${midFlightMutation}`).then(() => {
             if (midFlightMutation === "revoke_admin") {
               livePr = { ...livePr, viewerCanMergeAsAdmin: false };
             } else if (midFlightMutation === "narrow_method") {
@@ -172,8 +169,10 @@ describe("PWF3 git-write, PR merge, and viewer desktop peer ops (MBT, DST, scali
           });
         }
 
-        await drainSchedulerUntil(scheduler, () => done);
-        await mergePromise;
+        // Each run replaces the same owner's fixture. A slow transport can
+        // outlive a fixed number of event-loop turns and submit into the
+        // next run while fast-check shrinks the failing schedule.
+        const [mergeResult] = await scheduler.waitFor(Promise.all([mergePromise, mutation]));
 
         // Universal safety invariants across every schedule:
         for (const call of submitted) {
@@ -191,12 +190,19 @@ describe("PWF3 git-write, PR merge, and viewer desktop peer ops (MBT, DST, scali
           }
         }
         if (submitted.length === 0) {
-          expect(mergeResult?.ok).toBe(false);
+          expect(mergeResult.ok).toBe(false);
         } else {
-          expect(mergeResult?.ok).toBe(true);
+          expect(mergeResult.ok).toBe(true);
         }
       },
-    ), { numRuns: dstRunCount(20) });
+    ), {
+      numRuns: dstRunCount(20),
+      // A delayed rebase appeared in the next squash case on a queued PR.
+      examples: [
+        [fc.schedulerFor([2, 1]), "rebase", false, false, false, true, false, false, "revoke_admin"],
+        [fc.schedulerFor([2, 1]), "squash", false, false, false, true, false, false, "revoke_admin"],
+      ],
+    });
   });
 
   it("named counterexample: remote merge-queue PR with mergeProtectionBlocked=true still enqueues without bypass", async () => {
@@ -628,7 +634,7 @@ it("shares guarded selections in both desktop directions and refuses queue chang
   const hosts = [ownerGit(owner.desktop.backend, thread), ownerGit(viewer.desktop.backend, thread)];
   expect(await backend.mergeThreadPullRequestV1({ ...thread, url: target.url, method: "merge" })).toMatchObject({ ok: true });
   for (const [i, peer] of [client, owner.engine.client("viewer")!].entries()) {
-    expect(peer.gitVersion()).toBe(2);
+    expect(peer.gitVersion()).toBe(3);
     const host = hosts[i]!;
     const git = gitOperations(peer, code => new Error(String(code)));
     for (const method of ["merge", "squash", "rebase"] as const) {

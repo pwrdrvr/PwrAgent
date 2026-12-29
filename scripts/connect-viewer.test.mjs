@@ -36,7 +36,7 @@ function message(lane, type, ...values) {
   return Buffer.concat([header, payload]);
 }
 
-async function handshake(grantReduced, navigation = 4) {
+async function handshake(grantReduced, navigation = 4, git) {
   const host = identity(randomUUID()), device = identity("device");
   const sent = [];
   const closed = vi.fn(), changed = vi.fn(), disconnected = vi.fn();
@@ -55,7 +55,7 @@ async function handshake(grantReduced, navigation = 4) {
   const init = decodeClientInit(await take());
   expect(init.features).toBe(0x51a0n);
   expect(init.profiles.get(2)).toBe(2);
-  expect(init.profiles.get(5)).toBe(2);
+  expect(init.profiles.get(5)).toBe(3);
   expect(init.profiles.get(10)).toBe(1);
   expect(init.profiles.get(1)).toBe(5);
   expect(init.profiles.get(3)).toBe(1);
@@ -63,11 +63,15 @@ async function handshake(grantReduced, navigation = 4) {
   // told the reader to update a current computer to open its localhost links.
   expect(init.profiles.get(13)).toBe(18);
   expect(init.pq).toBeUndefined();
-  // Exercise the original navigation and thread dialect on today's viewer.
-  const server = respond(host, init, { ...init, features: 0x120n, scopes: 15n, profiles: new Map([[1, navigation], [2, 1]]) });
+  // Default to the original navigation and thread dialect. A Git owner can
+  // select an earlier Git revision independently of the viewer's offer.
+  const selected = git
+    ? { features: 0x4120n, scopes: 55n, profiles: new Map([[1, navigation], [2, 1], [5, git], [13, 17]]) }
+    : { features: 0x120n, scopes: 15n, profiles: new Map([[1, navigation], [2, 1]]) };
+  const server = respond(host, init, { ...init, ...selected });
   deliver(encodeServerAccept(server.reply));
   const session = server.complete({ finish: decodeClientFinish(await take()).auth,
-    pins: [{ id: "device-" + device.key.toString("base64url"), key: device.key, scopes: 7n }] });
+    pins: [{ id: "device-" + device.key.toString("base64url"), key: device.key, scopes: git ? 55n : 7n }] });
   const rx = new RecordCipher(session.c2s, "receive"), tx = new RecordCipher(session.s2c, "send");
   session.zeroize();
   expect(rx.receive(await take())).toEqual(message(1, 11, 1, 0));
@@ -430,6 +434,19 @@ it.each([
     expect(closed).not.toHaveBeenCalled();
   } finally {
     vi.useRealTimers();
+    viewer.close();
+  }
+});
+
+it.each([1, 2, 3])("uses the owner's selected WORKSPACE_GIT v%i for ordinary Git operations", async git => {
+  const { send, opening } = await handshake(undefined, 5, git);
+  send(message(1, 11, 2, 55));
+  const viewer = await opening;
+  try {
+    expect(viewer.scopes).toBe(55);
+    // Git read (16) and merge (32) remain available from v2 onward.
+    expect(viewer.services).toBe(git >= 2 ? 48 : 0);
+  } finally {
     viewer.close();
   }
 });
