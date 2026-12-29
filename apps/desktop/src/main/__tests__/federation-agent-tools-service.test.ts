@@ -3059,7 +3059,7 @@ describe("create_instance_thread access ceiling", () => {
     const args = { instanceId, projectKey: "dir:/repo", input: "Review the importer", backend: "codex",
       model: "gpt-6.3-astra", reasoningEffort: "high", workMode: "worktree", requiredWorkMode: "worktree" };
     const forward = vi.fn(async (passed: unknown) => router.handleDynamicToolCall({
-      backend: context.backend, call: { ...context, namespace: "pwragent", tool, arguments: passed },
+      backend: context.backend, call: { ...context, namespace: "pwragent", tool, arguments: JSON.parse(JSON.stringify(passed)) },
     }));
     const run = async (executionMode?: unknown) => {
       try {
