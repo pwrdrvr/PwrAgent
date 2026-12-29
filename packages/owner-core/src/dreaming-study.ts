@@ -77,6 +77,7 @@ export function evaluateStudies(studies: Study[], rows: Observation[], now: numb
   }
   return studies.map(({ source, final, projectKey, builderKey: _builderKey, ...study }) => {
     if (final) return final;
+    const evaluation = projectKey ? { ...study, projectKey } : study;
     const key = groupKey(source, study.slug);
     const until = study.startedAt + studyWindow;
     const sample = (byKey.get(key) ?? []).filter(r => r.at > study.startedAt && r.at <= Math.min(now, until));
@@ -87,7 +88,7 @@ export function evaluateStudies(studies: Study[], rows: Observation[], now: numb
       const status = after === undefined || sample.length < 2 ? now < until ? "collecting" : "inconclusive"
         : afterSuccessPct !== undefined && study.beforeSuccessPct !== undefined && afterSuccessPct < study.beforeSuccessPct
           ? "regressed" : after < study.before ? "improved" : after > study.before ? "regressed" : "unchanged";
-      return { ...study, afterRuns: sample.length, after, afterSuccessPct, status };
+      return { ...evaluation, afterRuns: sample.length, after, afterSuccessPct, status };
     }
     const group = aggregate(sample).get(key);
     const after = group?.runs ? average(group, study.metric) : undefined;
@@ -96,6 +97,6 @@ export function evaluateStudies(studies: Study[], rows: Observation[], now: numb
     const status = worse ? "regressed"
       : after === undefined || !group || group.runs < 2 ? now < until ? "collecting" : "inconclusive"
       : compareAverages(study, group);
-    return { ...study, ...(projectKey ? { projectKey } : {}), afterRuns: group?.runs ?? 0, after, afterSuccessPct, status };
+    return { ...evaluation, afterRuns: group?.runs ?? 0, after, afterSuccessPct, status };
   });
 }
