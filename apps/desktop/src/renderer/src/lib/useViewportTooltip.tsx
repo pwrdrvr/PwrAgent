@@ -439,11 +439,22 @@ function animationsMovingAnchor(target: HTMLElement): Animation[] {
 }
 
 function toTargetRect(rect: DOMRect | TooltipTargetRect): TooltipTargetRect {
+  const left = Number.isFinite(rect.left) ? rect.left : 0;
+  const top = Number.isFinite(rect.top) ? rect.top : 0;
+  // Derive `right`/`bottom` from `left + width` / `top + height` when present:
+  // test doubles stubbed with only a size omit `right`/`bottom`, and storing
+  // `undefined` produces `NaN` placement coordinates that re-render forever.
+  const right = "width" in rect && Number.isFinite(rect.width)
+    ? left + rect.width
+    : Number.isFinite(rect.right) ? rect.right : left;
+  const bottom = "height" in rect && Number.isFinite(rect.height)
+    ? top + rect.height
+    : Number.isFinite(rect.bottom) ? rect.bottom : top;
   return {
-    bottom: rect.bottom,
-    left: rect.left,
-    right: rect.right,
-    top: rect.top,
+    bottom,
+    left,
+    right,
+    top,
   };
 }
 

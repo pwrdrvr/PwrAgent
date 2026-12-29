@@ -1944,4 +1944,15 @@ describe("observeTooltipAnchor native geometry", () => {
     expect(computedStyleCalls).toBeGreaterThan(callsAfterFirstScroll);
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
   });
+
+  it("places a tooltip without looping when getBoundingClientRect omits right and bottom", () => {
+    render(<TooltipFixture />);
+    const button = screen.getByRole("button");
+    button.getBoundingClientRect = () => ({ left: 40, top: 80, width: 120, height: 28 } as DOMRect);
+
+    fireEvent.mouseEnter(button);
+    const tooltip = screen.getByRole("tooltip");
+    expect(Number.isFinite(Number.parseFloat(tooltip.style.left))).toBe(true);
+    expect(Number.isFinite(Number.parseFloat(tooltip.style.top))).toBe(true);
+  });
 });
