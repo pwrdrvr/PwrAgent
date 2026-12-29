@@ -1,4 +1,6 @@
 {
+  "tool-family-success": {"commits": 0, "note": "One ordinary successful family with settlement", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "tool-family-retry": {"commits": 1, "note": "One failed family and its repeated completion", "observedWalBytes": 8272, "rowsChanged": 1, "statements": 1},
   "dreaming-guidance": {"commits": 17, "note": "One project scan offering an inert guidance review", "observedWalBytes": 313152, "rowsChanged": 30, "statements": 31},
   "dreaming-live": {"commits": 1, "note": "Mark a launched repair live twice", "observedWalBytes": 8240, "rowsChanged": 2, "statements": 2},
   "dreaming-launch": {"commits": 2, "note": "Claim one builder and record the start", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 2},

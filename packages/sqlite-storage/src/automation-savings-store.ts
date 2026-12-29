@@ -8,6 +8,7 @@ import {
 } from "@pwragent/owner-core/dreaming-study";
 import { dreamingScopeFields, type DreamingActor, type DreamingResult, type DreamingScope } from "@pwragent/shared/automation-savings";
 import { ThreadTodoStore } from "./thread-todo-store";
+import { toolControls } from "./tool-turn-evidence";
 import type { StateDb } from "./state-db";
 import { sqliteUsageActivityChangeVersion } from "./sqlite-usage-activity-change-version";
 
@@ -147,17 +148,20 @@ export const savingsSignalsSql = `
     FROM thread_tool_invocations ORDER BY rowid DESC LIMIT 2048
   ), settled AS MATERIALIZED (
     SELECT backend, thread_id, procedures FROM thread_tool_turn_summaries ORDER BY rowid DESC LIMIT 2048
-  ), procedures AS (
-    SELECT *, lag(family) OVER turn_order AS prior, lag(status) OVER turn_order AS prior_status,
+  ), ordered AS (
+    SELECT *, lag(CASE WHEN incident_only = 0 THEN family END) OVER turn_order AS prior,
+      lag(CASE WHEN incident_only = 0 THEN status END) OVER turn_order AS prior_status,
       lag(command) OVER turn_order AS prior_command
     -- Live incident rows are sparse even before the summary lands. Never
     -- infer adjacency across omitted commands or an interrupted session.
-    FROM tools WHERE incident_only = 0 AND observed_at BETWEEN ?1 AND ?2 AND length(turn_id) > 0
+    FROM tools WHERE observed_at BETWEEN ?1 AND ?2 AND length(turn_id) > 0
       AND NOT EXISTS (
         SELECT 1 FROM thread_tool_turn_summaries s
         WHERE s.backend = tools.backend AND s.thread_id = tools.thread_id AND s.turn_id = tools.turn_id
       )
     WINDOW turn_order AS (PARTITION BY backend, thread_id, turn_id ORDER BY observed_at, seq)
+  ), procedures AS (
+    SELECT * FROM ordered WHERE incident_only = 0
   ), roles AS MATERIALIZED (
     SELECT parent_backend, parent_thread, json_extract(metadata, '$.finishedAt') AS at,
       json_extract(metadata, '$.status') AS status, json_extract(metadata, '$.roleSlug') AS role, json_extract(metadata, '$.failure') AS failure
@@ -197,8 +201,11 @@ export const savingsSignalsSql = `
         SUM(estimated_output_tokens), 0, MIN(prior_status = 'completed' AND status = 'completed'), backend, thread_id, 0, 0
       FROM procedures WHERE prior != family AND prior_status IN ('completed', 'failed') AND status IN ('completed', 'failed')
       GROUP BY backend, thread_id, turn_id, prior, family
-    UNION ALL SELECT 'procedure', json_extract(p.value, '$.slug'), json_extract(p.value, '$.at'),
-        json_extract(p.value, '$.tokens'), 0, json_extract(p.value, '$.success'), settled.backend, settled.thread_id, 0, 0
+    -- Older summaries contain untagged procedures only.
+    UNION ALL SELECT CASE WHEN json_extract(p.value, '$.source') = 'tool' THEN 'tool' ELSE 'procedure' END,
+        json_extract(p.value, '$.slug'), json_extract(p.value, '$.at'),
+        json_extract(p.value, '$.tokens'), 0, json_extract(p.value, '$.success'), settled.backend, settled.thread_id,
+        COALESCE(json_extract(p.value, '$.retries'), 0), COALESCE(json_extract(p.value, '$.errors'), 0)
       FROM settled CROSS JOIN json_each(settled.procedures) p
       WHERE json_extract(p.value, '$.at') BETWEEN ?1 AND ?2
     UNION ALL SELECT 'tool', family, MAX(observed_at), SUM(estimated_output_tokens), 0,
@@ -235,6 +242,21 @@ export const savingsSignalsSql = `
     (SELECT COUNT(*) FROM settled) = 2048 OR (SELECT COUNT(*) FROM tools) = 2048 OR (SELECT COUNT(*) FROM objects) = 1024 OR (SELECT COUNT(*) FROM runs) = 512
     OR (SELECT COUNT(*) FROM failures) = 512 OR (SELECT COUNT(*) FROM factory) = 128
     OR (SELECT COUNT(*) FROM window) = 2048 OR (SELECT COUNT(*) FROM history) = 512 OR (SELECT COUNT(*) FROM roles) = 512, NULL, NULL, 0, 0
+`;
+
+// Read clean controls and durable observations in the same snapshot. The
+// indexed turn identity suppresses replays against summaries or dense history.
+// Sparse incident rows alone cannot establish a denominator or adjacency.
+const savingsSignalsWithControlsSql = savingsSignalsSql + `
+  UNION ALL SELECT 'tool', json_extract(c.value, '$.slug'), json_extract(c.value, '$.at'),
+    json_extract(c.value, '$.tokens'), 0, 1, json_extract(c.value, '$.backend'), json_extract(c.value, '$.threadId'), 0, 0
+  FROM json_each(?3) c WHERE json_extract(c.value, '$.at') BETWEEN ?1 AND ?2
+    AND NOT EXISTS (SELECT 1 FROM thread_tool_turn_summaries s
+      WHERE s.backend = json_extract(c.value, '$.backend') AND s.thread_id = json_extract(c.value, '$.threadId')
+        AND s.turn_id = json_extract(c.value, '$.turnId'))
+    AND NOT EXISTS (SELECT 1 FROM thread_tool_invocations t
+      WHERE t.backend = json_extract(c.value, '$.backend') AND t.thread_id = json_extract(c.value, '$.threadId')
+        AND t.turn_id = json_extract(c.value, '$.turnId') AND t.incident_only = 0)
 `;
 
 export class AutomationSavingsStore implements SavingsReader {
@@ -274,6 +296,10 @@ export class AutomationSavingsStore implements SavingsReader {
     return { key: this.state as object, dbPath: db.name };
   }
 
+  toolControls() {
+    return toolControls(this.state.raw);
+  }
+
   reportSource(now: number) {
     const source = this.scanSource();
     const db = this.state.raw;
@@ -299,9 +325,9 @@ export class AutomationSavingsStore implements SavingsReader {
     const reviews: ThreadReview[] = [];
     const rows = this.state.raw.prepare(`SELECT CASE WHEN length(CAST(payload AS BLOB)) <= 65536 THEN payload END
       FROM thread_reviews WHERE updated_at BETWEEN ? AND ? ORDER BY updated_at DESC, review_id LIMIT 65`)
-      .pluck().iterate(from, now);
+      .pluck();
     let read = 0;
-    for (const payload of rows) {
+    for (const payload of rows.iterate(from, now)) {
       if (++read > 64 || typeof payload !== "string") {
         truncated = true;
         continue;
@@ -454,10 +480,14 @@ function withStudy(prior: Study[], study: Study) {
 
 // Shared by the read-only worker and the SQLite storage contract tests.
 // One bounded sample covers all tracked proposals, independent of their count.
-export function dreamingSample(db: StateDb["raw"], now: number, studies: Study[], preview: boolean, adoption?: Adoption) {
+export function dreamingSample(db: StateDb["raw"], now: number, studies: Study[], preview: boolean, adoption?: Adoption,
+  controls = toolControls(db)) {
   const since = Math.min(now - studyWindow, ...studies.filter(item => !item.final).map(item => item.startedAt));
-  const rows = db.prepare(savingsSignalsSql).all({ 1: since, 2: now }) as import("@pwragent/owner-core/dreaming-proposals").DreamingObservation[];
-  const sampled = rows.some(r => r.source === "coverage" && r.success === 1);
+  const rows = db.prepare(savingsSignalsWithControlsSql).all({ 1: since, 2: now, 3: JSON.stringify(controls) }) as
+    import("@pwragent/owner-core/dreaming-proposals").DreamingObservation[];
+  // Successful single-call controls are local to the observing owner session.
+  const sampled = rows.some(r => r.source === "tool" || (r.source === "coverage" && r.success === 1))
+    || studies.some(s => !s.final && s.source === "tool");
   const recent = rows.filter(r => r.source !== "coverage" && r.at >= now - studyWindow);
   // Give an adopted change its comparison window before asking the
   // classifier to recommend a second intervention for that same target.

@@ -82,14 +82,21 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     await savingsWorker(tempDir);
     const now = Date.now() - 100;
     for (const threadId of ["one", "two", "elsewhere"]) {
-      await overlay.upsertThreadToolInvocations({ invocations: [0, 1].map(index => ({
-        backend: "codex", threadId, turnId: "turn", itemId: String(index), invocationId: threadId + index,
-        toolName: "exec_command", normalizedCommand: "pnpm test PRIVATE", category: "shell",
-        status: index ? "completed" : "failed", observedAt: now + index, updatedAt: now + index,
-        outputChars: 400, outputLines: 1, estimatedOutputTokens: 100, warningLines: 0, errorLines: 1 - index,
-        infoLines: 0, debugLines: 0, outputTruncated: false, noisy: false,
-      })) });
+      for (const index of [0, 1]) {
+        overlay.observeToolCompletion({
+          backend: "codex", threadId, turnId: "turn", itemId: String(index), invocationId: threadId + index,
+          toolName: "exec_command", normalizedCommand: "pnpm test PRIVATE", category: "shell",
+          status: index ? "completed" : "failed", observedAt: now + index, updatedAt: now + index,
+          outputChars: 0, outputLines: 0, estimatedOutputTokens: 0, warningLines: 0, errorLines: 1 - index,
+          infoLines: 0, debugLines: 0, outputTruncated: false, noisy: false,
+        }, false);
+      }
+      overlay.finishToolTurn("codex", threadId, "turn");
     }
+    expect(db.raw.prepare("SELECT count(*) FROM thread_tool_invocations").pluck().get()).toBe(0);
+    expect(JSON.stringify(db.raw.prepare("SELECT procedures FROM thread_tool_turn_summaries").all())).not.toContain("PRIVATE");
+    // Even a profile with no priced savings must see scoped failure evidence.
+    expect((await preview()).preview?.proposals).toMatchObject([{ slug: "pnpm-test", failures: 2, retries: 2 }]);
     const router = resolveAgentToolCatalogs({ workflowHandler: service.handle }).find(c => c.id === "automation_inspection")!.router;
     for (let i = 0; i < 2; i++) {
       store.savings().record("spend" + i, { at: now, kind: "workflow", runId: "job" + i, slug: "legacy",
@@ -106,7 +113,7 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     expect(inspected.structuredContent).toMatchObject({ proposals: before.preview!.proposals });
     expect(before.preview?.candidates).toEqual([]);
     expect(before.preview?.proposals).toMatchObject([{ projectKey, slug: "pnpm-test", failures: 2, retries: 2,
-      runs: 2, tokens: 400, status: "new" }]);
+      runs: 2, errors: 2, tokens: 0, status: "new" }]);
     expect(JSON.stringify(before)).not.toContain("PRIVATE");
     expect(recall).not.toHaveBeenCalled();
     const [local, agent] = await Promise.all([
@@ -193,18 +200,22 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     vi.spyOn(Date, "now").mockReturnValue(end);
     for (const threadId of ["one", "elsewhere"]) {
       const own = threadId === "one";
-      await overlay.upsertThreadToolInvocations({ invocations: [1, 2].map(index => ({
-        backend: "codex", threadId, turnId: "new" + index, itemId: "t", invocationId: "new" + threadId + index,
-        toolName: "exec_command", normalizedCommand: "pnpm test", category: "shell",
-        status: own ? "completed" : "failed", observedAt: end - index, updatedAt: end - index,
-        outputChars: 400, outputLines: 1, estimatedOutputTokens: 100, warningLines: 0, errorLines: own ? 0 : 1,
-        infoLines: 0, debugLines: 0, outputTruncated: false, noisy: false,
-      })) });
+      for (const index of [1, 2]) {
+        overlay.observeToolCompletion({
+          backend: "codex", threadId, turnId: "new" + index, itemId: "t", invocationId: "new" + threadId + index,
+          toolName: "exec_command", normalizedCommand: "pnpm test", category: "shell",
+          status: own ? "completed" : "failed", observedAt: end - index, updatedAt: end - index,
+          outputChars: 400, outputLines: 1, estimatedOutputTokens: 100, warningLines: 0, errorLines: own ? 0 : 1,
+          infoLines: 0, debugLines: 0, outputTruncated: false, noisy: false,
+        }, false);
+        overlay.finishToolTurn("codex", threadId, "new" + index);
+      }
     }
+    expect(db.raw.prepare("SELECT count(*) FROM thread_tool_invocations").pluck().get()).toBe(0);
     const result = await service.dreaming({ action: "status" }, () => undefined);
     store.savings().finishStudies(result.evaluations, end);
     expect(store.savings().studies().find(item => item.id === card!.id)?.final).toMatchObject({
-      afterRuns: 2, after: 0, afterSuccessPct: 100, status: "improved",
+      afterRuns: 2, after: 0, afterSuccessPct: 100, status: "improved", sampled: true,
     });
   } finally {
     service.stop();

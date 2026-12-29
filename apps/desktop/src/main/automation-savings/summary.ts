@@ -61,7 +61,7 @@ export async function readDreaming(store: Ledger, preview = false, adoption?: Ad
       }
       const now = Date.now();
       const sample = await calculate<Sample>({
-        dbPath, now, dreaming: { studies, preview: scan.preview, adoption: track },
+        dbPath, now, dreaming: { studies, preview: scan.preview, adoption: track, controls: store.toolControls() },
       });
       const rows = sample.studyRows;
       if (rows) {
