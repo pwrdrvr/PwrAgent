@@ -570,6 +570,29 @@ describe("chosen dispatch backend", () => {
 });
 
 describe("dispatch access mode compatibility", () => {
+  it.each([true, false])("requires the provider to honor Default Access only for a claimed Dreaming repair (claimed=%s)", async (claimed) => {
+    const { registry } = fakeRegistry({ executionMode: "full-access" });
+    const project = { key: "directory:/repo", label: "App", path: "/repo", kind: "directory" as const, hasLaunchpad: true };
+    const runners = createThreadTodoRunners({
+      registry: registry as unknown as ThreadTodoRunnerRegistry,
+      listProjects: async () => [project],
+    });
+    const claimBuilder = vi.fn();
+    await runners.startThread({
+      sourceBackend: "acp:kimi", sourceThreadId: "source", cwd: project.path, project, crossProject: false,
+      todo: CARD, action: { type: "start_thread", prompt: "Fix it", workMode: "worktree", executionMode: "default" },
+      ...(claimed ? { claimBuilder } : {}),
+    });
+    const start = registry.startThread.mock.calls[0]![0];
+    expect(start).toMatchObject({ backend: "acp:kimi", executionMode: "default", requiredWorkMode: "worktree" });
+    if (claimed) {
+      expect(claimBuilder).toHaveBeenCalledWith(project);
+      expect(start).toHaveProperty("rejectExecutionModePromotion", true);
+    } else {
+      expect(start).not.toHaveProperty("rejectExecutionModePromotion");
+    }
+  });
+
   it.each(["codex", "claude"] as const)("starts on ACP Default Access when inheriting %s Auto", async (sourceBackend) => {
     const { registry, runners } = fakeRegistry({ ...FULL_ACCESS_SOL, executionMode: "auto" });
     await runners.startThread({ sourceBackend, sourceThreadId: "source", crossProject: false,

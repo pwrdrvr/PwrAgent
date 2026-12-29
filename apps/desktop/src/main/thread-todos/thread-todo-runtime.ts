@@ -1259,6 +1259,9 @@ export function createThreadTodoRunners(params: {
         backend: chosen.backend,
         ...(cwd ? { cwd } : {}),
         ...settings,
+        // A Dreaming repair must keep Default Access even if the provider's
+        // session opens with different permissions than its catalog advertised.
+        ...(claimBuilder ? { rejectExecutionModePromotion: true as const } : {}),
         ...(access.acpRuntime ? { acpRuntime: { ...access.acpRuntime, updatedAt: Date.now() } } : {}),
         // The lists draw the card's thread as starting while its worktree
         // and setup run; the thread's own row takes the slot when it lands.
