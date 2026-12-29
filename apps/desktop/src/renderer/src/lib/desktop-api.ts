@@ -1621,6 +1621,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   dreaming?: (request: import("@pwragent/shared/automation-savings").DreamingRequest) =>
     Promise<import("@pwragent/shared/automation-savings").DreamingResult>;
   readDreamingSchedule?: () => Promise<import("@pwragent/shared/automation-savings").DreamingSchedule | undefined>;
+  readDreamingSchedules?: () => Promise<import("@pwragent/shared/automation-savings").DreamingSchedules>;
   readAutomationSavings?: (request: import("@pwragent/shared/automation-savings").SavingsRequest) =>
     Promise<import("@pwragent/shared/automation-savings").AutomationSavingsSummary>;
   readUsageActivity?: (request: ReadUsageActivityRequest) => Promise<ReadUsageActivityResponse>;

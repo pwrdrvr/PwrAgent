@@ -59,7 +59,7 @@ import {
 } from "../../app-server/thread-pending-wakes";
 import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../../../shared/ipc";
 import { readAutomationSavings } from "../../automation-savings/summary";
-import { readDreamingSchedule } from "../../storage/desktop-automation-savings";
+import { readDreamingSchedule, readDreamingSchedules } from "../../storage/desktop-automation-savings";
 import { AUTOMATION_SAVINGS_CHANNEL, WORKFLOW_CHANNEL, DREAMING_CHANNEL, DREAMING_SCHEDULE_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL } from "../../../shared/ipc";
 import { THREAD_FAMILY_PRICING_READ_CHANNEL } from "../../../shared/ipc";
 import {
@@ -800,7 +800,8 @@ export function registerAppServerIpcHandlers(
   ipcMain.handle(DREAMING_CHANNEL, (_event, request: import("@pwragent/shared/automation-savings").DreamingRequest) =>
     appServerService.dreaming(request));
   ipcMain.removeHandler(DREAMING_SCHEDULE_CHANNEL);
-  ipcMain.handle(DREAMING_SCHEDULE_CHANNEL, () => readDreamingSchedule());
+  ipcMain.handle(DREAMING_SCHEDULE_CHANNEL, (_event, action?: unknown) =>
+    action === "list" ? readDreamingSchedules() : readDreamingSchedule());
   ipcMain.removeHandler(AUTOMATION_SAVINGS_CHANNEL);
   ipcMain.handle(AUTOMATION_SAVINGS_CHANNEL, (_event, request: unknown) => readAutomationSavings(request));
   ipcMain.removeHandler(USAGE_ACTIVITY_READ_CHANNEL);

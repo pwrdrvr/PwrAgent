@@ -84,7 +84,7 @@ const day = 86_400_000;
 describe("Dreaming controls", () => {
   it("shows the exact saved project or explicit destination after a scheduling action and nothing private", () => {
     fc.assert(fc.property(fc.constantFrom("projectKey", "targetProjectKey"), fc.string({ minLength: 1 }), (field, name) => {
-      const scope = { [field]: "directory:/work/" + name };
+      const scope = { [field]: "directory:/work/" + name + "/repo" };
       const summary = { id: "one", threadId: "owner", backend: "codex", status: "enabled" } as const;
       const detail = { ...summary, taskPrompt: "Private", scriptInput: { ...scope, secretNote: "Private" } };
       expect(dreamingSchedule(detail)).toEqual({ ...summary, ...scope });

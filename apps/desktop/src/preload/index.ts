@@ -3316,6 +3316,7 @@ const desktopApi = Object.freeze({
   dreaming: async (request: import("@pwragent/shared/automation-savings").DreamingRequest) =>
     await ipcRenderer.invoke(DREAMING_CHANNEL, request),
   readDreamingSchedule: async () => await ipcRenderer.invoke(DREAMING_SCHEDULE_CHANNEL),
+  readDreamingSchedules: async () => await ipcRenderer.invoke(DREAMING_SCHEDULE_CHANNEL, "list"),
   readAutomationSavings: async (request: import("@pwragent/shared/automation-savings").SavingsRequest) =>
     await ipcRenderer.invoke(AUTOMATION_SAVINGS_CHANNEL, request),
   readUsageActivity: async (request: ReadUsageActivityRequest): Promise<ReadUsageActivityResponse> =>

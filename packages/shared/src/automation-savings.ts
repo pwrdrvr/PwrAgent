@@ -3,10 +3,23 @@ import type { AutomationDetail } from "./contracts/automations";
 type ScheduleFields = Pick<AutomationDetail,
   "id" | "backend" | "threadId" | "status" | "schedule" | "nextRunAt" | "lastRunAt" | "lastRunStatus">;
 export type DreamingSchedule = ScheduleFields & { projectKey?: string; targetProjectKey?: string };
+export type DreamingSchedules = { schedules: DreamingSchedule[]; truncated: boolean };
+
+/** This only checks the wire format. The owner resolves the registered directory at run time. */
+export function validDreamingScheduleScope(input: unknown): boolean {
+  if (input === undefined) return true;
+  if (input === null || typeof input !== "object" || Array.isArray(input)) return false;
+  const { projectKey, targetProjectKey } = input as Record<string, unknown>;
+  if (projectKey !== undefined && targetProjectKey !== undefined) return false;
+  const key = projectKey === undefined ? targetProjectKey : projectKey;
+  return key === undefined || typeof key === "string" && key.startsWith("directory:") && key.length > 10
+    && key.length <= 1024 && key.trim() === key;
+}
 
 /** Project the same public fields from an owner read and a mutation response. */
 export function dreamingScheduleSummary(automation: ScheduleFields & Pick<AutomationDetail, "scriptInput">): DreamingSchedule {
   const { id, backend, threadId, status, schedule, nextRunAt, lastRunAt, lastRunStatus, scriptInput } = automation;
+  if (!validDreamingScheduleScope(scriptInput)) throw new Error("Check the project on this Dreaming schedule.");
   const { projectKey, targetProjectKey } = scriptInput ?? {};
   return {
     id, backend, threadId, status, schedule, nextRunAt, lastRunAt, lastRunStatus,

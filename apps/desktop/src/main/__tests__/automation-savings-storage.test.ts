@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { automationSavings } from "@pwragent/owner-core/automation-savings-ledger";
 import { savingsPresets } from "@pwragent/shared/automation-savings";
 import { AutomationSavingsStore, dreamingSample, expireSavingsSql } from "@pwragent/sqlite-storage/automation-savings-store";
-import { AutomationStore, dreamingScheduleSql } from "@pwragent/sqlite-storage/automation-store";
+import { AutomationStore, dreamingScheduleSql, dreamingSchedulesSql } from "@pwragent/sqlite-storage/automation-store";
 import { readAutomationSavings } from "../automation-savings/summary";
 import * as appState from "../state/app-state";
 import { StateDb } from "../state/state-db";
@@ -56,9 +56,11 @@ it("reads just the preferred Dreaming schedule without hydrating unrelated autom
     });
   }
   db.raw.prepare("UPDATE automations SET payload = 'broken' WHERE thread_id = '0'").run();
-  const plan = JSON.stringify(db.raw.prepare("EXPLAIN QUERY PLAN " + dreamingScheduleSql).all());
-  expect(plan).toContain("automation_dreaming_schedule");
-  expect(plan).not.toContain("TEMP B-TREE");
+  for (const sql of [dreamingScheduleSql, dreamingSchedulesSql]) {
+    const plan = JSON.stringify(db.raw.prepare("EXPLAIN QUERY PLAN " + sql).all());
+    expect(plan).toContain("automation_dreaming_schedule");
+    expect(plan).not.toContain("TEMP B-TREE");
+  }
   const result = store.dreamingSchedule();
   expect(result).toEqual({ id: expect.any(String), backend: "codex", threadId: "1", status: "enabled",
     schedule: { kind: "interval", every: 1, unit: "hours" }, nextRunAt: now + day });
@@ -80,6 +82,39 @@ it("keeps the exact Dreaming scope through pause and reopen without exposing the
   db.close();
   db = StateDb.open(dbPath);
   expect(new AutomationStore(db).dreamingSchedule()).toEqual({ ...expected, status: "paused" });
+});
+
+it("lists distinct schedules in priority order, reports incomplete reads and never widens invalid scope to the whole profile", () => {
+  const store = new AutomationStore(db);
+  const create = (i: number, scriptInput?: Record<string, unknown>) => store.createAutomation({
+    backend: "codex", threadId: String(i), name: "Optimize", taskPrompt: "private",
+    schedule: { kind: "interval", every: 1, unit: "hours" }, status: i === 2 ? "paused" : "enabled",
+    executionMode: "script", scriptSlug: "dreaming", scriptInput, now: now + i,
+  });
+  create(1);
+  create(2, { projectKey: "directory:/work/A" });
+  create(3, { targetProjectKey: "directory:/work/B" });
+  const expected = [
+    ["3", undefined, "directory:/work/B"],
+    ["1", undefined, undefined],
+    ["2", "directory:/work/A", undefined],
+  ];
+  const inspect = () => {
+    const { schedules, truncated } = store.dreamingSchedules();
+    return { truncated, scopes: schedules.map(s => [s.threadId, s.projectKey, s.targetProjectKey]) };
+  };
+  expect(inspect()).toEqual({ truncated: false, scopes: expected });
+  create(4, { projectKey: 1 });
+  create(5, { projectKey: "directory:/A", targetProjectKey: "directory:/B" });
+  expect(inspect()).toEqual({ truncated: true, scopes: expected });
+  expect(store.dreamingSchedule()?.threadId).toBe("3");
+  db.raw.transaction(() => {
+    for (let i = 6; i < 135; i++) create(i, { projectKey: "directory:/work/" + i });
+  })();
+  const page = inspect();
+  expect(page.truncated).toBe(true);
+  expect(page.scopes).toHaveLength(128);
+  expect(page.scopes.at(-1)).toEqual(["7", "directory:/work/7", undefined]);
 });
 
 it("expires the oldest 1024 receipts per sweep, preserves the entire 90th UTC day and leaves idle sweeps clean", async () => {

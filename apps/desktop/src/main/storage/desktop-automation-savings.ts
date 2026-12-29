@@ -6,6 +6,10 @@ export function readDreamingSchedule() {
   return new AutomationStore(getAppStateDb()).dreamingSchedule();
 }
 
+export function readDreamingSchedules() {
+  return new AutomationStore(getAppStateDb()).dreamingSchedules();
+}
+
 export function automationSavingsStorage() {
   return new AutomationSavingsStore(getAppStateDb());
 }
