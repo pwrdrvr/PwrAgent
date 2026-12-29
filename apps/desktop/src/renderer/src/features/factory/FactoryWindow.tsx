@@ -5227,7 +5227,7 @@ function FactoryWorkspace(props: {
 
         {props.overlay === "dreaming" && api ? (
           <FactoryDreaming api={api} projects={props.projects} current={scopedProjects}
-            counts={projectItemCounts} failures={projectReadErrors} onClose={props.closeOverlay} />
+            backends={backendCatalogs.local} failures={projectReadErrors} onClose={props.closeOverlay} />
         ) : null}
 
         {props.overlay === "brief" && briefProject && api ? (

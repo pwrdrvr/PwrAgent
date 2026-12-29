@@ -10,11 +10,11 @@ const actor = { backend: "codex", threadId: "dreamer" } as const;
 const project = { key: "a", label: "A", path: "/a" };
 const projects = new Map([[project.key, project]]);
 const card: ThreadTodo = {
-  ...actor, id: "1", key: "dream-build-1", kind: "handoff", status: "open", sourceProject: project,
+  ...actor, id: "1", key: "dream-build-" + "1".repeat(64), kind: "handoff", status: "open", sourceProject: project,
   createdAt: 1, updatedAt: 2, title: "Fix", action: { type: "start_thread", workMode: "worktree", prompt: "Fix one script" },
 };
 const proposal: RankedProposal = {
-  title: "Fix", key: "dream-build-1", projectKey: "a", kind: "script", detail: "", plan: "",
+  title: "Fix", key: "dream-build-" + "1".repeat(64), projectKey: "a", kind: "script", detail: "", plan: "",
   verification: [], status: "open", todoId: "1", failures: 1, retries: 2, lastAt: 1,
   source: "workflow", slug: "verify", runs: 4, micros: 0, tokens: 100,
 };
@@ -109,10 +109,10 @@ it("joins ranked proposals and project summaries with one pass per input", () =>
   for (const n of [64, 128, 256]) {
     let visits = 0;
     const cards = Array.from({ length: n }, (_, i) => ({
-      ...card, get id() { visits++; return String(i); }, key: "dream-build-" + i,
+      ...card, get id() { visits++; return String(i); }, key: "dream-build-" + String(i).padStart(64, "0"),
     }));
     const proposals = Array.from({ length: n }, (_, i) => ({
-      ...proposal, todoId: String(i), key: "dream-build-" + i,
+      ...proposal, todoId: String(i), key: "dream-build-" + String(i).padStart(64, "0"),
     })).reverse();
     const rows = dreamingRows(cards, proposals);
     expect(rows.map(r => r.card?.key)).toEqual(proposals.map(p => p.key));

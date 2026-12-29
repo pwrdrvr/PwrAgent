@@ -2,16 +2,19 @@ import type {
   AutomationSavingsSummary, DreamingActor, DreamingCandidate, DreamingResult, DreamingSchedule,
 } from "@pwragent/shared/automation-savings";
 import {
-  threadTodoActionProject, threadTodoBlockingItems, type ThreadTodo,
+  threadTodoActionProject, threadTodoBlockingItems, type ThreadTodo, type ThreadTodoStartedThread,
 } from "@pwragent/shared/contracts/thread-todos";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { dreamingActor, dreamingProposal } from "../federation-activity/savings-dreaming";
+import { dreamingActorKey, dreamingProposal } from "../federation-activity/savings-dreaming";
+import { isDreamingBuilderKey } from "../thread-todos/dreaming-builder";
 import { formatFactoryError } from "./prepare-for-merge";
 
 export type RankedProposal = DreamingCandidate & {
   projectKey?: string;
   targetProjectKey?: string;
+  actor?: DreamingActor;
+  sources?: (DreamingActor & { title: string })[];
   knowledge?: { citation: string; text: string }[];
   key: string;
   kind: "tool" | "script" | "skill";
@@ -26,7 +29,16 @@ export type RankedProposal = DreamingCandidate & {
   todoId?: string;
 };
 
-export type DreamingPreview = NonNullable<DreamingResult["preview"]> & { proposals?: RankedProposal[] };
+export type StartedFix = ScanScope & {
+  todoId: string;
+  actor: DreamingActor;
+  title: string;
+  startedThread?: ThreadTodoStartedThread;
+};
+export type DreamingPreview = NonNullable<DreamingResult["preview"]> & ScanScope & {
+  proposals?: RankedProposal[];
+  coverage?: { eligible: number; read: number; failed: number; omitted: number };
+};
 export type Portfolio = {
   name: string;
   revision: number | string;
@@ -43,7 +55,10 @@ export type DreamingSnapshot = {
   schedule?: ScopedSchedule;
   schedules: ScopedSchedule[];
   truncated: boolean;
-  result?: DreamingResult;
+  result?: DreamingResult & {
+    startedFixes?: StartedFix[];
+    last?: DreamingResult["last"] & ScanScope;
+  };
   preview?: DreamingPreview;
   savings?: AutomationSavingsSummary;
   cards: ThreadTodo[];
@@ -88,9 +103,22 @@ export async function readFactoryDreaming(api: DreamingApi, scan: boolean, proje
   const truncated = inventory?.truncated ?? false;
   const schedule = schedules.find(row => row.projectKey === projectKey && row.targetProjectKey === targetProjectKey);
   const scheduleKnown = Boolean(inventory && (!truncated || schedule));
-  const owner = dreamingActor({ last: result?.last?.actor ?? schedule });
-  const cards = owner && await read("Proposals", () => readAgentCards(api, owner));
-  return { schedule, schedules, truncated, result, preview: result?.preview, savings, cards: cards ?? [], errors, scheduleKnown };
+  let preview: DreamingPreview | undefined = result?.preview;
+  if (preview && (preview.projectKey !== projectKey || preview.targetProjectKey !== targetProjectKey)) {
+    errors.push("The owner returned a different scan scope. Update the owner and preview again.");
+    preview = undefined;
+  }
+
+  // The list of projects can be large. Read only the selected schedule,
+  // last run and actors named by the bounded preview, once per Agent.
+  const owners = new Map<string, DreamingActor>();
+  for (const actor of [schedule, result?.last?.actor, ...(preview?.proposals ?? []).map(p => p.actor)]) {
+    if (actor) owners.set(dreamingActorKey(actor), { backend: actor.backend, threadId: actor.threadId });
+  }
+  const pages = await Promise.all([...owners.values()].map(owner =>
+    read("Proposals", () => readAgentCards(api, owner))));
+  const cards = pages.flatMap(page => page ?? []);
+  return { schedule, schedules, truncated, result, preview, savings, cards, errors: [...new Set(errors)], scheduleKnown };
 }
 
 async function readAgentCards(api: DesktopApi, owner: DreamingActor) {
@@ -98,7 +126,7 @@ async function readAgentCards(api: DesktopApi, owner: DreamingActor) {
   const { todos } = await api.listThreadTodos({ ...owner, status: "open" });
   return todos.filter(card => !card.federationTarget && !card.ownerKind && card.status === "open"
     && card.backend === owner.backend && card.threadId === owner.threadId
-    && (card.key?.startsWith("dream-build-") || dreamingProposal(card)));
+    && (isDreamingBuilderKey(card.key) || dreamingProposal(card)));
 }
 
 // A stale preview never confers authority. Join to native cards by both
@@ -107,7 +135,8 @@ export function dreamingRows(cards: readonly ThreadTodo[], proposals: readonly R
   const remaining = new Map(cards.map(card => [card.id, card]));
   const rows: { proposal?: RankedProposal; card?: ThreadTodo }[] = proposals.map(proposal => {
     const card = proposal.todoId ? remaining.get(proposal.todoId) : undefined;
-    if (card && proposal.status === "open" && card.key === proposal.key && card.key.startsWith("dream-build-")) {
+    if (card && proposal.status === "open" && card.key === proposal.key && isDreamingBuilderKey(card.key)
+      && (!proposal.actor || dreamingActorKey(proposal.actor) === dreamingActorKey(card))) {
       remaining.delete(card.id);
       return { proposal, card };
     }
@@ -119,7 +148,7 @@ export function dreamingRows(cards: readonly ThreadTodo[], proposals: readonly R
 }
 
 export function worktreeBlock(card: ThreadTodo, projects: ReadonlyMap<string, FactoryProjectOption>) {
-  if (card.status !== "open" || card.federationTarget || card.ownerKind || !card.key?.startsWith("dream-build-")
+  if (card.status !== "open" || card.federationTarget || card.ownerKind || !isDreamingBuilderKey(card.key)
     || card.action?.type !== "start_thread" || card.action.workMode !== "worktree"
     || card.action.directorDestination || !card.action.prompt.trim()) {
     return "Open the original to-do to review its destination and action.";
@@ -167,17 +196,15 @@ export class DreamingReader {
 }
 
 export function groupSummary(
-  group: Portfolio, projects: ReadonlyMap<string, FactoryProjectOption>, counts?: ReadonlyMap<string, number>,
+  group: Portfolio, projects: ReadonlyMap<string, FactoryProjectOption>,
 ) {
   let known = 0;
-  let items = 0;
   const keys = new Set<string>();
   for (const { projectKey } of group.members) {
     if (keys.has(projectKey)) continue;
     keys.add(projectKey);
     if (!projects.has(projectKey)) continue;
     known++;
-    items += counts?.get(projectKey) ?? 0;
   }
-  return { keys, known, items, partial: group.partial || known !== keys.size };
+  return { keys, known, partial: group.partial || known !== keys.size };
 }

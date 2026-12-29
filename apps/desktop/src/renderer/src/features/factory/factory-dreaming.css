@@ -97,3 +97,19 @@
 .factory-dream [role="status"]:empty {
   display: none;
 }
+
+.factory-dream__review {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding-block: 4px;
+}
+
+.factory-dream__feedback {
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+}
+
+.factory-dream__feedback[role="alert"] {
+  color: var(--danger-text);
+}
