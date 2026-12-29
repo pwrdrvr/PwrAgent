@@ -354,11 +354,35 @@ export class AutomationSavingsStore implements SavingsReader {
     return JSON.parse(this.state.getMeta("dreaming.studies") ?? "[]") as Study[];
   }
 
+  builderAdoption(todo: import("@pwragent/shared/contracts/thread-todos").ThreadTodo, actor: DreamingActor): Adoption {
+    const receipt = new ThreadTodoStore(this.state).builderReceipt(todo);
+    if (!receipt?.claimed || todo.status !== "done" || !todo.startedThread || todo.startedThread.setupFailure
+      || todo.backend !== actor.backend || todo.threadId !== actor.threadId) {
+      throw new Error("Track a launched Dreaming repair from the original Agent only after it is live.");
+    }
+    if (receipt.tracked && !this.studies().some(study => study.id === todo.id)) {
+      throw new Error("This repair has already been tracked.");
+    }
+    const { source, slug, projectKey } = receipt;
+    return { id: todo.id, builderKey: todo.key, source, slug, projectKey };
+  }
+
   track(study: Study) {
     this.state.raw.transaction(() => {
       const prior = this.studies();
       if (prior.some(item => item.id === study.id)) return;
-      this.state.setMeta("dreaming.studies", JSON.stringify([study, ...prior.slice(0, 7)]));
+      if (study.builderKey) {
+        const cards = new ThreadTodoStore(this.state);
+        const todo = cards.get(study.id);
+        const receipt = todo && cards.builderReceipt(todo);
+        if (!todo?.startedThread || todo.status !== "done" || !receipt?.claimed || receipt.tracked
+          || todo.key !== study.builderKey || receipt.projectKey !== study.projectKey
+          || receipt.source !== study.source || receipt.slug !== study.slug) {
+          throw new Error("Dreaming repair changed or already tracked.");
+        }
+        this.state.setMeta(study.builderKey, JSON.stringify({ ...receipt, tracked: true }));
+      }
+      this.state.setMeta("dreaming.studies", JSON.stringify(withStudy(prior, study)));
     }).immediate();
   }
 
@@ -392,7 +416,14 @@ export class AutomationSavingsStore implements SavingsReader {
   }
 }
 
-export type Adoption = Pick<Study, "id" | "source" | "slug">;
+export type Adoption = Pick<Study, "id" | "source" | "slug" | "projectKey" | "builderKey">;
+
+function withStudy(prior: Study[], study: Study) {
+  if (prior.length < 8) return [study, ...prior];
+  const index = prior.findLastIndex(item => item.final);
+  if (index === -1) throw new Error("Eight Dreaming studies are still collecting. Finish one before tracking another.");
+  return [study, ...prior.filter((_, i) => i !== index)];
+}
 
 // Shared by the read-only worker and the SQLite storage contract tests.
 // One bounded sample covers all tracked proposals, independent of their count.
@@ -403,14 +434,15 @@ export function dreamingSample(db: StateDb["raw"], now: number, studies: Study[]
   const recent = rows.filter(r => r.source !== "coverage" && r.at >= now - studyWindow);
   // Give an adopted change its comparison window before asking the
   // classifier to recommend a second intervention for that same target.
-  const pending = new Set(studies.filter(item => item.startedAt + studyWindow > now)
+  const pending = new Set(studies.filter(item => !item.builderKey && item.startedAt + studyWindow > now)
     .map(item => item.source + ":" + item.slug));
   const evidence = preview ? recent.filter(r => !pending.has(r.source + ":" + r.slug)) : [];
   const candidates = recurringSpend(evidence.filter(r => r.source !== "tool" && r.source !== "role"));
-  const study = adoption && startStudy(recent, adoption.source, adoption.slug, adoption.id, now);
+  const study = adoption && !adoption.builderKey ? startStudy(recent, adoption.source, adoption.slug, adoption.id, now) : undefined;
   return {
     ...(preview ? { evidence, preview: { candidates, sampled, estimatedUsd: candidates.length / 1000 } } : {}),
     ...(study ? { study } : {}),
-    evaluations: evaluateStudies(study ? [study, ...studies.slice(0, 7)] : studies, rows, now),
+    ...(adoption?.builderKey || studies.some(s => s.builderKey && !s.final) ? { studyRows: rows, sampled } : {}),
+    evaluations: evaluateStudies((study ? withStudy(studies, study) : studies).filter(s => !s.builderKey || s.final), rows, now),
   };
 }

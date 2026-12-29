@@ -22,14 +22,17 @@ export async function dreamingScope(input: unknown, list: DreamingDirectories) {
   return { scope, projects, key };
 }
 
+export function dreamingProject(host: DesktopBackendRegistry, backend: string, threadId: string) {
+  if (!isAppServerBackendKind(backend)) return;
+  const directories = host.getCachedThreadSummary?.({ backend, threadId })?.linkedDirectories;
+  if (directories?.length === 1) return classifyDirectory(directories[0]!).key;
+}
+
 export function dreamingProposals(host: DesktopBackendRegistry, store: ReturnType<typeof automationSavingsStorage>,
   rows: DreamingObservation[], { scope, projects }: Awaited<ReturnType<typeof dreamingScope>>) {
   const result = rankDreaming(rows, scope, (backend, threadId) => {
-    if (!isAppServerBackendKind(backend)) return;
-    const directories = host.getCachedThreadSummary?.({ backend, threadId })?.linkedDirectories;
-    if (directories?.length !== 1) return;
-    const { key } = classifyDirectory(directories[0]!);
-    return projects.has(key) ? key : undefined;
+    const key = dreamingProject(host, backend, threadId);
+    return key && projects.has(key) ? key : undefined;
   });
   const outcomes = store.builderOutcomes(result.proposals.map(p => p.key));
   for (const proposal of result.proposals) {

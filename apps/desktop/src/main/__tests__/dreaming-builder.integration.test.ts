@@ -69,6 +69,9 @@ it("turns recurring low-cost failures into one isolated operator start across sc
       })) });
     }
     const router = resolveAgentToolCatalogs({ workflowHandler: service.handle }).find(c => c.id === "automation_inspection")!.router;
+    const profile = service.dreaming({ action: "preview" }, () => undefined);
+    await expect(service.dreaming({ action: "preview", projectKey: null } as never, () => undefined)).rejects.toThrow();
+    await profile;
     const before = await preview();
     const inspected = await router.handleMcpToolCall({ ...actor, tool: "dreaming_preview", args: { projectKey } });
     expect(inspected.structuredContent).toMatchObject({ proposals: before.preview!.proposals });
@@ -86,14 +89,36 @@ it("turns recurring low-cost failures into one isolated operator start across sc
       action: { type: "start_thread", workMode: "worktree", executionMode: "default" } });
     expect(startThread).not.toHaveBeenCalled();
     expect((await preview()).preview?.proposals).toMatchObject([{ status: "open", todoId: card!.id }]);
+    await expect(todos.runAction(card!.id, { workMode: "local" })).rejects.toThrow();
+    await expect(todos.runAction(card!.id, { messageTarget: { backend: "codex", threadId: "replace" } })).rejects.toThrow();
     const { writes: launch } = await measureSqliteWrites(async () => {
       await Promise.allSettled([todos.runAction(card!.id), todos.runAction(card!.id)]);
     });
     expect(startThread).toHaveBeenCalledTimes(1);
     expectSqliteWriteBudget({ scenario: "dreaming-launch", note: "Claim one builder and record the start", writes: launch });
     expect((await preview()).preview?.proposals).toMatchObject([{ status: "done", launched: true }]);
+    const track = (id = actor.threadId) => service.dreaming({
+      action: "track", actor: { ...actor, threadId: id }, todoId: card!.id,
+    }, key => records.get(key));
+    await expect(track("another")).rejects.toThrow();
+    await expect(service.dreaming({ action: "track", actor, todoId: card!.id },
+      key => ({ ...records.get(key)!, targetProject: undefined }))).rejects.toThrow();
+    const { writes: tracked } = await measureSqliteWrites(async () => {
+      expect((await track()).evaluations).toMatchObject([
+        { id: card!.id, before: 200, beforeRuns: 2, status: "collecting" },
+      ]);
+      expect((await track()).evaluations).toHaveLength(1);
+    });
+    expectSqliteWriteBudget({ scenario: "dreaming-live", note: "Mark a launched repair live twice", writes: tracked });
     const reopened = new ThreadTodoService({ store: records, runners: { startThread } as never });
     await expect(reopened.runAction(card!.id)).rejects.toThrow();
+    expect(() => reopened.resolve({ id: card!.id, status: "open" })).toThrow();
+    const baseline = store.savings().studies()[0]!;
+    for (let i = 1; i < 8; i++) {
+      store.savings().track({ ...baseline, builderKey: undefined, id: "other-" + i });
+    }
+    expect(() => store.savings().track({ ...baseline, builderKey: undefined, id: "ninth" })).toThrow(/collecting/);
+    expect(store.savings().studies()).toContainEqual(baseline);
     terminal = Promise.withResolvers<WorkflowRun>();
     const binding = await script.bind(actor, { executionMode: "script", scriptSlug: "dreaming", scriptInput: { projectKey } });
     const scheduled = await script.automate({ backend: actor.backend, threadId: actor.threadId, ...binding } as Parameters<ScriptService["automate"]>[0], new AbortController().signal);

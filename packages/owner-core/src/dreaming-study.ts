@@ -6,7 +6,7 @@ export type Observation = {
   source: string; slug: string; at: number; tokens: number; micros: number | null; success: number | null;
 };
 export type Study = Pick<DreamingEvaluation, "id" | "slug" | "startedAt" | "metric" | "before" | "beforeRuns" | "beforeSuccessPct">
-  & { source: string; final?: DreamingEvaluation };
+  & { source: string; final?: DreamingEvaluation; projectKey?: string | null; builderKey?: string };
 type Totals = DreamingCandidate & { known: number; successes: number };
 const groupKey = (source: string, slug: string) => source + ":" + slug;
 
@@ -74,7 +74,7 @@ export function evaluateStudies(studies: Study[], rows: Observation[], now: numb
     if (list) list.push(row);
     else byKey.set(key, [row]);
   }
-  return studies.map(({ source, final, ...study }) => {
+  return studies.map(({ source, final, projectKey: _projectKey, builderKey: _builderKey, ...study }) => {
     if (final) return final;
     const key = groupKey(source, study.slug);
     const until = study.startedAt + studyWindow;

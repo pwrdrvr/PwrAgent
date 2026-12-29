@@ -57,6 +57,7 @@ export type DreamingProposal = DreamingCandidate & {
 
 export type DreamingEvaluation = {
   id: string; slug: string; startedAt: number; status: "collecting" | "improved" | "regressed" | "unchanged" | "inconclusive";
+  sampled?: boolean;
   metric: "usd" | "tokens"; before: number; after?: number; beforeRuns: number; afterRuns: number;
   beforeSuccessPct?: number; afterSuccessPct?: number;
 };

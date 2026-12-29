@@ -1,4 +1,5 @@
 {
+  "dreaming-live": {"commits": 1, "note": "Mark a launched repair live twice", "observedWalBytes": 8240, "rowsChanged": 2, "statements": 2},
   "dreaming-launch": {"commits": 2, "note": "Claim one builder and record the start", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 2},
   "dreaming-build": {"commits": 18, "note": "One scoped repair card without inference", "observedWalBytes": 321360, "rowsChanged": 31, "statements": 32},
   "token-miser-helper-already-saved": {"commits": 0, "note": "Two forced drains after terminal failure with one overlapping helper. Only an unsaved charge needs a retry.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},

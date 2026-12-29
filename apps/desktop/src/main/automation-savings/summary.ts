@@ -1,3 +1,4 @@
+import { startStudy, evaluateStudies, studyWindow } from "@pwragent/owner-core/dreaming-study";
 import { Worker } from "node:worker_threads";
 import { automationSavings, savingsWindowStart } from "@pwragent/owner-core/automation-savings-ledger";
 import { savingsRequest, type AutomationSavingsSummary, type DreamingResult, type SavingsRequest } from "@pwragent/shared/automation-savings";
@@ -33,8 +34,8 @@ async function calculate<T>(workerData: object) {
 type Ledger = ReturnType<typeof automationSavingsStorage>;
 type Study = ReturnType<Ledger["studies"]>[number];
 type Evidence = import("@pwragent/owner-core/dreaming-proposals").DreamingObservation[];
-type Sample = Pick<DreamingResult, "preview" | "evaluations"> & { study?: Study; evidence?: Evidence };
-type Adoption = Pick<Study, "source" | "slug" | "id">;
+type Sample = Pick<DreamingResult, "preview" | "evaluations"> & { study?: Study; evidence?: Evidence; studyRows?: Evidence; sampled?: boolean };
+type Adoption = Pick<Study, "source" | "slug" | "id" | "projectKey" | "builderKey">;
 type Scan = { started: boolean; preview: boolean; adoption?: Adoption; result: Promise<Sample> };
 const scans = new WeakMap<object, Scan>();
 
@@ -42,7 +43,8 @@ const scans = new WeakMap<object, Scan>();
 // starts. Later readers need a fresh snapshot, including intervening writes.
 // An adoption must read the preceding adoption's committed baseline.
 export async function readDreaming(store: Ledger, preview = false, adoption?: Adoption,
-  inspect?: (rows: Evidence) => void) {
+  inspect?: (rows: Evidence) => void,
+  projectFor?: (backend: string, threadId: string) => string | undefined) {
   const { key, dbPath } = store.scanSource();
   const tail = scans.get(key);
   let scan: Scan;
@@ -57,10 +59,49 @@ export async function readDreaming(store: Ledger, preview = false, adoption?: Ad
       if (!scan.preview && !track && studies.every(item => item.final)) {
         return { evaluations: studies.flatMap(item => item.final ?? []) };
       }
+      const now = Date.now();
       const sample = await calculate<Sample>({
-        dbPath, now: Date.now(), dreaming: { studies, preview: scan.preview, adoption: track },
+        dbPath, now, dreaming: { studies, preview: scan.preview, adoption: track },
       });
-      if (sample.study) store.track(sample.study);
+      const rows = sample.studyRows;
+      if (rows) {
+        // Partition once, before computing any denominator. An unresolved
+        // thread is neither profile-only evidence nor a different project.
+        const buckets = new Map<string | null, Evidence>();
+        const projects = new Map<string, string | undefined>();
+        let partial = !!sample.sampled;
+        for (const row of rows) {
+          if (row.source === "coverage") continue;
+          let key: string | null = null;
+          if (row.backend && row.threadId) {
+            const identity = JSON.stringify([row.backend, row.threadId]);
+            if (!projects.has(identity) && projects.size < 128) {
+              projects.set(identity, projectFor?.(row.backend, row.threadId));
+            }
+            const project = projects.get(identity);
+            if (!project) {
+              partial = true;
+              continue;
+            }
+            key = project;
+          }
+          const bucket = buckets.get(key);
+          if (bucket) bucket.push(row);
+          else buckets.set(key, [row]);
+        }
+        if (track?.builderKey) {
+          const recent = (buckets.get(track.projectKey ?? null) ?? []).filter(r => r.at >= now - studyWindow);
+          sample.study = { ...startStudy(recent, track.source, track.slug, track.id, now), ...track };
+        }
+        if (sample.study) store.track(sample.study);
+        sample.evaluations = (sample.study ? store.studies() : studies).map(study => {
+          if (study.final) return study.final;
+          const scoped = study.builderKey ? buckets.get(study.projectKey ?? null) ?? [] : rows;
+          const result = evaluateStudies([study], scoped, now)[0]!;
+          if (partial && study.builderKey) result.sampled = true;
+          return result;
+        });
+      } else if (sample.study) store.track(sample.study);
       return sample;
     };
     // Failed scans reject their own callers only. Never retain settled data.

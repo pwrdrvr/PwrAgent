@@ -51,7 +51,7 @@ import type { DreamingRequest, DreamingResult } from "@pwragent/shared/automatio
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { isAppServerBackendKind, type ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import { verifiedDraft, testDraft } from "./dreaming-controls";
-import { builderCards, dreamingProposals, dreamingScope, type DreamingDirectories } from "./dreaming-builders";
+import { builderCards, dreamingProject, dreamingProposals, dreamingScope, type DreamingDirectories } from "./dreaming-builders";
 import { dreamingBatch } from "./dreaming-corrections";
 import { correctionCards } from "./dreaming-targets";
 import { dreamingCards, dreamingDecision } from "./dreaming-workflow";
@@ -168,6 +168,8 @@ export class WorkflowService {
     };
   }
 
+  private readonly projectFor = (backend: string, threadId: string) => dreamingProject(this.host, backend, threadId);
+
   private async scanDreaming(input: unknown, signal: AbortSignal) {
     const savings = this.store.savings();
     const selection = await dreamingScope(input, this.directories);
@@ -175,7 +177,7 @@ export class WorkflowService {
     let ranked: ReturnType<typeof dreamingProposals> = { proposals: [], sampled: false };
     const result = await readDreaming(savings, true, undefined, rows => {
       ranked = dreamingProposals(this.host, savings, rows, selection);
-    });
+    }, this.projectFor);
     signal.throwIfAborted();
     const cards = builderCards(ranked.proposals, scope);
     // Do not send project evidence to a classifier. Preserve the legacy
@@ -201,7 +203,10 @@ export class WorkflowService {
       // Serialize the entire preview, including provider reads after the
       // savings worker exits. Late callers share the next fresh snapshot.
       const { projectKey, targetProjectKey } = request;
-      const key = JSON.stringify([projectKey ?? "", targetProjectKey ?? ""]);
+      workflowCheck((projectKey === undefined || typeof projectKey === "string" && projectKey.length > 0)
+        && (targetProjectKey === undefined || typeof targetProjectKey === "string" && targetProjectKey.length > 0),
+      "Dreaming scope");
+      const key = JSON.stringify([projectKey, targetProjectKey]);
       const tail = this.previewTail;
       if (tail && !tail.started && tail.key === key) return structuredClone(await tail.result);
       const start = () => {
@@ -217,7 +222,7 @@ export class WorkflowService {
       return result;
     }
     const savings = this.store.savings();
-    if (request.action === "status") return readDreaming(savings);
+    if (request.action === "status") return readDreaming(savings, false, undefined, undefined, this.projectFor);
     workflowCheck(request.action === "run" || request.action === "test" || request.action === "track", "action");
     const { backend, threadId } = request.actor;
     workflowCheck(isAppServerBackendKind(backend) && typeof threadId === "string" && threadId.length > 0, "agent");
@@ -226,17 +231,27 @@ export class WorkflowService {
     workflowCheck(!this.stopped, "owner stopped");
     if (request.action === "run") {
       await this.trigger(actor, "dreaming", undefined, { projectKey: request.projectKey, targetProjectKey: request.targetProjectKey });
-      return readDreaming(savings);
+      return readDreaming(savings, false, undefined, undefined, this.projectFor);
     }
     const { todoId } = request;
     workflowCheck(typeof todoId === "string" && todoId.length > 0, "proposal");
-    const { draft, source, slug } = await verifiedDraft(readTodo(todoId), actor, this.draftEnvironment());
+    const todo = readTodo(todoId);
+    if (request.action === "track" && todo?.key?.startsWith("dream-build-")) {
+      workflowCheck(todo.id === todoId, "proposal identity");
+      const adoption = savings.builderAdoption(todo, actor);
+      const projectKey = (todo.targetProject ?? todo.sourceProject)?.key;
+      workflowCheck(projectKey, "Dreaming destination");
+      await dreamingScope({ projectKey }, this.directories);
+      workflowCheck(!this.stopped, "owner stopped");
+      return readDreaming(savings, false, adoption, undefined, this.projectFor);
+    }
+    const { draft, source, slug } = await verifiedDraft(todo, actor, this.draftEnvironment());
     const test = await testDraft(draft, this.host.turnRouting);
     if (request.action === "track") {
       workflowCheck(test.passed && !this.stopped, "Test this draft before tracking.");
-      return { ...await readDreaming(savings, false, { id: todoId, source, slug }), test };
+      return { ...await readDreaming(savings, false, { id: todoId, source, slug }, undefined, this.projectFor), test };
     }
-    return { ...await readDreaming(savings), test };
+    return { ...await readDreaming(savings, false, undefined, undefined, this.projectFor), test };
   }
 
   private async authorize(
