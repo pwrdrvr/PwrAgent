@@ -116,7 +116,6 @@ export class KnowledgeService {
   }
 
   async reconcileRoles(roleIds: () => string[]) {
-    this.assertOwner();
     await this.store.reconcileRoles(roleIds, this.assertOwner);
   }
 

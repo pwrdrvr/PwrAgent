@@ -235,6 +235,28 @@ it.each([2, 3, 4])("fences a real deletion during recall authorization %i", asyn
   }
 });
 
+it("claims no thread lease for empty or live role knowledge and requires it before removal", async () => {
+  const { tempDir } = createTempStateDb("knowledge-lease-");
+  try {
+    const store = new KnowledgeStore(tempDir);
+    const role = { ...project, roleId: "editor" };
+    let claims = 0;
+    const service = new KnowledgeService(store, undefined, () => {
+      claims++;
+      throw Error("Another owner");
+    });
+    await service.reconcileRoles(() => []);
+    await store.change(role, "role", { action: "save", text: "release procedure" }, guard);
+    await service.reconcileRoles(() => [role.roleId]);
+    expect(claims).toBe(0);
+    await expect(service.reconcileRoles(() => [])).rejects.toThrow("Another owner");
+    expect(claims).toBe(1);
+    expect(await store.read(role, "role")).toHaveLength(1);
+  } finally {
+    removeTempStateDbDir(tempDir);
+  }
+});
+
 it("reconciles interrupted role removal on restart and fences concurrent citation readback", async () => {
   const { dbPath, tempDir } = createTempStateDb("knowledge-restart-");
   const db = StateDb.open(dbPath);

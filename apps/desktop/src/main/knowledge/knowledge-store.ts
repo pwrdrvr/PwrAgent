@@ -198,7 +198,9 @@ export class KnowledgeStore {
       throw error;
     }
     if (!pending.size) return;
-    assertOwner();
+    // A read-only comparison of immutable role IDs needs no thread claim.
+    // Asserting admission also acquires Federation on a standalone profile.
+    // Claim only for a deletion, and recheck inside the role lock.
     for (const id of roleIds()) pending.delete(roleDirectory(id));
     let failed = false;
     for (const name of pending) {
