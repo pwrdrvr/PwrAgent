@@ -148,19 +148,40 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
         (row.scanScopes ??= []).push(location.projectKey ? location.scope + ":" + location.projectKey : "profile");
       }
     }
-    const old = oldDreamingScan(scan.at, now, undefined, newer?.status === "failed")
-      || schedules.get(key)?.some(schedule => oldDreamingScan(scan.at, now, schedule));
-    const partial = scan.sampled || matchedRefs < scan.open.length;
-    // The existing CONNECT 19 title carries completeness even when the
-    // coverage flag is occupied by freshness. Withheld results are never zero.
-    const complete = scan.sampled === false && !partial;
-    const title = partial ? "Partial scan" : complete ? "Complete scan" : "Coverage unavailable";
-    const coverage = old ? "old" : partial ? "partial" : complete ? undefined : "unknown";
+    const failed = newer?.status === "failed";
+    const expired = oldDreamingScan(scan.at, now);
+    const missed = expired ? undefined : schedules.get(key)?.find(schedule => oldDreamingScan(scan.at, now, schedule));
+    const old = oldDreamingScan(scan.at, now, undefined, failed) || !!missed;
+    const withheld = matchedRefs < scan.open.length;
+    // A complete sample can still have limited visibility on this phone.
+    // Keep the existing CONNECT 19 coverage flag for old or lower-bound counts.
+    const complete = scan.sampled === false;
+    const title = complete ? "Complete scan" : scan.sampled ? "Partial scan" : "Coverage unavailable";
+    const coverage = old ? "old" : scan.sampled || withheld ? "partial" : complete ? undefined : "unknown";
+    const exact = complete && !withheld;
+    const notes: string[] = [];
+    if (withheld) notes.push("Some results are unavailable on this phone");
+    let until: number | undefined;
+    if (failed) {
+      notes.push("Newer run failed");
+      until = newer.at;
+    } else if (expired) {
+      notes.push("More than 7 days old");
+    } else if (missed) {
+      const failure = missed.lastRunStatus === "failed" && (missed.lastRunAt ?? 0) > scan.at;
+      notes.push(failure ? "Scheduled run failed" : "Scheduled scan missed");
+      until = failure ? missed.lastRunAt : missed.nextRunAt;
+    }
+    if (newer && !failed) {
+      notes.push(newer.status === "running" ? "Newer run in progress" : newer.status === "pending" ? "Newer run pending"
+        : "Newer run finished without a saved scan");
+      until = old ? undefined : newer.at;
+    }
     rows.push({ ...location, kind: "scan", state: "recent", title, updatedAt: scan.at, coverage,
-      count: complete || visible.size > 0 ? visible.size : undefined,
-      detail: newer ? "Newer run · " + newer.status : undefined, until: newer?.at });
+      count: exact || visible.size > 0 && !(old && complete) ? visible.size : undefined,
+      detail: notes.length ? notes.join(" · ") : undefined, until });
   }
-  if (recent && last && !matched) rows.unshift({ ...recent, kind: "scan", title: last.status,
+  if (recent && last && !matched) rows.push({ ...recent, kind: "scan", title: last.status,
     updatedAt: last.at, state: last.status === "failed" ? "failed" : "running", coverage: "unknown" });
 
   rows.push(...reviews);

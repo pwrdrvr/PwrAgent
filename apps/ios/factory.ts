@@ -17,15 +17,19 @@ const labels = { scan: "Last scan", correction: "Correction", reflection: "Guida
   measurement: "Measured change", schedule: "Schedule", repair: "Dreaming repair", draft: "Dreaming draft", notice: "Factory notice", workflow: "Factory" };
 const states = { open: "Open", held: "On hold", running: "Running", failed: "Failed", recent: "Recent", desktop: "Review on computer" };
 
+function scanTime(at: number) {
+  return new Date(at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
 // Older owners used "Completed" with no evidence of completeness.
 // A phone clock or a refresh timestamp cannot make a saved scan old.
 function scanSummary(row: ConnectDreamingRow) {
   const old = row.coverage === "old";
-  const complete = row.state === "recent" && row.title === "Complete scan"
-    && (old || row.coverage === undefined);
-  const partial = row.coverage === "partial" || row.title === "Partial scan";
-  const label = complete ? "Complete scan" : partial ? "Partial scan" : "Coverage unavailable";
-  const count = complete || partial && row.count ? row.count : undefined;
+  const complete = row.title === "Complete scan" && row.coverage !== "unknown";
+  const label = complete ? "Complete scan" : row.coverage === "partial" || row.title === "Partial scan"
+    ? "Partial scan" : "Coverage unavailable";
+  const partial = !complete || row.coverage === "partial";
+  const count = row.state === "recent" && (!partial || (row.count ?? 0) > 0) ? row.count : undefined;
   const open = count === undefined ? "Open count unavailable"
     : (partial ? "At least " : "") + count + " still open from this scan";
   return { label, open, old, count, partial };
@@ -162,7 +166,7 @@ export class FactoryScreen {
         projects.set(key, subject + " · " + name);
         if (row.kind === "scan" && row.state === "recent" && !summaries.has(key)) {
           const { count, old, partial } = scanSummary(row);
-          if (count !== undefined) summaries.set(key, " · " + count + (partial ? "+" : "") + " open from last scan" + (old ? " (old)" : ""));
+          if (count !== undefined) summaries.set(key, (old ? " · Old · " : " · ") + count + (partial ? "+" : "") + " open from last scan");
         }
         entries.push({ route, row, key });
       }
@@ -195,19 +199,20 @@ export class FactoryScreen {
     if (signature !== this.content) {
       this.content = signature;
       const parts: HTMLElement[] = [];
-      const scans = shown.filter(item => item.row.kind === "scan");
+      const scans = shown.filter(item => item.row.kind === "scan")
+        .sort((a, b) => Number(b.row.state === "recent") - Number(a.row.state === "recent"));
       const more = el("details", "", "dream-scans");
       const computers = new Set<string>();
       for (const { row, key, route } of scans) {
         const box = el("article", "", "dream-scan");
         const completed = row.state === "recent";
         const { old, label, open } = scanSummary(row);
-        const when = new Date(row.updatedAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
-        box.append(el("strong", projects.get(key)!), el("h3", (completed ? "Last scan" : "Last run · " + row.title) + " · " + when),
-          el("p", completed ? (old ? "Old · " : "") + label + " · 7 days" : "No completed scan available"),
-          el("p", open));
-        if (row.detail) box.append(el("p", row.detail + (row.until ? " · " + new Date(row.until).toLocaleString() : "")));
-        if (row.source) box.append(el("small", "Scanned by " + row.source, "todo-sub"));
+        const when = scanTime(row.updatedAt);
+        box.append(el("strong", projects.get(key)!), el("h3", (completed ? "Last scan" : "Last run · " + row.title) + " · " + when));
+        if (completed) box.append(el("p", (old ? "Old · " : "") + label + " · 7-day window"), el("p", open));
+        else box.append(el("p", "This run has no saved scan"));
+        if (row.detail) box.append(el("p", row.detail + (row.until ? " · " + scanTime(row.until) : "")));
+        if (row.source) box.append(el("small", "Agent · " + row.source, "todo-sub"));
         if (computers.has(route.id)) more.append(box);
         else parts.push(box);
         computers.add(route.id);

@@ -880,3 +880,25 @@ it("keeps correction reviews inert even when the full card offers an unexpected 
   expect(page.detail.textContent).not.toContain("private draft");
   expect(page.button("Start thread")).toBeUndefined();
 });
+
+it("keeps a complete scan ahead of another agent's failed run and separates access from coverage", async () => {
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }], {
+    version: 19, answer(_owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
+      const rows = [
+        tuple("scan", "Failed", "a", "Shop", start, undefined, undefined, "failed", undefined, undefined, "project", "Other"),
+        tuple("scan", "Complete scan", "a", "Shop", start - 1000, "Some results are unavailable on this phone",
+          undefined, "recent", undefined, undefined, "project", "Build Agent", undefined, "partial"),
+      ];
+      return new Map([[10, tuple(rows.length)], [6, rows]]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Dreaming", page.main);
+  const [scan, run] = page.main.querySelectorAll(".dream-scan");
+  expect(scan.textContent).toMatch(/Complete scan.*Open count unavailable.*unavailable on this phone.*Build Agent/);
+  expect(scan.textContent).not.toMatch(/Old|0 still open/);
+  expect(run.textContent).toContain("This run has no saved scan");
+  expect(run.textContent).not.toContain("Open count");
+});

@@ -245,6 +245,8 @@ it("gates persisted Dreaming on both legs and never counts withheld cards as a c
     const rows = (await viewer.read("collection.read", dreaming, id)).get(6) as Map<number, unknown>[];
     expect(rows).toHaveLength(1);
     expect(rows[0]!.get(1)).toBe("scan");
+    expect(rows[0]!.get(2)).toBe("Complete scan");
+    expect(rows[0]!.get(6)).toContain("unavailable on this phone");
     expect(rows[0]!.get(13)).toBeUndefined();
     expect(rows[0]!.get(14)).toBe("partial");
   }
@@ -312,7 +314,8 @@ it("ages saved scans only by the owner clock and matching actor, selection and f
   for (const status of ["pending", "running", "succeeded"]) {
     expect(read(day, [], { ...newer, status }).coverage).not.toBe("old");
   }
-  expect(read(day, [], newer)).toMatchObject({ coverage: "old", count: 0 });
+  expect(read(day, [], newer)).toMatchObject({ coverage: "old", count: 0, detail: "Newer run failed" });
+  expect(read(day * 8)).toMatchObject({ coverage: "old", detail: "More than 7 days old" });
   expect(read(day, [], { ...newer, projectKey: "directory:/other" }).coverage).not.toBe("old");
   expect(read(day, [], { ...newer, at }).coverage).not.toBe("old");
   expect(read(day, [], { ...newer, actor: other }).detail).toBeUndefined();
@@ -320,8 +323,9 @@ it("ages saved scans only by the owner clock and matching actor, selection and f
   expect(read(day, [], { ...newer, actor: { ...actor, threadId: "hidden" } }).coverage).not.toBe("old");
   expect(read(day, [{ ...missed, ...other }, { ...missed, projectKey: "directory:/other" },
     { ...missed, targetProjectKey: "directory:/other" }, { ...missed, status: "paused" }]).coverage).not.toBe("old");
-  expect(read(day, [missed])).toMatchObject({ coverage: "old", count: 0 });
+  expect(read(day, [missed])).toMatchObject({ coverage: "old", count: 0, detail: "Scheduled scan missed", until: missed.nextRunAt });
   expect(read(day, [{ ...missed, nextRunAt: at + day, lastRunAt: at + 2, lastRunStatus: "failed" }]).coverage).toBe("old");
+  expect(read(day, [{ ...missed, lastRunAt: at + 2, lastRunStatus: "failed" }]).detail).toBe("Scheduled run failed");
   const partial = read(day, [missed], undefined, true);
   expect(partial).toMatchObject({ title: "Partial scan", coverage: "old" });
   expect(partial.count).toBeUndefined();
