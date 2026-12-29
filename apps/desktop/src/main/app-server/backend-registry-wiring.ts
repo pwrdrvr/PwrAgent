@@ -2395,6 +2395,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         // the registry did; a getter keeps a missing method missing.
         get readThreadToolAccounting() { return overlayStore.readThreadToolAccounting?.bind(overlayStore); },
         get readTokenMiserLegacyReplayCounts() { return overlayStore.readTokenMiserLegacyReplayCounts?.bind(overlayStore); },
+        get observeToolCompletion() { return overlayStore.observeToolCompletion?.bind(overlayStore); },
+        get finishToolTurn() { return overlayStore.finishToolTurn?.bind(overlayStore); },
         get persistThreadToolInvocationBoundary() { return overlayStore.persistThreadToolInvocationBoundary?.bind(overlayStore); },
         get markThreadToolInvocationsNoisy() { return overlayStore.markThreadToolInvocationsNoisy?.bind(overlayStore); },
         get setThreadSpendAlertPending() { return overlayStore.setThreadSpendAlertPending?.bind(overlayStore); },

@@ -203,6 +203,7 @@ export function eligibleStorageThreads(db: Database.Database, archived: StorageT
       AND (
         EXISTS (SELECT 1 FROM thread_tool_invocation_alerts WHERE backend=@backend AND thread_id=@threadId)
         OR EXISTS (SELECT 1 FROM thread_tool_invocations WHERE backend=@backend AND thread_id=@threadId)
+        OR EXISTS (SELECT 1 FROM thread_tool_turn_summaries WHERE backend=@backend AND thread_id=@threadId)
         OR EXISTS (SELECT 1 FROM thread_tool_analysis WHERE backend=@backend AND thread_id=@threadId)
         OR (@backend='codex' AND EXISTS (SELECT 1 FROM token_miser_observations WHERE thread_id=@threadId))
         OR EXISTS (SELECT 1 FROM token_miser_objects AS gate WHERE gate.thread_id=@threadId AND ` + REMOVABLE_GATE + `)
@@ -325,6 +326,18 @@ export function storageDetailSlices(db: Database.Database, identity: StorageThre
               + COALESCE(length(CAST(noisy_reason AS BLOB)),0)
               + COALESCE(length(CAST(suggested_prompt AS BLOB)),0) AS bytes
             FROM thread_tool_invocations WHERE backend=? AND thread_id=? LIMIT ?
+          ) WHERE bytes <= 262144
+        ) WHERE total_bytes <= 262144
+      )`,
+    },
+    {
+      codexOnly: false,
+      sql: `DELETE FROM thread_tool_turn_summaries WHERE rowid IN (
+        SELECT rowid FROM (
+          SELECT rowid, SUM(bytes) OVER (ORDER BY rowid) AS total_bytes FROM (
+            SELECT rowid, 192 + length(CAST(backend AS BLOB)) + length(CAST(thread_id AS BLOB))
+              + length(CAST(turn_id AS BLOB)) + length(CAST(replays AS BLOB)) + length(CAST(procedures AS BLOB)) AS bytes
+            FROM thread_tool_turn_summaries WHERE backend=? AND thread_id=? LIMIT ?
           ) WHERE bytes <= 262144
         ) WHERE total_bytes <= 262144
       )`,

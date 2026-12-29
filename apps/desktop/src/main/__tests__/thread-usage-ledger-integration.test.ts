@@ -1590,6 +1590,10 @@ describe("DesktopBackendRegistry", () => {
             totalOutputChars: 30_000,
           }),
         ],
+        evidence: [
+          expect.objectContaining({ itemId: "cmd-1", outputChars: 10_000 }),
+          expect.objectContaining({ itemId: "cmd-2", outputChars: 10_000 }),
+        ],
         invocation: expect.objectContaining({
           invocationId: "tool:codex:thread-1:turn-1:cmd-3",
           noisy: true,
