@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { threadTodoStartSummary, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 
 /** How long a successful start stays in the tray, while nothing pauses it. */
 export const THREAD_TODO_LAUNCH_DISMISS_MS = 6_000;
@@ -10,7 +10,7 @@ export const THREAD_TODO_LAUNCH_DISMISS_MS = 6_000;
  * so the operator can go on to the next card while worktree, setup or an
  * agent launch runs.
  */
-export type ThreadTodoLaunchPhase = "starting" | "started" | "setup_failed" | "failed";
+export type ThreadTodoLaunchPhase = "starting" | "started" | "setup_failed" | "notice" | "failed";
 
 export type ThreadTodoLaunch = {
   /** The card's id. */
@@ -24,7 +24,7 @@ export type ThreadTodoLaunch = {
   startedAt: number;
   /** The card as it ended. Carries the started thread for Open thread. */
   todo: ThreadTodo;
-  /** The setup failure or the owner's refusal. */
+  /** Launch notice, setup failure or owner refusal. */
   message?: string;
 };
 
@@ -46,9 +46,16 @@ export function settleThreadTodoLaunch(
   }
   if (ended.status === "done") {
     const setupFailure = ended.startedThread?.setupFailure;
-    return setupFailure
-      ? { ...launch, todo: ended, phase: "setup_failed", message: setupFailure }
-      : { ...launch, todo: ended, phase: "started" };
+    // The thread exists. Keep warnings visible with Open thread, never Retry.
+    const prefix = ended.startedThread && threadTodoStartSummary(ended.startedThread) + ". ";
+    const notice = prefix && ended.result?.startsWith(prefix) ? ended.result.slice(prefix.length) : undefined;
+    if (setupFailure || notice) {
+      return {
+        ...launch, todo: ended, phase: setupFailure ? "setup_failed" : "notice",
+        message: [setupFailure, notice].filter(Boolean).join(" "),
+      };
+    }
+    return { ...launch, todo: ended, phase: "started" };
   }
   if (ended.status === "open" && ended.error) {
     return { ...launch, todo: ended, phase: "failed", message: ended.error };

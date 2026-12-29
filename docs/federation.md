@@ -446,7 +446,9 @@ and the requested `action.executionMode`. For a specific destination, pass
 `instanceId` and the exact key from that instance’s `list_instance_projects`
 as `project`. The card stays in the requesting thread. The owner resolves
 the pair when recording the proposal and again at Start. A different project
-with the same name cannot replace it. To change a fixed destination, use
+with the same name cannot replace it. If the destination reports conflicting
+repository identities for the same checkout key, Start stops before sending
+the prompt. Model and effort edits use the destination’s provider catalog. To change a fixed destination, use
 a new card key. Director’s private worker still uses its own project-owned
 approval flow.
 
@@ -470,11 +472,24 @@ Full Access cannot use this route to raise access.
 
 A saved project row can outlive its folder. The destination checks its
 filesystem when offering the card’s environments and again before admitting
-a PWFv3 launch with a checkout path. A missing checkout returns
+a PWFv3 launch with a checkout path. After restoring a missing folder,
+use **Check again** to refresh the card without starting a thread.
+A missing checkout at launch returns
 `ERR_RESOURCE_NOT_FOUND` before creation. A prior request still resolves
 against its original receipt if the folder moves later. After a lost reply
 or uncertain effect, check the destination before starting again. The
 viewer never resubmits the command automatically.
+
+For a card with a selectable destination, Start reads the source project
+by key, falling back to a path lookup for older aliases. Scratch skips
+this lookup. Start checks all destination pages before sending the prompt
+and reuses the first available backend catalog for that launch. A broken
+cursor or a repeated project key stops the launch. Refresh the card and
+check the destination again.
+
+If the destination creates a thread but setup or its first turn fails,
+the tray keeps the error and **Open thread** together. Open the existing
+thread to inspect the failure.
 
 ### Messaging and environment selection
 

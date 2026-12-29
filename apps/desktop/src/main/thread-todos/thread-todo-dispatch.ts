@@ -20,7 +20,7 @@ import {
 import {
   findExactThreadTodoProject,
   findPeerThreadTodoProject,
-  threadTodoProjectIdentity,
+  readThreadTodoProjectIdentity,
   type ThreadTodoProjectCandidate,
 } from "./thread-todo-projects.js";
 import { ThreadTodoError } from "./thread-todo-service.js";
@@ -92,8 +92,8 @@ export async function resolveThreadTodoStartCwd(params: {
   const cwd = params.cwd;
   const projectPath = params.project?.path;
   if (!projectPath || (cwd && path.resolve(cwd) === path.resolve(projectPath))) return cwd;
-  if (cwd && await isDirectory(cwd)) return cwd;
-  return await isDirectory(projectPath) ? projectPath : cwd;
+  if (cwd && await threadTodoDirectoryExists(cwd)) return cwd;
+  return await threadTodoDirectoryExists(projectPath) ? projectPath : cwd;
 }
 
 /**
@@ -130,7 +130,7 @@ export async function resolveThreadTodoStartEnvironment(params: {
   };
 }
 
-async function isDirectory(directory: string): Promise<boolean> {
+export async function threadTodoDirectoryExists(directory: string): Promise<boolean> {
   try {
     return (await stat(directory)).isDirectory();
   } catch (error) {
@@ -209,7 +209,7 @@ export async function listThreadTodoDispatchEnvironments(
   const describeDestination = async (project?: ThreadTodoProjectCandidate): Promise<ListThreadTodoDispatchEnvironmentsResponse> => {
     if (!project) return missing;
     if (project.kind === "workspace") return { ...missing, projectFound: true, projectLabel: project.label };
-    if (!project.path || !await (deps.directoryExists ?? isDirectory)(project.path)) return missing;
+    if (!project.path || !await (deps.directoryExists ?? threadTodoDirectoryExists)(project.path)) return missing;
     return describe({ cwd: project.path, project: { key: project.key, label: project.label } });
   };
   const describeExact = async (key: string | undefined) =>
@@ -229,15 +229,8 @@ export async function listThreadTodoDispatchEnvironments(
     if (request.repositoryOnly === true) {
       // Only the repository, which lets another machine find its copy under
       // another name. Environments are read there, not here.
-      let candidates: ThreadTodoProjectCandidate[] = [];
-      if (project) {
-        candidates = await deps.listProjects(project.key).catch(() => []);
-        if (!candidates.some((candidate) => candidate.key === project.key)) {
-          candidates = await deps.listProjects().catch(() => []);
-        }
-      }
       const identity = project
-        ? threadTodoProjectIdentity(project, candidates)
+        ? await readThreadTodoProjectIdentity(project, deps.listProjects)
         : undefined;
       return {
         projectFound: project !== undefined,

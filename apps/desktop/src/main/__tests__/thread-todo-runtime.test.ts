@@ -1417,6 +1417,46 @@ it("retains the real raising thread for a machine-specific start from an ordinar
   }));
 });
 
+it("refuses a pinned local checkout deleted after preview before starting the backend", async () => {
+  const { registry } = fakeRegistry(FULL_ACCESS_SOL);
+  const root = await mkdtemp(path.join(os.tmpdir(), "missing-card-"));
+  await rm(root, { recursive: true });
+  const project = { key: "directory:" + root, label: "Repo", path: root };
+  const runners = createThreadTodoRunners({
+    registry: registry as unknown as ThreadTodoRunnerRegistry,
+    listProjects: async () => [{ ...project, kind: "directory" }],
+    isLocalInstance: instance => instance === "local",
+  });
+  await expect(runners.startThread({
+    sourceBackend: "codex", sourceThreadId: "source", crossProject: true, project, todo: CARD,
+    action: { type: "start_thread", prompt: "Go", directorDestination: {
+      instanceId: "local", instanceLabel: "Here", isLocal: true,
+    } },
+  })).rejects.toThrow(/checkout/);
+  expect(registry.startThread).not.toHaveBeenCalled();
+});
+
+it("rejects replacement of the pinned origin even when a secondary remote still matches", async () => {
+  const destination = { instanceId: "studio", instanceLabel: "Studio", isLocal: false };
+  const row = { key: "directory:/repo", path: "/repo", kind: "directory" as const, label: "Repo", hasLaunchpad: false,
+    repositoryKey: "github.com/example/original", repositoryKeys: ["github.com/example/upstream"] };
+  const page = (repositoryKey: string) => ({ ok: true as const, data: {
+    ...destination, complete: true, projects: [{ ...row, repositoryKey }],
+  } });
+  const federation = vi.fn<PwrAgentFederationHandler>().mockResolvedValueOnce(page(row.repositoryKey))
+    .mockResolvedValueOnce(page("github.com/example/replacement"));
+  const context = { backend: "codex" as const, threadId: "source" };
+  const { project } = await resolveExactTodoProject(federation, context, "studio", row.key);
+  expect(project).toMatchObject({ repositoryKey: row.repositoryKey, repositoryKeys: row.repositoryKeys });
+  const { registry } = fakeRegistry(FULL_ACCESS_SOL);
+  const runners = createThreadTodoRunners({ registry: registry as unknown as ThreadTodoRunnerRegistry, federation });
+  await expect(runners.startThreadOnInstance!({
+    instanceId: "studio", sourceBackend: "codex", sourceThreadId: "source", project, crossProject: true, todo: CARD,
+    action: { type: "start_thread", prompt: "Go", directorDestination: destination },
+  })).rejects.toThrow(/repository/);
+  expect(federation).toHaveBeenCalledTimes(2);
+});
+
 it("resolves Director proposals with a point lookup on the exact instance", async () => {
   const destination = { instanceId: "studio", instanceLabel: "Studio", isLocal: false };
   const first = { key: "directory:/other", label: "Shared name", path: "/other", kind: "directory" as const, hasLaunchpad: false };

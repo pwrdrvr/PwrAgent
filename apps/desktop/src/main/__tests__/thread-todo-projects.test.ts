@@ -219,7 +219,12 @@ describe("matching a project across machines by its repository", () => {
         updatedAt: 2,
       },
     ];
-    const hydrated = hydrateThreadTodosProjectIdentity(stored, mac);
+    const peer = { ...stored[0]!, targetProject: stored[0]!.sourceProject,
+      action: { type: "start_thread" as const, prompt: "Go",
+        directorDestination: { instanceId: "peer", instanceLabel: "Studio", isLocal: false } },
+    };
+    const hydrated = hydrateThreadTodosProjectIdentity([...stored, peer], mac);
+    expect(hydrated[2]?.targetProject?.repositoryKey).toBeUndefined();
     expect(hydrated[0]?.sourceProject?.repositoryKey).toBe(ORIGIN);
     // Already-stamped card keeps the exact same reference (no unnecessary allocations).
     expect(hydrated[1]).toBe(stored[1]);

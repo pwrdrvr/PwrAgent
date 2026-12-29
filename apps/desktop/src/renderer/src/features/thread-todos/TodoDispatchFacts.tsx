@@ -67,7 +67,7 @@ type ModelSelection = ReturnType<typeof resolveThreadTodoModelSettings>;
 
 type EnvironmentState =
   | { status: "loading" }
-  | { status: "ready"; response: ListThreadTodoDispatchEnvironmentsResponse }
+  | { status: "ready"; response: ListThreadTodoDispatchEnvironmentsResponse; checking?: boolean; checkError?: string }
   | { status: "error"; message: string };
 
 function missingProjectMessage(machine: string, project?: string): string {
@@ -98,7 +98,7 @@ export type TodoDispatchTarget = {
   workMode: ThreadTodoWorkMode;
   workModeChanged: boolean;
   placement: TodoDispatchPlacement;
-  environment: EnvironmentState & { selected?: string; changed: boolean };
+  environment: EnvironmentState & { selected?: string; changed: boolean; refresh?: () => void };
   setMachine: (key: string) => void;
   clearUnavailableProgram?: () => void;
   program?: CyberAccessProgram;
@@ -232,7 +232,8 @@ export function useTodoDispatchTarget(params: {
   });
 
   const legacy = !owner.dispatchTarget;
-  const environmentState = useDispatchEnvironments({ todo, machine, onOwner, enabled: canConfigureStart && !legacy });
+  const [refresh, setRefresh] = useState(0);
+  const environmentState = useDispatchEnvironments({ todo, machine, onOwner, refresh, enabled: canConfigureStart && !legacy });
   const environmentDefault = environmentState.status === "ready"
     ? environmentState.response.defaultEnvironmentId ?? THREAD_ENVIRONMENT_NONE
     : undefined;
@@ -316,6 +317,7 @@ export function useTodoDispatchTarget(params: {
     placement,
     environment: {
       ...environmentState,
+      ...(missingProject ? { refresh: () => setRefresh(value => value + 1) } : {}),
       ...(environmentSelected ? { selected: environmentSelected } : {}),
       changed: environmentSelected !== undefined && environmentSelected !== environmentDefault,
     },
@@ -472,13 +474,15 @@ function useDispatchEnvironments(params: {
   machine: TodoDispatchMachine;
   onOwner: boolean;
   enabled: boolean;
+  refresh: number;
 }): EnvironmentState {
   const { todo, machine, onOwner, enabled } = params;
   const api = useTodoDispatchContext().api;
   const [state, setState] = useState<{ key: string; value: EnvironmentState }>();
-  const key = `${todo.id}\u0000${machine.key}`;
   const project = threadTodoActionProject(todo);
   const projectKey = project ? JSON.stringify(project) : "";
+  const key = JSON.stringify([todo.id, machine.key, projectKey]);
+  const { refresh } = params;
   const fixedProjectKey = todo.action?.type === "start_thread" && todo.action.directorDestination ? project?.key : undefined;
   useEffect(() => {
     if (!enabled) return;
@@ -497,15 +501,22 @@ function useDispatchEnvironments(params: {
       return;
     }
     let cancelled = false;
-    setState({ key, value: { status: "loading" } });
+    // A failed checkout check is authoritative until the same destination
+    // confirms recovery. Refreshing its environments cannot unblock Start.
+    const missing = (current: typeof state) => current?.key === key && current.value.status === "ready"
+      && !current.value.response.projectFound ? current.value.response : undefined;
+    setState(current => {
+      const response = missing(current);
+      return { key, value: response ? { status: "ready", response, checking: true } : { status: "loading" } };
+    });
     const read = async (): Promise<ListThreadTodoDispatchEnvironmentsResponse> => {
       if (onOwner) return await list({ id: todo.id });
       const federationTarget = machine.key === LOCAL_DISPATCH_MACHINE
         ? { scope: "local" as const }
         : { scope: "remote" as const, instanceId: machine.key };
       if (fixedProjectKey) return await list({ projectKey: fixedProjectKey, federationTarget });
-      // The owner knows which repository the card's project clones; the
-      // other machine may file its copy under another name.
+      if (isThreadTodoScratch(cardProject)) return await list({ project: cardProject, federationTarget });
+      // Ask the owner for repository identity. The destination's copy may have another name.
       const owner = await list({ id: todo.id, repositoryOnly: true }).catch(() => undefined);
       return await list({
         project: {
@@ -522,11 +533,15 @@ function useDispatchEnvironments(params: {
       })
       .catch((error: unknown) => {
         if (!cancelled) {
-          setState({ key, value: { status: "error", message: error instanceof Error ? error.message : String(error) } });
+          const message = error instanceof Error ? error.message : String(error);
+          setState(current => {
+            const response = missing(current);
+            return { key, value: response ? { status: "ready", response, checkError: message } : { status: "error", message } };
+          });
         }
       });
     return () => { cancelled = true; };
-  }, [api, enabled, fixedProjectKey, key, machine.key, machine.label, machine.dispatchTarget, onOwner, projectKey, todo.id]);
+  }, [api, enabled, fixedProjectKey, key, machine.key, machine.label, machine.dispatchTarget, onOwner, projectKey, refresh, todo.id]);
   return state?.key === key ? state.value : { status: "loading" };
 }
 
@@ -877,10 +892,15 @@ export function TodoDispatchFacts(props: {
       <span className="todo-dispatch-chips__static-label">{accessValue}</span>
     </span>
   ) : accessValue;
-  const blockedNote = !target.onOwner && environment.status === "ready" && !environment.response.projectFound
+  const blockedNote = environment.status === "ready" && environment.refresh
     ? (
         <p className="todo-model-picker__provenance" role="status" data-testid="todo-dispatch-blocked-note">
-          {missingProjectMessage(machineName, project?.label)}
+          {missingProjectMessage(machineName, project?.label)}{" "}
+          {environment.checkError && <span>{environment.checkError} </span>}
+          <button type="button" className="button button--ghost thread-todo-card__button"
+            disabled={props.disabled || environment.checking} onClick={environment.refresh}>
+            {environment.checking ? "Checking…" : "Check again"}
+          </button>
         </p>
       )
     : !target.onOwner && !target.model && target.backendsError

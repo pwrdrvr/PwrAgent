@@ -37,6 +37,7 @@ import type { ThreadReview, ThreadReviewIdentity } from "@pwragent/shared/contra
 import {
   DEFAULT_THREAD_TODO_MERGE_METHOD,
   DIRECTOR_TODO_OWNER_PREFIX,
+  THREAD_TODO_SETUP_FAILURE_MAX_LENGTH,
   isThreadTodoScratch,
   resolveThreadTodoModelSettings,
   threadTodoPlacementParent,
@@ -74,8 +75,10 @@ import {
   findExactThreadTodoProject,
   findPeerThreadTodoProject,
   hydrateThreadTodosProjectIdentity,
-  threadTodoProjectIdentity,
+  readThreadTodoProjectIdentity,
   matchThreadTodoProject,
+  pinnedRepositoryChanged,
+  projectRepositoryFields,
   threadTodoProjectChoices,
   threadTodoProjectForDirectory,
   type ThreadTodoProjectCandidate,
@@ -83,6 +86,7 @@ import {
 import { resolveThreadTodoModel } from "./thread-todo-models.js";
 import {
   resolveThreadTodoStartCwd,
+  threadTodoDirectoryExists,
   resolveThreadTodoStartEnvironment,
   resolveThreadTodoStartSpeed,
 } from "./thread-todo-dispatch.js";
@@ -363,7 +367,7 @@ export async function resolveExactTodoProject(
     throw new ThreadTodoError("invalid_arguments", "The named project is unavailable on that machine.");
   }
   return {
-    project: { key: row.key, label: row.label, path: row.path },
+    project: { key: row.key, label: row.label, path: row.path, ...projectRepositoryFields(row) },
     destination: { instanceId, instanceLabel: listed.instanceLabel, isLocal: listed.isLocal },
     backend: row.backend,
     backends: listed.backends,
@@ -840,7 +844,29 @@ export function installThreadTodoRuntime(params: {
           ? current.action.reasoningEffort
           : action.reasoningEffort ?? undefined;
         const backend = action.backend === undefined ? current.action.backend : action.backend ?? undefined;
-        const settled = await settleModel(current, { backend, model, reasoningEffort });
+        const pin = current.action.directorDestination;
+        let settled: { model?: string; reasoningEffort?: string };
+        if (pin && !pin.isLocal) {
+          if (!federation || !current.targetProject) {
+            throw new ThreadTodoError("not_found", "The pinned destination is unavailable.");
+          }
+          const exact = await resolveExactTodoProject(federation, context, pin.instanceId, current.targetProject.key);
+          if (exact.destination.isLocal || pinnedRepositoryChanged(current.targetProject, exact.project)) {
+            throw new ThreadTodoError("conflict", "The pinned repository changed. Review a new proposal before editing.");
+          }
+          const provider = backend ?? exact.backend ?? current.backend;
+          const entry = exact.backends?.find(option => option.backend === provider);
+          if (!entry) {
+            throw new ThreadTodoError("invalid_arguments", `Cannot verify ${provider} on ${pin.instanceLabel}.`);
+          }
+          const catalog = { models: entry.modelOptions ?? entry.models.map(id => ({ id })) };
+          const resolved = resolveThreadTodoModel(catalog, { model, reasoningEffort }, entry.defaultModel,
+            { backend: provider, requireCatalog: Boolean(model || reasoningEffort) });
+          if (!resolved.ok) throw new ThreadTodoError("invalid_arguments", resolved.message);
+          settled = resolved;
+        } else {
+          settled = await settleModel(current, { backend, model, reasoningEffort });
+        }
         action = {
           ...action,
           model: settled.model ?? null,
@@ -1194,6 +1220,14 @@ export function createThreadTodoRunners(params: {
       if (action.directorDestination && !directorProject?.path) {
         throw new ThreadTodoError("not_found", "The selected project is unavailable.");
       }
+      if (directorProject && project && !scratch) {
+        if (pinnedRepositoryChanged(project, directorProject)) {
+          throw new ThreadTodoError("conflict", "The pinned repository changed. Review a new proposal before starting.");
+        }
+        if (!await threadTodoDirectoryExists(directorProject.path)) {
+          throw new ThreadTodoError("not_found", `The checkout at ${directorProject.path} is unavailable. Restore it before starting.`);
+        }
+      }
       const cwd = scratch ? undefined : await resolveThreadTodoStartCwd(directorProject?.path
         ? { cwd: directorProject.path }
         : { cwd: requestedCwd, project });
@@ -1364,13 +1398,17 @@ export function createThreadTodoRunners(params: {
               if (exact.destination.isLocal) {
                 throw new ThreadTodoError("not_found", "The named project is unavailable on that machine.");
               }
+              if (pinnedRepositoryChanged(project, exact.project)) {
+                throw new ThreadTodoError("conflict", "The pinned repository changed. Review a new proposal before starting.");
+              }
               counterpartKey = exact.project.key;
               peerProjectBackend = exact.backend;
               peerBackends = exact.backends;
             } else {
               // Match ordinary cards across all pages. A repository or label
               // match can take precedence over an earlier folder-name match.
-              const localProjects = remoteSource ? [] : listLocalProjects();
+              const localIdentity = remoteSource ? project : readThreadTodoProjectIdentity(project, listLocalProjects);
+              const keys = new Set<string>();
               const candidates: ListInstanceProjectsResult["projects"] = [];
               const cursors = new Set<string>();
               let cursor: string | undefined;
@@ -1380,20 +1418,26 @@ export function createThreadTodoRunners(params: {
                   operation: "list_instance_projects",
                   context,
                   args: { instanceId, limit: NAVIGATION_QUERY_MAX_PAGE_ROWS, ...(cursor ? { cursor } : {}) },
-                });
+                }, { skipBackendCatalog: peerBackends !== undefined });
                 if (!listed.ok) throw new Error(listed.error.message);
                 projects = listed.data as ListInstanceProjectsResult;
                 if (typeof projects.complete !== "boolean" || projects.complete === Boolean(projects.nextCursor)) {
                   throw new Error("The peer project listing is not complete and cannot be continued.");
                 }
                 peerBackends ??= projects.backends;
-                candidates.push(...projects.projects);
+                for (const candidate of projects.projects) {
+                  if (keys.has(candidate.key)) {
+                    throw new Error("The peer project listing changed before it was complete. Refresh the card and try again.");
+                  }
+                  keys.add(candidate.key);
+                  candidates.push(candidate);
+                }
                 if (projects.complete) break;
                 cursor = projects.nextCursor!;
                 if (cursors.has(cursor)) throw new Error("The peer project listing cursor did not advance.");
                 cursors.add(cursor);
               } while (cursor);
-              const identity = threadTodoProjectIdentity(project, await localProjects);
+              const identity = await localIdentity;
               const counterpart = findPeerThreadTodoProject(identity, candidates);
               if (!counterpart) {
                 const repository = identity.repositoryKey ?? identity.repositoryKeys?.[0];
@@ -1501,8 +1545,11 @@ export function createThreadTodoRunners(params: {
             }
             // An owner that predates requiredWorkMode falls back instead of
             // refusing. The thread exists by now, so say where it runs.
-            const fellBack = (workMode ?? action.workMode) === "worktree" && thread.workMode === "local";
+            const fellBack = workspaceMode === "worktree" && thread.workMode === "local";
             const notices = [
+              ...(thread.turnStartFailure
+                ? [`First ${thread.turnStartFailure.phase} failed. ${thread.turnStartFailure.message.slice(0, THREAD_TODO_SETUP_FAILURE_MAX_LENGTH)}`]
+                : []),
               ...(fellBack
                 ? [`${thread.instanceLabel} could not create a worktree. The thread runs in its project checkout.`]
                 : []),
@@ -1514,6 +1561,7 @@ export function createThreadTodoRunners(params: {
               ...(thread.isLocal && !remoteSource
                 ? {}
                 : { instanceId: thread.instanceId, instanceLabel: thread.instanceLabel }),
+              ...(thread.codexEnvironmentStartupFailure ? { setupFailure: thread.codexEnvironmentStartupFailure.message } : {}),
               ...(notices.length > 0 ? { notice: notices.join(" ") } : {}),
             };
           },

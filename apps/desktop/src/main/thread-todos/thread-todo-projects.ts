@@ -31,7 +31,7 @@ export type ThreadTodoProjectMatch =
 
 const MAX_LISTED_PROJECTS = 20;
 
-function projectRepositoryFields(source: ProjectRepositoryIdentity | undefined): ProjectRepositoryIdentity {
+export function projectRepositoryFields(source: ProjectRepositoryIdentity | undefined): ProjectRepositoryIdentity {
   if (!source) return {};
   const repositoryKey = normalizeCanonicalRepositoryKey(source.repositoryKey);
   const keys = new Set<string>();
@@ -43,6 +43,16 @@ function projectRepositoryFields(source: ProjectRepositoryIdentity | undefined):
     ...(repositoryKey ? { repositoryKey } : {}),
     ...(keys.size > 0 ? { repositoryKeys: [...keys] } : {}),
   };
+}
+
+/** Exact pins follow the reviewed origin, even when a fork shares an upstream. */
+export function pinnedRepositoryChanged(saved: ProjectRepositoryIdentity, current: ProjectRepositoryIdentity): boolean {
+  const before = projectRepositoryFields(saved);
+  const after = projectRepositoryFields(current);
+  if (before.repositoryKey && after.repositoryKey) return before.repositoryKey !== after.repositoryKey;
+  const previous = new Set(before.repositoryKey ? [before.repositoryKey] : before.repositoryKeys);
+  const next = after.repositoryKey ? [after.repositoryKey] : after.repositoryKeys ?? [];
+  return previous.size > 0 && next.length > 0 && !next.some(key => previous.has(key));
 }
 
 /** The operator can also request Scratch. A free-text name only matches a directory. */
@@ -210,6 +220,19 @@ export function threadTodoProjectIdentity(
   };
 }
 
+/** Preview and Start must resolve the same repository, including older path aliases. */
+export async function readThreadTodoProjectIdentity(
+  project: ThreadTodoProject,
+  listProjects: (key?: string) => Promise<ThreadTodoProjectCandidate[]>,
+): Promise<ThreadTodoProject & ProjectRepositoryIdentity> {
+  if (isThreadTodoScratch(project)) return project;
+  let candidates = await listProjects(project.key).catch(() => []);
+  if (!candidates.some(candidate => candidate.key === project.key)) {
+    candidates = await listProjects().catch(() => []);
+  }
+  return threadTodoProjectIdentity(project, candidates);
+}
+
 /**
  * Hydrates missing canonical repository identity on stored cards in O(P + T)
  * using already-cached directory metadata (zero extra git spawns and zero
@@ -251,7 +274,8 @@ export function hydrateThreadTodosProjectIdentity(
   };
   return todos.map((todo) => {
     const sourceProject = hydrate(todo.sourceProject);
-    const targetProject = hydrate(todo.targetProject);
+    const pinned = todo.action?.type === "start_thread" && todo.action.directorDestination;
+    const targetProject = pinned ? todo.targetProject : hydrate(todo.targetProject);
     if (sourceProject === todo.sourceProject && targetProject === todo.targetProject) return todo;
     return {
       ...todo,

@@ -234,7 +234,7 @@ export function createFederationAgentToolsHandler(
   const cursors = new Map<string, InstanceListCursorEntry>();
   const publications = new Map<string, LaunchPublication>();
   const pendingLaunches = new Map<string, Promise<PwrAgentFederationResponse>>();
-  return async (request) => {
+  return async (request, pageOptions) => {
     try {
       const normalized = normalizePwrAgentFederationRequest(request);
       if (!normalized.ok) return normalized;
@@ -280,7 +280,7 @@ export function createFederationAgentToolsHandler(
         return result.ok ? ok(result.data) : failure("invalid_arguments", result.message);
       }
       if (request.operation === "list_instance_projects") {
-        return await listInstanceProjects(runtime(), request.args, collectHostInfo);
+        return await listInstanceProjects(runtime(), request.args, collectHostInfo, pageOptions?.skipBackendCatalog);
       }
       if (request.operation === "list_attention_threads") {
         return await listAttentionThreads(runtime(), request.args, collectHostInfo);
@@ -563,6 +563,7 @@ async function listInstanceProjects(
   runtime: ThreadToolsOwner,
   args: ListInstanceProjectsToolArgs,
   collectHostInfo: () => Promise<FederationHostInfo>,
+  skipBackendCatalog = false,
 ): Promise<PwrAgentFederationResponse> {
   const resolved = await resolveInstance(runtime, args.instanceId, collectHostInfo);
   if (!resolved.ok) {
@@ -578,7 +579,7 @@ async function listInstanceProjects(
           protocol: 2, inventory: "owner", consumer: "agent-tool", query: { kind: "directory-index" },
           pageSize: args.limit ?? NAVIGATION_QUERY_MAX_PAGE_ROWS, cursor: args.cursor,
         }),
-    listInstanceBackends(backendFor(runtime, instance)),
+    skipBackendCatalog && args.cursor ? {} : listInstanceBackends(backendFor(runtime, instance)),
   ]);
   const result: ListInstanceProjectsResult = {
     instanceId: instance.instanceId,

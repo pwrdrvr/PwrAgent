@@ -1,6 +1,6 @@
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { DIRECTOR_TODO_OWNER_PREFIX, type DirectorTodoDestination } from "@pwragent/shared/contracts/thread-todos";
-import { threadTodoProjectIdentity, type ThreadTodoProjectCandidate } from "./thread-todo-projects";
+import { pinnedRepositoryChanged, threadTodoProjectIdentity, type ThreadTodoProjectCandidate } from "./thread-todo-projects";
 import { randomUUID } from "node:crypto";
 import type {
   AppServerBackendKind,
@@ -51,6 +51,7 @@ import {
   threadTodoItemNoun,
   threadTodoStartActionForRun,
   threadTodoStartAccessChanged,
+  threadTodoStartSummary,
   threadTodoSteps,
 } from "@pwragent/shared/contracts/thread-todos";
 import { PR_OFFER_RETIRE_RESULTS } from "../pr-status/pr-review-readiness";
@@ -296,12 +297,21 @@ function startPlan(todo: ThreadTodo, action: StartThreadAction): ThreadTodoPlan 
   return items.length ? { title: action.title ?? todo.title, items } : undefined;
 }
 
+// The card limits UTF-16 length and a PWFv3 todo.action label also
+// limits UTF-8 bytes. Buffer.write stops at a complete code point.
+function setupFailureLabel(message?: string): string | undefined {
+  const text = message?.trim();
+  if (!text) return undefined;
+  const label = Buffer.alloc(1024);
+  const length = label.write(text);
+  return label.toString("utf8", 0, length).slice(0, THREAD_TODO_SETUP_FAILURE_MAX_LENGTH).replace(/[\uD800-\uDBFF]$/, "");
+}
+
 function startResult(started: ThreadTodoInstanceStartedThread) {
   const { backend, threadId, instanceId, instanceLabel } = started;
-  const setupFailure = started.setupFailure?.trim().slice(0, THREAD_TODO_SETUP_FAILURE_MAX_LENGTH);
+  const setupFailure = setupFailureLabel(started.setupFailure);
   const result = [
-    started.instanceLabel ? `Started thread on ${started.instanceLabel}` : "Started thread",
-    ...(setupFailure ? ["Its environment setup failed"] : []),
+    threadTodoStartSummary({ instanceLabel, setupFailure }),
     ...(started.notice ? [started.notice] : []),
   ].join(". ");
   return {
@@ -593,7 +603,8 @@ export class ThreadTodoService {
         const prior = existing.action?.type === "start_thread" ? existing.action.directorDestination : undefined;
         const next = action?.type === "start_thread" ? action.directorDestination : undefined;
         if ((prior || next) && (prior?.instanceId !== next?.instanceId || prior?.isLocal !== next?.isLocal
-          || existing.targetProject?.key !== targetProject?.key)) {
+          || existing.targetProject?.key !== targetProject?.key
+          || (existing.targetProject && targetProject && pinnedRepositoryChanged(existing.targetProject, targetProject)))) {
           throw new ThreadTodoError("conflict", "Use a new card key for a different machine or project.");
         }
         if (params.draftsOnly && !isThreadTodoDraft(existing)) {

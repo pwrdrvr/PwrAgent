@@ -400,12 +400,17 @@ describe("ThreadTodoStack launches", () => {
     expect(screen.queryByRole("region", { name: "Started to-dos" })).toBeNull();
   });
 
-  it("keeps a start whose setup failed, with a way to the thread", async () => {
+  it.each([
+    { setupFailure: "Setup script exited 1.", result: "Started thread. Its environment setup failed",
+      label: "Started · setup failed", message: "Setup script exited 1." },
+    { setupFailure: undefined, result: "Started thread. First turn failed. Provider unavailable",
+      label: "Started", message: "Provider unavailable" },
+  ])("keeps a start with an error and a way to the thread ($message)", async ({ setupFailure, result, label, message }) => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
     const cards = [card("1")];
     const view = createView(cards, {
       run: vi.fn(async (entry: ThreadTodo) => ({ ...entry, status: "done" as const,
-        startedThread: { backend: "codex" as const, threadId: "child", setupFailure: "Setup script exited 1." } })),
+        result, startedThread: { backend: "codex" as const, threadId: "child", setupFailure } })),
     });
     const { container } = render(
       <ThreadTodoStack threadKey={THREAD_KEY} todos={cards} view={view} onStartReview={vi.fn()} />,
@@ -416,8 +421,8 @@ describe("ThreadTodoStack launches", () => {
     expect(shownCard(container)).toBeUndefined();
     act(() => { vi.advanceTimersByTime(THREAD_TODO_LAUNCH_DISMISS_MS * 2); });
     const row = within(tray()).getByRole("listitem");
-    expect(row.textContent).toContain("Started · setup failed");
-    expect(row.textContent).toContain("Setup script exited 1.");
+    expect(row.textContent).toContain(label);
+    expect(row.textContent).toContain(message);
     fireEvent.click(within(row).getByRole("button", { name: "Open thread: Card 1" }));
     expect(view.openStartedThread).toHaveBeenCalledTimes(1);
     fireEvent.click(within(row).getByRole("button", { name: "Close: Card 1" }));

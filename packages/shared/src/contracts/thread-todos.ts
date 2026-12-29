@@ -416,6 +416,12 @@ export type ThreadTodoStartedThread = {
   setupFailure?: string;
 };
 
+/** The wire result carries any additional launch notices after this summary. */
+export function threadTodoStartSummary(started: Pick<ThreadTodoStartedThread, "instanceLabel" | "setupFailure">): string {
+  const where = started.instanceLabel ? ` on ${started.instanceLabel}` : "";
+  return `Started thread${where}${started.setupFailure ? ". Its environment setup failed" : ""}`;
+}
+
 /** Longest setup failure a started thread records; the thread holds the rest. */
 export const THREAD_TODO_SETUP_FAILURE_MAX_LENGTH = 500;
 

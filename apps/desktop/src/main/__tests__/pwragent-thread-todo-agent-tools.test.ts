@@ -111,6 +111,8 @@ async function reviewTodoRuntime(
   const federation = vi.fn(async () => ({
     ok: true as const, data: {
       instanceId: "studio", instanceLabel: "Studio", isLocal: false, complete: true,
+      backends: [{ backend: "claude" as const, label: "Claude", models: ["studio-model"],
+        modelOptions: [{ id: "studio-model", reasoningEfforts: ["high", "medium"] }] }],
       projects: [{ key: "directory:/studio", label: "Studio project", path: "/studio", kind: "directory" as const, backend: "codex" as const, hasLaunchpad: true },
         { key: "workspace:/scratch", kind: "workspace" as const, label: "Scratch", path: "/scratch", hasLaunchpad: true }],
     },
@@ -896,6 +898,19 @@ it.each(["directory", "workspace"] as const)("lets a thread propose an exact rem
     action: expect.objectContaining({ directorDestination: expect.objectContaining({ instanceId: "studio" }),
       prompt: "Run the helper.", executionMode: "full-access", placement: "top_level" }),
   })]);
+});
+
+it("settles pinned effort edits against the named machine's model", async () => {
+  const runtime = await reviewTodoRuntime("/sample", [], new PullRequestRepositoryAliases(), true);
+  const args = {
+    key: "helper", title: "Start echo", instanceId: "studio", project: "directory:/studio",
+    action: { type: "start_thread", prompt: "Start echo", backend: "claude", model: "studio-model" },
+  };
+  await expect(runtime.dispatchAdd(args, CONTEXT)).resolves.toMatchObject({ ok: true });
+  const update = tool("update_todo", runtime.handler());
+  await expect(update.dispatch({ key: "helper", reasoningEffort: "medium" }, CONTEXT)).resolves.toMatchObject({ ok: true });
+  await expect(update.dispatch({ key: "helper", reasoningEffort: "low" }, CONTEXT)).resolves.toMatchObject({ ok: false });
+  expect(runtime.openCards()).toMatchObject([{ action: { backend: "claude", model: "studio-model", reasoningEffort: "medium" } }]);
 });
 
 it("never redirects a reviewed machine-specific card by reusing its key", async () => {

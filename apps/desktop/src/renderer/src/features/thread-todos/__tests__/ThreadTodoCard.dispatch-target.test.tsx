@@ -847,18 +847,63 @@ describe("to-do card access", () => {
   });
 });
 
+it("rechecks a restored checkout without moving the card or launching it", async () => {
+  const { api, onRun } = setup();
+  await settle();
+  api.listThreadTodoDispatchEnvironments.mockResolvedValueOnce(ENVIRONMENTS.owner!)
+    .mockResolvedValueOnce({ projectFound: false, environments: [], defaultSource: "none" });
+  await choose("Machine for the new thread", "win-lab / dev");
+  await settle();
+  const start = () => screen.getByRole("button", { name: "Start thread" }) as HTMLButtonElement;
+  expect(start().disabled).toBe(true);
+  expect(screen.getByTestId("todo-dispatch-blocked-note").textContent).toContain("no available checkout");
+  const retry = () => screen.getByRole("button", { name: "Check again" });
+  const pending = Promise.withResolvers<ListThreadTodoDispatchEnvironmentsResponse>();
+  api.listThreadTodoDispatchEnvironments.mockResolvedValueOnce(ENVIRONMENTS.owner!)
+    .mockReturnValueOnce(pending.promise);
+  fireEvent.click(retry());
+  await settle();
+  expect(start().disabled).toBe(true);
+  await act(async () => { pending.reject(new Error("Studio disconnected")); });
+  await settle();
+  expect(start().disabled).toBe(true);
+  expect(retry().classList.contains("button")).toBe(true);
+  fireEvent.click(retry());
+  await settle();
+  expect(start().disabled).toBe(false);
+  expect(onRun).not.toHaveBeenCalled();
+  fireEvent.click(start());
+  expect(onRun.mock.calls.at(-1)?.[1]).toMatchObject({ startOnInstanceId: "win", environment: "win-ci" });
+});
+
 it("keeps the chosen machine and shows a fresh Scratch folder when the operator changes projects", async () => {
-  const { tree, rerender, onRun } = setup();
+  const { tree, rerender, onRun, api } = setup();
   await settle();
   await choose("Machine for the new thread", "win-lab / dev");
   await settle();
   await choose("Where the new thread works", "New worktree");
+  api.listThreadTodoDispatchEnvironments.mockClear();
   const scratch = { ...card, targetProject: { key: "workspace:/here", label: "Scratch", path: "/here" } };
   rerender(tree(scratch));
   await settle();
+  expect(api.listThreadTodoDispatchEnvironments.mock.calls.map(([request]) => request)).toEqual([
+    { project: scratch.targetProject, federationTarget: { scope: "remote", instanceId: "win" } },
+  ]);
   expect(chip("Where the new thread works").textContent).toBe("New Scratch folder");
   fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
   expect(onRun.mock.calls.at(-1)?.[1]).toMatchObject({ startOnInstanceId: "win", workMode: "local", environment: "none" });
+});
+
+it("offers no message override for an ordinary pinned start", async () => {
+  setup({ todo: { ...card, targetProject: ATLAS, action: {
+    type: "start_thread", prompt: "Go", directorDestination: {
+      instanceId: WIN.instanceId, instanceLabel: WIN.label, isLocal: false,
+    },
+  } } });
+  await settle();
+  fireEvent.click(screen.getByRole("button", { name: "Handoff options" }));
+  expect(screen.getByText("Handled elsewhere")).toBeTruthy();
+  expect(screen.queryByText("Send to thread…")).toBeNull();
 });
 
 it("shows the saved Director destination and starts on that machine without a picker change", async () => {

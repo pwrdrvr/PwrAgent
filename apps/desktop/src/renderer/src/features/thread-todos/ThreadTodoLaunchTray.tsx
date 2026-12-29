@@ -95,7 +95,7 @@ function ThreadTodoLaunchRow(props: {
     : here && launch.phase === "started" ? "Sent"
     : here && launch.phase === "failed" ? "Could not send"
     : launch.phase === "starting" ? "Starting…"
-    : launch.phase === "started" ? (started?.instanceLabel ? `Started on ${started.instanceLabel}` : "Started")
+    : launch.phase === "started" || launch.phase === "notice" ? (started?.instanceLabel ? `Started on ${started.instanceLabel}` : "Started")
     : launch.phase === "setup_failed" ? "Started · setup failed"
     : unconfirmed ? "Start not confirmed"
     : "Could not start";
@@ -111,7 +111,7 @@ function ThreadTodoLaunchRow(props: {
       <span className="thread-todo-launches__glyph" aria-hidden="true">
         {launch.phase === "starting" ? <PendingSpinner pairing="paired" size="sm" />
           : launch.phase === "started" ? <CheckIcon size={13} />
-          : launch.phase === "setup_failed" || unconfirmed ? <InfoIcon size={13} />
+          : launch.phase === "setup_failed" || launch.phase === "notice" || unconfirmed ? <InfoIcon size={13} />
           : <BanIcon size={13} />}
       </span>
       <span className="thread-todo-launches__main">
