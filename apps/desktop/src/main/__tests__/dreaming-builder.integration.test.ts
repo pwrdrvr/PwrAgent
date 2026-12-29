@@ -44,7 +44,7 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     repositoryKey: "github.com/fixture/original" };
   const projectKey = project.key;
   const startThread = vi.fn(async () => ({ threadId: "repair", backend: "codex" as const }));
-  let available: typeof project | undefined;
+  let available: Omit<typeof project, "repositoryKey"> & { repositoryKey?: string } | undefined;
   const runners = {
     startThread: async ({ claimBuilder }) => {
       claimBuilder?.(available);
@@ -180,6 +180,9 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     expect(() => todos.setAccess({ id: card!.id, executionMode: "full-access" })).toThrow();
     expect(() => todos.update({ id: card!.id, targetProject: null })).toThrow();
     expect(() => todos.resolve({ id: card!.id, status: "done", resolution: "sent_here" })).toThrow();
+    expect(await todos.runAction(card!.id)).toMatchObject({ status: "open", error: expect.stringMatching(/no longer available/) });
+    expect(startThread).not.toHaveBeenCalled();
+    available = { ...project, repositoryKey: undefined };
     expect(await todos.runAction(card!.id)).toMatchObject({ status: "open", error: expect.stringMatching(/no longer available/) });
     expect(startThread).not.toHaveBeenCalled();
     available = { ...project, repositoryKey: "github.com/fixture/replacement" };

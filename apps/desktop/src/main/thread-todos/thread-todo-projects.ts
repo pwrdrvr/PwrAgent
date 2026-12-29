@@ -46,13 +46,15 @@ export function projectRepositoryFields(source: ProjectRepositoryIdentity | unde
 }
 
 /** Exact pins follow the reviewed origin, even when a fork shares an upstream. */
-export function pinnedRepositoryChanged(saved: ProjectRepositoryIdentity, current: ProjectRepositoryIdentity): boolean {
+export function pinnedRepositoryChanged(
+  saved: ProjectRepositoryIdentity, current: ProjectRepositoryIdentity, requireMatch = false,
+): boolean {
   const before = projectRepositoryFields(saved);
   const after = projectRepositoryFields(current);
   if (before.repositoryKey && after.repositoryKey) return before.repositoryKey !== after.repositoryKey;
   const previous = new Set(before.repositoryKey ? [before.repositoryKey] : before.repositoryKeys);
   const next = after.repositoryKey ? [after.repositoryKey] : after.repositoryKeys ?? [];
-  return previous.size > 0 && next.length > 0 && !next.some(key => previous.has(key));
+  return previous.size > 0 && (requireMatch || next.length > 0) && !next.some(key => previous.has(key));
 }
 
 /** The operator can also request Scratch. A free-text name only matches a directory. */

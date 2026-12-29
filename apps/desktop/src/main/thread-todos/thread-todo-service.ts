@@ -1841,7 +1841,7 @@ export class ThreadTodoService {
     }
     const claimBuilder = (directory?: ThreadTodoProjectCandidate) => {
       if (!directory?.path || !project || directory.key !== project.key || directory.path !== cwd
-        || pinnedRepositoryChanged(project, directory)
+        || pinnedRepositoryChanged(project, directory, true)
         || directory.kind !== "directory" || directory.localAvailability === "unconfigured") {
         throw new ThreadTodoError("not_found", "The original Dreaming project is no longer available.");
       }
