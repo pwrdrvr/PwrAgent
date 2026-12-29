@@ -699,6 +699,11 @@
     "pAFvdGNwLmRlY2xhcmVMaW5rAmF4A2F4BKIBYXgCYXg=",
     "pAFvdGNwLmRlY2xhcmVMaW5rAmF4A2F4BKMBYXgCYXgD9Q=="
   ],
+  "command.receipt/thread.create": [
+    "Lbz45X/C/KpWEQxRl0UMl8LhX0QbSgZL5gPiPNbZ1SQ=",
+    "pAFtdGhyZWFkLmNyZWF0ZQJheANheAShAWF4",
+    "pQFtdGhyZWFkLmNyZWF0ZQJheANheAShAWF4BvU="
+  ],
   "command.receipt/turn.start": [
     "tT1kuw4PqNzTyxWPWjMBPJ3+UP+BZmqSJb6eDAmiPxU=",
     "pAFqdHVybi5zdGFydAJheANheASiAWF4AmF4",
@@ -981,13 +986,14 @@
     "pAEAAmpjb2xsZWN0aW9uA6IBDAKjAWRmZWVkAmF4A6EBZGxpc3QEogEAAgA="
   ],
   "events.subscribe/command": [
-    "m7MkfrdFN7o8o5kMhu1jSKHs9+e2+qrqvW89Fs2zYXU=",
+    "dRWXrMhahtV7T+2PgKojq6jcNXTp00BmfTlTm/a5ozs=",
     "pAEAAmdjb21tYW5kA6QBcmRpcmVjdG9yeS5yZWdpc3RlcgJheANheAShAWF4BKIBAAIA",
     "pAEAAmdjb21tYW5kA6QBcGRpcmVjdG9yeS5yZW1vdmUCYXgDYXgEoQFheASiAQACAA==",
     "pAEAAmdjb21tYW5kA6QBcWRpcmVjdG9yeS5hcmNoaXZlAmF4A2F4BKEBYXgEogEAAgA=",
     "pAEAAmdjb21tYW5kA6QBbmRpcmVjdG9yeS5zZWVuAmF4A2F4BKEBYXgEogEAAgA=",
     "pAEAAmdjb21tYW5kA6QBcWF0dGVudGlvbi5yZWxlYXNlAmF4A2F4BKEBYXgEogEAAgA=",
     "pAEAAmdjb21tYW5kA6QBbXRocmVhZC5jcmVhdGUCYXgDYXgEoQFheASiAQACAA==",
+    "pAEAAmdjb21tYW5kA6UBbXRocmVhZC5jcmVhdGUCYXgDYXgEoQFheAb1BKIBAAIA",
     "pAEAAmdjb21tYW5kA6QBa3RocmVhZC5mb3JrAmF4A2F4BKIBYXgCYXgEogEAAgA=",
     "pAEAAmdjb21tYW5kA6QBbnRocmVhZC5hcmNoaXZlAmF4A2F4BKIBYXgCYXgEogEAAgA=",
     "pAEAAmdjb21tYW5kA6QBbnRocmVhZC5yZXN0b3JlAmF4A2F4BKIBYXgCYXgEogEAAgA=",

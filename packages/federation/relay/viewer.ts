@@ -1,5 +1,5 @@
 import {
-  PWF3_CONNECT_PHONE_VERSION, PWF3_GIT_WORKSPACE_VERSION, Pwf3ConnectVersion, Pwf3ProfileId as Profile,
+  pwf3ProfileOffers, Pwf3ConnectVersion, Pwf3ProfileId as Profile,
   PWF3_MAGIC, PWF3_PRE_AUTH_BYTES, PWF3_REKEY_RECORDS, Pwf3CoreFeature, Pwf3FrameType, Pwf3PeerRole, WireErrorCode,
   type DetCbor,
 } from "@pwragent/shared/contracts/pwf3";
@@ -570,15 +570,16 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
     | ("sign" in identity && !identity.pairingNonce ? Number(Pwf3CoreFeature.CORE_HISTORY_WINDOW | Pwf3CoreFeature.CORE_PHONE_OPERATIONS | Pwf3CoreFeature.CORE_STREAM_RELAY) : 0);
   const paired = "sign" in identity && !identity.pairingNonce;
   const scopes = paired ? Number(15n | phoneExtras) : "sign" in identity ? 15 : 3;
-  const offeredThreads = paired ? 2 : 1;
-  const offeredGit = paired ? PWF3_GIT_WORKSPACE_VERSION : 0;
+  const request = pwf3ProfileOffers(paired ? "services" : "sign" in identity ? "local" : "viewer");
+  const offeredThreads = request.get(Profile.THREADS_CORE)!;
+  const offeredGit = request.get(Profile.WORKSPACE_GIT) ?? 0;
+  const offeredTerminal = request.get(Profile.REALTIME_PTY) ?? 0;
   const ephemeral = await subtle.generateKey("X25519", false, ["deriveBits"]) as CryptoKeyPair;
   const pub = await raw(ephemeral.publicKey);
   const nonce = crypto.getRandomValues(new Uint8Array(32));
-  const offered = "sign" in identity ? connectNavigationVersion : 2;
-  const offeredTodos = "sign" in identity ? 1 : 0;
-  // A thread of the paired computer needs CONNECT too, to open its localhost links.
-  const gateway = "sign" in identity && !identity.pairingNonce ? PWF3_CONNECT_PHONE_VERSION : 0;
+  const offered = request.get(Profile.NAVIGATION)!;
+  const offeredTodos = request.get(Profile.THREAD_TODOS) ?? 0;
+  const gateway = request.get(Profile.CONNECT) ?? 0;
   const profiles = (navigation: number, todosVer: number, routes: number, threads: number, git: number, terminal: number) => {
     const entries: [number, number][] = [[Profile.NAVIGATION, navigation], [Profile.THREADS_CORE, threads]];
     if (todosVer) entries.push([Profile.THREAD_TODOS, todosVer]);
@@ -595,11 +596,6 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
     }
     return bytes;
   };
-  const request: Fields = new Map([[Profile.NAVIGATION, offered], [Profile.THREADS_CORE, offeredThreads]]);
-  if (offeredTodos) request.set(Profile.THREAD_TODOS, offeredTodos);
-  if (offeredGit) request.set(Profile.WORKSPACE_GIT, offeredGit);
-  if (paired) request.set(Profile.REALTIME_PTY, 1);
-  if (gateway) request.set(Profile.CONNECT, gateway);
   return {
     init: encodeBytes(tuple(3, pub, nonce, features, request, scopes)),
     async accept(bytes: Uint8Array) {
@@ -613,7 +609,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       const serverNonce = binary(msg.get(3), 32);
       const sealed = binary(msg.get(5));
       const th = await digest(join("PWF3-transcript-v3\0", Uint8Array.of(3), pub, nonce, u64(features),
-        profiles(offered, offeredTodos, gateway, offeredThreads, offeredGit, Number(paired)), u64(scopes), remote, serverNonce, u64(chosen)));
+        profiles(offered, offeredTodos, gateway, offeredThreads, offeredGit, offeredTerminal), u64(scopes), remote, serverNonce, u64(chosen)));
       const server = await subtle.importKey("raw", remote, "X25519", false, []);
       const secret = await subtle.deriveBits({ name: "X25519", public: server }, ephemeral.privateKey, 256);
       const ikm = await subtle.importKey("raw", secret, "HKDF", false, ["deriveKey", "deriveBits"]);
@@ -640,7 +636,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
       const git = selected.get(Profile.WORKSPACE_GIT) ?? 0;
       check(typeof git === "number" && Number.isInteger(git) && git >= 0 && git <= offeredGit);
       const terminal = selected.get(Profile.REALTIME_PTY) ?? 0;
-      check(terminal === 0 || (paired && terminal === 1));
+      check(terminal === 0 || (offeredTerminal === 1 && terminal === 1));
       const granted = auth.get(4);
       check(typeof granted === "number" && Number.isInteger(granted) && granted > 0
         && (granted & ~scopes) === 0 && (granted & 3) === 3);

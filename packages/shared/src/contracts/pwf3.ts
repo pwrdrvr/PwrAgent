@@ -95,25 +95,7 @@ export type Pwf3CoreFeature = typeof Pwf3CoreFeature[keyof typeof Pwf3CoreFeatur
 
 export const Pwf3PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;
 export type Pwf3PeerRole = typeof Pwf3PeerRole[keyof typeof Pwf3PeerRole];
-export const Pwf3ProfileId = {
-  NAVIGATION: 1, THREADS_CORE: 2, THREAD_TODOS: 3, THREAD_DEPENDENCIES: 4,
-  WORKSPACE_GIT: 5, SCHEDULED_ACTIONS: 6, MESSAGING: 7, FACTORY: 8,
-  RESEARCH: 9, REALTIME_PTY: 10, REALTIME_TCP: 11, RESOURCE_CHECKOUTS: 12, CONNECT: 13,
-} as const;
-export type Pwf3ProfileId = typeof Pwf3ProfileId[keyof typeof Pwf3ProfileId];
-
-// CONNECT v6 changed only the phone dashboard. The other revisions below
-// gate routed calls or a phone's direct link to the gateway.
-export const Pwf3ConnectVersion = {
-  threads: 5, actions: 7, link: 8, images: 9, launch: 10, inbox: 11, steer: 12, pictures: 13, activity: 14, voice: 15, reopen: 16,
-  viewer: 17, starts: 18,
-} as const;
-// Voice terminates on the paired gateway. Desktop links only carry the
-// operations that a gateway may forward to another owner.
-export const PWF3_CONNECT_DESKTOP_VERSION = Pwf3ConnectVersion.starts;
-export const PWF3_CONNECT_PHONE_VERSION = Pwf3ConnectVersion.starts;
-export const PWF3_CONNECT_NAVIGATION_VERSION = 5;
-export const PWF3_GIT_WORKSPACE_VERSION = 2;
+export * from "./pwf3-profiles";
 
 export const Pwf3GrantScope = {
   SCOPE_NAV_READ: 1n,
@@ -220,16 +202,6 @@ export type Pwf3IpcResult<T> =
 
 export type DetCbor = null | boolean | string | number | bigint | Uint8Array
   | readonly DetCbor[] | ReadonlyMap<number, DetCbor>;
-
-export const PWF3_LENS_RANGE_VERSION = 12;
-export const PWF3_MCP_AUTHORIZATION_FAILURES_VERSION = 13;
-export const PWF3_SHORT_LIVED_SERVERS_VERSION = 14;
-export const PWF3_LAUNCH_ORIGIN_VERSION = 15;
-export const PWF3_EARLIER_TURNS_VERSION = 16;
-export const PWF3_THREAD_LIST_WATCH_VERSION = 17;
-export const PWF3_PIN_PAGE_VERSION = 18;
-export const PWF3_SCHEDULED_RETURN_VERSION = 19;
-export const PWF3_LINK_REFUSAL_VERSION = 4;
 
 export interface CollectionRead {
   collection_id: Pwf3CollectionId;
