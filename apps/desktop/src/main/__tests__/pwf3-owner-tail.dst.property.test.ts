@@ -1,7 +1,16 @@
 import { getEventListeners } from "node:events";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
-import { OwnerHistoryTail, replayTail, type TailPosition, type TailRequest, type TailResult } from "@pwragent/owner-core/history-tail";
+import {
+  compactWindowSummary,
+  OwnerHistoryTail,
+  replayTail,
+  tailCandidate,
+  type TailPosition,
+  type TailRequest,
+  type TailResult,
+} from "@pwragent/owner-core/history-tail";
+import { historySummaryBytes } from "@pwragent/shared/contracts/pwf3-history-window";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { ownerHistory } from "../app-server/owner-capabilities";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
@@ -81,9 +90,46 @@ it("never walks an unselected prefix or expands activity details", () => {
   } });
   entries.push(message("visible"), { type: "activity", summary: "tools", id: "call", details, turn: { id: "turn" } });
   const read = page(replayTail({ ...request, items: 2 }, entries));
-  expect(read.entries).toMatchObject([{ id: "answer", text: "visible" }, { id: "call", type: "deferred", count: 100_000 }]);
+  expect(read.entries).toMatchObject([{ id: "answer", text: "visible" }, { id: "call", type: "deferred", count: 100_000, summary: "tools" }]);
   expect(read.before?.index).toBe(1);
   expect(Object.isFrozen(read.entries[0])).toBe(true);
+});
+
+it("bounds deferred window summaries to single-line well-formed UTF-8 without touching reasoning content", () => {
+  fc.assert(fc.property(
+    fc.string({ minLength: 0, maxLength: 320 }),
+    (raw) => {
+      const summary = compactWindowSummary(raw);
+      if (summary === undefined) {
+        expect(raw.trim()).toBe("");
+      } else {
+        expect(summary.length).toBeGreaterThan(0);
+        expect(summary.length).toBeLessThanOrEqual(historySummaryBytes);
+        expect(Buffer.byteLength(summary)).toBeLessThanOrEqual(historySummaryBytes);
+        expect(summary.isWellFormed()).toBe(true);
+        expect(summary).not.toMatch(/[\r\n]/);
+      }
+    },
+  ));
+
+  const content = new Proxy([] as string[], {
+    get() {
+      throw new Error("eager reasoning body read");
+    },
+  });
+  const candidate = tailCandidate({
+    type: "reasoning",
+    id: "rs-1",
+    summary: ["  Inspecting   idle echo latency  "],
+    content,
+    turn: { id: "turn-1" },
+  });
+  expect(candidate).toMatchObject({
+    type: "deferred",
+    kind: "reasoning",
+    count: 1,
+    summary: "Inspecting idle echo latency",
+  });
 });
 
 it("rechecks the target of a partial row and refuses a replacement", () => {

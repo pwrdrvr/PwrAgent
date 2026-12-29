@@ -554,7 +554,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x7ded` | `{1:2,2:19,3:1,4:1,5:2,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:18}` | 8191 |
+| Current desktop | `0x7ded` | `{1:2,2:20,3:1,4:1,5:2,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:18}` | 8191 |
 | Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:2,10:1,13:18}` | 639 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x7dec`). Set bit 9 only while a native QUIC link is available (`0x7fed` with compression).

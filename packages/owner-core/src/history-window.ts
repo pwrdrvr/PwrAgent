@@ -17,11 +17,16 @@ function retained(row: Message, digest: string, claim?: WindowClaim): number {
   return tailDigest(bytes.toString("utf8", 0, claim.bytes)) === claim.digest ? claim.bytes : 0;
 }
 
-function describe(row: IndexedTailRow, head: boolean): WindowPiece {
+function describe(row: IndexedTailRow, head: boolean, includeSummary: boolean): WindowPiece {
   const { id, turnId, rootTurnId, status, createdAt } = row;
   const identity = { id, turnId, ...(rootTurnId && { rootTurnId }), ...(status && { status }),
     ...(createdAt !== undefined && { createdAt }) };
-  if (row.type === "deferred") return { type: row.type, ...identity, kind: row.kind, count: row.count };
+  if (row.type === "deferred") {
+    return {
+      type: row.type, ...identity, kind: row.kind, count: row.count,
+      ...(includeSummary && row.summary && { summary: row.summary }),
+    };
+  }
   // Scope is authenticated outside this descriptor. No provider handle,
   // filesystem path, session or credential ever becomes a cache key.
   const key = tailDigest(JSON.stringify([turnId, rootTurnId, id, row.role, row.start]));
@@ -38,7 +43,8 @@ export function projectHistoryWindow(request: WindowRequest, page: Pick<IndexedT
   live?: { snapshot: ReplayCursor; working?: boolean }): WindowReply {
   const claims = new Map(request.coverage?.map(item => [item.key, item]));
   const saved = request.coverage?.some(item => item.display);
-  const entries = page.entries.map(row => describe(row, !request.before && !request.at));
+  const includeSummary = request.summaries === true;
+  const entries = page.entries.map(row => describe(row, !request.before && !request.at, includeSummary));
   // The live cursor can advance without any visible change, and the
   // provider can edit rows without advancing the live cursor at all.
   const membership = tailDigest(JSON.stringify([!!page.before, live?.working, entries]));

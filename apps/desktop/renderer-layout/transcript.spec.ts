@@ -2219,4 +2219,14 @@ test("fills a bounded history gap only on demand and keeps both actions reachabl
   await page.keyboard.press("Enter");
   await page.getByRole("button", { name: "Load details" }).click();
   expect(await page.evaluate(() => window.transcriptLayout.reads())).toEqual(["older", "details"]);
+
+  // A single upward wheel bump at the top edge arms the hairline without fetching,
+  // and a second bump after a short pause loads the earlier page.
+  const list = page.getByRole("list");
+  await list.dispatchEvent("wheel", { deltaY: -40 });
+  await expect(page.getByRole("button", { name: "Scroll up again to load earlier" })).toBeVisible();
+  expect(await page.evaluate(() => window.transcriptLayout.reads())).toEqual(["older", "details"]);
+  await page.waitForTimeout(220);
+  await list.dispatchEvent("wheel", { deltaY: -40 });
+  expect(await page.evaluate(() => window.transcriptLayout.reads())).toEqual(["older", "details", "older"]);
 });

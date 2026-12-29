@@ -61,7 +61,15 @@ import {
   type CodexSilentWatchdogState,
 } from "./app-server-silent-watchdog";
 import { mkdir } from "node:fs/promises";
-import { checkTailBounds, selectTail, tailCandidate, tailPieceBytes, type TailRequest, type TailResult } from "../history-tail";
+import {
+  checkTailBounds,
+  compactWindowSummary,
+  selectTail,
+  tailCandidate,
+  tailPieceBytes,
+  type TailRequest,
+  type TailResult,
+} from "../history-tail";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -4277,6 +4285,100 @@ function formatByteSize(bytes: number): string {
 
 function formatCommandLabel(command: string | undefined): string {
   return formatSharedCommandLabel(command);
+}
+
+/**
+ * Extracts a bounded one-line summary for a non-message Codex item during
+ * `readHistoryTailPage` without reading command output, diff bodies, or
+ * reasoning content.
+ */
+function codexTailDeferredSummary(item: Record<string, unknown>): string | undefined {
+  const type = typeof item.type === "string" ? item.type.toLowerCase() : "";
+  if (type === "commandexecution") {
+    const rawCommand = pickString(item, ["command"]);
+    const unwrapped = rawCommand ? unwrapAutomaticTokenMiserCommand(rawCommand) : undefined;
+    const command = unwrapped ?? rawCommand;
+    const actions = unwrapped !== undefined
+      ? []
+      : Array.isArray(item.commandActions)
+        ? item.commandActions
+            .map((entry) => asRecord(entry))
+            .filter((entry): entry is Record<string, unknown> => entry !== null)
+        : [];
+    const first = actions[0];
+    if (first) {
+      const actionType = pickString(first, ["type"]);
+      const actionPath = pickString(first, ["path"]);
+      const actionQuery = pickString(first, ["query"]);
+      if (actionType === "read" && actionPath) {
+        return compactWindowSummary(`Read ${path.basename(actionPath) || actionPath}`);
+      }
+      if (actionType === "search") {
+        return compactWindowSummary(formatSearchCommandActionLabel({ path: actionPath, query: actionQuery }));
+      }
+      if (actionType === "listFiles") {
+        return compactWindowSummary(actionPath ? `Listed ${path.basename(actionPath) || actionPath}` : "Listed files");
+      }
+      const actionName = pickString(first, ["name"]);
+      if (actionName) {
+        return compactWindowSummary(actionName);
+      }
+    }
+    return command ? compactWindowSummary(formatCommandLabel(command)) : undefined;
+  }
+  if (type === "filechange") {
+    const changes = Array.isArray(item.changes)
+      ? item.changes
+          .map((entry) => asRecord(entry))
+          .filter((entry): entry is Record<string, unknown> => entry !== null)
+      : [];
+    const paths = changes
+      .map((change) => pickString(change, ["path"]))
+      .filter((entry): entry is string => Boolean(entry));
+    if (paths.length === 1) {
+      return compactWindowSummary(`Edited ${path.basename(paths[0]!) || paths[0]!}`);
+    }
+    if (paths.length > 1) {
+      const firstBase = path.basename(paths[0]!) || paths[0]!;
+      return compactWindowSummary(`Edited ${firstBase} (+${paths.length - 1} more)`);
+    }
+    return undefined;
+  }
+  if (type === "mcptoolcall") {
+    const title = pickString(item, ["toolTitle"]);
+    if (title) return compactWindowSummary(title);
+    const server = pickString(item, ["connectorName", "server"]);
+    const tool = pickString(item, ["tool", "toolName"]);
+    if (server && tool) return compactWindowSummary(`${server}/${tool}`);
+    return tool ? compactWindowSummary(tool) : undefined;
+  }
+  if (type === "websearch") {
+    const query = pickString(item, ["query"]) ?? pickString(asRecord(item.action) ?? {}, ["query"]);
+    return compactWindowSummary(query ? `Searched web: ${query}` : "Web search");
+  }
+  if (type === "reasoning") {
+    if (Array.isArray(item.summary)) {
+      const firstSummary = item.summary.find((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+      if (firstSummary) return compactWindowSummary(firstSummary);
+    }
+    return undefined;
+  }
+  if (type === "plan") {
+    const text = pickString(item, ["text"]);
+    if (!text) return undefined;
+    for (const line of text.split(/\r?\n/u)) {
+      const trimmed = line.trim();
+      if (trimmed) return compactWindowSummary(trimmed);
+    }
+    return undefined;
+  }
+  if (type === "enteredreviewmode" || type === "exitedreviewmode") {
+    return compactWindowSummary(pickString(item, ["review"]));
+  }
+  if (type === "contextcompaction") {
+    return "Compacted context";
+  }
+  return undefined;
 }
 
 function stripShellWrapper(command: string | undefined): string | undefined {
@@ -13538,8 +13640,22 @@ export class CodexAppServerClient {
           }, { threadId }).entries[0];
           if (entry?.type === "message") return tailCandidate(entry);
         }
-        return { ...identity, type: "deferred", kind: item.type === "userMessage" ? "message"
-          : item.type === "reasoning" ? "reasoning" : item.type === "plan" ? "plan" : "activity", count: 1 };
+        const summary = codexTailDeferredSummary(item);
+        return {
+          ...identity,
+          type: "deferred",
+          kind: item.type === "userMessage"
+            ? "message"
+            : item.type === "reasoning"
+              ? "reasoning"
+              : item.type === "plan"
+                ? "plan"
+                : item.type === "enteredReviewMode" || item.type === "exitedReviewMode"
+                  ? "review"
+                  : "activity",
+          count: 1,
+          ...(summary && { summary }),
+        };
       },
     });
   }

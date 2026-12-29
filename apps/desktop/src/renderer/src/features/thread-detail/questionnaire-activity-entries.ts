@@ -3,7 +3,11 @@ import type {
   AppServerThreadEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadQuestionnaireActivity } from "@pwragent/shared/contracts/navigation";
-import { insertSyntheticEntriesByTime } from "./synthetic-transcript-entries";
+import {
+  filterSyntheticEntriesForWindow,
+  insertSyntheticEntriesByTime,
+  type SyntheticTranscriptWindowOptions,
+} from "./synthetic-transcript-entries";
 
 export const QUESTIONNAIRE_ACTIVITY_ENTRY_PREFIX = "questionnaire:";
 
@@ -50,13 +54,26 @@ export function buildQuestionnaireActivityEntries(
 export function injectQuestionnaireActivities(
   entries: AppServerThreadEntry[],
   activities: ThreadQuestionnaireActivity[] | undefined,
+  options?: SyntheticTranscriptWindowOptions,
 ): AppServerThreadEntry[] {
-  const synthetic = buildQuestionnaireActivityEntries(activities);
+  const synthetic = filterSyntheticEntriesForWindow(
+    entries,
+    buildQuestionnaireActivityEntries(activities),
+    options,
+  );
   if (synthetic.length === 0) {
     return entries;
   }
-  const existingIds = new Set(entries.map((entry) => entry.id));
-  const additions = synthetic.filter((entry) => !existingIds.has(entry.id));
+  const candidateIds = new Set(synthetic.map((entry) => entry.id));
+  const presentIds = new Set<string>();
+  for (const entry of entries) {
+    if (candidateIds.has(entry.id)) {
+      presentIds.add(entry.id);
+    }
+  }
+  const additions = presentIds.size === 0
+    ? synthetic
+    : synthetic.filter((entry) => !presentIds.has(entry.id));
   if (additions.length === 0) {
     return entries;
   }
