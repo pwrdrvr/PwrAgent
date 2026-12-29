@@ -90,7 +90,15 @@ const staged = new Map(create).set(6, true);
 const starting = receipt("thread.create", tuple("owner")).set(14, [tuple("setup", 1)]);
 const startup = { change: "stagedStarts", profile: 13, floor: 18, grant: 8n };
 const workspace = { change: "selectedWorkspace", profile: 5, floor: 2, grant: 19n };
+const selectedReview = tuple("owner", thread, "https://github.com/example/repo/pull/7", "a".repeat(40), "work", "main", "b".repeat(40));
+const reviewRequest = tuple("git.review", tuple(selectedReview, "diff", tuple(2, undefined, 20, "d".repeat(64))));
+const reviewReply = tuple(selectedReview, "diff", 123, [tuple("Changes", "+new")], false);
+const minimalReview = tuple("x", tuple("x", "x"), "x", "x".repeat(40), "x", "x");
 const witnesses: Witness[] = [
+  { change: "attachedReview", profile: 5, floor: 3, grant: 19n, method: "domain.read",
+    request: tuple("git.review", tuple(minimalReview, "checks")), reply: tuple(minimalReview, "checks", 0, [], false) },
+  { change: "attachedReview", profile: 5, floor: 3, grant: 19n, method: "domain.read", request: reviewRequest, reply: reviewReply },
+  { change: "phoneReview", profile: 13, floor: 19, grant: 19n, method: "domain.read", request: reviewRequest, reply: reviewReply },
   { ...pin, request: pins(), reply: page, plain: true },
   { ...pin, request: pins(""), reply: first },
   { ...pin, request: pins("held"), reply: delta },
@@ -131,9 +139,11 @@ function probe(w: Witness) {
   const { method, profile, floor, grant } = w;
   const request = decode(wire(w.request));
   const reply = decode(wire(w.reply));
-  const ingress = profile === 13 && method !== "events.subscribe";
+  const review = w.change === "attachedReview" || w.change === "phoneReview";
+  const ingress = !review && profile === 13 && method !== "events.subscribe";
   const gate = (v: number, scopes = grant, verified = ingress, threads = 5, features = w.features ?? 0n) => {
     const profiles = new Map([[1, 2], [2, threads], [profile, v]]);
+    if (review) profiles.set(profile === 5 ? 13 : 5, profile === 5 ? 19 : 3);
     return authorizePwf3Operation(PeerRole.client, {
       profiles, coreFeatureBits: CORE_NATIVE | features, authenticatedConnectIngress: verified,
     }, scopes, method, request);
@@ -143,7 +153,8 @@ function probe(w: Witness) {
   expect(gate(floor)).toBeUndefined();
   expect(gate(floor, grant >> 1n)).toBe(514);
   if (w.features) expect(gate(floor, grant, true, 5, 0n)).toBe(771);
-  if (profile === 5) expect(connectCallVersion(method, request)).toBe(17);
+  if (review) expect(connectCallVersion(method, request)).toBe(19);
+  else if (profile === 5) expect(connectCallVersion(method, request)).toBe(17);
   if (profile === 11) expect(gate(floor, grant, false, 4)).toBe(771);
   if (ingress) {
     if (method !== "thread.history") expect(gate(floor, grant, false)).toBe(514);

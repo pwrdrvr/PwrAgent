@@ -775,6 +775,11 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           if (context.callerNamespace || !caps.includes("thread_detail") || projectKey !== forgeRead.threadId
             || limit !== undefined || cursor !== undefined || !visible(context.authenticatedOrigin, forgeRead)) return false;
         }
+        if (request.tag === "git.review") {
+          const target = request.selector.target;
+          if (context.callerNamespace || target.owner !== owner || !caps.includes("thread_detail")
+            || !canWatchGit(context.authenticatedOrigin, target.thread)) return false;
+        }
         if ((request.tag === "git.workingState" || request.tag === "git.diff") && "selected" in request.selector) {
           const { thread } = request.selector;
           if (context.callerNamespace || !isAppServerBackendKind(thread.backend) || !caps.includes("thread_detail")

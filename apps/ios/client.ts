@@ -34,6 +34,7 @@ import { composerCap, grow, pillLabel, receiptLine, SEND_ARC, SEND_ARROW, sendBl
 import { attachmentCount, DraftImages, drawImages, filePicker, icon, imageBytes, imageCount, insertText, pasted, photosButton,
   type ImageStore, type StoredAttachment, type Strip } from "./images";
 import { canAttach, confirmFiles, draftFiles } from "./draft-files";
+import { reviewAccess, showReviewActions } from "./review-actions";
 import { threadTools } from "./thread-tools";
 import type { Asset } from "../../packages/federation/src/pwf3-client/resources";
 import { connectKey, hostId } from "../../packages/federation/src/connect";
@@ -1613,9 +1614,9 @@ function openDashboard(returnTo?: ReviewReturn) {
   });
   let inboxes: InboxRoute[] = [];
   let selectionId = 0;
-  let reviewView: { owner: Owner; viewer?: Viewer; item: Work; key: string; baseline: string; shown: string; back: string; verifying: boolean;
+  let reviewView: { reads: AbortController; owner: Owner; viewer?: Viewer; item: Work; key: string; baseline: string; shown: string; back: string; verifying: boolean;
     /** What the review on screen says, and when that was checked. */
-    link: Review; observed?: number } | undefined;
+    link: Review; observed?: number; services: number } | undefined;
   let routes = through(owners);
   let remoteLabels = resolveRemoteLabels(owners, routes);
   const reviewRows = new Map<string, HTMLButtonElement>();
@@ -2538,6 +2539,7 @@ function openDashboard(returnTo?: ReviewReturn) {
 
   function leaveReview(pop = true) {
     const active = !!reviewView;
+    reviewView?.reads.abort();
     reviewView = undefined;
     selectionId++;
     if (pop && active) popView();
@@ -2585,7 +2587,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     const baseline = link ? reviewBaseline(link) : view.baseline;
     // The link can be back before its owner takes a check.
     const sooner = !view.verifying && canCheck(owner, item);
-    if (owner.viewer === view.viewer && !sooner && (baseline === view.baseline || baseline === view.shown)) {
+    const services = owner.viewer ? reviewAccess(owner.viewer, item, behind) : 0;
+    if (services === view.services && owner.viewer === view.viewer && !sooner && (baseline === view.baseline || baseline === view.shown)) {
       view.baseline = baseline;
       return;
     }
@@ -2606,7 +2609,10 @@ function openDashboard(returnTo?: ReviewReturn) {
     rememberView();
     const fresh = !reviewView, last = reviewView?.key === key ? reviewView : undefined;
     const verifying = canCheck(owner, item);
-    reviewView = { owner, viewer, item, key, baseline, shown: baseline, back, verifying, link, observed: last?.observed };
+    const services = () => viewer ? reviewAccess(viewer, item, remote ? owner.window?.owners.get(remote) : undefined) : 0;
+    reviewView?.reads.abort();
+    const reads = new AbortController();
+    reviewView = { reads, owner, viewer, item, key, baseline, shown: baseline, back, verifying, link, observed: last?.observed, services: services() };
     const target = (): ReviewReturn => ({ tab, host: owner.host, threadKey: route(owner.host, item), reviewKey: key, label: back, scroll: detailContent.scrollTop });
     if (fresh) {
       // A card that was off screen has missed what happened to its to-do.
@@ -2617,6 +2623,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       keepPlace();
       viewSignal.addEventListener("abort", () => {
         if (reviewView) {
+          reviewView.reads.abort();
           reviewView = undefined;
           selectionId++;
         }
@@ -2631,6 +2638,14 @@ function openDashboard(returnTo?: ReviewReturn) {
         viewer && verifying && state !== "checking" ? () => void checkReview(owner, selected, review) : undefined, machine, tab);
       if (reviewView) Object.assign(reviewView, { shown: reviewBaseline(review), link: review, observed });
       drawReviewTodo();
+      const facts = detailContent.querySelector<HTMLElement>(".facts");
+      if (facts && viewer && (state === "checked" || state === "failed" || state === "unknown")) {
+        const panel = element("div", "");
+        facts.after(panel);
+        showReviewActions(panel, owner.host, selected, review, viewer,
+          () => current() && owner.state === "Live" && !forgotten.has(owner.host) ? services() : 0,
+          (action, data = "") => keep(owner.host, action, data), state === "checked", reads.signal);
+      }
       if (scroll !== undefined && state !== "checking" && state !== "reading") {
         detailContent.scrollTop = scroll;
         threadButton.focus({ preventScroll: true });
@@ -5283,11 +5298,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       && pr.org.toLowerCase() === link.org.toLowerCase() && pr.repo.toLowerCase() === link.repo.toLowerCase());
   }
   type Summary = Awaited<ReturnType<typeof selectedRow>>;
-  let reviewSheet: { dialog: HTMLDialogElement; check: () => void; reconcile: (row: Summary) => void } | undefined;
+  let reviewSheet: { reads: AbortController; services: number; dialog: HTMLDialogElement; check: () => void; reconcile: (row: Summary) => void } | undefined;
   let opening: { session: Viewer; result: Promise<Summary> } | undefined;
   let inFlight: { session: Viewer; key: string; result: ReturnType<typeof selectedReview> } | undefined;
   function dismissReview() {
     const sheet = reviewSheet?.dialog;
+    reviewSheet?.reads.abort();
     reviewSheet = undefined;
     sheet?.close();
     sheet?.remove();
@@ -5422,7 +5438,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         checking = false;
       }
     };
-    reviewSheet = { dialog: sheet, reconcile, check: () => void checkAttachment() };
+    const services = () => reviewAccess(session, thread, behind());
+    const reads = new AbortController();
+    reviewSheet = { reads, services: services(), dialog: sheet, reconcile, check: () => void checkAttachment() };
     sheet.tabIndex = -1;
     sheet.setAttribute("aria-labelledby", "forge-title");
     const grabber = element("div", "", "sheet-grabber");
@@ -5441,6 +5459,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     sheet.append(grabber, header, state, body, external);
     bindSheetDismiss(sheet, { signal });
     sheet.onclose = () => {
+      reads.abort();
       if (reviewSheet?.dialog === sheet) reviewSheet = undefined;
       sheet.remove();
       if (!reviewSheet && !signal.aborted && trigger.isConnected) trigger.focus({ preventScroll: true });
@@ -5467,6 +5486,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         }
         state.textContent = named() + " · " + checkedAt(result.observed);
         body.append(element("h1", pr.title), reviewFacts(pr));
+        showReviewActions(body, host, thread, pr, session,
+          () => current() && connected && !denied && !refused && !away && !forgotten.has(host) ? services() : 0,
+          (action, data = "") => keep(host, action, data), !!result?.observed, reads.signal);
       } catch {
         // A refusal here covers this check only, never the open transcript.
         if (!current()) return;
@@ -5516,6 +5538,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         state.textContent = displayName(host) + " · " + (result.observed
           ? checkedAt(result.observed) : "Saved review · Last check unknown");
         body.append(element("h1", pr.title), reviewFacts(pr));
+        showReviewActions(body, host, thread, pr, session,
+          () => current() && connected && !denied && !refused && !away && !forgotten.has(host) ? services() : 0,
+          (action, data = "") => keep(host, action, data), !!result?.observed, reads.signal);
       } catch (error) {
         if (!current()) return;
         if (accessDenied(error)) return denyRead(error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED);
@@ -6285,6 +6310,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
       // Services such as a terminal can change independently of reply access.
       tools?.update();
+      if (reviewSheet && selected && viewer && reviewSheet.services !== reviewAccess(viewer, selected, behind())) dismissReview();
       if (owner?.state === "included" && !owner.access && activeDashboard?.viewer(host)?.routing) return denyRead(true);
       if (!owner || next === access && !refused) return;
       const before = replyable();

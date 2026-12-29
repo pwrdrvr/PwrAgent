@@ -186,6 +186,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     readForge?(input: NonNullable<Selector<"git.forge">["forgeRead"]>, caller: Read):
       Promise<NonNullable<QueryResult<"git.forge">["forgeReply"]>>;
     pulls(projectKey: string, caller: Read): List<Pr>;
+    review?(input: Selector<"git.review">, caller: Read): Promise<QueryResult<"git.review">>;
     preflight(pull: Selector<"git.preflight">, caller: Read): Promise<QueryResult<"git.preflight">>;
     heldWakes: BackendOperation<"listProjectHeldWakeups">;
     drift: BackendOperation<"checkThreadBranchDrift">;
@@ -709,6 +710,7 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     gitForge: async (s, c) => s.forgeRead
       ? { items: [], forgeReply: await git.readForge?.(s.forgeRead, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED) }
       : page([...await git.pulls(s.projectKey, c)], s),
+    gitReview: (s, c) => git.review?.(s, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED),
     gitPreflight: (s, c) => git.preflight(s, c),
     async gitHeldWakes(s) {
       const result = await git.heldWakes({ directoryKey: s.projectKey });

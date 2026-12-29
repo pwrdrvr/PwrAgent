@@ -1,4 +1,5 @@
 import CryptoKit
+import LocalAuthentication
 import Network
 import SafariServices
 import Security
@@ -146,6 +147,14 @@ enum Vault {
       return value
     case "write":
       try write(slot, Data(data.utf8))
+    case "readMerges", "writeMerges":
+      guard slot != "hosts", try read(signingSlot) != nil else { throw Failure.invalid }
+      let name = "merges." + slot
+      if action == "readMerges" {
+        guard let value = String(data: try read(name) ?? Data(), encoding: .utf8) else { throw Failure.invalid }
+        return value
+      }
+      try write(name, Data(data.utf8))
     case "readLocal", "writeLocal":
       guard slot != "hosts" else { throw Failure.invalid }
       let name = "local." + slot
@@ -154,6 +163,7 @@ enum Vault {
     case "forget":
       guard slot != "hosts" else { throw Failure.invalid }
       try FileManager.default.removeItem(at: images(slot))
+      try delete("merges." + slot)
       try delete("local." + slot)
       try delete("access." + slot)
       try delete(signingSlot)
@@ -412,6 +422,25 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
     guard message.frameInfo.isMainFrame, message.webView === view, view?.url == page,
       let input = message.body as? [String: String] else {
       replyHandler(nil, "Invalid local client")
+      return
+    }
+    if input["action"] == "confirmMerge" {
+      guard let slot = input["slot"], UUID(uuidString: slot) != nil,
+        view?.window?.windowScene?.activationState == .foregroundActive else {
+        replyHandler(nil, "Not active")
+        return
+      }
+      Task { @MainActor in
+        let context = LAContext()
+        defer { context.invalidate() }
+        do {
+          guard try await context.evaluatePolicy(.deviceOwnerAuthentication,
+            localizedReason: "Confirm the merge you selected in PwrAgent."),
+            self.view === message.webView, self.view?.url == self.page,
+            UIApplication.shared.isProtectedDataAvailable else { throw Vault.Failure.invalid }
+          replyHandler("approved", nil)
+        } catch { replyHandler(nil, "Merge not confirmed") }
+      }
       return
     }
     if let action = input["voice"] {

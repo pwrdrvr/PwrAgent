@@ -2126,6 +2126,18 @@ export class DesktopBackendRegistry {
     this.forgeToolBridge.setForgeProjectLabelResolver(resolve);
   }
 
+  readAttachedReview(
+    thread: { backend: AppServerBackendKind; threadId: string },
+    operation: "get_pull_request" | "list_issue_comments" | "list_pull_request_reviews"
+      | "list_pull_request_review_threads" | "get_pull_request_diff",
+    args: ForgePrToolArgs, signal: AbortSignal,
+  ) {
+    // Agent tools can redirect a monitor read to its source thread. An
+    // operator review can only inspect the exact thread the viewer selected.
+    if (this.subAgentMonitorService.isTaskMonitorThread(thread)) throw new Error("Review unavailable");
+    return this.forgeToolBridge.gatedForgePrToolHandler(operation, args, { ...thread, transport: "mcp", signal });
+  }
+
   readForgeForPeer(request: ForgeReadRequest, signal?: AbortSignal): Promise<unknown> {
     return this.forgeToolBridge.readForgeForPeer(request, signal);
   }

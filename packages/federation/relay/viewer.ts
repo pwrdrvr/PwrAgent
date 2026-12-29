@@ -109,12 +109,12 @@ export async function selectedRow(viewer: Awaited<ReturnType<typeof openViewer>>
 
 export async function selectedReview(viewer: Awaited<ReturnType<typeof openViewer>>,
   thread: { id: string; backend: string }, review: { provider: string; org: string; repo: string; number: number },
-  owner?: string) {
+  owner?: string, signal?: AbortSignal) {
   const verify = (viewer.navigation ?? 0) >= 4 ? tuple(review.provider, review.org, review.repo, review.number) : undefined;
   const scope = tuple("exact", "summary", tuple(thread.id, thread.backend), verify);
   let page: Fields;
   try {
-    page = await viewer.read("collection.read", tuple(1, scope, undefined, 1), owner);
+    page = await viewer.read("collection.read", tuple(1, scope, undefined, 1), owner, signal);
   } catch (error) {
     if (error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED) return;
     throw error;
@@ -657,7 +657,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
         encodeBytes(tuple(id, device, new Uint8Array(signature))));
       return {
         finish: encodeBytes(tuple(new Uint8Array(finish))),
-        scopes: granted, navigation, todos, routes, threads,
+        scopes: granted, navigation, todos, routes, threads, git,
         services: Number(phoneOperations(BigInt(granted), BigInt(chosen), new Map([[Profile.THREADS_CORE, threads], [Profile.WORKSPACE_GIT, git], [Profile.REALTIME_PTY, terminal], [Profile.CONNECT, routes]]))),
         direct: (chosen & direct) !== 0, features: BigInt(chosen),
         tx: await application("app-c2s", "encrypt"), rx: await application("app-s2c", "decrypt"),
@@ -1125,6 +1125,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     get historyWindow() { return !!keys && !!(keys.features & Pwf3CoreFeature.CORE_HISTORY_WINDOW); },
     get todos() { return keys?.todos ?? 0; },
     /** The CONNECT version both ends speak. */
+    get gitVersion() { return keys?.git ?? 0; },
     get connect() { return keys?.routes ?? 0; },
     // Whether this gateway can carry reads and replies for another owner.
     get routing() { return !!keys && keys.routes >= Pwf3ConnectVersion.threads; },

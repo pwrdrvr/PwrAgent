@@ -81,6 +81,7 @@ export const queryHandlers: QueryHandlers = {
   "files.recent": (s, r, c) => s.filesRecent(r.selector, c),
   "files.browse": (s, r, c) => s.filesBrowse(r.selector, c),
   "git.forge": (s, r, c) => s.gitForge(r.selector, c),
+  "git.review": (s, r, c) => s.gitReview(r.selector, c),
   "git.preflight": (s, r, c) => s.gitPreflight(r.selector, c),
   "git.heldWakes": (s, r, c) => s.gitHeldWakes(r.selector, c),
   "git.drift": (s, r, c) => s.gitDrift(r.selector, c),
