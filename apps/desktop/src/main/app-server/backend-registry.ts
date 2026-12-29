@@ -2132,6 +2132,9 @@ export class DesktopBackendRegistry {
       | "list_pull_request_review_threads" | "get_pull_request_diff",
     args: ForgePrToolArgs, signal: AbortSignal,
   ) {
+    // Agent tools can redirect a monitor read to its source thread. An
+    // operator review can only inspect the exact thread the viewer selected.
+    if (this.subAgentMonitorService.isTaskMonitorThread(thread)) throw new Error("Review unavailable");
     return this.forgeToolBridge.gatedForgePrToolHandler(operation, args, { ...thread, transport: "mcp", signal });
   }
 

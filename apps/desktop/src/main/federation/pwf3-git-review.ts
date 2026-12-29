@@ -26,10 +26,11 @@ function list(value: unknown) {
 function text(value: unknown) {
   return typeof value === "string" ? value : "";
 }
-function providerReply(value: unknown, expected: ForgeRepository) {
+function providerReply(value: unknown, expected: ForgeRepository, thread: Parameters<Read>[0]) {
   const result = object(value);
   const r = object(result.repository);
-  if (result.source !== "provider" || r.host !== expected.host || r.provider !== expected.provider
+  if (result.threadId !== thread.threadId || result.backend !== thread.backend
+    || result.source !== "provider" || r.host !== expected.host || r.provider !== expected.provider
     || r.owner !== expected.owner || r.repo !== expected.repo) changed();
   return result;
 }
@@ -65,7 +66,7 @@ export async function readReviewPage(
     check();
     const args = { repository, number, ...extra };
     validateForgePrToolArgs(operation, args);
-    const result = providerReply(await registry.readAttachedReview(thread, operation, args, signal), repository);
+    const result = providerReply(await registry.readAttachedReview(thread, operation, args, signal), repository, thread);
     check();
     if (operation !== "get_pull_request" && result.number !== number) changed();
     return result;
@@ -98,7 +99,7 @@ export async function readReviewPage(
         check();
         result = providerReply(await registry.readForgeForPeer({
           ...thread, operation: "get_commit_checks", args: { repository, headSha: target.head, ...paging },
-        }, signal), repository);
+        }, signal), repository, thread);
         if (result.headSha !== target.head) changed();
         break;
       case "comments": result = await read("list_issue_comments", { ...paging, kind: "pr" }); break;

@@ -25,7 +25,7 @@ async function fixture(routed: boolean, lab: boolean, version = 19) {
   state.pr = { ...state.pr, url, provider: repository.host, baseSha: lab ? undefined : state.pr.baseSha };
   const target = { owner: node.id, thread: gitThread, url, head: state.pr.headSha!, sourceBranch: "work", targetBranch: "main",
     ...(!lab && { base: state.pr.baseSha! }) };
-  const source = { repository, source: "provider", fetchedAt: 123, number: 7 };
+  const source = { ...gitThread, repository, source: "provider", fetchedAt: 123, number: 7 };
   const message = { author: "Pat", body: { text: "<b>plain</b>", truncated: false } };
   const live = { number: 7, head: { ref: "work", sha: target.head }, base: { ref: "main", sha: "b".repeat(40) } };
   const reply = vi.fn(async (op: string, args: Record<string, unknown>) => {
@@ -49,7 +49,7 @@ async function fixture(routed: boolean, lab: boolean, version = 19) {
     readAttachedReview: (_thread: unknown, op: string, args: Record<string, unknown>) => reply(op, args),
     readForgeForPeer: ({ args }: { args: Record<string, unknown> }) => reply("get_commit_checks", args),
   });
-  return { target, git, state, live, reply, phone, writes };
+  return { target, git, state, live, reply, phone, writes, source };
 }
 
 it.each([false, true])("pages the selected review with no cross-owner fallback or writes (GitLab routed %s)", async routed => {
@@ -93,6 +93,20 @@ it.each([false, true])("drops stale, detached and revoked pages, including in fl
   reply.mockClear();
   await expect(read()).rejects.toThrow();
   expect(reply).not.toHaveBeenCalled();
+});
+
+it("rejects a redirected provider context, a changed cursor and a denied read without exposing diagnostics", async () => {
+  const { git, target, source, reply, live } = await fixture(false, false);
+  const comments = () => git.review({ target, section: "comments" });
+  const redirected = { ...source, threadId: "different", pullRequest: live };
+  reply.mockResolvedValueOnce(redirected);
+  await expect(comments()).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  const { next } = await git.review({ target, section: "diff" });
+  await expect(git.review({ target, section: "diff", cursor: { ...next!, snapshot: "f".repeat(64) } })).rejects.toThrow();
+  await expect(git.review({ target, section: "diff", cursor: { ...next!, start: 1 } })).rejects.toThrow();
+  await expect(git.review({ target, section: "comments", cursor: next })).rejects.toThrow();
+  reply.mockRejectedValueOnce(new Error("private diagnostic"));
+  await expect(comments()).rejects.toMatchObject({ code: E.ERR_BACKEND_UNAVAILABLE, message: expect.not.stringContaining("private diagnostic") });
 });
 
 it.each([false, true])("never substitutes an older route or a general forge read (routed %s)", async routed => {
