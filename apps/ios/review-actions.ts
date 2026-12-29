@@ -14,11 +14,12 @@ const methods = { merge: "Merge", squash: "Squash", rebase: "Rebase" } satisfies
 const commit = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 
 export function reviewAccess(viewer: Viewer, thread: Thread, remote?: RemoteOwner) {
-  if (viewer.connect < Pwf3ConnectVersion.review || viewer.gitVersion < PWF3_GIT_REVIEW_VERSION
-    || (viewer.scopes & 7) !== 7 || !viewer.services) return 0;
-  if (!thread.remote) return viewer.services;
+  const services = (viewer.services ?? 0) & Number(phoneScope.git | phoneScope.merge);
+  if (!(viewer.connect >= Pwf3ConnectVersion.review && viewer.gitVersion >= PWF3_GIT_REVIEW_VERSION)
+    || (viewer.scopes & 7) !== 7 || !(services & Number(phoneScope.git))) return 0;
+  if (!thread.remote) return services;
   return remote?.state === "included" && remote.access === 7 && (remote.version ?? 0) >= Pwf3ConnectVersion.review
-    ? viewer.services & (remote.services ?? 0) : 0;
+    ? services & (remote.services ?? 0) : 0;
 }
 
 function node<K extends keyof HTMLElementTagNameMap>(tag: K, text = "") {
@@ -163,9 +164,14 @@ export function showReviewActions(parent: HTMLElement, host: Computer, thread: T
   function choose(offer: MergeProposal, method: MergeChoice) {
     if (!writable()) return;
     const { expected } = offer.proposal;
+    const field = (title: string, value: string) => {
+      const line = node("p", title + "\n");
+      line.append(node("code", value));
+      return line;
+    };
     merge.replaceChildren(node("h3", "Confirm " + methods[method].toLowerCase()), node("p", url),
-      node("p", "Owner " + owner), node("p", "Head " + expected.sourceBranch + "\n" + expected.head),
-      node("p", "Base " + expected.targetBranch + "\n" + expected.base),
+      field("Owner", owner), field("Head " + expected.sourceBranch, expected.head),
+      field("Base " + expected.targetBranch, expected.base),
       button("Cancel", ready), button("Confirm " + methods[method].toLowerCase(), () => void confirm(offer, method)));
     merge.querySelector("button")?.focus();
   }

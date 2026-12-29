@@ -1027,9 +1027,10 @@ button.voice-end { flex: none; padding: 0 16px; border-radius: 24px; color: #ffd
 }
 .git-counts dd { margin: 0; text-align: end; font-variant-numeric: tabular-nums; font-weight: 600; }
 .review-actions { overflow-wrap: anywhere; margin-block: 12px; }
-.review-actions button { min-height: 44px; max-width: 100%; white-space: normal; }
+.review-actions button { min-width: 44px; min-height: 44px; padding-inline: 8px; max-width: 100%; white-space: normal; }
 .review-actions p { white-space: pre-wrap; user-select: text; -webkit-user-select: text; }
 .review-actions p, .review-actions strong { unicode-bidi: plaintext; }
+.review-actions code { font: .8rem/1.45 ui-monospace, monospace; }
 .review-actions .git-patch { margin-inline: 0; user-select: text; -webkit-user-select: text; }
 .review-sections { display: flex; flex-wrap: wrap; gap: 4px; border-block: 1px solid var(--line); }
 .git-show { width: 100%; text-align: start; }

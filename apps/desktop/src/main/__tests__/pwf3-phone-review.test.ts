@@ -28,7 +28,7 @@ async function fixture(routed: boolean, lab: boolean, version = 19) {
   const source = { ...gitThread, repository, source: "provider", fetchedAt: 123, number: 7 };
   const message = { author: "Pat", body: { text: "<b>plain</b>", truncated: false } };
   const live = { number: 7, head: { ref: "work", sha: target.head }, base: { ref: "main", sha: "b".repeat(40) } };
-  const reply = vi.fn(async (op: string, args: Record<string, unknown>) => {
+  const reply = vi.fn(async (op: string, args: Record<string, unknown>): Promise<unknown> => {
     expect(args.repository).toEqual(repository);
     if (op === "get_pull_request") return { ...source, pullRequest: live };
     await state.pause("refresh");

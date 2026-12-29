@@ -140,6 +140,17 @@ it.each([false, true])("inspects only the selected PR/MR and recovers the exact 
   expect(saved.get("readMerges:" + host)).toBe("[]");
 });
 
+it.each([4, 8, 16])("bounds concurrent reads and preflights during %i rapid taps", async count => {
+  const { find, read, tick, command } = await phone();
+  for (const name of ["Check runs", "Check merge options"]) {
+    const control = find(name);
+    for (let i = 0; i < count; i++) control.click();
+    await tick();
+  }
+  expect(read.mock.calls.map(([request]) => request.tag)).toEqual(["git.review", "git.review", "git.preflight"]);
+  expect(command).not.toHaveBeenCalled();
+});
+
 it.each(["changed", "queue", "cancel", "revoked", "auth denied"])("never sends after %s", async fault => {
   const { tap, tick, state, find, command, body } = await phone();
   if (fault === "changed") state.expected.head = "c".repeat(40);
