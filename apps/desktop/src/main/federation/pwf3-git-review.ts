@@ -26,6 +26,11 @@ function list(value: unknown) {
 function text(value: unknown) {
   return typeof value === "string" ? value : "";
 }
+// Forge offsets are UTF-16 code units. A wire string must end on a full
+// code point. For diffs the withheld unit belongs to the next page.
+function prefix(value: string, limit: number) {
+  return value.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, "");
+}
 function providerReply(value: unknown, expected: ForgeRepository, thread: Parameters<Read>[0]) {
   const result = object(value);
   const r = object(result.repository);
@@ -56,7 +61,8 @@ export async function readReviewPage(
     || buildPullRequestReferenceUrl({ ...ref, urlBase: undefined }) !== target.url) changed();
   const number = ref.number;
   const page = cursor?.page ?? 1;
-  if (cursor?.start && cursor.start !== (page - 1) * diffSize
+  // Each preceding page can withhold at most one high surrogate.
+  if (cursor?.start && (cursor.start < (page - 1) * (diffSize - 1) || cursor.start > (page - 1) * diffSize)
     || cursor?.after && ref.kind === "gitlab" && cursor.after !== String(page)) throw new CommandError(E.ERR_INVALID_REQUEST);
   const check = () => {
     signal.throwIfAborted();
@@ -149,9 +155,9 @@ function project({ target, section, cursor }: ReviewPage, result: Fields): Revie
   let truncated = false;
   let next: ReviewResult["next"];
   const add = (label: string, value: string) => {
-    const limit = section === "diff" ? diffSize : 1400;
-    if (label.length > 240 || value.length > limit) truncated = true;
-    rows.push({ label: label.slice(0, 240), text: value.slice(0, limit) });
+    const row = { label: prefix(label, 240), text: prefix(value, 1400) };
+    if (row.label !== label || row.text !== value) truncated = true;
+    rows.push(row);
   };
   const body = (comment: Fields) => {
     if (!comment.body) return "";
@@ -164,13 +170,15 @@ function project({ target, section, cursor }: ReviewPage, result: Fields): Revie
     const start = cursor?.start ?? 0;
     if (diff.startChar !== start || typeof diff.text !== "string" || diff.text.length > diffSize
       || diff.endChar !== start + diff.text.length || cursor && diff.diffSnapshot !== cursor.snapshot) changed();
-    add("Changes", diff.text);
+    const pageText = diff.next ? prefix(diff.text, diffSize) : diff.text;
+    if (/[\uD800-\uDFFF]/u.test(pageText)) invalid();
+    rows.push({ label: "Changes", text: pageText });
     truncated = !!result.filesTruncated;
     if (diff.next) {
       const more = object(diff.next);
       if (more.startChar !== start + diffSize || more.startChar !== diff.endChar
         || more.diffSnapshot !== diff.diffSnapshot || !/^[0-9a-f]{64}$/.test(text(more.diffSnapshot))) invalid();
-      next = { page: page + 1, start: more.startChar, snapshot: text(more.diffSnapshot) };
+      next = { page: page + 1, start: start + pageText.length, snapshot: text(more.diffSnapshot) };
     }
   } else if (section === "discussion") {
     for (const raw of list(result.threads).slice(0, pageSize)) {

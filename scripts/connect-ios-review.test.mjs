@@ -177,6 +177,19 @@ it.each(["changed", "queue", "cancel", "revoked", "auth denied"])("never sends a
   expect(command).not.toHaveBeenCalled();
 });
 
+it("refuses a diff continuation that silently skips or duplicates text", async () => {
+  const { read, tap, find, body } = await phone();
+  for (const start of [11998, 12000]) {
+    read.mockImplementationOnce(async ({ selector: { target } }) => ({
+      target, section: "diff", fetchedAt: Date.now(), rows: [{ label: "Changes", text: "a".repeat(11999) }],
+      next: { page: 2, start, snapshot: "c".repeat(64) },
+    }));
+    await tap("Diff");
+    expect(find("Next page")).toBeUndefined();
+    expect(body.textContent).toContain("Couldn’t verify this review");
+  }
+});
+
 it("keeps inspection read-only and does not offer actions on an earlier negotiated link", async () => {
   const { tap, find } = await phone(false, 16);
   await tap("Reviews");

@@ -42,6 +42,8 @@ export function gitOperations(client: GitClient, error: (code: E) => Error, watc
       if (actual.owner !== target.owner || actual.url !== target.url || actual.thread.backend !== target.thread.backend
         || actual.thread.threadId !== target.thread.threadId || actual.head !== target.head || !actual.base || target.base && actual.base !== target.base
         || actual.sourceBranch !== target.sourceBranch || actual.targetBranch !== target.targetBranch || result.section !== section
+        || section === "diff" && (result.rows.length !== 1
+          || next && next.start !== (cursor?.start ?? 0) + result.rows[0]!.text.length)
         || next && (next.page !== (cursor?.page ?? 1) + 1 || (section === "discussion") !== !!next.after
           || next.after && cursor?.after === next.after || (section === "diff") !== !!next.start
           || (section === "diff") !== !!next.snapshot || next.start && next.start <= (cursor?.start ?? 0)

@@ -2,6 +2,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { phoneGit } from "@pwragent/shared/contracts/pwf3-phone";
 import type { ReviewPage } from "@pwragent/shared/contracts/pwf3-registry";
+import { pageUnifiedDiff } from "../pr-status/forge-pr-tool-shared";
 import { connectPhone } from "./helpers/connect-phone";
 import { gatewayId, link, ownerIds, topology } from "./helpers/connect-topology";
 import { gitThread, mergeTarget, ownerGit } from "./helpers/phone-git";
@@ -119,6 +120,29 @@ it("rejects a live PR redirected to another repository on the same forge", async
   live.url = target.url.replace("fixture", "other");
   await expect(git.review({ target, section: "diff" })).rejects.toMatchObject({ code: E.ERR_CONFLICT });
   expect(reply).toHaveBeenCalledTimes(1);
+});
+
+it("truncates review labels and comments at a Unicode boundary", async () => {
+  const { git, target, reply, source, live } = await fixture(false, false);
+  const label = "a".repeat(239), text = "b".repeat(1399);
+  reply.mockImplementation(async op => op === "get_pull_request" ? { ...source, pullRequest: live }
+    : { ...source, page: 1, comments: [{ author: label + "📌", body: { text: text + "📌" } }] });
+  expect(await git.review({ target, section: "comments" })).toMatchObject({ rows: [{ label, text }], truncated: true });
+});
+
+it.each([false, true])("preserves every Unicode code point across adjacent diff page seams (routed %s)", async routed => {
+  const { git, target, reply, source, live } = await fixture(routed, routed);
+  const raw = "a".repeat(11999) + "📌" + "b".repeat(11997) + "📌end";
+  reply.mockImplementation(async (op, args) => op === "get_pull_request" ? { ...source, pullRequest: live }
+    : { ...source, ...pageUnifiedDiff(raw, { number: 7, ...args }) });
+  const first = await git.review({ target, section: "diff" });
+  expect(first.next).toMatchObject({ page: 2, start: 11999 });
+  const second = await git.review({ target: first.target, section: "diff", cursor: first.next });
+  expect(second.next).toMatchObject({ page: 3, start: 23998 });
+  const last = await git.review({ target: second.target, section: "diff", cursor: second.next });
+  expect(last.next).toBeUndefined();
+  expect([first, second, last].map(p => p.rows[0]!.text).join("")).toBe(raw);
+  expect(reply).toHaveBeenCalledTimes(9);
 });
 
 it("pages the complete GitLab approval list returned by the owner", async () => {
