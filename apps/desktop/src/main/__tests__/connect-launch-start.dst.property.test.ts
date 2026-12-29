@@ -198,16 +198,19 @@ async function replaySlow(ops: readonly SlowOp[], s: fc.Scheduler) {
       return page;
     } catch (error) { return actionRefusal(error); }
   };
-  const answers: { answered: boolean }[] = [];
+  const answers: (Awaited<ReturnType<typeof ask>> | undefined)[] = [];
+  let firstWaiter = 0;
   for (const op of ops) {
     if (op.kind === "dispatch") {
       if (state === "none" || state === "timeout") {
+        // An earlier attempt may have timed out before this setup began.
+        firstWaiter = answers.length;
         state = "preparing";
         deadline = clock.monotonic() + 30_000;
       }
-      const entry = { answered: false };
-      answers.push(entry);
-      void ask("command.dispatch", request as Args).then(() => { entry.answered = true; });
+      const index = answers.length;
+      answers.push(undefined);
+      void ask("command.dispatch", request as Args).then(reply => { answers[index] = reply; });
     } else if (op.kind === "step") {
       if (s.count()) await s.waitOne();
     } else if (op.kind === "stage") {
@@ -224,7 +227,15 @@ async function replaySlow(ops: readonly SlowOp[], s: fc.Scheduler) {
     }
     await turn();
     // Nobody waits for a start that is known to be slow. Its phone goes on at once.
-    if (state === "running") for (const { answered } of answers) expect(answered).toBe(true);
+    // Until then, one preparation timeout and one response timer cover all retries.
+    if (state === "preparing") expect(vi.getTimerCount()).toBeLessThanOrEqual(2);
+    if (state === "running") {
+      for (const reply of answers.slice(firstWaiter)) {
+        // Only a response validated against this dispatch reaches us as a map.
+        expect(reply instanceof Map ? reply.get(4) : reply).toBe("dispatching");
+      }
+      expect(vi.getTimerCount()).toBe(0);
+    }
     if (op.kind !== "lookup" || state === "none") continue;
     const lookup = createThreadLookup(owner, ids[0]!) as Args;
     if (op.ask) lookup.set(lookupStagesField, true);
@@ -247,7 +258,7 @@ async function replaySlow(ops: readonly SlowOp[], s: fc.Scheduler) {
   while (s.count()) { await s.waitOne(); await turn(); }
   settle?.(true);
   await turn();
-  expect(answers.every(({ answered }) => answered)).toBe(true);
+  expect(answers.every(reply => reply !== undefined)).toBe(true);
   expect(made).toBeLessThanOrEqual(1);
 }
 const actionRefused = () => new Error("The disk is full.");
@@ -268,6 +279,10 @@ it("property: a start with a setup is answered at once, and tells its steps only
 
 it("answers a lookup for the steps with its keys in order, before there are any", () => replaySlow([
   { kind: "dispatch" }, { kind: "lookup", ask: true },
+], fc.sample(fc.scheduler(), 1)[0]!));
+
+it("retires dispatch timers as soon as setup progress answers the retries", () => replaySlow([
+  { kind: "dispatch" }, { kind: "dispatch" }, { kind: "step" }, { kind: "dispatch" },
 ], fc.sample(fc.scheduler(), 1)[0]!));
 
 it("starts no more than eight threads at a time, and frees each place when it ends", async () => {
@@ -334,6 +349,87 @@ it.each([300_000, 300_001])("checks clock skew at claim after a %i ms rollback",
   { kind: "jump", ms: -ms }, { kind: "dispatch", id: 0 }, step,
   { kind: "settle", at: 0, ok: true }, { kind: "lookup", id: 0 },
 ], fc.sample(fc.scheduler(), 1)[0]!));
+
+it.each(["same", "changed"])("uses the winning receipt during stalled preparation with %s input", async input => {
+  const { actionReceipts, counts } = memoryActionReceipts();
+  const reached = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const effects: string[] = [];
+  const open = (slow: boolean) => new ConnectActions({
+    actionReceipts,
+    backends: () => [{ id: "codex", label: "Codex" }],
+    prepareThread: async ({ title }: { title: string }) => {
+      if (slow) {
+        reached.resolve();
+        await gate.promise;
+      }
+      return async () => {
+        effects.push(title);
+        return { backend: "codex", threadId: title, executionMode: "default" };
+      };
+    },
+  } as unknown as ConnectActionsPort, () => {}, clock.monotonic);
+  const caller = { owner, receipts: "phone", allows: () => true };
+  const request = async (title: string) => await createThreadDispatch(owner, ids[0]!, Date.now(),
+    "codex", undefined, undefined, title, { access: "default" }) as Args;
+  const slow = open(true);
+  const first = slow.command("thread.create", true, await request(input === "same" ? "winner" : "other"), caller).catch(actionRefusal);
+  await reached.promise;
+  const winning = await request("winner");
+  const receipt = await open(false).command("thread.create", true, winning, caller);
+  // The winner's response is lost. The phone reaches the stalled handler again.
+  const query = createThreadLookup(owner, ids[0]!) as Args;
+  const lookup = await slow.command("thread.create", false, query, caller);
+  const progress = await slow.command("thread.create", false, new Map(query).set(lookupStagesField, true), caller);
+  const retry = slow.command("thread.create", true, winning, caller).catch(actionRefusal);
+  clock.advance(startAnswerMs);
+  vi.advanceTimersByTime(startAnswerMs);
+  const answers = [lookup, progress, await retry, await first];
+  gate.resolve();
+  await turn();
+  expect(effects).toEqual(["winner"]);
+  expect(counts.writes).toBe(2);
+  const expected = encodeCbor(receipt);
+  expect(answers.map(answer => answer instanceof Map ? encodeCbor(answer) : answer))
+    .toEqual([expected, expected, expected, input === "same" ? expected : { code: E.ERR_CONFLICT }]);
+  // Two handlers preparing, one claim and completion, four answers and one late claim.
+  expect(counts.reads).toBeLessThanOrEqual(9);
+});
+
+it.each(["timer", "preparation"])("recovers a live retry when the original session closes before the %s finishes", async outcome => {
+  const { actionReceipts, counts } = memoryActionReceipts();
+  const gate = Promise.withResolvers<void>();
+  let effects = 0;
+  const open = (slow: boolean) => new ConnectActions({
+    actionReceipts,
+    backends: () => [{ id: "codex", label: "Codex" }],
+    prepareThread: async () => {
+      if (slow) await gate.promise;
+      return async () => ({ backend: "codex", threadId: "thread-" + ++effects, executionMode: "default" });
+    },
+  } as unknown as ConnectActionsPort, () => {}, clock.monotonic);
+  let live = true;
+  const caller = { owner, receipts: "phone", allows: () => true };
+  const request = await createThreadDispatch(owner, ids[0]!, clock.now(), "codex", undefined, undefined,
+    undefined, { access: "default" }) as Args;
+  const slow = open(true);
+  const first = slow.command("thread.create", true, request, { ...caller, allows: () => live }).catch(actionRefusal);
+  await turn();
+  live = false;
+  const retry = slow.command("thread.create", true, request, caller).then(encodeCbor, actionRefusal);
+  const winner = await open(false).command("thread.create", true, request, caller);
+  const reads = counts.reads;
+  if (outcome === "timer") {
+    clock.advance(startAnswerMs);
+    vi.advanceTimersByTime(startAnswerMs);
+  }
+  gate.resolve();
+  await turn();
+  expect(await retry).toEqual(encodeCbor(winner));
+  expect(await first).toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(counts.reads - reads).toBe(1);
+  expect(effects).toBe(1);
+});
 
 it("keeps an admitted start across the preparation timeout and answers with its eventual result", async () => {
   const gate = Promise.withResolvers<void>();
