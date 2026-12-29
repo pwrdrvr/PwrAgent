@@ -134,6 +134,8 @@ const SEARCH_ALIASES: Record<string, string> = {
   decisions_batch_cancel: "decision decisions batch cancel stop abort background",
   read_factory_project_setup: "factory project setup workflows policy presets skills gates tracker readiness enrollment caps models modelChoices accounts reasoning effort context spend",
   configure_factory_project_workflow: "set up factory project workflows assign preset steps gates enroll dry run set_models models reasoning effort context account fallback repair review investigation decision",
+  read_factory_portfolio: "factory project group portfolio cross repository dependencies dreaming preview plan blocked ready results",
+  manage_factory_portfolio: "factory project group portfolio coordination create edit launch schedule dependencies advance",
   read_factory_state: "factory board lanes projects todos backlog pr pull requests queue status",
   read_factory_pr_evidence: "factory pr evidence checks ci reviews staleness logic diff rebase docs tests federated thread",
   focus_factory_item: "factory window focus show open switch project mode board backlog brief prepare todos walkthrough policy pr drawer next item queue",

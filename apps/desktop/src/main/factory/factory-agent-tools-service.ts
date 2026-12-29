@@ -479,6 +479,7 @@ export async function handleFactoryProjectSetup(
 
 export interface FactoryAgentToolsDeps extends FactoryRiskPorts {
   assessRisk?: ReturnType<typeof createFactoryRiskAssessor>;
+  portfolio?: (request: PwrAgentFactoryRequest<"read_factory_portfolio" | "manage_factory_portfolio">) => Promise<PwrAgentFactoryResponse>;
   projectSetup?: FactoryProjectSetupPorts;
   listProjects: () => Promise<FactoryProjectOption[]>;
   readLocalItems?: (projectKey: string) => Promise<FactoryLocalItem[]>;
@@ -2016,6 +2017,10 @@ export function createFactoryAgentToolsHandler(
   return async (request: PwrAgentFactoryRequest): Promise<PwrAgentFactoryResponse> => {
     try {
       switch (request.operation) {
+        case "read_factory_portfolio":
+        case "manage_factory_portfolio":
+          if (!deps.portfolio) return { ok: false, error: { code: "provider_unavailable", message: "Factory groups need a local owner." } };
+          return await deps.portfolio(request);
         case "read_factory_project_setup":
         case "configure_factory_project_workflow":
           if (!deps.projectSetup) return { ok: false, error: { code: "provider_unavailable", message: "Factory setup requires an active owner profile." } };
