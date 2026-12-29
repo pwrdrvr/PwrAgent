@@ -23,6 +23,15 @@ export const MCP_SKILLS_EXTENSION = "io.modelcontextprotocol/skills";
 /** Every method the extension adds beyond the core protocol. */
 export const MCP_SKILLS_METHODS = ["skills/list", "skills/get", "resources/directory/read"] as const;
 
+/** Modern discovery normalizes an omitted directoryRead to false. Legacy
+ * servers predate the flag and may still implement directory reads. */
+export function mcpSkillsMethods(capabilities: { extensions?: Record<string, unknown> } | undefined) {
+  const settings = capabilities?.extensions?.[MCP_SKILLS_EXTENSION];
+  return settings && typeof settings === "object" && "directoryRead" in settings && settings.directoryRead === false
+    ? MCP_SKILLS_METHODS.filter((method) => method !== "resources/directory/read")
+    : MCP_SKILLS_METHODS;
+}
+
 /** Whether a server's initialize result advertises the skills extension. */
 export function offersMcpSkills(capabilities: { extensions?: Record<string, unknown> } | undefined): boolean {
   const extension = capabilities?.extensions?.[MCP_SKILLS_EXTENSION];

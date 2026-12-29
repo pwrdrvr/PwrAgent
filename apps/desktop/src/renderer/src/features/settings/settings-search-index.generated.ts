@@ -525,7 +525,7 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchIndexEntry[] = [
   {"kind":"field","label":"Manual path","section":"applications","sectionSlug":"git","sectionTitle":"Git","description":"Pick a git executable outside the discovered locations."},
   {"kind":"field","label":"Updates","section":"applications","sectionSlug":"git","sectionTitle":"Git","description":"Newer PwrDrvr builds of Git and Git LFS. Each download is checked against its published checksum and signature before you can use it."},
   {"kind":"section","label":"Terminal","section":"applications","sectionSlug":"terminal"},
-  {"kind":"section","label":"PwrAgent-managed connections","section":"plugins","sectionSlug":"managed-mcp-connections","description":"Servers PwrAgent signs in to and shares with the Codex and ACP threads you choose."},
+  {"kind":"section","label":"PwrAgent-managed connections","section":"plugins","sectionSlug":"managed-mcp-connections","description":"Servers PwrAgent signs in to and shares with the Codex and ACP threads you choose.","keywords":["MCP Events"]},
   {"kind":"field","label":"Attach images in text pasted from Linear","section":"plugins","sectionSlug":"managed-mcp-connections","sectionTitle":"PwrAgent-managed connections","keywords":["paste images","Linear images"],"requires":"linear-connection"},
   {"kind":"field","label":"Clean up Boat sandboxes when PRs close","section":"plugins","sectionSlug":"managed-mcp-connections","sectionTitle":"PwrAgent-managed connections","requires":"boat-connection"},
   {"kind":"field","label":"Keep my credentials out of Boat sandboxes","section":"plugins","sectionSlug":"managed-mcp-connections","sectionTitle":"PwrAgent-managed connections","requires":"boat-connection"},

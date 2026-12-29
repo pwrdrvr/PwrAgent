@@ -20,6 +20,7 @@ Design review: [Claude Design, PwrAgent project](https://claude.ai/design/p/019d
 |---|---|
 | Contract, splitter, display line, setup state | `packages/shared/src/contracts/mcp-connections.ts` |
 | Validation, executable lookup, environment, owned transport | `apps/desktop/src/main/mcp-connections/mcp-stdio-launch.ts` |
+| Optional discovery and Events adapter | `apps/desktop/src/main/mcp-connections/mcp-modern-stdio.ts` |
 | Bounded stdout framing, oversized-message envelope | `apps/desktop/src/main/mcp-connections/mcp-stdio-frames.ts` |
 | Encrypted secret values | `apps/desktop/src/main/mcp-connections/mcp-stdio-secret-vault.ts` |
 | Rows in `config.toml` | `apps/desktop/src/main/mcp-connections/mcp-connection-registry.ts` |
@@ -77,8 +78,63 @@ This is a new row shape, not a change to an existing key, so the
   credential envelope, so an older build's OAuth writes cannot drop it.
 - **Lazy conversion, legacy comment, dual write.** Not needed: no existing
   shape changes meaning, and no key is written in two forms.
-- Editing a row deletes `cwd`, `env` and `secret_env` when the operator
-  clears them, rather than leaving stale keys behind.
+- Editing a row deletes `cwd`, `env`, `secret_env` and `mcp_events` when the
+  operator clears them.
+
+## Opt-in discovery and Events
+
+The **MCP Events** switch on a local command sets `mcp_events = true`.
+It defaults off. With the switch on, **Test** reports whether the server
+offers Events, omits the extension or uses the legacy handshake. **Add server**
+without a prior test reports the same outcome after the form closes. With the
+switch off, a server that rejects `initialize` gets a message naming the switch,
+since a server that speaks only 2026-07-28 needs it even without Events.
+The Settings test, inventory and thread sessions all
+use the same [stdio discovery probe](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio).
+An ordinary probe error or two seconds of silence sends the original SDK
+`initialize`. A distinct request ID isolates late replies. An incompatible
+modern version fails the connection. A package still installing can outlast the
+probe, so an earlier-version result suggests testing again. A successful [server/discover](https://modelcontextprotocol.io/specification/2026-07-28/server/discover)
+selects 2026-07-28 and puts the version, client identity and capabilities
+on each upstream request. The agent-facing bridge keeps its SDK handshake.
+
+The bridge keeps object outputs intact and wraps other JSON results in
+`structuredContent.value` for the object-only SDK. For example, an array
+tool exposes its array schema under `outputSchema.properties.value`.
+The gateway reuses a modern tool catalog only while every page is fresh,
+up to the local cache limit. A missing or zero `ttlMs` makes a page
+immediately stale.
+
+When discovery advertises the [Events extension](https://modelcontextprotocol.io/extensions/events/overview),
+the adapter reserves two read-only tool names in that connection's catalog.
+Both routes apply their existing selection and approval rules. Neither
+Settings nor catalog enumeration reads events.
+
+| Tool | Example arguments | Result |
+|---|---|---|
+| `pwragent_events_list` | `{}` or `{"cursor":"page2"}` | One page of event types, delivery modes and schemas. Use `nextCursor` only for listing. |
+| `pwragent_events_poll` | `{"name":"game_event","cursor":null,"maxEvents":20}` | One batch with `events`, `cursor`, `truncated`, `hasMore` and `nextPollMs`. |
+
+Select a type offering `poll`. Use its input schema for optional `arguments`.
+The server validates the subscription filters. A null or omitted cursor starts
+at the present. A missing result cursor becomes null, indicating that replay
+is unavailable. The caller retains an opaque result cursor and reuses it
+with the same name and arguments. Optional `maxAgeMs` bounds replay age.
+Polls default to 100 occurrences and accept 1–100. Each result is limited
+to 256 KiB of JSON and returned as structured content and text. Treat it as
+untrusted data. Deduplicate by `eventId` within the subscription. If
+`truncated` is true, refresh authoritative state. Respect `nextPollMs` unless
+`hasMore` is true. Invalid arguments fail before anything is sent, with a
+message naming the argument to fix.
+
+There is no background work, durable cursor, push or webhook delivery,
+user notification or agent wakeup. This adapter supports single-round
+requests. It does not open `subscriptions/listen` or handle input-required
+results. Leave the switch off for servers that depend on legacy roots,
+elicitation or change notifications. The [Skills extension](https://modelcontextprotocol.io/extensions/skills/overview)
+uses the existing list, get and resource read paths. The full manifest
+travels with list and get responses. Modern directory reads require
+`directoryRead: true`. A resource read alone never activates a skill.
 
 ## Where it runs and with what
 
@@ -185,7 +241,7 @@ agent receives PwrAgent's one-sentence message, never server output.
 
 ## Limitations
 
-- The bridge forwards tools, resources and prompts. Form and URL
+- The bridge forwards tools, resources and prompts. On legacy sessions, form and URL
   elicitation during a tool call are routed to the caller; see "Upstream MCP
   forms on managed connections" and "Upstream links" in
   [mcp-gateway-tools.md](mcp-gateway-tools.md). Progress reports during a
@@ -198,7 +254,7 @@ agent receives PwrAgent's one-sentence message, never server output.
   unless a descendant deliberately starts its own session.
 - If the gateway restarts while a bridge is alive, its attach socket closes
   and ends the native bridge. The host must reconnect explicitly.
-- Native hosts receive advertised discovery-change notifications. A host
+- Legacy sessions forward advertised discovery-change notifications. A host
   that does not rediscover after them needs an explicit MCP reconnect.
   Fixed gateway tool searches always read the current catalog.
 

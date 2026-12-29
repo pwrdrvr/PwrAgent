@@ -821,6 +821,7 @@ export class McpConnectionRegistry {
       // The same for a local command's optional launch keys: an edit that
       // clears the folder or the last variable must not inherit the old one.
       if (next.kind === "stdio") {
+        if (!next.stdio?.mcpEvents) delete merged.mcp_events;
         if (!next.stdio?.cwd) delete merged.cwd;
         if (!next.stdio?.env.some((entry) => !entry.secret)) delete merged.env;
         if (!next.stdio?.env.some((entry) => entry.secret)) delete merged.secret_env;
@@ -1049,6 +1050,7 @@ function stdioIdentity(id: string): string {
  */
 function cloneLaunch(launch: McpStdioLaunch): McpStdioLaunch {
   return {
+    ...(launch.mcpEvents === true ? { mcpEvents: true } : {}),
     command: launch.command,
     args: [...launch.args],
     ...(launch.cwd ? { cwd: launch.cwd } : {}),
@@ -1090,6 +1092,7 @@ function stdioConnectionToRow(
     id: connection.id,
     display_name: connection.displayName,
     transport: "stdio",
+    ...(launch.mcpEvents ? { mcp_events: true } : {}),
     command: launch.command,
     args: [...launch.args],
     ...(launch.cwd ? { cwd: launch.cwd } : {}),
@@ -1133,7 +1136,10 @@ function stdioLaunchFromRow(row: StoredConnectionRow): McpStdioLaunch | undefine
     names.add(name);
     env.push({ name, secret: true });
   }
-  return { command, args: [...(args as string[])], ...(cwd ? { cwd } : {}), env };
+  return {
+    ...(row.mcp_events === true ? { mcpEvents: true } : {}),
+    command, args: [...(args as string[])], ...(cwd ? { cwd } : {}), env,
+  };
 }
 
 function isAbsolutePath(value: string): boolean {

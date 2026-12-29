@@ -11,6 +11,7 @@ import {
 import type { ParsedMcpStdioDraft } from "@pwragent/shared/mcp-paste-parser";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { SecretStatusLine } from "./SecretStatusLine";
+import { SettingsSwitch } from "./SettingsSwitch";
 import { describeFormSecret, secretStoreState } from "./secret-field-state";
 
 /**
@@ -37,6 +38,7 @@ export type LocalCommandEnvDraft = {
  */
 export type LocalCommandDraft = {
   commandLine: string;
+  mcpEvents?: boolean;
   cwd: string;
   env: LocalCommandEnvDraft[];
 };
@@ -54,6 +56,7 @@ export function emptyLocalCommandDraft(): LocalCommandDraft {
 export function localCommandDraftFromLaunch(launch: McpStdioLaunch): LocalCommandDraft {
   return {
     commandLine: formatMcpCommandLine(launch),
+    ...(launch.mcpEvents ? { mcpEvents: true } : {}),
     cwd: launch.cwd ?? "",
     env: launch.env.map((entry) => ({
       key: nextEnvKey(),
@@ -162,6 +165,7 @@ export function localCommandLaunchInput(draft: LocalCommandDraft): McpStdioLaunc
   return {
     command: argv[0] ?? "",
     args: argv.slice(1),
+    ...(draft.mcpEvents ? { mcpEvents: true } : {}),
     ...(draft.cwd.trim() ? { cwd: draft.cwd.trim() } : {}),
     env: draft.env
       .filter((entry) => entry.name.trim() || entry.value)
@@ -284,6 +288,23 @@ export function LocalCommandFields(props: {
         </span>
       </div>
       <div className="settings-mcp-local__field">
+        <span className="settings-mcp-local__label">MCP Events</span>
+        <span className="settings-mcp-local__control settings-mcp-local__control--row">
+          <SettingsSwitch
+            label="MCP Events"
+            describedBy={`${id}-events-hint`}
+            checked={draft.mcpEvents === true}
+            disabled={disabled}
+            onChange={(mcpEvents) => change({ mcpEvents })}
+          />
+          <span className="settings-mcp-local__hint" id={`${id}-events-hint`}>
+            Connect with MCP 2026-07-28 when the server supports it, and let agents list and poll its
+            events on request. No background polling. Leave off for servers that need forms or
+            tool-change notices.
+          </span>
+        </span>
+      </div>
+      <div className="settings-mcp-local__field">
         <span className="settings-mcp-local__label" id={`${id}-env`}>
           Environment
           <small>Overrides inherited variables</small>
@@ -389,6 +410,19 @@ export function LocalCommandWhereItRuns() {
   );
 }
 
+/** What the opt-in probe found. Test shows it, and so does an untested add. */
+export function eventDiscoveryMessage(
+  outcome: Extract<TestMcpStdioConnectionResponse, { ok: true }>["eventDiscovery"] & string,
+): string {
+  switch (outcome) {
+    case "available": return "MCP Events is available.";
+    case "unavailable": return "The server does not offer MCP Events. Its own tools still work.";
+    // A slow first start, such as npx installing a package, looks the same.
+    case "legacy": return "MCP Events was not found. The server connected with an earlier MCP version."
+      + " If it was still installing or starting, test again.";
+  }
+}
+
 /** The outcome of a Test: what started, or what to fix. */
 export function LocalCommandTestResult(props: { result: TestMcpStdioConnectionResponse }) {
   const result = props.result;
@@ -400,6 +434,10 @@ export function LocalCommandTestResult(props: { result: TestMcpStdioConnectionRe
       <p className="settings-mcp-probe settings-mcp-probe--ok" role="status">
         Started {name} in {(result.elapsedMs / 1_000).toFixed(1)} s and read {result.toolCount}{" "}
         {result.toolCount === 1 ? "tool" : "tools"}, then stopped it. Nothing is saved yet.
+        {result.eventDiscovery ? ` ${eventDiscoveryMessage(result.eventDiscovery)}` : null}
+        {result.eventDiscovery === "available"
+          ? " The count includes pwragent_events_list and pwragent_events_poll, which agents use to read events."
+          : null}
         {" "}This test used a separate session; existing thread sessions were not reconnected.
       </p>
     );
