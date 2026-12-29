@@ -233,12 +233,16 @@ export class PhoneVoiceCall {
     this.allow(owner, need);
     await this.shared(owner);
     const passed: Record<string, unknown> = Object.fromEntries(known.filter(name => args[name] !== undefined).map(name => [name, args[name]]));
-    if (THREAD_TOOLS.has(tool) || (tool === "search_threads" && args.instanceId !== undefined)) {
+    if (THREAD_TOOLS.has(tool)) {
       // Without an owner the tool may find the thread on a computer that this phone may not reach.
       if (owner === undefined) {
         delete passed.instanceId;
         passed.includeRemote = false;
       } else passed.instanceId = owner;
+    } else if (tool === "search_threads" && instanceId && !owner) {
+      // Search interprets an explicit ID as remote-only, even for this gateway.
+      delete passed.instanceId;
+      passed.includeRemote = false;
     }
     if (this.ended) throw new Refusal("The call ended.");
     this.allow(owner, need);
