@@ -312,6 +312,11 @@ export function acpRuntimeModeDefaultsFromCapabilities(
   return Object.keys(state).length > 1 ? state : undefined;
 }
 
+function listedModeMirror(mode: string | undefined, capabilities: BackendAcpRuntimeCapabilities | undefined) {
+  const option = findAcpMirroredModeConfigOption(capabilities);
+  return mode && option?.values.some(value => value.value === mode) ? option : undefined;
+}
+
 /** Admission and the session writer must agree on the value of a mirrored
  * option. A mode missing from its menu goes through session/set_mode and
  * does not replace the config value. Independent permissions never mirror. */
@@ -321,8 +326,8 @@ export function resolveAcpModeSelection(
 ) {
   if (!runtime?.currentModeId) return { runtime, mirrored: false };
   const mode = runtime.currentModeId;
-  const option = findAcpMirroredModeConfigOption(capabilities);
-  if (!option?.values.some(value => value.value === mode)) {
+  const option = listedModeMirror(mode, capabilities);
+  if (!option) {
     return { runtime, mirrored: false };
   }
   return {
@@ -338,6 +343,22 @@ export function resolveAcpLaunchRuntime(params: {
   runtimeCapabilities?: BackendAcpRuntimeCapabilities;
 }): BackendAcpSessionRuntimeState | undefined {
   return resolveAcpModeSelection(sanitizeAcpRuntimeForExecutionMode(params), params.runtimeCapabilities).runtime;
+}
+
+/** The cached mirror only predicts how the mode will be written. The live
+ * session may offer a different option, or only session/set_mode. */
+export function acpRuntimeForSessionStart(params: {
+  backend: AppServerBackendKind;
+  executionMode: ThreadExecutionMode;
+  runtime?: BackendAcpSessionRuntimeState;
+  runtimeCapabilities?: BackendAcpRuntimeCapabilities;
+}): BackendAcpSessionRuntimeState | undefined {
+  const runtime = sanitizeAcpRuntimeForExecutionMode(params);
+  const mirror = listedModeMirror(runtime?.currentModeId, params.runtimeCapabilities);
+  if (!mirror || runtime?.configValues?.[mirror.id] === undefined) return runtime;
+  const configValues = { ...runtime.configValues };
+  delete configValues[mirror.id];
+  return { ...runtime, configValues };
 }
 
 function sanitizeAcpRuntimeForExecutionMode(params: {

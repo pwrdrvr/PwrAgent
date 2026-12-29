@@ -617,7 +617,7 @@ import {
 } from "./acp-backend-adapter";
 import { routeAcpTitleHelper } from "./acp-thread-title-generator";
 import { acpStartedExecutionMode, applyAcpRuntimeSelection } from "./acp-runtime-selection";
-import { exceedsRestrictedAcpAccess, NATIVE_ACCESS_REFUSAL } from "./acp-launch-access";
+import { exceedsRestrictedAcpAccess, exceedsRestrictedAcpLaunchAccess, NATIVE_ACCESS_REFUSAL } from "./acp-launch-access";
 import {
   CodexThreadBusyBeforeStartError,
   extractRateLimitSummaries,
@@ -1104,6 +1104,7 @@ import {
   BACKEND_LABELS,
   EXECUTION_MODE_SUMMARIES,
   acpModelWriteWouldApplyThoughtLevel,
+  acpRuntimeForSessionStart,
   acpRuntimeModeDefaultsFromCapabilities,
   acpRuntimeStateRequiresFullAccess,
   backendMethodCommands,
@@ -8923,16 +8924,18 @@ export class DesktopBackendRegistry {
             executionMode: params.executionMode,
           });
         }
+        const verifyStartAccess = params.rejectExecutionModePromotion && params.executionMode !== "full-access";
         await this.applyAcpRuntimeSelection(
           params.backend,
           client,
           session.sessionId,
           effectiveAcpRuntime,
           params.reasoningEffort,
+          verifyStartAccess ? true : undefined,
         );
         // The session can keep its own mode if it lacks a choice the cached
         // menu offered. Check what was applied while failed-start cleanup owns it.
-        if (params.rejectExecutionModePromotion && params.executionMode !== "full-access") {
+        if (verifyStartAccess) {
           const applied = this.acpBackend.getSession(params.backend, session.sessionId);
           if (!applied) throw new Error("The destination could not confirm the session's access.");
           if (exceedsRestrictedAcpAccess(applied.acpRuntime, this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities)) {
@@ -9417,6 +9420,7 @@ export class DesktopBackendRegistry {
     sessionId: string,
     runtime: BackendAcpSessionRuntimeState | undefined,
     reasoningEffort?: string,
+    verifyStartAccess?: true,
   ): Promise<void> {
     await applyAcpRuntimeSelection({
       capabilities: this.acpBackend.getInstalledAgent(backend)?.runtimeCapabilities,
@@ -9424,6 +9428,7 @@ export class DesktopBackendRegistry {
       sessionId,
       runtime,
       reasoningEffort,
+      verifyStartAccess,
     });
   }
 
@@ -12583,6 +12588,13 @@ export class DesktopBackendRegistry {
     const mcpConnectionIds = requestedMcpConnectionIds
       ?? await this.threadMcpConnections.resolveNewThreadMcpConnectionIds();
     const modelSettings = await this.admitNewThreadModelSettings(backend, request);
+    // Direct phone and peer starts can bypass ThreadDirectoryService. Check
+    // the owner's defaults before creating a directory or running setup.
+    if (rejectExecutionModePromotion && isAcpBackendId(backend)
+      && exceedsRestrictedAcpLaunchAccess({ backend, executionMode, acpRuntime: request.acpRuntime },
+        this.acpBackend.getInstalledAgent(backend)?.runtimeCapabilities)) {
+      throw new Error(NATIVE_ACCESS_REFUSAL);
+    }
     let cwd: string | undefined =
       !request.cwd?.trim()
         ? await this.createScratchProjectDirectory()
@@ -12676,20 +12688,21 @@ export class DesktopBackendRegistry {
           now: acpRuntimeStartedAt,
         })
       : acpRuntimeWithDefaults;
-    const acpRuntime = resolveAcpLaunchRuntime({
+    const selection = {
       backend,
       executionMode,
       runtime: acpRuntimeWithModel,
       runtimeCapabilities: acpRuntimeCapabilities,
-    });
+    };
     // Recheck the owner's actual native settings, including defaults that
     // were unavailable or changed since the caller read the project.
-    if (rejectExecutionModePromotion && executionMode !== "full-access" && isAcpBackendId(backend)
-      && exceedsRestrictedAcpAccess(acpRuntime, acpRuntimeCapabilities)) {
+    if (rejectExecutionModePromotion && isAcpBackendId(backend)
+      && exceedsRestrictedAcpLaunchAccess({ backend, executionMode, acpRuntime: acpRuntimeWithModel }, acpRuntimeCapabilities)) {
       throw new Error(NATIVE_ACCESS_REFUSAL);
     }
+    const acpRuntime = acpRuntimeForSessionStart(selection);
     const effectiveExecutionMode = acpAgent?.registryId === "qwen" && executionMode === "default"
-      && acpRuntimeStateRequiresFullAccess({ runtime: acpRuntime, runtimeCapabilities: acpRuntimeCapabilities })
+      && acpRuntimeStateRequiresFullAccess({ runtime: resolveAcpLaunchRuntime(selection), runtimeCapabilities: acpRuntimeCapabilities })
       ? "full-access"
       : executionMode;
     const modeSettings = executionModeSettings(effectiveExecutionMode);

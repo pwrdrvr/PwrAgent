@@ -7132,7 +7132,7 @@ describe("DesktopBackendRegistry", () => {
     { key: "mode", listed: false, allowed: false },
     { key: "permission_mode", listed: true, allowed: false },
   ])("a listed session mode overrides only its mirror ($key, listed $listed)", async ({ key, listed, allowed }) => {
-    const { acpBackendId, registry, sessions } = createKimiAcpRegistry({
+    const { acpBackendId, registry, sessions, acpClient } = createKimiAcpRegistry({
       runtimeCapabilities: {
         schemaVersion: 1, status: "discovered",
         configOptions: [{ id: key, category: "mode", label: "Mode", type: "select", currentValue: "yolo",
@@ -7149,13 +7149,62 @@ describe("DesktopBackendRegistry", () => {
       });
       if (allowed) {
         await expect(launch).resolves.toMatchObject({ executionMode: "default" });
-        expect(sessions[0]?.acpRuntime?.configValues?.[key]).toBe("default");
+        expect(sessions[0]?.acpRuntime?.currentModeId).toBe("default");
+        expect(acpClient.setRuntimeOption).toHaveBeenCalledWith(expect.objectContaining({
+          source: "configOption", optionId: key, value: "default",
+        }));
       } else {
         await expect(launch).rejects.toThrow("native mode requires Full Access");
         expect(sessions).toHaveLength(0);
       }
     } finally {
       await registry.close();
+    }
+  });
+
+  it.each(["default", "yolo", "legacy"] as const)("uses the real ACP client's live mode and reply (%s) on restricted starts", async reply => {
+    const backend = "acp:kimi";
+    const sessionId = "restricted-session";
+    const mode = {
+      id: "mode", category: "mode", label: "Mode", type: "select" as const,
+      values: [{ value: "default" }, { value: "yolo" }],
+    };
+    const transport = new FakeAcpAgentTransport({
+      "session/new": {
+        sessionId,
+        configOptions: reply === "legacy"
+          ? [{ id: "model", category: "model", type: "select", label: "Model", values: [{ value: "sample" }] }]
+          : [{ ...mode, currentValue: "yolo" }],
+        modes: { currentModeId: "yolo", availableModes: [{ id: "default", name: "Default" }, { id: "yolo", name: "Yolo" }] },
+      },
+      "session/set_config_option": { configOptions: [{ ...mode, currentValue: reply }] },
+    });
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([createKimiAgentRecord(backend, {
+        schemaVersion: 1, status: "discovered", configOptions: [mode],
+      })]),
+      acpSessionStore: store, createAcpTransport: () => transport, threadTitleGenerationService: null,
+    });
+    try {
+      const launch = registry.startThread({
+        backend, cwd: "/repo/project", executionMode: "default", rejectExecutionModePromotion: true,
+        acpRuntime: { currentModeId: "default" },
+      });
+      if (reply === "yolo") {
+        await expect(launch).rejects.toThrow("native mode requires Full Access");
+        expect(store.getSession(backend, sessionId)).toBeUndefined();
+      } else {
+        await expect(launch).resolves.toMatchObject({ executionMode: "default" });
+        expect(store.getSession(backend, sessionId)?.acpRuntime?.currentModeId).toBe("default");
+      }
+      expect(transport.requests.filter(({ method }) => method.startsWith("session/set_")).map(({ method }) => method))
+        .toEqual([reply === "legacy" ? "session/set_mode" : "session/set_config_option"]);
+    } finally {
+      await registry.close();
+      db.close();
     }
   });
 
@@ -7209,6 +7258,31 @@ describe("DesktopBackendRegistry", () => {
         rejectExecutionModePromotion: true, acpRuntime: { configValues: { [key]: "yolo" } },
       })).rejects.toThrow("native mode requires Full Access");
       expect(acpClient.startSession).not.toHaveBeenCalled();
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each(["mode", "permission_mode", "custom"])("checks the direct start's %s default before preparing a worktree", async key => {
+    const prepareLaunchpadWorkspace = vi.fn(async () => { throw new Error("reached workspace preparation"); });
+    const { acpBackendId, registry } = createKimiAcpRegistry({
+      runtimeCapabilities: {
+        schemaVersion: 1, status: "discovered",
+        configOptions: [{ id: key, category: key === "mode" ? "mode" : undefined, label: key, type: "select",
+          currentValue: "yolo", values: [{ value: "default" }, { value: "yolo" }] }],
+      },
+      gitDirectoryService: { prepareLaunchpadWorkspace },
+    });
+    try {
+      const request = {
+        backend: acpBackendId, cwd: "/repo/project", executionMode: "default", workMode: "worktree",
+        rejectExecutionModePromotion: true,
+      } as const;
+      await expect(registry.startThread(request)).rejects.toThrow("native mode requires Full Access");
+      expect(prepareLaunchpadWorkspace).not.toHaveBeenCalled();
+      await expect(registry.startThread({ ...request, acpRuntime: { configValues: { [key]: "default" } } }))
+        .rejects.toThrow("reached workspace preparation");
+      expect(prepareLaunchpadWorkspace).toHaveBeenCalledOnce();
     } finally {
       await registry.close();
     }
@@ -7507,6 +7581,7 @@ describe("DesktopBackendRegistry", () => {
       source: "configOption",
       optionId: "approval-mode",
       value: "default",
+      verifyStartAccess: true,
     });
     expect(setRuntimeOption).toHaveBeenCalledWith({
       sessionId: "session-1",
@@ -7514,6 +7589,7 @@ describe("DesktopBackendRegistry", () => {
       optionId: "mode",
       value: "default",
       sessionStartMode: true,
+      verifyStartAccess: true,
     });
     expect(setRuntimeOption).not.toHaveBeenCalledWith(
       expect.objectContaining({ value: "yolo" }),

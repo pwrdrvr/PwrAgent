@@ -3108,11 +3108,17 @@ describe("create_instance_thread access ceiling", () => {
     { key: "mode", selected: "default", named: true, saved: false, allowed: true },
     { key: "mode", selected: "default", named: true, saved: true, allowed: true },
     { key: "permission_mode", selected: "default", named: true, saved: false, allowed: false },
+    { key: "permission_mode", selected: undefined, named: true, saved: false, allowed: false },
+    { key: "custom", selected: undefined, named: false, saved: false, allowed: false },
+    { key: "model", selected: undefined, named: false, saved: false, allowed: true },
+    { key: "thought_level", selected: undefined, named: false, saved: false, allowed: true },
   ])("checks the owner's $key default before setup (selected $selected, named model $named, saved $saved)", async ({ key, selected, named, saved, allowed }) => {
     const backend = "acp:kimi";
     const listBackends = vi.fn(async () => ({ backends: [{ kind: backend, available: true,
       launchpadOptions: { models: [{ id: "sample" }] },
-      acp: { runtime: { configOptions: [{ id: key, category: "mode", currentValue: "yolo",
+      acp: { runtime: { status: "discovered", configOptions: [{ id: key,
+        category: key === "custom" || (key === "permission_mode" && !selected) ? undefined
+          : key === "permission_mode" ? "mode" : key, currentValue: "yolo",
         values: [{ value: "default" }, { value: "yolo" }] }] } },
     }] }));
     const materializeDirectoryLaunchpad = vi.fn(async () => ({

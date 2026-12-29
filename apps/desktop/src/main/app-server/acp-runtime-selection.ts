@@ -29,8 +29,10 @@ export async function applyAcpRuntimeSelection(params: {
   sessionId: string;
   runtime: BackendAcpSessionRuntimeState | undefined;
   reasoningEffort?: string;
+  verifyStartAccess?: true;
 }): Promise<void> {
   const { capabilities, client, sessionId, reasoningEffort } = params;
+  const verification = params.verifyStartAccess ? { verifyStartAccess: true as const } : {};
   const { runtime, mirrored } = resolveAcpModeSelection(params.runtime, capabilities);
   // A thought level is only valid for the model the session holds, so the
   // model's option has to be written first. `configValues` carries whatever
@@ -53,6 +55,7 @@ export async function applyAcpRuntimeSelection(params: {
       source: "configOption",
       optionId,
       value,
+      ...verification,
       ...(modeOptionIds.has(optionId) ? { sessionStartMode: true as const } : {}),
     });
   }
@@ -63,6 +66,7 @@ export async function applyAcpRuntimeSelection(params: {
       optionId: "mode",
       value: runtime.currentModeId,
       sessionStartMode: true,
+      ...verification,
     });
   }
   if (runtime?.currentModelId) {
@@ -72,6 +76,7 @@ export async function applyAcpRuntimeSelection(params: {
       optionId: "model",
       value: runtime.currentModelId,
       reasoningEffort,
+      ...verification,
     });
   }
 }

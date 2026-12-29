@@ -41,5 +41,10 @@ export function exceedsRestrictedAcpLaunchAccess(
     runtime: mergeAcpRuntimeState(acpRuntimeModeDefaultsFromCapabilities(runtimeCapabilities, 0), draft.acpRuntime),
     runtimeCapabilities,
   });
-  return exceedsRestrictedAcpAccess(runtime, runtimeCapabilities);
+  // Defaults outside the mode category are not launch writes. Check them
+  // only for admission, with an explicit selection taking precedence.
+  const configValues = Object.fromEntries((runtimeCapabilities?.configOptions ?? []).flatMap(option =>
+    option.currentValue && acpRuntimeModeIsFullAccess(option.currentValue)
+      ? [[option.id, option.currentValue] as const] : []));
+  return exceedsRestrictedAcpAccess(mergeAcpRuntimeState({ configValues }, runtime), runtimeCapabilities);
 }
