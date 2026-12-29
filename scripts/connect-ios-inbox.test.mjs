@@ -881,7 +881,7 @@ it("keeps correction reviews inert even when the full card offers an unexpected 
   expect(page.button("Start thread")).toBeUndefined();
 });
 
-it("keeps a complete scan ahead of another agent's failed run and separates access from coverage", async () => {
+it("keeps a complete scan ahead of a separate legacy run and separates access from coverage", async () => {
   const fleet = inboxFleet([{ id: studio, name: "Studio" }], {
     version: 19, answer(_owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
@@ -901,4 +901,21 @@ it("keeps a complete scan ahead of another agent's failed run and separates acce
   expect(scan.textContent).not.toMatch(/Old|0 still open/);
   expect(run.textContent).toContain("This run has no saved scan");
   expect(run.textContent).not.toContain("Open count");
+});
+
+it("distinguishes the visible agent whose run failed from the agent who completed the scan", async () => {
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }], {
+    version: 19, answer(_owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
+      const row = tuple("scan", "Complete scan", "a", "Shop", start - 1000, "Newer run failed · Release checks",
+        undefined, "recent", undefined, start, "project", "Build Agent", 0, "old");
+      return new Map([[10, tuple(1)], [6, [row]]]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Dreaming", page.main);
+  expect(page.main.querySelectorAll(".dream-scan")).toHaveLength(1);
+  expect(page.main.querySelector(".dream-scan").textContent)
+    .toMatch(/Old · Complete scan.*0 still open.*Newer run failed · Release checks.*Scan by Build Agent/);
 });

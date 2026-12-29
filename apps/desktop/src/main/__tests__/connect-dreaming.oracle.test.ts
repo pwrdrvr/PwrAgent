@@ -3,6 +3,7 @@ import { factoryFeed } from "../federation/connect-factory";
 import { dreamingBatch } from "../workflows/dreaming-corrections";
 import { dreamingFeed, type PhoneDreaming } from "../federation/connect-dreaming";
 import { type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { dreamingBatch } from "../workflows/dreaming-corrections";
 import { dreamingCards } from "../workflows/dreaming-workflow";
 import { connectOwnerPort } from "../federation/connect-owner";
 import { ThreadTodoStore } from "../storage/thread-todo-store";
@@ -294,12 +295,16 @@ it("exposes only matching open identities from the last exact scope, never the p
   expect(rows[1]!.get(6)).toBe("333 → 300 bytes.");
 });
 
-it("ages saved scans only by the owner clock and matching actor, selection and failed run", async () => {
+it("ages saved scans by the owner clock and events from any visible agent in the exact selection", async () => {
   const { gateway } = await topology(undefined, []);
   const inventory = await gateway.owner.index(new AbortController().signal);
   const actor = { backend: "codex" as const, threadId: thread.id };
   const other = { ...actor, threadId: "second" };
-  const index = { ...inventory, threads: [...inventory.threads, { ...inventory.threads[0]!, id: other.threadId }] };
+  const hidden = { ...actor, threadId: "hidden" };
+  const current = inventory.threads[0]!;
+  const projectKey = "directory:/work/A";
+  const index = { ...inventory, directories: [{ ...inventory.directories![0]!, key: projectKey, path: "/work/A", label: "A" }],
+    threads: [{ ...current, title: "Build Agent" }, { ...current, id: other.threadId, title: "Release checks" }] };
   const at = 1000, day = 86_400_000;
   const missed = { ...actor, status: "enabled" as const, id: "nightly", nextRunAt: at + 1 };
   const newer = { at: at + 1, actor, status: "failed" };
@@ -323,11 +328,47 @@ it("ages saved scans only by the owner clock and matching actor, selection and f
   expect(read(day * 8)).toMatchObject({ coverage: "old", detail: "More than 7 days old" });
   expect(read(day, [], { ...newer, projectKey: "directory:/other" }).coverage).not.toBe("old");
   expect(read(day, [], { ...newer, at }).coverage).not.toBe("old");
-  expect(read(day, [], { ...newer, actor: other }).detail).toBeUndefined();
-  expect(read(day, [], { ...newer, actor: other }).coverage).not.toBe("old");
-  expect(read(day, [], { ...newer, actor: { ...actor, threadId: "hidden" } }).coverage).not.toBe("old");
-  expect(read(day, [{ ...missed, ...other }, { ...missed, projectKey: "directory:/other" },
-    { ...missed, targetProjectKey: "directory:/other" }, { ...missed, status: "paused" }]).coverage).not.toBe("old");
+  for (const status of ["failed", "cancelled"]) {
+    expect(read(day, [], { ...newer, actor: other, status })).toMatchObject({
+      coverage: "old", source: "Build Agent", detail: "Newer run " + status + " · Release checks", until: newer.at,
+    });
+    expect(read(day, [], { ...newer, status }).coverage).toBe("old");
+    expect(read(day, [], { ...newer, actor: hidden, status })).toEqual(read(day));
+  }
+  const scheduled = { ...missed, ...other, lastRunAt: at + 2, lastRunStatus: "failed" as const };
+  expect(read(day, [{ ...missed, ...other }])).toMatchObject({
+    coverage: "old", detail: "Scheduled scan missed · Release checks", until: missed.nextRunAt,
+  });
+  expect(read(day, [scheduled])).toMatchObject({
+    coverage: "old", detail: "Scheduled run failed · Release checks", until: scheduled.lastRunAt,
+  });
+  expect(read(day, [{ ...scheduled, ...hidden }, { ...scheduled, projectKey },
+    { ...scheduled, targetProjectKey: projectKey }, { ...scheduled, status: "paused" }])).toEqual(read(day));
+  const scopes = [{ projectKey }, { targetProjectKey: projectKey }];
+  for (const scope of scopes) {
+    for (const event of [
+      { schedules: [], last: { ...newer, actor: other, ...scope } },
+      { schedules: [{ ...scheduled, ...scope }] },
+      { schedules: [{ ...missed, ...other, ...scope }] },
+    ]) {
+      const rows = dreamingFeed(index, [], {
+        scans: scopes.map(selection => ({ at, actor, open: [], sampled: false, ...selection })),
+        ...event, truncated: false, studies: [], outcomes: [],
+      }, () => false, String, at + day);
+      expect(rows.filter(row => row.kind === "scan")).toHaveLength(2);
+      for (const [i, selection] of scopes.entries()) {
+        expect(rows[i]!.coverage === "old").toBe(scope === selection);
+        if (scope !== selection) expect(rows[i]).toMatchObject({ detail: undefined, until: undefined });
+      }
+    }
+  }
+  const visibleOnly = dreamingFeed(index, [], {
+    scans: [{ at, actor, open: [], sampled: false }], schedules: [{ ...scheduled, ...hidden }],
+    last: { ...newer, actor: hidden }, truncated: false, studies: [], outcomes: [],
+  }, () => false, String, at + day);
+  expect(visibleOnly).toEqual([read(day)]);
+  expect(read(day, [missed, scheduled], newer).detail).toBe("Scheduled run failed · Release checks");
+  expect(read(day, [scheduled, missed], { ...newer, at: at + 3 }).detail).toBe("Newer run failed");
   expect(read(day, [missed])).toMatchObject({ coverage: "old", count: 0, detail: "Scheduled scan missed", until: missed.nextRunAt });
   expect(read(day, [{ ...missed, nextRunAt: at + day, lastRunAt: at + 2, lastRunStatus: "failed" }]).coverage).toBe("old");
   expect(read(day, [{ ...missed, lastRunAt: at + 2, lastRunStatus: "failed" }]).detail).toBe("Scheduled run failed");
@@ -372,4 +413,73 @@ it("counts a repeated correction once without exporting rule text, patches or ac
   expect(rows[1]!.get(2)).toBe("Repeated after adoption");
   expect(rows[1]!.get(6)).toMatch(/^1 corrections? in 7 days$/);
   expect(rows[1]!.get(7)).toBe("review");
+});
+
+it("carries dreamingBatch recurrence rates through Dreaming and Inbox without the adopted rule or citations", async () => {
+  const at = Date.now();
+  const actor = { backend: "codex" as const, threadId: thread.id };
+  const ledger = {
+    correctionSources: () => ({ threads: ["private-1", "private-2"].map(threadId => ({ ...actor, threadId })), reviews: [] }),
+    correctionOutcomes: (keys: string[]) => keys.map(key => ({ key, at: at - 100, todoId: "first", status: "adopted" })),
+  } as unknown as Parameters<typeof dreamingBatch>[1];
+  const host = {
+    getCachedThreadSummary: () => ({ linkedDirectories: [], projectKey: "p" }),
+    readDreamingEntries: async ({ threadId }: { threadId: string }) => [
+      ...threadId === "private-1" ? [{ type: "message", role: "assistant", id: "before", createdAt: at - 101 }] : [],
+      { type: "message", role: "assistant", id: "reply", createdAt: at - 1 },
+      { type: "message", role: "user", id: "redirect", createdAt: at, text: "Prefer pnpm." },
+    ],
+  } as unknown as Parameters<typeof dreamingBatch>[0];
+  const { repeats } = await dreamingBatch(host, ledger, at, new AbortController().signal, []);
+  const { key, title, detail, action } = repeats[0]!;
+  expect(title).toMatch(/^Review repeated correction · .*pnpm/i);
+  expect(action).toBeNull();
+  const sourceProject = { key: "directory:/work/A", path: "/work/A", label: "A" };
+  const card = { ...actor, sourceProject, id: "review", key, title, detail, kind: "reminder",
+    createdAt: at, updatedAt: at, status: "open" } as ThreadTodo;
+  const port = connectOwnerPort({ onEvent: () => () => {} } as unknown as Parameters<typeof connectOwnerPort>[0],
+    {} as Parameters<typeof connectOwnerPort>[1]);
+  const { gateway, owners, reads } = await topology(undefined, undefined, () => ({
+    dreaming: () => ({ truncated: false, studies: [], schedules: [], outcomes: [],
+      scans: [{ actor, at, projectKey: sourceProject.key, sampled: false, open: [{ key, actor, todoId: card.id }] }] }),
+    inbox: { ...port.inbox!, todos: () => [card], todo: async todo => todo,
+      requests: () => ({ serverRequests: [], questions: [] }), dependencies: () => [] },
+  }));
+  const owner = owners[0]!;
+  gateway.grants.set(owner.id, 7);
+  owner.grants.set(gateway.id, 7);
+  await link(gateway, owner, 19);
+  const inventory = await owner.owner.index(new AbortController().signal);
+  owner.owner.index = async () => ({ ...inventory, directories: [{ ...inventory.directories![0]!, ...sourceProject }],
+    threads: [{ ...inventory.threads[0]!, title: "Build Agent" }] });
+  owner.owner.todos!.list = () => [card];
+  const { viewer } = await connectPhone(gateway, reads, 15n);
+  const rows = (await viewer.read("collection.read", dreaming, owner.id)).get(6) as Map<number, unknown>[];
+  expect(rows[0]!.get(13)).toBe(1);
+  expect(rows[1]!.get(2)).toBe("Repeated after adoption");
+  expect(rows[1]!.get(6)).toBe("Before 0 corrections / 1 thread read\nAfter 2 corrections / 2 threads read");
+  const item = fields(encodeInboxCall({ tag: "item", key: operatorTodoItemKey(card.id) }));
+  const review = decodeInboxReply("item", await viewer.read("connect.inbox", item, owner.id));
+  expect(review.item.title).toBe(rows[1]!.get(2));
+  expect(review.todo!.todo.detail).toContain(rows[1]!.get(6));
+  expect(review.todo!.todo.action).toBeUndefined();
+  const legacy = (await viewer.read("collection.read", request, owner.id)).get(6);
+  expect(JSON.stringify([rows, review, legacy, (await threadTodos(viewer, undefined, owner.id)).get(6)],
+    (_, value) => value instanceof Map ? Object.fromEntries(value) : typeof value === "bigint" ? Number(value) : value))
+    .not.toMatch(/pnpm|private-|Adopted /i);
+});
+
+it("withholds malformed comparisons and keeps unavailable baselines distinct from zeros", async () => {
+  const { gateway } = await topology(undefined, []);
+  const index = await gateway.owner.index(new AbortController().signal);
+  const card = { backend: "codex", threadId: thread.id, status: "open", key: "correction-" + "f".repeat(64),
+    title: "Review repeated correction · private" } as ThreadTodo;
+  const summary = "2 corrections in 7 days · 1 project · Shared · repeats by project A 2 · Before baseline unavailable"
+    + " · After thread reads unavailable · 2 declined findings after adoption · Partial sample";
+  const project = (detail: string) => dreamingFeed(index, [{ ...card, detail }],
+    { schedules: [], studies: [], outcomes: [], truncated: false }, () => false, String, 1)[0]!;
+  expect(project(summary + "\nThreads private")).toMatchObject({ title: "Repeated after adoption",
+    detail: "Before baseline unavailable\nAfter thread reads unavailable\n2 declined findings after adoption\nPartial sample" });
+  expect(project(summary + " private").detail).toBe("Comparison unavailable");
+  expect(project("private\n" + summary).detail).toBe("Comparison unavailable");
 });
