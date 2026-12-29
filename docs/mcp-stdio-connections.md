@@ -101,6 +101,12 @@ on each upstream request. The agent-facing bridge keeps its SDK handshake.
 The bridge keeps object outputs intact and wraps other JSON results in
 `structuredContent.value` for the object-only SDK. For example, an array
 tool exposes its array schema under `outputSchema.properties.value`.
+For modern servers PwrAgent checks successful structured results against
+the original schema before wrapping them. It defaults to JSON Schema
+2020-12 and also supports draft-07 and 2019-09. Error results retain
+their own diagnostics. An empty `nextCursor` continues a list just like
+any other string, including when listing skills. The index keeps the
+resource URIs returned by `skills/list`, including server-specific schemes.
 The gateway reuses a modern tool catalog only while every page is fresh,
 up to the local cache limit. A missing or zero `ttlMs` makes a page
 immediately stale.

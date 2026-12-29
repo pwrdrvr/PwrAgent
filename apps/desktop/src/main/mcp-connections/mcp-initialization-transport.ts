@@ -10,7 +10,7 @@ export class McpInitializationTransport implements Transport {
   initialization?: InitializeResult;
   private initializeId?: RequestId;
 
-  constructor(private readonly inner: Transport, private readonly metadata?: InitializeResult["_meta"]) {}
+  constructor(readonly inner: Transport, private readonly metadata?: InitializeResult["_meta"]) {}
 
   get sessionId(): string | undefined { return this.inner.sessionId; }
   setProtocolVersion(version: string): void { this.inner.setProtocolVersion?.(version); }

@@ -73,6 +73,12 @@ export class McpDiscovery {
     this.timer.unref();
   }
 
+  /** Native bridge pages are separate RPCs with a common parent. Owner
+   * listings use one discovery throughout. Older bridges omit the parent. */
+  get catalogReadId(): string | undefined {
+    return this.context?.operation === "tools/list" ? this.context.parentDiscoveryId : this.id;
+  }
+
   remaining(): number {
     if (Date.now() >= this.deadlineAt) {
       this.controller.abort(new DOMException("MCP discovery deadline expired.", "TimeoutError"));

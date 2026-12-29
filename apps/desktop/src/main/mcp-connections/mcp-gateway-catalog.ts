@@ -110,7 +110,7 @@ export async function validateGatewayArguments(tool: Tool, args: Record<string, 
   }
 }
 
-type CompiledSchema = (value: unknown) => string | undefined;
+export type CompiledSchema = (value: unknown) => string | undefined;
 
 // Compiling costs milliseconds of owner main-thread time, and scripts and
 // agents call the same few tools repeatedly. The key is the whole schema text,
@@ -138,11 +138,8 @@ function compileJsonSchema(
   return (value) => validate(value) ? undefined : validator.errorsText(validate.errors);
 }
 
-/**
- * Validate a value against a server-supplied JSON Schema, or throw.
- * Shared by tool arguments and upstream form answers.
- */
-export async function validateJsonSchemaValue(schema: Record<string, unknown>, value: unknown): Promise<void> {
+/** Callers with a bounded catalog can retain even a large validator for that entry's lifetime. */
+export async function prepareJsonSchemaValidator(schema: Record<string, unknown>): Promise<CompiledSchema> {
   const text = JSON.stringify(schema);
   let check = compiledSchemas.get(text);
   if (!check) {
@@ -158,6 +155,12 @@ export async function validateJsonSchemaValue(schema: Record<string, unknown>, v
       compiledSchemas.delete(compiledSchemas.keys().next().value!);
     }
   }
+  return check;
+}
+
+/** Validate tool arguments and upstream form answers against a server-supplied schema. */
+export async function validateJsonSchemaValue(schema: Record<string, unknown>, value: unknown): Promise<void> {
+  const check = await prepareJsonSchemaValidator(schema);
   const problem = check(value);
   if (problem !== undefined) throw new Error(problem);
 }

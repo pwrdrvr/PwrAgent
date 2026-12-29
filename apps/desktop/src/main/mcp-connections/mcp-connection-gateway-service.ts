@@ -33,7 +33,7 @@ import { isMcpError, isStreamableHttpError, loadedMcpTypes, mcpClient, mcpClient
 import { McpInitializationTransport } from "./mcp-initialization-transport";
 import { McpDiscovery, discoveryFailure, isMcpDiscoveryError, mcpDiscoveryContext, mcpDiscoveryPhaseContext, mcpRequestSignalContext, waitForMcp } from "./mcp-discovery";
 import { listedMcpSkills, offersMcpSkills, skillsAwareInstructions } from "./mcp-skills-relay";
-import { McpModernStdioTransport } from "./mcp-modern-stdio";
+import { listUpstreamTools, McpModernStdioTransport } from "./mcp-modern-stdio";
 import { MAX_MCP_CONTEXT_RESULT_BYTES, mcpContextMethods, parseMcpContextRequest, type McpContextRequest } from "./mcp-gateway-context";
 import { unrelayedMcpCapabilities } from "./mcp-bridge-capabilities";
 import { createBoatHttpFetch } from "./boat-api";
@@ -1614,13 +1614,13 @@ export class McpConnectionGatewayService {
       let cursor: string | undefined;
       for (let page = 0; page < MCP_SKILLS_INDEX_MAX_PAGES; page += 1) {
         const result = await client.request(
-          { method: "skills/list", params: cursor ? { cursor } : {} } as never,
+          { method: "skills/list", params: cursor !== undefined ? { cursor } : {} } as never,
           ResultSchema,
           { signal: discovery.signal, timeout: discovery.remaining() },
         ) as { skills?: unknown; nextCursor?: unknown };
         if (Array.isArray(result.skills)) count += result.skills.length;
-        cursor = typeof result.nextCursor === "string" && result.nextCursor !== "" ? result.nextCursor : undefined;
-        if (!cursor) break;
+        cursor = typeof result.nextCursor === "string" ? result.nextCursor : undefined;
+        if (cursor === undefined) break;
       }
       return count;
     } catch {
@@ -3246,14 +3246,14 @@ export class McpConnectionGatewayService {
       let cursor: string | undefined;
       const listsTools = serverListsTools(session.client.getServerCapabilities?.());
       for (let page = 0; listsTools && page < MAX_TOOL_LIST_PAGES; page += 1) {
-        const result = await discovery.phase("tools/list", async () => await session!.client.listTools(
-          cursor ? { cursor } : undefined,
+        const result = await discovery.phase("tools/list", async () => await listUpstreamTools(
+          session!.client, cursor !== undefined ? { cursor } : undefined,
           { timeout: discovery.remaining(), signal: discovery.signal },
         ), page + 1);
         tools.push(...result.tools.map((tool) => tool.name));
         definitions.push(...result.tools);
         cursor = result.nextCursor;
-        if (!cursor) break;
+        if (cursor === undefined) break;
         if (cursors.has(cursor) || page === MAX_TOOL_LIST_PAGES - 1) {
           throw new Error("The MCP catalog could not be completely paged.");
         }
@@ -6469,8 +6469,8 @@ export class McpConnectionGatewayService {
         let bytes = 0;
         for (let page = 0; page < MAX_TOOL_LIST_PAGES; page += 1) {
           setPage(page + 1);
-          const result = await readDiscovery.phase("tools/list", async () => await client.listTools(
-            cursor ? { cursor } : undefined, { signal: readDiscovery.signal, timeout: readDiscovery.remaining() },
+          const result = await readDiscovery.phase("tools/list", async () => await listUpstreamTools(
+            client, cursor !== undefined ? { cursor } : undefined, { signal: readDiscovery.signal, timeout: readDiscovery.remaining() },
           ), page + 1);
           // A page can expire before we have finished reading the catalog.
           if (typeof result.ttlMs === "number") {
@@ -6494,7 +6494,7 @@ export class McpConnectionGatewayService {
             });
           }
           cursor = result.nextCursor;
-          if (!cursor) break;
+          if (cursor === undefined) break;
           if (cursors.has(cursor) || page === MAX_TOOL_LIST_PAGES - 1) {
             throw new Error("The MCP catalog could not be completely paged.");
           }
@@ -6706,13 +6706,13 @@ export class McpConnectionGatewayService {
       const { ResultSchema } = await mcpTypes.load();
       for (let page = 0; page < MCP_SKILLS_INDEX_MAX_PAGES; page += 1) {
         const result = await client.request(
-          { method: "skills/list", params: nextCursor ? { cursor: nextCursor } : {} } as never,
+          { method: "skills/list", params: nextCursor !== undefined ? { cursor: nextCursor } : {} } as never,
           ResultSchema,
           { signal: deadline, timeout: Math.max(1, budget) },
         ) as { skills?: unknown; nextCursor?: unknown };
         if (Array.isArray(result.skills)) skills.push(...result.skills);
-        nextCursor = typeof result.nextCursor === "string" && result.nextCursor !== "" ? result.nextCursor : undefined;
-        if (!nextCursor) break;
+        nextCursor = typeof result.nextCursor === "string" ? result.nextCursor : undefined;
+        if (nextCursor === undefined) break;
       }
     } catch (error) {
       if (signal?.aborted) throw error;
@@ -6725,7 +6725,7 @@ export class McpConnectionGatewayService {
       // What was read is still worth indexing; the rest is unknown.
       return skills.length > 0 ? { skills, nextCursor: nextCursor ?? "unread" } : undefined;
     }
-    return { skills, ...(nextCursor ? { nextCursor } : {}) };
+    return { skills, ...(nextCursor !== undefined ? { nextCursor } : {}) };
   }
 
   private async recoverThreadSignIn(
@@ -6976,9 +6976,9 @@ export class McpConnectionGatewayService {
           }
           case "tools/list": {
             const generation = this.toolInventoryGenerations.get(grant.connectionId);
-            const result = await discovery.phase("tools/list", async () => await client.listTools(values, { signal: discovery.signal, timeout: discovery.remaining() }), 1);
-            if (!result.nextCursor && generation === this.toolInventoryGenerations.get(grant.connectionId)) {
-              this.recordDiscoverySuccess(grant.connectionId, values.cursor ? undefined : result.tools.map((tool) => tool.name));
+            const result = await discovery.phase("tools/list", async () => await listUpstreamTools(client, values, { signal: discovery.signal, timeout: discovery.remaining() }), 1);
+            if (result.nextCursor === undefined && generation === this.toolInventoryGenerations.get(grant.connectionId)) {
+              this.recordDiscoverySuccess(grant.connectionId, values.cursor !== undefined ? undefined : result.tools.map((tool) => tool.name));
             }
             return result;
           }
@@ -7138,19 +7138,21 @@ export class McpConnectionGatewayService {
     return {
       listToolNames: async () => {
         const names: string[] = [];
+        const discoveryId = randomUUID();
         let cursor: string | undefined;
         for (let page = 0; page < 5; page += 1) {
           const result = await rpc.request(
             "tools/list",
-            cursor ? { cursor } : {},
+            cursor !== undefined ? { cursor } : {},
             params.signal,
             Date.now() + MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS,
+            discoveryId,
           ) as { tools?: Array<{ name?: unknown }>; nextCursor?: unknown };
           for (const tool of result.tools ?? []) {
             if (typeof tool.name === "string") names.push(tool.name);
           }
           cursor = typeof result.nextCursor === "string" ? result.nextCursor : undefined;
-          if (!cursor) break;
+          if (cursor === undefined) break;
         }
         return names;
       },
@@ -7286,10 +7288,10 @@ async function countSettingsTestTools(
   // A server that serves only skills or resources is not asked for tools.
   const listsTools = serverListsTools(client.getServerCapabilities?.());
   for (let page = 0; listsTools && page < MAX_TOOL_LIST_PAGES; page += 1) {
-    const result = await client.listTools(cursor ? { cursor } : undefined, options());
+    const result = await listUpstreamTools(client, cursor !== undefined ? { cursor } : undefined, options());
     toolCount += result.tools.length;
     cursor = result.nextCursor;
-    if (!cursor || cursors.has(cursor)) break;
+    if (cursor === undefined || cursors.has(cursor)) break;
     cursors.add(cursor);
   }
   return toolCount;
