@@ -152,6 +152,13 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     expect(status.startedFixes).toMatchObject([{ actor: { threadId: actor.threadId }, todoId: card!.id, projectKey,
       startedThread: { backend: "codex", threadId: "repair" } }]);
     const fix = status.startedFixes![0]!;
+    // A stale result and matching key alone must not advertise an original
+    // agent or a Mark live target if the card no longer matches its receipt.
+    records.replaceContent({ ...card!, title: "Different repair", now: Date.now() });
+    const changed = await preview();
+    expect(changed.startedFixes).toEqual([]);
+    expect(changed.preview?.proposals?.[0]?.actor).toBeUndefined();
+    records.replaceContent({ ...card!, now: Date.now() });
     const track = (id = fix.actor.threadId) => service.dreaming({
       action: "track", actor: { ...fix.actor, threadId: id }, todoId: fix.todoId,
     }, key => records.get(key));
@@ -294,7 +301,7 @@ it("rolls back an incomplete offer and fences a lost acknowledgement across inde
     key: "dream-build-" + "b".repeat(64), title: "Bound output", project: project.key,
     action: { type: "start_thread" as const, prompt: "Bound output", workMode: "worktree" as const, executionMode: "default" as const },
   };
-  const evidence = { projectKey: project.key, source: "tool", slug: "rg" };
+  const evidence = { projectKey: null, source: "tool", slug: "rg" };
   const lost = Promise.withResolvers<void>();
   let dispatches = 0;
   const owner = (db: StateDb) => new ThreadTodoService({
@@ -324,6 +331,15 @@ it("rolls back an incomplete offer and fences a lost acknowledgement across inde
     expect(await pending).toMatchObject({ status: "open", error: "Unknown launch outcome" });
     await expect(owner(second).runAction(todo.id)).rejects.toThrow(/already launched/);
     expect(dispatches).toBe(1);
+    // The original dispatch is eventually acknowledged. Its explicit
+    // destination does not turn a profile signal into a project signal.
+    const records = new ThreadTodoStore(second);
+    records.setStatus({ id: todo.id, status: "done", now: Date.now(),
+      result: { startedThread: { ...actor, threadId: "child" } } });
+    const ledger = new WorkflowGraphStore(second, path.join(tempDir, "graphs"), builtinWorkflows).savings();
+    const started = ledger.dreamingStatus().startedFixes!;
+    expect(started).toMatchObject([{ todoId: todo.id, actor, targetProjectKey: project.key }]);
+    expect(started[0]).not.toHaveProperty("projectKey");
   } finally {
     lost.resolve();
     second.close();

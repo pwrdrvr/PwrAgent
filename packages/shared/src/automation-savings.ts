@@ -94,7 +94,7 @@ export type DreamingResult = {
     todoId: string;
     actor: DreamingActor;
     title: string;
-    startedThread: DreamingActor & { instanceId?: string };
+    startedThread?: DreamingActor & { instanceId?: string };
   })[];
   last?: DreamingScope & { status: string; exit?: string; at: number; actor: DreamingActor };
   nextAllowedAt?: number;

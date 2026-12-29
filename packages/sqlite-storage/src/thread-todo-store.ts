@@ -1,3 +1,4 @@
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -109,8 +110,36 @@ export class ThreadTodoStore implements ThreadTodoStorage {
     if (!isDreamingBuilderKey(todo.key)) return;
     const stored = this.stateDb.getMeta(todo.key);
     if (!stored) return;
-    const receipt = JSON.parse(stored) as BuilderReceipt;
-    return receipt.digest === builderDigest(todo) ? receipt : undefined;
+    return verifiedReceipt(todo, stored);
+  }
+
+  // Read the card and its receipt in one snapshot. Project only the verified
+  // public fields in the caller, without a lookup per proposal or start.
+  verifiedBuilders(keys?: string[]) {
+    if (keys && !keys.length) return [];
+    const rows = (keys
+      ? this.stateDb.raw.prepare(`SELECT t.todo_id, t.backend, t.thread_id, t.todo_key, t.kind, t.status, t.title, t.detail,
+          t.action_json, t.cwd, t.result_json, NULL AS error, t.created_at, t.updated_at, t.resolved_at,
+          t.source_project_json, t.target_project_json, t.items_json, t.dependency_id, m.value AS receipt
+          FROM thread_todos t JOIN meta m ON m.key = t.todo_key
+          WHERE t.todo_key GLOB 'dream-build-*' AND t.todo_key IN (SELECT value FROM json_each(?))
+          ORDER BY t.updated_at ASC`).all(JSON.stringify(keys))
+      : this.stateDb.raw.prepare(`SELECT t.todo_id, t.backend, t.thread_id, t.todo_key, t.kind, t.status, t.title, t.detail,
+          t.action_json, t.cwd, t.result_json, NULL AS error, t.created_at, t.updated_at, t.resolved_at,
+          t.source_project_json, t.target_project_json, t.items_json, t.dependency_id, m.value AS receipt
+          FROM thread_todos t JOIN meta m ON m.key = t.todo_key
+          WHERE t.todo_key GLOB 'dream-build-*' AND t.status = 'done'
+          AND json_valid(t.result_json) AND json_valid(m.value)
+          AND json_type(t.result_json, '$.startedThread') = 'object'
+          AND json_extract(t.result_json, '$.startedThread.setupFailure') IS NULL
+          AND json_extract(m.value, '$.claimed') = 1 AND json_extract(m.value, '$.tracked') IS NULL
+          ORDER BY t.updated_at DESC LIMIT 32`).all()) as (ThreadTodoRow & { receipt: string })[];
+    return rows.flatMap(row => {
+      const todo = rowToThreadTodo(row);
+      const receipt = verifiedReceipt(todo, row.receipt);
+      if (!receipt) return [];
+      return [{ todo, receipt }];
+    });
   }
 
   claimDreamingBuilder(todo: ThreadTodo) {
@@ -463,6 +492,15 @@ export class ThreadTodoStore implements ThreadTodoStorage {
     }
     return todo;
   }
+}
+
+function verifiedReceipt(todo: ThreadTodo, stored: string) {
+  const receipt = parseJson<BuilderReceipt>(stored);
+  if (!isDreamingBuilderKey(todo.key) || receipt?.digest !== builderDigest(todo)) return;
+  const child = todo.startedThread;
+  if (child && (!receipt.claimed || !isAppServerBackendKind(child.backend)
+    || typeof child.threadId !== "string" || !child.threadId.trim())) return;
+  return receipt;
 }
 
 function rowToThreadTodo(row: ThreadTodoRow): ThreadTodo {

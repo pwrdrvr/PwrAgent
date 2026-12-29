@@ -317,14 +317,10 @@ export class AutomationSavingsStore implements SavingsReader {
   // The To-do is the lifecycle record. Resolve it in place, including after
   // restart or a change of owner Agent, without a second ledger write.
   builderOutcomes(keys: string[]) {
-    if (!keys.length) return [];
-    return this.state.raw.prepare(`SELECT todo_key AS key, todo_id AS todoId, status, backend, thread_id AS threadId,
-      json_type(result_json, '$.startedThread') = 'object' AS launched FROM thread_todos
-      WHERE todo_key GLOB 'dream-build-*' AND todo_key IN (SELECT value FROM json_each(?))
-      ORDER BY updated_at ASC`).all(JSON.stringify(keys)) as {
-      key: string; todoId: string; status: "open" | "done" | "dismissed"; launched: number | null;
-      backend: DreamingActor["backend"]; threadId: string;
-    }[];
+    return new ThreadTodoStore(this.state).verifiedBuilders(keys).map(({ todo }) => ({
+      key: todo.key!, todoId: todo.id, status: todo.status, backend: todo.backend, threadId: todo.threadId,
+      launched: !!todo.startedThread,
+    }));
   }
 
   guidanceOutcomes(keys: string[]): ReadonlySet<string> {
@@ -426,25 +422,19 @@ export class AutomationSavingsStore implements SavingsReader {
 
   dreamingStatus(): Pick<DreamingResult, "last" | "nextAllowedAt" | "startedFixes"> {
     const latest = this.latest();
-    const pending = this.state.raw.prepare(`SELECT t.todo_id AS todoId, t.backend, t.thread_id AS threadId,
-      t.title, json_extract(m.value, '$.projectKey') AS projectKey,
-      json_extract(COALESCE(t.target_project_json, t.source_project_json), '$.key') AS destination,
-      json_extract(t.result_json, '$.startedThread.backend') AS childBackend,
-      json_extract(t.result_json, '$.startedThread.threadId') AS childId
-      FROM thread_todos t JOIN meta m ON m.key = t.todo_key
-      WHERE t.todo_key GLOB 'dream-build-*' AND t.status = 'done'
-      AND json_type(t.result_json, '$.startedThread') = 'object'
-      AND json_extract(t.result_json, '$.startedThread.setupFailure') IS NULL
-      AND json_extract(m.value, '$.claimed') = 1 AND json_extract(m.value, '$.tracked') IS NULL
-      ORDER BY t.updated_at DESC LIMIT 32`).all() as (DreamingActor & {
-        todoId: string; title: string; projectKey: string | null; destination: string;
-        childBackend: DreamingActor["backend"]; childId: string;
-      })[];
+    const pending = new ThreadTodoStore(this.state).verifiedBuilders();
     return { last: latest?.last, nextAllowedAt: latest?.nextAllowedAt,
-      startedFixes: pending.map(({ backend, threadId, projectKey, destination, childBackend, childId, ...task }) => ({
-        ...task, actor: { backend, threadId }, ...(projectKey ? { projectKey } : { targetProjectKey: destination }),
-        startedThread: { backend: childBackend, threadId: childId },
-      })) };
+      startedFixes: pending.flatMap(({ todo, receipt }) => {
+        const child = todo.startedThread;
+        const destination = todo.targetProject ?? todo.sourceProject;
+        if (!child || !destination || child.setupFailure || !receipt.claimed || receipt.tracked) return [];
+        return [{
+          todoId: todo.id, title: todo.title, actor: { backend: todo.backend, threadId: todo.threadId },
+          ...(receipt.projectKey ? { projectKey: receipt.projectKey } : { targetProjectKey: destination.key }),
+          startedThread: { backend: child.backend, threadId: child.threadId,
+            ...(child.instanceId ? { instanceId: child.instanceId } : {}) },
+        }];
+      }) };
   }
 
   read(from: number, to: number, limit: number): SavingsEvent[] {
