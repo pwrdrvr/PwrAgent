@@ -34,8 +34,11 @@ function running(attempt: LaunchAttempt): Result {
     attempt: {
       turnId: attempt.turnId, role: attempt.role, model: attempt.model,
       reasoningEffort: attempt.reasoningEffort, reservedUsd: attempt.maxUsd,
+      ...(attempt.unlimitedCoding ? { unlimitedCoding: true } : {}),
     },
-    detail: `${attempt.role} · ${model} · ${attempt.reviewId ?? attempt.turnId} · reserved up to $${attempt.maxUsd}`,
+    detail: attempt.unlimitedCoding
+      ? `${attempt.role} · ${model} · ${attempt.reviewId ?? attempt.turnId} · subscription unlimited (no dollar cap)`
+      : `${attempt.role} · ${model} · ${attempt.reviewId ?? attempt.turnId} · reserved up to $${attempt.maxUsd}`,
   };
 }
 
@@ -71,8 +74,9 @@ async function dispatch(
   if (role !== "review" && provider !== input.backend) {
     return blocked(`Select a ${role} model on the implementing thread's ${input.backend} provider.`);
   }
-  const maxUsd = ports.maxTurnUsd(input, role, model);
-  if (maxUsd === undefined || !Number.isFinite(maxUsd) || maxUsd < 0 || !input.planDigest) {
+  const unlimitedCoding = input.codingBudget?.effectiveUnlimited === true;
+  const maxUsd = unlimitedCoding ? 0 : ports.maxTurnUsd(input, role, model);
+  if (!input.planDigest || (!unlimitedCoding && (maxUsd === undefined || !Number.isFinite(maxUsd) || maxUsd < 0))) {
     return blocked(`Confirm the guaranteed maximum cost for ${model} in Factory project settings.`);
   }
   const prompt = role === "review" ? undefined : investigationPrompt(
@@ -91,7 +95,8 @@ async function dispatch(
   try {
     settle = await ports.reserveSpend({
       projectKey: input.ownerProjectKey, threadRef: input.item.threadRef,
-      claimId: journal.charge(input, round), planDigest: input.planDigest, maxUsd, kind: role,
+      claimId: journal.charge(input, round), planDigest: input.planDigest, maxUsd: maxUsd!, kind: role,
+      ...(unlimitedCoding ? { unlimitedCoding: true } : {}),
     });
   } catch (error) {
     if (!(error instanceof FactoryDailyLimitReached)) throw error;
@@ -104,7 +109,10 @@ async function dispatch(
     };
   }
   const reasoningEffort = target?.reasoningEffort ?? factoryReasoningEffort(model);
-  const base = { id, claimId: input.claimId, headOid: input.headOid, round, role, model, reasoningEffort, maxUsd };
+  const base = {
+    id, claimId: input.claimId, headOid: input.headOid, round, role, model, reasoningEffort, maxUsd: maxUsd!,
+    ...(unlimitedCoding ? { unlimitedCoding: true } : {}),
+  };
   let submitting = false;
   try {
     await input.authorize();

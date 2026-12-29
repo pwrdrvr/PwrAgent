@@ -14,6 +14,7 @@ export interface FactoryLaunchSpend {
     claimId: string;
     maxUsd: number;
     planDigest: string;
+    unlimitedCoding?: boolean;
   }): Promise<(actualUsd: number) => Promise<void>>;
   maxTurnUsd(input: FactoryLaunchInput, role: LaunchRole, model: string): number | undefined;
 }
@@ -31,6 +32,7 @@ export interface LaunchAttempt {
   reviewBackend?: FactoryLaunchInput["backend"];
   reviewId?: string;
   maxUsd: number;
+  unlimitedCoding?: boolean;
 }
 
 export interface LaunchReviewPorts extends FactoryLaunchSpend {

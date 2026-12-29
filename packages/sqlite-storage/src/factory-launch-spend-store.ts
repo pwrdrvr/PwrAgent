@@ -53,8 +53,14 @@ export class SqliteFactoryLaunchSpendStore {
     limitNote?: string;
     /** The setting that supplied `limit`, for the refusal's explanation. */
     limitSource?: FactoryDailyLimitSource;
+    /**
+     * True only for operator-approved subscription unlimited coding turns (never decision calls).
+     * Skips the daily dollar comparison while still enforcing claim idempotency, prior overruns,
+     * and non-dollar daily thread/turn ceilings.
+     */
+    skipDollarLimit?: boolean;
   }) {
-    const { project, day, claim, plan, thread, kind, reserved, limit, at, readUsed, limitNote, limitSource } = input;
+    const { project, day, claim, plan, thread, kind, reserved, limit, at, readUsed, limitNote, limitSource, skipDollarLimit } = input;
     // A refusal for dollars carries the amounts it compared, so its explanation needs no second read.
     const refused = (message: string, dollars?: "spent" | "turn", used = 0) =>
       new FactoryDailyLimitReached(message, (day + 1) * 86_400_000, dollars, dollars && limitNote, dollars && {
@@ -67,10 +73,20 @@ export class SqliteFactoryLaunchSpendStore {
       const excess = this.state.raw.prepare("SELECT 1 FROM factory_launch_spend INDEXED BY factory_launch_overrun WHERE project = ? AND plan = ? AND actual > reserved LIMIT 1")
         .get(project, plan);
       if (excess) throw new Error("This provider plan exceeded its bound. Review its cost guarantee before using a new plan.");
-      const total = this.used(project, day) + reserved;
-      const used = Math.max(total - reserved, readUsed?.() ?? 0);
-      if (reserved > limit) throw refused("One turn can cost more than the daily limit", "turn", used);
-      if (used + reserved > limit) throw refused("Factory daily budget exceeded", "spent", used);
+      let total: number | undefined;
+      if (skipDollarLimit) {
+        if (kind === "decision" || reserved !== 0) {
+          throw new Error("Only zero-reservation coding turns may bypass the Factory daily dollar limit");
+        }
+        if (!(limit > 0)) {
+          throw refused("Factory daily budget exceeded", "spent", 0);
+        }
+      } else {
+        total = this.used(project, day) + reserved;
+        const used = Math.max(total - reserved, readUsed?.() ?? 0);
+        if (reserved > limit) throw refused("One turn can cost more than the daily limit", "turn", used);
+        if (used + reserved > limit) throw refused("Factory daily budget exceeded", "spent", used);
+      }
       const prior = this.state.raw.prepare("SELECT turns, decisions FROM factory_launch_threads WHERE project = ? AND day = ? AND thread = ?")
         .get(project, day, thread) as { turns: number; decisions: number } | undefined;
       if (!prior) {
@@ -85,10 +101,15 @@ export class SqliteFactoryLaunchSpendStore {
       this.state.raw.prepare(`INSERT INTO factory_launch_threads(project, day, thread, turns, decisions) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(project, day, thread) DO UPDATE SET turns = excluded.turns, decisions = excluded.decisions`)
         .run(project, day, thread, turns, decisions);
-      this.state.raw.prepare(`INSERT INTO factory_launch_spend(project, claim, plan, thread, kind, day, reserved, reserved_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(project, claim, plan, thread, kind, day, reserved, at ?? null);
-      this.state.raw.prepare(`INSERT INTO factory_launch_days(project, day, micros) VALUES (?, ?, ?)
-        ON CONFLICT(project, day) DO UPDATE SET micros = excluded.micros`).run(project, day, total);
+      if (skipDollarLimit) {
+        this.state.raw.prepare(`INSERT INTO factory_launch_spend(project, claim, plan, thread, kind, day, reserved, actual, reserved_at)
+          VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)`).run(project, claim, plan, thread, kind, day, at ?? null);
+      } else {
+        this.state.raw.prepare(`INSERT INTO factory_launch_spend(project, claim, plan, thread, kind, day, reserved, reserved_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(project, claim, plan, thread, kind, day, reserved, at ?? null);
+        this.state.raw.prepare(`INSERT INTO factory_launch_days(project, day, micros) VALUES (?, ?, ?)
+          ON CONFLICT(project, day) DO UPDATE SET micros = excluded.micros`).run(project, day, total!);
+      }
     });
   }
 

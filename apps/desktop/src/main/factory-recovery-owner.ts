@@ -18,6 +18,7 @@ export function recoveryWorktree(registry: Pick<DesktopBackendRegistry,
     idle: event => !registry.hasActiveTurn(event.threadId, event.backend),
     selectRepair: (event, automation) => selectFactoryCoding({
       ...event, role: "repair", stepKind: "recovery", automation, planDigest: automation.planDigest,
+      unlimitedCoding: automation.unlimitedCoding,
     }, registry, () => registry.turnRouting?.storage?.list() ?? []),
     validateModel: async (model: string, backend: AppServerBackendKind) => {
       const choices = (await registry.listBackends()).backends.filter(b =>

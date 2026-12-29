@@ -1,5 +1,6 @@
 import type { ModelUsage, SDKControlGetUsageResponse, SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
 import type { BackendRateLimitSummary } from "@pwragent/shared/contracts/backend";
+import type { FactoryClaudeExtraUsage } from "@pwragent/shared/factory-budget";
 
 export type ClaudeUsageTotals = Record<string, ModelUsage>;
 
@@ -109,6 +110,24 @@ export function claudeRateLimits(usage: SDKControlGetUsageResponse): BackendRate
     }));
   }
   return windows;
+}
+
+/**
+ * Paid extra-usage (overage) state from Claude's usage probe. Kept separate
+ * from `claudeRateLimits` so the Pricing rail shows only plan limit windows
+ * while Factory subscription classification still fails closed on paid overages.
+ */
+export function claudeExtraUsage(usage: SDKControlGetUsageResponse): FactoryClaudeExtraUsage | undefined {
+  if (!usage.rate_limits_available || !usage.rate_limits) return undefined;
+  const raw = usage.rate_limits.extra_usage;
+  if (!raw || typeof raw !== "object") return undefined;
+  return {
+    enabled: raw.is_enabled === true,
+    ...(typeof raw.used_credits === "number" && Number.isFinite(raw.used_credits)
+      ? { usedCredits: raw.used_credits } : raw.used_credits === null ? { usedCredits: null } : {}),
+    ...(typeof raw.utilization === "number" && Number.isFinite(raw.utilization)
+      ? { usedPercent: raw.utilization } : raw.utilization === null ? { usedPercent: null } : {}),
+  };
 }
 
 /** Stream utilization is a fraction; the control response above uses percent. */

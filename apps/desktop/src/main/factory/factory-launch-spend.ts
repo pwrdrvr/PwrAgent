@@ -10,6 +10,8 @@ type Admission = {
   planDigest: string;
   kind: "investigation" | "review" | "repair" | "fallback" | "decision";
   maxUsd: number;
+  /** True only for verified subscription coding turns when unlimited coding mode is approved. */
+  unlimitedCoding?: boolean;
 };
 
 /** Finer amounts round against the caller: charges up, limits down. */
@@ -27,12 +29,16 @@ export function factoryLaunchSpend(
     spendUsd: number; planDigest: string; limitNote?: string;
     /** The setting that supplied `spendUsd`. */
     limitSource?: FactoryDailyLimitSource;
+    /** True only when the owner's live setup authorizes subscription unlimited coding turns. */
+    unlimitedCoding?: boolean;
   } | undefined>,
   clock = Date.now,
   /** The lowest limit in this machine's settings right now. It can drop while the setup is being read. */
   currentLimitUsd?: (project: string) => number | undefined,
   /** Everything Factory has used today, from the reading that every view shows. */
   usedTodayUsd?: (project: string, now: number) => number,
+  /** Explicit higher-level limit (machine or fleet) right now; prevents bypassing newly added caps. */
+  currentExplicitLimitUsd?: (project: string) => number | undefined,
 ) {
   return {
     remaining(project: string, dailyUsd: number) {
@@ -40,19 +46,38 @@ export function factoryLaunchSpend(
       const used = Math.max(store.used(project, utcDay(now)), usedTodayUsd ? amount(usedTodayUsd(project, now)) : 0);
       return Math.max(0, amount(dailyUsd, Math.floor) - used) / 1_000_000;
     },
-    async reserveSpend({ projectKey, threadRef, claimId, planDigest, maxUsd, kind }: Admission) {
-      const reserved = amount(maxUsd);
+    async reserveSpend({ projectKey, threadRef, claimId, planDigest, maxUsd, kind, unlimitedCoding }: Admission) {
+      if (unlimitedCoding && kind === "decision") {
+        throw new Error("Decision calls cannot disable the Factory daily dollar limit");
+      }
+      const reserved = unlimitedCoding ? 0 : amount(maxUsd);
       const current = await read(projectKey, threadRef, { kind, planDigest });
+      const liveUsd = currentLimitUsd?.(projectKey) ?? Infinity;
+      const effectiveLimitUsd = current ? Math.min(current.spendUsd, liveUsd) : 0;
       if (!projectKey || !threadRef || !claimId || !current || !planDigest || planDigest !== current.planDigest
-        || !(current.spendUsd > 0)) throw new Error("Factory spending is paused or the provider plan changed");
+        || !(effectiveLimitUsd > 0)) throw new Error("Factory spending is paused or the provider plan changed");
       const key = createHash("sha256").update(claimId).digest("hex");
       const now = clock();
-      const liveUsd = currentLimitUsd?.(projectKey) ?? Infinity;
+      if (unlimitedCoding) {
+        if (!current.unlimitedCoding) {
+          throw new Error("Subscription unlimited coding is not authorized for this turn");
+        }
+        if (currentExplicitLimitUsd?.(projectKey) !== undefined) {
+          throw new Error("An explicit machine or fleet daily limit is active; subscription unlimited coding cannot bypass it");
+        }
+        store.reserve({
+          project: projectKey, day: utcDay(now), at: now, claim: key, plan: planDigest, thread: threadRef, kind,
+          reserved: 0, limit: amount(effectiveLimitUsd, Math.floor), skipDollarLimit: true,
+        });
+        return async (actualUsd: number) => {
+          if (actualUsd !== 0) throw new Error("Factory charge exceeded its guaranteed maximum");
+        };
+      }
       store.reserve({ project: projectKey, day: utcDay(now), at: now, claim: key, plan: planDigest, thread: threadRef, kind, reserved,
         limitNote: current.limitNote, ...(usedTodayUsd ? { readUsed: () => amount(usedTodayUsd(projectKey, now)) } : {}),
         // A limit lowered since the setup was read has no source in that read.
         ...(current.limitSource && liveUsd >= current.spendUsd ? { limitSource: current.limitSource } : {}),
-        limit: amount(Math.min(current.spendUsd, liveUsd), Math.floor) });
+        limit: amount(effectiveLimitUsd, Math.floor) });
       // Keep the full reservation on interrupted or unpriced operations.
       // Only a confirmed final charge can release the unused balance.
       return async (actualUsd: number) => {

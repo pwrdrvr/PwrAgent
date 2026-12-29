@@ -5163,7 +5163,14 @@ class DesktopAppServerService {
       config: store.read("factory"), localOnly: !origin, repositoryKey,
       jevModel: bindings?.jev?.model,
       decisionRevision: (model) => model && decision(model)?.model === model ? decision(model)?.accountRevision : undefined,
-      ...factorySetupModelCatalog((summaries?.backends ?? []).filter((entry) => entry.available), [bindings?.jev, bindings?.openai]),
+      ...factorySetupModelCatalog(
+        (summaries?.backends ?? [])
+          .filter((entry) => entry.available)
+          .map((entry) => entry.kind === "claude"
+            ? { ...entry, claudeExtraUsage: getDesktopBackendRegistry().factoryClaudeExtraUsage?.() }
+            : entry),
+        [bindings?.jev, bindings?.openai],
+      ),
       ...(summaries ? {
         // Dispatch also reads unavailable providers. One of them can make a model ID ambiguous.
         dispatchHolds: (setup: FactoryProjectSetupSnapshot) =>

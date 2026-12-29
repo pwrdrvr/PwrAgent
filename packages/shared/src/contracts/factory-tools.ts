@@ -137,7 +137,7 @@ export type ConfigureFactoryProjectWorkflowArgs =
     & import("../factory-workflow").FactoryModelSelection)
   | { projectKey: string; action: "assign_workflow"; workflowId: string; steps?: FactoryWorkflowStep[];
       openPrAuthority?: import("../factory-workflow").FactoryOpenPrAuthority;
-      expectedRevision?: string; preview?: boolean; automation?: Omit<import("../factory-workflow").FactoryProjectAutomation, "jevMaxUsd" | "turnMaxUsd"> }
+      expectedRevision?: string; preview?: boolean; automation?: Omit<import("../factory-workflow").FactoryProjectAutomation, "jevMaxUsd" | "turnMaxUsd" | "codingBudgetMode"> }
   | { projectKey: string; action: "enroll_dry_run"; linearTeamKey?: string; linearProjectId?: string }
   | { projectKey: string; action: "set_linear_scope"; linearTeamKey?: string | null; linearProjectId?: string | null }
   | {

@@ -2,8 +2,10 @@ import {
   BUILTIN_FACTORY_WORKFLOWS,
   BUILTIN_PR_LATE_WORKFLOW_ID,
   normalizeFactoryPrLateSteps,
+  resolveFactoryCodingBudgetMode,
   resolveFactoryProjectAutomation,
   withFactoryOpenPrAuthority,
+  type FactoryCodingBudgetMode,
   type FactoryLocalItem,
   type FactoryProjectAutomation,
   type FactoryProjectModelRole,
@@ -26,6 +28,7 @@ export interface LaunchDraft {
   daily: string;
   turn: string;
   jev: string;
+  codingBudgetMode: FactoryCodingBudgetMode;
   attest: boolean;
 }
 
@@ -33,14 +36,16 @@ export function launchDraft(saved: FactoryProjectSetupSnapshot): LaunchDraft {
   const active = saved.assignment.workflowId === preset.id;
   // Never carry a different workflow's authority into PR Late.
   const automation = active ? saved.automation : resolveFactoryProjectAutomation();
+  const codingBudgetMode = active ? resolveFactoryCodingBudgetMode(saved.assignment.automation ?? automation) : "capped";
   return {
     tracked: saved.tracked,
     steps: normalizeFactoryPrLateSteps(active ? saved.profileWorkflow.steps : preset.steps),
     ready: active && saved.openPrAuthority === "auto_ready",
     automation,
     daily: String((active ? saved.assignment.automation?.spendUsd : undefined) ?? automation.spendUsd),
-    turn: automation.turnMaxUsd?.toString() ?? "",
+    turn: codingBudgetMode === "unlimited" ? "" : (automation.turnMaxUsd?.toString() ?? ""),
     jev: automation.jevMaxUsd?.toString() ?? "",
+    codingBudgetMode,
     attest: false,
   };
 }
@@ -51,8 +56,11 @@ export function changeLaunchModel(draft: LaunchDraft, role: FactoryProjectModelR
   const modelOptions = { ...draft.automation.modelOptions };
   if (draft.automation.models[role] !== value) delete modelOptions[role];
   return {
-    ...draft, turn: "", jev: "", attest: false,
-    automation: { ...draft.automation, models, modelOptions, turnMaxUsd: undefined, jevMaxUsd: undefined },
+    ...draft, turn: "", jev: "", codingBudgetMode: "capped", attest: false,
+    automation: {
+      ...draft.automation, models, modelOptions,
+      turnMaxUsd: undefined, jevMaxUsd: undefined, codingBudgetMode: undefined,
+    },
   };
 }
 
@@ -76,10 +84,12 @@ export function launchRequest(
     }
     return step.kind === "open_pr" ? withFactoryOpenPrAuthority(step, openPrAuthority) : step;
   });
+  const unlimited = draft.codingBudgetMode === "unlimited";
   const automation = {
     ...draft.automation, spendUsd: amount(draft.daily),
-    turnMaxUsd: draft.turn === "" ? undefined : amount(draft.turn),
+    turnMaxUsd: unlimited || draft.turn === "" ? undefined : amount(draft.turn),
     jevMaxUsd: draft.jev === "" ? undefined : amount(draft.jev),
+    codingBudgetMode: unlimited ? "unlimited" as const : undefined,
   };
   return {
     projectKey: saved.projectKey, expectedRevision: saved.revision,

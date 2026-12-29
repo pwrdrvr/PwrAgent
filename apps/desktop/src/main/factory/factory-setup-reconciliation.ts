@@ -3,6 +3,7 @@ import { factoryPolicyDailyLimits } from "@pwragent/owner-core/factory-day-cost"
 import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
 import { parseFactoryPolicy, type ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
+import { explicitHigherLevelDailyLimit, factoryDailyLimitSources, resolveFactoryCodingBudgetMode } from "@pwragent/shared/factory-budget";
 import { OPENAI_FACTORY_DECISION_MAX_USD, selectFactoryDecisionRoute } from "@pwragent/shared/factory-landing-risk";
 import {
   resolveFactoryProjectAutomation, BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_LAUNCH_REQUEST_CEILINGS, FACTORY_PR_LATE_SKILLS, factoryOpenPrAuthority,
@@ -73,6 +74,8 @@ function settings(snapshot: Snapshot) {
     costsConfirmed: !!assignment.attestedPlanDigest,
     turnMaxUsd: assignment.automation?.turnMaxUsd ?? null,
     jevMaxUsd: assignment.automation?.jevMaxUsd ?? null,
+    codingBudgetMode: resolveFactoryCodingBudgetMode(automation),
+    codingDollarLimitDisabled: snapshot.codingBudget?.effectiveUnlimited === true,
     autopilotMode: localPolicy?.autopilotMode ?? null,
     automationMode: automation.mode,
     dailySpendUsd: assignment.automation?.spendUsd ?? 0,
@@ -89,7 +92,7 @@ function isLive({ automationMode, autopilotMode }: ReturnType<typeof settings>) 
 const OFFERED_DAILY_USD = 5;
 
 function describeSpending(
-  snapshot: Snapshot, { policy }: Project, env: FactorySetupEnvironment, policyReadable: boolean, ownershipHold: string | undefined,
+  snapshot: Snapshot, selected: Snapshot, { policy }: Project, env: FactorySetupEnvironment, policyReadable: boolean, ownershipHold: string | undefined,
 ) {
   const { assignment, automation, localPolicy, decisionCalls } = snapshot;
   const currentDailyUsd = assignment.automation?.spendUsd ?? 0;
@@ -107,6 +110,7 @@ function describeSpending(
     projectKey: snapshot.projectKey, repositoryKey: env.repositoryKey,
   }, snapshot.owner.instanceId);
   const limits: FactorySetupSpending["limits"] = factoryPolicyDailyLimits(policy, localPolicy?.dailySpendUsd, fleet);
+  const explicitLimit = explicitHigherLevelDailyLimit(limits);
   for (const grant of ["daily_spend", "decision_calls"] as const) {
     if (ownershipHold) hold(grant, ownershipHold);
     if (!policyReadable) hold(grant, "Refresh the default branch policy.");
@@ -122,6 +126,16 @@ function describeSpending(
   // These refuse approved calls. Before approval, the operator can fix them in the same proposal.
   if (enabled && !snapshot.tracked) hold("decision_calls", "This project isn’t tracked.");
   if (enabled && !(automation.spendUsd > 0)) hold("decision_calls", "The daily limit is $0.");
+  const subPlan = selected.plan.subscriptionCoding;
+  const unlimitedHoldReason = ownershipHold
+    ?? (!policyReadable ? "Refresh the default branch policy." : undefined)
+    ?? (explicitLimit
+      ? `${factoryDailyLimitSources[explicitLimit.source]} sets an explicit daily limit (${formatSpendUsd(explicitLimit.usd)}). Remove it to disable the coding dollar limit.`
+      : undefined)
+    ?? (automation.paused ? "Automation is paused. Resume separately in Factory." : undefined)
+    ?? (subPlan && !subPlan.eligible ? subPlan.reason : undefined)
+    ?? (!subPlan ? "Select verified subscription coding models before disabling the coding dollar limit." : undefined);
+  const unlimitedEligible = !unlimitedHoldReason && subPlan?.eligible === true;
   const spending: FactorySetupSpending = {
     period: "utc_day", scope: "project", currentDailyUsd, limits, holds,
     offeredDailyUsd: currentDailyUsd > 0 ? currentDailyUsd : OFFERED_DAILY_USD,
@@ -132,8 +146,13 @@ function describeSpending(
       ...decisionCalls && saved && requiresRoute ? { replaces: { model: saved, maxUsd: decisionCalls.maxUsd } } : {},
     } } : {},
     codingTurns: {
-      confirmed: automation.turnMaxUsd !== undefined,
+      confirmed: automation.turnMaxUsd !== undefined || snapshot.codingBudget?.effectiveUnlimited === true,
       ...automation.turnMaxUsd !== undefined ? { maxUsd: automation.turnMaxUsd } : {},
+      budgetMode: resolveFactoryCodingBudgetMode(automation),
+      unlimitedEligible,
+      ...(unlimitedHoldReason ? { unlimitedHoldReason } : {}),
+      ...(subPlan?.coveredPlans?.length ? { subscriptionPlans: subPlan.coveredPlans } : {}),
+      ...(subPlan?.disclosures?.length ? { disclosures: subPlan.disclosures } : {}),
     },
     requestCeilings: FACTORY_LAUNCH_REQUEST_CEILINGS,
   };
@@ -166,7 +185,8 @@ function describe(
     assignment: { ...assignment, automation: selection }, tracked: snapshot.tracked,
   }) : snapshot;
   const modelChange = selected.plan.digest !== snapshot.plan.digest;
-  const grouped = preferences && (preferences.semiAuto || preferences.turnMaxUsd !== undefined || preferences.autoMergeLow);
+  const grouped = preferences && (preferences.semiAuto || preferences.turnMaxUsd !== undefined
+    || preferences.codingBudgetMode !== undefined || preferences.autoMergeLow);
   if (preferences && selection.models.decision && selection.models.decision !== env.jevModel) {
     throw new Error("Grouped PR Late setup requires the named Jev route. Use set_models for other decisions.");
   }
@@ -232,7 +252,7 @@ function describe(
     hold("open_ready_pr", "The default branch requires operator approval for publication.", "policy");
   }
   const policyReadable = !!source.commitOid && !/^0+$/.test(source.commitOid) && (!source.found || source.rawMarkdown !== undefined);
-  const { spending, optIns: spendingOptIns, ...calls } = describeSpending(snapshot, project, env, policyReadable, ownershipHold);
+  const { spending, optIns: spendingOptIns, ...calls } = describeSpending(snapshot, selected, project, env, policyReadable, ownershipHold);
   if (preferences?.dailyUsd !== undefined) {
     spending.offeredDailyUsd = preferences.dailyUsd;
     const daily = spendingOptIns.find((entry) => entry.grant === "daily_spend");
@@ -240,9 +260,15 @@ function describe(
   }
   const canConfirm = grouped && !!spending.decision && spending.decision.provider === "jev"
     && !spending.holds.length && !env.localOnly && env.modelPlan(selection.models, selection.modelOptions).holds.length === 0;
-  const requiresConfirmation = modelChange || automation.turnMaxUsd === undefined || automation.jevMaxUsd === undefined;
-  if (canConfirm && (requiresConfirmation || preferences.turnMaxUsd !== undefined)) {
-    spendingOptIns.push({ grant: "coding_turns", setting: "turnMaxUsd", before: current.turnMaxUsd, after: preferences.turnMaxUsd ?? null });
+  const modeChanging = preferences?.codingBudgetMode !== undefined && preferences.codingBudgetMode !== current.codingBudgetMode;
+  const currentCodingConfirmed = current.codingBudgetMode === "unlimited"
+    ? snapshot.codingBudget?.effectiveUnlimited === true && automation.jevMaxUsd !== undefined
+    : automation.turnMaxUsd !== undefined && automation.jevMaxUsd !== undefined;
+  const requiresConfirmation = modelChange || !currentCodingConfirmed || modeChanging;
+  if (canConfirm && (requiresConfirmation || preferences.turnMaxUsd !== undefined || preferences.codingBudgetMode !== undefined)) {
+    spendingOptIns.push(preferences.codingBudgetMode === "unlimited"
+      ? { grant: "coding_turns", setting: "codingBudgetMode", before: current.codingBudgetMode, after: "unlimited" }
+      : { grant: "coding_turns", setting: "turnMaxUsd", before: current.turnMaxUsd, after: preferences.turnMaxUsd ?? null });
   }
   if (!policyReadable) {
     for (const grant of ["semi_auto", "repair_push", "open_ready_pr"] as const) hold(grant, "Refresh the default branch policy.", "evidence");
@@ -257,8 +283,10 @@ function describe(
   }
   if (automation.paused) hold("semi_auto", "Automation is paused. Resume separately in Factory.", "authority", "factory");
   if (!canConfirm) for (const reason of selected.plan.holds) hold("semi_auto", reason, "configuration", "project_setup");
-  if (!canConfirm && (!automation.spendUsd || automation.turnMaxUsd === undefined || automation.turnMaxUsd > automation.spendUsd)) {
-    hold("semi_auto", "Authorize a daily budget and confirm a per-turn maximum within it.", "authority", "project_setup");
+  const codingBudgetReady = snapshot.codingBudget?.effectiveUnlimited === true
+    || (automation.turnMaxUsd !== undefined && automation.turnMaxUsd <= automation.spendUsd);
+  if (!canConfirm && (!automation.spendUsd || !codingBudgetReady)) {
+    hold("semi_auto", snapshot.codingBudget?.holdReason ?? "Authorize a daily budget and confirm a per-turn maximum within it.", "authority", "project_setup");
   }
   const route = selectFactoryDecisionRoute({ ...automation, jevModel: jev, openaiReady: false });
   if (!canConfirm && "hold" in route) hold("semi_auto", route.hold, "configuration", "project_setup");
@@ -325,8 +353,14 @@ function describe(
     usedTodayUsd: env.costToday?.usedUsd ?? null, spentTodayUsd: env.costToday?.spentUsd ?? null, heldTodayUsd: env.costToday?.heldUsd ?? null,
     remainingTodayUsd: env.costToday ? Math.max(0, Math.round((automation.spendUsd - env.costToday.usedUsd) * 1_000_000) / 1_000_000) : null,
     dailyLimitSources: snapshot.dailyLimits?.map(({ source, usd }) => source + " " + formatSpendUsd(usd)).join(", ") ?? null,
-    unlimitedSpending: false, effectiveTurnMaxUsd: automation.turnMaxUsd ?? null,
+    unlimitedSpending: false,
+    codingBudgetMode: resolveFactoryCodingBudgetMode(automation),
+    codingDollarLimitDisabled: snapshot.codingBudget?.effectiveUnlimited === true,
+    codingBudgetHoldReason: snapshot.codingBudget?.holdReason ?? null,
+    effectiveTurnMaxUsd: snapshot.codingBudget?.effectiveUnlimited ? null : (automation.turnMaxUsd ?? null),
     effectiveJevMaxUsd: automation.jevMaxUsd ?? null, effectiveDecisionProvider: "hold" in route ? null : route.provider,
+    subscriptionCodingPlans: snapshot.plan.subscriptionCoding?.coveredPlans ?? [],
+    nonDollarSafeguards: `${FACTORY_LAUNCH_REQUEST_CEILINGS.threadsPerProjectDay} threads/day, ${FACTORY_LAUNCH_REQUEST_CEILINGS.turnsPerThreadDay} coding turns/thread/day, ${FACTORY_LAUNCH_REQUEST_CEILINGS.decisionsPerThreadDay} decisions/thread/day`,
     paused: automation.paused, excludedThreads: automation.excludedThreadRefs.length,
     projectRecoveryEnabled: env.recoveryEnabled === true, githubEnabled: env.githubEnabled === true,
     eligibleThreads: snapshot.eligibleThreadRefs.length, ownerVerified: env.ownership.complete,
@@ -449,11 +483,30 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
           expected.set(setting, { grant: "decision_calls", setting, before: null, after });
         }
       }
-      const turn = coding ? spending?.turnMaxUsd : undefined;
+      const unlimitedCoding = coding && spending?.codingBudgetMode === "unlimited";
+      const turn = coding ? (unlimitedCoding ? undefined : spending?.turnMaxUsd) : undefined;
       const jevCost = coding ? maxUsd ?? before.snapshot.decisionCalls?.maxUsd : undefined;
       if (coding) {
-        for (const [setting, after] of [["turnMaxUsd", turn], ["jevMaxUsd", jevCost], ["costsConfirmed", true]] as const) {
-          expected.set(setting, { grant: "coding_turns", setting, before: null, after });
+        if (unlimitedCoding) {
+          for (const [setting, after] of [
+            ["codingBudgetMode", "unlimited"],
+            ["codingDollarLimitDisabled", true],
+            ["turnMaxUsd", null],
+            ["jevMaxUsd", jevCost],
+            ["costsConfirmed", true],
+          ] as const) {
+            expected.set(setting, { grant: "coding_turns", setting, before: null, after });
+          }
+        } else {
+          for (const [setting, after] of [
+            ["codingBudgetMode", "capped"],
+            ["codingDollarLimitDisabled", false],
+            ["turnMaxUsd", turn],
+            ["jevMaxUsd", jevCost],
+            ["costsConfirmed", true],
+          ] as const) {
+            expected.set(setting, { grant: "coding_turns", setting, before: null, after });
+          }
         }
       }
       const write: FactoryReconciliationWrite = {
@@ -466,7 +519,11 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
           ...coding ? { attestedPlanDigest: before.selected.plan.digest } : {},
           ...route || coding || grants.includes("model_plan") || daily !== undefined ? { automation: {
             ...automation,
-            ...coding ? { turnMaxUsd: turn, jevMaxUsd: jevCost } : {},
+            ...coding ? {
+              turnMaxUsd: turn,
+              jevMaxUsd: jevCost,
+              codingBudgetMode: unlimitedCoding ? "unlimited" as const : undefined,
+            } : {},
             ...daily !== undefined ? { spendUsd: daily } : {},
             ...route ? { models: { ...automation.models, decision: before.jev } } : {},
           } } : {},
