@@ -65,7 +65,7 @@ import type { ThreadMcpConnections } from "./thread-mcp-connections";
 import type { ManagedReviewService } from "./managed-review-service";
 import { managedReviewEscalationDecline } from "./managed-review-approvals";
 import { resolveLocalReviewWorktreeRoot } from "./review-workspace-guard";
-import type { AgentToolMcpCatalogId } from "../agent-tools/agent-tool-mcp-server";
+import type { AgentToolMcpAuthorization, AgentToolMcpCatalogId } from "../agent-tools/agent-tool-mcp-server";
 import { buildManagedReviewLedgerToolRouter } from "../agent-tools/pwragent-managed-review-ledger-tools";
 import { isOnlyTaskMonitorWake, type SubAgentMonitorService } from "./subagent-monitor-service";
 import type { ThreadUsageLedger } from "./thread-usage-ledger";
@@ -28603,17 +28603,20 @@ export class DesktopBackendRegistry {
     return { visible, executionMode };
   }
 
-  private async authorizeAgentToolMcpCall(params: {
-    backend: AppServerBackendKind;
-    catalogId?: AgentToolMcpCatalogId;
-    threadId: string;
-    tool: string;
-    turnId: string;
-    arguments?: unknown;
-  }): Promise<string | null> {
+  private async authorizeAgentToolMcpCall(params: AgentToolMcpAuthorization): Promise<string | null> {
     if (this.isFactoryBuilderCall(params.backend, params)) return "Factory builders cannot call owner tools";
     const allowed = this.assignedAgents?.store.tools(params, { liveAssignment: true });
-    if (allowed && !allowed.includes(params.tool)) return "Tool outside assigned role";
+    if (allowed) {
+      // Assigned roles grant catalog tools. ACP discovers and calls those tools
+      // through wrappers. Recheck the actual tool again at catalog admission.
+      const envelope = params.discovery;
+      if (envelope && "restrictSearch" in envelope) {
+        if (!allowed.length) return "Tool outside assigned role";
+        envelope.restrictSearch(allowed);
+      } else if (!allowed.includes(envelope?.targetName ?? params.tool)) {
+        return "Tool outside assigned role";
+      }
+    }
     const refusal = localAgentToolRefusal(params.tool);
     if (refusal) return refusal;
     if (params.tool === GET_CURRENT_TURN_INPUT_SOURCE) return null;

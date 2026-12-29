@@ -107,6 +107,39 @@ it("lets a live coordinator discover and inspect work over HTTP without widening
       action: "save", defaults: { coordinate: true, dreaming: false } };
     expect(await call("manage_factory_portfolio", group)).toMatchObject({ isError: true });
     expect(await call("read_factory_portfolio", { action: "list" })).toMatchObject({ structuredContent: { canManage: false } });
+    const groupTools = ["configure_factory_project_workflow", "read_factory_portfolio", "manage_factory_portfolio"];
+    const profile = roles.upsert({
+      slug: "conductor", name: "Conductor", description: "", mode: "isolated", scope: "profile",
+      defaultBackend: acp.backend, defaultModel: "fixture", defaultReasoningEffort: "high", toolAllowlist: groupTools,
+    });
+    roles.restrict(acp, groupTools);
+    roles.start({ child: acp, parent: actor, roleId: profile.id,
+      agentMode: profile.mode, title: profile.name, status: "running", startedAt: 1 });
+    const invoke = (toolName: string, args: object) =>
+      gateway.callTool({ name: "call_pwragent_tool", arguments: { toolName, arguments: args } });
+    const search = async (query: string) => {
+      const result = await gateway.callTool({ name: "tool_search", arguments: { query } });
+      expect(result.isError).toBeFalsy();
+      return (result.structuredContent as { tools: { name: string }[] }).tools.map(t => t.name);
+    };
+    expect(await search("read_factory_portfolio")).toContain("read_factory_portfolio");
+    expect(await search("knowledge_recall")).not.toContain("knowledge_recall");
+    expect(await invoke("knowledge_recall", { query: "signing" })).toMatchObject({ isError: true });
+    expect(await invoke("call_pwragent_tool", { toolName: "knowledge_recall", arguments: {} })).toMatchObject({ isError: true });
+    expect(await invoke("manage_factory_portfolio", group)).toMatchObject({
+      structuredContent: { group: { name: group.name, revision: 1 }, canManage: true },
+    });
+    const status = { action: "status", name: group.name };
+    expect(await invoke("read_factory_portfolio", status)).toMatchObject({
+      structuredContent: { group: { members: group.members }, canManage: true },
+    });
+    roles.changeRole({ ...profile, toolAllowlist: groupTools.slice(1) }, profile);
+    expect(await search("configure_factory_project_workflow")).not.toContain("configure_factory_project_workflow");
+    expect(await invoke("configure_factory_project_workflow", {})).toMatchObject({ isError: true });
+    expect(await invoke("manage_factory_portfolio", { ...group, expectedRevision: 1 })).toMatchObject({ isError: true });
+    expect(await invoke("read_factory_portfolio", status)).toMatchObject({
+      structuredContent: { group: { revision: 1 }, canManage: false },
+    });
     const text = "Set up a staged runtime before signing.";
     expect(await call("knowledge_note", { action: "save", scope: "project", text })).toMatchObject({
       structuredContent: { status: "saved" },
