@@ -1,10 +1,11 @@
 import { dreamingProjectKeys } from "@pwragent/owner-core/factory-portfolio";
-import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
+import { createEmptyDeliveryLoopAttempts, defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryPortfolioStatus } from "@pwragent/shared/factory-portfolio";
 import { BUILTIN_PR_LATE_WORKFLOW_ID, resolveFactoryProjectAutomation } from "@pwragent/shared/factory-workflow";
 import { SqliteFactoryWorkItemDagStore } from "@pwragent/sqlite-storage/factory-work-item-dag-store";
 import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { factoryWorkerGrants } from "../factory/factory-worker-grants";
 import { setupOwner } from "./helpers/factory-setup";
 import { handleFactoryPortfolio, portfolioAuthorized, portfolioReadiness, type PortfolioPorts } from "../factory/factory-portfolio";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
@@ -66,6 +67,8 @@ it("queues each wave once through native tools, SQLite and the owner delivery lo
     }, db);
     const ports: PortfolioPorts = {
       readiness: async () => ({ revision: "fixture" }),
+      readCost: () => { throw new Error("No metered check in this fixture"); },
+      refinery: async () => ({ authorized: true, detail: "local", epoch: 1 }),
       store, owner: () => "owner", authorized: async () => authorized, now: () => 42,
       config: () => ({
         tracking: { [remote]: true },
@@ -120,7 +123,36 @@ it("queues each wave once through native tools, SQLite and the owner delivery lo
     assignments[a]!.automation.paused = true;
     expect(await first.call(manager, start)).toMatchObject({ ok: false });
     assignments[a]!.automation.paused = false;
+    // The tracker snapshot predates launch. Full sync must retire only the
+    // stale issue it observed, even when the launch commits before it resumes.
+    const stale = {
+      id: "old", key: "GH-1", title: "Old issue", source: "github" as const,
+      labels: [], blockedBy: [], attempts: createEmptyDeliveryLoopAttempts(),
+      state: "done" as const, updatedAt: 1, preflightStatus: "none" as const,
+    };
+    first.store.loop.saveIssuesBatch(a, [stale]);
+    const entered = Promise.withResolvers<void>();
+    const synced = Promise.withResolvers<void>();
+    const sweep = createFactoryDeliveryLoopRuntime({
+      store: first.store.loop, leaseHeld: () => true,
+      ports: { dispatchTask: async () => { throw new Error("Unexpected dispatch during sync"); } },
+      syncProjectIssues: async () => {
+        entered.resolve();
+        await synced.promise;
+        return { issues: [], githubFullSync: true };
+      },
+    });
+    const pending = sweep.evaluateTick({ projectKey: a });
+    await entered.promise;
     const launch = await measureSqliteWrites(() => first.use(manager, start));
+    first.store.loop.saveIssuesBatch(a, [{ ...stale, id: "new", key: "GH-2" }]);
+    synced.resolve();
+    try {
+      await pending;
+    } finally {
+      sweep.stop();
+    }
+    expect(new Set(first.store.loop.listIssues(a).map(issue => issue.id))).toEqual(new Set(["new", plan.rows[1]!.issueId]));
     expectSqliteWriteBudget({ scenario: "factory-portfolio-start", note: "Record one effort, brief and DAG node atomically", writes: launch.writes });
     expect(launch.result.effort?.queuedNow).toEqual([a]);
     db.close();
@@ -142,7 +174,7 @@ it("queues each wave once through native tools, SQLite and the owner delivery lo
     try {
       await runtime.runScheduledSweep();
       expect(dispatched).toEqual([a]);
-      const issue = store.listIssues(a)[0]!;
+      const issue = store.readIssue(a, plan.rows[1]!.issueId)!;
       expect(issue.description).toBe(steps[1]?.description);
       expect(issue.liveTask?.taskId).toBe("fixture-task");
       const status = () => second.use(reader, { action: "status", ...scope });
@@ -200,7 +232,9 @@ it("only accepts both explicit grants on a live profile assignment with a curren
         child: worker, parent: context, roleId: role.id, agentMode: role.mode, title: role.name,
         status: "running", startedAt: 1,
       });
-      expect(await portfolioAuthorized(registry, worker)).toBe(scope === "profile");
+      const effective = await factoryWorkerGrants(registry, worker);
+      expect(effective.includes(manager)).toBe(scope === "profile");
+      expect(await portfolioAuthorized(registry, worker)).toBe(effective.includes(manager));
       expect(await portfolioAuthorized(registry, { ...worker, turnId: "old" })).toBe(false);
       expect(await portfolioAuthorized({ ...registry, resolveAgentCallerExecutionMode: async () => "default" }, worker)).toBe(false);
       store.changeRole({ ...role, toolAllowlist: [tools[1]!] }, role);
@@ -211,7 +245,7 @@ it("only accepts both explicit grants on a live profile assignment with a curren
   }
 });
 
-it("reads the repository intake rule and checks only that project's remaining coding allowance", async () => {
+it("uses the effective workflow and repository intake before applying PR Late coding limits", async () => {
   const key = "directory:/fixture";
   const parsed = parseFactoryPolicy([
     "---", "autopilot: {mode: enforce, daily_spend_usd: 50}", "intake: {trackers: [github]}", "---",
@@ -222,9 +256,9 @@ it("reads the repository intake rule and checks only that project's remaining co
       automation: { ...resolveFactoryProjectAutomation(), mode: "live", spendUsd: 5, turnMaxUsd: 2 },
     },
   } })).environment(key);
-  const check = (usedUsd: number) => portfolioReadiness(key, env, parsed, {
-    day: "2026-12-29", usedUsd, spentUsd: usedUsd, heldUsd: 0,
-  });
-  expect(check(3)).toMatchObject({ hold: undefined, localIntake: false });
-  expect(check(4).hold).toMatch(/budget/);
+  const metered = portfolioReadiness(key, env, parsed);
+  expect(metered).toMatchObject({ hold: undefined, localIntake: false, budget: { turnMaxUsd: 2 } });
+  const noRemote = portfolioReadiness(key, { ...env, localOnly: true }, parsed);
+  expect(noRemote.hold).toMatch(/PR Late/);
+  expect(noRemote.budget).toBeUndefined();
 });

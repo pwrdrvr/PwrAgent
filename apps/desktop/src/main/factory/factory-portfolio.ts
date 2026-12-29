@@ -2,7 +2,9 @@ import { factoryWorkerGrants } from "./factory-worker-grants";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { factoryDayBudget } from "@pwragent/owner-core/factory-day-cost";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
-import type { FactoryDayCost } from "@pwragent/shared/factory-budget";
+import { BUILTIN_PR_LATE_WORKFLOW_ID } from "@pwragent/shared/factory-workflow";
+import type { FactoryRefineryAuthorityDecision } from "@pwragent/shared/factory-refinery";
+import type { FactoryDailyLimit, FactoryDayCost } from "@pwragent/shared/factory-budget";
 import { projectSetupSnapshot, type FactorySetupEnvironment } from "./factory-project-setup";
 import {
   isPortfolioMutation, PortfolioError, runFactoryPortfolio,
@@ -29,26 +31,29 @@ interface Readiness {
   hold?: string;
   partial?: boolean;
   localIntake?: boolean;
+  budget?: { limits: FactoryDailyLimit[]; turnMaxUsd: number };
 }
 
 export function portfolioReadiness(
-  key: string, env: FactorySetupEnvironment, parsed: ParsedFactoryPolicy, cost: FactoryDayCost,
+  key: string, env: FactorySetupEnvironment, parsed: ParsedFactoryPolicy,
 ): Readiness {
   const setup = projectSetupSnapshot(key, env, parsed);
-  const { automation, codingBudget, plan, ownership } = setup;
-  const budget = factoryDayBudget(cost, setup.dailyLimits ?? []);
+  const { automation, codingBudget, plan, ownership, workflow } = setup;
   const hold = !ownership.complete ? "Confirm project ownership before release."
+    : workflow.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID || workflow.prMode !== "late"
+      ? "Effective workflow must be PR Late. Check the delivery remote and project setup."
     : setup.effectiveMode !== "semi_auto" && setup.effectiveMode !== "enforce" ? "Repository policy requires observation."
     : plan.holds[0] ?? codingBudget?.holdReason
       ?? (!(automation.spendUsd > 0) ? "Project spending is disabled."
-        : codingBudget?.effectiveUnlimited ? undefined
-        : automation.turnMaxUsd === undefined ? "Confirm this project’s per-turn maximum in Factory setup."
-        : budget.remainingUsd < automation.turnMaxUsd ? "Insufficient project budget for a coding turn."
-        : undefined);
+        : !codingBudget?.effectiveUnlimited && automation.turnMaxUsd === undefined
+          ? "Confirm this project’s per-turn maximum in Factory setup." : undefined);
+  const limits = setup.dailyLimits ?? [];
   return {
-    revision: setupDigest([setup.revision, setup.plan.digest, budget.day, budget.limitUsd]),
+    revision: setupDigest([setup.revision, plan.digest, limits, codingBudget?.effectiveUnlimited]),
     hold, partial: !ownership.complete,
     localIntake: parsed.policy.intake.trackers?.includes("local"),
+    ...(!hold && !codingBudget?.effectiveUnlimited && automation.turnMaxUsd !== undefined
+      ? { budget: { limits, turnMaxUsd: automation.turnMaxUsd } } : {}),
   };
 }
 
@@ -62,9 +67,7 @@ export async function portfolioAuthorized(registry: Authority, caller: Caller) {
   const active = registry.getActiveTurnForThread(caller)?.turnId;
   if (!active || (caller.turnId && caller.turnId !== active)) return false;
   const grants = await factoryWorkerGrants(registry, caller, active);
-  const tools = registry.assignedAgents?.store.tools(caller, { liveAssignment: true, profileOnly: true });
-  return grants.includes("configure_factory_project_workflow")
-    && tools?.includes("manage_factory_portfolio") === true
+  return grants.includes("manage_factory_portfolio")
     && registry.getActiveTurnForThread(caller)?.turnId === active;
 }
 
@@ -72,6 +75,8 @@ export interface PortfolioPorts {
   store: FactoryPortfolioStore & { loop: Pick<ReturnType<typeof portfolioStorage>["loop"], "readConfig"> };
   listProjects(): Promise<FactoryProjectOption[]>;
   readiness(key: string): Promise<Readiness>;
+  refinery(key: string): Promise<Pick<FactoryRefineryAuthorityDecision, "authorized" | "detail" | "epoch">>;
+  readCost(key: string): FactoryDayCost;
   authorized(caller: Caller): Promise<boolean>;
   owner(): string | undefined;
   config(): FactorySetupConfig;
@@ -95,14 +100,26 @@ function registration(ports: PortfolioPorts, project: FactoryProjectOption, chec
       const loop = ports.store.loop.readConfig(key);
       const trackers = loop?.enabledTrackers ?? config.projectPolicies?.[key]?.enabledTrackers;
       const check = checks.get(key);
-      const hold = !owner ? "Factory owner unavailable"
+      let hold = !owner ? "Factory owner unavailable"
         : !tracked ? "Project is not tracked in Factory"
         : !loop?.enrolled || loop.mode !== "live" ? "Delivery loop is not live"
         : !(trackers?.includes("local") ?? check?.localIntake ?? true) ? "Local intake disabled"
         : config.workflowLibrary?.assignments[key]?.automation?.paused ? "Project automation paused"
         : !hasFactoryLaunchGrant(key, config) ? "Enable live PR Late and Semi-auto in this project’s setup."
         : check?.hold;
-      const revision = setupDigest([owner, project.repositoryKey, loop, check?.revision,
+      // policy() runs inside the same transaction as plan validation and enqueue.
+      // Earlier batches and the live role check can outlast the remaining allowance.
+      let budgetDay: string | undefined;
+      if (!hold && check?.budget) {
+        try {
+          const budget = factoryDayBudget(ports.readCost(key), check.budget.limits);
+          budgetDay = budget.day;
+          if (budget.remainingUsd < check.budget.turnMaxUsd) hold = "Insufficient project budget for a coding turn.";
+        } catch {
+          return { registered, revision: "", hold: "Project spending data unavailable.", partial: true };
+        }
+      }
+      const revision = setupDigest([owner, project.repositoryKey, loop, check?.revision, budgetDay,
         factorySettingsRevision(config, key, owner ? { instanceId: owner, repositoryKey: project.repositoryKey } : undefined)]);
       return { registered, revision, hold, partial: check?.partial };
     },
@@ -137,7 +154,16 @@ async function execute(ports: PortfolioPorts, args: FactoryPortfolioRead | Facto
     for (let i = 0; i < candidates.length; i += 4) {
       await Promise.all(candidates.slice(i, i + 4).map(async ({ projectKey }) => {
         try {
-          checks.set(projectKey, await ports.readiness(projectKey));
+          const refinery = await ports.refinery(projectKey);
+          if (!refinery.authorized) {
+            checks.set(projectKey, {
+              revision: setupDigest(["standby", refinery.epoch]),
+              hold: refinery.detail || "This owner lacks Refinery authority.",
+            });
+            return;
+          }
+          const check = await ports.readiness(projectKey);
+          checks.set(projectKey, { ...check, revision: setupDigest([refinery.epoch, check.revision]) });
         } catch {
           checks.set(projectKey, { revision: "", partial: true, hold: "Project readiness unavailable. Check Factory setup." });
         }

@@ -701,10 +701,14 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
   const factoryHandler = createFactoryAgentToolsHandler({
     portfolio: request => handleFactoryPortfolio({
       store: portfolioStorage(),
+      refinery: key => service.evaluateLocalFactoryRefineryAuthority(key, {
+        leaseHeld: options.factoryLeaseHeld?.() === true,
+      }),
+      readCost: key => readOwnerFactoryCost(key),
       readiness: async key => {
         const parsed = await service.readFactorySetupProject(key);
         const env = await service.readFactorySetupEnvironment(key, parsed.origin);
-        return portfolioReadiness(key, env, parsed, readOwnerFactoryCost(key));
+        return portfolioReadiness(key, env, parsed);
       },
       listProjects: () => service.listFactoryProjects(),
       owner: () => options.factoryLeaseHeld?.() && getDeliveryLoop?.()

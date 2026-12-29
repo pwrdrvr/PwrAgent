@@ -6,7 +6,9 @@ import {
 import { defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopIssueInput } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryPortfolioGroup, FactoryPortfolioStatus } from "@pwragent/shared/factory-portfolio";
 import { BUILTIN_PR_LATE_WORKFLOW_ID, resolveFactoryProjectAutomation } from "@pwragent/shared/factory-workflow";
-import { handleFactoryPortfolio, type PortfolioPorts } from "../factory/factory-portfolio";
+import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { setupOwner } from "./helpers/factory-setup";
+import { handleFactoryPortfolio, portfolioReadiness, type PortfolioPorts } from "../factory/factory-portfolio";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 const scope = { name: "demo", effortId: "e" };
@@ -22,7 +24,7 @@ function fixture(n: number, projects = n) {
   };
   const work = new Map<string, FactoryDeliveryLoopIssueInput>();
   let effort: PortfolioEffort | undefined;
-  const counts = { directories: 0, inventories: 0, policies: 0, inspections: 0, issues: 0, writes: 0 };
+  const counts = { directories: 0, inventories: 0, policies: 0, refineries: 0, inspections: 0, issues: 0, writes: 0 };
   const store: FactoryPortfolioStore = {
     transaction: (_, run) => run(),
     group: () => group, revision: () => group.revision, list: () => [group],
@@ -49,6 +51,8 @@ function fixture(n: number, projects = n) {
       return { ...defaultFactoryDeliveryLoopConfig(key, { now: 1 }), enrolled: true, mode: "live" as const };
     } } }),
     readiness: async () => { counts.inspections++; return { revision: "local" }; },
+    refinery: async () => { counts.refineries++; return { authorized: true, detail: "local", epoch: 1 }; },
+    readCost: () => { throw new Error("Unexpected budget read"); },
     authorized: async () => true, owner: () => "local", config: () => config, now: () => 1,
     listProjects: async () => {
       counts.inventories++;
@@ -111,7 +115,7 @@ it("does one inventory and one scoped policy and item lookup per member, indepen
     });
     expect(result.ok).toBe(true);
     if (process.env.PORTFOLIO_TRACE) console.info({ n, projects, counts });
-    expect(counts).toEqual({ inventories: 1, directories: projects, policies: n, inspections: n, issues: n, writes: 0 });
+    expect(counts).toEqual({ inventories: 1, directories: projects, policies: n, refineries: n, inspections: n, issues: n, writes: 0 });
   }
 });
 
@@ -129,6 +133,8 @@ it("serializes duplicate starts after reordered discovery, fencing revoked assig
       const launch = snapshot.effort!;
       const list = ports.listProjects.bind(ports);
       ports.listProjects = () => scheduler.schedule(list(), "registration");
+      const refinery = ports.refinery.bind(ports);
+      ports.refinery = key => scheduler.schedule(refinery(key), "refinery");
       ports.readiness = key => scheduler.schedule(Promise.resolve({ revision: "local" }), key);
       let authorized = true;
       ports.authorized = async () => {
@@ -242,4 +248,64 @@ it("a lost directory read makes all members unavailable and cannot release the p
     args: { ...args, action: "start", projectKeys: next, expectedPlanDigest: planDigest },
   })).toMatchObject({ ok: false });
   expect(work.size).toBe(0);
+});
+
+it("holds a repository pinned to another Refinery even with a local profile lease", async () => {
+  const { ports, steps } = fixture(2);
+  ports.refinery = async key => ({ authorized: key === steps[1]!.projectKey, detail: "Pinned elsewhere", epoch: 3 });
+  const preview = await handleFactoryPortfolio(ports, {
+    operation: "read_factory_portfolio", context, args: { action: "preview", steps, ...scope },
+  });
+  expect(preview).toMatchObject({ ok: true, data: { effort: {
+    next: [steps[1]!.projectKey], rows: [{ state: "held", reason: "Pinned elsewhere" }, { state: "ready" }],
+  } } });
+});
+
+it("rejects the entire wave when the first project consumes its allowance during authorization", async () => {
+  const { ports, steps, work } = fixture(5);
+  const first = steps[0]!.projectKey;
+  const parsed = parseFactoryPolicy("---\nautopilot: {mode: enforce, daily_spend_usd: 50}\n---", {
+    ref: "origin/main", commitOid: "a".repeat(40), found: true,
+  });
+  const env = await setupOwner(() => ({ workflows: [], snippets: [], assignments: {
+    [first]: {
+      workflowId: BUILTIN_PR_LATE_WORKFLOW_ID, attestedPlanDigest: "a".repeat(64),
+      automation: { ...resolveFactoryProjectAutomation(), mode: "live", spendUsd: 5, turnMaxUsd: 2 },
+    },
+  } })).environment(first);
+  let usedUsd = 3;
+  const cost = () => ({ day: "2026-12-29", usedUsd, spentUsd: usedUsd, heldUsd: 0 });
+  let inWrite = false;
+  const observations: Array<[string, boolean, number]> = [];
+  ports.store.transaction = (write, run) => {
+    inWrite = write;
+    try {
+      return run();
+    } finally {
+      inWrite = false;
+    }
+  };
+  ports.readCost = key => {
+    observations.push([key, inWrite, usedUsd]);
+    return cost();
+  };
+  ports.readiness = async key => key === first ? portfolioReadiness(key, env, parsed) : { revision: "other" };
+  const preview = await handleFactoryPortfolio(ports, {
+    operation: "read_factory_portfolio", context, args: { action: "preview", ...scope, steps },
+  });
+  if (!preview.ok) throw new Error(preview.error.message);
+  const { planDigest, next } = (preview.data as unknown as FactoryPortfolioStatus).effort!;
+  expect(next[0]).toBe(first);
+  ports.authorized = async () => { usedUsd = 4; return true; };
+  const result = await handleFactoryPortfolio(ports, {
+    operation: "manage_factory_portfolio", context,
+    args: { action: "start", ...scope, steps, expectedPlanDigest: planDigest, projectKeys: next },
+  });
+  expect(result.ok).toBe(false);
+  expect(observations).toEqual([[first, false, 3], [first, true, 4]]);
+  expect(work.size).toBe(0);
+  ports.readCost = () => { throw new Error("ledger unavailable"); };
+  expect(await handleFactoryPortfolio(ports, {
+    operation: "read_factory_portfolio", context, args: { action: "preview", ...scope, steps },
+  })).toMatchObject({ ok: true, data: { partial: true, effort: { next: steps.slice(1).map(step => step.projectKey) } } });
 });

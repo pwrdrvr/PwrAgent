@@ -17,5 +17,13 @@ export async function factoryWorkerGrants(
   if (await registry.resolveAgentCallerExecutionMode({ ...ref, turnId }) !== "full-access") return [];
   const tools = registry.assignedAgents.store.tools(ref, { liveAssignment: true });
   const grant = "configure_factory_project_workflow";
-  return !tools || tools.includes(grant) ? [grant] : [];
+  if (tools && !tools.includes(grant)) return [];
+  // Cross-project coordination needs an explicit profile role ceiling.
+  // An unrestricted worker retains setup access alone.
+  const portfolio = "manage_factory_portfolio";
+  if (tools?.includes(portfolio)
+    && registry.assignedAgents.store.tools(ref, { liveAssignment: true, profileOnly: true })?.includes(portfolio)) {
+    return [grant, portfolio];
+  }
+  return [grant];
 }
