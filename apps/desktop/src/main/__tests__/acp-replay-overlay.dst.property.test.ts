@@ -230,20 +230,21 @@ async function runReplayDstScenario(
     await client.initialize();
     let doneCount = 0;
     const targetOps = 1 + (scenario.concurrentLoad ? 1 : 0) + (scenario.deleteDuringLoad ? 1 : 0);
-    const loadResults: Array<Awaited<ReturnType<AcpAgentClient["loadSession"]>> | undefined> = [];
+    const loadResults: Array<Awaited<ReturnType<AcpAgentClient["loadSession"]>>> = [];
+    const loadErrors: unknown[] = [];
     let deleteSucceeded = false;
 
     void client.loadSession(metadata).then(
       (replay) => { loadResults.push(replay); },
-      () => { loadResults.push(undefined); },
+      (error: unknown) => { loadErrors.push(error); },
     ).finally(() => { doneCount += 1; });
 
     if (scenario.concurrentLoad) {
       void scheduler.schedule(Promise.resolve(), "concurrent:loadSession").then(async () => {
         try {
           loadResults.push(await client.loadSession(metadata));
-        } catch {
-          loadResults.push(undefined);
+        } catch (error: unknown) {
+          loadErrors.push(error);
         }
       }).finally(() => { doneCount += 1; });
     }
@@ -288,7 +289,14 @@ async function runReplayDstScenario(
     expect(lastReply.turn?.id).toBe(lastTurnId);
     expect(lastReply.createdAt).toBe(expectedTimestamps.get(lastTurnId));
 
-    // Concurrent readers observe the exact same settled replay without duplicates.
+    // Concurrent readers must never reject when the session stays live, and
+    // must observe the exact same settled replay without duplicates.
+    expect(loadErrors).toEqual([]);
+    expect(loadResults).toHaveLength(scenario.concurrentLoad ? 2 : 1);
+    for (const readerReplay of loadResults) {
+      expect(readerReplay.entries).toEqual(replay.entries);
+      expect(readerReplay.messages).toEqual(replay.messages);
+    }
     const userIds = replay.messages.filter((m) => m.role === "user").map((m) => m.id);
     expect(new Set(userIds).size).toBe(userIds.length);
   } finally {

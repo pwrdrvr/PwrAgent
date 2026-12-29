@@ -760,7 +760,12 @@ export class AcpSessionReplayNormalizer {
     lastMatchedPromptAt?: number;
     ambiguousThrough?: number;
     pendingResyncDigest?: string;
-    pendingText?: Array<{ update: AcpSessionUpdate; createdAt: number; text: string }>;
+    pendingText?: Array<{
+      update: AcpSessionUpdate;
+      createdAt: number;
+      text: string;
+      triggeredAmbiguous?: boolean;
+    }>;
   };
   /** Filename from a preceding synthetic image-annotation chunk, for a following image chunk. */
   private pendingUserImageAlt?: string;
@@ -1711,9 +1716,12 @@ export class AcpSessionReplayNormalizer {
           replay.pendingText.push({ update, createdAt, text });
           return;
         }
+        const ambiguousBefore = replay.ambiguousThrough;
         if (this.applyProviderPromptIdentity(update, createdAt, text)) return;
+        const triggeredAmbiguous =
+          replay.ambiguousThrough !== undefined && replay.ambiguousThrough !== ambiguousBefore;
         if (replay.nextIndex < replay.prompts.length) {
-          replay.pendingText = [{ update, createdAt, text }];
+          replay.pendingText = [{ update, createdAt, text, triggeredAmbiguous }];
           return;
         }
       } else {
@@ -1739,15 +1747,23 @@ export class AcpSessionReplayNormalizer {
       joinedText = pending.map(({ text }) => text).join("\n");
       joinedDigest = acpReplayPromptTextDigest(joinedText);
       if (replay.indexesByDigest.has(joinedDigest)) {
-        if (this.applyProviderPromptIdentity(update, createdAt, joinedText, { digest: joinedDigest })) return;
-        if (this.applyProviderPromptIdentity(update, createdAt, joinedText, { allowResync: true, digest: joinedDigest })) return;
+        // Single combined call: runs strict (including ambiguity detection)
+        // before local/distant resync so an ambiguous joined prompt never
+        // evaluates twice and falsely binds on the first echo.
+        const ambiguousBefore = replay.ambiguousThrough;
+        if (this.applyProviderPromptIdentity(update, createdAt, joinedText, { allowResync: true, digest: joinedDigest })) {
+          return;
+        }
+        if (replay.ambiguousThrough !== undefined && replay.ambiguousThrough !== ambiguousBefore) {
+          this.finishProviderTurnBeforeUnboundPrompt(update, createdAt);
+          for (const block of pending) {
+            this.appendUnboundUserText(block.update, block.createdAt, block.text);
+          }
+          return;
+        }
       }
     }
-    if (
-      pending.length === 1
-      && replay.ambiguousThrough !== undefined
-      && replay.ambiguousThrough === this.nextUnrejectedPromptIndex(replay.nextIndex)
-    ) {
+    if (pending.length === 1 && pending[0]!.triggeredAmbiguous) {
       this.finishProviderTurnBeforeUnboundPrompt(update, createdAt);
       this.appendUnboundUserText(update, createdAt, pending[0]!.text);
       return;
@@ -1758,16 +1774,24 @@ export class AcpSessionReplayNormalizer {
       const block = pending[pos]!;
       const blockDigest = acpReplayPromptTextDigest(block.text);
       const blockInRollout = replay.indexesByDigest.has(blockDigest);
-      if (blockInRollout && this.applyProviderPromptIdentity(block.update, block.createdAt, block.text, { digest: blockDigest })) {
-        matchedAny = true;
-        pos += 1;
-        continue;
+      // `appendUserTextBody` already ran strict matching on `pending[0]`;
+      // only run strict single matching for subsequent blocks in the run.
+      let blockTriggeredAmbiguous = pos === 0 && Boolean(block.triggeredAmbiguous);
+      if (pos > 0 && blockInRollout) {
+        const ambiguousBefore = replay.ambiguousThrough;
+        if (this.applyProviderPromptIdentity(block.update, block.createdAt, block.text, { digest: blockDigest })) {
+          matchedAny = true;
+          pos += 1;
+          continue;
+        }
+        blockTriggeredAmbiguous =
+          replay.ambiguousThrough !== undefined && replay.ambiguousThrough !== ambiguousBefore;
       }
       let joinedEnd = -1;
       const maxEnd = Math.min(pending.length - 1, pos + MAX_ACP_UNTIMESTAMPED_PENDING_JOIN_BLOCKS - 1);
       if (maxEnd > pos) {
         // Hash each candidate multi-block slice at most once across strict and resync passes.
-        const candidates: Array<{ end: number; text: string; digest: string }> = [];
+        const candidates: Array<{ end: number; text: string; digest: string; ambiguous?: boolean }> = [];
         let sliceText = block.text;
         for (let end = pos + 1; end <= maxEnd; end += 1) {
           sliceText = `${sliceText}\n${pending[end]!.text}`;
@@ -1776,14 +1800,24 @@ export class AcpSessionReplayNormalizer {
             candidates.push({ end, text: sliceText, digest: sliceDigest });
           }
         }
-        for (const allowResync of [false, true]) {
+        for (const candidate of candidates) {
+          const ambiguousBefore = replay.ambiguousThrough;
+          if (this.applyProviderPromptIdentity(block.update, block.createdAt, candidate.text, { digest: candidate.digest })) {
+            joinedEnd = candidate.end;
+            break;
+          }
+          if (replay.ambiguousThrough !== undefined && replay.ambiguousThrough !== ambiguousBefore) {
+            candidate.ambiguous = true;
+          }
+        }
+        if (joinedEnd === -1) {
           for (const candidate of candidates) {
-            if (this.applyProviderPromptIdentity(block.update, block.createdAt, candidate.text, { allowResync, digest: candidate.digest })) {
+            if (candidate.ambiguous) continue;
+            if (this.applyProviderPromptIdentity(block.update, block.createdAt, candidate.text, { resyncOnly: true, digest: candidate.digest })) {
               joinedEnd = candidate.end;
               break;
             }
           }
-          if (joinedEnd !== -1) break;
         }
       }
       if (joinedEnd !== -1) {
@@ -1791,12 +1825,16 @@ export class AcpSessionReplayNormalizer {
         pos = joinedEnd + 1;
         continue;
       }
-      if (blockInRollout && this.applyProviderPromptIdentity(block.update, block.createdAt, block.text, { allowResync: true, digest: blockDigest })) {
+      if (
+        blockInRollout
+        && !blockTriggeredAmbiguous
+        && this.applyProviderPromptIdentity(block.update, block.createdAt, block.text, { resyncOnly: true, digest: blockDigest })
+      ) {
         matchedAny = true;
         pos += 1;
         continue;
       }
-      replay.pendingResyncDigest = blockInRollout ? blockDigest : undefined;
+      replay.pendingResyncDigest = blockInRollout && !blockTriggeredAmbiguous ? blockDigest : undefined;
       this.finishProviderTurnBeforeUnboundPrompt(block.update, block.createdAt);
       this.appendUnboundUserText(block.update, block.createdAt, block.text);
       pos += 1;
@@ -2248,7 +2286,7 @@ export class AcpSessionReplayNormalizer {
     update: AcpSessionUpdate,
     createdAt: number,
     text: string,
-    options?: { allowResync?: boolean; digest?: string },
+    options?: { allowResync?: boolean; resyncOnly?: boolean; digest?: string },
   ): boolean {
     const replay = this.providerPromptReplay;
     const timestamped = readAcpUpdateTimestamp(update.update) !== undefined;
@@ -2403,39 +2441,54 @@ export class AcpSessionReplayNormalizer {
 
   private findUntimestampedPrompt(
     digest: string,
-    options?: { allowResync?: boolean; predicate?: (prompt: AcpReplayPromptIdentity) => boolean },
+    options?: {
+      allowResync?: boolean;
+      resyncOnly?: boolean;
+      predicate?: (prompt: AcpReplayPromptIdentity) => boolean;
+    },
   ): number | undefined {
     const replay = this.providerPromptReplay!;
     const indexes = replay.indexesByDigest.get(digest);
     if (!indexes) return undefined;
-    const allowResync = options?.allowResync === true;
+    const resyncOnly = options?.resyncOnly === true;
+    const allowResync = resyncOnly || options?.allowResync === true;
     const predicate = options?.predicate;
     let searchFrom = replay.nextIndex;
     let boundary = this.nextUnrejectedPromptIndex(searchFrom);
-    let bucketIndex = this.nextEligibleDigestBucket(indexes, searchFrom, boundary, false, predicate);
-    let index = bucketIndex === undefined ? undefined : indexes[bucketIndex];
-    // One echo can be ambiguous between a failed prompt and its retry. Only
-    // pass that boundary when a following echo matches a later prompt.
-    if (index === undefined && replay.ambiguousThrough === boundary) {
-      searchFrom = boundary + 1;
-      boundary = this.nextUnrejectedPromptIndex(searchFrom);
-      bucketIndex = this.nextEligibleDigestBucket(indexes, searchFrom, boundary, false, predicate);
-      index = bucketIndex === undefined ? undefined : indexes[bucketIndex];
-    }
-    if (index !== undefined) {
-      if (index < boundary) {
-        const nextBucket = this.nextEligibleDigestBucket(indexes, index + 1, boundary, false, predicate);
-        if (nextBucket !== undefined) {
-          if (replay.ambiguousThrough !== boundary || indexes[nextBucket] !== boundary) {
-            replay.ambiguousThrough = boundary;
-            return undefined;
-          }
-          index = boundary;
-        }
+    if (resyncOnly) {
+      // Strict matching already ran for this text. If an earlier echo left an
+      // unresolved failed/retry ambiguity at `boundary`, search past it so a
+      // later prompt can still resynchronize even if `boundary + 1` was omitted.
+      if (replay.ambiguousThrough === boundary) {
+        searchFrom = boundary + 1;
+        boundary = this.nextUnrejectedPromptIndex(searchFrom);
       }
-      return index;
+    } else {
+      let bucketIndex = this.nextEligibleDigestBucket(indexes, searchFrom, boundary, false, predicate);
+      let index = bucketIndex === undefined ? undefined : indexes[bucketIndex];
+      // One echo can be ambiguous between a failed prompt and its retry. Only
+      // pass that boundary when a following echo matches a later prompt.
+      if (index === undefined && replay.ambiguousThrough === boundary) {
+        searchFrom = boundary + 1;
+        boundary = this.nextUnrejectedPromptIndex(searchFrom);
+        bucketIndex = this.nextEligibleDigestBucket(indexes, searchFrom, boundary, false, predicate);
+        index = bucketIndex === undefined ? undefined : indexes[bucketIndex];
+      }
+      if (index !== undefined) {
+        if (index < boundary) {
+          const nextBucket = this.nextEligibleDigestBucket(indexes, index + 1, boundary, false, predicate);
+          if (nextBucket !== undefined) {
+            if (replay.ambiguousThrough !== boundary || indexes[nextBucket] !== boundary) {
+              replay.ambiguousThrough = boundary;
+              return undefined;
+            }
+            index = boundary;
+          }
+        }
+        return index;
+      }
+      if (!allowResync || replay.ambiguousThrough === boundary) return undefined;
     }
-    if (!allowResync || replay.ambiguousThrough === boundary) return undefined;
     // Allow local resynchronization across swapped prompt/steer pairs or a
     // short run of provider-omitted prompts without letting a single far-future
     // duplicate skip intervening turns.
@@ -2457,8 +2510,13 @@ export class AcpSessionReplayNormalizer {
     if (confirmed !== undefined) {
       if (confirmed.prevIdx > confirmed.currIdx) {
         replay.matchedPrompts[confirmed.prevIdx] = 1;
+        replay.nextIndex = Math.max(replay.nextIndex, confirmed.currIdx);
+      } else {
+        // Keep any unmatched prompt between prevIdx and currIdx (such as a
+        // root prompt whose reordered steer confirmed the resync) eligible
+        // within bindProviderPrompt's reorder lag.
+        replay.nextIndex = Math.max(replay.nextIndex, confirmed.prevIdx + 1);
       }
-      replay.nextIndex = confirmed.currIdx;
       return confirmed.currIdx;
     }
     return undefined;
