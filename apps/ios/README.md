@@ -251,7 +251,27 @@ A locked iPhone cannot approve by voice or open a thread. It also cannot sign in
 a call whose connection breaks then ends. A phone call or Siri turns the microphone
 off until it is over. A muted or interrupted call ends 30 seconds after its last
 answer, and a silent one after five minutes. When the network changes, the call
-starts again once by itself, without its earlier conversation.
+starts again once by itself, without its earlier conversation, unless you asked to hang up.
+
+### Finishing a voice call
+
+With CONNECT v19 at both ends, say “end the call”, “hang up”, or “after this,
+let’s end the call”. Goodbye alone does nothing. Speak again during the
+summary to stay on the line. Ending leaves work running and unanswered
+approvals in Inbox. With an older phone or computer, use **End call**.
+
+The coordinator can call tools only before it gives the live voice its final
+answer. Its last tool, `phone.end_call`, returns the one summary to read and
+sends the phone a `closing` event tied to the numbered user transcript.
+The phone still owns hang-up. It sends the usual `end` after playback.
+
+The phone matches the WebRTC output transcript and buffer start and stop by
+response ID. A server stop only means the server drained its buffer. The
+phone also waits for audio on the incoming stream and a quiet interval that
+includes the output route's reported latency. If that evidence never comes,
+the phone ends 35 seconds after arming. It plays a short descending tone on
+the call's existing audio context when available. It never activates a route
+to play the tone.
 
 When a computer connects or disconnects, only its rows come and go. The rest
 of the list stays on screen. This needs CONNECT v6 on both the phone and the

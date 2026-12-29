@@ -17,7 +17,7 @@ export type VoiceScreenPort = {
   openTodo(host: Computer, ask: VoiceAsk, item: InboxReply<"item">["item"]): void;
   approvals(): boolean;
 };
-type Native = (action: "begin" | "end" | "settings") => Promise<string>;
+type Native = (action: "begin" | "end" | "latency" | "settings") => Promise<string>;
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className = "") {
   const node = document.createElement(tag);
@@ -48,7 +48,7 @@ const REDIAL_MS = 60_000;
 const PROBLEM_MS = 6_000;
 
 function defaultPlatform(native: Native): Omit<VoicePlatform, "dial" | "approvals"> {
-  let context: AudioContext | undefined, meters = 0;
+  let context: AudioContext | undefined, meters = 0, audibleUntil = 0;
   return {
     native,
     peer: () => new RTCPeerConnection(),
@@ -74,9 +74,33 @@ function defaultPlatform(native: Native): Omit<VoicePlatform, "dial" | "approval
         close() {
           source.disconnect();
           // Left running, it would keep the phone's audio awake after the call.
-          if (!--meters) void context!.suspend().catch(() => {});
+          if (!--meters) {
+            const suspend = () => { if (!meters) void context!.suspend().catch(() => {}); };
+            const left = audibleUntil - performance.now();
+            if (left > 0) setTimeout(suspend, left);
+            else suspend();
+          }
         },
       };
+    },
+    tones(notes) {
+      if (!context || context.state === "suspended" || !meters) return;
+      try {
+        const start = context.currentTime;
+        for (const [index, frequency] of notes.slice(0, 3).entries()) {
+          const at = start + index * .16;
+          const oscillator = context.createOscillator(), gain = context.createGain();
+          oscillator.frequency.value = frequency;
+          gain.gain.setValueAtTime(0, at);
+          gain.gain.linearRampToValueAtTime(.07, at + .01);
+          gain.gain.linearRampToValueAtTime(0, at + .12);
+          oscillator.connect(gain);
+          gain.connect(context.destination);
+          oscillator.start(at);
+          oscillator.stop(at + .12);
+          audibleUntil = performance.now() + index * 160 + 130;
+        }
+      } catch { /* Audio cues must never hold up a call. */ }
     },
     hidden: () => document.hidden,
     now: () => performance.now(),

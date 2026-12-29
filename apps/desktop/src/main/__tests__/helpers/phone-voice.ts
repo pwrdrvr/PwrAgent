@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { onTestFinished, vi } from "vitest";
 import type { AppServerPendingRequestNotification } from "@pwragent/shared/contracts/normalized-app-server";
-import type { DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3ConnectVersion, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { decodeVoiceReply, encodeVoiceCall, type VoiceAsk, type VoiceCall, type VoiceEvent, type VoiceReply } from "@pwragent/shared/contracts/pwf3-registry";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { NativeVoiceSessionManager, type DirectorVoiceBackend } from "../../codex-app-server/native-voice-session";
@@ -116,7 +116,7 @@ export async function talk(phone: Phone, call: string = randomUUID(), start = tr
     state: (): VoiceAsk["state"] | undefined => line.asks().at(-1)?.state,
     async listen() {
       while (line.on) {
-        const { events: next } = await send(line.phone, { tag: "pull", call, line: line.dials, after: line.after });
+        const { events: next } = await send(line.phone, { tag: line.phone.viewer.connect >= Pwf3ConnectVersion.voiceEnding ? "listen" : "pull", call, line: line.dials, after: line.after });
         for (const { seq, event } of next) {
           if (seq <= line.after) throw new Error("An event came twice.");
           line.after = seq;

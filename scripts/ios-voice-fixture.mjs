@@ -34,7 +34,7 @@ export function voiceFleet(machines, { voice = true, status = { state: "ready", 
       return closed;
     }
     if (call.tag === "end") line.ended = true;
-    if (call.tag !== "pull") {
+    if (call.tag !== "pull" && call.tag !== "listen") {
       if (call.tag === "push") line.pushes.push(Object.fromEntries(Object.entries(call).filter(([name, value]) => name !== "tag" && name !== "call" && name !== "line" && value !== undefined)));
       return encodeVoiceReply(call.tag, {});
     }
@@ -42,7 +42,7 @@ export function voiceFleet(machines, { voice = true, status = { state: "ready", 
     line.log = (line.repeats ? line.all : line.log).filter(({ seq }) => seq > call.after - (line.repeats ?? 0));
     line.repeats = 0;
     if (!line.log.length) await Promise.race([closed, new Promise(resolve => { line.waiting = resolve; })]);
-    return encodeVoiceReply("pull", { events: line.log.slice(0, 64) });
+    return encodeVoiceReply(call.tag, { events: line.log.slice(0, 64) });
   }
   const { openViewer } = fleet;
   return Object.assign(fleet, {
@@ -58,7 +58,7 @@ export function voiceFleet(machines, { voice = true, status = { state: "ready", 
         shut = true;
         closed.reject(new Error("Disconnected"));
       });
-      return { ...viewer, voice, routing: true, async read(method, params, remote) {
+      return { ...viewer, connect: options.version ?? 15, voice, routing: true, async read(method, params, remote) {
         if (method !== "connect.voice") return viewer.read(method, params, remote);
         if (shut) throw new Error("Disconnected");
         if (!used) {
@@ -85,7 +85,7 @@ export function phoneSound({ allow = "granted" } = {}) {
   class Peer extends EventTarget {
     connectionState = "new"; iceGatheringState = "complete"; localDescription = undefined;
     constructor() { super(); sound.peers.push(this); }
-    createDataChannel() {}
+    createDataChannel() { return this.channel = {}; }
     addTransceiver() { return { sender: { replaceTrack: async track => { this.sent = track; } } }; }
     async createOffer() { return { type: "offer", sdp: "v=0\r\n" }; }
     async setLocalDescription(value) { this.localDescription = value; }
@@ -99,6 +99,7 @@ export function phoneSound({ allow = "granted" } = {}) {
   }
   return Object.assign(sound, {
     platform: {
+      tones: () => { sound.cues = (sound.cues ?? 0) + 1; },
       native: async action => { sound.native.push(action); return action === "begin" ? sound.allow : ""; },
       peer: () => new Peer(),
       async microphone() {

@@ -352,3 +352,109 @@ it("carries on in a new call only when the sound broke", async () => {
   expect(over.call.view.dropped).toBeUndefined();
   await gone(over);
 });
+
+it("never redials when the operator asked to end and the control line breaks during the summary", async () => {
+  const { line, call, state } = await running({ fleet: { version: 19 } });
+  line.tell(said("End the call", "user"), { kind: "closing", request: line.seq + 1, summary: "The work is running." });
+  await tick();
+  line.cut();
+  await tick(1000);
+  expect(state.dials).toBe(1);
+  expect(call.over).toBe(false);
+  expect(call.view.dropped).toBeFalsy();
+  await tick(36_000);
+  expect(call.over).toBe(true);
+  expect(state.dials).toBe(1);
+});
+
+const summary = "The build is running. An approval is still in your inbox.";
+function closing(line) {
+  line.tell(said("End the call", "user"), { kind: "closing", request: line.seq + 1, summary });
+}
+function service(sound, type, id = "final", extra = {}) {
+  sound.peers[0].channel.onmessage({ data: JSON.stringify({ type, response_id: id, ...extra }) });
+}
+
+it("waits through a long pause and a stale stop, then plays one cue and ends once", async () => {
+  const it = await running({ fleet: { version: 19 } });
+  const { line, sound, call } = it;
+  expect(line.tags).toContain("listen");
+  closing(line);
+  await tick();
+  service(sound, "output_audio_buffer.started");
+  sound.voice = .3;
+  await tick(400);
+  service(sound, "response.output_audio_transcript.done", "final", { transcript: summary });
+  line.tell(said(summary));
+  sound.voice = 0;
+  service(sound, "output_audio_buffer.stopped", "previous");
+  await tick(4500);
+  expect(call.over).toBe(false);
+  sound.voice = .3;
+  service(sound, "output_audio_buffer.stopped");
+  await tick(2100);
+  sound.voice = 0;
+  await tick(800);
+  expect(call.over).toBe(false);
+  await tick(3500);
+  expect(call.over).toBe(true);
+  expect(sound.cues).toBe(1);
+  expect(line.tags.filter(tag => tag === "end")).toHaveLength(1);
+  await gone(it);
+});
+
+it.each(["user", "mic", "vad", "cleared"])("cancels the fallback and ignores late playback after %s", async source => {
+  const { line, sound, call } = await running({ fleet: { version: 19 } });
+  closing(line);
+  await tick();
+  service(sound, "output_audio_buffer.started");
+  sound.voice = .3;
+  await tick(200);
+  if (source === "user") line.tell(said("Wait", "user"));
+  if (source === "mic") sound.mic = .3;
+  if (source === "vad") service(sound, "input_audio_buffer.speech_started");
+  if (source === "cleared") service(sound, "output_audio_buffer.cleared");
+  await tick(500);
+  sound.mic = sound.voice = 0;
+  service(sound, "response.output_audio_transcript.done", "final", { transcript: summary });
+  service(sound, "output_audio_buffer.stopped");
+  await tick(61_000);
+  expect(call.over).toBe(false);
+  expect(sound.cues).toBeFalsy();
+  call.end();
+});
+
+it("has a deadline even without playback evidence, and no fresh call after a sound loss", async () => {
+  const first = await running({ fleet: { version: 19 } });
+  closing(first.line);
+  await tick(12_000);
+  expect(first.call.over).toBe(false);
+  await tick(35_000);
+  expect(first.call.over).toBe(true);
+  expect(first.sound.cues).toBe(1);
+  const second = await running({ fleet: { version: 19 } });
+  closing(second.line);
+  await tick();
+  second.sound.peers[0].become("failed");
+  await tick();
+  expect(second.call.over).toBe(true);
+  expect(second.call.view.dropped).toBeFalsy();
+});
+
+it("resumes the line after a call interruption cancels a disconnected ending", async () => {
+  const { line, call, state, sound } = await running({ fleet: { version: 19 } });
+  closing(line);
+  await tick();
+  line.cut();
+  await tick(500);
+  expect(call.over).toBe(false);
+  call.interrupt("phone", true);
+  await tick(500);
+  call.interrupt("phone", false);
+  await tick(36_000);
+  expect(line.tags).toContain("resume");
+  expect(state.dials).toBe(2);
+  expect(sound.cues).toBeFalsy();
+  expect(call.over).toBe(false);
+  call.end();
+});

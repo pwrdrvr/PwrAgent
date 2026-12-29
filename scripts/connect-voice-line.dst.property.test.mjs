@@ -20,7 +20,7 @@ const reach = () => ({ local: () => "gateway", computers: () => [], access: () =
  * them. Each line keeps its order. A line can be slow, and can break for the
  * phone long before the gateway hears of it, with calls still on their way.
  */
-function rig() {
+function rig(canEnd = false) {
   const voice = fakeVoice(), sound = phoneSound();
   const host = new ConnectVoice(voice.port, reach, () => Date.now());
   const net = { delay: 20, down: false, lines: [] };
@@ -40,7 +40,7 @@ function rig() {
         lost();
       } };
       const at = side => { line[side] = Math.max(line[side], Date.now() + line.delay); return line[side] - Date.now(); };
-      const session = { peer: "device-a", scopes: 15n, signal: gone.signal, refresh() {}, send({ streamId, frameType, payload }) {
+      const session = { profiles: new Map([[13, canEnd ? 19 : 18]]), peer: "device-a", scopes: 15n, signal: gone.signal, refresh() {}, send({ streamId, frameType, payload }) {
         setTimeout(() => {
           const call = waiting.get(streamId);
           if (!line.open || !call) return;
@@ -59,7 +59,7 @@ function rig() {
       signal.addEventListener("abort", close, { once: true });
       let streams = 0;
       return {
-        voice: true, close, inbox: async () => { throw new Error("none"); },
+        voice: true, canEnd, close, inbox: async () => { throw new Error("none"); },
         call: request => new Promise((resolve, reject) => {
           if (!line.open) return reject(new Error("Disconnected"));
           const streamId = ++streams;
@@ -169,3 +169,30 @@ it("keeps the phone and its computer agreed over a slow line that breaks", async
   if (process.env.MBT_RUNS) console.warn({ kept });
   expect(kept).toBeGreaterThan(0);
 }, process.env.MBT_RUNS ? 120_000 : undefined);
+
+it("drains the single requested live response before stopping the session on both ends", async () => {
+  const { voice, sound, host, call } = rig(true);
+  const tick = ms => vi.advanceTimersByTimeAsync(ms);
+  void call.start();
+  await tick(500);
+  voice.said("user", "End this call.");
+  const { ok, value } = await voice.tool("end_call", { summary: "The task was sent." });
+  expect(ok).toBe(true);
+  await tick(150);
+  const reply = type => sound.peers[0].channel.onmessage({ data: JSON.stringify({ type, response_id: "one", transcript: value.say }) });
+  reply("output_audio_buffer.started");
+  voice.said("assistant", value.say);
+  sound.voice = .3;
+  await tick(2000);
+  sound.voice = 0;
+  await tick(3000);
+  expect(voice.state.live).toBe(1);
+  reply("response.output_audio_transcript.done");
+  reply("output_audio_buffer.stopped");
+  await tick(4000);
+  expect(voice.state).toMatchObject({ live: 0, stopped: 1 });
+  expect(sound.cues).toBe(1);
+  expect(call.view.dropped).toBeFalsy();
+  expect(voice.speak).not.toHaveBeenCalled();
+  host.dispose();
+});

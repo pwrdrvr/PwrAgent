@@ -7,7 +7,7 @@ export type Pwf3ProfileId = typeof Pwf3ProfileId[keyof typeof Pwf3ProfileId];
 
 export const Pwf3ConnectVersion = {
   threads: 5, actions: 7, link: 8, images: 9, launch: 10, inbox: 11, steer: 12, pictures: 13, activity: 14, voice: 15, reopen: 16,
-  viewer: 17, starts: 18,
+  viewer: 17, starts: 18, voiceEnding: 19,
 } as const;
 export const PWF3_CONNECT_NAVIGATION_VERSION = 5;
 export const PWF3_GIT_WORKSPACE_VERSION = 2;
@@ -105,6 +105,7 @@ export const pwf3ProfileHistory = {
     [C.reopen, "routed", "reopen"],
     [C.viewer, "routed", "phoneOperations"],
     [C.starts, "routed", "stagedStarts"],
+    [C.voiceEnding, "gateway", "voiceEnding"],
   ],
 } as const satisfies Record<keyof typeof Pwf3ProfileId, readonly Revision[]>;
 
@@ -117,7 +118,7 @@ const routed = [
   "discardLegacyCircuit", "dashboard", "knownRevision", "phoneManage", "phoneThreads", "phoneActions", "images", "launch",
   "inbox", "steer", "pictures", "pictureDownload", "activity", "steps", "reopen", "phoneOperations", "stagedStarts",
 ];
-const gateway = [...local, ...routed, "partialCoverage", "preview", "voice"];
+const gateway = [...local, ...routed, "partialCoverage", "preview", "voice", "voiceEnding"];
 export const pwf3Implementations: Record<Leg, readonly string[]> = {
   viewer, relay, local, gateway,
   services: [...gateway, "resources", "git", "selectedWorkspace", "mergeProposal", "pty"],

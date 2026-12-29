@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { body } from "@pwragent/federation/pwf3-navigation/wire";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
-import { WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3ConnectVersion, Pwf3ProfileId, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { encodeVoiceReply, validatePwf3Request, type VoiceCall, type VoiceEvent, type VoiceReply } from "@pwragent/shared/contracts/pwf3-registry";
 import type { NativeVoiceEvent } from "../../shared/native-voice";
 import type { DirectorVoiceSource, NativeVoiceSessionManager } from "../codex-app-server/native-voice-session";
@@ -109,11 +109,22 @@ export class ConnectVoice {
     live.line = request.line;
     live.session = session;
     live.usedAt = this.now();
+    if (request.tag === "resume") {
+      live.brain.interruptEnding(request.request);
+      return encodeVoiceReply("resume", {});
+    }
     if (request.tag === "push") {
       await this.push(live, request);
       return encodeVoiceReply("push", {});
     }
-    return encodeVoiceReply("pull", await this.pull(live, request.after, signal, session));
+    const { events } = await this.pull(live, request.after, signal, session);
+    if (request.tag === "listen") return encodeVoiceReply("listen", { events });
+    // A returning phone may have negotiated an older profile on its new line.
+    if (events.some(entry => entry.event.kind === "closing")) {
+      live.log = live.log.filter(entry => entry.event.kind !== "closing");
+      live.brain.interruptEnding();
+    }
+    return encodeVoiceReply("pull", { events: events.flatMap(({ seq, event }) => event.kind === "closing" ? [] : [{ seq, event }]) });
   }
 
   private authorize(session: Session): string {
@@ -155,10 +166,11 @@ export class ConnectVoice {
     if (this.calls.has(device) || this.port.busy()) throw new VoiceRefusal(E.ERR_OVERLOADED_BUSY, this.inUse(device));
     if (session.signal.aborted) throw new VoiceRefusal(E.ERR_SCOPE_DENIED, "The phone disconnected.");
     const acts = (session.scopes & 15n) === 15n;
+    const canEnd = (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) >= Pwf3ConnectVersion.voiceEnding;
     const live: Live = { id: call, device, owner: --owners, session, line: 0, log: [], seq: 0, sent: 0, usedAt: this.now(), started: Promise.resolve(), brain: undefined! };
     live.brain = new PhoneVoiceCall(this.reach(() => live.session), {
       emit: event => this.emit(live, event), speak: text => this.port.sessions.speak(live.owner, call, text),
-      acts, approvals: approvals === true, device: createHash("sha256").update(device).digest("hex").slice(0, 8),
+      acts, canEnd, approvals: approvals === true, device: createHash("sha256").update(device).digest("hex").slice(0, 8),
     });
     this.calls.set(device, live);
     this.timer ??= setInterval(() => this.reap(), 1_000);
@@ -166,7 +178,7 @@ export class ConnectVoice {
     log.info("phone voice call started", { device: live.brain.name, acts });
     // The answer comes as an event. A start can take longer than one call may.
     live.started = this.port.sessions.start(live.owner, { mode: "director", sessionId: call, sdp }, event => this.heard(live, event), {
-      prompt: phoneVoicePrompt(acts), acquire: emit => this.port.acquire(emit, live.brain.director()),
+      prompt: phoneVoicePrompt(acts, canEnd), acquire: emit => this.port.acquire(emit, live.brain.director()),
     }).catch((error: unknown) => {
       live.error ??= error instanceof Error ? error.message : undefined;
       this.finish(live, "service");
@@ -189,7 +201,7 @@ export class ConnectVoice {
         if (!role) return;
         this.said(live, role, event.text, event.done);
         if (event.done && !live.over) {
-          if (role === "user") live.brain.person(event.text);
+          if (role === "user") live.brain.person(event.text, live.seq);
           else live.brain.assistant(event.text);
         }
       }
@@ -213,7 +225,7 @@ export class ConnectVoice {
     if (live.over && event.kind !== "ended") return;
     const entry = { seq: live.seq + 1, event: wellFormed(event) };
     // One event that the wire refuses would hold back every later one.
-    try { encodeVoiceReply("pull", { events: [entry] }); }
+    try { encodeVoiceReply("listen", { events: [entry] }); }
     catch (error) {
       log.warn("phone voice event dropped", { kind: event.kind, error: error instanceof Error ? error.message : "unknown" });
       return;
@@ -235,12 +247,13 @@ export class ConnectVoice {
     if (dismiss !== undefined) brain.dismiss(dismiss);
     if (approvals !== undefined) brain.allowSpoken(approvals);
     if (text !== undefined) {
+      brain.interruptEnding();
       try { await this.port.sessions.text(live.owner, { sessionId: live.id, text }); }
       catch { throw new VoiceRefusal(E.ERR_INVALID_REQUEST, "The voice didn’t get that message. Try again."); }
     }
   }
 
-  private async pull(live: Live, after: number, signal: AbortSignal, session: Session): Promise<VoiceReply<"pull">> {
+  private async pull(live: Live, after: number, signal: AbortSignal, session: Session): Promise<VoiceReply<"listen">> {
     // A phone that asks again has given up on its previous question.
     live.wake?.();
     while (live.log.length && live.log[0]!.seq <= after) live.log.shift();
@@ -261,7 +274,7 @@ export class ConnectVoice {
       this.authorize(session);
       live.usedAt = this.now();
     }
-    const events: VoiceReply<"pull">["events"] = [];
+    const events: VoiceReply<"listen">["events"] = [];
     let room = REPLY_CHARS;
     for (const entry of live.log) {
       room -= JSON.stringify(entry.event).length;

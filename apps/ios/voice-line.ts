@@ -2,7 +2,7 @@ import type { ViewerInboxCall as InboxCall } from "../../packages/federation/src
 import {
   decodeInboxReply, decodeVoiceReply, encodeInboxCall, encodeVoiceCall, type InboxReply, type VoiceCall,
 } from "../../packages/shared/src/contracts/pwf3-registry";
-import { WireErrorCode, type DetCbor } from "../../packages/shared/src/contracts/pwf3";
+import { Pwf3ConnectVersion, WireErrorCode, type DetCbor } from "../../packages/shared/src/contracts/pwf3";
 import { answerInbox, ReadError, type openViewer } from "../../packages/federation/relay/viewer";
 import { VoiceRefused, type VoiceLine } from "./voice-call";
 
@@ -28,6 +28,7 @@ export function voiceLine(viewer: Viewer, version?: (owner: string) => number | 
   }
   return {
     voice: viewer.voice,
+    canEnd: viewer.connect >= Pwf3ConnectVersion.voiceEnding,
     call: async (call: VoiceCall) => decodeVoiceReply(call.tag, await read("connect.voice", encodeVoiceCall(call) as Map<number, DetCbor>)) as never,
     inbox: async <K extends InboxCall["tag"]>(owner: string | undefined, call: Extract<InboxCall, { tag: K }>) =>
       await inbox(call, owner) as InboxReply<K>,
