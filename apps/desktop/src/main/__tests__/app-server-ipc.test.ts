@@ -17519,6 +17519,39 @@ describe("app server ipc", () => {
       .rejects.toMatchObject({ code: "not_found" });
   });
 
+  it("reads checks for one commit without enumerating other threads' PRs", async () => {
+    const { appServerService: service } = await import("../shell/ipc/app-server");
+    const headSha = "c".repeat(40);
+    const pr = githubPr({ number: 944, org: "pwrdrvr", repo: "PwrAgent", headSha, state: "passing",
+      url: "https://github.com/pwrdrvr/PwrAgent/pull/944" });
+    listThreads.mockResolvedValue([{ id: "thread-1", source: "codex", title: "Fixture", linkedDirectories: [], updatedAt: 2000 }] as never);
+    getThreadOverlayState.mockResolvedValue({ backend: "codex", threadId: "thread-1", executionMode: "default", prs: [pr] });
+    registerAppServerIpcHandlers();
+    const local = setForgeReadHandlers.mock.calls.at(-1)?.[0];
+    const context = { backend: "codex", threadId: "thread-1", transport: "mcp" };
+    const cached = service["prStatusRegistryLoaded"];
+    const scan = vi.spyOn(service["prStatusRegistry"], "values");
+    const ci = vi.spyOn(service.getForgeCiClient(), "execute").mockResolvedValue({ headSha, checks: [] });
+    try {
+      readPrStatusCache.mockClear();
+      for (const loaded of [false, true]) {
+        service["prStatusRegistryLoaded"] = loaded;
+        expect(await local("get_commit_checks", { headSha }, context)).toMatchObject({ headSha, checks: [] });
+      }
+      expect(ci).toHaveBeenCalledTimes(2);
+      expect([readPrStatusCache.mock.calls.length, scan.mock.calls.length]).toEqual([0, 0]);
+      // A cache lookup still reports status from the canonical registry.
+      service["prStatusRegistryLoaded"] = false;
+      await local("get_forge_status", {}, context);
+      expect(readPrStatusCache).toHaveBeenCalledOnce();
+      expect(scan).toHaveBeenCalledOnce();
+    } finally {
+      service["prStatusRegistryLoaded"] = cached;
+      scan.mockRestore();
+      ci.mockRestore();
+    }
+  });
+
   it("forge tool cache reads and explicit refresh never publish transitions, attach PRs or write status", async () => {
     const cachedPr = githubPr({ number: 944, org: "pwrdrvr", repo: "PwrAgent", state: "failing", url: "https://github.com/pwrdrvr/PwrAgent/pull/944" });
     const fetchedAt = Date.now() - 90_000;

@@ -9964,9 +9964,9 @@ class DesktopAppServerService {
     const threadId = thread.id;
     // Snapshot reads must not call rememberPrStatuses: it publishes transitions.
     const observations = new Map<string, { pr: PrSummary; fetchedAt: number }>();
-    // Explicit provider reads never consume cached observations. In
-    // particular, checking one attached review must not scan every PR.
-    if (!args.refresh) {
+    // Only a cached status lookup consumes observations. A single commit
+    // check goes straight to the selected provider even without refresh.
+    if (operation === "get_forge_status" && !args.refresh) {
       const persisted = this.prStatusRegistryLoaded ? [] : Object.values(await this.getOverlayStore().readPrStatusCache());
       for (const entry of [...attached.map((pr) => ({ pr, fetchedAt: overlay?.prsFetchedAt ?? 0 })), ...persisted, ...this.prStatusRegistry.values()]) {
         const key = getPrStatusKey(entry.pr);
