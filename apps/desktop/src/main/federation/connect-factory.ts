@@ -1,0 +1,58 @@
+import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
+import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { threadTodoActionProject, threadTodoBlockingItems, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { factoryLocalHold, type FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
+import { sanitizeUserVisibleErrorText } from "@pwragent/shared/connect-display-labels";
+import { boundedText, inventoryThreads, threadProject } from "./connect-inventory";
+import type { ConnectFactoryRow } from "@pwragent/shared/contracts/pwf3-registry";
+
+// Only published cards and progress on threads this phone can already inspect.
+// No preview scan, transcript read, log bodies, paths, prompts or launch parameters.
+export function factoryFeed(index: NavigationQueryIndex, cards: readonly ThreadTodo[], runs: readonly FactoryWorkflowRun[],
+  running: (id: string) => boolean, opaqueKey: (key: string) => string, now: number) {
+  const threads = inventoryThreads(index);
+  const rows: ConnectFactoryRow[] = [];
+  function place(project: ReturnType<typeof threadProject>) {
+    return { projectKey: project && opaqueKey(project.key), project: project?.label };
+  }
+  for (const card of cards) {
+    if (card.status !== "open") continue;
+    const repair = card.key?.startsWith("dream-build-") && card.action?.type === "start_thread";
+    const kind = repair ? "repair" : card.key?.startsWith("dreaming-") || card.key?.startsWith("correction-") ? "draft"
+      : card.dependencyId?.startsWith("factory-notice:") ? "notice" : undefined;
+    if (!kind) continue;
+    const thread = threads.get(buildThreadIdentityKey(card.backend, card.threadId));
+    if (!thread) continue;
+    const named = threadTodoActionProject(card);
+    const project = named || kind === "notice" ? threadProject(thread, index, named) : undefined;
+    const other = card.action?.type === "start_thread" && (card.action.directorDestination || card.dispatchDefaults?.startThroughViewer);
+    const blocked = repair && (!named || other);
+    const state = blocked ? "desktop" : running(card.id) ? "running" : card.error ? "failed"
+      : threadTodoBlockingItems(card).length ? "held" : "open";
+    rows.push({
+      kind, title: boundedText(card.title, 200), ...place(project), updatedAt: card.updatedAt,
+      detail: card.detail ? boundedText(card.detail, 1000) : undefined, todoId: blocked ? undefined : card.id, state,
+      steps: card.items?.slice(0, 8).map(step =>
+        boundedText((step.checked ? "Done · " : step.prerequisite ? "Required · " : "Next · ") + step.text, 120)),
+      until: undefined,
+    });
+  }
+  for (const run of runs) {
+    const thread = threads.get(buildThreadIdentityKey(run.backend, run.threadId));
+    if (!thread) continue;
+    const hold = factoryLocalHold(run, now);
+    const log = run.log ?? [];
+    const state = hold ? "held" : run.running ? "running" : run.failed ? "failed" : "recent";
+    const reason = hold ? [hold.stepLabel, hold.reason].filter(Boolean).join(" · ") : run.failed?.reason;
+    rows.push({
+      kind: "workflow", title: boundedText(thread.title || "Factory workflow", 200),
+      ...place(threadProject(thread, index)), updatedAt: run.updatedAt,
+      detail: reason ? boundedText(sanitizeUserVisibleErrorText(reason), 300) : undefined,
+      todoId: undefined, state, until: hold?.until,
+      steps: log.slice(-8).map(step => boundedText(step.stepLabel, 92) + " · " + step.event.replace("_", " ")),
+    });
+  }
+  const priority = (row: ConnectFactoryRow) => row.kind === "repair" ? 0 : row.kind === "draft" ? 1
+    : row.state === "held" || row.state === "failed" ? 2 : row.state === "recent" ? 4 : 3;
+  return rows.sort((a, b) => priority(a) - priority(b) || b.updatedAt - a.updatedAt);
+}

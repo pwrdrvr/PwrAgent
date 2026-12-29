@@ -32,6 +32,7 @@ import { FALLBACK_PROJECT_UNAVAILABLE_LABEL, sanitizeProjectDisplayName } from "
 import { createCollectionService, projectCollection } from "../app-server/pwf3-collection-service";
 import { prSummariesEqual } from "../app-server/thread-pull-request-summaries";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
+import { factoryFeed } from "./connect-factory";
 import { boundedText, threadRow } from "./connect-inventory";
 import type { ConnectInboxPort } from "./connect-inbox";
 import {
@@ -157,6 +158,7 @@ export interface ConnectActionsPort {
     /** A v10 phone's settings. Absent, the thread starts on this computer's defaults. */
     choice?: ConnectLaunchChoice;
   }): Promise<ConnectThreadStart>;
+  factoryRuns?(): readonly import("@pwragent/shared/factory-workflow").FactoryWorkflowRun[];
   todos?: ConnectTodoPort;
   /** Requests, questions and cards that wait on the operator (CONNECT v11). */
   inbox?: ConnectInboxPort;
@@ -371,8 +373,8 @@ function formatTodoAction(todo: ThreadTodo, todos: ConnectTodoPort) {
 
 /** One card as a phone lists it. Its prompt is a preview; CONNECT v11 reads the whole one. */
 export function connectTodoRow(todo: ThreadTodo, thread: NavigationThreadSummary, todos: ConnectTodoPort) {
-  const projectLabel = sanitizeProjectDisplayName(todo.targetProject?.label, { projectKey: todo.targetProject?.key })
-    ?? sanitizeProjectDisplayName(todo.sourceProject?.label, { projectKey: todo.sourceProject?.key });
+  const project = todo.targetProject ?? todo.sourceProject;
+  const projectLabel = sanitizeProjectDisplayName(project?.label, { projectKey: project?.key });
   const action = formatTodoAction(todo, todos);
   const githubOnlyNote = !action && todo.ciApprovals?.length
     ? ["Review on GitHub:", ...todo.ciApprovals.slice(0, 2).map(e => e.url)].join(" ")
@@ -602,6 +604,35 @@ export class ConnectActions {
     if (!(scope instanceof Map) || !this.port.todos) return failure(E.ERR_SCOPE_DENIED);
     const index = await this.inventory(abort);
     let list: readonly ThreadTodo[];
+    if (scope.get(1) === "feed" && scope.get(2) === "connect-factory") {
+      if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
+      // The normal feed enriches every card with provider defaults. Only
+      // the reviewed Inbox item needs those settings here.
+      const cards = this.port.inbox?.todos() ?? await this.port.todos.list();
+      abort.throwIfAborted();
+      if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
+      const feed = factoryFeed(index, cards, this.port.factoryRuns?.() ?? [],
+        id => !!this.port.todos?.isRunning?.(id), opaqueConnectProjectKey, Date.now());
+      // Prefer proposals and holds ahead of recent thread activity. Leave room
+      // for the collection envelope even for multibyte titles and checklists.
+      const rows: DetCbor[] = [];
+      let budget = 180 * 1024;
+      for (const entry of feed) {
+        const row = tuple(entry.kind, entry.title, entry.projectKey, entry.project, entry.updatedAt,
+          entry.detail, entry.todoId, entry.state, entry.steps, entry.until);
+        budget -= encodeCbor(row).length;
+        if (budget < 0 || rows.length === 100) break;
+        rows.push(row);
+      }
+      const snapshot = projectCollection(rows, 1n, undefined, { scope, metadata: tuple(feed.length) });
+      if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
+      return this.collections.read("connect:" + caller.receipts, request, {
+        ...deniedSources,
+        [Id.THREAD_TODOS]: () => ({
+          ...snapshot, epoch: Buffer.from(snapshot.revision).readBigUInt64BE(), seq: 0n,
+        }),
+      }, page, true);
+    }
     if (scope.get(1) === "feed" && scope.get(2) === "connect") {
       list = await this.port.todos.list();
     } else {
