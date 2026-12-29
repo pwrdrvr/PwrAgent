@@ -108,7 +108,10 @@ fixed-through commit, head, merge base, evaluator version, policy and a
 digest of the bounded decision input. A writer's timestamp tells the owner
 when to refresh turn summaries. A status check alone does not change the
 decision. A request or outcome describing a fix still counts. Concurrent
-owners use the first stored answer for the same evidence.
+owners use the first stored answer for the same evidence. For different
+evidence, the later evaluation start wins. If two processes start in the same
+millisecond, an answer that considered post-review turns outranks one for the
+same change without them, whichever finishes first.
 
 The strictest setting wins: Settings → Factory "Require review strictly on
 the exact final commit" (`[factory] require_exact_head_review` in the

@@ -492,6 +492,8 @@ export class FactoryReviewCoverageRuntime {
       this.retryEvidenceAt.delete(readKey);
       input.postReviewTurns = decisionTurns(turns);
     }
+    // The verdict store relies on this shape: a key that extends another by
+    // ":" judged the same change with more post-review evidence.
     const cacheKey = input.postReviewTurns.length
       ? scopeKey + ":" + digest(input.postReviewTurns)
       : scopeKey;

@@ -29,7 +29,16 @@ export class SqliteFactoryReviewCoverageStore {
     `).get(prKey, cacheKey) as FactoryReviewCoverageVerdictRow | undefined;
   }
 
-  /** One statement and one commit; the first answer for a key wins. */
+  /**
+   * One statement and one commit; the first answer for a key wins.
+   *
+   * A different key replaces the row only when it is newer. Processes sharing
+   * a profile can start in the same millisecond, and the fractions they use to
+   * order their own starts mean nothing to each other. So within one
+   * millisecond, a key that adds post-review turns to the same decision
+   * (`<scope>:<turns digest>`) outranks the bare scope, whichever finishes
+   * first. Other keys need a strictly later start; a tie keeps the stored row.
+   */
   record(row: FactoryReviewCoverageVerdictRow): boolean {
     return this.state.raw.prepare(`
       INSERT INTO factory_review_coverage_verdicts
@@ -39,7 +48,13 @@ export class SqliteFactoryReviewCoverageStore {
         head_oid = excluded.head_oid, cache_key = excluded.cache_key, verdict = excluded.verdict,
         reason_code = excluded.reason_code, reason = excluded.reason, judged_at = excluded.judged_at
       WHERE factory_review_coverage_verdicts.cache_key <> excluded.cache_key
-        AND factory_review_coverage_verdicts.judged_at <= excluded.judged_at
+        AND CASE
+          WHEN CAST(factory_review_coverage_verdicts.judged_at AS INTEGER) <> CAST(excluded.judged_at AS INTEGER)
+            THEN factory_review_coverage_verdicts.judged_at < excluded.judged_at
+          WHEN instr(excluded.cache_key, factory_review_coverage_verdicts.cache_key || ':') = 1 THEN 1
+          WHEN instr(factory_review_coverage_verdicts.cache_key, excluded.cache_key || ':') = 1 THEN 0
+          ELSE factory_review_coverage_verdicts.judged_at < excluded.judged_at
+        END
     `).run(
       row.prKey,
       row.headOid,
