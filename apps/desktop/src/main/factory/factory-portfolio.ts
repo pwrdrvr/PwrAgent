@@ -20,7 +20,7 @@ export function portfolioStorage() {
 
 type Caller = NonNullable<PwrAgentFactoryContext["caller"]>;
 export interface PortfolioPorts {
-  store: FactoryPortfolioStore & Pick<ReturnType<typeof portfolioStorage>, "loop">;
+  store: FactoryPortfolioStore & { loop: Pick<ReturnType<typeof portfolioStorage>["loop"], "readConfig"> };
   listProjects(): Promise<FactoryProjectOption[]>;
   authorized(caller: Caller): Promise<boolean>;
   owner(): string | undefined;
