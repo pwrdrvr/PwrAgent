@@ -361,6 +361,7 @@ it("sends more than the burst without reaching the service's limit", async () =>
 it.each([
   ["an unencrypted remote address", { url: "ws://connect.example.com/socket" }],
   ["no relay allowance", { relay: null }],
+  ["a relay rate of zero", { relay: { maxFrameBytes: 131072, bytesPerSecond: 0 } }],
 ])("refuses %s before connecting", async (_, change) => {
   const room = await service();
   await expect(openRelay({ ...room.join("viewer"), ...change }, {} as never, new AbortController().signal))

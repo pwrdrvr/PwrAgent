@@ -131,6 +131,8 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
     const local = url.hostname === "127.0.0.1" || url.hostname === "[::1]";
     if (url.protocol !== "wss:" && !(local && url.protocol === "ws:")) throw new RelayError("unavailable");
     if (!join.relay || join.relay.maxFrameBytes < recordLimit) throw new RelayError("unavailable");
+    // Nothing could be sent after the first burst, and no wait for it would end.
+    if (!(join.relay.bytesPerSecond > 0)) throw new RelayError("unavailable");
     const pace = new RelayPace(join.relay.bytesPerSecond);
     const socket = new WebSocket(url, [sessionProtocol, ticketPrefix + join.ticket], {
       perMessageDeflate: false, maxPayload: join.relay.maxFrameBytes, followRedirects: false, handshakeTimeout: 10000,
