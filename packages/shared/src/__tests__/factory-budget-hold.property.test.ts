@@ -147,7 +147,7 @@ describe("the budget outlook", () => {
     // Investigation and review each reserve a turn.
     expect(needed).toBe(2);
     expect(factoryDailyTurnsNote(60, 35, needed))
-      .toBe("$60.00 a day pays for 1 full turn of $35.00. One branch needs at least 2, so it finishes on a later day.");
+      .toBe("$60.00 a day pays for 1 full turn of $35.00. One branch needs at least 2, so it cannot finish in one day.");
     expect(factoryDailyTurnsNote(20, 35, needed))
       .toBe("$20.00 a day pays for 0 full turns of $35.00. No coding turn can start until the limit covers one.");
     expect(factoryDailyTurnsNote(70, 35, needed)).toBeUndefined();

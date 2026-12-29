@@ -172,7 +172,7 @@ export function factoryDailyTurnsNote(limitUsd: number, turnMaxUsd: number | und
   if (perDay >= turnsNeeded) return undefined;
   return `${usd(limitUsd)} a day pays for ${turns(perDay)} of ${usd(turnMaxUsd)}. `
     + (perDay === 0 ? "No coding turn can start until the limit covers one."
-      : `One branch needs at least ${turnsNeeded}, so it finishes on a later day.`);
+      : `One branch needs at least ${turnsNeeded}, so it cannot finish in one day.`);
 }
 
 /** Why the amount in Project setup is not the amount enforced. Undefined when it is. */

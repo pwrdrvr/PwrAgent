@@ -18,7 +18,7 @@ Read `modelChoices` on the owner. Choose exact coding IDs for investigation, ind
 
 `automation.spendUsd` is the effective daily limit: the lowest amount in `dailyLimits`, which names each source. When it is below the amount in `assignment`, tell the operator which source applies. Raising Project setup alone does not raise a repository, machine, fleet or default limit.
 
-`budget` divides that limit into coding turns. `chargedUsd` is final, and `heldUsd` is reserved for started turns with no final charge. Both count against the limit until `resetsAt`. `nextReservationUsd` is what one coding turn reserves, so `fullTurnsLeft` turns still fit today and `fullTurnsPerDay` fit in a whole day. When `turnsNote` is present, the limit cannot pay for one branch in a day: tell the operator before they expect it to finish.
+`budget` divides that limit into coding turns. `chargedUsd` is final, and `heldUsd` is reserved for started turns with no final charge. Both count against the limit until `resetsAt`. `nextReservationUsd` is what one coding turn reserves, so `fullTurnsLeft` turns still fit today and `fullTurnsPerDay` fit in a whole day. When `turnsNote` is present, the limit cannot pay for one branch in a day. A newer base makes a held branch investigate again, so it may not finish at all: tell the operator.
 
 Check any `sessionRequirement` before promising execution. Claude needs a verified first-party session still idle on the implementing thread, with matching context and no competing work. Ordinary completed turns close the session. An existing scheduled wake can keep it open, but active background tasks block Factory. Never open or refresh a session or schedule a wake to qualify. Report the hold if the thread cannot confirm its session.
 

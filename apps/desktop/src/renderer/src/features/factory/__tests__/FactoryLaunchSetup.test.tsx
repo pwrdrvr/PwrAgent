@@ -173,7 +173,7 @@ it("says when the limit in force cannot pay for one branch's turns in a day", as
   const first = mount(read(60));
   await screen.findByText("Project setup allows $500.00, but PwrAgent’s default stops at $60.00. "
     + "Set autopilot.daily_spend_usd in .pwragent/FACTORY.md to raise it.");
-  expect(screen.getByText("$60.00 a day pays for 1 full turn of $35.00. One branch needs at least 2, so it finishes on a later day."))
+  expect(screen.getByText("$60.00 a day pays for 1 full turn of $35.00. One branch needs at least 2, so it cannot finish in one day."))
     .toBeVisible();
   first.unmount();
   // A limit that covers investigation and review needs no warning.
