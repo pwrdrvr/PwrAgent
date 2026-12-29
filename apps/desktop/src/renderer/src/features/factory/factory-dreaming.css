@@ -1,0 +1,99 @@
+.factory-dream {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.factory-dream section,
+.factory-dream__row,
+.factory-dream details[open] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.factory-dream section + section,
+.factory-dream__row {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 12px;
+}
+
+.factory-dream__line {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.factory-dream h3,
+.factory-dream p,
+.factory-dream ul,
+.factory-dream pre,
+.factory-dream blockquote {
+  margin: 0;
+}
+
+.factory-dream h3,
+.factory-dream strong {
+  font-size: 13px;
+  color: var(--text-primary);
+  font-weight: 600;
+  margin-right: auto;
+}
+
+.factory-dream .select-trigger {
+  flex: 1 1 140px;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  font: inherit;
+  color: var(--text-primary);
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+}
+
+.factory-dream .button {
+  max-width: 100%;
+  min-height: 28px;
+  height: auto;
+  white-space: normal;
+}
+
+.factory-dream summary {
+  width: fit-content;
+  padding: 4px 0;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.factory-dream summary:hover {
+  text-decoration: underline;
+}
+
+.factory-dream pre,
+.factory-dream blockquote {
+  white-space: pre-wrap;
+  padding: 8px;
+  background: var(--bg-input);
+  font-size: 12px;
+}
+
+.factory-dream cite {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-primary);
+}
+
+.factory-dream [role="alert"] {
+  color: var(--danger-text);
+}
+
+.factory-dream [role="status"]:empty {
+  display: none;
+}

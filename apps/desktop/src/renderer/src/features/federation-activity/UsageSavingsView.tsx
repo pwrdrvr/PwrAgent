@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import {
   savingsPresets, savingsWindows, type AutomationSavingsSummary, type SavingsDay, type DreamingActor,
   type DreamingCandidate, type DreamingEvaluation, type DreamingResult, type DreamingSchedule,
@@ -6,7 +6,7 @@ import {
 } from "@pwragent/shared/automation-savings";
 import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { useNavigationQueryResource } from "../../lib/useNavigationQueryResource";
+import { useDreamingAgents } from "./useDreamingAgents";
 import {
   DREAMING_EVALUATION_DAYS, DREAMING_RESERVE_USD, dreamingActor, dreamingActorKey, dreamingExitLabel,
   dreamingFailed, dreamingProposals, dreamingRunBlock, dreamingSchedule, dreamingStatusLabel,
@@ -56,28 +56,6 @@ function useDreaming(desktopApi: DesktopApi | undefined, revision: number) {
     return () => { current = false; };
   }, [desktopApi, revision]);
   return [dreaming, setDreaming] as const;
-}
-
-type DreamingAgent = { actor: DreamingActor; label: string };
-
-/** Local Full Access Agents, from the owner's paged inventory, read only while a choice is needed. */
-function useLocalAgents(desktopApi: DesktopApi | undefined, active: boolean) {
-  const inventory = useNavigationQueryResource({
-    desktopApi,
-    active,
-    request: desktopApi?.getNavigationQueryPage ? {
-      protocol: 2,
-      consumer: "settings",
-      query: { kind: "messaging-threads", agentOnly: true },
-      pageSize: 100,
-    } : undefined,
-  });
-  const page = inventory.state?.page;
-  const agents = useMemo<DreamingAgent[]>(() => (page?.entries ?? []).flatMap(({ row }) =>
-    row.agent && !row.federation && row.executionMode === "full-access"
-      ? [{ actor: { backend: row.source, threadId: row.id }, label: row.agent.name || row.title }]
-      : []), [page]);
-  return { agents, loading: active && Boolean(desktopApi?.getNavigationQueryPage) && !page && !inventory.state?.error };
 }
 
 function SegmentedControl<T extends string | number>({ label, value, options, onChange }: {
@@ -307,7 +285,7 @@ function DreamingSection({ dreaming, update, desktopApi }: {
   const corrections = dreaming.proposals.filter(row => row.reviewOnly);
   const evaluations = result?.evaluations ?? [];
   const last = result?.last;
-  const { agents, loading } = useLocalAgents(desktopApi, !schedule);
+  const { agents, loading } = useDreamingAgents(desktopApi, !schedule);
   const [chosen, setChosen] = useState<DreamingActor>();
   const [busy, setBusy] = useState<"run" | "preview" | "schedule">();
   const [failure, setFailure] = useState<string>();

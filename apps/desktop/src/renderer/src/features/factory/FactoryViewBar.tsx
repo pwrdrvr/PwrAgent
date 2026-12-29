@@ -128,6 +128,7 @@ export interface FactoryViewBarProps {
   onSelectHomeView: (next: FactoryHomeView) => void;
   queueCount: number;
   backlogCount: number;
+  onOpenDreaming?: () => void;
   onOpenBrief?: () => void;
   observedAt?: number;
   readHealth?: FactoryReadHealth;
@@ -175,6 +176,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     onSelectHomeView,
     queueCount,
     backlogCount,
+    onOpenDreaming,
     onOpenBrief,
     observedAt,
     readHealth,
@@ -745,6 +747,13 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
             onReviewOutside={onReviewOutside ?? (() => onSelectHomeView("backlog"))}
             onShowInStuck={onShowInStuck}
           />
+        ) : null}
+
+        {onOpenDreaming ? (
+          <button type="button" className="button button--secondary factory-btn--sm"
+            aria-haspopup="dialog" onClick={onOpenDreaming}>
+            Dreaming
+          </button>
         ) : null}
 
         {onOpenBrief ? (

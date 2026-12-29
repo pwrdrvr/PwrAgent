@@ -1,0 +1,179 @@
+import { useState } from "react";
+import type { DreamingActor, DreamingCandidate } from "@pwragent/shared/automation-savings";
+import { threadTodoActionProject, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
+import { dreamingProposal, evaluationDaysLeft } from "../federation-activity/savings-dreaming";
+import { useThreadTodoFullAccessGate, withSeenExecutionMode } from "../thread-todos/useThreadTodoFullAccessGate";
+import {
+  dreamingRows, recheckCard, worktreeBlock, type DreamingApi, type DreamingSnapshot, type RankedProposal,
+} from "./factory-dreaming";
+
+export function dollars(value: number) {
+  return "$" + value.toFixed(value !== 0 && Math.abs(value) < 0.01 ? 4 : 2);
+}
+
+export function timeLabel(value: number) {
+  return new Date(value).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+const secondary = "button button--secondary factory-btn--sm";
+const primary = "button button--primary factory-btn--sm";
+
+type Props = {
+  api: DreamingApi;
+  projects: ReadonlyMap<string, FactoryProjectOption>;
+  projectKey?: string;
+  data: DreamingSnapshot;
+  busy: boolean;
+  act: (label: string, task: () => Promise<string>, refresh?: boolean) => Promise<void>;
+  openThread: (target: DreamingActor) => void;
+};
+
+function Evidence({ candidate, proposal }: { candidate: DreamingCandidate; proposal?: RankedProposal }) {
+  return <p>{candidate.source} · {candidate.runs} runs
+    {candidate.micros > 0 && " · " + dollars(candidate.micros / 1e6) + " spend"}
+    {candidate.tokens > 0 && " · " + candidate.tokens.toLocaleString() + " tokens"}
+    {proposal && " · " + proposal.failures + " failures · " + proposal.retries + " retries"}</p>;
+}
+
+export function DreamingResults(props: Props) {
+  const { api, data, projects, projectKey, busy, act, openThread } = props;
+  const { preview, savings, result, cards } = data;
+  const gate = useThreadTodoFullAccessGate({ desktopApi: api });
+  const [adopting, setAdopting] = useState<string>();
+  const evaluations = result?.evaluations ?? [];
+  const tracking = new Set(evaluations.map(item => item.id));
+  const rows = dreamingRows(cards, preview?.proposals ?? []);
+  const visible = rows.filter(({ proposal, card }) => !projectKey
+    || (proposal ? proposal.projectKey : card && threadTodoActionProject(card)?.key) === projectKey);
+
+  function start(card: ThreadTodo) {
+    const options = { workMode: "worktree" as const };
+    void gate.gateRun(card, options, () => act("Starting worktree…", async () => {
+      const current = await recheckCard(api, card);
+      const reason = worktreeBlock(current, projects);
+      if (reason || current.action?.type !== "start_thread") throw new Error(reason ?? "Review the updated action.");
+      const { todo } = await api.runThreadTodoAction!({
+        id: current.id, ...withSeenExecutionMode(current, options), seenPrompt: current.action.prompt,
+      });
+      if (todo.status !== "done" || todo.id !== current.id || todo.error) {
+        throw new Error(todo.error || "Start unconfirmed. Check the Agent’s to-dos before retrying.");
+      }
+      if (todo.startedThread?.setupFailure) return "Thread started. Setup failed · " + todo.startedThread.setupFailure;
+      return todo.result || "Worktree started. Open the Agent to follow the fix.";
+    }));
+  }
+
+  function track(id: string, actor: DreamingActor) {
+    if (tracking.has(id)) return <span>Tracking started</span>;
+    return adopting !== id ? (
+      <button type="button" className={secondary} disabled={busy} onClick={() => setAdopting(id)}>Mark live…</button>
+    ) : <>
+      <p>Confirm the change is live before comparing the 7 days before and after adoption.</p>
+      <button type="button" className={primary} disabled={busy} onClick={() => void act("Starting comparison…", async () => {
+        const next = await api.dreaming!({ action: "track", actor, todoId: id });
+        if (!next.evaluations.some(item => item.id === id)) throw new Error("Tracking unconfirmed. Refresh to check.");
+        setAdopting(undefined);
+        return "Tracking started for 7 days.";
+      })}>Track 7 days</button>
+      <button type="button" className={secondary} disabled={busy} onClick={() => setAdopting(undefined)}>Cancel</button>
+    </>;
+  }
+
+  return <>
+    {gate.fullAccessRiskDialog}
+    <section>
+      <h3>Recurring work</h3>
+      {preview ? <p>{preview.sampled ? "Sampled activity · Older runs may be missing" : "Last 7 days"}
+        {" · Estimated run cost " + dollars(preview.estimatedUsd)}</p> : <p>Preview recurring spend and failures before drafting fixes.</p>}
+      {preview && !preview.proposals?.length && preview.candidates.map((candidate, index) =>
+        <div key={index} className="factory-dream__row">
+          <strong>{index + 1}. {candidate.slug}</strong>
+          <Evidence candidate={candidate} />
+        </div>)}
+      {preview && !preview.candidates.length && !preview.proposals?.length
+        && <p>No recurring work found. Preview again after more runs.</p>}
+      {!visible.length && <p>No proposals in this scope. Run now to draft to-dos from eligible work.</p>}
+      {visible.map(({ proposal, card }, index) => {
+        const target = card && threadTodoActionProject(card);
+        const legacy = card && dreamingProposal(card);
+        const build = card?.action?.type === "start_thread" ? card.action : undefined;
+        const reason = card && !legacy && (worktreeBlock(card, projects)
+          ?? (proposal && proposal.projectKey !== target?.key ? "Project mismatch. Refresh and check the original to-do." : undefined));
+        const actor = card ? { backend: card.backend, threadId: card.threadId } : result?.last?.actor;
+        const label = proposal?.projectKey ? projects.get(proposal.projectKey)?.label ?? proposal.projectKey : target?.label;
+        return <div className="factory-dream__row" key={card?.id ?? proposal?.key}>
+          <div className="factory-dream__line">
+            <strong>{proposal && (index + 1) + ". "}{proposal?.title ?? card?.title}</strong>
+            <span>{proposal?.kind ?? legacy?.kind ?? "Worktree"} · {proposal?.status ?? card?.status}</span>
+          </div>
+          {label && <p>{label}</p>}
+          {proposal && <Evidence candidate={proposal} proposal={proposal} />}
+          <details>
+            <summary>Review {card ? "to-do" : "proposal"}</summary>
+            <p>{proposal?.detail ?? legacy?.evidence ?? card?.detail}</p>
+            {proposal && <>
+              <p>Last seen {timeLabel(proposal.lastAt)} · {proposal.slug}</p>
+              <p>{proposal.plan}</p>
+              <ul>{proposal.verification.map((check, i) => <li key={i}>{check}</li>)}</ul>
+              {proposal.projectKey && proposal.knowledge?.map((note, i) =>
+                <blockquote key={i}>{note.text}<cite>{note.citation}</cite></blockquote>)}
+              {!proposal.projectKey && <p>Unassigned work · Preview only. Choose a project to scope a fix.</p>}
+              {proposal.status === "new" && proposal.projectKey && <p>Run now to draft a to-do for review.</p>}
+              {proposal.status === "open" && !card && <p>To-do unavailable. Refresh or inspect the original Agent.</p>}
+            </>}
+            {build && <><p>{target?.path} · {build.backend ?? card?.backend} · {build.model ?? "Inherited model"}
+              {" · Access · "}{build.nativeAccessMode?.id ?? build.executionMode ?? card?.dispatchDefaults?.threadExecutionMode ?? "Inherited"}</p>
+              <pre>{build.prompt}</pre></>}
+            {legacy?.draft && <pre>{legacy.draft}</pre>}
+            {reason && <p role="alert">{reason}</p>}
+            {card?.error && <p role="alert">{card.error}</p>}
+            <div className="factory-dream__line">
+              {card && build && !reason && api.runThreadTodoAction && <button type="button" className={primary}
+                disabled={busy} onClick={() => start(card)}>Start in worktree</button>}
+              {card && legacy && !legacy.reviewOnly && actor && api.dreaming && <>
+                <button type="button" className={secondary} disabled={busy} onClick={() => void act("Testing draft…", async () => {
+                  const { test } = await api.dreaming!({ action: "test", actor, todoId: card.id });
+                  if (!test?.passed) throw new Error(test?.detail ?? "No test result. Refresh to retry.");
+                  return test.detail;
+                }, false)}>Test draft</button>
+                {track(card.id, actor)}
+              </>}
+              {proposal?.status === "done" && proposal.projectKey && proposal.todoId && actor && api.dreaming
+                && track(proposal.todoId, actor)}
+              {card && api.resolveThreadTodo && <button type="button" className={secondary} disabled={busy}
+                onClick={() => void act("Dismissing…", async () => {
+                  await recheckCard(api, card);
+                  const { todo } = await api.resolveThreadTodo!({ id: card.id, status: "dismissed" });
+                  if (todo.id !== card.id || todo.status !== "dismissed") throw new Error("Dismissal unconfirmed. Refresh to check.");
+                  return "Dismissed · " + card.title;
+                })}>Dismiss</button>}
+              {actor && <button type="button" className={secondary} disabled={busy} onClick={() => openThread(actor)}>Open Agent</button>}
+            </div>
+          </details>
+        </div>;
+      })}
+    </section>
+    <section>
+      <h3>Measured change · Local profile</h3>
+      {!evaluations.length && <p>Mark an adopted fix live to compare cost or tokens per run.</p>}
+      {evaluations.map(row => {
+        const amount = (n: number) => row.metric === "usd" ? dollars(n) : n.toLocaleString() + " tokens";
+        return <div className="factory-dream__row" key={row.id}>
+          <strong>{row.slug} · {row.status}</strong>
+          <p>{amount(row.before)} ({row.beforeRuns} runs) → {row.after === undefined ? "Awaiting data" : amount(row.after)}
+            {" (" + row.afterRuns + " runs)"}</p>
+          {row.beforeSuccessPct !== undefined && row.afterSuccessPct !== undefined
+            && <p>Success · {row.beforeSuccessPct}% → {row.afterSuccessPct}%</p>}
+          {row.status === "collecting" && <p>{evaluationDaysLeft(row, Date.now())} days left</p>}
+        </div>;
+      })}
+      {savings && <>
+        <h3>Automation savings · Local profile · 7 days</h3>
+        <p>Estimated savings · {dollars(savings.savedUsd.p50)} · Regular baseline{savings.partial && " · Partial data"}</p>
+        <p>Measured spend · {dollars(savings.measuredUsd)} · Estimated spend · {dollars(savings.estimatedUsd)}</p>
+        <p>Profile totals include other automations. A change in cost alone does not establish its cause.</p>
+      </>}
+    </section>
+  </>;
+}

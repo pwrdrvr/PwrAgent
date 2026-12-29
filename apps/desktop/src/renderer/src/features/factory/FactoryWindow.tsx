@@ -167,6 +167,7 @@ import { FactoryModalSheet, FactoryShortcutsSheet, FactorySlideover } from "./Fa
 import { useStaleTodoKeepActiveIds } from "../thread-todos/stale-todo-keep-active";
 import { FactoryTimelineView } from "./FactoryTimelineView";
 import { FactoryBoardBar } from "./FactoryBoardBar";
+import { FactoryDreaming } from "./FactoryDreaming";
 import { FactoryViewBar } from "./FactoryViewBar";
 import {
   factoryRows,
@@ -237,7 +238,7 @@ const MODE_LABELS: Record<FactoryAutopilotMode, string> = {
   enforce: "Enforce",
 };
 
-type FactoryOverlay = "launch" | "policy" | "machines" | "brief" | "mergeAll" | "keys" | "prepare" | "remotePrs" | null;
+type FactoryOverlay = "dreaming" | "launch" | "policy" | "machines" | "brief" | "mergeAll" | "keys" | "prepare" | "remotePrs" | null;
 
 /** Overlays that hold a form the operator may not have saved. */
 function overlayHoldsForm(overlay: FactoryOverlay): boolean {
@@ -622,7 +623,13 @@ export function FactoryWindow() {
             onRegisterCommandRunner={registerBoardCommandRunner}
           />
         ) : projects || listError ? (
-          <FirstRun listError={listError} listing={listing} adding={adding} onRetry={refreshProjects} />
+          <>
+            <FirstRun listError={listError} listing={listing} adding={adding} onRetry={refreshProjects}
+              onDreaming={() => setOverlay("dreaming")} />
+            {overlay === "dreaming" ? (
+              <FactoryDreaming api={api} projects={registeredProjects} current={registeredProjects} onClose={closeOverlay} />
+            ) : null}
+          </>
         ) : (
           <p className="factory-initial" role="status">Loading registered projects…</p>
         )}
@@ -696,7 +703,7 @@ function useAddProject(onAdded: (key: string) => void): AddProjectState | undefi
   return pick && register ? { add: () => addPath(), addPath, busy, error } : undefined;
 }
 
-function FirstRun(props: { listError: boolean; listing: boolean; adding?: AddProjectState; onRetry: () => void }) {
+function FirstRun(props: { onDreaming: () => void; listError: boolean; listing: boolean; adding?: AddProjectState; onRetry: () => void }) {
   return (
     <div className="factory-initial factory-first-run">
       <h1>Track a repository to start</h1>
@@ -708,6 +715,8 @@ function FirstRun(props: { listError: boolean; listing: boolean; adding?: AddPro
             {props.adding.busy ? "Adding…" : "Add a project…"}
           </button>
         ) : null}
+        <button type="button" className="button button--secondary" aria-haspopup="dialog"
+          onClick={props.onDreaming}>Dreaming</button>
         {props.listError ? (
           <button className="button button--secondary" type="button" onClick={props.onRetry} disabled={props.listing}>
             Try again
@@ -4316,6 +4325,7 @@ function FactoryWorkspace(props: {
           onSelectHomeView={handleSelectHomeView}
           queueCount={openQueueCount}
           backlogCount={backlogCount}
+          onOpenDreaming={() => props.setOverlay("dreaming")}
           onOpenBrief={canStart && props.submit && briefProject ? () => openBriefForProject() : undefined}
           observedAt={oldestObservedAt}
           readHealth={readHealth.health}
@@ -5211,6 +5221,11 @@ function FactoryWorkspace(props: {
             }}
             onClose={props.closeOverlay}
           />
+        ) : null}
+
+        {props.overlay === "dreaming" && api ? (
+          <FactoryDreaming api={api} projects={props.projects} current={scopedProjects}
+            counts={projectItemCounts} failures={projectReadErrors} onClose={props.closeOverlay} />
         ) : null}
 
         {props.overlay === "brief" && briefProject && api ? (
