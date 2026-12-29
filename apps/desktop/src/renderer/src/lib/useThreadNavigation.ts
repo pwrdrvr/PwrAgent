@@ -4436,7 +4436,7 @@ export function useThreadNavigation(
   const launchpadUpdateRevisionRef = useRef(new Map<string, number>());
   const pendingPickedLaunchpadRef = useRef(new Map<string, NavigationLaunchpadDraft>());
   // A page already in flight may still carry the status from before the pick.
-  // Retain the registration result until that refresh finishes; later events win.
+  // Retain the latest status until a subsequent page agrees; later events win.
   const pickedDirectoryGitStatusRef = useRef(new Map<string, NavigationDirectoryGitStatus | null>());
   const pendingDirectoryGitStatusRef = useRef(
     new Map<string, NavigationDirectoryGitStatus | null>(),
@@ -4992,6 +4992,11 @@ export function useThreadNavigation(
         let reconciled = reconcileLoadedNavigationRows(current.rows, next);
         for (const [directoryKey, gitStatus] of pickedDirectoryGitStatusRef.current) {
           reconciled = applyDirectoryGitStatusUpdate(reconciled, { directoryKey, gitStatus }) ?? reconciled;
+          const observed = next.directoryRows.get(directoryKey);
+          if (!pendingPickedLaunchpadRef.current.has(directoryKey) && observed
+            && JSON.stringify(observed.gitStatus ?? null) === JSON.stringify(gitStatus)) {
+            pickedDirectoryGitStatusRef.current.delete(directoryKey);
+          }
         }
         if (!prChipLocationIndexRef.current || !samePrChipMembership(prChipLocationIndexRef.current.snapshot, reconciled)) {
           prChipLocationIndexRef.current = buildPrChipLocationIndex(reconciled);
@@ -8980,14 +8985,20 @@ export function useThreadNavigation(
         const pickedLaunchpad =
           pendingPickedLaunchpadRef.current.get(result.directoryKey) ??
           result.launchpad;
-        setState((current) => ({
-          ...current,
-          rows: applyLaunchpadUpdateIfMissing(
+        const pickedGitStatus = pickedDirectoryGitStatusRef.current.get(result.directoryKey);
+        setState((current) => {
+          const rows = applyLaunchpadUpdateIfMissing(
             current.rows,
             pickedLaunchpad,
             result.defaults,
-          ),
-        }));
+          );
+          return {
+            ...current,
+            rows: pickedGitStatus !== undefined
+              ? applyDirectoryGitStatusUpdate(rows, { directoryKey: result.directoryKey, gitStatus: pickedGitStatus })
+              : rows,
+          };
+        });
         setSelectedItemKey(selectionKey);
         await desktopApi.refreshDirectoryGitStatuses?.({
           directoryKeys: [result.directoryKey],
@@ -9008,7 +9019,6 @@ export function useThreadNavigation(
       } finally {
         if (pendingPickedDirectoryKey) {
           pendingPickedLaunchpadRef.current.delete(pendingPickedDirectoryKey);
-          pickedDirectoryGitStatusRef.current.delete(pendingPickedDirectoryKey);
         }
         setPickingDirectory(false);
       }
