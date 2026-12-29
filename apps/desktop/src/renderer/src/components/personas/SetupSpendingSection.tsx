@@ -25,7 +25,8 @@ export function useSetupSpending(plan: FactorySetupPlan, grants: readonly Factor
     () => plan.preferences?.codingBudgetMode === "unlimited" && plan.spending?.codingTurns.unlimitedEligible === true,
   );
   const decision = plan.spending?.decision;
-  const unlimitedSelected = selected.includes("coding_turns") && codingUnlimited;
+  const unlimitedSelected = selected.includes("coding_turns") && codingUnlimited
+    && plan.spending?.codingTurns.unlimitedEligible === true;
   const spending: FactorySpendingApproval = {
     ...(selected.includes("coding_turns")
       ? unlimitedSelected

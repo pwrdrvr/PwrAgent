@@ -106,10 +106,11 @@ import {
   type ClaudeSkillFile,
 } from "./claude-skills";
 import {
-  CLAUDE_RESET_TOLERANCE_MS, canonicalClaudeRateLimit, claudeCreditsRenewTogether, claudeRateLimits,
+  CLAUDE_RESET_TOLERANCE_MS, canonicalClaudeRateLimit, claudeCreditsRenewTogether, claudeExtraUsage, claudeRateLimits,
   claudeStreamRateLimits, claudeTelemetry,
   claudeTurnUsage,
 } from "./claude-usage";
+import type { FactoryClaudeExtraUsage } from "@pwragent/shared/factory-budget";
 import { PlanLimitStore } from "../app-server/plan-limit-store";
 import { claudeCommandActivity, groupClaudeActivities } from "./claude-activity";
 import { ClaudeTurnReasoningTracker, type ClaudeReasoningMutation } from "./claude-reasoning";
@@ -1091,6 +1092,7 @@ export class ClaudeBackend {
    */
   private launchEpoch = 0;
   private latestProviderSession?: string;
+  private observedExtraUsage?: { epoch: number; accountId?: string; extraUsage: FactoryClaudeExtraUsage };
   private readonly discoveryOperations = new Set<Promise<unknown>>();
   private readonly discoveryController = new AbortController();
   private nextModelRefreshAt = 0;
@@ -1238,6 +1240,16 @@ export class ClaudeBackend {
       || live.config.providerEnvRevision !== this.options.providerEnvRevision?.()) return undefined;
     const account = this.currentProviderAccount();
     return account && live.providerAccount?.accountId === account.accountId ? account.accountId : undefined;
+  }
+
+  /** Paid extra-usage state observed from the current Claude account's usage probe. */
+  factoryClaudeExtraUsage(): FactoryClaudeExtraUsage | undefined {
+    if (!this.available() || this.authObservation.expired) return undefined;
+    const observed = this.observedExtraUsage;
+    if (!observed || observed.epoch !== this.launchEpoch) return undefined;
+    const account = this.currentProviderAccount();
+    if (account?.accountId && observed.accountId && observed.accountId !== account.accountId) return undefined;
+    return observed.extraUsage;
   }
 
   /** Only current SDK sessions can confirm identity. Closing the newest one cannot resurrect an older login. */
@@ -4131,6 +4143,16 @@ export class ClaudeBackend {
     // failed or empty probe keeps the last good reading; only an account
     // Claude does not meter by subscription clears it.
     const limits = usage?.rate_limits_available && usage.rate_limits ? claudeRateLimits(usage) : [];
+    if (usage && live.accountEpoch === this.launchEpoch) {
+      if (usage.rate_limits_available && usage.rate_limits) {
+        const extra = claudeExtraUsage(usage);
+        this.observedExtraUsage = extra
+          ? { epoch: live.accountEpoch, accountId: live.providerAccount?.accountId, extraUsage: extra }
+          : undefined;
+      } else if (!usage.rate_limits_available && claudeHasNoPlanLimits(this.installation)) {
+        this.observedExtraUsage = undefined;
+      }
+    }
     let changed = false;
     if (limits.length > 0) changed = this.mergeRateLimits(limits, true, since);
     else if (usage && !usage.rate_limits_available && claudeHasNoPlanLimits(this.installation)) {
@@ -4264,6 +4286,7 @@ export class ClaudeBackend {
 
   /** An account Claude does not meter by plan has no limits. Returns whether that changed them. */
   private clearRateLimits(): boolean {
+    this.observedExtraUsage = undefined;
     const changed = this.planLimits.clear("claude");
     if (changed) this.saveRateLimits();
     return changed;

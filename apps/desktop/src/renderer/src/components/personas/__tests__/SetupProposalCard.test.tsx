@@ -811,4 +811,25 @@ it("approves subscription unlimited coding without turnMaxUsd, displays disclosu
   view.rerender(<SetupProposalCard proposal={{ ...spendingProposal, plan: ineligiblePlan }} busy={false} decide={vi.fn()} />);
   expect(screen.queryByLabelText("Disable Factory dollar budget for eligible subscription coding turns")).toBeNull();
   expect(screen.getByText(/Subscription unlimited coding unavailable · API-key accounts are metered/)).toBeVisible();
+
+  // In-place refresh that flips unlimitedEligible true -> false must not deadlock approval:
+  // entering a valid capped per-turn amount must submit turnMaxUsd, not codingBudgetMode: "unlimited".
+  const refreshDecide = vi.fn();
+  const refreshView = render(<SetupProposalCard proposal={{ ...spendingProposal, plan: basePlan }} busy={false} decide={refreshDecide} />);
+  fireEvent.click(within(refreshView.container).getByLabelText("Set a daily limit for this project"));
+  fireEvent.click(within(refreshView.container).getByLabelText("Allow decision calls"));
+  fireEvent.click(within(refreshView.container).getByLabelText(/Confirm coding costs/));
+  expect(within(refreshView.container).getByLabelText("Disable Factory dollar budget for eligible subscription coding turns")).toBeChecked();
+  refreshView.rerender(<SetupProposalCard proposal={{ ...spendingProposal, plan: ineligiblePlan }} busy={false} decide={refreshDecide} />);
+  expect(within(refreshView.container).queryByLabelText("Disable Factory dollar budget for eligible subscription coding turns")).toBeNull();
+  const perTurnInput = within(refreshView.container).getByLabelText(/Most one turn/);
+  fireEvent.change(perTurnInput, { target: { value: "0.4" } });
+  const approveAfterRefresh = within(refreshView.container).getByRole("button", { name: "Approve" });
+  expect(approveAfterRefresh).toBeEnabled();
+  fireEvent.click(approveAfterRefresh);
+  expect(refreshDecide).toHaveBeenCalledExactlyOnceWith({
+    id: proposal.id, version: proposal.version, action: "approve",
+    grants: ["semi_auto", "daily_spend", "decision_calls", "coding_turns"],
+    spending: { dailyUsd: 5, decisionMaxUsd: 0.03, turnMaxUsd: 0.4 },
+  });
 });

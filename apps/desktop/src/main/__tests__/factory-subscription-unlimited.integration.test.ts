@@ -860,9 +860,10 @@ describe("full-stack parity: discovery, grouped approval, readback, restart, rev
     expect((await h.snapshot()).codingBudget).toMatchObject({
       mode: "unlimited", effectiveUnlimited: false, holdReason: expect.stringContaining("this machine"),
     });
+    expect(await h.authority().readAutomation(projectKey, threadRef)).toBeUndefined();
     await expect(h.authority().reserveSpend({
       projectKey, threadRef, claimId: "blocked-machine", planDigest, maxUsd: 0, kind: "investigation", unlimitedCoding: true,
-    })).rejects.toThrow(/Subscription unlimited coding is not authorized|Explicit higher-level daily limit/);
+    })).rejects.toThrow(/Factory spending is paused|Subscription unlimited coding is not authorized|Explicit higher-level daily limit/);
     await h.setMachineLimit(undefined);
 
     // 2. Explicit repository policy limit blocks unlimited coding.

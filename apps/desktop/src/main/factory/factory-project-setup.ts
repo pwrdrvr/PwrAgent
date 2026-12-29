@@ -9,6 +9,7 @@ import {
   explicitHigherLevelDailyLimit,
   factoryDailyLimitSources,
   resolveFactoryCodingBudgetMode,
+  type FactoryClaudeExtraUsage,
   type FactoryDailyLimit,
   type FactoryDayCost,
 } from "@pwragent/shared/factory-budget";
@@ -70,7 +71,7 @@ export interface FactorySetupOwnerPorts {
 }
 
 type Catalog = readonly (Pick<BackendSummary, "kind" | "account" | "launchpadOptions" | "available" | "discoveryPending" | "rateLimits" | "claude">
-  & { codexOpenAiProviderEnabled?: boolean; capabilities?: Pick<BackendSummary["capabilities"], "reviewRunner"> })[];
+  & { codexOpenAiProviderEnabled?: boolean; claudeExtraUsage?: FactoryClaudeExtraUsage; capabilities?: Pick<BackendSummary["capabilities"], "reviewRunner"> })[];
 type Decision = { model: string; accountRevision: string };
 
 const claudeSessionRequirement = "Claude requires an existing idle first-party session on the implementing thread with a verified account, plan, matching context and no background work.";

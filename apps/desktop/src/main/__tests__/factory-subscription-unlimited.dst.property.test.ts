@@ -1,9 +1,12 @@
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
-import { BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_LAUNCH_REQUEST_CEILINGS } from "@pwragent/shared/factory-workflow";
+import { BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_LAUNCH_REQUEST_CEILINGS, resolveEffectiveProjectWorkflow, resolveFactoryProjectAutomation, type FactoryProjectSetupSnapshot } from "@pwragent/shared/factory-workflow";
 import { SqliteFactoryLaunchSpendStore } from "@pwragent/sqlite-storage/factory-launch-spend-store";
+import { operatorSetup } from "../agent-tools/factory-project-setup-validation";
+import { factoryLaunchAuthority } from "../factory/factory-launch-authority";
 import { factoryLaunchSpend } from "../factory/factory-launch-spend";
+import { resolveOwnerFactoryBudgetRead } from "../factory/factory-owner-tools-wiring";
 import { factoryModelChoices } from "../factory/factory-project-setup";
 import { createFactoryLaunchRecovery, type FactoryRecoveryAutomation, type FactoryRecoveryEvent } from "../factory-launch-recovery";
 import { readProjectAutomation } from "../settings/factory-project-automation";
@@ -396,5 +399,189 @@ describe("subscription unlimited coding DST & scaling audit", () => {
     } finally {
       close();
     }
+  });
+
+  it("withholds held unlimited coding in confirmedAutomation so recovery neither spends Jev nor tombstones heads", async () => {
+    const { store, close } = createTempSpendStore();
+    const projectKey = "directory:/proj";
+    const threadRef = "pwragent://thread/t1?backend=codex";
+    const workflow = resolveEffectiveProjectWorkflow(projectKey, {
+      assignments: { [projectKey]: { workflowId: BUILTIN_PR_LATE_WORKFLOW_ID } },
+      workflows: [],
+      snippets: [],
+    });
+    const heldSetup: FactoryProjectSetupSnapshot = {
+      projectKey,
+      assignment: {
+        workflowId: BUILTIN_PR_LATE_WORKFLOW_ID,
+        attestedPlanDigest: "a".repeat(64),
+        automation: {
+          ...resolveFactoryProjectAutomation(),
+          mode: "live",
+          paused: false,
+          spendUsd: 500,
+          codingBudgetMode: "unlimited",
+          jevMaxUsd: 0.25,
+          repairAuthority: "auto_push",
+          models: { decision: "jev-latest", investigation: "gpt-5.4", review: "gpt-5.4", repair: "gpt-5.4" },
+        },
+      },
+      workflow,
+      profileWorkflow: workflow,
+      effectiveMode: "semi_auto",
+      revision: "r1",
+      owner: { instanceId: "owner-1", label: "Owner" },
+      ownership: { complete: true, warnings: [] },
+      tracked: true,
+      eligibleThreadRefs: [threadRef],
+      localPolicy: { autopilotMode: "semi_auto" },
+      automation: {
+        ...resolveFactoryProjectAutomation(),
+        mode: "live",
+        paused: false,
+        spendUsd: 60,
+        codingBudgetMode: "unlimited",
+        jevMaxUsd: 0.25,
+        repairAuthority: "auto_push",
+        models: { decision: "jev-latest", investigation: "gpt-5.4", review: "gpt-5.4", repair: "gpt-5.4" },
+      },
+      openPrAuthority: "auto_ready",
+      dailyLimits: [{ source: "setup", usd: 500 }, { source: "default", usd: 60 }],
+      plan: { digest: "a".repeat(64), summaries: ["codex / gpt-5.4"], holds: [] },
+      codingBudget: {
+        mode: "unlimited",
+        effectiveUnlimited: false,
+        holdReason: "Paid extra usage or overage may be billed; unlimited coding covers only included subscription quota.",
+      },
+      preview: [],
+    };
+
+    try {
+      const authority = factoryLaunchAuthority({
+        leaseHeld: () => true,
+        store,
+        readSetup: async () => heldSetup,
+        primaryRepository: async () => "example/orchard",
+      });
+      // readAutomation must agree with readRecoveryHolds and withhold held unlimited coding.
+      expect(await authority.readAutomation(projectKey, threadRef)).toBeUndefined();
+      const holdCheck = await authority.readRecoveryHolds(projectKey);
+      expect(holdCheck?.(threadRef)).toContain("Paid extra usage");
+
+      // And when recovery runs, it must return undefined without claiming the head or calling classify.
+      const storeMap = new Map<string, string>();
+      const classify = vi.fn();
+      const recovery = createFactoryLaunchRecovery({
+        costs: () => ({ spendUsd: 500, jevMaxUsd: 0.25, codingBudgetMode: "unlimited" }),
+        store: {
+          read: (key) => storeMap.get(key),
+          replace: (key, prior, next) => {
+            if ((storeMap.get(key) ?? "undefined") !== (prior ?? "undefined")) return false;
+            storeMap.set(key, next);
+            return true;
+          },
+        },
+        ci: { inspect: vi.fn(), observe: vi.fn(), retry: vi.fn() } as never,
+        now: () => Date.UTC(2026, 11, 29, 12, 0, 0),
+        report: vi.fn(),
+        directory: async () => "/proj",
+        validateModel: async () => undefined,
+        idle: () => true,
+        check: async () => undefined,
+        readAutomation: authority.readAutomation,
+        reserveSpend: authority.reserveSpend,
+        classify,
+        repair: vi.fn(),
+        conflict: async () => null,
+        verify: async () => undefined,
+        push: async () => undefined,
+      });
+      const receipt = await recovery.handle({
+        backend: "codex",
+        threadId: "t1",
+        projectKey,
+        threadRef,
+        pr: {
+          provider: "github.com", org: "example", repo: "orchard", number: 42,
+          url: "https://github.com/example/orchard/pull/42", title: "Fix",
+          lifecycleState: "open", headSha: "1".repeat(40), baseSha: "2".repeat(40),
+          headRefName: "feat/test", baseRefName: "main",
+          mergeState: "clean", checkState: "failing", checksStillRunning: false,
+        } as never,
+        canAdmit: async () => true,
+      });
+      expect(receipt).toBeUndefined();
+      expect(classify).not.toHaveBeenCalled();
+      expect(storeMap.size).toBe(0);
+    } finally {
+      close();
+    }
+  });
+
+  it("rejects contradictory codingBudgetMode=unlimited with turnMaxUsd in operatorSetup schema", () => {
+    const parsed = operatorSetup.safeParse({
+      projectKey: "directory:/proj",
+      action: "preview",
+      expectedRevision: "rev-1",
+      tracked: true,
+      assignment: {
+        workflowId: BUILTIN_PR_LATE_WORKFLOW_ID,
+        automation: {
+          mode: "live",
+          paused: false,
+          excludedThreadRefs: [],
+          repairAuthority: "auto_push",
+          mergeAuthority: "observe",
+          spendUsd: 500,
+          turnMaxUsd: 35,
+          jevMaxUsd: 0.25,
+          codingBudgetMode: "unlimited",
+          models: { investigation: "gpt-5.4", review: "gpt-5.4", repair: "gpt-5.4", decision: "jev-latest" },
+        },
+      },
+    });
+    expect(parsed.success).toBe(false);
+  });
+
+  it("omits unlimited coding in readBudget when repository policy overrides workflow away from PR Late", async () => {
+    const projectKey = "directory:/proj";
+    const budget = {
+      day: "2026-12-29", spentUsd: 0, heldUsd: 0, usedUsd: 0, limitUsd: 60, remainingUsd: 60,
+      limits: [{ source: "setup" as const, usd: 500 }, { source: "default" as const, usd: 60 }],
+    };
+    const assignment = {
+      workflowId: BUILTIN_PR_LATE_WORKFLOW_ID,
+      attestedPlanDigest: "a".repeat(64),
+      automation: {
+        ...resolveFactoryProjectAutomation(),
+        mode: "live" as const,
+        spendUsd: 500,
+        codingBudgetMode: "unlimited" as const,
+        jevMaxUsd: 0.25,
+      },
+    };
+    const prEarlyWorkflow = resolveEffectiveProjectWorkflow(projectKey, {
+      assignments: { [projectKey]: { workflowId: "pr-early" } },
+      workflows: [],
+      snippets: [],
+    });
+    const result = await resolveOwnerFactoryBudgetRead(budget, assignment, async () => ({
+      projectKey,
+      assignment,
+      workflow: prEarlyWorkflow,
+      profileWorkflow: prEarlyWorkflow,
+      effectiveMode: "semi_auto",
+      revision: "r1",
+      owner: { instanceId: "owner-1", label: "Owner" },
+      ownership: { complete: true, warnings: [] },
+      tracked: true,
+      eligibleThreadRefs: [],
+      automation: assignment.automation,
+      openPrAuthority: "auto_ready",
+      plan: { digest: "a".repeat(64), summaries: [], holds: [] },
+      codingBudget: { mode: "unlimited", effectiveUnlimited: true },
+      preview: [],
+    }));
+    expect(result).toEqual({ budget });
   });
 });

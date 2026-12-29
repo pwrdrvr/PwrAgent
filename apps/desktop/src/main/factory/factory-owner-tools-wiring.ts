@@ -17,7 +17,13 @@ import { mergeFactoryGithubHead } from "./factory-pull-request-actions";
 import { getDesktopConfigStore } from "../settings/desktop-settings-singleton";
 import { readOwnerFactoryCost } from "./factory-cost";
 import { createFactoryDeliveryLoopStorage } from "../storage/factory-admission-storage";
-import { BUILTIN_PR_LATE_WORKFLOW_ID, dedupeProjectSkills } from "@pwragent/shared/factory-workflow";
+import {
+  BUILTIN_PR_LATE_WORKFLOW_ID,
+  dedupeProjectSkills,
+  type FactoryProjectSetupSnapshot,
+  type FactoryProjectWorkflowAssignment,
+} from "@pwragent/shared/factory-workflow";
+import type { FactoryDayBudget } from "@pwragent/shared/factory-budget";
 import { readFactoryRepoSkills } from "./factory-local-threads";
 import type { FactoryDeliveryLoopRuntime } from "./factory-delivery-loop-runtime";
 import type { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
@@ -173,6 +179,42 @@ export function forwardBackendNotificationToConditionalMerge(
       }).catch(() => undefined);
     }
   }
+}
+
+export async function resolveOwnerFactoryBudgetRead(
+  budget: FactoryDayBudget,
+  assignment: FactoryProjectWorkflowAssignment | undefined,
+  readSetup: () => Promise<FactoryProjectSetupSnapshot | undefined>,
+) {
+  const isPrLate = assignment?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID;
+  const codingMode = isPrLate ? assignment?.automation?.codingBudgetMode : undefined;
+  if (codingMode === "unlimited") {
+    const setup = await readSetup().catch(() => undefined);
+    if (setup && (setup.workflow.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID || setup.workflow.prMode !== "late")) {
+      return { budget };
+    }
+    if (setup?.codingBudget?.mode === "capped") {
+      return {
+        budget,
+        ...(setup.assignment.attestedPlanDigest && setup.automation.spendUsd > 0
+          ? { turnMaxUsd: setup.automation.turnMaxUsd } : {}),
+      };
+    }
+    const holdReason = setup?.codingBudget?.effectiveUnlimited === true
+      ? undefined
+      : (setup?.codingBudget?.holdReason ?? "Unable to verify subscription eligibility for unlimited coding.");
+    return {
+      budget,
+      codingBudgetMode: "unlimited" as const,
+      ...(holdReason ? { codingBudgetHoldReason: holdReason } : {}),
+    };
+  }
+  return {
+    budget,
+    // Without confirmed costs and a daily limit in PR Late Project setup, no coding turn is reserved at all.
+    ...(isPrLate && assignment.attestedPlanDigest && (assignment.automation?.spendUsd ?? 0) > 0
+      ? { turnMaxUsd: assignment.automation?.turnMaxUsd } : {}),
+  };
 }
 
 export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
@@ -764,35 +806,11 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
       if (!factoryAutopilot) return undefined;
       const budget = await factoryAutopilot.readBudget(projectKey);
       const assignment = getDesktopConfigStore().read("factory").workflowLibrary?.assignments[projectKey];
-      const isPrLate = assignment?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID;
-      const codingMode = isPrLate ? assignment?.automation?.codingBudgetMode : undefined;
-      if (codingMode === "unlimited") {
-        const setup = await service.factoryProjectSetup({ projectKey }, { explainDispatch: false }).catch(() => undefined);
-        if (setup?.codingBudget?.mode === "capped") {
-          return {
-            budget,
-            ...(setup.workflow.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
-              && setup.workflow.prMode === "late"
-              && setup.assignment.attestedPlanDigest
-              && setup.automation.spendUsd > 0
-              ? { turnMaxUsd: setup.automation.turnMaxUsd } : {}),
-          };
-        }
-        const holdReason = setup?.codingBudget?.effectiveUnlimited === true
-          ? undefined
-          : (setup?.codingBudget?.holdReason ?? "Unable to verify subscription eligibility for unlimited coding.");
-        return {
-          budget,
-          codingBudgetMode: "unlimited" as const,
-          ...(holdReason ? { codingBudgetHoldReason: holdReason } : {}),
-        };
-      }
-      return {
+      return resolveOwnerFactoryBudgetRead(
         budget,
-        // Without confirmed costs and a daily limit in PR Late Project setup, no coding turn is reserved at all.
-        ...(isPrLate && assignment.attestedPlanDigest && (assignment.automation?.spendUsd ?? 0) > 0
-          ? { turnMaxUsd: assignment.automation?.turnMaxUsd } : {}),
-      };
+        assignment,
+        () => service.factoryProjectSetup({ projectKey }, { explainDispatch: false }),
+      );
     },
     readProject: (request) => service.readFactoryProject(request),
     readFocus: () => host.factory?.readFocus() ?? host.starMap.readFocus(),

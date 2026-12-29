@@ -387,6 +387,42 @@ describe("subscription unlimited coding mode", () => {
     expect(zeroBudget.codingDollarLimitDisabled).toBe(false);
     expect(zeroBudget.summary).not.toContain("Subscription coding dollar limit is disabled");
     expect(zeroBudget.summary).toContain("Subscription unlimited coding is held:");
+
+    // Claude extra_usage observed outside BackendSummary.rateLimits must fail closed when active or unverified.
+    expect(classifyFactoryCodingSubscription({
+      kind: "claude", available: true, account: { accountId: "a", planType: "max" },
+      claude: { authMethod: "claude-account", authStatus: "signed-in" },
+      rateLimits: [{ name: "5-hour limit", limitId: "five_hour", usedPercent: 25 }],
+      claudeExtraUsage: { enabled: true, usedCredits: 50, usedPercent: null },
+    }).eligible).toBe(false);
+    expect(classifyFactoryCodingSubscription({
+      kind: "claude", available: true, account: { accountId: "a", planType: "max" },
+      claude: { authMethod: "claude-account", authStatus: "signed-in" },
+      rateLimits: [{ name: "5-hour limit", limitId: "five_hour", usedPercent: 100 }],
+      claudeExtraUsage: { enabled: true, usedCredits: 0, usedPercent: 0 },
+    }).eligible).toBe(false);
+    expect(classifyFactoryCodingSubscription({
+      kind: "claude", available: true, account: { accountId: "a", planType: "max" },
+      claude: { authMethod: "claude-account", authStatus: "signed-in" },
+      rateLimits: [{ name: "5-hour limit", limitId: "five_hour", usedPercent: 25 }],
+      claudeExtraUsage: { enabled: true, usedCredits: null, usedPercent: null },
+    }).eligible).toBe(false);
+    expect(classifyFactoryCodingSubscription({
+      kind: "claude", available: true, account: { accountId: "a", planType: "max" },
+      claude: { authMethod: "claude-account", authStatus: "signed-in" },
+      rateLimits: [{ name: "5-hour limit", limitId: "five_hour", usedPercent: 25 }],
+      claudeExtraUsage: { enabled: true, usedCredits: 0, usedPercent: null },
+    })).toMatchObject({
+      eligible: true,
+      plan: "max",
+      disclosure: expect.stringContaining("never authorizes paid overages"),
+    });
+    expect(classifyFactoryCodingSubscription({
+      kind: "claude", available: true, account: { accountId: "a", planType: "max" },
+      claude: { authMethod: "claude-account", authStatus: "signed-in" },
+      rateLimits: [{ name: "5-hour limit", limitId: "five_hour", usedPercent: 25 }],
+      claudeExtraUsage: { enabled: false, usedCredits: 50, usedPercent: 20 },
+    })).toEqual({ eligible: true, plan: "max" });
   });
 
   it("never marks an account eligible when any overage/credit invariant is violated across arbitrary rate-limit lists", () => {

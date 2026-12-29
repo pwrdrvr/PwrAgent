@@ -16215,6 +16215,13 @@ export class DesktopBackendRegistry {
     return backend.factorySessionAccountId?.(threadId, model);
   }
 
+  factoryClaudeExtraUsage() {
+    const backend: typeof this.claudeBackend & {
+      factoryClaudeExtraUsage?(): import("@pwragent/shared/factory-budget").FactoryClaudeExtraUsage | undefined;
+    } = this.claudeBackend;
+    return backend.factoryClaudeExtraUsage?.();
+  }
+
   factoryReviewerSupported(backend: AppServerBackendKind) {
     return backend === "codex" || (isAcpBackendId(backend) && this.acpBackend.supportsManagedReview(backend));
   }

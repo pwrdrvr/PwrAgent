@@ -1,6 +1,6 @@
 import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
-import { classifyFactoryCodingSubscription, type FactorySubscriptionEligibility } from "@pwragent/shared/factory-budget";
+import { classifyFactoryCodingSubscription, type FactoryClaudeExtraUsage, type FactorySubscriptionEligibility } from "@pwragent/shared/factory-budget";
 import type { FactoryProjectAutomation } from "@pwragent/shared/factory-workflow";
 import { usageAccountKey } from "../usage-account-identity";
 import { defaultReasoningEffort, reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
@@ -38,7 +38,8 @@ export type CodingTarget = {
   planDigest: string;
 };
 export type CodingOwner = Pick<DesktopBackendRegistry,
-  "listBackends" | "factoryClaudeAccount" | "factoryReviewerSupported" | "codexThreadProvider" | "factoryUsageWindows">;
+  "listBackends" | "factoryClaudeAccount" | "factoryReviewerSupported" | "codexThreadProvider" | "factoryUsageWindows">
+  & { factoryClaudeExtraUsage?(): FactoryClaudeExtraUsage | undefined };
 
 export function factoryCodingAccountRef({ kind, account }: Pick<BackendSummary, "kind" | "account">) {
   if (!account?.accountId?.trim() || !account.planType?.trim()) return;
@@ -136,7 +137,11 @@ export function codingResolver(owner: CodingOwner, backends: readonly BackendSum
     if (unlimitedCoding) {
       let subscription = subscriptionByBackend.get(entry.kind);
       if (!subscription) {
-        subscription = classifyFactoryCodingSubscription(entry);
+        subscription = classifyFactoryCodingSubscription(
+          entry.kind === "claude"
+            ? { ...entry, claudeExtraUsage: owner.factoryClaudeExtraUsage?.() }
+            : entry,
+        );
         subscriptionByBackend.set(entry.kind, subscription);
       }
       if (!subscription.eligible) {

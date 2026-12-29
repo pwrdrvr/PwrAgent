@@ -26,12 +26,15 @@ function projectHold(setup: FactoryProjectSetupSnapshot, projectKey: string): st
 }
 
 /** What stops automatic coding. Approved decision calls do not need this. */
-function automationHold({ automation, assignment, plan, localPolicy, effectiveMode }: FactoryProjectSetupSnapshot): string | undefined {
+function automationHold({ automation, assignment, plan, localPolicy, effectiveMode, codingBudget }: FactoryProjectSetupSnapshot): string | undefined {
   if (automation.mode !== "live") return "Observation only.";
   if (localPolicy?.autopilotMode !== "semi_auto") return "Enable Semi-auto in Factory Autopilot.";
   if (!["semi_auto", "enforce"].includes(effectiveMode)) return "Repository policy requires observation.";
   if (plan.holds.length || !plan.digest || plan.digest !== assignment.attestedPlanDigest) {
     return plan.holds[0] ?? "Preview and confirm the current model costs in Factory setup.";
+  }
+  if (codingBudget?.mode === "unlimited" && !codingBudget.effectiveUnlimited) {
+    return codingBudget.holdReason ?? "Subscription unlimited coding is unavailable.";
   }
 }
 
@@ -76,7 +79,7 @@ export function factoryLaunchAuthority(ports: Ports) {
     const limits = current.dailyLimits ?? [];
     const lowest = effectiveFactoryDailyLimit(limits);
     return authority && {
-      ...authority, limitNote: factoryDailyLimitNote(limits, kind !== "decision" ? current.codingBudget?.mode : undefined),
+      ...authority, limitNote: factoryDailyLimitNote(limits, kind !== "decision" && current.codingBudget?.effectiveUnlimited ? "unlimited" : undefined),
       // Decision calls never disable the Factory daily dollar limit.
       unlimitedCoding: kind !== "decision" && current.codingBudget?.effectiveUnlimited === true,
       // The resolved policy can hold a lower amount than any limit that is still listed.
@@ -92,9 +95,7 @@ export function factoryLaunchAuthority(ports: Ports) {
       if (!ports.leaseHeld()) return;
       const setup = await ports.readSetup(projectKey);
       if (!ports.leaseHeld()) return;
-      const hold = projectHold(setup, projectKey) ?? automationHold(setup)
-        ?? (setup.codingBudget?.mode === "unlimited" && !setup.codingBudget.effectiveUnlimited
-          ? setup.codingBudget.holdReason : undefined);
+      const hold = projectHold(setup, projectKey) ?? automationHold(setup);
       const { heldThreads } = setup.ownership;
       const excluded = new Set(setup.automation.excludedThreadRefs);
       const eligible = new Set(setup.eligibleThreadRefs);

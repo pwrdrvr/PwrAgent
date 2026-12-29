@@ -113,7 +113,10 @@ export const operatorSetup = z.union([setupRead, setupRead.extend({
       jevMaxUsd: z.number().nonnegative().optional(),
       turnMaxUsd: z.number().nonnegative().optional(),
       codingBudgetMode: z.enum(FACTORY_CODING_BUDGET_MODES).optional(),
-    }).optional(),
+    }).refine(
+      (value) => !(value.codingBudgetMode === "unlimited" && value.turnMaxUsd !== undefined),
+      "Unlimited subscription mode does not use a per-turn dollar maximum.",
+    ).optional(),
     override: z.strictObject({
       basedOnRevision: z.int().positive(),
       steps: assignWorkflow.shape.steps.unwrap(),
