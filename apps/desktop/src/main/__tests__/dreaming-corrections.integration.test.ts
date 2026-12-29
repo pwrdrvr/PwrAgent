@@ -23,11 +23,13 @@ import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { savingsWorker } from "./helpers/savings-worker";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
-it("mines local corrections once, with one capped decision and only human-review To-dos", async () => {
+it.each([false, true])("keeps corrections in their scan scope with one decision and review-only cards (scoped: %s)", async scoped => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const { dbPath, tempDir } = createTempStateDb("corrections-");
   const db = StateDb.open(dbPath);
   const actor = { backend: "codex" as const, threadId: "operator", turnId: "one" };
+  const project = { key: "directory:" + tempDir, label: "Scanned", path: tempDir, kind: "directory" as const };
+  const sourceProject = { key: "directory:/agent", label: "Agent", path: "/agent" };
   const terminal = Promise.withResolvers<WorkflowRun>();
   class Observed extends WorkflowGraphStore {
     override save(run: WorkflowRun, ...steps: WorkflowStep[]) {
@@ -61,7 +63,8 @@ it("mines local corrections once, with one capped decision and only human-review
       ] }) }),
     callScriptTool: async (_caller: unknown, name: string, args: Record<string, unknown>) => {
       calls.push(name);
-      if (name === "add_todo") return todos.add({ ...actor, input: args as { title: string } });
+      if (name === "add_todo") return todos.add({ ...actor, sourceProject,
+        targetProject: args.project === project.key ? project : undefined, input: args as { title: string } });
       if (name !== "decisions_invoke") throw new Error("Unexpected tool");
       expect(parseOpenAIDecisionAdHocDefinition(args.definition).ok).toBe(true);
       expect(JSON.stringify(args.inputs)).not.toMatch(/private|thread-/i);
@@ -74,7 +77,7 @@ it("mines local corrections once, with one capped decision and only human-review
   const replays = vi.spyOn(host, "readDreamingEntries");
   const scripts = new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), builtinScripts, compileScript);
   const service = new WorkflowService(host, async () => { throw new Error(); }, () => false, String, store,
-    new ScriptService(host, scripts));
+    new ScriptService(host, scripts), async () => [project]);
   try {
     await savingsWorker(tempDir);
     for (const id of ids) {
@@ -119,7 +122,7 @@ it("mines local corrections once, with one capped decision and only human-review
     expect(db.getMeta("unexpected.import")).toBeUndefined();
     const before = readdirSync(tempDir).filter(name => name !== "graphs");
     const { writes } = await measureSqliteWrites(async () => {
-      await service.dreaming({ action: "run", actor }, () => undefined);
+      await service.dreaming({ action: "run", actor, projectKey: scoped ? project.key : undefined }, () => undefined);
       expect(await terminal.promise).toMatchObject({ exit: "review_ready", micros: 2000 });
     });
     expect(calls).toEqual(["decisions_invoke", "add_todo", "add_todo"]);
@@ -131,6 +134,7 @@ it("mines local corrections once, with one capped decision and only human-review
     expect(JSON.stringify(persisted)).not.toMatch(/Always run lint before pushing|Prefer pnpm|private reply/i);
     for (const card of cards) {
       expect(card.action).toBeUndefined();
+      expect(card.targetProject?.key).toBe(scoped ? project.key : undefined);
       for (const id of ids) expect(card.detail).toContain(id);
       for (const rule of rules) expect(JSON.stringify(card).toLowerCase()).not.toContain(rule.toLowerCase());
       expect(card.detail).toContain("@@ -0,0");
@@ -171,6 +175,7 @@ it("mines local corrections once, with one capped decision and only human-review
     service.stop();
     db.close();
     removeTempStateDbDir(tempDir);
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
   }
 });

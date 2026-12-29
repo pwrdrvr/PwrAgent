@@ -985,10 +985,22 @@ export class WorkflowService {
               await dreamingOffer.run({ actor, card, evidence }, () => this.host.callScriptTool(actor, node.name, card, signal));
               return { offered: true };
             }
-            if (step.slug === "dreaming" && node.name === "add_todo" && typeof args.key === "string"
-              && args.key.startsWith("correction-")) {
-              if (this.store.savings().correctionOutcomes([args.key]).length) return { duplicate: true };
-              delete args.action;
+            if (step.slug === "dreaming" && step.node === "review" && node.name === "add_todo") {
+              // Scope comes from the admitted scan, never the classifier or the delivering Agent.
+              const { scope, ...card } = args;
+              args = card;
+              if (typeof card.key === "string" && card.key.startsWith("correction-")) {
+                if (this.store.savings().correctionOutcomes([card.key]).length) return { duplicate: true };
+                delete card.action;
+                if (step.version !== 1) {
+                  const { projectKey } = workflowObject(scope);
+                  if (projectKey !== undefined) {
+                    await dreamingScope({ projectKey }, this.directories);
+                    signal.throwIfAborted();
+                    card.project = projectKey;
+                  }
+                }
+              }
             }
             if (node.name === "start_review") return this.review(actor, args, signal, accepted);
             if (forge && forgeReads.has(node.name)) args = { ...args, repository: forge.repository };

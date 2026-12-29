@@ -7,6 +7,12 @@ import { parseTurnRouteContext, parseTurnRoutingRule } from "@pwragent/shared/tu
 import { validateWorkflowGraph, workflowCheck, workflowObject, type WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import { compileScript } from "../scripts/script-worker";
 
+function reviewNode(scoped: boolean): WorkflowGraph["nodes"][number] {
+  return { id: "review", type: "foreach", items: "nodes.draft.cards", concurrency: 1, failure: "collect",
+    action: { type: "tool", name: "add_todo", args: { title: "$item.title", key: "$item.key",
+      detail: "$item.detail", action: "$item.action", ...(scoped ? { scope: "$input.scope" } : {}) } }, timeoutMs: 60_000 };
+}
+
 export const dreamingWorkflow: WorkflowGraph = {
   id: "dreaming", slug: "dreaming", version: 2, inputs: { scope: "object" },
   limits: { maxStepsPerRun: 32, maxIterations: 1, maxCostUsd: 0.008 },
@@ -23,9 +29,7 @@ export const dreamingWorkflow: WorkflowGraph = {
     { id: "draft", type: "script", slug: "dreaming-select", args: {
       inputs: "$nodes.scan.inputs", results: "$nodes.classify.results",
     }, timeoutMs: 30_000 },
-    { id: "review", type: "foreach", items: "nodes.draft.cards", concurrency: 1, failure: "collect",
-      action: { type: "tool", name: "add_todo", args: { title: "$item.title", key: "$item.key",
-        detail: "$item.detail", action: "$item.action" } }, timeoutMs: 60_000 },
+    reviewNode(true),
   ],
   edges: [
     { from: "scan", port: "ok", to: "waste" },
@@ -52,7 +56,7 @@ export const dreamingWorkflowV1: WorkflowGraph = {
   ...dreamingWorkflow, version: 1, inputs: {},
   limits: { ...dreamingWorkflow.limits, maxStepsPerRun: 22 },
   nodes: dreamingWorkflow.nodes.filter(n => legacyNodes.has(n.id)).map(n => n.id === "scan"
-    ? { id: "scan", type: "script", slug: "dreaming-scan", timeoutMs: 30_000 } : n),
+    ? { id: "scan", type: "script", slug: "dreaming-scan", timeoutMs: 30_000 } : n.id === "review" ? reviewNode(false) : n),
   edges: dreamingWorkflow.edges.filter(e => legacyNodes.has(e.from)).map(e =>
     e.from === "waste" && e.port === "true" ? { ...e, to: "classify" } : e),
 };
