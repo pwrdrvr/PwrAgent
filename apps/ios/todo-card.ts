@@ -84,10 +84,11 @@ function confirmation(todo: ConnectTodo, handlers: TodoCardHandlers) {
   if (action?.type === "start_thread") {
     const access = action.executionMode ?? "inherit";
     const native = action.nativeAccessMode && action.nativeAccessMode !== "none" ? " · " + action.nativeAccessMode : "";
-    if (!handlers.confirmRepair && access === "default" && !native) return;
+    const repair = handlers.confirmRepair || action.label === "Start repair";
+    if (!repair && access === "default" && !native) return;
     const mode = access === "inherit" ? "Inherit from source thread (may include Full Access)"
-      : access === "full-access" ? "Full Access" : access;
-    const start = handlers.confirmRepair ? "Start one repair in " + todo.project : "Start this thread";
+      : access === "full-access" ? "Full Access" : access === "default" ? "Default access" : "Automatic";
+    const start = repair ? "Start one repair in " + (todo.project ?? "this project") : "Start this thread";
     return start + " on " + handlers.hostLabel + "? Access · " + mode + native
       + (access === "full-access" ? ". It can change anything on that computer without asking." : "");
   }

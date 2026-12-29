@@ -1,5 +1,5 @@
 import { operatorTodoItemKey } from "../../packages/shared/src/contracts/operator-requests";
-import type { ConnectFactoryRow } from "../../packages/shared/src/contracts/pwf3-registry";
+import type { ConnectDreamingRow } from "../../packages/shared/src/contracts/pwf3-registry";
 import { age } from "./dashboard";
 import { sampledCost } from "./todo-card";
 import { FactoryReads } from "./factory-reads";
@@ -13,14 +13,19 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", style = ""
   return node;
 }
 
-const labels = { repair: "Dreaming repair", draft: "Dreaming draft", notice: "Factory notice", workflow: "Factory" };
+const labels = { scan: "Last scan", correction: "Correction", reflection: "Guidance", started: "Started fix",
+  measurement: "Measured change", schedule: "Schedule", repair: "Dreaming repair", draft: "Dreaming draft", notice: "Factory notice", workflow: "Factory" };
 const states = { open: "Open", held: "On hold", running: "Running", failed: "Failed", recent: "Recent", desktop: "Review on computer" };
 
 export class FactoryScreen {
   private readonly reads: FactoryReads;
-  private readonly toggle = el("button", "Dreaming & Factory", "factory-toggle");
+  private readonly toggle = el("button", "Dreaming", "factory-toggle");
   private readonly controls = el("div", "", "inbox-bar factory-bar");
   private readonly project = el("select");
+  private readonly computer = el("select");
+  private readonly heading = el("header", "", "dreaming-header");
+  private device = "";
+  private devices = "";
   private readonly summary = el("p", "", "factory-summary");
   private readonly gaps = el("p", "", "factory-summary");
   private readonly body = el("div", "", "factory-feed");
@@ -39,22 +44,38 @@ export class FactoryScreen {
     this.toggle.onclick = () => {
       this.active = !this.active;
       this.toggle.classList.toggle("factory-return", this.active);
-      this.toggle.textContent = this.active ? "Back to Inbox" : "Dreaming & Factory";
+      this.toggle.textContent = this.active ? "Inbox" : "Dreaming";
+      if (this.active) this.heading.prepend(this.toggle);
       this.changed();
     };
-    this.project.setAttribute("aria-label", "Factory project and computer");
+    this.project.setAttribute("aria-label", "Dreaming scan scope and project");
     this.project.onchange = () => {
       this.selected = this.project.value;
       this.changed();
     };
     const reload = el("button", "Refresh");
     reload.onclick = () => { this.refresh = true; this.changed(); };
-    this.controls.append(this.project, reload);
+    this.computer.setAttribute("aria-label", "Dreaming computer");
+    this.computer.onchange = () => {
+      this.device = this.computer.value;
+      this.selected = "";
+      this.changed();
+    };
+    this.heading.append(this.toggle, el("h1", "Dreaming"), reload);
+    this.controls.append(this.project, this.computer);
     this.summary.setAttribute("role", "status");
   }
 
   close() {
     if (this.active) this.toggle.click();
+  }
+
+  returned() {
+    // A refresh issued before the receipt can still be in flight. Give
+    // the returning screen a new read lifetime, retaining both filters.
+    this.reads.follow([]);
+    this.refresh = true;
+    this.changed();
   }
 
   follow(routes: InboxRoute[], link: (id: string) => object | undefined, visible = true) {
@@ -71,23 +92,35 @@ export class FactoryScreen {
       this.content = "";
       this.lastView = "";
       this.selected = "";
+      this.device = "";
+      this.devices = "";
       this.options = "";
       this.project.replaceChildren();
       return [this.toggle];
     }
     // Inventory ticks can arrive many times per second. Only scan evidence
     // when a page, route or filter changes.
-    const view = JSON.stringify([this.selected, term, routes.map(route => {
+    const view = JSON.stringify([this.device, this.selected, term, routes.map(route => {
       const read = this.reads.status(route.id);
       return [route.id, route.name, route.state, route.outdated, route.factoryGateway, !!route.factory,
         route.writable, read?.pending, !!read?.result, read?.error];
     })]);
-    const nodes = [this.toggle, this.controls, this.summary, this.gaps, this.body];
+    const nodes = [this.heading, this.controls, this.summary, this.gaps, this.body];
     if (view === this.lastView) return nodes;
     this.lastView = view;
+    const devices = new Map(routes.map(route => [route.id, route.name]));
+    if (this.device && !devices.has(this.device)) devices.set(this.device, "Computer unavailable");
+    const choices = JSON.stringify([...devices]);
+    if (choices !== this.devices) {
+      this.devices = choices;
+      this.computer.replaceChildren(new window.Option("All computers", ""),
+        ...[...devices].map(([key, label]) => new window.Option(label, key)));
+      this.computer.value = this.device;
+    }
+    if (this.device) routes = routes.filter(route => route.id === this.device);
     const gaps: string[] = [];
     let loaded = 0, checked = Infinity;
-    const entries: { route: InboxRoute; row: ConnectFactoryRow; key: string }[] = [];
+    const entries: { route: InboxRoute; row: ConnectDreamingRow; key: string }[] = [];
     const projects = new Map<string, string>();
     for (const route of routes) {
       const { name, id, state } = route;
@@ -103,10 +136,13 @@ export class FactoryScreen {
       loaded++;
       if (read?.pending) gaps.push("Refreshing " + name + "…");
       if (read?.checked) checked = Math.min(checked, read.checked);
+      if (page.rows.some(row => row.kind === "schedule" && row.coverage === "partial")) gaps.push("Some schedules on " + name + " may be missing.");
       if (page.total > page.rows.length) gaps.push(name + " shows " + page.rows.length + " of " + page.total + " items.");
       for (const row of page.rows) {
-        const key = JSON.stringify([id, row.projectKey]);
-        projects.set(key, (row.project ?? "No project recorded") + " · " + name);
+        const key = JSON.stringify([id, row.projectKey, row.scope ?? "project"]);
+        const subject = row.scope === "profile" ? "Local profile" : row.scope === "target" ? "Profile → " + row.project
+          : row.project ?? "No project recorded";
+        projects.set(key, subject + " · " + name);
         entries.push({ route, row, key });
       }
     }
@@ -116,18 +152,15 @@ export class FactoryScreen {
     const options = JSON.stringify([...projects]);
     if (this.options !== options) {
       this.options = options;
-      this.project.replaceChildren(new window.Option("All projects", ""),
+      this.project.replaceChildren(new window.Option("All scopes", ""),
         ...[...projects].map(([key, label]) => new window.Option(label, key)));
       this.project.value = this.selected;
     }
     const shown = entries.filter(({ row, key }) => (!this.selected || key === this.selected)
       && (!term || [row.title, row.detail, projects.get(key), labels[row.kind], states[row.state], ...row.steps ?? []]
         .some(value => value?.toLowerCase().includes(term.toLowerCase()))));
-    const count = new Set(shown.map(item => item.key)).size;
-    const status = loaded ? [shown.length + (shown.length === 1 ? " item" : " items"),
-      count + (count === 1 ? " project" : " projects"),
-      Number.isFinite(checked) && "Checked " + new Date(checked).toLocaleTimeString()].filter(Boolean).join(" · ")
-      : routes.length ? "No results available yet" : "No computers selected";
+    const status = loaded ? [Number.isFinite(checked) && "Phone refreshed " + new Date(checked).toLocaleTimeString(),
+      "Run scans on the computer"].filter(Boolean).join(" · ") : routes.length ? "Saved results unavailable" : "No computers selected";
     const warnings = gaps.join(" ");
     this.gaps.hidden = !warnings;
     if (this.gaps.textContent !== warnings) this.gaps.textContent = warnings;
@@ -136,32 +169,61 @@ export class FactoryScreen {
     if (signature !== this.content) {
       this.content = signature;
       const parts: HTMLElement[] = [];
-      for (const dreaming of [true, false]) {
-        const rows = shown.filter(({ row }) => (row.kind === "repair" || row.kind === "draft") === dreaming);
-        if (!rows.length) continue;
-        const rank = (row: ConnectFactoryRow) => row.state === "held" ? 0 : row.state === "failed" ? 1 : row.state === "recent" ? 3 : 2;
+      const scans = shown.filter(item => item.row.kind === "scan");
+      for (const { row, key } of scans) {
+        const box = el("article", "", "dream-scan");
+        const completed = row.state === "recent";
+        const coverage = row.coverage === "partial" ? "Partial scan" : row.coverage === "old" ? "Old scan" : "Coverage unknown";
+        const when = new Date(row.updatedAt).toLocaleString();
+        box.append(el("strong", projects.get(key)!), el("h3", (completed ? "Last scan" : "Last run · " + row.title) + " · " + when),
+          el("p", coverage + " · 7 days" + (row.count ? " · " + row.count + " still open" :
+            row.count === 0 && completed && row.coverage === "unknown" ? " · Nothing still open from this scan" : " · Open count unknown")));
+        if (row.detail) box.append(el("p", row.detail + (row.until ? " · " + new Date(row.until).toLocaleString() : "")));
+        if (row.source) box.append(el("small", "Scanned by " + row.source, "todo-sub"));
+        parts.push(box);
+      }
+      if (loaded && !scans.length) parts.push(el("p", "Last scan unknown for this selection.", "todo-sub"));
+      const groups: [string, ConnectDreamingRow["kind"][], string][] = [
+        ["To review", ["repair", "correction", "reflection", "draft"], "No visible proposals in this selection."],
+        ["In progress", ["started"], "No started fixes visible."],
+        ["Measured change", ["measurement"], "No tracked results available."],
+        ["Schedules", ["schedule"], "No schedules visible."],
+        ["Factory", ["notice", "workflow"], ""],
+      ];
+      for (const [name, kinds, empty] of groups) {
+        const rows = shown.filter(({ row }) => kinds.includes(row.kind));
+        if (!loaded || !rows.length && !empty) continue;
+        parts.push(el("h2", name));
+        if (!rows.length) parts.push(el("p", empty, "todo-sub"));
+        if (name === "In progress" && rows.length) parts.push(el("p", "Choose Mark live on the owner’s desktop after adoption.", "todo-sub"));
+        if (name === "Schedules") parts.push(el("p", "Manage schedules on the owner’s desktop.", "todo-sub"));
+        if (name === "Factory") parts.push(el("p", "Latest 100 workflow runs per computer. Older holds may be missing.", "todo-sub"));
+        const rank = (row: ConnectDreamingRow) => name !== "Factory" ? kinds.indexOf(row.kind)
+          : row.state === "held" ? 0 : row.state === "failed" ? 1 : row.state === "recent" ? 3 : 2;
         rows.sort((a, b) => rank(a.row) - rank(b.row) || b.row.updatedAt - a.row.updatedAt);
-        parts.push(el("h2", dreaming ? "Dreaming" : "Factory"));
-        if (dreaming) parts.push(el("p", "Profile samples can span projects. Savings are estimates. Prices without a measurement are unknown.", "todo-sub"));
-        else parts.push(el("p", "Only the latest 100 workflow runs per computer are checked. Older holds may be missing.", "todo-sub"));
         for (const { row, route, key } of rows) parts.push(this.item(row, route, projects.get(key)!));
       }
-      if (loaded && !shown.length) parts.push(el("p", "No matching work. Only the latest 100 workflow runs per computer are checked.", "todo-sub"));
       this.body.replaceChildren(...parts);
     }
     return nodes;
   }
 
-  private item(row: ConnectFactoryRow, route: InboxRoute, location: string) {
+  private item(row: ConnectDreamingRow, route: InboxRoute, location: string) {
     const node = el("article");
+    const reviewOnly = row.kind === "correction" || row.kind === "reflection";
+    const state = reviewOnly ? "Review only" : row.kind === "started" || row.kind === "measurement" || row.kind === "schedule"
+      ? undefined : states[row.state];
     node.append(el("small", location, "todo-meta"), el("h3", row.title),
-      el("strong", [labels[row.kind], states[row.state], age(row.updatedAt), !route.writable && "Read only"].filter(Boolean).join(" · ")));
+      el("strong", [labels[row.kind], state, row.updatedAt ? age(row.updatedAt) : undefined, !route.writable && "Read only"].filter(Boolean).join(" · ")));
+    if (row.source) node.append(el("small", "Agent · " + row.source, "todo-sub"));
     if (row.detail) {
-      node.append(el("p", sampledCost(row.detail), "todo-detail"));
+      const detail = row.kind === "repair" ? row.detail.replace("Cost not measured", "Cost unmeasured") : sampledCost(row.detail);
+      node.append(el("p", detail, "todo-detail"));
     }
     if (row.kind === "repair" && !row.detail) node.append(el("p", "No evidence supplied · Cost unmeasured", "todo-sub"));
-    if (row.until) node.append(el("p", "Held until " + new Date(row.until).toLocaleString()));
+    if (row.until) node.append(el("p", (row.kind === "schedule" ? "Next run · " : "Held until ") + new Date(row.until).toLocaleString()));
     if (row.steps?.length) {
+      if (row.kind === "repair") node.append(el("small", "Checks before adoption"));
       if (row.kind === "workflow") node.append(el("small", "Recent activity"));
       const list = el("ol");
       list.append(...row.steps.map(step => el("li", step)));
@@ -169,7 +231,7 @@ export class FactoryScreen {
     }
     const { todoId } = row;
     if (todoId && row.state !== "running") {
-      const review = el("button", row.kind === "repair" ? "Review repair" : "Review to-do", "todo-act");
+      const review = el("button", row.kind === "repair" ? "Review repair" : row.kind === "reflection" ? "Review guidance" : reviewOnly ? "Review correction" : "Review to-do", "todo-act");
       review.setAttribute("aria-label", review.textContent + " · " + row.title + " · " + location);
       review.dataset.key = JSON.stringify([route.id, todoId]);
       review.onclick = () => {

@@ -22,7 +22,7 @@ const unsentKey = ({ owner, item }: InboxReturn) => JSON.stringify([owner, item.
 export type InboxReturn = { owner: string; item: InboxItem["item"]; answers: Answers;
   /** The questions as they were asked. An answer stays only with the same question. */
   asked?: Map<string, string>;
-  factory?: import("../../packages/shared/src/contracts/pwf3-registry").ConnectFactoryRow;
+  factory?: import("../../packages/shared/src/contracts/pwf3-registry").ConnectDreamingRow;
   /** The request that was read. */
   digest?: string;
   /** The thread it was opened from. Without one, Back is the list. */
@@ -246,7 +246,7 @@ export class InboxScreen {
     const { port } = this, key = unsentKey(from), kept = unsent.get(key);
     if (kept && !from.answers.size) from = { ...from, answers: kept.answers, asked: kept.asked, digest: kept.digest };
     let view: InboxDetail | undefined;
-    const lifetime = port.push(from.item.label, () => (from.back?.run ?? port.pop)(), () => view?.left() ?? from, from.back?.label ?? (from.factory ? "Dreaming & Factory" : "Inbox"));
+    const lifetime = port.push(from.item.label, () => (from.back?.run ?? port.pop)(), () => view?.left() ?? from, from.back?.label ?? (from.factory ? "Dreaming" : "Inbox"));
     if (from.factory) document.getElementById("back")?.focus({ preventScroll: true });
     view = new InboxDetail(port, from, lifetime);
     this.opened = view;
@@ -492,7 +492,7 @@ class InboxDetail {
     const proposal = this.from.factory;
     if (proposal && (card?.id !== proposal.todoId || !this.inspected && card?.updatedAt !== proposal.updatedAt
       || proposal.kind === "repair" && (card?.action?.type !== "start_thread" || !card.project))) {
-      return el("p", "This proposal changed. Return to Dreaming & Factory and review the latest card.", "todo-error");
+      return el("p", "This proposal changed. Return to Dreaming and review the latest card.", "todo-error");
     }
     if (!card) return el("p", "Update this app to see this to-do.", "todo-sub");
     this.inspected = true;

@@ -625,7 +625,7 @@ it("reviews one full repair and confirms its project and owner before dispatch, 
   const seen = [];
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", items: [entry] }], {
     version: 19, answer(owner, method, params) {
-      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-factory") return;
+      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
       seen.push(owner.id);
       return new Map([[10, tuple(1)], [6, [tuple("repair", card.title, "app", "App", 5, "19 runs · 4 retries", "card", "open")]]]);
     },
@@ -633,7 +633,7 @@ it("reviews one full repair and confirms its project and owner before dispatch, 
   const page = await phone(fleet);
   await page.show();
   expect(seen).toEqual([]);
-  await page.press("Dreaming & Factory", page.main);
+  await page.press("Dreaming", page.main);
   expect(seen.sort()).toEqual([studio, mini]);
   expect(page.main.textContent).toContain("4 retries");
   await page.pick("App · Mini");
@@ -655,7 +655,7 @@ it("shows read-only, older, held and revoked owners without promoting a failed r
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", access: 3 },
     { id: travel, name: "Travel", version: 18 }], {
     version: 19, answer(owner, method, params) {
-      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-factory") return;
+      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
       if (owner.id !== mini) throw Error("unreachable");
       return new Map([[10, tuple(1)], [6, [tuple("workflow", "Release checks", "app", "App", 5, "Review paused", undefined, "held",
         ["Smoke test · passed", "Review · failed"], start + 60000)]]]);
@@ -663,7 +663,7 @@ it("shows read-only, older, held and revoked owners without promoting a failed r
   });
   const page = await phone(fleet);
   await page.show();
-  await page.press("Dreaming & Factory", page.main);
+  await page.press("Dreaming", page.main);
   expect(page.main.textContent).toContain("Read only");
   expect(page.main.textContent).toContain("Review paused");
   expect(page.main.textContent).toContain("Smoke test");
@@ -682,7 +682,7 @@ it("keeps an older draft informational and refuses a repair replaced between lis
     todo: { todo: replacement, sections: [], prompt: "Changed", promptHash: new Uint8Array(32) },
   })] }], {
     version: 19, answer(_owner, method, params) {
-      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-factory") return;
+      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
       return new Map([[10, tuple(2)], [6, [
         tuple("draft", "Original", undefined, undefined, 4, "script · 3 sampled runs in 7 days · 0.00 USD · 120 tokens.", "draft", "open"),
         tuple("repair", "First repair", "a", "App", 5, "Four failures", "repair", "open"),
@@ -691,7 +691,7 @@ it("keeps an older draft informational and refuses a repair replaced between lis
   });
   const page = await phone(fleet);
   await page.show();
-  await page.press("Dreaming & Factory", page.main);
+  await page.press("Dreaming", page.main);
   expect(page.main.textContent).toContain("cost unmeasured");
   expect(page.main.textContent).not.toContain("0.00 USD");
   expect(page.main.textContent).toContain("No project recorded");
@@ -708,13 +708,13 @@ it("keeps a refreshed project selected, permits a reviewed revision and confirms
   const entry = waiting("todo:fix", "todo", card.title, minutes(9), { todo: { todo: card, sections: [], prompt, promptHash } });
   const fleet = inboxFleet([{ id: studio, name: "Studio", items: [entry] }], {
     version: 19, answer(_owner, method, params) {
-      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-factory") return;
+      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
       return new Map([[10, tuple(1)], [6, [tuple("repair", card.title, "kit", "Kit", 5, "7 runs", "fix", "open")]]]);
     },
   });
   const page = await phone(fleet);
   await page.show();
-  await page.press("Dreaming & Factory", page.main);
+  await page.press("Dreaming", page.main);
   await page.pick("Kit · Studio");
   await page.press("Refresh", page.main);
   expect(page.main.querySelector(".factory-bar select").selectedOptions[0].textContent).toBe("Kit · Studio");
@@ -738,7 +738,7 @@ it("keeps a missing Factory selection through a failure, empty result and reconn
   let mode = "here";
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }], {
     version: 19, answer(owner, method, params) {
-      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-factory") return;
+      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
       if (owner.id === mini && mode === "failed") throw Error("Unavailable");
       const rows = owner.id === mini && mode === "empty" ? []
         : [tuple("workflow", owner.id === mini ? "Chosen run" : "Other run", "same", "Store", 5, undefined, undefined, "running")];
@@ -747,7 +747,7 @@ it("keeps a missing Factory selection through a failure, empty result and reconn
   });
   const page = await phone(fleet);
   await page.show();
-  await page.press("Dreaming & Factory", page.main);
+  await page.press("Dreaming", page.main);
   await page.pick("Store · Mini");
   for (mode of ["failed", "empty", "here"]) {
     await page.press("Refresh", page.main);
@@ -763,4 +763,51 @@ it("keeps a missing Factory selection through a failure, empty result and reconn
   await page.tick();
   expect(page.main.textContent).toContain("Chosen run");
   expect(page.main.textContent).not.toContain("Other run");
+});
+
+it("separates last scan from refresh, withholds partial counts and orders review before adoption", async () => {
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }], {
+    version: 19, answer(_owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
+      const row = (kind, title) => tuple(kind, title, "a", "A", start, undefined, undefined, "open", undefined, undefined, "project", "Build Agent");
+      const rows = [row("scan", "Completed").set(8, "recent").set(14, "partial"), row("reflection", "Check guidance"),
+        tuple("repair", "Fix ci", "a", "A", start, undefined, "fix", "open"), row("started", "Check adoption"), row("measurement", "Lower failures"), row("schedule", "Weekdays")];
+      return new Map([[10, tuple(rows.length)], [6, rows]]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Dreaming", page.main);
+  const words = page.main.textContent;
+  expect(words).toMatch(/Last scan.*Partial.*To review.*Fix ci.*Check guidance.*In progress.*Check adoption.*Measured change.*Lower failures.*Schedules.*Weekdays/s);
+  expect(words).not.toMatch(/0 open|0 to review/i);
+  expect(page.main.querySelectorAll(".factory-feed button")).toHaveLength(1);
+});
+
+it("does not let a refresh from before a start undo the receipt on Back", async () => {
+  const page = await phone(pair());
+  const { FactoryScreen } = await import("../apps/ios/factory");
+  const link = {};
+  const late = Promise.withResolvers();
+  const result = kind => ({ total: 1, rows: [{ kind, title: "Repair ci", state: kind === "repair" ? "open" : "running",
+    updatedAt: start, project: "Shop", projectKey: "shop", todoId: kind === "repair" ? "task" : undefined }] });
+  const factory = vi.fn().mockResolvedValueOnce(result("repair")).mockReturnValueOnce(late.promise).mockResolvedValue(result("started"));
+  const routes = [{ id: studio, name: "Studio", state: "live", writable: true, factory }];
+  const screen = new FactoryScreen(() => {
+    screen.follow(routes, () => link);
+    page.main.replaceChildren(...screen.render(routes, ""));
+  }, () => {});
+  screen.render(routes, "")[0].click();
+  await page.tick();
+  await page.pick("Shop");
+  await page.press("Refresh", page.main);
+  await page.press("Review repair", page.main);
+  screen.returned();
+  await page.tick();
+  late.resolve(result("repair"));
+  await page.tick();
+  expect(page.main.textContent).toContain("Started fix");
+  expect(page.main.textContent).not.toContain("Review repair");
+  expect(page.main.querySelector(".factory-bar select").selectedOptions[0].textContent).toBe("Shop · Studio");
+  expect(factory).toHaveBeenCalledTimes(3);
 });

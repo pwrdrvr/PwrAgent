@@ -1,4 +1,4 @@
-import { connectFactoryMetadata, connectFactoryRow, type ConnectFactoryRow } from "../../packages/shared/src/contracts/pwf3-registry";
+import { connectFactoryMetadata, connectDreamingRow, type ConnectDreamingRow } from "../../packages/shared/src/contracts/pwf3-registry";
 import { ReadError } from "../../packages/federation/relay/viewer";
 import { type DetCbor, WireErrorCode } from "../../packages/shared/src/contracts/pwf3";
 import { decodeValue } from "../../packages/shared/src/contracts/pwf3-schema";
@@ -7,10 +7,10 @@ export function factoryPage(page: Map<number, DetCbor>) {
   const rows = page.get(6);
   if (!Array.isArray(rows)) throw Error("Missing Factory rows");
   const { total } = decodeValue(connectFactoryMetadata, page.get(10));
-  return { rows: rows.map(row => decodeValue(connectFactoryRow, row)), total };
+  return { rows: rows.map(row => decodeValue(connectDreamingRow, row)), total };
 }
 
-type Page = { rows: ConnectFactoryRow[]; total: number };
+type Page = { rows: ConnectDreamingRow[]; total: number };
 type Source = { id: string; link: object; read(): Promise<Page> };
 type Entry = { source: Source; result?: Page; pending: boolean; checked?: number; error?: "denied" | "failed" };
 

@@ -1457,7 +1457,7 @@ type ReviewReturn = {
   scroll: number;
 };
 /** Where Back goes from a thread that another screen opened. */
-type ReturnTo = ReviewReturn | { label: string; inbox: InboxReturn };
+type ReturnTo = ReviewReturn | { label: string; dreaming(): void } | { label: string; inbox: InboxReturn };
 
 /** Where a transcript opens. Without one it opens at the newest message. */
 type Place = {
@@ -1596,7 +1596,9 @@ function openDashboard(returnTo?: ReviewReturn) {
   const inbox: InboxScreen = new InboxScreen({
     reads: inboxReads, only: inboxFilter, query: () => controls.viewFilter("Inbox").query,
     viewer: host => byHost.get(host)?.viewer, undo: undoPort,
-    openThread: (host, thread, back, problem) => connect(host, thread, undefined, back && { label: back.item.label, inbox: back }, undefined, problem),
+    openThread: (host, thread, back, problem) => connect(host, thread, undefined,
+      back ? { label: back.item.label, inbox: back } : factory.active ? { label: "Dreaming", dreaming: () => factory.returned() } : undefined,
+      undefined, problem),
     push(name, previous, again, label) {
       const view = pushView(name, previous, "‹ " + label);
       // An answer can hold a secret. It goes when the app does, and the rest
@@ -3073,7 +3075,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       drawReviewTodo();
     }
     settingsScreen.update();
-    title.textContent = tab === "Inbox" && factory.active ? "Dreaming & Factory" : tab;
+    title.textContent = tab === "Inbox" && factory.active ? "Dreaming" : tab;
     for (const node of dock.querySelectorAll<HTMLButtonElement>("[data-tab]")) {
       if (node.dataset.tab === tab) node.setAttribute("aria-current", "page");
       else node.removeAttribute("aria-current");
@@ -3489,7 +3491,7 @@ function inboxRoutes(owners: Owner[], routes: ReturnType<typeof through<Owner>>,
         ...(viewer.connect < Pwf3ConnectVersion.factoryFeed && { factoryGateway: displayName(host) }),
         ...(viewer.connect >= Pwf3ConnectVersion.factoryFeed && (version ?? viewer.connect) >= Pwf3ConnectVersion.factoryFeed
           && (viewer.scopes & 3) === 3 && route.todos && {
-            factory: async () => factoryPage(await viewer.read("collection.read", tuple(11, tuple("feed", "connect-factory"), undefined, 200), remote)),
+            factory: async () => factoryPage(await viewer.read("collection.read", tuple(11, tuple("feed", "connect-dreaming"), undefined, 200), remote)),
           }),
         read: params => viewer.read("connect.inbox", params, remote),
         decide: (attempt, item, answer) => answerInbox(viewer, remote, version, attempt, item, answer),
@@ -4413,6 +4415,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // This replaces the open thread, so a finished back swipe pops nothing.
       skipNextPopAnim = false;
       return opens.back();
+    }
+    if (returnTo && "dreaming" in returnTo && activeDashboard && !activeDashboard.signal.aborted) {
+      return popView(returnTo.dreaming);
     }
     const review = returnTo && "reviewKey" in returnTo ? returnTo : undefined;
     if (!activeDashboard || activeDashboard.signal.aborted) openDashboard(review);
