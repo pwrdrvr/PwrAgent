@@ -46,6 +46,7 @@ export async function runStartupStorageMaintenance(options: {
   existingDatabase: boolean;
   onboardingCompleted: boolean;
   diagnosticCaptureRetentionHours?: number;
+  toolWarningPercent?: number;
   discover: () => Promise<{ archived: StorageThreadIdentity[]; active: StorageThreadIdentity[] }>;
 }): Promise<void> {
   // Diagnostic expiry has its own lifetime. The interactive startup job must
@@ -172,6 +173,7 @@ export async function runStartupStorageMaintenance(options: {
       });
       worker.postMessage({
         dbPath: resolveActiveProfilePath("state/state.db"), hostPid: process.pid, database: runDatabase,
+        toolWarningPercent: options.toolWarningPercent,
         ...(antigravityRollouts ? { rolloutRoot } : {}), historyEnabled, ...identities,
       });
     } catch {

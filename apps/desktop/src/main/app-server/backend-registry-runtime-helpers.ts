@@ -261,15 +261,8 @@ export const ACP_AVAILABLE_COMMAND_PROBE_COOLDOWN_MS = 1_800_000;
 
 export const CODEX_INVALID_ID_RECOVERY_COOLDOWN_MS = 5 * 60 * 1000;
 
-// How long streamed command-output accounting is held in memory before it is
-// written. Measured against `codex app-server`: a `find / -xdev` turn produced
-// 3,693 fixed 8 KiB `item/commandExecution/outputDelta` notifications over
-// 8.3s — ~444/second, 30 MB of output. One sqlite read+write per delta cost
-// 50-120ms of blocking main-process time per second of streaming, awaited
-// inline in `emit()` before any listener saw the event. Folding into a single
-// write per 250ms window (~110 deltas) drops that to under ~12ms/s and takes
-// it off the hot path entirely.
-export const TOOL_INVOCATION_DELTA_FLUSH_INTERVAL_MS = 250;
+// Ordinary tool streams have no timer. Only failed incident writes retry.
+export const TOOL_INCIDENT_RETRY_INTERVAL_MS = 250;
 
 // Token-usage updates are cumulative snapshots, so repeated observations for
 // one turn replace each other in memory. The window bounds the delay, not the

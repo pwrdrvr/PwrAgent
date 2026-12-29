@@ -80,6 +80,7 @@ import { relativePinRanks } from "./relative-pin-order";
 import { managedChildKeyFromParent, ThreadSubAgentTable } from "./thread-sub-agents";
 import { managedKeysFromLegacyProjection, prepareScopedManagedMembership } from "./thread-managed-membership";
 import { ThreadDependencyStore } from "./thread-dependency-store";
+import { ToolTurnEvidence } from "./tool-turn-evidence";
 import { readTokenMiserLegacyReplayCounts } from "./token-miser-legacy-replays";
 import { prepareSubthreadGroup } from "./subthread-group-sqlite";
 import { ThreadUsageActivityTable } from "./thread-usage-activities";
@@ -5485,6 +5486,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }
 
   private upsertThreadToolInvocationSync(params: {
+    incidentOnly?: boolean;
     invocation: ThreadToolInvocationRecord;
   }): ThreadToolInvocationRecord {
     const invocation = normalizeThreadToolInvocation(params.invocation);
@@ -5523,6 +5525,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           output_truncated,
           output_state,
           source,
+          incident_only,
           noisy,
           noisy_reason,
           suggested_prompt
@@ -5554,6 +5557,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           @outputTruncated,
           @outputState,
           @source,
+          @incidentOnly,
           @noisy,
           @noisyReason,
           @suggestedPrompt
@@ -5589,11 +5593,12 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           output_truncated = excluded.output_truncated,
           output_state = excluded.output_state,
           source = excluded.source,
+          incident_only = MAX(thread_tool_invocations.incident_only, excluded.incident_only),
           noisy = excluded.noisy,
           noisy_reason = excluded.noisy_reason,
           suggested_prompt = excluded.suggested_prompt`,
       )
-      .run(toThreadToolInvocationRowParams(merged));
+      .run({ ...toThreadToolInvocationRowParams(merged), incidentOnly: params.incidentOnly ? 1 : 0 });
 
     return merged;
   }
@@ -5723,7 +5728,18 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return alert;
   }
 
+  private readonly toolTurnEvidence = new ToolTurnEvidence();
+
+  observeToolCompletion(row: ThreadToolInvocationRecord, incident: boolean) {
+    this.toolTurnEvidence.observe(row, incident);
+  }
+
+  finishToolTurn(backend: string, threadId: string, turnId: string) {
+    this.toolTurnEvidence.finish(this.stateDb.raw, backend, threadId, turnId);
+  }
+
   async persistThreadToolInvocationBoundary(params: {
+    evidence?: ThreadToolInvocationRecord[];
     alerts: ThreadToolInvocationAlert[];
     invocation: ThreadToolInvocationRecord;
     noisyInvocationIds?: string[];
@@ -5731,7 +5747,11 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }): Promise<ThreadToolInvocationRecord> {
     let stored: ThreadToolInvocationRecord | undefined;
     this.stateDb.raw.transaction(() => {
+      for (const invocation of params.evidence ?? []) {
+        this.upsertThreadToolInvocationSync({ invocation, incidentOnly: true });
+      }
       stored = this.upsertThreadToolInvocationSync({
+        incidentOnly: true,
         invocation: params.invocation,
       });
       if (
@@ -5750,6 +5770,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     if (!stored) {
       throw new Error("Tool invocation boundary transaction did not run");
     }
+    this.toolTurnEvidence.retain(stored);
+    for (const row of params.evidence ?? []) this.toolTurnEvidence.retain(row);
     return stored;
   }
 
@@ -5822,7 +5844,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return {
       ...(analysisRow ? { analysis: threadToolAnalysisFromRow(analysisRow) } : {}),
       alerts: alertRows.map(threadToolInvocationAlertFromRow),
-      invocations: invocationRows.map(threadToolInvocationFromRow),
+      invocations: this.toolTurnEvidence.decorate(
+        this.stateDb.raw, params.backend, params.threadId, invocationRows.map(threadToolInvocationFromRow),
+      ),
       summaries: summaryRows.map(threadToolInvocationSummaryFromRow),
     };
   }

@@ -132,10 +132,27 @@ function autopilotMicros(
   for (const { threadRef, ...cost } of runs.flatMap(reportedCosts).sort((a, b) => a.at - b.at)) {
     const key = threadRef && keyOf(threadRef);
     if (!key) total += counts(cost) ? cost.micros : 0;
-    else if (!usage.has(key)) costs.set(key, [...costs.get(key) ?? [], cost]);
+    else if (!usage.has(key)) {
+      let bucket = costs.get(key);
+      if (!bucket) {
+        bucket = [];
+        costs.set(key, bucket);
+      }
+      bucket.push(cost);
+    }
+  }
+  const turnsByThread = new Map<string, FactoryLaunchTurn[]>();
+  for (const turn of launchTurns) {
+    const key = keyOf(turn.threadRef);
+    let bucket = turnsByThread.get(key);
+    if (!bucket) {
+      bucket = [];
+      turnsByThread.set(key, bucket);
+    }
+    bucket.push(turn);
   }
   for (const [key, entries] of costs) {
-    const uncovered = launchCredit(launchTurns.filter((turn) => keyOf(turn.threadRef) === key));
+    const uncovered = launchCredit(turnsByThread.get(key) ?? []);
     for (const entry of entries) {
       // An earlier day's turns use up that day's charges first.
       const rest = uncovered(entry);

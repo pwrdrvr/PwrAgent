@@ -496,8 +496,8 @@ it("enforces a narrower machine limit and shows it before approval", async () =>
     projectKey: key, threadRef, claimId: "over", planDigest, maxUsd: 3, kind: "decision",
   }).catch((error: unknown) => error);
   expect(refused).toBeInstanceOf(FactoryDailyLimitReached);
-  expect(factoryDailyLimitReason(refused as FactoryDailyLimitReached)).toBe("Factory daily budget exceeded. Continues after 00:00 UTC. "
-    + "Project setup allows $5.00, but this machine stops at $3.00. Change this project’s daily_spend_usd in this machine’s config.toml to raise it.");
+  expect(factoryDailyLimitReason(refused as FactoryDailyLimitReached))
+    .toBe("Needs $3.00; $1.00 left of $3.00 (this machine). Held until 00:00 UTC, or raise daily_spend_usd in this machine’s config.toml.");
 });
 
 it("shows every limit that applies, from the source that set it", async () => {

@@ -11,6 +11,11 @@ import type { StateDb } from "./state-db";
 import { sqliteUsageActivityChangeVersion } from "./sqlite-usage-activity-change-version";
 
 export const AUTOMATION_SAVINGS_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS thread_tool_turn_summaries (
+    backend TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+    replays TEXT NOT NULL, procedures TEXT NOT NULL,
+    PRIMARY KEY (backend, thread_id, turn_id)
+  );
   CREATE INDEX IF NOT EXISTS dreaming_corrections ON thread_todos(todo_key, updated_at DESC)
     WHERE todo_key GLOB 'correction-*';
   CREATE INDEX IF NOT EXISTS dreaming_reviews ON thread_reviews(updated_at DESC, review_id);
@@ -118,7 +123,7 @@ export const savingsSignalsSql = `
   ), tools AS MATERIALIZED (
     -- Never project command text or paths out of SQLite. Preserve unknown
     -- actions as boundaries so filtering cannot manufacture adjacency.
-    SELECT rowid AS seq, backend, thread_id, turn_id, observed_at, status, estimated_output_tokens,
+    SELECT rowid AS seq, backend, thread_id, turn_id, observed_at, status, estimated_output_tokens, incident_only,
       CASE
         WHEN normalized_command GLOB 'git diff *' OR normalized_command = 'git diff' THEN 'git-diff'
         WHEN normalized_command GLOB 'git status*' THEN 'git-status'
@@ -132,9 +137,17 @@ export const savingsSignalsSql = `
         WHEN category IN ('file-io', 'search', 'build-test', 'git') THEN category
       END AS family
     FROM thread_tool_invocations ORDER BY rowid DESC LIMIT 2048
+  ), settled AS MATERIALIZED (
+    SELECT procedures FROM thread_tool_turn_summaries ORDER BY rowid DESC LIMIT 2048
   ), procedures AS (
     SELECT *, lag(family) OVER turn_order AS prior, lag(status) OVER turn_order AS prior_status
-    FROM tools WHERE observed_at BETWEEN ?1 AND ?2 AND length(turn_id) > 0
+    -- Live incident rows are sparse even before the summary lands. Never
+    -- infer adjacency across omitted commands or an interrupted session.
+    FROM tools WHERE incident_only = 0 AND observed_at BETWEEN ?1 AND ?2 AND length(turn_id) > 0
+      AND NOT EXISTS (
+        SELECT 1 FROM thread_tool_turn_summaries s
+        WHERE s.backend = tools.backend AND s.thread_id = tools.thread_id AND s.turn_id = tools.turn_id
+      )
     WINDOW turn_order AS (PARTITION BY backend, thread_id, turn_id ORDER BY observed_at, seq)
   ), runs AS MATERIALIZED (
     SELECT automation_id, accounted_cost_micros, completed_at FROM automation_runs INDEXED BY automation_runs_completed
@@ -171,6 +184,10 @@ export const savingsSignalsSql = `
         SUM(estimated_output_tokens), 0, MIN(prior_status = 'completed' AND status = 'completed')
       FROM procedures WHERE prior != family AND prior_status IN ('completed', 'failed') AND status IN ('completed', 'failed')
       GROUP BY backend, thread_id, turn_id, prior, family
+    UNION ALL SELECT 'procedure', json_extract(p.value, '$.slug'), json_extract(p.value, '$.at'),
+        json_extract(p.value, '$.tokens'), 0, json_extract(p.value, '$.success')
+      FROM settled CROSS JOIN json_each(settled.procedures) p
+      WHERE json_extract(p.value, '$.at') BETWEEN ?1 AND ?2
     UNION ALL SELECT 'automation', automation_id, completed_at, 0, accounted_cost_micros, 1
       FROM runs WHERE accounted_cost_micros IS NOT NULL
     UNION ALL SELECT 'automation', automation_id, completed_at, 0, NULL, 0
@@ -191,7 +208,7 @@ export const savingsSignalsSql = `
   )
   SELECT * FROM observations WHERE length(slug) BETWEEN 1 AND 80 AND slug NOT GLOB '*[^a-zA-Z0-9_.-]*'
   UNION ALL SELECT 'coverage', '', ?2, 0, 0,
-    (SELECT COUNT(*) FROM tools) = 2048 OR (SELECT COUNT(*) FROM objects) = 1024 OR (SELECT COUNT(*) FROM runs) = 512
+    (SELECT COUNT(*) FROM settled) = 2048 OR (SELECT COUNT(*) FROM tools) = 2048 OR (SELECT COUNT(*) FROM objects) = 1024 OR (SELECT COUNT(*) FROM runs) = 512
     OR (SELECT COUNT(*) FROM failures) = 512 OR (SELECT COUNT(*) FROM factory) = 128
     OR (SELECT COUNT(*) FROM window) = 2048 OR (SELECT COUNT(*) FROM history) = 512
 `;

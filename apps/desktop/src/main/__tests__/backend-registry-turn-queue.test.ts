@@ -373,6 +373,8 @@ describe("DesktopBackendRegistry", () => {
         .toMatchObject([{ turnId: id, totalTokens: 19264 }]);
       expect((await overlayStore.readThreadUsageActivities({ backend, threadIds: [threadId] }))[threadId])
         .toMatchObject([{ id: `live-turn-usage-${id}` }]);
+      // The wake's empty background_task completion needs no inspection history.
+      expect((await overlayStore.readThreadToolAccounting({ backend, threadId })).invocations).toEqual([]);
       expectSqliteWriteBudget({ budgetFile: "grok-native-wake-write-budgets.json", scenario: "viewed-wake-with-usage", writes,
         note: "Captured native wake through the owner, including ACP metadata, the flushed usage ledger and one viewed-thread activity." });
     } finally {

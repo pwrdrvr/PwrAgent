@@ -15,8 +15,9 @@ import type { OpenAIDecisionsService } from "../openai-decisions/openai-decision
 import type { OwnerHostServices } from "../owner-host";
 import { mergeFactoryGithubHead } from "./factory-pull-request-actions";
 import { getDesktopConfigStore } from "../settings/desktop-settings-singleton";
+import { readOwnerFactoryCost } from "./factory-cost";
 import { createFactoryDeliveryLoopStorage } from "../storage/factory-admission-storage";
-import { dedupeProjectSkills } from "@pwragent/shared/factory-workflow";
+import { BUILTIN_PR_LATE_WORKFLOW_ID, dedupeProjectSkills } from "@pwragent/shared/factory-workflow";
 import { readFactoryRepoSkills } from "./factory-local-threads";
 import type { FactoryDeliveryLoopRuntime } from "./factory-delivery-loop-runtime";
 import type { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
@@ -657,7 +658,10 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
   const factoryHandler = createFactoryAgentToolsHandler({
     projectSetup: factoryAutopilot && getDeliveryLoop && mcpGateway ? {
       readRegisteredPolicy: (projectKey) => service.readFactorySetupProject(projectKey),
-      environment: (projectKey, origin) => service.readFactorySetupEnvironment(projectKey, origin),
+      // Setup readback divides today's budget into coding turns, from the reading the cap compares.
+      environment: async (projectKey, origin) => ({
+        ...await service.readFactorySetupEnvironment(projectKey, origin), costToday: readOwnerFactoryCost(projectKey),
+      }),
       authorizedAgent: async (caller) => {
         if (!caller || !isAppServerBackendKind(caller.backend) || !caller.threadId) return false;
         const activeTurnId = registry.getActiveTurnForThread(caller)?.turnId;
@@ -756,6 +760,16 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
       return projects;
     },
     readLocalItems: (projectKey) => service.readFactoryLocalItems({ projectKeys: [projectKey] }, { readOnly: true }),
+    readBudget: async (projectKey) => {
+      if (!factoryAutopilot) return undefined;
+      const assignment = getDesktopConfigStore().read("factory").workflowLibrary?.assignments[projectKey];
+      return {
+        budget: await factoryAutopilot.readBudget(projectKey),
+        // Without confirmed costs and a daily limit in PR Late Project setup, no coding turn is reserved at all.
+        ...(assignment?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && assignment.attestedPlanDigest && (assignment.automation?.spendUsd ?? 0) > 0
+          ? { turnMaxUsd: assignment.automation?.turnMaxUsd } : {}),
+      };
+    },
     readProject: (request) => service.readFactoryProject(request),
     readFocus: () => host.factory?.readFocus() ?? host.starMap.readFocus(),
     sendUiCommand: (command) => host.factory ? host.factory.sendCommand(command) : Promise.resolve(undefined),

@@ -162,7 +162,7 @@ function countLaterTripsByInvocation(
       left.observedAt - right.observedAt
       || (orderIndex.get(left) ?? 0) - (orderIndex.get(right) ?? 0));
     ordered.forEach((invocation, position) => {
-      laterTrips.set(invocation, ordered.length - 1 - position);
+      laterTrips.set(invocation, invocation.laterTripCount ?? ordered.length - 1 - position);
     });
   }
   return laterTrips;

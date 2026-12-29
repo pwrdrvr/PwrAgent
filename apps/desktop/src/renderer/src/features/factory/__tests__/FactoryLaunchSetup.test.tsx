@@ -162,6 +162,26 @@ it("saves the configured daily limit on unrelated edits under a lower effective 
   expect(setup.mock.calls.at(-1)?.[0]).toMatchObject({ action: "save", assignment: { automation: { spendUsd: 4 } } });
 });
 
+it("says when the limit in force cannot pay for one branch's turns in a day", async () => {
+  // Project setup allows $500, PwrAgent's default stops at $60, and each coding turn reserves $35.
+  const saved = snapshot({ projectKey, action: "save", tracked: true, expectedRevision: "r1",
+    assignment: { workflowId: "pr-late", automation: { ...resolveFactoryProjectAutomation(), spendUsd: 500, turnMaxUsd: 35 } } });
+  const read = (spendUsd: number) => async () => ({
+    ...saved, automation: { ...saved.automation, spendUsd },
+    dailyLimits: [{ source: "setup" as const, usd: 500 }, { source: "default" as const, usd: spendUsd }],
+  });
+  const first = mount(read(60));
+  await screen.findByText("Project setup allows $500.00, but PwrAgent’s default stops at $60.00. "
+    + "Set autopilot.daily_spend_usd in .pwragent/FACTORY.md to raise it.");
+  expect(screen.getByText("$60.00 a day pays for 1 full turn of $35.00. One branch needs at least 2, so it cannot finish in one day."))
+    .toBeVisible();
+  first.unmount();
+  // A limit that covers investigation and review needs no warning.
+  mount(read(70));
+  await screen.findByText(/PwrAgent’s default stops at \$70\.00/);
+  expect(screen.queryByText(/a day pays for/)).toBeNull();
+});
+
 it("withdrawing the last guarantee lets a paused project save an unresolved model plan", async () => {
   const setup = vi.fn(async (request: FactoryProjectSetupRequest) => ({
     ...snapshot(request), plan: { digest: "unresolved", summaries: [], holds: ["Choose a model"] },
