@@ -115,7 +115,7 @@ export class DashboardSupervisor {
     if (elapsed >= 0 && elapsed < 500) {
       // The first PONG may predate the final path change. Check once
       // more at the end of the window without repeating offline retries.
-      if (this.trailingProbe === undefined && this.routes.some(route => route.state === "Live")) {
+      if (this.trailingProbe === undefined && this.routes.some(route => route.viewer)) {
         this.trailingProbe = setTimeout(() => {
           this.trailingProbe = undefined;
           if (!document.hidden && this.hiddenAt === undefined) this.probeLive(Date.now());
@@ -133,7 +133,8 @@ export class DashboardSupervisor {
 
   private probeLive(now: number) {
     for (const route of this.routes) {
-      if (route.state === "Live" && route.viewer) {
+      // A link can die while its first list is still loading.
+      if (route.viewer) {
         this.probes.set(route, now);
         route.viewer.checkLiveness();
       }
