@@ -1,6 +1,7 @@
 import type {
   AutomationSavingsSummary, DreamingActor, DreamingProposal, DreamingResult, DreamingSchedule, DreamingScope,
 } from "@pwragent/shared/automation-savings";
+import { oldDreamingScan } from "@pwragent/shared/automation-savings";
 import {
   threadTodoActionProject, threadTodoBlockingItems, type ThreadTodo, type ThreadTodoStartedThread,
 } from "@pwragent/shared/contracts/thread-todos";
@@ -82,12 +83,7 @@ export function latestDreamingScan(
   return latest;
 }
 
-export function oldDreamingScan(at: number, now: number, schedule?: ScopedSchedule) {
-  if (now - at > 7 * 86400000) return true;
-  if (schedule?.status !== "enabled") return false;
-  return (schedule.nextRunAt !== undefined && schedule.nextRunAt > at && schedule.nextRunAt < now)
-    || (schedule.lastRunAt !== undefined && schedule.lastRunAt > at && schedule.lastRunStatus === "failed");
-}
+export { oldDreamingScan };
 
 export function dreamingScanLabel(scan: DreamingScan, now: number, failed = false, schedule?: ScopedSchedule) {
   if (scan.sampled && !scan.open.length) return "–";

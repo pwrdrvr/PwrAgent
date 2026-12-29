@@ -5,6 +5,14 @@ type ScheduleFields = Pick<AutomationDetail,
 export type DreamingSchedule = ScheduleFields & DreamingScope;
 export type DreamingSchedules = { schedules: DreamingSchedule[]; truncated: boolean };
 
+/** Use the same owner clock and exact scope's schedule on desktop and phone. */
+export function oldDreamingScan(at: number, now: number, schedule?: DreamingSchedule, newerFailed = false) {
+  if (newerFailed || now - at > 7 * 86_400_000) return true;
+  if (schedule?.status !== "enabled") return false;
+  return (schedule.nextRunAt !== undefined && schedule.nextRunAt > at && schedule.nextRunAt < now)
+    || (schedule.lastRunAt !== undefined && schedule.lastRunAt > at && schedule.lastRunStatus === "failed");
+}
+
 /** This only checks the wire format. The owner resolves the registered directory at run time. */
 export function dreamingScopeFields(input: unknown): DreamingScope | undefined {
   if (input === undefined) return {};
