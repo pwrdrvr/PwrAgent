@@ -1337,7 +1337,7 @@ export class DesktopBackendRegistry {
   factoryUxAccepted?: (child: {
     threadId: string; turnId: string; model?: string; reasoningEffort?: string;
     origin: import("@pwragent/shared/contracts/thread-orchestration-tools").ThreadHandoffOrigin;
-  }) => void;
+  }) => void | Promise<void>;
   private readonly factoryTurnPins = new Map<string, FactoryTurnPin>();
   /** Immediate admissions only. This authority is never restored from a receipt. */
   private readonly factoryBuilderStarts = new Map<string, {
@@ -16716,10 +16716,10 @@ export class DesktopBackendRegistry {
             startedTurnId = started.turnId;
             if (overlay?.handoffOrigin && !endedTurnIds) {
               try {
-                this.factoryUxAccepted?.({
+                void Promise.resolve(this.factoryUxAccepted?.({
                   threadId: params.threadId, turnId: started.turnId, origin: overlay.handoffOrigin,
                   model: prepared.model, reasoningEffort: prepared.reasoningEffort,
-                });
+                })).catch(error => backendRegistryLog.warn("factory_ux_receipt_failed", { error: String(error) }));
               } catch (error) {
                 backendRegistryLog.warn("factory_ux_receipt_failed", { error: String(error) });
               }

@@ -5255,7 +5255,8 @@ class DesktopAppServerService {
         listBackendSkills: async (backend, cwd) => {
           if (!registry) return [];
           const response = await registry.listSkills({ backend, cwd, cwds: [cwd], catalog: "skills" });
-          return response.data.flatMap((entry) => entry.skills ?? []);
+          const rows = response.data.filter(entry => !entry.cwd || entry.cwd === cwd);
+          return rows.some(entry => entry.errors?.length) ? [] : rows.flatMap(entry => entry.skills ?? []);
         },
       },
       projectKey,
@@ -5300,6 +5301,7 @@ class DesktopAppServerService {
       return {
         ...thread,
         ...(includeFactoryTurnCwd ? { factoryTurnCwd, gitBranch: expected } : {}),
+        ...(overlay?.handoffOrigin ? { handoffOrigin: overlay.handoffOrigin } : {}),
         ...(overlay?.settledAt !== undefined ? { settledAt: overlay.settledAt } : {}),
         ...(overlay?.snoozedUntil !== undefined ? { snoozedUntil: overlay.snoozedUntil } : {}),
         ...(overlay?.lock !== undefined ? { lock: overlay.lock } : {}),
