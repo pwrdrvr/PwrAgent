@@ -98,6 +98,10 @@
   display: none;
 }
 
+.factory-dream__evidence {
+  white-space: pre-line;
+}
+
 .factory-dream__review {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

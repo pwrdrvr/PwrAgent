@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import {
-  DreamingReader, dreamingRows, dreamingScope, dreamingCount, dreamingScanLabel, latestDreamingScan, groupSummary, readFactoryDreaming, recheckCard, worktreeBlock,
+  DreamingReader, dreamingRows, dreamingScope, dreamingCount, reviewEvidence, oldDreamingScan, reviewSummary, dreamingScanLabel, latestDreamingScan, groupSummary, readFactoryDreaming, recheckCard, worktreeBlock,
   type DreamingApi, type RankedProposal,
 } from "../factory-dreaming";
 
@@ -19,12 +19,17 @@ const proposal: RankedProposal = {
   source: "workflow", slug: "verify", runs: 4, micros: 0, tokens: 100,
 };
 
-it("never broadens a project selection to the profile", () => {
+it("only treats the full tracked set with a local project as all projects", () => {
   const choices = [project, { ...project, key: "remote", remoteOnly: true as const }, { ...project, key: "b" }];
   fc.assert(fc.property(fc.shuffledSubarray(["a", "remote", "b", "missing"]), include => {
     const selected = dreamingScope(choices, include.length ? { include, exclude: [] } : undefined);
-    expect(selected).toEqual(!include.length ? "" : include.length === 1 && ["a", "b"].includes(include[0]!) ? include[0] : undefined);
+    const all = include.length === choices.length && !include.includes("missing");
+    expect(selected).toEqual(!include.length || all ? "" : include.length === 1 && ["a", "b"].includes(include[0]!) ? include[0] : undefined);
   }), { numRuns: Number(process.env.MBT_RUNS ?? 10) });
+  const remote = choices.filter(p => p.key === "remote");
+  expect(dreamingScope(remote)).toBeUndefined();
+  expect(dreamingScope(remote, { include: ["remote"], exclude: [] })).toBeUndefined();
+  expect(dreamingScope([project], { include: ["a"], exclude: [] })).toBe("a");
   expect(dreamingScope(choices, { include: [], exclude: ["a", "remote", "b"] })).toBeUndefined();
 });
 
@@ -52,7 +57,10 @@ it("chooses only the latest exact receipt and counts distinct reviews, even on a
     expect(latestDreamingScan({ scans }, undefined, "p")).toEqual(receipts[2]);
   }), { numRuns: Number(process.env.MBT_RUNS ?? 10) });
   expect(dreamingScanLabel(scan, now)).toBe("1+");
-  expect(dreamingScanLabel({ ...scan, open: [] }, now)).toBe("–");
+  expect(dreamingScanLabel({ ...scan, open: [] }, now)).toBe("Partial");
+  expect(dreamingScanLabel({ ...scan, open: [] }, now, true)).toBe("Old");
+  expect(dreamingScanLabel({ ...scan, open: [], sampled: false }, now + 8 * 86400000)).toBe("Old");
+  expect(oldDreamingScan(now, now + 1, undefined, true)).toBe(true);
   expect(dreamingScanLabel({ ...scan, open: [], sampled: false }, now)).toBe("0");
   expect(dreamingScanLabel(scan, now + 2 * 86400000)).toBe("1+");
   expect(dreamingScanLabel(scan, now + 7 * 86400000 + 1)).toBe("1+ old");
@@ -141,9 +149,11 @@ it("only the last requested read may publish, even on a partial owner failure", 
     const reader = new DreamingReader();
     const observed: number[] = [];
     const requests = [1, 2, 3].map(n => {
+      const sources = [{ ...actor, threadId: "checked-" + n, title: "Source thread 1" }];
       const api = fixture({
         readDreamingSchedule: () => scheduler.schedule(Promise.resolve(actor), "schedule " + n),
-        dreaming: () => scheduler.schedule(Promise.resolve({ evaluations: [], nextAllowedAt: n }), "status " + n),
+        dreaming: () => scheduler.schedule(Promise.resolve({ evaluations: [], nextAllowedAt: n,
+          reviewSources: [{ todoId: card.id, key: card.key, actor, sources }] }), "status " + n),
         listThreadTodos: () => scheduler.schedule(Promise.resolve({ todos: [card] }), "cards " + n),
         readAutomationSavings: async () => {
           await scheduler.schedule(Promise.resolve(), "savings " + n);
@@ -153,6 +163,7 @@ it("only the last requested read may publish, even on a partial owner failure", 
       });
       return reader.load(api, false, undefined, data => {
         expect(data.errors.length).toBe(fail ? 1 : 0);
+        expect(reviewEvidence(data.result?.reviewSources)(data.cards[0])?.sources[0]?.threadId).toBe("checked-3");
         observed.push(data.result!.nextAllowedAt!);
       });
     });
@@ -259,4 +270,50 @@ it("brings the Backlog card’s owner into view when neither the schedule nor la
   const data = await readFactoryDreaming(api, false, undefined, undefined, card);
   expect(seen).toEqual([{ ...actor, status: "open" }]);
   expect(data.cards).toEqual([card]);
+});
+
+it("only falls back to matching preview sources when an owner has no saved record", () => {
+  const ref = { actor, key: proposal.key, todoId: card.id };
+  const sources = [{ ...actor, threadId: "source", title: "Source thread 1" }];
+  const ranked = { ...proposal, actor, sources };
+  const near = [{ ...ref, todoId: "2" }, { ...ref, key: "other" },
+    { ...ref, actor: { ...actor, backend: "claude" as const } }, { ...ref, actor: { ...actor, threadId: "other" } }];
+  fc.assert(fc.property(fc.shuffledSubarray(near), fc.boolean(), (others, gone) => {
+    const records = others.map(row => ({ ...row, sources: [{ ...sources[0]!, threadId: "wrong" }] }));
+    const resolve = reviewEvidence(gone ? [...records, { ...ref, sources: [], unavailable: 1 }] : records);
+    expect(resolve(card, ranked)?.sources).toEqual(gone ? [] : sources);
+    for (const change of near) expect(resolve(card, { ...ranked, ...change })?.sources ?? []).toEqual([]);
+    expect(resolve(card, { ...ranked, actor: undefined })?.sources ?? []).toEqual([]);
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 10) });
+});
+
+it("joins saved sources once per receipt regardless of card order", () => {
+  for (const n of [64, 128, 256]) {
+    let reads = 0;
+    const records = Array.from({ length: n }, (_, i) => ({
+      actor, key: proposal.key, get todoId() { reads++; return String(i); },
+      sources: [{ ...actor, threadId: "source" + i, title: "Source thread 1" }],
+    }));
+    const resolve = reviewEvidence(records);
+    for (let i = n - 1; i >= 0; i--) {
+      expect(resolve({ ...card, id: String(i) })?.sources[0]?.threadId).toBe("source" + i);
+    }
+    expect(reads).toBeLessThanOrEqual(n * 2);
+  }
+});
+
+it("keeps older reviews outside the latest count and distinguishes every empty state", () => {
+  const now = 800000000;
+  const snapshot = { schedules: [], scheduleKnown: true, truncated: false, cards: [card], errors: [] };
+  const preview = { candidates: [], sampled: false, estimatedUsd: 0, projectKey: project.key };
+  const coverage = { eligible: 4, read: 4, omitted: 0, failed: 0 };
+  const valid = { ...snapshot, scannedAt: now, preview: { ...preview, coverage } };
+  const failure = { status: "failed", actor, at: now + 1 };
+  expect(reviewSummary(snapshot, now).label).toBe("–");
+  expect(reviewSummary({ ...snapshot, preview }, now).label).toBe("–");
+  expect(reviewSummary(valid, now).label).toBe("0");
+  expect(reviewSummary({ ...valid, preview: { ...preview, coverage: { ...coverage, read: 3, failed: 1 } } }, now).label).toBe("Partial");
+  expect(reviewSummary({ ...valid, result: { evaluations: [], last: failure } }, now + 2).label).toBe("0");
+  expect(reviewSummary({ ...valid, result: { evaluations: [], last: { ...failure, projectKey: project.key } } }, now + 2).label).toBe("Old");
+  expect(reviewSummary({ ...valid, statusUnavailable: true }, now).label).toBe("Old");
 });

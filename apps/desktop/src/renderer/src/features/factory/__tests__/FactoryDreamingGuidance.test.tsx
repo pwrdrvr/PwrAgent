@@ -11,12 +11,20 @@ it("opens a previously tracked repair without offering a second launch after a r
   const openThread = vi.fn();
   const startedThread = { backend: "codex" as const, threadId: "saved-child" };
   render(<DreamingResults
-    active feedback={{ text: "" }} api={{} as DreamingApi} projects={new Map()} projectKey={projectKey} busy={false}
-    openThread={openThread} act={async () => { throw new Error("Unexpected dispatch"); }}
+    active feedback={{ text: "" }} api={{} as DreamingApi} projects={new Map([[projectKey, { key: projectKey, label: "Aster", path: "/example" }]])}
+    projectKey={projectKey} busy={false} openThread={openThread} act={async () => { throw new Error("Unexpected dispatch"); }}
     data={{ schedules: [], truncated: false, scheduleKnown: true, cards: [], errors: [],
       result: { evaluations: [{ id: "adopted", slug: "ci", startedAt: 1, status: "improved", projectKey,
-        metric: "failurePct", before: 100, after: 20, beforeRuns: 6, afterRuns: 5, startedThread }] } }}
+        metric: "failurePct", before: 100, after: 20, beforeRuns: 6, afterRuns: 5, startedThread, sampled: true },
+        ...[{ targetProjectKey: projectKey }, { projectKey: "private-key" }, {}].map((scope, index) => ({
+          id: String(index), slug: "ci", startedAt: 1, status: "collecting" as const, metric: "tokens" as const,
+          before: 1, beforeRuns: 1, afterRuns: 0, ...scope,
+        }))] } }}
   />);
+  expect(screen.getByText("Aster · Partial sample")).toBeVisible();
+  expect(screen.getByText("Unassigned → Aster")).toBeVisible();
+  expect(screen.getAllByText("Scope unavailable")).toHaveLength(2);
+  expect(screen.queryByText(/private-key/)).toBeNull();
   expect(screen.queryByRole("button", { name: /Start|Mark live/ })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Open fix thread" }));
   expect(openThread).toHaveBeenCalledWith(startedThread);
@@ -81,4 +89,14 @@ it("never offers to track a manually completed card without a launch receipt", (
   expect(screen.getByText(/script · Closed/)).toBeInTheDocument();
   expect(screen.queryByText("Started fixes")).toBeNull();
   expect(screen.queryByText(/script · Started/)).toBeNull();
+});
+
+it("counts only new scoped repairs against the three offers per run", () => {
+  show({ sampled: true, proposals: Array.from({ length: 6 }, (_, i) => ({
+    source: "script", slug: "check", runs: 5, tokens: 300, micros: 0, title: "Fix " + i,
+    key: "dream-build-" + String(i).repeat(64), projectKey: i ? projectKey : undefined,
+    kind: "script", plan: "Review", detail: "CI", verification: [], failures: 2, errors: 0,
+    lastAt: 1, threads: 2, affectedRuns: 2, retries: 1, status: i === 5 ? "open" : "new",
+  })) });
+  expect(screen.getByText(/up to 3 repairs.*at least 4 qualify.*1 more/i)).toBeVisible();
 });

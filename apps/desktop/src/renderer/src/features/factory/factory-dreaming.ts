@@ -9,7 +9,7 @@ import type { DreamingPortfolios } from "@pwragent/shared/factory-portfolio";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import type { FactoryScopeFilter } from "./factory-scope-filter";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { dreamingActorKey, dreamingProposal } from "../federation-activity/savings-dreaming";
+import { dreamingActorKey, dreamingFailed, dreamingProposal } from "../federation-activity/savings-dreaming";
 import { isDreamingBuilderKey } from "../thread-todos/dreaming-builder";
 import { formatFactoryError } from "./prepare-for-merge";
 
@@ -35,32 +35,29 @@ export function supportsScopedDreaming(api: DreamingApi) {
 // Empty string explicitly means profile. Undefined is deliberately inert:
 // even a removed project must not redirect a paid run to the whole profile.
 export function dreamingScope(projects: readonly FactoryProjectOption[], filter?: FactoryScopeFilter) {
+  if (!projects.some(project => !project.remoteOnly)) return undefined;
   if (!filter) return "";
   const excluded = new Set(filter.exclude);
   const keys = filter.include.length ? filter.include : projects.map(project => project.key);
   const selected = keys.filter(key => !excluded.has(key));
-  if (selected.length !== 1) return undefined;
+  if (selected.length !== 1) {
+    const included = new Set(selected);
+    return included.size === projects.length && projects.every(p => included.has(p.key)) ? "" : undefined;
+  }
   return projects.find(project => project.key === selected[0] && !project.remoteOnly)?.key;
 }
 
 export function dreamingCount(cards: readonly ThreadTodo[], proposals: readonly RankedProposal[], projectKey?: string, targetProjectKey?: string) {
   const keys = new Set<string>();
-  const ranked = new Set<string>();
   const open = new Map(cards.filter(row => row.status === "open" && !row.federationTarget && !row.ownerKind)
     .map(row => [row.id, row]));
   for (const proposal of proposals) {
-    if (proposal.todoId) ranked.add(proposal.todoId);
     if (proposal.status !== "open" || !proposal.todoId || (projectKey && projectKey !== proposal.projectKey)
       || (targetProjectKey && targetProjectKey !== proposal.targetProjectKey)) continue;
     const card = open.get(proposal.todoId);
     if (card?.key === proposal.key && (!proposal.actor || dreamingActorKey(proposal.actor) === dreamingActorKey(card))) {
       keys.add(proposal.key);
     }
-  }
-  for (const card of cards) {
-    if (card.status !== "open" || card.federationTarget || card.ownerKind || ranked.has(card.id)
-      || targetProjectKey || (projectKey && threadTodoActionProject(card)?.key !== projectKey)) continue;
-    if (isDreamingBuilderKey(card.key) || dreamingProposal(card)) keys.add(card.key ?? card.id);
   }
   return keys.size;
 }
@@ -85,10 +82,48 @@ export function latestDreamingScan(
 
 export { oldDreamingScan };
 
+export function newerFailure(scan: DreamingScope & { at: number }, last?: DreamingResult["last"]) {
+  return !!last && last.at > scan.at && last.projectKey === scan.projectKey
+    && last.targetProjectKey === scan.targetProjectKey && dreamingFailed(last.status);
+}
+
 export function dreamingScanLabel(scan: DreamingScan, now: number, failed = false, schedule?: ScopedSchedule) {
-  if (scan.sampled && !scan.open.length) return "–";
-  return String(new Set(scan.open.map(row => row.key)).size) + (scan.sampled ? "+" : "")
-    + (failed || oldDreamingScan(scan.at, now, schedule) ? " old" : "");
+  return reviewCountLabel(new Set(scan.open.map(row => row.key)).size, scan.sampled,
+    oldDreamingScan(scan.at, now, schedule, failed));
+}
+
+function reviewCountLabel(count: number, partial: boolean, old: boolean) {
+  if (!count) return old ? "Old" : partial ? "Partial" : "0";
+  return String(count) + (partial ? "+" : "") + (old ? " old" : "");
+}
+
+type ReviewSources = SourceEvidence & {
+  todoId: string;
+  key: string;
+  actor: DreamingActor;
+};
+
+export type SourceEvidence = {
+  sources: NonNullable<DreamingProposal["sources"]>;
+  unavailable?: number;
+};
+
+// Source addresses are operator-local. Never infer them from text or join
+// a different Agent's review just because it concerns the same finding.
+export function reviewEvidence(records?: readonly ReviewSources[]) {
+  const identity = (actor: DreamingActor, key: string, id: string) =>
+    JSON.stringify([actor.backend, actor.threadId, key, id]);
+  const saved = new Map(records?.map(row => [identity(row.actor, row.key, row.todoId), row]));
+  return (card?: ThreadTodo, proposal?: RankedProposal): SourceEvidence | undefined => {
+    if (card) {
+      if (!card.key || card.status !== "open" || card.ownerKind || card.federationTarget) return;
+      const row = saved.get(identity(card, card.key, card.id));
+      if (row) return row;
+      if (!proposal?.actor || proposal.key !== card.key || proposal.todoId !== card.id
+        || dreamingActorKey(proposal.actor) !== dreamingActorKey(card)) return;
+    }
+    if (proposal?.sources) return { sources: proposal.sources };
+  };
 }
 
 export type DreamingSnapshot = {
@@ -98,13 +133,35 @@ export type DreamingSnapshot = {
   schedule?: ScopedSchedule;
   schedules: ScopedSchedule[];
   truncated: boolean;
-  result?: DreamingResult;
+  result?: DreamingResult & { reviewSources?: ReviewSources[] };
   preview?: DreamingPreview;
   savings?: AutomationSavingsSummary;
   cards: ThreadTodo[];
   errors: string[];
   scheduleKnown: boolean;
 };
+
+export function reviewSummary(data: DreamingSnapshot, now: number) {
+  const { scan, preview, schedule, statusUnavailable, scannedAt } = data;
+  const last = data.result?.last;
+  if (scan) {
+    const failed = statusUnavailable || newerFailure(scan, last);
+    const count = new Set(scan.open.map(row => row.key)).size;
+    const old = oldDreamingScan(scan.at, now, schedule, failed);
+    return { label: reviewCountLabel(count, scan.sampled, old), count, partial: scan.sampled, old };
+  }
+  if (!preview) return { label: "–", count: undefined, partial: false, old: false };
+  const coverage = preview.coverage;
+  const partial = !!(preview.sampled || preview.omittedFindings || (coverage
+    && (coverage.failed || coverage.omitted || coverage.read !== coverage.eligible)));
+  const old = !!scannedAt && oldDreamingScan(scannedAt, now, schedule,
+    statusUnavailable || newerFailure({ ...preview, at: scannedAt }, last));
+  const count = dreamingCount(data.cards, preview.proposals ?? [], preview.projectKey, preview.targetProjectKey);
+  const unknown = !coverage || preview.sampled === undefined || data.errors.some(error => error.startsWith("Proposals ")
+    || error.startsWith("Partial review list"));
+  const label = !count && unknown && !partial && !old ? "–" : reviewCountLabel(count, partial || unknown, old);
+  return { label, count, partial, old };
+}
 
 // The last run can belong to an Agent other than the scheduled one. Never
 // query the entire to-do inventory, or treat a viewer copy as a local card.

@@ -43,12 +43,16 @@ export function dreamingProposal(todo: ThreadTodo): DreamingProposal | undefined
     const detail = todo.detail ?? "";
     const split = detail.indexOf("\n\n--- ");
     const draft = split < 0 ? undefined : detail.slice(split + 2);
+    // Legacy cards append "Threads backend/id, …" and action instructions.
+    // The owner now puts numerical comparisons and project totals before these.
+    const evidence = (split < 0 ? detail : detail.slice(0, split))
+      .split(/^(?:Threads\b|Review only\b|Sources?\b|Citations?\b).*$/im, 1)[0]?.trim();
     const file = draft?.match(/^\+\+\+ b\/(.+)$/m)?.[1];
     const rule = draft?.trimEnd().split("\n").at(-1)?.replace(/^\+(?:- )?/, "").replaceAll("**", "");
     const target = todo.title.match(/^Review (.+?) · /)?.[1];
     return {
       id: todo.id, kind: target ? target[0]!.toUpperCase() + target.slice(1) : "Correction",
-      slug: rule || todo.title, reviewOnly: true, file, draft, evidence: detail.split("\n", 1)[0],
+      slug: rule || todo.title, reviewOnly: true, file, draft, evidence,
     };
   }
   if (!todo.key.startsWith(DREAMING_CARD_KEY_PREFIX)) return undefined;

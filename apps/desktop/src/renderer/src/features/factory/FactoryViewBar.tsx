@@ -741,6 +741,8 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
           role="tab"
           id="factory-dreaming-tab"
           aria-label={!dreamingCount || dreamingCount === "–" ? "Dreaming, review count unknown"
+            : dreamingCount === "Old" ? "Dreaming, scan out of date, no open reviews in that scan"
+            : dreamingCount === "Partial" ? "Dreaming, partial scan, no open reviews in that scan"
             : "Dreaming, " + dreamingCount.split(/[+ ]/)[0] + (dreamingCount.includes("+") ? " or more" : "")
               + " to review" + (dreamingCount.endsWith("old") ? ", scan out of date" : "")}
           aria-selected={homeView === "dreaming"}

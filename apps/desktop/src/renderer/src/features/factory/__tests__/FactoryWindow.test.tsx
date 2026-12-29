@@ -753,6 +753,21 @@ it("selects the canonical checkout on each successful pick of a pinned subfolder
   await waitFor(() => expect(screen.getByTestId("factory-scope")).toHaveTextContent("Aster"));
 });
 
+it("moves focus into first-run Dreaming and returns it to the project screen", async () => {
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [], readFactoryProject: vi.fn(), openFactoryThread: vi.fn(),
+    dreaming: async () => ({ evaluations: [] }),
+  });
+  render(<FactoryWindow />);
+  const launch = await screen.findByRole("button", { name: "Dreaming" });
+  launch.focus();
+  await click(launch);
+  const back = await screen.findByRole("button", { name: "Back to projects" });
+  expect(screen.getByRole("tab", { name: "Dreaming" })).toHaveFocus();
+  await click(back);
+  expect(screen.getByRole("button", { name: "Dreaming" })).toHaveFocus();
+});
+
 it("adds a project from the first run and opens the board on it", async () => {
   window.localStorage.setItem("pwragent.factory.viewPreferences", JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }));
   const read = vi.fn(async () => list(2));

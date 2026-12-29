@@ -167,7 +167,7 @@ import { FactoryModalSheet, FactoryShortcutsSheet, FactorySlideover } from "./Fa
 import { useStaleTodoKeepActiveIds } from "../thread-todos/stale-todo-keep-active";
 import { FactoryTimelineView } from "./FactoryTimelineView";
 import { FactoryBoardBar } from "./FactoryBoardBar";
-import { dreamingCount, dreamingScope, dreamingScanLabel, latestDreamingScan, type DreamingScan } from "./factory-dreaming";
+import { dreamingScope, dreamingScanLabel, latestDreamingScan, newerFailure, type DreamingScan } from "./factory-dreaming";
 import { FactoryDreaming } from "./FactoryDreaming";
 import { FactoryViewBar } from "./FactoryViewBar";
 import {
@@ -331,6 +331,14 @@ export function FactoryWindow() {
   } | undefined>(undefined);
   const [dreamingLink, setDreamingLink] = useState(0);
   const [emptyDreaming, setEmptyDreaming] = useState(false);
+  const returnToProjects = useRef(false);
+  const firstRunButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!emptyDreaming && returnToProjects.current) {
+      firstRunButton.current?.focus();
+      returnToProjects.current = false;
+    }
+  }, [emptyDreaming]);
   useEffect(() => api?.onFactoryDreamingLink?.(() => {
     setDreamingLink(value => value + 1);
     setEmptyDreaming(true);
@@ -634,14 +642,14 @@ export function FactoryWindow() {
           <>
             {emptyDreaming ? <>
               <div className="factory-dream__line">
-                <button className="button button--secondary" onClick={() => setEmptyDreaming(false)}>Back to projects</button>
+                <button className="button button--secondary" onClick={() => { returnToProjects.current = true; setEmptyDreaming(false); }}>Back to projects</button>
                 <div role="tablist" aria-label="Factory views">
-                  <button type="button" role="tab" aria-selected="true">Dreaming</button>
+                  <button type="button" role="tab" aria-selected="true" ref={focusFirstRunTab}>Dreaming</button>
                 </div>
               </div>
               <FactoryDreaming api={api} projects={registeredProjects} current={registeredProjects} active />
             </> : <FirstRun listError={listError} listing={listing} adding={adding} onRetry={refreshProjects}
-              onDreaming={() => setEmptyDreaming(true)} />}
+              dreamingRef={firstRunButton} onDreaming={() => setEmptyDreaming(true)} />}
           </>
         ) : (
           <p className="factory-initial" role="status">Loading registered projects…</p>
@@ -716,7 +724,11 @@ function useAddProject(onAdded: (key: string) => void): AddProjectState | undefi
   return pick && register ? { add: () => addPath(), addPath, busy, error } : undefined;
 }
 
-function FirstRun(props: { onDreaming: () => void; listError: boolean; listing: boolean; adding?: AddProjectState; onRetry: () => void }) {
+function focusFirstRunTab(tab: HTMLButtonElement | null) {
+  tab?.focus();
+}
+
+function FirstRun(props: { dreamingRef: RefObject<HTMLButtonElement | null>; onDreaming: () => void; listError: boolean; listing: boolean; adding?: AddProjectState; onRetry: () => void }) {
   return (
     <div className="factory-initial factory-first-run">
       <h1>Track a repository to start</h1>
@@ -728,7 +740,7 @@ function FirstRun(props: { onDreaming: () => void; listError: boolean; listing: 
             {props.adding.busy ? "Adding…" : "Add a project…"}
           </button>
         ) : null}
-        <button type="button" className="button button--secondary" aria-haspopup="dialog"
+        <button type="button" className="button button--secondary" ref={props.dreamingRef}
           onClick={props.onDreaming}>Dreaming</button>
         {props.listError ? (
           <button className="button button--secondary" type="button" onClick={props.onRetry} disabled={props.listing}>
@@ -2076,7 +2088,8 @@ function FactoryWorkspace(props: {
       try {
         const status = await api.dreaming!({ action: "status" });
         const receipt = latestDreamingScan(status as typeof status & { scans?: DreamingScan[] }, initialDreamingScope || undefined);
-        if (active && revision === ticket) setSavedScan({ scope: scopeIdentity, receipt });
+        if (active && revision === ticket) setSavedScan({ scope: scopeIdentity, receipt,
+          failed: receipt && newerFailure(receipt, status.last) });
       } catch {
         if (active && revision === ticket) setSavedScan(last => last && { ...last, failed: true });
       }
@@ -2090,9 +2103,6 @@ function FactoryWorkspace(props: {
   }, [api, initialDreamingScope, scopeIdentity, visitedDreaming]);
   const savedBadge = !visitedDreaming && savedScan?.scope === scopeIdentity && savedScan.receipt
     ? dreamingScanLabel(savedScan.receipt, Date.now(), savedScan.failed) : undefined;
-  const openDreamingCount = useMemo(() => initialDreamingScope === undefined ? 0
-    : dreamingCount(federationTodos.sharedTodos.todos ?? [], [], initialDreamingScope),
-  [initialDreamingScope, federationTodos.sharedTodos.todos]);
 
   const receiptCandidates = useMemo<FactoryReceiptMatchCandidate[]>(() => (
     scopedQueueItems.map((item) => ({
@@ -4390,7 +4400,7 @@ function FactoryWorkspace(props: {
           onSelectHomeView={handleSelectHomeView}
           queueCount={openQueueCount}
           backlogCount={backlogCount}
-          dreamingCount={dreamingBadge ?? savedBadge ?? (openDreamingCount ? openDreamingCount + "+" : undefined)}
+          dreamingCount={dreamingBadge ?? savedBadge}
           onOpenBrief={canStart && props.submit && briefProject ? () => openBriefForProject() : undefined}
           observedAt={oldestObservedAt}
           readHealth={readHealth.health}

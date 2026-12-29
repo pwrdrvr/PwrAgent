@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import type { DreamingActor, DreamingCandidate } from "@pwragent/shared/automation-savings";
 import {
   resolveThreadTodoModelSettings, threadTodoActionProject, type ThreadTodo, type ThreadTodoModelSettings,
@@ -10,8 +10,8 @@ import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import { dreamingProposal, evaluationDaysLeft, failurePercent, isFailureShare } from "../federation-activity/savings-dreaming";
 import { useThreadTodoFullAccessGate, withSeenExecutionMode } from "../thread-todos/useThreadTodoFullAccessGate";
 import {
-  dreamingRows, dreamingScanLabel, recheckCard, supportsScopedDreaming, worktreeBlock,
-  type DreamingApi, type DreamingSnapshot, type RankedProposal, type StartedFix,
+  dreamingRows, reviewEvidence, reviewSummary, recheckCard, supportsScopedDreaming, worktreeBlock,
+  type DreamingApi, type DreamingSnapshot, type SourceEvidence, type RankedProposal, type StartedFix,
 } from "./factory-dreaming";
 import { FactorySlideover } from "./FactorySlideover";
 
@@ -32,6 +32,7 @@ type Props = {
   projectKey?: string;
   targetProjectKey?: string;
   data: DreamingSnapshot;
+  summary?: ReturnType<typeof reviewSummary>;
   backends?: readonly BackendSummary[];
   busy: boolean;
   focusId?: string;
@@ -51,6 +52,28 @@ function Evidence({ candidate, proposal }: { candidate: DreamingCandidate; propo
     {proposal && proposal.retries > 0 && " · " + proposal.retries + (proposal.retries === 1 ? " retry" : " retries")}</p>;
 }
 
+function SourceThreads({ evidence, failed, busy, openThread, threads }: {
+  evidence?: SourceEvidence;
+  failed?: boolean;
+  threads?: number;
+} & Pick<Props, "busy" | "openThread">) {
+  if (failed) return <p>Couldn’t check source threads. Refresh to try again.</p>;
+  const sources = evidence?.sources.filter(source => isAppServerBackendKind(source.backend) && source.threadId).slice(0, 4) ?? [];
+  const missing = evidence?.unavailable ?? 0;
+  if (!sources.length && !missing) return <p>Source threads weren’t saved with this review.</p>;
+  return <>
+    <strong>Source threads{threads && threads > sources.length ? " · " + sources.length + " of " + threads : ""}</strong>
+    <div className="factory-dream__line">
+      {sources.map(({ backend, threadId, title }, index) => {
+        const ordinal = title.match(/^Source thread (\d+)$/i)?.[1] ?? index + 1;
+        return <button type="button" key={backend + "/" + threadId} className={secondary}
+          disabled={busy} onClick={() => openThread({ backend, threadId })}>Open source {ordinal}</button>;
+      })}
+    </div>
+    {missing > 0 && <p>{missing} {missing === 1 ? "source is" : "sources are"} no longer available.</p>}
+  </>;
+}
+
 export function DreamingResults(props: Props) {
   const { api, data, projects, projectKey, targetProjectKey, busy, act, openThread } = props;
   const { preview, savings, result, cards } = data;
@@ -66,21 +89,32 @@ export function DreamingResults(props: Props) {
   const evaluations = result?.evaluations ?? [];
   const tracking = new Set(evaluations.map(item => item.id));
   const scoped = supportsScopedDreaming(api);
+  const resolveSources = reviewEvidence(result?.reviewSources);
   const savedCards = new Map(data.scan?.open.map(item => [item.todoId, item]));
+  function inScan(card: ThreadTodo) {
+    const saved = savedCards.get(card.id);
+    return !!saved && saved.key === card.key && saved.actor.backend === card.backend && saved.actor.threadId === card.threadId;
+  }
   const rows = dreamingRows(scoped ? cards : cards.filter(card => dreamingProposal(card)), scoped ? preview?.proposals ?? [] : []);
   const trackable = new Set(result?.startedFixes?.map(fix => fix.todoId));
   const fixes = new Map([...started, ...result?.startedFixes ?? []].map(fix => [fix.todoId, fix]));
   const launched = new Set(started.map(fix => fix.todoId));
-  const visible = rows.filter(({ proposal, card }) => {
+  const matching = rows.filter(({ proposal, card }) => {
     const id = card?.id ?? proposal?.todoId;
     if (proposal?.status === "dismissed" || (id && launched.has(id))) return false;
     const dismissedAt = id ? dismissed.get(id) : undefined;
     if (dismissedAt !== undefined && (!card || card.status !== "open" || card.updatedAt <= dismissedAt)) return false;
-    if (card && (card.id === props.focusId || (card.key && savedCards.get(card.id)?.key === card.key))) return true;
+    if (card && (card.id === props.focusId || inScan(card))) return true;
     if (targetProjectKey) return proposal?.targetProjectKey === targetProjectKey && !proposal.projectKey;
     if (projectKey) return (proposal ? proposal.projectKey : card && threadTodoActionProject(card)?.key) === projectKey;
     return true;
   });
+  const ranked = matching.filter(({ proposal, card }) => proposal || !card || inScan(card));
+  const older = matching.filter(({ proposal, card }) => !proposal && card && !inScan(card));
+  const visible = [...ranked, ...older];
+  const eligible = ranked.flatMap(({ proposal }) => proposal?.status === "new"
+    && (proposal.projectKey || proposal.targetProjectKey) ? [proposal] : []);
+  const offers = new Set(eligible.slice(0, 3));
   for (const { proposal } of visible) {
     if (proposal?.status === "done" && proposal.launched && proposal.todoId && proposal.actor && !fixes.has(proposal.todoId)) {
       fixes.set(proposal.todoId, { ...proposal, actor: proposal.actor, todoId: proposal.todoId });
@@ -89,8 +123,8 @@ export function DreamingResults(props: Props) {
   const scopedFixes = [...fixes.values()].filter(fix => !tracking.has(fix.todoId)
     && (!projectKey || fix.projectKey === projectKey) && (!targetProjectKey || fix.targetProjectKey === targetProjectKey));
   const coverage = preview?.coverage;
-  const partial = Boolean(preview?.omittedFindings) || preview?.sampled || (coverage && (coverage.failed > 0 || coverage.omitted > 0 || coverage.read < coverage.eligible));
-  const complete = !partial && preview?.sampled === false && coverage && coverage.failed === 0
+  const { partial, old, count } = props.summary ?? reviewSummary(data, Date.now());
+  const complete = !old && !partial && preview?.sampled === false && coverage && coverage.failed === 0
     && coverage.omitted === 0 && coverage.read === coverage.eligible;
   const backends = new Map(props.backends?.map(entry => [entry.kind, entry]));
 
@@ -144,12 +178,19 @@ export function DreamingResults(props: Props) {
       {props.focusId && !cards.some(card => card.id === props.focusId)
         && !fixes.has(props.focusId) && !tracking.has(props.focusId)
         && <p>The selected to-do is no longer open here. Check its status in To-dos.</p>}
-      {preview ? <p>{partial ? "Partial scan · Some evidence may be missing"
+      {preview ? <p>{old && "Out of date · "}{partial ? "Partial scan · Some evidence may be missing"
         : complete ? "Complete scan · Last 7 days" : "Coverage unknown · Last 7 days"}
         {preview.estimatedUsd > 0 ? " · Estimated classification cost " + dollars(preview.estimatedUsd)
-          : " · No paid classification needed"}</p> : data.scan ? <p>{data.scan.sampled && !data.scan.open.length ? "No findings in a partial scan."
-          : dreamingScanLabel(data.scan, Date.now(), data.statusUnavailable, data.schedule) + " open findings from the latest saved scan."}</p>
-        : <p>Preview recurring spend and failures before drafting fixes.</p>}
+          : " · No paid classification needed"}</p> : data.scan ? <p>
+        {data.scan.open.length ? count + " open from the latest saved scan."
+          : "No open reviews from this scan."}
+        {partial && " Partial scan. Some work wasn’t read."}
+        {old && " Out of date. Refresh or preview again."}
+      </p> : <p>{data.statusUnavailable ? "Couldn’t read results. Refresh to try again."
+        : "No saved scan for this scope. Preview recurring spend and failures before drafting fixes."}</p>}
+      {eligible.length > 0 && <p>Each run drafts up to 3 repairs. {partial ? "At least " : ""}{eligible.length}
+        {eligible.length === 1 ? " qualifies." : " qualify."}
+        {eligible.length > 3 && " " + (eligible.length - 3) + " more outside the first three."}</p>}
       {coverage && coverage.eligible > 0 && <p>Correction threads · {coverage.read} of {coverage.eligible} read · {coverage.failed} failed · {coverage.omitted} omitted</p>}
       {!!preview?.omittedFindings && <p>{preview.omittedFindings} additional findings outside this batch.</p>}
       {preview?.guidance?.map(item => <div key={item.key} className="factory-dream__row">
@@ -180,8 +221,6 @@ export function DreamingResults(props: Props) {
       </details>}
       {preview && !preview.candidates.length && !preview.proposals?.length && !preview.guidance?.length
         && <p>{complete ? "No recurring work found." : "No match in the available evidence."} Preview again after more runs.</p>}
-      {!visible.length && Boolean(preview?.candidates.length)
-        && <p>Run now to draft to-dos from eligible work.</p>}
       {visible.map(({ proposal, card }, index) => {
         const target = card && threadTodoActionProject(card);
         const legacy = card && dreamingProposal(card);
@@ -196,19 +235,21 @@ export function DreamingResults(props: Props) {
           card: build, sourceBackend: card.backend, sourceExecutionMode: card.dispatchDefaults?.threadExecutionMode ?? "default",
           destination: backends.get(backend), destinationBackend: backend,
         });
-        const saved = card && savedCards.get(card.id);
-        const verified = saved && card && saved.key === card.key && saved.actor.backend === card.backend
-          && saved.actor.threadId === card.threadId && (!projectKey && !targetProjectKey || target?.key === (projectKey ?? targetProjectKey));
+        const verified = card && inScan(card) && (!projectKey && !targetProjectKey || target?.key === (projectKey ?? targetProjectKey));
         const checkPreview = !proposal && !verified && build;
         const reason = card && !legacy && ((access?.status === "refused" ? access.message : undefined)
           ?? worktreeBlock(card, projects)
           ?? (proposal && destination !== target?.key ? "Project mismatch. Refresh and check the original to-do." : undefined));
         const actor = card ? { backend: card.backend, threadId: card.threadId } : proposal?.actor;
-        const label = destination ? projects.get(destination)?.label ?? destination : target?.label;
+        const label = destination ? projects.get(destination)?.label ?? "Scope unavailable" : target?.label;
         const rowKey = card ? "card:" + card.id : JSON.stringify([
           actor?.backend, actor?.threadId, proposal?.todoId, destination, proposal?.key,
         ]);
-        return <div className="factory-dream__row" key={rowKey}>
+        return <Fragment key={rowKey}>
+          {index === ranked.length && <><h3>Not counted</h3>
+            <p>{data.scan || preview ? "These open to-dos are outside the latest scan for this scope."
+              : "These open to-dos have no matching scan for this scope."}</p></>}
+          <div className="factory-dream__row">
           <div className="factory-dream__line">
             <strong>{proposal && (index + 1) + ". "}{proposal?.title ?? card?.title}</strong>
             <span>{proposal?.kind ?? legacy?.kind ?? "Worktree"} · {proposal?.status === "done" ? (proposal.launched ? "Started" : "Closed")
@@ -226,20 +267,23 @@ export function DreamingResults(props: Props) {
             <div className="factory-dream__review">
             {label && <strong>{label}</strong>}
             {proposal && <Evidence candidate={proposal} proposal={proposal} />}
-            <p><strong>Why</strong> · {proposal?.detail ?? legacy?.evidence ?? card?.detail}</p>
+            <p className="factory-dream__evidence"><strong>Why</strong> · {proposal?.detail
+              ?? (legacy ? legacy.evidence : card?.detail) ?? "Evidence unavailable"}</p>
+            {(proposal || build || card?.key?.startsWith("correction-")) && <SourceThreads
+              evidence={resolveSources(card, proposal)} threads={proposal?.threads}
+              failed={data.statusUnavailable} busy={busy} openThread={openThread} />}
             {proposal && <>
               <p>Last seen {timeLabel(proposal.lastAt)} · {proposal.slug}</p>
               <p><strong>Fix</strong> · {proposal.plan}</p>
               <strong>Checks</strong>
               <ul>{proposal.verification.map((check, i) => <li key={i}>{check}</li>)}</ul>
-              {proposal.sources?.slice(0, 4).map(source => <button type="button" key={source.backend + source.threadId}
-                className={secondary} disabled={busy} onClick={() => openThread(source)}>Open {source.title}</button>)}
               {proposal.projectKey && Boolean(proposal.knowledge?.length) && <strong>Project notes</strong>}
               {proposal.projectKey && proposal.knowledge?.map((note, i) =>
                 <blockquote key={i}>{note.text}<cite>{note.citation}</cite></blockquote>)}
               {!proposal.projectKey && <p>{proposal.targetProjectKey ? "Unassigned work · Target " + label
                 : "Unassigned work · Preview only. Choose a destination to scope a fix."}</p>}
-              {proposal.status === "new" && destination && <p>Run now to draft a to-do for review.</p>}
+              {proposal.status === "new" && destination && <p>{offers.has(proposal)
+                ? "Run now to draft a to-do for review." : "Outside the first 3 repairs in this scan."}</p>}
               {proposal.status === "open" && !card && <p>To-do unavailable. Refresh or inspect the original Agent.</p>}
             </>}
             {build && settings && <><p>{target?.path} · {settings.backend} · {settings.model ?? "Provider default"}
@@ -280,7 +324,8 @@ export function DreamingResults(props: Props) {
             </div>
             </div>
           </FactorySlideover>}
-        </div>;
+          </div>
+        </Fragment>;
       })}
     </section>
     {scopedFixes.length > 0 && <section>
@@ -309,17 +354,22 @@ export function DreamingResults(props: Props) {
     </section>}
     <section>
       {!scopedFixes.length && <h2>Tracked repairs</h2>}
-      <h3>Measured change · Local profile</h3>
+      <h3>Measured change</h3>
       {!evaluations.length && <p>Mark an adopted fix live to compare cost or tokens per run.</p>}
       {evaluations.map(row => {
         const thread = row.startedThread ?? fixes.get(row.id)?.startedThread;
+        const key = row.projectKey ?? row.targetProjectKey;
+        const project = key && projects.get(key);
+        const scope = project && !project.remoteOnly
+          ? (row.targetProjectKey ? "Unassigned → " : "") + project.label : "Scope unavailable";
         const failure = isFailureShare(row.metric);
         const amount = (n: number) => failure ? failurePercent(n) : row.metric === "usd" ? dollars(n) : n.toLocaleString() + " tokens";
         const days = evaluationDaysLeft(row, Date.now());
         const label = row.status === "improved" ? (days ? "Better so far" : "Better after")
           : row.status === "regressed" ? (days ? "Worse so far" : "Worse after") : row.status;
         return <div className="factory-dream__row" key={row.id}>
-          <strong>{row.slug} · {label}</strong>
+          <strong>{scope}{row.sampled && " · Partial sample"}</strong>
+          <p>{row.slug} · {label}</p>
           {failure && <p>Share of sampled turns with a failure, error or retry · Lower is better</p>}
           <p>{amount(row.before)} ({row.beforeRuns} {failure ? "turns" : "runs"}) → {row.after === undefined ? "Awaiting data" : amount(row.after)}
             {" (" + row.afterRuns + (failure ? " turns)" : " runs)")}</p>
