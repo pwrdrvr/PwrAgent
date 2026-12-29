@@ -25,6 +25,7 @@ import type {
 import type { NavigationResumeState } from "@pwragent/shared/navigation-resume-state";
 import { useMemo } from "react";
 import { useComposerDraftStore } from "../../features/composer/useComposerDraftStore";
+import { useComposerProjectFolders } from "../../features/composer/useComposerProjectFolders";
 import { buildLaunchpadComposerScopeKey } from "../../features/composer/launchpad-composer-scope";
 import { navigationOwnerApiFixture, type NavigationOwnerFixtureApi as DesktopApi } from "../../test/navigation-owner-api-fixture";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -15666,6 +15667,17 @@ describe("useThreadNavigation", () => {
       };
     }
 
+    function renderPickerWithNotices(desktopApi: DesktopApi) {
+      const onShowNotice = vi.fn();
+      const { result } = renderHook(() => {
+        const navigation = useThreadNavigation(desktopApi);
+        useComposerProjectFolders({ directory: navigation.selectedDirectory,
+          launchpad: navigation.selectedDirectory?.launchpad, onShowNotice }, true);
+        return navigation;
+      });
+      return { result, onShowNotice };
+    }
+
     it("keeps newly registered directories sorted by label", async () => {
       const pickDirectoryFromDisk = vi.fn(async () => ({
         canceled: false as const,
@@ -15881,9 +15893,10 @@ describe("useThreadNavigation", () => {
           ...(statusReturned ? { gitStatus: fresh } : {}),
         })),
       });
-      const { result } = renderHook(() => useThreadNavigation(desktopApi));
+      const { result, onShowNotice } = renderPickerWithNotices(desktopApi);
       await waitFor(() => expect(result.current.loading).toBe(false));
       await act(async () => { await result.current.pickAndRegisterDirectory(); });
+      expect(onShowNotice).not.toHaveBeenCalled();
       expect(result.current.selectedDirectory?.gitStatus).toEqual(fresh);
     });
 
@@ -15939,6 +15952,64 @@ describe("useThreadNavigation", () => {
         await picked;
       });
       expect(result.current.selectedDirectory?.gitStatus).toEqual(laterStatus);
+    });
+
+    it("lets a later launchpad read report a real deletion without an intervening matching page", async () => {
+      const launchpad = buildPickedLaunchpad();
+      const healthy = { currentBranch: "main", branches: ["main", "feature"], syncState: "untracked" as const };
+      const missing = { syncState: "status-unavailable" as const, directoryMissing: true };
+      const summary = { currentBranch: "main", syncState: "untracked" as const };
+      const row = { key: launchpad.directoryKey, kind: "directory" as const, label: launchpad.directoryLabel,
+        path: launchpad.directoryPath, threadKeys: [], needsAttentionCount: 0 };
+      let deleted = false;
+      const desktopApi = buildBaseDesktopApi({
+        readPopulation: async () => buildSnapshot([{ ...row, gitStatus: summary }]),
+        getNavigationLaunchpadConfig: async ({ directoryKey }) => ({ protocol: 2, directoryKey, revision: String(deleted),
+          defaults: launchpadDefaults, directoryGitStatus: deleted ? missing : summary }),
+        pickDirectoryFromDisk: async () => ({ canceled: false, path: launchpad.directoryPath! }),
+        registerDirectoryFromDisk: async () => ({ ok: true, directoryPath: launchpad.directoryPath!,
+          directoryKey: launchpad.directoryKey, directoryLabel: launchpad.directoryLabel,
+          launchpad, defaults: launchpadDefaults, gitStatus: healthy }),
+      });
+      const { result, onShowNotice } = renderPickerWithNotices(desktopApi);
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      await act(async () => { await result.current.pickAndRegisterDirectory(); });
+      expect(result.current.selectedDirectory?.gitStatus).toEqual(healthy);
+      expect(onShowNotice).not.toHaveBeenCalled();
+      deleted = true;
+      await act(() => result.current.refreshSelectedLaunchpadConfiguration());
+      expect(result.current.selectedDirectory?.gitStatus).toEqual(missing);
+      expect(onShowNotice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ title: "Folder not found" }));
+    });
+
+    it("keeps the validated status through stale configuration and respects a newer selection", async () => {
+      const launchpad = buildPickedLaunchpad();
+      const healthy = { currentBranch: "main", syncState: "untracked" as const };
+      const missing = { syncState: "status-unavailable" as const, directoryMissing: true };
+      const other = { key: "directory:/other", kind: "directory" as const, label: "other",
+        path: "/other", threadKeys: [], needsAttentionCount: 0 };
+      const page = buildSnapshot([other, { ...other, key: launchpad.directoryKey, path: launchpad.directoryPath,
+        label: launchpad.directoryLabel, gitStatus: missing }]);
+      const refresh = createDeferred<NavigationSnapshot>();
+      const desktopApi = buildBaseDesktopApi({
+        readPopulation: vi.fn().mockResolvedValueOnce(page).mockReturnValue(refresh.promise),
+        getNavigationLaunchpadConfig: async ({ directoryKey }) => ({ protocol: 2, directoryKey, revision: "old",
+          defaults: launchpadDefaults, directoryGitStatus: missing }),
+        pickDirectoryFromDisk: async () => ({ canceled: false, path: launchpad.directoryPath! }),
+        registerDirectoryFromDisk: async () => ({ ok: true, directoryPath: launchpad.directoryPath!,
+          directoryKey: launchpad.directoryKey, directoryLabel: launchpad.directoryLabel,
+          launchpad, defaults: launchpadDefaults, gitStatus: healthy }),
+      });
+      const { result, onShowNotice } = renderPickerWithNotices(desktopApi);
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      let pick: Promise<string | undefined> | undefined;
+      await act(async () => { pick = result.current.pickAndRegisterDirectory(); });
+      expect(result.current.selectedDirectory?.gitStatus).toEqual(healthy);
+      expect(onShowNotice).not.toHaveBeenCalled();
+      act(() => result.current.selectDirectoryLaunchpad(other.key));
+      await act(async () => { refresh.resolve(page); await pick; });
+      expect(result.current.selectedItemKey).toBe(`launchpad:${other.key}`);
+      expect(result.current.directories.find((row) => row.key === launchpad.directoryKey)?.gitStatus).toEqual(healthy);
     });
 
     it("does not overwrite launchpad edits when the picker refresh is stale", async () => {
