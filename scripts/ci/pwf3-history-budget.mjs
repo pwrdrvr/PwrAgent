@@ -32,10 +32,12 @@ function* budgets() {
           // Phone reads also replace a live interest. The ingress is
           // uncompressed. Desktop and forwarded replies compress repeated text.
           const compressed = phone ? hop === 1 : kind === "repeated";
-          const upWrites = calls * (phone ? (hop === 0 ? 4 : 5) : 2);
-          const downWrites = calls * (phone ? 5 : 2);
-          return { upBytes: calls * (phone ? 4096 : 3072), upWrites,
-            downBytes: (compressed ? 0 : body) + calls * 1024, downWrites };
+          return (reads, newBytes) => ({
+            upBytes: reads * (phone ? 4096 : 3072),
+            upWrites: reads * (phone ? (hop === 0 ? 4 : 5) : 2),
+            downBytes: (compressed ? 0 : newBytes) + reads * 1024,
+            downWrites: reads * (phone ? 5 : 2),
+          });
         });
         return { workload, stage, calls, body, links };
       }
@@ -81,13 +83,33 @@ function checkHistory(rows) {
       errors.push(`${name} expected ${links.length} links`);
       continue;
     }
-    links.forEach((link, index) => {
-      for (const [metric, max] of Object.entries(link)) {
-        const n = row.links[index]?.[metric];
-        const min = max === 0 ? 0 : 1;
-        if (!Number.isSafeInteger(n) || n < min || n > max) {
-          errors.push(`${name} link ${index + 1} ${metric}=${n}, expected ${min}–${max}`);
+    links.forEach((limits, index) => {
+      const label = `${name} link ${index + 1}`;
+      const link = row.links[index];
+      const check = (where, current, previous, bounds) => {
+        for (const [metric, max] of Object.entries(bounds)) {
+          const n = current?.[metric] - (previous ? previous[metric] : 0);
+          const min = max === 0 ? 0 : 1;
+          if (!Number.isSafeInteger(current?.[metric]) || n < min || n > max) {
+            errors.push(`${where} ${metric}=${n}, expected ${min}–${max}`);
+          }
         }
+      };
+      const total = limits(budget.calls, budget.body);
+      check(label, link, undefined, total);
+      const samples = link?.samples;
+      if (!Array.isArray(samples) || samples.length !== budget.calls) {
+        errors.push(`${label} expected ${budget.calls} read samples`);
+        return;
+      }
+      // A small request must never subsidize a large one. During focus churn
+      // only the first open can transfer the initial message.
+      samples.forEach((sample, i) => {
+        const added = budget.stage.startsWith("append-") ? piece : i === 0 ? budget.body : 0;
+        check(`${label} read ${i + 1}`, sample, samples[i - 1], limits(1, added));
+      });
+      if (samples.length && Object.keys(total).some(metric => link[metric] !== samples.at(-1)?.[metric])) {
+        errors.push(`${label} traffic outside measured reads`);
       }
     });
   }
@@ -98,10 +120,14 @@ function checkHistory(rows) {
 // Mutate one measurement at a time after a clean run. Reuse the actual
 // quadratic control, and check both directions even on the second hop.
 function verifySensitivity(rows) {
-  function reject(workload, stage, mutate) {
-    const copy = structuredClone(rows);
-    mutate(copy.find(row => row.workload === workload && row.stage === stage));
-    if (!checkHistory(copy).length) throw Error(`Undetected regression in ${workload}/${stage}: ${mutate}`);
+  function reject(workload, stage, mutate, reason = "") {
+    const copy = rows.slice();
+    const index = copy.findIndex(row => row.workload === workload && row.stage === stage);
+    copy[index] = structuredClone(copy[index]);
+    mutate(copy[index]);
+    if (!checkHistory(copy).some(error => error.includes(reason))) {
+      throw Error(`Undetected regression in ${workload}/${stage}: ${mutate}`);
+    }
   }
   for (const { workload, stage, body } of rows) {
     if (workload === "full replay") reject("desktop direct repeated", stage, row => { row.body = body; });
@@ -113,17 +139,29 @@ function verifySensitivity(rows) {
   reject("desktop routed variable", "promotion", row => { row.body++; });
   reject("phone direct", "reopen", row => { row.body++; });
   reject("phone routed", "churn", row => { row.calls++; });
-  reject("phone routed", "churn", row => { row.links[0].upWrites = 17; });
-  reject("phone routed", "churn", row => { row.links[1].downWrites = 21; });
+  reject("phone routed", "churn", row => { row.links[0].upWrites = 17; }, "link 1 upWrites=");
+  reject("phone routed", "churn", row => { row.links[1].downWrites = 21; }, "link 2 downWrites=");
   reject("phone direct", "resume", row => { row.body = 0; });
   reject("phone direct", "background", row => { row.calls++; });
   reject("phone routed", "background", row => { row.links[1].downWrites++; });
   reject("phone routed", "resume", row => { row.links.pop(); });
+  // 10 KiB followed by fifteen 2 KiB requests is under the 48 KiB
+  // checkpoint. Only a per-read budget can catch it.
+  reject("desktop direct variable", "append-16", row => {
+    const link = row.links[0];
+    link.samples.forEach((sample, i) => { sample.upBytes = 10240 + i * 2048; });
+    link.upBytes = link.samples.at(-1).upBytes;
+  }, "read 1 upBytes=");
   for (const hop of [0, 1]) {
     const limits = { upBytes: 3072 * 64, downBytes: (piece + 1024) * 64, upWrites: 128, downWrites: 128 };
     for (const [metric, limit] of Object.entries(limits)) {
-      reject("desktop routed variable", "append-64", row => { row.links[hop][metric] = limit + 1; });
-      reject("desktop routed variable", "append-64", row => { row.links[hop][metric] = 0; });
+      const reason = `link ${hop + 1} ${metric}=`;
+      reject("desktop routed variable", "append-64", row => { row.links[hop][metric] = limit + 1; }, reason);
+      reject("desktop routed variable", "append-64", row => { row.links[hop][metric] = 0; }, reason);
+      // Shift one unit to the first read without changing the checkpoint.
+      reject("desktop routed variable", "append-64", row => {
+        row.links[hop].samples[0][metric] = limit / 64 + 1;
+      }, `link ${hop + 1} read 1 ${metric}=`);
     }
   }
   if (!checkHistory(rows.slice(1)).length) throw Error("Incomplete workload passed");

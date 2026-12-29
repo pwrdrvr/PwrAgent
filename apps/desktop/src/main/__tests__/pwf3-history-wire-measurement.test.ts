@@ -194,6 +194,12 @@ for (const routed of [false, true]) for (const variable of [false, true]) {
     const workload = `desktop ${routed ? "routed" : "direct"} ${variable ? "variable" : "repeated"}`;
     const provider = vi.mocked(owner.desktop.registry.readHistoryTail);
     const full = vi.spyOn(owner.desktop.registry, "readThread");
+    async function read() {
+      const view = await graph.openBackend().readThread(viewport);
+      first.traffic.finishRead();
+      if (routed) last.traffic.finishRead();
+      return view;
+    }
     function reset() {
       resetPwf3Telemetry();
       viewerPayload = gatewayPayload = largest = returned = 0;
@@ -226,7 +232,7 @@ for (const routed of [false, true]) for (const variable of [false, true]) {
     for (let i = 0; i < 64; i++) {
       owner.entries.push(message(i, variable, true));
       oracle.push(message(i, variable, true));
-      const view = await graph.openBackend().readThread(viewport);
+      const view = await read();
       expect(isDeepStrictEqual(view.replay.entries, oracle.slice(-6))).toBe(true);
       expect(view.replay.pagination.hasPreviousPage).toBe(i >= 6);
       if ([16, 32, 64].includes(i + 1)) report("append-" + (i + 1), (i + 1) * size, i + 1);
@@ -249,7 +255,7 @@ for (const routed of [false, true]) for (const variable of [false, true]) {
       reset();
       a = wire(first);
       b = wire(last);
-      const view = await graph.openBackend().readThread(viewport);
+      const view = await read();
       expect(isDeepStrictEqual(view.replay.entries, oracle.slice(-6))).toBe(true);
       report(stage, 0, 1);
     }

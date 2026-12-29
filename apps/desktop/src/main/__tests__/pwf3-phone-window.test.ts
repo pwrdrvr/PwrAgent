@@ -66,15 +66,31 @@ async function graph(routed: boolean, version = 16, olderOwner = false, ids?: re
   const links = routed ? [traffic, hop.traffic] : [traffic];
   let calls = 0, returned = 0;
   function watchSubscriptions() {
-    const events = vi.spyOn(ViewerInterests.prototype, "receive");
+    const receive = ViewerInterests.prototype.receive;
+    let ack = Promise.withResolvers<void>();
+    let received = 0;
+    const events = vi.spyOn(ViewerInterests.prototype, "receive").mockImplementation(function (
+      this: ViewerInterests, ...args
+    ) {
+      const result = receive.apply(this, args);
+      if (args[1] === Pwf3FrameType.EventStream.SUB_ACK) {
+        received++;
+        ack.resolve();
+      }
+      return result;
+    });
     onTestFinished(() => { events.mockRestore(); });
     // readWindow resolves before WebCrypto sends the subscription. Wait for
     // the phone to receive the ACK before sampling or cancelling the view.
     return async (opens: number) => {
-      await vi.waitFor(() => expect(events.mock.calls.filter(([, type]) =>
-        type === Pwf3FrameType.EventStream.SUB_ACK)).toHaveLength(opens), { interval: 5 });
+      await ack.promise;
+      expect(received).toBe(opens);
+      ack = Promise.withResolvers<void>();
     };
   }
+  const finishRead = () => {
+    for (const meter of links) meter.finishRead();
+  };
   const reset = () => {
     for (const meter of links) meter.reset();
     calls = physical.mock.calls.length;
@@ -109,7 +125,7 @@ async function graph(routed: boolean, version = 16, olderOwner = false, ids?: re
     if (!(sink instanceof ConnectReaders)) throw new Error("missing delegated owner reader");
     sink.invalidate(changed);
   };
-  return { ...topologyGraph, measure, reset, report, phone, remote, owner, hop, open, emit, cache, full, rows, live, physical, active, invalidate, listing,
+  return { ...topologyGraph, measure, reset, report, finishRead, phone, remote, owner, hop, open, emit, cache, full, rows, live, physical, active, invalidate, listing,
     interested: (id = thread.id) => watchers.mock.calls.some(([sink]) => sink.interested(JSON.stringify([thread.backend, id]))),
     stall(block: Promise<void>) { stalled = block; } };
 }
@@ -130,7 +146,7 @@ it.each([false, true])("recovers a busy phone window without changing the route 
 });
 
 it.each([false, true])("reads a bounded verified phone screen through the shipping session (routed=%s)", async routed => {
-  const { open, rows, full, physical, phone, hop, measure, reset, report } = await graph(routed);
+  const { open, rows, full, physical, phone, hop, measure, reset, report, finishRead } = await graph(routed);
   expect(phone.session.features & Feature.CORE_HISTORY_WINDOW).toBe(Feature.CORE_HISTORY_WINDOW);
   if (routed) expect(hop.client.features & Feature.CORE_HISTORY_WINDOW).toBe(Feature.CORE_HISTORY_WINDOW);
   expect(phone.viewer.historyWindow).toBe(true);
@@ -142,8 +158,9 @@ it.each([false, true])("reads a bounded verified phone screen through the shippi
     total += bytes(page);
     expect(page.entries.map(row => row.id)).toEqual(rows.slice(-2).map(row => row.id));
     expect(page.entries.map(row => row.type === "message" && row.text)).toEqual(rows.slice(-2).map(row => row.type === "message" && row.text));
+    await subscribed(i);
+    finishRead();
     if ([16, 32, 64].includes(i)) {
-      await subscribed(i);
       report("append-" + i);
       expect(total).toBe(size * i);
     }
@@ -152,6 +169,7 @@ it.each([false, true])("reads a bounded verified phone screen through the shippi
   reset();
   const same = await open();
   await subscribed(65);
+  finishRead();
   report("reopen");
   expect(same.kind).toBe("unchanged");
   expect(bytes(same)).toBe(0);
@@ -693,6 +711,7 @@ it.runIf(process.env.PWRAGENT_MEASURE_HISTORY === "1").each([false, true])(
       expect(g.interested()).toBe(true);
       focus.abort();
       await vi.waitFor(() => expect(g.interested()).toBe(false), { interval: 5 });
+      g.finishRead();
     }
     g.report("churn");
     g.reset();
@@ -719,6 +738,7 @@ it.runIf(process.env.PWRAGENT_MEASURE_HISTORY === "1").each([false, true])(
       { type: "message", id: "next", text: ".".repeat(64) },
     ]);
     await subscribed(5);
+    g.finishRead();
     g.report("resume");
     expect(g.full).not.toHaveBeenCalled();
     focus.abort();

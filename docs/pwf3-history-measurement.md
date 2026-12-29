@@ -27,13 +27,17 @@ The desktop and phone must each return exactly 256 KiB, 512 KiB and 1 MiB
 of cumulative message bodies at 16, 32 and 64 appends on both routes. A
 direct full replay with repeated text supplies the quadratic control below.
 The fixtures check the reconstructed screens against ordered source rows
-and count bodies in decoded replies before cache reuse. Each read costs one
-physical provider call. Active and settled desktop reopens, promotion to a
-different relay and the phone reopen all require zero body bytes.
+and count bodies in decoded replies, including every full replay page.
+Each viewport read costs one provider tail call and zero full reads.
+Active and settled desktop reopens, promotion to a different relay and
+the phone reopen all require zero body bytes.
 
-Each encrypted link has separate limits in each direction. Counts include
+The gate checks each read on each encrypted link in both directions and
+reports cumulative totals. A 10 KiB desktop request followed by fifteen
+2 KiB requests fails even though the total fits in 48 KiB. Counts include
 credits and subscription changes after session setup. The phone waits for
-subscription acknowledgment at each checkpoint. The byte allowances cover
+each subscription acknowledgment and, during churn, for the owner to
+release the subscription before sampling. The byte allowances cover
 variable encoding and compression of metadata. Repeated text must fit
 inside the compressed reply allowance where compression is enabled.
 
@@ -45,9 +49,10 @@ inside the compressed reply allowance where compression is enabled.
 
 Four phone opens and closes transfer one 16 KiB message in total. After
 the owner releases interest, 64 one-byte live updates must cause zero
-provider calls and zero traffic on either link. Refocusing must recover
-exactly those 64 bytes. This measures an open session with its transcript
-closed, outside idle heartbeat intervals.
+provider calls and zero traffic on either link. With fresh counters,
+refocusing must display the original message followed by the live writer
+and transfer only the 64 new bytes. This measures an open session with
+its transcript closed, outside idle heartbeat intervals.
 
 The [owner workload](#passive-owner-window) checks all six reader groups.
 At 64 appends and one reopen each must have made 65 shared calls, visited
