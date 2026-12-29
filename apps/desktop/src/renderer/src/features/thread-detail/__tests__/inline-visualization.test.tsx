@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ReadMarkdownFileRequest } from "@pwragent/shared/contracts/settings";
@@ -11,7 +11,9 @@ const path = "/work/target/comp-long/results/bbr-comparison.html";
 const marker = `\ue200visualize\ue202${JSON.stringify({ path })}\ue201`;
 const portable = `::visualize${JSON.stringify({ path, title: "BBR comparison", mode: "wide" })}`;
 
-function message(text: string, backend: AppServerBackendKind, role: "assistant" | "user" = "assistant", remote = false) {
+function message(input: string | string[], backend: AppServerBackendKind, role: "assistant" | "user" = "assistant", remote = false) {
+  const parts = (typeof input === "string" ? [input] : input).map((text) => ({ type: "text" as const, text }));
+  const text = parts.map((part) => part.text).join("\n");
   const thread = { backend, threadId: "bbr" };
   const federationTarget = remote ? { scope: "remote" as const, instanceId: "peer" } : undefined;
   const readMarkdownFile = vi.fn(async (request: ReadMarkdownFileRequest) => ({
@@ -24,7 +26,7 @@ function message(text: string, backend: AppServerBackendKind, role: "assistant" 
       fileViewerContext={{ key: "bbr", title: "Files", projectPath: "/work", thread, federationTarget }}
       skills={[]}
       desktopApi={{ copyText: async () => undefined, readMarkdownFile }}
-      message={{ type: "message", id: "test", role, text, parts: [{ type: "text", text }] }}
+      message={{ type: "message", id: "test", role, text, parts }}
       onOpenImage={() => undefined}
     />
   );
@@ -32,6 +34,14 @@ function message(text: string, backend: AppServerBackendKind, role: "assistant" 
 }
 
 describe("inline visualizations", () => {
+  it("bounds reads across all text parts of a reply", async () => {
+    const parts = Array.from({ length: 6 }, (_, i) => `::visualize{"path":"/work/chart-${i}.html"}`);
+    const { element, readMarkdownFile } = message(parts, "codex");
+    render(element);
+    await screen.findByTitle("chart-0.html");
+    expect(readMarkdownFile).toHaveBeenCalledTimes(4);
+  });
+
   // Oracle: only an explicit assistant reference produces one isolated frame,
   // in source order, read for the same owner regardless of the harness.
   it.each([
@@ -79,7 +89,7 @@ describe("inline visualizations", () => {
     expect(readMarkdownFile).toHaveBeenCalledTimes(1);
     expect(later.readMarkdownFile).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: /Reload visualization/ }));
-    expect(await screen.findByTitle("BBR comparison")).not.toBe(frame);
+    await waitFor(() => expect(screen.getByTitle("BBR comparison")).not.toBe(frame));
     expect(later.readMarkdownFile).toHaveBeenCalledTimes(1);
   });
 });

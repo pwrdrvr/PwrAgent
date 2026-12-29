@@ -1,9 +1,10 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
+import type { AssistantTextStream } from "../../lib/assistant-text-stream";
 
 const OPENAI = "\ue200visualize\ue202";
 const PORTABLE = "::visualize";
 const MAX_LINE = 8192;
-const MAX_FRAMES = 4;
+export const MAX_VISUALIZATION_FRAMES = 4;
 
 export type VisualizationReference =
   | { kind: "file"; path: string; title: string; wide: boolean }
@@ -43,13 +44,60 @@ function parseLine(line: string, streaming: boolean): VisualizationReference | u
   return { kind: "invalid" };
 }
 
+type Placements = ReadonlyMap<number, VisualizationReference>;
+const empty: Placements = new Map();
+const settled = new WeakMap<AssistantTextStream["lineage"], {
+  revision: number;
+  length: number;
+  pending: boolean;
+  placements: Placements;
+}>();
+
+// Only the delta assembler guarantees an immutable prefix. Never reuse an
+// index across a snapshot, fork, or a rewrite by the Markdown preprocessors.
+export function visualizationLines(
+  text: string, lines: readonly string[], streaming: boolean, stream?: AssistantTextStream,
+): Placements {
+  const live = streaming && stream?.source === text ? stream : undefined;
+  const prior = live && settled.get(live.lineage);
+  const previous = live && prior && prior.revision <= live.revision ? prior : undefined;
+  if (previous?.length === text.length) return previous.placements;
+  const start = previous?.length ?? 0;
+  const tail = lines.at(-1) ?? "";
+  const partial = streaming && tail.length <= PORTABLE.length + 3 && PORTABLE.startsWith(tail.trimStart() || " ");
+  // Plain bytes in an unfinished JSON string cannot close the reference.
+  // A delimiter or Markdown punctuation must be checked by the real parser.
+  if (live && previous?.pending && tail.length <= MAX_LINE && /^[\w ./-]+$/.test(text.slice(start))) {
+    settled.set(live.lineage, { ...previous, length: text.length, revision: live.revision });
+    return previous.placements;
+  }
+  const fresh = previous?.pending || partial || text.includes("\ue200", start)
+    || text.includes(PORTABLE, Math.max(0, start - PORTABLE.length + 1));
+  const placements = fresh ? parsePlacements(text, lines, streaming) : previous?.placements ?? empty;
+  // A blank line ends the paragraph. Until then a later delimiter can
+  // still turn a candidate into literal code, a heading, or ordinary text.
+  if (live) {
+    const pending = placements.get(lines.length - 1)?.kind === "pending"
+      && /^ {0,3}(?:\ue200visualize\ue202|::visualize)\{/.test(tail);
+    if (!fresh || pending || (!partial && paragraphEnded(text, start))) {
+      settled.set(live.lineage, { revision: live.revision, length: text.length, placements, pending });
+    } else if (previous?.pending) {
+      settled.delete(live.lineage);
+    }
+  }
+  return placements;
+}
+
+function paragraphEnded(text: string, start: number): boolean {
+  const suffix = text.slice(Math.max(0, start - PORTABLE.length + 1));
+  const last = Math.max(suffix.lastIndexOf("\ue200"), suffix.lastIndexOf(PORTABLE), 0);
+  return /\n[ \t\r]*\n/.test(suffix.slice(last));
+}
+
 /** Only top-level prose lines can place a chart. Parse the original Markdown
  * so escapes in JSON survive, and quoted, fenced and inline examples stay text. */
-export function visualizationLines(text: string, lines: string[], streaming: boolean) {
+function parsePlacements(text: string, lines: readonly string[], streaming: boolean) {
   const references = new Map<number, VisualizationReference>();
-  if (!text.includes("\ue200") && !text.includes(PORTABLE)
-    && !(streaming && PORTABLE.startsWith(lines.at(-1)?.trim() || " "))) return references;
-  let frames = 0;
   for (const block of fromMarkdown(text).children) {
     if (block.type !== "paragraph" || !block.position) continue;
     for (const child of block.children) {
@@ -60,7 +108,7 @@ export function visualizationLines(text: string, lines: string[], streaming: boo
         if (i === start.line - 1 && (start.column > 4 || raw.slice(0, start.column - 1).trim())) continue;
         if (!/^ {0,3}(?:\ue200|:)/.test(raw)) continue;
         const ref = parseLine(raw.trim(), streaming && i === lines.length - 1);
-        if (ref) references.set(i, ref.kind === "file" && ++frames > MAX_FRAMES ? { kind: "limit" } : ref);
+        if (ref) references.set(i, ref);
       }
     }
   }

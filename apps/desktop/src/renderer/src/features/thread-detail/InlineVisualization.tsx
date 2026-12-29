@@ -115,15 +115,15 @@ function VisualizationCard({
             focusCard();
           }}>Try again</button>
         </div>
-      ) : page ? (
+      ) : page && file.status === "loaded" ? (
         <>
-          {file.status === "loaded" && file.refreshError ? (
+          {file.refreshError ? (
             <div className="visualization__status" role="status">
               Couldn’t reload this visualization. Showing the last version.
             </div>
           ) : null}
           {/* A reload starts the page over even when its file is unchanged. */}
-          <VisualizationFrame key={`${revision}:${page.id}`} page={page} title={title} />
+          <VisualizationFrame key={file.loadedRevision} page={page} title={title} />
           {expanded ? <ExpandedVisualization title={title} page={page} close={() => setExpanded(false)} /> : null}
         </>
       ) : <div className="visualization__loading" role="status">Loading visualization…</div>}

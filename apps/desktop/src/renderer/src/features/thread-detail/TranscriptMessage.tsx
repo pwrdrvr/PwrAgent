@@ -93,7 +93,7 @@ import { subAgentTone } from "./context-panels/subagent-format";
 import { parseVoiceRequest } from "./voice-request";
 import { asyncQuestionsOfEntry } from "./transcript-render-items";
 import { InlineVisualization } from "./InlineVisualization";
-import { visualizationCopyText, visualizationLines, type VisualizationReference } from "./visualization-reference";
+import { MAX_VISUALIZATION_FRAMES, visualizationCopyText, visualizationLines, type VisualizationReference } from "./visualization-reference";
 
 type TranscriptMessageProps = {
   applications?: DesktopApplicationsSnapshot;
@@ -319,16 +319,27 @@ function TranscriptMessageContent(props: TranscriptMessageProps & { isPendingStr
   // are laid out as an issue.
   const linearPaste = props.message.role === "user";
   const visualizations = props.message.role === "assistant" && !props.message.origin;
-  const streaming = Boolean(props.isPendingStream || assistantTextStream(props.message));
+  const stream = assistantTextStream(props.message);
+  const streaming = Boolean(props.isPendingStream || stream);
   const messageSegments = useMemo(
-    () => groupMessageParts(stripParts).flatMap((segment): MessagePartSegment[] => {
-      // An issue renders as one piece; a table split would cut its wrapper.
-      const layout = linearPaste && segment.type === "text"
-        ? parseLinearPaste(segment.part.text)
-        : undefined;
-      return layout ? [{ type: "linear", layout }] : splitMarkdownTableSegment(segment, visualizations, streaming);
-    }),
-    [linearPaste, stripParts, streaming, visualizations],
+    () => {
+      let frames = 0;
+      return groupMessageParts(stripParts).flatMap((segment): MessagePartSegment[] => {
+        // An issue renders as one piece; a table split would cut its wrapper.
+        const layout = linearPaste && segment.type === "text"
+          ? parseLinearPaste(segment.part.text)
+          : undefined;
+        if (layout) return [{ type: "linear", layout }];
+        const blocks = splitMarkdownTableSegment(segment, visualizations, streaming, stream);
+        for (const block of blocks) {
+          if (block.type === "visualization" && block.reference.kind === "file" && ++frames > MAX_VISUALIZATION_FRAMES) {
+            block.reference = { kind: "limit" };
+          }
+        }
+        return blocks;
+      });
+    },
+    [linearPaste, stripParts, stream, streaming, visualizations],
   );
   const [monitorExpanded, setMonitorExpanded] = useTranscriptDisclosure(`monitor:${props.message.id}`);
   const [voiceContextExpanded, setVoiceContextExpanded] = useTranscriptDisclosure(`voice:${props.message.id}`);
@@ -1090,7 +1101,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps & { isPendingStr
         const text = (
           <div className="transcript-message__text">
             {renderMessageSegment({
-              stream: assistantTextStream(props.message),
+              stream,
               segment,
               index,
               applications: props.applications,
@@ -1268,7 +1279,9 @@ function groupMessageParts(parts: AppServerThreadMessagePart[]): MessagePartSegm
   return segments;
 }
 
-function splitMarkdownTableSegment(segment: MessagePartSegment, visualizations: boolean, streaming: boolean): MessagePartSegment[] {
+function splitMarkdownTableSegment(
+  segment: MessagePartSegment, visualizations: boolean, streaming: boolean, stream?: AssistantTextStream,
+): MessagePartSegment[] {
   if (segment.type !== "text") {
     return [segment];
   }
@@ -1277,7 +1290,7 @@ function splitMarkdownTableSegment(segment: MessagePartSegment, visualizations: 
   // would, so a pipe table without a delimiter row stays text there.
   const text = inferPipeTables(segment.part.text);
   const lines = text.split("\n");
-  const placements = visualizations ? visualizationLines(text, lines, streaming) : undefined;
+  const placements = visualizations ? visualizationLines(text, lines, streaming, stream) : undefined;
   const blocks = splitMarkdownTableBlocksFromLines(lines, placements);
   if (blocks.length === 1 && blocks[0]?.type === "text") {
     return text === segment.part.text
@@ -1834,8 +1847,10 @@ function sameMinute(left: number, right: number | undefined): boolean {
 function renderMessageButtons(params: {
   desktopApi?: Pick<DesktopApi, "copyText" | "copyRichText">;
   rewind?: MessageRewindControl;
+  message: AppServerThreadMessageEntry;
   text: string;
 }): ReactNode {
+  const copy = () => params.message.role === "assistant" ? visualizationCopyText(params.text) : params.text;
   return (
     <>
       {params.rewind ? renderRewindButton(params.rewind) : null}
@@ -1844,9 +1859,9 @@ function renderMessageButtons(params: {
           className="transcript-copy-button--message"
           copiedLabel="Copied message"
           desktopApi={params.desktopApi}
-          html={() => renderMarkdownToClipboardHtml(params.text)}
+          html={() => renderMarkdownToClipboardHtml(copy())}
           label="Copy message"
-          text={params.text}
+          text={copy}
         />
       ) : null}
     </>
@@ -2357,7 +2372,7 @@ function buildMessageCopyText(
 ): string {
   if (typeof message.text === "string" && message.text.length > 0) {
     return message.role === "assistant"
-      ? visualizationCopyText(stripCodexGitActionDirectives(message.text))
+      ? stripCodexGitActionDirectives(message.text)
       : message.text;
   }
 

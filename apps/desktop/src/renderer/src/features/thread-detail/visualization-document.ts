@@ -123,8 +123,6 @@ export function visualizationTheme() {
   return `:root { ${declarations.join(" ")} }`;
 }
 
-let prepared = 0;
-
 export function visualizationDocument(content: string) {
   // The runtime's import map comes first in a file that draws with Plot.
   const markup = content.replace(/^(?:\s*(?:<!--[\s\S]*?-->|<script type="importmap">[\s\S]*?<\/script>))*/i, "");
@@ -138,5 +136,5 @@ export function visualizationDocument(content: string) {
     { assets: new Map(), stylesheets: new Map() },
     {},
   );
-  return { id: prepared += 1, srcDoc: page.srcdoc(true), incomplete: Boolean(page.blockedRemote || page.missingLocal) };
+  return { srcDoc: page.srcdoc(true), incomplete: Boolean(page.blockedRemote || page.missingLocal) };
 }
