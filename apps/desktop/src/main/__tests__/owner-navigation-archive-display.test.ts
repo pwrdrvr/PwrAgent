@@ -9,6 +9,7 @@ import { createDesktopBackendRegistry } from "../app-server/backend-registry-wir
 import { disposeDesktopBackendRegistry, initializeDesktopBackendRegistry } from "../app-server/backend-registry";
 import { disposeDesktopAppServerService, initializeDesktopAppServerService } from "../app-server/desktop-app-server-service";
 import { loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex } from "../app-server/navigation-query-source";
+import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { FederationRemoteBackendClient, FEDERATION_BACKEND_METHOD_CAPABILITIES } from "../federation/federation-backend-bridge";
 import { readFederationPinnedSnapshot } from "../federation/federation-collection-client";
@@ -72,6 +73,102 @@ async function fixture(messagingStore: ReturnType<typeof createMessagingArchiveC
     },
   };
 }
+
+async function linkPage(f: Awaited<ReturnType<typeof fixture>>, threadId = "target", readReason?: "demand") {
+  const consumer = "local-link-" + threadId;
+  try {
+    return await f.service.getNavigationQueryWirePage({
+      protocol: 2, consumer: "exact-link", inventory: "owner", pageSize: 1, readReason,
+      query: { kind: "exact", identities: [{ backend: "codex", threadId }] },
+    }, consumer);
+  } finally {
+    getDesktopNavigationQueryPool().release(consumer);
+  }
+}
+
+it("checks only the linked active identity even when both inventories span pages", async () => {
+  const provider = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get").mockReturnValue("codex_cli_rs/0.179.0");
+  const f = await fixture();
+  try {
+    f.transport.rows!.active.push(...Array.from({ length: 50 }, (_, i) => ({ id: `active-${i}`, cwd: "/fixture/project" })));
+    const probes: string[][] = [];
+    f.transport.listReply = ({ includedThreadIds }) => {
+      if (!includedThreadIds) return undefined;
+      probes.push(includedThreadIds);
+      return { result: { data: [], nextCursor: null } };
+    };
+    await loadLocalNavigationQueryIndex({ callerReason: "owner-navigation-metadata" });
+    f.transport.holdNextListing(true);
+    const page = await linkPage(f);
+    expect(page.entries.map(({ row }) => row.title)).toEqual(["target"]);
+    await f.transport.whenListing(true);
+    f.transport.releaseListings(true);
+    await flushAsync();
+    await linkPage(f);
+    await flushAsync();
+    expect({ probes, pages: f.cursors() }).toEqual({ probes: [["target"]], pages: [undefined] });
+
+    // A scoped negative is neither a full display refresh nor archive authority.
+    await linkPage(f, "target", "demand");
+    await waitForCondition(() => f.cursors().includes("50"));
+    expect(f.cursors()).toEqual([undefined, undefined, "50"]);
+  } finally {
+    await f.close();
+    provider.mockRestore();
+  }
+});
+
+it.each(["missing", "unsupported", "partial", "overlap"] as const)("keeps the full link display refresh for %s", async (kind) => {
+  const provider = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get")
+    .mockReturnValue(kind === "unsupported" ? "codex_cli_rs/0.170.0" : "codex_cli_rs/0.179.0");
+  const f = await fixture();
+  try {
+    const mate = { id: "target", name: "New title", updatedAt: 2, cwd: "/fixture/project" };
+    f.transport.listReply = ({ archived, includedThreadIds, cursor }) => {
+      if (includedThreadIds) return { result: kind === "partial"
+        ? { data: [], nextCursor: "more" } : { data: [mate], nextCursor: null } };
+      if (archived && cursor && kind === "overlap") return { result: { data: [mate], nextCursor: null } };
+      return undefined;
+    };
+    const page = await linkPage(f, kind === "missing" ? "archive-0" : "target");
+    expect(page.entries.map(({ row }) => row.id)).toEqual(kind === "missing" ? [] : ["target"]);
+    await waitForCondition(() => f.cursors().includes("50"));
+    expect(f.cursors()).toEqual(kind === "missing" || kind === "unsupported" ? [undefined, "50"] : [undefined, undefined, "50"]);
+    if (kind === "overlap") {
+      const active = await f.client.listThreads({ cacheOnlyArchivedMetadata: true, enrichDirectories: false });
+      expect(active.find(({ id }) => id === "target")?.title).toBe("New title");
+    }
+  } finally {
+    await f.close();
+    provider.mockRestore();
+  }
+});
+
+it("fences a delayed negative link check across a restore", async () => {
+  const provider = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get").mockReturnValue("codex_cli_rs/0.179.0");
+  const f = await fixture();
+  try {
+    const probes: string[][] = [];
+    f.transport.listReply = ({ includedThreadIds }) => {
+      if (!includedThreadIds) return undefined;
+      probes.push(includedThreadIds);
+      return { result: { data: [], nextCursor: null } };
+    };
+    f.transport.holdNextListing(true);
+    await linkPage(f);
+    await f.transport.whenListing(true);
+    await f.restore();
+    f.transport.releaseListings(true);
+    await flushAsync();
+    await linkPage(f);
+    await waitForCondition(() => f.cursors().length >= 2);
+    expect(probes).toEqual([["target"], ["target"]]);
+    expect(f.cursors()).toEqual([undefined, undefined]);
+  } finally {
+    await f.close();
+    provider.mockRestore();
+  }
+});
 
 function connectPinnedViewer(f: Awaited<ReturnType<typeof fixture>>) {
   const target = { scope: "remote", instanceId: "owner" } as const;

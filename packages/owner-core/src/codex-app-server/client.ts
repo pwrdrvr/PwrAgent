@@ -9108,6 +9108,12 @@ export class CodexAppServerClient {
   private readonly archivedThreadMetadataScheduledByFilter = new Set<string>();
   private readonly archivedMetadataFailures = new Map<string, number>();
   private pinnedArchiveActiveIds?: { generation: number; ids: ReadonlySet<string> };
+  private linkArchiveCheck?: {
+    ids: Set<string>;
+    dispatched: boolean;
+    fallback?: () => void;
+    checkedAt?: number;
+  };
   private pinnedArchiveDisplayCheck?: {
     ids: ReadonlySet<string>;
     checkedAt?: number;
@@ -11608,6 +11614,7 @@ export class CodexAppServerClient {
       this.archivedThreadMetadataByFilter.clear();
       this.archivedThreadMetadataScheduledByFilter.clear();
       this.archivedMetadataFailures.clear();
+      this.linkArchiveCheck = undefined;
       this.pinnedArchiveDisplayCheck = undefined;
       if (typeof scope !== "object") return;
       // Complete active additions can hide a restore. Discard the old archive
@@ -11978,6 +11985,52 @@ export class CodexAppServerClient {
       || this.archivedThreadMetadataInFlightByFilter.get(key)?.generation === this.archivedThreadListingGeneration
       || this.isArchivedThreadMetadataFresh(this.archivedThreadMetadataByFilter.get(key)?.refreshedAt)
       || this.isArchivedThreadMetadataFresh(this.archivedMetadataFailures.get(key));
+  }
+
+  /** Only same-ID archive metadata can enrich a passive link. Batch one
+   * page of encounters, then use the ordinary shared refresh for a wider
+   * request. Never certify the full display cache from this negative. */
+  checkThreadLinkArchiveDisplay(id: string, diagnostics: JsonRpcObserverDiagnostics, fallback: () => void): boolean {
+    if (this.shouldDeferArchivedThreadMetadataRefresh()) return true;
+    if (!this.initialized || this.pendingCloses || this.retired || this.isAuthenticationRequired()
+      || !supportsCodexThreadListIdFilter(this.initializeResult?.userAgent)
+      || this.archivedThreadMetadataByFilter.get("")?.rows.has(id)) return false;
+    const previous = this.linkArchiveCheck;
+    if (previous && this.isArchivedThreadMetadataFresh(previous.checkedAt)) return previous.ids.has(id);
+    if (previous && previous.checkedAt === undefined) {
+      if (!previous.ids.has(id)) {
+        if (previous.dispatched || previous.ids.size >= CODEX_THREAD_DISCOVERY_PAGE_SIZE) return false;
+        previous.ids.add(id);
+      }
+      // A turn can replace the aggregate observation while the probe runs.
+      previous.fallback = fallback;
+      return true;
+    }
+    const check: NonNullable<typeof this.linkArchiveCheck> = { ids: new Set([id]), dispatched: false, fallback };
+    this.linkArchiveCheck = check;
+    const server = this.serverGeneration;
+    setTimeout(() => {
+      if (this.linkArchiveCheck !== check) return;
+      if (this.serverGeneration !== server || this.shouldDeferArchivedThreadMetadataRefresh()) {
+        this.linkArchiveCheck = undefined;
+        return;
+      }
+      check.dispatched = true;
+      const finish = (overlap?: ReadonlySet<string>) => {
+        if (this.linkArchiveCheck !== check) return;
+        if (overlap?.size === 0 && server === this.serverGeneration) {
+          check.checkedAt = Date.now();
+          check.fallback = undefined;
+        } else {
+          this.linkArchiveCheck = undefined;
+          check.fallback?.();
+        }
+      };
+      void withCodexRequestActivity({ countsAsActivity: false }, () => this.readArchivedThreadMembership(check.ids, {
+        ...diagnostics, callerReason: `${diagnostics.callerReason}:link-archive-display-check`,
+      }, true)).then((reply) => finish(reply?.isCurrent() ? reply.threadIds : undefined), () => finish());
+    }, 0);
+    return true;
   }
 
   /** A negative scoped check can avoid display work for these active IDs.
