@@ -91,6 +91,12 @@ describe("matchThreadTodoProject", () => {
 });
 
 describe("threadTodoProjectChoices", () => {
+  it("offers Scratch in the operator picker without adding it to agent name matching", () => {
+    const scratch = { key: "workspace:/projects", kind: "workspace" as const, label: "Scratch", path: "/projects" };
+    expect(threadTodoProjectChoices([scratch], true)).toEqual([{ key: scratch.key, label: scratch.label, path: scratch.path }]);
+    expect(matchThreadTodoProject("Scratch", [scratch])).toMatchObject({ ok: false });
+  });
+
   it("lists directories once each, without workspaces", () => {
     expect(threadTodoProjectChoices([...CANDIDATES, CANDIDATES[0]!]).map((project) => project.label))
       .toEqual(["PwrAgent", "PwrSnap", "pwrgit", "pwrgit (fork)"]);
@@ -142,6 +148,13 @@ describe("matching a project across machines by its repository", () => {
     expect(threadTodoProjectIdentity(card, mac)).toEqual({ ...card, repositoryKey: ORIGIN });
     expect(threadTodoProjectIdentity({ ...card, key: "directory:stale" }, mac).repositoryKey).toBe(ORIGIN);
     expect(threadTodoProjectIdentity(card, [])).toEqual(card);
+  });
+
+  it("uses the same exact path as the card preview only when no repository identity is known", () => {
+    const samePath = { ...card, label: "renamed", kind: "directory" as const, repositoryKey: "other/repo" };
+    const sameName = { ...windows[1]!, label: card.label };
+    expect(findPeerThreadTodoProject(card, [sameName, samePath])).toBe(samePath);
+    expect(findPeerThreadTodoProject({ ...card, repositoryKey: ORIGIN }, [sameName, samePath])).toBe(sameName);
   });
 
   it("finds the peer's copy under another name by its origin", () => {
@@ -206,7 +219,12 @@ describe("matching a project across machines by its repository", () => {
         updatedAt: 2,
       },
     ];
-    const hydrated = hydrateThreadTodosProjectIdentity(stored, mac);
+    const peer = { ...stored[0]!, targetProject: stored[0]!.sourceProject,
+      action: { type: "start_thread" as const, prompt: "Go",
+        directorDestination: { instanceId: "peer", instanceLabel: "Studio", isLocal: false } },
+    };
+    const hydrated = hydrateThreadTodosProjectIdentity([...stored, peer], mac);
+    expect(hydrated[2]?.targetProject?.repositoryKey).toBeUndefined();
     expect(hydrated[0]?.sourceProject?.repositoryKey).toBe(ORIGIN);
     // Already-stamped card keeps the exact same reference (no unnecessary allocations).
     expect(hydrated[1]).toBe(stored[1]);

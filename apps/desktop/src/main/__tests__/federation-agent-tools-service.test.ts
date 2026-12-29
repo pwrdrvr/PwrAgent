@@ -310,6 +310,26 @@ it.each([
     args: { instanceId: "pwr_local", projectKey: directory.key } })).toEqual({ ok: false, error });
 });
 
+it.each(["unconfigured", "no path", "removed"] as const)("reports the missing checkout on the named machine without a second start (%s)", async state => {
+  const directory = { key: "directory:/repo", kind: "directory" as const, label: "Repo",
+    ...(state === "unconfigured" && { localAvailability: "unconfigured" as const }),
+    ...(state !== "no path" && { path: "/repo" }), threadKeys: [], needsAttentionCount: 0 };
+  const materializeDirectoryLaunchpad = vi.fn(async () => {
+    throw Object.assign(new Error("The destination cannot open the checkout at /repo."), { code: WireErrorCode.ERR_RESOURCE_NOT_FOUND });
+  });
+  const handler = createFederationAgentToolsHandler({
+    collectHostInfo: async () => localHostInfo, operatorApproved: true,
+    runtime: buildRuntime({ health: async () => buildHealth(), localBackend: (() => ({
+      readPopulation: async () => buildSnapshot({ directories: [directory] }),
+      listBackends: async () => ({ backends: [] }), materializeDirectoryLaunchpad,
+    })) as never }),
+  });
+  expect(await handler({ operation: "create_instance_thread", context,
+    args: { instanceId: "pwr_local", projectKey: directory.key, executionMode: "full-access" } }))
+    .toMatchObject({ ok: false, error: { code: "not_found", message: expect.stringContaining("Local Mac") } });
+  expect(materializeDirectoryLaunchpad).toHaveBeenCalledTimes(state === "removed" ? 1 : 0);
+});
+
 it("uses the project catalog and replaces saved speed before creating the thread", async () => {
   const directory = { key: "dir:/repo", kind: "directory" as const, label: "Repo", path: "/repo",
     threadKeys: [], needsAttentionCount: 0 };

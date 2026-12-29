@@ -746,8 +746,9 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
     || props.instances?.some((instance) => instance.instanceId === todo.federationTarget?.instanceId && instance.startFromMessage) === true;
   const startNewThread = action?.type === "send_message" && messageChoices.dispatchMode === "new_thread";
   const startRequiresUpdate = startNewThread && !canStartFromMessage;
+  const pinned = action?.type === "start_thread" && Boolean(action.directorDestination);
   const sendingMessage = action?.type === "send_message" && !startNewThread
-    || action?.type === "start_thread" && messageChoices.dispatchMode === "message";
+    || action?.type === "start_thread" && !pinned && messageChoices.dispatchMode === "message";
   const startsThread = !sendingMessage && (action?.type === "start_thread" || startNewThread);
   const [localPick, setLocalPick] = useState<ThreadTodoModelSettings>();
   const selection = resolveThreadTodoModelSettings({
@@ -1249,7 +1250,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
       case "start_thread":
       case "send_message": {
         const entries: TodoSplitMenuEntry[] = [];
-        if (todo.ownerKind !== "project" && canSendMessage && dispatch.api?.getNavigationQueryPage) {
+        if (!pinned && todo.ownerKind !== "project" && canSendMessage && dispatch.api?.getNavigationQueryPage) {
           entries.push({
             kind: "item", id: "message", label: "Send to thread…", checked: sendingMessage,
             onSelect: () => chooseMessage({ dispatchMode: "message" }),

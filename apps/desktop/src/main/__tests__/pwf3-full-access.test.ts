@@ -148,6 +148,66 @@ it.each([false, true])("matches PWF2 for a Full Access agent launching a remote 
   expect(graph.legacy).not.toHaveBeenCalled();
 });
 
+it.each([false, true])("preserves operator-approved Full Access card starts with and without a source (gateway %s)", async routed => {
+  const graph = await network(routed);
+  operations(graph);
+  const launch = vi.spyOn(graph.owner.desktop.backend, "materializeDirectoryLaunchpad");
+  const previous = legacyClient(graph);
+  previous.capabilities.push("environment_actions");
+  const threadTodo = { id: "card", title: "Start the echo helper" };
+  for (const hasSource of [true, false]) {
+    const messageOrigin = { kind: "agent" as const, threadTodo, operatorApproved: true as const,
+      ...(hasSource && { sourceThread: agent.sourceThread }) };
+    const request = agentLaunch("", false, 1);
+    for (const client of [previous.engine, graph.backend]) {
+      await client.materializeDirectoryLaunchpad({ ...request, operationId: "card-" + hasSource }, { messageOrigin });
+      expect(launch.mock.lastCall?.[0].launchpad?.executionMode).toBe("full-access");
+      expect(launch.mock.lastCall?.[1]?.messageOrigin?.operatorApproved).toBe(true);
+    }
+    // PWF3 also preserves the card itself when the viewer is not its owner.
+    expect(launch.mock.lastCall?.[1]?.messageOrigin).toEqual({
+      ...messageOrigin, ...(hasSource && { sourceThread: { ...agent.sourceThread, instanceId: "viewer" } }),
+    });
+  }
+  expect(launch).toHaveBeenCalledTimes(4);
+  expect(graph.legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("checks the owner's checkout before admission but never invalidates an existing start (gateway %s)", async routed => {
+  const graph = await network(routed);
+  operations(graph);
+  const exists = vi.fn(async (_path: string) => false);
+  Object.assign(graph.owner.desktop.backend, { applicationWorkspaceExists: exists });
+  const launch = vi.spyOn(graph.owner.desktop.backend, "materializeDirectoryLaunchpad");
+  const base = agentLaunch("", false, 1);
+  const request = { ...base, operationId: "check-folder", launchpad: { ...base.launchpad, directoryPath: "/old/repo" } };
+  await expect(graph.backend.materializeDirectoryLaunchpad(request)).rejects.toMatchObject({
+    code: E.ERR_RESOURCE_NOT_FOUND, message: expect.stringContaining("/old/repo"),
+  });
+  expect(exists).toHaveBeenCalledWith("/old/repo");
+  expect(launch).not.toHaveBeenCalled();
+  exists.mockResolvedValueOnce(true);
+  const started = await graph.backend.materializeDirectoryLaunchpad(request);
+  await expect(graph.backend.materializeDirectoryLaunchpad(request)).resolves.toEqual(started);
+  expect(launch).toHaveBeenCalledOnce();
+  exists.mockClear();
+  await graph.backend.materializeDirectoryLaunchpad({ ...request, operationId: "scratch",
+    launchpad: { ...request.launchpad, directoryKind: "workspace", workMode: "local" } });
+  expect(exists).not.toHaveBeenCalled();
+  expect(launch).toHaveBeenCalledTimes(2);
+});
+
+it("does not turn an unapproved agent launch into an operator start from a card reference alone", async () => {
+  const graph = await network(false);
+  operations(graph);
+  const launch = vi.spyOn(graph.owner.desktop.backend, "materializeDirectoryLaunchpad");
+  const request = agentLaunch("", false, 1);
+  await expect(graph.backend.materializeDirectoryLaunchpad(request, {
+    messageOrigin: { kind: "agent", threadTodo: { id: "card" } },
+  })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(launch).not.toHaveBeenCalled();
+});
+
 function agentLaunch(root: string, file: boolean, now: number) {
   const attachment = { type: "localFile", path: join(root, "example.txt"), name: "example.txt", mimeType: "text/plain" } as const;
   return {

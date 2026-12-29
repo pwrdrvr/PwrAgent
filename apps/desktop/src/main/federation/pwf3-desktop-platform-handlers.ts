@@ -9,6 +9,7 @@ import { stripVTControlCharacters } from "node:util";
 import { randomBytes } from "node:crypto";
 import { basename, join, relative, sep } from "node:path";
 import { readCodexEnvironmentActionRuns } from "@pwragent/shared/codex-environment-action-runs";
+import { threadTodoMessageOriginFromUnknown } from "@pwragent/shared/contracts/thread-todos";
 import { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
 import { CommandError, wallDeadline, type CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { CallMcpAppToolRequest, ReadMcpAppRequest } from "@pwragent/shared/contracts/agent";
@@ -1334,11 +1335,18 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       const caller = { ...c, ...w };
       const resolve = d.launchpadInput?.bind(d);
       if (!c.threadAuthority || (resources?.length && !resolve)) return failed;
+      const origin = authenticateMessageOrigin({ messageOrigin, sourceInstanceId: c.authenticatedOrigin });
+      // On this non-delegated command the card is the RFC's operator
+      // attribution. It can be valid without a source on the sending machine.
+      const card = messageOrigin?.kind === "agent" && !c.callerNamespace
+        && !messageOrigin.causalMessagingSource && !messageOrigin.causalMessagingAmbiguous
+        ? threadTodoMessageOriginFromUnknown(messageOrigin.threadTodo) : undefined;
+      const approved = card && origin ? { ...origin, threadTodo: card, operatorApproved: true as const } : origin;
       // Register the operation before resolving its single-use attachments.
       const created = await workspace.materialize({
         ...settings, dirId,
         ...(pwragentOrigin ? { messageOrigin: { kind: "pwragent" as const } }
-          : messageOrigin && { messageOrigin: authenticateMessageOrigin({ messageOrigin, sourceInstanceId: c.authenticatedOrigin }) }),
+          : approved && { messageOrigin: approved }),
         ...(resources?.length && resolve && { resolveInput: () => resolve(caller, dirId, settings.input ?? "", resources) }),
       }, caller);
       if (!created) return failed;

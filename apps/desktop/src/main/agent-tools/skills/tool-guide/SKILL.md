@@ -43,9 +43,11 @@ Pass continueAfter on handoff_task or add_todo (action.type=start_thread) when t
 For an existing branch checkout, use handoff_task with worktreeBranchMode=attached and branchName. If occupied, use a detached HEAD or wait for the operator to free the branch.
 Use create_instance_thread for work on a selected machine.
 Look up the exact instance, project, provider and model before creating a thread on another machine.
-Report a refused launch in the requesting thread with the intended machine, project and settings. Ask the operator to select that destination. Machine-pinned approval cards require the Director proposal path. A regular start card can start locally, so keep a blocked cross-machine request out of that path.
+If a launch is unconfirmed, check the destination for the thread before proposing another start.
 Pass environment to either tool to pick the child's environment by id or name, or none.
-Those tools create threads immediately. For an operator-dispatched local follow-up, use add_todo with action.type=start_thread.
+Those tools create threads immediately. For an operator-dispatched follow-up, use add_todo with action.type=start_thread.
+For a specific machine, pass instanceId and project together. Use the exact project key returned by list_instance_projects on that machine. For a fresh folder use its Scratch workspace key and action.workMode=local. For an editable machine choice omit instanceId.
+If the task needs more access than this thread has, propose action.executionMode=full-access on the card. Only the operator can launch it.
 Set action.workMode=worktree for Git work unless the instructions require a shared checkout. Use local to share the source checkout.
 Give the child its task in the assigned checkout. Do not ask the child to create a worktree.
 Leave action.placement as sibling, the default: the new thread is filed beside this one, under this thread's parent. Use sub_thread only for work that belongs to this thread alone, and top_level for work unrelated to this thread's parent. Work for another project is always top-level.

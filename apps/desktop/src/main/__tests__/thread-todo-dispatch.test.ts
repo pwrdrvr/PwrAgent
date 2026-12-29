@@ -76,6 +76,7 @@ describe("listThreadTodoDispatchEnvironments", () => {
   });
   const deps = (todo: ThreadTodo) => ({
     getTodo: () => todo,
+    directoryExists: async () => true,
     listProjects: async () => [
       { key: "directory:C:/src/repo", label: "repo", kind: "directory" as const, path: "C:/src/repo" },
     ],
@@ -169,6 +170,25 @@ describe("listThreadTodoDispatchEnvironments", () => {
     }, d);
     expect(listed).toMatchObject({ projectFound: true, projectLabel: "PwrAgent" });
     expect(d.listOptions).toHaveBeenCalledWith("C:/src/PwrAgent");
+  });
+
+  it.each(["match", "exact"] as const)("does not offer a missing checkout from a stale %s row", async kind => {
+    const d = deps(card());
+    const [project] = await d.listProjects();
+    const request = kind === "match" ? { project } : { projectKey: project!.key };
+    const directoryExists = vi.fn(async () => false);
+    expect(await listThreadTodoDispatchEnvironments(request, { ...d, directoryExists }))
+      .toMatchObject({ projectFound: false });
+    expect(directoryExists).toHaveBeenCalledWith(project!.path);
+    expect(d.listOptions).not.toHaveBeenCalled();
+  });
+
+  it("offers the owner's exact Scratch project without probing it as an existing checkout", async () => {
+    const project = { key: "workspace:/scratch", kind: "workspace" as const, path: "/scratch", label: "Scratch" };
+    const d = { ...deps(card()), listProjects: async () => [project], directoryExists: vi.fn(async () => false) };
+    expect(await listThreadTodoDispatchEnvironments({ projectKey: project.key }, d))
+      .toEqual({ projectFound: true, projectLabel: "Scratch", environments: [], defaultSource: "none" });
+    expect(d.directoryExists).not.toHaveBeenCalled();
   });
 
   it("says when this machine has no copy of the project", async () => {

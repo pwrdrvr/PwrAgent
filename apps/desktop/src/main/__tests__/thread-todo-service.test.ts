@@ -863,6 +863,19 @@ describe("ThreadTodoService", () => {
       .toEqual({ backend: "codex", threadId: "child" });
   });
 
+  it.each(["界", "🚀"])("keeps a %s setup failure within the receipt label budget", async character => {
+    const service = createService({
+      mergePullRequest: vi.fn(),
+      startThread: async () => ({ backend: "codex", threadId: "child", setupFailure: "x" + character.repeat(400) }),
+    });
+    const { todo } = service.add({ ...THREAD, input: {
+      title: "Hand off", action: { type: "start_thread", prompt: "Go" },
+    } });
+    const { startedThread } = await service.runAction(todo.id);
+    const count = Math.min(Math.floor(499 / character.length), Math.floor(1023 / Buffer.byteLength(character)));
+    expect(startedThread).toMatchObject({ threadId: "child", setupFailure: "x" + character.repeat(count) });
+  });
+
   it("records a started thread whose environment setup failed, capped", async () => {
     const service = createService({
       mergePullRequest: vi.fn(),

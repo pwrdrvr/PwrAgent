@@ -726,6 +726,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         });
         return { id: target.threadId, status, revision: revision([target, admissionState]), admissionState };
       },
+      launchDirectoryExists: path => desktop.backend.applicationWorkspaceExists(path),
       admitSteer: (...args) => desktop.backend.steerTurn(...args),
       store: observe(desktop.store ?? createPwf3CommandReceiptStore()),
       allowExecutionOverrides(context, request, caps) {
@@ -2341,6 +2342,13 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
           code, requestId: request.requestId, uncertain: true, retryable: false,
         });
       }
+      if (request.tag === "launchpad.materialize" && code === E.ERR_RESOURCE_NOT_FOUND) {
+        const draft = request.typedInput.launchpad;
+        const project = draft?.directoryPath ?? draft?.directoryLabel ?? request.target.dirId;
+        throw Object.assign(new Error(), error, { requestId: request.requestId,
+          message: `The destination cannot open the checkout at ${project}. Restore it or choose another project.`,
+        });
+      }
       // Scope denial does not identify which permission check refused the request.
       throw Object.assign(new Error(access === "full-access" && code === E.ERR_SCOPE_DENIED
         ? "The other instance refused this Full Access request." : "PWF3 command failed (" + code + ")"), error, { requestId: request.requestId });
@@ -3478,10 +3486,14 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         prAutoDispatchEnabled, parentThreadId, parentThreadBackend, parentThreadInstanceId,
       };
     }
-    const { messageOrigin, collaborationMode: mode, clearDeveloperInstructions } = composerSettings(client, {
+    // Only a reviewed launch carries the operator's card. It may belong
+    // to a project or a third machine, with no source thread on this viewer.
+    const { messageOrigin: attributed, collaborationMode: mode, clearDeveloperInstructions } = composerSettings(client, {
       backend: launchpad?.backend ?? "codex", threadId: directoryKey, input: [], collaborationMode,
-      messageOrigin: contact || intake ? undefined : origin,
+      messageOrigin: contact || intake || !origin ? undefined : { ...origin, threadTodo: undefined },
     });
+    const messageOrigin = attributed && origin?.operatorApproved && origin.threadTodo
+      ? { ...attributed, threadTodo: origin.threadTodo } : attributed;
     const typedInput = omitUndefinedFields({
       ...settings, messageOrigin, collaborationMode: mode, clearDeveloperInstructions, input: staged?.input,
       pwragentOrigin: intake ? true as const : undefined,
