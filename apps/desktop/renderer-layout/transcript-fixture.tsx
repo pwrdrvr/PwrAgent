@@ -190,7 +190,7 @@ const fixtureEntries = {
 
 const requests: string[] = [];
 const transcriptLayout = {
-  visualization(content: string, text = '::visualize{"path":"/work/chart.html","title":"Throughput","mode":"wide"}') {
+  visualization(content: string, text = '::visualize{"path":"/work/chart.html","title":"Throughput","mode":"wide"}', remote = false) {
     const thread = { backend: "codex", threadId: "visual" } as const;
     flushSync(() => root.render(
       <main>
@@ -198,7 +198,10 @@ const transcriptLayout = {
           parentThreadId={thread.threadId}
           skills={[]}
           parentThreadBackend={thread.backend}
-          fileViewerContext={{ key: "visual", title: "Files", thread }}
+          fileViewerContext={{
+            key: "visual", title: "Files", thread,
+            ...(remote && { federationTarget: { scope: "remote", instanceId: "test-owner" } }),
+          }}
           desktopApi={{
             copyText: async () => undefined,
             readMarkdownFile: async ({ path }) => ({ path, content }),

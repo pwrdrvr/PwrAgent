@@ -1,3 +1,4 @@
+import AxeBuilder from "@axe-core/playwright";
 import { createHash } from "node:crypto";
 import { CONTROLS_MODULE, createVisualizationRuntime, PLOT_MODULE } from "../src/main/visualization-runtime";
 import { expect, test } from "@playwright/test";
@@ -108,4 +109,82 @@ test("only the clicked chart offers a link and cancellation leaves the frame int
   await expect(charts.first().getByText("https://example.org/report")).toHaveCount(0);
   await charts.last().getByRole("button", { name: "Cancel" }).click();
   await expect(frame.locator("input")).toHaveValue("keep");
+});
+
+test("remote Plot marks need Run and a separate confirmation, including modified clicks", async ({ page }) => {
+  await page.goto("/transcript.html");
+  await page.waitForFunction(() => Boolean(window.transcriptLayout));
+  const popups: string[] = [];
+  page.on("popup", (popup) => popups.push(popup.url()));
+  await page.evaluate(() => window.transcriptLayout.visualization(`
+    <svg width="270" height="60"><a id="mark"><rect width="210" height="44" fill="#3377bb"/></a></svg>
+    <script>document.querySelector("#mark").setAttributeNS("http://www.w3.org/1999/xlink",
+      "xlink:href", "https://example.org/report");</script>
+    <a href="http://example.org/">Blocked</a>`, undefined, true));
+  await expect(page.locator("figure iframe")).toHaveCount(0);
+  await page.getByRole("button", { name: "Run" }).click();
+  const frame = page.frameLocator("figure iframe");
+  const mark = frame.locator("rect");
+  for (const theme of ["light", "dark"]) {
+    await page.setViewportSize({ width: theme === "dark" ? 320 : 820, height: 660 });
+    await page.evaluate((mode) => { document.documentElement.dataset.theme = mode; }, theme);
+    if (theme === "dark") await mark.click({ button: "middle" });
+    else await mark.click({ modifiers: ["Shift"] });
+    const cancel = page.getByRole("button", { name: "Cancel" });
+    await expect(cancel).toBeFocused();
+    await expect(page.getByText("https://example.org/report")).toBeVisible();
+    const { overflow, hits } = await page.evaluate(() => window.transcriptLayout.visualizationControls());
+    expect([...overflow.violations, ...hits.violations]).toEqual([]);
+    const results = await new AxeBuilder({ page }).include(".html-preview__link")
+      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze();
+    expect(results.violations.map((violation) => violation.id)).toEqual([]);
+    await cancel.press("Escape");
+    await expect(cancel).toHaveCount(0);
+  }
+  await frame.getByText("Blocked").click();
+  await expect(page.getByRole("button", { name: "Dismiss" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Open", exact: true })).toHaveCount(0);
+  expect(popups).toEqual([]);
+});
+
+test("a script can only offer a link, and Escape closes a chart popup before the dialog", async ({ page }) => {
+  await page.goto("/transcript.html");
+  await page.waitForFunction(() => Boolean(window.transcriptLayout));
+  await page.evaluate(() => window.transcriptLayout.visualization(`
+    <script>window.open("https://example.org/auto")</script>
+    <button onclick="window.open('https://example.org/click')">Read</button>
+    <button popovertarget="more">More</button><div id="more" popover>Options</div>
+  `));
+  const frame = page.frameLocator("figure iframe");
+  await expect(frame.getByText("Read")).toBeVisible();
+  await expect(page.getByText("https://example.org/auto")).toHaveCount(0);
+  await page.getByRole("button", { name: /Expand visualization/ }).click();
+  await frame.getByText("Read").click();
+  await expect(page.getByText("https://example.org/click")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByText("https://example.org/click")).toHaveCount(0);
+  await frame.getByText("More").click();
+  await expect(frame.getByText("Options")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(frame.getByText("Options")).toBeHidden();
+  const close = page.getByRole("button", { name: "Close visualization" });
+  await expect(close).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(close).toHaveCount(0);
+});
+
+test("reports an unsupported chart library without contacting its host", async ({ page }) => {
+  const attempted: string[] = [];
+  await page.route("https://persistent.oaistatic.com/**", (route) => {
+    attempted.push(route.request().url());
+    return route.abort();
+  });
+  await page.goto("/transcript.html");
+  await page.waitForFunction(() => Boolean(window.transcriptLayout));
+  await page.evaluate(() => window.transcriptLayout.visualization(
+    '<p>Summary</p><script type="module">import "https://persistent.oaistatic.com/plugins/visualize/charts/1.10.3/plot.js"</script>',
+  ));
+  await expect(page.frameLocator("figure iframe").getByText("Summary")).toBeVisible();
+  await expect(page.getByText(/uses a library PwrAgent/)).toBeVisible();
+  expect(attempted).toEqual([]);
 });

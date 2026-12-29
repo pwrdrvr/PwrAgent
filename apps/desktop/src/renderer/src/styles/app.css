@@ -40389,6 +40389,9 @@ button.inbox-entry__thread:focus-visible {
   position: sticky;
   bottom: 0;
   flex-wrap: wrap;
+  /* The bar sits under the chart, so its divider is on top. */
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 0;
   background: var(--bg-panel);
 }
 

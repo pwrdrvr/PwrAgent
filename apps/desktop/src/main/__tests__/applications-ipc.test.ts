@@ -334,7 +334,7 @@ describe("application IPC", () => {
       vi.stubEnv("PWRAGENT_HOME", path.join(root, "profile"));
       try {
         const owner = { backend: "codex", threadId: thread.threadId } as const;
-        await captureVisualizations({ owner, messageId: "first", text: "::visualize" + JSON.stringify({ path: own }) },
+        await captureVisualizations({ owner, messageId: "first", turnId: "turn", text: "::visualize" + JSON.stringify({ path: own }) },
           async () => ({ source: "codex", id: thread.threadId, projectKey: project, linkedDirectories: [] } as never), {});
         await writeFile(own, "updated");
         expect(await read(own, { visualizationMessageId: "first" }))

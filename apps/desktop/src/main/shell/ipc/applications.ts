@@ -205,7 +205,7 @@ async function readMarkdownFile(
       ...(request.visualizationMessageId && { visualizationSource: file.visualizationSource ?? "current" }),
     };
   } catch {
-    return { path, error: "Could not load the chart library." };
+    return { path, error: "Could not load the chart library. Check your connection." };
   }
 }
 

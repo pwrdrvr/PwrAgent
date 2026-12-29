@@ -1,17 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
-import { link, mkdir, realpath, stat, unlink, writeFile } from "node:fs/promises";
+import { link, mkdir, readdir, realpath, stat, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { MAX_VISUALIZATION_FRAMES, parsePlacements, OPENAI, PORTABLE } from "../shared/visualization-placements";
 import { threadAssetRoot, withAssetDirectory, type ThreadAssetOwner } from "./app-server/thread-assets";
-import { checkHostFilePathSafety, openSafeRegularFile, readSafeRegularFileBounded, resolveCanonicalPwragentRoots } from "./host-path-safety";
+import { checkHostFilePathSafety, readSafeRegularFileBounded, resolveCanonicalPwragentRoots } from "./host-path-safety";
 import { isThreadWorkspaceFile, transcriptThreadDirectories } from "./transcript-files";
 import { isThreadVisualizationOutput, MAX_VISUALIZATION_BYTES } from "./visualization-outputs";
 
-// A fixed number of immutable slots per thread. Probe from the message key,
-// stopping at the first free slot. Slots disappear only with the whole thread.
-// Concurrent owners race on link(2), never overwrite or observe a partial file.
+// Keep the most recent 32 charts per thread. Each file holds one original
+// document. A re-delivery cannot replace an existing file or refresh its age.
 const SLOTS = 32;
 const HEADER = 97; // message + path hash, turn hash, scope byte, content digest
 const WORKSPACE = 1;
@@ -24,44 +23,46 @@ function hash(value: string | Buffer) {
   return createHash("sha256").update(value).digest();
 }
 
-async function locate(owner: ThreadAssetOwner, key: Key) {
+function locate(owner: ThreadAssetOwner, key: Key) {
   const root = join(threadAssetRoot(owner), "visualizations-v1");
   const id = hash(JSON.stringify([owner.backend, owner.threadId, key.visualizationMessageId, key.path]));
-  for (let n = 0; n < SLOTS; n++) {
-    const file = join(root, String((id[0]! + n) % SLOTS));
-    const opened = await openSafeRegularFile(file).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-    });
-    if (!opened) return { root, file, id };
-    const { handle } = opened;
-    try {
-      const header = Buffer.alloc(HEADER);
-      if ((await handle.read(header)).bytesRead !== HEADER || !header.subarray(0, 32).equals(id)) continue;
-      return { root, file, id, header };
-    } finally {
-      await handle.close();
-    }
-  }
+  return { root, file: join(root, id.toString("hex")), id };
+}
+
+async function trim(root: string) {
+  const files = (await readdir(root)).filter((name) => /^[a-f0-9]{64}$/.test(name));
+  if (files.length <= SLOTS) return;
+  const entries = await Promise.all(files.map(async (file) => {
+    const path = join(root, file);
+    return { path, time: (await stat(path).catch(() => undefined))?.mtimeMs ?? 0 };
+  }));
+  entries.sort((a, b) => a.time - b.time || a.path.localeCompare(b.path));
+  for (const { path } of entries.slice(0, -SLOTS)) await unlink(path).catch(() => undefined);
 }
 
 export async function readVisualizationSnapshot(
   owner: ThreadAssetOwner, key: Key, remote?: { filePullOutsideThreadDirectories: boolean },
 ) {
-  const slot = await locate(owner, key);
-  if (!slot?.header) return;
-  const { header } = slot;
-  if (key.visualizationTurnId && !header.subarray(32, 64).equals(hash(key.visualizationTurnId))) return;
+  const slot = locate(owner, key);
+  const record = await readSafeRegularFileBounded(slot.file, { maxBytes: MAX_VISUALIZATION_BYTES + HEADER })
+    .catch(() => undefined);
+  if (!record || record.bytes.length <= HEADER) return;
+  const header = record.bytes.subarray(0, HEADER);
+  if (!header.subarray(0, 32).equals(slot.id)) return;
+  const turn = header.subarray(32, 64);
+  if (key.visualizationTurnId && !turn.equals(hash("")) && !turn.equals(hash(key.visualizationTurnId))) return;
   const scope = header[64];
   if (scope !== WORKSPACE && scope !== LOCAL_ONLY && scope !== OUTPUT) return;
   if (remote && (scope === LOCAL_ONLY || (scope === OUTPUT && !remote.filePullOutsideThreadDirectories))) return;
-  const { bytes } = await readSafeRegularFileBounded(slot.file, { maxBytes: MAX_VISUALIZATION_BYTES + HEADER });
-  const html = bytes.subarray(HEADER);
-  if (header.equals(bytes.subarray(0, HEADER)) && hash(html).equals(header.subarray(65))) return html;
+  const html = record.bytes.subarray(HEADER);
+  if (hash(html).equals(header.subarray(65))) return html;
 }
 
-async function capture(owner: ThreadAssetOwner, thread: AppServerThreadSummary, key: Key, options: Options) {
-  const slot = await locate(owner, key);
-  if (!slot || slot.header || !isAbsolute(key.path)) return;
+async function capture(
+  owner: ThreadAssetOwner, thread: AppServerThreadSummary, key: Key, options: Options, signal: AbortSignal,
+) {
+  const slot = locate(owner, key);
+  if (!isAbsolute(key.path) || await stat(slot.file).catch(() => undefined)) return;
   const directories = transcriptThreadDirectories(thread);
   if (!checkHostFilePathSafety(key.path, { approvedRoots: directories }).ok) return;
   const target = await realpath(key.path);
@@ -85,21 +86,16 @@ async function capture(owner: ThreadAssetOwner, thread: AppServerThreadSummary, 
   if (after.ino !== stats.ino || after.dev !== stats.dev || after.mtimeMs !== stats.mtimeMs
     || bytes.length !== stats.size || after.size !== stats.size || await realpath(key.path) !== target
     || await realpath(target) !== target || !bytes.toString("utf8").trim()) return;
+  signal.throwIfAborted();
   const record = Buffer.concat([slot.id, hash(key.visualizationTurnId ?? ""), Buffer.from([scope]), hash(bytes), bytes]);
   await mkdir(slot.root, { recursive: true, mode: 0o700 });
   const temp = join(slot.root, randomUUID());
   try {
     await writeFile(temp, record, { flag: "wx", mode: 0o600 });
-    let next: Awaited<ReturnType<typeof locate>> = slot;
-    while (next && !next.header) {
-      try {
-        await link(temp, next.file);
-        return;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        next = await locate(owner, key);
-      }
-    }
+    // First writer wins even with several instances sharing a profile.
+    signal.throwIfAborted();
+    await link(temp, slot.file);
+    return slot.root;
   } finally {
     await unlink(temp).catch(() => undefined);
   }
@@ -118,7 +114,7 @@ export function completedVisualization(event: AgentEvent) {
 }
 
 export async function captureVisualizations(
-  message: NonNullable<ReturnType<typeof completedVisualization>>,
+  message: { owner: ThreadAssetOwner; text: string; messageId: string; turnId?: string },
   resolve: (owner: ThreadAssetOwner) => Promise<AppServerThreadSummary | undefined>,
   options: Options,
 ) {
@@ -129,12 +125,28 @@ export async function captureVisualizations(
     if (paths.size === MAX_VISUALIZATION_FRAMES) break;
   }
   if (!paths.size) return;
-  await withAssetDirectory(threadAssetRoot(owner), async () => {
+  // Neither an offline mount nor a cold provider lookup may stall the
+  // ordered transcript. A timed-out operation must not publish late bytes.
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), 2000);
+  const { signal } = controller;
+  const expired = new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+  const work = withAssetDirectory(threadAssetRoot(owner), async () => {
+    if (signal.aborted) return;
     const thread = await resolve(owner);
     if (!thread || thread.id !== owner.threadId || thread.source !== owner.backend) return;
+    let directory: string | undefined;
     for (const path of paths) {
-      await capture(owner, thread, { path, visualizationMessageId: messageId, visualizationTurnId: turnId }, options)
-        .catch(() => undefined);
+      if (signal.aborted) break;
+      const key = { path, visualizationMessageId: messageId, visualizationTurnId: turnId };
+      const saved = await capture(owner, thread, key, options, signal).catch(() => undefined);
+      if (saved) directory = saved;
     }
+    if (directory) await trim(directory);
   });
+  try {
+    await Promise.race([work, expired]);
+  } finally {
+    clearTimeout(deadline);
+  }
 }

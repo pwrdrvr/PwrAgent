@@ -34,10 +34,11 @@ export function InlineVisualization({ reference, context, reader, messageId, tur
       ? "Too many visualizations in this reply."
       : "Can’t read this visualization."}</p>;
   }
-  // Never carry Run consent or a prepared document across owners or files.
+  // Never carry Run consent or a prepared document across owners, files or
+  // messages. A turn ID can arrive late, and must not restart a live chart.
   return (
     <VisualizationCard
-      key={JSON.stringify([source, reference.path, messageId, turnId])}
+      key={JSON.stringify([source, reference.path, messageId])}
       messageId={messageId}
       turnId={turnId}
       streaming={streaming}
@@ -56,8 +57,8 @@ function VisualizationCard({
   const titleId = useId();
   const card = useRef<HTMLElement>(null);
   const [near, setNear] = useState(typeof IntersectionObserver === "undefined");
-  // The transcript unmounts rows that scroll away. Consent covers this file,
-  // from this owner, until the thread's window closes.
+  // The transcript unmounts rows that scroll away. Consent covers this chart
+  // in this message, from this owner, until the thread's window closes.
   const [approved, setApproved] = useTranscriptDisclosure(
     `visualization:${JSON.stringify([thread, federationTarget, reference.path, messageId, turnId])}`,
   );
@@ -233,7 +234,8 @@ function VisualizationFrame({ title, page, onEscape, offer, onOffer, onDismiss }
         && value.link.length <= 8192 && frame.current === document.activeElement
         && navigator.userActivation?.isActive) {
         const proposed = classifyLink(value.link, false);
-        onOffer((current) => current ?? proposed);
+        // A second click keeps the shown address and returns focus to the bar.
+        onOffer((current) => current ? { ...current } : proposed);
       }
       if (value === "error") setFailed(true);
       if (value === "escape") escape.current?.();

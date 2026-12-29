@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from "react";
+import { useId, useLayoutEffect, useRef } from "react";
 import { isFilePreviewPath } from "@pwragent/shared/file-preview";
 import { isLoopbackHost } from "../../lib/loopback-host";
 import { splitFilePath } from "./FileViewerHeader";
@@ -16,6 +16,7 @@ export function PendingLinkBar(props: {
 }) {
   const { link } = props;
   const dismiss = useRef<HTMLButtonElement>(null);
+  const textId = useId();
   useLayoutEffect(() => dismiss.current?.focus({ preventScroll: true }), [link]);
   const question = link.kind === "web"
     ? "Open this link in your browser?"
@@ -25,7 +26,7 @@ export function PendingLinkBar(props: {
   const target = link.kind === "web" ? link.url : link.kind === "file" ? link.path : link.target;
   return (
     <div className="html-preview__link" role="group" aria-label="Link from the page">
-      <div className="html-preview__link-text">
+      <div id={textId} className="html-preview__link-text">
         <p className="html-preview__link-question">{question}</p>
         <p className="html-preview__link-target" title={target}>{target}</p>
       </div>
@@ -34,6 +35,8 @@ export function PendingLinkBar(props: {
           type="button"
           className="button button--secondary html-preview__button"
           ref={dismiss}
+          // Focus lands here, so the question and address are read with it.
+          aria-describedby={textId}
           onClick={props.onDismiss}
         >
           {link.kind === "unsupported" ? "Dismiss" : "Cancel"}
