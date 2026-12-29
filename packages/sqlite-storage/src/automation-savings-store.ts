@@ -1,6 +1,7 @@
 import { listTokenUsagePricingRates } from "@pwragent/shared/token-usage-pricing";
 import { normalizeThreadReview, type ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import { THREAD_TODO_MAX_OPEN_PER_THREAD } from "@pwragent/shared/contracts/thread-todos";
 import type { CorrectionOutcome } from "@pwragent/shared/dreaming-corrections";
 import { repeatKey } from "@pwragent/owner-core/dreaming-corrections";
 import { dreamingOverhead, type SavingsEvent, type SavingsReader } from "@pwragent/owner-core/automation-savings-ledger";
@@ -368,29 +369,53 @@ export class AutomationSavingsStore implements SavingsReader {
     if (!keys.length) return [];
     // Follow the latest generation in one indexed join, even after many
     // adoptions. A terminal card's resolution time is its adoption boundary.
-    return this.state.raw.prepare(`SELECT k.value AS key, t.todo_id AS todoId,
+    const rows = this.state.raw.prepare(`SELECT k.value AS key, t.todo_id AS todoId,
       COALESCE(t.resolved_at, t.updated_at) AS at,
-      CASE t.status WHEN 'done' THEN 'adopted' WHEN 'dismissed' THEN 'dismissed' ELSE 'drafted' END AS status
+      CASE t.status WHEN 'done' THEN 'adopted' WHEN 'dismissed' THEN 'dismissed' ELSE 'drafted' END AS status,
+      json_extract(m.value, '$.at') AS previousAt,
+      CASE WHEN t.status = 'dismissed' AND json_valid(t.result_json)
+        THEN json_extract(t.result_json, '$.dreamingArchived') END AS archived,
+      p.todo_id AS parentId, json_extract(m.value, '$.previousAt') AS parentPreviousAt
       FROM json_each(?) k LEFT JOIN meta m ON m.key = 'dreaming.repeat.' || k.value
-      JOIN thread_todos t ON t.todo_key = COALESCE(m.value, k.value)
-      WHERE t.todo_key GLOB 'correction-*' AND t.action_json IS NULL`)
-      .all(JSON.stringify(keys)) as CorrectionOutcome[];
+      CROSS JOIN thread_todos t
+      LEFT JOIN thread_todos p ON p.todo_id = json_extract(m.value, '$.parentId')
+        AND p.status = 'done' AND p.resolved_at = json_extract(m.value, '$.at') AND p.action_json IS NULL
+      WHERE t.todo_key = COALESCE(json_extract(m.value, '$.key'), k.value)
+        AND (m.value IS NULL OR t.todo_id = json_extract(m.value, '$.id'))
+        AND t.todo_key GLOB 'correction-*' AND t.action_json IS NULL`)
+      .all(JSON.stringify(keys)) as (Omit<CorrectionOutcome, "previousAt"> & {
+        previousAt: number | null; archived: number | null; parentId: string | null; parentPreviousAt: number | null;
+      })[];
+    return rows.flatMap<CorrectionOutcome>(({ previousAt, archived, parentId, parentPreviousAt, ...row }) => {
+      // Archiving an Agent is not a decision on the rule. Restore the
+      // verified parent generation so another Agent can take the review.
+      if (archived) return parentId && previousAt !== null ? [{
+        key: row.key, todoId: parentId, status: "adopted", at: previousAt, previousAt: parentPreviousAt ?? undefined,
+      }] : [];
+      return [{ ...row, previousAt: previousAt ?? undefined }];
+    });
+  }
+
+  canOfferRepeat(actor: DreamingActor) {
+    return new ThreadTodoStore(this.state).countOpen(actor) < THREAD_TODO_MAX_OPEN_PER_THREAD;
   }
 
   repeatAvailable(key: string, root: string, todoId: string, at: number) {
-    if (!/^correction-[a-f0-9]{64}$/.test(root) || key !== repeatKey(root, todoId, at)) return false;
+    if (!/^correction-[a-f0-9]{64}$/.test(root) || key !== repeatKey(root, todoId, at)) return;
     const outcomes = this.correctionOutcomes([root, key]);
-    return outcomes.length === 1 && outcomes[0]!.key === root && outcomes[0]!.status === "adopted"
-      && outcomes[0]!.todoId === todoId && outcomes[0]!.at === at;
+    const [history] = outcomes;
+    if (outcomes.length === 1 && history?.key === root && history.status === "adopted"
+      && history.todoId === todoId && history.at === at) return history;
   }
 
   // Called under the native add_todo IMMEDIATE transaction. Rollback covers
   // both the card and the generation pointer, including across owner races.
-  claimRepeat(key: string, root: string, todoId: string, at: number) {
-    if (!this.state.raw.inTransaction || !this.repeatAvailable(key, root, todoId, at)) {
-      throw new Error("The Dreaming correction changed. Scan again.");
-    }
-    this.state.setMeta("dreaming.repeat." + root, key);
+  claimRepeat(key: string, root: string, todoId: string, at: number, id: string) {
+    const parent = this.repeatAvailable(key, root, todoId, at);
+    if (!this.state.raw.inTransaction || !parent) throw new Error("The Dreaming correction changed. Scan again.");
+    this.state.setMeta("dreaming.repeat." + root, JSON.stringify({
+      key, id, parentId: todoId, at, previousAt: parent.previousAt,
+    }));
   }
 
   // Pin one latest run. The graph checkpoint remains the authority for

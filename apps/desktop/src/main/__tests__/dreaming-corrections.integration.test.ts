@@ -7,6 +7,7 @@ import { parseOpenAIDecisionAdHocDefinition } from "@pwragent/shared/openai-deci
 import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
 import { ThreadTodoStore } from "@pwragent/sqlite-storage/thread-todo-store";
 import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
+import { buildPwrAgentThreadTodoToolRouter, type PwrAgentThreadTodoHandler } from "../agent-tools/pwragent-thread-todo-agent-tools";
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { builtinScripts } from "../scripts/builtin-scripts";
 import { ScriptFileStore } from "../scripts/script-file-store";
@@ -352,6 +353,8 @@ it("delivers one inert recurrence per adoption across schedule, restart, partial
   const adoption = now - 50_000;
   let unavailable = false;
   let archived = false;
+  let revokeOnRead = false;
+  let registered = true;
   let repeatAt = adoption + 1;
   const deliveries: Record<string, unknown>[] = [];
   const start = () => {
@@ -366,6 +369,10 @@ it("delivers one inert recurrence per adoption across schedule, restart, partial
     const store = new Observed(db, path.join(tempDir, "graphs"), builtinWorkflows);
     const records = new ThreadTodoStore(db);
     const todos = new ThreadTodoService({ store: records });
+    const project = { key: projectKey, kind: "directory" as const, label: "Project", path: tempDir };
+    const router = buildPwrAgentThreadTodoToolRouter({
+      add: async (context, input) => todos.add({ ...context, input, targetProject: project }),
+    } as PwrAgentThreadTodoHandler);
     const host = {
       resolveThreadFileAccessRoots: async () => [tempDir], resolveAgentCallerExecutionMode: async () => "full-access",
       getThreadAgentMetadata: async () => ({}),
@@ -373,23 +380,28 @@ it("delivers one inert recurrence per adoption across schedule, restart, partial
         source: backend, id: threadId, linkedDirectories: [{ path: tempDir }], ...(archived ? { archivedAt: now } : {}),
       }),
       readDreamingEntries: async ({ threadId }: { threadId: string }) => {
+        if (revokeOnRead) registered = false;
         if (unavailable) throw new Error("missing");
         const pair = (at: number) => [
           { type: "message", id: "a" + at, role: "assistant", text: "private", createdAt: at },
           { type: "message", id: "u" + at, role: "user", text: "Prefer pnpm.", createdAt: at },
         ];
-        return [...pair(adoption - 500), ...(threadId === "a" ? pair(repeatAt) : [])];
+        return [...pair(adoption - 500), ...(threadId === "a"
+          ? [...pair(adoption + 1), ...(repeatAt > adoption + 1 ? pair(repeatAt) : [])] : [])];
       },
       callScriptTool: async (_caller: unknown, name: string, args: Record<string, unknown>) => {
         if (name === "workflow_trigger") return service.handle(name, args, { ...actor, transport: "mcp" });
         if (name !== "add_todo") throw new Error("Unexpected inference or action " + name);
         deliveries.push(args);
-        return todos.add({ ...actor, input: args as { title: string } });
+        expect(args.project).toBe(projectKey);
+        const result = await router.handleMcpToolCall({ ...actor, tool: name, args });
+        if (result.isError) throw new Error("To-do rejected");
+        return result.structuredContent;
       },
     } as unknown as DesktopBackendRegistry;
     const script = new ScriptService(host, new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), builtinScripts, compileScript));
     const service: WorkflowService = new WorkflowService(host, async () => { throw new Error(); }, () => false,
-      String, store, script, async () => [{ key: projectKey, kind: "directory", label: "Project", path: tempDir }]);
+      String, store, script, async () => registered ? [project] : []);
     const run = async (scheduled = false) => {
       terminal = Promise.withResolvers<WorkflowRun>();
       if (scheduled) {
@@ -423,10 +435,11 @@ it("delivers one inert recurrence per adoption across schedule, restart, partial
     expect(repeat?.key).toMatch(/^correction-[a-f0-9]{64}$/);
     expect(repeat?.key).not.toBe(initial!.key);
     expect(repeat?.action).toBeUndefined();
-    expect(() => owner.todos.update({ id: repeat!.id, action: { type: "start_thread", prompt: "bypass" } })).toThrow();
+    expect(() => owner.todos.update({ id: repeat!.id, action: { prompt: "bypass" } })).toThrow();
     expect(() => owner.todos.resolveFromThread({ ...actor, id: repeat!.id, status: "done" })).toThrow();
     expect(() => owner.todos.add({ ...actor, input: { key: repeat!.key, title: "Edited" } })).toThrow();
     expect(repeat?.detail?.split("\n")[0]).toMatch(/Before 2 corrections \/ 2 threads read.*After 1 correction \/ 1 thread read/);
+    expect(repeat?.title).toBe("Review repeated correction · Prefer · pnpm");
     expect(repeat?.detail).toContain("Threads codex/a");
     expect(JSON.stringify(deliveries)).not.toMatch(/private|Prefer pnpm\.|start_thread/);
     const receipt = () => owner.store.savings().dreamingStatus().scans?.[0];
@@ -448,23 +461,65 @@ it("delivers one inert recurrence per adoption across schedule, restart, partial
     unavailable = false;
     expect(await owner.run()).toMatchObject({ status: "succeeded", micros: 0 });
     expect(deliveries).toHaveLength(1);
-    owner.records.setStatus({ id: repeat!.id, now: adoption + 100, status: "done" });
+    owner.todos.dismissOpenForThread(actor);
+    actor.threadId = "replacement";
+    expect(await owner.run(true)).toMatchObject({ exit: "improvements_ready", micros: 0 });
+    const [replacement] = owner.todos.list();
+    expect(replacement!.id).not.toBe(repeat!.id);
+    expect(receipt()?.open).toMatchObject([{ key: repeat!.key, todoId: replacement!.id, actor: { threadId: "replacement" } }]);
+    expect((await owner.status("operator")).reviewSources).toMatchObject([{
+      todoId: replacement!.id, actor: { threadId: "replacement" }, sources: [{ threadId: "a" }],
+    }]);
+    owner.records.setStatus({ id: replacement!.id, now: adoption + 100, status: "done" });
     expect((await owner.status("operator")).reviewSources ?? []).toEqual([]);
     expect(await owner.run()).toMatchObject({ exit: "no_waste" });
     repeatAt += 200;
+    revokeOnRead = true;
+    expect(await owner.run()).toMatchObject({ status: "succeeded", micros: 0 });
+    expect(receipt()).toMatchObject({ sampled: true, open: [] });
+    revokeOnRead = false;
+    registered = true;
+    const full = Array.from({ length: 20 }, (_, i) => owner.todos.add({ ...actor, input: { title: "Fixture " + i } }).todo);
+    expect(await owner.run()).toMatchObject({ status: "succeeded", micros: 0 });
+    expect(receipt()).toMatchObject({ sampled: true, open: [] });
+    for (const item of full) owner.records.setStatus({ id: item.id, now, status: "done" });
     expect(await owner.run(true)).toMatchObject({ exit: "improvements_ready", micros: 0 });
     const [next] = owner.todos.list();
     expect(next!.key).not.toBe(repeat!.key);
+    expect(next!.detail).toContain("Before 1 correction / 1 thread read · After 1 correction / 1 thread read");
     expect(receipt()?.open).toHaveLength(1);
     owner.records.setStatus({ id: next!.id, now: adoption + 500, status: "dismissed" });
     repeatAt += 600;
     expect(await owner.run()).toMatchObject({ exit: "no_waste" });
     expect(receipt()?.open).toEqual([]);
-    expect(deliveries).toHaveLength(2);
+    expect(deliveries).toHaveLength(3);
   } finally {
     owner.close();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     removeTempStateDbDir(tempDir);
   }
+});
+
+it("reserves reads for single-thread projects and routes a local recurrence to its own registered project on profile scans", async () => {
+  const now = Date.now();
+  const threads = Array.from({ length: 25 }, (_, i) => ({ backend: "codex", threadId: String(i) }));
+  const ledger = {
+    correctionSources: () => ({ threads, reviews: [], hasAdoptions: true }),
+    correctionOutcomes: (keys: string[]) => [{ key: keys[0], at: now - 50, status: "adopted", todoId: "first" }],
+  } as unknown as ReturnType<WorkflowGraphStore["savings"]>;
+  const host = {
+    getCachedThreadSummary: ({ threadId }: { threadId: string }) =>
+      ({ linkedDirectories: [{ path: threadId === "24" ? "/only" : "/busy" }] }),
+    readDreamingEntries: async ({ threadId }: { threadId: string }) => threadId === "24" ? [
+      { type: "message", role: "assistant", id: "a", createdAt: now - 1 },
+      { type: "message", role: "user", id: "b", createdAt: now, text: "Prefer pnpm." },
+    ] : [],
+  } as unknown as DesktopBackendRegistry;
+  const batch = await dreamingBatch(host, ledger, now, new AbortController().signal, [], undefined,
+    new Set(["directory:/only", "directory:/busy"]));
+  expect(batch.coverage).toMatchObject({ read: 24, omitted: 1 });
+  expect(batch.repeats).toMatchObject([{ project: "directory:/only", action: null }]);
+  expect(batch.repeats[0]?.detail).toContain("baseline unavailable");
+  expect(batch.repeats[0]?.detail).not.toContain("/only");
 });

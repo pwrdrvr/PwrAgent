@@ -40,6 +40,7 @@ async function scan(host: DesktopBackendRegistry, ledger: Ledger, now: number, s
   const projects = new Map<string, number>();
   const sample = [];
   const shared = new Set<string>();
+  const projectKeys = new Map<string, string>();
   for (const { backend, threadId, items, usage } of sources.values()) {
     signal.throwIfAborted();
     const summary = host.getCachedThreadSummary({ backend, threadId });
@@ -56,7 +57,10 @@ async function scan(host: DesktopBackendRegistry, ledger: Ledger, now: number, s
     const source = { backend, threadId, project, repo: !!root };
     const evidence = items.length ? correctionSignals(source, [], items, now) : [];
     if (!usage && !evidence.length) continue;
-    if (key && registered?.has(key)) shared.add(project);
+    if (key && registered?.has(key)) {
+      shared.add(project);
+      projectKeys.set(project, key);
+    }
     projects.set(project, (projects.get(project) ?? 0) + 1);
     rows.push(...evidence);
     if (usage) sample.push(source);
@@ -66,8 +70,14 @@ async function scan(host: DesktopBackendRegistry, ledger: Ledger, now: number, s
   // After adoption, even a single remaining thread can contradict the
   // fix. Preserve the usual priority for corroborated discovery.
   if (hasAdoptions) {
-    const selected = new Set(eligible);
-    eligible.push(...sample.filter(source => !selected.has(source)));
+    // Even a registered singleton can be behind 24 corroborated
+    // sources in the profile queue. Reserve up to four slots for them.
+    const singletons = sample.filter(source => projects.get(source.project) === 1);
+    const reserved = new Set(singletons.slice(0, 4));
+    const selected = new Set([...eligible, ...reserved]);
+    const others = eligible.filter(source => !reserved.has(source));
+    eligible.splice(0, eligible.length, ...others.slice(0, 20), ...reserved,
+      ...others.slice(20), ...singletons.filter(source => !selected.has(source)));
   }
   const reads: CorrectionRead[] = [];
   const queue = eligible.slice(0, 24).values();
@@ -85,13 +95,21 @@ async function scan(host: DesktopBackendRegistry, ledger: Ledger, now: number, s
       if (entries.length > 128) incomplete = true;
       const times = entries.slice(-128).map(entry => entry.startedAtMs ?? entry.createdAt ?? entry.turn?.startedAt ?? NaN)
         .filter(at => at >= now - studyWindow && at <= now);
-      if (times.length) reads.push({ project: source.project, first: Math.min(...times), last: Math.max(...times) });
+      if (times.length) reads.push({ project: source.project, times });
       rows.push(...correctionSignals(source, entries, [], now));
     }
   }
   await Promise.all([worker(), worker()]);
   signal.throwIfAborted();
-  return { ...correctionReport(rows, now, shared, keys => ledger.correctionOutcomes(keys), reads, !!projectKey), coverage,
+  const report = correctionReport(rows, now, shared, keys => ledger.correctionOutcomes(keys), reads, !!projectKey, projectKeys);
+  const recurrences = report.recurrences.flatMap(({ shared, destination, ...item }) => {
+    if (registered && !shared && !destination) {
+      incomplete = true;
+      return [];
+    }
+    return [{ ...item, project: destination ?? projectKey ?? null }];
+  });
+  return { corrections: report.corrections, recurrences, coverage,
     sampled: incomplete || coverage.failed > 0 || coverage.omitted > 0 };
 }
 
@@ -108,7 +126,7 @@ export async function dreamingBatch(host: DesktopBackendRegistry, ledger: Ledger
   // 32-step graph for eight classified drafts and a full delivery retry.
   const selected = recurrences.slice(0, 2);
   const omittedFindings = corrections.length + spend.length - inputs.length + recurrences.length - selected.length;
-  const repeats = selected.map(({ rule, summary, key, citations, evidence }) => {
+  const repeats = selected.map(({ rule, summary, key, citations, evidence, project }) => {
     const title = ("Review repeated correction · " + rule).slice(0, THREAD_TODO_TITLE_MAX_LENGTH);
     const detail = [
       summary + (sampled ? " · Partial sample" : ""),
@@ -117,7 +135,7 @@ export async function dreamingBatch(host: DesktopBackendRegistry, ledger: Ledger
       "Review only. Check whether the rule was loaded. Mark Done after addressing it, or dismiss to stop reminders.",
     ].join("\n");
     return { title, key, detail: detail.slice(0, THREAD_TODO_DETAIL_MAX_LENGTH), citations,
-      action: null, project: projectKey ?? null, evidence };
+      action: null, project, evidence };
   });
   return { inputs, coverage, repeats,
     recurrences: selected.map(({ source, slug, runs, tokens, micros }) => ({ source, slug, runs, tokens, micros })),

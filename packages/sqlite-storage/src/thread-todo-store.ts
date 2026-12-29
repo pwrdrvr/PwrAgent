@@ -402,7 +402,9 @@ export class ThreadTodoStore implements ThreadTodoStorage {
     return this.stateDb.raw
       .prepare(
         `UPDATE thread_todos
-            SET status = 'dismissed', resolved_at = ?, updated_at = MAX(?, updated_at + 1)
+            SET status = 'dismissed', resolved_at = ?, updated_at = MAX(?, updated_at + 1),
+                result_json = CASE WHEN todo_key GLOB 'correction-*' AND action_json IS NULL
+                  THEN '{"dreamingArchived":true}' ELSE result_json END
           WHERE status = 'open' AND backend = ? AND thread_id = ?`,
       )
       .run(params.now, params.now, params.backend, params.threadId).changes;

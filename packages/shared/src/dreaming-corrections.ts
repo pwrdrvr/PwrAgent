@@ -20,6 +20,7 @@ export type CorrectionCluster = {
   repo: boolean;
 };
 export type CorrectionOutcome = {
+  previousAt?: number;
   todoId: string;
   key: string;
   status: "drafted" | "adopted" | "dismissed";

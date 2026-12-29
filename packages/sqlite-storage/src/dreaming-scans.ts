@@ -43,6 +43,8 @@ export function completedDreamingScan(run: WorkflowRun, read: (key: string) => u
   const keys = new Set([...scan.openKeys, ...scan.cards.map(c => c.key), ...(draft?.cards ?? []).map(c => c.key)]);
   // Eight ranked repairs, two guidance reviews, two repeats and eight decisions.
   if (keys.size > 20) return;
+  const offers = frame.outputs.offer ? read(frame.outputs.offer) : undefined;
+  const omitted = Array.isArray(offers) && offers.some(item => item?.value?.omitted === true);
   // The source is the owner's pinned observation, never text from the
   // classifier, to-do, or diff. Store no titles, commands or conversation.
   const citations = new Map<string, DreamingActor[]>();
@@ -51,7 +53,7 @@ export function completedDreamingScan(run: WorkflowRun, read: (key: string) => u
     const refs = citationsOf(item.citations ?? item.evidence?.citations);
     if (refs.length) citations.set(item.key, refs);
   }
-  return { keys: [...keys], sampled: scan.sampled, citations };
+  return { keys: [...keys], sampled: scan.sampled || omitted, citations };
 }
 
 function recent(state: StateDb): StoredScan[] {

@@ -15,5 +15,5 @@ export const dreamingOffer = new AsyncLocalStorage<{
 export const correctionOffer = new AsyncLocalStorage<{
   actor: DreamingActor;
   key: string;
-  claim: () => void;
+  claim: (id: string) => void;
 }>();

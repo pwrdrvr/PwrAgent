@@ -54,8 +54,10 @@ import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { isAppServerBackendKind, type ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import { verifiedDraft, testDraft } from "./dreaming-controls";
 import { correctionOffer, dreamingOffer } from "../thread-todos/dreaming-offer";
-import { builderCards, citeDreamingKnowledge, dreamingProject, dreamingProposals, dreamingScope,
-  savedDreamingSources, type DreamingDirectories } from "./dreaming-builders";
+import {
+  builderCards, citeDreamingKnowledge, dreamingProject, dreamingProposals, dreamingScope,
+  registeredDreamingProjects, savedDreamingSources, type DreamingDirectories,
+} from "./dreaming-builders";
 import { dreamingBatch } from "./dreaming-corrections";
 import { dreamingReflection, guidanceOffer, validateDreamingReflection } from "./dreaming-reflection";
 import { correctionCards } from "./dreaming-targets";
@@ -968,13 +970,24 @@ export class WorkflowService {
                 workflowCheck(typeof root === "string" && typeof todoId === "string" && typeof at === "number"
                   && card.action === null && (card.project === null || typeof card.project === "string"), "Repeat review");
                 const project = card.project;
-                if (project) await dreamingScope({ projectKey: project }, this.directories);
-                signal.throwIfAborted();
+                const deliverable = async () => {
+                  const registered = project === null || (await registeredDreamingProjects(this.directories, project)).has(project);
+                  signal.throwIfAborted();
+                  return registered && savings.canOfferRepeat(actor);
+                };
+                if (!await deliverable()) return { skipped: true, omitted: true };
                 if (!savings.repeatAvailable(key, root, todoId, at)) return { duplicate: true };
-                await correctionOffer.run({ actor, key, claim: () => savings.claimRepeat(key, root, todoId, at) },
-                  () => this.host.callScriptTool(actor, node.name, {
-                    key, title: card.title, detail: card.detail, ...(project ? { project } : {}),
-                  }, signal));
+                try {
+                  await correctionOffer.run({ actor, key, claim: id => savings.claimRepeat(key, root, todoId, at, id) },
+                    () => this.host.callScriptTool(actor, node.name, {
+                      key, title: card.title, detail: card.detail, ...(project ? { project } : {}),
+                    }, signal));
+                } catch (error) {
+                  signal.throwIfAborted();
+                  if (!await deliverable()) return { skipped: true, omitted: true };
+                  if (!savings.repeatAvailable(key, root, todoId, at)) return { duplicate: true };
+                  throw error;
+                }
                 return { offered: true };
               }
               if (/^reflection-[a-f0-9]{16}$/.test(key)) {

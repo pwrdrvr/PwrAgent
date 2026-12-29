@@ -9,14 +9,18 @@ import type { ThreadTodoProjectCandidate } from "../thread-todos/thread-todo-pro
 
 export type DreamingDirectories = (key?: string) => Promise<readonly ThreadTodoProjectCandidate[]>;
 
+export async function registeredDreamingProjects(list: DreamingDirectories, key?: string) {
+  return new Set((await list(key)).filter(p => p.kind === "directory"
+    && p.path && p.localAvailability !== "unconfigured").map(p => p.key));
+}
+
 export async function dreamingScope(input: unknown, list: DreamingDirectories) {
   const { projectKey, targetProjectKey } = workflowObject(input, ["projectKey", "targetProjectKey"]);
   workflowCheck(projectKey === undefined || targetProjectKey === undefined, "Choose one Dreaming scope");
   const key = projectKey === undefined ? targetProjectKey : projectKey;
   workflowCheck(key === undefined || typeof key === "string" && key.startsWith("directory:")
     && key.length <= 1024 && key.trim() === key, "Dreaming project");
-  const projects = new Set((await list(key)).filter(p => p.kind === "directory"
-    && p.path && p.localAvailability !== "unconfigured").map(p => p.key));
+  const projects = await registeredDreamingProjects(list, key);
   workflowCheck(key === undefined || projects.has(key), "Choose a registered local project for Dreaming");
   const scope: DreamingScope = key === undefined ? {} : projectKey === undefined ? { targetProjectKey: key } : { projectKey: key };
   return { scope, projects, key };

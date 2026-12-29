@@ -660,9 +660,10 @@ export class ThreadTodoService {
           `This thread already has ${THREAD_TODO_MAX_OPEN_PER_THREAD} open to-dos. Resolve some with resolve_todo, or reuse a key to update one.`,
         );
       }
-      repeat?.claim();
+      const id = this.newId();
+      repeat?.claim(id);
       const todo = this.store.insert({
-        id: this.newId(),
+        id,
         backend,
         threadId,
         key: input.key,

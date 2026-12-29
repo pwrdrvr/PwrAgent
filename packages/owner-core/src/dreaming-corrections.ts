@@ -170,8 +170,8 @@ export function clusterCorrections(rows: Signal[], now: number,
     .sort((a, b) => b.runs - a.runs || a.key.localeCompare(b.key));
 }
 
-type Outcome = { key: string; status: string; at: number; todoId?: string };
-export type CorrectionRead = { project: string; first: number; last: number };
+type Outcome = { key: string; status: string; at: number; todoId?: string; previousAt?: number };
+export type CorrectionRead = { project: string; times: number[] };
 
 export function repeatKey(root: string, todoId: string, at: number) {
   return "correction-" + createHash("sha256").update(JSON.stringify([root, todoId, at])).digest("hex");
@@ -180,14 +180,17 @@ export function repeatKey(root: string, todoId: string, at: number) {
 type Event = { row: Signal; local: string; common?: string };
 type Repeat = { adopted: Outcome; shared: boolean; project: string; signals: Signal[] };
 
-function comparison(group: Repeat, reads: CorrectionRead[], now: number) {
+function comparison(group: Repeat, reads: CorrectionRead[], now: number, destination?: string) {
   const { adopted, shared, project, signals } = group;
   const after = signals.filter(row => row.at > adopted.at);
   if (!after.length) return [];
-  const beforeCount = signals.filter(row => row.at <= adopted.at && row.kind !== "declined").length;
+  // The baseline for a later adoption begins at the previous adoption,
+  // not at the beginning of the original problem.
+  const inBaseline = (at: number) => at > (adopted.previousAt ?? -Infinity) && at <= adopted.at;
+  const beforeCount = signals.filter(row => inBaseline(row.at) && row.kind !== "declined").length;
   const afterCount = after.filter(row => row.kind !== "declined").length;
-  const beforeReads = reads.filter(r => r.first <= adopted.at).length;
-  const afterReads = reads.filter(r => r.last > adopted.at).length;
+  const beforeReads = reads.filter(r => r.times.some(inBaseline)).length;
+  const afterReads = reads.filter(r => r.times.some(at => at > adopted.at)).length;
   const rate = (count: number, denominator: number) =>
     count + (count === 1 ? " correction" : " corrections") + " / "
       + denominator + (denominator === 1 ? " thread read" : " threads read");
@@ -210,19 +213,21 @@ function comparison(group: Repeat, reads: CorrectionRead[], now: number) {
   const summary = signals.length + " corrections in 7 days · " + scope + " · Before " + before + " · After " + post
     + (declined ? " · " + declined + (declined === 1 ? " declined finding" : " declined findings") + " after adoption" : "");
   const { subject, policy, action } = signals[0]!.rule;
-  const rule = subject + " · " + (policy === "forbid" ? "do not " : "") + action;
+  const verb = policy === "forbid" ? "Do not " + action : action[0]!.toUpperCase() + action.slice(1);
+  const rule = verb + " · " + subject;
   const todoId = adopted.todoId ?? "";
   return [{
     source: "correction", slug: "Repeated after adoption · " + rule, runs: after.length, tokens: 0, micros: 0,
     key: repeatKey(adopted.key, todoId, adopted.at), rule, summary, citations,
-    evidence: { root: adopted.key, todoId, at: adopted.at },
+    shared, destination: shared ? undefined : destination, evidence: { root: adopted.key, todoId, at: adopted.at },
   }];
 }
 
 /** Only a profile scan can join identical rule slots across registered
  * projects. Never select a repository as the destination of a shared rule. */
 export function correctionReport(rows: Signal[], now: number, registered: ReadonlySet<string>,
-  outcomes: (keys: string[]) => Outcome[], reads: CorrectionRead[] = [], scoped = false) {
+  outcomes: (keys: string[]) => Outcome[], reads: CorrectionRead[] = [], scoped = false,
+  destinations?: ReadonlyMap<string, string>) {
   const shared = "profile:registered";
   const keys = new Set<string>();
   const seen = new Set<string>();
@@ -240,9 +245,12 @@ export function correctionReport(rows: Signal[], now: number, registered: Readon
     events.push({ row, local, common });
   }
   const prior = new Map<string, Outcome>();
-  for (const outcome of outcomes([...keys])) {
-    if ((prior.get(outcome.key)?.at ?? -1) < outcome.at) prior.set(outcome.key, outcome);
+  function loadHistory(requested: Set<string>) {
+    for (const outcome of outcomes([...requested])) {
+      if ((prior.get(outcome.key)?.at ?? -1) < outcome.at) prior.set(outcome.key, outcome);
+    }
   }
+  loadHistory(keys);
   const active: Signal[] = [];
   const repeated = new Map<string, Repeat>();
   const eligible = new Map<string, Set<string>>();
@@ -276,10 +284,24 @@ export function correctionReport(rows: Signal[], now: number, registered: Readon
     const scopes = eligible.get(item.key);
     if (scopes) item.projectCount = scopes.size;
   }
-  // There are at most 24 successful thread reads, regardless of the
-  // number of review items or corrections. Count each read once per side.
-  const recurrences = [...repeated.values()].flatMap(group => comparison(group, reads.filter(read =>
-    group.shared ? registered.has(read.project) : read.project === group.project), now))
+  // Check local overrides even for projects with successful reads but
+  // no matching events. Batch only the missing keys for shared adoptions.
+  const overrides = new Set<string>();
+  const projects = new Set(reads.map(r => r.project).filter(p => registered.has(p)));
+  for (const group of repeated.values()) {
+    if (!group.shared) continue;
+    for (const project of projects) {
+      const key = correctionKey(project, group.signals[0]!.rule);
+      if (!keys.has(key)) overrides.add(key);
+    }
+  }
+  if (overrides.size) loadHistory(overrides);
+  const recurrences = [...repeated.values()].flatMap(group => comparison(group, reads.filter(read => {
+    if (!group.shared) return read.project === group.project;
+    if (!registered.has(read.project)) return false;
+    const local = prior.get(correctionKey(read.project, group.signals[0]!.rule));
+    return !local || local.status === "adopted" && local.at < group.adopted.at;
+  }), now, destinations?.get(group.project)))
     .sort((a, b) => b.runs - a.runs || a.key.localeCompare(b.key));
   return { corrections, recurrences };
 }

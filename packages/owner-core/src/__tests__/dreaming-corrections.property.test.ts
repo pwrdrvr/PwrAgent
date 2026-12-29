@@ -107,9 +107,9 @@ it("uses one generation per adoption, independent of source order, changing coun
   const key = clusterCorrections([signal("a"), signal("b")], now)[0]!.key;
   const outcome = { key, at: now - 5, todoId: "adopted", status: "adopted" };
   const reads = [
-    { project: "local", first: now - 10, last: now },
-    { project: "local", first: now - 9, last: now - 8 },
-    { project: "outside", first: now - 20, last: now },
+    { project: "local", times: [now - 10, now] },
+    { project: "local", times: [now - 9, now - 8] },
+    { project: "outside", times: [now - 20, now] },
   ];
   const samples = (ids: number[], history = outcome) => correctionReport([
     { ...signal("a"), at: now - 5, id: "old" },
@@ -136,7 +136,7 @@ it("keeps a shared adoption in one scope and separates declined findings from th
   const root = correctionReport(rows, now, projects, () => []).corrections[0]!;
   const history = { key: root.key, status: "adopted", at: now - studyWindow - 1, todoId: "first" };
   const result = correctionReport([...rows, { ...rows[0]!, id: "r", kind: "declined" }], now, projects, () => [history],
-    [...projects, "elsewhere"].map(project => ({ project, first: now, last: now })));
+    [...projects, "elsewhere"].map(project => ({ project, times: [now, now] })));
   expect(result.corrections).toEqual([]);
   expect(result.recurrences).toHaveLength(1);
   const [repeat] = result.recurrences;
@@ -145,4 +145,18 @@ it("keeps a shared adoption in one scope and separates declined findings from th
   expect(repeat?.summary).toContain("2 projects");
   expect(repeat?.summary).toContain("A 2, B 1");
   expect(JSON.stringify(result)).not.toContain("private");
+});
+
+it("excludes locally settled and suppressed projects from shared reads even without current signals", () => {
+  const projects = new Set(["app", "lib", "quiet", "newer"]);
+  const rows = [...projects].map(project => ({ ...signal(project), project }));
+  const root = correctionReport(rows, now, projects, () => []).corrections[0]!;
+  const outcomes = [{ key: root.key, status: "adopted", at: now - 5, todoId: "shared" },
+    ...rows.slice(2).map(row => ({
+      key: clusterCorrections([row, { ...row, threadId: "other" }], now)[0]!.key,
+      status: row.project === "quiet" ? "dismissed" : "adopted", at: now - 2, todoId: row.project,
+    }))];
+  const result = correctionReport(rows.slice(0, 2), now, projects, keys => outcomes.filter(o => keys.includes(o.key)),
+    [...projects].map(project => ({ project, times: [now, now] })));
+  expect(result.recurrences[0]?.summary).toContain("After 2 corrections / 2 threads read");
 });
