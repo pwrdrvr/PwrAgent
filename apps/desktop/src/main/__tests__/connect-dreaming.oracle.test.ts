@@ -155,6 +155,21 @@ it.each([false, true])("replays a repair once on its owner and keeps the visible
   expect((await viewer.read("collection.read", request, owner.id)).get(6)).toEqual([]);
 });
 
+it.each([
+  ["uxHold", "Waiting for UX review"],
+  ["quotaHold", "Waiting for quota"],
+] as const)("projects %s without exposing the owner note or inventing a deadline", async (key, label) => {
+  const now = Date.now();
+  const run = {
+    backend: "codex" as const, workflowId: "test", threadId: thread.id, done: [], resumedGates: [],
+    updatedAt: now, running: { stepId: "review", startedAt: now, [key]: "/private/diagnostics" },
+  };
+  const { gateway, reads } = await topology(undefined, [], () => ({ factoryRuns: () => [run] }));
+  const { viewer } = await connectPhone(gateway, reads, 3n);
+  const rows = (await viewer.read("collection.read", request)).get(6) as Map<number, unknown>[];
+  expect(rows.map(row => [row.get(6), row.get(8), row.has(10)])).toEqual([[label, "held", false]]);
+});
+
 it("projects a current hold and completed steps without another thread's state or raw log entries", async () => {
   const now = Date.now();
   const run = {

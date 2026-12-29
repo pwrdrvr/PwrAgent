@@ -46,13 +46,14 @@ export function factoryFeed(index: NavigationQueryIndex, cards: readonly ThreadT
     if (!thread) continue;
     const hold = factoryLocalHold(run, now);
     const log = run.log ?? [];
-    const state = hold ? "held" : run.running ? "running" : run.failed ? "failed" : "recent";
+    const wait = run.running?.quotaHold ? "Waiting for quota" : run.running?.uxHold ? "Waiting for UX review" : undefined;
+    const state = hold || wait ? "held" : run.running ? "running" : run.failed ? "failed" : "recent";
     // A hold note or exception may include command output. Only expose
     // the state category and the configured step label.
     const pause = !hold?.stepId ? "Autopilot paused"
       : /budget|daily limit|spending limit/iu.test(hold.reason ?? "") ? "Waiting for budget" : "Step paused";
     const reason = hold ? [hold.stepLabel, pause].filter(Boolean).join(" · ")
-      : state === "failed" ? "Step failed. Check the workflow on this computer for details." : undefined;
+      : wait ?? (state === "failed" ? "Step failed. Check the workflow on this computer for details." : undefined);
     rows.push({
       kind: "workflow", title: boundedText(thread.title || "Factory workflow", 200),
       ...place(threadProject(thread, index)), updatedAt: run.updatedAt,
