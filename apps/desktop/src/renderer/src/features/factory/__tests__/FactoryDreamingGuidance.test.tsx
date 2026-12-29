@@ -23,7 +23,8 @@ it("opens a previously tracked repair without offering a second launch after a r
   />);
   expect(screen.getByText("Aster · Partial sample")).toBeVisible();
   expect(screen.getByText("Unassigned → Aster")).toBeVisible();
-  expect(screen.getAllByText("Scope unavailable")).toHaveLength(2);
+  expect(screen.getByText("Scope unavailable")).toBeVisible();
+  expect(screen.getByText("Local profile")).toBeVisible();
   expect(screen.queryByText(/private-key/)).toBeNull();
   expect(screen.queryByRole("button", { name: /Start|Mark live/ })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Open fix thread" }));

@@ -366,7 +366,8 @@ export function DreamingResults(props: Props) {
         const key = row.projectKey ?? row.targetProjectKey;
         const project = key && projects.get(key);
         const name = project && !project.remoteOnly ? project.label : key && props.untracked?.get(key);
-        const scope = name ? (row.targetProjectKey ? "Unassigned → " : "") + name : "Scope unavailable";
+        const scope = name ? (row.targetProjectKey ? "Unassigned → " : "") + name
+          : key ? "Scope unavailable" : "Local profile";
         const failure = isFailureShare(row.metric);
         const amount = (n: number) => failure ? failurePercent(n) : row.metric === "usd" ? dollars(n) : n.toLocaleString() + " tokens";
         const days = evaluationDaysLeft(row, Date.now());
