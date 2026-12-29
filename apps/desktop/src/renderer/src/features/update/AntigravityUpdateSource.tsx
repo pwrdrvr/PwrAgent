@@ -105,6 +105,7 @@ export function AntigravityUpdateSource(props: {
     view: {
       currentVersion: view.kind === "installed" ? view.version : undefined,
       latestVersion: antigravityUpdateNoticeVersion(view),
+      inUse: view.kind === "installed" && view.inUse,
     },
     install,
     onOpenSettings,

@@ -187,6 +187,9 @@ const FOCUS_WITHOUT_UPDATES = [
   ".thread-row__open[aria-current='true']",
   ".thread-row__open",
   ".composer [contenteditable='true']",
+  // Where the shell rests focus. Thread search has no composer, and a hidden
+  // sidebar no thread rows.
+  ".app-main",
 ];
 
 /** Somewhere useful, so a keyboard user is not left on `<body>`. */

@@ -320,6 +320,22 @@ describe("UpdatesButton", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  // Thread search with the sidebar hidden: no thread row or composer to go to.
+  it("rests focus on the main region when the last dismissal leaves nothing else", async () => {
+    const user = userEvent.setup();
+    render(
+      <>
+        <aside hidden><button className="thread-row__open" type="button" disabled>Hidden thread</button></aside>
+        <main className="app-main" tabIndex={-1}><UpdatesButton store={seeded(offerItem("codex").item)} /></main>
+      </>,
+    );
+    await user.click(screen.getByTestId("updates-button"));
+    act(() => dismissButton("Codex").focus());
+    await user.keyboard("{Enter}");
+    expect(screen.queryByTestId("updates-button")).toBeNull();
+    expect(screen.getByRole("main")).toHaveFocus();
+  });
+
   it("moves focus from Update all to the open list", async () => {
     const user = userEvent.setup();
     const store = createUpdatesStore();

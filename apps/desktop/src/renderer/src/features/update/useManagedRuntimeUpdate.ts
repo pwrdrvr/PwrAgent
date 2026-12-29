@@ -21,6 +21,8 @@ export type ManagedInstallView = {
   currentVersion?: string;
   /** A newer release than it, when new threads use this install. */
   latestVersion?: string;
+  /** New threads run this install, not another one the operator picked. */
+  inUse: boolean;
 };
 
 /**
@@ -43,7 +45,7 @@ export function useManagedRuntimeUpdate(params: {
   onReady: () => void;
 }): UpdateItem | undefined {
   const { itemKey, runtime, product, install, onOpenSettings, onReady } = params;
-  const { currentVersion, latestVersion } = params.view;
+  const { currentVersion, inUse, latestVersion } = params.view;
   const [installing, setInstalling] = useState(false);
   const [installError, setInstallError] = useState<string>();
   const [installedVersion, setInstalledVersion] = useState<string>();
@@ -107,7 +109,10 @@ export function useManagedRuntimeUpdate(params: {
         strip: managedRunningStrip({ product, progress, version: latestVersion, settledLine }),
       };
     }
-    if (installError !== undefined || (failure && currentVersion !== undefined)) {
+    // Hidden, not cleared, while the operator runs another install: it would
+    // stand in front of that install's own offer. It is still true if they
+    // switch back.
+    if (inUse && (installError !== undefined || (failure && currentVersion !== undefined))) {
       return {
         ...base,
         state: "failed",
@@ -157,7 +162,7 @@ export function useManagedRuntimeUpdate(params: {
     };
   }, [
     currentVersion, dismissedVersion, failure, installError, installedVersion, installing,
-    itemKey, latestVersion, onOpenSettings, product, progress, retireFailure, retireSuccess,
+    inUse, itemKey, latestVersion, onOpenSettings, product, progress, retireFailure, retireSuccess,
     runtime, update,
   ]);
 }

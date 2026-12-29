@@ -154,6 +154,7 @@ export function GrokUpdateSource(props: {
     view: {
       currentVersion: managedView.kind === "installed" ? managedView.version : undefined,
       latestVersion: grokUpdateNoticeVersion(managedView),
+      inUse: managedView.kind === "installed" && managedView.inUse,
     },
     install: installManaged,
     onOpenSettings,

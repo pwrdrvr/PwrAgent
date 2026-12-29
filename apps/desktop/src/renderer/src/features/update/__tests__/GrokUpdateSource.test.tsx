@@ -146,6 +146,35 @@ describe("Grok update source", () => {
     await waitFor(() => expect(updates.current()).toMatchObject({ state: "offer", title: "xAI Grok 1.0.97" }));
   });
 
+  // The managed failure used to stay in front of the other install's offer.
+  it("gives the row to an external install once the operator picks it", async () => {
+    const command = "/home/op/.pwragent/agents/grok/versions/0.3.9/grok";
+    const managed = {
+      ...xaiEntry("1.0.96"), version: "0.3.9", activeCommand: command, pwrAgentManagedRuntime: true, update: undefined,
+    } as AcpAgentSettingsEntry;
+    const { api, setEntry } = sourceApi(async () => ({ ok: true }));
+    setEntry(managed);
+    const runtime = { status: "installed" as const, runtime: { command, version: "0.3.9" } };
+    api.grokSetup = async (request) => {
+      switch (request.action) {
+        case "install": return { ok: false, message: "The download stopped." };
+        case "check-update": return { ok: true, runtime, release: { latestVersion: "0.3.12", checkedAt: 1 } };
+        case "read-external-update": return { ok: true, externalUpdate: { canRunUpdate: true } };
+        default: return { ok: true, runtime };
+      }
+    };
+    const updates = mount(api);
+    await waitFor(() => expect(updates.current()?.state).toBe("offer"));
+    await updates.act();
+    await waitFor(() => expect(updates.current()).toMatchObject({ state: "failed", product: "Grok Build" }));
+    setEntry(xaiEntry("1.0.96"));
+    await act(async () => window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT)));
+    await waitFor(() => expect(updates.current()).toMatchObject({ state: "offer", title: "xAI Grok 1.0.96" }));
+    setEntry(managed);
+    await act(async () => window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT)));
+    await waitFor(() => expect(updates.current()).toMatchObject({ state: "failed", product: "Grok Build" }));
+  });
+
   it("takes its row out of the tray when it unmounts", async () => {
     const { api } = sourceApi(async () => ({ ok: true }));
     const updates = mount(api);

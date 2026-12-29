@@ -24,7 +24,7 @@ function sourceApi(params: { activeCommand?: string; enabled?: boolean; setup: S
     antigravitySetup,
     listAcpAgents: vi.fn(async () => ({ entries: [entry] })),
   } as unknown as DesktopApi;
-  return { api, antigravitySetup };
+  return { api, antigravitySetup, entry };
 }
 
 function installed(version: string): AntigravitySetupResult {
@@ -144,6 +144,35 @@ describe("Antigravity update source", () => {
     // The failure answers the offer it was for.
     await updates.dismiss();
     expect(updates.current()).toBeUndefined();
+  });
+
+  // The rule for a failure: it is on screen exactly while new threads run the
+  // install it is about, whatever the operator switches to and back.
+  it("shows a failed install only while new threads use it", async () => {
+    const { api, entry } = sourceApi({
+      activeCommand: `${ROOT}/active`,
+      setup: async (request) => request.action === "install"
+        ? { ok: false, message: "The download stopped." }
+        : request.action === "check-update"
+          ? { ...installed("1.5.15"), release: { latestVersion: "1.5.16", checkedAt: 1 } }
+          : installed("1.5.15"),
+    });
+    const updates = recordingStore("antigravity");
+    render(<AntigravityUpdateSource desktopApi={api} store={updates.store} onOpenSettings={vi.fn()} />);
+    await waitFor(() => expect(updates.current()?.state).toBe("offer"));
+    await updates.act();
+    await waitFor(() => expect(updates.current()?.state).toBe("failed"));
+    for (const [activeCommand, enabled, state] of [
+      ["/opt/contrived/agy", true, undefined],
+      [`${ROOT}/active`, true, "failed"],
+      [`${ROOT}/active`, false, undefined],
+      ["/opt/contrived/agy", true, undefined],
+      [managedCommand("1.5.15"), true, "failed"],
+    ] as const) {
+      Object.assign(entry, { activeCommand, enabled });
+      await act(async () => window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT)));
+      await waitFor(() => expect(updates.current()?.state, `${activeCommand} ${enabled}`).toBe(state));
+    }
   });
 
   it("lets a check begun before an install never restore the old runtime", async () => {
