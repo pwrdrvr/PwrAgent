@@ -1,9 +1,11 @@
-import { execFile } from "node:child_process";
+import { ChildProcess, execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { appendFile, chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
+import { PassThrough, type Readable } from "node:stream";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import fc from "fast-check";
@@ -14,7 +16,7 @@ import { query } from "@anthropic-ai/claude-agent-sdk";
 import { ANTIGRAVITY_ACP_STRATEGY } from "../acp/acp-local-strategies";
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import { AcpRolloutStore } from "../acp/acp-rollout-store";
-import { AcpStdioJsonRpcTransport } from "../acp/acp-stdio-transport";
+import { AcpStdioJsonRpcTransport, type AcpStdioSpawn } from "../acp/acp-stdio-transport";
 import { MANAGED_ANTIGRAVITY_ENV } from "../acp/antigravity-runtime-retention";
 import { MANAGED_OPENCODE_ENV } from "../acp/opencode-managed-runtime";
 import { buildOpenCodeProviderConfig } from "../acp/opencode-provider-config";
@@ -144,6 +146,32 @@ type Scenario = BenchmarkCase | typeof portableCodex;
 
 function openCodeFixture(scenario: Scenario) {
   return scenario === kimi || scenario === deepSeek || scenario === openCode ? openCodeFixtures[scenario] : undefined;
+}
+
+// OpenCode 1.19.6 replaces session/new errors with a generic ACP service
+// failure. Its structured log has the cause. The adjacent raw request dump
+// includes the MCP gateway Authorization header and must stay out of CI.
+function openCodeStartDiagnostics(spawnChild: AcpStdioSpawn = spawn) {
+  let errors = "";
+  function listen(stderr: Readable) {
+    const lines = createInterface({ input: stderr });
+    // The transport owns pipe failures. Do not let readline rethrow them.
+    lines.on("error", () => lines.close());
+    lines.on("line", (line) => {
+      if (/^timestamp=\S+ level=ERROR /.test(line)) errors = (errors + line + "\n").slice(-12_000);
+    });
+  }
+  const spawnWithLogs: AcpStdioSpawn = (command, args, options) => {
+    const child = spawnChild(command, args, options);
+    if (child.stderr) listen(child.stderr);
+    return child;
+  };
+  return {
+    listen,
+    spawn: spawnWithLogs,
+    failed: false,
+    report: () => errors.trim() || "No OpenCode error records received.",
+  };
 }
 
 function harness(scenario: Scenario) {
@@ -1325,6 +1353,7 @@ async function captureModelRequests(
 ): Promise<Capture[]> {
   const provider = harness(scenario);
   const fixture = openCodeFixture(scenario);
+  const diagnostics = fixture ? openCodeStartDiagnostics() : undefined;
   const home = await mkdtemp(path.join(os.tmpdir(), "pwragent-model-request-"));
   const cwd = projectInstructionsCwd ?? comparison?.cwd ?? home;
   const codexPolicy = comparison && provider === "codex"
@@ -1480,7 +1509,8 @@ async function captureModelRequests(
         verificationStatus: "not-applicable", allowlistRuleId: `local-${registryId}-cli`, installedAt: 1, updatedAt: 1,
         launchDescriptor: {
           backendId: provider, registryId, distributionKind: "local", command: extraAcpExecutable,
-          args: provider === geminiCli ? ["--acp", "--model", "gemini-2.5-pro"] : ["acp"],
+          args: provider === geminiCli ? ["--acp", "--model", "gemini-2.5-pro"]
+            : provider === openCode ? ["acp", "--print-logs", "--log-level", "ERROR"] : ["acp"],
           cwd: workspaceIsolation?.ownerCwd ?? cwd, env: {},
         },
       });
@@ -1540,6 +1570,7 @@ async function captureModelRequests(
         if (!agent.launchDescriptor) throw new Error("Missing benchmark ACP launch descriptor.");
         const transport = new AcpStdioJsonRpcTransport({
           launchDescriptor: agent.launchDescriptor, baseEnv: env,
+          ...(diagnostics ? { spawn: diagnostics.spawn } : {}),
           ...(scopedAntigravity && workspaceIsolation
             ? { readAntigravityVersion: pinnedAntigravityProbe(workspaceIsolation.signal) } : {}),
         });
@@ -1604,6 +1635,9 @@ async function captureModelRequests(
           }
         : provider === "claude" ? { model: "sonnet" } : {}),
       ...(comparison || persona === null ? {} : { agent: { name: "Checkout test fixture", instructions: persona } }),
+    }).catch((error: unknown) => {
+      if (diagnostics) diagnostics.failed = true;
+      throw error;
     });
     if (workspaceIsolation) {
       const terminal = new Map<string, string[]>();
@@ -1914,6 +1948,8 @@ async function captureModelRequests(
     try {
       await timings.time(`${scenario} close`, async () => { await registry?.close(); });
     } finally {
+      // Drain stderr through close. Concurrent starts share one ACP child.
+      if (diagnostics?.failed) console.error(`${scenario} session start — OpenCode stderr\n${diagnostics.report()}`);
       restoreSettings?.();
       codexTurns?.mockRestore();
       codexStarts?.mockRestore();
@@ -2087,6 +2123,28 @@ const pinnedAdditionalAcp = [
 ] as const;
 
 describe("acp:opencode MCP gateway and Chat Completions accounting", () => {
+  it("returns a child without stderr so the transport can handle the spawn error", () => {
+    // EMFILE can leave the child without pipes before its asynchronous error.
+    const child = new ChildProcess();
+    const diagnostics = openCodeStartDiagnostics(() => child);
+    expect(diagnostics.spawn("opencode", ["acp"], {})).toBe(child);
+  });
+
+  it("reports the OpenCode cause across pipe reads without the rejected request's headers", () => {
+    const record = "timestamp=2026-12-29T16:00:02Z level=ERROR run=fixture message=failed "
+      + 'error="SQLiteError: fixture storage unavailable"';
+    const dump = 'Error handling request {\n  headers: [{ name: "Authorization", value: "Bearer private" }]\n}\n';
+    const output = `${record}\n${dump}`;
+    for (let cut = 0; cut <= output.length; cut++) {
+      const stderr = new PassThrough();
+      const diagnostics = openCodeStartDiagnostics();
+      diagnostics.listen(stderr);
+      stderr.write(output.slice(0, cut));
+      stderr.end(output.slice(cut));
+      expect(diagnostics.report()).toBe(record);
+    }
+  });
+
   it("routes acp:opencode through the managed MCP connection gateway", () => {
     expect(usesManagedAcpConnectionGateway(openCode)).toBe(true);
   });
