@@ -360,6 +360,23 @@ describe("CodexUpdateSource: a newer release of the operator's own Codex", () =>
     expect(button("Update Codex to 0.174.0")).toBeInTheDocument();
   });
 
+  // Caught by a scheduled model: the launched Codex changed as Update was
+  // clicked, and that change's read answered last, without the run.
+  it("keeps a started run over a read that began before it", async () => {
+    const { api } = userUpdateApi();
+    const updates = mount({ desktopApi: api });
+    await screen.findByRole("button", { name: UPDATE });
+    const older = Promise.withResolvers<CodexUserUpdateState>();
+    const started = Promise.withResolvers<CodexUserUpdateState>();
+    api.readCodexUserUpdate.mockImplementationOnce(() => older.promise);
+    api.startCodexUserUpdate.mockImplementationOnce(() => started.promise);
+    fireEvent.click(button(UPDATE));
+    updates.rerender({ desktopApi: api, snapshot: snapshot(advisory()) });
+    await act(async () => started.resolve(runState("updating")));
+    await act(async () => older.resolve(OFFER));
+    expect(updates.current()?.state).toBe("running");
+  });
+
   // These used to be a sidebar pill and a toast about the same Codex, each with
   // a button of its own.
   it("is one row, with its own installer, when this Codex is also too old", async () => {

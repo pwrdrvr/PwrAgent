@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ManagedRuntimeId } from "../../../../shared/managed-runtime-progress";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
@@ -59,11 +59,17 @@ export function useManagedRuntimeUpdate(params: {
     onReady();
   }, [readyAt, onReady]);
 
+  // Set before the first await, so a second click before the row re-renders
+  // does not start a second install.
+  const inFlight = useRef(false);
   const update = useCallback(async () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
     setInstalling(true);
     setInstallError(undefined);
     setInstalledVersion(undefined);
     const result = await install();
+    inFlight.current = false;
     setInstalling(false);
     if (!result.ok) {
       setInstallError(result.message);

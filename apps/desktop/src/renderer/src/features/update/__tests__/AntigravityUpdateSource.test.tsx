@@ -101,6 +101,28 @@ describe("Antigravity update source", () => {
     expect(updates.published.slice(clickedAt).map((item) => item?.state)).not.toContain("offer");
   });
 
+  // Caught by a scheduled model: two clicks before the row re-rendered asked
+  // main for two installs of the same release.
+  it("starts one install for a double click", async () => {
+    const { api, antigravitySetup } = sourceApi({
+      activeCommand: `${ROOT}/active`,
+      setup: async (request) => request.action === "install"
+        ? await new Promise<never>(() => undefined)
+        : request.action === "check-update"
+          ? { ...installed("1.5.15"), release: { latestVersion: "1.5.16", checkedAt: 1 } }
+          : installed("1.5.15"),
+    });
+    const updates = recordingStore("antigravity");
+    render(<AntigravityUpdateSource desktopApi={api} store={updates.store} onOpenSettings={vi.fn()} />);
+    await waitFor(() => expect(updates.current()?.state).toBe("offer"));
+    const offer = updates.current()!;
+    await act(async () => {
+      offer.action!.run();
+      offer.action!.run();
+    });
+    expect(antigravitySetup.mock.calls.filter(([request]) => request.action === "install")).toHaveLength(1);
+  });
+
   it("offers the same release again only as a retry once an install fails", async () => {
     const { api } = sourceApi({
       activeCommand: `${ROOT}/active`,

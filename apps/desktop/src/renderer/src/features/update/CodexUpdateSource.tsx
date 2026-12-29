@@ -244,11 +244,11 @@ function useCodexUserUpdate(
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string>();
   const inFlight = useRef(false);
-  // Counts pushed states, so a read that resolves after one does not replace
-  // the newer state with its older answer.
-  const pushed = useRef(0);
+  // Counts pushed states and start replies, so a read that resolves after one
+  // does not replace the newer state with its older answer.
+  const newer = useRef(0);
   useEffect(() => desktopApi?.onCodexUserUpdate?.((next) => {
-    pushed.current += 1;
+    newer.current += 1;
     setState(next);
     // A start error describes the state it was pressed in; a newer one
     // replaces it.
@@ -256,10 +256,10 @@ function useCodexUserUpdate(
   }), [desktopApi]);
   useEffect(() => {
     let current = true;
-    const pushedBefore = pushed.current;
+    const newerBefore = newer.current;
     void desktopApi?.readCodexUserUpdate?.()
       .then((next) => {
-        if (current && pushed.current === pushedBefore) setState(next);
+        if (current && newer.current === newerBefore) setState(next);
       })
       .catch(() => undefined)
       .finally(() => {
@@ -275,7 +275,9 @@ function useCodexUserUpdate(
     setStarting(true);
     setError(undefined);
     try {
-      setState(await desktopApi.startCodexUserUpdate(state?.offerId));
+      const started = await desktopApi.startCodexUserUpdate(state?.offerId);
+      newer.current += 1;
+      setState(started);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
     } finally {
