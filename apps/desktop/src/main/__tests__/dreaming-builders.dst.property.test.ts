@@ -94,6 +94,32 @@ it("visits each owner thread once and rejects cross-project recurrence regardles
   }), { numRuns: dstRunCount(12) });
 });
 
+it("requires recurring evidence in the chosen metric, not multiple incidents in a single run", () => {
+  const scope = { targetProjectKey: projectKey };
+  const unknown = { source: "automation", slug: "poll", at: 1, success: 0, micros: null, tokens: 0 };
+  const control = { ...unknown, at: 2, success: 1, micros: 0 };
+  const ranked = (rows: DreamingObservation[]) => rankDreaming(rows, scope, () => undefined).proposals;
+  expect(ranked([{ ...control, micros: 1_000_000 }, unknown])).toEqual([]);
+  expect(ranked([{ ...unknown, retries: 3, errors: 7 }, control])).toEqual([]);
+  const repeated = ranked([unknown, { ...control, retries: 1 }, { ...control, at: 3 }]);
+  expect(builderCards(repeated, scope)[0]?.evidence.baseline).toMatchObject({
+    metric: "failurePct", before: 200 / 3, beforeRuns: 3, beforeSuccessPct: 200 / 3,
+  });
+});
+
+it("keeps unknown outcomes out of both success rates", () => {
+  const scope = { targetProjectKey: projectKey };
+  const run = { source: "workflow", slug: "poll", at: 1, success: 0, micros: 500_000, tokens: 0 };
+  const unknown = { ...run, at: 2, success: null };
+  const { proposals } = rankDreaming([run, unknown], scope, () => undefined);
+  const { baseline } = builderCards(proposals, scope)[0]!.evidence;
+  expect(baseline).toMatchObject({ metric: "usd", before: 0.5, beforeRuns: 2, beforeSuccessPct: 0 });
+  const study = { ...baseline, metric: "failurePct" as const, source: run.source, slug: run.slug,
+    before: 100, beforeSuccessPct: 0, startedAt: 3, id: "study" };
+  const sample = [{ ...run, at: 4 }, { ...unknown, at: 5 }];
+  expect(evaluateStudies([study], sample, 6)).toMatchObject([{ status: "collecting", afterRuns: 1, after: 100 }]);
+});
+
 it("uses priced completions for both cost means and every outcome for success rates", () => {
   const scope = { targetProjectKey: projectKey };
   const priced = { source: "automation", slug: "poll", at: 1, success: 1, micros: 1_000_000, tokens: 0 };

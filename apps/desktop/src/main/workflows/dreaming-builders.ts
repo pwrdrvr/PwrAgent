@@ -104,12 +104,12 @@ export function builderCards(proposals: ReturnType<typeof rankDreaming>["proposa
       "Use synthetic fixtures only. Report the diff, tests and remaining risks for operator review. Do not publish, merge, change live settings or grants, or delegate.",
     ].join("\n");
     const metric = p.affectedRuns >= 2 ? "failurePct" : p.micros ? "usd" : "tokens";
-    const beforeRuns = metric === "failurePct" ? p.runs : p.measuredRuns;
+    const beforeRuns = metric === "failurePct" ? p.incidentSamples : p.measuredRuns;
     const total = metric === "failurePct" ? 100 * p.affectedRuns : metric === "usd" ? p.micros / 1e6 : p.tokens;
     const evidence = { source: p.source, slug: p.slug, projectKey: p.projectKey ?? null,
       citations: (p.sources ?? []).slice(0, 4).map(({ backend, threadId }) => ({ backend, threadId })),
       baseline: { metric, before: total / beforeRuns, beforeRuns,
-        ...(p.source !== "token_miser" ? { beforeSuccessPct: 100 * (p.runs - p.failures) / p.runs } : {}) } };
+        ...(p.knownOutcomes ? { beforeSuccessPct: 100 * (p.knownOutcomes - p.failures) / p.knownOutcomes } : {}) } };
     return [{ title, detail, key, project, evidence, action: { type: "start_thread", title, prompt,
       workMode: "worktree", executionMode: "default", placement: "top_level" } }];
   }).slice(0, 3);

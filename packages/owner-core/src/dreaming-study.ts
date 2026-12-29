@@ -11,6 +11,13 @@ export type Study = Pick<DreamingEvaluation, "id" | "slug" | "startedAt" | "metr
 type Totals = DreamingCandidate & { known: number; successes: number };
 const groupKey = (source: string, slug: string) => source + ":" + slug;
 
+// A retry or error is an observed incident even without a final result.
+// A missing result alone is not evidence of a clean run.
+export function affectedRun(row: Observation) {
+  if (row.success === 0 || row.errors || row.retries) return true;
+  return row.success === 1 ? false : undefined;
+}
+
 function aggregate(rows: Observation[]) {
   const totals = new Map<string, Totals>();
   for (const row of rows) {
@@ -82,13 +89,20 @@ export function evaluateStudies(studies: Study[], rows: Observation[], now: numb
     const until = study.startedAt + studyWindow;
     const sample = (byKey.get(key) ?? []).filter(r => r.at > study.startedAt && r.at <= Math.min(now, until));
     if (study.metric === "failurePct") {
-      const affected = sample.filter(r => r.success === 0 || r.errors || r.retries).length;
-      const after = sample.length ? 100 * affected / sample.length : undefined;
-      const afterSuccessPct = sample.length ? 100 * sample.filter(r => r.success === 1).length / sample.length : undefined;
-      const status = after === undefined || sample.length < 2 ? now < until ? "collecting" : "inconclusive"
+      let affected = 0, afterRuns = 0, successes = 0, known = 0;
+      for (const row of sample) {
+        const incident = affectedRun(row);
+        if (incident !== undefined) afterRuns++;
+        if (incident) affected++;
+        if (row.success !== null) known++;
+        if (row.success === 1) successes++;
+      }
+      const after = afterRuns ? 100 * affected / afterRuns : undefined;
+      const afterSuccessPct = known ? 100 * successes / known : undefined;
+      const status = after === undefined || afterRuns < 2 ? now < until ? "collecting" : "inconclusive"
         : afterSuccessPct !== undefined && study.beforeSuccessPct !== undefined && afterSuccessPct < study.beforeSuccessPct
           ? "regressed" : after < study.before ? "improved" : after > study.before ? "regressed" : "unchanged";
-      return { ...evaluation, afterRuns: sample.length, after, afterSuccessPct, status };
+      return { ...evaluation, afterRuns, after, afterSuccessPct, status };
     }
     const group = aggregate(sample).get(key);
     const after = group?.runs ? average(group, study.metric) : undefined;

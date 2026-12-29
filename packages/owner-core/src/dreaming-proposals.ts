@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { DreamingActor, DreamingProposal, DreamingScope } from "@pwragent/shared/automation-savings";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import type { Observation } from "./dreaming-study";
+import { affectedRun, type Observation } from "./dreaming-study";
 
 // Only the owner sees these short-lived references. The worker has already
 // collapsed tool calls to distinct turns, procedures to pairs, and jobs to runs.
@@ -13,8 +13,9 @@ export type DreamingObservation = Observation & {
   errors?: number;
 };
 
+type SampleCounts = { measuredRuns: number; incidentSamples: number; knownOutcomes: number };
 type Group = Pick<DreamingProposal, "source" | "slug" | "projectKey" | "runs" | "tokens" | "micros"
-  | "affectedRuns" | "failures" | "retries" | "errors" | "lastAt"> & { measuredRuns: number; threads: Map<string, DreamingActor> };
+  | "affectedRuns" | "failures" | "retries" | "errors" | "lastAt"> & SampleCounts & { threads: Map<string, DreamingActor> };
 
 function instructions(group: Group) {
   const { slug, source, retries, failures, errors } = group;
@@ -41,7 +42,7 @@ function instructions(group: Group) {
         "Inject a first-step failure and assert zero downstream calls. Report output token counts before and after."],
     };
   }
-  const failed = failures >= 2 || errors >= 2;
+  const failed = group.affectedRuns >= 2 && (failures > 0 || errors > 0);
   return {
     kind: "script" as const,
     title: (failed ? "Diagnose " : "Reduce repeated output from ") + slug,
@@ -100,7 +101,7 @@ export function rankDreaming(rows: DreamingObservation[], scope: DreamingScope,
     let group = groups.get(key);
     if (!group) {
       group = { source, slug, projectKey, runs: 0, measuredRuns: 0, tokens: 0, micros: 0, lastAt: 0, threads: new Map(),
-        affectedRuns: 0, errors: 0, failures: 0, retries: 0 };
+        affectedRuns: 0, incidentSamples: 0, knownOutcomes: 0, errors: 0, failures: 0, retries: 0 };
       groups.set(key, group);
     }
     if (ref && backend && isAppServerBackendKind(backend) && threadId) group.threads.set(ref, { backend, threadId });
@@ -110,14 +111,17 @@ export function rankDreaming(rows: DreamingObservation[], scope: DreamingScope,
       group.tokens += row.tokens;
       group.micros += row.micros;
     }
-    group.affectedRuns += Number(row.success === 0 || !!row.errors || !!row.retries);
+    const incident = affectedRun(row);
+    if (incident !== undefined) group.incidentSamples++;
+    if (incident) group.affectedRuns++;
+    if (row.success !== null) group.knownOutcomes++;
     group.failures += Number(row.success === 0);
-    group.retries += row.retries ?? 0;
-    group.errors += row.errors ?? 0;
+    if (row.retries) group.retries++;
+    if (row.errors) group.errors++;
     group.lastAt = Math.max(row.at, group.lastAt);
   }
-  const ranked = [...groups.values()].filter(g => g.runs >= 2
-    && (g.failures >= 2 || g.errors >= 2 || g.retries >= 2 || g.micros >= 500_000 || g.tokens >= 20_000));
+  const ranked = [...groups.values()].filter(g => g.affectedRuns >= 2
+    || (g.measuredRuns >= 2 && (g.micros >= 500_000 || g.tokens >= 20_000)));
   ranked.sort((a, b) => b.failures - a.failures || b.retries - a.retries || b.errors - a.errors
     || b.micros - a.micros || b.tokens - a.tokens || b.runs - a.runs
     || a.source.localeCompare(b.source) || a.slug.localeCompare(b.slug)
@@ -131,7 +135,7 @@ export function rankDreaming(rows: DreamingObservation[], scope: DreamingScope,
   const prior = feedback?.(keyed.map(row => row.key));
   // Settled cards must not permanently hide lower-ranked new work.
   if (prior?.size) keyed.sort((a, b) => Number(prior.has(a.key)) - Number(prior.has(b.key)));
-  const proposals = keyed.slice(0, 8).map(({ group, key }): DreamingProposal & { measuredRuns: number } => {
+  const proposals = keyed.slice(0, 8).map(({ group, key }): DreamingProposal & SampleCounts => {
     const { threads, ...counts } = group;
     const detail = (group.projectKey ? "Project" : "Unattributed profile") + " · " + group.source + " · "
       + group.runs + " sampled runs in 7 days · " + threads.size + " linked threads · " + group.failures
