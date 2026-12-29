@@ -4,10 +4,11 @@ import type { ReviewPage, ReviewResult } from "@pwragent/shared/contracts/pwf3-r
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { buildPullRequestReferenceUrl, parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
 import { repositoryFromPr } from "../pr-status/forge-read-service";
-import { validateForgePrToolArgs } from "../pr-status/forge-pr-tool-contract";
+import { validateForgePrToolArgs, type ForgePrToolArgs } from "../pr-status/forge-pr-tool-contract";
+import type { AttachedReviewOperation, AttachedReviewRead } from "../pr-status/forge-pr-tool-service";
 import { ForgeReadError, type ForgeRepository } from "../pr-status/forge-tool-contract";
 
-type Read = DesktopBackendRegistry["readAttachedReview"];
+type Thread = Pick<AttachedReviewRead, "backend" | "threadId">;
 type Fields = Record<string, unknown>;
 const sha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 const pageSize = 8;
@@ -31,7 +32,7 @@ function text(value: unknown) {
 function prefix(value: string, limit: number) {
   return value.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, "");
 }
-function providerReply(value: unknown, expected: ForgeRepository, thread: Parameters<Read>[0]) {
+function providerReply(value: unknown, expected: ForgeRepository, thread: Thread) {
   const result = object(value);
   const r = object(result.repository);
   if (result.threadId !== thread.threadId || result.backend !== thread.backend
@@ -44,8 +45,8 @@ function providerReply(value: unknown, expected: ForgeRepository, thread: Parame
 // repository. Check the overlay as well as the live provider on both sides of
 // the read. A stale registry entry alone cannot attest to a diff's revision.
 export async function readReviewPage(
-  registry: Pick<DesktopBackendRegistry, "inspectOwnedThread" | "readAttachedReview" | "readForgeForPeer">,
-  owner: string, thread: Parameters<Read>[0], request: ReviewPage,
+  registry: Pick<DesktopBackendRegistry, "inspectOwnedThread" | "readAttachedReview">,
+  owner: string, thread: Thread, request: ReviewPage,
   caller: { signal: AbortSignal; currentAccess?: () => unknown },
 ): Promise<ReviewResult> {
   const { section, target, cursor } = request;
@@ -68,44 +69,47 @@ export async function readReviewPage(
     signal.throwIfAborted();
     if (caller.currentAccess && !caller.currentAccess()) throw new CommandError(E.ERR_SCOPE_DENIED);
   };
-  const read = async (operation: Parameters<Read>[1], extra: Parameters<Read>[2] = {}) => {
-    check();
-    const args = { repository, number, ...extra };
-    validateForgePrToolArgs(operation, args);
-    const result = providerReply(await registry.readAttachedReview(thread, operation, args, signal), repository, thread);
-    check();
-    if (operation !== "get_pull_request" && result.number !== number) changed();
-    return result;
-  };
   const attached = async () => {
     check();
     const current = await registry.inspectOwnedThread(thread, true);
     check();
-    if (!current || current.archived || current.thread.id !== thread.threadId || current.thread.source !== thread.backend
-      || !current.thread.prs?.slice(0, 8).some(pr => pr.url === target.url && pr.provider === repository.host
-        && pr.org === repository.owner && pr.repo === repository.repo && pr.number === number)) changed();
-  };
-  // The overlay owns membership, but a fresh phone observation can be
-  // ahead of its status cache. Only the provider attests both revisions.
-  const revision = async () => {
-    const pr = object((await read("get_pull_request")).pullRequest);
-    const head = object(pr.head), base = object(pr.base);
-    if (pr.url !== target.url || pr.number !== number || head.sha !== target.head || head.ref !== target.sourceBranch
-      || base.ref !== target.targetBranch || typeof base.sha !== "string" || !sha.test(base.sha)
-      || target.base && target.base !== base.sha) changed();
-    return base.sha;
+    if (!current || current.archived || current.thread.id !== thread.threadId || current.thread.source !== thread.backend) changed();
+    const pr = current.thread.prs?.slice(0, 8).find(pr => pr.url === target.url && pr.provider === repository.host
+      && pr.org === repository.owner && pr.repo === repository.repo && pr.number === number);
+    if (!pr) changed();
+    return pr;
   };
   try {
-    await attached();
+    const attachment = await attached();
+    const read = async (operation: AttachedReviewOperation, extra: ForgePrToolArgs = {}) => {
+      check();
+      const args = { ...extra, repository, number };
+      validateForgePrToolArgs(operation, args);
+      const result = providerReply(await registry.readAttachedReview({ ...thread, attachment, operation, args }, signal), repository, thread);
+      check();
+      if (operation !== "get_pull_request" && result.number !== number) changed();
+      return result;
+    };
+    // The overlay owns membership, but a fresh phone observation can be
+    // ahead of its status cache. Only the provider attests both revisions.
+    const revision = async () => {
+      const pr = object((await read("get_pull_request")).pullRequest);
+      const head = object(pr.head), base = object(pr.base);
+      if (pr.url !== target.url || pr.number !== number || head.sha !== target.head || head.ref !== target.sourceBranch
+        || base.ref !== target.targetBranch || typeof base.sha !== "string" || !sha.test(base.sha)
+        || target.base && target.base !== base.sha) changed();
+      return base.sha;
+    };
     const base = await revision();
     const paging = { page, perPage: pageSize };
     let result: Fields;
     switch (section) {
       case "checks":
         check();
-        result = providerReply(await registry.readForgeForPeer({
-          ...thread, operation: "get_commit_checks", args: { repository, headSha: target.head, ...paging },
+        result = providerReply(await registry.readAttachedReview({
+          ...thread, attachment, operation: "get_commit_checks", args: { repository, headSha: target.head, ...paging },
         }, signal), repository, thread);
+        check();
         if (result.headSha !== target.head) changed();
         break;
       case "comments": result = await read("list_issue_comments", { ...paging, kind: "pr" }); break;
@@ -140,7 +144,7 @@ export async function readReviewPage(
     check();
     if (error instanceof CommandError) throw error;
     if (error instanceof ForgeReadError) {
-      if (error.code === "diff_changed") changed();
+      if (error.code === "diff_changed" || error.code === "review_changed") changed();
       if (error.code === "tools_disabled" || error.code === "permission_denied") throw new CommandError(E.ERR_SCOPE_DENIED);
       if (error.code === "rate_limited") throw new CommandError(E.ERR_RATE_LIMITED);
     }

@@ -10,6 +10,8 @@ import type { GhStackCatalog } from "@pwragent/shared/stacks/catalog";
 /** What each provider client needs about the calling thread. */
 export type ForgePrToolContext = {
   repository: ForgeRepository;
+  /** Exact, canonical URL of the owner's selected attachment, for review reads only. */
+  expectedReviewUrl?: string;
   /** The calling thread's checked-out branch, the default head and lookup branch. */
   branch?: string;
   /** The thread's linked directories. Attachments must live under one of them or the temp folder. */
@@ -55,6 +57,14 @@ export function positive(value: unknown, what: string): number {
   if (!Number.isSafeInteger(value) || Number(value) < 1) throw new ForgeReadError("invalid_response", `The forge returned an invalid ${what}.`);
   return Number(value);
 }
+// Compare the original value before display normalization can replace a
+// missing or redirected provider link with the requested repository URL.
+export function verifyReviewUrl(ctx: ForgePrToolContext, original: unknown) {
+  if (ctx.expectedReviewUrl !== undefined && original !== ctx.expectedReviewUrl) {
+    throw new ForgeReadError("review_changed", "The provider did not confirm the attached review URL.");
+  }
+}
+
 /** A provider link as a credential-free https URL on the repository's host, else a link built from the repository. */
 export function forgeWebUrl(r: ForgeRepository, value: unknown, fallback: string): string {
   try {

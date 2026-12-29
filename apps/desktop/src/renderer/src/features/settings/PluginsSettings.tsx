@@ -1416,9 +1416,10 @@ export function PluginsSettings(props: {
   };
 
   /** The card made a connection: show its row and start its sign-in there. */
-  const handleServerAdded = async (connection: McpConnectionStatus) => {
+  const handleServerAdded = async (connection: McpConnectionStatus, notice?: string) => {
     await loadConnections();
     revealConnection(connection.id);
+    if (notice) setConnectionNotice({ kind: "success", text: notice });
     if (connection.authMode === "oauth") await authorizeConnection(connection);
   };
 
@@ -2502,6 +2503,7 @@ export function PluginsSettings(props: {
         eyebrow="PwrAgent gateway"
         title="PwrAgent-managed connections"
         sectionId={PLUGINS_MCP_GATEWAY_SECTION_ID}
+        searchKeywords={["MCP Events"]}
         description="Servers PwrAgent signs in to and shares with the Codex and ACP threads you choose."
         chip={readinessChip}
         chipKind={readiness.ready === 0 && readiness.total > 0 ? "warn" : "default"}

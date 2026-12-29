@@ -47,8 +47,7 @@ async function fixture(routed: boolean, lab: boolean, version = 19) {
   Object.assign(node.registry, {
     inspectOwnedThread: async () => ({ thread: { id: gitThread.threadId, source: gitThread.backend,
       prs: state.attached ? [state.pr, ...state.others] : [] } }),
-    readAttachedReview: (_thread: unknown, op: string, args: Record<string, unknown>) => reply(op, args),
-    readForgeForPeer: ({ args }: { args: Record<string, unknown> }) => reply("get_commit_checks", args),
+    readAttachedReview: ({ operation, args }: { operation: string; args: Record<string, unknown> }) => reply(operation, args),
   });
   return { target, git, state, live, reply, phone, writes, source };
 }

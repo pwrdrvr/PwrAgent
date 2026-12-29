@@ -234,7 +234,7 @@ export function createFederationAgentToolsHandler(
   const cursors = new Map<string, InstanceListCursorEntry>();
   const publications = new Map<string, LaunchPublication>();
   const pendingLaunches = new Map<string, Promise<PwrAgentFederationResponse>>();
-  return async (request) => {
+  return async (request, pageOptions) => {
     try {
       const normalized = normalizePwrAgentFederationRequest(request);
       if (!normalized.ok) return normalized;
@@ -280,7 +280,7 @@ export function createFederationAgentToolsHandler(
         return result.ok ? ok(result.data) : failure("invalid_arguments", result.message);
       }
       if (request.operation === "list_instance_projects") {
-        return await listInstanceProjects(runtime(), request.args, collectHostInfo);
+        return await listInstanceProjects(runtime(), request.args, collectHostInfo, pageOptions?.skipBackendCatalog);
       }
       if (request.operation === "list_attention_threads") {
         return await listAttentionThreads(runtime(), request.args, collectHostInfo);
@@ -293,7 +293,7 @@ export function createFederationAgentToolsHandler(
         const checkAccess = async (executionMode: ThreadExecutionMode) => options.operatorApproved
           ? undefined
           : checkAgentAccessRequest(await options.resolveCallerExecutionMode?.(caller) ?? "default", { executionMode }, "caller",
-              "Report the refusal in the requesting thread. Ask the operator to start the thread on the named machine and project at the requested access, or authorize a lower mode for the task.");
+              "Propose a start_thread card with add_todo. Pass instanceId, the exact project key as project, and the requested action.executionMode so the operator can review and start it.");
         const explicitRefusal = args.executionMode && await checkAccess(args.executionMode);
         if (explicitRefusal) return failure(explicitRefusal.code, explicitRefusal.message);
         // The owner deduplicates by operation id. Share concurrent deliveries
@@ -563,6 +563,7 @@ async function listInstanceProjects(
   runtime: ThreadToolsOwner,
   args: ListInstanceProjectsToolArgs,
   collectHostInfo: () => Promise<FederationHostInfo>,
+  skipBackendCatalog = false,
 ): Promise<PwrAgentFederationResponse> {
   const resolved = await resolveInstance(runtime, args.instanceId, collectHostInfo);
   if (!resolved.ok) {
@@ -578,7 +579,7 @@ async function listInstanceProjects(
           protocol: 2, inventory: "owner", consumer: "agent-tool", query: { kind: "directory-index" },
           pageSize: args.limit ?? NAVIGATION_QUERY_MAX_PAGE_ROWS, cursor: args.cursor,
         }),
-    listInstanceBackends(backendFor(runtime, instance)),
+    skipBackendCatalog && args.cursor ? {} : listInstanceBackends(backendFor(runtime, instance)),
   ]);
   const result: ListInstanceProjectsResult = {
     instanceId: instance.instanceId,
@@ -794,6 +795,10 @@ async function createInstanceThread(
       `No project with key ${args.projectKey} on ${instance.label}. Use list_instance_projects for the current project list.`,
     );
   }
+  if (directory.kind === "unlinked" || directory.localAvailability === "unconfigured"
+    || (directory.kind === "directory" && !directory.path?.trim())) {
+    return failure("not_found", `${instance.label} has no configured checkout for ${directory.label}. Restore it or choose another project.`);
+  }
   const config = instance.target
     ? await runtime.remoteNavigationLaunchpadConfig(instance.target, { protocol: 2, directoryKey: args.projectKey })
     : await backend.getNavigationLaunchpadConfig?.({ protocol: 2, directoryKey: args.projectKey });
@@ -977,7 +982,12 @@ async function createInstanceThread(
       },
     );
   } catch (error) {
-    if (!isOutcomeUnknown(error)) throw error;
+    if (!isOutcomeUnknown(error)) {
+      if (error instanceof Error && "code" in error && error.code === E.ERR_RESOURCE_NOT_FOUND) {
+        return failure("not_found", `${instance.label} could not start ${directory.label}. ${error.message}`);
+      }
+      throw error;
+    }
     // Never report this as a failed start: a retry could create a second thread.
     log.warn("create_instance_thread outcome unknown", {
       instanceId: instance.instanceId, error: error instanceof Error ? error.message : String(error),

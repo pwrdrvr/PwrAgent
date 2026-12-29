@@ -3203,6 +3203,7 @@ export function wireAppServerOwnerServices(): void {
   getDesktopBackendRegistry().setForgePrToolHandler(
     async (operation, args, context) => await appServerService.runForgePrToolForAgent(operation, args, context),
     async (operation, args, context) => await appServerService.prepareForgePrToolForAgent(operation, args, context),
+    (request, signal) => appServerService.readAttachedReview(request, signal),
   );
   getDesktopBackendRegistry().setForgeToolPolicyResolver(
     () => getDesktopSettingsService().resolveForgeAgentToolPolicy(),

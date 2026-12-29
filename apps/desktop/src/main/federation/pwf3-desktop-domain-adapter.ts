@@ -330,6 +330,7 @@ export type DesktopDomainOptions = Policy & {
   // Supply SqliteCommandReceiptStore from the profile's storage adapter.
   store: CommandReceiptStore;
   registry?: Registry;
+  launchDirectoryExists?: (path: string) => Promise<boolean>;
   admissionState?: OwnerQueries["threadAdmission"];
   listProviders?: import("./federation-backend-bridge").FederationBackendOperations["listBackends"];
   admitSteer?: import("./federation-backend-bridge").FederationBackendOperations["steerTurn"];
@@ -1455,6 +1456,19 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
       if (!writes[commandBindings[request.tag][0]]) unsupported();
       if ((request.tag === "thread.create" || request.tag === "thread.fork" || request.tag === "handoff.import")
         && (!options.recordCreation || !context.threadAuthority)) unsupported();
+      if (request.tag === "launchpad.materialize" && options.launchDirectoryExists) {
+        const draft = request.typedInput.launchpad;
+        // The index can outlive a checkout. Only the owner can check its
+        // path. Scratch creates a workspace during launch and needs no copy.
+        if (draft?.directoryKind === "directory" && draft.directoryPath
+          && !await options.launchDirectoryExists(draft.directoryPath)) {
+          // Missing receipt throws ERR_RESOURCE_NOT_FOUND before admission.
+          // If already admitted, dispatch still compares the original hash
+          // and returns its receipt even when the folder has since moved.
+          const { owner, tag, target, requestId } = request;
+          this.receipts.lookup(context, { owner, tag, target, requestId });
+        }
+      }
       if (request.tag === "file.push" && (request.typedInput.ref.owner !== options.owner
         || request.typedInput.ref.purpose !== "filePush")) deny();
       if (request.tag === "turn.steer" && !options.writes?.turnSteer) {

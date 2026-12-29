@@ -26,7 +26,7 @@ import {
 import { rankThreadJumpMatches } from "@pwragent/shared/thread-jump-match";
 import { getHomeDir } from "../lib/tildify-path";
 
-type FixtureDirectory = Pick<NavigationDirectorySummary, "key" | "kind" | "label" | "path" | "checkoutPaths" | "latestUpdatedAt" | "pinnedRank" | "directoryThreadsCollapsed" | "settledCollapsed" | "snoozedCollapsed" | "gitStatus" | "launchpad" | "localAvailability" | "forgeAutomation" | "peerProject"> & {
+type FixtureDirectory = Pick<NavigationDirectorySummary, "key" | "kind" | "label" | "path" | "checkoutPaths" | "latestUpdatedAt" | "pinnedRank" | "directoryThreadsCollapsed" | "settledCollapsed" | "snoozedCollapsed" | "gitStatus" | "gitStatusFetchedAt" | "launchpad" | "localAvailability" | "forgeAutomation" | "peerProject"> & {
   threadKeys?: string[];
   repositoryKey?: string;
   repositoryKeys?: string[];
@@ -288,7 +288,8 @@ export function navigationQueryFixture(
         pinnedRank: directory.pinnedRank, directoryThreadsCollapsed: directory.directoryThreadsCollapsed, localAvailability: directory.localAvailability,
         ...(directory.forgeAutomation ? { forgeAutomation: directory.forgeAutomation } : {}),
         ...(directory.peerProject ? { peerProject: directory.peerProject } : {}),
-        gitStatus: directory.gitStatus, latestUpdatedAt: directory.latestUpdatedAt, counts: counts(members),
+        gitStatus: directory.gitStatus, gitStatusFetchedAt: directory.gitStatusFetchedAt,
+        latestUpdatedAt: directory.latestUpdatedAt, counts: counts(members),
         pinnedRootCount: roots.filter((thread) => thread.pinnedRank).length,
         unpinnedRootCount: roots.filter((thread) => !thread.pinnedRank).length,
         unpinnedThreadCount,

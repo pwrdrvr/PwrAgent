@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { NavigationLaunchpadConfigResponse } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "./desktop-api";
+import { directoryGitReadOrder } from "./navigation-directory-git";
 
-type ConfigurationState = { key: string; value?: NavigationLaunchpadConfigResponse; error?: string; ready: boolean };
+type ConfigurationState = { key: string; value?: NavigationLaunchpadConfigResponse; directoryGitOrder?: number; error?: string; ready: boolean };
 let nextLaunchpadConsumer = 0;
 
 /** Configuration has its own readiness and never waits for a collection page. */
@@ -25,6 +26,7 @@ export function useNavigationLaunchpadConfiguration(params: {
     if (!current.enabled) return;
     const requestKey = JSON.stringify([current.federationTarget ?? { scope: "local" }, current.directoryKey ?? null]);
     const sequence = ++sequenceRef.current;
+    const directoryGitOrder = directoryGitReadOrder();
     setState((previous) => ({ key: requestKey, ready: false, value: previous?.key === requestKey ? previous.value : undefined }));
     try {
       if (!current.desktopApi?.getNavigationLaunchpadConfig) throw new Error("Upgrade this instance to read launchpad configuration.");
@@ -35,7 +37,7 @@ export function useNavigationLaunchpadConfiguration(params: {
       if (value.protocol !== 2 || value.unchanged || !value.defaults || value.directoryKey !== current.directoryKey) {
         throw new Error("Launchpad configuration has no matching owner baseline.");
       }
-      setState({ key: requestKey, value, ready: true });
+      setState({ key: requestKey, value, directoryGitOrder, ready: true });
     } catch (error) {
       if (sequenceRef.current !== sequence) return;
       setState((previous) => ({ key: requestKey, ready: false, value: previous?.key === requestKey ? previous.value : undefined,

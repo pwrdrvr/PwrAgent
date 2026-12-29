@@ -24,6 +24,7 @@
     "2@17": {"profile":"THREADS_CORE","legs":["desktop"],"requires":["threadList","directories","subAgents","starMap"]},
     "2@18": {"profile":"THREADS_CORE","legs":["desktop"],"requires":["mountedPage"]},
     "2@19": {"profile":"THREADS_CORE","legs":["desktop"],"requires":["scheduledReturn"]},
+    "2@20": {"profile":"THREADS_CORE","legs":["desktop"],"requires":["windowSummary"]},
     "3@1": {"profile":"THREAD_TODOS","legs":["desktop","local","gateway","services"],"requires":["threadTodos"]},
     "4@1": {"profile":"THREAD_DEPENDENCIES","legs":["desktop"],"requires":["dependencies"]},
     "5@1": {"profile":"WORKSPACE_GIT","legs":["desktop","services"],"requires":["git"]},
@@ -85,6 +86,8 @@
     "5@2 selectedWorkspace events.subscribe/git 42B": {"operation":"events.subscribe/git","below":771,"grant":"19","request":"pAEAAmNnaXQDowGiAWZ0aHJlYWQCZWNvZGV4AvUDZW93bmVyBKIBAAIA","reply":"ogEAAqIBAQIC","stream":"pQEAAgEDAgSBowFlb3duZXICZ3VwZGF0ZWQDogFmdGhyZWFkAmVjb2RleAYB"},
     "5@2 selectedWorkspace domain.read/git.diff 50B": {"operation":"domain.read/git.diff","below":771,"grant":"19","request":"ogFoZ2l0LmRpZmYCowGiAWZ0aHJlYWQCZWNvZGV4AvUDUAAAAAAAAAAAAAAAAAAAAAA=","reply":"owFlcGF0Y2gC9ANQAAAAAAAAAAAAAAAAAAAAAA=="},
     "5@2 mergeProposal domain.read/git.preflight 78B": {"operation":"domain.read/git.preflight","below":771,"grant":"55","request":"ogFtZ2l0LnByZWZsaWdodAKjAaIBZnRocmVhZAJlY29kZXgCeCZodHRwczovL2dpdGh1Yi5jb20vZXhhbXBsZS9yZXBvL3B1bGwvNwX1","reply":"ogGhAWZzcXVhc2gCogGlAWFhAmFiA2dmZWF0dXJlBGRtYWluBfQCgWZzcXVhc2g="},
+    "2@20 windowSummary thread.window 24B": {"operation":"thread.window","below":0,"grant":"3","request":"ogGiAWZ0aHJlYWQCZWNvZGV4AmR3aWRl","reply":"pAFncmVwbGFjZQJ4K0FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEEogEBAgIFgaUBaGRlZmVycmVkAmZjYWxsLTEDZnR1cm4tMQdoYWN0aXZpdHkIAQ=="},
+    "2@20 windowSummary thread.window 26B": {"operation":"thread.window","below":771,"grant":"3","request":"owGiAWZ0aHJlYWQCZWNvZGV4AmR3aWRlCPU=","reply":"pAFncmVwbGFjZQJ4K0FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEEogEBAgIFgaYBaGRlZmVycmVkAmZjYWxsLTEDZnR1cm4tMQdoYWN0aXZpdHkIAQluUmFuIGNhcmdvIHRlc3Q="},
     "2@19 scheduledReturn collection.read/1": {"operation":"collection.read/1","below":0,"grant":"1","request":"ogEBAqMBZGxlbnMCZGZ1bGwDoQFheA==","previousReply":"pgEDAlggAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADogEBAgIEWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVQAAAAAAAAAAAAAAAAAAAAAAaBrgFhdANhdARldGl0bGUFAAYBBwAIAQoACwAMAA4AEFAAAAAAAAAAAAAAAAAAAAAAEWVjb2RleBKiAagBaGV4cGxpY2l0AqEB9AOAGDdhchg5ABg99BhDABhEZXJlYWR5AmFh","reply":"pgEDAlggAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADogEBAgIEWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVQAAAAAAAAAAAAAAAAAAAAAAaBrgFhdANhdARldGl0bGUFAAYBBwAIAQoACwAMAA4AEFAAAAAAAAAAAAAAAAAAAAAAEWVjb2RleBKiAakBaGV4cGxpY2l0AqEB9AOAGDdhchg5ABg99BhDABhEZXJlYWR5GEWjARoADqYAAvQD9QJhYQ=="}
   },
   "gates": {
@@ -1547,7 +1550,9 @@
     "command.receipt/thread.create 43B Mk/XBvL6iyHDIZw5SMH5610ubg3ZILiaseyrNFaEfvo=": "2@1+13@18 roles=1->2,4 features=256 grants=8 verified response=MA4OM4nemZ9GkcoJyxn4LWxEB4inqtmV4crHWqz6yP4= phone=18",
     "events.subscribe/command 62B 2GF5lifX8eVO6+Stqxx66y3+5d2frR6yGST8ENbTxaU=": "2@1+13@18 roles=1,2,4->2,4 features=256 grants=8 response=pwa8hK9c3S1T+vaQbxUJzrV/iZhOba0xbuIp7sB7eCM= stream=U96Vo26WKO2Qq+4AALI2s/METvXuRj0+3QDhuSz7bic=",
     "events.subscribe/git 42B zQYi86NWMeReRu2K1mY+GhfZ53Vleq5e1dJb40u0uRo=": "5@2 roles=1,2,4->2,4 features=256 grants=19 response=pwa8hK9c3S1T+vaQbxUJzrV/iZhOba0xbuIp7sB7eCM= stream=xrs+E2v0wmDviCOhmduVPt/FJTnvAwVfFClKoPCJklw= phone=17",
-    "domain.read/git.diff 50B wGK2ginHUCqe3fk4rqZ+WXuXbQcJOVbNUG59mv3+9j8=": "5@2 roles=1,2,4->2,4 features=256 grants=19 response=EJAL2yT3I5A95MnWxcV247ewgq8N70/FkHaUfmI78ks= phone=17"
+    "domain.read/git.diff 50B wGK2ginHUCqe3fk4rqZ+WXuXbQcJOVbNUG59mv3+9j8=": "5@2 roles=1,2,4->2,4 features=256 grants=19 response=EJAL2yT3I5A95MnWxcV247ewgq8N70/FkHaUfmI78ks= phone=17",
+    "thread.window 24B 4ee/uvl+cUjXydsfTjfPZ8VYd+iJvAYWaXHc5hLj2Uw=": "2@1 roles=1,2,4->2,4 features=4352 grants=3 response=1jN6VBh9fmz7vJ3br8bpM6oAtXRv0bHM/t9T2Bo8jC0= phone=5",
+    "thread.window 26B sIiGxL157UGdpCBd4A4YGq5y8kkjtW3xLg5+xsJeJ94=": "2@20 roles=1,2,4->2,4 features=4352 grants=3 response=Y6nokmH/j8lP+FZzHQXGQNT6xmur2i20DMmbuLtXRyc= phone=5"
   },
   "shapes": {
     "collection.read/1": "PWEQ0SoYwCKC/Nu4vqXLsTJekayfRzXH5Tuda1a83mY= 8faIEmpaEu7qNQvEfA1TgiTHqTZ65+3uQY2aTag+dLI=",
@@ -2028,7 +2033,7 @@
     "thread.describe": "LpRdPJpArjiiIh0Bnnn8vgQFodQ5g8Qiex64J6q5qmM= gwIiwlP2ahoY/HhuUtSgROiIxX9YJvmPrVNzzqcezVg=",
     "thread.history": "J8t7uWeuzRB4u5VYztzF6UcMFdj3lvlBVxKCZ5F7AGw= M+pjmOtysDUkT9/CD4Sf+AQJqLgAWDlN6O+EKZcokmA=",
     "thread.subscribe/thread": "AK2NgEiz3RVYuXqk7tHbm/51f2C4lNK9CBsGLSNZCKY=",
-    "thread.window": "w7hriUQgi/XvhDz0t1MjkQAaZqfcQ83ocdNmb+rT3CE="
+    "thread.window": "0qOZK5pcQvwzT1mohIM+Q4k5wOpEYHl5eddTdQMvou0="
   },
   "routes": {
     "collection.read/1": {"within":2,"cases":[{"equals":[[1,"exact"],[2,"summary"]],"has":4,"version":7}]},

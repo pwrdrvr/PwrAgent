@@ -34,7 +34,8 @@ import { composerCap, grow, pillLabel, receiptLine, SEND_ARC, SEND_ARROW, sendBl
 import { attachmentCount, DraftImages, drawImages, filePicker, icon, imageBytes, imageCount, insertText, pasted, photosButton,
   type ImageStore, type StoredAttachment, type Strip } from "./images";
 import { canAttach, confirmFiles, draftFiles } from "./draft-files";
-import { reviewAccess, showReviewActions } from "./review-actions";
+import { reviewAccess, showPendingMerges, showReviewActions } from "./review-actions";
+import { phoneScope } from "../../packages/shared/src/contracts/pwf3-phone";
 import { threadTools } from "./thread-tools";
 import type { Asset } from "../../packages/federation/src/pwf3-client/resources";
 import { connectKey, hostId } from "../../packages/federation/src/connect";
@@ -2908,6 +2909,21 @@ function openDashboard(returnTo?: ReviewReturn) {
     linked: (host, remote, ref) => linked(owners, { host, remote }, ref),
   };
 
+  const pendingMerges = button("Pending merges", () => {
+    if (signal.aborted || tab !== "Reviews") return;
+    const lifetime = pushView("Pending merges", () => popView(), "‹ Reviews");
+    for (const owner of owners) {
+      const { host } = owner;
+      if (forgotten.has(host)) continue;
+      detailContent.append(element("h2", displayName(host)));
+      void showPendingMerges(detailContent, host, (action, data = "") => keep(host, action, data), lifetime, remote => {
+        const { viewer } = owner;
+        if (!viewer || owner.state !== "Live" || signal.aborted || forgotten.has(host)) return;
+        const access = reviewAccess(viewer, { remote }, remote ? owner.window?.owners.get(remote) : undefined);
+        return access & Number(phoneScope.merge) ? viewer : undefined;
+      });
+    }
+  }, "notice");
   const lookOlder = button("", () => {
     autoFillWaves = 0;
     loadMore();
@@ -3168,6 +3184,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       if (ids.has(item.id)) duplicates.add(item.id);
       ids.add(item.id);
     }
+    if (tab === "Reviews") nodes.push(pendingMerges);
     const start = nodes.length;
     const append = (item: Work) => {
       const owner = byHost.get(item.host);

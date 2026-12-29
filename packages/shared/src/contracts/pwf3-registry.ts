@@ -1,7 +1,10 @@
 import { inboxLimits } from "../action-inbox";
 import { nil } from "./pwf3-history-entry";
 import { phoneExtras } from "./pwf3-phone";
-import { validWindowReply, windowCursor, windowReply, windowRequest, windowThread, type WindowReply, type WindowRequest } from "./pwf3-history-window";
+import {
+  summaryWindowReply, validWindowReply, windowCursor, windowReply, windowRequest, windowThread,
+  type WindowReply, type WindowRequest,
+} from "./pwf3-history-window";
 import * as ownerWork from "./pwf3-owner-work";
 import { forgeRead, forgeReply } from "./pwf3-forge-reads";
 import * as observations from "./pwf3-host-observations";
@@ -23,6 +26,7 @@ import {
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
   PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
   PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, PWF3_LINK_REFUSAL_VERSION, PWF3_GIT_WORKSPACE_VERSION, PWF3_GIT_REVIEW_VERSION,
+  PWF3_WINDOW_SUMMARY_VERSION,
   WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
@@ -2700,7 +2704,9 @@ function buildRegistry() {
   }));
   register("thread.window", ProfileId.THREADS_CORE, 3n, windowRequest, windowReply, {
     coreFeatureBits: Feature.CORE_HISTORY_WINDOW, phoneRoute: { cases: [{ version: Connect.threads }] },
-  });
+  }, request => request.summaries
+    ? { profileVersion: PWF3_WINDOW_SUMMARY_VERSION, responseSchema: summaryWindowReply }
+    : {});
   // First match selects both the delegated route floor and the owner's reply.
   // Activity also asks for pictures and working state, in that order of precedence.
   const phoneHistory = [

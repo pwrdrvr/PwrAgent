@@ -17,7 +17,7 @@ function placement(peerCount: number, step: (label: string) => Promise<void> = a
     },
     status: "connected", label: "Owner", capabilities: ["thread_navigation"],
   }));
-  const directory = { key: "dir:/repo", kind: "directory", label: "Repo", threadKeys: [], needsAttentionCount: 0 };
+  const directory = { key: "dir:/repo", kind: "directory", label: "Repo", path: "/repo", threadKeys: [], needsAttentionCount: 0 };
   const runtime = {
     health: async () => {
       await step("health");

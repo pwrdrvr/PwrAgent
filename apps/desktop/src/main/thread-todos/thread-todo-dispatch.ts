@@ -10,7 +10,7 @@ import type {
   ThreadTodoProject,
 } from "@pwragent/shared/contracts/thread-todos";
 import { CODEX_SPEED_LABELS, codexSpeedSettings, selectedCodexSpeed } from "@pwragent/shared/codex-speed";
-import { threadTodoActionProject, threadTodoStartActionForRun } from "@pwragent/shared/contracts/thread-todos";
+import { isThreadTodoScratch, threadTodoActionProject, threadTodoStartActionForRun } from "@pwragent/shared/contracts/thread-todos";
 import { THREAD_ENVIRONMENT_NONE } from "@pwragent/shared/contracts/agent";
 import { findModelOption } from "@pwragent/shared/model-context-variant";
 import {
@@ -18,9 +18,9 @@ import {
   resolveCodexEnvironmentSelector,
 } from "../app-server/codex-environment-config.js";
 import {
-  findExactThreadTodoDirectory,
+  findExactThreadTodoProject,
   findPeerThreadTodoProject,
-  threadTodoProjectIdentity,
+  readThreadTodoProjectIdentity,
   type ThreadTodoProjectCandidate,
 } from "./thread-todo-projects.js";
 import { ThreadTodoError } from "./thread-todo-service.js";
@@ -92,17 +92,8 @@ export async function resolveThreadTodoStartCwd(params: {
   const cwd = params.cwd;
   const projectPath = params.project?.path;
   if (!projectPath || (cwd && path.resolve(cwd) === path.resolve(projectPath))) return cwd;
-  const isDirectory = async (directory: string): Promise<boolean> => {
-    try {
-      return (await stat(directory)).isDirectory();
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR") return false;
-      throw error;
-    }
-  };
-  if (cwd && await isDirectory(cwd)) return cwd;
-  return await isDirectory(projectPath) ? projectPath : cwd;
+  if (cwd && await threadTodoDirectoryExists(cwd)) return cwd;
+  return await threadTodoDirectoryExists(projectPath) ? projectPath : cwd;
 }
 
 /**
@@ -137,6 +128,16 @@ export async function resolveThreadTodoStartEnvironment(params: {
     runtime: { environmentId: environment.id, environmentName: environment.name, executionTarget: "local" },
     rerunSetup: true,
   };
+}
+
+export async function threadTodoDirectoryExists(directory: string): Promise<boolean> {
+  try {
+    return (await stat(directory)).isDirectory();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw error;
+  }
 }
 
 type EnvironmentPlace = {
@@ -199,17 +200,20 @@ export async function listThreadTodoDispatchEnvironments(
   request: Pick<ListThreadTodoDispatchEnvironmentsRequest, "id" | "project" | "projectKey" | "repositoryOnly">,
   deps: {
     getTodo: (id: string) => ThreadTodo;
+    directoryExists?: (path: string) => Promise<boolean>;
     listProjects: (key?: string) => Promise<ThreadTodoProjectCandidate[]>;
   } & EnvironmentDefaults,
 ): Promise<ListThreadTodoDispatchEnvironmentsResponse> {
   const describe = (params: EnvironmentPlace) => describeEnvironments(params, deps);
   const missing: ListThreadTodoDispatchEnvironmentsResponse = { projectFound: false, environments: [], defaultSource: "none" };
-  const describeExact = async (key: string | undefined): Promise<ListThreadTodoDispatchEnvironmentsResponse> => {
-    const project = key ? findExactThreadTodoDirectory(await deps.listProjects(key), key) : undefined;
-    return project
-      ? await describe({ cwd: project.path, project })
-      : missing;
+  const describeDestination = async (project?: ThreadTodoProjectCandidate): Promise<ListThreadTodoDispatchEnvironmentsResponse> => {
+    if (!project) return missing;
+    if (project.kind === "workspace") return { ...missing, projectFound: true, projectLabel: project.label };
+    if (!project.path || !await (deps.directoryExists ?? threadTodoDirectoryExists)(project.path)) return missing;
+    return describe({ cwd: project.path, project: { key: project.key, label: project.label } });
   };
+  const describeExact = async (key: string | undefined) =>
+    describeDestination(key ? findExactThreadTodoProject(await deps.listProjects(key), key) : undefined);
   if (typeof request.id === "string") {
     const todo = deps.getTodo(request.id);
     if (!threadTodoStartActionForRun(todo.action, { startNewThread: true })) {
@@ -219,18 +223,14 @@ export async function listThreadTodoDispatchEnvironments(
     if (todo.action?.type === "start_thread" && todo.action.directorDestination) {
       return await describeExact(todo.action.directorDestination.isLocal ? project?.key : undefined);
     }
+    if (isThreadTodoScratch(todo.targetProject)) {
+      return { ...missing, projectFound: true, projectLabel: project?.label };
+    }
     if (request.repositoryOnly === true) {
       // Only the repository, which lets another machine find its copy under
       // another name. Environments are read there, not here.
-      let candidates: ThreadTodoProjectCandidate[] = [];
-      if (project) {
-        candidates = await deps.listProjects(project.key).catch(() => []);
-        if (!candidates.some((candidate) => candidate.key === project.key)) {
-          candidates = await deps.listProjects().catch(() => []);
-        }
-      }
       const identity = project
-        ? threadTodoProjectIdentity(project, candidates)
+        ? await readThreadTodoProjectIdentity(project, deps.listProjects)
         : undefined;
       return {
         projectFound: project !== undefined,
@@ -252,19 +252,5 @@ export async function listThreadTodoDispatchEnvironments(
     throw new ThreadTodoError("invalid_arguments", "Name the card or its project.");
   }
   const candidates = await deps.listProjects();
-  // A key is a path, and the same path can hold another repository here, so
-  // the key decides only when the request names no repository.
-  const named =
-    (typeof request.project.repositoryKey === "string" && request.project.repositoryKey.length > 0)
-    || (Array.isArray(request.project.repositoryKeys) && request.project.repositoryKeys.length > 0);
-  const counterpart = (named ? undefined : candidates.find((candidate) =>
-    candidate.kind === "directory"
-    && candidate.localAvailability !== "unconfigured"
-    && candidate.key === request.project!.key))
-    ?? findPeerThreadTodoProject(request.project, candidates);
-  if (!counterpart) return missing;
-  return await describe({
-    ...(counterpart.path ? { cwd: counterpart.path } : {}),
-    project: { key: counterpart.key, label: counterpart.label },
-  });
+  return describeDestination(findPeerThreadTodoProject(request.project, candidates));
 }

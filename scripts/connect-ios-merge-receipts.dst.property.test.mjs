@@ -13,7 +13,7 @@ const identity = (owner, url, requestId) => ({
 // A late dismissal can only retire its own request. Every newly opened
 // screen sees the same reservation, including while Keychain writes yield.
 it("serializes competing screens against one receipt per owner and canonical URL", async () => {
-  const operation = fc.tuple(fc.constantFrom("reserve", "clear", "read"), fc.constantFrom("a", "b"),
+  const operation = fc.tuple(fc.constantFrom("reserve", "clear", "read", "list"), fc.constantFrom("a", "b"),
     fc.constantFrom("pr", "mr"), fc.constantFrom("one", "two", "three"));
   await fc.assert(fc.asyncProperty(fc.scheduler(), fc.array(operation, { minLength: 3, maxLength: 24, size: "max" }),
     async (scheduler, steps) => {
@@ -27,7 +27,7 @@ it("serializes competing screens against one receipt per owner and canonical URL
       const model = new Map();
       const results = steps.map(([kind, owner, url, requestId]) => scheduler.schedule(Promise.resolve(), kind).then(async () => {
         const key = owner + url;
-        const store = mergeReceipts("paired", vault, owner, url);
+        const store = mergeReceipts("paired", vault);
         const lookup = identity(owner, url, requestId);
         const held = model.get(key);
         if (kind === "reserve") {
@@ -41,7 +41,10 @@ it("serializes competing screens against one receipt per owner and canonical URL
             expectedWrites++;
           }
           await store.clear(lookup);
-        } else expect(await store.pending()).toEqual(held);
+        } else if (kind === "list") {
+          const snapshot = [...model.values()];
+          expect(await store.list()).toEqual(snapshot);
+        } else expect(await store.pending(owner, url)).toEqual(held);
       }));
       let done = false;
       const all = Promise.allSettled(results).then(outcomes => { done = true; return outcomes; });
@@ -67,6 +70,10 @@ it("uses both current grants and both negotiated legs for routed review controls
 
 it("never treats another receipt as evidence of this merge", async () => {
   const request = identity("owner", "pr", "request");
+  const store = mergeReceipts("same-pairing", async (action, data) => {
+    if (action === "readMerges") return JSON.stringify([{ ...request, payloadHash: [...request.payloadHash] }]);
+    throw Error("A stale dismissal tried to modify the Keychain: " + data);
+  });
   let writes = 0;
   for (const mismatch of [
     { tag: "git.squashMerge" }, { owner: "other" }, { requestId: "other" }, { payloadHash: new Uint8Array(32) },
@@ -77,6 +84,7 @@ it("never treats another receipt as evidence of this merge", async () => {
     const git = gitOperations({ peer: "owner", command() { writes++; }, receipt: async () => ({ ...request, ...mismatch }) },
       code => Error(String(code)));
     await expect(git.lookup(request)).rejects.toThrow();
+    if (!mismatch.tag) await store.clear({ ...request, ...mismatch });
   }
   expect(writes).toBe(0);
 });

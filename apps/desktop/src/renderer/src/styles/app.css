@@ -9170,11 +9170,91 @@ button.stack-display__thread,
    positioned cluster used to sit — and the inset focus ring clear of
    the card's border at every notch. */
 .thread-row__actions {
+  position: relative;
   display: flex;
   flex: 0 0 auto;
   align-self: center;
   align-items: center;
   margin-block: calc((var(--sidebar-title-size) * 1.25 + 2px - 24px) / 2);
+}
+
+/* Soft fade behind the hover-only controls (reaction and/or unpinned pin) so
+   the title recedes cleanly underneath without re-laying out the row on hover.
+   Scoped strictly to rows that actually render at least one hover control so
+   rows without them never fade out title text over empty space. */
+.thread-row__actions--with-add-reaction::before,
+.thread-row__actions--with-pin-button::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 100%;
+  bottom: 0;
+  width: calc(30px + var(--thread-row-action-gap, 4px) + 14px);
+  background: linear-gradient(
+    to right,
+    transparent,
+    var(--thread-row-hover-surface, var(--bg-panel)) 14px
+  );
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.thread-row__actions--with-pin-button::before {
+  width: calc(24px + var(--thread-row-action-gap, 4px) + 14px);
+}
+
+.thread-row__actions--with-add-reaction.thread-row__actions--with-pin-button::before {
+  width: calc(30px + 24px + var(--thread-row-action-gap, 4px) * 2 + 14px);
+}
+
+.thread-row-shell:hover .thread-row__actions--with-add-reaction::before,
+.thread-row-shell:hover .thread-row__actions--with-pin-button::before {
+  --thread-row-hover-surface: var(--bg-panel-hover);
+  opacity: 1;
+}
+
+.thread-row.is-selected .thread-row__actions--with-add-reaction::before,
+.thread-row.is-selected .thread-row__actions--with-pin-button::before {
+  --thread-row-hover-surface: var(--bg-row-active);
+}
+
+.thread-row.is-composer-source .thread-row__actions--with-add-reaction::before,
+.thread-row.is-composer-source .thread-row__actions--with-pin-button::before,
+.thread-row.is-link-target .thread-row__actions--with-add-reaction::before,
+.thread-row.is-link-target .thread-row__actions--with-pin-button::before {
+  --thread-row-hover-surface: var(--accent-fill);
+}
+
+.thread-row__actions:has(.thread-row__pin-button:focus-visible, > .thread-row__chip--add-reaction:focus-visible, > .thread-row__chip--add-reaction.is-open)::before {
+  opacity: 1;
+}
+
+/* Positioning anchor for `.thread-row__pin-button` when Minimal-density title
+   reactions sit before the pin: keeps the unpinned hover pin in the exact
+   post-reactions slot that `.thread-row__pin` holds at rest, while the
+   reactions glide left via paint-only `transform` on hover. */
+.thread-row__pin-lane {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--thread-row-action-gap, 4px);
+  flex: 0 0 auto;
+}
+
+.thread-row__actions--with-pin-button > .thread-row__title-reactions {
+  transition: transform 120ms ease;
+}
+
+.thread-row-shell:hover .thread-row__actions--with-pin-button > .thread-row__title-reactions,
+.thread-row__actions--with-pin-button:has(.thread-row__pin-button:focus-visible, > .thread-row__chip--add-reaction:focus-visible, > .thread-row__chip--add-reaction.is-open) > .thread-row__title-reactions {
+  transform: translateX(calc(-1 * (24px + var(--thread-row-action-gap, 4px))));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .thread-row__actions--with-pin-button > .thread-row__title-reactions {
+    transition: none;
+  }
 }
 
 /* The timestamp and the kebab share one grid cell; hover fades one out
@@ -9239,22 +9319,28 @@ button.stack-display__thread,
 
 /* The hover-only add-reaction chip rides in the same cluster at its 24px
    height, so the controls read as one unit (and stay on the WCAG 2.5.8
-   target floor together). At rest it takes no width, so the title keeps
-   the space; revealed (see the reveal rule below the chip's own block),
-   it opens to a 30px pill, the 14px smiley plus the chip's usual 8px
-   inline padding, to the LEFT of the pin. */
+   target floor together). Positioned out of flow to the left of the
+   in-flow actions at its full 30×24 size so revealing it on hover changes
+   only opacity and never dirties layout during sidebar scrolling. */
 .thread-row__actions .thread-row__chip--add-reaction {
-  width: 0;
+  position: absolute;
+  top: 50%;
+  right: calc(100% + var(--thread-row-action-gap, 4px));
+  transform: translateY(-50%);
+  width: 30px;
   height: 24px;
   justify-content: center;
   margin-right: 0;
   padding: 0;
   transition:
-    width 120ms ease,
-    margin-right 120ms ease,
     background 120ms ease,
     border-color 120ms ease,
-    color 120ms ease;
+    color 120ms ease,
+    opacity 120ms ease;
+}
+
+.thread-row__actions--with-pin-button > .thread-row__chip--add-reaction {
+  right: calc(100% + var(--thread-row-action-gap, 4px) * 2 + 24px);
 }
 
 /* The timestamp fades exactly when the kebab that shares its lane is
@@ -9370,8 +9456,6 @@ button.stack-display__thread,
 .thread-row-shell:hover .thread-row__chip--add-reaction,
 .thread-row__chip--add-reaction:focus-visible,
 .thread-row__chip--add-reaction.is-open {
-  width: 30px;
-  margin-right: var(--thread-row-action-gap, 4px);
   opacity: 1;
   pointer-events: auto;
 }
@@ -10116,18 +10200,9 @@ button.stack-display__thread,
   background: var(--bg-row-active);
 }
 
-/* In the title line the chip is zero-width at rest, but the 1px border
-   above would still paint a 2px sliver, and axe's target-size rule
-   measures an invisible control: the sub-agents strip audit failed on a
-   2px add-reaction beside the (also invisible) kebab. Like the pin
-   button, the border exists only while the chip is revealed. */
+/* Keep the border constant at 1px now that the chip stays out of flow at
+   its full 30×24 WCAG 2.5.8 size, so hover toggles only opacity. */
 .thread-row__actions .thread-row__chip.thread-row__chip--add-reaction {
-  border-width: 0;
-}
-
-.thread-row-shell:hover .thread-row__actions .thread-row__chip.thread-row__chip--add-reaction,
-.thread-row__actions .thread-row__chip.thread-row__chip--add-reaction:focus-visible,
-.thread-row__actions .thread-row__chip.thread-row__chip--add-reaction.is-open {
   border-width: 1px;
 }
 
@@ -10167,40 +10242,23 @@ button.stack-display__thread,
 /* Pin affordance — hover-revealed on UNPINNED rows only, in the slot a
    pinned row's `.thread-row__pin` holds at rest, so pin and unpin sit in
    one place. Base chrome, reveal, and hover-accent rules are SHARED with
-   `.thread-row__overflow-button` (see that block). At rest it takes no
-   width, so the title keeps the space; revealed, it opens toward the
-   title like the add-reaction chip. */
+   `.thread-row__overflow-button` (see that block). Positioned out of flow
+   at its full 24×24 target size so hover only fades opacity and never
+   dirties layout during sidebar scrolling. */
 .thread-row__pin-button {
-  width: 0;
+  position: absolute;
+  top: 50%;
+  right: calc(100% + var(--thread-row-action-gap, 4px));
+  transform: translateY(-50%);
+  width: 24px;
   margin-right: 0;
-  border-width: 0;
+  border-width: 1px;
   overflow: hidden;
   transition:
-    width 120ms ease,
-    margin-right 120ms ease,
     background 120ms ease,
     border-color 120ms ease,
     color 120ms ease,
     opacity 120ms ease;
-}
-
-.thread-row-shell:hover .thread-row__pin-button,
-.thread-row__pin-button:focus-visible {
-  width: 24px;
-  margin-right: var(--thread-row-action-gap, 4px);
-  border-width: 1px;
-}
-
-/* Under reduced motion the hover controls open at full size instead of
-   growing from zero: the growth also pushes the title, so it is motion,
-   and a target caught mid-growth measures under the 24px WCAG 2.5.8 floor
-   (the a11y gate, which emulates reduced motion, measured a 22.5px pin
-   button 80ms into the hover). The paint fades stay. */
-@media (prefers-reduced-motion: reduce) {
-  .thread-row__actions .thread-row__chip--add-reaction,
-  .thread-row__pin-button {
-    transition-property: background, border-color, color, opacity;
-  }
 }
 
 .thread-row__chip--approval,
@@ -10430,8 +10488,11 @@ button.stack-display__thread,
   cursor: pointer;
 }
 
+/* Paint-only highlight instead of `filter: brightness(...)`, which creates
+   a containing block and invalidates layout on every chip crossed during
+   sidebar scrolling. */
 .path-copy-target:hover {
-  filter: brightness(1.06);
+  box-shadow: inset 0 0 0 999px color-mix(in srgb, var(--text-primary) 6%, transparent);
 }
 
 /* `.tooltip-target[data-tooltip]` draws no tooltip of its own. DataTooltipLayer
@@ -39327,7 +39388,63 @@ button.inbox-entry__thread:focus-visible {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 4px;
+  padding: 6px 16px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.transcript-list__gaps::before,
+.transcript-list__gaps::after {
+  content: "";
+  flex: 1 1 12px;
+  min-width: 12px;
+  border-top: 1px solid var(--border-subtle);
+  transition: border-color 140ms ease;
+}
+
+.transcript-list__gaps[data-bump-armed="true"]::before,
+.transcript-list__gaps[data-bump-armed="true"]::after {
+  border-top-color: var(--accent-border);
+}
+
+.transcript-list__gap-action {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-weight: var(--font-weight-medium);
+  cursor: pointer;
+  transition: color 140ms ease, background-color 140ms ease;
+}
+
+.transcript-list__gap-action:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: var(--bg-panel-hover);
+}
+
+.transcript-list__gap-action:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  color: var(--text-primary);
+}
+
+.transcript-list__gap-action:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.transcript-list__gap-action--armed {
+  color: var(--accent-bright);
+}
+
+.transcript-list__gap-separator {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+  user-select: none;
 }
 
 .transcript-list > .transcript-error {
@@ -39637,27 +39754,31 @@ button.inbox-entry__thread:focus-visible {
   align-items: flex-start;
 }
 
+/* Fixed 14px box clipped to 8px/12px/14px with paint-only `clip-path`, so
+   the active-turn tick moving during transcript scroll never invalidates
+   layout or shifts the anchor rect read by `useViewportTooltip`. */
 .turn-outline__tick {
   display: block;
   flex: none;
-  width: 8px;
+  width: 14px;
   height: 2px;
   border-radius: 1px;
   background: var(--border-strong);
-  transition: width 120ms ease;
+  clip-path: inset(0 6px 0 0 round 1px);
+  transition: clip-path 120ms ease;
 }
 
 .turn-outline__tick[data-current] {
-  width: 14px;
   background: var(--text-primary);
+  clip-path: inset(0 0 0 0 round 1px);
 }
 
 /* The mark the pointer previews, before it is the turn in view. It reads
-   4px longer through its shadow: its box anchors the preview card, and an
-   anchor that moves closes the card (useViewportTooltip). */
+   4px longer through `clip-path` without changing its layout box or its
+   `getBoundingClientRect()` anchor. */
 .turn-outline__tick[data-hovered]:not([data-current]) {
   background: var(--text-secondary);
-  box-shadow: 4px 0 0 var(--text-secondary);
+  clip-path: inset(0 2px 0 0 round 1px);
 }
 
 .turn-outline__tick[data-status="failed"] {

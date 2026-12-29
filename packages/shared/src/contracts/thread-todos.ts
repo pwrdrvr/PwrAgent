@@ -333,7 +333,7 @@ export type ThreadTodoAction =
        * holds its level. An agent's change of `executionMode` clears it.
        */
       nativeAccessMode?: ThreadTodoNativeAccessMode;
-      /** Recorded by the owner for Director access proposals. */
+      /** Owner-verified machine for exact start proposals. Keep the original wire name for older viewers. */
       directorDestination?: DirectorTodoDestination;
       workMode?: ThreadTodoWorkMode;
       /**
@@ -380,7 +380,7 @@ export function parseThreadTodoMessageTarget(value: unknown): ThreadTodoMessageT
 
 /**
  * A project as the Directories lens files it: `key` is the directory key
- * (`directory:<repo root>`), which worktrees of one repo share. `label` and
+ * (`directory:<repo root>`), shared by worktrees, or `workspace:<root>` for Scratch. `label` and
  * `path` are captured when the card is raised, so a card still reads right
  * after the project is renamed or removed.
  */
@@ -398,6 +398,11 @@ export type ThreadTodoProject = {
   repositoryKeys?: readonly string[];
 };
 
+/** A workspace key names an owner's Scratch root, never a shared checkout. */
+export function isThreadTodoScratch(project?: Pick<ThreadTodoProject, "key">): boolean {
+  return typeof project?.key === "string" && project.key.startsWith("workspace:");
+}
+
 export type ThreadTodoStartedThread = {
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
@@ -410,6 +415,12 @@ export type ThreadTodoStartedThread = {
    */
   setupFailure?: string;
 };
+
+/** The wire result carries any additional launch notices after this summary. */
+export function threadTodoStartSummary(started: Pick<ThreadTodoStartedThread, "instanceLabel" | "setupFailure">): string {
+  const where = started.instanceLabel ? ` on ${started.instanceLabel}` : "";
+  return `Started thread${where}${started.setupFailure ? ". Its environment setup failed" : ""}`;
+}
 
 /** Longest setup failure a started thread records; the thread holds the rest. */
 export const THREAD_TODO_SETUP_FAILURE_MAX_LENGTH = 500;
@@ -1028,7 +1039,7 @@ export type ListThreadTodoDispatchEnvironmentsRequest = {
   /** Explicit `local` reads the gateway even in a remote viewer window. */
   federationTarget?: FederationTarget;
   id?: string;
-  /** Exact directory key on the named machine for a fixed Director destination. */
+  /** Exact project key on the named machine for a fixed destination. */
   projectKey?: string;
   /**
    * The card's project, asked of another machine. Its repository identity,
@@ -1071,8 +1082,8 @@ export type ThreadTodoMutationResponse = {
 };
 
 /**
- * The projects a card can be for: the local Directories lens, directories
- * only, as the agent's `project` argument is matched against them.
+ * The projects in the operator's card picker, including Scratch. Agent
+ * name matching stays limited to directories.
  */
 export type ListThreadTodoProjectsRequest = { federationTarget?: FederationRemoteTarget };
 

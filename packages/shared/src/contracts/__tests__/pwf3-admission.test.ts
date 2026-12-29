@@ -45,6 +45,6 @@ it("pins every registered variant's declared and minimum-request admission at ap
     "thread.describe": "ohuMp8AH2fq8+xRwLuq7VFXx0Hf0tORnzpFR6WcwaQ4=",
     "thread.history": "u34a+53A+4g3dei//jmQbTJJl56kKt0wh0FXiR/ZE9U=",
     "thread.subscribe": "uAPQ9voTTL0YSlglqAExfdZf8Iu3xoX20A4E8N/beuM=",
-    "thread.window": "7cR+PDnYi+AOFqkDl312Pb6Gq7VxeE3F5gMapnHBPrQ=",
+    "thread.window": "KA1RHKcCwsjiCHazBrN6MPH2WiwXnEvHK4on4E1lUrM=",
   });
 });

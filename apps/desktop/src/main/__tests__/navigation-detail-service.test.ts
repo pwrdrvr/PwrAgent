@@ -709,11 +709,15 @@ describe("NavigationDetailService", () => {
     expect(response.launchpad?.codexEnvironmentOptions).toEqual([{ id: "env", name: "Owner environment", actions: [] }]);
     expect(response.directoryGitStatus?.branches).toEqual(["main", "feature"]);
     expect(mocks.listCodexEnvironmentOptions).toHaveBeenCalledExactlyOnceWith("/owner/repo");
+    expect(response.gitStatusFetchedAt).toEqual(expect.any(Number));
+    const unchanged = await service.readLaunchpadConfig({ protocol: 2, directoryKey: "chosen", knownRevision: response.revision });
+    expect(unchanged.unchanged).toBe(true);
+    expect(unchanged.gitStatusFetchedAt).toBeUndefined();
     expect(JSON.stringify(response)).not.toContain("private draft");
     mocks.getDirectoryLaunchpad.mockResolvedValue({ directoryKey: "viewer", directoryPath: "/same/path", federationTarget: { scope: "remote", instanceId: "peer" } });
     await service.readLaunchpadConfig({ protocol: 2, directoryKey: "viewer" });
-    expect(mocks.listCodexEnvironmentOptions).toHaveBeenCalledTimes(1);
-    expect(readSelectedWorkspaceGitStatus).toHaveBeenCalledTimes(1);
+    expect(mocks.listCodexEnvironmentOptions).toHaveBeenCalledTimes(2);
+    expect(readSelectedWorkspaceGitStatus).toHaveBeenCalledTimes(2);
   });
 
   it("hydrates environment choices for selected detail built from a CWD-only summary", async () => {

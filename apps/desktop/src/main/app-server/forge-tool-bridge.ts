@@ -2,6 +2,7 @@ import type { TurnEventObserver } from "./turn-event-observer";
 import type { RegistryHostPorts, RegistryHostQueryResult } from "./registry-host-ports";
 import type { PrMetadataDemand } from "../pr-status/pr-metadata-process";
 import type { PrAttachmentDemand } from "../pr-status/pr-detection";
+import type { AttachedReviewHandler, AttachedReviewRead } from "../pr-status/forge-pr-tool-service";
 import { createHash, randomUUID } from "node:crypto";
 import { buildPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import {
@@ -358,6 +359,7 @@ export class ForgeToolBridge {
   }
 
   private forgePrToolHandler?: ForgePrToolHandler;
+  private attachedReviewHandler?: AttachedReviewHandler;
   private forgePrToolPreflight?: ForgePrToolPreflight;
   private forgeToolPolicyResolver?: () => ForgeAgentToolPolicy;
   private forgeToolRuleWriter?: ForgeToolRuleWriter;
@@ -377,9 +379,10 @@ export class ForgeToolBridge {
    * call would otherwise infer (a pull request's head), and fails a bad call
    * before asking.
    */
-  setForgePrToolHandler(handler: ForgePrToolHandler, preflight?: ForgePrToolPreflight): void {
+  setForgePrToolHandler(handler: ForgePrToolHandler, preflight?: ForgePrToolPreflight, attachedReview?: AttachedReviewHandler): void {
     this.forgePrToolHandler = handler;
     this.forgePrToolPreflight = preflight;
+    this.attachedReviewHandler = attachedReview;
   }
 
   setForgeToolPolicyResolver(resolve: () => ForgeAgentToolPolicy): void {
@@ -1175,11 +1178,26 @@ export class ForgeToolBridge {
     }
   }
 
-  async readForgeForPeer(request: ForgeReadRequest, signal?: AbortSignal): Promise<unknown> {
+  private assertPeerForgeRead(request: ForgeReadRequest): void {
     validateForgeReadArgs(request.operation, request.args);
     // This instance's operator decides whether its threads' forge data is read, from here or a peer.
     this.assertForgeToolAllowed("read", request.operation);
     if (!isAppServerBackendKind(request.backend) || !request.threadId || request.args.instanceId) throw new ForgeReadError("invalid_arguments", "Federated forge reads require a local thread target.");
+  }
+
+  readAttachedReview(request: AttachedReviewRead, signal: AbortSignal): Promise<unknown> {
+    if (request.operation === "get_commit_checks") {
+      this.assertPeerForgeRead(request);
+    } else {
+      if (forgePrToolGroup(request.operation, request.args) !== "read") throw new ForgeReadError("permission_denied", "Review pages are read-only.");
+      this.assertForgeToolAllowed("read", request.operation);
+    }
+    if (!this.attachedReviewHandler) throw new ForgeReadError("unavailable", "Review reads are unavailable on this owner.");
+    return this.attachedReviewHandler(request, signal);
+  }
+
+  async readForgeForPeer(request: ForgeReadRequest, signal?: AbortSignal): Promise<unknown> {
+    this.assertPeerForgeRead(request);
     if (!this.localForgeReadHandler) throw new ForgeReadError("unavailable", "Forge read tools are unavailable on this owner.");
     return this.localForgeReadHandler(request.operation, { ...request.args, backend: request.backend, threadId: request.threadId }, { backend: request.backend, threadId: request.threadId, transport: "mcp", signal });
   }

@@ -1272,6 +1272,8 @@ export type EnsureDirectoryLaunchpadResponse = {
    * branch picker independent of notification/render ordering.
    */
   gitStatus?: NavigationDirectoryGitStatus | null;
+  /** Same owner sample time as the corresponding directory Git update. */
+  gitStatusFetchedAt?: number;
   /**
    * The provider the instance that runs the new thread chose instead of the
    * request's `preferredBackend`, because it cannot start that one. Absent
@@ -1802,6 +1804,9 @@ export type RegisterDirectoryFromDiskResponse =
       currentBranch?: string;
       launchpad: NavigationLaunchpadDraft;
       defaults: NavigationLaunchpadDefaults;
+      /** Git status read during registration; null means the folder is not a Git repository. */
+      gitStatus?: NavigationDirectoryGitStatus | null;
+      gitStatusFetchedAt?: number;
     }
   | {
       ok: false;

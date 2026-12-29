@@ -191,6 +191,13 @@ whole and an outstanding read of that view expires. Four views at the
 full 2 MiB each use the entire budget, so repeatedly reading five such
 views in order can still miss every time.
 
+The 256 page hints can expire while the first screen still fits. The viewer
+offers its surviving pieces on reopen and on a short tail’s continuation,
+within the same 32 claims. The regression in
+`pwf3-viewer-window.dst.property.test.ts` reads 256 older pages behind a
+16 KiB message piece and its one-byte tail. Reopening those two pieces
+transferred 16,385 body bytes before the fix and zero afterward.
+
 The opt-in test in `pwf3-viewer-reuse.dst.property.test.ts` reads 64
 messages of 16 KiB in each view and explicitly follows every gap. Eight
 views reopen for zero body bytes. A ninth adds 1 MiB. Previously, reading
@@ -201,7 +208,7 @@ decoded text in the owner and viewer fixture, before wire overhead.
 
 Revocation, a changed grant and a lost listing drop every affected view at
 once, whatever the count. A view is reused only for the same profile,
-viewer, owner, grant, screen and thread, and the owner proves every piece
+viewer, owner, grant, screen, summary mode and thread. The owner proves every piece
 again on each read. A view whose grant changed without the client retiring
 it can no longer be claimed. It used to leave after four further opens and
 now stays until a limit needs its place.

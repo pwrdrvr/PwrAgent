@@ -315,4 +315,43 @@ describe("DataTooltipLayer", () => {
       expect(screen.getByRole("tooltip").querySelector(".identifier-tooltip")).toBeNull();
     });
   });
+
+  it("ignores synthetic pointerover at the same coordinates after a scroll until the pointer moves", () => {
+    render(
+      <div data-testid="scroller">
+        <button type="button" className="tooltip-target" data-tooltip="First action">First</button>
+        <button type="button" className="tooltip-target" data-tooltip="Second action">Second</button>
+        <DataTooltipLayer />
+      </div>,
+    );
+    const scroller = screen.getByTestId("scroller");
+    const first = screen.getByRole("button", { name: "First" });
+    const second = screen.getByRole("button", { name: "Second" });
+
+    // Real pointer entry opens the first tooltip.
+    act(() => {
+      first.dispatchEvent(new MouseEvent("pointerover", { bubbles: true, clientX: 80, clientY: 120 }));
+    });
+    expect(screen.getByRole("tooltip")).toHaveTextContent("First action");
+
+    // Scrolling closes it and suppresses synthetic pointerover at the same pointer position.
+    fireEvent.scroll(scroller);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    act(() => {
+      second.dispatchEvent(new MouseEvent("pointerover", {
+        bubbles: true,
+        relatedTarget: first,
+        clientX: 80,
+        clientY: 120,
+      }));
+    });
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+    // Once the pointer genuinely moves, hovering opens the tooltip again.
+    act(() => {
+      second.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 84, clientY: 120 }));
+      second.dispatchEvent(new MouseEvent("pointerover", { bubbles: true, clientX: 84, clientY: 120 }));
+    });
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Second action");
+  });
 });

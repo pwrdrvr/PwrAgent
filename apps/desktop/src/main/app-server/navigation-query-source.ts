@@ -5,7 +5,7 @@ import { LiveNavigationIndex, type NavigationViewerProjection } from "./live-nav
 import path from "node:path";
 import { createHash } from "node:crypto";
 import type { AppServerBackendScope, AppServerThreadSummary, LinkedDirectorySummary } from "@pwragent/shared/contracts/normalized-app-server";
-import type { NavigationDirectoryGitStatus, NavigationDirectorySummary, NavigationIdentity, NavigationQueryRequest, NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationDirectorySummary, NavigationIdentity, NavigationQueryRequest, NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import { buildPullRequestStatusKey, buildThreadIdentityKey, NAVIGATION_INDEX_MAX_INPUT_BYTES, parseThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
 import { isWorkspaceHandoffDirectory } from "@pwragent/shared/navigation-state";
@@ -1800,15 +1800,16 @@ async function projectDirectories(index: ReturnType<ReturnType<typeof getDesktop
   overlayStore: ReturnType<typeof getDesktopOverlayStore>, enrich: boolean, signal?: AbortSignal) {
   const directoryStatusCache = await overlayStore.readDirectoryGitStatusCache();
   signal?.throwIfAborted();
-  const compactedGitStatusByKey: Record<string, { gitStatus?: NavigationDirectoryGitStatus }> = {};
+  const compactedGitStatusByKey: Record<string, Pick<NavigationDirectorySummary, "gitStatus" | "gitStatusFetchedAt">> = {};
   for (const [key, entry] of Object.entries(directoryStatusCache)) {
     const gitStatus = compactNavigationDirectoryGitStatus(entry.gitStatus);
-    if (gitStatus) compactedGitStatusByKey[key] = { gitStatus };
+    if (gitStatus) compactedGitStatusByKey[key] = { gitStatus, gitStatusFetchedAt: entry.fetchedAt };
   }
   const withGitStatus: NavigationDirectorySummary[] = index.directories.map(
     (directory) => ({
       ...directory,
       gitStatus: compactedGitStatusByKey[directory.key]?.gitStatus,
+      gitStatusFetchedAt: compactedGitStatusByKey[directory.key]?.gitStatusFetchedAt,
     }),
   );
   if (!enrich) return { directories: withGitStatus };

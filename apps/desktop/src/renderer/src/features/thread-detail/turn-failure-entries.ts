@@ -3,7 +3,11 @@ import type {
   AppServerThreadEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadTurnFailure } from "@pwragent/shared/contracts/navigation";
-import { insertSyntheticEntriesByTime } from "./synthetic-transcript-entries";
+import {
+  filterSyntheticEntriesForWindow,
+  insertSyntheticEntriesByTime,
+  type SyntheticTranscriptWindowOptions,
+} from "./synthetic-transcript-entries";
 
 /**
  * Synthetic activity entries built from `turnFailureLog` reuse the
@@ -157,13 +161,26 @@ export function buildTurnFailureActivityEntries(
 export function injectTurnFailures(
   entries: AppServerThreadEntry[],
   failures: ThreadTurnFailure[] | undefined,
+  options?: SyntheticTranscriptWindowOptions,
 ): AppServerThreadEntry[] {
-  const synthetic = buildTurnFailureActivityEntries(failures);
+  const synthetic = filterSyntheticEntriesForWindow(
+    entries,
+    buildTurnFailureActivityEntries(failures),
+    options,
+  );
   if (synthetic.length === 0) {
     return entries;
   }
-  const existingIds = new Set(entries.map((entry) => entry.id));
-  const additions = synthetic.filter((entry) => !existingIds.has(entry.id));
+  const candidateIds = new Set(synthetic.map((entry) => entry.id));
+  const presentIds = new Set<string>();
+  for (const entry of entries) {
+    if (candidateIds.has(entry.id)) {
+      presentIds.add(entry.id);
+    }
+  }
+  const additions = presentIds.size === 0
+    ? synthetic
+    : synthetic.filter((entry) => !presentIds.has(entry.id));
   if (additions.length === 0) {
     return entries;
   }

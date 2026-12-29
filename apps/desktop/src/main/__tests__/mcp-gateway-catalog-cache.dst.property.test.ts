@@ -58,6 +58,7 @@ function makeGatewayTool(version: number, displayName = "Fixture"): McpGatewayTo
 
 function createDstGatewayFixture(options: {
   listChanged: boolean;
+  ttlMs?: number;
   scheduler?: fc.Scheduler;
 }) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-mcp-dst-"));
@@ -107,7 +108,7 @@ function createDstGatewayFixture(options: {
         await options.scheduler.schedule(Promise.resolve(), `listTools-${totalListCalls}`);
       }
       requestOptions?.signal?.throwIfAborted();
-      return { tools: buildTools() };
+      return { tools: buildTools(), ttlMs: options.ttlMs };
     } finally {
       inFlightLists -= 1;
     }
@@ -181,6 +182,25 @@ afterEach(async () => {
 });
 
 describe("DST audit counterexamples and invariants", () => {
+  it("expires a tool catalog at its advertised deadline, even before the gateway TTL", async () => {
+    const clock = createSimulatedClock();
+    try {
+      const fixture = createDstGatewayFixture({ listChanged: false, ttlMs: 100 });
+      const search = async () => await fixture.gateway.search({
+        query: "list_issues", connectionId: fixture.connection.id,
+      }, context);
+      await search();
+      fixture.schemaVersion = 2;
+      clock.advance(99);
+      expect((await search()).tools[0].definition.description).toBe("List issues v1");
+      clock.advance(1);
+      expect((await search()).tools[0].definition.description).toBe("List issues v2");
+      expect(fixture.totalListCalls).toBe(2);
+    } finally {
+      clock.restore();
+    }
+  });
+
   // Counterexample #1: superseded in-flight read finishing after a newer key's read
   // must never overwrite the newer cache entry with stale data.
   it("prevents a superseded in-flight read from overwriting a newer key's cache entry", async () => {

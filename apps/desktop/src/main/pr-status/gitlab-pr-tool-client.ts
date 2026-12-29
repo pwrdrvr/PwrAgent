@@ -5,7 +5,7 @@ import { ForgeRequestQueueFull } from "./forge-request-slots";
 import type { ForgePrToolArgs, ForgePrToolOperation } from "./forge-pr-tool-contract";
 import {
   BODY_READ_MAX_CHARS, COMMENT_READ_MAX_CHARS, UNTRUSTED, forgeWebUrl, num, pageUnifiedDiff, payloadItems, payloadObject, placeUploadedAttachments, positive, readValidatedAttachment, str, untrusted, validateForgeAttachments,
-  type ForgePrToolContext, type Payload,
+  verifyReviewUrl, type ForgePrToolContext, type Payload,
 } from "./forge-pr-tool-shared";
 import { GitLabBudgetDeferred, GitLabReadError, type GitLabPrFetcher, type GitLabWriteMethod } from "./gitlab-pr-fetcher";
 import { gitlabMergeTrainStatus } from "./pr-merge-queue";
@@ -250,6 +250,7 @@ export class GitlabPrToolClient {
     switch (operation) {
       case "get_pull_request": {
         const p = await readMergeRequest(await resolveNumber());
+        verifyReviewUrl(ctx, p.web_url);
         return done({ pullRequest: { ...mergeRequestSummary(r, p), body: untrusted(p.description, BODY_READ_MAX_CHARS) }, trust: "untrusted", warning: UNTRUSTED });
       }
       case "list_pull_requests": {

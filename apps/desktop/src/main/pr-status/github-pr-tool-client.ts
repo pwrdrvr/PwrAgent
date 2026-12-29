@@ -23,7 +23,7 @@ import { isMergeQueueRepository, mentionsMergeQueue, noteMergeQueueRepository } 
 import { resolveArtifactType, type ForgeAttachment, type ForgePrToolArgs, type ForgePrToolOperation } from "./forge-pr-tool-contract";
 import {
   ARTIFACT_ATTACHMENT_EXTENSIONS, BODY_READ_MAX_CHARS, COMMENT_READ_MAX_CHARS, UNTRUSTED, forgeWebUrl, num, pageArtifactBody, pageUnifiedDiff, payloadItems, payloadObject, positive, readValidatedArtifactBodyFile, readValidatedAttachment, str, untrusted, validateForgeAttachments,
-  type ForgePrToolContext, type Payload,
+  verifyReviewUrl, type ForgePrToolContext, type Payload,
 } from "./forge-pr-tool-shared";
 
 const execFileAsync = promisify(execFile);
@@ -477,6 +477,7 @@ export class GithubPrToolClient {
     };
     const readPullRequest = async (number: number, withBody: boolean) => {
       const p = object(await call("GET", `/pulls/${number}`, undefined, { conditional: operation === "get_pull_request" }));
+      verifyReviewUrl(ctx, p.html_url);
       const base = p.base && typeof p.base === "object" ? p.base as Payload : undefined;
       const baseRepo = base?.repo && typeof base.repo === "object" ? base.repo as Payload : undefined;
       const head = p.head && typeof p.head === "object" ? p.head as Payload : undefined;

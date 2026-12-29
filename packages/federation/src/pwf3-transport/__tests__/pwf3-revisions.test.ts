@@ -94,6 +94,13 @@ const selectedReview = tuple("owner", thread, "https://github.com/example/repo/p
 const reviewRequest = tuple("git.review", tuple(selectedReview, "diff", tuple(2, undefined, 20, "d".repeat(64))));
 const reviewReply = tuple(selectedReview, "diff", 123, [tuple("Changes", "+new")], false);
 const minimalReview = tuple("x", tuple("x", "x"), "x", "x".repeat(40), "x", "x");
+const windowPlain = tuple(thread, "wide");
+const windowWithSummary = new Map(windowPlain).set(8, true);
+const windowDigest = "A".repeat(43);
+const windowDeferredPlain = tuple("deferred", "call-1", "turn-1", undefined, undefined, undefined, "activity", 1);
+const windowDeferredSummary = tuple("deferred", "call-1", "turn-1", undefined, undefined, undefined, "activity", 1, "Ran cargo test");
+const windowReplyPlain = tuple("replace", windowDigest, undefined, tuple(1, 2), [windowDeferredPlain]);
+const windowReplySummary = tuple("replace", windowDigest, undefined, tuple(1, 2), [windowDeferredSummary]);
 const witnesses: Witness[] = [
   { change: "attachedReview", profile: 5, floor: 3, grant: 19n, method: "domain.read",
     request: tuple("git.review", tuple(minimalReview, "checks")), reply: tuple(minimalReview, "checks", 0, [], false) },
@@ -132,6 +139,14 @@ const witnesses: Witness[] = [
     change: "mergeProposal", profile: 5, floor: 2, grant: 55n, method: "domain.read",
     request: tuple("git.preflight", tuple(thread, "https://github.com/example/repo/pull/7").set(5, true)),
     reply: tuple(tuple("squash"), tuple(tuple("a", "b", "feature", "main", false), ["squash"])),
+  },
+  {
+    change: "windowSummary", profile: 2, floor: 20, grant: 3n, features: Pwf3CoreFeature.CORE_HISTORY_WINDOW,
+    method: "thread.window", request: windowPlain, reply: windowReplyPlain, plain: true,
+  },
+  {
+    change: "windowSummary", profile: 2, floor: 20, grant: 3n, features: Pwf3CoreFeature.CORE_HISTORY_WINDOW,
+    method: "thread.window", request: windowWithSummary, reply: windowReplySummary,
   },
 ];
 
@@ -172,6 +187,8 @@ it("binds retained slots, activity and refusal events to the exact offer", () =>
     expect(() => validatePwf3Response("domain.read", request, delta)).toThrow(SchemaError);
   }
   expect(() => validatePwf3Response("thread.history", pictures, live)).toThrow(SchemaError);
+  expect(() => validatePwf3Response("thread.window", windowPlain, windowReplySummary,
+    CORE_NATIVE | Pwf3CoreFeature.CORE_HISTORY_WINDOW)).toThrow(SchemaError);
   expect(() => validatePwf3Response("command.receipt", create, starting)).toThrow(SchemaError);
   expect(() => validatePwf3StreamItem("events.subscribe", tuple(0, "command", create, tuple(0, 0)),
     tuple(0, 1, 2, [starting], undefined, 1), CORE_NATIVE)).toThrow(SchemaError);
@@ -342,7 +359,8 @@ it("rejects independently green siblings that repurpose 18 or skip its admission
     if (w.below === 0) parent.gates[requestGate(w.operation, w.request)] = "ordinary";
   }
   for (const [key, row] of Object.entries(actual.revisions)) {
-    if (key !== "2@18" && key !== "2@19" && key !== "11@4") parent.revisions[key] = row;
+    const isLaterThreadsCore = key.startsWith("2@") && Number(key.slice(2)) >= 18;
+    if (!isLaterThreadsCore && key !== "11@4") parent.revisions[key] = row;
   }
   function append(source: Contract, original: string, proposed = original) {
     const result = structuredClone(source);

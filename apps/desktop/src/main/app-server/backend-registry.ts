@@ -135,6 +135,7 @@ import type { ThreadPrAutoDispatchPreferenceChange } from "../pr-status/pr-auto-
 import type { PrMetadataDemand } from "../pr-status/pr-metadata-process";
 import type { PrAttachmentDemand } from "../pr-status/pr-detection";
 import type { ForgePrToolArgs } from "../pr-status/forge-pr-tool-contract";
+import type { AttachedReviewHandler, AttachedReviewRead } from "../pr-status/forge-pr-tool-service";
 import type { MaintenanceDiscoveryProgress } from "./unreferenced-worktrees";
 import { PlanLimitStore, planLimitKey } from "./plan-limit-store";
 import { buildPendingTurnId, isPendingTurnId } from "@pwragent/shared/turn-placeholder";
@@ -2091,8 +2092,8 @@ export class DesktopBackendRegistry {
     this.forgeToolBridge.setForgeReadHandlers(local, routed);
   }
 
-  setForgePrToolHandler(handler: ForgePrToolHandler, preflight?: ForgePrToolPreflight): void {
-    this.forgeToolBridge.setForgePrToolHandler(handler, preflight);
+  setForgePrToolHandler(handler: ForgePrToolHandler, preflight?: ForgePrToolPreflight, attachedReview?: AttachedReviewHandler): void {
+    this.forgeToolBridge.setForgePrToolHandler(handler, preflight, attachedReview);
   }
 
   publishStackLayer(args: ForgePrToolArgs, context: AgentToolCallContext, onApprovalDelivered: () => void): Promise<unknown> {
@@ -2126,16 +2127,11 @@ export class DesktopBackendRegistry {
     this.forgeToolBridge.setForgeProjectLabelResolver(resolve);
   }
 
-  readAttachedReview(
-    thread: { backend: AppServerBackendKind; threadId: string },
-    operation: "get_pull_request" | "list_issue_comments" | "list_pull_request_reviews"
-      | "list_pull_request_review_threads" | "get_pull_request_diff",
-    args: ForgePrToolArgs, signal: AbortSignal,
-  ) {
+  readAttachedReview(request: AttachedReviewRead, signal: AbortSignal) {
     // Agent tools can redirect a monitor read to its source thread. An
     // operator review can only inspect the exact thread the viewer selected.
-    if (this.subAgentMonitorService.isTaskMonitorThread(thread)) throw new Error("Review unavailable");
-    return this.forgeToolBridge.gatedForgePrToolHandler(operation, args, { ...thread, transport: "mcp", signal });
+    if (this.subAgentMonitorService.isTaskMonitorThread(request)) throw new Error("Review unavailable");
+    return this.forgeToolBridge.readAttachedReview(request, signal);
   }
 
   readForgeForPeer(request: ForgeReadRequest, signal?: AbortSignal): Promise<unknown> {

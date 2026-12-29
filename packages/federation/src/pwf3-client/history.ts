@@ -69,7 +69,7 @@ type Inventory = {
   bytes: number;
   pieces: Map<string, Piece>;
   head: Set<string>;
-  extend?: string;
+  extend?: { before: string; prior: readonly string[] };
   recent: string[];
   pages: Map<string, Location>;
   positions: Map<string, string>;
@@ -129,7 +129,7 @@ async function savedPiece(row: SavedText): Promise<Piece | undefined> {
   return { key, digest, bytes, text, ...(!earlier && { display: true as const }) };
 }
 
-function coverage(inventory: Inventory, location: string, focus?: HistoryFocus) {
+function coverage(inventory: Inventory, location: string, firstScreen: boolean, focus?: HistoryFocus) {
   const previous = inventory.pages.get(location);
   const claims = new Map<string, Piece>();
   const offer = (key: string) => {
@@ -140,6 +140,12 @@ function coverage(inventory: Inventory, location: string, focus?: HistoryFocus) 
   // the inventory. Guesses about overlap do not establish membership.
   if (focus?.key) offer(focus.key);
   previous?.keys.forEach(offer);
+  // Page hints can expire long before the first screen's text does.
+  // Only offer surviving pieces, never infer membership from the keys.
+  if (firstScreen) {
+    inventory.head.forEach(offer);
+    inventory.extend?.prior.forEach(offer);
+  }
   // A growing last item can displace the former head into the very
   // first gap. Keep a bounded set of neighbours even across a rewind.
   if (!focus) inventory.recent.forEach(offer);
@@ -256,21 +262,40 @@ export class ViewerHistory {
     }
   }
 
-  private scope(identity: HistoryIdentity, thread: WindowRequest["thread"], screen: WindowRequest["screen"]) {
+  private scope(
+    identity: HistoryIdentity,
+    thread: WindowRequest["thread"],
+    screen: WindowRequest["screen"],
+    summaries = false,
+  ) {
     return JSON.stringify([1, identity.profile, identity.viewer, identity.owner, identity.grants,
-      screen, thread.backend, thread.threadId]);
+      screen, summaries ? 1 : 0, thread.backend, thread.threadId]);
   }
 
-  focus(identity: HistoryIdentity, thread: WindowRequest["thread"], screen: WindowRequest["screen"], key: string) {
-    const address = this.inventories.get(this.scope(identity, thread, screen))?.pieces.get(key)?.address;
+  focus(
+    identity: HistoryIdentity,
+    thread: WindowRequest["thread"],
+    screen: WindowRequest["screen"],
+    key: string,
+    summaries = false,
+  ) {
+    const address = this.inventories.get(this.scope(identity, thread, screen, summaries))?.pieces.get(key)?.address;
     return address && { ...address, key };
   }
 
-  prepare(identity: HistoryIdentity, thread: WindowRequest["thread"], screen: WindowRequest["screen"],
-    before: string | undefined, authorized: () => boolean, focus?: HistoryFocus) {
+  prepare(
+    identity: HistoryIdentity,
+    thread: WindowRequest["thread"],
+    screen: WindowRequest["screen"],
+    before: string | undefined,
+    authorized: () => boolean,
+    focus?: HistoryFocus,
+    options?: { summaries?: boolean },
+  ) {
     if (before && focus) throw new Error("Conflicting history locations");
     if (!authorized()) throw new Error("Retired history route");
-    const key = this.scope(identity, thread, screen);
+    const summaries = Boolean(options?.summaries && screen === "wide");
+    const key = this.scope(identity, thread, screen, summaries);
     const inventory: Inventory = this.inventories.get(key) ?? {
       scope: { ...identity }, generation: 0, pieces: new Map(), head: new Set(),
       pages: new Map(), positions: new Map(), bytes: 0, recent: [],
@@ -284,10 +309,12 @@ export class ViewerHistory {
     // Project only the logical address, even when given an entire UI row.
     const at = focus && { turnId: focus.turnId, id: focus.id, ...(focus.rootTurnId && { rootTurnId: focus.rootTurnId }) };
     const location = at ? "point:" + JSON.stringify(at) : before ? inventory.positions.get(before) : "live";
-    const { previous, claims } = coverage(inventory, location ?? "", focus);
+    const firstScreen = location === "live" || (!!before && before === inventory.extend?.before);
+    const { previous, claims } = coverage(inventory, location ?? "", firstScreen, focus);
     const request: WindowRequest = {
       thread, screen, ...(at && { at }), ...(before && { before }), ...(previous && { known: previous.membership }),
       ...(claims.size && { coverage: Array.from(claims.values(), ({ key, digest, bytes }) => ({ key, digest, bytes })) }),
+      ...(summaries && { summaries: true as const }),
     };
     return {
       request, current,
@@ -334,14 +361,23 @@ export class ViewerHistory {
             remember(inventory, { key, text, bytes, digest, address });
             keys.push(key);
           }
-          if (location === "live") inventory.head.clear();
-          if (location === "live" || (before && before === inventory.extend)) {
+          if (location === "live" || (before && before === inventory.extend?.before)) {
+            // A short live tail replaces head before its continuation is
+            // read. Carry the old screen's keys across just those seams.
+            const prior = inventory.head;
+            if (location === "live") inventory.head = new Set();
             for (const key of keys) inventory.head.add(key);
             const first = entries[0];
             let size = 0;
             for (const key of inventory.head) size += inventory.pieces.get(key)?.bytes ?? 0;
-            inventory.extend = first?.type === "message" && first.partial && size < historyPieceSize
-              && inventory.head.size < windowBounds(screen).items ? reply.before : undefined;
+            const { items } = windowBounds(screen);
+            inventory.extend = reply.before && first?.type === "message" && first.partial && size < historyPieceSize
+              && inventory.head.size < items ? {
+                before: reply.before,
+                prior: location === "live"
+                  ? Array.from(new Set([...prior, ...(inventory.extend?.prior ?? [])])).slice(0, historyClaimLimit)
+                  : inventory.extend?.prior ?? [],
+              } : undefined;
           }
           trim(inventory, this.perViewBytes, viewPieces, true);
           trim(inventory, this.perViewBytes, viewPieces, false);

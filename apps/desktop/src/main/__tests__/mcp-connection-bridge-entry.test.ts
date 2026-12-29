@@ -448,6 +448,17 @@ describe("native bridge skills", () => {
     expect(bridge.request).toHaveBeenCalledWith("resources/directory/read", { uri: "skill://fixture.dev/triage/" }, expect.any(AbortSignal));
   });
 
+  it("keeps skills readable when the server excludes directory reads", async () => {
+    bridge.request.mockImplementation(async (operation: string) => operation === "describe"
+      ? { skills: true, resources: true, capabilities: { resources: {}, extensions: { [SKILLS]: { directoryRead: false } } } }
+      : { skills: [] });
+    const client = await openBridge();
+    expect(await listSkills(client)).toMatchObject({ skills: [] });
+    await expect(client.request({ method: "resources/directory/read", params: { uri: "skill://fixture/" } } as never, ResultSchema))
+      .rejects.toMatchObject({ code: -32601 });
+    expect(bridge.request).not.toHaveBeenCalledWith("resources/directory/read", expect.anything(), expect.anything());
+  });
+
   it("offers no skills for a server without them, and never asks the owner", async () => {
     bridge.request.mockImplementation(async (operation: string) =>
       operation === "describe" ? { tools: true, capabilities: { tools: {} } } : tail);

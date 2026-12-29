@@ -1,7 +1,7 @@
 import { Pwf3ConnectVersion, PWF3_GIT_REVIEW_VERSION, WireErrorCode as E } from "../../packages/shared/src/contracts/pwf3";
 import { phoneScope } from "../../packages/shared/src/contracts/pwf3-phone";
-import type { ReviewPage } from "../../packages/shared/src/contracts/pwf3-registry";
-import type { MergeChoice, MergeLookup, MergeProposal } from "../../packages/federation/src/pwf3-client/git";
+import { endedUncertain, type ReviewPage } from "../../packages/shared/src/contracts/pwf3-registry";
+import type { MergeChoice, MergeLookup, MergeProposal, MergeRequest } from "../../packages/federation/src/pwf3-client/git";
 import { selectedReview } from "../../packages/federation/relay/viewer";
 import { work, type Computer, type Review, type Thread } from "./dashboard";
 import type { RemoteOwner } from "./gateway";
@@ -14,7 +14,7 @@ const sections = {
 const methods = { merge: "Merge", squash: "Squash", rebase: "Rebase" } satisfies Record<MergeChoice, string>;
 const commit = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 
-export function reviewAccess(viewer: Viewer, thread: Thread, remote?: RemoteOwner) {
+export function reviewAccess(viewer: Viewer, thread: Pick<Thread, "remote">, remote?: RemoteOwner) {
   let services = (viewer.services ?? 0) & Number(phoneScope.git | phoneScope.merge);
   if (!(viewer.connect >= Pwf3ConnectVersion.review && viewer.gitVersion >= PWF3_GIT_REVIEW_VERSION)
     || (viewer.scopes & 7) !== 7) return 0;
@@ -36,6 +36,11 @@ function button(label: string, action: () => void) {
   item.onclick = () => { if (item.isConnected && !item.disabled) action(); };
   return item;
 }
+function field(title: string, value: string) {
+  const line = node("p", title + "\n");
+  line.append(node("code", value));
+  return line;
+}
 function refusal(error: unknown) {
   const code = error instanceof Error && "code" in error ? error.code : undefined;
   return code === E.ERR_CONFLICT ? "This review changed. Check it again."
@@ -43,6 +48,134 @@ function refusal(error: unknown) {
     : code === E.ERR_PROFILE_UNSUPPORTED ? "Update the owner and gateway to inspect this review."
     : code === E.ERR_RATE_LIMITED ? "The forge is busy. Try again later."
     : "Couldn’t verify this review. Check the owner’s forge connection.";
+}
+
+// Only a local reservation supplies the target. Opening the same URL on
+// another thread must never redirect an old lookup or send a new command.
+function receiptActions(panel: HTMLElement, host: Computer, key: MergeLookup, receipts: ReturnType<typeof mergeReceipts>,
+  lifetime: AbortSignal, session: () => Viewer | undefined, managed: boolean) {
+  const { owner, target: { gitThread, url } } = key;
+  const remote = owner === host.id ? undefined : owner;
+  const active = () => !lifetime.aborted && panel.isConnected;
+  const note = (message: string) => panel.replaceChildren(node("p", message));
+  function pending(reason?: "missing" | "uncertain") {
+    note(reason === "uncertain" ? "The owner finished without confirming the merge." :
+      "Merge not confirmed. Check the original request before doing anything else.");
+    if (reason) panel.append(button("Verify current review", () => void verify(reason)));
+    if (reason !== "uncertain") panel.append(button("Check merge receipt", () => void settle()));
+  }
+  function retire(reason: "missing" | "uncertain" | "unavailable", ...details: HTMLElement[]) {
+    if (!active()) return;
+    if (reason === "unavailable" && !managed) {
+      note("Couldn’t verify the original review. Open Pending merges in Reviews to check it.");
+      panel.append(button("Check merge receipt", () => void settle()));
+      return;
+    }
+    const why = reason === "unavailable" ? "The original review is unavailable. Check the forge before merging again."
+      : reason === "missing" ? "The owner has no receipt." : "The owner could not confirm this merge.";
+    note(why + " The original merge may still take effect. Forgetting the receipt stops tracking it.");
+    if (!managed) panel.append(node("p", url), field("Owner", owner));
+    panel.append(...details, button("Keep receipt", () => pending()),
+      button(reason === "missing" ? "Forget missing receipt" : "Forget receipt", () => void forget()));
+  }
+  async function verify(reason: "missing" | "uncertain") {
+    if (!active()) return;
+    const viewer = session();
+    if (!viewer) return retire("unavailable");
+    note("Verifying the review on its owner…");
+    try {
+      const match = /^https:\/\/([\w.-]+)\/([\w.-]+(?:\/[\w.-]+)*)\/([\w.-]+)\/(pull|-\/merge_requests)\/([1-9]\d*)$/.exec(url);
+      if (!match || !Number.isSafeInteger(Number(match[5]))) throw Error();
+      const { backend, threadId: id } = gitThread;
+      const pr = { provider: match[1]!, org: match[2]!, repo: match[3]!, number: Number(match[5]) };
+      const observation = await selectedReview(viewer, { id, backend }, pr, remote, lifetime);
+      if (!active()) return;
+      if (viewer !== session()) return pending();
+      if (!observation?.observed) return retire("unavailable");
+      const current = work(host, observation.row).reviews.find(item =>
+        item.kind === (match[4] === "pull" ? "github" : "gitlab") && item.provider === pr.provider
+          && item.org === pr.org && item.repo === pr.repo && item.number === pr.number);
+      if (!current) return retire("unavailable");
+      if (!commit.test(current.sha) || !current.lifecycle || !current.base || !current.head) return retire("unavailable");
+      retire(reason, node("p", "Current state · " + current.lifecycle),
+        node("p", "Checked " + new Date(observation.observed).toLocaleString()),
+        field(current.head + " → " + current.base, current.sha));
+    } catch {
+      if (active() && session() === viewer) retire("unavailable");
+      else if (active()) pending();
+    }
+  }
+  async function forget() {
+    if (!active() || !managed && !session()) return;
+    note("Forgetting receipt…");
+    try {
+      await receipts.clear(key);
+      if (active()) note("Receipt forgotten. Nothing resent. Check the review again before merging.");
+    } catch {
+      if (active()) pending();
+    }
+  }
+  async function settle(command?: MergeRequest) {
+    if (!active()) return;
+    const viewer = session();
+    if (!viewer) return retire("unavailable");
+    note(command ? "Sending merge…" : "Checking merge receipt…");
+    let receipt;
+    try {
+      const git = viewer.git(remote);
+      receipt = command ? await git.dispatch(command) : await git.lookup(key, lifetime);
+    } catch (error) {
+      if (command && error instanceof Error && "uncertain" in error && error.uncertain === false) {
+        await receipts.clear(key).catch(() => {});
+        if (active() && session() === viewer) note(refusal(error));
+      } else if (active()) {
+        if (command || session() !== viewer || !(error instanceof Error)
+          || "retryable" in error && error.retryable) return pending();
+        const code = "code" in error ? error.code : undefined;
+        if (code === E.ERR_RESOURCE_NOT_FOUND) return pending("missing");
+        if (code === E.ERR_SCOPE_DENIED || code === E.ERR_PROFILE_UNSUPPORTED) return retire("unavailable");
+        pending();
+      }
+      return;
+    }
+    // Dispatch outlives the panel. Leave the receipt for a visible reader
+    // on the current session, even if the old one saw a completed result.
+    if (!active()) return;
+    if (session() !== viewer) return pending();
+    if (receipt.state !== "completed") return pending(endedUncertain(receipt) ? "uncertain" : undefined);
+    const result = receipt.result;
+    note(receipt.outcome !== "completed" || !result?.ok ? "Merge refused or failed. Check the review again."
+      : result.queued ? "Queued for merge." : "Merge confirmed.");
+    await receipts.clear(key).catch(() => {});
+  }
+  return { pending, settle };
+}
+
+// Listing local keys does no network work. Check just the chosen receipt,
+// including when the thread that initiated it is no longer in navigation.
+export async function showPendingMerges(parent: HTMLElement, host: Computer, vault: MergeVault,
+  lifetime: AbortSignal, session: (remote?: string) => Viewer | undefined) {
+  const receipts = mergeReceipts(host.id, vault);
+  const list = node("div");
+  parent.append(list);
+  try {
+    const keys = await receipts.list();
+    if (lifetime.aborted || !list.isConnected) return;
+    if (!keys.length) list.append(node("p", "No pending merges."));
+    for (const key of keys) {
+      const remote = key.owner === host.id ? undefined : key.owner;
+      const row = node("section");
+      row.className = "review-actions";
+      const status = node("div");
+      status.setAttribute("aria-live", "polite");
+      row.append(node("strong", key.target.url), field("Owner", key.owner),
+        field("Original thread", key.target.gitThread.backend + " · " + key.target.gitThread.threadId), status);
+      list.append(row);
+      receiptActions(status, host, key, receipts, lifetime, () => session(remote), true).pending();
+    }
+  } catch {
+    if (!lifetime.aborted) list.replaceChildren(node("p", "Unlock this iPhone to check merge receipts."));
+  }
 }
 
 export function showReviewActions(parent: HTMLElement, host: Computer, thread: Thread, pr: Review, viewer: Viewer,
@@ -111,78 +244,10 @@ export function showReviewActions(parent: HTMLElement, host: Computer, thread: T
     }
   }
   if (!can(phoneScope.merge)) return;
-  const receipts = mergeReceipts(host.id, vault, owner, url);
+  const receipts = mergeReceipts(host.id, vault);
   const note = (message: string) => merge.replaceChildren(node("p", message));
-  const field = (title: string, value: string) => {
-    const line = node("p", title + "\n");
-    line.append(node("code", value));
-    return line;
-  };
-  function pending(lookup: MergeLookup) {
-    note("Merge not confirmed. Check the original request before doing anything else.");
-    merge.append(button("Check merge receipt", () => void settle(lookup)));
-  }
-  async function verifyMissing(key: MergeLookup) {
-    if (!writable()) return;
-    note("Verifying the review on its owner…");
-    try {
-      const observation = await selectedReview(viewer, thread, pr, thread.remote, lifetime);
-      if (!writable()) return;
-      if (!observation?.observed) throw Error();
-      const current = work(host, observation.row).reviews.find(item =>
-        item.kind === pr.kind && item.provider === pr.provider && item.org === pr.org && item.repo === pr.repo
-        && item.number === pr.number);
-      if (!current || !commit.test(current.sha) || !current.lifecycle || !current.base || !current.head) throw Error();
-      note("The owner has no receipt. The original merge may still take effect. Forgetting the receipt stops tracking it.");
-      merge.append(node("p", url), field("Owner", owner), node("p", "Current state · " + current.lifecycle),
-        node("p", "Checked " + new Date(observation.observed).toLocaleString()),
-        field(current.head + " → " + current.base, current.sha),
-        button("Keep receipt", () => pending(key)), button("Forget missing receipt", () => void forgetMissing(key)));
-    } catch {
-      if (writable()) pending(key);
-    }
-  }
-  async function forgetMissing(key: MergeLookup) {
-    if (!writable()) return;
-    note("Forgetting receipt…");
-    try {
-      await receipts.clear(key);
-      if (writable()) note("Receipt forgotten. Nothing resent. Check the review again before merging.");
-    } catch {
-      if (writable()) pending(key);
-    }
-  }
-  async function settle(key: MergeLookup, command?: ReturnType<typeof git.prepare>) {
-    if (!writable()) return;
-    note(command ? "Sending merge…" : "Checking merge receipt…");
-    let receipt;
-    try {
-      receipt = command ? await git.dispatch(command) : await git.lookup(key);
-    } catch (error) {
-      if (command && error instanceof Error && "uncertain" in error && error.uncertain === false) {
-        await receipts.clear(key).catch(() => {});
-        if (writable()) note(refusal(error));
-      } else if (writable()) {
-        pending(key);
-        if (!command && error instanceof Error && "code" in error && error.code === E.ERR_RESOURCE_NOT_FOUND
-          && !("retryable" in error && error.retryable)) {
-          merge.append(button("Verify current review", () => void verifyMissing(key)));
-        }
-      }
-      return;
-    }
-    if (receipt.state !== "completed") {
-      if (writable()) pending(key);
-      return;
-    }
-    // Dispatch outlives the panel. A later visit must still be able to
-    // recover a result that this panel can no longer present.
-    if (!writable()) return;
-    const result = receipt.result;
-    note(receipt.outcome !== "completed" || !result?.ok ? "Merge refused or failed. Check the review again."
-      : result.queued ? "Queued for merge." : "Merge confirmed.");
-    await receipts.clear(key).catch(() => {});
-  }
+  const status = (key: MergeLookup) => receiptActions(merge, host, key, receipts, lifetime,
+    () => writable() ? viewer : undefined, false);
   async function confirm(offer: MergeProposal, method: MergeChoice) {
     if (!writable()) return;
     note("Confirm on this iPhone…");
@@ -202,9 +267,9 @@ export function showReviewActions(parent: HTMLElement, host: Computer, thread: T
         await receipts.clear(key);
         return;
       }
-      await settle(key, command);
+      await status(key).settle(command);
     } catch {
-      if (writable()) note("Couldn’t reserve a receipt. Check pending merges before continuing.");
+      if (writable()) note("Couldn’t reserve a receipt. Open Pending merges in Reviews before continuing.");
     }
   }
   function choose(offer: MergeProposal, method: MergeChoice) {
@@ -250,12 +315,12 @@ export function showReviewActions(parent: HTMLElement, host: Computer, thread: T
     merge.replaceChildren();
     if (verified && pr.lifecycle === "open") merge.append(button("Check merge options", () => void preflight()));
   }
-  void receipts.pending().then(key => {
+  void receipts.pending(owner, url).then(key => {
     if (!writable()) return;
     if (!key) return ready();
     if (key.target.gitThread.threadId !== thread.id || key.target.gitThread.backend !== thread.backend) {
-      return note("Check the pending merge in its original thread.");
+      return note("This merge started in another thread. Open Pending merges in Reviews to check it.");
     }
-    return settle(key);
+    return status(key).settle();
   }).catch(() => { if (writable()) note("Unlock this iPhone to check merge receipts."); });
 }

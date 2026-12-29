@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
 import { afterEach, expect, it, vi } from "vitest";
 import { WireErrorCode as E } from "../packages/shared/src/contracts/pwf3";
+import { staleDispatchMs } from "../packages/shared/src/contracts/pwf3-registry";
 import { gitOperations } from "../packages/federation/src/pwf3-client/git";
 import { review, workflowFleet } from "./ios-workflow-fixture.mjs";
 
@@ -58,6 +59,7 @@ async function phone(lab = false, services = 48, version = 19) {
     return outcome;
   });
   const receipt = vi.fn(async () => outcome);
+  const exact = vi.fn();
   const read = vi.fn(async ({ tag, selector }) => {
     if (tag === "git.preflight") return { gitPolicy: { fallback: "squash" }, proposal: {
       expected: state.expected, methods: lab ? ["merge", "squash"] : ["merge", "squash", "rebase"],
@@ -73,6 +75,7 @@ async function phone(lab = false, services = 48, version = 19) {
     return { ...viewer, connect: version, gitVersion: 3, get services() { return state.services; },
       git: remote => gitOperations({ peer: remote ?? host, read, command, receipt }, code => Error(String(code))),
       async read(...args) {
+        if (args[0] === "collection.read" && args[1].get(2)?.get(1) === "exact") exact(args[1].get(2), args[2]);
         const answer = await viewer.read(...args);
         if (args[0] === "collection.read" && args[1].get(2)?.get(1) === "gateway") {
           answer.get(10).get(1)[1].set(8, state.services);
@@ -98,7 +101,13 @@ async function phone(lab = false, services = 48, version = 19) {
   await tick();
   const back = async () => { document.querySelector("#back").click(); await tick(); };
   const reopen = async () => { document.querySelector("#main .review").click(); await tick(); };
-  return { tap, tick, body, find, fleet, read, bridge, command, receipt, state, saved, back, reopen, selected };
+  const manage = async () => {
+    const control = [...document.querySelectorAll("#main button")].find(button => button.textContent === "Pending merges");
+    expect(control).toBeDefined();
+    control.click();
+    await tick();
+  };
+  return { tap, tick, body, find, fleet, read, bridge, command, receipt, state, saved, back, reopen, selected, manage, thread, exact };
 }
 
 it("derives review access from both ends and never reports merge without read", async () => {
@@ -307,5 +316,137 @@ it.each([false, true])("retires a missing receipt only after live verification a
   await back();
   await reopen();
   expect(find("Check merge options")).toBeDefined();
+  expect(command).toHaveBeenCalledTimes(1);
+});
+
+it.each([false, true])("checks the stored target outside its original review after detachment or deletion (routed %s)", async lab => {
+  const { tap, state, body, saved, command, receipt, find, thread, back, manage, exact } = await phone(lab);
+  state.lost = true;
+  await tap("Check merge options");
+  await tap("Squash");
+  await tap("Confirm squash");
+  const { tag, requestId, owner, target } = command.mock.calls[0][0];
+  await back();
+  if (lab) thread.id = "replacement";
+  else thread.reviews = [];
+  receipt.mockRejectedValue(Object.assign(Error(), { code: E.ERR_RESOURCE_NOT_FOUND }));
+  exact.mockClear();
+  await manage();
+  expect(body.textContent).toContain(target.url);
+  expect(body.textContent).toContain(owner);
+  expect(receipt).not.toHaveBeenCalled();
+  await tap("Check merge receipt");
+  expect(receipt.mock.calls[0][0]).toEqual({ tag, requestId, owner, target });
+  expect(find("Forget receipt")).toBeUndefined();
+  await tap("Verify current review");
+  expect(exact).toHaveBeenCalledTimes(1);
+  const [query, route] = exact.mock.calls[0];
+  expect([query.get(3).get(1), query.get(3).get(2), route]).toEqual(["same", "codex", lab ? remote : undefined]);
+  expect(body.textContent).toContain("unavailable");
+  expect(body.textContent).toContain("may still take effect");
+  await tap("Keep receipt");
+  expect(saved.get("readMerges:" + host)).toContain(requestId);
+  await tap("Check merge receipt");
+  await tap("Verify current review");
+  await tap("Forget receipt");
+  expect(saved.get("readMerges:" + host)).toBe("[]");
+  expect(command).toHaveBeenCalledTimes(1);
+});
+
+it("frees one slot at capacity only after a warning when merge access is gone", async () => {
+  const { tap, body, state, saved, command, receipt, bridge, back, manage, reopen, find } = await phone();
+  const slot = "readMerges:" + host;
+  const rows = Array.from({ length: 16 }, (_, i) => ({
+    tag: "git.merge", owner: host, requestId: "original-" + i, payloadHash: Array(32).fill(i),
+    target: { url: "https://github.com/acme/storefront/pull/" + (100 + i),
+      gitThread: { backend: "codex", threadId: "old-" + i } },
+  }));
+  saved.set(slot, JSON.stringify(rows));
+  await tap("Check merge options");
+  await tap("Squash");
+  await tap("Confirm squash");
+  expect(body.textContent).toContain("Pending merges");
+  expect(command).not.toHaveBeenCalled();
+  await back();
+  state.services = 16;
+  bridge.mockClear();
+  await manage();
+  expect(body.querySelectorAll(".review-actions")).toHaveLength(16);
+  expect(bridge.mock.calls.filter(([call]) => call.action === "readMerges")).toHaveLength(1);
+  expect(find("Forget receipt")).toBeUndefined();
+  await tap("Check merge receipt");
+  expect(body.textContent).toContain("may still take effect");
+  await tap("Keep receipt");
+  expect(JSON.parse(saved.get(slot))).toEqual(rows);
+  await tap("Check merge receipt");
+  await tap("Forget receipt");
+  expect(JSON.parse(saved.get(slot))).toEqual(rows.slice(1));
+  expect(receipt).not.toHaveBeenCalled();
+  expect(command).not.toHaveBeenCalled();
+  await back();
+  state.services = 48;
+  await reopen();
+  await tap("Check merge options");
+  await tap("Squash");
+  await tap("Confirm squash");
+  expect(command).toHaveBeenCalledOnce();
+  expect(JSON.parse(saved.get(slot))).toEqual(rows.slice(1));
+});
+
+it("ignores a late permission refusal and only offers retirement after a current check", async () => {
+  const { tap, state, saved, command, receipt, find, body, selected, back, manage, tick } = await phone(true);
+  state.lost = true;
+  await tap("Check merge options");
+  await tap("Squash");
+  await tap("Confirm squash");
+  await back();
+  await manage();
+  const delay = Promise.withResolvers();
+  receipt.mockReturnValueOnce(delay.promise);
+  await tap("Check merge receipt");
+  state.services = 16;
+  delay.reject(Object.assign(Error(), { code: E.ERR_SCOPE_DENIED }));
+  await tick();
+  expect(find("Forget receipt")).toBeUndefined();
+  state.services = 48;
+  const original = command.mock.calls[0][0];
+  receipt.mockResolvedValue({ ...original, state: "uncertain", acceptedAtMs: 1n, updatedAtMs: 2n });
+  await tap("Check merge receipt");
+  selected.set(12, "");
+  await tap("Verify current review");
+  expect(body.textContent).toContain("may still take effect");
+  expect(saved.get("readMerges:" + host)).toContain(original.requestId);
+  await tap("Forget receipt");
+  expect(saved.get("readMerges:" + host)).toBe("[]");
+  expect(command).toHaveBeenCalledOnce();
+});
+
+it.each([false, true])("offers verification only for terminal uncertainty, without another dispatch (routed %s)", async lab => {
+  const { tap, state, saved, command, receipt, find, body, selected } = await phone(lab);
+  state.lost = true;
+  await tap("Check merge options");
+  await tap("Squash");
+  await tap("Confirm squash");
+  const request = command.mock.calls[0][0];
+  const uncertain = { ...request, state: "uncertain", acceptedAtMs: 1n };
+  for (const pending of ["accepted", "dispatching", "dispatched", "uncertain"]) {
+    receipt.mockResolvedValueOnce({ ...uncertain, state: pending, updatedAtMs: pending === "uncertain" ? 1n + staleDispatchMs : 2n });
+    await tap("Check merge receipt");
+    expect(find("Verify current review")).toBeUndefined();
+    expect(find("Forget receipt")).toBeUndefined();
+  }
+  receipt.mockResolvedValue({ ...uncertain, updatedAtMs: 2n });
+  await tap("Check merge receipt");
+  expect(saved.get("readMerges:" + host)).toContain(request.requestId);
+  selected.set(7, "merged");
+  await tap("Verify current review");
+  expect(body.textContent).toContain("Current state · merged");
+  expect(body.textContent).not.toContain("no receipt");
+  await tap("Keep receipt");
+  expect(saved.get("readMerges:" + host)).toContain(request.requestId);
+  await tap("Check merge receipt");
+  await tap("Verify current review");
+  await tap("Forget receipt");
+  expect(saved.get("readMerges:" + host)).toBe("[]");
   expect(command).toHaveBeenCalledTimes(1);
 });

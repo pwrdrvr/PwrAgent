@@ -68,7 +68,7 @@ import type {
   PublishReviewArtifactRequest,
   PublishReviewArtifactResponse,
 } from "@pwragent/shared/contracts/pull-request-artifacts";
-import { ForgePrToolService, type ForgePrToolScope } from "../pr-status/forge-pr-tool-service";
+import { ForgePrToolService, type AttachedReviewRead, type ForgePrToolScope } from "../pr-status/forge-pr-tool-service";
 import { guardFactoryLaunchCreatePullRequest, guardFactoryLaunchLocalPr, prepareFactoryLaunchCreate } from "../factory-launch-ingress";
 import type { FactoryLaunchPublicationPorts } from "../factory-launch-publish";
 import type { ForgePrToolPreflightResult } from "../agent-tools/pwragent-forge-pr-agent-tools";
@@ -9238,6 +9238,24 @@ class DesktopAppServerService {
     return this.workflowReads.read(url);
   }
 
+  /** The owner has already selected one exact attachment. Its repository
+   * alone is in scope, even if other threads share the same working tree. */
+  async readAttachedReview(request: AttachedReviewRead, signal: AbortSignal): Promise<unknown> {
+    signal.throwIfAborted();
+    const { attachment, backend, threadId } = request;
+    if (request.operation !== "get_commit_checks" && request.args.number !== attachment.number) {
+      throw new ForgeReadError("permission_denied", "The requested review is not attached.");
+    }
+    const scope: ForgePrToolScope = {
+      attached: [attachment], expectedReviewUrl: attachment.url, remotes: [], directories: [], privateRoots: [],
+    };
+    const tool = this.forgePrToolService();
+    const result = request.operation === "get_commit_checks"
+      ? await this.getForgeCiClient().execute(request.operation, tool.resolveRepository(request.args, scope), request.args, signal)
+      : await tool.execute(request.operation, request.args, scope, signal);
+    return { ...(result as Record<string, unknown>), backend, threadId };
+  }
+
   /** The calling thread's repositories, PRs, branch and directories. */
   private async forgePrToolScope(context: AgentToolCallContext): Promise<ForgePrToolScope> {
     const scope = await this.resolveForgeThreadScope(context.backend, context.threadId);
@@ -15817,6 +15835,7 @@ class DesktopAppServerService {
       ...(refreshed.gitStatus !== undefined
         ? { gitStatus: refreshed.gitStatus }
         : {}),
+      ...(refreshed.gitStatusFetchedAt !== undefined ? { gitStatusFetchedAt: refreshed.gitStatusFetchedAt } : {}),
       ...preferredBackendFallback(request.preferredBackend, response.defaults.backend),
     };
   }
