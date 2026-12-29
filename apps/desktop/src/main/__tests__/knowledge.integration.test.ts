@@ -1,11 +1,12 @@
 import type { IncomingMessage } from "node:http";
-import { mkdtemp, readFile, readdir, rm, symlink } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { expect, it } from "vitest";
 import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
 import type { EmbeddingSettings } from "@pwragent/shared/embeddings";
+import { resolveConfigurableRoleTools } from "../assigned-agents/persona-directory";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
 import { createEmbeddingRuntime } from "../embeddings/embedding-runtime";
 import { KnowledgeService } from "../knowledge/knowledge-service";
@@ -29,6 +30,7 @@ it("shares cited project and role notes through owner tools, including isolated 
       defaultBackend: "codex", defaultModel: "test", defaultReasoningEffort: "high",
       toolAllowlist: ["knowledge_note", "knowledge_recall"],
     } as const;
+    expect(resolveConfigurableRoleTools().map(tool => tool.name)).toEqual(expect.arrayContaining(["knowledge_note", "knowledge_recall"]));
     const role = roles.upsert({ ...definition, toolAllowlist: [...definition.toolAllowlist] });
     roles.start({
       child: caller, parent: { ...caller, threadId: "parent" }, agentMode: "isolated", roleId: role.id,
@@ -38,33 +40,40 @@ it("shares cited project and role notes through owner tools, including isolated 
     const dir = { kind: "worktree" as const, id: "project", label: "Project", path: root, worktreePath: path.resolve("isolated") };
     let thread = { linkedDirectories: [dir], archivedAt: undefined as number | undefined };
     const service = new KnowledgeService(new KnowledgeStore(tempDir));
+    let worktreeBinding = false;
     const tools = knowledgeTools(service, {
       permitted: async () => permitted,
-      current: actor => ({ thread, ...roles.liveAccess(actor) }),
+      current: actor => ({
+        thread, ...roles.liveAccess(actor),
+        ...(worktreeBinding ? { role: { ...role, scope: "project", projectKey: "directory:" + dir.worktreePath } } : {}),
+      }),
     });
     const router = resolveAgentToolCatalogs({ knowledgeTools: tools }).find(c => c.id === "thread_inspection")!.router;
     const call = (tool: string, args: Record<string, unknown>, threadId = "agent") =>
       router.handleMcpToolCall({ ...caller, threadId, tool, args });
     const save = { action: "save", scope: "project", text: "Run stageRuntime before signing. api_key=NEVERSTORED" };
     const saved = await call("knowledge_note", save);
-    expect(saved.structuredContent).toMatchObject({ status: "saved", scope: "project" });
+    expect(saved.structuredContent).toMatchObject({ status: "saved", scope: "project", redacted: true, text: "Run stageRuntime before signing. [redacted]" });
     const citation = saved.structuredContent!.citation;
     expect((await call("knowledge_note", save)).structuredContent).toMatchObject({ status: "duplicate", citation });
     expect((await call("knowledge_note", { ...save, scope: "role", text: "Check stageRuntime signatures." })).isError).toBeFalsy();
     const search = { query: "stageRuntime" };
+    worktreeBinding = true;
     const both = await call("knowledge_recall", search);
     expect(both.structuredContent?.hits).toHaveLength(2);
+    worktreeBinding = false;
     expect((await call("knowledge_recall", search, "other")).structuredContent?.hits).toHaveLength(1);
     const read = { scope: "project", citation };
     expect((await call("knowledge_recall", read)).structuredContent).toMatchObject({
-      status: "current", note: { citation, text: "Run stageRuntime before signing. [redacted]" },
+      status: "current", note: { citation, author: expect.stringMatching(/^[0-9a-f]{64}$/u), text: "Run stageRuntime before signing. [redacted]" },
     });
     expect((await call("knowledge_recall", { ...search, semantic: true })).isError).toBe(true);
     expect((await call("knowledge_recall", { ...search, ...project })).isError).toBe(true);
     expect((await call("knowledge_note", { ...save, roleId: role.id })).isError).toBe(true);
     expect((await router.handleMcpToolCall({ ...caller, tool: "knowledge_recall", args: search, source: "script" })).isError).toBe(true);
     const folder = path.join(tempDir, "knowledge");
-    for (const file of await readdir(folder)) {
+    for (const file of await readdir(folder, { recursive: true })) {
+      if (!file.endsWith(".json")) continue;
       expect(await readFile(path.join(folder, file), "utf8")).not.toMatch(/NEVERSTORED|PRIVATE TASK/);
     }
     // Reopen the store as an owner after a restart.
@@ -85,6 +94,10 @@ it("shares cited project and role notes through owner tools, including isolated 
     expect((await call("knowledge_note", { ...read, action: "delete" })).structuredContent).toMatchObject({ status: "deleted" });
     expect((await engine.recall({ ...project, ...search })).hits).toEqual([]);
     expect((await call("knowledge_recall", read)).structuredContent).toEqual({ status: "gone" });
+    const scoped = { ...project, roleId: role.id, ...search };
+    expect((await service.recall(scoped)).hits).toHaveLength(1);
+    await service.purgeRole(role.id);
+    expect((await service.recall(scoped)).hits).toEqual([]);
     roles.upsert({ ...definition, toolAllowlist: [] });
     expect((await call("knowledge_recall", search)).isError).toBe(true);
   } finally {
@@ -162,6 +175,28 @@ it("serializes saves, fences revoked writes and refuses a linked knowledge direc
     await rm(path.join(temp, "knowledge"), { recursive: true });
     await symlink(temp, path.join(temp, "knowledge"), "junction");
     await expect(store.read(project, "project")).rejects.toThrow("Invalid knowledge directory");
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+it("keeps an unreadable legacy note deletable without hiding other evidence", async () => {
+  const temp = await mkdtemp(path.join(tmpdir(), "knowledge-"));
+  try {
+    const store = new KnowledgeStore(temp);
+    const saved = await store.change(project, "project", { action: "save", text: "old guidance" }, guard);
+    await store.change(project, "project", { action: "save", text: "release guidance" }, guard);
+    const dir = path.join(temp, "knowledge");
+    const file = path.join(dir, (await readdir(dir))[0]!);
+    const data = JSON.parse(await readFile(file, "utf8"));
+    data.notes[1].text = "password = NEVERSTORED";
+    await writeFile(file, JSON.stringify(data));
+    expect((await new KnowledgeService(store).recall({ ...project, query: "guidance" })).hits)
+      .toMatchObject([{ text: "release guidance" }]);
+    if (!("citation" in saved)) throw Error("Missing fixture citation");
+    expect(await store.change(project, "project", { action: "delete", citation: saved.citation }, guard))
+      .toMatchObject({ status: "deleted" });
+    expect(await readFile(file, "utf8")).not.toContain("NEVERSTORED");
   } finally {
     await rm(temp, { recursive: true, force: true });
   }
