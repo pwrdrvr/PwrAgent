@@ -567,6 +567,30 @@ it("reconciles a planning receipt after restart and accepts a standalone clearan
   expect(ports.reserveSpend).toHaveBeenCalledOnce();
 });
 
+it("accepts automatic UX planning after multiple backend-only commits", async () => {
+  const { input, commit, finish, ports } = uxFixture();
+  commit("src/server.ts", "server");
+  const baseline = commit("src/data.ts", "data");
+  await finish("plan", true);
+  commit("src/view.tsx", "ui");
+  await finish("review");
+  expect(await ports.ux!(input)).toMatchObject({ designHeadOid: baseline, reviewTurnId: "review" });
+});
+
+it("requires fresh clearance after the same child withdraws its approval on an unchanged HEAD", async () => {
+  const { input, commit, finish, ux, child, event, replies, ports } = uxFixture();
+  await finish("plan", true);
+  commit("src/view.tsx", "ui");
+  await finish("first");
+  expect(await ports.ux!(input)).toMatchObject({ reviewTurnId: "first" });
+  await ux().accepted(child("followup"));
+  replies.set("followup", "Unresolved issues");
+  await ux().ended(event("followup"));
+  await expect(ports.ux!(input)).rejects.toThrow(/Resume Claude child/);
+  await finish("confirmed");
+  expect(await ports.ux!(input)).toMatchObject({ reviewTurnId: "confirmed" });
+});
+
 it("rejects rollback design credit and accepts a new design on a clean baseline", async () => {
   const { input, git, commit, finish, ports, ux, child, replies, event } = uxFixture();
   const built = commit("src/view.tsx", "already implemented");

@@ -88,7 +88,7 @@ export function factoryLaunchUx(directory: string, readCompleted: (child: Child)
       file.write({ ...current, pending: undefined, completed: undefined, refusal: undefined,
         review: { ...design, reviewTurnId: turnId, reviewHeadOid: head } });
     } else {
-      file.write({ ...current, pending: undefined, completed: undefined,
+      file.write({ ...current, pending: undefined, completed: undefined, review: undefined,
         refusal: "Confirm the clean planning branch, full HEAD, same child and final FACTORY_UX_DESIGN or FACTORY_UX_CLEAR line." });
     }
   }
@@ -114,7 +114,7 @@ export function factoryLaunchUx(directory: string, readCompleted: (child: Child)
       file.write({ ...current, refusal: "Use the Claude provider with opus[1m] and high reasoning." });
       return;
     }
-    file.write({ ...current, pending: child, completed: undefined });
+    file.write({ ...current, pending: child, completed: undefined, review: undefined });
     receipt(threadId).write(child);
     const event = early.get(threadId);
     if (event?.turnId === turnId) {
@@ -163,10 +163,11 @@ export function factoryLaunchUx(directory: string, readCompleted: (child: Child)
     const before = await launchDelta(cwd, designFork, design.designHeadOid);
     if (Array.from(before.keys()).some(uxPath) || (policy === "required" && before.size)) throw new Error(restart);
     const resume = "Resume Claude child " + design.childThreadId + " with opus[1m] high to check the implementation and fixes. End with FACTORY_UX_CLEAR " + input.headOid + ".";
-    if (!review) throw new Error([refusal, resume].filter(Boolean).join(" "));
+    if (!review || refusal) throw new Error([refusal, resume].filter(Boolean).join(" "));
     const reviewedFork = await localDeliveryGit(cwd, ["merge-base", review.reviewHeadOid, input.baseOid]);
     if (priorTips.length) {
-      const work = await localDeliveryGit(cwd, ["rev-list", reviewedFork + ".." + review.reviewHeadOid]);
+      // Earlier backend work on the planning baseline is not restored implementation.
+      const work = await localDeliveryGit(cwd, ["rev-list", reviewedFork + ".." + review.reviewHeadOid, "^" + design.designHeadOid]);
       const commits = new Set(work.split("\n"));
       if (priorTips.some(tip => commits.has(tip))) throw new Error(restart);
     }
