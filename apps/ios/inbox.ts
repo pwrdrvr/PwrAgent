@@ -336,6 +336,8 @@ class InboxDetail {
       this.shown = undefined;
       this.link = undefined;
       this.revision = undefined;
+      // Even that it ended is no longer on screen. It is read again once access is back.
+      this.done = false;
       this.port.status.textContent = "";
       this.say(route ? "This iPhone can’t read the inbox on " + route.name + "." : "That computer is no longer connected.");
       return;

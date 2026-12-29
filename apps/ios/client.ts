@@ -228,6 +228,8 @@ type ActiveDashboard = {
   signal: AbortSignal;
   receiptsChanged(host: Computer): void;
   flushReceipts(): void;
+  /** The list is current, so ask about the replies that this iPhone still holds. */
+  settleReplies(owner: Owner): void;
   purge(host: Computer, threadKey?: string): void;
   reconnect(host: Computer): void;
   route(host: Computer): ViewerRoute<Viewer> | undefined;
@@ -318,6 +320,14 @@ type NewThreadDraft = {
   /** Redraws the sheet that shows this draft now, with why a Start failed. */
   show?: (problem?: string, stale?: boolean) => void;
 };
+/**
+ * How the list looks up held replies: rounds after a refresh are this far
+ * apart, a lookup without an answer names its reply after this long, and what
+ * is unconfirmed is asked about again at least this often. A link takes 8 calls
+ * at once, and the list's own reads need most of them. A thread asks about its
+ * own in more lanes, which still leaves room for its transcript.
+ */
+const settleSpacing = 3000, settleLimit = 5000, settleRetry = 60000, settleLanes = 2, threadLanes = 4;
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 const emptyThread = (): NewThreadDraft => ({ text: "", images: new DraftImages() });
@@ -520,12 +530,60 @@ async function recoverReply(host: Computer, item: Pending) {
   return lookupTurn(pendingTurn(host, item), hash);
 }
 
+/** Replies on their way, by request ID. That their computer has none yet says nothing about them. */
+const onWay = new Map<string, number>();
+/** A screen and what carries on after it can both be sending one reply. Call the result when each is done. */
+function underWay({ id }: Pending) {
+  let done = false;
+  onWay.set(id, (onWay.get(id) ?? 0) + 1);
+  return () => {
+    if (done) return;
+    done = true;
+    const left = onWay.get(id)! - 1;
+    if (left) onWay.set(id, left);
+    else onWay.delete(id);
+  };
+}
+
+/**
+ * Replies that their computer last said it has in its queue. That stands until
+ * it says otherwise: a slow answer, or a computer that is away, takes nothing
+ * back. Nor does "no record" to a question from before it was queued.
+ */
+const accepted = new Set<string>();
+async function decide({ id }: Pending, call: Promise<Parameters<typeof messageDecision>[0]>) {
+  const known = accepted.has(id);
+  try {
+    const { kind } = messageDecision(await call);
+    if (kind === "queued") accepted.add(id);
+    else if (known || kind !== "unknown") accepted.delete(id);
+    return kind;
+  } catch (error) {
+    if (known && error instanceof ReadError && !wireRetryable[error.code as WireErrorCode]) accepted.delete(id);
+    throw error;
+  }
+}
+
+/** Ask about several replies in order, a few at a time. A link refuses more than 8 calls at once. */
+async function inLanes<T, R>(items: readonly T[], lanes: number, ask: (item: T) => Promise<R>) {
+  const answers: R[] = [];
+  let next = 0;
+  await Promise.all(Array.from({ length: lanes }, async () => {
+    while (next < items.length) {
+      const at = next++;
+      answers[at] = await ask(items[at]!);
+    }
+  }));
+  return answers;
+}
+
 /**
  * Send a held reply whose screen is gone, on the dashboard's own link. Leaving
  * a thread right after Send must not leave the reply behind. It keeps its ID,
  * so whatever asks about it later finds the same one.
  */
 async function carry(host: Computer, item: Pending) {
+  const settled = underWay(item);
   const { thread } = item, session = activeDashboard?.viewer(host);
   const action = { label: "Open", run: () => connect(host, thread) };
   try {
@@ -533,7 +591,7 @@ async function carry(host: Computer, item: Pending) {
     const send = await prepareReply(host, item);
     await confirmFiles(item, session);
     check(activeDashboard?.viewer(host) === session && (session.scopes & 7) === 7);
-    const { kind } = messageDecision(await send(session, thread.remote));
+    const kind = await decide(item, send(session, thread.remote));
     if (kind === "queued") return toast("Queued · " + thread.title, { action });
     check(kind === "sent" || kind === "completed");
     // Its own screen can be back, and have settled it first.
@@ -543,6 +601,7 @@ async function carry(host: Computer, item: Pending) {
   } catch {
     if (replies(host).has(item)) toast("Reply not confirmed · " + thread.title, { action, warn: true });
   } finally {
+    settled();
     activeDashboard?.receiptsChanged(host);
     replyCarried?.(thread);
   }
@@ -568,6 +627,7 @@ async function sendLeft(host: Computer, thread: Thread, text: string) {
     setDraft(key, "");
     await saveLocal(host);
   } catch {
+    activeDashboard?.receiptsChanged(host);
     if (!replies(host).has(item)) return notSent(host, thread, text);
   }
   await carry(host, item);
@@ -923,6 +983,8 @@ type Owner = {
   updated?: number;
   lastSeen?: number;
   pending?: ReadonlyMap<string, Pending>;
+  /** The list's own lookups of held replies on this connection. */
+  settling?: Settling;
   viewer?: Viewer;
   viewerGen?: number;
   load?: (cursor?: Cursor) => Promise<void>;
@@ -940,6 +1002,20 @@ type Owner = {
   /** End this connection and make a new one now. With the person there, Access may ask them to sign in. */
   redial?: (interactive?: boolean) => void;
   deny?: () => void;
+};
+
+type Settling = {
+  /** Held replies by request ID whose computer was asked and did not confirm them, with how a turn that ran ended. */
+  unconfirmed: Map<string, "failed" | "cancelled" | undefined>;
+  /** Each computer behind this link has its own rounds, so one that stalls holds up only its own replies. */
+  rounds: Map<string, SettleRound>;
+  /** Lookups that are out, and the rounds in line for the next one. */
+  out: number; line: (() => void)[];
+};
+/** One round for a computer is out at a time, with one lookup. What asks meanwhile gets the next round. */
+type SettleRound = {
+  busy?: boolean; again?: "now" | "soon"; at?: number; misses: number;
+  timer?: ReturnType<typeof setTimeout>; due?: number;
 };
 
 /**
@@ -2223,16 +2299,124 @@ function openDashboard(returnTo?: ReviewReturn) {
   // write can also finish after Back, when the list is already visible.
   let receiptsDirty = false;
   const flushReceipts = () => {
-    if (receiptsDirty && detailPane.hidden) render();
+    if (!detailPane.hidden) return;
+    if (receiptsDirty) render();
+    for (const owner of owners) settleReplies(owner, true);
   };
+  /**
+   * Ask about replies that no open thread answers for, and release those that
+   * arrived. Never submits. A thread on screen asks about its own.
+   */
+  function settleReplies(owner: Owner, now = false) {
+    const { viewer, pending } = owner;
+    if (signal.aborted || !viewer || !pending?.size || (viewer.scopes & 7) !== 7 || !detailPane.hidden) return;
+    const link = owner.settling ??= { unconfirmed: new Map(), rounds: new Map(), out: 0, line: [] };
+    for (const computer of new Set([...pending.values()].map(({ thread }) => thread.remote ?? ""))) void settleComputer(owner, link, computer, now);
+  }
+  async function settleComputer(owner: Owner, link: Settling, computer: string, now = false) {
+    const { host, viewer, pending } = owner;
+    // The connection can end, and another begin, while an answer is out.
+    const current = () => !signal.aborted && owner.settling === link;
+    if (!current() || !viewer || !pending || !detailPane.hidden) return;
+    let round = link.rounds.get(computer);
+    if (!round) link.rounds.set(computer, round = { misses: 0 });
+    if (round.busy) {
+      if (now || !round.again) round.again = now ? "now" : "soon";
+      return;
+    }
+    // A busy list refreshes all the time. The last refresh still gets its check.
+    const wait = now || round.at === undefined ? 0 : round.at + settleSpacing - performance.now();
+    if (wait > 0) return settleLater(owner, link, computer, round, wait);
+    clearTimeout(round.timer);
+    round.timer = round.again = undefined;
+    round.busy = true;
+    round.at = performance.now();
+    const store = replies(host);
+    const changed = () => {
+      receiptsDirty = true;
+      if (detailPane.hidden) render();
+    };
+    const confirm = ({ id }: Pending) => { if (link.unconfirmed.delete(id)) changed(); };
+    const name = (item: Pending, ended?: "failed" | "cancelled") => {
+      if (!current() || onWay.has(item.id) || !ended && accepted.has(item.id) || !store.has(item)
+        || link.unconfirmed.has(item.id) && link.unconfirmed.get(item.id) === ended) return;
+      link.unconfirmed.set(item.id, ended);
+      changed();
+    };
+    let missed = false;
+    for (const item of [...pending.values()]) {
+      if ((item.thread.remote ?? "") !== computer || onWay.has(item.id)) continue;
+      // Whoever waited longest gets the next free lookup.
+      if (link.out < settleLanes) link.out++;
+      else await new Promise<void>(free => { link.line.push(free); });
+      let kind: Awaited<ReturnType<typeof decide>> | undefined;
+      if (current() && detailPane.hidden) {
+        // A slow answer still counts when it comes. Nobody asks again meanwhile.
+        const slow = setTimeout(name, settleLimit, item);
+        kind = await recoverReply(host, item).then(ask => decide(item, ask(viewer, item.thread.remote))).catch(() => "unknown" as const);
+        clearTimeout(slow);
+      }
+      const next = link.line.shift();
+      if (next) next();
+      else link.out--;
+      if (!current()) return;
+      // A thread that opened meanwhile settles its own. Coming back asks again.
+      if (!kind || !detailPane.hidden) break;
+      if (kind === "queued") confirm(item);
+      else if (kind === "sent" || kind === "completed") {
+        confirm(item);
+        if (!store.has(item)) continue;
+        try { await store.change(item, "release"); }
+        catch {
+          if (!current()) return;
+          // It arrived. Only this iPhone's storage is in the way.
+          if (store.has(item)) {
+            missed = true;
+            storageFailure();
+          }
+          continue;
+        }
+        if (item.images) void sweepImages(host).catch(() => {});
+        replyCarried?.(item.thread);
+        changed();
+      } else {
+        missed ||= kind === "unknown";
+        name(item, kind === "unknown" ? undefined : kind);
+      }
+    }
+    if (!current()) return;
+    round.busy = false;
+    const { again } = round;
+    round.again = undefined;
+    // A list where nothing changes must not keep a notice that is out of date.
+    if (missed) settleLater(owner, link, computer, round, Math.min(settleRetry, settleSpacing * 2 ** Math.min(5, round.misses++)));
+    else round.misses = 0;
+    if (again) void settleComputer(owner, link, computer, again === "now");
+  }
+  /** The earlier of two checks that are to come is enough. */
+  function settleLater(owner: Owner, link: Settling, computer: string, round: SettleRound, wait: number) {
+    const due = performance.now() + wait;
+    if (round.timer !== undefined && round.due! <= due) return;
+    clearTimeout(round.timer);
+    round.due = due;
+    round.timer = setTimeout(() => {
+      round.timer = undefined;
+      void settleComputer(owner, link, computer);
+    }, wait);
+  }
   activeDashboard = {
     signal,
     receiptsChanged(host) {
-      if (!byHost.has(host)) return;
+      const owner = byHost.get(host);
+      if (!owner) return;
       receiptsDirty = true;
-      flushReceipts();
+      if (!detailPane.hidden) return;
+      render();
+      // What one computer has says nothing about the replies of the others.
+      settleReplies(owner, true);
     },
     flushReceipts,
+    settleReplies,
     forgotten(host) {
       if (!byHost.has(host)) return;
       const inSettings = settingsScreen.open;
@@ -2540,15 +2724,25 @@ function openDashboard(returnTo?: ReviewReturn) {
     const panel = tab === "Inbox" ? undefined : recoveryPanel(included);
     if (panel) nodes.push(panel);
     for (const owner of pending) {
-      const threads = new Map<string, { thread: Thread; count: number }>();
-      for (const { thread } of owner.pending!.values()) {
-        const key = route(owner.host, thread);
-        threads.set(key, { thread, count: (threads.get(key)?.count ?? 0) + 1 });
+      const unconfirmed = owner.settling?.unconfirmed, { full } = replies(owner.host);
+      const threads = new Map<string, { thread: Thread; count: number; queued: number; ended?: "failed" | "cancelled" }>();
+      for (const { id, thread } of owner.pending!.values()) {
+        // A full store refuses the next reply, so say what is in it.
+        const named = !!unconfirmed?.has(id) && !onWay.has(id) && !accepted.has(id);
+        if (!named && !full) continue;
+        const key = route(owner.host, thread), known = threads.get(key);
+        threads.set(key, { thread, count: (known?.count ?? 0) + Number(named), queued: (known?.queued ?? 0) + Number(!named),
+          ended: known?.ended ?? unconfirmed?.get(id) });
       }
-      for (const { thread, count } of threads.values()) {
+      for (const { thread, count, queued, ended } of threads.values()) {
         const machine = thread.remote ? nameOf(owner.host, thread.remote) : displayName(owner.host);
-        nodes.push(button("Check delivery · " + machine + " · " + thread.title + (count > 1 ? " · " + count + " replies" : ""),
-          () => connect(owner.host, thread), "notice"));
+        const notice = button("", () => connect(owner.host, thread), "notice unconfirmed");
+        const about = element("span", !count ? queued > 1 ? queued + " replies queued" : "Reply queued"
+          : count > 1 ? count + (ended ? " replies need attention" : " replies not confirmed")
+          : ended ? "Turn " + ended : "Reply not confirmed");
+        about.append(element("small", thread.title + " · " + machine));
+        notice.append(about, element("span", "Open thread ›", "go"));
+        nodes.push(notice);
       }
     }
     for (const owner of problems) {
@@ -3147,7 +3341,8 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       clearTimeout(update);
       update = undefined;
       clearLoadRetry();
-      owner.viewer = owner.next = owner.pending = undefined;
+      for (const { timer } of owner.settling?.rounds.values() ?? []) clearTimeout(timer);
+      owner.viewer = owner.next = owner.pending = owner.settling = undefined;
       owner.viewerGen = (owner.viewerGen ?? 0) + 1;
       owner.todoReads?.stop();
       owner.todos = owner.loadTodos = owner.todoReads = owner.targets = undefined;
@@ -3269,6 +3464,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
         owner.next = next;
         owner.state = "Live";
         listLive(owner);
+        activeDashboard?.settleReplies(owner);
         schedule.applied();
         loadFailures = 0;
         if (!cursor) void owner.loadTodos?.();
@@ -3351,6 +3547,8 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       connection.way = socket.way;
       owner.viewerGen = (owner.viewerGen ?? 0) + 1;
       owner.load = load;
+      // The list can fail to load. What it holds still has to be said.
+      activeDashboard?.settleReplies(owner);
       if ((viewer.navigation ?? 0) >= 5 && viewer.todos >= 1) {
         let readingTodos = false;
         let todoRefreshQueued = false;
@@ -3450,6 +3648,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
             owner.next = view.next;
             owner.state = "Live";
             listLive(owner);
+            activeDashboard?.settleReplies(owner);
             schedule.applied();
             if (!refreshing) supervisor.recheck.settle(owner);
             render();
@@ -3806,7 +4005,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   };
   // A reply carries no transcript position. Only stick follows the reader:
   // it says whether new items should scroll into view or raise the pill.
-  let resolving = false, denied = false, stick = true;
+  let resolving: Pending | undefined, denied = false, stick = true;
   // Composer facts beyond the receipt itself. A view shows its composer once
   // it has connected; offline keeps the draft and the last known scope.
   let connected = false, replyScope = false, derived = false;
@@ -4027,23 +4226,26 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     images: shots?.count ?? 0, reading: !!shots?.waiting, imagesRefused: !!blockedImages(),
   });
   // Receipt flows own the line while they run. A blocker line is derived
-  // from current facts and replaced or cleared on every update.
+  // from current facts and replaced or cleared on every update. The node is
+  // the page's, so what ends after Back must not write over the next thread.
   function line(tone: Tone, name: Icon, text: string, ...actions: HTMLElement[]) {
+    if (signal.aborted) return;
     clearTimeout(sentClear);
     derived = false;
     covered = undefined;
     receiptLine(receipt, tone, name, text, ...actions);
   }
   function clearLine() {
+    if (signal.aborted) return;
     clearTimeout(sentClear);
     derived = false;
     covered = undefined;
     receipt.replaceChildren();
     receipt.className = "";
   }
-  function deriveLine(tone: Tone, name: Icon, text: string) {
+  function deriveLine(tone: Tone, name: Icon, text: string, ...actions: HTMLElement[]) {
     if (!derived && receipt.firstChild) covered = { tone: receipt.className, nodes: [...receipt.childNodes] };
-    receiptLine(receipt, tone, name, text);
+    receiptLine(receipt, tone, name, text, ...actions);
     derived = true;
   }
   function uncover() {
@@ -4071,6 +4273,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     choice = (event.target as HTMLInputElement).value === "queue" ? "queue" : "steer";
     drawDelivery();
   };
+  // Whatever the line says of a reply that blocks Send, it can be resolved.
+  // One that is on its way cannot: it would be sent, and offered again.
+  const resolveButton = () => {
+    const item = unsettled();
+    return item && !onWay.has(item.id) ? [button("Resolve", () => resolvePending(item))] : [];
+  };
   // Send availability depends only on real blockers, never on transcript
   // freshness. aria-disabled is presentation; send.onclick re-checks.
   function updateSend() {
@@ -4090,8 +4298,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (submitting) send.setAttribute("aria-busy", "true");
     else send.removeAttribute("aria-busy");
     send.querySelector("path")!.setAttribute("d", submitting ? SEND_ARC : SEND_ARROW);
-    if (reason === "offline") deriveLine("mute", "offline", "Not connected. Your draft stays on this iPhone.");
-    else if (reason === "too-long") deriveLine("fail", "alert", "Too long to send · 16 KiB max");
+    if (reason === "offline") {
+      // What the operator is resolving stays in reach without a connection.
+      if (!resolving) deriveLine("mute", "offline", "Not connected. Your draft stays on this iPhone.", ...submitting ? [] : resolveButton());
+    } else if (reason === "too-long") deriveLine("fail", "alert", "Too long to send · 16 KiB max");
     else if (derived) uncover();
     paintTurn();
   }
@@ -4144,7 +4354,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       back: { label: selected.title, run: () => connect(host, selected, undefined, returnTo) } }),
   });
   const carried = (thread: Thread) => {
-    if (!same(thread) || submitting || !viewer) return;
+    if (!same(thread)) return;
+    if (submitting) askAgain = true;
+    if (submitting || !viewer) return updateSend();
+    // The reply that is being resolved can have arrived.
+    if (resolving && !replies(host).has(resolving)) resolving = undefined;
     if (held().length) void checkDelivery();
     else clearLine();
     updateSend();
@@ -4234,7 +4448,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
 
   function showPending(item: Pending) {
-    resolving = false;
+    resolving = undefined;
+    // An earlier screen of this thread is still sending it, and says when it is done.
+    if (onWay.has(item.id)) {
+      line(undefined, "clock", "Sending…");
+      return updateSend();
+    }
     const outcome = ended.get(item.id);
     const actions = denied || !replyable() ? [] : [checkButton()];
     line(outcome ? "fail" : "warn", "alert", outcome === "unsent" ? "Not sent · Resolve before sending more"
@@ -4270,8 +4489,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
 
   function resolvePending(item: Pending) {
     if (submitting || !replies(host).has(item)) return;
-    const outcome = ended.get(item.id);
-    resolving = true;
+    const outcome = ended.get(item.id), waits = accepted.has(item.id);
+    resolving = item;
     const original = element("textarea", "");
     original.readOnly = true;
     original.value = item.text;
@@ -4306,31 +4525,35 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
     };
     const warning = outcome === "unsent" ? "This reply was not sent."
-      : outcome ? "Turn " + outcome + "." : "This reply may have arrived.";
+      : outcome ? "Turn " + outcome + "." : waits ? "This reply was queued on " + named() + " and can still run." : "This reply may have arrived.";
     line("warn", "alert", warning + " Check the thread before resending.", button("Back", () => {
-      resolving = false;
+      resolving = undefined;
       showHeld();
       recheck();
     }));
     if (item.text) receipt.append(original);
     if (item.images) receipt.append(imageCount(item.images.length, attachmentCount(item.images)));
-    if (!hasDraft()) {
-      receipt.append(button("Restore draft", () => void resolve(true)));
-    } else receipt.append(element("span", item.images ? "Send or clear your newer draft to restore this one."
+    // Its computer has it, so sending it again would run it twice.
+    if (!waits && !hasDraft()) receipt.append(button("Restore draft", () => void resolve(true)));
+    else if (!waits) receipt.append(element("span", item.images ? "Send or clear your newer draft to restore this one."
       : "Copy the original above to keep your newer draft."));
     receipt.append(button("Clear local receipt", () => void resolve(false)));
   }
 
-  /** Release this reply's receipt and no other. */
+  /** Release this reply's receipt and no other. It is answered for, also when its screen closed meanwhile. */
   async function finish(item: Pending) {
-    if (signal.aborted || !replies(host).has(item)) return false;
+    if (!replies(host).has(item)) return false;
     await replies(host).change(item, "release");
     activeDashboard?.receiptsChanged(host);
     if (item.images) void sweepImages(host).catch(() => {});
     queued.delete(item.id);
     ended.delete(item.id);
-    if (signal.aborted) return false;
-    resolving = false;
+    if (signal.aborted) {
+      // This thread can be open again, and still call it unconfirmed.
+      replyCarried?.(item.thread);
+      return false;
+    }
+    resolving = undefined;
     return true;
   }
   // Put an unsent message back in its composer. A newer draft is never lost.
@@ -4370,7 +4593,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (submit && (stale() || !replyable() || held().some(({ id }) => id !== item.id && !queued.has(id)))) return "unsent";
       if (stale()) return;
       const asked = era;
-      const { kind } = messageDecision(await call(session, item.thread.remote));
+      const kind = await decide(item, call(session, item.thread.remote));
       if (stale()) return;
       if (kind !== "queued") return kind === "completed" ? "sent" : kind;
       if (asked === era) return "queued";
@@ -4391,6 +4614,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (answer !== "unknown" || ended.get(item.id) !== "unsent") ended.delete(item.id);
     if (answer === "queued") {
       queued.add(item.id);
+      // The list can still call it unconfirmed.
+      activeDashboard?.receiptsChanged(host);
       return;
     }
     queued.delete(item.id);
@@ -4410,6 +4635,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     askAgain = false;
     void checkDelivery();
   }
+  function showChecking() {
+    const item = unsettled();
+    line(undefined, "clock", item && onWay.has(item.id) ? "Sending…" : "Checking delivery…", ...resolveButton());
+  }
   /**
    * Ask the owner about each held reply by its own ID. Never submits. A reply
    * known to be queued is looked up quietly, and the composer stays open.
@@ -4421,7 +4650,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       askAgain = true;
       if (tapped && !submitting && !resolving) {
         tell = true;
-        line(undefined, "clock", "Checking delivery…");
+        showChecking();
       }
       return;
     }
@@ -4429,13 +4658,30 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (!items.length) return;
     askAgain = false;
     tell = tapped || !!unsettled();
-    if (tell) line(undefined, "clock", "Checking delivery…");
+    if (tell) showChecking();
     updateSend();
     asking = session;
     askedAt = Date.now();
     clearTimeout(nextCheck);
     nextCheck = undefined;
-    const answers = await Promise.all(items.map(item => ask(session, item, false)));
+    // What arrived must not be offered as a draft again, so an answer closes
+    // the panel of its reply at once.
+    let known: (() => void) | undefined;
+    const answers = await inLanes(items, threadLanes, async item => {
+      const answer = await ask(session, item, false);
+      if (resolving?.id !== item.id || submitting || answer !== "sent" && answer !== "queued") return answer;
+      submitting = true;
+      try {
+        known = await applyAnswer(item, answer) ?? showHeld;
+        resolving = undefined;
+        if (!signal.aborted) known();
+      } catch { storageFailure(); }
+      finally {
+        submitting = false;
+        updateSend();
+      }
+      return answer;
+    });
     if (asking === session) asking = undefined;
     if (signal.aborted || viewer !== session) return;
     // A reply being sent or resolved owns the line and the receipts.
@@ -4446,7 +4692,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (tell || answers.some((answer, i) => answer !== "queued" || !queued.has(items[i]!.id))) {
       submitting = true;
       updateSend();
-      let notice: (() => void) | undefined;
+      let notice = known;
       for (const [i, item] of items.entries()) {
         const answer = answers[i];
         // A receipt that could not be saved or cleared stays, and blocks Send.
@@ -4485,6 +4731,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     submitting = true;
     line(undefined, "clock", "Sending…");
     updateSend();
+    const settled = underWay(item);
     try {
       check(item.device === host.device && item.host === host.id);
       try {
@@ -4495,7 +4742,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         if (!signal.aborted) {
           if (unsettled()) showHeld();
           else if (error instanceof PendingRepliesFull) line("fail", "alert",
-            "Pending replies reached 128 KiB. Nothing was sent. Go back and use Check delivery to resolve earlier replies, then try again.");
+            "This iPhone can’t hold more unfinished replies (128 KiB). Nothing was sent. Go back to see which threads have them, and try again when one has started or is resolved.");
           else line("fail", "alert", "Couldn’t save the reply on this iPhone. Nothing was sent. Your draft is still here.");
         }
         return;
@@ -4514,8 +4761,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       await saveLocal(host);
       if (signal.aborted) return void carry(host, item);
       const answer = viewer ? await ask(viewer, item, true) : "unsent";
+      settled();
       if (answer) conclude(await applyAnswer(item, answer) ?? showHeld);
     } catch (error) {
+      settled();
       // A reason for the images means the computer never took the turn.
       const reason = reasonIn(error);
       if (item.images && reason && !signal.aborted
@@ -4524,6 +4773,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
       if (!signal.aborted && viewer && (viewer.scopes & 7) === 7) showHeld();
     } finally {
+      settled();
+      // The list, or this thread open again, did not count it while it was out.
+      activeDashboard?.receiptsChanged(host);
+      if (signal.aborted) replyCarried?.(item.thread);
       submitting = false;
       updateSend();
       recheck();

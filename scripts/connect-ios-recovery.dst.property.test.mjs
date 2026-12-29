@@ -391,6 +391,14 @@ it("recovers over any working way, delivers each reply once and gives a revoked 
   await fc.assert(fc.asyncProperty(walk, replay), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 }, Number(process.env.MBT_TIMEOUT ?? 20000));
 
+// Found by the walk above. A change of network asked only links whose list was
+// live, so one that died during its first list waited for its deadlines.
+it("starts again when a link dies before its first list has loaded", async () => {
+  await replay({ jitter: 0.1, commands: [
+    { op: "cloudflare", state: "ok", lose: "closed" }, { op: "wait", ms: 100 }, { op: "wait", ms: 700 }, { op: "wait", ms: 100 },
+  ], heal: { way: "cloudflare", silent: true, told: true, early: false } });
+});
+
 // Found by the walk above. A try that began in a dead zone waited 20 seconds
 // for the old network, whatever iOS said about the new one.
 it("starts again on another network, also while a try waits for the last one", async () => {
