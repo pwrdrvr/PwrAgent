@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { expect, test } from "@playwright/test";
+import { dreamingBatch } from "../src/main/workflows/dreaming-corrections";
 import { runAxeAudit } from "./axe-audit";
 
 test("Dreaming separates scanning, scheduling, starting and tracking at every Factory width", async ({ page }) => {
@@ -379,13 +380,46 @@ test("a saved review stays on its original Agent through navigation and a pendin
   }
 });
 
-test("a saved correction shows the comparison and only verified sources before its draft", async ({ page }) => {
+// Exercise the owner's real card format. An adoption follow-up carries
+// evidence and a rule to check, whereas a new correction carries a patch.
+async function sharedRepeat() {
+  const now = Date.now();
+  const threads = Array.from({ length: 12 }, (_, i) => ({
+    backend: "codex", threadId: i === 3 ? "private-reference" : "checked-" + i,
+  }));
+  const index = (id: string) => threads.findIndex(t => t.threadId === id);
+  const host = {
+    getCachedThreadSummary: ({ threadId }: { threadId: string }) => ({
+      linkedDirectories: [{ path: index(threadId) < 3 ? "/app" : "/library" }],
+    }),
+    readDreamingEntries: async ({ threadId }: { threadId: string }) =>
+      [now - 3000, now - 1000].flatMap((at, period) => [
+        { type: "message", role: "assistant", id: "a" + period, createdAt: at - 1 },
+        { type: "message", role: "user", id: "b" + period, createdAt: at,
+          text: index(threadId) < (period ? 4 : 6) ? "Always run tests before publishing." : "Thanks." },
+      ]),
+  } as unknown as Parameters<typeof dreamingBatch>[0];
+  const scan = (adopted?: string) => dreamingBatch(host, {
+    correctionSources: () => ({ threads, reviews: [], hasAdoptions: !!adopted }),
+    correctionOutcomes: (keys: string[]) => adopted && keys.includes(adopted)
+      ? [{ key: adopted, at: now - 2000, status: "adopted", todoId: "first" }] : [],
+  } as unknown as Parameters<typeof dreamingBatch>[1], now, new AbortController().signal, [],
+  undefined, new Set(["directory:/app", "directory:/library"]));
+  const [item] = (await scan()).inputs;
+  if (!item || !("rule" in item)) throw new Error("No shared correction");
+  const [repeat] = (await scan(item.key)).repeats;
+  if (!repeat || repeat.citations.length !== 4) throw new Error("Missing shared repeat evidence");
+  return repeat;
+}
+
+test("a saved repeat shows the owner comparison and only verified sources", async ({ page }) => {
+  const repeat = await sharedRepeat();
   await page.goto("/factory-v3-1.html");
   const trigger = page.getByRole("tab", { name: /^Dreaming/ });
   await expect(trigger).toBeVisible();
-  await page.evaluate(() => {
+  await page.evaluate(correction => {
     const actor = { backend: "codex", threadId: "reviewer" };
-    const review = { actor, key: "correction-" + "c".repeat(64), todoId: "correction" };
+    const review = { actor, key: correction.key, todoId: "correction" };
     const older = { actor, key: "dream-build-" + "d".repeat(64), todoId: "older" };
     const host = window as unknown as { pwragent: object; opened: string[] };
     host.opened = [];
@@ -405,28 +439,27 @@ test("a saved correction shows the comparison and only verified sources before i
             startedAt: 1, status: "improved", metric: "tokens", slug: "ci-checks", before: 1300, after: 510,
             beforeRuns: 3, afterRuns: 8 }, { id: "ci", startedAt: 1, status: "improved", metric: "failurePct", slug: "ci-checks",
             targetProjectKey: "directory:/Users/harold/pwrdrvr/PwrAgnt", before: 60, after: 15, beforeRuns: 10, afterRuns: 20, sampled: true }],
-          reviewSources: [{ ...review, unavailable: 1, sources: Array.from({ length: 3 }, (_, i) =>
-            ({ backend: "codex", threadId: "checked-" + i, title: "Source thread " + (i + 1) })) }],
+          reviewSources: [{ ...review, unavailable: 1, sources: correction.citations
+            .filter(c => c.threadId !== "private-reference").map((c, i) => ({ ...c, title: "Source thread " + (i + 1) })) }],
         };
       },
       listThreadTodos: async () => ({ todos: [
-        { ...actor, id: review.todoId, key: review.key, status: "open", title: "Review team rule · 6 corrections",
-          detail: ["6 corrections in 5 threads · 7 days", "PwrAgnt 4 · Docs 2",
-            "3 repeats in 12 threads since Dec 20 · Before 6 in 14", "Threads codex/private-reference",
-            "Review only. Apply manually.", "", "--- a/AGENTS.md", "+++ b/AGENTS.md", "@@ -0,0 +1,1 @@",
-            "+- Run the focused tests before publishing."].join("\n") },
+        { ...actor, id: review.todoId, key: review.key, status: "open", title: correction.title, detail: correction.detail },
         { ...actor, id: older.todoId, key: older.key, status: "open", title: "Reduce CI retries",
           action: { type: "start_thread", workMode: "worktree", prompt: "Verify" } },
       ] }),
     });
-  });
+  }, repeat);
   await trigger.click();
   const tab = page.getByRole("tabpanel", { name: "Dreaming" });
   await expect(trigger).toContainText("1");
   await tab.getByRole("button", { name: "Review to-do" }).first().click();
   const review = page.locator(".factory-slideover");
-  await expect(review).toContainText("PwrAgnt 4 · Docs 2");
-  await expect(review).toContainText("3 repeats in 12 threads");
+  await expect(review).toContainText("Shared · repeats by project A 3, B 1");
+  await expect(review).toContainText("Before 6 corrections / 12 threads read");
+  await expect(review).toContainText("After 4 corrections / 12 threads read");
+  await expect(review).toContainText("Check whether the Agent loaded this rule");
+  await expect(review).not.toContainText("Apply changes manually");
   await expect(review).not.toContainText("private-reference");
   await expect(review).toContainText("1 source is no longer available");
   await expect(review.getByRole("button", { name: /Open source/i })).toHaveCount(3);
@@ -450,7 +483,7 @@ test("a saved correction shows the comparison and only verified sources before i
   await page.keyboard.press("Escape");
   await expect(tab).toContainText("Not counted");
   await expect(tab).toContainText("pwragent-site · Not tracked");
-  await expect(tab).toContainText("Run the focused tests before publishing.");
+  await expect(tab).toContainText("Review repeated correction · Run · tests before publishing");
   await expect(tab).toContainText("Unassigned → PwrAgnt · Partial sample");
   if (process.env.FACTORY_DREAMING_CAPTURE) {
     for (const theme of ["light", "dark"] as const) {

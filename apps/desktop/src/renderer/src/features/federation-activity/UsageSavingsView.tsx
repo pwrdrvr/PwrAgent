@@ -212,7 +212,8 @@ function CorrectionRow({ proposal }: { proposal: DreamingProposal }) {
   const id = useId();
   return <li>
     <span className="savings-kind">{proposal.kind}</span>
-    <span>{proposal.slug}<small>{proposal.evidence}{proposal.file && <> · <span className="savings-path">{proposal.file}</span></>}</small></span>
+    <span>{proposal.slug}<small>{proposal.evidence}{proposal.file && <> · <span className="savings-path">{proposal.file}</span></>}</small>
+      {proposal.reviewHint && <small>{proposal.reviewHint}</small>}</span>
     <span className="savings-proposal__actions">
       {proposal.draft && <button type="button" className="savings-link" aria-expanded={open} aria-controls={id}
         aria-label={"Diff for " + proposal.slug} onClick={() => setOpen(!open)}>Diff</button>}
@@ -231,7 +232,8 @@ function Corrections({ rows }: { rows: DreamingProposal[] }) {
     </ul>
     {rows.length > 3 && <button type="button" className="savings-link" aria-expanded={expanded}
       onClick={() => setExpanded(!expanded)}>{expanded ? "Show fewer corrections" : "Show all " + rows.length + " corrections"}</button>}
-    <p className="savings-note">Apply changes manually. In the Dreaming thread, mark the To-do Done to record adoption or dismiss it.</p>
+    <p className="savings-note">{rows.some(row => row.draft) && "Apply changes manually. "}
+      In the Dreaming thread, mark the to-do done after addressing it or dismiss it.</p>
   </div>;
 }
 

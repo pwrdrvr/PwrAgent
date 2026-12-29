@@ -2,6 +2,13 @@ export const correctionTargets = [
   "agent_instructions", "prompt_template", "personal_skill", "claude_skill", "repo_guidance", "repo_doc", "repo_skill",
 ] as const;
 export type CorrectionTarget = typeof correctionTargets[number];
+
+/** Presentation only. Never include the rule following the title in a redacted feed. */
+export function isRepeatedCorrection(title: string, detail: string) {
+  return /^Review repeated correction\b|repeated after adoption/iu.test(title)
+    || /^Repeated after adoption\b/iu.test(detail);
+}
+
 export type CorrectionRule = {
   policy: "require" | "forbid";
   action: string;

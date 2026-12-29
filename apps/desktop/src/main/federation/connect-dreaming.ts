@@ -3,7 +3,7 @@ import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { ConnectDreamingRow as Row } from "@pwragent/shared/contracts/pwf3-registry";
 import { threadTodoActionProject, threadTodoBlockingItems, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { dreamingFailed, isDreamingBuilderKey, oldDreamingScan, type DreamingActor, type DreamingSchedule, type DreamingScope } from "@pwragent/shared/automation-savings";
-import { correctionTargets } from "@pwragent/shared/dreaming-corrections";
+import { correctionTargets, isRepeatedCorrection } from "@pwragent/shared/dreaming-corrections";
 import type { readPhoneDreaming } from "../storage/desktop-automation-savings";
 import { boundedText, inventoryThreads, threadProject } from "./connect-inventory";
 
@@ -15,7 +15,7 @@ function scanKey(actor: DreamingActor, scope: DreamingScope) {
 
 // The suffix on a recurrence can contain the adopted rule itself.
 export function correctionTitle(title: string, detail: string) {
-  if (/^Review repeated correction\b|repeated after adoption/iu.test(title) || /^Repeated after adoption\b/iu.test(detail)) return "Repeated after adoption";
+  if (isRepeatedCorrection(title, detail)) return "Repeated after adoption";
   const target = title.match(/^Review ([a-z ]+) · \d+ corrections$/u)?.[1];
   return target && correctionTargets.some(choice => choice.replaceAll("_", " ") === target) ? title : "Review correction";
 }

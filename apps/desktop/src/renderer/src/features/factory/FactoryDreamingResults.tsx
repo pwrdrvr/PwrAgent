@@ -300,7 +300,8 @@ export function DreamingResults(props: Props) {
               <pre>{build.prompt}</pre></>}
             {legacy?.file && <strong>{legacy.file}</strong>}
             {legacy?.draft && <pre>{legacy.draft}</pre>}
-            {legacy?.reviewOnly && <p>Review only. Apply changes manually, then mark this to-do done in its Agent or dismiss it here.</p>}
+            {legacy?.reviewOnly && <p>Review only. {legacy.reviewHint ?? "Apply changes manually."}{" "}
+              Mark this to-do done in its Agent or dismiss it here.</p>}
             {checkPreview && <p>{preview ? "Outside this ranking. Review the original card in To-dos to start it."
               : "Preview this scope to verify the proposal."}</p>}
             {reason && <p role="alert">{reason}</p>}

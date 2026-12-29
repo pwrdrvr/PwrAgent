@@ -489,6 +489,20 @@ it("shows review-only instruction changes and never offers them as testable scri
   expect(list).toHaveTextContent("Keep line 2.");
 });
 
+it("treats a post-adoption reminder without a patch as a rule check on older owners", async () => {
+  const desktopApi = api(empty, { schedule, result: {
+    last: { actor: schedule, status: "succeeded", at: Date.now(), exit: "review_ready" },
+  } });
+  desktopApi.listThreadTodos.mockResolvedValue({ todos: [{ ...card, key: "correction-" + "b".repeat(64),
+    title: "Review repeated correction · Prefer · pnpm", detail: "3 corrections in 7 days\nThreads codex/private-reference" }] });
+  view(desktopApi);
+  const list = await screen.findByRole("list", { name: "Open Dreaming corrections" });
+  expect(screen.getByText(/Check whether the Agent loaded this rule/)).toBeVisible();
+  expect(screen.queryByText(/Apply changes manually/)).toBeNull();
+  expect(within(list).queryByRole("button")).toBeNull();
+  expect(list).not.toHaveTextContent("private-reference");
+});
+
 it("shows the correction preview without spending or offering test and tracking actions", async () => {
   const desktopApi = api(empty, { schedule, result: {
     last: { actor: schedule, status: "succeeded", at: Date.now(), exit: "review_ready" },

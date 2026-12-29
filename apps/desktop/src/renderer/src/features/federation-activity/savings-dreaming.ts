@@ -2,6 +2,7 @@ import {
   dreamingScheduleSummary, type DreamingActor, type DreamingEvaluation, type DreamingResult,
 } from "@pwragent/shared/automation-savings";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { isRepeatedCorrection } from "@pwragent/shared/dreaming-corrections";
 
 export const DREAMING_CARD_KEY_PREFIX = "dreaming-";
 /** The most one run sets aside for classification. A reserve, not a billing cap. */
@@ -22,6 +23,7 @@ export type DreamingProposal = {
   evidence?: string;
   draft?: string;
   reviewOnly?: boolean;
+  reviewHint?: string;
   file?: string;
 };
 
@@ -53,6 +55,8 @@ export function dreamingProposal(todo: ThreadTodo): DreamingProposal | undefined
     return {
       id: todo.id, kind: target ? target[0]!.toUpperCase() + target.slice(1) : "Correction",
       slug: rule || todo.title, reviewOnly: true, file, draft, evidence,
+      reviewHint: !draft && isRepeatedCorrection(todo.title, detail)
+        ? "Check whether the Agent loaded this rule for the affected runs." : undefined,
     };
   }
   if (!todo.key.startsWith(DREAMING_CARD_KEY_PREFIX)) return undefined;
