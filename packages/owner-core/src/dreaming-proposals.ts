@@ -6,6 +6,7 @@ import type { Observation } from "./dreaming-study";
 // Only the owner sees these short-lived references. The worker has already
 // collapsed tool calls to distinct turns, procedures to pairs, and jobs to runs.
 export type DreamingObservation = Observation & {
+  projectKey?: string | null;
   backend?: string | null;
   threadId?: string | null;
   retries?: number;
@@ -62,7 +63,8 @@ const digest = (value: string) => createHash("sha256").update(value).digest("hex
 
 export function rankDreaming(rows: DreamingObservation[], scope: DreamingScope,
   resolve: (backend: string, threadId: string) => string | undefined,
-  feedback?: (keys: string[]) => Map<string, Pick<DreamingProposal, "status" | "todoId" | "launched" | "actor">>) {
+  feedback?: (keys: string[]) => Map<string, Pick<DreamingProposal, "status" | "todoId" | "launched" | "actor">>,
+  registered?: ReadonlySet<string>) {
   const groups = new Map<string, Group>();
   const projects = new Map<string, string | undefined>();
   let sampled = false;
@@ -74,14 +76,19 @@ export function rankDreaming(rows: DreamingObservation[], scope: DreamingScope,
       continue;
     }
     const ref = backend && threadId ? JSON.stringify([backend, threadId]) : undefined;
-    if (ref && !projects.has(ref)) {
+    // Task edges pin the admitted project. Only older edges need navigation.
+    if (row.projectKey != null && registered && !registered.has(row.projectKey)) {
+      if (!scope.projectKey || scope.projectKey === row.projectKey) sampled = true;
+      continue;
+    }
+    if (row.projectKey == null && ref && !projects.has(ref)) {
       if (projects.size >= 128) {
         sampled = true;
         continue;
       }
       projects.set(ref, resolve(backend!, threadId!));
     }
-    const projectKey = ref ? projects.get(ref) : undefined;
+    const projectKey = row.projectKey ?? (ref ? projects.get(ref) : undefined);
     // Never reassign a thread to the scanning Agent or an unrelated target.
     if (ref && !projectKey) {
       sampled = true;

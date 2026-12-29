@@ -86,7 +86,7 @@ export function dreamingProposals(host: DesktopBackendRegistry, store: ReturnTyp
     if (scope.projectKey && key !== scope.projectKey) return key;
     return key && projects.has(key) ? key : undefined;
   }, keys => new Map(store.builderOutcomes(keys).map(({ key, launched, backend, threadId, ...row }) =>
-    [key, { ...row, launched: Boolean(launched), actor: { backend, threadId } }])));
+    [key, { ...row, launched: Boolean(launched), actor: { backend, threadId } }])), projects);
   return result;
 }
 

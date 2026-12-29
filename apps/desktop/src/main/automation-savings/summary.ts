@@ -72,8 +72,8 @@ export async function readDreaming(store: Ledger, preview = false, adoption?: Ad
         let partial = !!sample.sampled;
         for (const row of rows) {
           if (row.source === "coverage") continue;
-          let key: string | null = null;
-          if (row.backend && row.threadId) {
+          let key = row.projectKey ?? null;
+          if (key === null && row.backend && row.threadId) {
             const identity = JSON.stringify([row.backend, row.threadId]);
             if (!projects.has(identity) && projects.size < 128) {
               projects.set(identity, projectFor?.(row.backend, row.threadId));

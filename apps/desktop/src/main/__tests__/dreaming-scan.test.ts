@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import fc from "fast-check";
 import type { ThreadToolInvocationRecord, ThreadToolInvocationStatus } from "@pwragent/shared/contracts/normalized-app-server";
 import { AutomationSavingsStore, dreamingSample } from "@pwragent/sqlite-storage/automation-savings-store";
+import { rankDreaming } from "@pwragent/owner-core/dreaming-proposals";
 import { readDreaming } from "../automation-savings/summary";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
@@ -162,6 +163,31 @@ it("keeps both versions of the built-in graph for saved inputs and checkpoints",
   expect(store.get("dreaming", 1).inputs).toEqual({});
   expect(store.get("dreaming").version).toBe(2);
   expect(store.list().filter(g => g.slug === "dreaming")).toHaveLength(1);
+});
+
+it("ranks and measures dispatched roles by the admitted project even without a conversation", async () => {
+  await savingsWorker(tempDir);
+  const projectKey = "directory:/dispatch";
+  const parent = "directory:/origin";
+  const resolve = (_: string, id: string) => id === "lead" ? parent : undefined;
+  const insert = db.raw.prepare("INSERT INTO task_edges(id,parent_backend,parent_thread,backend,thread,metadata) VALUES (?, ?, ?, ?, ?, ?)");
+  for (const [i, origin] of ["lead", "operator:2", "lead", "operator:4", "lead"].entries()) {
+    insert.run(String(i), "codex", origin, "codex", "child-" + i, JSON.stringify({
+      projectKey: i === 4 ? parent : projectKey, roleSlug: "review", finishedAt: now - 10 + i,
+      ...([2, 3].includes(i) ? { status: "completed" } : { status: "failed", failure: "timeout" }),
+    }));
+  }
+  const rows = dreamingSample(db.raw, now, [], true).evidence!;
+  const ranked = rankDreaming(rows, {}, resolve);
+  expect.soft(ranked.proposals).toMatchObject([{ projectKey, slug: "review.timeout", runs: 4, failures: 2 }]);
+  expect(rankDreaming(rows, {}, resolve, undefined, new Set([parent])).proposals).toEqual([]);
+  expect.soft(rankDreaming(rows, { projectKey: parent }, resolve).proposals).toEqual([]);
+  db.setMeta("dreaming.studies", JSON.stringify([{
+    id: "study", builderKey: "dream-build-" + "a".repeat(64), projectKey, source: "role", slug: "review.timeout",
+    startedAt: now - 9, beforeRuns: 2, metric: "failurePct", before: 100,
+  }]));
+  expect((await readDreaming(ledger, false, undefined, undefined, resolve)).evaluations)
+    .toMatchObject([{ projectKey, afterRuns: 2, after: 0, status: "improved" }]);
 });
 
 it("includes successful role controls without spend and keeps retry evidence separate from the classifier", () => {

@@ -164,7 +164,8 @@ export const savingsSignalsSql = `
   ), procedures AS (
     SELECT * FROM ordered WHERE incident_only = 0
   ), roles AS MATERIALIZED (
-    SELECT parent_backend, parent_thread, json_extract(metadata, '$.finishedAt') AS at,
+    SELECT parent_backend, parent_thread, backend, thread, json_extract(metadata, '$.projectKey') AS project_key,
+      json_extract(metadata, '$.finishedAt') AS at,
       json_extract(metadata, '$.status') AS status, json_extract(metadata, '$.roleSlug') AS role, json_extract(metadata, '$.failure') AS failure
     FROM task_edges ORDER BY rowid DESC LIMIT 512
   ), runs AS MATERIALIZED (
@@ -195,40 +196,42 @@ export const savingsSignalsSql = `
     SELECT * FROM window WHERE kind = 'workflow' AND slug != 'dreaming' LIMIT 512
   ), observations AS (
     SELECT 'token_miser' AS source, prior || '_then_' || name AS slug, MAX(created_at) AS at,
-      SUM(COALESCE(tokens, 0)) AS tokens, 0 AS micros, NULL AS success, NULL AS backend, NULL AS threadId, 0 AS retries, 0 AS errors
+      SUM(COALESCE(tokens, 0)) AS tokens, 0 AS micros, NULL AS success, NULL AS backend, NULL AS threadId, 0 AS retries, 0 AS errors, NULL AS projectKey
       FROM pairs WHERE prior != name AND prior NOT GLOB '*[^a-zA-Z0-9_.-]*'
         AND name NOT GLOB '*[^a-zA-Z0-9_.-]*' GROUP BY thread_id, turn, prior, name
     UNION ALL SELECT 'procedure', prior || '_then_' || family, MAX(observed_at),
-        SUM(estimated_output_tokens), 0, MIN(prior_status = 'completed' AND status = 'completed'), backend, thread_id, 0, 0
+        SUM(estimated_output_tokens), 0, MIN(prior_status = 'completed' AND status = 'completed'), backend, thread_id, 0, 0, NULL
       FROM procedures WHERE prior != family AND prior_status IN ('completed', 'failed') AND status IN ('completed', 'failed')
       GROUP BY backend, thread_id, turn_id, prior, family
     -- Older summaries contain untagged procedures only.
     UNION ALL SELECT CASE WHEN json_extract(p.value, '$.source') = 'tool' THEN 'tool' ELSE 'procedure' END,
         json_extract(p.value, '$.slug'), json_extract(p.value, '$.at'),
         json_extract(p.value, '$.tokens'), 0, json_extract(p.value, '$.success'), settled.backend, settled.thread_id,
-        COALESCE(json_extract(p.value, '$.retries'), 0), COALESCE(json_extract(p.value, '$.errors'), 0)
+        COALESCE(json_extract(p.value, '$.retries'), 0), COALESCE(json_extract(p.value, '$.errors'), 0), NULL
       FROM settled CROSS JOIN json_each(settled.procedures) p
       WHERE json_extract(p.value, '$.at') BETWEEN ?1 AND ?2
     UNION ALL SELECT 'tool', family, MAX(observed_at), SUM(estimated_output_tokens), 0,
         MIN(status = 'completed'), backend, thread_id,
-        MAX(CASE WHEN prior_status = 'failed' AND command = prior_command THEN 1 ELSE 0 END), MAX(error_lines > 0)
+        MAX(CASE WHEN prior_status = 'failed' AND command = prior_command THEN 1 ELSE 0 END), MAX(error_lines > 0), NULL
       FROM procedures WHERE family IS NOT NULL AND status IN ('completed', 'failed')
       GROUP BY backend, thread_id, turn_id, family
     -- Keep successful controls even when all prior failures have aged out.
-    UNION ALL SELECT 'role', role || '.' || reason.value, at, 0, 0, status = 'completed', parent_backend, parent_thread, 0, 0
+    UNION ALL SELECT 'role', role || '.' || reason.value, at, 0, 0, status = 'completed',
+        CASE WHEN project_key IS NULL THEN parent_backend ELSE backend END,
+        CASE WHEN project_key IS NULL THEN parent_thread ELSE thread END, 0, 0, project_key
       FROM roles CROSS JOIN json_each('["rateLimit","context","provider","blocked","timeout"]') reason
       WHERE at BETWEEN ?1 AND ?2 AND (status = 'completed' OR (status = 'failed' AND failure = reason.value))
-    UNION ALL SELECT 'automation', automation_id, completed_at, 0, accounted_cost_micros, 1, NULL, NULL, 0, 0
+    UNION ALL SELECT 'automation', automation_id, completed_at, 0, accounted_cost_micros, 1, NULL, NULL, 0, 0, NULL
       FROM runs
-    UNION ALL SELECT 'automation', automation_id, completed_at, 0, NULL, 0, NULL, NULL, 0, 0
+    UNION ALL SELECT 'automation', automation_id, completed_at, 0, NULL, 0, NULL, NULL, 0, 0, NULL
       FROM failures WHERE completed_at BETWEEN ?1 AND ?2
-    UNION ALL SELECT 'factory', workflow_id, at, tokens, spend, failed_json IS NULL, backend, thread_id, 0, 0
+    UNION ALL SELECT 'factory', workflow_id, at, tokens, spend, failed_json IS NULL, backend, thread_id, 0, 0, NULL
       FROM executions WHERE spend IS NOT NULL
     UNION ALL SELECT 'workflow', h.slug, MAX(h.at), SUM(h.tokens + COALESCE(l.total_tokens, 0)),
       SUM(h.measured + COALESCE(l.total_cost_micros, h.estimated)),
       json_extract(g.summary, '$.status') = 'succeeded',
       CASE WHEN MIN(h.backend) = MAX(h.backend) THEN h.backend END,
-      CASE WHEN MIN(h.thread_id) = MAX(h.thread_id) THEN h.thread_id END, 0, 0
+      CASE WHEN MIN(h.thread_id) = MAX(h.thread_id) THEN h.thread_id END, 0, 0, NULL
       FROM history h LEFT JOIN workflow_graph_runs g ON g.id = h.run_id
       LEFT JOIN thread_usage_lines l ON l.rowid = (
         SELECT u.line_id FROM automation_savings_usage u
@@ -242,7 +245,7 @@ export const savingsSignalsSql = `
   UNION ALL SELECT 'coverage', '', ?2, 0, 0,
     (SELECT COUNT(*) FROM settled) = 2048 OR (SELECT COUNT(*) FROM tools) = 2048 OR (SELECT COUNT(*) FROM objects) = 1024 OR (SELECT COUNT(*) FROM runs) = 512
     OR (SELECT COUNT(*) FROM failures) = 512 OR (SELECT COUNT(*) FROM factory) = 128
-    OR (SELECT COUNT(*) FROM window) = 2048 OR (SELECT COUNT(*) FROM history) = 512 OR (SELECT COUNT(*) FROM roles) = 512, NULL, NULL, 0, 0
+    OR (SELECT COUNT(*) FROM window) = 2048 OR (SELECT COUNT(*) FROM history) = 512 OR (SELECT COUNT(*) FROM roles) = 512, NULL, NULL, 0, 0, NULL
 `;
 
 // Read clean controls and durable observations in the same snapshot. The
@@ -250,7 +253,7 @@ export const savingsSignalsSql = `
 // Sparse incident rows alone cannot establish a denominator or adjacency.
 const savingsSignalsWithControlsSql = savingsSignalsSql + `
   UNION ALL SELECT 'tool', json_extract(c.value, '$.slug'), json_extract(c.value, '$.at'),
-    json_extract(c.value, '$.tokens'), 0, 1, json_extract(c.value, '$.backend'), json_extract(c.value, '$.threadId'), 0, 0
+    json_extract(c.value, '$.tokens'), 0, 1, json_extract(c.value, '$.backend'), json_extract(c.value, '$.threadId'), 0, 0, NULL
   FROM json_each(?3) c WHERE json_extract(c.value, '$.at') BETWEEN ?1 AND ?2
     AND NOT EXISTS (SELECT 1 FROM thread_tool_turn_summaries s
       WHERE s.backend = json_extract(c.value, '$.backend') AND s.thread_id = json_extract(c.value, '$.threadId')
