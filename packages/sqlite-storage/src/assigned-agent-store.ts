@@ -3,6 +3,8 @@ import { lineageNode, taskLineage, type TaskPrice } from "@pwragent/owner-core/a
 import {
   taskKey, type AgentDefinition, type AssignedAgent, type TaskActor, type TaskEdge, type TaskThread,
 } from "@pwragent/shared/assigned-agents";
+import type { ReflectionOutcome } from "@pwragent/owner-core/dreaming-reflection";
+import { studyWindow } from "@pwragent/owner-core/dreaming-study";
 import type { StateDb } from "./state-db";
 
 export const ASSIGNED_AGENT_SCHEMA = `
@@ -183,6 +185,52 @@ function parseDispatchRow(row: RawDispatchRow): AssignedDispatchRecord {
 
 export class AssignedAgentStore {
   constructor(private readonly state: StateDb, private readonly alive: (pid: number) => boolean) {}
+
+  /** No recovery, owner liveness checks or transcript fields. Bound both tails
+   * before filtering so even an empty project cannot scan profile history.
+   * Dispatches can identify legacy profile workers only by their exact turn. */
+  reflectionOutcomes(projectKey: string, now: number): ReflectionOutcome[] {
+    if (!projectKey.startsWith("directory:") || !Number.isSafeInteger(now)) return [];
+    return this.state.raw.prepare(`
+      WITH recent AS MATERIALIZED (
+        SELECT rowid AS seq FROM task_edges ORDER BY rowid DESC LIMIT 2048
+      ), requests AS MATERIALIZED (
+        SELECT rowid AS seq FROM assigned_dispatches ORDER BY rowid DESC LIMIT 2048
+      ), candidates AS (
+        SELECT e.id, json_extract(e.metadata, '$.roleId') AS role,
+          NULL AS project_key, NULL AS dispatch, NULL AS delivery
+        FROM recent CROSS JOIN task_edges e ON e.rowid = recent.seq
+        UNION ALL
+        SELECT json_array(d.worker_backend, d.worker_thread_id, d.worker_turn_id),
+          d.role_id, d.project_key, d.status, d.delivery_state
+        FROM requests CROSS JOIN assigned_dispatches d ON d.rowid = requests.seq
+        WHERE d.worker_turn_id IS NOT NULL AND d.project_key = @project
+      ), turns AS (
+        SELECT id, role, max(project_key) AS project_key, max(dispatch) AS dispatch, max(delivery) AS delivery
+        FROM candidates GROUP BY id, role
+      )
+      SELECT e.id, a.id AS roleId, a.slug AS role,
+        json_extract(a.definition, '$.instructionsTemplateId') AS template,
+        CASE WHEN json_extract(e.metadata, '$.parent.turnId') <> ''
+          THEN json_array(e.parent_backend, e.parent_thread, json_extract(e.metadata, '$.parent.turnId')) END AS parent,
+        json_extract(e.metadata, '$.workflow.runId') AS run,
+        json_extract(e.metadata, '$.workflow.nodeId') AS node,
+        json_extract(e.metadata, '$.workflow.itemIndex') AS item,
+        json_extract(e.metadata, '$.workflow.iteration') AS iteration,
+        json_extract(e.metadata, '$.startedAt') AS startedAt,
+        json_extract(e.metadata, '$.finishedAt') AS finishedAt,
+        json_extract(e.metadata, '$.status') AS status,
+        json_extract(e.metadata, '$.failure') AS failure,
+        turns.dispatch, turns.delivery
+      FROM turns CROSS JOIN task_edges e ON e.id = turns.id
+      CROSS JOIN assigned_agents a ON a.id = json_extract(e.metadata, '$.roleId')
+      WHERE a.id = turns.role AND a.project IN ('', @project)
+        AND coalesce(json_extract(e.metadata, '$.projectKey'), nullif(a.project, ''), turns.project_key) = @project
+        AND startedAt BETWEEN @since AND @now AND finishedAt BETWEEN startedAt AND @now
+        AND json_extract(e.metadata, '$.child.turnId') <> ''
+      ORDER BY finishedAt DESC, e.id LIMIT 2048
+    `).all({ project: projectKey, since: now - studyWindow, now }) as ReflectionOutcome[];
+  }
 
   /** Local operator directory. Read the actual bindings, never join a worker by display name. */
   directory() {

@@ -50,6 +50,8 @@ export type TaskWorkflow = {
 };
 
 export type TaskEdge = {
+  /** Project elected at admission. A singleton's current workspace can change. */
+  projectKey?: string;
   failure?: "rateLimit" | "context" | "provider" | "blocked" | "timeout";
   workflow?: TaskWorkflow;
   navigable?: boolean;

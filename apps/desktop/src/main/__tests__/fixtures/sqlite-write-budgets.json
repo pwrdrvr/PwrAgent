@@ -154,6 +154,7 @@
   "assigned-workflow": {"commits": 7, "note": "Trigger a one-step inline workflow through terminal lineage and run checkpoints", "observedWalBytes": 156560, "rowsChanged": 13, "statements": 13},
   "assigned-refusal": {"commits": 2, "note": "Refuse a queued request before starting a thread", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 2},
   "assigned-delete": {"commits": 1, "note": "Forget role, retaining lineage and thread restrictions", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1},
+  "dreaming-reflection": {"commits": 0, "note": "Scan assigned outcomes and preview project guidance", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "assigned-idle": {"commits": 0, "note": "Read registry and nested lineage with no commits", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "assigned-reuse": {"commits": 4, "note": "Queue and complete a second turn on the same thread", "observedWalBytes": 61800, "rowsChanged": 4, "statements": 4},
   "assigned-first": {"commits": 6, "note": "Admit, restrict, bind and complete the first role turn", "observedWalBytes": 70040, "rowsChanged": 6, "statements": 6},

@@ -507,7 +507,7 @@ export class DesktopAssignedAgents {
             : await start();
           if (turn === "busy") return turn;
           return {
-            parent: actor, child: { ...ref, turnId: turn.turnId }, workflow: workflow?.origin,
+            parent: actor, child: { ...ref, turnId: turn.turnId }, projectKey: project, workflow: workflow?.origin,
             roleName: agent.name, roleSlug: slug, roleId: agent.id, agentMode: agent.mode,
             model: effective?.model ?? selected?.model ?? agent.defaultModel, startedAt, status: "running", title: title ?? agent.name,
             startedByLabel: this.host.getCachedThreadSummary(actor)?.title,
@@ -887,7 +887,7 @@ export class DesktopAssignedAgents {
                     return turn;
                   }
                   return {
-                    parent: parentActor,
+                    parent: parentActor, projectKey: effectiveProjectKey,
                     child: { ...ref, turnId: turn.turnId },
                     roleName: agent.name,
                     roleSlug: agent.slug,
