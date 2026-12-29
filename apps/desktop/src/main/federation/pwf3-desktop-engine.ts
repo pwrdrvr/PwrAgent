@@ -3852,6 +3852,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
           const delay = Math.max(hint, 250 * 2 ** attempt) * (1 + Math.random() / 2);
           if (delay >= remainingBudgetMs()) throw error;
           await waitForReceipt(delay);
+          assertLive?.();
         }
         countHistory("viewer.retry");
       }

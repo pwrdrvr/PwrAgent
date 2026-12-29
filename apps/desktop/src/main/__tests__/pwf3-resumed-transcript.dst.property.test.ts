@@ -1,5 +1,5 @@
 import { getEventListeners } from "node:events";
-import { setImmediate } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import fc from "fast-check";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
@@ -12,6 +12,11 @@ import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-te
 import { network } from "./helpers/pwf3-desktop-network";
 import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount, SimulatedEnvelopeQueue } from "./helpers/dst-kit";
+
+vi.mock("node:timers/promises", async importOriginal => {
+  const timers = await importOriginal<typeof import("node:timers/promises")>();
+  return { ...timers, setTimeout: vi.fn(timers.setTimeout) };
+});
 
 const thread = { backend: "codex", threadId: "t" } as const;
 type Graph = Awaited<ReturnType<typeof network>>;
@@ -518,6 +523,70 @@ it("does not restart a retired warm probe after an earlier approval changes", as
   await expect(late).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
   expect(limits).toEqual([1]);
   expect((await read(4)).replay.entries).toEqual([approval("denied"), row("active", true)]);
+});
+
+it.each([E.ERR_CONFLICT, E.ERR_CURSOR_EXPIRED])("does not retry a retired history read after owner error %i", async code => {
+  const graph = await network(false);
+  const release = Promise.withResolvers<void>();
+  const send = vi.spyOn(graph.client.history, "read").mockImplementationOnce(async () => {
+    await release.promise;
+    return { ok: false, error: { code, retryable: true } };
+  });
+  resetPwf3Telemetry();
+  const pending = reader(graph, graph.client).readThread(thread);
+  expect(send).toHaveBeenCalledOnce();
+  graph.viewer.engine.retireReads("owner");
+  release.resolve();
+  await expect(pending).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  expect(send).toHaveBeenCalledOnce();
+  expect(snapshotPwf3Telemetry().history["viewer.retry"] ?? 0).toBe(0);
+});
+
+it("stops filling a split turn when retired during a nonfinal gap read", async () => {
+  const graph = await network(false);
+  const entries = Array.from({ length: 40 }, (_, i) => ({
+    ...row("split"), id: String(i), text: String(i).padEnd(16384, "x"),
+  }));
+  graph.owner.entries.splice(0, graph.owner.entries.length, ...entries);
+  const history = graph.client.history;
+  const read = history.read.bind(history);
+  let retired = false;
+  const send = vi.spyOn(history, "read").mockImplementation(async (...args) => {
+    const page = await read(...args);
+    if (args[0].gapCursor && !retired) {
+      expect(page).toMatchObject({ ok: true, value: { gapCursor: expect.any(Uint8Array) } });
+      graph.viewer.engine.retireReads("owner");
+      retired = true;
+    }
+    return page;
+  });
+  await expect(reader(graph, graph.client).readThread(thread)).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  expect(send.mock.calls.map(([request]) => !!request.gapCursor)).toEqual([false, true]);
+});
+
+it.each([false, true])("counts only dispatched history retries after busy backoff (retired %s)", async retired => {
+  const graph = await network(false);
+  const clock = createSimulatedClock(Date.now());
+  const monotonic = vi.spyOn(performance, "now").mockImplementation(clock.monotonic);
+  try {
+    const send = vi.spyOn(graph.client.history, "read").mockResolvedValueOnce({
+      ok: false, error: { code: E.ERR_OVERLOADED_BUSY, retryable: true },
+    });
+    vi.mocked(delay).mockImplementationOnce(async ms => {
+      if (retired) graph.viewer.engine.retireReads("owner");
+      clock.advance(ms ?? 0);
+    });
+    resetPwf3Telemetry();
+    const pending = reader(graph, graph.client).readThread(thread);
+    if (retired) await expect(pending).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+    else await expect(pending).resolves.toHaveProperty("replay");
+    expect(clock.monotonic()).toBeGreaterThanOrEqual(250);
+    expect(send).toHaveBeenCalledTimes(retired ? 1 : 2);
+    expect(snapshotPwf3Telemetry().history["viewer.retry"] ?? 0).toBe(send.mock.calls.length - 1);
+  } finally {
+    monotonic.mockRestore();
+    clock.restore();
+  }
 });
 
 it("does not repopulate the active page cache from a retired read", async () => {

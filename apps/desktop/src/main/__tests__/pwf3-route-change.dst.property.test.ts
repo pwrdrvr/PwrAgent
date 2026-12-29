@@ -98,8 +98,19 @@ it.each(cases)("answers one $call across a change of $change", async ({ call, ch
 });
 
 it("preserves the offline result when notified of a withdrawn route before detail arrives", async () => {
-  await fc.assert(fc.asyncProperty(fc.scheduler(), async scheduler =>
-    check("detail", "withdrawn", await race(scheduler, true, "detail", "withdrawn", "sent", true))), { numRuns: 1, seed: 1 });
+  const { backend, owner, viewer } = await network(true);
+  const received = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  Object.assign(owner.reads, { has: () => true, get: () => {
+    received.resolve();
+    return release.promise;
+  } });
+  const detail = backend.readThread(thread);
+  await received.promise;
+  viewer.routes.delete("owner");
+  viewer.engine.refreshNative();
+  release.resolve();
+  await expect(detail).rejects.toMatchObject({ code: E.ERR_PEER_OFFLINE });
 });
 
 it("never reports a route change as lost access, and answers across it", async () => {
