@@ -1252,7 +1252,7 @@ export function createThreadTodoRunners(params: {
         proposedWorkMode: action.workMode ?? null,
       });
       if (claimBuilder) {
-        const registered = project && findExactThreadTodoDirectory(await listLocalProjects(project.key), project.key);
+        const registered = project && findExactThreadTodoProject(await listLocalProjects(project.key), project.key);
         claimBuilder(registered);
       }
       const started = await registry.startThread({
