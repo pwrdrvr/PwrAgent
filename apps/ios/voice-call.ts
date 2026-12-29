@@ -102,6 +102,8 @@ export class PhoneCall {
   private sounded = false;
   private replacement = false;
   private lostAt?: number;
+  private confirmBy?: ReturnType<typeof setTimeout>;
+  private readonly unconfirmed = new Set<string>();
   private opening?: Promise<void>;
   /** True facts about this phone, which the computer hears in order. */
   private readonly facts = { speaking: false, hearing: false, muted: false, visible: true, approvals: false };
@@ -167,9 +169,11 @@ export class PhoneCall {
 
   /** Retry only opening a transport. Never retry start, a tool or an answer. */
   private async reconnect(): Promise<VoiceLine> {
-    const until = this.platform.now() + LOST_MS;
-    for (const delay of [0, 2_000, 5_000]) {
-      if (delay) await pause(delay, this.life.signal);
+    const start = this.platform.now(), until = start + LOST_MS;
+    // Space quick failures across a short outage. Slow ones already spent that time.
+    for (const offset of [0, 2_000, 12_000]) {
+      const delay = start + offset - this.platform.now();
+      if (delay > 0) await pause(delay, this.life.signal);
       const left = until - this.platform.now();
       if (this.over || this.interrupted || this.platform.hidden() || left <= 0) break;
       const attempt = new AbortController();
@@ -233,7 +237,19 @@ export class PhoneCall {
   /** One waiting request, over this call's own line. */
   async request<K extends InboxCall["tag"]>(owner: string | undefined, call: Extract<InboxCall, { tag: K }>): Promise<InboxReply<K>> {
     if (!this.line) throw new Error("Disconnected");
-    return await this.line.inbox(owner, call);
+    // Dismissing the spoken question does not confirm a separate tap.
+    const attempt = "attempt" in call ? call.attempt : undefined;
+    if (attempt) this.unconfirmed.add(attempt.id);
+    try {
+      const result = await this.line.inbox(owner, call);
+      if (attempt) this.unconfirmed.delete(attempt.id);
+      return result;
+    } catch (error) {
+      if (attempt && (attempt.checking === false || (!attempt.checking && error instanceof VoiceRefused))) {
+        this.unconfirmed.delete(attempt.id);
+      }
+      throw error;
+    }
   }
 
   end() { this.finish(); }
@@ -388,8 +404,9 @@ export class PhoneCall {
   }
 
   private disconnected(reason: string, replace = false) {
+    this.route.observe(this.platform.now(), false, true, false);
     this.lossCue();
-    if (this.tools.size || (this.view.ask && !settled(this.view.ask))) {
+    if (this.unconfirmed.size || this.tools.size || (this.view.ask && !settled(this.view.ask))) {
       return this.finish("The call dropped. An action may have finished. Check before asking again.");
     }
     this.finish(reason, replace ? { dropped: true } : {});
@@ -397,7 +414,7 @@ export class PhoneCall {
 
   private dropped() {
     // While another app has the sound, a new call would open the microphone into it.
-    this.disconnected("The sound connection was lost. Tap to talk again.", this.live && !this.interrupted && this.lostAt === undefined);
+    this.disconnected("The sound connection was lost. Tap to talk again.", this.live && !this.interrupted);
   }
 
   /** Only once the voice can hear, so the light on the phone never runs ahead of it. */
@@ -504,14 +521,18 @@ export class PhoneCall {
     line.close();
     // Before the start was answered there is no call to return to.
     if (!this.listening) return this.finish(this.sentence(undefined));
-    this.lostAt = this.platform.now();
+    const retry = this.lostAt !== undefined;
+    if (!retry) {
+      this.lostAt = this.platform.now();
+      this.confirmBy = this.timer(() => this.disconnected("The connection to your computer was lost. Tap to talk again."), LOST_MS);
+    }
     this.publish({});
-    void this.redial();
+    void this.redial(retry);
   }
 
   /** The sound may go on meanwhile. The computer keeps the call for a while. */
-  private async redial() {
-    for (let attempt = 0; !this.over; attempt++) {
+  private async redial(retry: boolean) {
+    for (let attempt = retry ? 1 : 0; !this.over; attempt++) {
       const left = () => LOST_MS - (this.platform.now() - this.lostAt!);
       await pause(Math.min(3_000, attempt * 500, left()), this.life.signal);
       if (this.over) return;
@@ -525,10 +546,8 @@ export class PhoneCall {
           tried.abort();
           continue;
         }
-        this.lostAt = undefined;
         // The computer may have missed any of these while the line was down.
         this.resend();
-        this.publish({});
         void this.listen(line);
         return;
       } catch (error) {
@@ -555,6 +574,13 @@ export class PhoneCall {
         if (seq <= this.after) continue;
         this.after = seq;
         await this.apply(event);
+      }
+      // An open viewer can still belong to a computer that forgot or ended this call.
+      // Process the whole first reply before telling the driver that it came back.
+      if (!this.over && line === this.line && this.lostAt !== undefined) {
+        if (this.confirmBy) this.cancel(this.confirmBy);
+        this.confirmBy = this.lostAt = undefined;
+        this.publish({});
       }
     }
   }

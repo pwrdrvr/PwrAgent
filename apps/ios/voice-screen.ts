@@ -75,8 +75,9 @@ function defaultPlatform(native: Native): Omit<VoicePlatform, "dial" | "approval
           source.disconnect();
           // Left running, it would keep the phone's audio awake after the call.
           if (!--meters) {
-            const suspend = () => { if (!meters) void context!.suspend().catch(() => {}); };
-            const left = audibleUntil - performance.now();
+            const lastCue = audibleUntil;
+            const suspend = () => { if (!meters && lastCue === audibleUntil) void context!.suspend().catch(() => {}); };
+            const left = (audibleUntil - context!.currentTime) * 1000;
             if (left > 0) setTimeout(suspend, left);
             else suspend();
           }
@@ -86,7 +87,7 @@ function defaultPlatform(native: Native): Omit<VoicePlatform, "dial" | "approval
     tones(notes) {
       if (!context || context.state === "suspended" || !meters) return;
       try {
-        const start = context.currentTime;
+        const start = Math.max(context.currentTime, audibleUntil);
         for (const [index, frequency] of notes.slice(0, 3).entries()) {
           const at = start + index * .16;
           const oscillator = context.createOscillator(), gain = context.createGain();
@@ -98,7 +99,7 @@ function defaultPlatform(native: Native): Omit<VoicePlatform, "dial" | "approval
           gain.connect(context.destination);
           oscillator.start(at);
           oscillator.stop(at + .12);
-          audibleUntil = performance.now() + index * 160 + 130;
+          audibleUntil = at + .16;
         }
       } catch { /* Audio cues must never hold up a call. */ }
     },
@@ -123,6 +124,7 @@ export class VoiceScreen {
   private view?: VoiceView;
   private place?: { host: Computer; owner?: string; thread: { backend: string; threadId: string } };
   private redialed = -Infinity;
+  private previous?: string;
   /** `sent` is the person's own tap. After it, nothing that the voice says about this request counts. */
   private request?: { ask: number; element: HTMLElement; busy: boolean; sent?: DecisionAttempt & { choice: string } };
   private drawn: { threads?: unknown; words?: unknown; state?: string } = {};
@@ -152,7 +154,10 @@ export class VoiceScreen {
   }
 
   private part(name: string) { return this.page.querySelector<HTMLElement>(`[data-part=${name}]`)!; }
-  diagnostics() { return this.call?.diagnostics(); }
+  diagnostics() {
+    const current = this.call?.diagnostics();
+    return current && this.previous ? "Before the drop (snapshot at disconnect)\n" + this.previous + "\nAutomatic replacement\n" + current : current;
+  }
   get running() { return !!this.call && !this.call.over; }
 
   /** Whether the buttons that start a call are there. */
@@ -188,6 +193,7 @@ export class VoiceScreen {
 
   private start(earlier?: Pick<VoiceView, "words" | "muted">) {
     if (this.running) return this.show();
+    this.previous = earlier ? this.call?.diagnostics() : undefined;
     const host = earlier && this.host ? this.host : this.port.computer();
     this.request = this.problem = undefined;
     this.drawn = {};
@@ -212,7 +218,7 @@ export class VoiceScreen {
   private changed(view: VoiceView) {
     if (view.dropped && !this.platform.hidden() && performance.now() - this.redialed > REDIAL_MS) {
       this.redialed = performance.now();
-      const note = { role: "assistant" as const, text: "The network changed, so this is a new call. It doesn’t remember what you said before.", done: true };
+      const note = { role: "assistant" as const, text: "The network changed. A new call won’t remember earlier words. An action may have finished. Check before asking again.", done: true };
       return this.start({ words: [...view.words, note], muted: view.muted });
     }
     // An end that the person did not ask for must be seen, not only stop.

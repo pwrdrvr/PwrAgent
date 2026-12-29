@@ -77,7 +77,7 @@ final class VoiceAudio: NSObject, @preconcurrency CXCallObserverDelegate {
     func types(_ ports: [AVAudioSessionPortDescription]) -> String {
       ports.isEmpty ? "unknown" : ports.map { $0.portType.rawValue }.joined(separator: ", ")
     }
-    lastRoute = "iOS session during capture (last observed): in \(types(route.inputs)), out \(types(route.outputs)). WebKit mic unverified."
+    lastRoute = "iOS session during capture (latest call, last observed): in \(types(route.inputs)), out \(types(route.outputs)). WebKit mic unverified."
   }
 
   func callObserver(_ observer: CXCallObserver, callChanged call: CXCall) { tellCalls() }

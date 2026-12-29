@@ -29,15 +29,16 @@ const machines = () => [
 
 /** What the shipped page finds in WebKit, with this test's sound hardware behind it. */
 function webkitSound({ platform }) {
-  const engine = { running: false, tones: [] };
+  const engine = { running: false, tones: [], intervals: [] };
   vi.stubGlobal("RTCPeerConnection", function() { return platform.peer(); });
   vi.stubGlobal("Audio", function() { return platform.audio(); });
   vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: () => platform.microphone() } });
   vi.stubGlobal("AudioContext", class {
-    currentTime = 0;
+    get currentTime() { return performance.now() / 1000; }
     createGain() { return { gain: { setValueAtTime() {}, linearRampToValueAtTime() {} }, connect() {} }; }
     createOscillator() {
-      return { frequency: {}, connect() {}, start() { engine.tones.push(this.frequency.value); }, stop() {} };
+      return { frequency: {}, connect() {}, start(at) { this.at = at; engine.tones.push(this.frequency.value); },
+        stop(at) { engine.intervals.push([this.at, at]); } };
     }
     async resume() { engine.running = true; }
     async suspend() { engine.running = false; }
@@ -457,4 +458,83 @@ it("does not submit an answer again when sound and control fail together", async
   expect(page.voice.querySelector("[data-part=detail]").textContent).toContain("Check");
   expect(decided(page)).toHaveLength(1);
   expect(page.line.tags.filter(tag => tag === "start")).toHaveLength(1);
+});
+
+it.each(["pending", "unknown", "confirmed"])("uses the %s tapped decision even after the spoken question closes", async outcome => {
+  const page = await phone();
+  await page.call();
+  await page.tell(ask());
+  const release = page.fleet.hold();
+  if (outcome === "unknown") page.fleet.machines[0].loses = 1;
+  await page.press("Decline");
+  await page.tell(ask({ state: "closed" }));
+  if (outcome !== "pending") release();
+  await page.tick();
+  page.sound.peers[0].become("failed");
+  await page.tick(1_000);
+  release();
+  await page.tick();
+  expect(decided(page)).toHaveLength(1);
+  const confirmed = outcome === "confirmed";
+  expect(page.line.tags.filter(tag => tag === "start")).toHaveLength(confirmed ? 2 : 1);
+  if (!confirmed) {
+    expect(page.state()).toBe("Call ended");
+    expect(page.voice.querySelector("[data-part=detail]").textContent).toContain("Check");
+  }
+});
+
+it("keeps loss and recovery tones separate when sound comes back mid-cue", async () => {
+  const page = await phone();
+  await page.call();
+  page.sound.peers[0].become("disconnected");
+  await page.tick(1_550);
+  page.sound.peers[0].become("connected");
+  const { intervals } = page.engine;
+  expect(page.engine.tones).toEqual([660, 440, 440, 660]);
+  for (const [i, [start]] of intervals.entries()) {
+    if (i) expect(start).toBeGreaterThanOrEqual(intervals[i - 1][1]);
+  }
+});
+
+it("keeps a record of the dropped call when a new one is automatic", async () => {
+  const page = await phone();
+  await page.call();
+  page.sound.peers[0].become("failed");
+  await page.tick();
+  await page.tell({ kind: "answer", sdp: "v=0" }, { kind: "live" });
+  await page.press("Hide the call");
+  await page.settings("Copy diagnostics");
+  const copy = page.window.webkit.messageHandlers.phone.postMessage.mock.calls.find(([msg]) => msg.action === "copy")[0];
+  expect(copy.data).toContain("Automatic replacement");
+  expect(copy.data).toContain("Before the drop");
+  expect(copy.data).toContain("gaps 1");
+  expect(copy.data).toContain("Control: cloudflare (last known)");
+});
+
+it("can open a replacement after a ten-second outage even when attempts fail fast", async () => {
+  const page = await phone();
+  await page.call();
+  page.line.refuse = new Error("Offline");
+  page.sound.peers[0].become("failed");
+  await page.tick(10_000);
+  page.line.refuse = undefined;
+  await page.tick(5_000);
+  expect(page.line.tags.filter(tag => tag === "start")).toHaveLength(2);
+  expect(page.sound.opened).toBe(1);
+});
+
+it("recovers once when both connections fail and there is no outstanding action", async () => {
+  const page = await phone();
+  await page.call();
+  page.line.refuse = new Error("Offline");
+  page.line.cut();
+  page.sound.peers[0].become("failed");
+  await page.tick(3_000);
+  page.line.refuse = undefined;
+  await page.tick(10_000);
+  expect(page.line.tags.filter(tag => tag === "start")).toHaveLength(2);
+  await page.tell({ kind: "answer", sdp: "v=0" }, { kind: "live" });
+  expect(page.state()).toBe("Listening");
+  expect(page.voice.querySelector(".voice-words").textContent).toContain("Check before asking again.");
+  expect(decided(page)).toHaveLength(0);
 });

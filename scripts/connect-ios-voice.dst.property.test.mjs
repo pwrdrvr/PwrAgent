@@ -11,9 +11,9 @@ const studio = "00000000-0000-4000-8000-000000000001";
 
 function rig({ fleet: options, sound: heard, approvals = true } = {}) {
   const fleet = voiceFleet([{ id: studio, name: "Studio" }], options), sound = phoneSound(heard);
-  const state = { hidden: false, blocked: undefined, dials: 0, opened: [], sockets: [], views: 0, wrong: undefined };
+  const state = { tones: [], hidden: false, blocked: undefined, dials: 0, opened: [], sockets: [], views: 0, wrong: undefined };
   const call = new PhoneCall({
-    ...sound.platform, hidden: () => state.hidden, approvals: () => approvals, now: () => performance.now(),
+    ...sound.platform, tones: notes => state.tones.push(notes), hidden: () => state.hidden, approvals: () => approvals, now: () => performance.now(),
     async dial(signal, lost) {
       state.dials++;
       await state.slow;
@@ -75,9 +75,12 @@ it("tells the truth about the microphone, loses no words, and leaves nothing ope
   await fc.assert(fc.asyncProperty(fc.array(op, { minLength: 1, maxLength: 25, size: "max" }), async list => {
     const it = await running(), { call, line, sound, state } = it;
     const told = [];
-    let muted = false, hidden = false, thinking = false;
+    let muted = false, hidden = false, thinking = false, disconnected = false;
     const held = new Set();
     for (const { kind, who, side, ms } of list) {
+      // A terminal event can arrive while the next dial is backing off. Only
+      // an open wire can deliver end. Take the observation before local teardown.
+      if (!call.over) disconnected = line.open === 0;
       if (kind === "words") {
         const text = "Line " + told.length + ".";
         if (!call.over && !line.refuse) told.push(text);
@@ -116,9 +119,10 @@ it("tells the truth about the microphone, loses no words, and leaves nothing ope
         expect(believed(line)).toMatchObject({ speaking: false, hearing: false, muted, visible: !hidden });
         expect(call.view.words.map(({ text }) => text)).toEqual(told.slice(-40));
       }
+      if (!call.over) disconnected = line.open === 0;
       call.end();
     }
-    await gone(it);
+    await gone(it, disconnected);
   }), { numRuns: Number(process.env.MBT_RUNS) || 40 });
 }, process.env.MBT_RUNS ? 120_000 : undefined);
 
@@ -202,6 +206,8 @@ it("gives up an attempt that hangs on the network it left, and tries again", asy
   await tick(1_000);
   state.slow = undefined;
   await tick(8_000);
+  line.waiting?.(); // An empty successful pull confirms this call.
+  await tick();
   expect(call.view).toMatchObject({ state: "listening", microphone: "on" });
   // The first attempt answers late. It must not take the call over, or stay open.
   stuck.resolve();
@@ -361,6 +367,8 @@ it("gives every interruption its own full grace period, even across a lock and a
       call.visible(!(state.hidden = !state.hidden));
       line.cut();
       await tick(ms);
+      line.waiting?.();
+      await tick();
       expect(call.view.state).toBe("lost");
       sound.peers[0].become("connected");
       await tick(100);
@@ -394,11 +402,74 @@ it("survives a ten-second gap followed by two brief gaps in the same call", asyn
     sound.peers[0].become("disconnected");
     line.cut();
     await tick(duration);
+    line.waiting?.();
+    await tick();
     sound.peers[0].become("connected");
     await tick(100);
     expect(call.view.state).toBe("listening");
   }
   expect(call.diagnostics()).toContain("gaps 3, last recovery 100 ms");
+  call.end();
+  await gone(it);
+});
+
+it.each(["discarded", "ended", "live"])("waits for the first reply on a reconnected line with a %s call", async outcome => {
+  const it = await running(), { call, line, state } = it;
+  const gate = Promise.withResolvers();
+  state.slow = gate.promise;
+  line.cut();
+  await tick(2_000);
+  if (outcome === "discarded") line.call = "another";
+  if (outcome === "ended") line.tell({ kind: "ended", reason: "backend" });
+  gate.resolve();
+  await tick();
+  expect(state.tones).toEqual([[660, 440]]);
+  expect(call.diagnostics()).toContain("last recovery unknown");
+  if (outcome === "live") {
+    expect(call.view.state).toBe("lost");
+    await tick(500);
+    line.tell(said("Back."));
+    await tick();
+    expect(state.tones).toEqual([[660, 440], [440, 660]]);
+    expect(call.diagnostics()).toContain("last recovery 2500 ms");
+    call.end();
+  }
+  expect(call.over).toBe(true);
+  await gone(it, outcome !== "live");
+});
+
+it("does not renew the recovery deadline when an open viewer never confirms the call", async () => {
+  const it = await running(), { call, line } = it;
+  line.cut();
+  await tick(LOST_MS);
+  expect(call.over).toBe(true);
+  expect(call.diagnostics()).toContain("last recovery unknown");
+  await gone(it);
+});
+
+it("closes locally without another dial when audio fails between control attempts", async () => {
+  const it = await running(), { line, sound, state } = it;
+  line.cut();
+  await tick();
+  line.cut();
+  await tick();
+  expect(line.open).toBe(0);
+  const { dials } = state;
+  sound.peers[0].become("failed");
+  await tick(50);
+  await gone(it, true);
+  expect(state.dials).toBe(dials);
+  expect(line.tags).not.toContain("end");
+});
+
+it("releases the gap timers immediately on every healed disconnect", async () => {
+  const it = await running(), { sound, call } = it;
+  const timers = vi.getTimerCount();
+  for (let i = 0; i < 100; i++) {
+    sound.peers[0].become("disconnected");
+    sound.peers[0].become("connected");
+    expect(vi.getTimerCount()).toBe(timers);
+  }
   call.end();
   await gone(it);
 });

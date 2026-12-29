@@ -254,11 +254,14 @@ answer, and a silent one after five minutes.
 
 Each WebRTC disconnect gets up to 15 seconds to heal. A failed peer ends that
 wait immediately. The control line can reconnect to the same call for up to
-20 seconds. When only sound fails, the app can start one new call per minute
+20 seconds. It waits for the computer's first reply about that call before
+signaling recovery. When audio fails, the app can start one new call per minute
 on the same computer while in front. It tries to open the line up to three
-times within 20 seconds, before sending a single start. Mute carries over. Old
+times within 20 seconds (at 0, 2 and 12 seconds if failures are immediate),
+before sending a single start. Mute carries over. Old
 words stay on the screen only. If an action or question was outstanding, check
-the result before asking again. Leave a dropped call alone until parked.
+the result before asking again. An unconfirmed tap blocks automatic replacement
+even if the spoken question has closed. Leave a dropped call alone until parked.
 
 With the call's audio context running, two falling tones signal a break, two
 rising tones signal the same call returning, and three rising tones signal a
@@ -494,7 +497,8 @@ Record the network and lock state separately. The computer's **Route** is for
 app data. The **Voice call** section shows its own control socket, the selected
 WebRTC audio pair's candidate types and protocols, round-trip time, inbound
 jitter and cumulative packet counts. WebRTC samples are up to five seconds
-apart while running. Missing measurements stay unknown. The last iOS session
+apart while running. Missing measurements stay unknown. An automatic replacement
+also includes the previous call's snapshot at disconnect. The last iOS session
 port types observed during capture don't prove which microphone WebKit used.
 Share just the voice section for audio troubleshooting. The rest includes
 computer names and addresses.
