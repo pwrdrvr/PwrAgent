@@ -38,8 +38,8 @@ function fingerprint(key: string, requests: string[]) {
 }
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
-  expect(Object.keys(baseline)).toHaveLength(194);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(664);
+  expect(Object.keys(baseline)).toHaveLength(195);
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(666);
   // A chart preview appends one decision. The five published requests
   // must retain their exact admission and response schemas.
   expect(fingerprint("resource.prepare", baseline["resource.prepare"].slice(1, -1)))
@@ -173,7 +173,7 @@ function discover() {
 
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
-  expect(nonMinimal).toBe(4370);
+  expect(nonMinimal).toBe(4371);
   expect(result).toEqual(baseline);
 });
 

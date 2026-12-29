@@ -273,13 +273,18 @@ The phone's worker differs from the desktop Director's:
   the call is refused unless Codex reports the empty list back. An older Codex
   ignores the field, so the person is told to update it.
 - It gets a short list of ordinary tools and a `phone` namespace: `list_waiting`,
-  `read_waiting`, `ask_for_approval`, `answer_question` and `mark_todo_done`. It
+  `read_waiting`, `ask_for_approval`, `answer_question`, `mark_todo_done` and
+  `set_computer_use`. It
   has no tool to stop a thread, merge, or run Factory. A phone that is paired to
   read only gets no tool that acts.
 - Every call passes [`PhoneVoiceCall`](../apps/desktop/src/main/native-voice/phone-voice-call.ts).
   It checks the phone's live grant on the named computer, passes only listed
   arguments, starts threads with default access, and leaves out computers that
   do not share their threads with this phone.
+- An exclusion applies to new starts on every known profile of that machine
+  for the call, including a brief reconnect. The final page of a machine
+  listing recommends one eligible profile per host. A missing measurement
+  stays unknown. A reported LAN path says nothing about Wi-Fi.
 - Each action is logged with `source: "phone-voice"` and a short hash of the
   phone's key. Messages it sends show “Phone voice” as their origin.
 
@@ -318,8 +323,9 @@ For a waiting Merge card, the phone can separately confirm a **squash merge**
 of one attached GitHub.com pull request. The phone needs its Git and merge
 permissions as well as spoken approvals, an unmuted microphone and a visible
 call. The owner must confirm that its forge settings allow this thread to
-merge in this repository. Older owners that cannot confirm this leave the
-card waiting. The owner runs the phone's guarded Git preflight. The card must offer
+merge in this repository. The card stays in the Inbox if either connection
+lacks WORKSPACE_GIT 3 support for the card binding. Ordinary phone merges
+still use WORKSPACE_GIT 2. The owner runs the phone's guarded Git preflight. The card must offer
 squash, and any expected commit on the card must match the current full head.
 Queues, warnings, errors and custom commit text require screen review.
 
@@ -327,7 +333,8 @@ The app reads the repository, PR number, target branch, short commit and a
 fresh code. The sole approving reply is the requested phrase, for example
 “Squash merge PR 42 code 1234”. A plain yes cannot approve a merge. Losing
 the connection, locking the phone or typing during the question invalidates
-it. The phone preserves each lock, mute and approval change on a busy line.
+it. On a busy line the phone sends pending locks, mutes and opt-outs first,
+then restores the latest settings.
 The app checks the card again and submits its key and digest with the method
 and full revision through `git.merge` once. The owner checks the open card
 and live forge policy at the conditional write. A lost reply permits only an

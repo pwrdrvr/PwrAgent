@@ -56,7 +56,7 @@ async function setup(routed = false, grant = scopes) {
     await line.say({ hearing: false });
     voice.said("user", text);
   }
-  return { git, card, inbox, line, phone, voice, args, ask, hear, answer, gateway, reads, policy };
+  return { git, card, inbox, line, phone, voice, args, ask, hear, answer, gateway, reads, policy, hop };
 }
 
 it("identifies a PR by its validated action even when its title names another PR", async () => {
@@ -246,6 +246,15 @@ it.each([15n, 15n | phoneScope.git, 15n | phoneScope.merge])("requires both extr
   expect(await ask()).toMatchObject({ needsTap: true, say: expect.stringContaining("parked") });
   await vi.waitFor(() => expect(line.state()).toBe("tap"));
   expect(git.refresh).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("leaves the card waiting when a leg only supports ordinary merges (owner leg %s)", async routed => {
+  const { ask, git, phone, hop } = await setup(routed);
+  const leg = routed ? hop.client : phone.session;
+  vi.spyOn(leg, "profiles", "get").mockReturnValue(new Map(leg.profiles).set(5, 2));
+  expect(await ask()).toMatchObject({ needsTap: true, say: expect.stringContaining("parked") });
+  expect(git.refresh).not.toHaveBeenCalled();
+  expect(git.writes).toHaveLength(0);
 });
 
 it("never offers to enqueue a PR or substitute another method", async () => {

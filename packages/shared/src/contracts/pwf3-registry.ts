@@ -27,7 +27,7 @@ import {
   PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
   PWF3_VISUALIZATION_PREVIEW_VERSION,
   PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, PWF3_LINK_REFUSAL_VERSION, PWF3_GIT_WORKSPACE_VERSION,
-  PWF3_WINDOW_SUMMARY_VERSION,
+  PWF3_WINDOW_SUMMARY_VERSION, PWF3_VOICE_MERGE_VERSION,
   WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
@@ -2928,7 +2928,8 @@ function buildRegistry() {
     const { dispatch, lookup, receipt } = commandSchemas(tag);
     if (tag === "git.merge") {
       const options = { variant: tag, profileVersion: PWF3_GIT_WORKSPACE_VERSION, phoneRoute: viewerRoute };
-      register("command.dispatch", profileId, mask, dispatch, receipt, options);
+      register("command.dispatch", profileId, mask, dispatch, receipt, options, ({ typedInput }) =>
+        "voiceCard" in typedInput ? { profileVersion: PWF3_VOICE_MERGE_VERSION } : {});
       register("command.receipt", profileId, mask, lookup, receipt, options);
       continue;
     }

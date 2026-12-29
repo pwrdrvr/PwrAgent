@@ -496,7 +496,9 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
       return
     }
     if input["action"] == "copy" {
-      UIPasteboard.general.string = input["data"] ?? ""
+      var text = input["data"] ?? ""
+      if input["voiceRoute"] == "include" { text += "\n  " + (voice.lastRoute ?? "iOS session during capture: not observed") }
+      UIPasteboard.general.string = text
       replyHandler("", nil)
       return
     }

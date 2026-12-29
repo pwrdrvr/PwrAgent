@@ -4,7 +4,7 @@ import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { bindDecision, decideOperator, type ViewerInboxCall } from "@pwragent/federation/pwf3-client/operator";
-import { Pwf3ConnectVersion, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3ConnectVersion, Pwf3ProfileId, PWF3_VOICE_MERGE_VERSION, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { phoneMerge, phoneRouteVersion } from "@pwragent/shared/contracts/pwf3-phone";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { commandSchemas, decodeInboxReply, encodeInboxCall, validatePwf3Response, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
@@ -89,6 +89,7 @@ export function phoneReach({ session, gateway, inbox, relay, actions, caller, na
   const shares = new Map<string, { until: number; answer: Promise<boolean> }>();
   return {
     local: () => gateway.local(),
+    localStartDestination: card => inbox.startDestination(card) ?? gateway.local(),
     computers: () => [{ label: name() }, ...[...gateway.labels?.() ?? []].map(([owner, label]) => ({ owner, label }))],
     access: owner => {
       const phone = session();
@@ -118,7 +119,12 @@ export function phoneReach({ session, gateway, inbox, relay, actions, caller, na
       await request(owner, call) as InboxReply<K>,
     prepareMerge: async (owner, target, signal, card) => {
       const phone = session(), peer = owner ?? phone.localId;
-      if (!peer || !phone.authenticatedConnectIngress) return;
+      const supportsCard = (leg: Session) => (leg.profiles?.get(Pwf3ProfileId.WORKSPACE_GIT) ?? 0) >= PWF3_VOICE_MERGE_VERSION;
+      if (!peer || !phone.authenticatedConnectIngress || !supportsCard(phone)) return;
+      if (owner !== undefined) {
+        const link = gateway.threads?.(phone, owner);
+        if (!link || typeof link === "string" || !supportsCard(link.session)) return;
+      }
       return prepareVoiceMerge(peer, target, card, async (method, params) => {
         // A replacement line can only learn the outcome of this exact command.
         const lookup = method === "command.receipt";
