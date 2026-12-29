@@ -1387,6 +1387,7 @@ export class McpConnectionGatewayService {
     );
     timer.unref?.();
     const displayName = existing?.displayName ?? "The server";
+    let connected = false;
     try {
       const { launch, secretValues } = await this.prepareStdioLaunch(request.stdio, existing?.id);
       command = launch.command;
@@ -1400,6 +1401,7 @@ export class McpConnectionGatewayService {
       try {
         const upstream = launch.mcpEvents ? new McpModernStdioTransport(transport) : transport;
         await client.connect(upstream, { timeout: this.stdioTestTimeoutMs, signal: controller.signal });
+        connected = true;
         const toolCount = await countSettingsTestTools(client, () => ({
           timeout: this.stdioTestTimeoutMs,
           signal: controller.signal,
@@ -1423,6 +1425,8 @@ export class McpConnectionGatewayService {
         transport,
         displayName,
         command: command ?? request.stdio?.command ?? "The command",
+        mcpEvents: request.stdio?.mcpEvents === true,
+        connected,
         timedOut: controller.signal.aborted
           || (isMcpError(error) && error.code === loadedMcpTypes().ErrorCode.RequestTimeout),
       });
@@ -5170,6 +5174,7 @@ export class McpConnectionGatewayService {
         transport,
         displayName: options.failureName ?? connection.displayName,
         command: launch.command,
+        ...(connection.kind === "stdio" ? { mcpEvents: launch.mcpEvents === true } : {}),
         timedOut: options.discovery.signal.aborted
           || (isMcpError(error) && error.code === loadedMcpTypes().ErrorCode.RequestTimeout),
       });

@@ -85,12 +85,16 @@ This is a new row shape, not a change to an existing key, so the
 
 The **MCP Events** switch on a local command sets `mcp_events = true`.
 It defaults off. With the switch on, **Test** reports whether the server
-offers Events, omits the extension or uses the legacy handshake.
+offers Events, omits the extension or uses the legacy handshake. **Add server**
+without a prior test reports the same outcome after the form closes. With the
+switch off, a server that rejects `initialize` gets a message naming the switch,
+since a server that speaks only 2026-07-28 needs it even without Events.
 The Settings test, inventory and thread sessions all
 use the same [stdio discovery probe](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio).
 An ordinary probe error or two seconds of silence sends the original SDK
 `initialize`. A distinct request ID isolates late replies. An incompatible
-modern version fails the connection. A successful [server/discover](https://modelcontextprotocol.io/specification/2026-07-28/server/discover)
+modern version fails the connection. A package still installing can outlast the
+probe, so an earlier-version result suggests testing again. A successful [server/discover](https://modelcontextprotocol.io/specification/2026-07-28/server/discover)
 selects 2026-07-28 and puts the version, client identity and capabilities
 on each upstream request. The agent-facing bridge keeps its SDK handshake.
 
@@ -120,7 +124,8 @@ Polls default to 100 occurrences and accept 1–100. Each result is limited
 to 256 KiB of JSON and returned as structured content and text. Treat it as
 untrusted data. Deduplicate by `eventId` within the subscription. If
 `truncated` is true, refresh authoritative state. Respect `nextPollMs` unless
-`hasMore` is true.
+`hasMore` is true. Invalid arguments fail before anything is sent, with a
+message naming the argument to fix.
 
 There is no background work, durable cursor, push or webhook delivery,
 user notification or agent wakeup. This adapter supports single-round

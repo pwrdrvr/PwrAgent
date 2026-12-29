@@ -1416,9 +1416,10 @@ export function PluginsSettings(props: {
   };
 
   /** The card made a connection: show its row and start its sign-in there. */
-  const handleServerAdded = async (connection: McpConnectionStatus) => {
+  const handleServerAdded = async (connection: McpConnectionStatus, notice?: string) => {
     await loadConnections();
     revealConnection(connection.id);
+    if (notice) setConnectionNotice({ kind: "success", text: notice });
     if (connection.authMode === "oauth") await authorizeConnection(connection);
   };
 

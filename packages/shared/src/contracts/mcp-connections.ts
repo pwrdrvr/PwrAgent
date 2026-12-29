@@ -1851,7 +1851,7 @@ export type McpStdioTestProblem =
   | "spawn_failed"
   /** It started and exited before answering the MCP handshake. */
   | "exited"
-  /** It kept running but never answered as an MCP server. */
+  /** It kept running but did not complete MCP setup: no answer, or an error. */
   | "no_handshake"
   /** The managed gateway is off, so PwrAgent starts no servers. */
   | "gateway_off";

@@ -36,7 +36,7 @@ const eventTools: Tool[] = [
 ];
 
 type EventRead = { method: "events/list" } | { method: "events/poll"; name: string; limit: number };
-type Pending = { method: "tools/list" } | { method: "tools/call" } | EventRead;
+type Pending = { method: "tools/list" } | { method: "tools/call" } | (EventRead & { withProgress: boolean });
 
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -71,21 +71,28 @@ function count(value: unknown): value is number {
 
 // Native bridges do not necessarily validate calls against the tool schema.
 // In particular, an event filter cannot set request metadata or delivery mode.
-function eventRead(name: string, args: unknown): EventRead | undefined {
-  if (!record(args)) return;
-  if (name === LIST) {
-    if (Object.keys(args).every((key) => key === "cursor") && (args.cursor === undefined || typeof args.cursor === "string")) {
-      return { method: "events/list" };
-    }
-    return;
+// A string names the argument to fix, so the agent need not guess.
+function eventRead(name: string, args: unknown): EventRead | string {
+  if (!record(args)) return "arguments must be an object.";
+  const allowed = name === LIST ? ["cursor"] : ["name", "arguments", "cursor", "maxAgeMs", "maxEvents"];
+  const unknown = Object.keys(args).find((key) => !allowed.includes(key));
+  if (unknown !== undefined) {
+    return `${JSON.stringify(unknown.slice(0, 64))} is not accepted. Use ${allowed.join(", ")}.`
+      + (name === POLL ? " Put event filters inside arguments." : "");
   }
-  if (Object.keys(args).some((key) => !["name", "arguments", "cursor", "maxAgeMs", "maxEvents"].includes(key))) return;
-  if (typeof args.name !== "string" || !args.name) return;
-  if (args.cursor !== undefined && args.cursor !== null && typeof args.cursor !== "string") return;
-  if (args.arguments !== undefined && !record(args.arguments)) return;
-  if (args.maxAgeMs !== undefined && !count(args.maxAgeMs)) return;
+  if (name === LIST) {
+    return args.cursor === undefined || typeof args.cursor === "string"
+      ? { method: "events/list" }
+      : "cursor must be the nextCursor string from the previous page. Omit it for the first page.";
+  }
+  if (typeof args.name !== "string" || !args.name) return `name must be an event name from ${LIST}.`;
+  if (args.cursor !== undefined && args.cursor !== null && typeof args.cursor !== "string") {
+    return "cursor must be null or the cursor string from the previous poll.";
+  }
+  if (args.arguments !== undefined && !record(args.arguments)) return "arguments must be an object.";
+  if (args.maxAgeMs !== undefined && !count(args.maxAgeMs)) return "maxAgeMs must be an integer of 0 or more.";
   const limit = args.maxEvents === undefined ? MAX_EVENTS : args.maxEvents;
-  if (!count(limit) || !limit || limit > MAX_EVENTS) return;
+  if (!count(limit) || !limit || limit > MAX_EVENTS) return `maxEvents must be an integer from 1 to ${MAX_EVENTS}.`;
   return { method: "events/poll", name: args.name, limit };
 }
 
@@ -109,7 +116,8 @@ function eventResult(id: RequestId, read: EventRead, result: Record<string, unkn
   if (!validEvents(read, result)) return failure(id, "Invalid " + read.method + " result.");
   const text = JSON.stringify(result);
   if (Buffer.byteLength(text) > MAX_MCP_CONTEXT_RESULT_BYTES) {
-    return failure(id, "Event reply exceeds 256 KiB. Request a smaller batch.");
+    return failure(id, "Event reply exceeds 256 KiB."
+      + (read.method === "events/poll" && read.limit > 1 ? " Use a smaller maxEvents with the same cursor." : ""));
   }
   return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text }], structuredContent: result } };
 }
@@ -218,6 +226,23 @@ export class McpModernStdioTransport implements Transport {
     if (message.id === undefined) return;
     const id = message.id;
     const pending = this.pending.get(id);
+    // The SDK queues progress handlers but removes them synchronously on
+    // completion. Let earlier notifications from the same stdout chunk run
+    // first. A cancellation or close can still retire the pending read.
+    if (pending && "withProgress" in pending && pending.withProgress) {
+      void Promise.resolve().then(() => {
+        if (this.pending.get(id) === pending) this.complete(id, pending, message);
+      }).catch((error) => this.onerror?.(error));
+      return;
+    }
+    this.complete(id, pending, message);
+  }
+
+  private complete(
+    id: RequestId,
+    pending: Pending | undefined,
+    message: Exclude<JSONRPCMessage, { method: string }>,
+  ): void {
     this.pending.delete(id);
     if (!("result" in message)) return this.onmessage?.(message);
     const result = message.result;
@@ -278,10 +303,12 @@ export class McpModernStdioTransport implements Transport {
     } else if (this.events && method === "tools/call" && (params.name === LIST || params.name === POLL)) {
       const args = params.arguments === undefined ? {} : params.arguments;
       const read = eventRead(params.name, args);
-      if (!read || !record(args)) return this.onmessage?.(failure(id, "Invalid MCP Events arguments.", -32602));
+      if (typeof read === "string" || !record(args)) {
+        return this.onmessage?.(failure(id, "Invalid MCP Events arguments: " + read, -32602));
+      }
       method = read.method;
-      this.pending.set(id, read);
       const progressToken = params._meta?.progressToken;
+      this.pending.set(id, { ...read, withProgress: progressToken !== undefined });
       params = {
         ...(read.method === "events/poll" ? { cursor: null, maxEvents: read.limit } : {}),
         ...args,

@@ -112,10 +112,13 @@ describe("opt-in MCP discovery", () => {
     discover({ extensions: { [events]: {} } });
     await host.send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
     expect(received[1]).toMatchObject({ result: { tools: [{ name: "pwragent_events_list" }, { name: "pwragent_events_poll" }] } });
-    for (const args of [{ maxEvents: 101 }, { cursor: 1 }, { _meta: {} }, { maxAgeMs: -1 }, { arguments: [] }, { name: "" }]) {
+    for (const [args, field] of [
+      [{ maxEvents: 101 }, "maxEvents"], [{ cursor: 1 }, "cursor"], [{ filter: {} }, "filter"], [{ _meta: {} }, "_meta"],
+      [{ maxAgeMs: -1 }, "maxAgeMs"], [{ arguments: [] }, "arguments"], [{ name: "" }, "name"],
+    ] as const) {
       const id = received.length;
       await host.send(poll(id, { name: "event", ...args }));
-      expect(received[id]).toMatchObject({ id, error: { code: -32602 } });
+      expect(received[id]).toMatchObject({ id, error: { code: -32602, message: expect.stringContaining(field) } });
     }
     expect(sent).toHaveLength(1);
   });
@@ -133,6 +136,23 @@ describe("opt-in MCP discovery", () => {
     reply({ jsonrpc: "2.0", id: 1, result: { events: [], cursor: "next", hasMore: true, nextPollMs: 0, truncated: false, ...patch } });
     expect(received[1]).toMatchObject({ id: 1, error: { code: -32603 } });
     expect(sent).toHaveLength(2);
+  });
+
+  it("suggests a smaller batch only for a poll, because a list has no batch size", async () => {
+    const { host, received, discover, reply } = await probe();
+    discover({ extensions: { [events]: {} } });
+    const big = "x".repeat(262144);
+    await host.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "pwragent_events_list" } });
+    reply({ jsonrpc: "2.0", id: 1, result: { events: [{
+      name: "wanted", description: big, delivery: ["poll"], inputSchema: { type: "object" }, payloadSchema: {},
+    }] } });
+    await host.send(poll(2, { name: "wanted" }));
+    reply({ jsonrpc: "2.0", id: 2, result: {
+      events: [{ name: "wanted", eventId: "a", timestamp: "2026-12-01T00:00:00Z", data: { big } }],
+      cursor: null, hasMore: false, nextPollMs: 0, truncated: false,
+    } });
+    expect(received[1]).toMatchObject({ id: 1, error: { message: expect.not.stringContaining("smaller") } });
+    expect(received[2]).toMatchObject({ id: 2, error: { message: expect.stringContaining("smaller maxEvents") } });
   });
 
   it("returns a missing poll cursor as null in both result representations", async () => {
@@ -168,6 +188,18 @@ describe("opt-in MCP discovery", () => {
       { method: "events/list", params: { _meta: { progressToken: 0 } } },
       { method: "events/poll", params: { name: "wanted", _meta: { progressToken: "read" } } },
     ]);
+  });
+
+  it("retires a queued Events reply if the caller cancels during progress delivery", async () => {
+    const { host, received, discover, reply } = await probe();
+    discover({ extensions: { [events]: {} } });
+    await host.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+      name: "pwragent_events_list", _meta: { progressToken: 1 },
+    } });
+    reply({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: 1, progress: 1 } });
+    reply({ jsonrpc: "2.0", id: 1, result: { events: [] } });
+    await host.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
+    expect(received.slice(1)).toMatchObject([{ method: "notifications/progress" }]);
   });
 
   it.each([false, 0, null, "text", [1], { field: 1 }].map((value) => ({ value })))("preserves unschematized JSON tool value $value", async ({ value }) => {

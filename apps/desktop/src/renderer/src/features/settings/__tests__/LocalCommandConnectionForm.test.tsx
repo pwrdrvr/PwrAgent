@@ -8,9 +8,9 @@ import {
 afterEach(cleanup);
 
 it.each([
-  ["legacy", "legacy handshake"],
-  ["available", "MCP Events tools are available"],
-  ["unavailable", "did not advertise MCP Events"],
+  ["legacy", "MCP Events was not found. The server connected with an earlier MCP version. If it was still installing or starting, test again."],
+  ["available", "MCP Events is available. The count includes pwragent_events_list and pwragent_events_poll"],
+  ["unavailable", "The server does not offer MCP Events. Its own tools still work."],
 ] as const)("explains the %s discovery outcome", (eventDiscovery, message) => {
   render(<LocalCommandTestResult result={{ ok: true, command: "/server", elapsedMs: 40, toolCount: 2, eventDiscovery }} />);
   expect(screen.getByRole("status")).toHaveTextContent(message);

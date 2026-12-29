@@ -11,6 +11,7 @@ import {
   resolveStdioExecutable,
   resolveStdioLaunch,
 } from "../mcp-connections/mcp-stdio-launch";
+import { mcpTypes } from "../mcp-connections/mcp-sdk";
 import { McpStdioSecretVault } from "../mcp-connections/mcp-stdio-secret-vault";
 
 const temporaryDirectories: string[] = [];
@@ -202,6 +203,21 @@ describe("secrets in output", () => {
     expect(describeStdioStartFailure({ ...base, error: errno("ENOENT") }).problem).toBe("not_found");
     expect(describeStdioStartFailure({ ...base, error: errno("EACCES") }).problem).toBe("not_executable");
     expect(describeStdioStartFailure({ ...base, error: new Error("x"), timedOut: true }).problem).toBe("no_handshake");
+  });
+
+  it("never says a server that answered could not be started, and names the switch only where there is one", async () => {
+    const { McpError, ErrorCode } = await mcpTypes.load();
+    const failed = (extra: { mcpEvents?: boolean; connected?: boolean }, error: Error = new McpError(-32601, "secret server text")) =>
+      describeStdioStartFailure({ displayName: "Fixture", command: "/server", timedOut: false, error, ...extra });
+    for (const extra of [{}, { mcpEvents: false }, { mcpEvents: true }, { mcpEvents: false, connected: true }]) {
+      const failure = failed(extra);
+      expect(failure.problem).toBe("no_handshake");
+      expect(failure.message).not.toMatch(/could not be started|secret server text/);
+      expect(failure.message.includes("turn on MCP Events")).toBe(extra.mcpEvents === false && !extra.connected);
+    }
+    expect(failed({ mcpEvents: true }).message).toContain("test again");
+    expect(failed({ mcpEvents: false }, new McpError(ErrorCode.ConnectionClosed, "Connection closed")).message)
+      .toBe("Fixture could not be started.");
   });
 });
 

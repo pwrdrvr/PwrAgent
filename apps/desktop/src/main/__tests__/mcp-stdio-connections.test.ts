@@ -46,7 +46,7 @@ if (mode === "exit") {
 }
 let calls = 0;
 let buffer = "";
-const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
+const send = (...messages) => process.stdout.write(messages.map((message) => JSON.stringify(message) + "\n").join(""));
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
   buffer += chunk;
@@ -63,7 +63,7 @@ function handle(message) {
     fs.appendFileSync(path.join(pidDir, "wire"), message.method + "\n");
     const meta = message.params?._meta;
     const extensions = meta?.["io.modelcontextprotocol/clientCapabilities"]?.extensions;
-    const result = (body) => send({ jsonrpc: "2.0", id: message.id, result: { resultType: "complete", ...body } });
+    const result = (body, ...notifications) => send(...notifications, { jsonrpc: "2.0", id: message.id, result: { resultType: "complete", ...body } });
     const fail = () => send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "Unexpected " + message.method } });
     if (meta?.["io.modelcontextprotocol/protocolVersion"] !== "2026-07-28"
       || !meta["io.modelcontextprotocol/clientInfo"]?.name || !extensions?.["io.modelcontextprotocol/events"]
@@ -106,12 +106,13 @@ function handle(message) {
       case "events/poll": {
         const { name, cursor } = message.params;
         if (name !== "game_event" || ![null, "mark", "after-gap"].includes(cursor)) return fail();
-        if (meta.progressToken !== undefined) send({ jsonrpc: "2.0", method: "notifications/progress",
-          params: { progressToken: meta.progressToken, progress: 1, total: 2 } });
         if (cursor === "mark") return result({ events: [], cursor: "after-gap", truncated: true, hasMore: true, nextPollMs: 0 });
+        // Exercise progress and completion arriving together in one stdout write.
+        const progress = meta.progressToken === undefined ? [] : [{ jsonrpc: "2.0", method: "notifications/progress",
+          params: { progressToken: meta.progressToken, progress: 1, total: 2 } }];
         return result({ events: cursor === null ? [] : [{ name, eventId: "a", timestamp: "2026-12-01T00:00:00.123Z",
           data: { tick: 42, message: "Landing" } }], cursor: cursor === null ? "mark" : "next",
-          truncated: false, hasMore: false, nextPollMs: 500 });
+          truncated: false, hasMore: false, nextPollMs: 500 }, ...progress);
       }
       default: return fail();
     }
@@ -394,7 +395,9 @@ describe.skipIf(process.platform === "win32")("local command MCP connections", (
     const base = launch(fixture, [{ name: "FIXTURE_MODE", value: "modern", secret: false }]);
     const stdio = { ...base, mcpEvents: true };
     const wire = () => fs.readFileSync(path.join(fixture.pidDir, "wire"), "utf8").trim().split("\n");
-    expect(await service.testStdioConnection({ stdio: base })).toMatchObject({ ok: false });
+    expect(await service.testStdioConnection({ stdio: base })).toMatchObject({
+      ok: false, problem: "no_handshake", message: expect.stringContaining("turn on MCP Events"),
+    });
     expect(wire()).toEqual(["initialize"]);
     expect(await service.testStdioConnection({ stdio })).toMatchObject({
       ok: true, serverName: "modern", toolCount: 3, eventDiscovery: "available",
@@ -428,6 +431,8 @@ describe.skipIf(process.platform === "win32")("local command MCP connections", (
     });
     const found = await gateway.search({ query: name }, caller);
     const tool = found.tools.find((entry) => entry.toolName === name)!;
+    await expect(rpc.request("tools/call", { name, arguments: { name: "game_event", maxEvents: 500 } }))
+      .rejects.toThrow("maxEvents must be an integer from 1 to 100");
     const skipped = await gateway.call({ ...tool, arguments: { name: "game_event", cursor: "mark", maxEvents: 1 } }, caller);
     expect(skipped.result.structuredContent).toMatchObject({
       events: [], cursor: "after-gap", truncated: true, hasMore: true, nextPollMs: 0,

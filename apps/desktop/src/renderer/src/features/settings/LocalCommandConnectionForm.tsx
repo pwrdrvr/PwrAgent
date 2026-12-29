@@ -298,7 +298,9 @@ export function LocalCommandFields(props: {
             onChange={(mcpEvents) => change({ mcpEvents })}
           />
           <span className="settings-mcp-local__hint" id={`${id}-events-hint`}>
-            Try modern discovery and let agents list and poll events on request. No background polling.
+            Connect with MCP 2026-07-28 when the server supports it, and let agents list and poll its
+            events on request. No background polling. Leave off for servers that need forms or
+            tool-change notices.
           </span>
         </span>
       </div>
@@ -408,6 +410,19 @@ export function LocalCommandWhereItRuns() {
   );
 }
 
+/** What the opt-in probe found. Test shows it, and so does an untested add. */
+export function eventDiscoveryMessage(
+  outcome: Extract<TestMcpStdioConnectionResponse, { ok: true }>["eventDiscovery"] & string,
+): string {
+  switch (outcome) {
+    case "available": return "MCP Events is available.";
+    case "unavailable": return "The server does not offer MCP Events. Its own tools still work.";
+    // A slow first start, such as npx installing a package, looks the same.
+    case "legacy": return "MCP Events was not found. The server connected with an earlier MCP version."
+      + " If it was still installing or starting, test again.";
+  }
+}
+
 /** The outcome of a Test: what started, or what to fix. */
 export function LocalCommandTestResult(props: { result: TestMcpStdioConnectionResponse }) {
   const result = props.result;
@@ -419,9 +434,10 @@ export function LocalCommandTestResult(props: { result: TestMcpStdioConnectionRe
       <p className="settings-mcp-probe settings-mcp-probe--ok" role="status">
         Started {name} in {(result.elapsedMs / 1_000).toFixed(1)} s and read {result.toolCount}{" "}
         {result.toolCount === 1 ? "tool" : "tools"}, then stopped it. Nothing is saved yet.
-        {result.eventDiscovery === "available" && " MCP Events tools are available."}
-        {result.eventDiscovery === "unavailable" && " The server did not advertise MCP Events."}
-        {result.eventDiscovery === "legacy" && " The server used the legacy handshake. MCP Events are unavailable."}
+        {result.eventDiscovery ? ` ${eventDiscoveryMessage(result.eventDiscovery)}` : null}
+        {result.eventDiscovery === "available"
+          ? " The count includes pwragent_events_list and pwragent_events_poll, which agents use to read events."
+          : null}
         {" "}This test used a separate session; existing thread sessions were not reconnected.
       </p>
     );
