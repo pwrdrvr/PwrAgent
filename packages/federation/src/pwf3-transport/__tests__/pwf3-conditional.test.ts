@@ -187,6 +187,7 @@ function discover() {
 
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
+  // The two CONNECT 20 selectors coexist with voice ending in 19 and THREADS_CORE 21 charts.
   expect(nonMinimal).toBe(4372);
   expect(result).toEqual(baseline);
 });
