@@ -77,10 +77,10 @@ export async function readReviewPage(
     check();
     if (!current || current.archived || current.thread.id !== thread.threadId || current.thread.source !== thread.backend
       || !current.thread.prs?.slice(0, 8).some(pr => pr.url === target.url && pr.provider === repository.host
-        && pr.org === repository.owner && pr.repo === repository.repo && pr.number === number
-        && pr.headSha === target.head && pr.headRefName === target.sourceBranch && pr.baseRefName === target.targetBranch
-        && (!pr.baseSha || pr.baseSha === target.base))) changed();
+        && pr.org === repository.owner && pr.repo === repository.repo && pr.number === number)) changed();
   };
+  // The overlay owns membership, but a fresh phone observation can be
+  // ahead of its status cache. Only the provider attests both revisions.
   const revision = async () => {
     const pr = object((await read("get_pull_request")).pullRequest);
     const head = object(pr.head), base = object(pr.base);

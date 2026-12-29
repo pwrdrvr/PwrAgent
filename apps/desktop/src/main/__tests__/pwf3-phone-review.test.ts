@@ -36,7 +36,7 @@ async function fixture(routed: boolean, lab: boolean, version = 19) {
       statuses: [{ name: "Build", status: "completed", conclusion: "success" }], nextPage: args.page === 1 ? 2 : null };
     if (op === "list_issue_comments") return { ...source, page: args.page, comments: [message] };
     if (op === "list_pull_request_reviews") return { ...source, page: args.page, reviews: [{ ...message, state: "APPROVED" }] };
-    if (op === "list_pull_request_review_threads") return { ...source, threads: [{ path: "src/a", comments: [message] }],
+    if (op === "list_pull_request_review_threads") return { ...source, threads: [{ path: "src/a", line: 42, isResolved: !args.after, comments: [message] }],
       next: args.after ? null : { after: lab ? "2" : "opaque" } };
     if (op !== "get_pull_request_diff") throw Error("Unexpected forge operation");
     const diffSnapshot = "c".repeat(64);
@@ -68,20 +68,39 @@ it.each([false, true])("pages the selected review with no cross-owner fallback o
       expect(second.next).toBeUndefined();
       expect(reply).toHaveBeenCalledTimes(6);
       if (section === "diff") expect(second.rows[0]!.text).toBe("+a");
+      if (section === "checks") expect(first.rows).toEqual([{ label: "Build", text: "completed · success" }]);
+      if (section === "discussion") {
+        expect(first.rows).toEqual([{ label: "src/a L42 · Resolved", text: "Pat · <b>plain</b>" }]);
+        expect(second.rows).toEqual([{ label: "src/a L42 · Open", text: "Pat · <b>plain</b>" }]);
+      }
     }
   }
   await expect(git.preflight({ gitThread, url: target.url })).rejects.toThrow();
   expect(writes).toHaveLength(0);
 });
 
+it.each([false, true])("uses live revisions when the attached status lags (routed %s)", async routed => {
+  const { git, target, state, reply } = await fixture(routed, routed);
+  state.pr = { ...state.pr, headSha: "c".repeat(40), baseSha: "e".repeat(40),
+    headRefName: "old-source", baseRefName: "old-target" };
+  const page = await git.review({ target, section: "checks" });
+  expect(page.target).toEqual({ ...target, base: "b".repeat(40) });
+  expect(reply).toHaveBeenCalledTimes(3);
+});
+
 it.each([false, true])("drops stale, detached and revoked pages, including in flight (routed %s)", async routed => {
   const { git, target, reply, state, live, phone } = await fixture(routed, false);
   const read = (change: Partial<ReviewPage["target"]> = {}) => git.review({ target: { ...target, ...change }, section: "comments" });
-  for (const change of [{ owner: "another" }, { head: "c".repeat(40) }, { base: "e".repeat(40) }, { targetBranch: "release" },
-    { sourceBranch: "elsewhere" }, { url: target.url + "/files" }, { url: target.url.replace("fixture", "elsewhere") }]) {
+  for (const change of [{ owner: "another" }, { url: target.url + "/files" }, { url: target.url.replace("fixture", "elsewhere") }]) {
     await expect(read(change)).rejects.toThrow();
   }
   expect(reply).not.toHaveBeenCalled();
+  for (const change of [{ head: "c".repeat(40) }, { base: "e".repeat(40) }, { targetBranch: "release" },
+    { sourceBranch: "elsewhere" }]) {
+    reply.mockClear();
+    await expect(read(change)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+    expect(reply.mock.calls.map(([op]) => op)).toEqual(["get_pull_request"]);
+  }
   state.pause = async () => { live.head.sha = "d".repeat(40); };
   await expect(read()).rejects.toMatchObject({ code: E.ERR_CONFLICT });
   live.head.sha = target.head;
