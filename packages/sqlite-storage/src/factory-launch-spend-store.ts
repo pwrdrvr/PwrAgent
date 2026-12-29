@@ -1,4 +1,5 @@
 import { FACTORY_LAUNCH_REQUEST_CEILINGS, FactoryDailyLimitReached } from "@pwragent/shared/factory-workflow";
+import type { FactoryDailyLimitSource } from "@pwragent/shared/factory-budget";
 import type { FactoryLaunchCharges } from "@pwragent/owner-core/factory-day-cost";
 import type { StateDb } from "./state-db";
 
@@ -50,10 +51,16 @@ export class SqliteFactoryLaunchSpendStore {
      */
     readUsed?: () => number;
     limitNote?: string;
+    /** The setting that supplied `limit`, for the refusal's explanation. */
+    limitSource?: FactoryDailyLimitSource;
   }) {
-    const { project, day, claim, plan, thread, kind, reserved, limit, at, readUsed, limitNote } = input;
-    const refused = (message: string, dollars?: "spent" | "turn") =>
-      new FactoryDailyLimitReached(message, (day + 1) * 86_400_000, dollars, dollars && limitNote);
+    const { project, day, claim, plan, thread, kind, reserved, limit, at, readUsed, limitNote, limitSource } = input;
+    // A refusal for dollars carries the amounts it compared, so its explanation needs no second read.
+    const refused = (message: string, dollars?: "spent" | "turn", used = 0) =>
+      new FactoryDailyLimitReached(message, (day + 1) * 86_400_000, dollars, dollars && limitNote, dollars && {
+        needUsd: reserved / 1_000_000, remainingUsd: Math.max(0, limit - used) / 1_000_000, limitUsd: limit / 1_000_000,
+        ...(limitSource ? { source: limitSource } : {}),
+      });
     this.write(() => {
       if (this.read(project, claim)) throw new Error("Factory charge already claimed");
       // Looking up by project alone scans every past charge before the first overrun.
@@ -61,8 +68,9 @@ export class SqliteFactoryLaunchSpendStore {
         .get(project, plan);
       if (excess) throw new Error("This provider plan exceeded its bound. Review its cost guarantee before using a new plan.");
       const total = this.used(project, day) + reserved;
-      if (reserved > limit) throw refused("One turn can cost more than the daily limit", "turn");
-      if (Math.max(total, (readUsed?.() ?? 0) + reserved) > limit) throw refused("Factory daily budget exceeded", "spent");
+      const used = Math.max(total - reserved, readUsed?.() ?? 0);
+      if (reserved > limit) throw refused("One turn can cost more than the daily limit", "turn", used);
+      if (used + reserved > limit) throw refused("Factory daily budget exceeded", "spent", used);
       const prior = this.state.raw.prepare("SELECT turns, decisions FROM factory_launch_threads WHERE project = ? AND day = ? AND thread = ?")
         .get(project, day, thread) as { turns: number; decisions: number } | undefined;
       if (!prior) {

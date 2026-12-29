@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { FactoryDailyLimitSource } from "@pwragent/shared/factory-budget";
 import { spendMicros } from "@pwragent/shared/setup-proposal";
 import type { createFactoryLaunchSpendStorage } from "../storage/factory-admission-storage";
 
@@ -22,7 +23,11 @@ const utcDay = (now: number) => Math.floor(now / 86_400_000);
 
 export function factoryLaunchSpend(
   store: ReturnType<typeof createFactoryLaunchSpendStorage>,
-  read: (project: string, thread: string, charge: Pick<Admission, "kind" | "planDigest">) => Promise<{ spendUsd: number; planDigest: string; limitNote?: string } | undefined>,
+  read: (project: string, thread: string, charge: Pick<Admission, "kind" | "planDigest">) => Promise<{
+    spendUsd: number; planDigest: string; limitNote?: string;
+    /** The setting that supplied `spendUsd`. */
+    limitSource?: FactoryDailyLimitSource;
+  } | undefined>,
   clock = Date.now,
   /** The lowest limit in this machine's settings right now. It can drop while the setup is being read. */
   currentLimitUsd?: (project: string) => number | undefined,
@@ -42,9 +47,12 @@ export function factoryLaunchSpend(
         || !(current.spendUsd > 0)) throw new Error("Factory spending is paused or the provider plan changed");
       const key = createHash("sha256").update(claimId).digest("hex");
       const now = clock();
+      const liveUsd = currentLimitUsd?.(projectKey) ?? Infinity;
       store.reserve({ project: projectKey, day: utcDay(now), at: now, claim: key, plan: planDigest, thread: threadRef, kind, reserved,
         limitNote: current.limitNote, ...(usedTodayUsd ? { readUsed: () => amount(usedTodayUsd(projectKey, now)) } : {}),
-        limit: amount(Math.min(current.spendUsd, currentLimitUsd?.(projectKey) ?? Infinity), Math.floor) });
+        // A limit lowered since the setup was read has no source in that read.
+        ...(current.limitSource && liveUsd >= current.spendUsd ? { limitSource: current.limitSource } : {}),
+        limit: amount(Math.min(current.spendUsd, liveUsd), Math.floor) });
       // Keep the full reservation on interrupted or unpriced operations.
       // Only a confirmed final charge can release the unused balance.
       return async (actualUsd: number) => {

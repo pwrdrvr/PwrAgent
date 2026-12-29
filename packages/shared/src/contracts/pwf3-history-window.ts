@@ -12,6 +12,7 @@ const address = row({ turnId: id, id, rootTurnId: opt(id) });
 export type WindowAddress = Infer<typeof address>;
 export const historyPieceSize = 16384;
 export const historyClaimLimit = 32;
+export const historySummaryBytes = 160;
 // A saved view may have display IDs but no provider handles, current turn
 // metadata or live cursor. Its hashes are byte hints only, never membership.
 export const historyDisplaySlot = (id: string, role: string) => JSON.stringify(["display-v1", id, role]);
@@ -24,9 +25,10 @@ const claims = refine(array(claim, historyClaimLimit, 1), "distinct pieces",
 export const windowRequest = refine(row({
   thread: windowThread, screen: one("compact", "wide"), before: opt(handle),
   coverage: opt(claims), known: opt(digest), cursorOnly: opt(literal(true)), at: opt(address),
+  summaries: opt(literal(true)),
 }), "choose one history interval or a bare live cut", request => request.cursorOnly
-  ? !request.before && !request.at && !request.coverage && !request.known
-  : !(request.before && request.at));
+  ? !request.before && !request.at && !request.coverage && !request.known && !request.summaries
+  : !(request.before && request.at) && (!request.summaries || request.screen === "wide"));
 
 const identity = {
   id, turnId: id, rootTurnId: opt(id),
@@ -43,14 +45,23 @@ const message = row({
 const deferred = row({
   type: literal("deferred"), ...identity, kind: one("activity", "review", "plan", "reasoning", "message"), count: u32,
 });
+const deferredWithSummary = row({
+  type: literal("deferred"), ...identity, kind: one("activity", "review", "plan", "reasoning", "message"), count: u32,
+  summary: opt(text(historySummaryBytes, 1)),
+});
 const piece = tagged("type", 1, [["message", message], ["deferred", deferred]] as const);
+const summaryPiece = tagged("type", 1, [["message", message], ["deferred", deferredWithSummary]] as const);
 export const windowReply = row({
   kind: one("replace", "delta", "unchanged"), membership: digest, before: opt(handle), snapshot: opt(windowCursor),
   entries: array(piece, 16), working: opt(bool),
 });
+export const summaryWindowReply = row({
+  kind: one("replace", "delta", "unchanged"), membership: digest, before: opt(handle), snapshot: opt(windowCursor),
+  entries: array(summaryPiece, 16), working: opt(bool),
+});
 export type WindowRequest = Infer<typeof windowRequest>;
-export type WindowReply = Infer<typeof windowReply>;
-export type WindowPiece = Infer<typeof piece>;
+export type WindowReply = Infer<typeof summaryWindowReply>;
+export type WindowPiece = Infer<typeof summaryPiece>;
 export type WindowMessage = Infer<typeof message>;
 export type WindowClaim = Infer<typeof claim>;
 
@@ -81,7 +92,10 @@ export function validWindowReply(request: WindowRequest, reply: WindowReply): bo
     const identity = JSON.stringify([item.turnId, item.id]);
     if (seen.has(identity)) return false;
     seen.add(identity);
-    if (item.type !== "message") continue;
+    if (item.type !== "message") {
+      if (item.summary !== undefined && !request.summaries) return false;
+      continue;
+    }
     if (keys.has(item.key) || (item.partial && (!reply.before || seen.size > 1))
       || (item.trailingBytes && (!request.before || item !== reply.entries.at(-1)))) return false;
     if (item.liveEnd !== undefined && (!head || !item.partial || item.liveEnd <= item.bytes)) return false;

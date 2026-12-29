@@ -28,7 +28,7 @@ import {
   type ElicitationRoute,
 } from "./mcp-elicitation-relay.js";
 import { mcpTypes } from "./mcp-sdk.js";
-import { MCP_SKILLS_EXTENSION, MCP_SKILLS_METHODS } from "./mcp-skills-relay.js";
+import { MCP_SKILLS_EXTENSION, mcpSkillsMethods } from "./mcp-skills-relay.js";
 import { z } from "zod";
 
 type BridgeDescription = {
@@ -209,7 +209,7 @@ async function main(): Promise<void> {
   if (description.skills) {
     // The SDK's request union has no skills methods. Parameters and results
     // pass through whole; the owner checks the server offered skills.
-    for (const method of MCP_SKILLS_METHODS) {
+    for (const method of mcpSkillsMethods(description.capabilities)) {
       server.setRequestHandler(RequestSchema.extend({ method: z.literal(method) }), async (request, extra) =>
         await rpc.request(method, request.params, extra.signal) as never,
       );

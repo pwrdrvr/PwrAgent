@@ -8,7 +8,14 @@ import { ConnectInbox } from "./connect-inbox";
 import type { FederationNavigationPagePatch, NavigationRow } from "@pwragent/shared/contracts/navigation";
 import { collections, commands, fullRow, queries, scheduleMetadata, type scheduleSelection } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
-import { PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_PIN_PAGE_VERSION, Pwf3CollectionId as Id } from "@pwragent/shared/contracts/pwf3";
+import {
+  PWF3_EARLIER_TURNS_VERSION,
+  PWF3_LAUNCH_ORIGIN_VERSION,
+  PWF3_MCP_AUTHORIZATION_FAILURES_VERSION,
+  PWF3_PIN_PAGE_VERSION,
+  PWF3_WINDOW_SUMMARY_VERSION,
+  Pwf3CollectionId as Id,
+} from "@pwragent/shared/contracts/pwf3";
 import { normalizeThreadSearchLimit, type ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
 import { Pwf3DesktopNavigation, type Reader } from "./pwf3-desktop-navigation";
 const emptyRev = () => new Uint8Array(16);
@@ -369,12 +376,29 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
                 current() {
                   if (ingress(viewer) !== link || !visible(viewer, thread) || group.all.get(id) !== feed
                     || (link.receiveScopes & 3n) !== 3n) return;
-                  // Name the cut we actually read. A later completion must
-                  // never make a continuation valid for the new revision.
+                  // Fence live head reads with the full thread cursor, while
+                  // binding `before` continuations to `earlierRevision` so
+                  // active-turn progress never invalidates older-page cursors.
                   const value = finish && completes() ? start : cursor(thread);
+                  const earlier = journal.earlierRevision(thread);
                   const currentEpoch = feed.cursor().epoch;
-                  const revision = String(value.epoch) + "/" + value.seq + "/" + (currentEpoch === finish?.epoch ? epoch : currentEpoch);
-                  return { subject: viewer, generation: String(link.receiveScopes), projection: "transcript", revision };
+                  const stableEpoch = currentEpoch === finish?.epoch ? epoch : currentEpoch;
+                  // Mid-turn tool completions rotate `feed.cursor().epoch` to
+                  // notify head subscribers, without mutating earlier history.
+                  // Bind `before` cursors to `journal.earlierRevision` so
+                  // loading earlier pages succeeds throughout an active turn
+                  // while still rejecting rewinds and earlier-turn edits.
+                  const cursorRevision = String(earlier.epoch) + "/" + earlier.seq;
+                  const revision = request.before || request.at
+                    ? cursorRevision
+                    : String(value.epoch) + "/" + value.seq + "/" + stableEpoch;
+                  return {
+                    subject: viewer,
+                    generation: String(link.receiveScopes),
+                    projection: "transcript",
+                    revision,
+                    cursorRevision,
+                  };
                 },
                 join(rows) {
                   if (feed.cursor().epoch !== (finish?.epoch ?? epoch)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
@@ -3056,9 +3080,13 @@ function displayViewport(page: VerifiedWindow) {
       if (item.partial || trailingBytes) fragments.push({ id, turnId, bytes, trailingBytes, partial: !!item.partial });
     } else {
       deferred = true;
-      const labels = { activity: "Activity", plan: "Plan", reasoning: "Reasoning", review: "Review", message: "Message" };
-      const summary = labels[item.kind] + (item.count > 1 ? " (" + item.count + ")" : "");
-      entries.push({ type: "activity", id, turn, ...times, summary, details: [] });
+      // Never fabricate empty "Activity" / "Reasoning" placeholder rows when
+      // the owner omitted a summary (e.g. an older 1.6.47 peer or an empty
+      // reasoning item). When the owner sends a real bounded summary, render
+      // it concisely while keeping heavy bodies/details deferred on demand.
+      if (item.summary) {
+        entries.push({ type: "activity", id, turn, ...times, summary: item.summary, details: [] });
+      }
     }
   }
   return { entries, messages, window: { membership: page.membership, deferred, fragments, points } };
@@ -3648,11 +3676,12 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const thread = { backend: request.backend ?? "codex", threadId: request.threadId };
     const binding = client.viewport?.();
     if (!binding || !binding.current()) throw new CommandError(E.ERR_SCOPE_DENIED);
+    const summaries = client.threadsVersion >= PWF3_WINDOW_SUMMARY_VERSION;
     const point = request.before?.startsWith(pointPrefix);
-    const at = point ? binding.windows.focus(binding.identity, thread, "wide", request.before!.slice(pointPrefix.length)) : undefined;
+    const at = point ? binding.windows.focus(binding.identity, thread, "wide", request.before!.slice(pointPrefix.length), summaries) : undefined;
     const before = point ? undefined : request.before?.slice(windowPrefix.length);
     if (request.before && !before && !at) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-    const pending = binding.windows.prepare(binding.identity, thread, "wide", before, binding.current, at);
+    const pending = binding.windows.prepare(binding.identity, thread, "wide", before, binding.current, at, { summaries });
     if (!request.before) countHistory(pending.request.coverage ? "viewer.warm" : "viewer.cold");
     const budget = 30000 - Math.floor(performance.now() - startedAt);
     if (budget <= 0) throw new CommandError(E.ERR_DEADLINE_EXCEEDED);

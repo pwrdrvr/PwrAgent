@@ -1393,6 +1393,7 @@ CREATE TABLE IF NOT EXISTS thread_tool_invocations (
   output_truncated          INTEGER NOT NULL,
   output_state              TEXT,
   source                    TEXT NOT NULL DEFAULT 'live',
+  incident_only             INTEGER NOT NULL DEFAULT 0,
   noisy                     INTEGER NOT NULL,
   noisy_reason              TEXT,
   suggested_prompt          TEXT
@@ -3524,6 +3525,9 @@ function ensureThreadToolIncidentExplorerSchema(
   }
   if (!invocationColumns.has("source")) {
     db.exec("ALTER TABLE thread_tool_invocations ADD COLUMN source TEXT NOT NULL DEFAULT 'live'");
+  }
+  if (!invocationColumns.has("incident_only")) {
+    db.exec("ALTER TABLE thread_tool_invocations ADD COLUMN incident_only INTEGER NOT NULL DEFAULT 0");
   }
   if (!invocationColumns.has("suggested_prompt")) {
     db.exec("ALTER TABLE thread_tool_invocations ADD COLUMN suggested_prompt TEXT");

@@ -99,7 +99,8 @@ async function dispatch(
     journal.release(input, round);
     return {
       status: "deferred", until: error.until,
-      reason: factoryDailyLimitReason(error, ", then resume this thread"),
+      // Short enough that the whole reason fits a run note beside the longest limit's advice.
+      reason: factoryDailyLimitReason(error, ", then resume"),
     };
   }
   const reasoningEffort = target?.reasoningEffort ?? factoryReasoningEffort(model);

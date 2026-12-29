@@ -5,7 +5,10 @@ import type {
 import type { MessagingConversationKind } from "@pwragent/shared/contracts/messaging";
 import type { ThreadMessagingBindingTransition } from "@pwragent/shared/contracts/navigation";
 import { formatMessagingPlatformName } from "../../lib/messaging-platform-branding";
-import { insertSyntheticEntriesByTime } from "./synthetic-transcript-entries";
+import {
+  insertSyntheticEntriesByTime,
+  type SyntheticTranscriptWindowOptions,
+} from "./synthetic-transcript-entries";
 
 export const MESSAGING_BINDING_TRANSITION_ENTRY_PREFIX =
   "messaging-binding-transition-";
@@ -63,12 +66,13 @@ export function buildMessagingBindingTransitionActivityEntries(
 export function injectMessagingBindingTransitions(
   entries: AppServerThreadEntry[],
   transitions: ThreadMessagingBindingTransition[] | undefined,
+  options?: SyntheticTranscriptWindowOptions,
 ): AppServerThreadEntry[] {
   const synthetic = buildMessagingBindingTransitionActivityEntries(transitions);
   if (synthetic.length === 0) {
     return entries;
   }
-  return insertSyntheticEntriesByTime(entries, synthetic);
+  return insertSyntheticEntriesByTime(entries, synthetic, options);
 }
 
 export function isMessagingBindingTransitionEntry(

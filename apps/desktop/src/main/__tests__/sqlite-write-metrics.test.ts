@@ -1,3 +1,5 @@
+import { buildThreadIncidentSummary } from "@pwragent/shared/thread-incident-summary";
+import { savingsSignalsSql } from "@pwragent/sqlite-storage/automation-savings-store";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import type { Query as ClaudeQuery, SDKMessage as ClaudeMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
@@ -137,6 +139,167 @@ afterEach(() => {
     }
     for (const [key, value] of savedGitEnv) process.env[key] = value;
   }
+});
+
+describe("incident evidence", () => {
+  function fixture(alerts = true) {
+    const registry = createDesktopBackendRegistry({
+      codexClient: createStubBackendClient(),
+      overlayStore: store,
+      resolveToolOutputAlertPolicy: () => ({
+        ...ALERTING_TOOL_OUTPUT_POLICY, outputCapHitsEnabled: alerts, repeatedLargeOutputsEnabled: alerts,
+      }),
+    });
+    const ledger = registryModules(registry).threadUsageLedger;
+    const thread = { backend: "codex" as const, threadId: "incident-thread" };
+    const send = (method: string, fields: object) => ledger.recordToolInvocationAccounting({
+      backend: thread.backend, notification: { method, params: { threadId: thread.threadId, turnId: "t", ...fields } },
+    } as AgentEvent);
+    const read = () => store.readThreadToolAccounting(thread);
+    return {
+      send, read, registry,
+      complete: (id: string, command: string, size = 0, status = "completed") => send("item/completed", {
+        item: { id, type: "commandExecution", command, status, aggregatedOutput: "x".repeat(size) },
+      }),
+      stream: (itemId: string, size: number) => send("item/commandExecution/outputDelta", { itemId, delta: "x".repeat(size) }),
+      finish: () => send("turn/completed", { turn: { id: "t", status: "completed" } }),
+      summary: async (reader = store) => buildThreadIncidentSummary({ ...thread, accounting: await reader.readThreadToolAccounting(thread) }),
+    };
+  }
+
+  it("projects all five shell checks at the first polling alert", async () => {
+    const f = fixture();
+    let at = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => at);
+    try {
+      const { writes } = await measureSqliteWrites(async () => {
+        for (let i = 0; i < 5; i++) {
+          at += 20_000;
+          await f.complete(String(i), "sleep 20");
+        }
+      });
+      expect((await f.read()).alerts).toHaveLength(1);
+      expect(await f.summary()).toMatchObject({ pollingInvocationCount: 5 });
+      await f.finish();
+      const settled = await new SqliteOverlayStore(stateDb).readThreadToolAccounting({ backend: "codex", threadId: "incident-thread" });
+      expect(settled.invocations.map(row => row.laterTripCount).sort()).toEqual([0, 1, 2, 3, 4]);
+      expectSqliteWriteBudget({ scenario: "shell-poll-incident", note: "Five shell polls, one incident", writes });
+    } finally { clock.mockRestore(); await f.registry.close(); }
+  });
+
+  it("counts later routine trips once, live and after the turn closes", async () => {
+    const f = fixture();
+    try {
+      await f.complete("big", "pwd", 40_000);
+      for (let i = 0; i < 10; i++) await f.complete(String(i), "pwd");
+      await f.complete("9", "pwd");
+      expect(await f.summary()).toMatchObject({ replayedTokens: 100_000 });
+      const { writes } = await measureSqliteWrites(f.finish);
+      expect(await f.summary(new SqliteOverlayStore(stateDb))).toMatchObject({ replayedTokens: 100_000 });
+      expect((await f.read()).invocations).toHaveLength(1);
+      expectSqliteWriteBudget({ scenario: "incident-turn-summary", note: "One settled incident turn, ten later calls", writes });
+    } finally { await f.registry.close(); }
+  });
+
+  it("counts small procedure outcomes without inventing adjacency between incidents", async () => {
+    const f = fixture();
+    try {
+      await f.complete("a", "rg needle", 41_000);
+      await f.complete("b", "pwd");
+      await f.complete("c", "sed -n 1p", 41_000);
+      // Sparse live incidents cannot establish adjacency, even before settlement.
+      expect(stateDb.raw.prepare(savingsSignalsSql).all({ 1: 0, 2: Date.now() }))
+        .not.toContainEqual(expect.objectContaining({ source: "procedure" }));
+      await f.complete("d", "pwd");
+      await f.complete("e", "rg needle", 4);
+      await f.complete("f", "sed -n 1p", 40);
+      const { writes } = await measureSqliteWrites(f.finish);
+      const rows = stateDb.raw.prepare(savingsSignalsSql).all({ 1: 0, 2: Date.now() }) as Array<{ source: string }>;
+      expect(rows.filter(row => row.source === "procedure")).toEqual([
+        expect.objectContaining({ slug: "rg_then_sed", tokens: 10, success: 1 }),
+      ]);
+      expectSqliteWriteBudget({ scenario: "tool-procedure-summary", note: "One summary per turn with procedure evidence", writes });
+    } finally { await f.registry.close(); }
+  });
+
+  it("retains small failed procedures once without writing command history", async () => {
+    const f = fixture();
+    try {
+      const { writes } = await measureSqliteWrites(async () => {
+        await f.complete("a", "rg private-needle", 4);
+        await f.complete("b", "sed -n 1p", 40, "failed");
+        await f.complete("b", "sed -n 1p", 40, "failed");
+        await f.finish();
+        await f.finish();
+      });
+      expect((await f.read()).invocations).toEqual([]);
+      const rows = stateDb.raw.prepare(savingsSignalsSql).all({ 1: 0, 2: Date.now() }) as Array<{ source: string }>;
+      expect(rows.filter(row => row.source === "procedure")).toEqual([
+        expect.objectContaining({ slug: "rg_then_sed", tokens: 10, success: 0 }),
+      ]);
+      expect(JSON.stringify(stateDb.raw.prepare("SELECT * FROM thread_tool_turn_summaries").all()))
+        .not.toContain("private-needle");
+      expectSqliteWriteBudget({ scenario: "small-procedure-turn", note: "One aggregate for small commands and duplicate events", writes });
+    } finally { await f.registry.close(); }
+  });
+
+  it("keeps command metadata from start through a streamed alert and sparse completion", async () => {
+    const f = fixture();
+    const at = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(at);
+    try {
+      await f.send("item/started", { item: { type: "commandExecution", id: "cmd", command: "rg needle", processId: "123" } });
+      expect((await f.read()).invocations).toEqual([]);
+      clock.mockReturnValue(at + 1000);
+      await f.stream("cmd", 41_000);
+      const expected = { normalizedCommand: "rg needle", category: "search", processId: "123", startedAt: at };
+      expect((await f.read()).invocations[0]).toMatchObject(expected);
+      await f.complete("cmd", "");
+      expect((await f.read()).invocations[0]).toMatchObject({ ...expected, status: "completed", outputChars: 41_000 });
+    } finally { clock.mockRestore(); await f.registry.close(); }
+  });
+
+  it.each(["stream", "completion"])("orders a peer completion after a delayed %s alert", async (trigger) => {
+    const f = fixture();
+    const gate = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const persist = store.persistThreadToolInvocationBoundary.bind(store);
+    const boundary = vi.spyOn(store, "persistThreadToolInvocationBoundary").mockImplementationOnce(async params => {
+      started.resolve();
+      await gate.promise;
+      return persist(params);
+    });
+    try {
+      await f.stream("small", 10);
+      for (let i = 0; i < 4; i++) await f.stream(String(i), 20_100);
+      const alert = trigger === "stream" ? f.stream("4", 20_100) : f.complete("4", "pwd", 20_100);
+      await started.promise;
+      const completion = f.complete("0", "pwd", 21_000);
+      expect(boundary).toHaveBeenCalledTimes(1);
+      gate.resolve();
+      await Promise.all([alert, completion]);
+      const { invocations } = await f.read();
+      expect(invocations.map(row => row.itemId).sort()).toEqual(["0", "1", "2", "3", "4"]);
+      expect(invocations.find(row => row.itemId === "0")).toMatchObject({ status: "completed", outputChars: 21_000 });
+    } finally {
+      gate.resolve();
+      boundary.mockRestore();
+      await f.registry.close();
+    }
+  });
+
+  it("budgets a deterministic large wait with output alerts disabled", async () => {
+    const f = fixture(false);
+    try {
+      const { writes } = await measureSqliteWrites(() => f.send("item/completed", {
+        item: { id: "wait", type: "functionCall", name: "wait", status: "completed", functionCallOutput: "x".repeat(41_000) },
+      }));
+      const result = await f.read();
+      expect(result.alerts).toEqual([]);
+      expect(result.invocations).toEqual([expect.objectContaining({ noisy: true, outputChars: 41_000 })]);
+      expectSqliteWriteBudget({ scenario: "deterministic-large-wait", note: "One flagged wait with live banners disabled", writes });
+    } finally { await f.registry.close(); }
+  });
 });
 
 it("budgets stack lead transfer and the unread notice watermark", async () => {
@@ -2549,7 +2712,57 @@ describe("sqlite write metrics", () => {
     }
   });
 
-  it("holds streamed command output to one commit per flush window", async () => {
+  it("keeps routine command streams out of SQLite while retaining incident evidence", async () => {
+    const registry = createDesktopBackendRegistry({
+      codexClient: createStubBackendClient(),
+      overlayStore: store,
+      resolveToolOutputAlertPolicy: () => ALERTING_TOOL_OUTPUT_POLICY,
+    });
+    const ledger = registryModules(registry).threadUsageLedger;
+    const read = vi.spyOn(store, "readThreadToolAccounting");
+    const recent = vi.spyOn(store, "readRecentThreadToolInvocations");
+    const params = { threadId: "routine", turnId: "turn" };
+    const send = (method: string, fields: object) => ledger.recordToolInvocationAccounting({
+      backend: "codex", notification: { method, params: { ...params, ...fields } },
+    } as AgentEvent);
+    const complete = (id: string) => send("item/completed", {
+      item: { id, type: "commandExecution", command: "pwd", status: "completed", exitCode: 0 },
+    });
+    try {
+      const { writes } = await measureSqliteWrites(async () => {
+        for (let index = 0; index < 32; index++) {
+          const itemId = String(index);
+          await send("item/commandExecution/outputDelta", { itemId, delta: "small" });
+          await ledger.flushStreamedToolInvocationDeltas();
+          await complete(itemId);
+        }
+      });
+      expect(read).not.toHaveBeenCalled();
+      expect(recent).not.toHaveBeenCalled();
+      expectSqliteWriteBudget({
+        scenario: "routine-tool-history",
+        note: "Routine command streams, flushes and completions",
+        writes,
+      });
+      const itemId = "incident";
+      for (let chunk = 0; chunk < 3; chunk++) {
+        await send("item/commandExecution/outputDelta", { itemId, delta: "x".repeat(16_000) });
+        await ledger.flushStreamedToolInvocationDeltas();
+      }
+      await complete(itemId);
+      const accounting = await store.readThreadToolAccounting({ backend: "codex", threadId: params.threadId });
+      expect(accounting.alerts).toHaveLength(1);
+      expect(accounting.invocations).toEqual([
+        expect.objectContaining({ itemId, outputChars: 48_000, status: "completed" }),
+      ]);
+    } finally {
+      read.mockRestore();
+      recent.mockRestore();
+      await registry.close();
+    }
+  });
+
+  it("does not persist ordinary streamed output or its completion", async () => {
     // The regression guard for PR #1406. Tool accounting used to run one
     // implicit transaction per streamed 8 KiB chunk — 3,693 commits and 58 MB
     // of WAL for a single `find /`. Nothing caught it: every test over that
@@ -2652,14 +2865,10 @@ describe("sqlite write metrics", () => {
         totalOutputChars: 100_500,
       }),
     ]);
-    expect(accounting.invocations).toEqual([
-      expect.objectContaining({
-        noisy: true,
-        noisyReason: "large-output",
-        outputChars: 20_100,
-        status: "in_progress",
-      }),
-    ]);
+    expect(accounting.invocations.map(row => row.itemId).sort()).toEqual(["cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5"]);
+    for (const row of accounting.invocations) {
+      expect(row).toMatchObject({ noisy: true, noisyReason: "large-output", outputChars: 20_100, status: "in_progress" });
+    }
 
     await registry.close();
   });

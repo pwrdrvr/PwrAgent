@@ -12,7 +12,12 @@ import { AcpAgentClient } from "../acp/acp-client";
 import { sameAcpVisibleHistory } from "../acp/acp-history-parity";
 import { ACP_CLIENT_TERMINAL_SNAPSHOT, AcpRolloutStore, type AcpRolloutRecord } from "../acp/acp-rollout-store";
 import { verifyAntigravityRolloutReplay } from "../../../scripts/antigravity-rollout-replay";
-import { AcpSessionReplayNormalizer, acpReplayPromptTextDigest } from "../acp/acp-session-normalizer";
+import {
+  AcpSessionReplayNormalizer,
+  acpReplayPromptTextDigest,
+  type AcpReplayPromptIdentity,
+  type AcpReplayTurnOutcome,
+} from "../acp/acp-session-normalizer";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { AcpSessionStore } from "../storage/acp-session-store";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
@@ -1801,6 +1806,356 @@ describe("ACP image storage and session/load replay integration", () => {
     } finally {
       await client.dispose();
       stateDb.close();
+    }
+  });
+
+  it("recovers local timestamps when Antigravity replays a steer ahead of its root prompt (27a0dd74 regression)", async () => {
+    const sessionId = "swapped-steer-replay";
+    const t0 = 1_797_041_043_000;
+    const t1 = 1_797_041_364_000;
+    const t1Steer = 1_797_041_440_519;
+    const t2 = 1_797_041_557_000;
+    const t3 = 1_798_521_491_000;
+    const reloadAt = 1_798_554_033_000;
+    const records: AcpRolloutRecord[] = [
+      { type: "update", receivedAt: t0, update: { kind: "pwragent_user_prompt", turnId: "turn-250", prompt: "Before swap", pwragentAntigravityProviderHistory: true } },
+      { type: "update", receivedAt: t0 + 1_000, update: { kind: "turn_finished", turnId: "turn-250" } },
+      { type: "update", receivedAt: t1, update: { kind: "pwragent_user_prompt", turnId: "turn-251", prompt: "Full screen viewer bug", pwragentAntigravityProviderHistory: true } },
+      { type: "update", receivedAt: t1Steer, update: { kind: "pwragent_steered_user_prompt", turnId: "turn-251", messageId: "user:turn-251:steer:1", prompt: "PwrAgent resumed PWR-541", pwragentAntigravityProviderHistory: true } },
+      { type: "update", receivedAt: t1Steer + 2, update: { kind: "turn_finished", turnId: "turn-251" } },
+      { type: "update", receivedAt: t2, update: { kind: "pwragent_user_prompt", turnId: "turn-253", prompt: "PwrAgent resumed PWR-544", pwragentAntigravityProviderHistory: true } },
+      { type: "update", receivedAt: t2 + 2_000, update: { kind: "turn_finished", turnId: "turn-253" } },
+      { type: "update", receivedAt: t3, update: { kind: "pwragent_user_prompt", turnId: "turn-944", prompt: "Hand this off to Fable", pwragentAntigravityProviderHistory: true } },
+      { type: "update", receivedAt: t3 + 5_000, update: { kind: "turn_finished", turnId: "turn-944" } },
+    ];
+    const transport = new FakeAcpAgentTransport({
+      initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+    });
+    const request = transport.request.bind(transport);
+    transport.request = async (method, params, timeoutMs) => {
+      if (method !== "session/load") return await request(method, params, timeoutMs);
+      for (const [sessionUpdate, text] of [
+        ["user_message_chunk", "Before swap"],
+        ["agent_message_chunk", "Reply 250"],
+        // Antigravity replayed the steer before its parent prompt on a 400 turn.
+        ["user_message_chunk", "PwrAgent resumed PWR-541"],
+        ["user_message_chunk", "Full screen viewer bug"],
+        ["agent_message_chunk", "INVALID_ARGUMENT (code 400)"],
+        ["user_message_chunk", "PwrAgent resumed PWR-544"],
+        ["agent_message_chunk", "Reply 253"],
+        ["user_message_chunk", "Hand this off to Fable"],
+        ["agent_message_chunk", "Handed off PWR-1132"],
+      ] as const) {
+        transport.emitSessionUpdate(sessionId, { sessionUpdate, content: { type: "text", text } });
+      }
+      return {};
+    };
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const metadata = {
+      backendId: "acp:antigravity" as const,
+      sessionId,
+      cwd: testRoot,
+      title: "Swapped steer",
+      executionMode: "default" as const,
+      status: "idle" as const,
+      createdAt: t0,
+      updatedAt: t3 + 5_000,
+      hasConversationHistory: true as const,
+    };
+    store.upsertSession(metadata);
+    const client = new AcpAgentClient({
+      backendId: metadata.backendId,
+      store,
+      transport,
+      now: () => reloadAt,
+      rolloutStore: { appendUpdate() {}, readUpdates: () => records },
+    });
+    try {
+      await client.initialize();
+      const replay = await client.loadSession(metadata);
+      // No message should fall back to the reload wall-clock time.
+      for (const message of replay.messages) {
+        expect(message.createdAt).toBeLessThan(reloadAt);
+      }
+      // No duplicate user messages should be merged in from local history.
+      expect(replay.messages.filter((m) => m.role === "user").map((m) => m.id)).toEqual([
+        "user:turn-250",
+        "user:turn-251:steer:1",
+        "user:turn-251",
+        "user:turn-253",
+        "user:turn-944",
+      ]);
+      const reply251 = replay.entries.find((e) => e.type === "message" && e.text === "INVALID_ARGUMENT (code 400)");
+      const reply253 = replay.entries.find((e) => e.type === "message" && e.text === "Reply 253");
+      const reply944 = replay.entries.find((e) => e.type === "message" && e.text === "Handed off PWR-1132");
+      expect(reply251).toMatchObject({ createdAt: t1, turn: { id: "turn-251", completedAt: t1Steer + 2 } });
+      expect(reply253).toMatchObject({ createdAt: t2, turn: { id: "turn-253", completedAt: t2 + 2_000 } });
+      expect(reply944).toMatchObject({ createdAt: t3, turn: { id: "turn-944", completedAt: t3 + 5_000 } });
+    } finally {
+      await client.dispose();
+      db.close();
+    }
+  });
+
+  it("resynchronizes untimestamped replay across omitted non-failed prompts and large gaps without jumping on unrecorded duplicates", () => {
+    const baseAt = 1_795_600_000_000;
+    const reloadAt = 1_798_554_033_000;
+    const prompts = Array.from({ length: 20 }, (_, index) => ({
+      turnId: `turn-${index}`,
+      receivedAt: baseAt + index * 60_000,
+      textDigest: acpReplayPromptTextDigest(index === 19 ? "Continue" : `Prompt ${index}`),
+    }));
+    const outcomes = new Map<string, AcpReplayTurnOutcome>(
+      prompts.map((p) => [p.turnId, { status: "completed", completedAt: p.receivedAt + 5_000 }]),
+    );
+    const normalizer = new AcpSessionReplayNormalizer({ antigravity: true });
+    normalizer.beginProviderPromptReplay(prompts, true, outcomes);
+    let clock = reloadAt;
+    const emit = (sessionUpdate: string, text: string) => normalizer.apply({
+      sessionId: "gap-resync",
+      receivedAt: clock++,
+      update: { sessionUpdate, content: { type: "text", text } },
+    });
+
+    // Turn 0 matches, then an unrecorded duplicate "Continue" (which only
+    // exists far away at turn 19) must not skip turns 1..18.
+    emit("user_message_chunk", "Prompt 0");
+    emit("agent_message_chunk", "Reply 0");
+    emit("user_message_chunk", "Continue");
+    emit("agent_message_chunk", "Unrecorded reply");
+    // Turn 1 is omitted (short gap <= 4): turn 2 resyncs immediately.
+    emit("user_message_chunk", "Prompt 2");
+    emit("agent_message_chunk", "Reply 2");
+    // Turns 3..14 are omitted (12-prompt gap > local window): turn 15 + turn 16
+    // confirm distant resync and clamp turn 15 below turn 16's timestamp.
+    for (const index of [15, 16, 17, 18, 19]) {
+      emit("user_message_chunk", index === 19 ? "Continue" : `Prompt ${index}`);
+      emit("agent_message_chunk", `Reply ${index}`);
+    }
+    normalizer.endProviderPromptReplay(undefined);
+
+    const replies = normalizer.replay().entries.filter(
+      (entry) => entry.type === "message" && entry.role === "assistant" && entry.text !== "Unrecorded reply",
+    );
+    for (const reply of replies) {
+      expect(reply.createdAt).toBeLessThan(reloadAt);
+    }
+    expect(replies.find((e) => e.type === "message" && e.text === "Reply 2")).toMatchObject({
+      createdAt: prompts[2]!.receivedAt,
+      turn: { id: "turn-2" },
+    });
+    expect(replies.find((e) => e.type === "message" && e.text === "Reply 15")?.createdAt).toBeLessThanOrEqual(
+      prompts[16]!.receivedAt,
+    );
+    for (const index of [16, 17, 18, 19]) {
+      expect(replies.find((e) => e.type === "message" && e.text === `Reply ${index}`)).toMatchObject({
+        createdAt: prompts[index]!.receivedAt,
+        turn: { id: `turn-${index}` },
+      });
+    }
+  });
+
+  it("bounds untimestamped digest bucket scans to the local resync window when many prompts share a digest", () => {
+    const count = 400;
+    const baseAt = 1_795_600_000_000;
+    const reloadAt = 1_798_554_033_000;
+    const sharedDigest = acpReplayPromptTextDigest("Continue");
+    let counting = false;
+    let eligibilityChecks = 0;
+    const prompts: AcpReplayPromptIdentity[] = [];
+    for (let index = 0; index < count; index += 1) {
+      const turnId = `turn-${index}`;
+      prompts.push({
+        turnId,
+        receivedAt: baseAt + index * 2_000,
+        textDigest: acpReplayPromptTextDigest(`Prompt ${index}`),
+      });
+      const steerMessageId = `user:${turnId}:steer:1`;
+      const steer: AcpReplayPromptIdentity = {
+        turnId,
+        receivedAt: baseAt + index * 2_000 + 500,
+        textDigest: sharedDigest,
+      };
+      Object.defineProperty(steer, "steerMessageId", {
+        enumerable: true,
+        get: () => {
+          if (counting) eligibilityChecks += 1;
+          return steerMessageId;
+        },
+      });
+      prompts.push(steer);
+    }
+    const normalizer = new AcpSessionReplayNormalizer({ antigravity: true });
+    normalizer.beginProviderPromptReplay(prompts, true);
+    counting = true;
+    let clock = reloadAt;
+    // Emit 20 swapped steer/prompt turns sharing the exact same steer digest.
+    // An unbounded scan of the 400-entry digest bucket would inspect ~8,000
+    // entries; bounding scans to boundary/localLimit inspects O(1) per prompt.
+    for (let i = 0; i < 20; i += 1) {
+      normalizer.apply({
+        sessionId: "bounded-scan",
+        receivedAt: clock++,
+        update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "Continue" } },
+      });
+      normalizer.apply({
+        sessionId: "bounded-scan",
+        receivedAt: clock++,
+        update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: `Prompt ${i}` } },
+      });
+      normalizer.apply({
+        sessionId: "bounded-scan",
+        receivedAt: clock++,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Reply ${i}` } },
+      });
+    }
+    normalizer.endProviderPromptReplay(undefined);
+    expect(eligibilityChecks).toBeLessThan(20 * 15);
+  });
+
+  it("keeps single ambiguous failed/retry echoes unbound and still resynchronizes when boundary+1 is omitted", () => {
+    const baseAt = 1_795_600_000_000;
+    const reloadAt = 1_798_554_033_000;
+    // Case A: split ambiguous prompt ("Retry\nDetails") echoed once must stay
+    // unbound instead of falsely binding to the completed retry on first echo,
+    // and a later prompt after an omitted boundary+1 turn must still resync.
+    const prompts: AcpReplayPromptIdentity[] = [
+      { turnId: "failed-0", receivedAt: baseAt, textDigest: acpReplayPromptTextDigest("Retry\nDetails") },
+      { turnId: "retry-1", receivedAt: baseAt + 1_000, textDigest: acpReplayPromptTextDigest("Retry\nDetails") },
+      { turnId: "omitted-2", receivedAt: baseAt + 2_000, textDigest: acpReplayPromptTextDigest("Omitted after retry") },
+      { turnId: "after-3", receivedAt: baseAt + 3_000, textDigest: acpReplayPromptTextDigest("Recovered after omission") },
+    ];
+    const outcomes = new Map<string, AcpReplayTurnOutcome>([
+      ["failed-0", { status: "failed", completedAt: baseAt + 500 }],
+      ["retry-1", { status: "completed", completedAt: baseAt + 1_500 }],
+      ["omitted-2", { status: "completed", completedAt: baseAt + 2_500 }],
+      ["after-3", { status: "completed", completedAt: baseAt + 3_500 }],
+    ]);
+    const normalizer = new AcpSessionReplayNormalizer({ antigravity: true });
+    normalizer.beginProviderPromptReplay(prompts, true, outcomes);
+    let clock = reloadAt;
+    const emit = (sessionUpdate: string, text: string) => normalizer.apply({
+      sessionId: "ambiguous-resync",
+      receivedAt: clock++,
+      update: { sessionUpdate, content: { type: "text", text } },
+    });
+
+    // Single split echo of the ambiguous prompt.
+    emit("user_message_chunk", "Retry");
+    emit("user_message_chunk", "Details");
+    emit("agent_message_chunk", "Ambiguous reply");
+    // Prompt at boundary+1 ("Omitted after retry") is missing; boundary+2 arrives.
+    emit("user_message_chunk", "Recovered after omission");
+    emit("agent_message_chunk", "Recovered reply");
+    normalizer.endProviderPromptReplay(undefined);
+
+    const replay = normalizer.replay();
+    const ambiguousUser = replay.messages.find((m) => m.role === "user" && m.text.includes("Retry"));
+    expect(ambiguousUser?.id).not.toBe("user:retry-1");
+    expect(ambiguousUser?.id).not.toBe("user:failed-0");
+    const recoveredReply = replay.entries.find((e) => e.type === "message" && e.text === "Recovered reply");
+    expect(recoveredReply).toMatchObject({
+      createdAt: baseAt + 3_000,
+      turn: { id: "after-3" },
+    });
+
+    // Case B: single-block ambiguous prompt immediately followed by another
+    // user_message_chunk must not bind the first echo on flush, while still
+    // binding the following prompt cleanly.
+    const promptsB: AcpReplayPromptIdentity[] = [
+      { turnId: "failed-b0", receivedAt: baseAt, textDigest: acpReplayPromptTextDigest("Retry me") },
+      { turnId: "retry-b1", receivedAt: baseAt + 1_000, textDigest: acpReplayPromptTextDigest("Retry me") },
+      { turnId: "after-b2", receivedAt: baseAt + 2_000, textDigest: acpReplayPromptTextDigest("Follow up") },
+    ];
+    const outcomesB = new Map<string, AcpReplayTurnOutcome>([
+      ["failed-b0", { status: "failed", completedAt: baseAt + 500 }],
+      ["retry-b1", { status: "completed", completedAt: baseAt + 1_500 }],
+      ["after-b2", { status: "completed", completedAt: baseAt + 2_500 }],
+    ]);
+    const normalizerB = new AcpSessionReplayNormalizer({ antigravity: true });
+    normalizerB.beginProviderPromptReplay(promptsB, true, outcomesB);
+    normalizerB.apply({
+      sessionId: "ambiguous-consecutive",
+      receivedAt: clock++,
+      update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "Retry me" } },
+    });
+    normalizerB.apply({
+      sessionId: "ambiguous-consecutive",
+      receivedAt: clock++,
+      update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "Follow up" } },
+    });
+    normalizerB.apply({
+      sessionId: "ambiguous-consecutive",
+      receivedAt: clock++,
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Follow up reply" } },
+    });
+    normalizerB.endProviderPromptReplay(undefined);
+    const replayB = normalizerB.replay();
+    const ambiguousUserB = replayB.messages.find((m) => m.role === "user" && m.text === "Retry me");
+    expect(ambiguousUserB?.id).not.toBe("user:retry-b1");
+    expect(replayB.entries.find((e) => e.type === "message" && e.text === "Follow up reply")).toMatchObject({
+      createdAt: baseAt + 2_000,
+      turn: { id: "after-b2" },
+    });
+  });
+
+  it("keeps an unmatched root prompt eligible when distant resync confirms on its reordered steer", () => {
+    const baseAt = 1_795_600_000_000;
+    const reloadAt = 1_798_554_033_000;
+    const prompts: AcpReplayPromptIdentity[] = [];
+    const outcomes = new Map<string, AcpReplayTurnOutcome>();
+    for (let index = 0; index <= 16; index += 1) {
+      const turnId = `turn-${index}`;
+      const promptAt = baseAt + index * 10_000;
+      prompts.push({
+        turnId,
+        receivedAt: promptAt,
+        textDigest: acpReplayPromptTextDigest(`Prompt ${index}`),
+      });
+      if (index === 16) {
+        prompts.push({
+          turnId,
+          steerMessageId: `user:${turnId}:steer:1`,
+          receivedAt: promptAt + 2_000,
+          textDigest: acpReplayPromptTextDigest("Steer 16"),
+        });
+      }
+      outcomes.set(turnId, { status: "completed", completedAt: promptAt + 5_000 });
+    }
+    const normalizer = new AcpSessionReplayNormalizer({ antigravity: true });
+    normalizer.beginProviderPromptReplay(prompts, true, outcomes);
+    let clock = reloadAt;
+    const emit = (sessionUpdate: string, text: string) => normalizer.apply({
+      sessionId: "distant-reordered-steer",
+      receivedAt: clock++,
+      update: { sessionUpdate, content: { type: "text", text } },
+    });
+
+    // Turn 0 matches, turns 1..14 are omitted (> local skip window), turn 15
+    // sets pendingResyncDigest, and turn 16 replays its steer (index 17) ahead
+    // of its root prompt (index 16).
+    emit("user_message_chunk", "Prompt 0");
+    emit("agent_message_chunk", "Reply 0");
+    emit("user_message_chunk", "Prompt 15");
+    emit("agent_message_chunk", "Reply 15");
+    emit("user_message_chunk", "Steer 16");
+    emit("user_message_chunk", "Prompt 16");
+    emit("agent_message_chunk", "Reply 16");
+    normalizer.endProviderPromptReplay(undefined);
+
+    const replay = normalizer.replay();
+    const user16 = replay.messages.find((m) => m.id === "user:turn-16");
+    const steer16 = replay.messages.find((m) => m.id === "user:turn-16:steer:1");
+    const reply16 = replay.entries.find((e) => e.type === "message" && e.text === "Reply 16");
+    expect(steer16).toBeDefined();
+    expect(user16).toMatchObject({ id: "user:turn-16", createdAt: baseAt + 16 * 10_000 });
+    expect(reply16).toMatchObject({
+      createdAt: baseAt + 16 * 10_000,
+      turn: { id: "turn-16" },
+    });
+    for (const message of replay.messages) {
+      expect(message.createdAt).toBeLessThan(reloadAt);
     }
   });
 });

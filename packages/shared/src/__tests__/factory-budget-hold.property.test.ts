@@ -1,0 +1,236 @@
+import fc from "fast-check";
+import { describe, expect, it } from "vitest";
+import {
+  effectiveFactoryDailyLimit,
+  FACTORY_RUN_NOTE_MAX_LENGTH,
+  factoryBudgetOutlook,
+  factoryDailyLimitRefusalReason,
+  factoryDailyLimitSources,
+  factoryDailyTurnsNote,
+  type FactoryDailyLimit,
+  type FactoryDailyLimitSource,
+  type FactoryDayBudget,
+} from "../factory-budget";
+import {
+  BUILTIN_FACTORY_WORKFLOWS,
+  BUILTIN_PR_LATE_WORKFLOW_ID,
+  deriveLocalPrePrPlan,
+  disposeLocalThread,
+  FactoryDailyLimitReached,
+  factoryDailyLimitReason,
+  factoryLaunchTurnsPerBranch,
+  factoryLocalHold,
+  factoryReceiptStaleReason,
+  type FactoryWorkflowRun,
+} from "../factory-workflow";
+
+const sources = Object.keys(factoryDailyLimitSources) as FactoryDailyLimitSource[];
+const DAY = 86_400_000;
+/** 00:05 UTC, five minutes into the day of the report. */
+const NOW = Date.UTC(2026, 11, 28, 0, 5);
+const MIDNIGHT = Date.UTC(2026, 11, 29);
+
+/** Project setup allows $500, and no repository or machine limit is set, so PwrAgent's $60 default applies. */
+const reportedLimits: FactoryDailyLimit[] = [{ source: "setup", usd: 500 }, { source: "default", usd: 60 }];
+
+function budget(spentUsd: number, heldUsd: number, limits = reportedLimits): FactoryDayBudget {
+  const limitUsd = Math.min(...limits.map((limit) => limit.usd));
+  const usedUsd = spentUsd + heldUsd;
+  return { day: "2026-12-28", spentUsd, heldUsd, usedUsd, limitUsd, limits, remainingUsd: Math.max(0, limitUsd - usedUsd) };
+}
+
+describe("a daily limit refusal", () => {
+  it("explains the reported review hold in full within a run note", () => {
+    const refused = new FactoryDailyLimitReached("Factory daily budget exceeded", MIDNIGHT, "spent", undefined, {
+      needUsd: 35, remainingUsd: 25, limitUsd: 60, source: "default",
+    });
+    const reason = factoryDailyLimitReason(refused, ", then resume");
+    expect(reason).toBe("Needs $35.00; $25.00 left of $60.00 (PwrAgent’s default). Held until 00:00 UTC, "
+      + "or set autopilot.daily_spend_usd in .pwragent/FACTORY.md, then resume.");
+    expect(reason.length).toBeLessThanOrEqual(FACTORY_RUN_NOTE_MAX_LENGTH);
+  });
+
+  it("says a new day cannot help when one turn exceeds the whole limit", () => {
+    expect(factoryDailyLimitRefusalReason({ needUsd: 35, remainingUsd: 20, limitUsd: 20, source: "machine" }, false, ", then resume"))
+      .toBe("One turn needs $35.00, over the $20.00 daily limit (this machine). "
+        + "Raise daily_spend_usd in this machine’s config.toml, then resume.");
+  });
+
+  // The rule the truncated report broke: a reason is never cut, and its amounts and limit come before any advice.
+  it("always fits a run note with the amounts, the limit and its source", () => {
+    const usd = fc.integer({ min: 0, max: 9_999_999 }).map((cents) => cents / 100);
+    fc.assert(fc.property(
+      usd, usd, usd, fc.option(fc.constantFrom(...sources), { nil: undefined }), fc.boolean(),
+      fc.constantFrom("", ", then resume", ", then resume this thread"),
+      (needUsd, remainingUsd, limitUsd, source, waits, then) => {
+        const reason = factoryDailyLimitRefusalReason({ needUsd, remainingUsd, limitUsd, source }, waits, then);
+        expect(reason.length).toBeLessThanOrEqual(FACTORY_RUN_NOTE_MAX_LENGTH);
+        expect(reason.endsWith(".")).toBe(true);
+        expect(reason).toContain("$" + needUsd.toFixed(2));
+        expect(reason).toContain("$" + limitUsd.toFixed(2));
+        if (source) expect(reason).toContain(`(${factoryDailyLimitSources[source]})`);
+        if (waits) {
+          expect(reason).toContain(`$${remainingUsd.toFixed(2)} left of`);
+          expect(reason).toContain("Held until 00:00 UTC");
+        }
+      },
+    ));
+  });
+
+  it("never rounds a shortfall into an amount that looks like enough", () => {
+    // $24.999 is left and $25.00 is needed.
+    expect(factoryDailyLimitRefusalReason({ needUsd: 25, remainingUsd: 24.999, limitUsd: 60 }, true))
+      .toContain("Needs $25.00; $24.99 left of $60.00.");
+  });
+
+  it("never points to Project setup when the binding limit source is unknown", () => {
+    const usd = fc.integer({ min: 1, max: 500_000 }).map((cents) => cents / 100);
+    fc.assert(fc.property(usd, usd, usd, fc.boolean(), fc.constantFrom("", ", then resume"), (needUsd, remainingUsd, limitUsd, waits, then) => {
+      const reason = factoryDailyLimitRefusalReason({ needUsd, remainingUsd, limitUsd }, waits, then);
+      expect(reason.length).toBeLessThanOrEqual(FACTORY_RUN_NOTE_MAX_LENGTH);
+      expect(reason).not.toContain("Project setup");
+    }));
+  });
+
+  it("never blames Project setup when a higher-level or default limit ties at the lowest cap", () => {
+    const nonSetup = fc.constantFrom("default" as const, "repository" as const, "machine" as const, "fleet" as const);
+    const usd = fc.integer({ min: 1, max: 500_000 }).map((cents) => cents / 100);
+    fc.assert(fc.property(usd, nonSetup, (cap, other) => {
+      const tied: FactoryDailyLimit[] = [{ source: "setup", usd: cap }, { source: other, usd: cap }];
+      expect(effectiveFactoryDailyLimit(tied)).toEqual({ source: other, usd: cap });
+      expect(factoryBudgetOutlook(budget(0, 0, tied), 35).limitSource).toBe(other);
+    }));
+  });
+
+  it("keeps the wording of a refusal that carries no amounts", () => {
+    expect(factoryDailyLimitReason(new FactoryDailyLimitReached("Factory daily thread limit reached", MIDNIGHT)))
+      .toBe("Factory daily thread limit reached. Continues after 00:00 UTC.");
+    expect(factoryDailyLimitReason(new FactoryDailyLimitReached("Factory daily budget exceeded", MIDNIGHT, "spent"), ", then resume this thread"))
+      .toBe("Factory daily budget exceeded. Continues after 00:00 UTC. To continue sooner, raise the daily limit in Project setup, then resume this thread.");
+  });
+});
+
+describe("the budget outlook", () => {
+  it("shows the reported day: a $35 hold leaves $25, which is no full turn", () => {
+    expect(factoryBudgetOutlook(budget(0, 35), 35)).toEqual({
+      day: "2026-12-28", limitUsd: 60, limitSource: "default", chargedUsd: 0, heldUsd: 35, remainingUsd: 25,
+      nextReservationUsd: 35, fullTurnsLeft: 0, fullTurnsPerDay: 1, resetsAt: "2026-12-29T00:00:00.000Z",
+      summary: "$25.00 left of $60.00 today, set by PwrAgent’s default: $0.00 charged, "
+        + "$35.00 held for started turns with no final charge. "
+        + "Each coding turn reserves $35.00: 0 full turns left today, 1 full turn in a whole day. Resets at 00:00 UTC.",
+    });
+  });
+
+  it("counts a settled charge as charged, and frees only what the charge did not use", () => {
+    // Settled at the full $35: nothing is held, and the day is no better off.
+    expect(factoryBudgetOutlook(budget(35, 0), 35)).toMatchObject({
+      chargedUsd: 35, heldUsd: 0, remainingUsd: 25, fullTurnsLeft: 0,
+      summary: expect.stringContaining("$35.00 charged, nothing held."),
+    });
+    // Settled at $12.40: the other $22.60 returns, and one more turn fits.
+    expect(factoryBudgetOutlook(budget(12.4, 0), 35)).toMatchObject({
+      chargedUsd: 12.4, heldUsd: 0, remainingUsd: 47.6, fullTurnsLeft: 1, fullTurnsPerDay: 1,
+    });
+  });
+
+  it("reports no turn count until the per-turn maximum is confirmed", () => {
+    const outlook = factoryBudgetOutlook(budget(0, 0), undefined);
+    expect(outlook).not.toHaveProperty("fullTurnsLeft");
+    expect(outlook).not.toHaveProperty("nextReservationUsd");
+    expect(outlook.summary).toContain("No coding turn is reserved until Project setup has a daily limit and a confirmed per-turn maximum.");
+  });
+
+  it("counts no turns when a turn reserves nothing, and says a $0 daily limit stops coding turns", () => {
+    const outlook = factoryBudgetOutlook(budget(0, 0), 0);
+    expect(outlook).toMatchObject({ nextReservationUsd: 0, summary: expect.stringContaining("A coding turn reserves $0.00, so the limit holds none back.") });
+    expect(outlook).not.toHaveProperty("fullTurnsLeft");
+    const blocked = factoryBudgetOutlook(budget(0, 0, [{ source: "setup", usd: 500 }, { source: "machine", usd: 0 }]), 0);
+    expect(blocked.summary).not.toContain("holds none back");
+    expect(blocked.summary).toContain("The $0.00 daily limit stops coding turns until it is raised.");
+  });
+
+  // Oracle: the ledger admits a turn exactly while used + reserved <= limit, in whole micros.
+  it("counts exactly the turns the ledger would admit", () => {
+    const micros = fc.integer({ min: 0, max: 500_000_000 });
+    fc.assert(fc.property(micros, micros, fc.integer({ min: 1, max: 100_000_000 }), fc.constantFrom(...sources),
+      (limit, used, turn, source) => {
+        const day = budget(Math.min(used, limit) / 1_000_000, 0, [{ source, usd: limit / 1_000_000 }]);
+        let admitted = 0;
+        for (let total = Math.min(used, limit); total + turn <= limit && admitted < 1_000; total += turn) admitted += 1;
+        const outlook = factoryBudgetOutlook(day, turn / 1_000_000);
+        if (admitted < 1_000) expect(outlook.fullTurnsLeft).toBe(admitted);
+        expect(outlook.limitSource).toBe(source);
+        expect(outlook.fullTurnsPerDay).toBe(Math.floor(limit / turn));
+      }));
+  });
+
+  it("warns in setup when the limit cannot pay for one branch in a day", () => {
+    const late = BUILTIN_FACTORY_WORKFLOWS.find((workflow) => workflow.id === BUILTIN_PR_LATE_WORKFLOW_ID)!;
+    const needed = factoryLaunchTurnsPerBranch({ workflowId: late.id, steps: late.steps });
+    // Investigation and review each reserve a turn.
+    expect(needed).toBe(2);
+    expect(factoryDailyTurnsNote(60, 35, needed))
+      .toBe("$60.00 a day pays for 1 full turn of $35.00. One branch needs at least 2, so it cannot finish in one day.");
+    expect(factoryDailyTurnsNote(20, 35, needed))
+      .toBe("$20.00 a day pays for 0 full turns of $35.00. No coding turn can start until the limit covers one.");
+    expect(factoryDailyTurnsNote(70, 35, needed)).toBeUndefined();
+    expect(factoryDailyTurnsNote(60, undefined, needed)).toBeUndefined();
+    expect(factoryLaunchTurnsPerBranch({ workflowId: "pr-early", steps: late.steps })).toBe(0);
+  });
+});
+
+describe("a held PR Late branch", () => {
+  const head = "a".repeat(40);
+  const base = "b".repeat(40);
+  const policyKey = "policy";
+  const late = BUILTIN_FACTORY_WORKFLOWS.find((workflow) => workflow.id === BUILTIN_PR_LATE_WORKFLOW_ID)!;
+  const reason = "Needs $35.00; $25.00 left of $60.00 (PwrAgent’s default). Held until 00:00 UTC, "
+    + "or set autopilot.daily_spend_usd in .pwragent/FACTORY.md, then resume.";
+  /** Investigation passed at `base`, then review was refused and held until midnight. */
+  const run: FactoryWorkflowRun = {
+    backend: "codex", threadId: "pwr-1044", workflowId: BUILTIN_PR_LATE_WORKFLOW_ID, resumedGates: [], updatedAt: NOW,
+    done: [{ stepId: "investigate", headOid: head, baseOid: base, policyKey, at: NOW - 60_000, turnId: "turn-1" }],
+    heldUntil: MIDNIGHT,
+    log: [
+      { at: NOW - 60_000, stepId: "investigate", stepLabel: "Investigate", event: "passed", headOid: head },
+      { at: NOW, stepId: "review", stepLabel: "/review", event: "started", headOid: head },
+      { at: NOW, stepId: "review", stepLabel: "/review", event: "note", headOid: head, detail: reason },
+    ],
+  };
+
+  function read(baseTipCommit: string, headOid = head) {
+    const { plan } = deriveLocalPrePrPlan({
+      workflowId: BUILTIN_PR_LATE_WORKFLOW_ID, policyKey, branchReady: true, headOid, agentRunning: false,
+      git: { dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 1, baseAheadCommitCount: 1, baseTipCommit },
+      review: { status: "none", open: 0, rounds: 0 },
+    }, late.steps, run);
+    return disposeLocalThread({ plan, autopilotMode: "semi_auto", headOid, agentRunning: false, now: NOW, run });
+  }
+
+  it("shows the refused step and its whole reason while the plan still stands at it", () => {
+    const disposition = read(base);
+    expect(disposition.nextStep?.step.id).toBe("review");
+    expect(disposition.reasonLine).toBe("/review · " + reason);
+  });
+
+  // The report: the base moved after review was held, so the plan returned to Investigate
+  // and the queue showed review's refusal as if Investigate had been refused.
+  it.each([
+    ["the base branch moves", "c".repeat(40), head, "The base branch moved since this step passed."],
+    ["the branch gets a commit", base, "d".repeat(40), "The branch has new commits since this step passed."],
+  ])("names the held step apart from the next one after %s", (_case, baseOid, headOid, why) => {
+    const disposition = read(baseOid, headOid);
+    expect(disposition.nextStep?.step.id).toBe("investigate");
+    expect(disposition.reasonLine).toBe("Investigate is next (Re-run · new work) · /review was held: " + reason);
+    expect(disposition.reasonLine).not.toContain("Investigate · Needs");
+    expect(factoryReceiptStaleReason(run.done[0], { headOid, baseOid, policyKey })).toBe(why);
+  });
+
+  it("reads the hold from the run until it ends", () => {
+    expect(factoryLocalHold(run, NOW)).toEqual({ until: MIDNIGHT, stepId: "review", stepLabel: "/review", reason });
+    expect(factoryLocalHold(run, MIDNIGHT)).toBeUndefined();
+    expect(factoryLocalHold({ ...run, heldUntil: NOW + DAY, log: [{ at: NOW, stepId: "review", stepLabel: "Autopilot", event: "note",
+      detail: "Paused Autopilot for this thread" }] }, NOW)).toEqual({ until: NOW + DAY });
+    expect(factoryReceiptStaleReason(run.done[0], { headOid: head, baseOid: base, policyKey })).toBeUndefined();
+  });
+});

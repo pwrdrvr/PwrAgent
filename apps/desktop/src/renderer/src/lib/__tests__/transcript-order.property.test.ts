@@ -5,7 +5,11 @@ import type {
   AppServerThreadEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { injectPermissionTransitions } from "../../features/thread-detail/permission-transition-entries";
-import { insertSyntheticEntriesByTime } from "../../features/thread-detail/synthetic-transcript-entries";
+import { injectRewindMarkers } from "../../features/thread-detail/rewind-marker-entries";
+import {
+  insertSyntheticEntriesByTime,
+  resolveSyntheticWindowStartAt,
+} from "../../features/thread-detail/synthetic-transcript-entries";
 import {
   combineTranscriptEntries,
   createTranscriptHistoryIndex,
@@ -80,6 +84,48 @@ describe("provider transcript order", () => {
       id: "change", occurredAt: 0, fromExecutionMode: "default",
       toExecutionMode: "full-access", status: "applied",
     }]).filter((entry) => entry.type === "message"))).toEqual(ids(entries));
+  });
+
+  it("caps synthetic augmentation rows to the loaded window whenever earlier history is unloaded", () => {
+    fc.assert(fc.property(
+      fc.array(fc.option(fc.integer({ min: 0, max: 10 }), { nil: undefined }), { maxLength: 20 }),
+      fc.array(fc.integer({ min: 0, max: 10 }), { minLength: 1, maxLength: 10 }),
+      (entryTimes, rewindTimes) => {
+        const entries = entryTimes.map((time, index) => row(`provider-${index}`, time));
+        const rewinds = rewindTimes.map((occurredAt, index) => ({
+          id: `rw-${index}`,
+          occurredAt,
+          removedTurnCount: 1,
+        }));
+        const windowStartAt = resolveSyntheticWindowStartAt(entries);
+        const windowed = injectRewindMarkers(entries, rewinds, {
+          hasUnloadedHistory: true,
+          windowStartAt,
+        });
+
+        // Original entries stay intact and in exact provider order.
+        expect(ids(windowed.filter((entry) => entry.id.startsWith("provider-")))).toEqual(ids(entries));
+
+        const injectedRewinds = windowed.filter((entry) => entry.id.startsWith("rewind-marker:"));
+        if (entries.length === 0 || windowStartAt === undefined) {
+          expect(injectedRewinds).toEqual([]);
+        } else {
+          for (const marker of injectedRewinds) {
+            expect(marker.createdAt).toBeGreaterThanOrEqual(windowStartAt);
+          }
+          const expectedCount = rewindTimes.filter((time) => time >= windowStartAt).length;
+          expect(injectedRewinds).toHaveLength(expectedCount);
+        }
+
+        // Monotonicity: once all history is loaded (hasUnloadedHistory = false),
+        // every marker visible in the bounded window remains visible.
+        const full = injectRewindMarkers(entries, rewinds, { hasUnloadedHistory: false });
+        const fullIds = new Set(ids(full));
+        for (const marker of injectedRewinds) {
+          expect(fullIds.has(marker.id)).toBe(true);
+        }
+      },
+    ));
   });
 
   it("combines overlapping pages in ledger order without duplicate logical keys", () => {

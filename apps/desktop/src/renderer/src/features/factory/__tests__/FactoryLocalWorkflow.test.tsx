@@ -432,19 +432,23 @@ describe("Factory v3.2 Local Threads, Workflows & Skill Composer", () => {
   });
 
   it.each([
-    ["Factory", "/review", "Daily limit reached. Continues after 00:00 UTC.", "Daily limit reached. Continues after 00:00 UTC."],
-    ["the operator", "Autopilot", "Paused Autopilot for this thread", "This thread is paused."],
-  ])("says why %s paused a branch beside its Resume button", (_by, stepLabel, detail, shown) => {
+    ["Factory", "/review", "Daily limit reached. Continues after 00:00 UTC.", "Daily limit reached. Continues after 00:00 UTC.", true],
+    // The plan moved to another step after review was refused. Its reason must not read as that step's.
+    ["Factory, at an earlier step,", "/review", "Daily limit reached. Continues after 00:00 UTC.",
+      "/review was held: Daily limit reached. Continues after 00:00 UTC.", false],
+    ["the operator", "Autopilot", "Paused Autopilot for this thread", "This thread is paused.", true],
+  ])("says why %s paused a branch beside its Resume button", (_by, stepLabel, detail, shown, atNextStep) => {
     const item = makeLocalItem({ ahead: 2, dirtyFiles: 0 });
     item.workflowId = "pr-late";
+    const stepId = atNextStep ? item.disposition.nextStep!.step.id : "another-step";
     item.run = { backend: item.backend, threadId: item.threadId, workflowId: item.workflowId, done: [], resumedGates: [],
-      updatedAt: NOW, heldUntil: Date.now() + 60_000, log: [{ stepId: "review", stepLabel, event: "note", detail, at: NOW }] };
+      updatedAt: NOW, heldUntil: Date.now() + 60_000, log: [{ stepId, stepLabel, event: "note", detail, at: NOW }] };
     const advance = vi.fn();
     render(<FactoryLocalDrawer item={item} showRepo={false} snippets={[]} skills={[]}
       drawerRef={createRef()} titleRef={createRef()} onClose={vi.fn()}
       onOpenThread={vi.fn()} onEditWorkflow={vi.fn()} onAdvanceStep={advance} />);
     const resume = screen.getByRole("button", { name: "Resume for this thread" });
-    expect(resume.previousSibling).toHaveTextContent(shown);
+    expect(resume.previousSibling?.textContent).toBe(shown);
     fireEvent.click(resume);
     expect(advance).toHaveBeenCalledWith(expect.objectContaining({ override: "release_hold" }));
   });

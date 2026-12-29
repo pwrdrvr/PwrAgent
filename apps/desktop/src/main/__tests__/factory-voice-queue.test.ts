@@ -167,6 +167,7 @@ describe("Director Voice Morning Decision Queue integration", () => {
       needsReviewCount: 0,
       draftReadyCount: 0,
       backgroundCount: 1,
+      heldCount: 0,
     });
   });
 

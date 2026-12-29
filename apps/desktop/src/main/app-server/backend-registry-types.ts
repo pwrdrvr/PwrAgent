@@ -1591,6 +1591,8 @@ export type BackendRegistryOverlayStoreLike = OverlayStoreLike & Partial<Pick<Ow
     | "markThreadToolInvocationsNoisy"
     | "setThreadSpendAlertPending"
     | "persistThreadToolInvocationBoundary"
+    | "observeToolCompletion"
+    | "finishToolTurn"
     | "upsertThreadToolInvocations"
     | "upsertThreadSubAgents"
     | "upsertThreadUsageLines"

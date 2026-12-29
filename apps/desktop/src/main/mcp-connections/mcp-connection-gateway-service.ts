@@ -33,6 +33,7 @@ import { isMcpError, isStreamableHttpError, loadedMcpTypes, mcpClient, mcpClient
 import { McpInitializationTransport } from "./mcp-initialization-transport";
 import { McpDiscovery, discoveryFailure, isMcpDiscoveryError, mcpDiscoveryContext, mcpDiscoveryPhaseContext, mcpRequestSignalContext, waitForMcp } from "./mcp-discovery";
 import { listedMcpSkills, offersMcpSkills, skillsAwareInstructions } from "./mcp-skills-relay";
+import { McpModernStdioTransport } from "./mcp-modern-stdio";
 import { MAX_MCP_CONTEXT_RESULT_BYTES, mcpContextMethods, parseMcpContextRequest, type McpContextRequest } from "./mcp-gateway-context";
 import { unrelayedMcpCapabilities } from "./mcp-bridge-capabilities";
 import { createBoatHttpFetch } from "./boat-api";
@@ -1386,6 +1387,7 @@ export class McpConnectionGatewayService {
     );
     timer.unref?.();
     const displayName = existing?.displayName ?? "The server";
+    let connected = false;
     try {
       const { launch, secretValues } = await this.prepareStdioLaunch(request.stdio, existing?.id);
       command = launch.command;
@@ -1397,7 +1399,9 @@ export class McpConnectionGatewayService {
       const abort = (): void => { void transport?.close().catch(() => undefined); };
       controller.signal.addEventListener("abort", abort, { once: true });
       try {
-        await client.connect(transport, { timeout: this.stdioTestTimeoutMs, signal: controller.signal });
+        const upstream = launch.mcpEvents ? new McpModernStdioTransport(transport) : transport;
+        await client.connect(upstream, { timeout: this.stdioTestTimeoutMs, signal: controller.signal });
+        connected = true;
         const toolCount = await countSettingsTestTools(client, () => ({
           timeout: this.stdioTestTimeoutMs,
           signal: controller.signal,
@@ -1406,6 +1410,7 @@ export class McpConnectionGatewayService {
         return {
           ok: true,
           command: launch.command,
+          ...(upstream instanceof McpModernStdioTransport ? { eventDiscovery: upstream.eventDiscovery } : {}),
           ...(version?.name ? { serverName: version.name } : {}),
           ...(version?.version ? { serverVersion: version.version } : {}),
           toolCount,
@@ -1420,6 +1425,8 @@ export class McpConnectionGatewayService {
         transport,
         displayName,
         command: command ?? request.stdio?.command ?? "The command",
+        mcpEvents: request.stdio?.mcpEvents === true,
+        connected,
         timedOut: controller.signal.aborted
           || (isMcpError(error) && error.code === loadedMcpTypes().ErrorCode.RequestTimeout),
       });
@@ -1799,6 +1806,7 @@ export class McpConnectionGatewayService {
       launch: {
         command,
         args: normalized.args,
+        ...(normalized.mcpEvents ? { mcpEvents: true } : {}),
         ...(normalized.cwd ? { cwd: normalized.cwd } : {}),
         env: normalized.env.map((entry) => entry.secret
           ? { name: entry.name, secret: true }
@@ -5134,7 +5142,9 @@ export class McpConnectionGatewayService {
       );
       const onClose = options.onClose;
       if (onClose) client.onclose = () => onClose(client);
-      const observed = new McpInitializationTransport(transport);
+      const upstream = connection.kind === "stdio" && launch.mcpEvents
+        ? new McpModernStdioTransport(transport) : transport;
+      const observed = new McpInitializationTransport(upstream);
       await client.connect(observed, {
         timeout: options.discovery.remaining(), signal: options.discovery.signal,
       });
@@ -5164,6 +5174,7 @@ export class McpConnectionGatewayService {
         transport,
         displayName: options.failureName ?? connection.displayName,
         command: launch.command,
+        ...(connection.kind === "stdio" ? { mcpEvents: launch.mcpEvents === true } : {}),
         timedOut: options.discovery.signal.aborted
           || (isMcpError(error) && error.code === loadedMcpTypes().ErrorCode.RequestTimeout),
       });
@@ -6453,6 +6464,7 @@ export class McpConnectionGatewayService {
         const tools: McpGatewayTool[] = [];
         const names = new Set<string>();
         const cursors = new Set<string>();
+        let expiresAt: number | undefined;
         let cursor: string | undefined;
         let bytes = 0;
         for (let page = 0; page < MAX_TOOL_LIST_PAGES; page += 1) {
@@ -6460,6 +6472,10 @@ export class McpConnectionGatewayService {
           const result = await readDiscovery.phase("tools/list", async () => await client.listTools(
             cursor ? { cursor } : undefined, { signal: readDiscovery.signal, timeout: readDiscovery.remaining() },
           ), page + 1);
+          // A page can expire before we have finished reading the catalog.
+          if (typeof result.ttlMs === "number") {
+            expiresAt = Math.min(expiresAt ?? Infinity, Date.now() + Math.max(0, result.ttlMs));
+          }
           for (const definition of result.tools) {
             bytes += Buffer.byteLength(JSON.stringify(definition));
             if (bytes > 2 * 1024 * 1024 || tools.length >= 2_000) {
@@ -6484,7 +6500,7 @@ export class McpConnectionGatewayService {
           }
           cursors.add(cursor);
         }
-        return { tools, names: [...names] };
+        return { tools, names: [...names], expiresAt };
       });
     } catch (error) {
       if (isGatewayCatalogInvalidatedError(signal.reason)) {
@@ -7084,6 +7100,9 @@ export class McpConnectionGatewayService {
         const { ErrorCode, McpError, ResultSchema } = await mcpTypes.load();
         if (!offersMcpSkills(client.getServerCapabilities())) {
           throw new McpError(ErrorCode.MethodNotFound, "This MCP server does not offer skills.");
+        }
+        if (method === "resources/directory/read" && !mcpContextMethods(client.getServerCapabilities()).includes(method)) {
+          throw new McpError(ErrorCode.MethodNotFound, "This MCP server does not offer skill directory reads.");
         }
         return await client.request({ method, params } as never, ResultSchema, options);
       }

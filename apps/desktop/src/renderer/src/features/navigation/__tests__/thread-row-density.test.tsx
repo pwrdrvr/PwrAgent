@@ -96,6 +96,47 @@ describe("ThreadRow density", () => {
     expect(onSetReaction).toHaveBeenCalledWith(reacted, "\u{1F440}", false);
   });
 
+  it("anchors Minimal-density unpinned pin button in the post-reactions lane and scopes hover fade modifiers", () => {
+    const unpinnedReacted = { ...thread, reactions: ["\u{1F440}"] };
+    const { container, unmount } = render(
+      <ThreadRowDensityContext.Provider value="minimal">
+        <ThreadRow
+          thread={unpinnedReacted}
+          onSelectThread={vi.fn()}
+          onOpenContextMenu={vi.fn()}
+          onSetReaction={vi.fn(async () => undefined)}
+          onSetThreadPin={vi.fn(async () => undefined)}
+        />
+      </ThreadRowDensityContext.Provider>,
+    );
+    const actions = container.querySelector(".thread-row__actions")!;
+    const titleLine = actions.querySelector(".thread-row__title-reactions")!;
+    const pinLane = actions.querySelector(".thread-row__pin-lane")!;
+    const pinButton = pinLane.querySelector(".thread-row__pin-button")!;
+    expect(titleLine.compareDocumentPosition(pinLane)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(pinButton).not.toBeNull();
+    expect(actions).toHaveClass("thread-row__actions--with-add-reaction");
+    expect(actions).toHaveClass("thread-row__actions--with-pin-button");
+    unmount();
+
+    // A pinned row without `onSetReaction` renders neither hover control and
+    // must carry neither modifier so `::before` does not fade title text.
+    const pinnedNoReact = { ...thread, pinnedRank: "1" };
+    const { container: noHoverContainer } = render(
+      <ThreadRowDensityContext.Provider value="minimal">
+        <ThreadRow
+          thread={pinnedNoReact}
+          onSelectThread={vi.fn()}
+          onOpenContextMenu={vi.fn()}
+          onSetThreadPin={vi.fn(async () => undefined)}
+        />
+      </ThreadRowDensityContext.Provider>,
+    );
+    const noHoverActions = noHoverContainer.querySelector(".thread-row__actions")!;
+    expect(noHoverActions).not.toHaveClass("thread-row__actions--with-add-reaction");
+    expect(noHoverActions).not.toHaveClass("thread-row__actions--with-pin-button");
+  });
+
   // Minimal hides the check-in chip, and the scanner yields to it: without
   // this clock a thread that waits for its timer would look idle.
   it("marks a check-in with a clock before the title only in Minimal", () => {

@@ -736,6 +736,30 @@ describe("Add server card", () => {
     }));
   });
 
+  it.each([
+    ["available", "Game was added with MCP Events."],
+    ["unavailable", "Game was added. The server does not offer MCP Events."],
+    ["legacy", "Game was added. MCP Events was not found."],
+    [undefined, undefined],
+  ] as const)("keeps the %s Events outcome on screen after an untested add closes the form", async (eventDiscovery, message) => {
+    const testStdio = vi.fn().mockResolvedValue({
+      ok: true as const, command: "/opt/game", serverName: "Game", toolCount: 1, elapsedMs: 40,
+      ...(eventDiscovery ? { eventDiscovery } : {}),
+    });
+    const api = createApi([], { testMcpStdioConnection: testStdio });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
+    await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
+    pasteInto(frontDoor(), "/opt/game --stdio");
+    const card = addCard();
+    fireEvent.change(within(card).getByLabelText("Name"), { target: { value: "Game" } });
+    if (eventDiscovery) fireEvent.click(within(card).getByRole("switch", { name: "MCP Events" }));
+    fireEvent.click(within(card).getByRole("button", { name: "Add server" }));
+    await waitFor(() => expect(api.createMcpConnection).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(card).not.toBeInTheDocument());
+    if (message) expect(await screen.findByText(message, { exact: false })).toHaveTextContent(message);
+    else expect(screen.queryByText(/MCP Events/)).not.toBeInTheDocument();
+  });
+
   it("keeps the config key as the name over the server's own name, with Name above Command", async () => {
     const testStdio = vi.fn().mockResolvedValue({
       ok: true as const,

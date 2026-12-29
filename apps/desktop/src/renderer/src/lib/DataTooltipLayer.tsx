@@ -180,11 +180,49 @@ export function DataTooltipLayer() {
       close();
     };
 
+    // Scrolling moves new targets under a stationary pointer and causes
+    // Chromium to dispatch synthetic `pointerover` events at the same
+    // coordinates. Suppress those until a real pointer move changes
+    // coordinates so scrolling never mounts and tears down a tooltip per row.
+    let lastPointerPoint: { x: number; y: number } | null = null;
+    let suppressedScrollPoint: { x: number; y: number } | null = null;
+
+    const onScroll = (): void => {
+      if (lastPointerPoint) {
+        suppressedScrollPoint = lastPointerPoint;
+      }
+    };
+
+    const onPointerMove = (event: PointerEvent): void => {
+      const nextPoint = { x: event.clientX, y: event.clientY };
+      lastPointerPoint = nextPoint;
+      if (
+        suppressedScrollPoint
+        && (nextPoint.x !== suppressedScrollPoint.x || nextPoint.y !== suppressedScrollPoint.y)
+      ) {
+        suppressedScrollPoint = null;
+        const target = tooltipTargetAt(event.target);
+        if (target && anchorRef.current?.element !== target) {
+          open(target, "pointer");
+        }
+      }
+    };
+
     // `pointerover`/`pointerout` bubble, and Chromium dispatches them to a
     // disabled button, whose explanation ("why is Auto-fix off?") is often the
     // reason the tooltip exists. A move between one target's own children is
     // neither an enter nor a leave.
     const onPointerOver = (event: PointerEvent): void => {
+      const nextPoint = { x: event.clientX, y: event.clientY };
+      if (
+        suppressedScrollPoint
+        && nextPoint.x === suppressedScrollPoint.x
+        && nextPoint.y === suppressedScrollPoint.y
+      ) {
+        return;
+      }
+      suppressedScrollPoint = null;
+      lastPointerPoint = nextPoint;
       const target = tooltipTargetAt(event.target);
       if (!target || target === tooltipTargetAt(event.relatedTarget)) {
         return;
@@ -192,6 +230,10 @@ export function DataTooltipLayer() {
       open(target, "pointer");
     };
     const onPointerOut = (event: PointerEvent): void => {
+      if (event.relatedTarget === null) {
+        lastPointerPoint = null;
+        suppressedScrollPoint = null;
+      }
       const target = tooltipTargetAt(event.target);
       if (!target || target === tooltipTargetAt(event.relatedTarget)) {
         return;
@@ -222,11 +264,15 @@ export function DataTooltipLayer() {
       close();
     };
 
+    window.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    document.addEventListener("pointermove", onPointerMove, { passive: true });
     document.addEventListener("pointerover", onPointerOver);
     document.addEventListener("pointerout", onPointerOut);
     document.addEventListener("focusin", onFocusIn);
     document.addEventListener("focusout", onFocusOut);
     return () => {
+      window.removeEventListener("scroll", onScroll, { capture: true });
+      document.removeEventListener("pointermove", onPointerMove);
       document.removeEventListener("pointerover", onPointerOver);
       document.removeEventListener("pointerout", onPointerOut);
       document.removeEventListener("focusin", onFocusIn);

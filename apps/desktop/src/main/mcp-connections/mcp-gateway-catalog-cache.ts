@@ -24,6 +24,7 @@ export type GatewayCatalogCacheKey = {
 export type GatewayCatalogPayload = {
   tools: readonly McpGatewayTool[];
   names: readonly string[];
+  expiresAt?: number;
 };
 
 export type CachedGatewayToolList = GatewayCatalogPayload & {
@@ -65,8 +66,10 @@ export class McpGatewayCatalogCache {
 
   private isFresh(entry: CachedGatewayToolList, key: GatewayCatalogCacheKey, ttlMs: number): boolean {
     if (!sameCacheKey(entry.key, key)) return false;
-    if (key.listChanged) return true;
-    const ageMs = this.now() - entry.fetchedAt;
+    if (key.listChanged && entry.expiresAt === undefined) return true;
+    const now = this.now();
+    if (entry.expiresAt !== undefined && now >= entry.expiresAt) return false;
+    const ageMs = now - entry.fetchedAt;
     return ageMs >= 0 && ageMs < ttlMs;
   }
 
@@ -122,8 +125,7 @@ export class McpGatewayCatalogCache {
         created.currentPage = page;
       }).then((payload) => {
         const stored: CachedGatewayToolList = {
-          tools: payload.tools,
-          names: payload.names,
+          ...payload,
           key,
           fetchedAt: this.now(),
         };

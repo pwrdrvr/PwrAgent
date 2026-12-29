@@ -44,7 +44,9 @@ import {
 import {
   factoryDayBudget, factoryLinkedThread, factoryPolicyDailyLimits, factoryRunCostUsd, type FactoryCostThread,
 } from "@pwragent/owner-core/factory-day-cost";
-import { effectiveFactoryDailyLimit, type FactoryDailyLimit, type FactoryDayCost } from "@pwragent/shared/factory-budget";
+import {
+  effectiveFactoryDailyLimit, type FactoryDailyLimit, type FactoryDayBudget, type FactoryDayCost,
+} from "@pwragent/shared/factory-budget";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import {
   FACTORY_REVIEW_COMMIT_LEDGER_LIMIT,
@@ -511,6 +513,8 @@ export interface FactoryAutopilotRuntime {
   syncInventory(input: Extract<FactoryAutopilotCommand, { action: "sync_inventory" }>, active?: () => boolean): Promise<void>;
   observePrStatusTransition(event: PrStatusTransition): void;
   readPolicy(projectKey: string): Promise<ParsedFactoryPolicy>;
+  /** Today's cost against the limit in force, as the title bar and every cap read it. It changes nothing. */
+  readBudget(projectKey: string): Promise<FactoryDayBudget>;
   engine: FactoryAutopilotEngine;
 }
 
@@ -1257,6 +1261,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   const now = options.now ?? Date.now;
   // The newest policy read. The limits in settings are read again at each use, so a change applies at once.
   const policyReads = new Map<string, { read: number; policy: FactoryPolicy; repositoryKey?: string }>();
+  const coldPolicyReads = new Map<string, Promise<ParsedFactoryPolicy>>();
   let policyReadCount = 0;
   function dailyLimits(projectKey: string, savedUsd = Infinity): FactoryDailyLimit[] {
     const known = policyReads.get(projectKey);
@@ -1312,6 +1317,19 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     // Reads can finish out of order. An older one must not bring back an older limit.
     if (read > (policyReads.get(projectKey)?.read ?? 0)) policyReads.set(projectKey, { read, policy: result.policy, repositoryKey });
     return shared ? { ...result, policy: requireSharedProjectIsolation(result.policy) } : result;
+  }
+
+  async function readBudget(projectKey: string): Promise<FactoryDayBudget> {
+    // The limits are named from the newest policy read. Without one, the repository's limit is unknown.
+    if (!policyReads.has(projectKey)) {
+      let pending = coldPolicyReads.get(projectKey);
+      if (!pending) {
+        pending = readPolicy(projectKey).finally(() => { coldPolicyReads.delete(projectKey); });
+        coldPolicyReads.set(projectKey, pending);
+      }
+      await pending;
+    }
+    return factoryDayBudget(engine.readDayCost(projectKey), dailyLimits(projectKey));
   }
 
   async function readProjectPolicy(projectKey: string): Promise<ParsedFactoryPolicy> {
@@ -2230,7 +2248,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     });
   }
 
-  return { command, syncInventory, observePrStatusTransition, readPolicy, engine };
+  return { command, syncInventory, observePrStatusTransition, readPolicy, readBudget, engine };
 }
 
 export type { FactoryPolicy };
