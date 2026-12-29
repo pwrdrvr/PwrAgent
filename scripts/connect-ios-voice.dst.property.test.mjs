@@ -185,6 +185,8 @@ it("comes back to its call after a break, and gives up when the computer has", a
   line.tell(said("Two."));
   signal.resolve();
   await tick(2_000);
+  line.waiting?.();
+  await tick();
   expect(call.view.state).toBe("listening");
   expect(call.view.words.map(({ text }) => text)).toEqual(["One.", "Two."]);
   expect(line.tags.filter(tag => tag === "start")).toHaveLength(1);
@@ -302,12 +304,19 @@ it("joins the pieces of a sentence, and applies an event that comes twice once",
   await gone(it);
 });
 
-it("ends at once when the computer no longer knows the call", async () => {
-  const it = await running(), { call, line } = it;
+it.each([false, true])("signals a refused reconnect at once (action pending %s)", async pending => {
+  const it = await running(), { call, line, state } = it;
+  if (pending) {
+    line.tell({ kind: "tool", use: 1, tool: "send_message_to_thread", state: "running" });
+    await tick();
+  }
   line.call = "another";
   line.cut();
-  await tick(1_500);
-  expect(call.view.reason).toBe("This call ended.");
+  await tick(100);
+  expect(state.tones).toEqual([[660, 440]]);
+  if (pending) expect(call.view.reason).toContain("Check before asking again");
+  else expect(call.view.reason).toBe("This call ended.");
+  expect(call.view.dropped).toBeFalsy();
   line.call = undefined;
   await gone(it);
 });
@@ -413,7 +422,7 @@ it("survives a ten-second gap followed by two brief gaps in the same call", asyn
   await gone(it);
 });
 
-it.each(["discarded", "ended", "live"])("waits for the first reply on a reconnected line with a %s call", async outcome => {
+it.each(["discarded", "ended", "live"])("waits for replay to finish on a reconnected line with a %s call", async outcome => {
   const it = await running(), { call, line, state } = it;
   const gate = Promise.withResolvers();
   state.slow = gate.promise;
@@ -430,6 +439,9 @@ it.each(["discarded", "ended", "live"])("waits for the first reply on a reconnec
     await tick(500);
     line.tell(said("Back."));
     await tick();
+    expect(state.tones).toEqual([[660, 440]]);
+    line.waiting?.();
+    await tick();
     expect(state.tones).toEqual([[660, 440], [440, 660]]);
     expect(call.diagnostics()).toContain("last recovery 2500 ms");
     call.end();
@@ -438,12 +450,43 @@ it.each(["discarded", "ended", "live"])("waits for the first reply on a reconnec
   await gone(it, outcome !== "live");
 });
 
+it("allows an older gateway's eight-second quiet pull after a late reconnect", async () => {
+  const it = await running(), { call, line } = it;
+  line.refuse = new Error("Offline");
+  line.cut();
+  await tick(13_000);
+  line.refuse = undefined;
+  await tick(8_500);
+  expect(call.view.state).toBe("lost");
+  line.waiting?.();
+  await tick();
+  expect(call.view.state).toBe("listening");
+  call.end();
+  await gone(it);
+});
+
 it("does not renew the recovery deadline when an open viewer never confirms the call", async () => {
   const it = await running(), { call, line } = it;
   line.cut();
   await tick(LOST_MS);
   expect(call.over).toBe(true);
   expect(call.diagnostics()).toContain("last recovery unknown");
+  await gone(it);
+});
+
+it("does not borrow the quiet pull allowance for another dial", async () => {
+  const it = await running(), { call, line, state } = it;
+  line.refuse = new Error("Offline");
+  line.cut();
+  await tick(13_000);
+  line.refuse = undefined;
+  await tick(LOST_MS - 13_000 + 100);
+  expect(line.open).toBe(1);
+  const { dials } = state;
+  line.cut();
+  await tick(100);
+  expect(call.over).toBe(true);
+  expect(state.dials).toBe(dials);
   await gone(it);
 });
 

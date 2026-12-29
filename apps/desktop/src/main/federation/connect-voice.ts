@@ -45,6 +45,8 @@ type Live = {
   session: Session;
   /** Its number, which the phone counts up each time it connects again. */
   line: number;
+  /** Last event already queued when the phone reconnected. */
+  resumeThrough?: number;
   brain: PhoneVoiceCall;
   log: { seq: number; event: VoiceEvent }[];
   seq: number;
@@ -106,6 +108,7 @@ export class ConnectVoice {
     if (live?.id !== request.call) throw new VoiceRefusal(E.ERR_RESOURCE_NOT_FOUND, "This call ended.");
     // The newest connection speaks for the phone. A broken one can still deliver what it held.
     if (request.line < live.line) throw new VoiceRefusal(E.ERR_RESOURCE_NOT_FOUND, "The phone connected again.");
+    if (live.line && request.line > live.line) live.resumeThrough = live.seq;
     live.line = request.line;
     live.session = session;
     live.usedAt = this.now();
@@ -244,6 +247,13 @@ export class ConnectVoice {
     // A phone that asks again has given up on its previous question.
     live.wake?.();
     while (live.log.length && live.log[0]!.seq <= after) live.log.shift();
+    // Once per reconnect, confirm a live call without waiting for a quiet
+    // long poll. Return all replay batches first, including any terminal event.
+    // Events arriving since the reconnect stay queued for the next pull.
+    if (!live.over && live.resumeThrough !== undefined && after >= live.resumeThrough) {
+      live.resumeThrough = undefined;
+      return { events: [] };
+    }
     if (!live.log.length) {
       await new Promise<void>(resolve => {
         const done = () => {

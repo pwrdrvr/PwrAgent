@@ -254,9 +254,10 @@ answer, and a silent one after five minutes.
 
 Each WebRTC disconnect gets up to 15 seconds to heal. A failed peer ends that
 wait immediately. The control line can reconnect to the same call for up to
-20 seconds. It waits for the computer's first reply about that call before
-signaling recovery. When audio fails, the app can start one new call per minute
-on the same computer while in front. It tries to open the line up to three
+20 seconds. Before signaling recovery, the phone waits for replay to finish
+and the computer to confirm the call is still live. An older computer may take
+another eight quiet seconds to confirm. When audio fails, the app can start
+one new call per minute on the same computer while in front. It tries to open the line up to three
 times within 20 seconds (at 0, 2 and 12 seconds if failures are immediate),
 before sending a single start. Mute carries over. Old
 words stay on the screen only. If an action or question was outstanding, check

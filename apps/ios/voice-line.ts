@@ -1,4 +1,4 @@
-import type { ViewerInboxCall as InboxCall } from "../../packages/federation/src/pwf3-client/operator";
+import type { DecisionAttempt, ViewerInboxCall as InboxCall } from "../../packages/federation/src/pwf3-client/operator";
 import {
   decodeInboxReply, decodeVoiceReply, encodeInboxCall, encodeVoiceCall, type InboxReply, type VoiceCall,
 } from "../../packages/shared/src/contracts/pwf3-registry";
@@ -13,17 +13,30 @@ type Viewer = Awaited<ReturnType<typeof openViewer>>;
  * refuses is a sentence for the person. Any other failure is a broken line.
  */
 export function voiceLine(viewer: Viewer, version?: (owner: string) => number | undefined): VoiceLine {
-  async function send<T>(run: () => Promise<T>) {
+  async function send<T>(run: () => Promise<T>, attempt?: DecisionAttempt) {
+    const first = !attempt?.binding;
     try { return await run(); }
     catch (error) {
-      if (error instanceof ReadError && error.code !== WireErrorCode.ERR_DEADLINE_EXCEEDED) throw new VoiceRefused(error.detail ?? "That computer refused.", { cause: error });
-      throw error;
+      if (!(error instanceof ReadError) || error.code === WireErrorCode.ERR_DEADLINE_EXCEEDED) throw error;
+      // Native receipts set checking themselves. A legacy relay can lose its
+      // owner or its grant after the owner already applied the decision.
+      if (attempt && attempt.checking === undefined) {
+        const { code } = error;
+        // A refusal of a manual retry says nothing about an earlier lost reply.
+        if (first && (code === WireErrorCode.ERR_CONFLICT || code === WireErrorCode.ERR_INVALID_REQUEST
+          || code === WireErrorCode.ERR_RESOURCE_NOT_FOUND)) {
+          attempt.checking = false;
+        } else {
+          throw new VoiceRefused("The computer didn’t confirm your answer. Check it in the inbox.", { cause: error });
+        }
+      }
+      throw new VoiceRefused(error.detail ?? "That computer refused.", { cause: error });
     }
   }
   const read = (method: string, params: Map<number, DetCbor>, owner?: string) => send(() => viewer.read(method, params, owner));
   async function inbox(request: InboxCall, owner?: string) {
     if (request.tag === "decide") return send(() => answerInbox(viewer, owner, owner ? version?.(owner) : undefined,
-      request.attempt, request.item, request.answer));
+      request.attempt, request.item, request.answer), request.attempt);
     return decodeInboxReply(request.tag, await read("connect.inbox", encodeInboxCall(request) as Map<number, DetCbor>, owner));
   }
   return {

@@ -102,6 +102,7 @@ export class PhoneCall {
   private sounded = false;
   private replacement = false;
   private lostAt?: number;
+  private replaying = false;
   private confirmBy?: ReturnType<typeof setTimeout>;
   private readonly unconfirmed = new Set<string>();
   private opening?: Promise<void>;
@@ -245,9 +246,7 @@ export class PhoneCall {
       if (attempt) this.unconfirmed.delete(attempt.id);
       return result;
     } catch (error) {
-      if (attempt && (attempt.checking === false || (!attempt.checking && error instanceof VoiceRefused))) {
-        this.unconfirmed.delete(attempt.id);
-      }
+      if (attempt?.checking === false) this.unconfirmed.delete(attempt.id);
       throw error;
     }
   }
@@ -311,7 +310,7 @@ export class PhoneCall {
 
   private state(): VoiceState {
     if (this.over) return "ended";
-    if (this.lostAt !== undefined || this.soundless) return "lost";
+    if (this.replaying || this.soundless) return "lost";
     if (!this.live) return "connecting";
     if (this.interrupted) return "paused";
     if (this.facts.speaking) return "speaking";
@@ -522,10 +521,10 @@ export class PhoneCall {
     // Before the start was answered there is no call to return to.
     if (!this.listening) return this.finish(this.sentence(undefined));
     const retry = this.lostAt !== undefined;
-    if (!retry) {
-      this.lostAt = this.platform.now();
-      this.confirmBy = this.timer(() => this.disconnected("The connection to your computer was lost. Tap to talk again."), LOST_MS);
-    }
+    this.lostAt ??= this.platform.now();
+    this.replaying = true;
+    if (this.confirmBy) this.cancel(this.confirmBy);
+    this.confirmBy = undefined;
     this.publish({});
     void this.redial(retry);
   }
@@ -546,6 +545,12 @@ export class PhoneCall {
           tried.abort();
           continue;
         }
+        if (line !== this.line) return;
+        if (left() <= 0) break;
+        // Older gateways can hold a quiet pull for eight seconds. Allow that
+        // plus a round trip on this line, without extending the dial window.
+        this.confirmBy = this.timer(() => this.disconnected("The connection to your computer was lost. Tap to talk again."),
+          Math.max(left(), 8_000 + DIAL_MS));
         // The computer may have missed any of these while the line was down.
         this.resend();
         void this.listen(line);
@@ -565,7 +570,10 @@ export class PhoneCall {
       try { ({ events } = await line.call({ tag: "pull", call: this.id, line: this.dials, after: this.after })); }
       catch (error) {
         if (this.over || line !== this.line) return;
-        if (error instanceof VoiceRefused) return this.finish(this.sentence(error));
+        if (error instanceof VoiceRefused) {
+          if (this.replaying) return this.disconnected(error.message);
+          return this.finish(error.message);
+        }
         return this.lostLine(line);
       }
       for (const { seq, event } of events) {
@@ -575,12 +583,15 @@ export class PhoneCall {
         this.after = seq;
         await this.apply(event);
       }
-      // An open viewer can still belong to a computer that forgot or ended this call.
-      // Process the whole first reply before telling the driver that it came back.
-      if (!this.over && line === this.line && this.lostAt !== undefined) {
+      // Any reply confirms the line. Only an empty pull confirms that no
+      // later replay batch holds the end of this call.
+      if (!this.over && line === this.line && this.replaying) {
         if (this.confirmBy) this.cancel(this.confirmBy);
         this.confirmBy = this.lostAt = undefined;
-        this.publish({});
+        if (!events.length) {
+          this.replaying = false;
+          this.publish({});
+        }
       }
     }
   }

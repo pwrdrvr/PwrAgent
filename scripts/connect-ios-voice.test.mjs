@@ -351,6 +351,8 @@ it("signals one sustained loss, then the return of the same call, without duplic
   page.line.repeats = 1;
   page.line.cut();
   await page.tick(8_000);
+  page.line.waiting?.();
+  await page.tick();
   peer.become("connected");
   await page.tick();
   expect(page.engine.tones).toEqual([660, 440, 440, 660]);
@@ -460,12 +462,13 @@ it("does not submit an answer again when sound and control fail together", async
   expect(page.line.tags.filter(tag => tag === "start")).toHaveLength(1);
 });
 
-it.each(["pending", "unknown", "confirmed"])("uses the %s tapped decision even after the spoken question closes", async outcome => {
+it.each(["pending", "unknown", "confirmed", "refused"])("uses the %s tapped decision even after the spoken question closes", async outcome => {
   const page = await phone();
   await page.call();
   await page.tell(ask());
   const release = page.fleet.hold();
   if (outcome === "unknown") page.fleet.machines[0].loses = 1;
+  if (outcome === "refused") page.fleet.machines[0].items[0].version = 2;
   await page.press("Decline");
   await page.tell(ask({ state: "closed" }));
   if (outcome !== "pending") release();
@@ -475,12 +478,46 @@ it.each(["pending", "unknown", "confirmed"])("uses the %s tapped decision even a
   release();
   await page.tick();
   expect(decided(page)).toHaveLength(1);
-  const confirmed = outcome === "confirmed";
+  const confirmed = outcome === "confirmed" || outcome === "refused";
   expect(page.line.tags.filter(tag => tag === "start")).toHaveLength(confirmed ? 2 : 1);
   if (!confirmed) {
     expect(page.state()).toBe("Call ended");
     expect(page.voice.querySelector("[data-part=detail]").textContent).toContain("Check");
   }
+});
+
+it.each(["ERR_PEER_DISCONNECTED", "ERR_SCOPE_DENIED", "lost reply"])("keeps a legacy tap uncertain after the owner applies it (%s)", async code => {
+  const page = await phone();
+  const { WireErrorCode } = await import("../packages/shared/src/contracts/pwf3");
+  const { ReadError } = await import("../packages/federation/relay/viewer");
+  const open = page.fleet.openViewer;
+  page.fleet.openViewer = async (...args) => {
+    const viewer = await open(...args);
+    return { ...viewer, async read(method, params, owner) {
+      const result = await viewer.read(method, params, owner);
+      if (method === "connect.inbox" && params.get(1) === "decide") {
+        if (code === "lost reply") throw new Error("Offline");
+        throw new ReadError(WireErrorCode[code]);
+      }
+      return result;
+    } };
+  };
+  await page.call();
+  await page.tell(ask({ key: "m1", owner: mini }));
+  await page.press("Decline");
+  await page.tell(ask({ key: "m1", owner: mini, state: "closed" }));
+  expect(page.fleet.machines[1].items).toHaveLength(0);
+  // A manual retry sees an item that is gone. That does not settle the first tap.
+  if (code === "lost reply") await page.press("Decline");
+  const taps = decided(page).length;
+  expect(taps).toBe(code === "lost reply" ? 2 : 1);
+  page.sound.peers[0].become("failed");
+  await page.tick(1_000);
+  expect(decided(page)).toHaveLength(taps);
+  expect(page.line.tags.filter(tag => tag === "start")).toHaveLength(1);
+  expect(page.state()).toBe("Call ended");
+  expect(page.voice.querySelector("[data-part=detail]").textContent).toContain("Check before asking again");
+  expect(page.voice.querySelector(".voice-ask-state").textContent).toContain("didn’t confirm your answer");
 });
 
 it("keeps loss and recovery tones separate when sound comes back mid-cue", async () => {
