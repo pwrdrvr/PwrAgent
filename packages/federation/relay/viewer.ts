@@ -23,6 +23,7 @@ import type { Asset } from "../src/pwf3-client/resources";
 import { bindDecision, decideOperator, type DecisionAttempt, type InboxAnswer } from "../src/pwf3-client/operator";
 import { messageCommand } from "../src/pwf3-client/messages";
 import { codexSpeedSettings, type CodexSpeed } from "@pwragent/shared/codex-speed";
+import type { ThreadStartupStage } from "@pwragent/shared/contracts/agent";
 import { windowThread, windowRequest, windowReply } from "@pwragent/shared/contracts/pwf3-history-window";
 import { requestHistoryWindow, type HistoryFocus, type SavedText, type ViewerHistory, type VerifiedWindow } from "../src/pwf3-client/history";
 import { check, decodeCbor, encodeBytes } from "../src/pwf3/cbor-values";
@@ -428,10 +429,24 @@ function viewerOperations(viewer: {
   };
 }
 
+/** What a computer reports of a start that is still running. Its times are by its own clock. */
+export interface StartProgress {
+  now: number;
+  /** Absent where the computer does not report its steps. */
+  stages?: ThreadStartupStage[];
+}
+export type StartPolicy = Omit<Foreground, "kind" | "starting"> & { starting(progress: StartProgress): void };
+
 /** The first call must use the selected connection. Only receipt reads may cross a reconnect. */
 export async function startViewerThread(
-  connection: { selected: TurnReader; current(): TurnReader | undefined; remote?: string },
-  policy: Foreground, ...args: Parameters<typeof prepareCreation>
+  connection: {
+    selected: TurnReader;
+    current(): TurnReader | undefined;
+    remote?: string;
+    /** Whether the route can carry the steps of the start now (CONNECT v18). */
+    stages?(): boolean;
+  },
+  policy: StartPolicy, ...args: Parameters<typeof prepareCreation>
 ) {
   const { selected, remote } = connection;
   const current = connection.current.bind(connection);
@@ -443,10 +458,17 @@ export async function startViewerThread(
     receipt: key => {
       const viewer = current();
       if (viewer && key.tag === "thread.create") {
-        return commandAnswer(viewer, "command.receipt", fields(encodeValue(creation.lookup, key)), remote);
+        return commandAnswer(viewer, "command.receipt", fields(encodeValue(creation.lookup, {
+          ...key, ...(connection.stages?.() && { stages: true as const }),
+        })), remote);
       }
     },
-  }, policy);
+  }, { ...policy, kind: "foreground", starting(receipt) {
+    const steps = receipt.tag === "thread.create" ? receipt.stages : undefined;
+    policy.starting({ now: Number(receipt.updatedAtMs), ...(steps && { stages: steps.map(({ id, startedAtMs, endedAtMs, outcome }) => ({
+      id, startedAt: Number(startedAtMs), ...(endedAtMs !== undefined && { endedAt: Number(endedAtMs) }), ...(outcome && { outcome }),
+    })) }) });
+  } });
   if (!answer.ok) throw new ReadError(answer.error.code, answer.error.message, answer.error.retryable && !answer.uncertain);
   const receipt = answer.value;
   if (receipt.tag !== "thread.create" || receipt.outcome !== "completed" || !receipt.result
@@ -1132,6 +1154,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     get steer() { return !!keys && keys.routes >= connectSteerVersion; },
     /** Whether this gateway can hold a live voice call. */
     get voice() { return !!keys && keys.routes >= connectVoiceVersion; },
+    /** Whether it can report the steps of a thread that it is starting. */
+    get starts() { return !!keys && keys.routes >= Pwf3ConnectVersion.starts; },
     /** Whether it can carry the taking back of a dismissed to-do. */
     get reopen() { return !!keys && keys.routes >= connectReopenVersion; },
     get dashboard() { return !!keys && keys.routes >= 3 && keys.navigation >= 3 && (keys.scopes & 3) === 3; },

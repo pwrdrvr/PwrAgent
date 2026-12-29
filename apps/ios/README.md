@@ -177,9 +177,18 @@ the computer removes them. Recents from the computer's own New Chat are not show
 
 A project with environments in `.codex/environments` shows **Environment**, and its
 setup runs in the new thread’s workspace before the first message goes out. That can
-take minutes. You can close the sheet or lock the iPhone; the thread opens once it is
-ready and you are back at the list. If setup fails, the thread opens with your
-message unsent and the reason. An environment’s action does not start by itself; run
+take minutes, so the sheet makes way for the thread’s page as soon as the computer has
+accepted it. The page shows your message, how long it has taken and, from a computer on
+CONNECT v18, each step: the worktree, the setup and the agent. Stay, and the page
+becomes the thread and sends the message. Leave, and nothing opens by itself: the start
+has a row at the top of every list and a ring over any other thread, in the place of
+Refresh. Both lead back to it. When it has started, the message is sent and a notice
+offers to open it. What you write on the page meanwhile is kept as your next draft.
+You can lock the iPhone, and iOS can end the app: the next start of the app asks for
+the same thread again. If setup fails, the thread opens with your message unsent and
+the reason, or its row says so until you open it. If no thread could be started, the
+page says why, and **Change and try again** brings back the sheet as it was. An
+environment’s action does not start by itself; run
 it from the computer. On a computer older than CONNECT v10 the sheet offers
 its providers, starts threads on its defaults, and says that it needs an update.
 
@@ -294,7 +303,7 @@ A card keeps its question, its error and its command when the list draws again,
 and a repeated command carries the same ID, so it runs at most once.
 
 Leaving a thread right after Send, or a new thread before its first message is
-out, still sends the message over the dashboard's connection. A thread with an
+out, with photos or without, still sends the message over the dashboard's connection. A thread with an
 unsent reply is marked **Draft** in the list.
 
 A line above the composer says whether the open thread is working, idle, waiting
@@ -636,7 +645,7 @@ The simulator and CA are deleted. Live Managed OAuth, physical-device behavior
 and public edge performance still need verification. A previous public test
 used the retired tunnel without Access and cannot verify this flow.
 
-`node scripts/ios-new-thread-geometry.mjs` measures the New thread sheet in headless
+`node scripts/ios-new-thread-geometry.mjs` measures the New thread sheet and the page of a thread that is starting in headless
 Chromium at iPhone sizes and saves screenshots. The page is the real one; only the
 computers are made up. Add `--webkit` to measure in Playwright's WebKit, which is
 closer to the iPhone and finds overflow that Chromium does not.

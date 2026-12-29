@@ -88,7 +88,7 @@ describe("shipping phone graph (separate from full graph contract client)", () =
     expect(unverified.wire.bytes.up).toBe(before);
   });
 
-  it.each([12, 14])("recovers a withheld delegated reply with CONNECT 17 to owner %i and ignores the old answer", async ownerVersion => {
+  it.each([12, 14])("recovers a withheld delegated reply with CONNECT 18 to owner %i and ignores the old answer", async ownerVersion => {
     // Only this named dashboard debounce example uses fake timers. Generated
     // ordering cases do not advance time with frozen production deadlines.
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -97,7 +97,7 @@ describe("shipping phone graph (separate from full graph contract client)", () =
     const [owner, unrelated] = g.owners;
     const active = g.phone;
     const versions = (phone: typeof active) => {
-      expect(phone.session.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(17);
+      expect(phone.session.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(18);
       expect(g.links[0]!.client.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(ownerVersion);
       expect(g.links[0]!.server.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(ownerVersion);
       expect(phone.pin.scopes).toBe(7n);

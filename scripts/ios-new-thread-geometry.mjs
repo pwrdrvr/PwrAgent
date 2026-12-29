@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Measure the iOS New thread sheet in a real browser at iPhone sizes, and
+// Measure the iOS New thread sheet, and the page of a thread that is being set
+// up, in a real browser at iPhone sizes, and
 // capture screenshots. jsdom has no layout, so what fits is checked here.
 //
 //   node scripts/ios-new-thread-geometry.mjs [--webkit] [--out <dir>]
@@ -29,11 +30,20 @@ export async function openViewer(host, identity, signal, changed, offline) {
   identity.socket.addEventListener("close", () => { if (!signal.aborted) offline(); });
   const noop = () => {}, scene = globalThis.__scene;
   return {
-    navigation: 5, todos: 0, scopes: 15, dashboard: false, actions: true, images: true, launch: !scene.old,
+    navigation: 5, todos: 0, scopes: 15, starts: !!scene.steps && scene.steps !== "none", dashboard: false, actions: true, images: true, launch: !scene.old,
     checkLiveness: noop, close: () => identity.socket.close(), followThread: noop, followText: noop,
     async read(method, params) {
       if (method === "connect.image") return tuple(scene.blind);
-      if (scene.working && method !== "collection.read") return new Map([[4, "dispatching"]]);
+      if (scene.steps && method.startsWith("command.")) {
+        if (method === "command.dispatch") scene.sent = params;
+        else if (scene.fails) throw new ReadError(0x0404, scene.fails, false);
+        const now = Date.now(), { sent } = scene;
+        const receipt = tuple(sent.get(3), sent.get(2), sent.get(5), "dispatching", now, now, now + 6e8, undefined, undefined, undefined,
+          "thread.create", sent.get(6), tuple(1n, 0n));
+        if (method === "command.receipt" && scene.steps !== "none") receipt.set(14, scene.steps.map(([id, began, ended, outcome]) =>
+          tuple(id, now - began * 1000, ended === undefined ? undefined : now - ended * 1000, outcome)));
+        return receipt;
+      }
       if (method === "command.dispatch") {
         scene.backends = scene.backends.map(backend => ({ ...backend, models: backend.models.slice(1), opens: backend.models[1]?.[0] }));
         throw new ReadError(0x0404, scene.refusal, false);
@@ -46,7 +56,8 @@ export async function openViewer(host, identity, signal, changed, offline) {
           : tuple(id, label, undefined, tuple(models.map(model), undefined, opens, undefined, access, scene.access ?? "default")));
         return new Map([[6, scene.scratch ? rows : rows.reverse()], [10, tuple(backends, backends[0].get(1))]]);
       }
-      return new Map([[6, []]]);
+      return new Map([[6, method === "collection.read" && scene.steps ? [tuple("other", undefined, undefined, "Release notes for the next version of the app", undefined, 1, undefined, Date.now() - 9e5)
+        .set(17, "codex").set(18, "recent").set(19, false)] : []]]);
     },
   };
 }
@@ -90,11 +101,20 @@ const scenes = {
   writing: { names: ["Studio", "Mini"], backends: [codex, claude], width: 375, height: 407, text: "The settings header overlaps on small phones. Fix it like the second shot.", fast: true },
   long: { names: ["Avery’s 16-inch MacBook Pro", "Mini"], project: "customer-notifications-service", backends: [long, claude], width: 320, height: 352, text: "Fix the flaky test",
     access: "full-access", environments: ["Notifications service with local queues"] },
-  setup: { names: ["Studio", "Mini"], backends: [codex, claude], environments: ["Web app"], text: "Fix the flaky test", start: true, working: true, width: 320, height: 420 },
   plain: { names: ["Studio"], scratch: true, backends: [{ id: "acp:x", label: "Local agent", models: [], access: ["default"] }] },
   old: { names: ["Studio", "Mini"], old: true, backends: [codex, claude], width: 320, height: 568 },
   refused: { names: ["Studio", "Mini"], backends: [codex, claude], text: "Fix the flaky test", start: true, width: 320, height: 352,
     refusal: "GPT-6.1 Terra is no longer available on this computer. Choose another model." },
+};
+// A thread that its computer is still making: its page, and its row.
+const making = { names: ["Studio", "Mini"], backends: [codex, claude], environments: ["Web app"], text: "Fix the flaky test", worktree: true,
+  steps: [["worktree", 48, 41], ["setup", 41]] };
+const pages = {
+  starting: { ...making, width: 393, height: 852 },
+  "starting-keyboard": { ...making, width: 320, height: 352, names: ["Avery’s 16-inch MacBook Pro"], environments: ["Notifications service with local queues"],
+    text: "The settings header overlaps on small phones when the project name is long. Fix it like the second shot.\n\nThen add a test for it." },
+  "starting-old": { ...making, steps: "none" },
+  "starting-failed": { ...making, width: 320, height: 568, fails: "The disk is full. Free some space on this computer, then start the thread again." },
 };
 
 const failures = [];
@@ -142,9 +162,64 @@ async function checkPicker(page, name, scene, expect) {
     expect(!beside || right <= beside.left + .5, name + " runs into its settings");
   }
 }
+/** The page of a thread that is being made. Its steps, its reason and the way back all have to fit. */
+async function checkStarting(page, name, scene, expect) {
+  await page.locator('select[aria-label="Workspace"]').selectOption("worktree");
+  await page.locator(".start").click();
+  await page.locator(scene.fails ? ".start-problem:visible" : scene.steps === "none" ? "#turn-state:visible" : ".startup .now").waitFor();
+  await page.waitForTimeout(600);
+  await page.screenshot({ path: join(out, name + ".png") });
+  const measure = () => page.evaluate(() => {
+    const box = node => { const { left, right, top, bottom, width, height } = node.getBoundingClientRect(); return { left, right, top, bottom, width, height }; };
+    const seen = selector => [...document.querySelectorAll(selector)].filter(node => node.checkVisibility());
+    const list = document.getElementById("detail-content") ?? document.querySelector("#detail main"), nav = document.querySelector("#detail nav");
+    return {
+      nav: box(nav), wide: document.documentElement.scrollWidth - innerWidth, inner: list ? list.scrollWidth - list.clientWidth : 0,
+      state: seen("#turn-state").map(box)[0], composer: seen("#detail footer").map(box)[0],
+      steps: seen(".startup li").map(node => ({ name: node.textContent, ...box(node), text: box(node.querySelector("span")), time: box(node.querySelector("time")) })),
+      buttons: seen("#detail .start-again button, #detail nav button").map(node => ({ name: node.ariaLabel || node.textContent, ...box(node) })),
+      rows: seen("#main button.thread").map(node => ({ name: node.textContent, ...box(node), title: box(node.querySelector(".row-title")),
+        when: box(node.querySelector(".row-age")), making: node.dataset.key.startsWith("start:"), at: box(node.querySelector("b")) })),
+    };
+  });
+  const { width = 375, height = 667 } = scene, facts = await measure();
+  expect(facts.wide <= 0 && facts.inner <= 0, "the page scrolls sideways by " + facts.wide + ", " + facts.inner);
+  expect(!!facts.composer === !scene.fails && (!facts.composer || facts.composer.bottom <= height + .5), "the composer is " + JSON.stringify(facts.composer));
+  expect(!!facts.state, "nothing says that it is starting");
+  expect(await page.locator(".start-said").evaluate(node => node.offsetWidth <= 1), "the line for VoiceOver shows");
+  expect(facts.steps.length === (scene.fails || scene.steps === "none" ? 0 : 3), facts.steps.length + " steps");
+  for (const { name, text, time, ...row } of facts.steps) {
+    expect(row.left >= 0 && row.right <= width, name + " leaves the page");
+    expect(!time.width || text.right <= time.left + .5, name + " runs into its time");
+  }
+  for (const { name, ...box } of facts.buttons) {
+    expect(box.height >= 44 && box.width >= 44, name + " is " + box.width + " by " + box.height + "px to touch");
+    expect(box.left >= 0 && box.right <= width + .5, name + " leaves the page");
+  }
+  // Back in the list, its row comes first and looks like every other.
+  await page.locator("#back").click();
+  await page.waitForTimeout(700);
+  await page.screenshot({ path: join(out, name + "-list.png") });
+  const { rows } = await measure();
+  expect(rows[0]?.making && rows.length === 1 + scene.names.length, "the list has " + rows.map(({ name }) => name).join(" / "));
+  expect(!rows[1] || Math.abs(rows[0].title.left - rows[1].title.left) < 1, "the title does not line up with the next");
+  for (const { name, title, when } of rows) expect(!when.width || title.right <= when.left + .5, name + " runs into its time");
+  if (scene.fails) return;
+  // Over another thread, the ring leads to it.
+  await page.locator("#main button.thread").nth(1).click();
+  await page.locator("#starting").waitFor();
+  await page.waitForTimeout(600);
+  await page.screenshot({ path: join(out, name + "-ring.png") });
+  const over = await measure();
+  for (const { name, ...box } of over.buttons) {
+    expect(box.height >= 44 && box.width >= 44, name + " is " + box.width + " by " + box.height + "px to touch");
+    expect(box.left >= 0 && box.right <= width + .5, name + " leaves the title bar");
+  }
+  expect(Math.abs(over.nav.height - facts.nav.height) < 1, "the ring changes the title bar’s height");
+}
 const browser = await playwright[process.argv.includes("--webkit") ? "webkit" : "chromium"].launch();
 try {
-  await Promise.all(Object.entries(scenes).map(async ([name, scene]) => {
+  await Promise.all(Object.entries({ ...scenes, ...pages }).map(async ([name, scene]) => {
     const expect = (ok, message) => { if (!ok) failures.push(name + ": " + message); };
     const page = await browser.newPage({ viewport: { width: scene.width ?? 375, height: scene.height ?? 667 }, deviceScaleFactor: 2, hasTouch: true });
     page.on("pageerror", error => failures.push(name + ": " + error.message));
@@ -179,11 +254,16 @@ try {
       await page.close();
       return;
     }
+    if (scene.steps) {
+      await checkStarting(page, name, scene, expect);
+      await page.close();
+      return;
+    }
     if (scene.start) {
       await page.locator(".start").click();
-      await page.locator(scene.working ? ".new-thread-progress:visible" : ".new-thread-error:visible").waitFor();
+      await page.locator(".new-thread-error:visible").waitFor();
       // The computer has dropped the model. A Start that is off has to look it.
-      if (!scene.working) await page.waitForFunction(() => document.querySelector(".model-pill.lost"));
+      await page.waitForFunction(() => document.querySelector(".model-pill.lost"));
     }
     await page.waitForTimeout(150);
     await page.screenshot({ path: join(out, name + ".png") });
@@ -206,7 +286,7 @@ try {
       }
     }
     const dot = () => page.evaluate(() => getComputedStyle(document.querySelector(".start .dot")).backgroundColor);
-    expect((await dot() === "rgb(255, 138, 31)") === (!scene.start || !!scene.working), "Start looks " + await dot());
+    expect((await dot() === "rgb(255, 138, 31)") === !scene.start, "Start looks " + await dot());
     for (const control of facts.controls) if (/^(Access|Workspace)$/.test(control.name)) expect(!control.cut, control.name + " is cut short");
     const environment = facts.controls.find(control => control.name === "Environment");
     expect(!environment || !environment.cut || environment.width >= 50, "a long environment name has only " + environment?.width + "px");
@@ -220,4 +300,4 @@ try {
 if (failures.length) {
   console.error(failures.join("\n"));
   process.exitCode = 1;
-} else console.log("New thread sheet geometry holds in " + Object.keys(scenes).length + " scenes. Screenshots: " + out);
+} else console.log("New thread sheet geometry holds in " + (Object.keys(scenes).length + Object.keys(pages).length) + " scenes. Screenshots: " + out);

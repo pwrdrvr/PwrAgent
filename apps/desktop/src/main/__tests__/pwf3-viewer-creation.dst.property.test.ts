@@ -46,7 +46,7 @@ it.each([false, true])("starts once and looks up the same principal across a rep
     },
   };
   const result = await startViewerThread({ selected: active, current: () => active, remote: routed ? owner.id : undefined }, {
-    kind: "foreground", visible: () => true, starting: vi.fn(), followLoss: true, pause: async () => {
+    visible: () => true, starting: vi.fn(), followLoss: true, pause: async () => {
       expect(owner.created).toEqual(["A"]);
       if (routed) {
         old.close();
@@ -166,7 +166,7 @@ it("does not send to a new selection that appears while hashing", async () => {
   const first = { read: vi.fn() }, replacement = { read: vi.fn() };
   let selected = first;
   const pending = startViewerThread({ selected, current: () => selected, remote: "owner" }, {
-    kind: "foreground", visible: () => true, starting: vi.fn(), pause: vi.fn(), followLoss: true,
+    visible: () => true, starting: vi.fn(), pause: vi.fn(), followLoss: true,
   }, "owner", id, Date.now(), "codex", "scratch");
   selected = replacement;
   await expect(pending).rejects.toMatchObject({ code: E.ERR_PEER_DISCONNECTED });
@@ -201,7 +201,7 @@ it.each([[4, 4], [4, 8], [4, 16], [8, 4], [16, 4], [8, 8], [16, 16]])(
     const { reads, writes } = counts;
     for (let i = 0; i < sends; i++) {
       const result = await startViewerThread({ selected: viewer, current: () => viewer }, {
-        kind: "foreground", visible: () => true, starting: vi.fn(), followLoss: true, pause: async () => { waits++; },
+        visible: () => true, starting: vi.fn(), followLoss: true, pause: async () => { waits++; },
       }, "studio", crypto.randomUUID(), Date.now(), "codex", "scratch");
       expect(result.threadId).toBe(String(unrelated + i + 1));
     }

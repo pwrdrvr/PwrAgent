@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
-import { deliverCommand, followEveryMs, followMisses, lostMisses, threadCreation } from "../packages/federation/src/pwf3-client/commands";
+import { deliverCommand, followEveryMs, followSilenceMs, lostSilenceMs, quickFollowMs, quickFollows, threadCreation } from "../packages/federation/src/pwf3-client/commands";
 import { WireErrorCode as E } from "../packages/shared/src/contracts/pwf3";
 import { recentRows, recentsKept, recentsShown, rememberRecent, storedRecents } from "../apps/ios/recents";
 import { launchState, launchValues, pickModel, pickSetting } from "../apps/ios/launch";
@@ -128,7 +128,7 @@ const quiet = ["none", "offline", "late", "dropped"];
 const asks = fc.array(fc.record({
   // What the next ask meets: no session, an unreachable computer, a lost reply, a closed socket, or an answer.
   meets: fc.constantFrom(...quiet, "working", "working", "done", "refused", "unconfirmed", "restarted"),
-  times: fc.constantFrom(1, 2, lostMisses, followMisses - 1, followMisses), locked: fc.nat(100),
+  times: fc.constantFrom(1, 2, lostSilenceMs / followEveryMs, 39, 60), locked: fc.nat(100),
 }), { minLength: 1, maxLength: 8, size: "max" });
 
 async function follow(steps, heard = true) {
@@ -137,12 +137,23 @@ async function follow(steps, heard = true) {
   vi.stubGlobal("document", page);
   const line = steps.flatMap(step => Array.from({ length: step.times }, (_, i) => ({ meets: step.meets, locked: i ? 0 : step.locked })));
   let at = 0, lastly;
+  // The person's view: every answer resets their patience, and a locked iPhone does not use it.
+  let want, silence = 0, asked = 0, started = Number(heard), patience = heard ? followSilenceMs : lostSilenceMs, told = 0;
   const request = threadCreation({ requestId: "new", owner: "owner", createdAtMs: 1n }, { backend: "codex" });
   const reply = state => ({ ok: true, value: { ...request, state } });
   const lost = { ok: false, error: { code: E.ERR_PEER_DISCONNECTED, retryable: true } };
   const ask = () => {
     expect(page.hidden).toBe(false);
+    // Nothing is asked once the wait is over.
+    expect(want).toBe(undefined);
     const { meets } = line[at++] ?? { meets: "done" };
+    silence += asked;
+    if (meets === "done") want = "completed";
+    else if (meets === "refused") want = E.ERR_INVALID_REQUEST;
+    else if (meets === "unconfirmed") want = E.ERR_INTERNAL;
+    else if (meets === "restarted") want = E.ERR_PEER_DISCONNECTED;
+    else if (meets === "working") { silence = 0; started++; patience = followSilenceMs; }
+    else if (silence >= patience) want = E.ERR_PEER_DISCONNECTED;
     if (meets === "none") return undefined;
     if (meets === "working" || meets === "done") return Promise.resolve(reply(meets === "done" ? "completed" : "dispatching"));
     return Promise.resolve(meets === "dropped" ? lost : { ok: false, error: {
@@ -150,34 +161,22 @@ async function follow(steps, heard = true) {
         refused: E.ERR_INVALID_REQUEST, unconfirmed: E.ERR_INTERNAL, restarted: E.ERR_RESOURCE_NOT_FOUND }[meets], message: meets,
     } });
   };
-  // The person's view: every answer resets their patience, and a locked iPhone does not use it.
-  let want, silence = 0, count = 0, started = 0, patience = heard ? followMisses : lostMisses;
-  for (const { meets } of [...line, { meets: "done" }]) {
-    count++;
-    if (meets === "done") want = "completed";
-    else if (meets === "refused") want = E.ERR_INVALID_REQUEST;
-    else if (meets === "unconfirmed") want = E.ERR_INTERNAL;
-    else if (meets === "restarted") want = E.ERR_PEER_DISCONNECTED;
-    else if (meets === "working") { silence = 0; patience = followMisses; }
-    else if (++silence === patience) want = E.ERR_PEER_DISCONNECTED;
-    if (want) break;
-  }
   const done = deliverCommand(request, { dispatch: async () => heard ? reply("dispatching") : lost, receipt: ask }, {
-    kind: "foreground", starting: () => { started++; }, followLoss: true, visible: () => !page.hidden,
-    pause: ms => new Promise(resolve => setTimeout(resolve, ms)),
+    kind: "foreground", starting: () => { told++; }, followLoss: true, visible: () => !page.hidden,
+    pause: ms => new Promise(resolve => setTimeout(resolve, asked = ms)),
   }).then(answer => { lastly = answer.ok ? answer.value.state : answer.error.code; });
-  while (lastly === undefined) {
-    const { locked } = line[at] ?? { locked: 0 };
+  for (let slept = -1; lastly === undefined;) {
+    const { locked } = slept === at ? { locked: 0 } : line[at] ?? { locked: 0 };
+    slept = at;
     page.hidden = true;
     for (let i = 0; i < locked; i++) await vi.advanceTimersByTimeAsync(followEveryMs);
     page.hidden = false;
-    await vi.advanceTimersByTimeAsync(followEveryMs);
+    await vi.advanceTimersByTimeAsync(quickFollowMs);
   }
   await done;
   expect(lastly).toBe(want);
-  expect(at).toBe(count);
-  // The sheet says it is being set up only once the computer has said so.
-  expect(started).toBe(Number(heard) + line.slice(0, count).filter(({ meets }) => meets === "working").length);
+  // It is said to be set up only once the computer has said so.
+  expect(told).toBe(started);
 }
 
 it("property: following a Start ends with what the computer says, and gives up only on a computer that stays silent", async () => {
@@ -185,5 +184,14 @@ it("property: following a Start ends with what the computer says, and gives up o
 }, process.env.MBT_RUNS ? 120_000 : undefined);
 
 it("keeps following across an hour in a pocket and a new network", () => follow([
-  { meets: "working", times: 1, locked: 1200 }, { meets: "none", times: followMisses - 1, locked: 0 }, { meets: "done", times: 1, locked: 0 },
+  { meets: "working", times: 1, locked: 1200 }, { meets: "none", times: 39, locked: 0 }, { meets: "done", times: 1, locked: 0 },
 ]));
+
+it("asks often at first, and then less", async () => {
+  const waits = [], request = threadCreation({ requestId: "new", owner: "owner", createdAtMs: 1n }, { backend: "codex" });
+  const reply = state => ({ ok: true, value: { ...request, state } });
+  await deliverCommand(request, { dispatch: async () => reply("dispatching"), receipt: async () => reply(waits.length < 40 ? "dispatching" : "completed") }, {
+    kind: "foreground", starting: () => {}, followLoss: true, visible: () => true, pause: async ms => { waits.push(ms); },
+  });
+  expect(waits).toEqual(Array.from({ length: 40 }, (_, i) => i < quickFollows ? quickFollowMs : followEveryMs));
+});

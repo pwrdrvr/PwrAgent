@@ -44,12 +44,15 @@ type Deadline = {
 export type Foreground = {
   kind: "foreground";
   visible(): boolean;
-  starting(): void;
+  /** The owner has the command and is still working on it. */
+  starting(receipt: Receipt): void;
   followLoss: boolean;
   pause(ms: number): Promise<void>;
 };
 
-export const followEveryMs = 3000, followMisses = 40, lostMisses = 5;
+/** Ask often at first, when most starts finish, then less. Only a time without any answer ends the wait. */
+export const quickFollowMs = 1000, quickFollows = 15, followEveryMs = 3000;
+export const followSilenceMs = 120_000, lostSilenceMs = 15_000;
 const unreadable = new Set<E>([E.ERR_INVALID_REQUEST, E.ERR_ITEM_TOO_LARGE, E.ERR_FRAME_TOO_LARGE]);
 const uncertain = new Set<E>([E.ERR_PEER_DISCONNECTED, E.ERR_PEER_OFFLINE, E.ERR_DEADLINE_EXCEEDED,
   E.ERR_INTERNAL, E.ERR_STORAGE_IO, E.ERR_BACKEND_UNAVAILABLE]);
@@ -75,21 +78,22 @@ export async function deliverCommand(request: Dispatch, via: CommandTransport, p
   if (result.ok) {
     if (!matches(request, result.value)) return mismatch();
     if (policy.kind !== "foreground" || result.value.state !== "dispatching") return result;
-    policy.starting();
+    policy.starting(result.value);
   } else if (policy.kind === "foreground" && (!policy.followLoss
     || result.error.code !== E.ERR_PEER_DISCONNECTED && result.error.code !== E.ERR_DEADLINE_EXCEEDED)) {
     return failed(result.error);
   }
   const original = result.ok ? { code: E.ERR_PEER_DISCONNECTED, retryable: true } : result.error;
   const identity = commandIdentity(request);
-  let admitted = result.ok, silence = 0;
+  let admitted = result.ok, silence = 0, follows = 0;
   for (let delay = 100; ; delay = Math.min(delay * 2, 2000)) {
     let remaining = 5000;
     if (policy.kind === "foreground") {
-      if (silence >= (admitted ? followMisses : lostMisses)) break;
-      await policy.pause(followEveryMs);
+      if (silence >= (admitted ? followSilenceMs : lostSilenceMs)) break;
+      const wait = admitted && follows++ < quickFollows ? quickFollowMs : followEveryMs;
+      await policy.pause(wait);
       if (!policy.visible()) continue;
-      silence++;
+      silence += wait;
     } else {
       remaining = Math.floor(policy.remaining());
       if (remaining <= 0 || policy.signal.aborted) break;
@@ -114,7 +118,7 @@ export async function deliverCommand(request: Dispatch, via: CommandTransport, p
     admitted = true;
     if (policy.kind === "foreground") {
       if (receipt.state !== "dispatching") return found;
-      policy.starting();
+      policy.starting(receipt);
       silence = 0;
       continue;
     }

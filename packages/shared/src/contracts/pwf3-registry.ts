@@ -2110,22 +2110,36 @@ export function commandSchemas<K extends CommandTag>(tag: K):
   return commandRecords(tag, target, input, result);
 }
 
+// CONNECT v18. The steps of a thread start that is still running: only those it
+// has begun, in order, by the owner's clock. `updatedAtMs` is then the owner's
+// time of the answer, so a phone can time the last one without its own clock.
+const startupStages = array(row({
+  id: one("worktree", "setup", "provider"), startedAtMs: u64, endedAtMs: opt(u64),
+  outcome: opt(one("failed", "cancelled", "skipped")),
+}), 3);
+export type StartupStages = Infer<typeof startupStages>;
+
 // Infer the common envelope independently of the growing command union.
 function commandRecords<K extends string, T extends Schema, I extends Schema, R extends Schema>(
   tag: K, target: T, input: I, result: R,
 ) {
   const identity = { tag: lit(tag), owner: peer, requestId: id };
   const callerScope = opt(id);
+  // Only a thread start has steps to ask for.
+  const start = tag === "thread.create";
+  const asked = opt(lit(true)), steps = opt(startupStages);
+  const ask = (start ? { stages: asked } : {}) as { stages: typeof asked };
+  const answer = (start ? { stages: steps } : {}) as { stages: typeof steps };
   const dispatch = row({
     ...identity, createdAtMs: u64, payloadHash: digest, target, typedInput: input, callerScope,
   });
-  const lookup = row({ ...identity, target, callerScope });
+  const lookup = row({ ...identity, target, callerScope, ...ask });
   const receipt = refine(row({
     requestId: id, owner: peer, payloadHash: digest,
     state: one("accepted", "dispatching", "dispatched", "completed", "uncertain"),
     acceptedAtMs: u64, updatedAtMs: u64, expiresAtMs: u64,
     queueEntryId: opt(id), result: opt(result), outcome: opt(one("completed", "failed", "cancelled")),
-    tag: lit(tag), target, snapshot: replayCursor,
+    tag: lit(tag), target, snapshot: replayCursor, ...answer,
   }), "owner receipt lifecycle", v => {
     if (tag === "operator.respond") {
       const { target, result } = v as { target: { operatorAction: string }; result?: Infer<typeof ownerWork.operatorRespondReply> };
@@ -2135,8 +2149,9 @@ function commandRecords<K extends string, T extends Schema, I extends Schema, R 
         if (result && (result.kind !== "decide" || v.outcome !== ("refused" in result.value ? "failed" : "completed"))) return false;
       }
     }
-    const r = v as { result?: unknown; target?: unknown };
-    return (v.state === "completed") === (v.outcome !== undefined)
+    const r = v as { result?: unknown; target?: unknown; stages?: unknown };
+    return (v.state === "dispatching" || r.stages === undefined)
+      && (v.state === "completed") === (v.outcome !== undefined)
       && v.acceptedAtMs <= v.updatedAtMs && v.updatedAtMs <= v.expiresAtMs
       && (tag !== "turn.queue" || v.queueEntryId !== undefined)
       && ((tag !== "turn.start" && tag !== "tcp.declareLink") || !r.result || typeof r.result !== "object" || !("refusalReason" in r.result)
@@ -2431,6 +2446,9 @@ export const dispatchKeys = /* @__PURE__ */ recordKeys(turnCommand.dispatch,
   "tag", "owner", "requestId", "createdAtMs", "payloadHash", "target", "typedInput");
 export const lookupKeys = /* @__PURE__ */ recordKeys(turnCommand.lookup, "tag", "owner", "requestId", "target");
 const receiptKeys = /* @__PURE__ */ recordKeys(turnCommand.receipt, "requestId", "owner", "payloadHash", "target");
+const createCommand = /* @__PURE__ */ commandSchemas("thread.create");
+export const lookupStagesField = /* @__PURE__ */ recordKeys(createCommand.lookup, "stages").stages;
+export const receiptStagesField = /* @__PURE__ */ recordKeys(createCommand.receipt, "stages").stages;
 export const todoReopenField = /* @__PURE__ */ recordKeys(commands["todo.resolve"].input, "reopen").reopen;
 export const turnKeys = /* @__PURE__ */ recordKeys(commands["turn.start"].input, "connectImages", "joinRunning", "resources", "queuePolicy");
 export const historyKeys = /* @__PURE__ */ recordKeys(history, "images", "working", "pictures", "activity", "steps");
@@ -3136,8 +3154,13 @@ function buildRegistry() {
           | (origin.causalMessagingSource ? Pwf3GrantScope.SCOPE_MESSAGING_MANAGE : 0n),
       };
     });
-    register("command.receipt", profileId, mask, lookup, receipt, { ...shared, phoneRoute: commandRoute(lookupKeys.target) }, v =>
-      "creationKey" in v.target ? { profileVersion: 5 }
+    register("command.receipt", profileId, mask, lookup, receipt, { ...shared, phoneRoute: tag === "thread.create" ? {
+      cases: [{ has: lookupStagesField, version: Connect.starts }, { version: phoneVersion! }],
+    } : commandRoute(lookupKeys.target) }, v =>
+      // An older owner refuses the field, so only ask one that can answer it.
+      "stages" in v ? { additionalProfiles: [[ProfileId.CONNECT, Connect.starts]] as const,
+        requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] }
+      : "creationKey" in v.target ? { profileVersion: 5 }
         : "gitThread" in v.target ? { additionalProfiles: [[2, 5]] as const }
           : "viewer" in v.target && v.target.viewer
             ? { additionalProfiles: [[2, 11]] as const, requiredGrantScopes: 4n }
@@ -3464,6 +3487,9 @@ export function validatePwf3Response(method: string, request: DetCbor, response:
         || !sameValue(response.get(receiptKeys.target), request.get(keys.target))
         || (dispatch && !sameValue(response.get(receiptKeys.payloadHash), request.get(dispatchKeys.payloadHash)))) {
         throw new SchemaError("constraint", [method], "matching command identity");
+      }
+      if (operation.variant === "thread.create" && response.has(receiptStagesField) && (dispatch || !request.has(lookupStagesField))) {
+        throw new SchemaError("constraint", [method], "startup steps only for a lookup that asked");
       }
     }
     if (method === "resource.commit" && !sameValue(request.get(1), response)) {

@@ -63,7 +63,7 @@ const jpeg = (seed, width = 300, height = 200, bytes) => file("image.jpeg", "ima
 
 /** One computer: its threads, and what its provider was given. */
 function desk(id) {
-  const desk = { id, threads: ["same"], turns: [], git: { worktreeCreationAvailable: true }, created: [], remembered: [], stored: [], shown: [], pictures: new Map(), asked: [], models: new Map(), blind: new Set(), messages: new Map(), before: new Map(), receipts: new Map(), changed() {},
+  const desk = { id, threads: ["same"], turns: [], git: { worktreeCreationAvailable: true }, created: [], pending: [], remembered: [], stored: [], shown: [], pictures: new Map(), asked: [], models: new Map(), blind: new Set(), messages: new Map(), before: new Map(), receipts: new Map(), changed() {},
     backends: [{ id: "codex", label: "Codex", defaultModel: "sees" }, { id: "claude", label: "Claude", defaultModel: "blind" }],
     async create(request) {
       const threadId = "new-" + (desk.created.push(request));
@@ -82,6 +82,7 @@ function desk(id) {
     readLaunchpadDefaults: async () => ({ backend: "codex", executionMode: "default", ...desk.defaults }),
     rememberPhoneLaunchSettings: async (backend, settings, project) => { desk.remembered.push({ backend, ...settings, ...project && { environment: project.environmentId } }); },
     startThread: request => desk.create(request),
+    listPendingThreadStarts: () => desk.pending,
     renameThread: async () => {},
   }, {});
   desk.live = new ConnectLive(listener => { desk.emit = (method, params) => listener({ backend: "codex", notification: { method, params: { threadId: "same", ...params } } }); return () => {}; });
@@ -1149,7 +1150,7 @@ it("keeps a converted paste in its own draft after the person leaves the thread"
   await page.ready(composer, 1);
 });
 
-it("sends a first message of photos alone from the offer that is made when its thread was left", async () => {
+it("sends a first message of photos alone after its thread was left", async () => {
   const net = await network();
   const page = await launch(net);
   const message = await page.newThread();
@@ -1159,9 +1160,8 @@ it("sends a first message of photos alone from the offer that is made when its t
   await vi.waitFor(() => expect(page.$("#detail").hidden).toBe(false), { timeout: 5000, interval: 1 });
   expect(net.studio.turns).toEqual([]);
   page.$("#back").click();
-  await vi.waitFor(() => expect(page.$("#toast")?.textContent).toContain("wasn’t sent yet"), 5000);
-  page.$("#toast button").click();
-  await said(page, "Sent");
+  await vi.waitFor(() => expect(page.$("#toast")?.textContent).toContain("Sent · New thread"), 5000);
+  expect(page.$("#detail").hidden).toBe(true);
   expect(net.studio.turns).toEqual([{ thread: "new-1", text: "", images: [1, 2] }]);
 });
 
@@ -1764,49 +1764,147 @@ function slowly(desk) {
   const { create } = desk;
   let settle;
   const done = new Promise((resolve, reject) => { settle = { finish: extra => resolve(extra), fail: message => reject(new Error(message)) }; });
+  const report = { start: {}, stages: [] };
+  /** What its computer says of the steps: [id, seconds ago it began, seconds ago it ended, outcome]. */
+  settle.steps = (...steps) => {
+    report.stages = steps.map(([id, began, ended, outcome]) => ({ id, startedAt: Date.now() - began * 1000,
+      ...(ended !== undefined && { endedAt: Date.now() - ended * 1000 }), ...(outcome && { outcome }) }));
+  };
   desk.create = async request => {
-    const created = await create(request);
-    return { ...created, ...await done };
+    report.start = request.pendingStart ?? {};
+    desk.pending.push(report);
+    try { return { ...await create(request), ...await done }; } finally { desk.pending.splice(desk.pending.indexOf(report), 1); }
   };
   return settle;
 }
-const progress = page => page.$(form + " .new-thread-progress")?.textContent;
+const starting = page => page.$$("#main [data-key^='start:']");
+const state = page => page.$("#turn-state").hidden ? "" : page.$("#turn-state strong").textContent;
+const steps = page => page.$$("#detail .startup li").map(step => [step.className, step.querySelector("span").textContent]);
+/** Start "Fix the build" on a computer that takes its time, up to where its page is open. */
+async function slowStart(net, { text = "Fix the build", files, ...options } = {}) {
+  await withEnvironments(net, { remembered: "web" });
+  const { page, desk } = await launchSheet(net, options);
+  const setup = slowly(desk);
+  await page.pick("Workspace", "worktree");
+  page.type(page.$("#first-message"), text);
+  if (files) {
+    page.paste(page.$("#first-message"), { files });
+    await page.ready(form, files.length);
+  }
+  start(page).click();
+  await soon(() => expect(state(page)).toContain("Setting up on"));
+  return { page, desk, setup };
+}
 
 it.each([["this computer", undefined, "Studio"], ["a computer behind the gateway", boxId, "Other computer"]])(
-  "follows a setup on %s that takes minutes, then sends the first message once", async (_name, computer, name) => {
-    const net = await network();
-    await withEnvironments(net, { remembered: "web" });
-    const { page, desk } = await launchSheet(net, { computer });
-    const setup = slowly(desk);
-    page.type(page.$("#first-message"), "Fix the build");
-    start(page).click();
-    await soon(() => expect(progress(page)).toContain("Setting up on " + name));
+  "shows the thread at once while %s sets it up, and becomes it", async (_name, computer, name) => {
+    const net = await network({ box: 18 });
+    const { page, desk, setup } = await slowStart(net, { computer });
+    expect(page.$("#new-thread-sheet").open).toBe(false);
+    expect(page.$("#detail").hidden).toBe(false);
+    expect(page.$("#detail-title").textContent).toBe("Fix the build");
+    expect(state(page)).toBe("Setting up on " + name);
+    expect(page.$("#detail .user").textContent).toContain("Fix the build");
+    setup.steps(["worktree", 5]);
+    await soon(() => expect(steps(page)).toEqual([["now", "Create worktree"], ["later", "Run Web app setup"], ["later", "Start Fast one"]]));
+    setup.steps(["worktree", 9, 4], ["setup", 4]);
+    await soon(() => expect(steps(page)).toEqual([["done", "Create worktree"], ["now", "Run Web app setup"], ["later", "Start Fast one"]]));
+    expect(page.$("#detail .startup time").textContent).toBe("0:05");
+    // A long setup is not a lost one.
     await pass(120_000);
-    expect(page.$("#new-thread-sheet").open).toBe(true);
-    expect(page.$(form + " .new-thread-error").hidden).toBe(true);
+    expect(state(page)).toBe("Setting up on " + name);
+    expect(starting(page)).toHaveLength(1);
     setup.finish();
     await soon(() => expect(desk.turns).toEqual([{ thread: "new-1", text: "Fix the build", images: [] }]));
-    expect(page.$("#new-thread-sheet").open).toBe(false);
+    expect(page.$("#detail").hidden).toBe(false);
+    expect(page.$("#detail .startup")).toBeNull();
+    expect(page.$$("#detail .user")).toHaveLength(1);
+    expect(page.$("#composer textarea").value).toBe("");
+    expect(starting(page)).toEqual([]);
     expect(desk.created).toHaveLength(1);
   });
 
-it("waits for the list before it opens a slow thread over what a person is reading", async () => {
+it("shows a clock but no steps for a computer that cannot report them", async () => {
+  const net = await network({ box: 17 });
+  const { page, desk, setup } = await slowStart(net, { computer: boxId });
+  setup.steps(["worktree", 5]);
+  await pass(6000);
+  expect(steps(page)).toEqual([]);
+  expect(page.$("#turn-state span").textContent).toMatch(/^0:\d\d$/);
+  setup.finish();
+  await soon(() => expect(desk.turns).toHaveLength(1));
+});
+
+it("leaves a person where they are when a thread they left starts", async () => {
   const net = await network();
-  await withEnvironments(net, { remembered: "web" });
-  const { page, desk } = await launchSheet(net);
-  const setup = slowly(desk);
-  page.type(page.$("#first-message"), "Fix the build");
-  start(page).click();
-  await soon(() => expect(progress(page)).toContain("Setting up on"));
-  page.$("#close-new-thread").click();
+  const { page, desk, setup } = await slowStart(net);
+  page.$("#back").click();
+  const [row] = starting(page);
+  expect(page.$("#main .thread")).toBe(row);
+  expect(row.querySelector(".row-title").textContent).toBe("Fix the build");
+  expect(row.querySelector(".row-meta").textContent).toBe("Setting up · App · Studio");
+  // Its row leads back to it.
+  row.click();
+  expect(state(page)).toBe("Setting up on Studio");
+  expect(page.$("#starting").hidden).toBe(true);
+  page.$("#back").click();
   await page.thread("same on " + gatewayId);
+  expect(page.$("#starting").hidden).toBe(false);
+  expect(page.$("#starting").getAttribute("aria-label")).toBe("A thread is starting. Show it");
   const reading = page.$("#detail-title").textContent;
   setup.finish();
-  await pass(20_000);
+  await soon(() => expect(page.$("#toast")?.textContent).toContain("Started · Fix the build"));
   expect(page.$("#detail-title").textContent).toBe(reading);
-  expect(desk.turns).toEqual([]);
+  expect(page.$("#starting").hidden).toBe(true);
+  expect(desk.turns).toEqual([{ thread: "new-1", text: "Fix the build", images: [] }]);
+  page.$("#toast button").click();
+  expect(page.$("#detail-title").textContent).toBe("Fix the build");
+  await pass(5000);
+  expect(desk.turns).toHaveLength(1);
+});
+
+it("goes from the ring over another thread to the one that is starting", async () => {
+  const net = await network();
+  const { page, setup } = await slowStart(net);
   page.$("#back").click();
+  await page.thread("same on " + gatewayId);
+  page.$("#starting").click();
+  expect(state(page)).toBe("Setting up on Studio");
+  setup.finish();
+  await soon(() => expect(net.studio.turns).toHaveLength(1));
+  expect(page.$("#detail").hidden).toBe(false);
+});
+
+it.each(["on its page", "in another thread"])("sends photos with the first message when the thread starts %s", async place => {
+  const net = await network();
+  const { page, desk, setup } = await slowStart(net, { files: [png(1), png(2)] });
+  expect(page.$$("#detail .user img")).toHaveLength(2);
+  if (place !== "on its page") {
+    page.$("#back").click();
+    await page.thread("same on " + gatewayId);
+  }
+  setup.finish();
+  await soon(() => expect(desk.turns).toEqual([{ thread: "new-1", text: "Fix the build", images: [1, 2] }]));
+  await pass(5000);
+  expect(desk.turns).toHaveLength(1);
+});
+
+it.each(["on its page", "in the list"])("keeps what was written during the setup as the next draft when it starts %s", async place => {
+  const net = await network();
+  const { page, desk, setup } = await slowStart(net);
+  page.type(page.$("#composer textarea"), "And then lint");
+  page.$("#send").click();
+  expect(page.$("#receipt").textContent).toContain("You can send this once the thread has started.");
+  if (place !== "on its page") page.$("#back").click();
+  setup.finish();
   await soon(() => expect(desk.turns).toEqual([{ thread: "new-1", text: "Fix the build", images: [] }]));
+  if (place !== "on its page") {
+    await soon(() => expect(page.$("#toast button")).toBeTruthy());
+    page.$("#toast button").click();
+  }
+  await soon(() => expect(page.$("#composer textarea").value).toBe("And then lint"));
+  await pass(5000);
+  expect(desk.turns).toHaveLength(1);
 });
 
 it("shows images pasted into the first reply of a thread that began with images", async () => {
@@ -1840,68 +1938,118 @@ it("finds a thread whose answer was lost, and sends its message once", async () 
 
 it("lets a person start another thread while one is being set up, and gives back both messages", async () => {
   const net = await network();
-  await withEnvironments(net, { remembered: "web" });
-  const { page, desk } = await launchSheet(net);
-  const { create } = desk, setup = slowly(desk);
-  page.type(page.$("#first-message"), "Fix the build");
-  start(page).click();
-  await soon(() => expect(progress(page)).toContain("Setting up on"));
-  page.$("#close-new-thread").click();
+  const { create } = net.studio;
+  const { page, desk, setup } = await slowStart(net);
+  page.$("#back").click();
   desk.create = create;
   await page.newThread();
   expect(page.$("#first-message").value).toBe("");
   expect(start(page).disabled).toBe(false);
   page.type(page.$("#first-message"), "Write the notes");
   setup.fail("The disk is full.");
-  await pass(20_000);
+  await soon(() => expect(page.$("#toast")?.textContent).toContain("Couldn’t start · Fix the build"));
   // What is being written stays on the screen.
   expect(page.$("#first-message").value).toBe("Write the notes");
   page.$("#close-new-thread").click();
-  await soon(() => expect(page.$(form + " .new-thread-error")?.textContent).toContain("couldn’t confirm the outcome"));
+  const [row] = starting(page);
+  expect(row.querySelector(".row-meta").textContent).toBe("Couldn’t start · App · Studio");
+  row.click();
+  expect(page.$("#detail .start-problem").textContent).toContain("couldn’t confirm the outcome");
+  page.$("#detail .start-again .primary").click();
   expect(page.$("#first-message").value).toBe("Fix the build");
+  expect(page.$(form + " .new-thread-error").textContent).toContain("couldn’t confirm the outcome");
+  expect(starting(page)).toEqual([]);
   page.$(form + " [aria-label='Clear draft']").click();
   page.$("#close-new-thread").click();
   await page.newThread();
   expect(page.$("#first-message").value).toBe("Write the notes");
 });
 
-it("opens the thread but sends nothing when its setup failed", async () => {
+const failedSetup = { codexEnvironmentStartupFailure: { message: "pnpm install exited with 1", phase: "setup", worktreeCleanupAvailable: true } };
+it("becomes the thread but sends nothing when its setup failed", async () => {
   const net = await network();
-  await withEnvironments(net, { remembered: "web" });
-  const { page, desk } = await launchSheet(net);
-  const setup = slowly(desk);
-  page.type(page.$("#first-message"), "Fix the build");
-  start(page).click();
-  await soon(() => expect(progress(page)).toContain("Setting up on"));
-  setup.finish({ codexEnvironmentStartupFailure: { message: "pnpm install exited with 1", phase: "setup", worktreeCleanupAvailable: true } });
+  const { page, desk, setup } = await slowStart(net);
+  setup.finish(failedSetup);
   await soon(() => expect(page.$("#receipt").textContent).toContain("Setup failed on Studio. Your message wasn’t sent. pnpm install exited with 1"));
   expect(page.$("#composer textarea").value).toBe("Fix the build");
+  expect(page.$$("#detail .user")).toEqual([]);
+  expect(starting(page)).toEqual([]);
   expect(desk.turns).toEqual([]);
 });
 
-it("brings back the message and the reason when a slow start fails after its sheet was closed", async () => {
+it.each(["its row", "the thread’s own row"])("keeps a failed setup in the list until it is opened from %s", async from => {
   const net = await network();
-  await withEnvironments(net, { remembered: "web" });
-  const { page, desk } = await launchSheet(net);
-  const setup = slowly(desk);
-  page.type(page.$("#first-message"), "Fix the build");
-  start(page).click();
-  await soon(() => expect(progress(page)).toContain("Setting up on"));
-  page.$("#close-new-thread").click();
-  expect(page.$("#new-thread-sheet").open).toBe(false);
+  const { page, desk, setup } = await slowStart(net);
+  page.$("#back").click();
+  setup.finish(failedSetup);
+  await soon(() => expect(page.$("#toast")?.textContent).toContain("Setup failed · Fix the build"));
+  await pass(20_000);
+  expect(starting(page).map(row => row.querySelector(".row-meta strong").textContent)).toEqual(["Setup failed"]);
+  if (from === "its row") starting(page)[0].click();
+  else await page.thread("new-1 on " + gatewayId);
+  await soon(() => expect(page.$("#receipt").textContent).toContain("Your message wasn’t sent. pnpm install exited with 1"));
+  expect(page.$("#composer textarea").value).toBe("Fix the build");
+  page.$("#back").click();
+  expect(starting(page)).toEqual([]);
+  expect(desk.turns).toEqual([]);
+});
+
+it("says on its page why a slow start failed, and asks the same request again", async () => {
+  const net = await network();
+  const { page, desk, setup } = await slowStart(net);
   setup.fail("The disk is full.");
-  await soon(() => expect(page.$("#new-thread-sheet").open).toBe(true));
   // This error came after the provider created a thread. Nothing proves
   // that the start failed. A repeat must recover the same uncertainty.
-  const problem = () => page.$(form + " .new-thread-error").textContent;
-  expect(problem()).toContain("couldn’t confirm the outcome");
+  const problem = () => page.$("#detail .start-problem").textContent;
+  await soon(() => expect(problem()).toContain("couldn’t confirm the outcome"));
   expect(problem()).not.toContain("The disk is full.");
+  page.$("#detail .start-again .primary").click();
+  expect(page.$("#detail").hidden).toBe(true);
   expect(page.$("#first-message").value).toBe("Fix the build");
-  start(page).click();
   await soon(() => expect(start(page).disabled).toBe(false));
-  expect(problem()).toContain("couldn’t confirm the outcome");
+  start(page).click();
+  await soon(() => expect(page.$(form + " .new-thread-error").textContent).toContain("couldn’t confirm the outcome"));
+  await pass(5000);
   expect(desk.created).toHaveLength(1);
   expect(desk.turns).toEqual([]);
+});
+
+it("discards a start that failed", async () => {
+  const net = await network();
+  const { page, setup } = await slowStart(net, { files: [png(1)] });
+  setup.fail("No");
+  await soon(() => expect(page.$("#detail .start-again").hidden).toBe(false));
+  page.$("#detail .start-again button:last-child").click();
+  expect(starting(page)).toEqual([]);
+  await soon(() => expect(net.files.size).toBe(0));
+  await page.newThread();
+  expect(page.$("#first-message").value).toBe("");
+});
+
+it.each(["still going", "over"])("comes back to a start that is %s after iOS ended the app, and sends once", async when => {
+  const net = await network();
+  net.saved = savedStore();
+  const { desk, setup, ...first } = await slowStart(net, { files: [png(7)] });
+  first.page.type(first.page.$("#composer textarea"), "And then lint");
+  await pass(1000);
+  Object.defineProperty(first.page.window.document, "hidden", { configurable: true, value: true });
+  first.page.window.document.dispatchEvent(new first.page.window.Event("visibilitychange"));
+  await vi.waitFor(() => expect(net.saved.handle({ saved: "read", pairing: "app", key: "app" })).toContain("starting"));
+  if (when === "over") setup.finish();
+  const page = await launch(net);
+  if (when !== "over") {
+    await soon(() => expect(state(page)).toBe("Setting up on Studio"));
+    expect(page.$("#composer textarea").value).toBe("And then lint");
+    setup.finish();
+  }
+  await soon(() => expect(desk.turns).toEqual([{ thread: "new-1", text: "Fix the build", images: [7] }]));
+  expect(desk.created).toHaveLength(1);
+  await pass(5000);
+  const again = await launch(net);
+  await pass(10_000);
+  expect(starting(again)).toEqual([]);
+  expect(desk.created).toHaveLength(1);
+  expect(desk.turns).toHaveLength(1);
 });
 
 it.each([["an older computer behind the gateway", { box: 9 }, {}, boxId, "Other computer"], ["an older paired computer", {}, { version: 9 }, undefined, "Studio"]])(

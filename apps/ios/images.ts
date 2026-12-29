@@ -266,6 +266,8 @@ export class DraftImages {
 
   /** Hand a new thread's images to its first reply, and keep them there. */
   keep(store: ImageStore) {
+    // Each computer has its own files, and these can come from another's.
+    if (this.store) for (const shot of this.shots) if (shot.bytes) shot.filed = false;
     this.store = store;
     return this.saved();
   }

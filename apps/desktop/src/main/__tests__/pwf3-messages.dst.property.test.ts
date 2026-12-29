@@ -84,7 +84,7 @@ it("binds a populated fallback to the first target through a lost answer, rewind
         await step("read");
         expect(lookup).toEqual({ tag: "turn.steer", owner: "A", requestId: "r", target });
         if (expire || route !== generation) return { ok: false, error: { code: E.ERR_RESOURCE_NOT_FOUND, retryable: false } };
-        const value: Receipt = { ...lookup, tag: "turn.steer", target, state: "dispatched", queueEntryId: "q",
+        const value: Receipt = { ...key, tag: "turn.steer", target, state: "dispatched", queueEntryId: "q",
           acceptedAtMs: 9n, updatedAtMs: 11n, expiresAtMs: 555n, result: { turnId: "first" },
           snapshot: { epoch: 1n, seq: 1n }, payloadHash: corrupt ? new Uint8Array(32) : request.payloadHash };
         observed = !corrupt;

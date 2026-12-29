@@ -38,6 +38,8 @@ CONNECT v15 adds the `connect.voice` family: `status`, `start`, `pull`, `push` a
 
 CONNECT v16 adds no operation. It adds the optional `reopen` field to `todo.resolve`, which the compatibility test removes. [The reopen test](../../../apps/desktop/src/main/__tests__/connect-reopen.property.test.ts) runs it against the owner's to-do service, on the gateway and behind it, and against v15 on either.
 
+CONNECT v18 adds no operation. It adds the optional `stages` field to the `command.receipt` lookup for `thread.create` and to its receipt, which the compatibility test removes there and where `events.subscribe` and `queue.lookup` nest them. [The page test](../../../scripts/connect-ios-images.test.mjs) runs it on the gateway and behind it, and against v17 behind it.
+
 ## Executable examples
 
 The [application JSON](../../shared/src/contracts/pwf3-golden-vectors.json) holds 39 valid and 13 invalid or denied examples. Vitest checks the production TypeScript encoder, the shared schema codec, the desktop history projection and two Python producers. The application Python script constructs integer maps and expected errors from fixed inputs, including dispatch hash inputs, independently of JSON field order and the live registry. Swift decodes the same bytes, maps the expected names to explicit positions and checks the negative rules against their positive controls. Run Swift separately on a Swift host. The iOS application uses a TypeScript client behind a Swift shell. The standalone reader does not exercise that app.
