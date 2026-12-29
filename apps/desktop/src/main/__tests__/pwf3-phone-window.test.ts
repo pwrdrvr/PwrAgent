@@ -706,6 +706,7 @@ it.runIf(process.env.PWRAGENT_MEASURE_HISTORY === "1").each([false, true])(
     }
     await setImmediate();
     g.report("background");
+    g.reset();
     expect(g.interested()).toBe(false);
     expect(seen).not.toHaveBeenCalled();
     expect(changed).not.toHaveBeenCalled();
@@ -713,7 +714,10 @@ it.runIf(process.env.PWRAGENT_MEASURE_HISTORY === "1").each([false, true])(
     const focus = new AbortController();
     viewer.focusThread(focus.signal, changed, vi.fn());
     const page = await g.open();
-    expect(page.entries.at(-1)).toMatchObject({ text: ".".repeat(64) });
+    expect(page.entries).toMatchObject([
+      { type: "message", id: "m1", text: messageText },
+      { type: "message", id: "next", text: ".".repeat(64) },
+    ]);
     await subscribed(5);
     g.report("resume");
     expect(g.full).not.toHaveBeenCalled();

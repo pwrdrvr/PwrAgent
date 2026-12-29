@@ -6,6 +6,7 @@ import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 import { network } from "./helpers/pwf3-desktop-network";
 import { body } from "@pwragent/federation/pwf3-navigation/wire";
+import { latestHistoryWindow } from "@pwragent/shared/contracts/pwf3-registry";
 import { windowReply } from "@pwragent/shared/contracts/pwf3-history-window";
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 
@@ -40,9 +41,16 @@ for (const routed of [false, true]) for (const variable of [false, true]) {
   measure(`measures ordered history on ${routed ? "two hops" : "one hop"} with ${variable ? "variable" : "repeated"} bytes`, async () => {
     let viewerPayload = 0;
     let gatewayPayload = 0;
+    let decoded = 0;
     const graph = await network(routed, false, undefined, (receiver, _, frame) => {
       if (frame.lane !== 2 || frame.frameType !== 2) return;
-      if (receiver === "viewer") viewerPayload += frame.payload.length;
+      if (receiver === "viewer") {
+        viewerPayload += frame.payload.length;
+        const reply = decodeValue(latestHistoryWindow, body(frame.payload).get(1));
+        for (const turn of reply.turns) for (const item of turn.items) {
+          if (typeof item.content === "string") decoded += Buffer.byteLength(item.content);
+        }
+      }
       if (receiver === "gateway") gatewayPayload += frame.payload.length;
     });
     const { first, last, owner } = graph;
@@ -52,7 +60,7 @@ for (const routed of [false, true]) for (const variable of [false, true]) {
     let ownerStart = 0;
     function baseline() {
       resetPwf3Telemetry();
-      viewerPayload = gatewayPayload = 0;
+      viewerPayload = gatewayPayload = decoded = 0;
       viewerStart = first.returnBytes();
       ownerStart = last.returnBytes();
     }
@@ -73,9 +81,10 @@ for (const routed of [false, true]) for (const variable of [false, true]) {
       // This baseline reads every prefix from 1 through n. Reopening
       // repeats just the final prefix after the counters have been reset.
       expect(selected).toBe(phase === "append" ? size * n * (n + 1) / 2 : size * n);
+      expect(decoded).toBe(selected);
       if (!routed && !variable && phase === "append") {
         expect(viewerPayload).toBeGreaterThanOrEqual(selected);
-        recordHistoryCost("full replay", stage, { body: selected });
+        recordHistoryCost("full replay", stage, { body: decoded });
       }
       const viewerRecords = first.returnBytes() - viewerStart;
       const ownerRecords = last.returnBytes() - ownerStart;
@@ -184,6 +193,7 @@ for (const routed of [false, true]) for (const variable of [false, true]) {
     const oracle: AppServerThreadEntry[] = [];
     const workload = `desktop ${routed ? "routed" : "direct"} ${variable ? "variable" : "repeated"}`;
     const provider = vi.mocked(owner.desktop.registry.readHistoryTail);
+    const full = vi.spyOn(owner.desktop.registry, "readThread");
     function reset() {
       resetPwf3Telemetry();
       viewerPayload = gatewayPayload = largest = returned = 0;
@@ -195,6 +205,7 @@ for (const routed of [false, true]) for (const variable of [false, true]) {
     let a = wire(first), b = wire(last);
     function report(stage: string, added: number, reads: number) {
       const { history } = snapshotPwf3Telemetry();
+      expect(full).not.toHaveBeenCalled();
       recordHistoryCost(workload, stage, { body: returned, calls: provider.mock.calls.length },
         routed ? [first.traffic, last.traffic] : [first.traffic]);
       const viewerRecords = a.report(reads, added);
