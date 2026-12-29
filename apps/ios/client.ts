@@ -595,6 +595,9 @@ async function sendAttachments(host: Computer, thread: Thread, images: DraftImag
   }
 }
 
+/** By thread: what was written after a first message that is still the draft. It is saved with that draft. */
+const following = new Map<string, string>();
+
 /**
  * Take a new thread's first message out of its draft and hold it, for a screen
  * that was left. What was written after it becomes the draft. Without a result
@@ -604,7 +607,8 @@ async function holdLeft(host: Computer, thread: Thread, text: string, later = ""
   const key = route(host, thread), images = draftImages.get(key), ids = JSON.stringify(images?.ids);
   const item: Pending = { id: crypto.randomUUID(), created: Date.now(), text, thread, device: host.device, host: host.id };
   // It was edited, or sent by a screen that opened since.
-  const waits = () => (drafts.get(key) ?? "") === text && JSON.stringify(images?.ids) === ids;
+  const waits = () => (following.get(key) ?? "") === later && (drafts.get(key) ?? "") === text && JSON.stringify(images?.ids) === ids;
+  if (later) following.set(key, later);
   try {
     const session = activeDashboard?.viewer(host);
     check(!!session && (session.scopes & 7) === 7);
@@ -619,16 +623,20 @@ async function holdLeft(host: Computer, thread: Thread, text: string, later = ""
     await replies(host).change(item, "hold");
     if (assets) draftFiles(images!, host, thread).held(item, assets);
     images?.clear();
+    following.delete(key);
     setDraft(key, later);
     await saveLocal(host);
     return { item };
   } catch {
     if (replies(host).has(item)) return { item };
     if (later && waits()) {
+      following.delete(key);
       setDraft(key, joined(text, later));
       void saveLocal(host).catch(storageFailure);
     }
     return {};
+  } finally {
+    following.delete(key);
   }
 }
 
@@ -710,7 +718,8 @@ function saveLocal(host: Computer) {
   const local = {
     device: host.device,
     watched: [...watched].filter(belongs),
-    drafts: [...drafts].filter(([key]) => belongs(key)),
+    drafts: [...[...drafts].filter(([key]) => belongs(key) && !following.has(key)),
+      ...[...following].filter(([key]) => belongs(key)).map(([key, later]) => [key, joined(drafts.get(key) ?? "", later)])],
     ...(images.length && { images }),
   };
   const ownerName = ownerNames.get(host), recent = recents.get(host.id);
@@ -889,7 +898,8 @@ async function land(start: Start, result: Launched) {
   // The start is over and its message is this thread's draft, in one write.
   const { later } = start, message = !!(text || images.count);
   if (images.count) draftImages.set(key, images);
-  setDraft(key, why || !text ? joined(text, later) : text);
+  // What was written after a first message, even one of photos alone, waits until that one is held.
+  setDraft(key, why || !message ? joined(text, later) : text);
   if (next === "open" && (why || !later || !message)) {
     void saveLocal(host).catch(storageFailure);
     return connect(host, thread, undefined, undefined, !why && message ? text : undefined, why, why || !message ? {} : { first: firstMessage(start) });
@@ -902,7 +912,10 @@ async function land(start: Start, result: Launched) {
   if (next === "tell") return sendLeft(host, thread, text, later, "Started");
   // Something was written after the first message. Hold that one first, so the composer can have the other.
   const page = detailLifetime.signal, { item, taken } = await holdLeft(host, thread, text, later);
-  if (taken) return;
+  if (taken) {
+    if (!page.aborted) connect(host, thread);
+    return;
+  }
   // The page took more words while the first message was on its way.
   const now = (rest: string) => item ? rest : joined(text, rest);
   if (start.later !== later && (drafts.get(key) ?? "") === now(later)) setDraft(key, now(start.later));
@@ -3867,7 +3880,7 @@ async function forgetComputer(host: Computer) {
   forgetOffers(host.id);
   retainedRemoteNames.delete(host);
   for (const key of watched) if (JSON.parse(key)[0] === host.id) watched.delete(key);
-  for (const key of drafts.keys()) if (JSON.parse(key)[0] === host.id) drafts.delete(key);
+  for (const map of [drafts, following]) for (const key of map.keys()) if (JSON.parse(key)[0] === host.id) map.delete(key);
   for (const key of draftImages.keys()) if (JSON.parse(key)[0] === host.id) draftImages.delete(key);
   starts.forget(host);
   recents.delete(host.id);
@@ -4205,6 +4218,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let pairing = invite;
   const remote = selected?.remote;
   const expectedKey = selected ? route(host, selected) : undefined;
+  // Opened before its first message was on its way: the composer has all of it, and sends nothing by itself.
+  const after = expectedKey && following.get(expectedKey);
+  if (after) {
+    following.delete(expectedKey);
+    setDraft(expectedKey, joined(drafts.get(expectedKey) ?? "", after));
+  }
   // Whichever way it was opened, the person has seen that its setup failed.
   const seen = starts.items.find(start => start.host === host && start.thread && route(host, start.thread) === expectedKey);
   if (seen) {

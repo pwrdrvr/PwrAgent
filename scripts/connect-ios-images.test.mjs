@@ -2096,10 +2096,11 @@ it.each(["as they began", "after a restart"])("does the same small work for each
 // The promises of a slow start, whatever the person does meanwhile: one thread,
 // its message sent once or given back, no word lost, and nobody taken away from
 // where they went. `settle` is the step at which the computer is done.
-async function live({ ops, settle, end }) {
+async function live({ ops, settle, end, photo = false }) {
   const net = await network();
   net.saved = savedStore();
-  let { page, desk, setup } = await slowStart(net);
+  const first = photo ? "" : "Fix the build";
+  let { page, desk, setup } = await slowStart(net, { text: first, files: photo ? [png(7)] : undefined });
   let where = "start", later = "", reading;
   const over = () => !page.$("#detail").hidden;
   const waits = () => over() && /^(Setting up on|Waiting for) /.test(state(page));
@@ -2135,8 +2136,8 @@ async function live({ ops, settle, end }) {
   if (end === "ok") await soon(() => expect(desk.turns).toHaveLength(1), 120_000);
   await pass(10_000);
   expect(desk.created).toHaveLength(1);
-  expect(desk.turns).toEqual(end === "ok" ? [{ thread: "new-1", text: "Fix the build", images: [] }] : []);
-  const words = end === "ok" ? later : later ? "Fix the build\n\n" + later : "Fix the build";
+  expect(desk.turns).toEqual(end === "ok" ? [{ thread: "new-1", text: first, images: photo ? [7] : [] }] : []);
+  const words = (end === "ok" ? [later] : [first, later]).filter(Boolean).join("\n\n");
   if (end === "lost") {
     if (!page.$("#detail .start-problem")) {
       if (over()) page.$("#back").click();
@@ -2157,9 +2158,33 @@ async function live({ ops, settle, end }) {
 }
 const doing = fc.record({
   ops: fc.array(fc.constantFrom("back", "back", "row", "ring", "other", "type", "type", "steps", "drop", "short", "wait", "restart"), { maxLength: 10, size: "max" }),
-  settle: fc.nat(10), end: fc.constantFrom("ok", "ok", "setup", "lost"),
+  settle: fc.nat(10), end: fc.constantFrom("ok", "ok", "setup", "lost"), photo: fc.boolean(),
 });
 it("keeps the words written before a person left and the thread started", () => live({ ops: ["type", "back"], settle: 0, end: "ok" }));
+it.each([["its page", ["type"]], ["the list", ["type", "back"]]])("sends photos alone before the words written on %s after them", (_place, ops) =>
+  live({ ops, settle: 9, end: "ok", photo: true }));
+it.each(["iOS ends the app", "its thread is opened"])("keeps the words written during a setup when %s as the photos go out", async how => {
+  const net = await network();
+  const { desk, setup, ...first } = await slowStart(net, { text: "", files: [png(7)] });
+  first.page.type(first.page.$("#composer textarea"), "And then lint");
+  await pass(1000);
+  // The photo never arrives.
+  const held = Promise.withResolvers();
+  uploads.mockImplementation(async function(...args) { await held.promise; return call.apply(this, args); });
+  onTestFinished(() => { uploads.mockImplementation(call); });
+  first.page.$("#back").click();
+  setup.finish();
+  await soon(() => expect(uploads).toHaveBeenCalled());
+  await pass(1000);
+  const page = how === "iOS ends the app" ? await launch(net) : first.page;
+  await page.thread("new-1 on " + gatewayId);
+  await soon(() => expect(page.$("#composer textarea").value).toBe("And then lint"));
+  expect(page.shots(composer)).toHaveLength(1);
+  held.resolve();
+  await pass(5000);
+  expect(page.$("#composer textarea").value).toBe("And then lint");
+  expect(desk.turns).toEqual([]);
+});
 it("property: a slow start sends its message once and loses no word, wherever the person goes", async () => {
   // Locally, MBT_RUNS repeats it with other seeds.
   for (let left = Number(process.env.MBT_RUNS ?? 1); left > 0; left--) await fc.assert(fc.asyncProperty(doing, live), { numRuns: 3 });
