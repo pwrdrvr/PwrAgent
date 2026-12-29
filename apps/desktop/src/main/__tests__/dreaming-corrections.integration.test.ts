@@ -27,10 +27,10 @@ it.each([false, true])("keeps corrections in their scan scope with one decision 
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const { dbPath, tempDir } = createTempStateDb("corrections-");
   const db = StateDb.open(dbPath);
-  const actor = { backend: "codex" as const, threadId: "operator", turnId: "one" };
+  let actor = { backend: "codex" as const, threadId: "operator", turnId: "one" };
   const project = { key: "directory:" + tempDir, label: "Scanned", path: tempDir, kind: "directory" as const };
   const sourceProject = { key: "directory:/agent", label: "Agent", path: "/agent" };
-  const terminal = Promise.withResolvers<WorkflowRun>();
+  let terminal = Promise.withResolvers<WorkflowRun>();
   class Observed extends WorkflowGraphStore {
     override save(run: WorkflowRun, ...steps: WorkflowStep[]) {
       super.save(run, ...steps);
@@ -159,6 +159,34 @@ it.each([false, true])("keeps corrections in their scan scope with one decision 
     const scan = () => scanCorrections(host, ledger, now, new AbortController().signal);
     expect(ledger.correctionOutcomes(keys).map(entry => entry.status)).toEqual(["drafted", "drafted"]);
     expect(await scan()).toEqual([]);
+    // A different Agent pays for a fresh batch in the same scope. The
+    // reviews it did not create must keep their original actors and links.
+    const original = actor;
+    actor = { ...actor, threadId: "other" };
+    rules.splice(0, 2, "Prefer yarn.", "Always run tests before publishing.");
+    terminal = Promise.withResolvers<WorkflowRun>();
+    vi.useFakeTimers({ toFake: ["Date"], now: now + 25 * 3_600_000 });
+    try {
+      await service.dreaming({ action: "run", actor, projectKey: scoped ? project.key : undefined }, () => undefined);
+      expect(await terminal.promise).toMatchObject({ exit: "review_ready", micros: 2000 });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(calls.filter(name => name === "decisions_invoke")).toHaveLength(2);
+    const refreshed = await service.dreaming({ action: "status" }, () => undefined, "operator");
+    const open = refreshed.scans?.[0]?.open ?? [];
+    expect(open).toHaveLength(4);
+    expect(open.filter(row => row.actor.threadId === actor.threadId)).toHaveLength(2);
+    for (const card of cards) {
+      const ref = { key: card.key, todoId: card.id, actor: { threadId: original.threadId } };
+      expect(open.find(row => row.todoId === card.id)).toMatchObject(ref);
+      const links = refreshed.reviewSources?.find(row => row.todoId === card.id);
+      expect(links).toMatchObject({ ...ref, unavailable: 0 });
+      expect(links!.sources.map(source => source.threadId).sort()).toEqual([...ids].sort());
+    }
+    for (const row of open) {
+      if (row.actor.threadId === actor.threadId) records.setStatus({ id: row.todoId, status: "dismissed", now });
+    }
     const { writes: settled } = await measureSqliteWrites(async () => {
       records.setStatus({ id: cards[0]!.id, status: "done", now });
       records.setStatus({ id: cards[1]!.id, status: "dismissed", now });
