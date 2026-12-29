@@ -27,7 +27,7 @@ async function fixture(routed: boolean, lab: boolean, version = 19) {
     ...(!lab && { base: state.pr.baseSha! }) };
   const source = { ...gitThread, repository, source: "provider", fetchedAt: 123, number: 7 };
   const message = { author: "Pat", body: { text: "<b>plain</b>", truncated: false } };
-  const live = { number: 7, head: { ref: "work", sha: target.head }, base: { ref: "main", sha: "b".repeat(40) } };
+  const live = { url, number: 7, head: { ref: "work", sha: target.head }, base: { ref: "main", sha: "b".repeat(40) } };
   const reply = vi.fn(async (op: string, args: Record<string, unknown>): Promise<unknown> => {
     expect(args.repository).toEqual(repository);
     if (op === "get_pull_request") return { ...source, pullRequest: live };
@@ -93,6 +93,29 @@ it.each([false, true])("drops stale, detached and revoked pages, including in fl
   reply.mockClear();
   await expect(read()).rejects.toThrow();
   expect(reply).not.toHaveBeenCalled();
+});
+
+it("rejects a live PR redirected to another repository on the same forge", async () => {
+  const { git, target, live, reply } = await fixture(false, false);
+  live.url = target.url.replace("fixture", "other");
+  await expect(git.review({ target, section: "diff" })).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  expect(reply).toHaveBeenCalledTimes(1);
+});
+
+it("pages the complete GitLab approval list returned by the owner", async () => {
+  const { git, target, reply, source, live } = await fixture(true, true);
+  const reviews = Array.from({ length: 17 }, (_, index) => ({ author: "user" + index, state: "APPROVED" }));
+  reply.mockImplementation(async op => op === "get_pull_request" ? { ...source, pullRequest: live }
+    : { ...source, page: 1, nextPage: null, reviews });
+  let page = await git.review({ target, section: "reviews" });
+  const labels = page.rows.map(row => row.label);
+  for (const n of [2, 3]) {
+    expect(page.next?.page).toBe(n);
+    page = await git.review({ target: page.target, section: "reviews", cursor: page.next });
+    labels.push(...page.rows.map(row => row.label));
+  }
+  expect(page.next).toBeUndefined();
+  expect(labels).toEqual(reviews.map(row => row.author + " · APPROVED"));
 });
 
 it("rejects a redirected provider context, a changed cursor and a denied read without exposing diagnostics", async () => {

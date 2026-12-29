@@ -84,7 +84,7 @@ export async function readReviewPage(
   const revision = async () => {
     const pr = object((await read("get_pull_request")).pullRequest);
     const head = object(pr.head), base = object(pr.base);
-    if (pr.number !== number || head.sha !== target.head || head.ref !== target.sourceBranch
+    if (pr.url !== target.url || pr.number !== number || head.sha !== target.head || head.ref !== target.sourceBranch
       || base.ref !== target.targetBranch || typeof base.sha !== "string" || !sha.test(base.sha)
       || target.base && target.base !== base.sha) changed();
     return base.sha;
@@ -103,7 +103,21 @@ export async function readReviewPage(
         if (result.headSha !== target.head) changed();
         break;
       case "comments": result = await read("list_issue_comments", { ...paging, kind: "pr" }); break;
-      case "reviews": result = await read("list_pull_request_reviews", paging); break;
+      case "reviews": {
+        if (ref.kind !== "gitlab") {
+          result = await read("list_pull_request_reviews", paging);
+          break;
+        }
+        // The GitLab approvals endpoint returns the entire list on page 1.
+        // Project only the requested slice, even for a large reviewer set.
+        const all = await read("list_pull_request_reviews", { page: 1, perPage: pageSize });
+        if (all.page !== 1 || all.nextPage != null) invalid();
+        const approvals = list(all.reviews);
+        const end = page * pageSize;
+        result = { fetchedAt: all.fetchedAt, page, reviews: approvals.slice(end - pageSize, end),
+          nextPage: approvals.length > end ? page + 1 : null };
+        break;
+      }
       case "discussion":
         result = await read("list_pull_request_review_threads", { perPage: pageSize, ...(cursor && { after: cursor.after }) });
         break;
