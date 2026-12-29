@@ -361,6 +361,9 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         return;
       }
       if (event === "switch-owner") {
+        // The thread shares Studio's dashboard socket. Drop it so the real
+        // reconnect consumes the short-lived grant before Office pairs.
+        drop();
         void rotationStarted.promise.then(() => socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
         return;
       }
@@ -617,11 +620,13 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
               return;
             }
             paired = true;
-            const gate = new RealSocket("${endpoint}/test/switch-owner");
-            gate.onclose = () => window.pairPhone("pwragent-mobile://pair?${secondParams}");
-            // Opening a thread starts a new connection. Dashboard refresh
-            // now keeps the authenticated socket and cannot trigger rotation.
+            capturing = true;
             q(".thread").click();
+            const gate = new RealSocket("${endpoint}/test/switch-owner");
+            gate.onclose = () => {
+              window.pairPhone("pwragent-mobile://pair?${secondParams}");
+              capturing = false;
+            };
             return;
           }
           const rows = [...document.querySelectorAll(".thread")];
