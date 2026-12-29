@@ -1869,4 +1869,79 @@ describe("observeTooltipAnchor native geometry", () => {
       { numRuns: 5 },
     );
   });
+
+  it("caches clipping ancestors across scrolls and invalidates on ancestor overflow change", async () => {
+    mockAnchorRectangleFromLayout();
+    let computedStyleCalls = 0;
+    const origGetComputedStyle = window.getComputedStyle.bind(window);
+    vi.spyOn(window, "getComputedStyle").mockImplementation((el) => {
+      computedStyleCalls += 1;
+      return origGetComputedStyle(el);
+    });
+
+    function DeepLaneFixture() {
+      const tooltip = useViewportTooltip({
+        className: "pinned-card",
+        interactive: { onPointerEnter: () => {}, onPointerLeave: () => {} },
+      });
+      return (
+        <div data-testid="lane" style={{ overflowY: "auto" }}>
+          <div data-testid="inner-clip">
+            <div>
+              <div>
+                <div>
+                  <button
+                    type="button"
+                    onClick={(event) => tooltip.show(event.currentTarget, "Stack")}
+                  >
+                    Stack
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+          {tooltip.tooltipNode}
+        </div>
+      );
+    }
+
+    render(<DeepLaneFixture />);
+    const lane = screen.getByTestId("lane");
+    const innerClip = screen.getByTestId("inner-clip");
+    const anchor = screen.getByRole("button", { name: "Stack" });
+    let anchorTop = 120;
+    anchor.getBoundingClientRect = () => rectangle({ left: 20, top: anchorTop, width: 140, height: 32 });
+    lane.getBoundingClientRect = () => rectangle({ width: 300, height: 600 });
+    innerClip.getBoundingClientRect = () => rectangle({ left: 0, top: 0, width: 300, height: 100 });
+
+    fireEvent.click(anchor);
+    act(() => anchor.focus());
+    expect(screen.getByRole("tooltip")).toBeInTheDocument();
+
+    // First scroll populates the clipping-ancestor cache; the next 39 scrolls
+    // make zero additional `getComputedStyle` calls (O(1) per scroll).
+    computedStyleCalls = 0;
+    anchorTop = 122;
+    fireEvent.scroll(lane);
+    const callsAfterFirstScroll = computedStyleCalls;
+    expect(callsAfterFirstScroll).toBeGreaterThan(0);
+
+    for (let step = 2; step <= 40; step += 1) {
+      anchorTop = 120 + step * 2;
+      fireEvent.scroll(lane);
+    }
+    expect(computedStyleCalls).toBe(callsAfterFirstScroll);
+    expect(screen.getByRole("tooltip")).toBeInTheDocument();
+
+    // Mutating an ancestor's overflow style invalidates the cache so a newly
+    // clipping ancestor hides the out-of-bounds anchor on the next scroll.
+    act(() => {
+      innerClip.style.overflowY = "hidden";
+    });
+    await act(async () => {});
+    anchorTop = 210;
+    fireEvent.scroll(lane);
+    expect(computedStyleCalls).toBeGreaterThan(callsAfterFirstScroll);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  });
 });

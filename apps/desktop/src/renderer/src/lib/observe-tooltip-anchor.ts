@@ -47,10 +47,15 @@ export function observeTooltipAnchor(
   baseline: AnchorRect,
   tooltip: () => HTMLElement | null,
   check: (rect?: DOMRectReadOnly) => void,
+  onAncestorChange?: () => void,
 ): TooltipAnchorObserver {
   let disposed = false;
   let currentBaseline = baseline;
-  // Set once both native observers are watching the anchor's box.
+  let observedBaseline: AnchorRect | undefined;
+  // ResizeObserver reports no box for an inline element, so its content could
+  // shrink it unseen. Cache once at setup to avoid layout reads on re-observe.
+  const isInline = getComputedStyle(target).display === "inline";
+  // Set whenever both native observers are actively watching the anchor's box.
   let nativeGeometry = false;
   let frame: number | undefined;
   let reobserveFrame: number | undefined;
@@ -76,12 +81,19 @@ export function observeTooltipAnchor(
     // the subscriptions to its new ancestry even when its rectangle matches.
     const nextParents: HTMLElement[] = [];
     for (let parent = target.parentElement; parent; parent = parent.parentElement) nextParents.push(parent);
-    if (nextParents.length !== parents.length || nextParents.some((parent, index) => parent !== parents[index])) {
+    const reparented = nextParents.length !== parents.length
+      || nextParents.some((parent, index) => parent !== parents[index]);
+    if (reparented) {
       observePath(nextParents);
+      onAncestorChange?.();
     }
     const portal = tooltip();
+    let ancestorChanged = false;
     const relevant = records.some((record) => {
       if (portal?.contains(record.target)) return false;
+      if (!target.contains(record.target)) {
+        ancestorChanged = true;
+      }
       // Removal and reparenting were handled above. Ancestor records still
       // take the frame: they are rare, and a class there can restyle the path.
       if (nativeGeometry && target.contains(record.target)) return false;
@@ -89,6 +101,9 @@ export function observeTooltipAnchor(
       return [...record.addedNodes, ...record.removedNodes]
         .some((node) => node !== portal);
     });
+    if (ancestorChanged && !reparented) {
+      onAncestorChange?.();
+    }
     if (relevant) schedule();
   });
   const observePath = (nextParents: HTMLElement[]): void => {
@@ -135,18 +150,21 @@ export function observeTooltipAnchor(
   const startIntersectionObserver = (nextBaseline: AnchorRect): void => {
     intersection?.disconnect();
     intersection = undefined;
+    observedBaseline = undefined;
     if (
       disposed
       || typeof IntersectionObserver === "undefined"
       || nextBaseline.right <= nextBaseline.left
       || nextBaseline.bottom <= nextBaseline.top
     ) {
+      nativeGeometry = false;
       return;
     }
     const root = document.documentElement;
     // Tighten the viewport to the remembered anchor rectangle. Crossing any
     // edge changes the intersection even when the anchor's size is unchanged.
     const rootMargin = `${-nextBaseline.top}px ${nextBaseline.right - root.clientWidth}px ${nextBaseline.bottom - root.clientHeight}px ${-nextBaseline.left}px`;
+    observedBaseline = nextBaseline;
     let initial = true;
     const observe = (threshold: number): void => {
       const thresholds = threshold === 1 ? [0, 1] : [0,
@@ -172,13 +190,10 @@ export function observeTooltipAnchor(
       intersection.observe(target);
     };
     observe(1);
+    nativeGeometry = resize !== undefined && intersection !== undefined && !isInline;
   };
   startIntersectionObserver(currentBaseline);
 
-  // ResizeObserver reports no box for an inline element, so its content could
-  // shrink it unseen. Such an anchor keeps the frame for its own updates.
-  nativeGeometry = resize !== undefined && intersection !== undefined
-    && getComputedStyle(target).display !== "inline";
   const stop = (() => {
     disposed = true;
     mutations.disconnect();
@@ -198,6 +213,14 @@ export function observeTooltipAnchor(
     reobserveFrame = window.requestAnimationFrame(() => {
       reobserveFrame = undefined;
       if (!disposed && target.isConnected) {
+        if (
+          observedBaseline
+          && currentBaseline.right > currentBaseline.left
+          && currentBaseline.bottom > currentBaseline.top
+          && anchorRectsMatch(currentBaseline, observedBaseline)
+        ) {
+          return;
+        }
         startIntersectionObserver(currentBaseline);
       }
     });

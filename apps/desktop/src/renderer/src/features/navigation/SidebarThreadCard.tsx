@@ -388,7 +388,10 @@ export const SidebarThreadCardHost = forwardRef<
           // Re-arm on a delay instead of mounting synchronously inside scroll:
           // continuous scrolling across rows mounts no intermediate cards, while
           // a scroll that settles with the pointer still on this row opens it.
-          trackRow();
+          // Do not overwrite `shownRowRef` until the new card actually mounts
+          // (the previous card may still be finishing its leave grace).
+          heldRowRef.current = target.closest(ROW_SELECTOR) ?? target;
+          crossingRowRef.current = null;
           sidebarPrCardBridge.delaying(card);
           pendingRef.current = true;
           showAfterDelay(target, () => {

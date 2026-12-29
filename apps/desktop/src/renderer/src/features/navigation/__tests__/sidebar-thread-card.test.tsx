@@ -2803,3 +2803,51 @@ it("does not synchronously mount a card for each row crossed during continuous s
     mockRect.mockRestore();
   }
 });
+
+it("preserves a pending row swap when the previous card's leave grace expires after a scroll", () => {
+  // Shrunk DST counterexample: leaving card A starts its 300ms leave grace;
+  // arriving on row B at t=200ms and scrolling arms a 150ms swap delay.
+  // When card A's grace expires at t=300ms (before t=350ms), closing card A
+  // must not cancel row B's pending delay.
+  vi.useFakeTimers();
+  vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+  renderSidebar({
+    threads: [
+      thread("a", { updatedAt: 30 }),
+      thread("b", { updatedAt: 20 }),
+    ],
+  });
+  const sidebar = document.querySelector<HTMLElement>(".sidebar")!;
+  const rowA = row("a");
+  const rowB = row("b");
+  let scrollOffset = 0;
+  const mockRect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (this === sidebar) return new DOMRect(0, 0, 340, 800);
+    if (this === rowA) return new DOMRect(12, 60 - scrollOffset, 300, 44);
+    if (this === rowB) return new DOMRect(12, 108 - scrollOffset, 300, 44);
+    return new DOMRect(350, 80, 300, 200);
+  });
+  try {
+    fireEvent.mouseOver(rowA, { clientX: 80, clientY: 80 });
+    fireEvent.mouseMove(rowA, { clientX: 80, clientY: 80 });
+    act(() => vi.advanceTimersByTime(PROJECT_CARD_HOVER_DELAY_MS + 50));
+    const cardA = document.querySelector<HTMLElement>(".sidebar-thread-card")!;
+    expect(cardA.textContent).toContain("Thread a");
+
+    // Enter card A, then leave it to start the 300ms card leave grace.
+    fireEvent.mouseEnter(cardA, { clientX: 380, clientY: 100 });
+    fireEvent.mouseLeave(cardA, { relatedTarget: document.body, clientX: 400, clientY: 100 });
+    act(() => vi.advanceTimersByTime(200));
+
+    // Move onto row B with 100ms of grace left (< 150ms swap rest) and scroll 8px.
+    fireEvent.mouseOver(rowB, { relatedTarget: document.body, clientX: 80, clientY: 120 });
+    fireEvent.mouseMove(rowB, { clientX: 80, clientY: 120 });
+    scrollOffset = 8;
+    fireEvent.scroll(sidebar);
+
+    act(() => vi.advanceTimersByTime(HOVER_TRANSITION_GRACE_MS + 2000));
+    expect(document.querySelector(".sidebar-thread-card")?.textContent).toContain("Thread b");
+  } finally {
+    mockRect.mockRestore();
+  }
+});

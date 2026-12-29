@@ -205,17 +205,44 @@ function overflowClips(value: string): boolean {
   return value !== "" && value !== "visible";
 }
 
+/** Collect every ancestor of `target` whose overflow clips descendants. */
+function collectClippingAncestors(target: HTMLElement): HTMLElement[] {
+  const clipping: HTMLElement[] = [];
+  for (let element = target.parentElement; element && element !== document.body; element = element.parentElement) {
+    const style = window.getComputedStyle(element);
+    if (overflowClips(style.overflowX) || overflowClips(style.overflowY)) {
+      clipping.push(element);
+    }
+  }
+  return clipping;
+}
+
 /**
  * Whether any of `rect` is still on screen: inside the viewport and inside
  * every ancestor of `target` that clips it. A chip scrolled out of its lane
  * is still laid out, but a card following it would float beside nothing.
+ *
+ * When `clippingAncestors` is supplied (cached for an observed visible anchor
+ * and invalidated on ancestor mutations), this skips walking all ancestors and
+ * calling `getComputedStyle` on every scroll event (`O(clipping)` instead of
+ * `O(depth)`).
  */
-function anchorOnScreen(target: HTMLElement, rect: DOMRect): boolean {
+function anchorOnScreen(
+  target: HTMLElement,
+  rect: DOMRect,
+  clippingAncestors?: readonly HTMLElement[],
+): boolean {
   const outside = (clip: { top: number; bottom: number; left: number; right: number }): boolean =>
     rect.bottom <= clip.top || rect.top >= clip.bottom
     || rect.right <= clip.left || rect.left >= clip.right;
   if (outside({ top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth })) {
     return false;
+  }
+  if (clippingAncestors) {
+    for (const element of clippingAncestors) {
+      if (outside(element.getBoundingClientRect())) return false;
+    }
+    return true;
   }
   for (let element = target.parentElement; element && element !== document.body; element = element.parentElement) {
     const style = window.getComputedStyle(element);
@@ -614,6 +641,8 @@ export function useViewportTooltip(options: {
   const targetRef = useRef<HTMLElement | null>(null);
   const pendingTargetRef = useRef<HTMLElement | null>(null);
   const targetRectRef = useRef<TooltipTargetRect | null>(null);
+  /** Cached clipping ancestors for the currently observed visible anchor. */
+  const clippingAncestorsRef = useRef<HTMLElement[] | null>(null);
   const anchorObserverRef = useRef<TooltipAnchorObserver | null>(null);
   const hoverDelayTimerRef = useRef<number | null>(null);
   const pendingDelayCleanupRef = useRef<(() => void) | null>(null);
@@ -688,17 +717,24 @@ export function useViewportTooltip(options: {
   // This instance's identity in `activePlainTooltip`: the ref object is stable
   // for the hook's life, and its `current` is always the latest `hide`.
   const hideRef = useRef<() => void>(() => {});
+  const closeVisibleRef = useRef<() => void>(() => {});
 
-  const hide = useCallback((): void => {
+  /**
+   * Close the currently visible tooltip without cancelling a pending
+   * `showAfterDelay` that was armed for a *different* trigger (for example,
+   * when an old card's leave grace expires after a scroll while a new row's
+   * swap delay is already waiting).
+   */
+  const closeVisible = useCallback((): void => {
     recordRendererUpdate(RendererUpdateEvent.tooltipHide, tooltipId);
-    const target = targetRef.current ?? pendingTargetRef.current;
+    const target = targetRef.current;
     if (activePlainTooltip === hideRef) {
       activePlainTooltip = null;
     }
-    clearHoverDelay();
     anchorGenerationRef.current += 1;
     targetRef.current = null;
     targetRectRef.current = null;
+    clippingAncestorsRef.current = null;
     tooltipSizeRef.current = null;
     positionRef.current = null;
     anchorSettlingRef.current = false;
@@ -715,7 +751,15 @@ export function useViewportTooltip(options: {
     }
     setState(undefined);
     if (target) onDismiss?.(target);
-  }, [clearHoverDelay, onDismiss, tooltipId]);
+  }, [onDismiss, tooltipId]);
+  closeVisibleRef.current = closeVisible;
+
+  const hide = useCallback((): void => {
+    const pendingTarget = targetRef.current === null ? pendingTargetRef.current : null;
+    clearHoverDelay();
+    closeVisible();
+    if (pendingTarget) onDismiss?.(pendingTarget);
+  }, [clearHoverDelay, closeVisible, onDismiss]);
   hideRef.current = hide;
 
   /**
@@ -909,18 +953,28 @@ export function useViewportTooltip(options: {
       const rect = target.contains(document.activeElement)
         ? target.getBoundingClientRect()
         : readPointerRestingRect(target);
-      if (rect && anchorOnScreen(target, rect)) {
-        followAnchor(target, rect);
-        return;
+      if (rect) {
+        let clippingAncestors = clippingAncestorsRef.current;
+        if (!clippingAncestors) {
+          clippingAncestors = collectClippingAncestors(target);
+          if (anchorObserverRef.current) {
+            clippingAncestorsRef.current = clippingAncestors;
+          }
+        }
+        if (anchorOnScreen(target, rect, clippingAncestors)) {
+          followAnchor(target, rect);
+          return;
+        }
       }
     }
-    hide();
-  }, [cardHoldsOperator, followAnchor, hide]);
+    closeVisible();
+  }, [cardHoldsOperator, closeVisible, followAnchor]);
 
   const rememberTarget = useCallback((target: HTMLElement): DOMRect | undefined => {
     if (!target.isConnected) {
       targetRef.current = null;
       targetRectRef.current = null;
+      clippingAncestorsRef.current = null;
       anchorSettlingRef.current = false;
       return undefined;
     }
@@ -930,6 +984,7 @@ export function useViewportTooltip(options: {
     const sameTarget = targetRef.current === target;
     targetRef.current = target;
     targetRectRef.current = nextTargetRect;
+    clippingAncestorsRef.current = null;
     if (sameTarget) {
       anchorObserverRef.current?.updateBaseline(nextTargetRect);
     }
@@ -1363,6 +1418,9 @@ export function useViewportTooltip(options: {
           targetRectRef.current = anchor.rect;
         }
       },
+      () => {
+        clippingAncestorsRef.current = null;
+      },
     );
     anchorObserverRef.current = stopObserving;
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -1401,6 +1459,7 @@ export function useViewportTooltip(options: {
       if (anchorObserverRef.current === stopObserving) {
         anchorObserverRef.current = null;
       }
+      clippingAncestorsRef.current = null;
       stopObserving();
       window.removeEventListener("blur", hide);
       window.removeEventListener("resize", hide);
@@ -1440,7 +1499,7 @@ export function useViewportTooltip(options: {
               cardLeaveGraceRef.current = window.setTimeout(() => {
                 cardLeaveGraceRef.current = null;
                 if (anchorLostWhileHeldRef.current && !cardHoldsOperator()) {
-                  hideRef.current();
+                  closeVisibleRef.current();
                 }
               }, HOVER_TRANSITION_GRACE_MS);
               interactiveRef.current?.onPointerLeave();
@@ -1453,7 +1512,7 @@ export function useViewportTooltip(options: {
                 && cardLeaveGraceRef.current === null
                 && !event.currentTarget.contains(event.relatedTarget as Node | null)
               ) {
-                hide();
+                closeVisible();
               }
             } : undefined}
             // The portal sits in its trigger's React tree, so presses in an

@@ -114,3 +114,160 @@ it("spends no geometry read on the initial native size and checks every later re
     { numRuns: 300 },
   );
 });
+
+it("restores mutation-frame fallback when updateBaseline collapses to zero height", async () => {
+  // Shrunk DST counterexample: [updateBaseline(height: 0), flushRaf, mutateChild]
+  // Dropping IntersectionObserver on a zero-size baseline left `nativeGeometry`
+  // true so own-subtree mutations stopped scheduling geometry checks.
+  const target = document.createElement("button");
+  const child = document.createElement("span");
+  child.textContent = "before";
+  target.append(child);
+  document.body.append(target);
+
+  let ioCount = 0;
+  vi.stubGlobal("ResizeObserver", class {
+    observe(): void {}
+    disconnect(): void {}
+  });
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor() { ioCount += 1; }
+    observe(): void {}
+    disconnect(): void {}
+  });
+  let rafSeq = 0;
+  const rafs = new Map<number, FrameRequestCallback>();
+  vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+    rafSeq += 1;
+    rafs.set(rafSeq, cb);
+    return rafSeq;
+  });
+  vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+    rafs.delete(id);
+  });
+
+  const stop = observeTooltipAnchor(
+    target,
+    { left: 20, top: 100, right: 120, bottom: 124 },
+    () => null,
+    () => {},
+  );
+  try {
+    expect(ioCount).toBe(1);
+    stop.updateBaseline({ left: 20, top: 0, right: 120, bottom: 0 });
+    const batch = [...rafs.values()];
+    rafs.clear();
+    for (const cb of batch) cb(0);
+
+    const rafBeforeMutation = rafSeq;
+    child.textContent = "after";
+    await Promise.resolve();
+    expect(rafSeq).toBeGreaterThan(rafBeforeMutation);
+  } finally {
+    stop();
+    target.remove();
+  }
+});
+
+it("coalesces updateBaseline re-observes without recreating ResizeObserver or dropping active IO", async () => {
+  type Op =
+    | { kind: "updateBaseline"; top: number; height: number }
+    | { kind: "flushRaf" }
+    | { kind: "deliverIntersection"; top: number }
+    | { kind: "mutateChild" };
+
+  const opArb: fc.Arbitrary<Op> = fc.oneof(
+    fc.record({
+      kind: fc.constant("updateBaseline" as const),
+      top: fc.integer({ min: 0, max: 500 }),
+      height: fc.constantFrom(0, 24, 48),
+    }),
+    fc.constant({ kind: "flushRaf" as const }),
+    fc.record({
+      kind: fc.constant("deliverIntersection" as const),
+      top: fc.integer({ min: 0, max: 500 }),
+    }),
+    fc.constant({ kind: "mutateChild" as const }),
+  );
+
+  await fc.assert(
+    fc.asyncProperty(fc.array(opArb, { minLength: 1, maxLength: 24, size: "max" }), async (ops) => {
+      const target = document.createElement("button");
+      const child = document.createElement("span");
+      target.append(child);
+      document.body.append(target);
+
+      let resizeConstructions = 0;
+      let intersectionConstructions = 0;
+      const activeIntersections = new Set<IntersectionObserverCallback>();
+      vi.stubGlobal("ResizeObserver", class {
+        constructor() { resizeConstructions += 1; }
+        observe(): void {}
+        disconnect(): void {}
+      });
+      vi.stubGlobal("IntersectionObserver", class {
+        constructor(private readonly cb: IntersectionObserverCallback) {
+          intersectionConstructions += 1;
+        }
+        observe(): void { activeIntersections.add(this.cb); }
+        disconnect(): void { activeIntersections.delete(this.cb); }
+      });
+
+      let rafSeq = 0;
+      const rafs = new Map<number, FrameRequestCallback>();
+      vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+        rafSeq += 1;
+        rafs.set(rafSeq, cb);
+        return rafSeq;
+      });
+      vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+        rafs.delete(id);
+      });
+
+      let checks = 0;
+      let currentBaseline = { left: 20, top: 100, right: 120, bottom: 124 };
+      let flushes = 0;
+      const stop = observeTooltipAnchor(target, currentBaseline, () => null, () => { checks += 1; });
+      try {
+        for (const [step, op] of ops.entries()) {
+          if (op.kind === "updateBaseline") {
+            currentBaseline = { left: 20, top: op.top, right: 120, bottom: op.top + op.height };
+            stop.updateBaseline(currentBaseline);
+            expect(resizeConstructions).toBe(1);
+            expect(intersectionConstructions).toBeLessThanOrEqual(1 + flushes);
+          } else if (op.kind === "flushRaf") {
+            flushes += 1;
+            const batch = [...rafs.values()];
+            rafs.clear();
+            for (const cb of batch) cb(0);
+            expect(intersectionConstructions).toBeLessThanOrEqual(1 + flushes);
+            expect(activeIntersections.size).toBe(currentBaseline.bottom > currentBaseline.top ? 1 : 0);
+          } else if (op.kind === "deliverIntersection") {
+            const before = checks;
+            const rect = {
+              x: 20, y: op.top, left: 20, top: op.top, right: 120, bottom: op.top + 24, width: 100, height: 24,
+              toJSON: () => ({}),
+            } as DOMRectReadOnly;
+            for (const cb of [...activeIntersections]) {
+              cb([{ target, boundingClientRect: rect, intersectionRatio: 1 } as unknown as IntersectionObserverEntry], {} as IntersectionObserver);
+            }
+            if (activeIntersections.size > 0) expect(checks).toBeGreaterThan(before);
+          } else {
+            const before = rafSeq;
+            child.textContent = `m-${step}`;
+            await Promise.resolve();
+            if (activeIntersections.size === 0 && rafs.size === 0) {
+              expect(rafSeq).toBeGreaterThan(before);
+            }
+          }
+        }
+      } finally {
+        stop();
+        target.remove();
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+      }
+    }),
+    { numRuns: 50 },
+  );
+});
