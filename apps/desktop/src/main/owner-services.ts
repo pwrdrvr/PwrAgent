@@ -2164,6 +2164,7 @@ wireOwnerRendererEvents();
       existingDatabase: hadExistingAppStateDatabase(),
       onboardingCompleted: getDesktopConfigStore().read("onboarding").completed === true,
       diagnosticCaptureRetentionHours: readDiagnosticRetentionHours(),
+      toolWarningPercent: config.read("general").settings.toolOutputAlerts?.repeatedLargeOutputMinimumPercent,
       discover: async () => {
         // Discovery is normally started after the main window appears. This
         // earlier consumer must start it and await only Codex readiness.

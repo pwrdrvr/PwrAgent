@@ -2291,6 +2291,8 @@ export type ThreadToolInvocationRecord = {
   outputTruncated: boolean;
   outputState?: ThreadToolInvocationOutputState;
   source?: ThreadToolInvocationSource;
+  /** Distinct later completions, including calls omitted from incident history. */
+  laterTripCount?: number;
   noisy: boolean;
   noisyReason?: string;
   suggestedPrompt?: string;

@@ -303,7 +303,7 @@ describe("usage collection, storage, and reporting scaling and disk-thrashing pr
     ).toBeUndefined();
   });
 
-  it("Bug C1: isolates tool invocation delta flushes per invocation and batches concurrent delta writes", async () => {
+  it("Bug C1: unrelated lifecycles, completions and concurrent streams do not flush routine history", async () => {
     const { store } = openMeasuredStore("tool-delta-");
     const registry = createDesktopBackendRegistry({
       codexClient: {
@@ -333,11 +333,6 @@ describe("usage collection, storage, and reporting scaling and disk-thrashing pr
         },
       } as unknown as AgentEvent["notification"],
     });
-    const pendingDeltas = (ledger as unknown as {
-      pendingToolInvocationDeltas: Map<string, unknown>;
-    }).pendingToolInvocationDeltas;
-    expect(pendingDeltas.size).toBe(1);
-
     resetSqliteWriteMetrics();
     const unrelatedLifecycle = await measureSqliteWrites(async () => {
       await registry.publishLocalEvent({
@@ -352,11 +347,8 @@ describe("usage collection, storage, and reporting scaling and disk-thrashing pr
         } as unknown as AgentEvent["notification"],
       });
     });
-    expect(pendingDeltas.size).toBe(1);
-    expect(unrelatedLifecycle.writes.commits).toBe(1);
+    expect(unrelatedLifecycle.writes.commits).toBe(0);
 
-    // 2. Completing cmd-a should absorb its pending delta into a SINGLE commit,
-    // not flush delta (commit 1) + persist boundary (commit 2).
     resetSqliteWriteMetrics();
     const completion = await measureSqliteWrites(async () => {
       await registry.publishLocalEvent({
@@ -378,11 +370,10 @@ describe("usage collection, storage, and reporting scaling and disk-thrashing pr
         } as unknown as AgentEvent["notification"],
       });
     });
-    expect(completion.writes.commits).toBe(1);
+    expect(completion.writes.commits).toBe(0);
     const accountingA = await store.readThreadToolAccounting({ backend: "codex", threadId: "thread-a" });
-    expect(accountingA.invocations[0]?.outputChars).toBe("chunk-1\n".length);
+    expect(accountingA.invocations).toEqual([]);
 
-    // 3. K=8 concurrent streaming commands flushed together must take 1 SQLite commit, not 8.
     for (let i = 0; i < 8; i++) {
       await registry.publishLocalEvent({
         backend: "codex",
@@ -399,7 +390,7 @@ describe("usage collection, storage, and reporting scaling and disk-thrashing pr
     }
     resetSqliteWriteMetrics();
     const batchFlush = await measureSqliteWrites(() => ledger.flushStreamedToolInvocationDeltas());
-    expect(batchFlush.writes.commits).toBe(1);
+    expect(batchFlush.writes.commits).toBe(0);
   });
 
   it("Bug D1: preserves rate_limit_snapshot when turn/completed flushes a buffered live usage line", async () => {
