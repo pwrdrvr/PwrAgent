@@ -35,18 +35,25 @@ export type DreamingScope = {
   targetProjectKey?: string;
 };
 
+export function isDreamingBuilderKey(key: unknown): key is string {
+  return typeof key === "string" && /^dream-build-[0-9a-f]{64}$/.test(key);
+}
+
 export type DreamingProposal = DreamingCandidate & DreamingScope & {
   key: string;
   sources?: (DreamingActor & { title: string })[];
   /** Local operator preview only. Quotes never enter the repair prompt. */
   knowledge?: { citation: string; text: string }[];
   knowledgeMode?: "lexical" | "hybrid" | "unavailable";
+  actor?: DreamingActor;
   kind: "tool" | "script" | "skill";
   title: string;
   detail: string;
   plan: string;
   verification: string[];
   failures: number;
+  /** Distinct runs with a failure, error diagnostic or unchanged retry. */
+  affectedRuns: number;
   retries: number;
   errors: number;
   threads: number;
@@ -59,7 +66,7 @@ export type DreamingProposal = DreamingCandidate & DreamingScope & {
 export type DreamingEvaluation = DreamingScope & {
   id: string; slug: string; startedAt: number; status: "collecting" | "improved" | "regressed" | "unchanged" | "inconclusive";
   sampled?: boolean;
-  metric: "usd" | "tokens"; before: number; after?: number; beforeRuns: number; afterRuns: number;
+  metric: "usd" | "tokens" | "failurePct"; before: number; after?: number; beforeRuns: number; afterRuns: number;
   beforeSuccessPct?: number; afterSuccessPct?: number;
 };
 export type DreamingRequest =
@@ -68,6 +75,13 @@ export type DreamingRequest =
   | ({ action: "run"; actor: DreamingActor } & DreamingScope)
   | { action: "test" | "track"; actor: DreamingActor; todoId: string };
 export type DreamingResult = {
+  /** A start is not an adoption. The operator confirms deployment with track. */
+  startedFixes?: (DreamingScope & {
+    todoId: string;
+    actor: DreamingActor;
+    title: string;
+    startedThread: DreamingActor & { instanceId?: string };
+  })[];
   last?: DreamingScope & { status: string; exit?: string; at: number; actor: DreamingActor };
   nextAllowedAt?: number;
   preview?: DreamingScope & {

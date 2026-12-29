@@ -126,7 +126,9 @@ export const savingsSignalsSql = `
   ), tools AS MATERIALIZED (
     -- Never project command text or paths out of SQLite. Preserve unknown
     -- actions as boundaries so filtering cannot manufacture adjacency.
-    SELECT rowid AS seq, backend, thread_id, turn_id, observed_at, status, estimated_output_tokens, incident_only, error_lines,
+    SELECT rowid AS seq, backend, thread_id, turn_id, observed_at,
+      CASE WHEN normalized_command GLOB 'rg *' AND exit_code = 1 AND error_lines = 0 AND status = 'failed'
+        THEN 'completed' ELSE status END AS status, estimated_output_tokens, incident_only, error_lines,
       CASE WHEN length(normalized_command) BETWEEN 1 AND 512 THEN normalized_command END AS command,
       CASE
         WHEN normalized_command GLOB 'git diff *' OR normalized_command = 'git diff' THEN 'git-diff'
@@ -156,7 +158,7 @@ export const savingsSignalsSql = `
     WINDOW turn_order AS (PARTITION BY backend, thread_id, turn_id ORDER BY observed_at, seq)
   ), roles AS MATERIALIZED (
     SELECT parent_backend, parent_thread, json_extract(metadata, '$.finishedAt') AS at,
-      json_extract(metadata, '$.roleSlug') AS role, json_extract(metadata, '$.failure') AS failure
+      json_extract(metadata, '$.status') AS status, json_extract(metadata, '$.roleSlug') AS role, json_extract(metadata, '$.failure') AS failure
     FROM task_edges ORDER BY rowid DESC LIMIT 512
   ), runs AS MATERIALIZED (
     SELECT automation_id, accounted_cost_micros, completed_at FROM automation_runs INDEXED BY automation_runs_completed
@@ -202,10 +204,12 @@ export const savingsSignalsSql = `
         MAX(CASE WHEN prior_status = 'failed' AND command = prior_command THEN 1 ELSE 0 END), MAX(error_lines > 0)
       FROM procedures WHERE family IS NOT NULL AND status IN ('completed', 'failed')
       GROUP BY backend, thread_id, turn_id, family
-    UNION ALL SELECT 'role', role || '.' || failure, at, 0, 0, 0, parent_backend, parent_thread, 0, 0
-      FROM roles WHERE at BETWEEN ?1 AND ?2 AND failure IN ('rateLimit','context','provider','blocked','timeout')
+    -- Keep successful controls even when all prior failures have aged out.
+    UNION ALL SELECT 'role', role || '.' || reason.value, at, 0, 0, status = 'completed', parent_backend, parent_thread, 0, 0
+      FROM roles CROSS JOIN json_each('["rateLimit","context","provider","blocked","timeout"]') reason
+      WHERE at BETWEEN ?1 AND ?2 AND (status = 'completed' OR (status = 'failed' AND failure = reason.value))
     UNION ALL SELECT 'automation', automation_id, completed_at, 0, accounted_cost_micros, 1, NULL, NULL, 0, 0
-      FROM runs WHERE accounted_cost_micros IS NOT NULL
+      FROM runs
     UNION ALL SELECT 'automation', automation_id, completed_at, 0, NULL, 0, NULL, NULL, 0, 0
       FROM failures WHERE completed_at BETWEEN ?1 AND ?2
     UNION ALL SELECT 'factory', workflow_id, at, tokens, spend, failed_json IS NULL, backend, thread_id, 0, 0
@@ -310,17 +314,14 @@ export class AutomationSavingsStore implements SavingsReader {
 
   // The To-do is the lifecycle record. Resolve it in place, including after
   // restart or a change of owner Agent, without a second ledger write.
-  registerBuilder(actor: DreamingActor, card: Record<string, unknown>, evidence: unknown) {
-    new ThreadTodoStore(this.state).registerBuilder(actor, card, evidence);
-  }
-
   builderOutcomes(keys: string[]) {
     if (!keys.length) return [];
-    return this.state.raw.prepare(`SELECT todo_key AS key, todo_id AS todoId, status,
+    return this.state.raw.prepare(`SELECT todo_key AS key, todo_id AS todoId, status, backend, thread_id AS threadId,
       json_type(result_json, '$.startedThread') = 'object' AS launched FROM thread_todos
       WHERE todo_key GLOB 'dream-build-*' AND todo_key IN (SELECT value FROM json_each(?))
-      ORDER BY updated_at DESC LIMIT 64`).all(JSON.stringify(keys)) as {
+      ORDER BY updated_at ASC`).all(JSON.stringify(keys)) as {
       key: string; todoId: string; status: "open" | "done" | "dismissed"; launched: number | null;
+      backend: DreamingActor["backend"]; threadId: string;
     }[];
   }
 
@@ -371,7 +372,7 @@ export class AutomationSavingsStore implements SavingsReader {
     }
     const { source, slug, projectKey } = receipt;
     const targetProjectKey = projectKey === null ? (todo.targetProject ?? todo.sourceProject)?.key : undefined;
-    return { id: todo.id, builderKey: todo.key, source, slug, projectKey, targetProjectKey };
+    return { id: todo.id, builderKey: todo.key, source, slug, projectKey, targetProjectKey, baseline: receipt.baseline };
   }
 
   track(study: Study) {
@@ -404,7 +405,7 @@ export class AutomationSavingsStore implements SavingsReader {
       for (const study of studies) {
         if (study.final || study.startedAt + studyWindow > now) continue;
         const final = results.find(result => result.id === study.id && result.startedAt === study.startedAt);
-        if (final) {
+        if (final && final.status !== "collecting") {
           study.final = final;
           changed = true;
         }
@@ -413,9 +414,27 @@ export class AutomationSavingsStore implements SavingsReader {
     }).immediate();
   }
 
-  dreamingStatus(): Pick<DreamingResult, "last" | "nextAllowedAt"> {
+  dreamingStatus(): Pick<DreamingResult, "last" | "nextAllowedAt" | "startedFixes"> {
     const latest = this.latest();
-    return { last: latest?.last, nextAllowedAt: latest?.nextAllowedAt };
+    const pending = this.state.raw.prepare(`SELECT t.todo_id AS todoId, t.backend, t.thread_id AS threadId,
+      t.title, json_extract(m.value, '$.projectKey') AS projectKey,
+      json_extract(COALESCE(t.target_project_json, t.source_project_json), '$.key') AS destination,
+      json_extract(t.result_json, '$.startedThread.backend') AS childBackend,
+      json_extract(t.result_json, '$.startedThread.threadId') AS childId
+      FROM thread_todos t JOIN meta m ON m.key = t.todo_key
+      WHERE t.todo_key GLOB 'dream-build-*' AND t.status = 'done'
+      AND json_type(t.result_json, '$.startedThread') = 'object'
+      AND json_extract(t.result_json, '$.startedThread.setupFailure') IS NULL
+      AND json_extract(m.value, '$.claimed') = 1 AND json_extract(m.value, '$.tracked') IS NULL
+      ORDER BY t.updated_at DESC LIMIT 32`).all() as (DreamingActor & {
+        todoId: string; title: string; projectKey: string | null; destination: string;
+        childBackend: DreamingActor["backend"]; childId: string;
+      })[];
+    return { last: latest?.last, nextAllowedAt: latest?.nextAllowedAt,
+      startedFixes: pending.map(({ backend, threadId, projectKey, destination, childBackend, childId, ...task }) => ({
+        ...task, actor: { backend, threadId }, ...(projectKey ? { projectKey } : { targetProjectKey: destination }),
+        startedThread: { backend: childBackend, threadId: childId },
+      })) };
   }
 
   read(from: number, to: number, limit: number): SavingsEvent[] {
@@ -423,7 +442,8 @@ export class AutomationSavingsStore implements SavingsReader {
   }
 }
 
-export type Adoption = Pick<Study, "id" | "source" | "slug" | "projectKey" | "targetProjectKey" | "builderKey">;
+export type Adoption = Pick<Study, "id" | "source" | "slug" | "projectKey" | "targetProjectKey" | "builderKey">
+  & { baseline?: Pick<Study, "metric" | "before" | "beforeRuns" | "beforeSuccessPct"> };
 
 function withStudy(prior: Study[], study: Study) {
   if (prior.length < 8) return [study, ...prior];

@@ -82,6 +82,15 @@ it("shares a burst of Dreaming previews per profile and sees newly committed evi
   expect(launches).toHaveBeenCalledTimes(2);
 });
 
+it("does not share a queued scan across incompatible project resolvers", async () => {
+  const launches = await savingsWorker(tempDir);
+  await Promise.all([
+    readDreaming(ledger, true),
+    readDreaming(ledger, true, undefined, undefined, () => "directory:/project"),
+  ]);
+  expect(launches).toHaveBeenCalledTimes(2);
+});
+
 it("batches readers arriving after dispatch behind a fresh snapshot", async () => {
   const launches = await savingsWorker(tempDir);
   const started = Promise.withResolvers<void>();
@@ -123,4 +132,45 @@ it("returns both tracked baselines when two adoptions finish, even with a duplic
   expect(ledger.studies()).toHaveLength(2);
   expect(results.at(-1)?.evaluations.map(e => e.id)).toEqual(["two", "one"]);
   expect(launches).toHaveBeenCalledTimes(2);
+});
+
+it("never seals a still-collecting sample when an unrelated await crosses the deadline", async () => {
+  await baseline();
+  ledger.track(dreamingSample(db.raw, now, [], false, { ...target, id: "one" }).study!);
+  const result = dreamingSample(db.raw, now + 1, ledger.studies(), false);
+  ledger.finishStudies(result.evaluations, now + 8 * 86_400_000);
+  expect(ledger.studies()[0]!.final).toBeUndefined();
+});
+
+it("keeps both versions of the built-in graph for saved inputs and checkpoints", async () => {
+  const { builtinWorkflows } = await import("../workflows/builtin-workflows");
+  const { WorkflowGraphStore } = await import("@pwragent/sqlite-storage/workflow-graph-store");
+  const store = new WorkflowGraphStore(db, tempDir, builtinWorkflows);
+  const { WorkflowEngine } = await import("@pwragent/owner-core/workflow-graph-engine");
+  const actor = { backend: "codex" as const, threadId: "original", turnId: "1" };
+  const engine = new WorkflowEngine(store, {
+    now: () => now, sleep: (_, signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))),
+    gate: async () => "ok",
+    action: async () => ({ inputs: [], count: 0 }),
+  });
+  const old = engine.create(store.get("dreaming", 1), {}, actor);
+  old.status = "cancelled";
+  store.save(old);
+  const replay = engine.retry(store.load(actor, old.id), actor, "entry");
+  expect(await engine.drive(replay)).toMatchObject({ exit: "no_waste" });
+  expect(store.get("dreaming", 1).inputs).toEqual({});
+  expect(store.get("dreaming").version).toBe(2);
+  expect(store.list().filter(g => g.slug === "dreaming")).toHaveLength(1);
+});
+
+it("includes successful role controls without spend and keeps retry evidence separate from the classifier", () => {
+  for (const [i, status] of ["failed", "failed", "completed"].entries()) {
+    db.raw.prepare("INSERT INTO task_edges(id,parent_backend,parent_thread,backend,thread,metadata) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(String(i), "codex", "lead", "codex", "role", JSON.stringify({
+        status, roleSlug: "review", finishedAt: now - i, failure: status === "failed" ? "timeout" : undefined,
+      }));
+  }
+  const sample = dreamingSample(db.raw, now, [], true);
+  expect(sample.preview!.candidates).toEqual([]);
+  expect(sample.evidence!.filter(r => r.slug === "review.timeout").map(r => r.success).sort()).toEqual([0, 0, 1]);
 });

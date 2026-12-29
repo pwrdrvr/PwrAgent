@@ -1,3 +1,4 @@
+import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
 import type {
   FactoryTracker,
   FactoryTrackerFetchByIdsInput,
@@ -58,7 +59,7 @@ export function hydrateLocalTodosAsDeliveryLoopItems(input: {
   const items: HydratedLocalWorkItem[] = [];
   for (const card of input.todos) {
     // Dreaming repairs are proposals for an explicit operator start only.
-    if (card.action?.type === "merge_pull_request" || card.key?.startsWith("dream-build-")) continue;
+    if (card.action?.type === "merge_pull_request" || isDreamingBuilderKey(card.key)) continue;
     if (!todoMatchesProject(card, input.projectKey, input.repositoryKeys)) continue;
 
     const trackedPersisted = trackedByTodoId.get(card.id);

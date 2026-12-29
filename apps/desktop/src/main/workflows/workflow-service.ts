@@ -1,3 +1,4 @@
+import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
 import { WorkflowEventWaits } from "./workflow-event-waits";
 import { withModelProviderSlot as withConflictWorkerSlot } from "../model-provider-slot";
 import { WorkflowTasks, WorkflowTurnFailed } from "./workflow-tasks";
@@ -47,10 +48,12 @@ import { getMainLogger } from "../log";
 import { isProcessAlive } from "../profile";
 import { forgeReads, ScriptService } from "../scripts/script-service";
 import { workflowGraphStorage } from "../storage/desktop-workflow-graph-storage";
-import type { DreamingRequest, DreamingResult } from "@pwragent/shared/automation-savings";
+import { recurringSpend } from "@pwragent/owner-core/dreaming-study";
+import type { DreamingCandidate, DreamingRequest, DreamingResult } from "@pwragent/shared/automation-savings";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { isAppServerBackendKind, type ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import { verifiedDraft, testDraft } from "./dreaming-controls";
+import { dreamingOffer } from "../thread-todos/dreaming-offer";
 import { builderCards, citeDreamingKnowledge, dreamingProject, dreamingProposals, dreamingScope, type DreamingDirectories } from "./dreaming-builders";
 import { dreamingBatch } from "./dreaming-corrections";
 import { correctionCards } from "./dreaming-targets";
@@ -174,15 +177,18 @@ export class WorkflowService {
     const savings = this.store.savings();
     const selection = await dreamingScope(input, this.directories);
     const { scope } = selection;
+    let profileSpend: DreamingCandidate[] = [];
     let ranked: ReturnType<typeof dreamingProposals> = { proposals: [], sampled: false };
     const result = await readDreaming(savings, true, undefined, rows => {
+      profileSpend = recurringSpend(rows.filter(row => !row.backend && !row.threadId
+        && row.source !== "tool" && row.source !== "role"));
       ranked = dreamingProposals(this.host, savings, rows, selection);
     }, this.projectFor);
     signal.throwIfAborted();
     const cards = builderCards(ranked.proposals, scope);
     // Do not send project evidence to a classifier. Preserve the legacy
     // profile spend lane when it has no actionable local destination.
-    const spend = selection.key || ranked.proposals.some(p => p.projectKey) ? [] : result.preview!.candidates;
+    const spend = selection.key ? [] : profileSpend;
     const report = scope.targetProjectKey ? undefined
       : await dreamingBatch(this.host, savings, Date.now(), signal, spend, scope.projectKey, selection.projects);
     return { result, batch: report?.inputs ?? [], cards, ranked, scope, report };
@@ -242,7 +248,7 @@ export class WorkflowService {
     const { todoId } = request;
     workflowCheck(typeof todoId === "string" && todoId.length > 0, "proposal");
     const todo = readTodo(todoId);
-    if (request.action === "track" && todo?.key?.startsWith("dream-build-")) {
+    if (request.action === "track" && todo && isDreamingBuilderKey(todo.key)) {
       workflowCheck(todo.id === todoId, "proposal identity");
       const adoption = savings.builderAdoption(todo, actor);
       const projectKey = (todo.targetProject ?? todo.sourceProject)?.key;
@@ -475,7 +481,8 @@ export class WorkflowService {
     switch (operation) {
       case "dreaming_preview": {
         await this.authorize(actor);
-        const result = await this.dreaming({ action: "preview", projectKey: args.projectKey as string | undefined }, () => undefined);
+        const result = await this.dreaming({ action: "preview", projectKey: args.projectKey as string | undefined,
+          targetProjectKey: args.targetProjectKey as string | undefined }, () => undefined);
         return { proposals: result.preview!.proposals, sampled: result.preview!.sampled };
       }
       case "automation_savings_summary": return readAutomationSavings(args, this.store.savings());
@@ -770,7 +777,8 @@ export class WorkflowService {
     if (slug === "dreaming") {
       const { scope } = await dreamingScope(input, this.directories);
       workflowCheck(!this.stopped, "owner stopped");
-      input = { scope };
+      if (version !== 1) input = { scope };
+      else workflowCheck(!Object.keys(scope).length, "Version 1 does not support project selection");
     }
     const engine = this.engine(actor);
     const graph = this.store.get(slug, version);
@@ -855,14 +863,15 @@ export class WorkflowService {
             let input = args;
             let cards: ReturnType<typeof builderCards> | undefined;
             if (node.slug === "dreaming-scan" && step.slug === "dreaming") {
-              const scan = await this.scanDreaming(args.scope, signal);
+              const started = Date.now();
+              const scan = await this.scanDreaming(step.version === 1 ? {} : args.scope, signal);
               signal.throwIfAborted();
-              this.store.savings().finishStudies(scan.result.evaluations, Date.now());
-              cards = scan.cards;
+              this.store.savings().finishStudies(scan.result.evaluations, started);
+              if (step.version !== 1) cards = scan.cards;
               input = { signals: scan.batch };
             } else if (node.slug === "dreaming-scan") {
               const savings = this.store.savings();
-              const { preview } = await readDreaming(savings, true);
+              const { preview } = await readDreaming(savings, true, undefined, undefined, this.projectFor);
               signal.throwIfAborted();
               input = { signals: preview!.candidates };
             }
@@ -901,8 +910,7 @@ export class WorkflowService {
               if (savings.builderOutcomes([key]).length) return { duplicate: true };
               await dreamingScope({ projectKey: card.project }, this.directories);
               signal.throwIfAborted();
-              await this.host.callScriptTool(actor, node.name, card, signal);
-              savings.registerBuilder(actor, card, evidence);
+              await dreamingOffer.run({ actor, card, evidence }, () => this.host.callScriptTool(actor, node.name, card, signal));
               return { offered: true };
             }
             if (step.slug === "dreaming" && node.name === "add_todo" && typeof args.key === "string"

@@ -26,7 +26,7 @@ it("starts at most once across duplicate clicks, owner restart, clock jumps and 
       let todo = proposal;
       let claimed = false;
       let launches = 0;
-      const store = {
+      const store: Partial<ThreadTodoStorage> = {
         get: () => todo,
         getThreadModelSettings: () => undefined,
         claimDreamingBuilder: () => {
@@ -36,10 +36,11 @@ it("starts at most once across duplicate clicks, owner restart, clock jumps and 
         },
         setStatus: () => todo = { ...todo, status: "done" },
         setError: () => todo,
-      } as ThreadTodoStorage;
+      };
       function owner() {
-        return new ThreadTodoService({ store, now: clock.now, runners: {
-          async startThread() {
+        return new ThreadTodoService({ store: store as ThreadTodoStorage, now: clock.now, runners: {
+          async startThread({ claimBuilder }) {
+            claimBuilder!({ key: projectKey, path: "/project", label: "Project", kind: "directory" });
             launches++;
             await scheduler.schedule(Promise.resolve(), "start receipt");
             if (lost) throw new Error("acknowledgement lost");
@@ -125,4 +126,40 @@ it("does not convert a partial or unknown thread identity into assignable profil
     expect(rankDreaming(invalid, { targetProjectKey: projectKey }, () => undefined))
       .toEqual({ proposals: [], sampled: true });
   }
+});
+
+it("leaves ordinary human-readable keys eligible for normal dispatch", () => {
+  const card = { ...proposal, key: "dream-build-docs" };
+  expect(hydrateLocalTodosAsDeliveryLoopItems({ projectKey, todos: [card], persistedIssues: [] })).toHaveLength(1);
+});
+
+it("advertises the same full-access requirement as the preview handler", async () => {
+  const { scriptOperationAllowed } = await import("../scripts/script-access");
+  expect(scriptOperationAllowed("dreaming_preview", "default")).toBe(false);
+  expect(scriptOperationAllowed("dreaming_preview", "full-access")).toBe(true);
+});
+
+it("reports incomplete attribution and never merges two repositories into one procedure", () => {
+  const rows = [observation(0, 2), observation(1, 2)];
+  expect(rankDreaming(rows, {}, () => undefined)).toEqual({ proposals: [], sampled: true });
+  expect(rankDreaming(rows, {}, (_, id) => "directory:/" + id).proposals).toEqual([]);
+});
+
+it("keeps targeted profile feedback separate from a project repair with the same slug", () => {
+  const local = [observation(0, 2), observation(1, 2)];
+  const profile = local.map(row => ({ ...row, backend: null, threadId: null }));
+  const { key } = rankDreaming(local, { projectKey }, () => projectKey).proposals[0]!;
+  const { proposals } = rankDreaming([...profile, ...local], { targetProjectKey: projectKey },
+    () => projectKey, () => new Map([[key, { status: "done" }]]));
+  expect(proposals).toHaveLength(1);
+  expect(proposals[0]).toMatchObject({ status: "new", runs: 2, targetProjectKey: projectKey });
+  expect(proposals[0]?.key).not.toBe(key);
+});
+
+it("keeps the ninth proposal visible behind eight dismissed repairs", () => {
+  const rows = Array.from({ length: 18 }, (_, i) => ({ ...observation(i, 2), slug: "test-" + Math.floor(i / 2) }));
+  const { proposals, sampled } = rankDreaming(rows, {}, () => projectKey,
+    keys => new Map(keys.slice(0, 8).map(key => [key, { status: "dismissed" }])));
+  expect(sampled).toBe(true);
+  expect(proposals[0]).toMatchObject({ slug: "test-8", status: "new" });
 });

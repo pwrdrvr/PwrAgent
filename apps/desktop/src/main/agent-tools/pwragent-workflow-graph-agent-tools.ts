@@ -63,6 +63,7 @@ const graph = {
 const operations = {
   dreaming_preview: ["Preview ranked Dreaming repairs without launching a thread or invoking a model. Supply an exact registered directory key to filter the sample.", {
     projectKey: { type: "string", maxLength: 1024 },
+    targetProjectKey: { type: "string", maxLength: 1024 },
   }, []],
   automation_savings_summary: ["Read profile automation savings in UTC. Presets model avoided turns. Estimates are separate from measured usage.", {
     days: { type: "integer", enum: [7, 30, 90] },
@@ -144,7 +145,7 @@ const readOnly = new Set<Operation>([
 ]);
 
 export function workflowRequiresFullAccess(name: string) {
-  return Object.hasOwn(operations, name) && !readOnly.has(name as Operation);
+  return name === "dreaming_preview" || (Object.hasOwn(operations, name) && !readOnly.has(name as Operation));
 }
 export type WorkflowHandler = (name: Operation, args: WorkflowData, caller: AgentToolCallContext) => Promise<unknown>;
 export function workflowTools(handler?: WorkflowHandler): AgentToolDefinition[] {

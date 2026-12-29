@@ -265,8 +265,8 @@ export class WorkflowGraphStore implements WorkflowStore {
   }
 
   versions(slug: string) {
-    const builtin = this.builtins.find(g => g.slug === slug);
-    if (builtin) return [builtin.version];
+    const versions = this.builtins.filter(g => g.slug === slug).map(g => g.version);
+    if (versions.length) return versions;
     return (this.state.raw.prepare("SELECT version FROM workflow_graph_versions WHERE slug = ? ORDER BY version DESC")
       .all(slug) as { version: number }[]).map(row => row.version);
   }
@@ -313,7 +313,10 @@ export class WorkflowGraphStore implements WorkflowStore {
   list() {
     const rows = this.state.raw.prepare("SELECT slug, id, MAX(version) AS version FROM workflow_graph_versions GROUP BY slug ORDER BY slug")
       .all() as Pick<WorkflowGraph, "slug" | "id" | "version">[];
-    return [...this.builtins.map(({ id, slug, version }) => ({ id, slug, version, builtin: true })), ...rows];
+    // Built-in versions are registered newest first, matching get().
+    const seen = new Set<string>();
+    const latest = this.builtins.filter(g => !seen.has(g.slug) && seen.add(g.slug));
+    return [...latest.map(({ id, slug, version }) => ({ id, slug, version, builtin: true })), ...rows];
   }
 
   get(slug: string, version?: number) {

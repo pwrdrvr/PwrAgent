@@ -1,7 +1,7 @@
 {
   "dreaming-live": {"commits": 1, "note": "Mark a launched repair live twice", "observedWalBytes": 8240, "rowsChanged": 2, "statements": 2},
   "dreaming-launch": {"commits": 2, "note": "Claim one builder and record the start", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 2},
-  "dreaming-build": {"commits": 18, "note": "One scoped repair card without inference", "observedWalBytes": 321360, "rowsChanged": 31, "statements": 32},
+  "dreaming-build": {"commits": 17, "note": "One scoped repair card and its receipt in one transaction, without inference", "observedWalBytes": 321360, "rowsChanged": 31, "statements": 32},
   "factory-portfolio-remove": {"commits": 1, "note": "Remove one group without touching queued work", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},
   "factory-portfolio-advance": {"commits": 1, "note": "Queue only the newly unblocked dependent", "observedWalBytes": 32960, "rowsChanged": 3, "statements": 3},
   "factory-portfolio-start": {"commits": 1, "note": "Record one effort, brief and DAG node atomically", "observedWalBytes": 37080, "rowsChanged": 3, "statements": 3},

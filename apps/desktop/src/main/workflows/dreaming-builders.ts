@@ -61,13 +61,10 @@ export function dreamingProposals(host: DesktopBackendRegistry, store: ReturnTyp
   rows: DreamingObservation[], { scope, projects }: Awaited<ReturnType<typeof dreamingScope>>) {
   const result = rankDreaming(rows, scope, (backend, threadId) => {
     const key = dreamingProject(host, backend, threadId);
+    if (scope.projectKey && key !== scope.projectKey) return key;
     return key && projects.has(key) ? key : undefined;
-  });
-  const outcomes = store.builderOutcomes(result.proposals.map(p => p.key));
-  for (const proposal of result.proposals) {
-    const outcome = outcomes.find(row => row.key === proposal.key);
-    if (outcome) Object.assign(proposal, { ...outcome, launched: Boolean(outcome.launched) });
-  }
+  }, keys => new Map(store.builderOutcomes(keys).map(({ key, launched, backend, threadId, ...row }) =>
+    [key, { ...row, launched: Boolean(launched), actor: { backend, threadId } }])));
   return result;
 }
 
@@ -84,7 +81,11 @@ export function builderCards(proposals: DreamingProposal[], scope: DreamingScope
       ...p.verification,
       "Use synthetic fixtures only. Report the diff, tests and remaining risks for operator review. Do not publish, merge, change live settings or grants, or delegate.",
     ].join("\n");
-    const evidence = { source: p.source, slug: p.slug, projectKey: p.projectKey ?? null };
+    const metric = p.affectedRuns >= 2 ? "failurePct" : p.micros ? "usd" : "tokens";
+    const total = metric === "failurePct" ? 100 * p.affectedRuns : metric === "usd" ? p.micros / 1e6 : p.tokens;
+    const evidence = { source: p.source, slug: p.slug, projectKey: p.projectKey ?? null,
+      baseline: { metric, before: total / p.runs, beforeRuns: p.runs,
+        ...(p.source !== "token_miser" ? { beforeSuccessPct: 100 * (p.runs - p.failures) / p.runs } : {}) } };
     return [{ title, detail, key, project, evidence, action: { type: "start_thread", title, prompt,
       workMode: "worktree", executionMode: "default", placement: "top_level" } }];
   }).slice(0, 3);

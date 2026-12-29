@@ -46,6 +46,7 @@ export type ReplaceThreadTodoContentRecord = {
 /** Thread cards and dispatch preferences without host database handles. */
 export interface ThreadTodoStorage {
   /** Atomically reserve the exact owner-generated repair across processes. */
+  registerBuilder?(actor: Pick<ThreadTodo, "backend" | "threadId">, card: Record<string, unknown>, evidence: unknown): void;
   claimDreamingBuilder?(todo: ThreadTodo): boolean;
   transaction<T>(work: () => T): T;
   insert(record: InsertThreadTodoRecord): ThreadTodo;

@@ -1564,3 +1564,30 @@ it("uses one lookup regardless of where the requested Director project sits in t
     },
   ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });
+
+it("rechecks the registered builder project after preflight and claims immediately before isolated dispatch", async () => {
+  const { registry } = fakeRegistry(FULL_ACCESS_SOL);
+  const project = { key: "directory:/project", label: "Project", path: "/project", kind: "directory" as const };
+  const listProjects = vi.fn(async () => [project]);
+  const runners = createThreadTodoRunners({ registry: registry as unknown as ThreadTodoRunnerRegistry, listProjects });
+  const claimBuilder = vi.fn((row?: ThreadTodoProjectCandidate) => {
+    if (!row) throw new Error("Project disappeared");
+  });
+  const run = () => runners.startThread({
+    sourceBackend: "codex", sourceThreadId: "source", cwd: project.path, project, crossProject: false,
+    todo: CARD, action: { type: "start_thread", workMode: "worktree", executionMode: "default", prompt: "Fix" },
+    claimBuilder,
+  });
+  registry.readBackendModelOptions.mockRejectedValueOnce(new Error("Model unavailable"));
+  await expect(run()).rejects.toThrow(/Model unavailable/);
+  expect(claimBuilder).not.toHaveBeenCalled();
+  listProjects.mockResolvedValueOnce([]);
+  await expect(run()).rejects.toThrow(/Project disappeared/);
+  expect(registry.startThread).not.toHaveBeenCalled();
+  await run();
+  expect(claimBuilder).toHaveBeenLastCalledWith(project);
+  expect(claimBuilder.mock.invocationCallOrder[1]).toBeLessThan(registry.startThread.mock.invocationCallOrder[0]!);
+  expect(registry.startThread).toHaveBeenCalledWith(expect.objectContaining({
+    cwd: project.path, workMode: "worktree", requiredWorkMode: "worktree", executionMode: "default",
+  }));
+});

@@ -1,3 +1,5 @@
+import { dreamingOffer } from "./dreaming-offer";
+import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { DIRECTOR_TODO_OWNER_PREFIX, type DirectorTodoDestination } from "@pwragent/shared/contracts/thread-todos";
 import { pinnedRepositoryChanged, threadTodoProjectIdentity, type ThreadTodoProjectCandidate } from "./thread-todo-projects";
@@ -127,6 +129,8 @@ export type ThreadTodoActionRunners = {
    * under the source thread, and a cross-project start is always top-level.
    */
   startThread: (params: {
+    /** After model, access and environment checks, immediately before dispatch. */
+    claimBuilder?: (directory?: ThreadTodoProjectCandidate) => void;
     sourceBackend: AppServerBackendKind;
     sourceThreadId: string;
     cwd?: string;
@@ -565,6 +569,11 @@ export class ThreadTodoService {
     mayReplace?: (open: ThreadTodo) => boolean;
   }): { todo: ThreadTodo; created: boolean } {
     const { backend, threadId, input, sourceProject } = params;
+    const offer = isDreamingBuilderKey(input.key) ? dreamingOffer.getStore() : undefined;
+    if (isDreamingBuilderKey(input.key) && (!offer || offer.actor.backend !== backend
+      || offer.actor.threadId !== threadId || offer.card.key !== input.key || !this.store.registerBuilder)) {
+      throw new ThreadTodoError("invalid_arguments", "This key is reserved for Dreaming proposals.");
+    }
     const action: ThreadTodoAction | undefined =
       input.action?.type === "start_thread" && input.action.continueAfter
         ? {
@@ -600,6 +609,7 @@ export class ThreadTodoService {
         ? this.store.findOpenByKey({ backend, threadId, key: input.key })
         : undefined;
       if (existing) {
+        if (offer) throw new ThreadTodoError("conflict", "Dreaming has already offered this proposal.");
         const prior = existing.action?.type === "start_thread" ? existing.action.directorDestination : undefined;
         const next = action?.type === "start_thread" ? action.directorDestination : undefined;
         if ((prior || next) && (prior?.instanceId !== next?.instanceId || prior?.isLocal !== next?.isLocal
@@ -661,6 +671,7 @@ export class ThreadTodoService {
         targetProject,
         now,
       });
+      if (offer) this.store.registerBuilder!(offer.actor, offer.card, offer.evidence);
       return { todo, created: true };
     });
     this.syncOpenPrCard(result.todo);
@@ -1119,6 +1130,9 @@ export class ThreadTodoService {
   }): ThreadTodo {
     const current = this.require(params.id);
     assertSeen(current, params.seenUpdatedAt);
+    if (isDreamingBuilderKey(current.key) && params.resolution === "sent_here") {
+      throw new ThreadTodoError("conflict", "Start this Dreaming repair in its own worktree.");
+    }
     if (current.status === params.status) {
       return current;
     }
@@ -1131,7 +1145,7 @@ export class ThreadTodoService {
       throw new ThreadTodoError("conflict", "This to-do's action is running now.");
     }
     if (params.status === "open") {
-      if (current.key?.startsWith("dream-build-") && current.startedThread) {
+      if (isDreamingBuilderKey(current.key) && current.startedThread) {
         throw new ThreadTodoError("conflict", "This Dreaming proposal already started a builder.");
       }
       if (current.action?.type === "merge_pull_request" || extractPullRequestCardIdentity(current)?.isPrOffer) {
@@ -1311,6 +1325,9 @@ export class ThreadTodoService {
     allowOpenItems?: boolean;
   }): ThreadTodo {
     const target = this.findForThread(params);
+    if (isDreamingBuilderKey(target.key)) {
+      throw new ThreadTodoError("conflict", "Only the operator can settle a Dreaming proposal.");
+    }
     return this.resolve({
       draftsOnly: params.draftsOnly,
       id: target.id,
@@ -1430,6 +1447,9 @@ export class ThreadTodoService {
       if (this.running.has(current.id)) {
         throw new ThreadTodoError("conflict", "This to-do's action is running now.");
       }
+      if (isDreamingBuilderKey(current.key)) {
+        throw new ThreadTodoError("conflict", "Dreaming proposals cannot change project or content.");
+      }
       return this.replaceOpenContent(current, params);
     });
     this.syncOpenPrCard(todo);
@@ -1451,6 +1471,9 @@ export class ThreadTodoService {
   }): ThreadTodo {
     const before = this.requireOpen(params.id);
     assertSeen(before, params.seenUpdatedAt);
+    if (isDreamingBuilderKey(before.key)) {
+      throw new ThreadTodoError("conflict", "Dreaming repairs require Default Access.");
+    }
     if (before.action?.type !== "start_thread") {
       throw new ThreadTodoError("invalid_arguments", "Only a card that starts a thread has access to choose.");
     }
@@ -1617,7 +1640,7 @@ export class ThreadTodoService {
   ): Promise<{ todo: ThreadTodo; token: string }> {
     const { id } = request;
     const original = this.require(id);
-    if (original.key?.startsWith("dream-build-")) {
+    if (isDreamingBuilderKey(original.key)) {
       throw new ThreadTodoError("conflict", "Start a Dreaming builder on its project owner.");
     }
     const [[shown], projects] = await Promise.all([this.withDispatchDefaults([original]), listProjects()]);
@@ -1781,7 +1804,7 @@ export class ThreadTodoService {
     const project = threadTodoActionProject(todo);
     // A target project is a different repository: run there, not in the
     // raising thread's workspace.
-    const builder = todo.key?.startsWith("dream-build-");
+    const builder = isDreamingBuilderKey(todo.key);
     const cwd = builder ? project?.path : todo.targetProject ? todo.targetProject.path : todo.cwd;
     const crossProject = todo.targetProject !== undefined;
     const placement = startAction
@@ -1802,10 +1825,18 @@ export class ThreadTodoService {
     }
     if (builder && (!cwd || dispatchInstanceId || options.messageTarget
       || options.workMode && options.workMode !== "worktree"
-      || action.type !== "start_thread" || action.workMode !== "worktree" || action.executionMode !== "default"
-      || !this.store.claimDreamingBuilder?.(todo))) {
-      throw new ThreadTodoError("conflict", "This Dreaming proposal changed or already launched. Check the original project and builder.");
+      || action.type !== "start_thread" || action.workMode !== "worktree" || action.executionMode !== "default")) {
+      throw new ThreadTodoError("conflict", "Start this Dreaming repair in its own worktree with Default Access.");
     }
+    const claimBuilder = (directory?: ThreadTodoProjectCandidate) => {
+      if (!directory?.path || directory.key !== project?.key || directory.path !== cwd
+        || directory.kind !== "directory" || directory.localAvailability === "unconfigured") {
+        throw new ThreadTodoError("not_found", "The original Dreaming project is no longer available.");
+      }
+      if (!this.store.claimDreamingBuilder?.(todo)) {
+        throw new ThreadTodoError("conflict", "This Dreaming proposal changed or already launched. Check the original builder.");
+      }
+    };
     // The card's own title: the action's names the new thread, which shows it.
     const dispatchCard: ThreadTodoDispatchCard = { id: todo.id, title: todo.title };
     this.running.add(id);
@@ -1903,6 +1934,7 @@ export class ThreadTodoService {
             ...choices,
           })
         : await runners.startThread({
+            ...(builder ? { claimBuilder } : {}),
             sourceBackend: todo.backend,
             sourceThreadId: todo.threadId,
             cwd,
@@ -1922,6 +1954,7 @@ export class ThreadTodoService {
       }
       return this.finish(id, startResult(started));
     } catch (error) {
+      if (builder && error instanceof ThreadTodoError && error.code === "conflict") throw error;
       if (action.type === "merge_pull_request") {
         const terminal = this.lookupTerminalForTodo(todo);
         if (terminal) {

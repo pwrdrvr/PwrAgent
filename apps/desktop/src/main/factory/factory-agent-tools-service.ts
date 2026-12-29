@@ -1,3 +1,4 @@
+import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot, FactoryWorktreePoolSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import { buildPullRequestStatusKey, isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { FACTORY_TODO_FOCUS_UNAVAILABLE } from "@pwragent/shared/contracts/factory-tools";
@@ -1414,7 +1415,7 @@ export function createFactoryAgentToolsHandler(
     const backlogTodos = args.includeBacklog === false
       ? undefined
       : openTodos
-          .filter((t) => t.action?.type === "start_thread" && !t.key?.startsWith("dream-build-"))
+          .filter((t) => t.action?.type === "start_thread" && !isDreamingBuilderKey(t.key))
           .slice(0, MAX_LISTED_TODOS)
           .map((t) => ({
             id: t.id,

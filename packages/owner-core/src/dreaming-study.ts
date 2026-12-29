@@ -3,6 +3,7 @@ import type { DreamingCandidate, DreamingEvaluation } from "@pwragent/shared/aut
 export const studyWindow = 7 * 86_400_000;
 export const dreamingCooldown = 20 * 3_600_000;
 export type Observation = {
+  errors?: number; retries?: number;
   source: string; slug: string; at: number; tokens: number; micros: number | null; success: number | null;
 };
 export type Study = Pick<DreamingEvaluation, "id" | "slug" | "startedAt" | "metric" | "before" | "beforeRuns" | "beforeSuccessPct">
@@ -79,6 +80,15 @@ export function evaluateStudies(studies: Study[], rows: Observation[], now: numb
     const key = groupKey(source, study.slug);
     const until = study.startedAt + studyWindow;
     const sample = (byKey.get(key) ?? []).filter(r => r.at > study.startedAt && r.at <= Math.min(now, until));
+    if (study.metric === "failurePct") {
+      const affected = sample.filter(r => r.success === 0 || r.errors || r.retries).length;
+      const after = sample.length ? 100 * affected / sample.length : undefined;
+      const afterSuccessPct = sample.length ? 100 * sample.filter(r => r.success === 1).length / sample.length : undefined;
+      const status = after === undefined || sample.length < 2 ? now < until ? "collecting" : "inconclusive"
+        : afterSuccessPct !== undefined && study.beforeSuccessPct !== undefined && afterSuccessPct < study.beforeSuccessPct
+          ? "regressed" : after < study.before ? "improved" : after > study.before ? "regressed" : "unchanged";
+      return { ...study, afterRuns: sample.length, after, afterSuccessPct, status };
+    }
     const group = aggregate(sample).get(key);
     const after = group?.runs ? average(group, study.metric) : undefined;
     const afterSuccessPct = group?.known ? 100 * group.successes / group.known : undefined;

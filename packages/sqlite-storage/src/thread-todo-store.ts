@@ -1,3 +1,4 @@
+import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { DIRECTOR_TODO_OWNER_PREFIX } from "@pwragent/shared/contracts/thread-todos";
@@ -31,6 +32,8 @@ type BuilderReceipt = {
   source: string;
   slug: string;
   projectKey: string | null;
+  baseline?: Pick<import("@pwragent/shared/automation-savings").DreamingEvaluation,
+    "metric" | "before" | "beforeRuns" | "beforeSuccessPct">;
   claimed?: boolean;
   tracked?: boolean;
 };
@@ -88,14 +91,14 @@ export class ThreadTodoStore implements ThreadTodoStorage {
     return this.transaction(() => {
       const key = String(card.key);
       const todo = this.findOpenByKey({ backend: actor.backend, threadId: actor.threadId, key });
-      const { source, slug, projectKey } = input as BuilderReceipt;
+      const { source, slug, projectKey, baseline } = input as BuilderReceipt;
       if (!todo || todo.title !== card.title || todo.detail !== card.detail || todo.items?.length
         || !isDeepStrictEqual(todo.action, card.action) || (todo.targetProject ?? todo.sourceProject)?.key !== card.project
         || projectKey !== null && projectKey !== card.project
-        || typeof source !== "string" || typeof slug !== "string" || !key.startsWith("dream-build-")) {
+        || typeof source !== "string" || typeof slug !== "string" || !isDreamingBuilderKey(key)) {
         throw new Error("Dreaming destination or proposal changed");
       }
-      const receipt: BuilderReceipt = { digest: builderDigest(todo), source, slug, projectKey };
+      const receipt: BuilderReceipt = { digest: builderDigest(todo), source, slug, projectKey, baseline };
       const existing = this.stateDb.getMeta(key);
       if (!existing) this.stateDb.setMeta(key, JSON.stringify(receipt));
       else if (existing !== JSON.stringify(receipt)) throw new Error("Dreaming proposal already registered");
@@ -103,7 +106,7 @@ export class ThreadTodoStore implements ThreadTodoStorage {
   }
 
   builderReceipt(todo: ThreadTodo): BuilderReceipt | undefined {
-    if (!todo.key?.startsWith("dream-build-")) return;
+    if (!isDreamingBuilderKey(todo.key)) return;
     const stored = this.stateDb.getMeta(todo.key);
     if (!stored) return;
     const receipt = JSON.parse(stored) as BuilderReceipt;

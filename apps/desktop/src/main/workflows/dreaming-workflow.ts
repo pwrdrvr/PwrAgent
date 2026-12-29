@@ -8,7 +8,7 @@ import { validateWorkflowGraph, workflowCheck, workflowObject, type WorkflowGrap
 import { compileScript } from "../scripts/script-worker";
 
 export const dreamingWorkflow: WorkflowGraph = {
-  id: "dreaming", slug: "dreaming", version: 1, inputs: { scope: "object" },
+  id: "dreaming", slug: "dreaming", version: 2, inputs: { scope: "object" },
   limits: { maxStepsPerRun: 32, maxIterations: 1, maxCostUsd: 0.008 },
   nodes: [
     { id: "scan", type: "script", slug: "dreaming-scan", args: { scope: "$input.scope" }, timeoutMs: 30_000 },
@@ -43,6 +43,18 @@ export const dreamingWorkflow: WorkflowGraph = {
     { from: "review", port: "partial", to: "review" },
     { from: "review", port: "ok", exit: "review_ready" },
   ],
+};
+
+// Persisted v1 frames have empty inputs and their scan outputs do not
+// contain builder fields. Keep the original transitions on resume and retry.
+const legacyNodes = new Set(["scan", "waste", "classify", "draft", "review"]);
+export const dreamingWorkflowV1: WorkflowGraph = {
+  ...dreamingWorkflow, version: 1, inputs: {},
+  limits: { ...dreamingWorkflow.limits, maxStepsPerRun: 22 },
+  nodes: dreamingWorkflow.nodes.filter(n => legacyNodes.has(n.id)).map(n => n.id === "scan"
+    ? { id: "scan", type: "script", slug: "dreaming-scan", timeoutMs: 30_000 } : n),
+  edges: dreamingWorkflow.edges.filter(e => legacyNodes.has(e.from)).map(e =>
+    e.from === "waste" && e.port === "true" ? { ...e, to: "classify" } : e),
 };
 
 export function dreamingDecision(inputs: unknown) {

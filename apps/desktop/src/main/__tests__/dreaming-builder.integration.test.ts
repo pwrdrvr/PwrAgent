@@ -13,12 +13,13 @@ import { compileScript } from "../scripts/script-worker";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
-import { ThreadTodoService } from "../thread-todos/thread-todo-service";
+import { ThreadTodoService, type ThreadTodoActionRunners } from "../thread-todos/thread-todo-service";
 import { builtinWorkflows } from "../workflows/builtin-workflows";
 import { WorkflowService } from "../workflows/workflow-service";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { savingsWorker } from "./helpers/savings-worker";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+import { buildPwrAgentThreadTodoToolRouter, type PwrAgentThreadTodoHandler } from "../agent-tools/pwragent-thread-todo-agent-tools";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
 import { KnowledgeService } from "../knowledge/knowledge-service";
 import { KnowledgeStore } from "../knowledge/knowledge-store";
@@ -40,7 +41,17 @@ it("turns recurring low-cost failures into one isolated operator start across sc
   const project = { key: "directory:" + tempDir, path: tempDir, label: "Fixture", kind: "directory" as const };
   const projectKey = project.key;
   const startThread = vi.fn(async () => ({ threadId: "repair", backend: "codex" as const }));
-  const todos = new ThreadTodoService({ store: records, runners: { startThread } as never });
+  let available = false;
+  const runners = {
+    startThread: async ({ claimBuilder }) => {
+      claimBuilder?.(available ? project : undefined);
+      return startThread();
+    },
+  } as ThreadTodoActionRunners;
+  const todos = new ThreadTodoService({ store: records, runners });
+  const todoRouter = buildPwrAgentThreadTodoToolRouter({
+    add: async (context, input) => todos.add({ ...context, targetProject: project, input }),
+  } as PwrAgentThreadTodoHandler);
   const overlay = new SqliteOverlayStore(db);
   const knowledge = new KnowledgeService(new KnowledgeStore(tempDir));
   await knowledge.change({ projectKey }, "project", { action: "save", text: "pnpm test uses the staged runtime." }, async () => {});
@@ -55,7 +66,9 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     callScriptTool: vi.fn(async (_: unknown, name: string, args: Record<string, unknown>) => {
       if (name === "workflow_trigger") return service.handle(name, args, { ...actor, transport: "mcp" });
       if (name !== "add_todo" || args.project !== projectKey) throw new Error("Unexpected dispatch");
-      return todos.add({ ...actor, targetProject: project, input: args as { title: string } });
+      const result = await todoRouter.handleMcpToolCall({ ...actor, tool: name, args });
+      if (result.isError) throw new Error("To-do rejected");
+      return result.structuredContent;
     }),
   } as unknown as DesktopBackendRegistry;
   const scripts = new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), builtinScripts, compileScript);
@@ -76,15 +89,20 @@ it("turns recurring low-cost failures into one isolated operator start across sc
       })) });
     }
     const router = resolveAgentToolCatalogs({ workflowHandler: service.handle }).find(c => c.id === "automation_inspection")!.router;
+    for (let i = 0; i < 2; i++) {
+      store.savings().record("spend" + i, { at: now, kind: "workflow", runId: "job" + i, slug: "legacy",
+        units: 1, measuredMicros: 700_000, estimatedMicros: 0 });
+    }
     const profile = service.dreaming({ action: "preview" }, () => undefined);
     await expect(service.dreaming({ action: "preview", projectKey: null } as never, () => undefined)).rejects.toThrow();
-    await profile;
+    expect((await profile).preview?.candidates).toMatchObject([{ slug: "legacy", runs: 2 }]);
     const before = await preview();
     expect.soft(before.preview).toMatchObject({ projectKey });
     expect.soft(before.preview?.proposals?.[0]?.sources?.map(s => s.threadId)).toEqual(["one", "two"]);
     expect.soft(before.preview?.proposals?.[0]?.knowledge).toBeUndefined();
     const inspected = await router.handleMcpToolCall({ ...actor, tool: "dreaming_preview", args: { projectKey } });
     expect(inspected.structuredContent).toMatchObject({ proposals: before.preview!.proposals });
+    expect(before.preview?.candidates).toEqual([]);
     expect(before.preview?.proposals).toMatchObject([{ projectKey, slug: "pnpm-test", failures: 2, retries: 2,
       runs: 2, tokens: 400, status: "new" }]);
     expect(JSON.stringify(before)).not.toContain("PRIVATE");
@@ -104,36 +122,49 @@ it("turns recurring low-cost failures into one isolated operator start across sc
       await service.dreaming({ action: "run", actor, projectKey }, () => undefined);
       expect(await terminal.promise).toMatchObject({ exit: "improvements_ready", micros: 0 });
     });
-    expectSqliteWriteBudget({ scenario: "dreaming-build", note: "One scoped repair card without inference", writes });
+    expectSqliteWriteBudget({ scenario: "dreaming-build", note: "One scoped repair card and its receipt in one transaction, without inference", writes });
     expect.soft(store.savings().dreamingStatus().last).toMatchObject({ projectKey });
     const [card] = todos.list();
     expect(card).toMatchObject({ key: before.preview!.proposals![0]!.key, targetProject: { key: projectKey, path: tempDir },
       action: { type: "start_thread", workMode: "worktree", executionMode: "default" } });
     expect(startThread).not.toHaveBeenCalled();
     expect(JSON.stringify(card)).not.toContain("staged runtime");
-    expect((await preview()).preview?.proposals).toMatchObject([{ status: "open", todoId: card!.id }]);
+    expect((await preview()).preview?.proposals).toMatchObject([{
+      status: "open", todoId: card!.id, actor: { backend: actor.backend, threadId: actor.threadId },
+    }]);
     await expect(todos.runAction(card!.id, { workMode: "local" })).rejects.toThrow();
     await expect(todos.runAction(card!.id, { messageTarget: { backend: "codex", threadId: "replace" } })).rejects.toThrow();
+    expect(() => todos.setAccess({ id: card!.id, executionMode: "full-access" })).toThrow();
+    expect(() => todos.update({ id: card!.id, targetProject: null })).toThrow();
+    expect(() => todos.resolve({ id: card!.id, status: "done", resolution: "sent_here" })).toThrow();
+    expect(await todos.runAction(card!.id)).toMatchObject({ status: "open", error: expect.stringMatching(/no longer available/) });
+    expect(startThread).not.toHaveBeenCalled();
+    available = true;
     const { writes: launch } = await measureSqliteWrites(async () => {
       await Promise.allSettled([todos.runAction(card!.id), todos.runAction(card!.id)]);
     });
     expect(startThread).toHaveBeenCalledTimes(1);
     expectSqliteWriteBudget({ scenario: "dreaming-launch", note: "Claim one builder and record the start", writes: launch });
     expect((await preview()).preview?.proposals).toMatchObject([{ status: "done", launched: true }]);
-    const track = (id = actor.threadId) => service.dreaming({
-      action: "track", actor: { ...actor, threadId: id }, todoId: card!.id,
+    const status = await service.dreaming({ action: "status" }, () => undefined);
+    expect(status.startedFixes).toMatchObject([{ actor: { threadId: actor.threadId }, todoId: card!.id, projectKey,
+      startedThread: { backend: "codex", threadId: "repair" } }]);
+    const fix = status.startedFixes![0]!;
+    const track = (id = fix.actor.threadId) => service.dreaming({
+      action: "track", actor: { ...fix.actor, threadId: id }, todoId: fix.todoId,
     }, key => records.get(key));
     await expect(track("another")).rejects.toThrow();
     await expect(service.dreaming({ action: "track", actor, todoId: card!.id },
       key => ({ ...records.get(key)!, targetProject: undefined }))).rejects.toThrow();
     const { writes: tracked } = await measureSqliteWrites(async () => {
       expect((await track()).evaluations).toMatchObject([
-        { id: card!.id, before: 200, beforeRuns: 2, status: "collecting", projectKey },
+        { id: card!.id, metric: "failurePct", before: 100, beforeRuns: 2, status: "collecting", projectKey },
       ]);
       expect((await track()).evaluations).toHaveLength(1);
     });
     expectSqliteWriteBudget({ scenario: "dreaming-live", note: "Mark a launched repair live twice", writes: tracked });
-    const reopened = new ThreadTodoService({ store: records, runners: { startThread } as never });
+    expect((await preview()).startedFixes).toEqual([]);
+    const reopened = new ThreadTodoService({ store: records, runners });
     await expect(reopened.runAction(card!.id)).rejects.toThrow();
     expect(() => reopened.resolve({ id: card!.id, status: "open" })).toThrow();
     const baseline = store.savings().studies()[0]!;
@@ -149,11 +180,76 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     expect(await terminal.promise).toMatchObject({ exit: "no_waste", micros: 0 });
     expect(todos.list({ status: "all" })).toHaveLength(1);
     expect(startThread).toHaveBeenCalledTimes(1);
+    const end = baseline.startedAt + 7 * 86_400_000;
+    vi.spyOn(Date, "now").mockReturnValue(end);
+    for (const threadId of ["one", "elsewhere"]) {
+      const own = threadId === "one";
+      await overlay.upsertThreadToolInvocations({ invocations: [1, 2].map(index => ({
+        backend: "codex", threadId, turnId: "new" + index, itemId: "t", invocationId: "new" + threadId + index,
+        toolName: "exec_command", normalizedCommand: "pnpm test", category: "shell",
+        status: own ? "completed" : "failed", observedAt: end - index, updatedAt: end - index,
+        outputChars: 400, outputLines: 1, estimatedOutputTokens: 100, warningLines: 0, errorLines: own ? 0 : 1,
+        infoLines: 0, debugLines: 0, outputTruncated: false, noisy: false,
+      })) });
+    }
+    const result = await service.dreaming({ action: "status" }, () => undefined);
+    store.savings().finishStudies(result.evaluations, end);
+    expect(store.savings().studies().find(item => item.id === card!.id)?.final).toMatchObject({
+      afterRuns: 2, after: 0, afterSuccessPct: 100, status: "improved",
+    });
   } finally {
     service.stop();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("rolls back an incomplete offer and fences a lost acknowledgement across independent SQLite owners", async () => {
+  const { dbPath, tempDir } = createTempStateDb("builder-claims-");
+  const first = StateDb.open(dbPath);
+  const second = StateDb.open(dbPath);
+  const actor = { backend: "codex" as const, threadId: "actor" };
+  const project = { key: "directory:" + tempDir, label: "Project", path: tempDir, kind: "directory" as const };
+  const card = {
+    key: "dream-build-" + "b".repeat(64), title: "Bound output", project: project.key,
+    action: { type: "start_thread" as const, prompt: "Bound output", workMode: "worktree" as const, executionMode: "default" as const },
+  };
+  const evidence = { projectKey: project.key, source: "tool", slug: "rg" };
+  const lost = Promise.withResolvers<void>();
+  let dispatches = 0;
+  const owner = (db: StateDb) => new ThreadTodoService({
+    store: new ThreadTodoStore(db),
+    runners: {
+      async mergePullRequest() { throw new Error("Unexpected merge"); },
+      async startThread({ claimBuilder }) {
+        claimBuilder!(project);
+        dispatches++;
+        if (dispatches === 1) await lost.promise;
+        throw new Error("Unknown launch outcome");
+      },
+    },
+  });
+  try {
+    const { dreamingOffer } = await import("../thread-todos/dreaming-offer");
+    const a = owner(first);
+    const b = owner(second);
+    const add = () => a.add({ ...actor, input: card, sourceProject: project });
+    expect(add).toThrow(/reserved/);
+    expect(() => dreamingOffer.run({ actor, card: { ...card, title: "Changed" }, evidence }, add)).toThrow();
+    expect(b.list()).toHaveLength(0);
+    const { todo } = dreamingOffer.run({ actor, card, evidence }, add);
+    const pending = a.runAction(todo.id);
+    await expect(b.runAction(todo.id)).rejects.toThrow(/already launched/);
+    lost.resolve();
+    expect(await pending).toMatchObject({ status: "open", error: "Unknown launch outcome" });
+    await expect(owner(second).runAction(todo.id)).rejects.toThrow(/already launched/);
+    expect(dispatches).toBe(1);
+  } finally {
+    lost.resolve();
+    second.close();
+    first.close();
     removeTempStateDbDir(tempDir);
   }
 });

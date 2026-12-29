@@ -1156,7 +1156,7 @@ export function createThreadTodoRunners(params: {
       });
     },
     startThread: async ({
-      sourceBackend, sourceThreadId, cwd: requestedCwd, project, crossProject, placement, action, todo, modelSettings, workMode: chosenWorkMode, environment, speed, cyberAccessProgram, plan,
+      sourceBackend, sourceThreadId, cwd: requestedCwd, project, crossProject, placement, action, todo, modelSettings, workMode: chosenWorkMode, environment, speed, cyberAccessProgram, plan, claimBuilder,
     }) => {
       if (action.directorDestination && (!action.directorDestination.isLocal
         || !isLocalInstance?.(action.directorDestination.instanceId))) {
@@ -1251,6 +1251,10 @@ export function createThreadTodoRunners(params: {
         requestedWorkMode: chosenWorkMode ?? null,
         proposedWorkMode: action.workMode ?? null,
       });
+      if (claimBuilder) {
+        const registered = project && findExactThreadTodoDirectory(await listLocalProjects(project.key), project.key);
+        claimBuilder(registered);
+      }
       const started = await registry.startThread({
         backend: chosen.backend,
         ...(cwd ? { cwd } : {}),

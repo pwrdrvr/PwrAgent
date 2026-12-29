@@ -35,8 +35,8 @@ type Ledger = ReturnType<typeof automationSavingsStorage>;
 type Study = ReturnType<Ledger["studies"]>[number];
 type Evidence = import("@pwragent/owner-core/dreaming-proposals").DreamingObservation[];
 type Sample = Pick<DreamingResult, "preview" | "evaluations"> & { study?: Study; evidence?: Evidence; studyRows?: Evidence; sampled?: boolean };
-type Adoption = Pick<Study, "source" | "slug" | "id" | "projectKey" | "targetProjectKey" | "builderKey">;
-type Scan = { started: boolean; preview: boolean; adoption?: Adoption; result: Promise<Sample> };
+type Adoption = ReturnType<Ledger["builderAdoption"]>;
+type Scan = { projectFor?: (backend: string, threadId: string) => string | undefined; started: boolean; preview: boolean; adoption?: Adoption; result: Promise<Sample> };
 const scans = new WeakMap<object, Scan>();
 
 // One active worker per profile. Readers can join the next scan until it
@@ -48,7 +48,7 @@ export async function readDreaming(store: Ledger, preview = false, adoption?: Ad
   const { key, dbPath } = store.scanSource();
   const tail = scans.get(key);
   let scan: Scan;
-  if (tail && !tail.started && tail.adoption?.id === adoption?.id) {
+  if (tail && !tail.started && tail.projectFor === projectFor && tail.adoption?.id === adoption?.id) {
     scan = tail;
     scan.preview ||= preview;
   } else {
@@ -91,7 +91,9 @@ export async function readDreaming(store: Ledger, preview = false, adoption?: Ad
         }
         if (track?.builderKey) {
           const recent = (buckets.get(track.projectKey ?? null) ?? []).filter(r => r.at >= now - studyWindow);
-          sample.study = { ...startStudy(recent, track.source, track.slug, track.id, now), ...track };
+          const { baseline, ...identity } = track;
+          sample.study = baseline ? { ...identity, ...baseline, startedAt: now }
+            : { ...startStudy(recent, track.source, track.slug, track.id, now), ...identity };
         }
         if (sample.study) store.track(sample.study);
         sample.evaluations = (sample.study ? store.studies() : studies).map(study => {
@@ -108,7 +110,7 @@ export async function readDreaming(store: Ledger, preview = false, adoption?: Ad
     const result = (tail?.result ?? Promise.resolve()).then(start, start).finally(() => {
       if (scans.get(key) === scan) scans.delete(key);
     });
-    scan = { started: false, preview, adoption, result };
+    scan = { started: false, preview, adoption, projectFor, result };
     scans.set(key, scan);
   }
   const sample = await scan.result;

@@ -13,7 +13,7 @@ export type DreamingObservation = Observation & {
 };
 
 type Group = Pick<DreamingProposal, "source" | "slug" | "projectKey" | "runs" | "tokens" | "micros"
-  | "failures" | "retries" | "errors" | "lastAt"> & { threads: Map<string, DreamingActor> };
+  | "affectedRuns" | "failures" | "retries" | "errors" | "lastAt"> & { threads: Map<string, DreamingActor> };
 
 function instructions(group: Group) {
   const { slug, source, retries, failures, errors } = group;
@@ -61,7 +61,8 @@ function instructions(group: Group) {
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 
 export function rankDreaming(rows: DreamingObservation[], scope: DreamingScope,
-  resolve: (backend: string, threadId: string) => string | undefined) {
+  resolve: (backend: string, threadId: string) => string | undefined,
+  feedback?: (keys: string[]) => Map<string, Pick<DreamingProposal, "status" | "todoId" | "launched" | "actor">>) {
   const groups = new Map<string, Group>();
   const projects = new Map<string, string | undefined>();
   let sampled = false;
@@ -92,13 +93,14 @@ export function rankDreaming(rows: DreamingObservation[], scope: DreamingScope,
     let group = groups.get(key);
     if (!group) {
       group = { source, slug, projectKey, runs: 0, tokens: 0, micros: 0, lastAt: 0, threads: new Map(),
-        errors: 0, failures: 0, retries: 0 };
+        affectedRuns: 0, errors: 0, failures: 0, retries: 0 };
       groups.set(key, group);
     }
     if (ref && backend && isAppServerBackendKind(backend) && threadId) group.threads.set(ref, { backend, threadId });
     group.runs++;
     group.tokens += row.tokens;
     group.micros += row.micros ?? 0;
+    group.affectedRuns += Number(row.success === 0 || !!row.errors || !!row.retries);
     group.failures += Number(row.success === 0);
     group.retries += row.retries ?? 0;
     group.errors += row.errors ?? 0;
@@ -110,13 +112,17 @@ export function rankDreaming(rows: DreamingObservation[], scope: DreamingScope,
     || b.micros - a.micros || b.tokens - a.tokens || b.runs - a.runs
     || a.source.localeCompare(b.source) || a.slug.localeCompare(b.slug)
     || (a.projectKey ?? "").localeCompare(b.projectKey ?? ""));
-  const proposals = ranked.slice(0, 8).map((group): DreamingProposal => {
-    const { threads, ...counts } = group;
-    // The same destination can receive a project repair and a separate
-    // unassigned profile repair. Neither is evidence for the other.
-    const identity = [group.projectKey, group.source, group.slug];
-    if (scope.targetProjectKey) identity.push(scope.targetProjectKey);
+  const keyed = ranked.map(group => {
+    // An explicit destination does not make profile evidence project evidence.
+    const identity = [group.projectKey, group.source, group.slug, scope.targetProjectKey];
     const key = "dream-build-" + digest(JSON.stringify(identity));
+    return { group, key };
+  });
+  const prior = feedback?.(keyed.map(row => row.key));
+  // Settled cards must not permanently hide lower-ranked new work.
+  if (prior?.size) keyed.sort((a, b) => Number(prior.has(a.key)) - Number(prior.has(b.key)));
+  const proposals = keyed.slice(0, 8).map(({ group, key }): DreamingProposal => {
+    const { threads, ...counts } = group;
     const detail = (group.projectKey ? "Project" : "Unattributed profile") + " · " + group.source + " · "
       + group.runs + " sampled runs in 7 days · " + threads.size + " linked threads · " + group.failures
       + " failed · " + group.errors + " with errors · " + group.retries + " retried · "
@@ -125,7 +131,7 @@ export function rankDreaming(rows: DreamingObservation[], scope: DreamingScope,
     // Do not copy a thread's title, prompt or command into evidence.
     const sources = [...threads.keys()].sort().slice(0, 4)
       .map((ref, index) => ({ ...threads.get(ref)!, title: "Source thread " + (index + 1) }));
-    return { ...counts, ...scope, key, detail, sources, threads: threads.size, status: "new", ...instructions(group) };
+    return { ...counts, ...scope, key, detail, sources, threads: threads.size, status: "new", ...prior?.get(key), ...instructions(group) };
   });
   return { proposals, sampled: sampled || ranked.length > proposals.length };
 }
