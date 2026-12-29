@@ -5149,6 +5149,7 @@ function FactoryWorkspace(props: {
               }}
               onDeliveryLoopCommand={props.deliveryLoop ? deliveryLoopState.runCommandResult : undefined}
               desktopApi={api ?? undefined}
+              onOpenDreaming={() => props.setOverlay("dreaming")}
               onPromoteToBrief={canStart && props.submit ? handlePromoteBacklogToBrief : undefined}
               onOpenThread={(ref) => void props.openThread(ref)}
               onTodosRefresh={federationTodos.sharedTodos.refresh}

@@ -10,7 +10,7 @@ import { useDreamingAgents } from "./useDreamingAgents";
 import {
   DREAMING_EVALUATION_DAYS, DREAMING_RESERVE_USD, dreamingActor, dreamingActorKey, dreamingExitLabel,
   dreamingFailed, dreamingProposals, dreamingRunBlock, dreamingSchedule, dreamingStatusLabel,
-  evaluationChangePct, evaluationDaysLeft, proposalEvaluation, type DreamingProposal,
+  evaluationChangePct, evaluationDaysLeft, failurePercent, isFailureShare, proposalEvaluation, type DreamingProposal,
 } from "./savings-dreaming";
 import "./usage-savings.css";
 
@@ -160,6 +160,7 @@ const evaluationLabels: Record<DreamingEvaluation["status"], string> = {
 };
 
 function perRun(evaluation: DreamingEvaluation, value: number) {
+  if (isFailureShare(evaluation.metric)) return failurePercent(value);
   return evaluation.metric === "usd" ? dollars(value) : compact.format(value) + " tokens";
 }
 
@@ -175,6 +176,7 @@ function Evaluations({ evaluations, now }: { evaluations: DreamingEvaluation[]; 
       <thead><tr><th scope="col">Change</th><th scope="col">Result</th><th scope="col">Per run</th>
         <th scope="col">Runs</th><th scope="col">Success</th></tr></thead>
       <tbody>{evaluations.map((evaluation) => {
+        const failure = isFailureShare(evaluation.metric);
         const change = evaluationChangePct(evaluation);
         const { status, beforeSuccessPct, afterSuccessPct } = evaluation;
         return <tr key={evaluation.id}>
@@ -182,7 +184,9 @@ function Evaluations({ evaluations, now }: { evaluations: DreamingEvaluation[]; 
           <td className={"savings-evaluation is-" + status}>{evaluationLabels[status]}
             {status === "collecting" && <small>{count(evaluationDaysLeft(evaluation, now), "day")} left</small>}</td>
           <td>{perRun(evaluation, evaluation.before)}{evaluation.after !== undefined && " → " + perRun(evaluation, evaluation.after)}
-            {change !== undefined && <small>{(change > 0 ? "+" : "") + change.toFixed(0)}%</small>}</td>
+            {failure ? <small>Failed or retried turns{evaluation.after !== undefined
+              && " · " + Number((evaluation.after - evaluation.before).toFixed(1)) + " pp"}</small>
+              : change !== undefined && <small>{(change > 0 ? "+" : "") + change.toFixed(0)}%</small>}</td>
           <td>{evaluation.beforeRuns.toLocaleString("en-US")} / {evaluation.afterRuns.toLocaleString("en-US")}</td>
           <td>{beforeSuccessPct === undefined ? "—" : beforeSuccessPct.toFixed(0) + "%"}
             {afterSuccessPct !== undefined && " → " + afterSuccessPct.toFixed(0) + "%"}</td>

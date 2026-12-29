@@ -267,6 +267,18 @@ it("tests a draft inline and tracks it only after the adoption is confirmed", as
   expect(changes).toHaveTextContent("Collecting7 days left");
 });
 
+it("labels failure share as a percentage of sampled turns, with percentage-point change", async () => {
+  const evaluation = {
+    id: "f", slug: "failed-checks", metric: "failurePct", startedAt: Date.now(), status: "improved",
+    beforeRuns: 8, afterRuns: 10, before: 37.5, after: 10,
+  } as unknown as DreamingEvaluation;
+  view(api(summary, { schedule, result: { evaluations: [evaluation] } }));
+  const region = await screen.findByRole("region", { name: "Tracked changes" });
+  expect(region).toHaveTextContent("37.5% → 10%");
+  expect(region).toHaveTextContent("-27.5 pp");
+  expect(region).not.toHaveTextContent("tokens");
+});
+
 it("labels evaluations without claiming the change caused them", async () => {
   const now = Date.now();
   const base = { slug: "x", startedAt: now - 8 * 24 * hour, metric: "usd" as const, beforeRuns: 10, afterRuns: 12 };

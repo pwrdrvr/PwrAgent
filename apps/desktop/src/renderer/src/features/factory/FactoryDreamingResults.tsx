@@ -4,7 +4,7 @@ import { threadTodoActionProject, type ThreadTodo } from "@pwragent/shared/contr
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import { resolveThreadTodoStartAccess } from "@pwragent/shared/thread-todo-access";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
-import { dreamingProposal, evaluationDaysLeft } from "../federation-activity/savings-dreaming";
+import { dreamingProposal, evaluationDaysLeft, failurePercent, isFailureShare } from "../federation-activity/savings-dreaming";
 import { useThreadTodoFullAccessGate, withSeenExecutionMode } from "../thread-todos/useThreadTodoFullAccessGate";
 import {
   dreamingRows, recheckCard, worktreeBlock, type DreamingApi, type DreamingSnapshot, type RankedProposal, type StartedFix,
@@ -86,7 +86,7 @@ export function DreamingResults(props: Props) {
         projectKey: proposal?.projectKey, targetProjectKey: proposal?.targetProjectKey, startedThread: todo.startedThread,
       }]);
       if (todo.startedThread?.setupFailure) return "Thread started. Setup failed · " + todo.startedThread.setupFailure;
-      return todo.result || "Worktree started. Open the Agent to follow the fix.";
+      return todo.result || "Worktree started. See Started fixes to follow progress.";
     }));
   }
 
@@ -131,7 +131,7 @@ export function DreamingResults(props: Props) {
         const build = card?.action?.type === "start_thread" ? card.action : undefined;
         const destination = proposal?.projectKey ?? proposal?.targetProjectKey;
         const backend = build?.backend ?? card?.backend;
-        const access = card && build && backend && resolveThreadTodoStartAccess({
+        const access = card && build?.executionMode && backend && resolveThreadTodoStartAccess({
           card: build, sourceBackend: card.backend, sourceExecutionMode: card.dispatchDefaults?.threadExecutionMode ?? "default",
           destination: backends.get(backend), destinationBackend: backend,
         });
@@ -217,16 +217,21 @@ export function DreamingResults(props: Props) {
       <h3>Measured change · Local profile</h3>
       {!evaluations.length && <p>Mark an adopted fix live to compare cost or tokens per run.</p>}
       {evaluations.map(row => {
-        const amount = (n: number) => row.metric === "usd" ? dollars(n) : n.toLocaleString() + " tokens";
+        const thread = fixes.get(row.id)?.startedThread;
+        const failure = isFailureShare(row.metric);
+        const amount = (n: number) => failure ? failurePercent(n) : row.metric === "usd" ? dollars(n) : n.toLocaleString() + " tokens";
         const days = evaluationDaysLeft(row, Date.now());
         const label = row.status === "improved" ? (days ? "Better so far" : "Better after")
           : row.status === "regressed" ? (days ? "Worse so far" : "Worse after") : row.status;
         return <div className="factory-dream__row" key={row.id}>
           <strong>{row.slug} · {label}</strong>
-          <p>{amount(row.before)} ({row.beforeRuns} runs) → {row.after === undefined ? "Awaiting data" : amount(row.after)}
-            {" (" + row.afterRuns + " runs)"}</p>
+          {failure && <p>Share of sampled turns with a failure, error or retry · Lower is better</p>}
+          <p>{amount(row.before)} ({row.beforeRuns} {failure ? "turns" : "runs"}) → {row.after === undefined ? "Awaiting data" : amount(row.after)}
+            {" (" + row.afterRuns + (failure ? " turns)" : " runs)")}</p>
           {row.beforeSuccessPct !== undefined && row.afterSuccessPct !== undefined
             && <p>Success · {Math.round(row.beforeSuccessPct)}% → {Math.round(row.afterSuccessPct)}%</p>}
+          {thread && <button type="button" className={secondary} disabled={busy}
+            onClick={() => openThread(thread)}>Open fix thread</button>}
           {days > 0 && <p>{days} {days === 1 ? "day" : "days"} left</p>}
         </div>;
       })}

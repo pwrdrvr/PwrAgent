@@ -153,11 +153,12 @@ export function worktreeBlock(card: ThreadTodo, projects: ReadonlyMap<string, Fa
     || card.action.directorDestination || !card.action.prompt.trim()) {
     return "Open the original to-do to review its destination and action.";
   }
+  if (!card.action.executionMode) return "Access not set. Run Dreaming again to refresh this proposal.";
   if (threadTodoBlockingItems(card).length) return "Complete the prerequisites in the Agent’s to-dos first.";
   const project = threadTodoActionProject(card);
   const local = project && projects.get(project.key);
   if (!local || local.remoteOnly || local.isGitRepository === false || local.path !== project?.path) {
-    return "Choose a tracked Git checkout in the Agent’s to-do, then refresh.";
+    return "Track the destination Git checkout in Factory, then refresh.";
   }
   return undefined;
 }
@@ -192,6 +193,7 @@ export class DreamingReader {
     const ticket = ++this.revision;
     const data = await readFactoryDreaming(api, scan, projectKey, targetProjectKey);
     if (ticket === this.revision) publish(data);
+    return data;
   }
 }
 

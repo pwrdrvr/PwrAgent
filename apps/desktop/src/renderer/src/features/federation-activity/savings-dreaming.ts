@@ -151,3 +151,12 @@ export function proposalEvaluation(
 ): DreamingEvaluation | undefined {
   return evaluations.find((evaluation) => evaluation.id === proposal.id);
 }
+
+/** Share of sampled turns with a failure, error or retry. Already on a 0–100 scale. */
+export function isFailureShare(metric: string) {
+  return metric === "failurePct";
+}
+
+export function failurePercent(value: number) {
+  return Number(value.toFixed(1)) + "%";
+}

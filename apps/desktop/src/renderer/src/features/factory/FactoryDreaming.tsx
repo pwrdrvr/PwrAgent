@@ -84,7 +84,7 @@ export function FactoryDreaming({ api, projects, current, backends, failures, on
           <div className="factory-dream__line">
             <h3>{invalid ? "Choose a project" : target ? "Unassigned work → " + project?.label
               : project?.label ?? "Entire local profile"} · 7 days</h3>
-            <span>{summary.known} of {summary.keys.size} projects{summary.partial && " · Partial"}</span>
+            {selected && <span>{summary.known} of {summary.keys.size} projects{summary.partial && " · Partial"}</span>}
           </div>
           {groupError && <p role="alert">{groupError}</p>}
           {api.readFactoryPortfolios && <div className="factory-dream__line">
@@ -201,8 +201,8 @@ function DreamingSession({ api, projects, projectKey, targetProjectKey, setBusy,
         <button type="button" className={secondary} disabled={busy} onClick={() => void act("Refreshing…", async () => {
           refreshGroups();
           if (!schedule) void agents.refresh();
-          await load(Boolean(preview));
-          return "";
+          const next = await load(Boolean(preview));
+          return next.errors.length ? "Refresh incomplete. Check the owner errors above." : "";
         }, false)}>Refresh</button>
       </div>
       {schedule && <p>{describe(schedule)}

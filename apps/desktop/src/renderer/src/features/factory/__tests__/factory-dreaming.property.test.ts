@@ -11,7 +11,7 @@ const project = { key: "a", label: "A", path: "/a" };
 const projects = new Map([[project.key, project]]);
 const card: ThreadTodo = {
   ...actor, id: "1", key: "dream-build-" + "1".repeat(64), kind: "handoff", status: "open", sourceProject: project,
-  createdAt: 1, updatedAt: 2, title: "Fix", action: { type: "start_thread", workMode: "worktree", prompt: "Fix one script" },
+  createdAt: 1, updatedAt: 2, title: "Fix", action: { type: "start_thread", workMode: "worktree", executionMode: "default", prompt: "Fix one script" },
 };
 const proposal: RankedProposal = {
   title: "Fix", key: "dream-build-" + "1".repeat(64), projectKey: "a", kind: "script", detail: "", plan: "",
@@ -100,6 +100,7 @@ it("a changed prompt, project or access cannot reuse a pending confirmation", as
 it("only a confirmed local worktree card is eligible", () => {
   expect(worktreeBlock(card, projects)).toBeUndefined();
   for (const patch of [
+    { action: { ...card.action, executionMode: undefined } },
     { sourceProject: undefined }, { key: "other" }, { federationTarget: { scope: "remote", instanceId: "x" } },
     { action: { ...card.action, workMode: "local" } }, { status: "dismissed" },
   ]) expect(worktreeBlock({ ...card, ...patch } as ThreadTodo, projects)).toBeTruthy();
@@ -122,4 +123,42 @@ it("joins ranked proposals and project summaries with one pass per input", () =>
     if (process.env.MBT_RUNS) console.log({ n, visits });
     expect(visits).toBeLessThanOrEqual(3 * n);
   }
+});
+
+it("reads the last and selected Agents once each, independent of unrelated schedules", async () => {
+  const seen: object[] = [];
+  const other = { backend: "claude", threadId: "other" };
+  const api = fixture({
+    readDreamingSchedules: async () => ({
+      schedules: [{ ...actor, projectKey: "a", id: "selected", status: "enabled" },
+        ...Array.from({ length: 80 }, (_, i) => ({ ...actor, threadId: "x" + i, projectKey: "x" + i }))],
+      truncated: false,
+    }),
+    dreaming: async () => ({
+      last: { actor: other, at: 1, status: "completed" }, evaluations: [],
+      preview: { projectKey: "a", candidates: [], proposals: [{ ...proposal, actor }], sampled: false, estimatedUsd: 0 },
+    }),
+    listThreadTodos: async (request: object) => {
+      seen.push(request);
+      return { todos: [card] };
+    },
+  });
+  const data = await readFactoryDreaming(api, true, "a");
+  expect(seen).toEqual([{ ...actor, status: "open" }, { ...other, status: "open" }]);
+  expect(data.cards).toEqual([card]);
+  expect(dreamingRows(data.cards, data.preview!.proposals!)[0]!.card).toEqual(card);
+});
+
+it("does not present a global result as evidence for a narrower request", async () => {
+  const api = fixture({ dreaming: async () => ({
+    evaluations: [], preview: { candidates: [], sampled: false, estimatedUsd: 0 },
+  }) });
+  const data = await readFactoryDreaming(api, true, "a");
+  expect(data.preview).toBeUndefined();
+  expect(data.errors.join(" ")).toContain("different scan scope");
+});
+
+it("does not attach a changed Agent's card to a matching to-do id and proposal key", () => {
+  const redirected = { ...proposal, actor: { ...actor, threadId: "other" } };
+  expect(dreamingRows([card], [redirected])).toEqual([{ proposal: redirected }]);
 });

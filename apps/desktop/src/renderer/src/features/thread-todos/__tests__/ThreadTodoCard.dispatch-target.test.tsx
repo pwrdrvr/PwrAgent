@@ -749,10 +749,18 @@ describe("to-do card access", () => {
     await act(async () => { chooseAccessPanelStop(panel, value); });
   };
 
+  it("never lets a builder inherit an Agent’s Full Access implicitly", async () => {
+    setup({ todo: { ...card, key: "dream-build-" + "a".repeat(64),
+      dispatchDefaults: { thread, threadExecutionMode: "full-access" } } });
+    await settle();
+    expect(startButton().disabled).toBe(true);
+    expect(screen.getByRole("alert").textContent).toContain("Access not set");
+  });
+
   it.each([false, true])("only ordinary handoffs allow redirecting a fix or editing its access (builder %s)", async builder => {
     const { onRun } = setup({
       todo: { ...card, dispatchDefaults: { thread, threadExecutionMode: "auto" }, key: builder ? "dream-build-" + "a".repeat(64) : "handoff",
-        action: { type: "start_thread", prompt: "Verify a change", workMode: "worktree" } },
+        action: { type: "start_thread", prompt: "Verify a change", workMode: "worktree", executionMode: "default" } },
       local: [{ ...claude, executionModes: modes("default", "auto") }],
       onDoHere: vi.fn(), offerProjects: true,
     });

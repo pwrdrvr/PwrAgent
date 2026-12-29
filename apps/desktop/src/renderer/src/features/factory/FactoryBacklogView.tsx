@@ -1,3 +1,4 @@
+import { isDreamingBuilderKey } from "../thread-todos/dreaming-builder";
 import { FactoryFirstWork } from "./FactoryFirstWork";
 import { FactoryDispatchBlocker } from "./FactoryDispatchBlocker";
 import type { FactoryOpenPrAuthority } from "@pwragent/shared/factory-workflow";
@@ -299,6 +300,7 @@ export interface FactoryBacklogViewProps {
     command: FactoryDeliveryLoopCommand,
   ) => Promise<FactoryDeliveryLoopCommandOutcome | boolean | void>;
   desktopApi?: DesktopApi;
+  onOpenDreaming?: () => void;
   onPromoteToBrief?: (card: ThreadTodo) => void;
   onOpenThread: (reference: string) => void;
   onTodosRefresh?: () => void;
@@ -1192,7 +1194,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
       const sourceThreadUrl = row.todo ? threadTodoUrl(row.todo) : row.issue?.sourceThreadUrl;
       const actions = resolveBacklogRowActions({
         hasTodo: Boolean(row.todo),
-        canPromote: canPromoteTodo,
+        canPromote: canPromoteTodo && !isDreamingBuilderKey(row.todo?.key),
         canDismiss: canDismissTodo,
         hasSourceThread: Boolean(sourceThreadUrl),
         safeExternalUrl: row.safeExternalUrl,
@@ -1204,7 +1206,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   }, [canDismissTodo, canPromoteTodo, visibleRows]);
 
   async function dispatchTodo(card: ThreadTodo) {
-    if (!desktopApi?.runThreadTodoAction || busyId) return;
+    if (!desktopApi?.runThreadTodoAction || busyId || isDreamingBuilderKey(card.key)) return;
     setActionError("");
     const ownerKey = todoOwnerKey(card);
     const preferred = selectedHostByTodoId[card.id];
@@ -1709,6 +1711,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
               </div>
             ) : (
               visibleRowMeta.map(({ row, sourceThreadUrl, actions: rowActions }) => {
+                const builder = isDreamingBuilderKey(row.todo?.key);
                 const dispatched = Boolean(
                   dispatchedIds[row.id]
                   || (row.issue && (row.issue.liveTask?.status === "running" || row.issue.state === "in_progress")),
@@ -1847,7 +1850,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                           disabled={deliveryLoopBusy || !onDeliveryLoopCommand}
                           onChange={(nextOverride) => handleSetItemPlacement(rowSnapshot.projectKey, row.issue!.id, nextOverride)}
                         />
-                      ) : row.todo?.action?.type === "start_thread" && startHostOptions.length > 1 && !dispatched ? (
+                      ) : !builder && row.todo?.action?.type === "start_thread" && startHostOptions.length > 1 && !dispatched ? (
                         <Select
                           className="factory-brow__host"
                           aria-label={`Start host for ${row.title}`}
@@ -1865,7 +1868,15 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                           }}
                         />
                       ) : null}
-                      {ownerHold?.kind === "external_thread" ? (
+                      {builder ? (
+                        row.todo?.federationTarget || !props.onOpenDreaming ? (
+                          <span className="factory-context">Review in Dreaming on the owner</span>
+                        ) : (
+                          <button type="button" className="button button--secondary factory-btn--sm" onClick={props.onOpenDreaming}>
+                            Review in Dreaming
+                          </button>
+                        )
+                      ) : ownerHold?.kind === "external_thread" ? (
                         <>
                           <button type="button" className="button button--secondary factory-btn--sm" onClick={() => onOpenThread(ownerHold.threadRef)}>
                             Open thread

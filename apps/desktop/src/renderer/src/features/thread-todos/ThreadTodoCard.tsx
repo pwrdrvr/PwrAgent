@@ -774,8 +774,9 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
   // The destination offers neither the card's access nor a fallback, or the
   // chosen machine cannot start this card (missing project or no provider):
   // hold Start until the operator fixes it or picks another machine.
+  const missingBuilderAccess = dreamingBuilder && action?.type === "start_thread" && !action.executionMode;
   const dispatchBlocksStart = startsThread && (
-    target.startBlockedReason !== undefined
+    missingBuilderAccess || target.startBlockedReason !== undefined
     || target.access?.resolved.status === "refused"
     || target.access?.pending === true
   );
@@ -915,6 +916,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
         startNewThread,
       },
       (allowOpenItems) => {
+        if (missingBuilderAccess) return;
         if (sendingMessage && (!messageTarget || !canSendMessage)) return;
         // Freeze the attempted settings too: a failed start's Retry uses them
         // even if another card changes the thread's memory in the meantime.
@@ -1365,6 +1367,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
         )}
       />
 
+      {missingBuilderAccess && <p role="alert">Access not set. Run Dreaming again to refresh this proposal.</p>}
       {ciTitle || todo.detail || progress || prerequisites.length > 0 || hasFacts || prompt || todo.error
         || action?.type === "start_thread" ? (
         <div

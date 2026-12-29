@@ -37,7 +37,7 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
       dreaming: async (request: { action: string; projectKey?: string }) => {
         if (request.action === "run" || request.action === "track") mutations.push(request);
         if (request.action === "track") evaluations.push({
-          id: todo.id, slug: "ci-checks", metric: "usd", before: 1, beforeRuns: 8, afterRuns: 0,
+          id: todo.id, slug: "ci-checks", metric: "failurePct", before: 37.5, beforeRuns: 8, afterRuns: 0,
           status: "collecting", startedAt: Date.now(),
         });
         const proposal = {
@@ -111,6 +111,7 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
   await dialog.getByRole("button", { name: "Mark live…" }).click();
   await dialog.getByRole("button", { name: "Track 7 days" }).click();
   await expect(dialog).toContainText("ci-checks · collecting");
+  await expect(dialog).toContainText("37.5% (8 turns)");
   await page.setViewportSize({ width: 650, height: 900 });
   await page.evaluate(() => window.factoryInvariants!.waitSettled());
   expect(await page.evaluate(() => !!document.activeElement?.closest(".factory-split"))).toBe(false);
@@ -145,7 +146,7 @@ test("an unassigned scan requires an explicit target and a fresh matching to-do"
     const project = { key: "directory:/Users/harold/pwrdrvr/PwrAgnt", path: "/Users/harold/pwrdrvr/PwrAgnt", label: "PwrAgnt" };
     const card = {
       ...actor, id: "draft", key: "dream-build-" + "b".repeat(64), title: "Add cache", status: "open", targetProject: project,
-      action: { type: "start_thread", workMode: "worktree", prompt: "Cache immutable dependencies" },
+      action: { type: "start_thread", workMode: "worktree", executionMode: "default", prompt: "Cache immutable dependencies" },
     };
     let reject = false;
     const host = window as unknown as { pwragent: object; mutations: unknown[] };
