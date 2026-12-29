@@ -171,6 +171,26 @@ it("resumes only the missing page after a drop and spends one cursor on a clean 
   expect({ interrupted, unchanged }).toEqual({ interrupted: [2, 219, [9]], unchanged: [1, 5, []] });
 });
 
+it("keeps the prefix through an interrupted recheck while the last page times out", async () => {
+  const gateway = await scrolled(4);
+  gateway.restart();
+  await vi.advanceTimersByTimeAsync(4 * rtt + 1);
+  gateway.connect();
+  await vi.advanceTimersByTimeAsync(rtt + 1);
+  expect(gateway.reads.at(-1).from).toBe(9);
+  gateway.loss = () => new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+  void gateway.session.load();
+  await vi.advanceTimersByTimeAsync(rtt);
+  expect(gateway.reads.at(-1).from).toBe(0);
+  gateway.loss = undefined;
+  gateway.reads = [];
+  gateway.connect();
+  await gateway.quiet();
+  gateway.whole();
+  expect(gateway.shown.items.size).toBe(4 * size);
+  expect(gateway.reads.map(read => read.from)).toEqual([9]);
+});
+
 it("backs off on one lost page without dropping a healthy feed or replaying its prefix", async () => {
   const gateway = await scrolled(4);
   gateway.reads = [];

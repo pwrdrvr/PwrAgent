@@ -2694,6 +2694,27 @@ it("returns an open thread to service before a lost lower page of the resumed li
   expect(history).toHaveBeenCalledTimes(2);
 });
 
+it("lets a fifth computer page while four others wait for their retry timers", async () => {
+  const { follow, row, snapshot, more } = dashboardFixture();
+  const extra = Array.from({ length: 4 }, (_, i) => ({
+    id: computerId(i + 2), label: "Studio " + i, key: "B".repeat(43),
+  }));
+  const asked = [];
+  const { tick } = await phone({ extra, followDashboard: follow, page(_, cursor, id) {
+    if (!cursor) return snapshot(0, [row(id, "Head", 2)], true);
+    asked.push(id);
+    if (asked.length <= 4) throw new ReadError(WireErrorCode.ERR_RATE_LIMITED, undefined, true, 5000);
+    return snapshot(0, [row("tail", "Tail", 1)]);
+  } });
+  more();
+  await tick(100);
+  expect(new Set(asked).size).toBe(4);
+  more();
+  await tick(100);
+  expect(asked).toHaveLength(5);
+  expect(new Set(asked).size).toBe(5);
+});
+
 it("settles a failed gateway recheck and allows another during catch-up", async () => {
   const { follow, row, snapshot } = dashboardFixture();
   const page = vi.fn(() => snapshot(0, [row("a", "Work", 1)]));
@@ -8173,6 +8194,48 @@ it.each([WireErrorCode.ERR_ITEM_TOO_LARGE, WireErrorCode.ERR_DEADLINE_EXCEEDED])
     expect(app.detail.textContent).toContain("Earlier answer");
     expect(app.detailStatus.textContent).toContain(message);
   });
+
+it.each(["head", "older"])("respects the owner's delay on repeated manual %s reads", async part => {
+  const reads = [];
+  const app = await remotePhone({ advertised: [true], windowReader: async (_cache, _thread, before) => {
+    reads.push(before ?? "head");
+    if (reads.length === 2) throw new ReadError(WireErrorCode.ERR_RATE_LIMITED, undefined, true, 5000);
+    return before ? compactPage("first", "Earlier answer") : compactPage("last", "Last answer", "older");
+  } });
+  app.thread("Task A").click();
+  await app.tick();
+  const request = () => (part === "head" ? document.getElementById("refresh")
+    : [...app.detail.querySelectorAll("button")].find(node => node.textContent === "Earlier messages")).click();
+  request();
+  await app.tick();
+  for (let i = 0; i < 5; i++) request();
+  await app.tick(4999);
+  expect(reads).toEqual(["head", part]);
+  await app.tick(1);
+  expect(reads).toEqual(["head", part, part]);
+});
+
+it("preserves a permanent head failure through a lost earlier page and its retry", async () => {
+  let heads = 0, older = 0;
+  const app = await remotePhone({ advertised: [true], windowReader: async (_cache, _thread, before) => {
+    if (!before) {
+      if (++heads > 1) throw new ReadError(WireErrorCode.ERR_ITEM_TOO_LARGE);
+      return compactPage("last", "Last answer", "older");
+    }
+    if (++older === 1) throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+    return compactPage("first", "Earlier answer");
+  } });
+  app.thread("Task A").click();
+  await app.tick();
+  document.getElementById("refresh").click();
+  await app.tick();
+  expect(app.detailStatus.textContent).toContain("Message too large");
+  [...app.detail.querySelectorAll("button")].find(node => node.textContent === "Earlier messages").click();
+  await app.tick(3000);
+  expect(app.detail.textContent).toContain("Earlier answer");
+  expect(app.detailStatus.textContent).toContain("Message too large");
+  expect([heads, older]).toEqual([2, 2]);
+});
 
 it.each(["head", "older"])("preserves both reads when the %s times out across another request", async first => {
   const reads = [];

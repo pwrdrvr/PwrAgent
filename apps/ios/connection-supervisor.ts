@@ -20,6 +20,7 @@ export class ReadRetry {
   private read?: () => void;
 
   get pending() { return this.read !== undefined; }
+  get waitingForOwner() { return this.pending && performance.now() < this.earliest; }
 
   clear() {
     clearTimeout(this.timer);

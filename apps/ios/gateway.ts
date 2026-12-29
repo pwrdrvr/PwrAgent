@@ -315,8 +315,8 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
     if (cursor && (!live || cursor !== view?.next)) return;
     if (!cursor) {
       retry.clear();
-      const shown = port.retained();
-      if (shown) partial.delete(shown);
+      // The displayed range still owns its prefix until a replacement
+      // is published. This head request can itself lose the connection.
       generation++;
       live = changed = false;
       settling = settleAt = 0;
@@ -386,7 +386,8 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
       }
       return load(cursor);
     },
-    reading: () => reading || retry.pending,
+    reading: () => reading,
+    waiting: () => retry.pending,
     wake: retry.wake,
     stop() { retry.clear(); clearTimeout(settle); },
     start() {

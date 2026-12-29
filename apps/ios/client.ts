@@ -1387,6 +1387,7 @@ type Owner = {
   viewerGen?: number;
   load?: (cursor?: Cursor) => Promise<void>;
   reading?: () => boolean;
+  waitingForPage?: () => boolean;
   wakeRead?: (manual?: boolean) => boolean;
   busy?: boolean;
   coverage?: "checking" | "degraded";
@@ -2505,14 +2506,20 @@ function openDashboard(returnTo?: ReviewReturn) {
     };
   }
 
+  function nextPage(owner: Owner) {
+    if (owner.busy || owner.reading?.() || owner.waitingForPage?.() || owner.issue || !owner.next) return;
+    return owner.load;
+  }
+
   function loadMore() {
     if (tab === "Inbox") return inbox.more();
     let available = 4 - owners.filter(o => o.busy || o.reading?.()).length;
     for (const owner of owners) {
       if (available <= 0) break;
-      if (!shows(owner) || owner.busy || owner.reading?.() || owner.issue || !owner.next || !owner.load) continue;
+      const load = nextPage(owner);
+      if (!load || !shows(owner)) continue;
       available--;
-      void owner.load(owner.next);
+      void load(owner.next);
     }
   }
 
@@ -3339,7 +3346,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     // A short list cannot be scrolled for more. Say that it still looks, or how to go on.
     const narrowed = controls.filtered() || scope !== "All" || tab !== "Threads";
     const older = tab !== "Inbox" && narrowed && included.some(owner => !owner.issue && owner.next && owner.load);
-    const looking = older && included.some(owner => owner.busy || owner.reading?.() || autoFillWaves < 10 && content.scrollHeight <= content.clientHeight);
+    const looking = older && included.some(owner => owner.busy || owner.reading?.() || owner.waitingForPage?.()
+      || autoFillWaves < 10 && content.scrollHeight <= content.clientHeight);
     if (nodes.length === start && !included.some(owner => owner.coverage)) {
       const name = included.length === 1 ? displayName(included[0]!.host) : undefined;
       const removed = included.every(owner => owner.state === "Access removed");
@@ -3381,7 +3389,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     restored();
     if (!restoring && tab !== "Inbox" && detailPane.hidden && (controls.filtered() || scope !== "All" || tab !== "Threads")
       && content.clientHeight > 0 && content.scrollHeight <= content.clientHeight && autoFillWaves < 10
-      && included.some(owner => !owner.busy && !owner.reading?.() && !owner.issue && owner.next && owner.load)) {
+      && included.some(nextPage)) {
       autoFillWaves++;
       loadMore();
     }
@@ -3737,6 +3745,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       clearLoadRetry();
       stopPages?.();
       stopPages = undefined;
+      owner.waitingForPage = undefined;
       owner.wakeRead = undefined;
       for (const { timer } of owner.settling?.rounds.values() ?? []) clearTimeout(timer);
       owner.viewer = owner.next = owner.pending = owner.settling = undefined;
@@ -4062,6 +4071,7 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
         stopPages = session.stop;
         owner.wakeRead = session.wake;
         owner.reading = session.reading;
+        owner.waitingForPage = session.waiting;
         await session.start();
       } else {
         owner.route.publish({ kind: "legacy" });
@@ -6070,6 +6080,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (!cursor) dirty = true;
       return;
     }
+    // A tap can shorten our backoff, never the owner's retry delay.
+    if ((cursor ? olderRetry : headRetry).waitingForOwner) return;
     if (cursor) {
       olderRetry.clear();
       owedOlder = undefined;
@@ -6229,7 +6241,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         if (!cursor) unread = true;
         const kept = confirmed === undefined ? "" : " · Saved copy from " + savedAt(confirmed);
         const transient = earlier || expired || !cursor && code !== undefined && wireRetryable[code as WireErrorCode];
-        say((transient ? "Catching up…"
+        // An older page cannot replace an outstanding head error, even
+        // temporarily. Its retry can finish without rechecking the head.
+        if (!cursor || !unread) say((transient ? "Catching up…"
           : code === WireErrorCode.ERR_ITEM_TOO_LARGE ? "Message too large · Update the owning computer"
           : "Couldn’t load these messages · Try again") + kept);
         paintTurn();
