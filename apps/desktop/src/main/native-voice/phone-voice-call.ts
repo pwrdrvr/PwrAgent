@@ -1,11 +1,12 @@
 import { randomInt, randomUUID } from "node:crypto";
+import { requestsCallEnd } from "@pwragent/shared/voice-end-request";
 import type { ViewerInboxCall as InboxCall } from "@pwragent/federation/pwf3-client/operator";
 import type { FederationInstanceDescriptor } from "@pwragent/shared/contracts/federation-tools";
 import type { InboxReply, InboxWireItem, VoiceAsk, VoiceEvent, VoiceThread } from "@pwragent/shared/contracts/pwf3-registry";
 import { getMainLogger } from "../log";
 import { phoneDirectorInstructions, phoneDirectorSpec, phoneDirectorTools, PHONE_VOICE_LABEL, type PhoneDirector, type PhoneToolCall } from "./phone-director";
 import { SpokenConsent, type ConsentEffect, type PhoneSound } from "./spoken-consent";
-import { planVoiceRequest } from "./voice-request";
+import { isVoiceApproval, planVoiceRequest } from "./voice-request";
 import { mergeCard, mergeQuestion, sameMergeCard, type MergeTarget, type VoiceMerge } from "./voice-merge";
 import { PhonePlacement } from "./phone-placement";
 
@@ -89,6 +90,9 @@ export class PhoneVoiceCall {
   private uses = 0;
   private timer?: ReturnType<typeof setInterval>;
   private ended = false;
+  private endRequest?: { seq: number; openDecision: boolean };
+  private closing = false;
+  private running = 0;
   private viewing?: Place;
   private spoken: boolean;
   private visibleConfirmed = false;
@@ -111,6 +115,8 @@ export class PhoneVoiceCall {
     speak(text: string): Promise<void>;
     /** Whether this pairing may act at all. */
     acts: boolean;
+    /** Both ends negotiated the playback-aware event stream. */
+    canEnd?: boolean;
     /** The person's own switch for spoken approvals, as the call starts. */
     approvals: boolean;
     /** Names the phone in the log without its key. */
@@ -120,8 +126,8 @@ export class PhoneVoiceCall {
   get name() { return this.port.device; }
 
   director(): PhoneDirector {
-    const { acts } = this.port;
-    return { instructions: phoneDirectorInstructions(acts), tools: phoneDirectorTools(acts), spec: phoneDirectorSpec(acts),
+    const { acts, canEnd } = this.port;
+    return { instructions: phoneDirectorInstructions(acts, canEnd), tools: phoneDirectorTools(acts), spec: phoneDirectorSpec(acts, canEnd),
       label: PHONE_VOICE_LABEL, call: (call, forward) => this.tool(call, forward) };
   }
 
@@ -137,7 +143,26 @@ export class PhoneVoiceCall {
 
   // What was heard. Only these two reach consent as words.
   assistant(text: string) { this.finish(this.asked?.consent?.assistant(text, performance.now()) ?? []); }
-  person(text: string) { this.finish(this.asked?.consent?.user(text, performance.now()) ?? []); }
+  person(text: string, seq?: number) {
+    this.interruptEnding();
+    if (this.port.canEnd && seq && requestsCallEnd(text)) {
+      // Keep only the fact that a spoken card decision was open. Its
+      // question and any one-use confirmation must never reach the summary.
+      const openDecision = (this.asked?.what === "merge" || this.asked?.what === "todo") && this.asked.consent?.open === true;
+      this.endRequest = { seq, openDecision };
+      // Even “yes, end the call” isn't a reply to a pending approval.
+      // Retire only the spoken prompt. Its Inbox item remains unanswered.
+      if (this.asked) this.dismiss(this.asked.ask);
+      return;
+    }
+    this.finish(this.asked?.consent?.user(text, performance.now()) ?? []);
+  }
+
+  interruptEnding(request?: number) {
+    if (request !== undefined && request !== this.endRequest?.seq) return;
+    this.endRequest = undefined;
+    this.closing = false;
+  }
 
   /** What the phone says about itself. */
   phone(change: Partial<PhoneSound>) {
@@ -206,6 +231,9 @@ export class PhoneVoiceCall {
     let args: Record<string, unknown>;
     try { args = record(typeof raw === "string" ? JSON.parse(raw) : raw); }
     catch { return reply(false, "The arguments are not valid JSON."); }
+    if (this.ended || this.closing) return reply(false, "The call is ending. Do not repeat the summary.");
+    if (own && tool === "end_call") return this.endAfterSummary(args.summary);
+    this.running++;
     const use = ++this.uses;
     const owner = this.owner(args.instanceId);
     const computer = owner === undefined || tool === "set_computer_use" ? undefined : units(this.label(owner), 100);
@@ -224,10 +252,50 @@ export class PhoneVoiceCall {
       if (!(error instanceof Refusal)) log.warn("phone voice tool failed", { tool, error: reason(error) });
       return reply(false, reason(error));
     } finally {
+      this.running--;
       this.port.emit({ ...event, state: ok ? "done" : "failed" });
       const changes = own ? tool !== "list_waiting" && tool !== "read_waiting" : NEEDS[tool] !== undefined;
       if (changes) log.info("phone voice action", { source: "phone-voice", device: this.port.device, tool, ok, owner: owner ?? "gateway",
         threadId: typeof args.threadId === "string" ? args.threadId : undefined, key: typeof args.key === "string" ? args.key : undefined });
+    }
+  }
+
+  // This is a request for the phone to hang up after playback. The tool
+  // reply is the sole source of speech, just like a read-back question.
+  private async endAfterSummary(raw: unknown) {
+    const request = this.endRequest;
+    if (!request) return reply(false, "Stay on the line. Ask the person to say ‘end the call’ if they want to hang up.");
+    if (this.running || this.asked?.consent?.state === "deciding") {
+      return reply(false, "Work is still in progress. Wait for its result before calling end_call.");
+    }
+    if (typeof raw !== "string" || !raw.trim() || raw.length > 320 || raw.trim().split(/\s+/u).length > 35) {
+      return reply(false, "Give a brief summary of at most 35 words and 320 characters.");
+    }
+    this.closing = true;
+    const note = request.openDecision ? "Check your inbox for the decision we left open." : await this.approvalReminder();
+    if (this.ended || this.endRequest !== request) return reply(false, "The person interrupted. Stay on the line.");
+    if (this.asked) this.dismiss(this.asked.ask);
+    const summary = [raw.trim(), note].filter(Boolean).join(" ");
+    this.port.emit({ kind: "closing", request: request.seq, summary });
+    return reply(true, { say: summary });
+  }
+
+  private async approvalReminder() {
+    const pending = "An approval is still in your inbox.";
+    if (this.asked && isVoiceApproval(this.asked.item.kind)) return pending;
+    const unknown = "Check your inbox for any pending approvals.";
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const pages = await Promise.race([
+        this.waitingPages(), new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 2_000); }),
+      ]);
+      if (pages?.some(({ page }) => page?.items.some(item => isVoiceApproval(item.kind) && !item.answered))) return pending;
+      // A disconnected phone can lose access to every computer at once.
+      return !pages?.length || pages.some(({ page }) => !page || page.withheld || page.total > page.items.length) ? unknown : "";
+    } catch {
+      return unknown;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -547,16 +615,20 @@ export class PhoneVoiceCall {
     return { computer: this.label(owner), title: item.threadTitle ?? "Untitled thread" };
   }
 
-  private async waiting() {
+  private async waitingPages() {
     const computers = this.reach.computers().filter(({ owner }) => {
       const access = this.reach.access(owner);
       return access === "offline" || (access & READ) === READ;
     });
-    const pages = await Promise.all(computers.map(async ({ owner, label }) => {
+    return Promise.all(computers.map(async ({ owner, label }) => {
       if (this.reach.access(owner) === "offline") return { owner, label, error: "This phone can’t reach it now." };
       try { return { owner, label, page: await this.reach.inbox(owner, { tag: "list" }) }; }
       catch (error) { return { owner, label, error: reason(error) }; }
     }));
+  }
+
+  private async waiting() {
+    const pages = await this.waitingPages();
     const items = pages.flatMap(({ owner, label, page }) => (page?.items ?? []).map(item => ({ owner, label, item })))
       .sort((left, right) => Number(!!right.item.blocking) - Number(!!left.item.blocking) || right.item.openedAtMs - left.item.openedAtMs);
     const name = this.labels();

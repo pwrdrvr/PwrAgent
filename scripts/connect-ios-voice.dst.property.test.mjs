@@ -495,6 +495,311 @@ it("carries on in a new call only when the sound broke", async () => {
   await gone(over);
 });
 
+it("never redials when the operator asked to end and the control line breaks during the summary", async () => {
+  const { line, call, state } = await running({ fleet: { version: 19 } });
+  line.tell(said("End the call", "user"), { kind: "closing", request: line.seq + 1, summary: "The work is running." });
+  await tick();
+  line.cut();
+  await tick(2_000);
+  expect(state.tones).toEqual([]);
+  expect(state.dials).toBe(1);
+  expect(call.over).toBe(false);
+  expect(call.view.dropped).toBeFalsy();
+  await tick(36_000);
+  expect(call.over).toBe(true);
+  expect(state.dials).toBe(1);
+  expect(state.tones).toEqual([[880]]);
+});
+
+const summary = "The build is running. An approval is still in your inbox.";
+function closing(line) {
+  line.tell(said("End the call", "user"), { kind: "closing", request: line.seq + 1, summary });
+}
+function service(sound, type, id = "final", extra = {}) {
+  sound.peers[0].channel.onmessage({ data: JSON.stringify({ type, response_id: id, ...extra }) });
+}
+
+it("cancels on fresh sustained speech while the gateway is still preparing the summary", async () => {
+  const { line, sound, call, state } = await running({ fleet: { version: 19 } });
+  const request = line.seq + 1;
+  sound.mic = .3;
+  await tick(100);
+  line.tell(said("End the call", "user"));
+  await tick(300); // The end of the original utterance is not an interruption.
+  sound.mic = 0;
+  await tick(400);
+  sound.mic = .3;
+  await tick(100);
+  expect(line.resumed).toEqual([]);
+  await tick(200);
+  sound.mic = 0;
+  await tick(400);
+  line.tell({ kind: "closing", request, summary });
+  await tick(36_000);
+  expect(line.resumed).toEqual([request]);
+  expect(call.over).toBe(false);
+  expect(state.tones).toEqual([]);
+  call.end();
+});
+
+it.each(["during", "after"])("rejects a delayed request with closing %s a phone interruption", async when => {
+  const { line, call, state } = await running({ fleet: { version: 19 } });
+  const request = line.seq + 1;
+  call.interrupt("phone", true);
+  line.tell(said("End the call", "user"));
+  await tick(400);
+  if (when === "after") call.interrupt("phone", false);
+  line.tell({ kind: "closing", request, summary });
+  await tick(400);
+  if (when === "during") call.interrupt("phone", false);
+  await tick(36_000);
+  expect(line.resumed).toEqual([request]);
+  expect(call.over).toBe(false);
+  expect(state.tones).toEqual([]);
+  call.end();
+});
+
+it("drains playback ahead of both gateway events but waits for both to authorize ending", async () => {
+  const { line, sound, call, state } = await running({ fleet: { version: 19 } });
+  service(sound, "output_audio_buffer.started");
+  sound.voice = .3;
+  await tick(400);
+  sound.voice = 0;
+  service(sound, "response.output_audio_transcript.done", "final", { transcript: summary });
+  service(sound, "output_audio_buffer.stopped");
+  await tick(3500);
+  expect(call.over).toBe(false);
+  const request = line.seq + 1;
+  line.tell(said("End the call", "user"));
+  await tick(3500);
+  expect(state.tones).toEqual([]);
+  line.tell({ kind: "closing", request, summary });
+  await tick(3500);
+  expect(call.over).toBe(true);
+  expect(state.tones).toEqual([[880]]);
+});
+
+it.each(["mic", "vad", "earlier goodbye", "control"])("resolves early output after a delayed gateway batch: %s", async scenario => {
+  const { line, sound, call, state } = await running({ fleet: { version: 19 } });
+  service(sound, "output_audio_buffer.started");
+  sound.voice = .3;
+  await tick(800);
+  sound.voice = 0;
+  service(sound, "response.output_audio_transcript.done", "final", { transcript: summary });
+  if (scenario === "mic") {
+    sound.mic = .5;
+    await tick(550);
+    sound.mic = 0;
+    await tick(400);
+  }
+  if (scenario === "vad") service(sound, "input_audio_buffer.speech_started");
+  await tick(1200);
+  const earlier = scenario === "earlier goodbye" ? [said("Goodbye.", "user")] : [];
+  const request = line.seq + earlier.length + 1;
+  line.tell(...earlier, said("End the call", "user"), { kind: "closing", request, summary });
+  await tick(120);
+  service(sound, "output_audio_buffer.stopped");
+  const interrupted = scenario === "mic" || scenario === "vad";
+  await tick(3500);
+  const drained = call.over;
+  await tick(35_000);
+  expect({ drained, over: call.over, resumed: line.resumed, tones: state.tones }).toEqual({
+    drained: !interrupted, over: !interrupted, resumed: interrupted ? [request] : [], tones: interrupted ? [] : [[880]],
+  });
+  call.end();
+});
+
+it.each(["before", "after"])("does not borrow identical words from a previous assistant turn reported %s the provider transcript", async when => {
+  const { line, sound, call, state } = await running({ fleet: { version: 19 } });
+  service(sound, "output_audio_buffer.started", "old");
+  sound.voice = .3;
+  await tick(800);
+  sound.voice = 0;
+  if (when === "before") {
+    line.tell(said(summary));
+    await tick();
+  }
+  service(sound, "response.output_audio_transcript.done", "old", { transcript: summary });
+  service(sound, "output_audio_buffer.stopped", "old");
+  if (when === "after") line.tell(said(summary));
+  await tick(1200);
+  closing(line);
+  await tick(3500);
+  expect(call.over).toBe(false);
+  expect(state.tones).toEqual([]);
+  service(sound, "output_audio_buffer.started");
+  sound.voice = .3;
+  await tick(400);
+  sound.voice = 0;
+  service(sound, "response.output_audio_transcript.done", "final", { transcript: summary });
+  service(sound, "output_audio_buffer.stopped");
+  await tick(3500);
+  expect(state.tones).toEqual([[880]]);
+  expect(call.over).toBe(true);
+});
+
+it("waits through a long pause and a stale stop, then plays one cue and ends once", async () => {
+  const it = await running({ fleet: { version: 19 } });
+  const { line, sound, call } = it;
+  expect(line.tags).toContain("listen");
+  closing(line);
+  await tick();
+  service(sound, "output_audio_buffer.started");
+  sound.voice = .3;
+  await tick(400);
+  service(sound, "response.output_audio_transcript.done", "final", { transcript: summary });
+  line.tell(said(summary));
+  sound.voice = 0;
+  service(sound, "output_audio_buffer.stopped", "previous");
+  await tick(4500);
+  expect(call.over).toBe(false);
+  sound.voice = .3;
+  service(sound, "output_audio_buffer.stopped");
+  await tick(2100);
+  sound.voice = 0;
+  await tick(800);
+  expect(call.over).toBe(false);
+  await tick(3500);
+  expect(call.over).toBe(true);
+  expect(it.state.tones).toEqual([[880]]);
+  expect(line.tags.filter(tag => tag === "end")).toHaveLength(1);
+  await gone(it);
+});
+
+it.each(["user", "mic", "vad", "cleared"])("cancels the fallback and ignores late playback after %s", async source => {
+  const { line, sound, call, state } = await running({ fleet: { version: 19 } });
+  closing(line);
+  await tick();
+  service(sound, "output_audio_buffer.started");
+  sound.voice = .3;
+  await tick(200);
+  if (source === "user") line.tell(said("Wait", "user"));
+  if (source === "mic") sound.mic = .3;
+  if (source === "vad") service(sound, "input_audio_buffer.speech_started");
+  if (source === "cleared") service(sound, "output_audio_buffer.cleared");
+  await tick(500);
+  sound.mic = sound.voice = 0;
+  service(sound, "response.output_audio_transcript.done", "final", { transcript: summary });
+  service(sound, "output_audio_buffer.stopped");
+  await tick(61_000);
+  expect(call.over).toBe(false);
+  expect(state.tones).toEqual([]);
+  call.end();
+});
+
+it("has a deadline even without playback evidence, and no fresh call after a sound loss", async () => {
+  const first = await running({ fleet: { version: 19 } });
+  closing(first.line);
+  await tick(12_000);
+  expect(first.call.over).toBe(false);
+  await tick(35_000);
+  expect(first.call.over).toBe(true);
+  expect(first.state.tones).toEqual([[880]]);
+  const second = await running({ fleet: { version: 19 } });
+  closing(second.line);
+  await tick();
+  second.line.cut();
+  second.sound.peers[0].become("failed");
+  await tick();
+  expect(second.call.over).toBe(true);
+  expect(second.call.view.dropped).toBeFalsy();
+  expect(second.state.tones).toEqual([]);
+});
+
+it("resumes the line after a call interruption cancels a disconnected ending", async () => {
+  const { line, call, state } = await running({ fleet: { version: 19 } });
+  closing(line);
+  await tick();
+  line.cut();
+  await tick(500);
+  expect(call.over).toBe(false);
+  call.interrupt("phone", true);
+  await tick(500);
+  expect(state.dials).toBe(2);
+  line.tell(said("Still here."));
+  await tick();
+  expect(call.view.state).toBe("lost");
+  line.waiting();
+  await tick();
+  expect(call.view.state).toBe("paused");
+  call.interrupt("phone", false);
+  await tick(36_000);
+  expect(line.tags.filter(tag => tag === "resume")).toHaveLength(1);
+  expect(line.maxCalls).toBeLessThanOrEqual(4);
+  expect(state.dials).toBe(2);
+  expect(state.tones).toEqual([]);
+  expect(call.over).toBe(false);
+  call.end();
+});
+
+it("replays cancellation if the line breaks before the gateway sees resume", async () => {
+  const { line, call, state } = await running({ fleet: { version: 19 } });
+  const request = line.seq + 1;
+  closing(line);
+  await tick();
+  line.dropResume = true;
+  call.interrupt("phone", true);
+  await tick(500);
+  call.interrupt("phone", false);
+  expect(state.dials).toBe(2);
+  expect(line.resumed).toEqual([request]);
+  expect(line.maxCalls).toBeLessThanOrEqual(4);
+  expect(state.tones).toEqual([]);
+  // A later loss must not replay the now-acknowledged request.
+  line.cut();
+  await tick(500);
+  expect(state.dials).toBe(3);
+  expect(line.resumed).toEqual([request]);
+  call.end();
+});
+
+it("keeps a voice slot for End while cancellation and phone changes are in flight", async () => {
+  const { line, call } = await running({ fleet: { version: 19 } });
+  closing(line);
+  await tick();
+  call.interrupt("phone", true);
+  call.visible(false);
+  call.mute(true);
+  call.end();
+  await tick();
+  expect(line.maxCalls).toBeLessThanOrEqual(4);
+  expect(line.ended).toBe(true);
+});
+
+it("keeps resume within the voice budget across disconnects and concurrent phone changes", async () => {
+  await fc.assert(fc.asyncProperty(fc.boolean(), fc.boolean(), fc.shuffledSubarray(["hide", "interrupt", "mute", "view"], { minLength: 4 }),
+    async (lost, loseResume, actions) => {
+      const { line, call } = await running({ fleet: { version: 19 } });
+      const request = line.seq + 1;
+      closing(line);
+      await tick();
+      if (lost) line.cut();
+      line.dropResume = loseResume;
+      for (const action of actions) {
+        if (action === "interrupt") call.interrupt("phone", true);
+        if (action === "mute") call.mute(true);
+        if (action === "hide") call.visible(false);
+        if (action === "view") call.viewing({});
+      }
+      await tick(500);
+      expect(line.resumed).toEqual([request]);
+      expect(line.maxCalls).toBeLessThanOrEqual(4);
+      call.end();
+      await tick();
+    }), { numRuns: 12, examples: [[false, false, ["hide", "view", "mute", "interrupt"]]] });
+});
+
+it("doesn't assume playback support from a conflicting profile number", async () => {
+  const it = rig({ fleet: { version: 19, noPlayback: true } });
+  void it.call.start();
+  await tick(500);
+  expect(it.call.over).toBe(true);
+  expect(it.line.tags).not.toContain("listen");
+  expect(it.sound.opened).toBe(0);
+  expect(it.state.dials).toBe(1);
+  it.call.end();
+});
+
 it("gives every interruption its own full grace period, even across a lock and a line change", async () => {
   await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom(100, 2_000, 4_900, 10_000, 14_999), { minLength: 2, maxLength: 5, size: "max" }), async gaps => {
     const it = await running(), { sound, line, state, call } = it;
@@ -642,4 +947,46 @@ it("releases the gap timers immediately on every healed disconnect", async () =>
   }
   call.end();
   await gone(it);
+});
+
+it("suppresses the loss cue and replacement when a pending hang-up meets a replay refusal", async () => {
+  const { line, call, state } = await running({ fleet: { version: 19 } });
+  line.tell(said("Hang up.", "user"));
+  await tick();
+  line.call = "another";
+  line.cut();
+  await tick(500);
+  expect(call.over).toBe(true);
+  expect(call.view.dropped).toBeFalsy();
+  expect(state.tones).toEqual([]);
+  expect(state.dials).toBe(2);
+});
+
+it("only reports recovery after an interrupted ending drains every replay batch", async () => {
+  const { line, sound, call, state } = await running({ fleet: { version: 19 } });
+  closing(line);
+  await tick();
+  line.cut();
+  await tick(2_000);
+  expect(state.tones).toEqual([]);
+  expect(state.dials).toBe(1);
+  const gate = Promise.withResolvers();
+  state.slow = gate.promise;
+  service(sound, "input_audio_buffer.speech_started");
+  await tick(2_000);
+  expect(state.tones).toEqual([[660, 440]]);
+  line.tell(...Array.from({ length: 70 }, (_, n) => said("Replay " + n)));
+  gate.resolve();
+  await tick();
+  expect(line.resumed).toHaveLength(1);
+  expect(call.view.words.at(-1).text).toBe("Replay 69");
+  expect(state.tones).toEqual([[660, 440]]);
+  line.waiting?.();
+  await tick();
+  expect(state.tones).toEqual([[660, 440], [440, 660]]);
+  await tick(36_000);
+  expect(call.over).toBe(false);
+  expect(state.dials).toBe(2);
+  expect(line.maxCalls).toBeLessThanOrEqual(4);
+  call.end();
 });

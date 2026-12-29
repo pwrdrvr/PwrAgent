@@ -2331,7 +2331,7 @@ const voiceAsk = row({
   state: one("reading", "listening", "tap", "deciding", "allowed", "declined", "closed"), note: opt(units(240)),
 });
 export const voiceEndReasons = ["ended", "replaced", "lost-phone", "access", "service", "backend", "muted", "gateway"] as const;
-const voiceEvent = tagged("kind", 1, [
+const voiceEvents = [
   ["answer", row({ kind: lit("answer"), sdp: voiceSdp })],
   ["live", row({ kind: lit("live") })],
   ["said", row({ kind: lit("said"), role: one("user", "assistant"), text: units(4000), done: opt(lit(true)) })],
@@ -2343,8 +2343,15 @@ const voiceEvent = tagged("kind", 1, [
   ["open", row({ kind: lit("open"), thread: voiceThread })],
   ["ask", row({ kind: lit("ask"), ask: voiceAsk })],
   ["ended", row({ kind: lit("ended"), reason: one(...voiceEndReasons), detail: opt(units(240)) })],
+] as const;
+const voiceEvent = tagged("kind", 1, voiceEvents);
+// v19 keeps the original pull response byte-compatible. A closing instruction
+// names the finished user transcript that authorized it, never just a tool name.
+const voicePlaybackEvent = tagged("kind", 1, [
+  ...voiceEvents,
+  ["closing", row({ kind: lit("closing"), request: integer(1, 0xffffffff), summary: units(500) })],
 ] as const);
-export type VoiceEvent = Infer<typeof voiceEvent>;
+export type VoiceEvent = Infer<typeof voicePlaybackEvent>;
 export type VoiceThread = Infer<typeof voiceThread>;
 export type VoiceAsk = Infer<typeof voiceAsk>;
 const voiceCalls = {
@@ -2369,6 +2376,13 @@ const voiceCalls = {
   }), "one change", v => ["speaking", "hearing", "muted", "visible", "viewing", "text", "dismiss", "approvals"]
     .filter(name => (v as Record<string, unknown>)[name] !== undefined).length === 1), empty],
   end: [row({ tag: lit("end"), call: voiceCallId }), empty],
+  // Both peers must recognize this offer. A matching profile number alone
+  // cannot opt a development build into an unfamiliar playback contract.
+  startPlayback: [row({ tag: lit("startPlayback"), call: voiceCallId, sdp: voiceSdp, approvals: opt(lit(true)) }), empty],
+  resume: [row({ tag: lit("resume"), call: voiceCallId, line: u32, request: integer(1, 0xffffffff) }), empty],
+  listen: [row({ tag: lit("listen"), call: voiceCallId, line: u32, after: u32 }), row({
+    events: array(row({ seq: integer(1, 0xffffffff), event: voicePlaybackEvent }), 64),
+  })],
 } as const;
 type VoiceCalls = typeof voiceCalls;
 export type VoiceCall<K extends keyof VoiceCalls = keyof VoiceCalls> = { [T in K]: Infer<VoiceCalls[T][0]> }[K];
@@ -3276,7 +3290,7 @@ function buildRegistry() {
   // The gateway checks this phone's grant again for everything the voice does.
   for (const [tag, [request, response]] of Object.entries(voiceCalls)) {
     register<unknown>("connect.voice", ProfileId.CONNECT, 3n, request, response, {
-      variant: tag, profileVersion: Connect.voice, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+      variant: tag, profileVersion: tag === "startPlayback" || tag === "listen" || tag === "resume" ? Connect.voiceEnding : Connect.voice, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
     });
   }
   const dashboardStream = (event: typeof dashboardChange) => dashboardBatch(refine(event, "matching dashboard", change =>
