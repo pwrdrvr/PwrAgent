@@ -121,6 +121,10 @@ test("a local owner turns repeated work into one reviewable worktree offer for t
     await panel.getByRole("button", { name: "Preview scan" }).click();
     await expect(panel).toContainText("No paid classification needed");
     await expect(panel).toContainText("release-checks");
+    const capture = async (stage: string) => {
+      if (captureDir) await page.screenshot({ path: path.join(captureDir, `owner-${stage}.png`), animations: "disabled" });
+    };
+    await capture("destination");
     const status = () => page.evaluate(() =>
       (window as unknown as { pwragent: DesktopApi }).pwragent.dreaming!({ action: "status" }));
     expect((await status()).scans ?? []).toHaveLength(0);
@@ -135,10 +139,15 @@ test("a local owner turns repeated work into one reviewable worktree offer for t
     }]);
     expect(saved.startedFixes ?? []).toHaveLength(0);
     await panel.getByRole("button", { name: "Refresh" }).click();
-    await panel.getByText("Review to-do", { exact: true }).click();
+    const review = panel.getByText("Review to-do", { exact: true });
+    await expect(review).toBeVisible();
+    await capture("offer");
+    await review.click();
     await expect(panel.getByRole("button", { name: "Start in worktree" })).toBeEnabled();
     await expect(panel).toContainText("Default Access");
+    await capture("review");
     await page.keyboard.press("Escape");
+    await expect(review).toBeFocused();
     expect((await status()).scans).toEqual(saved.scans);
   } finally {
     await app.close();
