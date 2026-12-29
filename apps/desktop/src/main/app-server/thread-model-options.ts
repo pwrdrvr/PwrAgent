@@ -312,7 +312,35 @@ export function acpRuntimeModeDefaultsFromCapabilities(
   return Object.keys(state).length > 1 ? state : undefined;
 }
 
-export function sanitizeAcpRuntimeForExecutionMode(params: {
+/** Admission and the session writer must agree on the value of a mirrored
+ * option. A mode missing from its menu goes through session/set_mode and
+ * does not replace the config value. Independent permissions never mirror. */
+export function resolveAcpModeSelection(
+  runtime: BackendAcpSessionRuntimeState | undefined,
+  capabilities: BackendAcpRuntimeCapabilities | undefined,
+) {
+  if (!runtime?.currentModeId) return { runtime, mirrored: false };
+  const mode = runtime.currentModeId;
+  const option = findAcpMirroredModeConfigOption(capabilities);
+  if (!option?.values.some(value => value.value === mode)) {
+    return { runtime, mirrored: false };
+  }
+  return {
+    runtime: { ...runtime, configValues: { ...runtime.configValues, [option.id]: mode } },
+    mirrored: true,
+  };
+}
+
+export function resolveAcpLaunchRuntime(params: {
+  backend: AppServerBackendKind;
+  executionMode: ThreadExecutionMode;
+  runtime?: BackendAcpSessionRuntimeState;
+  runtimeCapabilities?: BackendAcpRuntimeCapabilities;
+}): BackendAcpSessionRuntimeState | undefined {
+  return resolveAcpModeSelection(sanitizeAcpRuntimeForExecutionMode(params), params.runtimeCapabilities).runtime;
+}
+
+function sanitizeAcpRuntimeForExecutionMode(params: {
   backend: AppServerBackendKind;
   executionMode: ThreadExecutionMode;
   runtime?: BackendAcpSessionRuntimeState;

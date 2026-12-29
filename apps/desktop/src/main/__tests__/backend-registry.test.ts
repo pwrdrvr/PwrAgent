@@ -7127,6 +7127,38 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
+  it.each([
+    { key: "mode", listed: true, allowed: true },
+    { key: "mode", listed: false, allowed: false },
+    { key: "permission_mode", listed: true, allowed: false },
+  ])("a listed session mode overrides only its mirror ($key, listed $listed)", async ({ key, listed, allowed }) => {
+    const { acpBackendId, registry, sessions } = createKimiAcpRegistry({
+      runtimeCapabilities: {
+        schemaVersion: 1, status: "discovered",
+        configOptions: [{ id: key, category: "mode", label: "Mode", type: "select", currentValue: "yolo",
+          values: (listed ? ["default", "yolo"] : ["yolo"]).map(value => ({ value })) }],
+      },
+    });
+    try {
+      const launch = registry.startThread({
+        backend: acpBackendId,
+        cwd: "/repo/project",
+        executionMode: "default",
+        rejectExecutionModePromotion: true,
+        acpRuntime: { currentModeId: "default" },
+      });
+      if (allowed) {
+        await expect(launch).resolves.toMatchObject({ executionMode: "default" });
+        expect(sessions[0]?.acpRuntime?.configValues?.[key]).toBe("default");
+      } else {
+        await expect(launch).rejects.toThrow("native mode requires Full Access");
+        expect(sessions).toHaveLength(0);
+      }
+    } finally {
+      await registry.close();
+    }
+  });
+
   it.each(["preset", "owner"] as const)("rejects native Full Access from the %s before starting a Default Access Kimi session", async source => {
     const { acpBackendId, registry, sessions } = createKimiAcpRegistry({
       runtimeCapabilities: source === "owner" ? {

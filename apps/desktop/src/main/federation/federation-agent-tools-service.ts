@@ -14,7 +14,7 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { createModelOptionDescriber, resolveModelOptions } from "@pwragent/shared/model-option-selections";
-import type { BackendLaunchpadOptions, BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { BackendAcpRuntimeCapabilities, BackendLaunchpadOptions, BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import type {
   CreateInstanceThreadResult,
   CreateInstanceThreadToolArgs,
@@ -80,7 +80,7 @@ import { describeCreatedThreadEnvironment } from "../app-server/created-thread-e
 import {
   acpRuntimeStateRequiresFullAccess,
   acpRuntimeModeDefaultsFromCapabilities,
-  sanitizeAcpRuntimeForExecutionMode,
+  resolveAcpLaunchRuntime,
 } from "../app-server/thread-model-options";
 import { mergeAcpRuntimeState } from "../app-server/acp-backend-adapter";
 import { getMainLogger } from "../log";
@@ -817,13 +817,18 @@ async function createInstanceThread(
   let catalog: BackendLaunchpadOptions | undefined;
   let modelOption: BackendModelOption | undefined;
   let summary: BackendSummary | undefined;
+  let runtimeCapabilities: BackendAcpRuntimeCapabilities | undefined;
+  const checkNativeAccess = !operatorApproved && messageOrigin.kind === "agent"
+    && isAcpBackendId(projectBackend) && args.executionMode !== "full-access";
   const requestsSpeed = projectBackend === "codex" && (args.fastMode === true || args.serviceTier !== undefined);
-  if (args.model || requestsSpeed) {
+  if (args.model || requestsSpeed || checkNativeAccess) {
     // Only discovery needs menus for every model. Apply owner policy just to
     // the selected model, even when the project uses a large catalog.
     try {
       const listed = await backend.listBackends({});
-      summary = listed.backends.find((entry) => entry.available && entry.kind === projectBackend);
+      const destination = listed.backends.find((entry) => entry.kind === projectBackend);
+      runtimeCapabilities = destination?.acp?.runtime;
+      summary = destination?.available ? destination : undefined;
       catalog = summary?.launchpadOptions;
     } catch (error) {
       if (args.modelOptions && Object.keys(args.modelOptions).length) {
@@ -914,24 +919,18 @@ async function createInstanceThread(
     readCallerDetail,
   });
   const draft = environment.draft;
-  // A lower executionMode can still carry the project's native permission mode.
-  // Qwen also promotes from its runtime defaults without a saved selection.
-  if (!operatorApproved && messageOrigin.kind === "agent" && draft.executionMode !== "full-access"
-    && isAcpBackendId(draft.backend)) {
-    const refusal = "The selected runtime may require Full Access. Select a non-privileged project runtime or request a separately authorized Full Access launch.";
-    // Match owner admission: Gemini can lower its own privileged modes.
-    const sanitize = (runtime: NavigationLaunchpadDraft["acpRuntime"]) =>
-      sanitizeAcpRuntimeForExecutionMode({ backend: draft.backend, executionMode: draft.executionMode, runtime });
-    const runtime = sanitize(draft.acpRuntime);
-    if (acpRuntimeStateRequiresFullAccess({ runtime })) return failure("forbidden", refusal);
-    // Only the destination knows which custom config keys select native modes.
-    if (draft.backend === "acp:qwen" || Object.values(runtime?.configValues ?? {}).some(acpRuntimeModeIsFullAccess)) {
-      const capabilities = summary?.acp?.runtime ?? (await backend.listBackends({}).catch(() => undefined))
-        ?.backends.find((entry) => entry.kind === draft.backend)?.acp?.runtime;
-      if (!capabilities || acpRuntimeStateRequiresFullAccess({
-        runtime: sanitize(mergeAcpRuntimeState(acpRuntimeModeDefaultsFromCapabilities(capabilities, 0), draft.acpRuntime)),
-        runtimeCapabilities: capabilities,
-      })) return failure("forbidden", refusal);
+  // Check the same native selection as the owner before workspace setup can run.
+  if (checkNativeAccess && draft.executionMode !== "full-access") {
+    const selected = resolveAcpLaunchRuntime({
+      backend: draft.backend,
+      executionMode: draft.executionMode,
+      runtime: mergeAcpRuntimeState(acpRuntimeModeDefaultsFromCapabilities(runtimeCapabilities, 0), draft.acpRuntime),
+      runtimeCapabilities,
+    });
+    // Qwen can promote by default. Custom option keys need a menu to identify permissions.
+    const needsMenu = draft.backend === "acp:qwen" || Object.values(selected?.configValues ?? {}).some(acpRuntimeModeIsFullAccess);
+    if ((!runtimeCapabilities && needsMenu) || acpRuntimeStateRequiresFullAccess({ runtime: selected, runtimeCapabilities })) {
+      return failure("forbidden", "The selected runtime may require Full Access. Select a non-privileged project runtime or request a separately authorized Full Access launch.");
     }
   }
   const attachmentInput = resolveSourceTurnAttachments

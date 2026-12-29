@@ -1,4 +1,3 @@
-import { findAcpMirroredModeConfigOption } from "@pwragent/shared/acp-permission-mode";
 import type {
   BackendAcpRuntimeCapabilities,
   BackendAcpSessionRuntimeState,
@@ -9,7 +8,7 @@ import {
   type AcpRuntimeClient,
 } from "./acp-backend-adapter";
 import { acpRuntimeHasExecutionModeSelection } from "./backend-registry-notifications";
-import { acpRuntimeStateRequiresFullAccess } from "./thread-model-options";
+import { acpRuntimeStateRequiresFullAccess, resolveAcpModeSelection } from "./thread-model-options";
 
 /**
  * Writes a new session's runtime selection: config values, then its mode,
@@ -31,25 +30,14 @@ export async function applyAcpRuntimeSelection(params: {
   runtime: BackendAcpSessionRuntimeState | undefined;
   reasoningEffort?: string;
 }): Promise<void> {
-  const { capabilities, client, sessionId, runtime, reasoningEffort } = params;
+  const { capabilities, client, sessionId, reasoningEffort } = params;
+  const { runtime, mirrored } = resolveAcpModeSelection(params.runtime, capabilities);
   // A thought level is only valid for the model the session holds, so the
   // model's option has to be written first. `configValues` carries whatever
   // insertion order earlier merges left, and a level measured against the
   // agent's default model is dropped by the session's own menu.
   const thoughtLevelOptionId = findAcpThoughtLevelConfigOption(capabilities)?.id;
-  // A mode the mirrored option does not list goes through session/set_mode.
-  const mirroredOption = findAcpMirroredModeConfigOption(capabilities);
-  const modeConfigOption = mirroredOption?.values.some((value) => value.value === runtime?.currentModeId)
-    ? mirroredOption
-    : undefined;
-  // Legacy mode selectors mirror currentModeId. The independent permission
-  // config owns its value in configValues; currentModeId remains planning.
-  const configValues = Object.entries({
-    ...runtime?.configValues,
-    ...(modeConfigOption && runtime?.currentModeId
-      ? { [modeConfigOption.id]: runtime.currentModeId }
-      : {}),
-  }).sort(
+  const configValues = Object.entries(runtime?.configValues ?? {}).sort(
     ([left], [right]) =>
       Number(left === thoughtLevelOptionId)
       - Number(right === thoughtLevelOptionId),
@@ -68,7 +56,7 @@ export async function applyAcpRuntimeSelection(params: {
       ...(modeOptionIds.has(optionId) ? { sessionStartMode: true as const } : {}),
     });
   }
-  if (runtime?.currentModeId && !modeConfigOption) {
+  if (runtime?.currentModeId && !mirrored) {
     await client.setRuntimeOption?.({
       sessionId,
       source: "mode",

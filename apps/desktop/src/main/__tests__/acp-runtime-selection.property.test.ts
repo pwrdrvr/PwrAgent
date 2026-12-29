@@ -234,6 +234,24 @@ async function startSession(scenario: Scenario) {
 const rank = (id: string) => LEVELS.indexOf(acpNativeAccessLevel(id)!);
 
 describe("ACP session start mode selection", () => {
+  it.each([
+    { selector: "modeOption", options: ["default", "auto"], expected: ["configOption:mode=default"] },
+    { selector: "modeOption", options: ["auto"], expected: ["configOption:mode=auto", "mode:mode=default"] },
+    { selector: "permission", options: ["default", "auto"], expected: ["configOption:permission_mode=auto", "mode:mode=default"] },
+  ] as const)("writes a session mode through its listed mirror only ($selector, $options)", async ({ selector, options, expected }) => {
+    const writes: string[] = [];
+    await applyAcpRuntimeSelection({
+      sessionId,
+      capabilities: cachedCapabilities(selector, options),
+      runtime: { currentModeId: "default", configValues: { [OPTION_ID[selector]]: "auto" } },
+      client: { setRuntimeOption: async ({ source, optionId, value }) => {
+        writes.push(`${source}:${optionId}=${value}`);
+        return {};
+      } },
+    });
+    expect(writes).toEqual(expected);
+  });
+
   it("never fails on a mode the session does not list, never raises access, and records the session's real mode", async () => {
     await fc.assert(fc.asyncProperty(scenario, async (input) => {
       const { error, requested, transport, recorded } = await startSession(input);

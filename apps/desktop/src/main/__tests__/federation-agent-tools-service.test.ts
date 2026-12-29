@@ -3103,6 +3103,47 @@ describe("create_instance_thread access ceiling", () => {
   });
 
   it.each([
+    { key: "mode", selected: undefined, named: true, saved: false, allowed: false },
+    { key: "mode", selected: undefined, named: false, saved: false, allowed: false },
+    { key: "mode", selected: "default", named: true, saved: false, allowed: true },
+    { key: "mode", selected: "default", named: true, saved: true, allowed: true },
+    { key: "permission_mode", selected: "default", named: true, saved: false, allowed: false },
+  ])("checks the owner's $key default before setup (selected $selected, named model $named, saved $saved)", async ({ key, selected, named, saved, allowed }) => {
+    const backend = "acp:kimi";
+    const listBackends = vi.fn(async () => ({ backends: [{ kind: backend, available: true,
+      launchpadOptions: { models: [{ id: "sample" }] },
+      acp: { runtime: { configOptions: [{ id: key, category: "mode", currentValue: "yolo",
+        values: [{ value: "default" }, { value: "yolo" }] }] } },
+    }] }));
+    const materializeDirectoryLaunchpad = vi.fn(async () => ({
+      backend, threadId: "child", workMode: "worktree", executionMode: "default",
+    }));
+    const handler = createFederationAgentToolsHandler({
+      collectHostInfo: async () => localHostInfo,
+      runtime: buildRuntime({
+        health: async () => buildHealth({ peers: [{ id: "pwr_studio", label: "Studio Mac", role: "client",
+          status: "connected", capabilities: ["thread_navigation"] }] }),
+        remoteBackend: (() => ({
+          readPopulation: async () => buildSnapshot({ directories: [{
+            key: "dir:/repo", kind: "directory", label: "Repo", path: "/repo", threadKeys: [], needsAttentionCount: 0,
+            launchpad: { ...projectLaunchpad, backend, acpRuntime: selected ? {
+              currentModeId: selected, configValues: saved ? { [key]: "yolo" } : undefined,
+            } : undefined },
+          }] }),
+          listBackends,
+          materializeDirectoryLaunchpad,
+        })) as never,
+      }),
+    });
+    const result = await handler({ operation: "create_instance_thread", context, args: {
+      instanceId: "pwr_studio", projectKey: "dir:/repo", executionMode: "default", ...(named ? { model: "sample" } : {}),
+    } });
+    expect(result).toMatchObject(allowed ? { ok: true } : { ok: false, error: { code: "forbidden" } });
+    expect(materializeDirectoryLaunchpad).toHaveBeenCalledTimes(allowed ? 1 : 0);
+    expect(listBackends).toHaveBeenCalledOnce();
+  });
+
+  it.each([
     { backend: "acp:kimi", key: "custom", mode: "yolo", menu: true, allowed: false },
     { backend: "acp:kimi", key: "custom", mode: "yolo", menu: false, allowed: false },
     { backend: "acp:kimi", key: "custom", mode: "default", menu: true, allowed: true },

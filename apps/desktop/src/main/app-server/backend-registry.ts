@@ -1121,7 +1121,7 @@ import {
   readClientAccount,
   readClientRateLimits,
   resolveModelSettingsFromOptions,
-  sanitizeAcpRuntimeForExecutionMode,
+  resolveAcpLaunchRuntime,
 } from "./thread-model-options";
 import {
   buildLocalLinkedDirectory,
@@ -12665,30 +12665,22 @@ export class DesktopBackendRegistry {
           now: acpRuntimeStartedAt,
         })
       : acpRuntimeWithDefaults;
-    const effectiveExecutionMode =
-      isAcpBackendId(backend) &&
-      acpAgent?.registryId === "qwen" &&
-      executionMode === "default" &&
-      acpRuntimeStateRequiresFullAccess({
-        runtime: acpRuntimeWithModel,
-        runtimeCapabilities: acpRuntimeCapabilities,
-      })
-        ? "full-access"
-        : executionMode;
-    const acpRuntime = sanitizeAcpRuntimeForExecutionMode({
+    const acpRuntime = resolveAcpLaunchRuntime({
       backend,
-      executionMode: effectiveExecutionMode,
+      executionMode,
       runtime: acpRuntimeWithModel,
+      runtimeCapabilities: acpRuntimeCapabilities,
     });
     // Recheck the owner's actual native settings, including defaults that
     // were unavailable or changed since the caller read the project.
-    if (rejectExecutionModePromotion && (
-      effectiveExecutionMode !== executionMode
-      || (executionMode !== "full-access" && isAcpBackendId(backend)
-        && acpRuntimeStateRequiresFullAccess({ runtime: acpRuntime, runtimeCapabilities: acpRuntimeCapabilities }))
-    )) {
+    const nativeFullAccess = isAcpBackendId(backend) && executionMode !== "full-access"
+      && acpRuntimeStateRequiresFullAccess({ runtime: acpRuntime, runtimeCapabilities: acpRuntimeCapabilities });
+    if (rejectExecutionModePromotion && nativeFullAccess) {
       throw new Error("The destination's native mode requires Full Access. Operator authorization is required for that launch.");
     }
+    const effectiveExecutionMode = acpAgent?.registryId === "qwen" && executionMode === "default" && nativeFullAccess
+      ? "full-access"
+      : executionMode;
     const modeSettings = executionModeSettings(effectiveExecutionMode);
     const client = backend === "codex"
       ? this.getClient(backend, effectiveExecutionMode)
