@@ -94,6 +94,13 @@ modern version fails the connection. A successful [server/discover](https://mode
 selects 2026-07-28 and puts the version, client identity and capabilities
 on each upstream request. The agent-facing bridge keeps its SDK handshake.
 
+The bridge keeps object outputs intact and wraps other JSON results in
+`structuredContent.value` for the object-only SDK. For example, an array
+tool exposes its array schema under `outputSchema.properties.value`.
+The gateway reuses a modern tool catalog only while every page is fresh,
+up to the local cache limit. A missing or zero `ttlMs` makes a page
+immediately stale.
+
 When discovery advertises the [Events extension](https://modelcontextprotocol.io/extensions/events/overview),
 the adapter reserves two read-only tool names in that connection's catalog.
 Both routes apply their existing selection and approval rules. Neither
@@ -106,7 +113,8 @@ Settings nor catalog enumeration reads events.
 
 Select a type offering `poll`. Use its input schema for optional `arguments`.
 The server validates the subscription filters. A null or omitted cursor starts
-at the present. The caller retains the opaque result cursor and reuses it
+at the present. A missing result cursor becomes null, indicating that replay
+is unavailable. The caller retains an opaque result cursor and reuses it
 with the same name and arguments. Optional `maxAgeMs` bounds replay age.
 Polls default to 100 occurrences and accept 1–100. Each result is limited
 to 256 KiB of JSON and returned as structured content and text. Treat it as

@@ -135,6 +135,50 @@ describe("opt-in MCP discovery", () => {
     expect(sent).toHaveLength(2);
   });
 
+  it("returns a missing poll cursor as null in both result representations", async () => {
+    const { host, received, discover, reply } = await probe();
+    discover({ extensions: { [events]: {} } });
+    await host.send(poll(1, { name: "wanted" }));
+    const batch = { events: [], hasMore: false, nextPollMs: 100, truncated: false };
+    reply({ jsonrpc: "2.0", id: 1, result: batch });
+    const expected = { ...batch, cursor: null };
+    expect(received[1]).toMatchObject({ id: 1, result: {
+      structuredContent: expected, content: [{ type: "text", text: JSON.stringify(expected) }],
+    } });
+  });
+
+  it.each([undefined, -1, 0, 150])("normalizes modern catalog freshness %s without Events", async (ttlMs) => {
+    const { host, received, discover, reply } = await probe();
+    discover({ tools: {} });
+    await host.send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    reply({ jsonrpc: "2.0", id: 1, result: { tools: [], ttlMs } });
+    expect(received[1]).toMatchObject({ result: { ttlMs: Math.max(0, ttlMs ?? 0) } });
+  });
+
+  it("forwards SDK progress tokens independently of validated list and poll arguments", async () => {
+    const { host, sent, discover } = await probe();
+    discover({ extensions: { [events]: {} } });
+    await host.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+      name: "pwragent_events_list", _meta: { progressToken: 0 },
+    } });
+    await host.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: {
+      name: "pwragent_events_poll", arguments: { name: "wanted" }, _meta: { progressToken: "read" },
+    } });
+    expect(sent.slice(1)).toMatchObject([
+      { method: "events/list", params: { _meta: { progressToken: 0 } } },
+      { method: "events/poll", params: { name: "wanted", _meta: { progressToken: "read" } } },
+    ]);
+  });
+
+  it.each([false, 0, null, "text", [1], { field: 1 }].map((value) => ({ value })))("preserves unschematized JSON tool value $value", async ({ value }) => {
+    const { host, received, discover, reply } = await probe();
+    discover({ tools: {} });
+    await host.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "read" } });
+    reply({ jsonrpc: "2.0", id: 1, result: { structuredContent: value } });
+    const expected = value && typeof value === "object" && !Array.isArray(value) ? value : { value };
+    expect(received[1]).toEqual({ jsonrpc: "2.0", id: 1, result: { structuredContent: expected } });
+  });
+
   it.each([4, 8, 16])("correlates %i reversed polls with one request per read even with more pages", async (size) => {
     const { host, sent, received, discover, reply } = await probe();
     discover({ extensions: { [events]: {} } });

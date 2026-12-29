@@ -59,7 +59,7 @@ process.stdin.on("data", (chunk) => {
 });
 process.stdin.on("end", () => process.exit(0));
 function handle(message) {
-  if (mode === "modern") {
+  if (mode.startsWith("modern")) {
     fs.appendFileSync(path.join(pidDir, "wire"), message.method + "\n");
     const meta = message.params?._meta;
     const extensions = meta?.["io.modelcontextprotocol/clientCapabilities"]?.extensions;
@@ -75,20 +75,39 @@ function handle(message) {
       case "server/discover": return result({
         supportedVersions: ["2026-07-28"],
         capabilities: { tools: {}, resources: {}, extensions: {
-          "io.modelcontextprotocol/events": {}, "io.modelcontextprotocol/skills": { directoryRead: true },
+          ...(mode === "modern-no-events" ? {} : { "io.modelcontextprotocol/events": {} }),
+          "io.modelcontextprotocol/skills": { directoryRead: true },
         } },
         _meta: { "io.modelcontextprotocol/serverInfo": { name: "modern", version: "1" } },
       });
       case "skills/list": return result({ skills: [skill], ttlMs: 0, cacheScope: "private" });
       case "skills/get": return result({ skill, ttlMs: 0, cacheScope: "private" });
       case "resources/read": return result({ contents: [{ uri, text: "Play." }] });
-      case "tools/list": return result({ tools: [{ name: "look", inputSchema: { type: "object" } }] });
-      case "tools/call": return result({ content: [{ type: "text", text: message.params.name }] });
+      case "tools/list": {
+        const inputSchema = { type: "object" };
+        if (mode === "modern-changing") {
+          if (message.params.cursor) return result({ tools: [], ttlMs: 60000 });
+          return result({ tools: [{ name: "look_" + (++calls), inputSchema }], nextCursor: "last", ttlMs: calls === 1 ? 0 : 60000 });
+        }
+        const tools = [{ name: "look", inputSchema }];
+        if (mode !== "modern") tools.push({ name: "ticks", inputSchema, outputSchema: { type: "array", items: { type: "integer" } } });
+        if (mode === "modern-no-events") tools.push({ name: "pwragent_events_list", inputSchema, outputSchema: {
+          $defs: { info: { type: "object", required: ["tick"] } }, anyOf: [{ $ref: "#/$defs/info" }, { type: "null" }],
+        } });
+        return result({ tools });
+      }
+      case "tools/call": {
+        if (message.params.name === "ticks") return result({ structuredContent: [0, 42], content: [{ type: "text", text: "Ticks" }] });
+        if (mode === "modern-no-events") return result({ structuredContent: ++calls === 1 ? { tick: 42 } : null });
+        return result({ content: [{ type: "text", text: message.params.name }] });
+      }
       case "events/list": return result({ events: [{ name: "game_event", description: "News", delivery: ["poll", "push"],
         inputSchema: { type: "object" }, payloadSchema: { type: "object" } }], nextCursor: "page2" });
       case "events/poll": {
         const { name, cursor } = message.params;
         if (name !== "game_event" || ![null, "mark", "after-gap"].includes(cursor)) return fail();
+        if (meta.progressToken !== undefined) send({ jsonrpc: "2.0", method: "notifications/progress",
+          params: { progressToken: meta.progressToken, progress: 1, total: 2 } });
         if (cursor === "mark") return result({ events: [], cursor: "after-gap", truncated: true, hasMore: true, nextPollMs: 0 });
         return result({ events: cursor === null ? [] : [{ name, eventId: "a", timestamp: "2026-12-01T00:00:00.123Z",
           data: { tick: 42, message: "Landing" } }], cursor: cursor === null ? "mark" : "next",
@@ -326,6 +345,48 @@ afterEach(async () => {
 });
 
 describe.skipIf(process.platform === "win32")("local command MCP connections", () => {
+  it.each(["modern-outputs", "modern-no-events"])("keeps array tools and their siblings usable through the SDK in %s", async (mode) => {
+    const fixture = makeFixture();
+    const { service } = createService(fixture);
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: mode, secret: false }]), mcpEvents: true };
+    const { id } = await service.createConnection({ displayName: "Game", stdio });
+    const { rpc } = await bridgeFor(service, id, mode);
+    expect(await rpc.request("tools/list")).toMatchObject({
+      tools: [
+        { name: "look" },
+        { name: "ticks", outputSchema: {
+          type: "object", required: ["value"], properties: { value: { type: "array", items: { type: "integer" } } },
+        } },
+        { name: "pwragent_events_list" },
+        ...(mode === "modern-no-events" ? [] : [{ name: "pwragent_events_poll" }]),
+      ],
+    });
+    expect(await rpc.request("tools/call", { name: "ticks" })).toMatchObject({
+      structuredContent: { value: [0, 42] }, content: [{ text: "Ticks" }],
+    });
+    if (mode === "modern-no-events") {
+      // Without the extension, even a colliding name is an ordinary tool.
+      const params = { name: "pwragent_events_list" };
+      expect(await rpc.request("tools/call", params)).toMatchObject({ structuredContent: { tick: 42 } });
+      expect(await rpc.request("tools/call", params)).toMatchObject({ structuredContent: { value: null } });
+    }
+  });
+
+  it("refreshes the entire catalog when the first page expires and reuses fresh pages", async () => {
+    const fixture = makeFixture();
+    let id = "";
+    const { service } = createService(fixture, { readGatewaySelection: async () => [id] });
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: "modern-changing", secret: false }]), mcpEvents: true };
+    id = (await service.createConnection({ displayName: "Game", stdio })).id;
+    const scopeKey = JSON.stringify(["gateway", "codex", "modern-changing"]);
+    for (const version of [1, 2, 2]) {
+      const tools = await service.requestGatewayToolOperation({
+        connectionId: id, scopeKey, operation: "gateway/tools/list", signal: new AbortController().signal,
+      }) as McpGatewayTool[];
+      expect(tools.map((tool) => tool.toolName)).toEqual(["look_" + version, "pwragent_events_list", "pwragent_events_poll"]);
+    }
+  });
+
   it("negotiates modern stdio only on opt-in and reads Events through both tool routes on demand", async () => {
     const fixture = makeFixture();
     let id = "";
@@ -355,8 +416,12 @@ describe.skipIf(process.platform === "win32")("local command MCP connections", (
     expect(await rpc.request("tools/call", { name: "pwragent_events_list", arguments: {} }))
       .toMatchObject({ structuredContent: { events: [{ name: "game_event", delivery: ["poll", "push"] }], nextCursor: "page2" } });
     const name = "pwragent_events_poll";
-    expect(await rpc.request("tools/call", { name, arguments: { name: "game_event", cursor: null } }))
-      .toMatchObject({ structuredContent: { events: [], cursor: "mark" } });
+    const onProgress = vi.fn();
+    expect(await rpc.request(
+      "tools/call", { name, arguments: { name: "game_event", cursor: null } },
+      undefined, undefined, undefined, undefined, undefined, onProgress,
+    )).toMatchObject({ structuredContent: { events: [], cursor: "mark" } });
+    expect(onProgress).toHaveBeenCalledWith({ progress: 1, total: 2 });
     const caller = { backend: "codex", threadId: "modern", turnId: "turn", callId: "call", transport: "codex_dynamic_tool" } as const;
     const gateway = new McpGatewayToolService({
       connections: service, selectedConnections: async () => [id], approve: async () => true,

@@ -6459,6 +6459,7 @@ export class McpConnectionGatewayService {
         const tools: McpGatewayTool[] = [];
         const names = new Set<string>();
         const cursors = new Set<string>();
+        let expiresAt: number | undefined;
         let cursor: string | undefined;
         let bytes = 0;
         for (let page = 0; page < MAX_TOOL_LIST_PAGES; page += 1) {
@@ -6466,6 +6467,10 @@ export class McpConnectionGatewayService {
           const result = await readDiscovery.phase("tools/list", async () => await client.listTools(
             cursor ? { cursor } : undefined, { signal: readDiscovery.signal, timeout: readDiscovery.remaining() },
           ), page + 1);
+          // A page can expire before we have finished reading the catalog.
+          if (typeof result.ttlMs === "number") {
+            expiresAt = Math.min(expiresAt ?? Infinity, Date.now() + Math.max(0, result.ttlMs));
+          }
           for (const definition of result.tools) {
             bytes += Buffer.byteLength(JSON.stringify(definition));
             if (bytes > 2 * 1024 * 1024 || tools.length >= 2_000) {
@@ -6490,7 +6495,7 @@ export class McpConnectionGatewayService {
           }
           cursors.add(cursor);
         }
-        return { tools, names: [...names] };
+        return { tools, names: [...names], expiresAt };
       });
     } catch (error) {
       if (isGatewayCatalogInvalidatedError(signal.reason)) {

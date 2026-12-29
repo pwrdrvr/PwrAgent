@@ -36,10 +36,29 @@ const eventTools: Tool[] = [
 ];
 
 type EventRead = { method: "events/list" } | { method: "events/poll"; name: string; limit: number };
-type Pending = { method: "tools/list" } | EventRead;
+type Pending = { method: "tools/list" } | { method: "tools/call" } | EventRead;
 
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+// The v1 SDK requires an object at both boundaries. Keep object results
+// unchanged, including those allowed by a union with other JSON values.
+function legacyTool(tool: unknown): unknown {
+  if (!record(tool) || !record(tool.outputSchema) || tool.outputSchema.type === "object") return tool;
+  const { $defs, definitions, $id, ...schema } = tool.outputSchema;
+  // Keep local definition references relative to the document root.
+  const root = {
+    type: "object",
+    ...($defs !== undefined ? { $defs } : {}),
+    ...(definitions !== undefined ? { definitions } : {}),
+    ...($id !== undefined ? { $id } : {}),
+  };
+  const wrapped = { required: ["value"], properties: { value: schema } };
+  const outputSchema = typeof schema.type === "string"
+    ? { ...root, ...wrapped }
+    : { ...root, anyOf: [schema, { required: ["value"], properties: { value: { $ref: "#/anyOf/0" } } }] };
+  return { ...tool, outputSchema };
 }
 
 function failure(id: RequestId, message: string, code = -32603): JSONRPCMessage {
@@ -86,6 +105,7 @@ function validEvents(read: EventRead, result: Record<string, unknown>): boolean 
 }
 
 function eventResult(id: RequestId, read: EventRead, result: Record<string, unknown>): JSONRPCMessage {
+  if (read.method === "events/poll" && result.cursor === undefined) result = { ...result, cursor: null };
   if (!validEvents(read, result)) return failure(id, "Invalid " + read.method + " result.");
   const text = JSON.stringify(result);
   if (Buffer.byteLength(text) > MAX_MCP_CONTEXT_RESULT_BYTES) {
@@ -207,9 +227,19 @@ export class McpModernStdioTransport implements Transport {
     if (!pending) return this.onmessage?.(message);
     if (pending.method === "tools/list") {
       if (!Array.isArray(result.tools)) return this.onmessage?.(failure(id, "Invalid MCP tool list."));
-      const tools = result.tools.filter((tool) => !record(tool) || (tool.name !== LIST && tool.name !== POLL));
-      if (!result.nextCursor) tools.push(...eventTools);
-      return this.onmessage?.({ ...message, result: { ...result, tools } });
+      const tools: unknown[] = [];
+      for (const tool of result.tools) {
+        if (this.events && record(tool) && (tool.name === LIST || tool.name === POLL)) continue;
+        tools.push(legacyTool(tool));
+      }
+      if (this.events && !result.nextCursor) tools.push(...eventTools);
+      const ttlMs = count(result.ttlMs) ? result.ttlMs : 0;
+      return this.onmessage?.({ ...message, result: { ...result, tools, ttlMs } });
+    }
+    if (pending.method === "tools/call") {
+      const value = result.structuredContent;
+      if (value === undefined || record(value)) return this.onmessage?.(message);
+      return this.onmessage?.({ ...message, result: { ...result, structuredContent: { value } } });
     }
     this.onmessage?.(eventResult(id, pending, result));
   }
@@ -242,8 +272,8 @@ export class McpModernStdioTransport implements Transport {
     }
     const { id } = message;
     let { method, params = {} } = message;
-    if (this.events && method === "tools/list") {
-      if (!this.upstreamTools) return this.onmessage?.({ jsonrpc: "2.0", id, result: { tools: eventTools } });
+    if (method === "tools/list") {
+      if (this.events && !this.upstreamTools) return this.onmessage?.({ jsonrpc: "2.0", id, result: { tools: eventTools } });
       this.pending.set(id, { method });
     } else if (this.events && method === "tools/call" && (params.name === LIST || params.name === POLL)) {
       const args = params.arguments === undefined ? {} : params.arguments;
@@ -251,7 +281,14 @@ export class McpModernStdioTransport implements Transport {
       if (!read || !record(args)) return this.onmessage?.(failure(id, "Invalid MCP Events arguments.", -32602));
       method = read.method;
       this.pending.set(id, read);
-      params = read.method === "events/poll" ? { cursor: null, maxEvents: read.limit, ...args } : args;
+      const progressToken = params._meta?.progressToken;
+      params = {
+        ...(read.method === "events/poll" ? { cursor: null, maxEvents: read.limit } : {}),
+        ...args,
+        ...(progressToken !== undefined ? { _meta: { progressToken } } : {}),
+      };
+    } else if (method === "tools/call") {
+      this.pending.set(id, { method });
     }
     try {
       await this.inner.send({ ...message, method, params: { ...params, _meta: { ...params._meta, ...this.metadata } } }, options);
