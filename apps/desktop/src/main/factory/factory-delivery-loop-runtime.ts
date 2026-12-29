@@ -2236,7 +2236,8 @@ export function createFactoryDeliveryLoopRuntime(
   }>();
   // In-memory only: the PRD pointers the repo policy declared at the last read.
   const atlassianPrdScopeByProject = new Map<string, FactoryAtlassianPrdScope>();
-  const pendingTrackerReads = new Map<string, Promise<FactoryDeliveryLoopSyncResult>>();
+  type TrackerRead = FactoryDeliveryLoopSyncResult & { observed: readonly FactoryDeliveryLoopIssueInput[] };
+  const pendingTrackerReads = new Map<string, Promise<TrackerRead>>();
   const linearScopeRevisionByProject = new Map<string, number>();
   const lastOpenPullRequestsByProject = new Map<string, readonly FactoryRepoPullRequest[]>();
   const lastScheduledAtByProject = new Map<string, number>();
@@ -2594,7 +2595,11 @@ export function createFactoryDeliveryLoopRuntime(
     ]);
     const pending = pendingTrackerReads.get(key);
     if (pending) return pending;
-    const read = options.syncProjectIssues!(input).finally(() => pendingTrackerReads.delete(key));
+    // A snapshot and a sweep can share this read. Only the initiating snapshot
+    // describes what the tracker could have retired, even for a later caller.
+    const read = options.syncProjectIssues!(input)
+      .then(result => ({ ...result, observed: input.persistedIssues }))
+      .finally(() => pendingTrackerReads.delete(key));
     pendingTrackerReads.set(key, read);
     return read;
   }
@@ -2639,12 +2644,10 @@ export function createFactoryDeliveryLoopRuntime(
     let currentIssues: FactoryDeliveryLoopIssueInput[];
     let syncWarnings: string[] = [];
     let hydratedFromSync = false;
-    let fullLinearSync = false;
-    let githubFullSync = false;
     let syncedReadyFrontIds: string[] | undefined;
     let commitDagSync: FactoryDeliveryLoopSyncResult["commitDagSync"];
     let observedActiveTaskIdSet: Set<string> | undefined;
-    let syncResult: FactoryDeliveryLoopSyncResult | undefined;
+    let syncResult: TrackerRead | undefined;
     let fetchedLinearIssueIds: ReadonlySet<string> | undefined;
     let fetchedAtlassianIssueIds: ReadonlySet<string> | undefined;
     let unhydratedAtlassianIssueIds: ReadonlySet<string> | undefined;
@@ -2661,10 +2664,10 @@ export function createFactoryDeliveryLoopRuntime(
         ...(initialResolved.policy ? { policy: initialResolved.policy } : {}),
         signal: runSignal,
         persistToDag: false,
-      }, scopeRevision).catch((error: unknown): FactoryDeliveryLoopSyncResult => {
+      }, scopeRevision).catch((error: unknown): TrackerRead => {
         if (error instanceof Error && error.name === "AbortError") throw error;
         return {
-          issues: persistedIssues ?? [],
+          issues: persistedIssues ?? [], observed: [],
           warnings: [error instanceof Error ? error.message : String(error)],
         };
       });
@@ -2672,8 +2675,6 @@ export function createFactoryDeliveryLoopRuntime(
       currentIssues = [...synced.issues];
       syncWarnings = synced.warnings ? [...synced.warnings] : [];
       hydratedFromSync = true;
-      fullLinearSync = synced.fullLinearSync === true;
-      githubFullSync = synced.githubFullSync === true;
       syncedReadyFrontIds = synced.readyFrontIds;
       commitDagSync = synced.commitDagSync;
       openPullRequests = synced.openPullRequests;
@@ -3558,8 +3559,16 @@ export function createFactoryDeliveryLoopRuntime(
             });
           }
         }
-        if (held && portsCompletedCleanly && hydratedFromSync && (fullLinearSync || githubFullSync) && syncWarnings.length === 0) {
-          store.pruneIssuesNotIn?.(input.projectKey, currentIssues.map((item) => item.id));
+        if (held && portsCompletedCleanly && syncWarnings.length === 0
+          && syncResult && (syncResult.fullLinearSync || syncResult.githubFullSync)) {
+          const retained = new Set(currentIssues.map(item => item.id));
+          const retired: string[] = [];
+          for (const item of syncResult.observed) {
+            const complete = item.source === "github" ? syncResult.githubFullSync
+              : (item.source ?? "linear") === "linear" && syncResult.fullLinearSync;
+            if (complete && !retained.has(item.id)) retired.push(item.id);
+          }
+          if (retired.length) store.pruneIssues?.(input.projectKey, retired);
         }
       } finally {
         finishDispatch?.();

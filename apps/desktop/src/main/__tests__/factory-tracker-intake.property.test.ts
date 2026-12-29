@@ -1033,7 +1033,7 @@ describe("Factory unified Tracker & policy boundary properties (PWR-242)", () =>
         for (const i of list) storedIssues.set(i.id, structuredClone(i));
         return list.length;
       },
-      pruneIssuesNotIn: () => 0,
+      pruneIssues: () => 0,
     };
     const issue1: FactoryDeliveryLoopIssueInput = {
       id: "iss-1",
