@@ -5,7 +5,7 @@ import { capableCodingModel, factoryCodingAccountRef } from "./factory-selection
 import { factoryPolicyDailyLimits } from "@pwragent/owner-core/factory-day-cost";
 import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
 import {
-  classifyFactoryCodingSubscription,
+  factorySubscriptionClassifier,
   explicitHigherLevelDailyLimit,
   factoryDailyLimitSources,
   resolveFactoryCodingBudgetMode,
@@ -90,14 +90,15 @@ export function factoryModelChoices(backends: Catalog, decisions: readonly (Deci
     if (!available || discoveryPending || backend.codexOpenAiProviderEnabled === false) continue;
     const verified = accountRef && account?.planType;
     if (!verified && kind !== "claude") continue;
-    const subscription = verified ? classifyFactoryCodingSubscription(backend) : undefined;
+    const classify = verified ? factorySubscriptionClassifier(backend) : undefined;
     for (const model of launchpadOptions?.models ?? []) {
       const { id } = model;
       if (model.providerId || counts.get(id) !== 1 || !capableCodingModel(id) || id.length > 128 || codexProviderIdOfModel(id)) continue;
-      if (!verified || !subscription) {
+      if (!verified || !classify) {
         awaitingSession.push(id);
         continue;
       }
+      const subscription = classify(id);
       coding.push({
         model: id, backend: kind, plan: account.planType, accountRef,
         ...(subscription.eligible

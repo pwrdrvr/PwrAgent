@@ -73,6 +73,14 @@ describe("Claude usage normalization", () => {
     expect(claudeStreamRateLimits({ status: "allowed", rateLimitType: "overage", utilization: 0.2 })[0].name)
       .toBe("Extra usage");
   });
+  it("distinguishes an unavailable Claude reading from a successful one without extra usage", () => {
+    const usage = (available: boolean) => ({ rate_limits_available: available, rate_limits: {
+      seven_day: { utilization: 20 },
+    } }) as unknown as SDKControlGetUsageResponse;
+    expect(claudeExtraUsage(usage(false))).toBeUndefined();
+    expect(claudeExtraUsage(usage(true))).toEqual({ enabled: false });
+  });
+
   it("preserves Claude extra_usage separately for fail-closed Factory subscription overage classification", () => {
     const activeOverageUsage = { rate_limits_available: true, rate_limits: {
       seven_day: { utilization: 100, resets_at: "2026-10-27T00:00:00Z" },

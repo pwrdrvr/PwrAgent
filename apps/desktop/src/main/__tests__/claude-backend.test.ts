@@ -4256,7 +4256,7 @@ describe("Claude SDK backend", () => {
       expect(f.backend.liveSessionThreadIds()).toEqual([f.threadId]);
       expect(f.backend.backgroundTaskThreadIds()).toEqual([]);
       expect((await f.backend.readThread(f.threadId)).threadStatus).toBe("idle");
-      const claude = f.backend.summary();
+      const claude = { ...f.backend.summary(), claudeExtraUsage: f.backend.factoryClaudeExtraUsage() };
       const codex = {
         ...claude, kind: "codex" as const, claude: undefined, rateLimits: [{ name: "Weekly", usedPercent: 40 }],
         account: { type: "chatgpt" as const, accountId: "reviewer", planType: "pro", requiresOpenaiAuth: true },

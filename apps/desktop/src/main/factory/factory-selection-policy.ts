@@ -1,6 +1,6 @@
 import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
-import { classifyFactoryCodingSubscription, type FactoryClaudeExtraUsage, type FactorySubscriptionEligibility } from "@pwragent/shared/factory-budget";
+import { factorySubscriptionClassifier, type FactoryClaudeExtraUsage } from "@pwragent/shared/factory-budget";
 import type { FactoryProjectAutomation } from "@pwragent/shared/factory-workflow";
 import { usageAccountKey } from "../usage-account-identity";
 import { defaultReasoningEffort, reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
@@ -98,7 +98,7 @@ export const CLAUDE_SESSION_UNVERIFIED = "No live Claude session verifies the ac
 /** One catalog index serves the approved slots and any model offered as an alternative. */
 export function codingResolver(owner: CodingOwner, backends: readonly BackendSummary[], now: number) {
   const catalog = new Map<string, { entry: BackendSummary; candidate: BackendModelOption }[]>();
-  const subscriptionByBackend = new Map<BackendSummary["kind"], FactorySubscriptionEligibility>();
+  const subscriptionByBackend = new Map<BackendSummary, ReturnType<typeof factorySubscriptionClassifier>>();
   for (const entry of backends) {
     for (const candidate of entry.launchpadOptions?.models ?? []) {
       const matches = catalog.get(candidate.id);
@@ -135,15 +135,16 @@ export function codingResolver(owner: CodingOwner, backends: readonly BackendSum
     if (!accountRef && entry.kind === "claude") return CLAUDE_SESSION_UNVERIFIED;
     if (!accountRef || (options?.accountRef !== undefined && accountRef !== options.accountRef)) return "Account or plan unverified.";
     if (unlimitedCoding) {
-      let subscription = subscriptionByBackend.get(entry.kind);
-      if (!subscription) {
-        subscription = classifyFactoryCodingSubscription(
+      let classify = subscriptionByBackend.get(entry);
+      if (!classify) {
+        classify = factorySubscriptionClassifier(
           entry.kind === "claude"
             ? { ...entry, claudeExtraUsage: owner.factoryClaudeExtraUsage?.() }
             : entry,
         );
-        subscriptionByBackend.set(entry.kind, subscription);
+        subscriptionByBackend.set(entry, classify);
       }
+      const subscription = classify(model);
       if (!subscription.eligible) {
         return `Subscription unlimited coding unavailable for ${entry.kind} (${model}): ${subscription.reason}`;
       }

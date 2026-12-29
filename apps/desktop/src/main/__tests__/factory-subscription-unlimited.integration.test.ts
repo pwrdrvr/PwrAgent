@@ -117,6 +117,7 @@ function claudeSubBackend(extra: Partial<BackendSummary> = {}): BackendSummary {
     kind: "claude",
     available: true,
     account: { accountId: "claude-sub-acct", planType: "max_5x" },
+    claudeExtraUsage: { enabled: false },
     rateLimits: [{ name: "Weekly", usedPercent: 20 }],
     claude: { authMethod: "claude-account", authStatus: "signed-in" },
     launchpadOptions: {

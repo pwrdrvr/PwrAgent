@@ -188,7 +188,7 @@ function describe(
   const grouped = preferences && (preferences.semiAuto || preferences.turnMaxUsd !== undefined
     || preferences.codingBudgetMode !== undefined || preferences.autoMergeLow);
   if (preferences && selection.models.decision && selection.models.decision !== env.jevModel) {
-    throw new Error("Grouped PR Late setup requires the named Jev route. Use set_models for other decisions.");
+    throw new Error("Grouped PR Late setup requires the named Jev route. For OpenAI Decisions, open Factory → Project setup on the owner.");
   }
   const changes: FactorySetupPlan["changes"] = [];
   const prerequisites: FactorySetupBlocker[] = [];
