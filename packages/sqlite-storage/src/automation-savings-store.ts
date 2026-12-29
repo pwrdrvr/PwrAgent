@@ -8,7 +8,7 @@ import {
 } from "@pwragent/owner-core/dreaming-study";
 import { dreamingScopeFields, type DreamingActor, type DreamingResult, type DreamingScope } from "@pwragent/shared/automation-savings";
 import { ThreadTodoStore } from "./thread-todo-store";
-import { readDreamingScans } from "./dreaming-scans";
+import { readDreamingReviewSources, readDreamingScans } from "./dreaming-scans";
 import { toolControls } from "./tool-turn-evidence";
 import type { StateDb } from "./state-db";
 import { sqliteUsageActivityChangeVersion } from "./sqlite-usage-activity-change-version";
@@ -465,6 +465,10 @@ export class AutomationSavingsStore implements SavingsReader {
       }
       if (changed) this.state.setMeta("dreaming.studies", JSON.stringify(studies));
     }).immediate();
+  }
+
+  reviewSources(scans: NonNullable<DreamingResult["scans"]>) {
+    return readDreamingReviewSources(this.state, scans);
   }
 
   dreamingStatus(): Pick<DreamingResult, "last" | "nextAllowedAt" | "startedFixes" | "scans"> {

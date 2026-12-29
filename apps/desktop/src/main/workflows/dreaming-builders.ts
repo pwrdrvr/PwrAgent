@@ -28,6 +28,28 @@ export function dreamingProject(host: DesktopBackendRegistry, backend: string, t
   if (directories?.length === 1) return classifyDirectory(directories[0]!).key;
 }
 
+/** Link only owner-local sources still visible in the saved scope. A cold
+ * cache can withhold a link, but must never trigger a provider read. */
+export function savedDreamingSources(
+  host: DesktopBackendRegistry, store: ReturnType<typeof automationSavingsStorage>, scans: DreamingResult["scans"],
+): NonNullable<DreamingResult["reviewSources"]> {
+  if (!scans?.length) return [];
+  const cache = new Map<string, ReturnType<DesktopBackendRegistry["getCachedThreadSummary"]>>();
+  return store.reviewSources(scans).map(({ ref, projectKey, citations }) => {
+    const sources = citations.flatMap(({ backend, threadId }, index) => {
+      const id = JSON.stringify([backend, threadId]);
+      if (!cache.has(id) && cache.size < 128) cache.set(id, host.getCachedThreadSummary?.({ backend, threadId }));
+      const thread = cache.get(id);
+      if (!thread || thread.id !== threadId || thread.source !== backend || thread.archivedAt !== undefined
+        || thread.linkedDirectories.length > 1) return [];
+      const directory = thread.linkedDirectories[0];
+      if (projectKey && (!directory || classifyDirectory(directory).key !== projectKey)) return [];
+      return [{ backend, threadId, title: "Source thread " + (index + 1) }];
+    });
+    return { ...ref, sources, unavailable: citations.length - sources.length };
+  });
+}
+
 /** Enrich the leading repair in an explicit owner preview only, after leaving the shared scan.
  * One project lookup, even with eight proposals. No role impersonation or profile-wide search. */
 export async function citeDreamingKnowledge(result: DreamingResult, knowledge: DesktopBackendRegistry["dreamingKnowledge"],
@@ -84,6 +106,7 @@ export function builderCards(proposals: DreamingProposal[], scope: DreamingScope
     const metric = p.affectedRuns >= 2 ? "failurePct" : p.micros ? "usd" : "tokens";
     const total = metric === "failurePct" ? 100 * p.affectedRuns : metric === "usd" ? p.micros / 1e6 : p.tokens;
     const evidence = { source: p.source, slug: p.slug, projectKey: p.projectKey ?? null,
+      citations: (p.sources ?? []).slice(0, 4).map(({ backend, threadId }) => ({ backend, threadId })),
       baseline: { metric, before: total / p.runs, beforeRuns: p.runs,
         ...(p.source !== "token_miser" ? { beforeSuccessPct: 100 * (p.runs - p.failures) / p.runs } : {}) } };
     return [{ title, detail, key, project, evidence, action: { type: "start_thread", title, prompt,

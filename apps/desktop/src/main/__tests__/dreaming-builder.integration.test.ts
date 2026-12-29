@@ -59,12 +59,18 @@ it("turns recurring low-cost failures into one isolated operator start across sc
   await knowledge.change({ projectKey }, "project", { action: "save", text: "pnpm test uses the staged runtime." }, async () => {});
   await knowledge.change({ projectKey: "directory:/elsewhere" }, "project", { action: "save", text: "pnpm test PRIVATE" }, async () => {});
   const recall = vi.spyOn(knowledge, "recall");
+  let sourceState = "visible";
   const host = {
     dreamingKnowledge: knowledge,
     resolveThreadFileAccessRoots: async () => [tempDir], resolveAgentCallerExecutionMode: async () => "full-access",
     getThreadAgentMetadata: async () => ({}),
-    getCachedThreadSummary: ({ threadId }: { threadId: string }) =>
-      ({ linkedDirectories: [{ path: threadId === "elsewhere" ? "/elsewhere" : tempDir }] }),
+    getCachedThreadSummary: ({ threadId, backend }: { threadId: string; backend: string }) => {
+      const state = threadId === "two" ? sourceState : "";
+      if (state === "gone") return;
+      return { id: threadId, source: state === "other backend" ? "claude" : backend, title: "PRIVATE",
+        archivedAt: state === "archived" ? 1 : undefined,
+        linkedDirectories: [{ path: threadId === "elsewhere" || state === "moved" ? "/elsewhere" : tempDir }] };
+    },
     callScriptTool: vi.fn(async (_: unknown, name: string, args: Record<string, unknown>) => {
       if (name === "workflow_trigger") return service.handle(name, args, { ...actor, transport: "mcp" });
       if (name !== "add_todo" || args.project !== projectKey) throw new Error("Unexpected dispatch");
@@ -138,10 +144,26 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     const owner = { backend: actor.backend, threadId: actor.threadId };
     const second = StateDb.open(dbPath);
     try {
-      const saved = new WorkflowGraphStore(second, path.join(tempDir, "graphs"), builtinWorkflows).savings().dreamingStatus();
+      const reopened = new WorkflowGraphStore(second, path.join(tempDir, "graphs"), builtinWorkflows);
+      const saved = reopened.savings().dreamingStatus();
       expect(saved.scans).toEqual([{ projectKey, actor: owner, sampled: true, at: expect.any(Number),
         open: [{ actor: owner, key: card!.key, todoId: card!.id }] }]);
       expect(JSON.stringify(saved.scans)).not.toContain("PRIVATE");
+      const cold = new WorkflowService(host, async () => { throw new Error(); }, () => false, String, reopened,
+        script, async () => [project]);
+      const status = (viewer?: "operator") => cold.dreaming({ action: "status" }, () => undefined, viewer);
+      expect((await status()).reviewSources).toBeUndefined();
+      const local = await status("operator");
+      expect(local.reviewSources).toMatchObject([{ todoId: card!.id, actor: owner, key: card!.key,
+        sources: [{ threadId: "one" }, { threadId: "two" }] }]);
+      expect(JSON.stringify(local.reviewSources)).not.toContain("PRIVATE");
+      for (sourceState of ["moved", "gone", "other backend", "archived"]) {
+        expect.soft((await status("operator")).reviewSources, sourceState).toMatchObject([{
+          sources: [{ threadId: "one" }], unavailable: 1,
+        }]);
+      }
+      sourceState = "visible";
+      cold.stop();
     } finally {
       second.close();
     }
@@ -168,6 +190,7 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     expect((await preview()).preview?.proposals).toMatchObject([{ status: "done", launched: true }]);
     const status = await service.dreaming({ action: "status" }, () => undefined);
     expect(status.scans).toMatchObject([{ projectKey, open: [] }]);
+    expect((await service.dreaming({ action: "status" }, () => undefined, "operator")).reviewSources ?? []).toEqual([]);
     expect(status.startedFixes).toMatchObject([{ actor: { threadId: actor.threadId }, todoId: card!.id, projectKey,
       startedThread: { backend: "codex", threadId: "repair" } }]);
     const fix = status.startedFixes![0]!;
@@ -367,6 +390,12 @@ it("keeps one completed scan per exact scope, retains the offering Agent and nev
     expect(status().map(s => [s.projectKey, s.targetProjectKey, s.open.map(item => item.todoId)])).toEqual([
       [undefined, projectKey, ["original"]], [projectKey, undefined, ["original"]], [undefined, undefined, ["original"]],
     ]);
+    // Reusing the original native ID under another Agent cannot bind a
+    // different review to the previous actor's scan.
+    const move = db.raw.prepare("UPDATE thread_todos SET thread_id = ? WHERE todo_id = 'original'");
+    move.run("other-owner");
+    expect.soft(status().flatMap(s => s.open)).toEqual([]);
+    move.run(actor.threadId);
     todos.setStatus({ id: "original", status: "dismissed", now: 2 });
     todos.insert({ ...offer, id: "later", now: 3 });
     expect(status().flatMap(s => s.open)).toEqual([]);

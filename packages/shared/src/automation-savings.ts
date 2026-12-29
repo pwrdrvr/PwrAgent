@@ -100,6 +100,11 @@ export type DreamingScan = DreamingScope & {
 
 export type DreamingResult = {
   scans?: DreamingScan[];
+  /** Resolved only for the local operator. Never trust a link parsed from the draft text. */
+  reviewSources?: (DreamingScan["open"][number] & {
+    sources: (DreamingActor & { title: string })[];
+    unavailable?: number;
+  })[];
   /** A start is not an adoption. The operator confirms deployment with track. */
   startedFixes?: (DreamingScope & {
     todoId: string;

@@ -45,7 +45,8 @@ it("mines local corrections once, with one capped decision and only human-review
   const host = {
     resolveThreadFileAccessRoots: async () => [tempDir], resolveAgentCallerExecutionMode: async () => "full-access",
     getThreadAgentMetadata: async () => ({}),
-    getCachedThreadSummary: () => ({ linkedDirectories: [{ path: tempDir }] }),
+    getCachedThreadSummary: ({ threadId }: { threadId: string }) =>
+      ({ id: threadId, source: "codex", linkedDirectories: [{ path: tempDir }] }),
     assertNotBootstrap: vi.fn(),
     assertOrdinaryThread: vi.fn(),
     overlayStore: new SqliteOverlayStore(db),
@@ -141,6 +142,16 @@ it("mines local corrections once, with one capped decision and only human-review
     const ledger = store.savings();
     const keys = cards.map(card => card.key!);
     expect(ledger.dreamingStatus().scans?.[0]?.open.map(row => row.key).sort()).toEqual([...keys].sort());
+    // The operator can navigate from either persisted draft without replaying
+    // the source conversation or exposing citations to another caller.
+    const sources = (await service.dreaming({ action: "status" }, () => undefined, "operator")).reviewSources;
+    expect(sources).toHaveLength(2);
+    for (const card of cards) {
+      const refs = sources!.find(ref => ref.key === card.key && ref.todoId === card.id);
+      expect(refs?.sources.map(source => source.threadId).sort()).toEqual([...ids].sort());
+    }
+    expect((await service.dreaming({ action: "status" }, () => undefined)).reviewSources).toBeUndefined();
+    expect(replays).toHaveBeenCalledTimes(2);
     const scan = () => scanCorrections(host, ledger, now, new AbortController().signal);
     expect(ledger.correctionOutcomes(keys).map(entry => entry.status)).toEqual(["drafted", "drafted"]);
     expect(await scan()).toEqual([]);

@@ -54,7 +54,8 @@ import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { isAppServerBackendKind, type ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import { verifiedDraft, testDraft } from "./dreaming-controls";
 import { dreamingOffer } from "../thread-todos/dreaming-offer";
-import { builderCards, citeDreamingKnowledge, dreamingProject, dreamingProposals, dreamingScope, type DreamingDirectories } from "./dreaming-builders";
+import { builderCards, citeDreamingKnowledge, dreamingProject, dreamingProposals, dreamingScope,
+  savedDreamingSources, type DreamingDirectories } from "./dreaming-builders";
 import { dreamingBatch } from "./dreaming-corrections";
 import { dreamingReflection, guidanceOffer, validateDreamingReflection } from "./dreaming-reflection";
 import { correctionCards } from "./dreaming-targets";
@@ -223,9 +224,13 @@ export class WorkflowService {
   async dreaming(request: DreamingRequest, readTodo: (id: string) => ThreadTodo | undefined,
     viewer?: "operator"): Promise<DreamingResult> {
     const result = await this.dreamingResult(request, readTodo, viewer);
-    if (viewer !== "operator" || !result.evaluations.length) return result;
+    if (viewer !== "operator") return result;
     workflowCheck(!this.stopped, "owner stopped");
-    return { ...result, evaluations: this.store.savings().linkTrackedRepairs(result.evaluations) };
+    const ledger = this.store.savings();
+    const reviewSources = request.action === "status" || request.action === "preview"
+      ? savedDreamingSources(this.host, ledger, result.scans) : [];
+    return { ...result, ...(reviewSources.length ? { reviewSources } : {}),
+      evaluations: result.evaluations.length ? ledger.linkTrackedRepairs(result.evaluations) : result.evaluations };
   }
 
   private async dreamingResult(request: DreamingRequest, readTodo: (id: string) => ThreadTodo | undefined,
