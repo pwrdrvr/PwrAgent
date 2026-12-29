@@ -133,6 +133,7 @@ it("closes everything when the person ends it at any point of the start", async 
     // Every answer from iOS and from the computer comes in any order.
     it.state.slow = s.schedule(Promise.resolve());
     sound.wait = s.schedule(Promise.resolve());
+    sound.replacing = s.schedule(Promise.resolve());
     void call.start();
     line.tell({ kind: "answer", sdp: "v=0\r\n" }, { kind: "live" });
     for (let step = 0; step < steps; step++) {
@@ -143,6 +144,7 @@ it("closes everything when the person ends it at any point of the start", async 
     call.end();
     while (s.count()) await s.waitOne();
     await gone(it);
+    expect(it.state.wrong).toBeUndefined();
   }), { numRuns: Number(process.env.MBT_RUNS) || 40 });
 }, process.env.MBT_RUNS ? 120_000 : undefined);
 
@@ -175,12 +177,12 @@ it("ends when the voice service never answers", async () => {
 });
 
 // Gateway control and the four steps on the audio path can finish independently.
-async function waitingFor(step) {
+async function waitingFor(step, replacement = false) {
   const it = rig(), { call, sound, line } = it;
   const gate = Promise.withResolvers();
   if (step === "microphone") sound.wait = gate.promise;
   if (step === "replaceTrack") sound.replacing = gate.promise;
-  void call.start();
+  void call.start(replacement);
   await tick();
   const peer = sound.peers[0], answer = { kind: "answer", sdp: "v=0\r\n" };
   if (step === "peer") peer.setRemoteDescription = async () => {
@@ -235,6 +237,19 @@ it("does not replace a failed peer that never carried microphone audio", async (
   const it = await waitingFor("peer");
   it.sound.peers[0].become("failed");
   expect(it.call.view.dropped).toBeUndefined();
+  await gone(it);
+});
+
+it.each([true, false])("waits for attachment before confirming a replacement (hidden: %s)", async hidden => {
+  const it = await waitingFor("replaceTrack", true), { call, state } = it;
+  call.mute(true);
+  expect(state.tones).toEqual([]);
+  if (hidden) call.visible(false);
+  it.release();
+  await tick();
+  expect(call.over).toBe(hidden);
+  expect(state.tones).toEqual(hidden ? [] : [[440, 550, 660]]);
+  call.end();
   await gone(it);
 });
 
