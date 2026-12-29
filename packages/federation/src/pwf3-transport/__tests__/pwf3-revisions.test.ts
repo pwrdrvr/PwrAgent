@@ -233,7 +233,6 @@ function contract(): Contract {
     }
   }
   const routes: Contract["routes"] = {};
-  const declared = new Map(pwf3Operations.map(op => [nameOf(op), op]));
   const hashes = new WeakMap<Operation["responseSchema"], string>();
   function schemaHash(schema: Operation["responseSchema"]) {
     let hash = hashes.get(schema);
@@ -255,21 +254,13 @@ function contract(): Contract {
     const request = decode(encoded);
     const selected = op.resolve(request, navigation, features);
     const phone = connectCallVersion(op.method, request);
-    const name = nameOf(op);
-    const base = declared.get(name)!;
-    let key = requestGate(name, encoded);
-    let decision = gate(selected);
-    const negotiated = navigation !== undefined || features !== undefined;
-    if (negotiated) key += features === undefined ? " navigation=" + navigation : " features=" + features;
-    // A legitimate extension can change the aggregate shape hash. Keep the
-    // projection chosen for each older selector independently comparable.
-    const { responseSchema, streamItemSchema } = selected;
-    if (negotiated || schemaHash(responseSchema) !== schemaHash(base.responseSchema)) {
-      decision += " response=" + schemaHash(responseSchema);
-    }
-    if (streamItemSchema && (negotiated || !base.streamItemSchema || schemaHash(streamItemSchema) !== schemaHash(base.streamItemSchema))) {
-      decision += " stream=" + schemaHash(streamItemSchema);
-    }
+    let key = requestGate(nameOf(op), encoded);
+    if (navigation !== undefined) key += " navigation=" + navigation;
+    if (features !== undefined) key += " features=" + features;
+    // An extension can change the aggregate descriptor. Pin every selected
+    // projection independently, including the default reply and stream.
+    let decision = gate(selected) + " response=" + schemaHash(selected.responseSchema);
+    if (selected.streamItemSchema) decision += " stream=" + schemaHash(selected.streamItemSchema);
     gates[key] = decision + (phone ? " phone=" + phone : "");
   }
   for (const op of pwf3Operations) {
@@ -462,17 +453,29 @@ function activityExtension() {
   return { prior, next, method, route };
 }
 
-it("keeps published picture replies pinned when adding activity to the same operation", () => {
+it.each([
+  { projection: "default", request: decode(conditional["thread.history"][1]) },
+  { projection: "picture", request: pictures },
+])("keeps the $projection history reply pinned when adding activity", ({ request }) => {
   const { prior, next, method } = activityExtension();
   prior.shapes[method] = "before-activity";
   expect(checkIntegration(prior, next)).toEqual([]);
-  const id = requestGate(method, wire(pictures));
+  const id = requestGate(method, wire(request));
   const history = getPwf3Operation(method)!;
-  const old = fingerprint(history.resolve(pictures).responseSchema.describe());
+  const old = fingerprint(history.resolve(request).responseSchema.describe());
   const changed = fingerprint(history.resolve(activity).responseSchema.describe());
   expect(old).not.toBe(changed);
   next.gates[id] = next.gates[id].replace(old, changed);
   expect(checkIntegration(prior, next)).toContainEqual(expect.stringContaining("gates " + id));
+});
+
+it("pins the default search stream independently of the operation descriptor", () => {
+  const method = "search.threads";
+  const search = getPwf3Operation(method)!;
+  const request = sample(search.requestSchema.describe());
+  const id = requestGate(method, wire(request));
+  const stream = search.resolve(request).streamItemSchema!;
+  expect(approvedContract().gates[id]).toContain("stream=" + fingerprint(stream.describe()));
 });
 
 it("pins the stream selected by a conditional command subscription", () => {
