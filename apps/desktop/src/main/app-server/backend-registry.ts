@@ -295,6 +295,8 @@ import {
   shouldMaterializeLiveTranscriptImageEvent,
   toTranscriptImageProtocolUrl,
 } from "../transcript-images";
+import { resolveDefaultCodexHome } from "@pwrdrvr/codex-discovery";
+import { captureVisualizations, completedVisualization } from "../visualization-snapshots";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { ThreadGoalControl, type ThreadGoalAdmissionGuard, type ThreadGoalGate } from "./thread-goal-control";
 import type { ThreadGoalRequest, ThreadGoalState } from "@pwragent/shared/contracts/thread-goal";
@@ -30746,13 +30748,14 @@ export class DesktopBackendRegistry {
     const key = `${event.backend}:${threadId}`;
     const previous = this.transcriptImageWork.get(key);
     const materializeImages = shouldMaterializeLiveTranscriptImageEvent(event);
+    const chart = completedVisualization(event);
     // Keep lifecycle bookkeeping (including queue release) and subsequent
     // transcript events behind image work, in arrival order. Extend the chain
     // through delivery, so idle or the next turn cannot overtake a held terminal.
     const orderedNotification = notification.method.startsWith("turn/")
       || notification.method === "thread/status/changed"
       || notification.method.startsWith("item/");
-    if (!materializeImages && (!previous || !orderedNotification) && !(beforeEmit && orderedNotification)) {
+    if (!chart && !materializeImages && (!previous || !orderedNotification) && !(beforeEmit && orderedNotification)) {
       return beforeEmit
         ? beforeEmit().then(() => this.emitEvent(event, codexStatusSequence, codexStartDelivery))
         : this.emitEvent(event, codexStatusSequence, codexStartDelivery);
@@ -30760,6 +30763,14 @@ export class DesktopBackendRegistry {
     const work = (async () => {
       await previous?.catch(() => undefined);
       if (beforeEmit) await beforeEmit();
+      if (chart) {
+        await captureVisualizations(chart, (owner) => this.resolveThread(owner), {
+          codexHome: event.backend === "codex"
+            ? getDesktopSettingsService().resolveStartupCodexHome() ?? resolveDefaultCodexHome()
+            : undefined,
+          agentSessionId: event.backend === "acp:antigravity" ? this.getAntigravityAgentSessionId(threadId) : undefined,
+        }).catch(() => undefined);
+      }
       const materialized = materializeImages ? await materializeTranscriptImageEventForRenderer(event, {}, {
         includeTemporaryImageRoots: true,
         resolveApprovedLocalImageRoots: async () => await this.getThreadTranscriptImageRoots({

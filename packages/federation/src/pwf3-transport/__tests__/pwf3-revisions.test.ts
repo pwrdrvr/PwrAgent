@@ -98,10 +98,15 @@ const windowDeferredSummary = tuple("deferred", "call-1", "turn-1", undefined, u
 const windowReplyPlain = tuple("replace", windowDigest, undefined, tuple(1, 2), [windowDeferredPlain]);
 const windowReplySummary = tuple("replace", windowDigest, undefined, tuple(1, 2), [windowDeferredSummary]);
 const preview = { change: "visualizationPreview", profile: 2, floor: 21, grant: 259n, method: "resource.prepare" };
+const snapshot = { ...preview, change: "visualizationSnapshot", floor: 22 };
 const previewTarget = tuple("thread", thread);
 const previewReply = tuple(tuple("id", new Uint8Array(32), 1, "chart.html", "text/plain", "owner", 30000, "preview"),
   tuple("prepared", 0));
 const witnesses: Witness[] = [
+  { ...snapshot, request: tuple("download", "preview", previewTarget, tuple().set(8, "/other.html")), reply: previewReply, plain: true },
+  { ...snapshot, request: tuple("download", "preview", previewTarget, tuple().set(8, "/chart.html").set(9, "message").set(10, "turn")),
+    reply: tuple(tuple("id", new Uint8Array(32), 1, "chart.html", "application/vnd.pwragent.visualization+html", "owner", 30000, "preview"),
+      tuple("prepared", 0)) },
   { ...preview, request: tuple("download", "preview", previewTarget, tuple("/reports/chart.html")), reply: previewReply, plain: true },
   { ...preview, request: tuple("download", "preview", previewTarget, tuple().set(8, "/chart.html")), reply: previewReply },
   { ...pin, request: pins(), reply: page, plain: true },
@@ -179,6 +184,7 @@ it.each(witnesses)("replays $change $method (plain=$plain) on both sides of v$fl
 it("restricts the visualization selector to thread previews", () => {
   const selector = tuple().set(8, "/chart.html");
   for (const request of [
+    tuple("download", "preview", previewTarget, new Map(selector).set(10, "turn")),
     tuple("download", "filePull", previewTarget, selector),
     tuple("download", "preview", tuple("owner", "owner"), selector),
     tuple("download", "preview", previewTarget, new Map(selector).set(1, "/file.md")),

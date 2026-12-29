@@ -5,6 +5,8 @@ import { BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { resolveDefaultCodexHome } from "@pwrdrvr/codex-discovery";
 import { getDesktopSettingsService } from "../../settings/desktop-settings-singleton";
 import { isThreadVisualizationOutput, MAX_VISUALIZATION_BYTES } from "../../visualization-outputs";
+import { resolveActiveProfilePath } from "../../profile";
+import { readVisualizationSnapshot } from "../../visualization-snapshots";
 import { withVisualizationRuntime } from "../../visualization-runtime";
 import { openPath } from "../open-external";
 import {
@@ -198,7 +200,10 @@ async function readMarkdownFile(
     return { path, error: "The visualization is empty or exceeds 1 MiB." };
   }
   try {
-    return { path, content: await withVisualizationRuntime(file.content) };
+    return {
+      path, content: await withVisualizationRuntime(file.content, resolveActiveProfilePath("cache/visualize")),
+      ...(request.visualizationMessageId && { visualizationSource: file.visualizationSource ?? "current" }),
+    };
   } catch {
     return { path, error: "Could not load the chart library." };
   }
@@ -236,6 +241,13 @@ async function readPreviewFile(request: ReadMarkdownFileRequest): Promise<ReadMa
   const preCheck = checkHostFilePathSafety(target, { approvedRoots });
   if (!preCheck.ok) {
     return { path: target, error: "This file type cannot be previewed." };
+  }
+
+  if (request.inlineVisualization && request.thread && request.visualizationMessageId) {
+    const bytes = await readVisualizationSnapshot(request.thread, {
+      path: target, visualizationMessageId: request.visualizationMessageId, visualizationTurnId: request.visualizationTurnId,
+    }).catch(() => undefined);
+    if (bytes) return { path: target, content: bytes.toString("utf8"), visualizationSource: "saved" };
   }
 
   try {

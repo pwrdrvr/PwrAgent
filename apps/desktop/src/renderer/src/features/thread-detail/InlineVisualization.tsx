@@ -2,6 +2,8 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import type { MarkdownFileViewerContext, ReadMarkdownFileRequest } from "@pwragent/shared/contracts/settings";
 import { CloseIcon, ExpandIcon, RefreshIcon } from "../../icons";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { useOpenThreadLink } from "../federation/thread-links";
+import { classifyLink, PendingLinkBar, type PendingLink } from "./PendingLinkBar";
 import { useTranscriptDisclosure } from "./transcript-disclosure-state";
 import { useFilePreviewRead } from "./useFilePreviewRead";
 import { useMarkdownFileSource } from "./useMarkdownFileSource";
@@ -18,10 +20,13 @@ const MAX_EQUAL_GROWTH = 8;
 type Props = {
   reference: VisualizationReference;
   context?: MarkdownFileViewerContext;
+  messageId?: string;
+  turnId?: string;
+  streaming?: boolean;
   reader: DesktopApi["readMarkdownFile"];
 };
 
-export function InlineVisualization({ reference, context, reader }: Props) {
+export function InlineVisualization({ reference, context, reader, messageId, turnId, streaming }: Props) {
   const source = useMarkdownFileSource(context);
   if (reference.kind === "pending") return null;
   if (reference.kind !== "file" || !source.thread) {
@@ -32,7 +37,10 @@ export function InlineVisualization({ reference, context, reader }: Props) {
   // Never carry Run consent or a prepared document across owners or files.
   return (
     <VisualizationCard
-      key={JSON.stringify([source, reference.path])}
+      key={JSON.stringify([source, reference.path, messageId, turnId])}
+      messageId={messageId}
+      turnId={turnId}
+      streaming={streaming}
       reference={reference}
       reader={reader}
       {...source}
@@ -41,8 +49,8 @@ export function InlineVisualization({ reference, context, reader }: Props) {
 }
 
 function VisualizationCard({
-  reference, reader, thread, federationTarget,
-}: Pick<Props, "reader"> & ReturnType<typeof useMarkdownFileSource> & {
+  reference, reader, thread, federationTarget, messageId, turnId, streaming,
+}: Pick<Props, "reader" | "messageId" | "turnId" | "streaming"> & ReturnType<typeof useMarkdownFileSource> & {
   reference: Extract<VisualizationReference, { kind: "file" }>;
 }) {
   const titleId = useId();
@@ -51,12 +59,13 @@ function VisualizationCard({
   // The transcript unmounts rows that scroll away. Consent covers this file,
   // from this owner, until the thread's window closes.
   const [approved, setApproved] = useTranscriptDisclosure(
-    `visualization:${JSON.stringify([thread, federationTarget, reference.path])}`,
+    `visualization:${JSON.stringify([thread, federationTarget, reference.path, messageId, turnId])}`,
   );
   const run = federationTarget?.scope !== "remote" || approved;
   const [revision, setRevision] = useState(0);
   const dialog = useRef<HTMLDialogElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
+  const [offer, setOffer] = useState<PendingLink>();
   const [expanded, setExpanded] = useState(false);
   // A modal dialog enters the browser's top layer without moving its DOM
   // subtree. Reparenting an iframe would reset the chart's JS and controls.
@@ -79,8 +88,10 @@ function VisualizationCard({
     toggle.current?.focus({ preventScroll: true });
   };
   const read = useMemo(() => reader
-    ? (request: ReadMarkdownFileRequest) => reader({ ...request, inlineVisualization: true })
-    : undefined, [reader]);
+    ? (request: ReadMarkdownFileRequest) => reader({
+        ...request, inlineVisualization: true, visualizationMessageId: messageId, visualizationTurnId: turnId,
+      })
+    : undefined, [reader, messageId, turnId]);
   useEffect(() => {
     if (near || !card.current) return;
     const observer = new IntersectionObserver(([entry]) => {
@@ -95,11 +106,19 @@ function VisualizationCard({
   }, [near]);
 
   const file = useFilePreviewRead(
-    read, run && near ? reference.path : undefined, thread, federationTarget, undefined, String(revision),
+    read, run && near && !streaming ? reference.path : undefined, thread, federationTarget, undefined, String(revision),
   );
   const content = file.status === "loaded" ? file.content : undefined;
   const page = useMemo(() => content ? visualizationDocument(content) : undefined, [content]);
-  const reload = () => setRevision((previous) => previous + 1);
+  const reload = () => {
+    setOffer(undefined);
+    setRevision((previous) => previous + 1);
+  };
+  const dismiss = () => {
+    setOffer(undefined);
+    dialog.current?.querySelector("iframe")?.focus({ preventScroll: true });
+  };
+  const escape = () => offer ? dismiss() : collapse();
   // The button that was pressed leaves with the message it sits in.
   const focusCard = () => card.current?.focus({ preventScroll: true });
   const { title } = reference;
@@ -114,7 +133,13 @@ function VisualizationCard({
         open
         onCancel={(event) => {
           event.preventDefault();
-          collapse();
+          escape();
+        }}
+        onKeyDown={(event) => {
+          if (offer && event.key === "Escape") {
+            event.preventDefault();
+            dismiss();
+          }
         }}
         onClick={(event) => {
           if (expanded && event.target === event.currentTarget) collapse();
@@ -161,8 +186,14 @@ function VisualizationCard({
                 Couldn’t reload this visualization. Showing the last version.
               </div>
             ) : null}
+            {file.visualizationSource === "current" ? (
+              <div className="visualization__status" role="status">
+                This is the current file. It may have changed since this reply.
+              </div>
+            ) : null}
             {/* A reload starts the page over even when its file is unchanged. */}
-            <VisualizationFrame key={file.loadedRevision} page={page} title={title} onEscape={collapse} />
+            <VisualizationFrame key={file.loadedRevision} page={page} title={title} onEscape={escape}
+              offer={offer} onOffer={setOffer} onDismiss={dismiss} />
           </>
         ) : <div className="visualization__loading" role="status">Loading visualization…</div>}
       </dialog>
@@ -172,7 +203,13 @@ function VisualizationCard({
 
 type FrameProps = { title: string; page: ReturnType<typeof visualizationDocument> };
 
-function VisualizationFrame({ title, page, onEscape }: FrameProps & { onEscape?: () => void }) {
+function VisualizationFrame({ title, page, onEscape, offer, onOffer, onDismiss }: FrameProps & {
+  onEscape: () => void;
+  offer?: PendingLink;
+  onOffer: React.Dispatch<React.SetStateAction<PendingLink | undefined>>;
+  onDismiss: () => void;
+}) {
+  const open = useOpenThreadLink();
   const frame = useRef<HTMLIFrameElement>(null);
   const [height, setHeight] = useState(LOADING_HEIGHT);
   const [failed, setFailed] = useState(false);
@@ -190,6 +227,14 @@ function VisualizationFrame({ title, page, onEscape }: FrameProps & { onEscape?:
     function receive(event: MessageEvent) {
       if (!frame.current || event.source !== frame.current.contentWindow) return;
       const value: unknown = event.data?.visualization;
+      // A page may only propose a destination. Never allow an untrusted
+      // message to swap the target underneath an existing Open button.
+      if (value && typeof value === "object" && "link" in value && typeof value.link === "string"
+        && value.link.length <= 8192 && frame.current === document.activeElement
+        && navigator.userActivation?.isActive) {
+        const proposed = classifyLink(value.link, false);
+        onOffer((current) => current ?? proposed);
+      }
       if (value === "error") setFailed(true);
       if (value === "escape") escape.current?.();
       if (typeof value !== "number" || !Number.isFinite(value) || value === last) return;
@@ -207,22 +252,30 @@ function VisualizationFrame({ title, page, onEscape }: FrameProps & { onEscape?:
       observer.disconnect();
       window.removeEventListener("message", receive);
     };
-  }, [applyTheme]);
+  }, [applyTheme, onOffer]);
 
   return (
     <>
-      {failed || page.incomplete
+      {page.unsupported
+        ? <div className="visualization__status" role="status">This chart uses a library PwrAgent doesn’t support.</div>
+        : failed || page.incomplete
         ? <div className="visualization__status" role="status">Some parts of this visualization didn’t load.</div>
         : null}
       <iframe
         ref={frame}
         title={title}
-        height={height}
+        height={page.controls ? Math.max(height, LOADING_HEIGHT) : height}
         sandbox="allow-scripts"
         referrerPolicy="no-referrer"
         srcDoc={page.srcDoc}
         onLoad={applyTheme}
       />
+      {offer ? (
+        <PendingLinkBar link={offer} onDismiss={onDismiss} onOpen={() => {
+          onDismiss();
+          if (offer.kind === "web") open(offer.url);
+        }} />
+      ) : null}
     </>
   );
 }

@@ -40385,7 +40385,26 @@ button.inbox-entry__thread:focus-visible {
   white-space: nowrap;
 }
 
-.visualization button {
+.visualization .html-preview__link {
+  position: sticky;
+  bottom: 0;
+  flex-wrap: wrap;
+  background: var(--bg-panel);
+}
+
+.visualization .html-preview__link-text {
+  flex: 1 1 160px;
+}
+
+.visualization .html-preview__link-target {
+  display: -webkit-box;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.visualization button:not(.html-preview__button) {
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -40412,7 +40431,7 @@ button.inbox-entry__thread:focus-visible {
   outline-offset: -2px;
 }
 
-.visualization button:hover {
+.visualization button:not(.html-preview__button):hover {
   color: var(--text-primary);
   background: var(--bg-panel-hover);
 }

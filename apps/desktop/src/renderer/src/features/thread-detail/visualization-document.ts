@@ -59,6 +59,15 @@ const bridge = `<script>
 (() => {
   const host = parent;
   const send = value => host.postMessage({ visualization: value }, "*");
+  function link(event) {
+    const anchor = event.composedPath().find(node => node instanceof Element && node.matches("a[href],area[href]"));
+    const url = anchor?.getAttribute("href")?.trim();
+    if (!url || url.startsWith("#") || url.startsWith("about:srcdoc#")) return;
+    event.preventDefault();
+    if (event.isTrusted && event.button <= 1 && url.length <= 8192) send({ link: url });
+  }
+  addEventListener("click", link, true);
+  addEventListener("auxclick", link, true);
   addEventListener("error", event => {
     // Chromium reports a deferred resize as an error. Nothing failed to draw.
     if (!/^ResizeObserver loop/.test(event.message || "")) send("error");
@@ -66,7 +75,9 @@ const bridge = `<script>
   addEventListener("unhandledrejection", () => send("error"));
   addEventListener("securitypolicyviolation", () => send("error"));
   addEventListener("keydown", event => {
-    if (event.key === "Escape" && !event.defaultPrevented) send("escape");
+    if (event.key === "Escape") queueMicrotask(() => {
+      if (!event.defaultPrevented) send("escape");
+    });
   });
   addEventListener("message", event => {
     const theme = event.source === host && event.data?.visualizationTheme;
@@ -137,5 +148,10 @@ export function visualizationDocument(content: string) {
     { assets: new Map(), stylesheets: new Map() },
     {},
   );
-  return { srcDoc: page.srcdoc(true), incomplete: Boolean(page.blockedRemote || page.missingLocal) };
+  return {
+    srcDoc: page.srcdoc(true),
+    incomplete: Boolean(page.blockedRemote || page.missingLocal),
+    controls: markup.includes("/controls.js"),
+    unsupported: /https:\/\/persistent\.oaistatic\.com\/plugins\/visualize\/charts\/(?!1\.13\.(?:[0-9]|1[01])\/(?:plot|controls)\.js["'])(?:[\w.-]+\/)+(?:plot|controls)\.js/.test(markup),
+  };
 }

@@ -67,7 +67,7 @@ describe("inline visualizations", () => {
     expect(frame.getAttribute("srcdoc")).toContain("Throughput");
     expect(screen.getByText("Before").compareDocumentPosition(frame) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.getByText("After").compareDocumentPosition(frame) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
-    expect(readMarkdownFile.mock.calls).toEqual([[{ path, thread, inlineVisualization: true }]]);
+    expect(readMarkdownFile.mock.calls).toEqual([[{ path, thread, inlineVisualization: true, visualizationMessageId: "test", visualizationTurnId: undefined }]]);
   });
 
   it("requires an explicit Run before reading from another machine", async () => {
@@ -76,7 +76,7 @@ describe("inline visualizations", () => {
     expect(readMarkdownFile).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Run" }));
     expect(await screen.findByTitle("BBR comparison")).toHaveAttribute("sandbox", "allow-scripts");
-    expect(readMarkdownFile.mock.calls).toEqual([[{ path, thread, federationTarget, inlineVisualization: true }]]);
+    expect(readMarkdownFile.mock.calls).toEqual([[{ path, thread, federationTarget, inlineVisualization: true, visualizationMessageId: "test", visualizationTurnId: undefined }]]);
   });
 
   it("keeps user-supplied references literal", () => {

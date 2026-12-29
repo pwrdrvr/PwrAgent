@@ -39,11 +39,11 @@ function fingerprint(key: string, requests: string[]) {
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
   expect(Object.keys(baseline)).toHaveLength(194);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(664);
-  // A chart preview appends one decision. The five published requests
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(665);
+  // Saved charts append one decision. The six published requests
   // must retain their exact admission and response schemas.
   expect(fingerprint("resource.prepare", baseline["resource.prepare"].slice(1, -1)))
-    .toBe("dktVS/bIBUXVvNrx+6p9RLneptIjKdz6OD2JF4EDz9Y=");
+    .toBe("A+S8lNoIqTpbsCPWfi6UlIeCvdJPbbo5bIzmHy/vmK0=");
   // Preserve the published command subscription decisions before adding the
   // staged thread.create lookup discovered by the CONNECT 18 sweep.
   const commands = "events.subscribe/command";
@@ -104,6 +104,8 @@ function* candidates(op: (typeof pwf3Operations)[number]) {
   if (op.method === "resource.prepare") {
     // The selector must travel with a preview purpose and a thread target.
     yield tuple("download", "preview", tuple("thread", tuple("thread", "codex")), tuple().set(8, "/chart.html"));
+    yield tuple("download", "preview", tuple("thread", tuple("thread", "codex")),
+      tuple().set(8, "/chart.html").set(9, "message").set(10, "turn"));
   }
   if (op.method === "domain.read" && op.variant === "git.preflight") {
     yield tuple("git.preflight", tuple(tuple("thread", "codex"), "https://github.com/example/repo/pull/7").set(5, true));
@@ -173,7 +175,7 @@ function discover() {
 
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
-  expect(nonMinimal).toBe(4370);
+  expect(nonMinimal).toBe(4371);
   expect(result).toEqual(baseline);
 });
 

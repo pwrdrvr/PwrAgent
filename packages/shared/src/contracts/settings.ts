@@ -3641,11 +3641,14 @@ export type ReadMarkdownFileRequest = {
   path: string;
   /** Automatic inline reads require an owning thread and bounded HTML. */
   inlineVisualization?: boolean;
+  visualizationMessageId?: string;
+  visualizationTurnId?: string;
   federationTarget?: FederationTarget;
   thread?: { backend: AppServerBackendKind; threadId: string };
 };
 
 export type ReadMarkdownFileResponse = {
+  visualizationSource?: "saved" | "current";
   path: string;
   content?: string;
   error?: string;

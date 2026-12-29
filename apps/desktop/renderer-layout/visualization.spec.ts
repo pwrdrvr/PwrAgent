@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { createVisualizationRuntime, PLOT_MODULE } from "../src/main/visualization-runtime";
+import { CONTROLS_MODULE, createVisualizationRuntime, PLOT_MODULE } from "../src/main/visualization-runtime";
 import { expect, test } from "@playwright/test";
 import type {} from "./transcript-fixture";
 
@@ -70,21 +70,42 @@ test("full pages retain their own typography", async ({ page }) => {
 
 test("shares the verified Plot module and draws through the pinned import", async ({ page }) => {
   const source = 'export function plot() { return document.createTextNode("Fixture chart"); }';
+  const controls = 'customElements.define("dash-tabs", class extends HTMLElement {});';
   let calls = 0;
   const prepare = createVisualizationRuntime(
-    Buffer.byteLength(source), createHash("sha256").update(source).digest("hex"),
+    [source, controls].map((value, i) => ({
+      url: i ? CONTROLS_MODULE : PLOT_MODULE,
+      size: Buffer.byteLength(value), sha256: createHash("sha256").update(value).digest("hex"),
+    })),
     async (url) => {
-      expect(url).toBe(PLOT_MODULE);
+      expect([PLOT_MODULE, CONTROLS_MODULE]).toContain(url);
       calls++;
-      return new Response(source);
+      return new Response(url === PLOT_MODULE ? source : controls);
     },
   );
-  const markup = `<script type="module">import { plot } from "${PLOT_MODULE}"; document.body.append(plot());</script>`;
+  const markup = `<script type="module">import "${CONTROLS_MODULE}"; import { plot } from "${PLOT_MODULE}"; if (customElements.get("dash-tabs")) document.body.append(plot());</script>`;
   const [first, second] = await Promise.all([prepare(markup), prepare(markup)]);
-  expect(calls).toBe(1);
+  expect(calls).toBe(2);
   expect(first).toBe(second);
   await page.goto("/transcript.html");
   await page.waitForFunction(() => Boolean(window.transcriptLayout));
   await page.evaluate((html) => window.transcriptLayout.visualization(html), first);
   await expect(page.frameLocator("figure iframe").locator("body")).toHaveText("Fixture chart");
+});
+
+test("only the clicked chart offers a link and cancellation leaves the frame intact", async ({ page }) => {
+  await page.goto("/transcript.html");
+  await page.waitForFunction(() => Boolean(window.transcriptLayout));
+  await page.evaluate(() => window.transcriptLayout.visualization(
+    '<a href="https://example.org/report">Read</a><input>',
+    '::visualize{"path":"/a.html"}\n\n::visualize{"path":"/b.html"}',
+  ));
+  const charts = page.locator("figure");
+  const frame = charts.last().frameLocator("iframe");
+  await frame.locator("input").fill("keep");
+  await frame.getByText("Read").click();
+  await expect(charts.last().getByText("https://example.org/report")).toBeVisible({ timeout: 2000 });
+  await expect(charts.first().getByText("https://example.org/report")).toHaveCount(0);
+  await charts.last().getByRole("button", { name: "Cancel" }).click();
+  await expect(frame.locator("input")).toHaveValue("keep");
 });

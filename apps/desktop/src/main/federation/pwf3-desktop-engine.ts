@@ -1,3 +1,4 @@
+import { SAVED_VISUALIZATION_TYPE } from "./federation-file-pull";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { OwnerEvent } from "@pwragent/shared/contracts/pwf3-registry";
 import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-contract";
@@ -1206,7 +1207,8 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         }
         const result = await desktop.preview.readPreview({ thread: target.thread, ...selector });
         if (!access.canRead(viewer, target.thread)) throw new CommandError(E.ERR_SCOPE_DENIED);
-        return { bytes: result.bytes, name: basename(result.path), mediaType: "text/plain" };
+        const mediaType = "saved" in result && result.saved ? SAVED_VISUALIZATION_TYPE : "text/plain";
+        return { bytes: result.bytes, name: basename(result.path), mediaType };
       },
     },
     nativeScopes: (viewer, target, caps) => nativeScopes(viewer, target, caps, scopedPermissions()),

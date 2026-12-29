@@ -680,7 +680,7 @@ describe("ThreadMarkdown", () => {
   });
 
   it("opens HTML file links in a sandboxed preview, honoring the scripts setting", async () => {
-    let navigate: ((event: { url: string }) => void) | undefined;
+    let navigate: ((event: { url: string; frameName: string }) => void) | undefined;
     const readMarkdownFile = vi.fn(async (request: { path: string }) => ({
       path: request.path,
       content: request.path.endsWith("appendix.html")
@@ -715,7 +715,7 @@ describe("ThreadMarkdown", () => {
 
     const link = new URL("https://local-file.pwragent.invalid");
     link.searchParams.set("path", "/work/brief/appendix.html");
-    act(() => navigate?.({ url: link.href }));
+    act(() => navigate?.({ url: link.href, frameName: document.querySelector("iframe")!.name }));
     fireEvent.click(screen.getByRole("button", { name: "Open" }));
 
     expect(await screen.findByRole("dialog", { name: "HTML document: appendix.html" }))
