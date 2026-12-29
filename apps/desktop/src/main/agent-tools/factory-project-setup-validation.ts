@@ -30,7 +30,9 @@ const setupStep = z.strictObject({
   text: z.string().max(MAX_FACTORY_PROMPT_TEXT_LENGTH).optional(),
   snippetId: stepId.optional(),
   uxReview: z.enum(["auto", "required", "off"]).optional(),
-  auditSkills: z.tuple([auditName, auditName, auditName]).refine(names => new Set(names).size === 3).optional(),
+  auditSkills: z.array(auditName).length(3)
+    .refine((names): names is [string, string, string] => names.length === 3 && new Set(names).size === 3)
+    .optional(),
   autoCommitIdleMin: z.int().min(5).max(60).nullable().optional(),
   resolveFindings: z.boolean().optional(),
   fixRounds: z.int().min(1).max(3).optional(),

@@ -64,8 +64,9 @@ describe("PwrAgent task monitor agent tools", () => {
     // 133 with get_federation_telemetry,
     // 134 with configure_federation_observability,
     // 135 with export_thread_message,
-    // 137 with recipient inbox inspection and handling.
-    expect(dynamicTools).toHaveLength(137);
+    // 137 with recipient inbox inspection and handling,
+    // 139 with explicit cross-project portfolio reads and changes.
+    expect(dynamicTools).toHaveLength(139);
     for (const name of [
       "agent_memory",
       "export_thread_message",
@@ -80,6 +81,8 @@ describe("PwrAgent task monitor agent tools", () => {
       "read_terminal_output",
       "read_factory_project_setup",
       "configure_factory_project_workflow",
+      "read_factory_portfolio",
+      "manage_factory_portfolio",
       "read_factory_state",
       "read_factory_pr_evidence",
       "focus_factory_item",

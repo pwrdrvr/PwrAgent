@@ -114,6 +114,11 @@ const configureInputSchema = {
           when: { type: "string", enum: ["always", "logic"] },
           text: { type: "string", maxLength: MAX_FACTORY_PROMPT_TEXT_LENGTH },
           snippetId: stepId,
+          uxReview: { type: "string", enum: ["auto", "required", "off"] },
+          auditSkills: {
+            type: "array", minItems: 3, maxItems: 3,
+            items: { type: "string", pattern: "^[\\w.-]+$", maxLength: 128 },
+          },
           autoCommitIdleMin: { anyOf: [{ type: "integer", minimum: 5, maximum: 60 }, { type: "null" }] },
           resolveFindings: { type: "boolean" },
           fixRounds: { type: "integer", minimum: 1, maximum: 3 },
