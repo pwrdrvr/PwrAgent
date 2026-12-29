@@ -31,6 +31,7 @@ import { FEDERATION_THREAD_PLACEMENT_TOOLS } from "@pwragent/shared/contracts/fe
 import { type AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { getMainLogger } from "../log.js";
 import { lazyModule } from "../lazy-module.js";
+import { prepareJsonSchemaValidator } from "../mcp-connections/mcp-gateway-catalog.js";
 import { loadedMcpTypes, mcpServer as mcpServerSdk, mcpServerStreamableHttp, mcpSharedStdio, mcpTypes } from "../mcp-connections/mcp-sdk.js";
 import {
   AGENT_MCP_SERVER_INFO, MCP_IDEMPOTENCY_KEY, MODERN_MCP_VERSION,
@@ -1177,6 +1178,14 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     const needsReceipt = MCP_TOOLS_REQUIRING_RECEIPT.has(name);
     const key = request.params._meta?.[MCP_IDEMPOTENCY_KEY];
     if (modern && needsReceipt && (typeof key !== "string" || !key.trim() || key.length > 256)) {
+      // A deferred call can have both invalid arguments and no retry key.
+      // Report the authorized target's input error without dispatching it.
+      const [tool] = catalog.router.buildMcpTools(new Set([name]));
+      if (tool) {
+        const validate = await prepareJsonSchemaValidator(tool.inputSchema);
+        const problem = validate(args ?? {});
+        if (problem) return invalidMcpArguments(`Invalid arguments for ${name}: ${problem}`);
+      }
       return forbiddenMcpResponse(
         "This tool needs a unique params._meta[" + JSON.stringify(MCP_IDEMPOTENCY_KEY)
           + "] string of up to 256 characters. Reuse it only to retry the same operation.",

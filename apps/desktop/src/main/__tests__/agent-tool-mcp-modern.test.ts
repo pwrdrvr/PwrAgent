@@ -12,6 +12,7 @@ import { buildAgentToolStdioServer } from "../agent-tools/agent-tool-mcp-stdio";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
 import { buildCurrentTurnInputSourceTool } from "../agent-tools/current-turn-input-source-tool";
 import { buildResearchToolDefinitions } from "../agent-tools/pwragent-research-agent-tools";
+import { buildPwrAgentThreadOrchestrationToolRouter } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
 import { buildPwrAgentToolGuideDefinition } from "../agent-tools/pwragent-tool-guide";
 
 const revision = "2026-07-28";
@@ -262,6 +263,38 @@ it("keeps the authenticated stdio channel open for version recovery, inline call
     expect(socket.destroyed).toBe(false);
   } finally {
     socket.destroy();
+    await owner.close();
+  }
+});
+
+it("reports invalid deferred handoff arguments before requiring a retry key, after checking permission", async () => {
+  const turn = { ...identity, backend: "acp:antigravity" } as const;
+  const handoff = vi.fn(() => ({ ok: true, data: { ...turn, assigned: true } } as const));
+  const router = buildPwrAgentThreadOrchestrationToolRouter(handoff);
+  let allowed = false;
+  const owner = new AgentToolMcpServer({
+    resolveCallContext: () => turn,
+    resolveCatalogs: () => [{ id: "thread_orchestration", router }],
+    authorizeToolCall: ({ tool }) => tool === "handoff_task" && !allowed ? "Denied by policy" : undefined,
+  });
+  try {
+    const { server } = await owner.registerClient(turn);
+    const call = async (task: unknown, key?: string) => {
+      const response = await post(server, request("tools/call", {
+        name: "call_pwragent_tool",
+        arguments: { toolName: "handoff_task", arguments: { task } },
+        _meta: { ...meta, "com.pwrdrvr.pwragent/idempotencyKey": key },
+      }), { "Mcp-Name": "call_pwragent_tool" });
+      return response.reply.result.structuredContent;
+    };
+    expect(await call(8)).toMatchObject({ code: "forbidden" });
+    allowed = true;
+    expect(await call(8)).toMatchObject({ code: "invalid_arguments", message: expect.stringContaining("task") });
+    expect(await call("Inspect the fixture")).toMatchObject({ code: "forbidden", message: expect.stringContaining("idempotencyKey") });
+    expect(handoff).not.toHaveBeenCalled();
+    expect(await call("Inspect the fixture", "one")).toMatchObject({ assigned: true });
+    expect(handoff).toHaveBeenCalledOnce();
+  } finally {
     await owner.close();
   }
 });
