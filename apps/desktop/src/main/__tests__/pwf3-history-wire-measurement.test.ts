@@ -1,10 +1,12 @@
+import { recordHistoryCost } from "./helpers/pwf3-history-cost";
 import { isDeepStrictEqual } from "node:util";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 import { network } from "./helpers/pwf3-desktop-network";
 import { body } from "@pwragent/federation/pwf3-navigation/wire";
+import { latestHistoryWindow } from "@pwragent/shared/contracts/pwf3-registry";
 import { windowReply } from "@pwragent/shared/contracts/pwf3-history-window";
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 
@@ -39,9 +41,16 @@ for (const routed of [false, true]) for (const variable of [false, true]) {
   measure(`measures ordered history on ${routed ? "two hops" : "one hop"} with ${variable ? "variable" : "repeated"} bytes`, async () => {
     let viewerPayload = 0;
     let gatewayPayload = 0;
+    let decoded = 0;
     const graph = await network(routed, false, undefined, (receiver, _, frame) => {
       if (frame.lane !== 2 || frame.frameType !== 2) return;
-      if (receiver === "viewer") viewerPayload += frame.payload.length;
+      if (receiver === "viewer") {
+        viewerPayload += frame.payload.length;
+        const reply = decodeValue(latestHistoryWindow, body(frame.payload).get(1));
+        for (const turn of reply.turns) for (const item of turn.items) {
+          if (typeof item.content === "string") decoded += Buffer.byteLength(item.content);
+        }
+      }
       if (receiver === "gateway") gatewayPayload += frame.payload.length;
     });
     const { first, last, owner } = graph;
@@ -51,7 +60,7 @@ for (const routed of [false, true]) for (const variable of [false, true]) {
     let ownerStart = 0;
     function baseline() {
       resetPwf3Telemetry();
-      viewerPayload = gatewayPayload = 0;
+      viewerPayload = gatewayPayload = decoded = 0;
       viewerStart = first.returnBytes();
       ownerStart = last.returnBytes();
     }
@@ -72,6 +81,11 @@ for (const routed of [false, true]) for (const variable of [false, true]) {
       // This baseline reads every prefix from 1 through n. Reopening
       // repeats just the final prefix after the counters have been reset.
       expect(selected).toBe(phase === "append" ? size * n * (n + 1) / 2 : size * n);
+      expect(decoded).toBe(selected);
+      if (!routed && !variable && phase === "append") {
+        expect(viewerPayload).toBeGreaterThanOrEqual(selected);
+        recordHistoryCost("full replay", stage, { body: decoded });
+      }
       const viewerRecords = first.returnBytes() - viewerStart;
       const ownerRecords = last.returnBytes() - ownerStart;
       expect(viewerPayload).toBeGreaterThan(0);
@@ -171,14 +185,35 @@ for (const routed of [false, true]) for (const variable of [false, true]) {
           if (item.type === "message") returned += Buffer.byteLength(item.body ?? "");
         }
       }
-      if (receiver === "gateway") gatewayPayload += frame.payload.length;
+      if (receiver === "gateway" || receiver === "backup") gatewayPayload += frame.payload.length;
     });
-    const { first, last, owner } = graph;
+    const { owner } = graph;
+    let { first, last } = graph;
     owner.entries.length = 0;
     const oracle: AppServerThreadEntry[] = [];
-    const a = wire(first), b = wire(last);
+    const workload = `desktop ${routed ? "routed" : "direct"} ${variable ? "variable" : "repeated"}`;
+    const provider = vi.mocked(owner.desktop.registry.readHistoryTail);
+    const full = vi.spyOn(owner.desktop.registry, "readThread");
+    async function read() {
+      const view = await graph.openBackend().readThread(viewport);
+      first.traffic.finishRead();
+      if (routed) last.traffic.finishRead();
+      return view;
+    }
+    function reset() {
+      resetPwf3Telemetry();
+      viewerPayload = gatewayPayload = largest = returned = 0;
+      provider.mockClear();
+      first.traffic.reset();
+      last.traffic.reset();
+    }
+    reset();
+    let a = wire(first), b = wire(last);
     function report(stage: string, added: number, reads: number) {
       const { history } = snapshotPwf3Telemetry();
+      expect(full).not.toHaveBeenCalled();
+      recordHistoryCost(workload, stage, { body: returned, calls: provider.mock.calls.length },
+        routed ? [first.traffic, last.traffic] : [first.traffic]);
       const viewerRecords = a.report(reads, added);
       const ownerRecords = routed ? b.report(reads, added) : 0;
       expect(returned).toBe(added);
@@ -197,12 +232,19 @@ for (const routed of [false, true]) for (const variable of [false, true]) {
     for (let i = 0; i < 64; i++) {
       owner.entries.push(message(i, variable, true));
       oracle.push(message(i, variable, true));
-      const view = await graph.openBackend().readThread(viewport);
+      const view = await read();
       expect(isDeepStrictEqual(view.replay.entries, oracle.slice(-6))).toBe(true);
       expect(view.replay.pagination.hasPreviousPage).toBe(i >= 6);
       if ([16, 32, 64].includes(i + 1)) report("append-" + (i + 1), (i + 1) * size, i + 1);
     }
-    for (const stage of ["active-reopen", "settled-reopen", "settled-unchanged"]) {
+    for (const stage of ["active-reopen", "settled-reopen", "settled-unchanged", "promotion"]) {
+      if (stage === "promotion") {
+        if (!routed) break;
+        const backup = await graph.alternate("backup");
+        backup.select();
+        first = backup.first;
+        last = backup.last;
+      }
       if (stage === "settled-reopen") {
         Object.assign(owner.desktop.registry, { getActiveTurnForThread: () => undefined });
         for (let i = 0; i < oracle.length; i++) {
@@ -210,11 +252,10 @@ for (const routed of [false, true]) for (const variable of [false, true]) {
           oracle[i] = message(i, variable, false);
         }
       }
-      resetPwf3Telemetry();
-      viewerPayload = gatewayPayload = largest = returned = 0;
-      a.reset();
-      b.reset();
-      const view = await graph.openBackend().readThread(viewport);
+      reset();
+      a = wire(first);
+      b = wire(last);
+      const view = await read();
       expect(isDeepStrictEqual(view.replay.entries, oracle.slice(-6))).toBe(true);
       report(stage, 0, 1);
     }

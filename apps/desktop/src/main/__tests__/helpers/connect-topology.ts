@@ -1,3 +1,4 @@
+import { historyTraffic } from "./pwf3-history-cost";
 import { memoryActionReceipts } from "./connect-receipts";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -172,10 +173,11 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
 }
 export type Computer = Awaited<ReturnType<typeof computer>>;
 
-function port(remote: () => Session) {
+function port(remote: () => Session, traffic: ReturnType<typeof historyTraffic>, direction: "up" | "down") {
   return {
     close() {}, pause() {}, resume() {},
     write(bytes: Buffer, done: () => void) {
+      traffic.count(direction, bytes);
       queueMicrotask(() => { remote().receive(bytes); done(); });
     },
   };
@@ -193,10 +195,11 @@ export async function link(gateway: Computer, owner: Computer, version: number) 
     gateway.paired.add(owner.id);
   }
   const ready = Promise.withResolvers<void>();
-  const server: Session = new Session(port(() => client), {
+  const traffic = historyTraffic();
+  const server: Session = new Session(port(() => client, traffic, "down"), {
     ...owner.carrier, identity: owner.identity, profiles: new Map(owner.carrier.profiles).set(13, version),
   });
-  const client: Session = new Session(port(() => server), {
+  const client: Session = new Session(port(() => server, traffic, "up"), {
     ...gateway.carrier, identity: gateway.identity, scopes,
     ready(session) {
       gateway.carrier.adaptClient!(session, { onEnvelope() {} });
@@ -204,7 +207,7 @@ export async function link(gateway: Computer, owner: Computer, version: number) 
     },
   }, pin(owner));
   await ready.promise;
-  return { client, server, close() { client.close(); server.close(); } };
+  return { client, server, traffic, close() { client.close(); server.close(); } };
 }
 
 export const gatewayId = "00000000-0000-4000-8000-000000000000";
