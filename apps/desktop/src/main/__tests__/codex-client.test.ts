@@ -2976,7 +2976,9 @@ describe("CodexAppServerClient", () => {
     const client = new CodexAppServerClient({ command: "codex", directoryResolver: async () => [] });
     const account = await client.readAccount();
     expect(account).toMatchObject({ type: "chatgpt", accountId: "fixture-workspace", requiresOpenaiAuth: true });
-    expect(classifyFactoryCodingSubscription({ kind: "codex", available: true, account }))
+    expect(classifyFactoryCodingSubscription({
+      kind: "codex", available: true, account, rateLimits: [{ name: "Weekly", usedPercent: 20 }],
+    }))
       .toEqual({ eligible: true, plan: "team" });
     expect(MockTransport.instances.flatMap((transport) => transport.sentMessages.map((message) => JSON.parse(message)))
       .filter((request) => request.method === "account/rateLimits/read")).toHaveLength(0);

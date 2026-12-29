@@ -102,7 +102,7 @@ describe("Claude usage normalization", () => {
     })).toMatchObject({
       eligible: true,
       plan: "max",
-      disclosure: expect.stringContaining("never authorizes paid overages"),
+      disclosure: expect.stringContaining("A running turn can still use paid credits"),
     });
   });
 });

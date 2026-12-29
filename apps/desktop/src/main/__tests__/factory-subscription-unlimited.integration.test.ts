@@ -102,6 +102,7 @@ function codexSubBackend(extra: Partial<BackendSummary> = {}): BackendSummary {
     kind: "codex",
     available: true,
     account: { type: "chatgpt", accountId: "codex-sub-acct", planType: "pro" },
+    rateLimits: [{ name: "Weekly", usedPercent: 20 }],
     launchpadOptions: {
       models: ["gpt-5.4", "gpt-5.4-backup"].map((id) => ({
         id, supportsReasoning: true, reasoningEfforts: ["high", "medium"], contextWindow: 200_000,
@@ -116,6 +117,7 @@ function claudeSubBackend(extra: Partial<BackendSummary> = {}): BackendSummary {
     kind: "claude",
     available: true,
     account: { accountId: "claude-sub-acct", planType: "max_5x" },
+    rateLimits: [{ name: "Weekly", usedPercent: 20 }],
     claude: { authMethod: "claude-account", authStatus: "signed-in" },
     launchpadOptions: {
       models: ["claude-opus-4-6"].map((id) => ({ id, contextWindow: 200_000 })),

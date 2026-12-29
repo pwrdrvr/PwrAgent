@@ -99,7 +99,7 @@ export function classifyFactoryCodingSubscription(
     const id = limit.limitId?.trim().toLowerCase();
     const wk = limit.windowKey?.trim().toLowerCase();
     const nm = limit.name.trim().toLowerCase();
-    return id === "overage" || id === "extra_usage" || wk === "overage" || wk === "extra_usage" || nm === "extra usage";
+    return nm === "overage" || id === "overage" || id === "extra_usage" || wk === "overage" || wk === "extra_usage" || nm === "extra usage";
   };
   const isCredits = (limit: NonNullable<BackendSummary["rateLimits"]>[number]) => {
     const id = limit.limitId?.trim().toLowerCase();
@@ -110,7 +110,8 @@ export function classifyFactoryCodingSubscription(
   const overageRows = limits.filter(isOverage);
   const paidCreditsRows = limits.filter((limit) => isCredits(limit) && limit.hasCredits === true && limit.unlimited !== true);
   const subscriptionWindows = limits.filter((limit) => !isOverage(limit) && !isCredits(limit) && !limit.expires && limit.usedPercent !== undefined);
-  const quotaExhausted = subscriptionWindows.some((limit) => !Number.isFinite(limit.usedPercent) || (limit.usedPercent as number) >= 100);
+  const quotaExhausted = subscriptionWindows.some((limit) => limit.usedPercent === undefined
+    || !Number.isFinite(limit.usedPercent) || limit.usedPercent < 0 || limit.usedPercent >= 100);
   const extra = backend.kind === "claude" ? backend.claudeExtraUsage : undefined;
   if (overageRows.length || extra?.enabled) {
     // The display row may be rounded to zero while the SDK reports paid credits.
@@ -122,7 +123,7 @@ export function classifyFactoryCodingSubscription(
     }
     return {
       eligible: true, plan: planType,
-      disclosure: "Extra usage is present on this account; unlimited coding stops if included subscription quota is exhausted and never authorizes paid overages.",
+      disclosure: "Extra usage is available. Factory holds new turns when included quota runs out. A running turn can still use paid credits.",
     };
   }
   if (paidCreditsRows.length > 0) {
@@ -131,8 +132,13 @@ export function classifyFactoryCodingSubscription(
     }
     return {
       eligible: true, plan: planType,
-      disclosure: "Paid credits are present on this account; unlimited coding stops if included subscription quota is exhausted and never authorizes paid overages.",
+      disclosure: "Paid credits are available. Factory holds new turns when included quota runs out. A running turn can still use paid credits.",
     };
+  }
+  // An absent credits row does not prove that a turn is covered. Use the
+  // owner's existing usage reading without initiating a provider request.
+  if ((backend.kind === "codex" || backend.kind === "claude") && (!subscriptionWindows.length || quotaExhausted)) {
+    return { eligible: false, reason: "Included subscription quota is exhausted or unverified. Wait for an updated usage reading or use capped coding." };
   }
   return { eligible: true, plan: planType };
 }
