@@ -796,12 +796,13 @@ export async function loadLocalNavigationDisplayIndex(
   const archiveDisplay = new ArchiveDisplayDemand();
   const index = await loadLocalNavigationQueryIndex({ ...params, archiveDisplay });
   params.signal?.throwIfAborted();
-  const fallback = () => archiveDisplay.request(params.callerReason);
-  if (index.coverage?.state === "complete" && linkId) {
-    const thread = findLocalNavigationThread(index, "codex", linkId);
-    if (thread && thread.archivedAt === undefined && thread.codexNativeSubAgent === undefined && !thread.federation
-      && getDesktopBackendRegistry().checkThreadLinkArchiveDisplay?.(linkId, params.callerReason)) return index;
+  if (linkId) {
+    const thread = index.coverage?.state === "complete" ? findLocalNavigationThread(index, "codex", linkId) : undefined;
+    const eligible = thread && thread.archivedAt === undefined && thread.codexNativeSubAgent === undefined && !thread.federation;
+    archiveDisplay.request(params.callerReason, eligible ? { candidateId: linkId } : {});
+    return index;
   }
+  const fallback = () => archiveDisplay.request(params.callerReason);
   // Group membership can depend on other rows, so check the whole small
   // active Codex observation, including rows outside the group.
   if (index.coverage?.state === "complete" && pins?.every(({ backend, threadId, ownerInstanceId }) => {

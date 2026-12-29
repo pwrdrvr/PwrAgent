@@ -677,6 +677,72 @@ it("keeps the display observation when an aggregate ownership miss joins a force
   } finally { await f.close(); }
 });
 
+it.each(["unsupported", "expired mate"] as const)("preserves link demand when a turn evicts the index during worker discovery (%s)", async (kind) => {
+  const provider = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get")
+    .mockReturnValue(kind === "unsupported" ? "codex_cli_rs/0.170.0" : "codex_cli_rs/0.179.0");
+  const f = await fixture();
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  try {
+    if (kind === "expired mate") {
+      f.transport.listReply = () => ({ result: { data: [{ id: "target", name: "Old title", updatedAt: 2 }], nextCursor: null } });
+      await f.client.listThreads({ archived: true, enrichDirectories: false });
+      clock.mockReturnValue(now + 60_000);
+    }
+    const before = f.cursors().length;
+    const workers = Promise.withResolvers<void>();
+    f.transport.listReply = ({ archived, cursor, sourceKinds }) => {
+      if (sourceKinds?.includes("subAgentThreadSpawn")) {
+        f.transport.holdNextListing(false);
+        workers.resolve();
+      }
+      if (archived && cursor) return { result: { data: [{ id: "target", name: "New title", updatedAt: 3 }], nextCursor: null } };
+      return undefined;
+    };
+    const link = linkPage(f);
+    await workers.promise;
+    await startTargetTurn(f);
+    f.transport.releaseListings(false);
+    expect((await link).entries[0]?.row.id).toBe("target");
+    await waitForCondition(() => f.cursors().includes("50"));
+    expect(f.cursors().slice(before)).toEqual([undefined, "50"]);
+    const active = await f.client.listThreads({ cacheOnlyArchivedMetadata: true, enrichDirectories: false });
+    expect(active.find(({ id }) => id === "target")?.title).toBe("New title");
+  } finally {
+    clock.mockRestore();
+    await f.close();
+    provider.mockRestore();
+  }
+});
+
+it("leaves link probe admission to a new display when a restore overtakes active pages", async () => {
+  const provider = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get").mockReturnValue("codex_cli_rs/0.179.0");
+  const f = await fixture();
+  try {
+    const probes: string[][] = [];
+    f.transport.listReply = ({ includedThreadIds }) => {
+      if (!includedThreadIds) return undefined;
+      probes.push(includedThreadIds);
+      return { result: { data: [], nextCursor: null } };
+    };
+    f.transport.holdNextListing(false);
+    const before = linkPage(f);
+    await f.transport.whenListing(false);
+    await f.restore();
+    f.transport.releaseListings(false);
+    expect((await before).entries[0]?.row.id).toBe("target");
+    await flushAsync();
+    expect(f.cursors()).toEqual([]);
+    await linkPage(f);
+    await waitForCondition(() => probes.length === 1);
+    expect(probes).toEqual([["target"]]);
+    expect(f.cursors()).toEqual([undefined]);
+  } finally {
+    await f.close();
+    provider.mockRestore();
+  }
+});
+
 it("a restore before active pages arrive leaves archive scheduling to a display of the new generation", async () => {
   const f = await fixture();
   try {

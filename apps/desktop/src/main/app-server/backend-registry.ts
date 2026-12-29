@@ -6877,7 +6877,23 @@ export class DesktopBackendRegistry {
     const reference = new WeakRef(state);
     const sequence = state.observationSequence ?? 0;
     const filter = params.filter;
-    params.archiveDisplay.bind((callerReason) => {
+    // The index may finish after a turn evicts both cache entries. Retain
+    // only the nested demand and provider fence, never the inventory rows.
+    const nested = state.codexArchiveDisplay;
+    const observation = state.archivedMetadataObservation?.promise;
+    params.archiveDisplay.bind((callerReason, link) => {
+      if (link && nested) return nested.request(callerReason, link);
+      if (link && observation) {
+        void observation.then((listed) => {
+          if (!listed || this.closed || listed.cleanupGeneration !== this.threadArchiveCoordinator.archiveCleanupReadGeneration("codex")) return;
+          const diagnostics = { callerReason, ownerId: this.threadListCacheOwnerId };
+          const superseded = this.threadArchiveCoordinator.supersededCodexArchiveMembershipRead;
+          if (link.candidateId && !this.isBootstrapModeFn() && !this.isCodexBootstrapDeferredFn()
+            && this.codexClient.checkThreadLinkArchiveDisplay?.(link.candidateId, diagnostics, superseded)) return;
+          this.codexClient.scheduleArchivedThreadMetadataRefresh?.(filter, diagnostics, superseded);
+        });
+        return;
+      }
       this.scheduleNavigationArchiveDisplay({ callerReason, filter }, key, reference.deref(), sequence);
     });
   }
@@ -7190,12 +7206,6 @@ export class DesktopBackendRegistry {
     const state = this.threadListCache.get(key);
     const startup = state?.deferredArchiveMetadata === "startup" ? state : undefined;
     this.scheduleNavigationArchiveDisplay({ callerReason }, key, startup);
-  }
-
-  checkThreadLinkArchiveDisplay(id: string, callerReason: ThreadListCallerReason): boolean {
-    if (this.closed || this.isBootstrapModeFn() || this.isCodexBootstrapDeferredFn()) return false;
-    return this.codexClient.checkThreadLinkArchiveDisplay?.(id, { callerReason, ownerId: this.threadListCacheOwnerId },
-      this.threadArchiveCoordinator.supersededCodexArchiveMembershipRead) ?? false;
   }
 
   checkPinnedNavigationArchiveDisplay(scope: "all" | "codex", ids: ReadonlySet<string>, callerReason: ThreadListCallerReason, fallback: () => void): boolean {
