@@ -1,5 +1,5 @@
 import { getEventListeners } from "node:events";
-import { setImmediate } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import fc from "fast-check";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
@@ -12,6 +12,11 @@ import { resetPwf3Telemetry, snapshotPwf3Telemetry } from "../federation/pwf3-te
 import { network } from "./helpers/pwf3-desktop-network";
 import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount, SimulatedEnvelopeQueue } from "./helpers/dst-kit";
+
+vi.mock("node:timers/promises", async importOriginal => {
+  const timers = await importOriginal<typeof import("node:timers/promises")>();
+  return { ...timers, setTimeout: vi.fn(timers.setTimeout) };
+});
 
 const thread = { backend: "codex", threadId: "t" } as const;
 type Graph = Awaited<ReturnType<typeof network>>;
@@ -36,7 +41,9 @@ async function holdPage(graph: Graph, limit?: number, before?: string) {
   const received = Promise.withResolvers<void>();
   const delivery = Promise.withResolvers<void>();
   const send = client.history.read.bind(client.history);
+  const limits: (number | undefined)[] = [];
   client.history.read = async (...args) => {
+    limits.push(args[0].limit);
     const reply = await send(...args);
     received.resolve();
     await delivery.promise;
@@ -44,7 +51,7 @@ async function holdPage(graph: Graph, limit?: number, before?: string) {
   };
   const late = reader(graph, client).readThread({ ...thread, limit, before });
   await received.promise;
-  return { late, deliver: delivery.resolve };
+  return { late, deliver: delivery.resolve, limits };
 }
 
 // A reply already through the transport can still be waiting on decoding,
@@ -399,6 +406,34 @@ it.each([undefined, 15].flatMap(version => [
   }
 });
 
+// Replies arrive newest, oldest, middle. The first and last owner
+// decisions match, so accepting the oldest page is safe only if it
+// cannot lower the revision used to judge the middle one.
+it.each([undefined, 15])("does not roll back an approval after an identical older page lands (version %s)", async version => {
+  const clock = createSimulatedClock(Date.now());
+  try {
+    const { graph, decide, read, cursor } = await decisions(version);
+    const advance = (delta: string) => {
+      emit(graph.owner, "item/agentMessage/delta", { turnId: "active", itemId: "m", delta });
+      ownerCapabilities(graph.owner.desktop.registry).transcripts.stream.flush();
+    };
+    const first = await holdPage(graph, 1, cursor);
+    decide("denied");
+    advance("a");
+    const middle = await holdPage(graph, 2, cursor);
+    decide("approved");
+    advance("b");
+    expect((await read(3, cursor)).replay.entries).toEqual([approval("approved")]);
+    first.deliver();
+    expect((await first.late).replay.entries).toEqual([approval("approved")]);
+    middle.deliver();
+    // The stale denial must trigger the viewer's bounded reread.
+    expect((await middle.late).replay.entries).toEqual([approval("approved")]);
+  } finally {
+    clock.restore();
+  }
+});
+
 it("retains an updated shared suffix when a shorter latest page arrives on v15", async () => {
   const clock = createSimulatedClock(Date.now());
   try {
@@ -451,6 +486,105 @@ it("does not join a pre-edit read after a subscription installs the same cursor"
       sub.suspend();
     }
   } finally {
+    clock.restore();
+  }
+});
+
+it("bounds route lookups while retired history replies are still in flight", async () => {
+  const graph = await network(true);
+  const route = vi.spyOn(graph.viewer.routes, "get");
+  const pending = [];
+  let lookups = 0;
+  for (let epoch = 0; epoch < 4; epoch++) {
+    pending.push(await holdPage(graph, 1));
+    const before = route.mock.calls.length;
+    graph.viewer.engine.retireReads("owner");
+    lookups += route.mock.calls.length - before;
+  }
+  const fresh = await graph.openBackend().readThread(thread);
+  for (const { late, deliver } of pending.reverse()) {
+    deliver();
+    await expect(late).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  }
+  expect(fresh.replay.entries).toEqual(graph.owner.entries);
+  // One active group and one cache lookup per epoch. Older readers
+  // already lost the right to retry, even if their replies haven't drained.
+  expect(lookups).toBeLessThanOrEqual(2 * pending.length);
+});
+
+it("does not restart a retired warm probe after an earlier approval changes", async () => {
+  const { graph, read, decide } = await decisions();
+  await read(4);
+  decide("denied");
+  const { late, deliver, limits } = await holdPage(graph, 4);
+  expect(limits).toEqual([1]);
+  graph.viewer.engine.retireReads("owner");
+  deliver();
+  await expect(late).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  expect(limits).toEqual([1]);
+  expect((await read(4)).replay.entries).toEqual([approval("denied"), row("active", true)]);
+});
+
+it.each([E.ERR_CONFLICT, E.ERR_CURSOR_EXPIRED])("does not retry a retired history read after owner error %i", async code => {
+  const graph = await network(false);
+  const release = Promise.withResolvers<void>();
+  const send = vi.spyOn(graph.client.history, "read").mockImplementationOnce(async () => {
+    await release.promise;
+    return { ok: false, error: { code, retryable: true } };
+  });
+  resetPwf3Telemetry();
+  const pending = reader(graph, graph.client).readThread(thread);
+  expect(send).toHaveBeenCalledOnce();
+  graph.viewer.engine.retireReads("owner");
+  release.resolve();
+  await expect(pending).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  expect(send).toHaveBeenCalledOnce();
+  expect(snapshotPwf3Telemetry().history["viewer.retry"] ?? 0).toBe(0);
+});
+
+it("stops filling a split turn when retired during a nonfinal gap read", async () => {
+  const graph = await network(false);
+  const entries = Array.from({ length: 40 }, (_, i) => ({
+    ...row("split"), id: String(i), text: String(i).padEnd(16384, "x"),
+  }));
+  graph.owner.entries.splice(0, graph.owner.entries.length, ...entries);
+  const history = graph.client.history;
+  const read = history.read.bind(history);
+  let retired = false;
+  const send = vi.spyOn(history, "read").mockImplementation(async (...args) => {
+    const page = await read(...args);
+    if (args[0].gapCursor && !retired) {
+      expect(page).toMatchObject({ ok: true, value: { gapCursor: expect.any(Uint8Array) } });
+      graph.viewer.engine.retireReads("owner");
+      retired = true;
+    }
+    return page;
+  });
+  await expect(reader(graph, graph.client).readThread(thread)).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  expect(send.mock.calls.map(([request]) => !!request.gapCursor)).toEqual([false, true]);
+});
+
+it.each([false, true])("counts only dispatched history retries after busy backoff (retired %s)", async retired => {
+  const graph = await network(false);
+  const clock = createSimulatedClock(Date.now());
+  const monotonic = vi.spyOn(performance, "now").mockImplementation(clock.monotonic);
+  try {
+    const send = vi.spyOn(graph.client.history, "read").mockResolvedValueOnce({
+      ok: false, error: { code: E.ERR_OVERLOADED_BUSY, retryable: true },
+    });
+    vi.mocked(delay).mockImplementationOnce(async ms => {
+      if (retired) graph.viewer.engine.retireReads("owner");
+      clock.advance(ms ?? 0);
+    });
+    resetPwf3Telemetry();
+    const pending = reader(graph, graph.client).readThread(thread);
+    if (retired) await expect(pending).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+    else await expect(pending).resolves.toHaveProperty("replay");
+    expect(clock.monotonic()).toBeGreaterThanOrEqual(250);
+    expect(send).toHaveBeenCalledTimes(retired ? 1 : 2);
+    expect(snapshotPwf3Telemetry().history["viewer.retry"] ?? 0).toBe(send.mock.calls.length - 1);
+  } finally {
+    monotonic.mockRestore();
     clock.restore();
   }
 });

@@ -1702,7 +1702,7 @@ type HistoryReads = {
     windows: ViewerHistory; current: () => boolean;
     identity: { profile: string; owner: string; viewer: string; grants: string };
   } | undefined;
-  shareRead: (request: Input<"readThread">, load: (commit?: CommitRead) => ThreadRead) => ThreadRead;
+  shareRead: (request: Input<"readThread">, load: (commit?: CommitRead, assertLive?: () => void) => ThreadRead) => ThreadRead;
   observed(thread: ThreadKey, snapshot: ReplayCursor, source: "install" | "batch"): void;
 };
 
@@ -1774,7 +1774,11 @@ function historyWatermark() {
       if (latest && latest.epoch !== snapshot.epoch) invalidate();
       if (!latest || latest.epoch !== snapshot.epoch || latest.seq < snapshot.seq) latest = snapshot;
       for (const turn of turns) {
-        bytes += turn.bytes - (rows.get(turn.turnId)?.turn.bytes ?? 0);
+        const prior = rows.get(turn.turnId);
+        // An older anchored page may match the current rows. Keep the
+        // newer observation to fence replies from between those cuts.
+        if (prior && snapshot.seq < prior.seq) continue;
+        bytes += turn.bytes - (prior?.turn.bytes ?? 0);
         rows.set(turn.turnId, { generation, seq: snapshot.seq, earlier, turn });
       }
       // One slow reader must not pin every page of a long scroll.
@@ -1789,8 +1793,8 @@ function historyWatermark() {
 // A retired read can already have its reply and be waiting on the viewer.
 function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
   type Group = { key: string; peer: string; link: Session; users: number; watermark: ReturnType<typeof historyWatermark>; retired?: boolean };
-  // A route change detaches the old group from sharing. Until its last
-  // read settles, a stream retirement must still reach its retry guard.
+  // A route change detaches the old group from sharing. Keep it reachable
+  // until its last read settles or it permanently loses the right to retry.
   const inFlight = new Set<Group>();
   const groups = new Map<string, Group>();
   // "from" is the generation the returned page was requested in.
@@ -1820,6 +1824,11 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
       const baseline = group.watermark.generation;
       group.users++;
       const current = () => !link.signal.aborted && ingress(peer) === link && groups.get(key) === group;
+      // A detached route may still recover on disconnect. Only permanent
+      // retirement stops the read from asking for more pages.
+      const assertLive = () => {
+        if (group.retired) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+      };
       const attempt = (from: number, behindText: boolean) => load((cut, response, authorized) => {
         if (!cut) {
           if (!current() || !group.watermark.canJoin(from)) throw new CommandError(E.ERR_CURSOR_EXPIRED);
@@ -1830,7 +1839,7 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
           return group.watermark.commit(from, cut, !!request.before, group.users > 1, behindText);
         };
         if (!commit(behindText)) throw new HistoryMoved(() => commit(true) ? response : undefined);
-      });
+      }, assertLive);
       // Reread a page the thread has moved past. Hold the group throughout,
       // so a retired reader still fails closed instead of asking again.
       const read: SharedRead = attempt(baseline, false).then(response => ({ response, from: baseline }), async (error: unknown) => {
@@ -1892,7 +1901,10 @@ function nativeHistoryReads(ingress: (peer: string) => Session | undefined) {
         // A live replacement route permits a fresh RPC. An explicit
         // stream retirement or loss of access never does.
         const next = ingress(group.peer);
-        group.retired ||= reason === "stream" || !next || next === group.link;
+        group.retired = reason === "stream" || !next || next === group.link;
+        // Outstanding callers retain the guard. Later retirements have
+        // no work left for this group, even if delivery is still blocked.
+        if (group.retired) inFlight.delete(group);
         if (groups.get(group.key) === group) groups.delete(group.key);
       }
       for (const [id, { group }] of pending) if (reason === "refresh" || retired(group.peer, group.link)) pending.delete(id);
@@ -3608,9 +3620,9 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
       let current = client;
       for (let moves = 0; ; moves++) {
         try {
-          return await current.shareRead(request, commit => bounded
+          return await current.shareRead(request, (commit, assertLive) => bounded
             ? this.readViewport(current, request, startedAt, retries, commit)
-            : this.readNativeThread(current, request, startedAt, retries, commit));
+            : this.readNativeThread(current, request, startedAt, retries, commit, assertLive));
         } catch (error) {
           if (error instanceof Error && "code" in error) {
             if (error.code === E.ERR_DEADLINE_EXCEEDED) countHistory("viewer.deadline");
@@ -3678,7 +3690,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     return response;
   }
 
-  private async readNativeThread(client: Client, request: Input<"readThread">, startedAt: number, retries: { used: number }, commit?: CommitRead): ThreadRead {
+  private async readNativeThread(client: Client, request: Input<"readThread">, startedAt: number,
+    retries: { used: number }, commit?: CommitRead, assertLive?: () => void): ThreadRead {
     const backend = request.backend ?? "codex";
     const thread = { threadId: request.threadId, backend };
     const remainingBudgetMs = () => 30000 - Math.floor(performance.now() - startedAt);
@@ -3686,6 +3699,10 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     if (remaining <= 0) throw new CommandError(E.ERR_CURSOR_EXPIRED);
     const signal = AbortSignal.timeout(remaining);
     const limit = request.limit ?? 20;
+    const readPage = (input: Parameters<typeof client.history.read>[0]) => {
+      assertLive?.();
+      return client.history.read(input, Math.max(1, remainingBudgetMs()), signal);
+    };
     const cacheKey = JSON.stringify([client.peer, backend, request.threadId]);
     const cache = !request.before && client.sessionSignal ? nativeLatestPages.get(client.sessionSignal) : undefined;
     if (!request.before) countHistory(cache?.has(cacheKey) ? "viewer.warm" : "viewer.cold");
@@ -3727,10 +3744,11 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
           const probedLatest = firstPage && canProbeLatestTurn;
           const requestLimit = probedLatest ? 1 : limit - rawTurns.length;
           firstPage = false;
-          const page = unwrap(await client.history.read({
+          const page = unwrap(await readPage({
             thread, limit: requestLimit, desktop: true,
             ...(before ? { beforeTurnId: before } : confirmsEarlier && { earlierRevision: true as const }),
-          }, Math.max(1, remainingBudgetMs()), signal));
+          }));
+          assertLive?.();
           if (snapshot && (snapshot.epoch !== page.snapshot.epoch || snapshot.seq !== page.snapshot.seq)) {
             throw new CommandError(E.ERR_CURSOR_EXPIRED);
           }
@@ -3742,7 +3760,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
             if (seen.has(turn.turnId)) throw new CommandError(E.ERR_PROTOCOL_VIOLATION);
             seen.add(turn.turnId);
             const items = unwrap(await fillHistoryTurn(page, turn, gapCursor =>
-              client.history.read({ thread, limit: 1, desktop: true, gapCursor }, Math.max(1, remainingBudgetMs()), signal)));
+              readPage({ thread, limit: 1, desktop: true, gapCursor })));
             const transfers = new Map<string, ResourceRef>();
             const bytesBefore = bytes;
             for (const item of items) {
@@ -3825,6 +3843,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         const retryable = busy || (error instanceof Error && "code" in error
           && (error.code === E.ERR_CONFLICT || error.code === E.ERR_CURSOR_EXPIRED));
         if (retries.used >= maxRetries || signal.aborted || remainingBudgetMs() <= 0 || !retryable) throw error;
+        // Retirement is final, unlike an expired cursor from the owner.
+        assertLive?.();
         const attempt = retries.used++;
         if (busy) {
           // Give the owner room, and spread out viewers it refused together.
@@ -3832,6 +3852,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
           const delay = Math.max(hint, 250 * 2 ** attempt) * (1 + Math.random() / 2);
           if (delay >= remainingBudgetMs()) throw error;
           await waitForReceipt(delay);
+          assertLive?.();
         }
         countHistory("viewer.retry");
       }
