@@ -91,6 +91,128 @@ fresh phone cache, 500 available saved rows produce at most one compact
 screen of claims. The four-message example transfers 10 of 19 UTF-8
 bytes after a six-byte edit and a four-byte append.
 
+## Reuse across several views
+
+A viewer keeps verified message text in memory per thread, screen, owner
+and grant. Reuse depends on the bytes held, not on how many threads are open.
+Only one transcript is subscribed at a time, and these reads add none.
+
+Run the following after checking out local CPU capacity.
+
+```sh
+PWRAGENT_MEASURE_HISTORY=1 pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 \
+  --silent=false pwf3-viewer-reuse pwf3-phone-window.test.ts
+```
+
+`pwf3-viewer-reuse.test.ts` reads one 16 KiB active message in each of 1,
+4, 5 and 8 threads through the encrypted desktop graph, in order, twice.
+`pwf3-phone-window.test.ts` does the same through the phone session. Both
+count message text in decoded replies at the viewer, direct and routed.
+
+| Body bytes on the next pass | Four views kept | Shared 8 MiB |
+| --- | ---: | ---: |
+| 1 or 4 threads | 0 | 0 |
+| 5 threads | 81,920 | 0 |
+| 8 threads | 131,072 | 0 |
+| 8 threads after one 16 KiB edit | 131,072 | 16,384 |
+| 8 threads after each gains 24 bytes | 131,264 | 192 |
+| 5 threads after a relink, promotion or stream reset | 81,920 | 0 |
+| 4 threads on each of two owners | 131,072 | 0 |
+| 8 threads after access is withdrawn and restored | 131,072 | 131,072 |
+
+The first three rows are the same on the phone. The rest are desktop
+readings on the routed graph. The edit and growth rows match on a direct link.
+
+A store holds at most 8 MiB of text, 8,192 pieces, 1,024 pages and 512
+saved positions, which is what four full views held before. Each view is
+still limited to 2 MiB. A view is charged its text or one 16 KiB piece,
+whichever is larger, so a store has at most 512 views. When a limit is
+reached the least recently opened view leaves whole. The view being read
+never leaves, and it always fits beside the three opened most recently
+before it. A read in flight on another view that leaves ends with an
+expired position.
+
+With 1 MiB read into each view, eight reopen with no body. A ninth sends
+its own 1 MiB and displaces one view. Cycling through all nine in order
+then resends 9 MiB, because each read displaces the view needed next.
+
+Revocation, a changed grant and a lost listing drop every affected view at
+once, whatever the count. A view is reused only for the same profile,
+viewer, owner, grant, screen and thread, and the owner proves every piece
+again on each read. A view whose grant changed without the client retiring
+it can no longer be claimed. It used to leave after four further opens and
+now stays until a limit needs its place.
+
+`pwf3-viewer-reuse.dst.property.test.ts` compares the store with the
+four-view rule over generated opens, gap reads, single-message checks,
+edits, rewinds, grant changes and resets, against an independent replay.
+It also runs whole first-screen reads against each other, with revocation,
+a new grant, a stream reset and a newer selection scheduled between a
+request and its commit.
+
+## A message that ends just past a piece
+
+The owner cuts a message over 16 KiB on a fixed grid from its start, so
+that a growing tail keeps its key and sends only new bytes. The last piece
+can then be one byte. Before this check, cold-opening one active
+16,385-byte answer painted the single letter after the boundary under
+**Load earlier**, on desktop and iPhone, direct and routed. The reply
+validator in 1.6.47 allows one piece of an item in a newest page, so the
+owner cannot add the piece before it to that reply.
+
+The viewer reads on instead. While the screen starts inside a message and
+holds less than one piece of text, it asks for the owner's own
+continuation. That is one more request for ASCII and at most two when a
+block of wide text also ends in a short piece. The owner charges those
+requests to the same screen: a 32,767-byte answer below an 8-byte prompt
+fills a phone screen with 32,767 bytes, where separate budgets sent
+32,775. Every other gap stays explicit.
+
+A writer that the provider page does not hold yet joins the newest page
+at the owner. Its text counts toward the same screen. A 16,084-byte
+writer above a one-byte tail and six full older rows sent 48,852 bytes to
+a phone before that charge and 32,469 after. A writer of one piece or
+more already makes the screen useful, so the tail under it stays above
+its explicit gap in one request. After a restart the phone offers its
+saved pieces to the continuation too, so the piece before the tail costs
+no body bytes. Before that it resent 16,384.
+
+`pwf3-first-screen.dst.property.test.ts` runs the shipping owner index,
+projection and viewer store against the source rows as the oracle. It
+covers one, two and three pieces minus one byte, exactly, and plus one;
+two-byte, three-byte and paired characters on the boundary; growth;
+rewinds; a joined live writer shorter and longer than a piece; and a
+grant withdrawn between the two requests. Its model holds the byte ranges
+the viewer already has, and a read may send only what its screen shows
+outside them. One scheduler case races an append, rewind or withdrawal
+against the provider's answers, and another races two reads of the same
+view. A changed message leaves the tail alone above an explicit gap, a
+withdrawn grant fails the read, and a read that a newer one replaced
+fails instead of painting its tail. A link that drops between the two
+requests ends the read as disconnected, so the desktop rereads the whole
+screen on the new link, and an unverifiable continuation fails it as any
+other unverifiable reply does.
+
+| Case | Requests | Body bytes |
+| --- | ---: | ---: |
+| 16,385 bytes, cold, before | 1 | 1 |
+| 16,385 bytes, cold | 2 | 16,385 |
+| Unchanged reopen | 2 | 0 |
+| One byte appended | 2 | 1 |
+| 1, 64 or 1,024 pieces plus one byte, cold | 2 | 16,385 |
+
+The encrypted cases in `pwf3-desktop-window.test.ts`,
+`pwf3-phone-window.test.ts` and the `edge-cold` and `edge-warm` lines of
+the wire measurement give the same counts on both routes. The largest
+reply payload is 16,592 bytes cold and 263 bytes warm. A message of 1,024
+pieces reads two provider pages and hashes 16,385 bytes, as a message of
+one piece does.
+
+An owner on 1.6.47 does not charge the continuation, so a first screen
+from it can exceed the budget by less than one piece. Sending both pieces
+in one reply needs a reply shape that 1.6.47 viewers reject, and so a
+negotiated capability.
+
 ## Passive owner window
 
 To measure the owner independently of the wire, reserve CPU as above and run
@@ -214,6 +336,7 @@ Use an isolated workload if you need attribution. Older hosts omit this group.
 | Observation | Meaning |
 | --- | --- |
 | `viewer.latest`, `viewer.earlier`, `viewer.joined` | Desktop reads requested and callers that joined an existing read |
+| `viewer.screen` | Continuations a desktop first screen added because it started inside a message with less than one piece of text |
 | `viewer.warm`, `viewer.cold` | Presence of a latest-page entry on the current viewer session at read start. A hit still requires owner validation. |
 | `viewer.install`, `viewer.reset` | First accepted snapshot for a native thread subscription and subsequent reinstalls on that subscription, even when the cursor stays the same |
 | `viewer.legacyReset` | A previously established compatibility stream changed epoch. First and duplicate acknowledgements do not count. |

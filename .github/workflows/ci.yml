@@ -179,6 +179,7 @@ jobs:
               "packages/federation/src/pwf3-client/bulk.ts",
               "packages/federation/src/pwf3-client/commands.ts",
               "packages/federation/src/pwf3-client/git.ts",
+              "packages/federation/src/pwf3-client/history-screen.ts",
               "packages/federation/src/pwf3-client/history.ts",
               "packages/federation/src/pwf3-client/interests.ts",
               "packages/federation/src/pwf3-client/messages.ts",

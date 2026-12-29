@@ -39,7 +39,7 @@ type HistoryCounter =
   | `window.${"latest" | "earlier" | "point" | "unchanged" | "delta" | "replace" | "kept" | "items" | "replay" | "indexed" | "cut"}`
   | `tooLarge.${"provider" | "raw" | "header" | "record" | "index" | "page" | "gap" | "viewer" | "media" | "response"}`
   | "provider.calls" | "provider.rows" | "capture.live" | "capture.cached" | "capture.busy"
-  | "viewer.latest" | "viewer.earlier" | "viewer.cold" | "viewer.warm" | "viewer.joined"
+  | "viewer.latest" | "viewer.earlier" | "viewer.cold" | "viewer.warm" | "viewer.joined" | "viewer.screen"
   | "viewer.install" | "viewer.reset" | "viewer.legacyReset"
   | "viewer.reconnect" | "viewer.retry" | "viewer.deadline" | "viewer.disconnect";
 

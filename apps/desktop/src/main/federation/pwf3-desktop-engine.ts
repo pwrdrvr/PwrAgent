@@ -20,6 +20,7 @@ import { ownerCapabilities } from "../app-server/owner-capabilities";
 import { readOwnerWindow } from "./pwf3-owner-window";
 import { requestHistoryWindow, ViewerHistory } from "@pwragent/federation/pwf3-client/history";
 import type { VerifiedWindow } from "@pwragent/federation/pwf3-client/history";
+import { fillHistoryScreen } from "@pwragent/federation/pwf3-client/history-screen";
 import { REMOTE_PROJECT_CLONE_CANCELLED_MESSAGE } from "@pwragent/shared/contracts/remote-projects";
 import { steerInputOutcome } from "./turn-input-viewers";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -3655,20 +3656,32 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const budget = 30000 - Math.floor(performance.now() - startedAt);
     if (budget <= 0) throw new CommandError(E.ERR_DEADLINE_EXCEEDED);
     const signal = AbortSignal.timeout(budget);
-    const reply = await requestHistoryWindow({
-      deadline: startedAt + 30000, retries, current: pending.current,
-      signal: client.sessionSignal ? AbortSignal.any([signal, client.sessionSignal]) : signal,
-      stopped: code => new CommandError(client.sessionSignal?.aborted ? E.ERR_PEER_DISCONNECTED
-        : signal.aborted ? E.ERR_DEADLINE_EXCEEDED : code),
-      async read(remaining, repeated) {
-        if (repeated) countHistory("viewer.retry");
-        return unwrap(await client.history.window(pending.request, remaining, signal));
-      },
-    });
-    const verified = await pending.verify(reply).catch(() => {
-      throw new CommandError(pending.current() ? E.ERR_PROTOCOL_VIOLATION : E.ERR_CURSOR_EXPIRED);
-    });
-    const page = verified.page;
+    const open = async (part: typeof pending) => {
+      const reply = await requestHistoryWindow({
+        deadline: startedAt + 30000, retries, current: part.current,
+        signal: client.sessionSignal ? AbortSignal.any([signal, client.sessionSignal]) : signal,
+        stopped: code => new CommandError(client.sessionSignal?.aborted ? E.ERR_PEER_DISCONNECTED
+          : signal.aborted ? E.ERR_DEADLINE_EXCEEDED : code),
+        async read(remaining, repeated) {
+          if (repeated) countHistory("viewer.retry");
+          return unwrap(await client.history.window(part.request, remaining, signal));
+        },
+      });
+      return part.verify(reply).catch(() => {
+        throw new CommandError(part.current() ? E.ERR_PROTOCOL_VIOLATION : E.ERR_CURSOR_EXPIRED);
+      });
+    };
+    const verified = await open(pending);
+    // A newest message that ends just past a piece also needs the piece
+    // before it. Its handle is known only once the head is committed.
+    const partial = !request.before && verified.page.entries[0]?.type === "message" && verified.page.entries[0].partial;
+    if (partial && !verified.commit()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+    const page = partial ? await fillHistoryScreen(verified.page, "wide", async handle => {
+      const part = await open(binding.windows.prepare(binding.identity, thread, "wide", handle, binding.current));
+      if (!part.commit()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+      countHistory("viewer.screen");
+      return part.page;
+    }) : verified.page;
     const { entries, messages, window } = displayViewport(page);
     const threadStatus = page.working === undefined ? undefined : page.working ? "active" as const : "idle" as const;
     const response = await this.transformReadThreadResponse({
@@ -3686,7 +3699,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     // Only the authorized newest screen can join the live stream. An older
     // fragment neither installs nor advances a turn-complete watermark.
     commit?.(page.snapshot ? { snapshot: page.snapshot, turns: [] } : undefined, response, binding.current);
-    if (!verified.commit()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
+    if (!partial && !verified.commit()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
     return response;
   }
 

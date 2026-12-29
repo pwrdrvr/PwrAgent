@@ -76,6 +76,9 @@ export type VerifiedEntry = Exclude<WindowPiece, WindowMessage> | (WindowMessage
 export type VerifiedWindow = Omit<WindowReply, "entries"> & { entries: VerifiedEntry[] };
 
 const encoder = new TextEncoder();
+// Each view keeps its own limits. Together the views share what four full
+// ones could hold, so the store never grows past its earlier ceiling.
+const viewSlots = 4, viewPieces = 2048, viewPages = 256, viewPositions = 128;
 
 export async function historyDigest(text: string) {
   const hash = await crypto.subtle.digest("SHA-256", encoder.encode(text));
@@ -94,7 +97,7 @@ function remember(inventory: Inventory, item: Piece, max: number) {
   pieces.delete(item.key);
   pieces.set(item.key, item);
   inventory.bytes += item.bytes;
-  while (inventory.bytes > max || pieces.size > 2048) {
+  while (inventory.bytes > max || pieces.size > viewPieces) {
     const oldest = pieces.keys().next().value!;
     inventory.bytes -= pieces.get(oldest)!.bytes;
     pieces.delete(oldest);
@@ -159,13 +162,36 @@ export class ViewerHistory {
   }
 
   pressure() {
-    let bytes = 0, pieces = 0, pages = 0;
+    let bytes = 0, pieces = 0, pages = 0, positions = 0;
     for (const entry of this.inventories.values()) {
       bytes += entry.bytes;
       pieces += entry.pieces.size;
       pages += entry.pages.size;
+      positions += entry.positions.size;
     }
-    return { bytes, pieces, pages, views: this.inventories.size };
+    return { bytes, pieces, pages, positions, views: this.inventories.size };
+  }
+
+  // Reuse depends on the bytes held, not on how many threads are open or
+  // subscribed. A view is charged its text or one piece, whichever is
+  // larger, which also bounds the number of views. The view being read
+  // never leaves, and it always fits beside the three opened most recently
+  // before it. The least recently opened leave first, and a read still in
+  // flight on one of them expires as it did before.
+  private admit(reading: Inventory) {
+    const floor = Math.min(historyPieceSize, this.perViewBytes);
+    let { bytes, pieces, pages, positions } = this.pressure();
+    for (const view of this.inventories.values()) bytes += Math.max(floor - view.bytes, 0);
+    for (const [key, view] of this.inventories) {
+      if (bytes <= viewSlots * this.perViewBytes && pieces <= viewSlots * viewPieces
+        && pages <= viewSlots * viewPages && positions <= viewSlots * viewPositions) return;
+      if (view === reading) continue;
+      this.inventories.delete(key);
+      bytes -= Math.max(view.bytes, floor);
+      pieces -= view.pieces.size;
+      pages -= view.pages.size;
+      positions -= view.positions.size;
+    }
   }
 
   private scope(identity: HistoryIdentity, thread: WindowRequest["thread"], screen: WindowRequest["screen"]) {
@@ -186,7 +212,9 @@ export class ViewerHistory {
     const inventory: Inventory = this.inventories.get(key) ?? {
       scope: { ...identity }, generation: 0, pieces: new Map(), pages: new Map(), positions: new Map(), bytes: 0, recent: [],
     };
-    retain(this.inventories, key, inventory, 4);
+    this.inventories.delete(key);
+    this.inventories.set(key, inventory);
+    this.admit(inventory);
     const generation = before || focus ? inventory.generation : ++inventory.generation;
     const current = () => this.inventories.get(key) === inventory && inventory.generation === generation && authorized();
     // A point validation owns its own membership and has no live cut.
@@ -243,10 +271,11 @@ export class ViewerHistory {
             keys.push(key);
           }
           inventory.recent = Array.from(new Set([...keys, ...inventory.recent])).slice(0, historyClaimLimit);
-          if (location) retain(inventory.pages, location, { membership: reply.membership, keys }, 256);
+          if (location) retain(inventory.pages, location, { membership: reply.membership, keys }, viewPages);
           // Handles live only on this connection. They select claim hints,
           // never permission to serve a page or to advance the live cursor.
-          if (reply.before) retain(inventory.positions, reply.before, edge(entries[0]!), 128);
+          if (reply.before) retain(inventory.positions, reply.before, edge(entries[0]!), viewPositions);
+          this.admit(inventory);
           return true;
         } };
       },

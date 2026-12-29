@@ -222,6 +222,51 @@ for (const routed of [false, true]) for (const variable of [false, true]) {
   });
 }
 
+// A message one byte past a piece. Its first screen is the tail and the
+// piece before it, in two replies that share the one screen budget.
+measure.each([false, true])("fills the first screen of a message one byte past a piece (routed=%s)", async routed => {
+  let returned = 0, largest = 0, replies = 0, windowed = true;
+  const graph = await network(routed, false, undefined, (receiver, _, frame) => {
+    if (!windowed || frame.lane !== 2 || frame.frameType !== 2 || receiver !== "viewer") return;
+    replies++;
+    largest = Math.max(largest, frame.payload.length);
+    for (const item of decodeValue(windowReply, body(frame.payload).get(1)).entries) {
+      if (item.type === "message") returned += Buffer.byteLength(item.body ?? "");
+    }
+  });
+  const text = "a".repeat(size) + "Z";
+  const oracle = [{ ...message(0, false, true), text }];
+  graph.owner.entries.splice(0, graph.owner.entries.length, ...oracle);
+  const a = wire(graph.first), b = wire(graph.last);
+  for (const stage of ["cold", "warm"]) {
+    resetPwf3Telemetry();
+    returned = largest = replies = 0;
+    a.reset();
+    b.reset();
+    const view = await graph.openBackend().readThread(viewport);
+    const added = stage === "cold" ? size + 1 : 0;
+    expect(view.replay.messages.map(row => row.text).join("") === text).toBe(true);
+    expect(view.replay.messages.map(row => row.text.length)).toEqual([size, 1]);
+    expect(view.replay.entries.at(-1)!.id).toBe("i0");
+    expect(view.replay.pagination.hasPreviousPage).toBe(false);
+    const { history } = snapshotPwf3Telemetry();
+    expect(history).toMatchObject({ "window.latest": 1, "window.earlier": 1, "viewer.latest": 1, "viewer.screen": 1 });
+    expect((history["head.textBytes"] ?? 0) + (history["earlier.textBytes"] ?? 0)).toBe(added);
+    expect(returned).toBe(added);
+    expect(replies).toBe(2);
+    expect(largest + 256).toBeLessThanOrEqual(128 * 1024);
+    const viewerRecords = a.report(2, added);
+    const ownerRecords = routed ? b.report(2, added) : 0;
+    console.log(JSON.stringify({ viewport: true, stage: "edge-" + stage, routed, added, ...history, largest, viewerRecords,
+      ...(routed && { ownerRecords }) }));
+  }
+  // The full replay control returns the same row from the same graph.
+  windowed = false;
+  const full = await graph.openBackend().readThread(thread);
+  expect(isDeepStrictEqual(full.replay.entries, oracle)).toBe(true);
+  expect(graph.legacy).not.toHaveBeenCalled();
+});
+
 measure.each([false, true])("loads 1,024 rows only on demand, one bounded hole at a time (routed=%s)", async routed => {
   const graph = await network(routed);
   const rows = Array.from({ length: 1024 }, (_, i) => message(i, true, true));

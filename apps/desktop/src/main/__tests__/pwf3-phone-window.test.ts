@@ -5,6 +5,7 @@ import { ViewerHistory } from "@pwragent/federation/pwf3-client/history";
 import { fields, tuple } from "../../../../../packages/federation/relay/viewer";
 import { OwnerTailIndex } from "@pwragent/owner-core/history-tail-index";
 import { OwnerHistoryTail, replayTail, type TailRequest } from "@pwragent/owner-core/history-tail";
+import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { Pwf3CoreFeature as Feature, Pwf3FrameType, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
@@ -31,7 +32,7 @@ const message = (n: number, text = String(n).padStart(size, "x")): AppServerThre
 const bytes = (reply: WindowReply) => reply.entries.reduce((sum, row) =>
   sum + (row.type === "message" ? Buffer.byteLength(row.body ?? "") : 0), 0);
 
-async function graph(routed: boolean, version = 16, olderOwner = false) {
+async function graph(routed: boolean, version = 16, olderOwner = false, ids?: readonly string[]) {
   const remote = routed ? ownerIds[0] : undefined;
   const rows: AppServerThreadEntry[] = [];
   let stalled: Promise<void> | undefined;
@@ -39,6 +40,11 @@ async function graph(routed: boolean, version = 16, olderOwner = false) {
     await stalled;
     return replayTail(request, rows);
   });
+  // A case that reads several threads lists them on every computer.
+  const listing = { open: true };
+  const index = ids && (async () => ({ directories: [], threads: listing.open ? ids.map(id => ({
+    id, source: thread.backend, title: id, linkedDirectories: [], inbox: { inInbox: false },
+  })) : [] }) as unknown as NavigationQueryIndex);
   const windows = new OwnerTailIndex(new OwnerHistoryTail({ readHistoryTail: physical }));
   const full = vi.fn(async () => { throw Error("Unexpected whole replay"); });
   let publish: (event: AgentEvent) => void = () => {};
@@ -47,6 +53,7 @@ async function graph(routed: boolean, version = 16, olderOwner = false) {
   const watchers = vi.spyOn(live, "follow");
   const topologyGraph = await topology(gatewayId, [ownerIds[0]], id => ({
     windows: olderOwner && id === remote ? undefined : windows, ...(id === (remote ?? gatewayId) && { live }), read: full,
+    ...(index && { index }),
   }));
   const { gateway, owners, reads } = topologyGraph;
   const owner = owners[0]!;
@@ -56,7 +63,7 @@ async function graph(routed: boolean, version = 16, olderOwner = false) {
   const phone = await connectPhone(gateway, reads, 15n);
   onTestFinished(() => { phone.close(); hop.close(); });
   const cache = new ViewerHistory();
-  const open = (before?: string) => phone.viewer.readWindow(cache, { ...thread, remote }, before,
+  const open = (before?: string, id = thread.id) => phone.viewer.readWindow(cache, { ...thread, id, remote }, before,
     () => remote ? 7 : 15);
   const emit = (method: string, params: object) => {
     publish({ backend: "codex", notification: { method, params: { threadId: thread.id, turnId: "a", ...params } } } as AgentEvent);
@@ -70,8 +77,8 @@ async function graph(routed: boolean, version = 16, olderOwner = false) {
     if (!(sink instanceof ConnectReaders)) throw new Error("missing delegated owner reader");
     sink.invalidate(changed);
   };
-  return { ...topologyGraph, phone, remote, owner, hop, open, emit, cache, full, rows, live, physical, active, invalidate,
-    interested: () => watchers.mock.calls.some(([sink]) => sink.interested(JSON.stringify([thread.backend, thread.id]))),
+  return { ...topologyGraph, phone, remote, owner, hop, open, emit, cache, full, rows, live, physical, active, invalidate, listing,
+    interested: (id = thread.id) => watchers.mock.calls.some(([sink]) => sink.interested(JSON.stringify([thread.backend, id]))),
     stall(block: Promise<void>) { stalled = block; } };
 }
 
@@ -193,7 +200,12 @@ it.each([false, true])("follows a multibyte writer beyond the first displayed fr
   const initial = "λ".repeat(9000);
   delta(initial);
   const page = await g.open();
-  expect(page.entries).toMatchObject([{ type: "message", id: "growing", partial: true, liveEnd: Buffer.byteLength(initial) }]);
+  // The tail is under one piece, so the screen also holds the piece before
+  // it. Only the tail carries the writer's offset.
+  expect(page.entries).toMatchObject([
+    { type: "message", id: "growing", trailingBytes: Buffer.byteLength(initial) - size },
+    { type: "message", id: "growing", partial: true, liveEnd: Buffer.byteLength(initial) },
+  ]);
   const changes: string[] = [];
   const applied = Promise.withResolvers<void>();
   g.phone.viewer.followThread(page, change => {
@@ -209,9 +221,60 @@ it.each([false, true])("follows a multibyte writer beyond the first displayed fr
   expect(changes).toEqual(["🪟"]);
   const refreshed = await g.open();
   expect(bytes(refreshed)).toBe(4);
-  const earlier = await g.open(refreshed.before);
-  const text = [earlier, refreshed].flatMap(p => p.entries.map(row => row.type === "message" ? row.text : "")).join("");
-  expect(text).toBe(initial + "🪟");
+  expect(refreshed.before).toBeUndefined();
+  expect(refreshed.entries.map(row => row.type === "message" ? row.text : "").join("")).toBe(initial + "🪟");
+});
+
+it.each([false, true])("shows the piece before a one-byte tail within the phone's budget (routed=%s)", async routed => {
+  const { open, rows, full, physical } = await graph(routed);
+  const text = "a".repeat(size) + "Z";
+  rows.push(message(0, "question"), message(1, text));
+  const page = await open();
+  expect(page.entries.map(row => row.type === "message" && [row.id, row.bytes, row.trailingBytes]))
+    .toEqual([["m0", 8, 0], ["m1", size, 1], ["m1", 1, 0]]);
+  expect(page.entries.slice(1).map(row => row.type === "message" && row.text).join("")).toBe(text);
+  expect(page.before).toBeUndefined();
+  expect(bytes(page)).toBe(8 + size + 1);
+  expect(physical).toHaveBeenCalledTimes(2);
+  const same = await open();
+  expect(same.entries.map(row => row.type === "message" && row.text)).toEqual(page.entries.map(row => row.type === "message" && row.text));
+  expect(bytes(same)).toBe(0);
+  expect(full).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("reuses the saved piece before a short tail after a restart (routed=%s)", async routed => {
+  const g = await graph(routed);
+  g.rows.push(message(1, "a".repeat(size) + "Z"));
+  const shown = await g.open();
+  // What the phone keeps: the tail under its item and the piece under its key.
+  const saved = shown.entries.flatMap(row => row.type === "message"
+    ? [{ key: row.trailingBytes ? "pwf3:piece:" + row.key : row.id, role: row.role, text: row.text }] : []);
+  expect(saved.map(row => row.text.length)).toEqual([size, 1]);
+  const again = await g.phone.viewer.readWindow(new ViewerHistory(), { ...thread, remote: g.remote }, undefined,
+    () => routed ? 7 : 15, saved);
+  expect(again.entries.map(row => row.type === "message" && row.text)).toEqual(saved.map(row => row.text));
+  expect(bytes(again)).toBe(0);
+  expect(g.full).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("fails a first screen that a newer read replaced while it read on (routed=%s)", async routed => {
+  const g = await graph(routed);
+  g.rows.push(message(1, "a".repeat(size) + "Z"));
+  const held = Promise.withResolvers<void>();
+  g.physical.mockImplementationOnce(async request => replayTail(request, g.rows));
+  g.physical.mockImplementationOnce(async request => {
+    await held.promise;
+    return replayTail(request, g.rows);
+  });
+  const older = g.open();
+  older.catch(() => {});
+  await vi.waitFor(() => expect(g.physical).toHaveBeenCalledTimes(2));
+  // The tail alone must not be painted, or move the live cut, after this.
+  const newer = g.open();
+  held.resolve();
+  expect((await newer).entries.map(row => row.type === "message" && row.bytes)).toEqual([size, 1]);
+  await expect(older).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  expect(g.full).not.toHaveBeenCalled();
 });
 
 it.each([false, true])("offers a routed viewport only on a supporting owner session (older=%s)", async older => {
@@ -527,3 +590,44 @@ it.each([false, true])("keeps a late phone answer bound to its own producer clai
     selection.mockRestore();
   }
 });
+
+// The phone shares the store with the desktop and asks for the compact
+// screen. Before the bytes were shared, a fifth thread displaced the first.
+const phoneThreads = Array.from({ length: 8 }, (_, i) => "t" + i);
+for (const routed of [false, true]) {
+  it.each([1, 4, 5, 8])(`reopens %i phone threads in turn without a body (routed=${routed})`, async views => {
+    const g = await graph(routed, 16, false, phoneThreads);
+    const source = new Map(phoneThreads.map(id => [id, [message(1, id.padEnd(size, "x"))]]));
+    g.physical.mockImplementation(async request => replayTail(request, source.get(request.threadId)!));
+    const ids = phoneThreads.slice(0, views);
+    const pass = async () => {
+      let sent = 0;
+      for (const id of ids) {
+        const page = await g.open(undefined, id);
+        expect(page.entries.map(row => row.type === "message" && row.text)).toEqual(source.get(id)!.map(row => row.type === "message" && row.text));
+        sent += bytes(page);
+      }
+      return sent;
+    };
+    expect([await pass(), await pass()]).toEqual([views * size, 0]);
+    expect(g.cache.pressure()).toMatchObject({ bytes: views * size, views });
+    // Only the thread read last stays followed, however many are held.
+    // The release of the one before it may still be crossing a routed link.
+    await vi.waitFor(() => expect(ids.filter(id => g.interested(id))).toEqual(ids.slice(-1)), { interval: 5, timeout: 2000 });
+    if (views < 8) return;
+    // One edit and four small refreshes send that text alone.
+    source.set("t3", [message(1, "!".repeat(size))]);
+    expect(await pass()).toBe(size);
+    for (let round = 2; round <= 5; round++) {
+      for (const id of ids) source.get(id)!.push(message(round, id + " refresh " + round));
+      expect([await pass(), await pass()]).toEqual([8 * 12, 0]);
+    }
+    // A withdrawn listing forgets all eight at the first refusal.
+    g.listing.open = false;
+    await expect(g.open(undefined, "t0")).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+    expect(g.cache.pressure()).toMatchObject({ bytes: 0, views: 0 });
+    g.listing.open = true;
+    expect([await pass(), await pass()]).toEqual([8 * (size + 4 * 12), 0]);
+    expect(g.full).not.toHaveBeenCalled();
+  });
+}
