@@ -1,3 +1,4 @@
+import { isDreamingBuilderKey } from "./dreaming-builder";
 import { isDaybreak, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
@@ -224,7 +225,7 @@ export function useTodoDispatchTarget(params: {
 
   const defaultWorkMode: ThreadTodoWorkMode = action?.workMode ?? "local";
   const scratch = isThreadTodoScratch(onOwner ? todo.targetProject : project);
-  const workMode = scratch ? "local" : choices.workMode ?? defaultWorkMode;
+  const workMode = isDreamingBuilderKey(todo.key) ? "worktree" : scratch ? "local" : choices.workMode ?? defaultWorkMode;
 
   const placement = todoDispatchPlacement({
     todo, ...(choices.placement ? { picked: choices.placement } : {}), onOwner,
@@ -427,7 +428,7 @@ function useDispatchAccess(params: {
         ? `${providerLabel}'s own access modes can only be chosen on ${params.owner.label}, the card's machine.`
         : `Update PwrAgent on ${params.machine.label} to choose access here.`
     : undefined;
-  const editable = stored !== undefined && lockedReason === undefined && setAccess !== undefined
+  const editable = !isDreamingBuilderKey(todo.key) && stored !== undefined && lockedReason === undefined && setAccess !== undefined
     && resolved.options.length > 0;
   const pendingHere = pending?.todoId === todo.id && pending.updatedAt === todo.updatedAt;
   return {
@@ -742,7 +743,7 @@ export function TodoDispatchFacts(props: {
     </span>
   );
   const whereValue = target.workMode === "worktree" ? "New worktree" : localLabel;
-  const where = target.legacy ? whereValue : (
+  const where = target.legacy || isDreamingBuilderKey(todo.key) ? whereValue : (
     <TodoFactMenu
       label="Where the new thread works"
       value={whereValue}

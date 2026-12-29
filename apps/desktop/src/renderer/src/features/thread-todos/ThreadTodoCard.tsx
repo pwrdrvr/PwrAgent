@@ -1,3 +1,4 @@
+import { isDreamingBuilderKey } from "./dreaming-builder";
 import { mergeHoldingDependencies, useThreadDependencyList } from "../thread-dependencies/useThreadDependencyList";
 import { conditionName } from "../thread-dependencies/dependency-labels";
 import { getDesktopApi } from "../../lib/desktop-api";
@@ -742,13 +743,14 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
     setLocalMessageChoices((current) => ({ ...current, ...update }));
   };
   const action = todo.action;
+  const dreamingBuilder = isDreamingBuilderKey(todo.key);
   const canStartFromMessage = !todo.federationTarget
     || props.instances?.some((instance) => instance.instanceId === todo.federationTarget?.instanceId && instance.startFromMessage) === true;
   const startNewThread = action?.type === "send_message" && messageChoices.dispatchMode === "new_thread";
   const startRequiresUpdate = startNewThread && !canStartFromMessage;
   const pinned = action?.type === "start_thread" && Boolean(action.directorDestination);
   const sendingMessage = action?.type === "send_message" && !startNewThread
-    || action?.type === "start_thread" && !pinned && messageChoices.dispatchMode === "message";
+    || action?.type === "start_thread" && !pinned && !dreamingBuilder && messageChoices.dispatchMode === "message";
   const startsThread = !sendingMessage && (action?.type === "start_thread" || startNewThread);
   const [localPick, setLocalPick] = useState<ThreadTodoModelSettings>();
   const selection = resolveThreadTodoModelSettings({
@@ -1250,7 +1252,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
       case "start_thread":
       case "send_message": {
         const entries: TodoSplitMenuEntry[] = [];
-        if (!pinned && todo.ownerKind !== "project" && canSendMessage && dispatch.api?.getNavigationQueryPage) {
+        if (!pinned && !dreamingBuilder && todo.ownerKind !== "project" && canSendMessage && dispatch.api?.getNavigationQueryPage) {
           entries.push({
             kind: "item", id: "message", label: "Send to thread…", checked: sendingMessage,
             onSelect: () => chooseMessage({ dispatchMode: "message" }),
@@ -1262,7 +1264,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
             onSelect: () => chooseMessage({ dispatchMode: "new_thread" }),
           });
         }
-        const doHere = todo.ownerKind === "project" ? undefined : props.onDoHere;
+        const doHere = dreamingBuilder || todo.ownerKind === "project" ? undefined : props.onDoHere;
         const runHere = doHere ? () => completeCard(
           { question: "Send it here anyway?", label: "Do it here", requiresHandler: "do_here" },
           (allowOpenItems) => void doHere(todo, resolveOptions(allowOpenItems)),
@@ -1357,7 +1359,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
           // A review or a merge is fixed to the card's own thread and repository.
           <TodoProjectPicker
             todo={todo}
-            menu={threadTodoProjectIsChoosable(todo) ? props.projectMenu : undefined}
+            menu={!dreamingBuilder && threadTodoProjectIsChoosable(todo) ? props.projectMenu : undefined}
             disabled={running}
           />
         )}
