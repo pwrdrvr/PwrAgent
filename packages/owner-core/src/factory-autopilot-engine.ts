@@ -2714,6 +2714,11 @@ export class FactoryAutopilotEngine {
     return this.store.readRun(projectKey, runId);
   }
 
+  /** Today's Factory cost for a project, from the reading every cap compares. */
+  readDayCost(projectKey: string): FactoryDayCost {
+    return this.readCost(projectKey, this.now());
+  }
+
   listRuns(projectKey: string, limit?: number): FactoryRun[] {
     return this.store.listRuns(projectKey, limit);
   }

@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import { FACTORY_RUN_NOTE_MAX_LENGTH } from "@pwragent/shared/factory-budget";
 import type {
   FactoryWorkflowCompletedStep,
   FactoryWorkflowLogEntry,
@@ -66,7 +67,8 @@ function serializeRunPayload(run: FactoryWorkflowRun) {
       event: entry.event,
       ...(entry.headOid ? { headOid: entry.headOid } : {}),
       ...(entry.badge ? { badge: entry.badge.slice(0, 32) } : {}),
-      ...(entry.detail ? { detail: entry.detail.slice(0, 160) } : {}),
+      // A hold reason is written to fit this, so its advice survives. See `factoryDailyLimitRefusalReason`.
+      ...(entry.detail ? { detail: entry.detail.slice(0, FACTORY_RUN_NOTE_MAX_LENGTH) } : {}),
       ...(entry.attempt ? { attempt: {
         role: entry.attempt.role,
         turnId: entry.attempt.turnId,

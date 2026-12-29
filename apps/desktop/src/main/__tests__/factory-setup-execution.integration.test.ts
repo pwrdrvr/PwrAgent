@@ -281,9 +281,12 @@ it.each(["the next UTC day", "a raised limit"] as const)(
       expect(waiting.failed).toBeUndefined();
       expect(waiting.heldUntil! % 86_400_000).toBe(0);
       expect(waiting.heldUntil).toBeGreaterThan(Date.now());
-      const notes = waiting.log!.filter(({ detail }) => detail?.includes("Factory daily budget exceeded"));
+      const notes = waiting.log!.filter(({ detail }) => detail?.startsWith("Needs $"));
       // Further observations neither retry nor write while the thread waits.
       expect(notes).toHaveLength(1);
+      // The stored note names the refused step and keeps its whole reason, advice included.
+      expect(notes[0]).toMatchObject({ stepId: "review", detail: expect.stringMatching(
+        /^Needs \$2\.00; \$\d\.\d\d left of \$5\.00 \(Project setup\)\. Held until 00:00 UTC, or raise the daily limit in Project setup, then resume\.$/) });
 
       if (until === "a raised limit") {
         await operator.configure({ spendUsd: 10 });

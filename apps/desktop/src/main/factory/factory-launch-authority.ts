@@ -2,7 +2,7 @@ import type { FactoryConditionalMergeGate } from "@pwragent/shared/factory-autop
 import type { FactoryProjectSetupSnapshot } from "@pwragent/shared/factory-workflow";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
-import { factoryDailyLimitNote } from "@pwragent/shared/factory-budget";
+import { effectiveFactoryDailyLimit, factoryDailyLimitNote } from "@pwragent/shared/factory-budget";
 import { factoryLaunchSpend } from "./factory-launch-spend";
 import type { FactoryThreadHold } from "./factory-recovery-admission";
 
@@ -67,7 +67,13 @@ export function factoryLaunchAuthority(ports: Ports) {
     if (!current) return;
     const calls = kind === "decision" ? approvedDecisionCalls(current) : undefined;
     const authority = calls?.planDigest === planDigest ? calls : confirmedAutomation(current);
-    return authority && { ...authority, limitNote: factoryDailyLimitNote(current.dailyLimits ?? []) };
+    const limits = current.dailyLimits ?? [];
+    const lowest = effectiveFactoryDailyLimit(limits);
+    return authority && {
+      ...authority, limitNote: factoryDailyLimitNote(limits),
+      // The resolved policy can hold a lower amount than any limit that is still listed.
+      ...(lowest && lowest.usd === authority.spendUsd ? { limitSource: lowest.source } : {}),
+    };
   }, Date.now, (projectKey) => ports.currentLimitUsd?.(projectKey),
   ports.usedTodayUsd && ((projectKey, now) => ports.usedTodayUsd!(projectKey, now)));
   return {

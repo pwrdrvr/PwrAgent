@@ -1,4 +1,6 @@
+import { factoryPolicyDailyLimits } from "@pwragent/owner-core/factory-day-cost";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { effectiveFactoryDailyLimit } from "@pwragent/shared/factory-budget";
 import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
@@ -52,8 +54,13 @@ export function budgetMachine(db = openInMemoryStateDb(), options: BudgetSetting
     }])),
   });
   const limitUsd = () => Math.min(parsed().policy.autopilot.dailySpendUsd, options.setupUsd ?? Infinity, options.fleetUsd ?? Infinity);
+  /** The setting that supplies the limit, named as Project setup's snapshot names it. */
+  const limitSource = () => effectiveFactoryDailyLimit([
+    ...options.setupUsd === undefined ? [] : [{ source: "setup" as const, usd: options.setupUsd }],
+    ...factoryPolicyDailyLimits(parsed().policy, options.machineUsd, options.fleetUsd),
+  ])?.source;
   const ledger = factoryLaunchSpend(ledgerStore, async () => {
-    const setup = { spendUsd: limitUsd(), planDigest: "plan" };
+    const setup = { spendUsd: limitUsd(), planDigest: "plan", limitSource: limitSource() };
     await seam("setup");
     return setup;
   }, () => state.now, () => Math.min(options.setupUsd ?? Infinity, options.machineUsd ?? Infinity, options.fleetUsd ?? Infinity), (key, now) => {
@@ -75,9 +82,8 @@ export function budgetMachine(db = openInMemoryStateDb(), options: BudgetSetting
       projectKey, runs.listRuns(projectKey, 100).find((run) => run.prNumber === n)!.id,
       { kind: "thread_bound", role, threadRef: threadRef(threadId), at: state.now },
     ),
-    reserve: (claimId: string, maxUsd: number, threadId = "launch-" + claimId) => ledger.reserveSpend({
-      projectKey, threadRef: threadRef(threadId), claimId, planDigest: "plan", maxUsd, kind: "investigation",
-    }),
+    reserve: (claimId: string, maxUsd: number, threadId = "launch-" + claimId, kind: "investigation" | "review" = "investigation") =>
+      ledger.reserveSpend({ projectKey, threadRef: threadRef(threadId), claimId, planDigest: "plan", maxUsd, kind }),
     verified: (n: number, { usd, thread, passed = true, detail = "ok" }: { usd: number; thread?: string; passed?: boolean; detail?: string }) =>
       runtime.engine.applyEvent(projectKey, runs.listRuns(projectKey, 100).find((run) => run.prNumber === n)!.id, {
         kind: "verifier_completed", headOid: head(n), passed, artifacts: [], detail, spendUsd: usd, at: state.now,
