@@ -15982,6 +15982,45 @@ describe("useThreadNavigation", () => {
       expect(onShowNotice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ title: "Folder not found" }));
     });
 
+    it("visits checkout aliases once per projection when many picked folders have detailed status", async () => {
+      const size = 32;
+      const picks = 8;
+      let aliasReads = 0;
+      let serializations = 0;
+      let revision = 0;
+      let index = 0;
+      const folders = Array.from({ length: size }, (_, i) => {
+        const path = `/repos/folder-${i}`;
+        const aliases = [path];
+        Object.defineProperty(aliases, 0, { get: () => { aliasReads++; return path; } });
+        return { key: `directory:${path}`, kind: "directory" as const, label: `folder-${i}`, path,
+          threadKeys: [], needsAttentionCount: 0, checkoutPaths: aliases, gitStatus: { currentBranch: "main" } };
+      });
+      const desktopApi = buildBaseDesktopApi({
+        readPopulation: async () => buildSnapshot(folders.map((row) => ({ ...row, latestUpdatedAt: revision }))),
+        pickDirectoryFromDisk: async () => ({ canceled: false, path: folders[index]!.path }),
+        registerDirectoryFromDisk: async () => {
+          const row = folders[index++]!;
+          const launchpad = buildPickedLaunchpad({ directoryKey: row.key, directoryLabel: row.label, directoryPath: row.path });
+          const gitStatus = { currentBranch: "main", branches: ["main", "feature"] };
+          Object.defineProperty(gitStatus, "toJSON", { value: () => { serializations++; return { ...gitStatus }; } });
+          return { ok: true, directoryPath: row.path, directoryKey: row.key, directoryLabel: row.label,
+            launchpad, defaults: launchpadDefaults, gitStatus };
+        },
+      });
+      const { result } = renderHook(() => useThreadNavigation(desktopApi));
+      await waitFor(() => expect(result.current.directories).toHaveLength(size));
+      for (let pick = 0; pick < picks; pick++) {
+        await act(async () => { await result.current.pickAndRegisterDirectory(); });
+      }
+      aliasReads = serializations = 0;
+      revision++;
+      await act(() => result.current.refresh());
+      expect(result.current.directories[0]?.latestUpdatedAt).toBe(revision);
+      expect(aliasReads).toBeLessThanOrEqual(size * 3);
+      expect(serializations).toBeLessThanOrEqual(2);
+    });
+
     it("keeps the validated status through stale configuration and respects a newer selection", async () => {
       const launchpad = buildPickedLaunchpad();
       const healthy = { currentBranch: "main", syncState: "untracked" as const };

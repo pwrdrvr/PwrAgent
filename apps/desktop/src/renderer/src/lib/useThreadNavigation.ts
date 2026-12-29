@@ -836,6 +836,54 @@ function upsertLaunchpadDirectory(
   );
 }
 
+/** Index checkout aliases once and project each draft against only the
+ * rows it can inherit from. Workspaces can rename a root row across keys. */
+function projectLaunchpadDirectories(
+  directories: NavigationDirectorySummary[],
+  launchpads: NavigationLaunchpadDraft[],
+  remote: boolean,
+): NavigationDirectorySummary[] {
+  if (!launchpads.length) return directories;
+  const grouped = new Set<string>();
+  const byKey = new Map<string, NavigationDirectorySummary>();
+  const keysByPath = new Map<string, string[]>();
+  function index(directory: NavigationDirectorySummary): void {
+    const path = directory.path?.trim();
+    if (path && byKey.get(directory.key)?.path?.trim() !== path) {
+      const keys = keysByPath.get(path);
+      if (keys) keys.push(directory.key);
+      else keysByPath.set(path, [directory.key]);
+    }
+    byKey.set(directory.key, directory);
+  }
+  for (const directory of directories) {
+    index(directory);
+    for (const checkout of directory.checkoutPaths ?? []) {
+      const key = `directory:${checkout}`;
+      if (key !== directory.key) grouped.add(key);
+    }
+  }
+  const workspaces: NavigationLaunchpadDraft[] = [];
+  const options = { preserveExistingDirectoryAuthority: remote };
+  for (const launchpad of launchpads) {
+    const key = launchpad.directoryKey;
+    if (grouped.has(key)) continue;
+    if (launchpad.directoryKind === "workspace") {
+      workspaces.push(launchpad);
+      continue;
+    }
+    const previous = byKey.get(key);
+    const path = (remote && previous ? previous.path : launchpad.directoryPath)?.trim();
+    const sourceKey = path && keysByPath.get(path)?.find((candidate) => candidate !== key);
+    const rows = previous ? [previous] : [];
+    if (sourceKey) rows.push(byKey.get(sourceKey)!);
+    const projected = upsertLaunchpadDirectory(rows, launchpad, options);
+    index(projected.find((directory) => directory.key === key)!);
+  }
+  return workspaces.reduce((rows, launchpad) => upsertLaunchpadDirectory(rows, launchpad, options),
+    sortNavigationDirectories([...byKey.values()]));
+}
+
 function directoryKeysForThread(thread?: Pick<NavigationThreadSummary, "linkedDirectories">): string[] {
   if (!thread) return [];
   return thread.linkedDirectories.length
@@ -6777,14 +6825,7 @@ export function useThreadNavigation(
   const directories = useMemo(
     () => {
       const ownerDirectories = loadedDirectoryRows(state.rows);
-      const launchpads = Object.values(localLaunchpads).filter((launchpad) =>
-        !ownerDirectories.some((directory) => directory.key !== launchpad.directoryKey
-          && directoryIncludesCheckout(directory, launchpad.directoryKey)));
-      const currentDirectories = launchpads.reduce(
-        (nextDirectories, launchpad) =>
-          upsertLaunchpadDirectory(nextDirectories, launchpad, {
-            preserveExistingDirectoryAuthority: Boolean(rendererFederationTarget),
-          }),
+      const currentDirectories = projectLaunchpadDirectories(
         ownerDirectories.map((directory) => {
           const expanded = directoryDisclosure.unpinnedExpandedByKey[directory.key];
           const settledExpanded = directoryDisclosure.settledExpandedByKey?.[directory.key];
@@ -6797,6 +6838,8 @@ export function useThreadNavigation(
             ...(snoozedExpanded === undefined ? {} : { snoozedCollapsed: !snoozedExpanded }),
           };
         }),
+        Object.values(localLaunchpads),
+        Boolean(rendererFederationTarget),
       );
 
       if (!optimisticThread) {
