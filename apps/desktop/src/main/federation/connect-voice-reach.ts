@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
@@ -120,9 +121,13 @@ export function phoneReach({ session, gateway, inbox, relay, actions, caller, na
       if (!peer || !phone.authenticatedConnectIngress) return;
       return prepareVoiceMerge(peer, target, async (method, params) => {
         // A replacement line can only learn the outcome of this exact command.
+        const lookup = method === "command.receipt";
+        // Cancellation drops the relay's reply immediately, even when the
+        // owner is finishing a write. Give it and the phone one brief grace
+        // period before the only lookup. No session or receipt means unknown.
+        if (lookup && owner && (signal.aborted || phone.signal.aborted)) await delay(1_500);
         const current = session();
         current.refresh();
-        const lookup = method === "command.receipt";
         const required = phoneMerge | 15n;
         if ((!lookup && (current !== phone || signal.aborted)) || !current.authenticatedConnectIngress
           || current.peer !== phone.peer || current.localId !== phone.localId || current.signal.aborted || (current.scopes & required) !== required) {

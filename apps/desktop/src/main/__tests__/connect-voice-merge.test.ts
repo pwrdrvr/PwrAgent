@@ -100,6 +100,44 @@ it("does not transfer a correct but late answer to another question about the sa
   expect(git.writes).toEqual([]);
 });
 
+it("requires fresh sound after a pause in the final audio of the readback", async () => {
+  const { ask, hear, answer, git, line } = await setup();
+  const { say } = await ask();
+  await hear(say);
+  await line.say({ speaking: true });
+  await line.say({ speaking: false });
+  await answer(confirmation(say));
+  await vi.waitFor(() => expect(line.state()).toBe("allowed"));
+  expect(git.writes).toHaveLength(1);
+});
+
+it.each(["lock", "reconnect"])("recovers an in-flight routed receipt after %s", async cause => {
+  const { ask, hear, answer, git, line, gateway, reads, phone, voice } = await setup(true);
+  const written = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  git.state.pause = async at => {
+    if (at !== "write") return;
+    written.resolve();
+    await finish.promise;
+  };
+  const { say } = await ask();
+  await hear(say);
+  await answer(confirmation(say));
+  await written.promise;
+  try {
+    if (cause === "lock") await line.say({ visible: false });
+    else {
+      line.on = false;
+      phone.close();
+      const next = await connectPhone(gateway, reads, scopes, phone.user);
+      onTestFinished(() => next.close());
+      await send(next, { tag: "push", call: line.call, line: 2, visible: true });
+    }
+  } finally { finish.resolve(); }
+  await vi.waitFor(() => expect(voice.speak).toHaveBeenCalled(), { timeout: 4_000 });
+  expect(voice.speak).toHaveBeenCalledWith("Squash merge confirmed.");
+  expect(git.writes).toHaveLength(1);
+});
+
 it("can recover only the original receipt after a lost dispatch reply and reconnect", async () => {
   const { ask, hear, answer, git, line, gateway, reads, phone, voice } = await setup();
   const operations = gateway.app.operations!;

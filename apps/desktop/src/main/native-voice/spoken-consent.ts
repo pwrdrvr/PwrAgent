@@ -95,7 +95,7 @@ function matchesReply(expected: string, heard: string) {
     .replace(/(?<=\d),(?=\d{3}\b)/gu, "")
     .replace(/\bpr #(?=\d)/gu, "pr ")
     .replace(/\bsquash-merge\b/gu, "squash merge")
-    .replace(/\bcode (\d) ?(\d) ?(\d) ?(\d)\b/gu, "code $1$2$3$4")
+    .replace(/\b(code(?: is)?) (\d) ?(\d) ?(\d) ?(\d)\b/gu, "$1 $2$3$4$5")
     .replace(/[.,!]$/u, "").replace(/[.,]?\s+/gu, " ");
   return normalize(expected) === normalize(heard);
 }
@@ -202,7 +202,9 @@ export class SpokenConsent {
     if (before.speaking) this.spokenMs += Math.max(0, at - this.at);
     this.at = Math.max(at, this.at);
     if (!visible) return this.to("tap");
-    if (this.request.reply && speaking && this.state === "listening") return this.to("tap");
+    // The transcript can finish before the last burst of audio. Reopen
+    // until quiet, but never carry a possible answer across new speech.
+    if (this.request.reply && speaking && this.state === "listening" && this.fresh) return this.to("tap");
     if (before.speaking !== speaking || before.working !== working) this.quietSince = this.at;
     const effects: ConsentEffect[] = [];
     if (this.state === "listening" && speaking && !before.speaking) {
