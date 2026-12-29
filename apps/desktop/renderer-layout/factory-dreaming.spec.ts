@@ -80,6 +80,7 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
   await dialog.getByText("All schedules", { exact: false }).click();
   await dialog.getByRole("button", { name: "Preview scan" }).click();
   await expect(dialog).toContainText("3 failures");
+  await expect(dialog).toContainText("Preview can search project notes locally. It skips paid classification.");
   await dialog.getByText("Review to-do").click();
   await expect(dialog.getByText("docs/checks.md")).toBeVisible();
   await expect(dialog).toContainText("claude · opus · high");

@@ -351,8 +351,9 @@ function DreamingSession({ active, onCount, feedback, api, projects, projectKey,
             return "Run requested. Refresh to check the result.";
           })}>Run now</button>
       </div>
-      <p>Preview uses no inference. Paid runs draft to-dos and reserve {dollars(DREAMING_RESERVE_USD)} for classification.
-        The reserve does not cap spending. Only you start a fix.</p>
+      <p>Preview can search project notes locally. It skips paid classification.
+        A run drafts to-dos and reserves {dollars(DREAMING_RESERVE_USD)} for classification. Actual cost may be higher.
+        Only you start a fix.</p>
       {data.statusUnavailable && data.result && <p role="status">Showing the last known results. Refresh to confirm the current state.</p>}
       {data.errors.map(message => <p key={message} role="alert">{message}</p>)}
     </section>
