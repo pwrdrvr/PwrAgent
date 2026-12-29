@@ -185,4 +185,15 @@ it("accepts subscription unlimited coding only when eligible, with no turnMaxUsd
   expect(setupSpendingIssues(eligible, ["daily_spend", "decision_calls"], {
     dailyUsd: 5, decisionMaxUsd: 0.03, codingBudgetMode: "unlimited",
   })).toEqual([expect.objectContaining({ message: expect.stringContaining("Review the coding cost approval again.") })]);
+
+  // coding_turns cannot pass validation when the plan has no codingPlan at all.
+  const withoutCodingPlan: FactorySetupPlan = { ...eligible, codingPlan: undefined };
+  expect(setupSpendingIssues(withoutCodingPlan, ["coding_turns"], {
+    codingBudgetMode: "unlimited",
+  })).toEqual([expect.objectContaining({ message: "Coding turns are unavailable." })]);
+
+  // Untrusted/unknown codingBudgetMode strings must fail closed.
+  expect(setupSpendingIssues(eligible, ["daily_spend", "decision_calls", "coding_turns"], {
+    dailyUsd: 5, decisionMaxUsd: 0.03, turnMaxUsd: 1, codingBudgetMode: "free" as never,
+  })).toEqual([expect.objectContaining({ grant: "coding_turns" })]);
 });

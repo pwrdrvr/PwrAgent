@@ -98,7 +98,8 @@ export function readProjectAutomation(row: Record<string, unknown>): Pick<
     || (repairAuthority !== "ask" && repairAuthority !== "auto_push")
     || (mergeAuthority !== "observe" && mergeAuthority !== "auto_low") || !cost(spendUsd)
     || (jevMaxUsd !== undefined && !cost(jevMaxUsd)) || (turnMaxUsd !== undefined && !cost(turnMaxUsd))
-    || (codingBudgetMode !== undefined && codingBudgetMode !== "capped" && codingBudgetMode !== "unlimited")) return invalid;
+    || (codingBudgetMode !== undefined && codingBudgetMode !== "capped" && codingBudgetMode !== "unlimited")
+    || (codingBudgetMode === "unlimited" && turnMaxUsd !== undefined)) return invalid;
   const models: FactoryProjectAutomation["models"] = {};
   for (const role of modelRoles) {
     const value = row[modelFields[role]];

@@ -341,4 +341,103 @@ describe("subscription unlimited coding mode", () => {
     expect(factoryDailyLimitNote([{ source: "setup", usd: 500 }, { source: "machine", usd: 40 }], "unlimited"))
       .toContain("this machine stops at $40.00");
   });
+
+  it("fails closed on NaN usage, multiple overage rows, case-variant overage IDs, and $0 daily limits", () => {
+    // NaN overage usedPercent must never pass `usedPercent > 0`.
+    expect(classifyFactoryCodingSubscription({
+      kind: "claude", available: true, account: { accountId: "a", planType: "max" },
+      rateLimits: [
+        { name: "5-hour", usedPercent: 20 },
+        { name: "Extra usage", limitId: "extra_usage", usedPercent: Number.NaN },
+      ],
+    }).eligible).toBe(false);
+
+    // NaN subscription window usedPercent alongside paid credits must fail closed.
+    expect(classifyFactoryCodingSubscription({
+      kind: "codex", available: true, account: { type: "chatgpt", accountId: "a", planType: "pro" },
+      rateLimits: [
+        { name: "5-hour", usedPercent: Number.NaN },
+        { name: "Credits", windowKey: "credits", hasCredits: true, unlimited: false },
+      ],
+    }).eligible).toBe(false);
+
+    // A second active overage row after a 0% overage row must not be masked by Array.find().
+    expect(classifyFactoryCodingSubscription({
+      kind: "claude", available: true, account: { accountId: "a", planType: "max" },
+      rateLimits: [
+        { name: "5-hour", usedPercent: 25 },
+        { name: "Extra usage", limitId: "extra_usage", usedPercent: 0 },
+        { name: "Overage", limitId: "overage", usedPercent: 15 },
+      ],
+    }).eligible).toBe(false);
+
+    // Case-variant limitId / windowKey overage markers must fail closed.
+    expect(classifyFactoryCodingSubscription({
+      kind: "claude", available: true, account: { accountId: "a", planType: "max" },
+      rateLimits: [
+        { name: "5-hour", usedPercent: 25 },
+        { name: "Usage", limitId: "EXTRA_USAGE", usedPercent: 12 },
+      ],
+    }).eligible).toBe(false);
+
+    // A $0 daily limit must never report codingDollarLimitDisabled: true, even if no explicit hold reason was threaded.
+    const zeroBudget = factoryBudgetOutlook(budget(0, 0, [{ source: "setup", usd: 0 }]), undefined, {
+      codingBudgetMode: "unlimited",
+    });
+    expect(zeroBudget.codingDollarLimitDisabled).toBe(false);
+    expect(zeroBudget.summary).not.toContain("Subscription coding dollar limit is disabled");
+    expect(zeroBudget.summary).toContain("Subscription unlimited coding is held:");
+  });
+
+  it("never marks an account eligible when any overage/credit invariant is violated across arbitrary rate-limit lists", () => {
+    type RateLimitRow = NonNullable<Parameters<typeof classifyFactoryCodingSubscription>[0]["rateLimits"]>[number];
+    const windowRow: fc.Arbitrary<RateLimitRow> = fc.oneof(
+      fc.record({
+        name: fc.constantFrom("5-hour", "Weekly"),
+        usedPercent: fc.oneof(fc.double({ min: 0, max: 120, noNaN: false }), fc.constant(undefined)),
+        expires: fc.boolean(),
+      }),
+      fc.record({
+        name: fc.constantFrom("Extra usage", "Overage", "Metered"),
+        limitId: fc.constantFrom("overage", "OVERAGE", "extra_usage", "EXTRA_USAGE"),
+        windowKey: fc.constantFrom("primary" as const, "secondary" as const, "individual" as const, undefined),
+        usedPercent: fc.oneof(fc.constant(0), fc.double({ min: 0.1, max: 100, noNaN: true }), fc.constant(Number.NaN), fc.constant(undefined)),
+      }),
+      fc.record({
+        name: fc.constantFrom("Credits", "CREDITS"),
+        windowKey: fc.constant("credits" as const),
+        hasCredits: fc.boolean(),
+        unlimited: fc.boolean(),
+      }),
+    );
+
+    fc.assert(fc.property(fc.array(windowRow, { minLength: 0, maxLength: 8 }), (rateLimits) => {
+      const result = classifyFactoryCodingSubscription({
+        kind: "claude",
+        available: true,
+        account: { accountId: "acct-prop", planType: "max" },
+        claude: { authMethod: "claude-account", authStatus: "signed-in" },
+        rateLimits,
+      });
+      const isOverage = (r: RateLimitRow) => {
+        const id = r.limitId?.trim().toLowerCase();
+        const nm = r.name.trim().toLowerCase();
+        return id === "overage" || id === "extra_usage" || nm === "extra usage";
+      };
+      const isCredits = (r: RateLimitRow) => {
+        const id = r.limitId?.trim().toLowerCase();
+        const wk = r.windowKey?.trim().toLowerCase();
+        const nm = r.name.trim().toLowerCase();
+        return wk === "credits" || id === "credits" || nm === "credits";
+      };
+      const overages = rateLimits.filter(isOverage);
+      const paidCredits = rateLimits.filter((r) => isCredits(r) && r.hasCredits === true && r.unlimited !== true);
+      const subWindows = rateLimits.filter((r) => !isOverage(r) && !isCredits(r) && !r.expires && r.usedPercent !== undefined);
+      const anyExhaustedOrInvalid = subWindows.some((r) => !Number.isFinite(r.usedPercent) || (r.usedPercent as number) >= 100);
+      const anyOverageActiveOrInvalid = overages.some((r) => !Number.isFinite(r.usedPercent) || (r.usedPercent as number) > 0);
+      const mustReject = (overages.length > 0 && (anyOverageActiveOrInvalid || subWindows.length === 0 || anyExhaustedOrInvalid))
+        || (paidCredits.length > 0 && (subWindows.length === 0 || anyExhaustedOrInvalid));
+      expect(result.eligible).toBe(!mustReject);
+    }), { numRuns: Number(process.env.MBT_RUNS ?? 60) });
+  });
 });

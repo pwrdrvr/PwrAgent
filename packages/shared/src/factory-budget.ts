@@ -84,16 +84,25 @@ export function classifyFactoryCodingSubscription(
     return { eligible: false, reason: `Plan “${planType}” is not a verified fixed-tier coding subscription.` };
   }
   const limits = backend.rateLimits ?? [];
-  const isOverage = (limit: NonNullable<BackendSummary["rateLimits"]>[number]) =>
-    limit.limitId === "overage" || limit.limitId === "extra_usage" || limit.name.trim().toLowerCase() === "extra usage";
-  const isCredits = (limit: NonNullable<BackendSummary["rateLimits"]>[number]) =>
-    limit.windowKey === "credits" || limit.limitId?.toLowerCase() === "credits" || limit.name.trim().toLowerCase() === "credits";
-  const overageRow = limits.find(isOverage);
-  const paidCreditsRow = limits.find((limit) => isCredits(limit) && limit.hasCredits === true && limit.unlimited !== true);
+  const isOverage = (limit: NonNullable<BackendSummary["rateLimits"]>[number]) => {
+    const id = limit.limitId?.trim().toLowerCase();
+    const wk = limit.windowKey?.trim().toLowerCase();
+    const nm = limit.name.trim().toLowerCase();
+    return id === "overage" || id === "extra_usage" || wk === "overage" || wk === "extra_usage" || nm === "extra usage";
+  };
+  const isCredits = (limit: NonNullable<BackendSummary["rateLimits"]>[number]) => {
+    const id = limit.limitId?.trim().toLowerCase();
+    const wk = limit.windowKey?.trim().toLowerCase();
+    const nm = limit.name.trim().toLowerCase();
+    return wk === "credits" || id === "credits" || nm === "credits";
+  };
+  const overageRows = limits.filter(isOverage);
+  const paidCreditsRows = limits.filter((limit) => isCredits(limit) && limit.hasCredits === true && limit.unlimited !== true);
   const subscriptionWindows = limits.filter((limit) => !isOverage(limit) && !isCredits(limit) && !limit.expires && limit.usedPercent !== undefined);
-  const quotaExhausted = subscriptionWindows.some((limit) => (limit.usedPercent ?? 100) >= 100);
-  if (overageRow) {
-    if ((overageRow.usedPercent ?? 1) > 0 || subscriptionWindows.length === 0 || quotaExhausted) {
+  const quotaExhausted = subscriptionWindows.some((limit) => !Number.isFinite(limit.usedPercent) || (limit.usedPercent as number) >= 100);
+  if (overageRows.length > 0) {
+    const overageActiveOrUnverified = overageRows.some((row) => !Number.isFinite(row.usedPercent) || (row.usedPercent as number) > 0);
+    if (overageActiveOrUnverified || subscriptionWindows.length === 0 || quotaExhausted) {
       return { eligible: false, reason: "Paid extra usage or overage may be billed; unlimited coding covers only included subscription quota." };
     }
     return {
@@ -101,7 +110,7 @@ export function classifyFactoryCodingSubscription(
       disclosure: "Extra usage is present on this account; unlimited coding stops if included subscription quota is exhausted and never authorizes paid overages.",
     };
   }
-  if (paidCreditsRow) {
+  if (paidCreditsRows.length > 0) {
     if (subscriptionWindows.length === 0 || quotaExhausted) {
       return { eligible: false, reason: "Included subscription quota is exhausted or unverified while paid credits are available; unlimited coding never authorizes paid overages." };
     }
@@ -254,7 +263,11 @@ export function factoryBudgetOutlook(
 ): FactoryBudgetOutlook {
   const source = effectiveFactoryDailyLimit(budget.limits)?.source;
   const mode = options?.codingBudgetMode;
-  const unlimitedActive = mode === "unlimited" && !options?.codingBudgetHoldReason;
+  const holdReason = options?.codingBudgetHoldReason
+    ?? (mode === "unlimited" && !(budget.limitUsd > 0)
+      ? "Daily limit is $0. Set a positive daily budget for metered calls or resume spending."
+      : undefined);
+  const unlimitedActive = mode === "unlimited" && !holdReason;
   const known = !unlimitedActive && turnMaxUsd !== undefined && Number.isFinite(turnMaxUsd) && turnMaxUsd >= 0;
   // A turn with a $0 maximum reserves nothing, so no number of them reaches the limit.
   const reserves = known && turnMaxUsd > 0 ? turnMaxUsd : undefined;
@@ -266,8 +279,8 @@ export function factoryBudgetOutlook(
     : "nothing held";
   const codingBudgetNote = unlimitedActive
     ? "Factory dollar limit is disabled for eligible subscription coding turns. Metered calls (Jev, OpenAI Decisions) still use the daily limit; non-dollar ceilings (24 threads/day, 8 coding turns/thread/day, 8 decisions/thread/day) and provider account limits still apply."
-    : mode === "unlimited" && options?.codingBudgetHoldReason
-      ? `Subscription unlimited coding is held: ${options.codingBudgetHoldReason}`
+    : mode === "unlimited" && holdReason
+      ? `Subscription unlimited coding is held: ${holdReason}`
       : undefined;
   return {
     day: budget.day,

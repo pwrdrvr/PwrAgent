@@ -326,6 +326,14 @@ export function setupSpendingIssues(
   if ((amounts.turnMaxUsd !== undefined || amounts.codingBudgetMode !== undefined) && !coding) {
     return add("Review the coding cost approval again.");
   }
+  if (coding && !plan.codingPlan) {
+    return add("Coding turns are unavailable.");
+  }
+  if (amounts.codingBudgetMode !== undefined
+    && amounts.codingBudgetMode !== "capped"
+    && amounts.codingBudgetMode !== "unlimited") {
+    return add("Choose capped or subscription unlimited coding mode.", "coding_turns");
+  }
   if (amounts.codingBudgetMode === "unlimited" && amounts.turnMaxUsd !== undefined) {
     return add("Unlimited subscription mode does not use a per-turn dollar maximum.", "coding_turns");
   }

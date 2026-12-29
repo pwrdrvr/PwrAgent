@@ -78,6 +78,9 @@ export class SqliteFactoryLaunchSpendStore {
         if (kind === "decision" || reserved !== 0) {
           throw new Error("Only zero-reservation coding turns may bypass the Factory daily dollar limit");
         }
+        if (!(limit > 0)) {
+          throw refused("Factory daily budget exceeded", "spent", 0);
+        }
       } else {
         total = this.used(project, day) + reserved;
         const used = Math.max(total - reserved, readUsed?.() ?? 0);

@@ -764,11 +764,23 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
       if (!factoryAutopilot) return undefined;
       const budget = await factoryAutopilot.readBudget(projectKey);
       const assignment = getDesktopConfigStore().read("factory").workflowLibrary?.assignments[projectKey];
-      const codingMode = assignment?.automation?.codingBudgetMode;
+      const isPrLate = assignment?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID;
+      const codingMode = isPrLate ? assignment?.automation?.codingBudgetMode : undefined;
       if (codingMode === "unlimited") {
         const setup = await service.factoryProjectSetup({ projectKey }, { explainDispatch: false }).catch(() => undefined);
-        const holdReason = setup?.codingBudget?.holdReason
-          ?? (!setup ? "Unable to verify subscription eligibility for unlimited coding." : undefined);
+        if (setup?.codingBudget?.mode === "capped") {
+          return {
+            budget,
+            ...(setup.workflow.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+              && setup.workflow.prMode === "late"
+              && setup.assignment.attestedPlanDigest
+              && setup.automation.spendUsd > 0
+              ? { turnMaxUsd: setup.automation.turnMaxUsd } : {}),
+          };
+        }
+        const holdReason = setup?.codingBudget?.effectiveUnlimited === true
+          ? undefined
+          : (setup?.codingBudget?.holdReason ?? "Unable to verify subscription eligibility for unlimited coding.");
         return {
           budget,
           codingBudgetMode: "unlimited" as const,
@@ -778,7 +790,7 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
       return {
         budget,
         // Without confirmed costs and a daily limit in PR Late Project setup, no coding turn is reserved at all.
-        ...(assignment?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && assignment.attestedPlanDigest && (assignment.automation?.spendUsd ?? 0) > 0
+        ...(isPrLate && assignment.attestedPlanDigest && (assignment.automation?.spendUsd ?? 0) > 0
           ? { turnMaxUsd: assignment.automation?.turnMaxUsd } : {}),
       };
     },

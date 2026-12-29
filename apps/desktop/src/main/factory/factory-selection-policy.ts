@@ -1,6 +1,6 @@
 import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
-import { classifyFactoryCodingSubscription } from "@pwragent/shared/factory-budget";
+import { classifyFactoryCodingSubscription, type FactorySubscriptionEligibility } from "@pwragent/shared/factory-budget";
 import type { FactoryProjectAutomation } from "@pwragent/shared/factory-workflow";
 import { usageAccountKey } from "../usage-account-identity";
 import { defaultReasoningEffort, reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
@@ -97,6 +97,7 @@ export const CLAUDE_SESSION_UNVERIFIED = "No live Claude session verifies the ac
 /** One catalog index serves the approved slots and any model offered as an alternative. */
 export function codingResolver(owner: CodingOwner, backends: readonly BackendSummary[], now: number) {
   const catalog = new Map<string, { entry: BackendSummary; candidate: BackendModelOption }[]>();
+  const subscriptionByBackend = new Map<BackendSummary["kind"], FactorySubscriptionEligibility>();
   for (const entry of backends) {
     for (const candidate of entry.launchpadOptions?.models ?? []) {
       const matches = catalog.get(candidate.id);
@@ -133,7 +134,11 @@ export function codingResolver(owner: CodingOwner, backends: readonly BackendSum
     if (!accountRef && entry.kind === "claude") return CLAUDE_SESSION_UNVERIFIED;
     if (!accountRef || (options?.accountRef !== undefined && accountRef !== options.accountRef)) return "Account or plan unverified.";
     if (unlimitedCoding) {
-      const subscription = classifyFactoryCodingSubscription(entry);
+      let subscription = subscriptionByBackend.get(entry.kind);
+      if (!subscription) {
+        subscription = classifyFactoryCodingSubscription(entry);
+        subscriptionByBackend.set(entry.kind, subscription);
+      }
       if (!subscription.eligible) {
         return `Subscription unlimited coding unavailable for ${entry.kind} (${model}): ${subscription.reason}`;
       }

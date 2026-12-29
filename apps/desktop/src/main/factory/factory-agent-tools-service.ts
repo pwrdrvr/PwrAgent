@@ -243,22 +243,22 @@ export async function handleFactoryProjectSetup(
       ...env, localOnly: environment?.localOnly ?? githubStatus?.hasGithubOrigin === false,
     }, project));
     // The same reading as the cap, divided by what one coding turn reserves.
-    const turnMaxUsd = snapshot.workflow.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
-      && snapshot.workflow.prMode === "late"
-      && snapshot.automation.spendUsd > 0
+    const isPrLate = snapshot.workflow.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+      && snapshot.workflow.prMode === "late";
+    const turnMaxUsd = isPrLate && snapshot.automation.spendUsd > 0
       ? snapshot.automation.turnMaxUsd
       : undefined;
     const budget = env.costToday && factoryBudgetOutlook(
       factoryDayBudget(env.costToday, snapshot.dailyLimits ?? []),
       turnMaxUsd,
-      snapshot.codingBudget ? {
+      isPrLate && snapshot.codingBudget ? {
         codingBudgetMode: snapshot.codingBudget.mode,
         codingBudgetHoldReason: snapshot.codingBudget.holdReason,
       } : undefined,
     );
     const turnsNote = factoryDailyTurnsNote(
       snapshot.automation.spendUsd, turnMaxUsd, factoryLaunchTurnsPerBranch(snapshot.workflow),
-      snapshot.codingBudget?.effectiveUnlimited ? "unlimited" : "capped",
+      isPrLate && snapshot.codingBudget?.effectiveUnlimited ? "unlimited" : "capped",
     );
     return { ok: true, data: {
       ...snapshot,

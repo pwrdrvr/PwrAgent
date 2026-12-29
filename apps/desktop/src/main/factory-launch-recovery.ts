@@ -402,6 +402,7 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
         }
       }
     } catch (error) {
+      changed = changed || costs !== costsOf(projectKey);
       const { repairTurns, failedJobRetries, pushes } = record.counters;
       const ran = repairTurns || failedJobRetries || pushes || record.candidate;
       if (!refused && (ran || !changed)) return hold(event, record, error instanceof Hold ? error.message : reason);

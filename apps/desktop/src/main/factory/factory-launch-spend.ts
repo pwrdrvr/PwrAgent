@@ -52,8 +52,10 @@ export function factoryLaunchSpend(
       }
       const reserved = unlimitedCoding ? 0 : amount(maxUsd);
       const current = await read(projectKey, threadRef, { kind, planDigest });
+      const liveUsd = currentLimitUsd?.(projectKey) ?? Infinity;
+      const effectiveLimitUsd = current ? Math.min(current.spendUsd, liveUsd) : 0;
       if (!projectKey || !threadRef || !claimId || !current || !planDigest || planDigest !== current.planDigest
-        || !(current.spendUsd > 0)) throw new Error("Factory spending is paused or the provider plan changed");
+        || !(effectiveLimitUsd > 0)) throw new Error("Factory spending is paused or the provider plan changed");
       const key = createHash("sha256").update(claimId).digest("hex");
       const now = clock();
       if (unlimitedCoding) {
@@ -65,18 +67,17 @@ export function factoryLaunchSpend(
         }
         store.reserve({
           project: projectKey, day: utcDay(now), at: now, claim: key, plan: planDigest, thread: threadRef, kind,
-          reserved: 0, limit: amount(current.spendUsd, Math.floor), skipDollarLimit: true,
+          reserved: 0, limit: amount(effectiveLimitUsd, Math.floor), skipDollarLimit: true,
         });
         return async (actualUsd: number) => {
           if (actualUsd !== 0) throw new Error("Factory charge exceeded its guaranteed maximum");
         };
       }
-      const liveUsd = currentLimitUsd?.(projectKey) ?? Infinity;
       store.reserve({ project: projectKey, day: utcDay(now), at: now, claim: key, plan: planDigest, thread: threadRef, kind, reserved,
         limitNote: current.limitNote, ...(usedTodayUsd ? { readUsed: () => amount(usedTodayUsd(projectKey, now)) } : {}),
         // A limit lowered since the setup was read has no source in that read.
         ...(current.limitSource && liveUsd >= current.spendUsd ? { limitSource: current.limitSource } : {}),
-        limit: amount(Math.min(current.spendUsd, liveUsd), Math.floor) });
+        limit: amount(effectiveLimitUsd, Math.floor) });
       // Keep the full reservation on interrupted or unpriced operations.
       // Only a confirmed final charge can release the unused balance.
       return async (actualUsd: number) => {
