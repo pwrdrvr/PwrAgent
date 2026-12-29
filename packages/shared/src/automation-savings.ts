@@ -19,11 +19,18 @@ export function newerDreamingFailure(scan: DreamingScope & { at: number }, last?
 }
 
 /** Use the same owner clock and exact scope's schedule on desktop and phone. */
+export function dreamingScheduleEvent(schedule: DreamingSchedule, now: number) {
+  if (schedule.status !== "enabled") return;
+  const missed = schedule.nextRunAt !== undefined && schedule.nextRunAt < now ? schedule.nextRunAt : 0;
+  const failed = dreamingFailed(schedule.lastRunStatus) ? schedule.lastRunAt ?? 0 : 0;
+  const at = Math.max(failed, missed);
+  if (!at) return;
+  return { at, reason: failed >= missed ? "Scheduled run " + schedule.lastRunStatus : "Scheduled scan missed" };
+}
+
 export function oldDreamingScan(at: number, now: number, schedule?: DreamingSchedule, newerFailed = false) {
   if (newerFailed || now - at > 7 * 86_400_000) return true;
-  if (schedule?.status !== "enabled") return false;
-  return (schedule.nextRunAt !== undefined && schedule.nextRunAt > at && schedule.nextRunAt < now)
-    || (schedule.lastRunAt !== undefined && schedule.lastRunAt > at && dreamingFailed(schedule.lastRunStatus));
+  return !!schedule && (dreamingScheduleEvent(schedule, now)?.at ?? 0) > at;
 }
 
 export function oldDreamingScope(scan: DreamingScope & { at: number }, now: number,

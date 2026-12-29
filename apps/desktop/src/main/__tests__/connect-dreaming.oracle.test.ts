@@ -414,7 +414,7 @@ it("counts a repeated correction once without exporting rule text, patches or ac
   expect(rows.map(row => row.get(1))).toEqual(["scan", "correction"]);
   expect(rows[0]!.get(13)).toBe(1);
   expect(rows[1]!.get(2)).toBe("Repeated after adoption");
-  expect(rows[1]!.get(6)).toMatch(/^1 corrections? in 7 days$/);
+  expect(rows[1]!.get(6)).toBe("Before baseline unavailable\nAfter 1 correction / 1 thread read");
   expect(rows[1]!.get(7)).toBe("review");
 });
 

@@ -2,7 +2,10 @@ import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { ConnectDreamingRow as Row } from "@pwragent/shared/contracts/pwf3-registry";
 import { threadTodoActionProject, threadTodoBlockingItems, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import { dreamingFailed, isDreamingBuilderKey, oldDreamingScan, type DreamingActor, type DreamingSchedule, type DreamingScope } from "@pwragent/shared/automation-savings";
+import {
+  dreamingFailed, dreamingScheduleEvent, isDreamingBuilderKey, newerDreamingFailure, oldDreamingScan,
+  type DreamingActor, type DreamingSchedule, type DreamingScope,
+} from "@pwragent/shared/automation-savings";
 import { correctionTargets, isRepeatedCorrection } from "@pwragent/shared/dreaming-corrections";
 import type { readPhoneDreaming } from "../storage/desktop-automation-savings";
 import { boundedText, inventoryThreads, threadProject } from "./connect-inventory";
@@ -19,7 +22,7 @@ const correctionKey = /^correction-[a-f0-9]{64}$/;
 // first line contains the comparison. Use the same projection in full review.
 export function phoneRepeat(card: ThreadTodo) {
   if (card.action || !card.key || !correctionKey.test(card.key)
-    || !card.title.startsWith("Review repeated correction · ")) return;
+    || !isRepeatedCorrection(card.title, card.detail ?? "")) return;
   const title = "Repeated after adoption";
   const parts = card.detail?.split("\n", 1)[0]?.split(" · ") ?? [];
   const partial = parts.at(-1) === "Partial sample" ? parts.pop() : undefined;
@@ -141,13 +144,10 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
     schedules.push({ ...location, kind: "schedule", state: "recent", updatedAt: schedule.lastRunAt ?? 0,
       title: boundedText(cadence(schedule), 200), detail: schedule.lastRunStatus && "Last run · " + schedule.lastRunStatus,
       until: schedule.nextRunAt, coverage: status.truncated ? "partial" : undefined });
-    if (schedule.status !== "enabled") continue;
+    const event = dreamingScheduleEvent(schedule, now);
+    if (!event) continue;
     const key = scanKey(schedule);
-    const missed = schedule.nextRunAt && schedule.nextRunAt < now ? schedule.nextRunAt : 0;
-    const failed = schedule.lastRunStatus === "failed" ? schedule.lastRunAt ?? 0 : 0;
-    const at = Math.max(missed, failed);
-    if (at > (events.get(key)?.at ?? 0)) events.set(key, { schedule, source: location.source, at,
-      reason: failed >= missed ? "Scheduled run failed" : "Scheduled scan missed" });
+    if (event.at > (events.get(key)?.at ?? 0)) events.set(key, { schedule, source: location.source, ...event });
   }
   const last = status.last;
   const recent = last && place(last.actor, last);
@@ -172,7 +172,7 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
         (row.scanScopes ??= []).push(location.projectKey ? location.scope + ":" + location.projectKey : "profile");
       }
     }
-    const failed = newer?.status === "failed" || newer?.status === "cancelled";
+    const failed = newer && newerDreamingFailure(scan, newer);
     const event = events.get(key);
     const old = oldDreamingScan(scan.at, now, event?.schedule, failed);
     const withheld = matchedRefs < scan.open.length;
@@ -203,7 +203,6 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
       until = newer.at;
     } else if (old) {
       notes.push("More than 7 days old");
-
     }
     rows.push({ ...location, kind: "scan", state: "recent", title, updatedAt: scan.at, coverage,
       count: exact || visible.size > 0 && !(old && complete) ? visible.size : undefined,
