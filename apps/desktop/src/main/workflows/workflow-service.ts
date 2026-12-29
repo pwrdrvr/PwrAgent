@@ -185,15 +185,15 @@ export class WorkflowService {
     const spend = selection.key || ranked.proposals.some(p => p.projectKey) ? [] : result.preview!.candidates;
     const batch = scope.targetProjectKey ? []
       : await dreamingBatch(this.host, savings, Date.now(), signal, spend, scope.projectKey);
-    return { result, batch, cards, ranked };
+    return { result, batch, cards, ranked, scope };
   }
 
   private async previewDreaming(input: unknown): Promise<DreamingResult> {
-    const { result, batch, ranked } = await this.scanDreaming(input, AbortSignal.timeout(30_000));
+    const { result, batch, ranked, scope } = await this.scanDreaming(input, AbortSignal.timeout(30_000));
     const candidates = batch.map(item => "rule" in item ? {
       slug: draftRule(item.rule)!.replaceAll("**", ""), source: item.source, runs: item.runs, tokens: 0, micros: 0,
     } : item);
-    return { ...result, preview: { candidates, estimatedUsd: batch.length / 1000,
+    return { ...result, preview: { ...scope, candidates, estimatedUsd: batch.length / 1000,
       proposals: ranked.proposals, sampled: ranked.sampled || result.preview!.sampled || batch.some(item => "rule" in item) } };
   }
 

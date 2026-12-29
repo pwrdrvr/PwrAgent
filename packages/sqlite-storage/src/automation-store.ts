@@ -51,7 +51,7 @@ import {
   buildThreadIdentityKey,
 } from "@pwragent/shared/contracts/navigation";
 import {
-  dreamingScheduleSummary, validDreamingScheduleScope, type DreamingSchedule, type DreamingSchedules,
+  dreamingScheduleSummary, dreamingScopeFields, type DreamingSchedule, type DreamingSchedules,
 } from "@pwragent/shared/automation-savings";
 import { prepareSqliteRead } from "./sqlite-prepared-read";
 import type { StateDb } from "./state-db.js";
@@ -491,7 +491,7 @@ export class AutomationStore implements AutomationStorage {
     for (const row of this.stateDb.raw.prepare(sql).iterate()) {
       if (schedules.length === schedulePageSize) return { schedules, truncated: true };
       const record = this.recordFromRow(row as AutomationRow);
-      if (!record?.schedule || record.executionMode !== "script" || !validDreamingScheduleScope(record.scriptInput)) {
+      if (!record?.schedule || record.executionMode !== "script" || !dreamingScopeFields(record.scriptInput)) {
         truncated = true;
         continue;
       }

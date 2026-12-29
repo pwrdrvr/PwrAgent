@@ -101,3 +101,28 @@ it("bounds distinct thread reads and flags partial coverage", () => {
     reads: 128, sampled: true, runs: 128,
   });
 });
+
+it("separates the evidence origin from a selected repair destination, even when names coincide", () => {
+  const linked = [observation(0, 2), observation(1, 2)];
+  const unassigned = linked.map(({ backend: _backend, threadId: _threadId, ...rest }) => rest);
+  const evidence = [...linked, ...unassigned];
+  const resolve = () => projectKey;
+  const own = rankDreaming(evidence, { projectKey }, resolve).proposals[0]!;
+  const target = rankDreaming(evidence, { targetProjectKey: projectKey }, resolve).proposals[0]!;
+  const global = rankDreaming(evidence, {}, resolve);
+  expect(target.key).not.toBe(own.key);
+  expect(target).toMatchObject({ targetProjectKey: projectKey, runs: 2, threads: 0 });
+  expect(target.projectKey).toBeUndefined();
+  expect(own).toMatchObject({ projectKey, runs: 2, threads: 2 });
+  expect(global.proposals).toContainEqual(own);
+  expect(global.proposals.map(p => p.key)).not.toContain(target.key);
+  expect(target.detail).not.toContain("$0.00");
+});
+
+it("does not convert a partial or unknown thread identity into assignable profile evidence", () => {
+  const rows = [observation(0, 2), observation(1, 2)];
+  for (const invalid of [rows, rows.map(row => ({ ...row, threadId: null })), rows.map(row => ({ ...row, backend: null }))]) {
+    expect(rankDreaming(invalid, { targetProjectKey: projectKey }, () => undefined))
+      .toEqual({ proposals: [], sampled: true });
+  }
+});

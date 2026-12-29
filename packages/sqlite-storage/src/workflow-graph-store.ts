@@ -1,6 +1,6 @@
 import { workflowSpend } from "@pwragent/owner-core/automation-savings-ledger";
 import type { ScriptRunRecord } from "@pwragent/shared/scripts";
-import type { SavingsRequest } from "@pwragent/shared/automation-savings";
+import { dreamingScopeFields, type SavingsRequest } from "@pwragent/shared/automation-savings";
 import { WorkflowSetupStore, workflowScope as scope } from "./workflow-setup-store";
 import fs from "node:fs";
 import path from "node:path";
@@ -416,6 +416,10 @@ export class WorkflowGraphStore implements WorkflowStore {
     let previous: string | undefined;
     let checkpoint: string | undefined;
     try {
+      const first = run.frames[0];
+      const dreaming = revision === 1 && first?.slug === "dreaming";
+      const runScope = dreaming ? dreamingScopeFields((this.read(first.input) as { scope?: unknown }).scope) : undefined;
+      if (dreaming && !runScope) throw new Error("Invalid Dreaming run scope.");
       checkpoint = this.write({ ...run, revision });
       db.transaction(() => {
         if (revision === 1) {
@@ -441,7 +445,7 @@ export class WorkflowGraphStore implements WorkflowStore {
                 WHERE scope = ? AND slug = ? AND source = 'wait'`).run(run.id, owner, run.retryOf);
             }
           }
-          if (run.frames[0]?.slug === "dreaming") this.savings().claimDreaming(run.id, run.actor);
+          if (runScope) this.savings().claimDreaming(run.id, run.actor, Date.now(), runScope);
           db.prepare(`INSERT INTO workflow_graph_runs (id, scope, owner, revision, active, summary, checkpoint)
             VALUES (?, ?, ?, ?, ?, ?, ?)`).run(run.id, scope(run.actor), process.pid, revision, active, summary, checkpoint);
         } else {

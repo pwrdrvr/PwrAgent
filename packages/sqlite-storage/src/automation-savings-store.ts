@@ -6,7 +6,7 @@ import { dreamingOverhead, type SavingsEvent, type SavingsReader } from "@pwrage
 import {
   dreamingCooldown, evaluateStudies, recurringSpend, startStudy, studyWindow, type Study,
 } from "@pwragent/owner-core/dreaming-study";
-import type { DreamingActor, DreamingResult } from "@pwragent/shared/automation-savings";
+import { dreamingScopeFields, type DreamingActor, type DreamingResult, type DreamingScope } from "@pwragent/shared/automation-savings";
 import { ThreadTodoStore } from "./thread-todo-store";
 import type { StateDb } from "./state-db";
 import { sqliteUsageActivityChangeVersion } from "./sqlite-usage-activity-change-version";
@@ -331,7 +331,7 @@ export class AutomationSavingsStore implements SavingsReader {
   private latest() {
     const pointer = this.state.getMeta("dreaming.latest");
     if (!pointer) return;
-    const { id, at, actor } = JSON.parse(pointer) as { id: string; at: number; actor: DreamingActor };
+    const { id, at, actor, scope } = JSON.parse(pointer) as { id: string; at: number; actor: DreamingActor; scope?: unknown };
     const row = this.state.raw.prepare("SELECT active, summary FROM workflow_graph_runs WHERE id = ?")
       .get(id) as { active: number; summary: string } | undefined;
     if (!row) return;
@@ -339,15 +339,15 @@ export class AutomationSavingsStore implements SavingsReader {
     const day = 86_400_000;
     // At most one paid batch per UTC date, even across process restarts.
     const nextAllowedAt = micros ? Math.max(at + dreamingCooldown, (Math.floor(at / day) + 1) * day) : undefined;
-    return { active: row.active, last: { status, exit, at, actor }, nextAllowedAt };
+    return { active: row.active, last: { status, exit, at, actor, ...dreamingScopeFields(scope) }, nextAllowedAt };
   }
 
   // Called inside the same immediate transaction as the first checkpoint.
-  claimDreaming(id: string, { backend, threadId }: DreamingActor, at = Date.now()) {
+  claimDreaming(id: string, { backend, threadId }: DreamingActor, at = Date.now(), scope: DreamingScope = {}) {
     const previous = this.latest();
     if (previous?.active) throw new Error("Dreaming is already running.");
     if (previous?.nextAllowedAt && at < previous.nextAllowedAt) throw new Error("Dreaming is cooling down. Preview is still available.");
-    this.state.setMeta("dreaming.latest", JSON.stringify({ id, at, actor: { backend, threadId } }));
+    this.state.setMeta("dreaming.latest", JSON.stringify({ id, at, actor: { backend, threadId }, scope }));
   }
 
   studies(): Study[] {
@@ -364,7 +364,8 @@ export class AutomationSavingsStore implements SavingsReader {
       throw new Error("This repair has already been tracked.");
     }
     const { source, slug, projectKey } = receipt;
-    return { id: todo.id, builderKey: todo.key, source, slug, projectKey };
+    const targetProjectKey = projectKey === null ? (todo.targetProject ?? todo.sourceProject)?.key : undefined;
+    return { id: todo.id, builderKey: todo.key, source, slug, projectKey, targetProjectKey };
   }
 
   track(study: Study) {
@@ -416,7 +417,7 @@ export class AutomationSavingsStore implements SavingsReader {
   }
 }
 
-export type Adoption = Pick<Study, "id" | "source" | "slug" | "projectKey" | "builderKey">;
+export type Adoption = Pick<Study, "id" | "source" | "slug" | "projectKey" | "targetProjectKey" | "builderKey">;
 
 function withStudy(prior: Study[], study: Study) {
   if (prior.length < 8) return [study, ...prior];

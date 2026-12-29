@@ -73,6 +73,7 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     await expect(service.dreaming({ action: "preview", projectKey: null } as never, () => undefined)).rejects.toThrow();
     await profile;
     const before = await preview();
+    expect.soft(before.preview).toMatchObject({ projectKey });
     const inspected = await router.handleMcpToolCall({ ...actor, tool: "dreaming_preview", args: { projectKey } });
     expect(inspected.structuredContent).toMatchObject({ proposals: before.preview!.proposals });
     expect(before.preview?.proposals).toMatchObject([{ projectKey, slug: "pnpm-test", failures: 2, retries: 2,
@@ -84,6 +85,7 @@ it("turns recurring low-cost failures into one isolated operator start across sc
       expect(await terminal.promise).toMatchObject({ exit: "improvements_ready", micros: 0 });
     });
     expectSqliteWriteBudget({ scenario: "dreaming-build", note: "One scoped repair card without inference", writes });
+    expect.soft(store.savings().dreamingStatus().last).toMatchObject({ projectKey });
     const [card] = todos.list();
     expect(card).toMatchObject({ key: before.preview!.proposals![0]!.key, targetProject: { key: projectKey, path: tempDir },
       action: { type: "start_thread", workMode: "worktree", executionMode: "default" } });
@@ -105,7 +107,7 @@ it("turns recurring low-cost failures into one isolated operator start across sc
       key => ({ ...records.get(key)!, targetProject: undefined }))).rejects.toThrow();
     const { writes: tracked } = await measureSqliteWrites(async () => {
       expect((await track()).evaluations).toMatchObject([
-        { id: card!.id, before: 200, beforeRuns: 2, status: "collecting" },
+        { id: card!.id, before: 200, beforeRuns: 2, status: "collecting", projectKey },
       ]);
       expect((await track()).evaluations).toHaveLength(1);
     });

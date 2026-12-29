@@ -2,30 +2,28 @@ import type { AutomationDetail } from "./contracts/automations";
 
 type ScheduleFields = Pick<AutomationDetail,
   "id" | "backend" | "threadId" | "status" | "schedule" | "nextRunAt" | "lastRunAt" | "lastRunStatus">;
-export type DreamingSchedule = ScheduleFields & { projectKey?: string; targetProjectKey?: string };
+export type DreamingSchedule = ScheduleFields & DreamingScope;
 export type DreamingSchedules = { schedules: DreamingSchedule[]; truncated: boolean };
 
 /** This only checks the wire format. The owner resolves the registered directory at run time. */
-export function validDreamingScheduleScope(input: unknown): boolean {
-  if (input === undefined) return true;
-  if (input === null || typeof input !== "object" || Array.isArray(input)) return false;
+export function dreamingScopeFields(input: unknown): DreamingScope | undefined {
+  if (input === undefined) return {};
+  if (input === null || typeof input !== "object" || Array.isArray(input)) return;
   const { projectKey, targetProjectKey } = input as Record<string, unknown>;
-  if (projectKey !== undefined && targetProjectKey !== undefined) return false;
+  if (projectKey !== undefined && targetProjectKey !== undefined) return;
   const key = projectKey === undefined ? targetProjectKey : projectKey;
-  return key === undefined || typeof key === "string" && key.startsWith("directory:") && key.length > 10
-    && key.length <= 1024 && key.trim() === key;
+  if (key === undefined) return {};
+  if (typeof key !== "string" || !key.startsWith("directory:") || key.length <= "directory:".length
+    || key.length > 1024 || key.trim() !== key) return;
+  return projectKey === undefined ? { targetProjectKey: key } : { projectKey: key };
 }
 
 /** Project the same public fields from an owner read and a mutation response. */
 export function dreamingScheduleSummary(automation: ScheduleFields & Pick<AutomationDetail, "scriptInput">): DreamingSchedule {
   const { id, backend, threadId, status, schedule, nextRunAt, lastRunAt, lastRunStatus, scriptInput } = automation;
-  if (!validDreamingScheduleScope(scriptInput)) throw new Error("Check the project on this Dreaming schedule.");
-  const { projectKey, targetProjectKey } = scriptInput ?? {};
-  return {
-    id, backend, threadId, status, schedule, nextRunAt, lastRunAt, lastRunStatus,
-    ...(typeof projectKey === "string" ? { projectKey } : {}),
-    ...(typeof targetProjectKey === "string" ? { targetProjectKey } : {}),
-  };
+  const scope = dreamingScopeFields(scriptInput);
+  if (!scope) throw new Error("Check the project on this Dreaming schedule.");
+  return { id, backend, threadId, status, schedule, nextRunAt, lastRunAt, lastRunStatus, ...scope };
 }
 
 export type DreamingActor = Pick<DreamingSchedule, "backend" | "threadId">;
@@ -37,9 +35,8 @@ export type DreamingScope = {
   targetProjectKey?: string;
 };
 
-export type DreamingProposal = DreamingCandidate & {
+export type DreamingProposal = DreamingCandidate & DreamingScope & {
   key: string;
-  projectKey?: string;
   kind: "tool" | "script" | "skill";
   title: string;
   detail: string;
@@ -55,7 +52,7 @@ export type DreamingProposal = DreamingCandidate & {
   launched?: boolean;
 };
 
-export type DreamingEvaluation = {
+export type DreamingEvaluation = DreamingScope & {
   id: string; slug: string; startedAt: number; status: "collecting" | "improved" | "regressed" | "unchanged" | "inconclusive";
   sampled?: boolean;
   metric: "usd" | "tokens"; before: number; after?: number; beforeRuns: number; afterRuns: number;
@@ -67,9 +64,9 @@ export type DreamingRequest =
   | ({ action: "run"; actor: DreamingActor } & DreamingScope)
   | { action: "test" | "track"; actor: DreamingActor; todoId: string };
 export type DreamingResult = {
-  last?: { status: string; exit?: string; at: number; actor: DreamingActor };
+  last?: DreamingScope & { status: string; exit?: string; at: number; actor: DreamingActor };
   nextAllowedAt?: number;
-  preview?: { candidates: DreamingCandidate[]; proposals?: DreamingProposal[]; sampled: boolean; estimatedUsd: number };
+  preview?: DreamingScope & { candidates: DreamingCandidate[]; proposals?: DreamingProposal[]; sampled: boolean; estimatedUsd: number };
   test?: { passed: boolean; detail: string };
   evaluations: DreamingEvaluation[];
 };

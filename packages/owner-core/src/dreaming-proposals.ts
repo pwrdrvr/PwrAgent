@@ -67,6 +67,10 @@ export function rankDreaming(rows: DreamingObservation[], scope: DreamingScope,
   for (const row of rows) {
     const { source, slug, backend, threadId } = row;
     if (!/^[\w.-]{1,80}$/.test(slug)) continue;
+    if ((backend != null || threadId != null) && (!backend || !threadId)) {
+      sampled = true;
+      continue;
+    }
     const ref = backend && threadId ? JSON.stringify([backend, threadId]) : undefined;
     if (ref && !projects.has(ref)) {
       if (projects.size >= 128) {
@@ -77,7 +81,11 @@ export function rankDreaming(rows: DreamingObservation[], scope: DreamingScope,
     }
     const projectKey = ref ? projects.get(ref) : undefined;
     // Never reassign a thread to the scanning Agent or an unrelated target.
-    if (ref && !projectKey || scope.projectKey && scope.projectKey !== projectKey
+    if (ref && !projectKey) {
+      sampled = true;
+      continue;
+    }
+    if (scope.projectKey && scope.projectKey !== projectKey
       || scope.targetProjectKey && projectKey) continue;
     const key = JSON.stringify([projectKey, source, slug]);
     let group = groups.get(key);
@@ -103,13 +111,17 @@ export function rankDreaming(rows: DreamingObservation[], scope: DreamingScope,
     || (a.projectKey ?? "").localeCompare(b.projectKey ?? ""));
   const proposals = ranked.slice(0, 8).map((group): DreamingProposal => {
     const { threads, ...counts } = group;
-    const identity = [group.projectKey ?? scope.targetProjectKey, group.source, group.slug];
+    // The same destination can receive a project repair and a separate
+    // unassigned profile repair. Neither is evidence for the other.
+    const identity = [group.projectKey, group.source, group.slug];
+    if (scope.targetProjectKey) identity.push(scope.targetProjectKey);
     const key = "dream-build-" + digest(JSON.stringify(identity));
     const detail = (group.projectKey ? "Project" : "Unattributed profile") + " · " + group.source + " · "
       + group.runs + " sampled runs in 7 days · " + threads.size + " linked threads · " + group.failures
       + " failed · " + group.errors + " with errors · " + group.retries + " retried · "
-      + group.tokens + " tokens · $" + (group.micros / 1e6).toFixed(2) + " recorded cost";
-    return { ...counts, key, detail, threads: threads.size, status: "new", ...instructions(group) };
+      + group.tokens + " tokens · " + (group.micros > 0
+        ? "$" + (group.micros / 1e6).toFixed(2) + " recorded cost" : "Cost not measured");
+    return { ...counts, ...scope, key, detail, threads: threads.size, status: "new", ...instructions(group) };
   });
   return { proposals, sampled: sampled || ranked.length > proposals.length };
 }

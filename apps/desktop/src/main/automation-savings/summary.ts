@@ -35,7 +35,7 @@ type Ledger = ReturnType<typeof automationSavingsStorage>;
 type Study = ReturnType<Ledger["studies"]>[number];
 type Evidence = import("@pwragent/owner-core/dreaming-proposals").DreamingObservation[];
 type Sample = Pick<DreamingResult, "preview" | "evaluations"> & { study?: Study; evidence?: Evidence; studyRows?: Evidence; sampled?: boolean };
-type Adoption = Pick<Study, "source" | "slug" | "id" | "projectKey" | "builderKey">;
+type Adoption = Pick<Study, "source" | "slug" | "id" | "projectKey" | "targetProjectKey" | "builderKey">;
 type Scan = { started: boolean; preview: boolean; adoption?: Adoption; result: Promise<Sample> };
 const scans = new WeakMap<object, Scan>();
 
