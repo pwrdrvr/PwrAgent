@@ -133,3 +133,13 @@ it("releases message delivery on timeout without later freezing the wrong versio
     vi.useRealTimers();
   }
 });
+
+it("saves only the first four displayed chart references even when paths repeat", async () => {
+  const shown = join(project, "shared.html");
+  const hidden = join(project, "hidden.html");
+  await writeFile(shown, "shown");
+  await writeFile(hidden, "hidden");
+  await save([shown, shown, shown, shown, hidden].map(line).join("\n"));
+  expect((await readVisualizationSnapshot(owner, key(shown)))?.toString()).toBe("shown");
+  expect(await readVisualizationSnapshot(owner, key(hidden))).toBeUndefined();
+});

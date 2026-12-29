@@ -120,9 +120,12 @@ export async function captureVisualizations(
 ) {
   const { owner, text, messageId, turnId } = message;
   const paths = new Set<string>();
+  // Each placement consumes a frame, even if its file was already selected.
+  let frames = 0;
   for (const ref of parsePlacements(text, text.split("\n"), false).values()) {
-    if (ref.kind === "file") paths.add(ref.path);
-    if (paths.size === MAX_VISUALIZATION_FRAMES) break;
+    if (ref.kind !== "file") continue;
+    paths.add(ref.path);
+    if (++frames === MAX_VISUALIZATION_FRAMES) break;
   }
   if (!paths.size) return;
   // Neither an offline mount nor a cold provider lookup may stall the
