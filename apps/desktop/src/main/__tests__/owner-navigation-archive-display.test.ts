@@ -144,6 +144,75 @@ it.each(["missing", "unsupported", "partial", "overlap"] as const)("keeps the fu
   }
 });
 
+async function startTargetTurn(f: Awaited<ReturnType<typeof fixture>>) {
+  const observed = Promise.withResolvers<void>();
+  const off = f.registry.onEvent(({ notification }) => {
+    if (notification.method === "turn/started") observed.resolve();
+  });
+  try {
+    f.transport.emitNotification({ method: "turn/started", params: { threadId: "target", turnId: "new-turn", turn: { id: "new-turn" } } });
+    await observed.promise;
+  } finally { off(); }
+}
+
+it.each(["overlap", "partial"] as const)("keeps the link refresh after a turn evicts its only reader (%s)", async (reply) => {
+  const provider = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get").mockReturnValue("codex_cli_rs/0.179.0");
+  const f = await fixture();
+  try {
+    const mate = { id: "target", name: "New title", updatedAt: 2, cwd: "/fixture/project" };
+    f.transport.listReply = ({ archived, includedThreadIds, cursor }) => {
+      if (includedThreadIds) return { result: reply === "partial"
+        ? { data: [], nextCursor: "more" } : { data: [mate], nextCursor: null } };
+      if (archived && cursor) return { result: { data: [mate], nextCursor: null } };
+      return undefined;
+    };
+    f.transport.holdNextListing(true);
+    expect((await linkPage(f)).entries[0]?.row.title).toBe("target");
+    await f.transport.whenListing(true);
+    await startTargetTurn(f);
+    f.transport.releaseListings(true);
+    // No second display should be needed to discover the newer title.
+    await waitForCondition(() => f.cursors().includes("50"));
+    expect(f.cursors()).toEqual([undefined, undefined, "50"]);
+    const active = await f.client.listThreads({ cacheOnlyArchivedMetadata: true, enrichDirectories: false });
+    expect(active.find(({ id }) => id === "target")?.title).toBe("New title");
+  } finally {
+    await f.close();
+    provider.mockRestore();
+  }
+});
+
+it.each([false, true])("shares a pending explicit archive inventory with a passive link (skip metadata %s)", async (skipArchivedMetadataRefresh) => {
+  const provider = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get").mockReturnValue("codex_cli_rs/0.179.0");
+  const f = await fixture();
+  try {
+    const probes: string[][] = [];
+    f.transport.listReply = ({ archived, cursor, includedThreadIds }) => {
+      if (archived && cursor) return { result: { data: [{ id: "target", name: "New title", updatedAt: 2 }], nextCursor: null } };
+      if (!includedThreadIds) return undefined;
+      probes.push(includedThreadIds);
+      return { result: { data: [], nextCursor: null } };
+    };
+    f.transport.holdNextListing(true);
+    const inventory = f.client.listThreads({ archived: true, enrichDirectories: false, skipArchivedMetadataRefresh });
+    await f.transport.whenListing(true);
+    expect((await linkPage(f)).entries[0]?.row.title).toBe("target");
+    // The explicit reader can finish before the deferred link check runs.
+    if (!skipArchivedMetadataRefresh) await flushAsync();
+    f.transport.releaseListings(true);
+    expect(await inventory).toHaveLength(51);
+    await flushAsync();
+    expect({ probes, pages: f.cursors() }).toEqual({ probes: [], pages: [undefined, "50"] });
+    // Even when the explicit reader only wants inventory, the link owns
+    // display demand on the same pages.
+    const active = await f.client.listThreads({ cacheOnlyArchivedMetadata: true, enrichDirectories: false });
+    expect(active.find(({ id }) => id === "target")?.title).toBe("New title");
+  } finally {
+    await f.close();
+    provider.mockRestore();
+  }
+});
+
 it("fences a delayed negative link check across a restore", async () => {
   const provider = vi.spyOn(ArchiveCleanupTransport.prototype, "userAgent", "get").mockReturnValue("codex_cli_rs/0.179.0");
   const f = await fixture();
@@ -299,14 +368,7 @@ it("keeps a required full refresh when a second viewer joins after a turn evicts
     const viewer = connectPinnedViewer(f);
     await viewer.read(["target"]);
     await f.transport.whenListing(true);
-    const observed = Promise.withResolvers<void>();
-    const off = f.registry.onEvent(({ notification }) => {
-      if (notification.method === "turn/started") observed.resolve();
-    });
-    try {
-      f.transport.emitNotification({ method: "turn/started", params: { threadId: "target", turnId: "new-turn", turn: { id: "new-turn" } } });
-      await observed.promise;
-    } finally { off(); }
+    await startTargetTurn(f);
     await localPins(f, ["target"]);
     expect(admit.mock.results.map(({ value }) => value)).toEqual([true, true]);
     expect(f.cursors()).toEqual([undefined]);

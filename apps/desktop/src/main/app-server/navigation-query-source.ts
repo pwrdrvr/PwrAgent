@@ -800,7 +800,7 @@ export async function loadLocalNavigationDisplayIndex(
   if (index.coverage?.state === "complete" && linkId) {
     const thread = findLocalNavigationThread(index, "codex", linkId);
     if (thread && thread.archivedAt === undefined && thread.codexNativeSubAgent === undefined && !thread.federation
-      && getDesktopBackendRegistry().checkThreadLinkArchiveDisplay?.(linkId, params.callerReason, fallback)) return index;
+      && getDesktopBackendRegistry().checkThreadLinkArchiveDisplay?.(linkId, params.callerReason)) return index;
   }
   // Group membership can depend on other rows, so check the whole small
   // active Codex observation, including rows outside the group.

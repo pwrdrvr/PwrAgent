@@ -7192,9 +7192,10 @@ export class DesktopBackendRegistry {
     this.scheduleNavigationArchiveDisplay({ callerReason }, key, startup);
   }
 
-  checkThreadLinkArchiveDisplay(id: string, callerReason: ThreadListCallerReason, fallback: () => void): boolean {
+  checkThreadLinkArchiveDisplay(id: string, callerReason: ThreadListCallerReason): boolean {
     if (this.closed || this.isBootstrapModeFn() || this.isCodexBootstrapDeferredFn()) return false;
-    return this.codexClient.checkThreadLinkArchiveDisplay?.(id, { callerReason, ownerId: this.threadListCacheOwnerId }, fallback) ?? false;
+    return this.codexClient.checkThreadLinkArchiveDisplay?.(id, { callerReason, ownerId: this.threadListCacheOwnerId },
+      this.threadArchiveCoordinator.supersededCodexArchiveMembershipRead) ?? false;
   }
 
   checkPinnedNavigationArchiveDisplay(scope: "all" | "codex", ids: ReadonlySet<string>, callerReason: ThreadListCallerReason, fallback: () => void): boolean {
