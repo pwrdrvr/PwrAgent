@@ -137,3 +137,14 @@ it("matches a visibility and deletion oracle across scheduled owner reads and pr
     }
   }), { numRuns: dstRunCount(15) });
 });
+
+it.each(["DB_PASSWORD=abc", "AWS_SECRET_ACCESS_KEY=abc", "SECRET_KEY_BASE=abc", "GITHUB_TOKEN_CI=abc", "_authToken=abc", "--password abc", "dbPassword=abc", "passphrase: abc", "password\0=abc"])(
+  "removes prefixed and split secret assignments before saving %s", field => {
+    expect(cleanText("Deploy " + field, 1024)).toBe("Deploy [redacted]");
+  },
+);
+
+it("never cites a note on the strength of a stopword alone", async () => {
+  const service = new KnowledgeService({ read: async () => [note(1, "Stage the payload")], change: noChange });
+  expect((await service.recall({ ...project, query: "how do I sign the build", semantic: false })).hits).toEqual([]);
+});

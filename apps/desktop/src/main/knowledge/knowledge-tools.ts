@@ -30,9 +30,11 @@ async function resolve(host: KnowledgeHost, caller: Context, name: string, seman
   if (!thread || thread.archivedAt != null || thread.linkedDirectories.length !== 1
     || (tools && (!tools.includes(name) || (semantic && !tools.includes(EMBEDDINGS_EMBED_TOOL))))) deny();
   // LinkedDirectory.path is the owner repository, even in an isolated worktree.
-  const projectKey = projectIdentity(thread.linkedDirectories[0]!.path);
+  const { path, worktreePath } = thread.linkedDirectories[0]!;
+  const projectKey = projectIdentity(path);
   if (role && (role.paused || (role.scope === "project" && !role.projectKey)
-    || (role.projectKey && projectIdentity(role.projectKey) !== projectKey))) deny();
+    || (role.projectKey && projectIdentity(role.projectKey) !== projectKey
+      && (!worktreePath || projectIdentity(role.projectKey) !== projectIdentity(worktreePath))))) deny();
   return { projectKey, roleId: role?.id };
 }
 
@@ -76,22 +78,17 @@ export function knowledgeTools(service: KnowledgeService, host: KnowledgeHost): 
             }
             only(args, ["scope", "citation"]);
             if (!scope || (citation !== undefined && typeof citation !== "string")) invalid();
-            const notes = await service.store.read(identity, scope);
-            await guard();
-            if (citation !== undefined) {
-              const note = notes.find(entry => entry.citation === citation);
-              return agentToolSuccess(note ? { status: "current", note } : { status: "gone" });
-            }
-            return agentToolSuccess({ scope, notes: notes.map(({ citation, updatedAt }) => ({ citation, updatedAt })) });
+            return agentToolSuccess(await service.inspect(identity, scope, guard, citation));
           }
           if (!scope) invalid();
           if (action === "save" && typeof text === "string") {
             only(args, ["action", "scope", "text"]);
-            return agentToolSuccess(await service.store.change(identity, scope, { action, text }, guard));
+            const author = JSON.stringify([caller.backend, caller.threadId, caller.turnId, identity.roleId]);
+            return agentToolSuccess(await service.change(identity, scope, { action, text, author }, guard));
           }
           if (action === "delete" && typeof citation === "string") {
             only(args, ["action", "scope", "citation"]);
-            return agentToolSuccess(await service.store.change(identity, scope, { action, citation }, guard));
+            return agentToolSuccess(await service.change(identity, scope, { action, citation }, guard));
           }
           invalid();
         } catch (error) {

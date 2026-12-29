@@ -327,7 +327,9 @@ export class DesktopAssignedAgents {
         if (!agent) throw new Error("Unknown assigned agent");
         if (operation === "assigned_agent_get") return agent;
         if (this.store.tools(actor)) throw new Error("Restricted agents cannot configure roles");
-        return { deleted: this.store.delete(agent) };
+        const deleted = this.store.delete(agent);
+        if (deleted) await this.host.purgeRoleKnowledge(agent.id);
+        return { deleted };
       }
     }
   };

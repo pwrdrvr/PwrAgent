@@ -136,6 +136,7 @@ async function directory(event: IpcMainInvokeEvent, input?: PersonaMutation): Pr
     });
     store.changeRole(change.definition, change.previous, change.remove);
     invalidate("personas:changed");
+    if (change.remove && change.previous) await registry.purgeRoleKnowledge(change.previous.id);
     snapshot = store.directory();
   }
 

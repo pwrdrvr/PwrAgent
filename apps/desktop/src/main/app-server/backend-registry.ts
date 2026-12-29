@@ -3954,7 +3954,14 @@ export class DesktopBackendRegistry {
 
   private knowledgeTools?: ReturnType<typeof knowledgeTools>;
 
+  private knowledgeService?: KnowledgeService;
+
+  async purgeRoleKnowledge(id: string): Promise<void> {
+    await this.knowledgeService?.purgeRole(id);
+  }
+
   setKnowledgeService(service: KnowledgeService): void {
+    this.knowledgeService = service;
     this.knowledgeTools = knowledgeTools(service, {
       permitted: async caller => {
         if (!this.isLiveDynamicToolCall(caller.backend, caller)

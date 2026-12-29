@@ -85,6 +85,20 @@ export const ROLE_CONFIGURABLE_TOOLS: readonly PersonaToolOption[] = [
     category: "memory",
   },
   {
+    name: "knowledge_recall",
+    label: "Read shared knowledge",
+    description: "Search notes shared with this project and role. Requires Full Access.",
+    category: "memory",
+    requiresFullAccess: true,
+  },
+  {
+    name: "knowledge_note",
+    label: "Manage shared knowledge",
+    description: "Publish or delete shared project and role notes. Requires Full Access.",
+    category: "memory",
+    requiresFullAccess: true,
+  },
+  {
     name: "prompt_template_list",
     label: "List prompt templates",
     description: "See saved prompts.",
