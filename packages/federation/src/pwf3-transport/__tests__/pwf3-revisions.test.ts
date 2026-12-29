@@ -90,7 +90,13 @@ const staged = new Map(create).set(6, true);
 const starting = receipt("thread.create", tuple("owner")).set(14, [tuple("setup", 1)]);
 const startup = { change: "stagedStarts", profile: 13, floor: 18, grant: 8n };
 const workspace = { change: "selectedWorkspace", profile: 5, floor: 2, grant: 19n };
+const preview = { change: "visualizationPreview", profile: 2, floor: 20, grant: 259n, method: "resource.prepare" };
+const previewTarget = tuple("thread", thread);
+const previewReply = tuple(tuple("id", new Uint8Array(32), 1, "chart.html", "text/plain", "owner", 30000, "preview"),
+  tuple("prepared", 0));
 const witnesses: Witness[] = [
+  { ...preview, request: tuple("download", "preview", previewTarget, tuple("/reports/chart.html")), reply: previewReply, plain: true },
+  { ...preview, request: tuple("download", "preview", previewTarget, tuple().set(8, "/chart.html")), reply: previewReply },
   { ...pin, request: pins(), reply: page, plain: true },
   { ...pin, request: pins(""), reply: first },
   { ...pin, request: pins("held"), reply: delta },
@@ -154,6 +160,17 @@ function probe(w: Witness) {
 }
 
 it.each(witnesses)("replays $change $method (plain=$plain) on both sides of v$floor", probe);
+
+it("restricts the visualization selector to thread previews", () => {
+  const selector = tuple().set(8, "/chart.html");
+  for (const request of [
+    tuple("download", "filePull", previewTarget, selector),
+    tuple("download", "preview", tuple("owner", "owner"), selector),
+    tuple("download", "preview", previewTarget, new Map(selector).set(1, "/file.md")),
+  ]) {
+    expect(() => getPwf3Operation("resource.prepare")!.resolve(request)).toThrow(SchemaError);
+  }
+});
 
 it("binds retained slots, activity and refusal events to the exact offer", () => {
   expect([pins(), pins(""), pins("held"), delta].map(v => encodeBytes(v).length)).toEqual([82, 84, 88, 46]);
@@ -331,7 +348,7 @@ it("rejects independently green siblings that repurpose 18 or skip its admission
     if (w.below === 0) parent.gates[requestGate(w.operation, w.request)] = "ordinary";
   }
   for (const [key, row] of Object.entries(actual.revisions)) {
-    if (key !== "2@18" && key !== "2@19" && key !== "11@4") parent.revisions[key] = row;
+    if (key !== "2@18" && key !== "2@19" && key !== "2@20" && key !== "11@4") parent.revisions[key] = row;
   }
   function append(source: Contract, original: string, proposed = original) {
     const result = structuredClone(source);

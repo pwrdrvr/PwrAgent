@@ -22,6 +22,7 @@ import {
   Pwf3ConnectVersion as Connect, Pwf3PeerRole, Pwf3ProfileId, PWF3_CONNECT_NAVIGATION_VERSION,
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
   PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
+  PWF3_VISUALIZATION_PREVIEW_VERSION,
   PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, PWF3_LINK_REFUSAL_VERSION, PWF3_GIT_WORKSPACE_VERSION,
   WireErrorCode as E, wireRetryable,
   type DetCbor,
@@ -250,12 +251,12 @@ const prepare = tagged("direction", 1, [
     // URL/kind and turn/item are both pairs of strings. Their wire keys
     // must be disjoint or a retained URL silently decodes as a turn ID.
     selector: union(row({ path: id }), row({ turnId: id, itemId: id }),
-      // Distinct wire key so an older owner cannot treat a visualization as an ordinary preview.
-      row({ visualizationPath: id }, { visualizationPath: 8 }),
       row({
         url: text(8192, 1), kind: one("image", "audio", "pdf", "pdfCover"), preview: opt(lit(true)),
         offset: opt(u53), maxBytes: opt(integer(1, Number.MAX_SAFE_INTEGER)),
-      }, { url: 3, kind: 4, preview: 5, offset: 6, maxBytes: 7 })),
+      }, { url: 3, kind: 4, preview: 5, offset: 6, maxBytes: 7 }),
+      // An older owner must never treat a chart as an ordinary preview.
+      row({ visualizationPath: id }, { visualizationPath: 8 })),
   })],
 ]);
 
@@ -3193,8 +3194,11 @@ function buildRegistry() {
     profileVersion: 2, phoneRoute: { cases: [{ version: Connect.viewer, equals: [[1, "upload"], [7, "turnInput"]] }] },
   }, v => {
     const gate = resourceGate(v);
-    if (v.direction === "download" && "visualizationPath" in v.selector && v.purpose !== "preview") {
-      throw new SchemaError("constraint", ["selector"], "visualization requires a preview");
+    if (v.direction === "download" && "visualizationPath" in v.selector) {
+      if (v.purpose !== "preview" || v.target.kind !== "thread") {
+        throw new SchemaError("constraint", ["selector"], "visualization requires a thread preview");
+      }
+      return { ...gate, profileVersion: PWF3_VISUALIZATION_PREVIEW_VERSION };
     }
     if (v.direction === "download" && "url" in v.selector) {
       const { preview, offset, maxBytes, kind } = v.selector;

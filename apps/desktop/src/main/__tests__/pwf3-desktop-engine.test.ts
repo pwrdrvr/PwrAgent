@@ -15,7 +15,7 @@ import fc from "fast-check";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import * as navigation from "../app-server/navigation-query-source";
-import { PWF3_SCHEDULED_RETURN_VERSION, Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_VISUALIZATION_PREVIEW_VERSION, Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
 import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
@@ -1805,7 +1805,7 @@ it.each([
   { routed: false, version: undefined }, { routed: true, version: undefined }, { routed: false, version: 15 }, { routed: true, version: 15 },
 ])("rereads one turn mid-turn and still shows a late edit to a settled one (gateway $routed, owner version $version)", async ({ routed, version }) => {
   const { openBackend, owner, client } = await network(routed, false, undefined, undefined, version);
-  expect(client.threadsVersion).toBe(version ?? PWF3_SCHEDULED_RETURN_VERSION);
+  expect(client.threadsVersion).toBe(version ?? PWF3_VISUALIZATION_PREVIEW_VERSION);
   const row = (turnId: string, id: string, label: string, status: "completed" | "in_progress") => ({
     type: "activity", id, summary: "work", status: "completed", turn: { id: turnId, status },
     details: [{ kind: "command", id, label, status: "completed" }],
