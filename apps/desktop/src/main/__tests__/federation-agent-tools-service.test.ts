@@ -1,3 +1,4 @@
+import { FederationShutdown } from "../federation/federation-shutdown";
 import { threadTodoStartUnconfirmedMessage } from "@pwragent/shared/contracts/thread-todos";
 import { buildPwrAgentFederationToolDefinitions, normalizePwrAgentFederationRequest } from "../agent-tools/pwragent-federation-agent-tools";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -623,6 +624,22 @@ describe("federation agent tools service", () => {
       ok: false,
       error: { code: "invalid_arguments" },
     });
+  });
+
+  it("retains the gateway with its own live quit notice, independent of peer snapshots", async () => {
+    const shutdown = new FederationShutdown({ instanceId: () => "pwr_local", connections: () => [], label: id => id, changed: () => {} });
+    const handler = createFederationAgentToolsHandler({
+      runtime: buildRuntime({ shutdown, health: async () => buildHealth() }),
+      collectHostInfo: async () => localHostInfo,
+      collectLoadStatus: async () => { throw new Error("Unknown"); },
+    });
+    const list = (includeLoad: boolean) => handler({ operation: "list_federation_instances", context, args: { includeLoad } });
+    shutdown.begin(null);
+    for (const includeLoad of [true, false]) {
+      expect(await list(includeLoad)).toMatchObject({ data: { instances: [{ isLocal: true, shutdown: "scheduled" }] } });
+    }
+    shutdown.cancel();
+    expect(await list(true)).not.toHaveProperty("data.instances.0.shutdown");
   });
 
   it("attaches live load readings only to instances that answer includeLoad", async () => {

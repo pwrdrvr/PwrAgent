@@ -93,12 +93,14 @@ it("keeps exclusions across profiles, even while an owner check is outstanding",
   expect(f.forward).toHaveBeenLastCalledWith(expect.objectContaining({ instanceId: "b" }));
 });
 
-it("publishes only owner-readable search rows, targets the gateway locally and preserves project filters", async () => {
+it("publishes only owner-readable search rows and scopes project queries to the named computer", async () => {
   const f = fixture(false);
   const row = { threadId: "same", backend: "codex", title: "Plan" };
   f.grants.set("b", 0);
-  await f.invoke("search_threads", { instanceId: "home", projectKeys: ["p"] }, { threads: [row] });
-  expect(f.forward).toHaveBeenCalledWith({ includeRemote: false, projectKeys: ["p"] });
+  await f.invoke("search_threads", { instanceId: "home", query: "@disk" }, { threads: [row] });
+  expect(f.forward).toHaveBeenCalledWith({ includeRemote: false, query: "@disk" });
+  await f.invoke("search_threads", { instanceId: "a", query: "@disk" }, { threads: [{ ...row, instanceId: "a" }] });
+  expect(f.forward).toHaveBeenLastCalledWith({ instanceId: "a", query: "@disk" });
   const page = await f.invoke("search_threads", {}, {
     threads: [row, { ...row, instanceId: "a" }, { ...row, instanceId: "b" }], totalCount: 3,
   });
@@ -153,7 +155,8 @@ it("keeps the continuation when a whole page was withheld", async () => {
   const f = fixture();
   f.grants.set("b", 0);
   const { value } = await f.invoke("list_federation_instances", {}, { instances: [machine("b")], nextCursor: "more", totalCount: 8 });
-  expect(value).toMatchObject({ instances: [], suggestedInstanceIds: [], nextCursor: "more", totalCount: 0 });
+  expect(value).toMatchObject({ instances: [], suggestedInstanceIds: [], nextCursor: "more" });
+  expect(value).not.toHaveProperty("totalCount");
 });
 
 it("treats absent or expired measurements as unknown and keeps saturated hosts behind them", async () => {
@@ -203,4 +206,64 @@ it.each([4, 8, 16])("checks sharing once per remote owner for %i computers regar
     await f.invoke("search_threads", {}, { threads, totalCount: threads.length });
     expect(f.shares).toHaveBeenCalledTimes(n);
   }
+});
+
+it("uses the freshest usable reading on all profiles of the same machine", async () => {
+  const f = fixture();
+  const page = await f.list([
+    { ...machine("a"), load: load(16) }, machine("b", "a"),
+    { ...machine("home", "a"), load: { ...load(1), sampledAt: Date.now() - 5000 } },
+    { ...machine("c"), load: load(9) },
+  ]);
+  expect(page.suggestedInstanceIds).toEqual(["c", "a"]);
+  expect(page.instances.map((row: { placement: { cpuLoad: number } }) => row.placement.cpuLoad)).toEqual([2, 2, 2, 9 / 8]);
+});
+
+it("waits for the last page and ranks shared hardware once across the whole listing", async () => {
+  const f = fixture();
+  const first = await f.invoke("list_federation_instances", { limit: 1 }, {
+    instances: [{ ...machine("a"), load: load(16) }], nextCursor: "page2",
+  });
+  expect(first.value.suggestedInstanceIds).toEqual([]);
+  const last = await f.invoke("list_federation_instances", { cursor: "page2" }, {
+    instances: [machine("b", "a"), { ...machine("c"), load: load(1) }],
+  });
+  expect(last.value.suggestedInstanceIds).toEqual(["c", "a"]);
+  expect(last.value.totalCount).toBe(3);
+});
+
+it("rechecks earlier pages before ranking and keeps interleaved listings separate", async () => {
+  const f = fixture();
+  for (const id of ["a", "b"]) {
+    await f.invoke("list_federation_instances", {}, { instances: [machine(id)], nextCursor: id });
+  }
+  f.grants.set("a", 0);
+  const finish = async (cursor: string) => (await f.invoke("list_federation_instances", { cursor }, { instances: [machine("c")] })).value;
+  expect((await finish("a")).suggestedInstanceIds).toEqual(["c"]);
+  expect((await finish("b")).suggestedInstanceIds).toEqual(["b", "c"]);
+  expect(await finish("missing")).toMatchObject({ placementIncomplete: true, suggestedInstanceIds: [] });
+});
+
+it("keeps a disconnected computer excluded through reconnect and prefers the default profile on ties", async () => {
+  const f = fixture();
+  const rows = [{ ...machine("a"), profileName: "dev" }, { ...machine("b", "a"), profileName: "default" }];
+  expect((await f.list(rows)).suggestedInstanceIds).toEqual(["b"]);
+  f.grants.set("a", "offline");
+  expect(await f.set("a")).toEqual({ ok: true, value: { use: "exclude" } });
+  f.grants.delete("a");
+  expect((await f.start("b")).ok).toBe(false);
+  expect((await f.list(rows)).suggestedInstanceIds).toEqual([]);
+});
+
+it.each(["sharing", "grant"] as const)("withholds accepted launch details on loss of %s without implying failure", async loss => {
+  const f = fixture();
+  f.forward.mockImplementation(async () => {
+    if (loss === "grant") f.grants.set("b", 0);
+    else f.shares.mockResolvedValue(false);
+    return answer({ instanceId: "b", backend: "codex", threadId: "secret" });
+  });
+  const result = await f.start("b");
+  expect(result).toMatchObject({ ok: true, value: { detailsWithheld: true } });
+  expect(JSON.stringify(result)).not.toContain("secret");
+  expect(f.forward).toHaveBeenCalledTimes(1);
 });

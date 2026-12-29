@@ -31,6 +31,23 @@ export class PhonePlacement {
   private readonly hardware = new Map<string, string>();
   private readonly excluded = new Set<string>();
   private readonly starts = new Map<string, number>();
+  // Continue only the exact listing the owner paged. A cursor is single-use.
+  private readonly listings = new Map<string, { expires: number; rows: Instance[] }>();
+
+  resume(cursor: unknown, now: number): Instance[] | undefined {
+    if (cursor === undefined) return [];
+    if (typeof cursor !== "string") return undefined;
+    const prior = this.listings.get(cursor);
+    this.listings.delete(cursor);
+    return prior && prior.expires > now ? prior.rows : undefined;
+  }
+
+  remember(cursor: string, rows: Instance[], now: number) {
+    // Bound abandoned listings even when the worker starts fresh searches.
+    for (const [key, entry] of this.listings) if (entry.expires <= now) this.listings.delete(key);
+    if (this.listings.size >= 8) this.listings.delete(this.listings.keys().next().value!);
+    this.listings.set(cursor, { rows, expires: now + 60_000 });
+  }
 
   private key(id: string) {
     return this.hardware.get(id) ?? "instance:" + id;
@@ -66,6 +83,17 @@ export class PhonePlacement {
       }
       this.hardware.set(id, key);
     }
+    // A profile timeout must not erase another profile's measured load.
+    // Resolve ties conservatively so input order cannot change the ranking.
+    const loads = new Map<string, { at: number; value: number }>();
+    for (const row of rows) {
+      const value = cpuLoad(row, now);
+      if (value === null || !row.load) continue;
+      const key = this.key(row.instanceId);
+      const at = row.load.sampledAt;
+      const known = loads.get(key);
+      if (!known || at > known.at || (at === known.at && value > known.value)) loads.set(key, { at, value });
+    }
     const instances = rows.map(row => {
       const excluded = this.excludes(row.instanceId);
       const eligible = canManage(row.instanceId) && !excluded && !row.shutdown
@@ -75,7 +103,7 @@ export class PhonePlacement {
         ...row,
         placement: {
           eligible, excluded, startsThisCall: this.starts.get(this.key(row.instanceId)) ?? 0,
-          cpuLoad: cpuLoad(row, now), connection: row.connection ?? null,
+          cpuLoad: loads.get(this.key(row.instanceId))?.value ?? null, connection: row.connection ?? null,
           // No phone grant for the checkout broker or Factory's private plans.
           reservations: null, wifi: null, availability: row.shutdown ?? null,
         },
@@ -87,6 +115,7 @@ export class PhonePlacement {
       pressure(a.placement.cpuLoad) - pressure(b.placement.cpuLoad)
       || a.placement.startsThisCall - b.placement.startsThisCall
       || (a.placement.cpuLoad ?? 0) - (b.placement.cpuLoad ?? 0)
+      || Number(b.profileName === "default") - Number(a.profileName === "default")
       || pathCost(a) - pathCost(b)
       || a.instanceId.localeCompare(b.instanceId));
     const seen = new Set<string>();

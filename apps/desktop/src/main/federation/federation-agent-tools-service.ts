@@ -397,12 +397,15 @@ async function listFederationInstances(
   // competing sessions cannot tell us which path a new request will use.
   const paths = new Map<string, FederationInstanceDescriptor["connection"]>();
   const quitting = new Map<string, FederationInstanceDescriptor["shutdown"]>();
+  // The health snapshot contains only notices received from peers.
+  const state = runtime.shutdown?.localNotice().notice?.state;
+  if (state === "scheduled" || state === "exiting") local.shutdown = state;
+  for (const notice of health.shutdownNotices ?? []) {
+    if (notice.state !== "cancelled") quitting.set(notice.instanceId, notice.state);
+  }
   if (args.includeLoad) {
     for (const { peerId, path } of health.activeConnections ?? []) {
       paths.set(peerId, paths.has(peerId) ? undefined : path);
-    }
-    for (const notice of health.shutdownNotices ?? []) {
-      if (notice.state !== "cancelled") quitting.set(notice.instanceId, notice.state);
     }
   }
   const peers = health.peers.map((peer): FederationInstanceDescriptor => ({

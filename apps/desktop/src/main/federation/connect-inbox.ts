@@ -108,6 +108,15 @@ export class ConnectInbox {
   constructor(private readonly port: ConnectInboxPort, private readonly todos: ConnectTodoPort,
     private readonly index: (signal: AbortSignal) => Promise<Inventory>) {}
 
+  /** The phone wire carries a display label only. Resolve a local card's
+   * exact start destination from the same owner revision that was read. */
+  startDestination(card: NonNullable<InboxReply<"item">["todo"]>["todo"]) {
+    const current = this.port.todos().find(todo => todo.id === card.id && todo.backend === card.backend
+      && todo.threadId === card.threadId && BigInt(todo.updatedAt) === card.updatedAtMs);
+    if (current?.action?.type !== "start_thread") throw new Error("This card changed. Read it again.");
+    return current.action.directorDestination?.instanceId;
+  }
+
   /** A reply that never reached its thread leaves the question to be answered. */
   private hasReply({ key, question }: OperatorWait, queues?: Map<string, Set<string>>) {
     if (!question) return false;
