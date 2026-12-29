@@ -403,6 +403,9 @@ it.each([false, true])("keeps review targets typed and returns the owner's recov
   }
   const messagingSource = { ownerId: "inbox", requestId: "contact", instanceId: "viewer" };
   await expect(backend.startReview({ ...thread, target: { type: "uncommittedChanges" }, messagingSource })).rejects.toThrow();
+  // Released owners cannot read a next step, so it is refused rather than dropped.
+  await expect(backend.startReview({ ...thread, target: { type: "uncommittedChanges" }, continuation: "Make a PR" }))
+    .rejects.toThrow("only be set on the machine that owns the thread");
   expect(startReview).toHaveBeenCalledTimes(8);
   for (const action of ["arm", "cancel", "disarm", "retry-now"] as const) {
     expect(await backend.controlThreadTurnRecovery({ ...thread, action })).toEqual({ status: null, dispatched: false });

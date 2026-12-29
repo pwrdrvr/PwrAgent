@@ -304,7 +304,7 @@ import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../l
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
 import { prefersClaudeCodeReview, resolveReviewRunMode } from "../../lib/review-run-mode";
 import { ReviewAutoFixSwitch } from "./ReviewAutoFixSwitch";
-import { REVIEW_NEXT_STEP_OPEN_FINDINGS, ReviewNextStepField } from "./ReviewNextStepField";
+import { REVIEW_NEXT_STEP_OPEN_FINDINGS, ReviewNextStepField, suggestsPullRequest } from "./ReviewNextStepField";
 import {
   orderReviewPullRequests,
   ReviewPullRequestPicker,
@@ -14969,6 +14969,14 @@ function useComposerController(props: ComposerProps) {
                       ) {
                         draftStore.pushDraft(queuedScopeKey, currentDraft);
                       }
+                      // The panel is another thread's now, and `/review` text
+                      // cannot carry the step, so it waits as its own draft.
+                      if (queued.reviewCommand?.continuation) {
+                        draftStore.pushDraft(queuedScopeKey, {
+                          draft: queued.reviewCommand.continuation,
+                          imageAttachments: [], fileAttachments: [], skillTokens: [],
+                        });
+                      }
                       saveComposerDraftSnapshot(queuedScopeKey, {
                         draft: editable.text,
                         editorDocument: undefined,
@@ -15755,7 +15763,7 @@ function useComposerController(props: ComposerProps) {
               value={reviewConfig?.nextStep ?? ""}
               autoFix={reviewAutoFixSupported && reviewAutoFixChecked && !reviewPullRequestBatch}
               disabled={reviewSeparateBatch}
-              suggestPullRequest={reviewConfig?.target !== "pullRequest" && !props.thread?.prs?.length}
+              suggestPullRequest={reviewConfig?.target !== "pullRequest" && suggestsPullRequest(props.thread?.prs)}
               onChange={(nextStep) => {
                 setReviewConfig((current) => ({
                   ...(current ?? createReviewConfig({ directory: props.directory, thread: props.thread })),

@@ -6,7 +6,7 @@ import { buildTurnUserMessageOriginId } from "../app-server/thread-transcript-he
 import { setProviderAutomationPoliciesResolver } from "../settings/provider-automation-policy-service";
 import { StateDb } from "../state/state-db";
 import { getReviewAutoFixRuns, readReviewAutoFixStatus, resetReviewAutoFixArmingForTests } from "../thread-reviews/review-auto-fix";
-import { installThreadTodoRuntime, resetThreadTodoServiceForTests } from "../thread-todos/thread-todo-runtime";
+import { getThreadTodoService, installThreadTodoRuntime, resetThreadTodoServiceForTests } from "../thread-todos/thread-todo-runtime";
 import { createDeferred, createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
 import { messagingAccessHarness } from "./fixtures/messaging-access-harness";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
@@ -96,14 +96,6 @@ describe("review Auto-fix handoff", () => {
       }
       if (requester !== "operator") await client.emit(completed("request"));
       await vi.waitFor(() => expect(readReviewAutoFixStatus(thread).armedTurnIds).toEqual([reviewTurnId]));
-      const warnings: string[] = [];
-      registry.onEvent(({ notification }) => {
-        if (notification.method === "warning"
-          && notification.params.threadId === thread.threadId
-          && typeof notification.params.message === "string") {
-          warnings.push(notification.params.message);
-        }
-      });
       const artifact = structuredClone(findings);
       if (!hasFindings) artifact.params.item.reviewOutput.findings = [];
       await client.emit(artifact);
@@ -120,7 +112,9 @@ describe("review Auto-fix handoff", () => {
         await client.emit(completed("repair"));
       }
       if (scenario === "restricted after fix") {
-        await vi.waitFor(() => expect(warnings).toContainEqual(expect.stringContaining("Make a PR")));
+        await vi.waitFor(() => expect(getThreadTodoService().list({ ...thread })).toContainEqual(expect.objectContaining({
+          status: "open", action: expect.objectContaining({ type: "send_message", prompt: "Make a PR", target: thread }),
+        })));
         expect(client.startTurnCalls).toHaveLength(1);
         return;
       }

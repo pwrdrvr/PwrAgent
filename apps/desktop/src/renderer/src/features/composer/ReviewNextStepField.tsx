@@ -1,6 +1,12 @@
 import { useId, useRef } from "react";
+import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 
 const SUGGESTED_NEXT_STEP = "Make a PR";
+
+/** Whether a thread's pull requests leave room for a new one. */
+export function suggestsPullRequest(prs: readonly Pick<PrSummary, "lifecycleState">[] | undefined): boolean {
+  return !prs?.some((pr) => pr.lifecycleState !== "merged" && pr.lifecycleState !== "closed");
+}
 
 /**
  * What the thread does after the review, in the composer's review panel and in

@@ -142,10 +142,12 @@ Map's Start review card. It lasts for one review and is never remembered. A
 queued or scheduled review keeps it in its payload, and **Edit** reopens the
 panel with it. Several pull requests reviewed separately cannot have one,
 because each review would run it. While the review runs, its card shows the
-step beside the Auto-fix state, and one button stops both. If the review
-completes without reporting a result, or the provider requires manual
-dispatch, the owner posts a warning in the thread with the instruction to
-send. Only the machine that owns the thread offers the field: Federation does
+step beside the Auto-fix state, and one button stops both. The review's To-do
+card names the step while the fix waits or runs. When the owner cannot send
+the step, it raises a To-do card that explains why and sends it with one
+click: the review reported no result, the fix failed or never ran, or the
+provider requires manual dispatch. Stopping or cancelling the review or its
+fix drops the step. Only the machine that owns the thread offers the field: Federation does
 not carry it, and strips it from the scheduled reviews and Auto-fix state it
 sends to other machines.
 

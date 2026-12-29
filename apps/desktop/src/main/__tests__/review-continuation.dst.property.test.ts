@@ -97,14 +97,14 @@ it("never loses or repeats a next step", async () => {
         await scheduler.schedule(Promise.resolve(), label);
         apply();
       };
+      const end = () => arming.turnEnded(thread, "result", true);
       const steps = [
         step("accept", () => start.accepted("result")),
-        (reports
+        reports
           ? step("artifact", () => {
             arming.takeOnCompletion(thread, "result", undefined, (text) => { if (text) sent.push(text); });
-          })
-          : Promise.resolve()
-        ).then(() => step("terminal", () => arming.turnEnded(thread, "result", true))),
+          }).then(() => step("terminal", end))
+          : step("terminal", end),
       ];
       if (cancels) {
         steps.push(step("cancel", () => {

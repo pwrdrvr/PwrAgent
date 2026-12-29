@@ -151,8 +151,9 @@ export type ReviewAutoFixStatus = {
   /** Each landed review's Auto-fix run, by review id. */
   runs: Record<string, ReviewAutoFixRun>;
   /**
-   * The next instruction each running review will send, by its turn id. Local
-   * owners only: Federation does not carry it.
+   * The next instruction waiting on each review, by the running review's turn
+   * id, then by its review id while it is fixed. Local owners only: Federation
+   * does not carry it.
    */
   nextSteps?: Record<string, string>;
 };

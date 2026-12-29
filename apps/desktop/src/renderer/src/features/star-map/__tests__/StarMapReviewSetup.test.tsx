@@ -111,6 +111,15 @@ describe("Star Map review setup Auto-fix", () => {
     }));
   });
 
+  it.each([
+    [undefined, false], ["open", false], ["merged", true], ["closed", true],
+  ] as const)("suggests a PR beside one that is %s: %s", (lifecycleState, suggested) => {
+    render(<StarMapReviewSetup busy={false} backend={backend(true)} directories={[]} nextStepSupported
+      onCancel={vi.fn()} onSubmit={vi.fn()} submitting={false}
+      thread={{ ...thread, prs: [{ url: "https://github.com/example/repo/pull/7", number: 7, lifecycleState }] } as NavigationThreadSummary} />);
+    expect(Boolean(screen.queryByRole("button", { name: "Use next step: Make a PR" }))).toBe(suggested);
+  });
+
   it("offers no next step on a thread another machine owns", () => {
     renderSetup(true);
     expect(screen.queryByRole("textbox", { name: "Then, after the review" })).not.toBeInTheDocument();

@@ -502,14 +502,15 @@ export function ReviewAutoFixArmedRow(props: {
  * running, finished with findings still open, or refused before it
  * started. Nothing once a finished run left nothing open.
  */
-export function ReviewAutoFixLine(props: { run: ReviewAutoFixRun | undefined; openCount: number }) {
+export function ReviewAutoFixLine(props: { run: ReviewAutoFixRun | undefined; openCount: number; nextStep?: string }) {
   const { run } = props;
+  const then = props.nextStep ? ` · then: ${props.nextStep}` : "";
   if (!run) return null;
   if (run.phase === "running") {
     return (
       <p className="review-todo__auto" data-phase="running">
         <PendingSpinner pairing="paired" size="sm" />
-        <span><strong>Auto-fixing</strong> · started when the review finished</span>
+        <span><strong>Auto-fixing</strong> · started when the review finished{then}</span>
       </p>
     );
   }
@@ -517,7 +518,7 @@ export function ReviewAutoFixLine(props: { run: ReviewAutoFixRun | undefined; op
     return (
       <p className="review-todo__auto" data-phase="queued" data-held="">
         <ClockIcon size={12} />
-        <span><strong>Auto-fix waiting</strong> · {run.hold}</span>
+        <span><strong>Auto-fix waiting</strong> · {run.hold}{then}</span>
       </p>
     );
   }
@@ -525,7 +526,7 @@ export function ReviewAutoFixLine(props: { run: ReviewAutoFixRun | undefined; op
     return (
       <p className="review-todo__auto" data-phase="queued">
         <ClockIcon size={12} />
-        <span><strong>Auto-fix queued</strong> · sends when the current turn ends</span>
+        <span><strong>Auto-fix queued</strong> · sends when the current turn ends{then}</span>
       </p>
     );
   }

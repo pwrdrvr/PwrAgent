@@ -1,5 +1,5 @@
 import { ReviewAutoFixSwitch } from "../composer/ReviewAutoFixSwitch";
-import { REVIEW_NEXT_STEP_OPEN_FINDINGS, ReviewNextStepField } from "../composer/ReviewNextStepField";
+import { REVIEW_NEXT_STEP_OPEN_FINDINGS, ReviewNextStepField, suggestsPullRequest } from "../composer/ReviewNextStepField";
 import { resolveReviewRunMode } from "../../lib/review-run-mode";
 import { ReviewLocationDropdown } from "../composer/ReviewLocationDropdown";
 import { reviewThreadForWorkspace } from "../../../../shared/pull-request-review";
@@ -549,27 +549,29 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
               value={nextStep}
               autoFix={afterReview === "auto-fix"}
               disabled={props.submitting}
-              suggestPullRequest={!props.thread.prs?.length}
+              suggestPullRequest={suggestsPullRequest(props.thread.prs)}
               onChange={setNextStep}
               onSubmit={submitRequest}
             />
           ) : null}
-          <button
-            className="composer__secondary-action"
-            data-review-dismiss
-            disabled={props.submitting}
-            onClick={props.onCancel}
-            type="button"
-          >
-            Cancel
-          </button>
-          <button
-            className="composer__primary-action"
-            disabled={!canSubmit}
-            type="submit"
-          >
-            {props.submitting ? "Starting…" : "Start review"}
-          </button>
+          <div className="composer__review-action-buttons">
+            <button
+              className="composer__secondary-action"
+              data-review-dismiss
+              disabled={props.submitting}
+              onClick={props.onCancel}
+              type="button"
+            >
+              Cancel
+            </button>
+            <button
+              className="composer__primary-action"
+              disabled={!canSubmit}
+              type="submit"
+            >
+              {props.submitting ? "Starting…" : "Start review"}
+            </button>
+          </div>
         </footer>
       </form>
     </section>

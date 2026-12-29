@@ -113,6 +113,7 @@ import {
   ReviewAutoFixDispatcher,
   reviewAutoFixMessage,
   setReviewAutoFixListener,
+  setReviewFixNextSteps,
   type ReviewAutoFixDispatcherDeps,
   type ReviewAutoFixThread,
 } from "../thread-reviews/review-auto-fix";
@@ -475,18 +476,23 @@ export function installThreadTodoRuntime(params: {
       return undefined;
     }
   };
-  // The warning keeps the instruction in the thread for the operator to send.
-  const warnContinuationBlocked = ({ backend, threadId }: ReviewAutoFixThread, message: string) => {
-    void registry.publishLocalEvent({
-      backend, notification: { method: "warning", params: { threadId, message } },
-    }).catch((error) => threadTodoLog.warn("could not publish review continuation warning", { threadId, error }));
+  // A card keeps the instruction for an operator who is elsewhere, and sends
+  // it with one click. It has no key, so one step never replaces another.
+  const raiseNextStepCard = (thread: ReviewAutoFixThread, reason: string, step: string) => {
+    void readThreadTodoPlacement(registry, thread).then((placement) => todos.add({
+      ...thread, ...placement,
+      input: {
+        title: "Send the next step after review", detail: reason,
+        action: { type: "send_message", prompt: step, target: { ...thread } },
+      },
+    })).catch((error) => threadTodoLog.warn("could not raise a review's next step", { threadId: thread.threadId, error: String(error) }));
   };
   // A review started with auto-fix hands its open findings to the thread's
   // own agent as soon as it lands. Its own queue turn takes precedence over
   // pending messages at the review-to-fix boundary.
   const reviewAutoFix = getReviewAutoFixArming();
-  reviewAutoFix.onStepUnsent = (thread, step) => warnContinuationBlocked(thread,
-    `The review ended without a result, so its next step was not sent. Send this instruction manually: ${step}`);
+  reviewAutoFix.onStepUnsent = (thread, step) =>
+    raiseNextStepCard(thread, "The review ended without reporting a result, so its next step was not sent.", step);
   const reviewAutoFixRuns = getReviewAutoFixRuns();
   // Viewers read the armed reviews and each run from the owner; a change
   // reaches them on the to-do change event they already reload on.
@@ -513,9 +519,10 @@ export function installThreadTodoRuntime(params: {
     submitTurnIfIdle: (request) => registry.submitTurnIfIdle(request),
     recordRun: (thread, reviewId, event) => reviewAutoFixRuns.record(thread, reviewId, event),
     onHeld: (thread, reason) => threadTodoLog.debug("review Auto-fix held", { threadId: thread.threadId, reason }),
-    onContinuationBlocked: warnContinuationBlocked,
+    onContinuationBlocked: raiseNextStepCard,
     onSendFailed: (thread, error) => threadTodoLog.warn("could not send a review's auto-fix", { error, threadId: thread.threadId }),
   });
+  setReviewFixNextSteps((thread) => reviewAutoFixDispatcher.nextSteps(thread));
   readDefaultMergeMethod = params.readDefaultMergeMethod;
   todos.setOnChanged(changed);
   todos.setRunners(createThreadTodoRunners({

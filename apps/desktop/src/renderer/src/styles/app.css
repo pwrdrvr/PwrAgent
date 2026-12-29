@@ -33262,6 +33262,7 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
   display: flex;
   flex-wrap: wrap;
   flex: 0 0 auto;
+  align-items: center;
   justify-content: flex-end;
   gap: 8px;
   padding: 8px 12px;
