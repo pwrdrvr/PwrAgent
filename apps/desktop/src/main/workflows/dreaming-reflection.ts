@@ -4,6 +4,7 @@ import path from "node:path";
 import { reflectProject, type ReflectionProposal, type ReflectionSource } from "@pwragent/owner-core/dreaming-reflection";
 import { sensitive } from "@pwragent/owner-core/dreaming-corrections";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
+import { THREAD_TODO_DETAIL_MAX_LENGTH, THREAD_TODO_TITLE_MAX_LENGTH } from "@pwragent/shared/contracts/thread-todos";
 import { isSavedPromptName, parseSavedPromptFile } from "@pwragent/shared/saved-prompts";
 import { assignedAgentStorage } from "../storage/desktop-assigned-agent-storage";
 import { guidanceBudget, validSkill } from "./dreaming-targets";
@@ -133,4 +134,18 @@ export async function validateDreamingReflection(projectKey: string, preview: Pi
   options: ReflectionOptions): Promise<ReflectionProposal | undefined> {
   const current = await dreamingReflection(projectKey, options);
   return current.find(card => card.key === preview.key && card.digest === preview.digest);
+}
+
+/** The workflow carries only an inert offer. At delivery the owner derives
+ * the body again from current evidence, ignoring all proposed action fields. */
+export function guidanceOffer(proposal: ReflectionProposal) {
+  const { title, key, projectKey: project, digest, detail, plan, verification } = proposal;
+  const body = [detail, plan, ...verification].join("\n");
+  const compact = [plan, proposal.file + " @ " + digest + " · " + proposal.beforeBytes + " → " + proposal.afterBytes
+    + " bytes.", verification.at(-1)].join("\n");
+  return {
+    key, project, title: title.slice(0, THREAD_TODO_TITLE_MAX_LENGTH),
+    detail: body.length <= THREAD_TODO_DETAIL_MAX_LENGTH ? body : compact,
+    action: null, evidence: { digest },
+  };
 }

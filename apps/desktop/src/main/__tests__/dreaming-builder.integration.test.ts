@@ -1,4 +1,6 @@
 import path from "node:path";
+import { readFile, writeFile } from "node:fs/promises";
+import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
 import { expect, it, vi } from "vitest";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
 import type { WorkflowRun, WorkflowStep } from "@pwragent/owner-core/workflow-graph-engine";
@@ -197,6 +199,82 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     expect(store.savings().studies().find(item => item.id === card!.id)?.final).toMatchObject({
       afterRuns: 2, after: 0, afterSuccessPct: 100, status: "improved",
     });
+  } finally {
+    service.stop();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("offers review-only guidance once for an enrolled project and never submits the file to a model", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { dbPath, tempDir } = createTempStateDb("guidance-");
+  const db = StateDb.open(dbPath);
+  const actor = { backend: "codex" as const, threadId: "owner", turnId: "fixture" };
+  let terminal = Promise.withResolvers<WorkflowRun>();
+  class Observed extends WorkflowGraphStore {
+    override save(run: WorkflowRun, ...steps: WorkflowStep[]) {
+      super.save(run, ...steps);
+      if (run.status === "failed" || run.status === "succeeded") terminal.resolve(run);
+    }
+  }
+  const store = new Observed(db, path.join(tempDir, "graphs"), builtinWorkflows);
+  const projectKey = "directory:" + tempDir;
+  const project = { key: projectKey, path: tempDir, kind: "directory" as const, label: "Example" };
+  const todos = new ThreadTodoService({ store: new ThreadTodoStore(db), runners: {} as never });
+  const router = buildPwrAgentThreadTodoToolRouter({
+    add: async (context, input) => todos.add({ ...context, targetProject: project, input }),
+  } as PwrAgentThreadTodoHandler);
+  const assigned = new AssignedAgentStore(db, () => true);
+  const reads = vi.spyOn(assigned, "reflectionOutcomes");
+  const tools = vi.fn(async (_: unknown, name: string, args: Record<string, unknown>) => {
+    if (name !== "add_todo" || args.project !== projectKey || args.action) throw new Error("Unexpected dispatch");
+    const result = await router.handleMcpToolCall({ ...actor, tool: name, args });
+    if (result.isError) throw new Error("Review to-do rejected");
+    return result.structuredContent;
+  });
+  const host = {
+    assignedAgents: { store: assigned }, resolveThreadFileAccessRoots: async () => [tempDir],
+    resolveAgentCallerExecutionMode: async () => "full-access", getThreadAgentMetadata: async () => ({}),
+    callScriptTool: tools,
+  } as unknown as DesktopBackendRegistry;
+  const scripts = new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), builtinScripts, compileScript);
+  const service = new WorkflowService(host, async () => { throw new Error(); }, () => false, String,
+    store, new ScriptService(host, scripts), async () => [project]);
+  const file = path.join(tempDir, "AGENTS.md");
+  const paragraph = "PRIVATE fixture evidence ".repeat(12).trim() + "\n";
+  const original = "# Guidance\n\n" + paragraph + "\n" + paragraph;
+  const preview = () => service.dreaming({ action: "preview", projectKey }, () => undefined, "operator");
+  try {
+    await savingsWorker(tempDir);
+    await writeFile(file, original);
+    await service.dreaming({ action: "preview" }, () => undefined);
+    await service.dreaming({ action: "preview", targetProjectKey: projectKey }, () => undefined);
+    expect(reads).not.toHaveBeenCalled();
+    const before = await preview();
+    expect(before.preview).toMatchObject({
+      proposals: [], estimatedUsd: 0, guidance: [{ file: "AGENTS.md", beforeBytes: Buffer.byteLength(original),
+        afterBytes: Buffer.byteLength(original) - Buffer.byteLength(paragraph) }],
+    });
+    expect(JSON.stringify(before)).not.toContain("PRIVATE");
+    expect(tools).not.toHaveBeenCalled();
+    const { writes } = await measureSqliteWrites(async () => {
+      await service.dreaming({ action: "run", actor, projectKey }, () => undefined);
+      expect(await terminal.promise).toMatchObject({ exit: "improvements_ready", micros: 0 });
+    });
+    const [card] = todos.list();
+    expect(card).toMatchObject({ key: expect.stringMatching(/^reflection-/), detail: expect.stringContaining("Review only") });
+    expect(card?.action).toBeUndefined();
+    expect(JSON.stringify(tools.mock.calls)).not.toContain("PRIVATE");
+    expect((await preview()).preview?.guidance).toEqual([]);
+    terminal = Promise.withResolvers<WorkflowRun>();
+    await service.dreaming({ action: "run", actor, projectKey }, () => undefined);
+    expect(await terminal.promise).toMatchObject({ exit: "no_waste", micros: 0 });
+    expect(tools).toHaveBeenCalledTimes(1);
+    expect(await readFile(file, "utf8")).toEqual(original);
+    expectSqliteWriteBudget({ scenario: "dreaming-guidance", note: "One project scan offering an inert guidance review", writes });
   } finally {
     service.stop();
     vi.restoreAllMocks();

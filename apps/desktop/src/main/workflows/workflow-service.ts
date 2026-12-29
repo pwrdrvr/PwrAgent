@@ -56,6 +56,7 @@ import { verifiedDraft, testDraft } from "./dreaming-controls";
 import { dreamingOffer } from "../thread-todos/dreaming-offer";
 import { builderCards, citeDreamingKnowledge, dreamingProject, dreamingProposals, dreamingScope, type DreamingDirectories } from "./dreaming-builders";
 import { dreamingBatch } from "./dreaming-corrections";
+import { dreamingReflection, guidanceOffer, validateDreamingReflection } from "./dreaming-reflection";
 import { correctionCards } from "./dreaming-targets";
 import { dreamingCards, dreamingDecision } from "./dreaming-workflow";
 import { builtinWorkflows } from "./builtin-workflows";
@@ -173,6 +174,16 @@ export class WorkflowService {
 
   private readonly projectFor = (backend: string, threadId: string) => dreamingProject(this.host, backend, threadId);
 
+  private reflectionOptions(projects: ReadonlySet<string>, signal: AbortSignal) {
+    const store = this.host.assignedAgents?.store;
+    if (!store) return;
+    return {
+      store, signal,
+      isRegistered: (key: string) => !this.stopped && this.host.assignedAgents?.store === store && projects.has(key),
+      suppressed: (keys: string[]) => this.store.savings().guidanceOutcomes(keys),
+    };
+  }
+
   private async scanDreaming(input: unknown, signal: AbortSignal) {
     const savings = this.store.savings();
     const selection = await dreamingScope(input, this.directories);
@@ -185,22 +196,26 @@ export class WorkflowService {
       ranked = dreamingProposals(this.host, savings, rows, selection);
     }, this.projectFor);
     signal.throwIfAborted();
-    const cards = builderCards(ranked.proposals, scope);
+    const options = scope.projectKey && this.reflectionOptions(selection.projects, signal);
+    const guidance = scope.projectKey && options ? await dreamingReflection(scope.projectKey, options) : [];
+    if (guidance.length) await dreamingScope(scope, this.directories);
+    signal.throwIfAborted();
+    const cards = [...builderCards(ranked.proposals, scope), ...guidance.map(guidanceOffer)];
     // Do not send project evidence to a classifier. Preserve the legacy
     // profile spend lane when it has no actionable local destination.
     const spend = selection.key ? [] : profileSpend;
     const report = scope.targetProjectKey ? undefined
       : await dreamingBatch(this.host, savings, Date.now(), signal, spend, scope.projectKey, selection.projects);
-    return { result, batch: report?.inputs ?? [], cards, ranked, scope, report };
+    return { result, batch: report?.inputs ?? [], cards, ranked, scope, report, guidance };
   }
 
   private async previewDreaming(input: unknown): Promise<DreamingResult> {
-    const { result, batch, ranked, scope, report } = await this.scanDreaming(input, AbortSignal.timeout(30_000));
+    const { result, batch, ranked, scope, report, guidance } = await this.scanDreaming(input, AbortSignal.timeout(30_000));
     const candidates = batch.map(item => "rule" in item ? {
       slug: (item.projectCount ? item.projectCount + " projects · " : "") + draftRule(item.rule)!.replaceAll("**", ""),
       source: item.source, runs: item.runs, tokens: 0, micros: 0,
     } : item);
-    return { ...result, preview: { ...scope, candidates: [...candidates, ...report?.recurrences ?? []],
+    return { ...result, preview: { ...scope, guidance, candidates: [...candidates, ...report?.recurrences ?? []],
       estimatedUsd: batch.length / 1000, coverage: report?.coverage, omittedFindings: report?.omittedFindings,
       proposals: ranked.proposals, sampled: ranked.sampled || result.preview!.sampled || !!report?.sampled } };
   }
@@ -483,7 +498,7 @@ export class WorkflowService {
         await this.authorize(actor);
         const result = await this.dreaming({ action: "preview", projectKey: args.projectKey as string | undefined,
           targetProjectKey: args.targetProjectKey as string | undefined }, () => undefined);
-        return { proposals: result.preview!.proposals, sampled: result.preview!.sampled };
+        return { proposals: result.preview!.proposals, guidance: result.preview!.guidance, sampled: result.preview!.sampled };
       }
       case "automation_savings_summary": return readAutomationSavings(args, this.store.savings());
       case "workflow_list": return this.store.list();
@@ -861,7 +876,7 @@ export class WorkflowService {
             }
             workflowCheck(!node.pin || this.pinsAvailable, "script revision pinning unavailable");
             let input = args;
-            let cards: ReturnType<typeof builderCards> | undefined;
+            let cards: Awaited<ReturnType<WorkflowService["scanDreaming"]>>["cards"] | undefined;
             if (node.slug === "dreaming-scan" && step.slug === "dreaming") {
               const started = Date.now();
               const scan = await this.scanDreaming(step.version === 1 ? {} : args.scope, signal);
@@ -907,6 +922,22 @@ export class WorkflowService {
               const { evidence, ...card } = args;
               const savings = this.store.savings();
               const key = String(card.key);
+              if (/^reflection-[a-f0-9]{16}$/.test(key)) {
+                const projectKey = card.project;
+                workflowCheck(typeof projectKey === "string", "Guidance requires a registered project");
+                const { projects } = await dreamingScope({ projectKey }, this.directories);
+                const options = this.reflectionOptions(projects, signal);
+                const { digest } = workflowObject(evidence, ["digest"]);
+                workflowCheck(options && typeof digest === "string", "Guidance unavailable");
+                const fresh = await validateDreamingReflection(projectKey, { key, digest }, options);
+                if (!fresh) return { skipped: true };
+                await dreamingScope({ projectKey }, this.directories);
+                signal.throwIfAborted();
+                if (!options.isRegistered(projectKey) || savings.guidanceOutcomes([key]).size) return { skipped: true };
+                const { title, detail } = guidanceOffer(fresh);
+                await this.host.callScriptTool(actor, node.name, { key, project: projectKey, title, detail }, signal);
+                return { offered: true };
+              }
               if (savings.builderOutcomes([key]).length) return { duplicate: true };
               await dreamingScope({ projectKey: card.project }, this.directories);
               signal.throwIfAborted();

@@ -1,4 +1,5 @@
 {
+  "dreaming-guidance": {"commits": 17, "note": "One project scan offering an inert guidance review", "observedWalBytes": 313152, "rowsChanged": 30, "statements": 31},
   "dreaming-live": {"commits": 1, "note": "Mark a launched repair live twice", "observedWalBytes": 8240, "rowsChanged": 2, "statements": 2},
   "dreaming-launch": {"commits": 2, "note": "Claim one builder and record the start", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 2},
   "dreaming-build": {"commits": 17, "note": "One scoped repair card and its receipt in one transaction, without inference", "observedWalBytes": 321360, "rowsChanged": 31, "statements": 32},

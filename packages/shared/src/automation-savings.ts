@@ -74,6 +74,20 @@ export type DreamingRequest =
   | ({ action: "preview" } & DreamingScope)
   | ({ action: "run"; actor: DreamingActor } & DreamingScope)
   | { action: "test" | "track"; actor: DreamingActor; todoId: string };
+/** A deterministic review suggestion. No execution action or source file contents. */
+export type DreamingGuidance = {
+  key: string;
+  file: string;
+  digest: string;
+  title: string;
+  detail: string;
+  plan: string;
+  beforeBytes: number;
+  afterBytes: number;
+  verification: string[];
+  citations: { backend: string; threadId: string; turnId: string }[];
+};
+
 export type DreamingResult = {
   /** A start is not an adoption. The operator confirms deployment with track. */
   startedFixes?: (DreamingScope & {
@@ -87,6 +101,7 @@ export type DreamingResult = {
   preview?: DreamingScope & {
     candidates: DreamingCandidate[];
     proposals?: DreamingProposal[];
+    guidance?: DreamingGuidance[];
     sampled: boolean;
     estimatedUsd: number;
     coverage?: { eligible: number; read: number; failed: number; omitted: number };

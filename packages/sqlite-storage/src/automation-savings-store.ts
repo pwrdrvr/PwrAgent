@@ -21,6 +21,8 @@ export const AUTOMATION_SAVINGS_SCHEMA = `
     WHERE todo_key GLOB 'correction-*';
   CREATE INDEX IF NOT EXISTS dreaming_builds ON thread_todos(todo_key, updated_at DESC)
     WHERE todo_key GLOB 'dream-build-*';
+  CREATE INDEX IF NOT EXISTS dreaming_guidance ON thread_todos(todo_key)
+    WHERE todo_key GLOB 'reflection-*';
   CREATE INDEX IF NOT EXISTS dreaming_reviews ON thread_reviews(updated_at DESC, review_id);
   CREATE INDEX IF NOT EXISTS automation_dreaming_schedule ON automations(status, updated_at DESC, automation_id)
     WHERE status IN ('enabled', 'paused')
@@ -323,6 +325,14 @@ export class AutomationSavingsStore implements SavingsReader {
       key: string; todoId: string; status: "open" | "done" | "dismissed"; launched: number | null;
       backend: DreamingActor["backend"]; threadId: string;
     }[];
+  }
+
+  guidanceOutcomes(keys: string[]): ReadonlySet<string> {
+    if (!keys.length) return new Set();
+    const rows = this.state.raw.prepare(`SELECT DISTINCT todo_key AS key FROM thread_todos
+      WHERE todo_key GLOB 'reflection-*' AND todo_key IN (SELECT value FROM json_each(?))`)
+      .all(JSON.stringify(keys)) as { key: string }[];
+    return new Set(rows.map(row => row.key));
   }
 
   correctionOutcomes(keys: string[]): CorrectionOutcome[] {
