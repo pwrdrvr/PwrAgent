@@ -1,9 +1,10 @@
 import type {
-  AutomationSavingsSummary, DreamingActor, DreamingCandidate, DreamingResult, DreamingSchedule,
+  AutomationSavingsSummary, DreamingActor, DreamingProposal, DreamingResult, DreamingSchedule, DreamingScope,
 } from "@pwragent/shared/automation-savings";
 import {
   threadTodoActionProject, threadTodoBlockingItems, type ThreadTodo, type ThreadTodoStartedThread,
 } from "@pwragent/shared/contracts/thread-todos";
+import type { DreamingPortfolios } from "@pwragent/shared/factory-portfolio";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import type { FactoryScopeFilter } from "./factory-scope-filter";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -11,48 +12,18 @@ import { dreamingActorKey, dreamingProposal } from "../federation-activity/savin
 import { isDreamingBuilderKey } from "../thread-todos/dreaming-builder";
 import { formatFactoryError } from "./prepare-for-merge";
 
-export type RankedProposal = DreamingCandidate & {
-  projectKey?: string;
-  targetProjectKey?: string;
-  actor?: DreamingActor;
-  sources?: (DreamingActor & { title: string })[];
-  knowledge?: { citation: string; text: string }[];
-  key: string;
-  kind: "tool" | "script" | "skill";
-  title: string;
-  detail: string;
-  plan: string;
-  verification: string[];
-  failures: number;
-  retries: number;
-  lastAt: number;
-  status: "new" | "open" | "done" | "dismissed";
-  todoId?: string;
-  launched?: boolean;
-};
-
-export type StartedFix = ScanScope & {
+export type RankedProposal = DreamingProposal;
+export type StartedFix = DreamingScope & {
   todoId: string;
   actor: DreamingActor;
   title: string;
   startedThread?: ThreadTodoStartedThread;
 };
-export type DreamingPreview = NonNullable<DreamingResult["preview"]> & ScanScope & {
-  proposals?: RankedProposal[];
-  coverage?: { eligible: number; read: number; failed: number; omitted: number };
-};
-export type Portfolio = {
-  name: string;
-  revision: number | string;
-  members: { projectKey: string }[];
-  partial?: boolean;
-};
-export type ScanScope = { projectKey?: string; targetProjectKey?: string };
-export type ScopedSchedule = DreamingSchedule & ScanScope;
-export type DreamingApi = DesktopApi & {
-  readDreamingSchedules?: () => Promise<{ schedules: ScopedSchedule[]; truncated: boolean }>;
-  readFactoryPortfolios?: () => Promise<{ groups: Portfolio[] }>;
-};
+export type DreamingPreview = NonNullable<DreamingResult["preview"]>;
+export type Portfolio = DreamingPortfolios["groups"][number];
+export type ScanScope = DreamingScope;
+export type ScopedSchedule = DreamingSchedule;
+export type DreamingApi = DesktopApi;
 
 // A portfolio alone says nothing about the owner's Dreaming script. Keep
 // single-schedule owners on the original profile-only workflow.
@@ -74,11 +45,16 @@ export function dreamingScope(projects: readonly FactoryProjectOption[], filter?
 export function dreamingCount(cards: readonly ThreadTodo[], proposals: readonly RankedProposal[], projectKey?: string, targetProjectKey?: string) {
   const keys = new Set<string>();
   const ranked = new Set<string>();
+  const open = new Map(cards.filter(row => row.status === "open" && !row.federationTarget && !row.ownerKind)
+    .map(row => [row.id, row]));
   for (const proposal of proposals) {
     if (proposal.todoId) ranked.add(proposal.todoId);
     if (proposal.status !== "open" || !proposal.todoId || (projectKey && projectKey !== proposal.projectKey)
       || (targetProjectKey && targetProjectKey !== proposal.targetProjectKey)) continue;
-    keys.add(proposal.key);
+    const card = open.get(proposal.todoId);
+    if (card?.key === proposal.key && (!proposal.actor || dreamingActorKey(proposal.actor) === dreamingActorKey(card))) {
+      keys.add(proposal.key);
+    }
   }
   for (const card of cards) {
     if (card.status !== "open" || card.federationTarget || card.ownerKind || ranked.has(card.id)
@@ -88,15 +64,37 @@ export function dreamingCount(cards: readonly ThreadTodo[], proposals: readonly 
   return keys.size;
 }
 
+export type DreamingScan = ScanScope & {
+  at: number;
+  sampled: boolean;
+  actor: DreamingActor;
+  open: { key: string; todoId: string; actor: DreamingActor }[];
+};
+
+export function latestDreamingScan(
+  result: { scans?: DreamingScan[] } | undefined, projectKey?: string, targetProjectKey?: string,
+) {
+  let latest: DreamingScan | undefined;
+  for (const scan of result?.scans ?? []) {
+    if (scan.projectKey === projectKey && scan.targetProjectKey === targetProjectKey
+      && (!latest || latest.at < scan.at)) latest = scan;
+  }
+  return latest;
+}
+
+export function dreamingScanLabel(scan: DreamingScan, now: number, failed = false) {
+  if (scan.sampled && !scan.open.length) return "–";
+  return String(new Set(scan.open.map(row => row.key)).size) + (scan.sampled ? "+" : "")
+    + (failed || now - scan.at > 86400000 ? " old" : "");
+}
+
 export type DreamingSnapshot = {
+  scan?: DreamingScan;
   scannedAt?: number;
   schedule?: ScopedSchedule;
   schedules: ScopedSchedule[];
   truncated: boolean;
-  result?: DreamingResult & {
-    startedFixes?: StartedFix[];
-    last?: DreamingResult["last"] & ScanScope;
-  };
+  result?: DreamingResult;
   preview?: DreamingPreview;
   savings?: AutomationSavingsSummary;
   cards: ThreadTodo[];
@@ -143,7 +141,10 @@ export async function readFactoryDreaming(
   const truncated = inventory?.truncated ?? false;
   const schedule = schedules.find(row => row.projectKey === projectKey && row.targetProjectKey === targetProjectKey);
   const scheduleKnown = Boolean(inventory && (!truncated || schedule));
-  let preview: DreamingPreview | undefined = result?.preview ?? previous?.preview;
+  const saved = latestDreamingScan(result as (DreamingResult & { scans?: DreamingScan[] }) | undefined,
+    projectKey, targetProjectKey) ?? (!result ? previous?.scan : undefined);
+  const newerRun = saved && saved.at > (previous?.scannedAt ?? 0);
+  let preview: DreamingPreview | undefined = result?.preview ?? (newerRun ? undefined : previous?.preview);
   if (preview && (preview.projectKey !== projectKey || preview.targetProjectKey !== targetProjectKey)) {
     errors.push("The owner returned a different scan scope. Update the owner and preview again.");
     preview = undefined;
@@ -152,14 +153,23 @@ export async function readFactoryDreaming(
   // The list of projects can be large. Read only the selected schedule,
   // last run and actors named by the bounded preview, once per Agent.
   const owners = new Map<string, DreamingActor>();
-  for (const actor of [schedule, result?.last?.actor, focusOwner, ...(preview?.proposals ?? []).map(p => p.actor)]) {
+  const receipt = preview ? undefined : saved;
+  for (const actor of [focusOwner, schedule, result?.last?.actor, receipt?.actor,
+    ...(preview?.proposals ?? []).map(p => p.actor), ...(receipt?.open ?? []).map(item => item.actor)]) {
+    if (actor && owners.size >= 8 && !owners.has(dreamingActorKey(actor))) {
+      errors.push("Partial review list. Open the other Agents’ to-dos to inspect all findings.");
+      break;
+    }
     if (actor) owners.set(dreamingActorKey(actor), { backend: actor.backend, threadId: actor.threadId });
   }
   const pages = await Promise.all([...owners.values()].map(owner =>
     read("Proposals", () => readAgentCards(api, owner))));
   const cards = pages.flatMap(page => page ?? []);
-  return { schedule, schedules, truncated, result, preview, savings, cards,
-    scannedAt: result?.preview && preview ? Date.now() : previous?.scannedAt, errors: [...new Set(errors)], scheduleKnown };
+  return {
+    schedule, schedules, truncated, result, preview, savings, cards, scan: receipt,
+    scannedAt: result?.preview && preview ? Date.now() : preview ? previous?.scannedAt : undefined,
+    errors: [...new Set(errors)], scheduleKnown,
+  };
 }
 
 async function readAgentCards(api: DesktopApi, owner: DreamingActor) {
@@ -247,7 +257,7 @@ export class DreamingReader {
 }
 
 export function groupSummary(
-  group: Portfolio, projects: ReadonlyMap<string, FactoryProjectOption>,
+  group: Omit<Portfolio, "partial"> & { partial?: boolean }, projects: ReadonlyMap<string, FactoryProjectOption>,
 ) {
   let known = 0;
   const keys = new Set<string>();

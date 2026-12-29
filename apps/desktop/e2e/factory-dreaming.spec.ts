@@ -2,6 +2,7 @@ import path from "node:path";
 import { AutomationSavingsStore } from "@pwragent/sqlite-storage/automation-savings-store";
 import { AutomationStore } from "@pwragent/sqlite-storage/automation-store";
 import { StateDb } from "../src/main/state/state-db";
+import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { launchElectronApp } from "./fixtures/electron-app";
 import { expect, test } from "./fixtures/electron-test";
 import { openFactoryBoard, seedFactoryBoard } from "./fixtures/factory-board";
@@ -74,6 +75,9 @@ for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("light" | "d
       await trigger.focus();
       await page.keyboard.press("ArrowLeft");
       await expect(page.getByRole("tab", { name: /^Backlog/ })).toBeFocused();
+      await app.window.evaluate(() => (window as unknown as { pwragent: DesktopApi }).pwragent.openFactoryWindow!("dreaming"));
+      await expect(trigger).toHaveAttribute("aria-selected", "true");
+      await expect(dialog).toContainText("release-checks");
     } finally {
       await app.close();
     }

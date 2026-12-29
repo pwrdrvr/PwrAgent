@@ -92,7 +92,7 @@ import { factoryWindowWebContents, showFactoryWindow } from "../factory-window";
 import { requestOpenSettings } from "../window-open-settings";
 import { isFederationWindowWebContents } from "../federation-window-registry";
 import { primaryMainWindowWebContents } from "../primary-main-window";
-import { federationTargetForChannelSubscriber, isFactoryWindowWebContents, isLocalMainWindowWebContents } from "../window-channels";
+import { federationTargetForChannelSubscriber, isFactoryWindowWebContents, isLocalMainWindowWebContents, isLocalUsageWindowWebContents } from "../window-channels";
 import { requestShowThread } from "../window-show-thread";
 
 const channels = [
@@ -210,7 +210,8 @@ export function registerFactoryIpcHandlers(
 ): void {
   disposeFactoryIpcHandlers();
   ipcMain.handle(FACTORY_OPEN_WINDOW_CHANNEL, (event, destination: unknown) => {
-    if (!isLocalMainWindow(event)) {
+    const savingsLink = destination === "dreaming" && isTopFrame(event) && isLocalUsageWindowWebContents(event.sender);
+    if (!savingsLink && !isLocalMainWindow(event)) {
       throw new Error("Open Factory from the local sidebar.");
     }
     const sourceWindow = BrowserWindow.fromWebContents(event.sender);

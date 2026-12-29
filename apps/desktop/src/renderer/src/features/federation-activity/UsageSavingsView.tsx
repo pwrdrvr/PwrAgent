@@ -447,7 +447,7 @@ function SavingsStart({ dreaming, update, desktopApi }: {
       </div></li>
       <li className={dreaming?.result?.evaluations.length ? "is-done" : undefined}><div>
         <strong>Review proposals</strong>
-        <p>Review instruction changes in To-dos. Test spend proposals here and track the ones you adopt.</p>
+        <p>Review instruction changes, test proposals and track adopted fixes in Dreaming.</p>
       </div></li>
       <li><div>
         <strong>Savings appear here</strong>

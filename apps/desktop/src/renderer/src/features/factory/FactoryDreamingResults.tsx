@@ -10,10 +10,9 @@ import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import { dreamingProposal, evaluationDaysLeft, failurePercent, isFailureShare } from "../federation-activity/savings-dreaming";
 import { useThreadTodoFullAccessGate, withSeenExecutionMode } from "../thread-todos/useThreadTodoFullAccessGate";
 import {
-  dreamingRows, recheckCard, supportsScopedDreaming, worktreeBlock,
+  dreamingRows, dreamingScanLabel, recheckCard, supportsScopedDreaming, worktreeBlock,
   type DreamingApi, type DreamingSnapshot, type RankedProposal, type StartedFix,
 } from "./factory-dreaming";
-
 import { FactorySlideover } from "./FactorySlideover";
 
 export function dollars(value: number) {
@@ -65,12 +64,13 @@ export function DreamingResults(props: Props) {
   const evaluations = result?.evaluations ?? [];
   const tracking = new Set(evaluations.map(item => item.id));
   const scoped = supportsScopedDreaming(api);
+  const savedCards = new Map(data.scan?.open.map(item => [item.todoId, item]));
   const rows = dreamingRows(scoped ? cards : cards.filter(card => dreamingProposal(card)), scoped ? preview?.proposals ?? [] : []);
   const trackable = new Set(result?.startedFixes?.map(fix => fix.todoId));
   const fixes = new Map([...started, ...result?.startedFixes ?? []].map(fix => [fix.todoId, fix]));
   const visible = rows.filter(({ proposal, card }) => {
     if (removed.has(card?.id ?? proposal?.todoId ?? "") || proposal?.status === "dismissed") return false;
-    if (card && card.id === props.focusId) return true;
+    if (card && (card.id === props.focusId || (card.key && savedCards.get(card.id)?.key === card.key))) return true;
     if (targetProjectKey) return proposal?.targetProjectKey === targetProjectKey && !proposal.projectKey;
     if (projectKey) return (proposal ? proposal.projectKey : card && threadTodoActionProject(card)?.key) === projectKey;
     return true;
@@ -104,7 +104,7 @@ export function DreamingResults(props: Props) {
       setRemoved(previous => new Set(previous).add(current.id));
       setStarted(previous => [...previous, {
         todoId: current.id, title: current.title, actor: { backend: current.backend, threadId: current.threadId },
-        projectKey: proposal?.projectKey, targetProjectKey: proposal?.targetProjectKey, startedThread: todo.startedThread,
+        projectKey: proposal?.projectKey ?? projectKey, targetProjectKey: proposal?.targetProjectKey ?? targetProjectKey, startedThread: todo.startedThread,
       }]);
       if (todo.startedThread?.setupFailure) return "Thread started. Setup failed · " + todo.startedThread.setupFailure;
       return todo.result || "Worktree started. See Started fixes to follow progress.";
@@ -141,8 +141,9 @@ export function DreamingResults(props: Props) {
       {preview ? <p>{partial ? "Partial scan · Some evidence may be missing"
         : complete ? "Complete scan · Last 7 days" : "Coverage unknown · Last 7 days"}
         {preview.estimatedUsd > 0 ? " · Estimated classification cost " + dollars(preview.estimatedUsd)
-          : " · No paid classification needed"}</p> : <p>Preview recurring spend and failures before drafting fixes.</p>}
-      {coverage && <p>Correction threads · {coverage.read} of {coverage.eligible} read · {coverage.failed} failed · {coverage.omitted} omitted</p>}
+          : " · No paid classification needed"}</p> : data.scan ? <p>{dreamingScanLabel(data.scan, Date.now())} open findings from the latest saved scan.</p>
+        : <p>Preview recurring spend and failures before drafting fixes.</p>}
+      {coverage && coverage.eligible > 0 && <p>Correction threads · {coverage.read} of {coverage.eligible} read · {coverage.failed} failed · {coverage.omitted} omitted</p>}
       {!!preview?.omittedFindings && <p>{preview.omittedFindings} additional findings outside this batch.</p>}
       {preview?.guidance?.map(item => <div key={item.key} className="factory-dream__row">
         <div className="factory-dream__line"><strong>{item.title}</strong><span>Review only</span></div>
@@ -188,7 +189,10 @@ export function DreamingResults(props: Props) {
           card: build, sourceBackend: card.backend, sourceExecutionMode: card.dispatchDefaults?.threadExecutionMode ?? "default",
           destination: backends.get(backend), destinationBackend: backend,
         });
-        const checkPreview = !proposal && build;
+        const saved = card && savedCards.get(card.id);
+        const verified = saved && card && saved.key === card.key && saved.actor.backend === card.backend
+          && saved.actor.threadId === card.threadId && (!projectKey && !targetProjectKey || target?.key === (projectKey ?? targetProjectKey));
+        const checkPreview = !proposal && !verified && build;
         const reason = card && !legacy && ((access?.status === "refused" ? access.message : undefined)
           ?? worktreeBlock(card, projects)
           ?? (proposal && destination !== target?.key ? "Project mismatch. Refresh and check the original to-do." : undefined));
@@ -204,6 +208,7 @@ export function DreamingResults(props: Props) {
               : proposal?.status === "new" ? "Suggested" : build && !reason && !checkPreview ? "Ready to start" : "For review"}</span>
           </div>
           {label && <p>{label}</p>}
+          {proposal && !destination && <p>Unassigned · Choose a destination above to preview a scoped fix.</p>}
           {proposal && <Evidence candidate={proposal} proposal={proposal} />}
           <button type="button" className={secondary} onClick={() => select(rowKey)}>
             Review {card ? "to-do" : "proposal"}
@@ -236,7 +241,9 @@ export function DreamingResults(props: Props) {
                 : { "full-access": "Full Access", default: "Default Access", auto: "Auto" }[access.executionMode])}</p>
               <strong>Prompt for the new thread</strong>
               <pre>{build.prompt}</pre></>}
+            {legacy?.file && <strong>{legacy.file}</strong>}
             {legacy?.draft && <pre>{legacy.draft}</pre>}
+            {legacy?.reviewOnly && <p>Review only. Apply changes manually, then mark this to-do done in its Agent or dismiss it here.</p>}
             {checkPreview && <p>{preview ? "Outside this ranking. Review the original card in To-dos to start it."
               : "Preview this scope to verify the proposal."}</p>}
             {reason && <p role="alert">{reason}</p>}
@@ -316,9 +323,13 @@ export function DreamingResults(props: Props) {
       })}
       {savings && <>
         <h3>Automation savings · Local profile · 7 days</h3>
-        <p>Modeled savings · {dollars(savings.savedUsd.p50)} · Regular baseline{savings.partial && " · Partial data"}</p>
-        <p>Estimated range · {dollars(savings.savedUsd.low)} – {dollars(savings.savedUsd.high)}</p>
-        <p>Measured spend · {savings.measuredUsd ? dollars(savings.measuredUsd) : "Unmeasured"} · Estimated spend · {dollars(savings.estimatedUsd)}</p>
+        <dl className="factory-dream__metrics">
+          <div><dt>Measured spend</dt><dd>{savings.measuredUsd ? dollars(savings.measuredUsd) : "Unmeasured"}</dd></div>
+          <div><dt>Estimated spend</dt><dd>{dollars(savings.estimatedUsd)}</dd></div>
+          <div><dt>Modeled savings</dt><dd>{dollars(savings.savedUsd.p50)}</dd></div>
+          <div><dt>Estimated range</dt><dd>{dollars(savings.savedUsd.low)} – {dollars(savings.savedUsd.high)}</dd></div>
+        </dl>
+        <p>Regular baseline{savings.partial && " · Partial data"}</p>
         <p>Profile totals include other automations. A change in cost alone does not establish its cause.</p>
       </>}
     </section>

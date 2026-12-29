@@ -10,7 +10,7 @@ import {
 } from "../../shared/ipc";
 import { disposeFactoryIpcHandlers, registerFactoryIpcHandlers } from "../shell/ipc/factory-ipc";
 import { resetFactoryCommandBus, sendFactoryUiCommand } from "../shell/factory-command-bus";
-import { registerWindowChannels, WINDOW_KIND_FACTORY, WINDOW_KIND_MAIN } from "../shell/window-channels";
+import { registerWindowChannels, WINDOW_KIND_FACTORY, WINDOW_KIND_MAIN, WINDOW_KIND_USAGE_ACTIVITY } from "../shell/window-channels";
 
 type Invoke = { sender: { mainFrame: object }; senderFrame: object | undefined };
 
@@ -42,7 +42,7 @@ vi.mock("../shell/window-show-thread", () => ({ requestShowThread: mocks.route }
 vi.mock("../shell/window-open-settings", () => ({ requestOpenSettings: mocks.openSettings }));
 
 const windows: EventEmitter[] = [];
-function windowFrame(kind: typeof WINDOW_KIND_MAIN | typeof WINDOW_KIND_FACTORY, remote = false) {
+function windowFrame(kind: typeof WINDOW_KIND_MAIN | typeof WINDOW_KIND_FACTORY | typeof WINDOW_KIND_USAGE_ACTIVITY, remote = false) {
   const window = Object.assign(new EventEmitter(), { webContents: { mainFrame: {} } });
   windows.push(window);
   registerWindowChannels(window as unknown as BrowserWindow, kind, [], remote
@@ -78,6 +78,12 @@ it("routes only the local operator's explicit Dreaming link into Factory", () =>
   expect(() => invoke(FACTORY_OPEN_WINDOW_CHANNEL, windowFrame(WINDOW_KIND_MAIN, true), "dreaming")).toThrow("local sidebar");
   invoke(FACTORY_OPEN_WINDOW_CHANNEL, windowFrame(WINDOW_KIND_MAIN), "dreaming");
   expect(send).toHaveBeenCalledExactlyOnceWith(FACTORY_SELECT_DREAMING_CHANNEL);
+  const usage = windowFrame(WINDOW_KIND_USAGE_ACTIVITY);
+  expect(() => invoke(FACTORY_OPEN_WINDOW_CHANNEL, usage)).toThrow("local sidebar");
+  expect(() => invoke(FACTORY_OPEN_WINDOW_CHANNEL, { ...usage, senderFrame: {} }, "dreaming")).toThrow("local sidebar");
+  expect(() => invoke(FACTORY_OPEN_WINDOW_CHANNEL, windowFrame(WINDOW_KIND_USAGE_ACTIVITY, true), "dreaming")).toThrow("local sidebar");
+  invoke(FACTORY_OPEN_WINDOW_CHANNEL, usage, "dreaming");
+  expect(send).toHaveBeenCalledTimes(2);
 });
 
 it("limits reads, enumeration and window creation to their authorized top-level senders", () => {

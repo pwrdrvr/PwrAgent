@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import {
-  DreamingReader, dreamingRows, dreamingScope, dreamingCount, groupSummary, readFactoryDreaming, recheckCard, worktreeBlock,
+  DreamingReader, dreamingRows, dreamingScope, dreamingCount, dreamingScanLabel, latestDreamingScan, groupSummary, readFactoryDreaming, recheckCard, worktreeBlock,
   type DreamingApi, type RankedProposal,
 } from "../factory-dreaming";
 
@@ -14,7 +14,7 @@ const card: ThreadTodo = {
   createdAt: 1, updatedAt: 2, title: "Fix", action: { type: "start_thread", workMode: "worktree", executionMode: "default", prompt: "Fix one script" },
 };
 const proposal: RankedProposal = {
-  title: "Fix", key: "dream-build-" + "1".repeat(64), projectKey: "a", kind: "script", detail: "", plan: "",
+  affectedRuns: 1, errors: 0, threads: 1, title: "Fix", key: "dream-build-" + "1".repeat(64), projectKey: "a", kind: "script", detail: "", plan: "",
   verification: [], status: "open", todoId: "1", failures: 1, retries: 2, lastAt: 1,
   source: "workflow", slug: "verify", runs: 4, micros: 0, tokens: 100,
 };
@@ -39,6 +39,50 @@ it("counts an open finding only once across native cards and rankings, in linear
     expect(count).toBe(n);
     expect(reads).toBeLessThanOrEqual(n * 8);
   }
+});
+
+it("chooses only the latest exact receipt and counts distinct reviews, even on a partial scan", () => {
+  const open = [{ todoId: "1", actor, key: "a" }, { todoId: "2", actor, key: "a" }];
+  const now = 200000000;
+  const scan = { open, actor, sampled: true, at: now, projectKey: "p" };
+  const receipts = [scan, { ...scan, at: 10, sampled: false }, { ...scan, projectKey: undefined, targetProjectKey: "p" }];
+  fc.assert(fc.property(fc.shuffledSubarray(receipts, { minLength: 3 }), scans => {
+    expect(latestDreamingScan({ scans }, "p")).toEqual(scan);
+    expect(latestDreamingScan({ scans })).toBeUndefined();
+    expect(latestDreamingScan({ scans }, undefined, "p")).toEqual(receipts[2]);
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 10) });
+  expect(dreamingScanLabel(scan, now)).toBe("1+");
+  expect(dreamingScanLabel({ ...scan, open: [] }, now)).toBe("–");
+  expect(dreamingScanLabel({ ...scan, open: [], sampled: false }, now)).toBe("0");
+  expect(dreamingScanLabel(scan, now + 86400001)).toBe("1+ old");
+});
+
+it("keeps the newer session preview on refresh, reads bounded owners and never scans implicitly", async () => {
+  const actions: string[] = [];
+  let reads = 0;
+  let at = 1;
+  const saved = { actor, at, sampled: false, projectKey: "a", open: Array.from({ length: 200 }, (_, i) => ({
+    todoId: String(i), actor: { ...actor, threadId: "agent" + i }, key: String(i),
+  })) };
+  const api = fixture({
+    dreaming: async ({ action }: { action: string }) => {
+      actions.push(action);
+      return { evaluations: [], scans: [{ ...saved, at }], preview: action === "preview"
+        ? { projectKey: "a", proposals: [proposal], sampled: false, candidates: [], estimatedUsd: 0 } : undefined };
+    },
+    listThreadTodos: async () => { reads++; return { todos: [] }; },
+  });
+  const reader = new DreamingReader();
+  const read = (scan: boolean) => reader.load(api, scan, "a", () => {});
+  const savedData = await read(false);
+  expect(savedData.scan?.at).toBe(at);
+  expect(reads).toBeLessThanOrEqual(8);
+  expect(savedData.errors.join(" ")).toMatch(/partial/i);
+  await read(true);
+  expect((await read(false)).preview).toBeDefined();
+  at = Date.now() + 1;
+  expect((await read(false)).preview).toBeUndefined();
+  expect(actions).toEqual(["status", "preview", "status", "status"]);
 });
 
 function fixture(extra: object): DreamingApi {

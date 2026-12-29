@@ -167,7 +167,7 @@ import { FactoryModalSheet, FactoryShortcutsSheet, FactorySlideover } from "./Fa
 import { useStaleTodoKeepActiveIds } from "../thread-todos/stale-todo-keep-active";
 import { FactoryTimelineView } from "./FactoryTimelineView";
 import { FactoryBoardBar } from "./FactoryBoardBar";
-import { dreamingCount, dreamingScope } from "./factory-dreaming";
+import { dreamingCount, dreamingScope, dreamingScanLabel, latestDreamingScan, type DreamingScan } from "./factory-dreaming";
 import { FactoryDreaming } from "./FactoryDreaming";
 import { FactoryViewBar } from "./FactoryViewBar";
 import {
@@ -2062,6 +2062,33 @@ function FactoryWorkspace(props: {
   const backlogCount = backlogStaleness.active.length + deliveryLoopOpenCount;
   const initialDreamingScope = useMemo(() => dreamingScope(props.projects, scopeFilter), [props.projects, scopeFilter]);
   const scopeIdentity = JSON.stringify([scopeFilter, initialDreamingScope]);
+  const [savedScan, setSavedScan] = useState<{ scope: string; receipt?: DreamingScan; failed?: boolean }>();
+  // Read only the cheap saved status until the tab is visited. A burst of
+  // to-do events coalesces, and a stale request cannot replace a new scope.
+  useEffect(() => {
+    if (visitedDreaming || initialDreamingScope === undefined || !api?.dreaming) return;
+    let active = true;
+    let revision = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const read = async () => {
+      const ticket = ++revision;
+      try {
+        const status = await api.dreaming!({ action: "status" });
+        const receipt = latestDreamingScan(status as typeof status & { scans?: DreamingScan[] }, initialDreamingScope || undefined);
+        if (active && revision === ticket) setSavedScan({ scope: scopeIdentity, receipt });
+      } catch {
+        if (active && revision === ticket) setSavedScan(last => last && { ...last, failed: true });
+      }
+    };
+    void read();
+    const unsubscribe = api.onThreadTodosChanged?.(() => {
+      clearTimeout(timer);
+      timer = setTimeout(() => void read(), 300);
+    });
+    return () => { active = false; clearTimeout(timer); unsubscribe?.(); };
+  }, [api, initialDreamingScope, scopeIdentity, visitedDreaming]);
+  const savedBadge = !visitedDreaming && savedScan?.scope === scopeIdentity && savedScan.receipt
+    ? dreamingScanLabel(savedScan.receipt, Date.now(), savedScan.failed) : undefined;
   const openDreamingCount = useMemo(() => initialDreamingScope === undefined ? 0
     : dreamingCount(federationTodos.sharedTodos.todos ?? [], [], initialDreamingScope),
   [initialDreamingScope, federationTodos.sharedTodos.todos]);
@@ -4362,7 +4389,7 @@ function FactoryWorkspace(props: {
           onSelectHomeView={handleSelectHomeView}
           queueCount={openQueueCount}
           backlogCount={backlogCount}
-          dreamingCount={dreamingBadge ?? (openDreamingCount ? openDreamingCount + "+" : undefined)}
+          dreamingCount={dreamingBadge ?? savedBadge ?? (openDreamingCount ? openDreamingCount + "+" : undefined)}
           onOpenBrief={canStart && props.submit && briefProject ? () => openBriefForProject() : undefined}
           observedAt={oldestObservedAt}
           readHealth={readHealth.health}
