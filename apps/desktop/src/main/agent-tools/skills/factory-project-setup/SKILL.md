@@ -1,6 +1,6 @@
 ---
 name: factory-project-setup
-description: Set up Factory workflows for a project: inspect repository policy and profile presets, configure steps and gates, enroll in dry run, or propose a shared Factory policy PR. Use when the operator asks to set up, inspect, or change a project's Factory workflow or policy. Not when running, reviewing, or merging individual Factory items; use the Factory tools for those.
+description: Inspect Factory policy and presets, set up projects, and plan PR Late work. Use when configuring workflows, coordinating project groups, planning UX, or investigating repeated failures with Dreaming and project knowledge. Not when merging individual Factory items.
 ---
 # Set up Factory for a project
 
@@ -11,6 +11,12 @@ Read `owner`, `tracked`, `ownership`, `setupRoute` and `eligibleThreadRefs`. A m
 ## Discover verification and review requirements
 
 Inspect repository instructions, CI workflow triggers and job names, package scripts, and the project skills returned by inspection. Match test, lint and build commands to those used by CI. Confirm required checks from branch protection or rulesets when available. Record unknown requirements explicitly. Select relevant skills by their discovered names and paths. A Voice Manager can use the returned policy and skills and send repository discovery to the project worktree.
+
+## PR Late design and review
+
+Check the project's actual PR Late requirements before editing. For a required UX review, get operator authority for a Claude `handoff_task` titled exactly `Factory UX design` with model `opus[1m]`, high effort, a subthread in `same_workspace`, and environment `none`. Start with a clean work branch. Ask for the workflow and design first, ending with `FACTORY_UX_DESIGN <full HEAD>`. Wait for completion before editing. After implementation, return to the same child for review. Address findings and have it verify the clean result and end with `FACTORY_UX_CLEAR <full HEAD>`. Replace each placeholder with the full commit ID at that stage.
+
+Use the repository's audit skills when available. 👀 records the start of all three audits, 🚀 a review run with automatic fixes, and 🔭 the design and completed UX follow-up. A marker alone cannot satisfy a missing receipt. Follow operator overrides and check which steps a substantive change invalidates.
 
 ## Models and spend
 
