@@ -6,11 +6,11 @@ export function factoryPeerDenialGuidance(code: unknown): string | undefined {
     case "capability_denied":
     case "forbidden":
     case WireErrorCode.ERR_SCOPE_DENIED:
-      return "On the peer, check Peer access for this instance in Settings → Federation. If already Full, update both machines and reconnect.";
+      return "Ask the peer operator to check Peer access for this instance in Settings → Federation before retrying. If already Full, update both machines and reconnect.";
     case WireErrorCode.ERR_LINK_ORIGIN_FENCED:
       return "The peer does not accept this request through the current route.";
     case WireErrorCode.ERR_PEER_REVOKED:
-      return "The pairing was revoked. Check the pairing in Settings → Federation.";
+      return "The pairing was revoked. Pair again in Settings → Federation only if both operators intend to restore access.";
     case WireErrorCode.ERR_AUTH_FAILED:
       return "The pairing could not be verified. Check it in Settings → Federation.";
     default:
