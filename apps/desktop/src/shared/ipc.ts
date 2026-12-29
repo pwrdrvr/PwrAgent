@@ -1232,6 +1232,7 @@ export const FACTORY_READY_PR_CHANNEL = "factory:markFactoryPullRequestReady";
 export const FACTORY_PROJECTS_BATCH_CHANNEL = "factory:readFactoryProjectsBatch";
 export const FACTORY_REMOTE_PR_SEARCH_CHANNEL = "factory:searchRemotePullRequests";
 export const FACTORY_PROJECT_READ_CHANNEL = "factory:readProject";
+export const FACTORY_SELECT_DREAMING_CHANNEL = "factory:selectDreaming";
 export const FACTORY_OPEN_WINDOW_CHANNEL = "factory:openWindow";
 /**
  * Factory window → main: open a Settings section in the main window. A tracker

@@ -1815,7 +1815,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   openAutomationsWindow?: (destination?: import("../../../shared/automations-window").AutomationsDestination) => Promise<void>;
   openAutomationsLink?: (link: import("../../../shared/automations-window").AutomationsLink) => Promise<void>;
   onAutomationsDestination?: (callback: (destination: import("../../../shared/automations-window").AutomationsDestination) => void) => () => void;
-  openFactoryWindow?: () => Promise<void>;
+  openFactoryWindow?: (destination?: "dreaming") => Promise<void>;
+  onFactoryDreamingLink?: (select: () => void) => () => void;
   /**
    * Factory window: open a Settings section in the main window. `{ tracker,
    * returnState }` connects that tracker, holding Factory's place so Settings

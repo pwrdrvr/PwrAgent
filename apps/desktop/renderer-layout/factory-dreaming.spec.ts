@@ -4,7 +4,7 @@ import { runAxeAudit } from "./axe-audit";
 
 test("Dreaming separates scanning, scheduling, starting and tracking at every Factory width", async ({ page }) => {
   await page.goto("/factory-v3-1.html");
-  const trigger = page.getByRole("button", { name: "Dreaming", exact: true });
+  const trigger = page.getByRole("tab", { name: /^Dreaming/ });
   await expect(trigger).toBeVisible();
   await page.evaluate(() => {
     const actor = { backend: "codex", threadId: "build-agent" };
@@ -67,7 +67,7 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
   });
   const mutations = () => page.evaluate(() => (window as unknown as { mutations: unknown[] }).mutations);
   await trigger.click();
-  const dialog = page.getByRole("dialog", { name: "Dreaming" });
+  const dialog = page.getByRole("tabpanel", { name: "Dreaming" });
   await dialog.getByRole("combobox", { name: "Project group" }).click();
   await page.getByRole("option", { name: "Tools" }).click();
   await dialog.getByRole("combobox", { name: "Scan scope" }).click();
@@ -83,33 +83,38 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
   await expect(dialog).toContainText("claude · opus · high");
   expect(await mutations()).toEqual([]);
   const start = dialog.getByRole("button", { name: "Start in worktree" });
+  await page.keyboard.press("Escape");
+  await expect(dialog.getByText("Review to-do")).toBeFocused();
   for (const theme of ["dark", "light"] as const) {
     await page.evaluate(value => window.factoryInvariants!.setTheme(value), theme);
     for (const width of [420, 650, 1100, 1440]) {
       await page.setViewportSize({ width, height: 900 });
       if (process.env.FACTORY_DREAMING_CAPTURE) {
-        await dialog.locator(".factory-slideover__body").evaluate(element => { element.scrollTop = 0; });
+        await dialog.evaluate(element => { element.scrollTop = 0; });
         await page.evaluate(() => window.factoryInvariants!.waitSettled());
         await page.screenshot({ path: resolve(process.env.FACTORY_DREAMING_CAPTURE, theme + "-" + width + "-top.png") });
       }
+      await dialog.getByText("Review to-do").click();
       await start.scrollIntoViewIfNeeded();
       await page.evaluate(() => window.factoryInvariants!.waitSettled());
       const check = await page.evaluate(() => window.factoryInvariants!.checkSurface({
         rootSelector: ".factory-slideover", surface: "Dreaming",
       }));
-      expect(check.stats.checkedControls).toBeGreaterThan(5);
+      expect(check.stats.checkedControls).toBeGreaterThan(2);
       expect(check.stats.hitTestedControls).toBeGreaterThan(2);
       expect(check.violations).toEqual([]);
       if (process.env.FACTORY_DREAMING_CAPTURE) await page.screenshot({
         path: resolve(process.env.FACTORY_DREAMING_CAPTURE, theme + "-" + width + ".png"),
       });
+      await page.keyboard.press("Escape");
     }
-    expect((await runAxeAudit(page, ".factory-slideover")).violations).toEqual([]);
+    expect((await runAxeAudit(page, ".factory-dream--tab")).violations).toEqual([]);
   }
   await dialog.getByRole("button", { name: "Schedule daily" }).click();
   await expect(dialog).toContainText("Scheduled · Daily");
   await dialog.getByRole("button", { name: "Run now" }).click();
   await expect(dialog).toContainText("Run requested");
+  await dialog.getByText("Review to-do").click();
   await start.click();
   await expect(dialog).toContainText("Worktree started");
   await expect(dialog.getByRole("button", { name: "Open fix thread" })).toBeVisible();
@@ -139,13 +144,17 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
       modelSettings: { backend: "claude", model: "opus", reasoningEffort: "high" } }),
     expect.objectContaining({ action: "track", todoId: "fix-1" }),
   ]);
-  await page.keyboard.press("Escape");
-  await expect(trigger).toBeFocused();
+  await trigger.focus();
+  await page.keyboard.press("ArrowLeft");
+  await expect(page.getByRole("tab", { name: /^Backlog/ })).toBeFocused();
+  await page.keyboard.press("4");
+  await expect(trigger).toHaveAttribute("aria-selected", "true");
+  await expect(dialog).toContainText("37.5% (8 turns)");
 });
 
 test("a profile-only owner cannot imply scope or complete coverage", async ({ page }) => {
   await page.goto("/factory-v3-1.html");
-  const trigger = page.getByRole("button", { name: "Dreaming", exact: true });
+  const trigger = page.getByRole("tab", { name: /^Dreaming/ });
   await expect(trigger).toBeVisible();
   await page.evaluate(() => {
     Object.assign((window as unknown as { pwragent: object }).pwragent, {
@@ -155,7 +164,7 @@ test("a profile-only owner cannot imply scope or complete coverage", async ({ pa
     });
   });
   await trigger.click();
-  const dialog = page.getByRole("dialog", { name: "Dreaming" });
+  const dialog = page.getByRole("tabpanel", { name: "Dreaming" });
   await dialog.getByRole("button", { name: "Preview scan" }).click();
   await expect(dialog).toContainText("Coverage unknown");
   await expect(dialog).not.toContainText("No recurring work found");
@@ -164,7 +173,7 @@ test("a profile-only owner cannot imply scope or complete coverage", async ({ pa
 
 test("a completed proposal alone does not authorize tracking", async ({ page }) => {
   await page.goto("/factory-v3-1.html");
-  const trigger = page.getByRole("button", { name: "Dreaming", exact: true });
+  const trigger = page.getByRole("tab", { name: /^Dreaming/ });
   await expect(trigger).toBeVisible();
   await page.evaluate(() => {
     const actor = { backend: "codex", threadId: "agent" };
@@ -179,16 +188,16 @@ test("a completed proposal alone does not authorize tracking", async ({ page }) 
     });
   });
   await trigger.click();
-  const dialog = page.getByRole("dialog", { name: "Dreaming" });
+  const dialog = page.getByRole("tabpanel", { name: "Dreaming" });
   await dialog.getByRole("button", { name: "Preview scan" }).click();
   await expect(dialog).toContainText("Complete scan");
-  await expect(dialog).toContainText("Started fixes");
+  await expect(dialog).toContainText("Closed");
   await expect(dialog.getByRole("button", { name: "Mark live…" })).toHaveCount(0);
 });
 
 test("identical proposal hashes on different Agents keep separate expanded reviews", async ({ page }) => {
   await page.goto("/factory-v3-1.html");
-  const trigger = page.getByRole("button", { name: "Dreaming", exact: true });
+  const trigger = page.getByRole("tab", { name: /^Dreaming/ });
   await expect(trigger).toBeVisible();
   await page.evaluate(() => {
     let reverse = false;
@@ -208,19 +217,21 @@ test("identical proposal hashes on different Agents keep separate expanded revie
     });
   });
   await trigger.click();
-  const dialog = page.getByRole("dialog", { name: "Dreaming" });
+  const dialog = page.getByRole("tabpanel", { name: "Dreaming" });
   const preview = dialog.getByRole("button", { name: "Preview scan" });
   await preview.click();
   await dialog.getByText("Review proposal").first().click();
   await expect(dialog.getByText(/first evidence/)).toBeVisible();
+  await page.keyboard.press("Escape");
   await preview.click();
   await expect(dialog).toContainText("1. second");
+  await dialog.getByText("Review proposal").last().click();
   await expect(dialog.getByText(/first evidence/)).toBeVisible();
 });
 
 test("an unassigned scan requires an explicit target and a fresh matching to-do", async ({ page }) => {
   await page.goto("/factory-v3-1.html");
-  const trigger = page.getByRole("button", { name: "Dreaming", exact: true });
+  const trigger = page.getByRole("tab", { name: /^Dreaming/ });
   await expect(trigger).toBeVisible();
   await page.evaluate(() => {
     const actor = { backend: "codex", threadId: "agent" };
@@ -264,7 +275,7 @@ test("an unassigned scan requires an explicit target and a fresh matching to-do"
     });
   });
   await trigger.click();
-  const dialog = page.getByRole("dialog", { name: "Dreaming" });
+  const dialog = page.getByRole("tabpanel", { name: "Dreaming" });
   await expect(dialog).toContainText("Partial schedule list");
   await expect(dialog.getByRole("button", { name: "Schedule daily" })).toBeDisabled();
   await dialog.getByRole("button", { name: "Preview scan" }).click();
@@ -272,6 +283,7 @@ test("an unassigned scan requires an explicit target and a fresh matching to-do"
   await dialog.getByText("Review to-do").click();
   const start = dialog.getByRole("button", { name: "Start in worktree" });
   await expect(start).toHaveCount(0);
+  await page.keyboard.press("Escape");
   await dialog.getByRole("combobox", { name: "Unassigned work destination" }).click();
   await page.getByRole("option", { name: /Unassigned → PwrAgnt/ }).click();
   await dialog.getByRole("button", { name: "Preview scan" }).click();
@@ -279,13 +291,16 @@ test("an unassigned scan requires an explicit target and a fresh matching to-do"
   await page.evaluate(() => (window as unknown as { pwragent: { changePrompt: () => void } }).pwragent.changePrompt());
   await start.click();
   await expect(dialog).toContainText("This proposal changed");
+  await page.keyboard.press("Escape");
   await dialog.getByRole("button", { name: "Refresh" }).click();
+  await dialog.getByText("Review to-do").click();
   await expect(dialog).toContainText("Replace lockfile");
   await dialog.getByRole("button", { name: "Dismiss" }).click();
   await expect(dialog).toContainText("Owner is offline");
   await dialog.getByRole("button", { name: "Dismiss" }).click();
   await expect(dialog).toContainText("Dismissed · Add cache");
   await expect(start).toHaveCount(0);
+  await page.keyboard.press("Escape");
   const dismiss = { id: "draft", status: "dismissed" };
   expect(await page.evaluate(() => (window as unknown as { mutations: unknown[] }).mutations)).toEqual([dismiss, dismiss]);
 });

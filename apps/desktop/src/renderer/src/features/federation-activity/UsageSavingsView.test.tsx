@@ -110,6 +110,16 @@ async function chooseAgent(name: string) {
   await act(async () => { fireEvent.click(screen.getByRole("option", { name })); });
 }
 
+it("links to Factory Dreaming without querying an Agent or running a scan", async () => {
+  const desktopApi = { ...api(empty), openFactoryWindow: vi.fn(async () => {}) };
+  view(desktopApi);
+  const open = await screen.findByRole("button", { name: "Open Dreaming in Factory" });
+  fireEvent.click(open);
+  expect(desktopApi.openFactoryWindow).toHaveBeenCalledWith("dreaming");
+  expect(desktopApi.dreaming).not.toHaveBeenCalled();
+  expect(desktopApi.listThreadTodos).not.toHaveBeenCalled();
+});
+
 it("keeps the Agent inventory open when only a later page has local Full Access", async () => {
   const desktopApi = api(empty);
   desktopApi.getNavigationQueryPage.mockImplementation(async request => {

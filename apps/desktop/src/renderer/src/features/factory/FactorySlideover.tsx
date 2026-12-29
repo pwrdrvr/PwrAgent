@@ -63,7 +63,7 @@ const SHORTCUT_GROUPS: readonly { group: string; rows: readonly [readonly string
     rows: [
       [["j", "↓"], "Next item"],
       [["k", "↑"], "Previous item"],
-      [["1", "2", "3"], "Queue · Board · Backlog"],
+      [["1", "2", "3", "4"], "Queue · Board · Backlog · Dreaming"],
       [["t"], "Board: Kanban ↔ Timeline"],
       [["p"], "Project scope"],
     ],

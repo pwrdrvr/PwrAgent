@@ -181,7 +181,7 @@ import {
   FACTORY_UNSNOOZE_PR_CHANNEL,
   FACTORY_READY_PR_CHANNEL,
   FACTORY_PROJECTS_BATCH_CHANNEL, FACTORY_REMOTE_PR_SEARCH_CHANNEL,
-  FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
+  FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_SELECT_DREAMING_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
   FACTORY_OPEN_SETTINGS_CHANNEL, FACTORY_READ_SETTINGS_RETURN_CHANNEL,
   FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, FACTORY_SETTINGS_RESTORE_READY_CHANNEL,
   SCRIPT_WORKBENCH_CHANNEL,
@@ -1823,6 +1823,14 @@ const subscribeToUsageActivityFocus = createUsageActivityFocusSubscription(ipcRe
 let federationJumpSearchRequestSequence = 0;
 let threadSearchRequestSequence = 0;
 
+// The first link can arrive after preload but before Factory mounts.
+let pendingDreamingLink = false;
+const dreamingListeners = new Set<() => void>();
+ipcRenderer.on(FACTORY_SELECT_DREAMING_CHANNEL, () => {
+  pendingDreamingLink = !dreamingListeners.size;
+  for (const select of dreamingListeners) select();
+});
+
 const desktopApi = Object.freeze({
   dictation: {
     start: (id) => ipcRenderer.invoke(DICTATION_START_CHANNEL, id),
@@ -3389,7 +3397,16 @@ const desktopApi = Object.freeze({
     void ipcRenderer.invoke(AUTOMATIONS_READY_CHANNEL);
     return () => { ipcRenderer.removeListener(AUTOMATIONS_OPEN_CHANNEL, listener); };
   },
-  openFactoryWindow: (): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_WINDOW_CHANNEL),
+  openFactoryWindow: (destination?: "dreaming"): Promise<void> =>
+    ipcRenderer.invoke(FACTORY_OPEN_WINDOW_CHANNEL, destination),
+  onFactoryDreamingLink: (select: () => void) => {
+    dreamingListeners.add(select);
+    if (pendingDreamingLink) {
+      pendingDreamingLink = false;
+      select();
+    }
+    return () => { dreamingListeners.delete(select); };
+  },
   openFactorySettings: (
     request: import("@pwragent/shared/factory-settings-return").FactoryOpenSettingsRequest,
   ): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_SETTINGS_CHANNEL, request),

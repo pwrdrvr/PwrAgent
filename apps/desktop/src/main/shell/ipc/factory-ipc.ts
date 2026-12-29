@@ -51,6 +51,7 @@ import {
   FACTORY_READ_SETTINGS_RETURN_CHANNEL,
   FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL,
   FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL,
+  FACTORY_SELECT_DREAMING_CHANNEL,
   FACTORY_SETTINGS_RESTORE_READY_CHANNEL,
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_AUTOPILOT_CHANNEL,
@@ -208,12 +209,20 @@ export function registerFactoryIpcHandlers(
   fleet?: false | ((request: unknown) => Promise<unknown>),
 ): void {
   disposeFactoryIpcHandlers();
-  ipcMain.handle(FACTORY_OPEN_WINDOW_CHANNEL, (event) => {
+  ipcMain.handle(FACTORY_OPEN_WINDOW_CHANNEL, (event, destination: unknown) => {
     if (!isLocalMainWindow(event)) {
       throw new Error("Open Factory from the local sidebar.");
     }
     const sourceWindow = BrowserWindow.fromWebContents(event.sender);
     showFactoryWindow({ sourceWindow });
+    if (destination !== "dreaming") return;
+    const contents = factoryWindowWebContents();
+    if (!contents) return;
+    const select = () => {
+      if (factoryWindowWebContents() === contents) contents.send(FACTORY_SELECT_DREAMING_CHANNEL);
+    };
+    if (contents.isLoadingMainFrame()) contents.once("did-finish-load", select);
+    else select();
   });
   ipcMain.handle(FACTORY_OPEN_SETTINGS_CHANNEL, (event, request: unknown) => {
     requireFactoryWindow(event);

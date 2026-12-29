@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { DreamingActor, DreamingCandidate } from "@pwragent/shared/automation-savings";
 import {
   resolveThreadTodoModelSettings, threadTodoActionProject, type ThreadTodo, type ThreadTodoModelSettings,
@@ -13,6 +13,8 @@ import {
   dreamingRows, recheckCard, supportsScopedDreaming, worktreeBlock,
   type DreamingApi, type DreamingSnapshot, type RankedProposal, type StartedFix,
 } from "./factory-dreaming";
+
+import { FactorySlideover } from "./FactorySlideover";
 
 export function dollars(value: number) {
   return "$" + value.toFixed(value !== 0 && Math.abs(value) < 0.01 ? 4 : 2);
@@ -34,6 +36,8 @@ type Props = {
   backends?: readonly BackendSummary[];
   busy: boolean;
   focusId?: string;
+  active: boolean;
+  feedback: { text: string; failed?: boolean };
   act: (label: string, task: () => Promise<string>, refresh?: boolean) => Promise<void>;
   openThread: (target: DreamingActor & { instanceId?: string }) => void;
 };
@@ -52,6 +56,11 @@ export function DreamingResults(props: Props) {
   const { preview, savings, result, cards } = data;
   const gate = useThreadTodoFullAccessGate({ desktopApi: api });
   const [started, setStarted] = useState<StartedFix[]>([]);
+  const [selected, select] = useState<string>();
+  const [removed, setRemoved] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    if (props.focusId) select("card:" + props.focusId);
+  }, [props.focusId]);
   const [adopting, setAdopting] = useState<string>();
   const evaluations = result?.evaluations ?? [];
   const tracking = new Set(evaluations.map(item => item.id));
@@ -60,7 +69,8 @@ export function DreamingResults(props: Props) {
   const trackable = new Set(result?.startedFixes?.map(fix => fix.todoId));
   const fixes = new Map([...started, ...result?.startedFixes ?? []].map(fix => [fix.todoId, fix]));
   const visible = rows.filter(({ proposal, card }) => {
-    if (proposal?.status === "dismissed") return false;
+    if (removed.has(card?.id ?? proposal?.todoId ?? "") || proposal?.status === "dismissed") return false;
+    if (card && card.id === props.focusId) return true;
     if (targetProjectKey) return proposal?.targetProjectKey === targetProjectKey && !proposal.projectKey;
     if (projectKey) return (proposal ? proposal.projectKey : card && threadTodoActionProject(card)?.key) === projectKey;
     return true;
@@ -73,8 +83,8 @@ export function DreamingResults(props: Props) {
   const scopedFixes = [...fixes.values()].filter(fix => !tracking.has(fix.todoId)
     && (!projectKey || fix.projectKey === projectKey) && (!targetProjectKey || fix.targetProjectKey === targetProjectKey));
   const coverage = preview?.coverage;
-  const partial = preview?.sampled || (coverage && (coverage.failed > 0 || coverage.omitted > 0 || coverage.read < coverage.eligible));
-  const complete = preview?.sampled === false && coverage && coverage.failed === 0
+  const partial = Boolean(preview?.omittedFindings) || preview?.sampled || (coverage && (coverage.failed > 0 || coverage.omitted > 0 || coverage.read < coverage.eligible));
+  const complete = !partial && preview?.sampled === false && coverage && coverage.failed === 0
     && coverage.omitted === 0 && coverage.read === coverage.eligible;
   const backends = new Map(props.backends?.map(entry => [entry.kind, entry]));
 
@@ -90,6 +100,8 @@ export function DreamingResults(props: Props) {
       if (todo.status !== "done" || todo.id !== current.id || todo.error) {
         throw new Error(todo.error || "Start unconfirmed. Check the Agent’s to-dos before retrying.");
       }
+      select(undefined);
+      setRemoved(previous => new Set(previous).add(current.id));
       setStarted(previous => [...previous, {
         todoId: current.id, title: current.title, actor: { backend: current.backend, threadId: current.threadId },
         projectKey: proposal?.projectKey, targetProjectKey: proposal?.targetProjectKey, startedThread: todo.startedThread,
@@ -109,6 +121,7 @@ export function DreamingResults(props: Props) {
         const next = await api.dreaming!({ action: "track", actor: { backend: actor.backend, threadId: actor.threadId }, todoId: id });
         if (!next.evaluations.some(item => item.id === id)) throw new Error("Tracking unconfirmed. Refresh to check.");
         setAdopting(undefined);
+        select(undefined);
         return "Tracking started for 7 days.";
       })}>Track 7 days</button>
       <button type="button" className={secondary} disabled={busy} onClick={() => setAdopting(undefined)}>Cancel</button>
@@ -118,7 +131,10 @@ export function DreamingResults(props: Props) {
   return <>
     {gate.fullAccessRiskDialog}
     <section>
-      <h3>Recurring work</h3>
+      <div className="factory-dream__line">
+        <h2>To review</h2>
+        {data.scannedAt && <span>Last preview · {timeLabel(data.scannedAt)}</span>}
+      </div>
       {props.focusId && !cards.some(card => card.id === props.focusId)
         && !fixes.has(props.focusId) && !tracking.has(props.focusId)
         && <p>The selected to-do is no longer open here. Check its status in To-dos.</p>}
@@ -131,9 +147,12 @@ export function DreamingResults(props: Props) {
       {preview?.guidance?.map(item => <div key={item.key} className="factory-dream__row">
         <div className="factory-dream__line"><strong>{item.title}</strong><span>Review only</span></div>
         <p>{item.detail}</p>
-        <details>
-          <summary>Review instructions</summary>
+        <button type="button" className={secondary} onClick={() => select("guide:" + item.key)}>Review instructions</button>
+        {props.active && selected === "guide:" + item.key && <FactorySlideover title={item.title}
+          titleId="dreaming-guidance" onClose={() => select(undefined)}>
           <div className="factory-dream__review">
+            <strong>{item.file} · Review only</strong>
+            <p>{item.beforeBytes} → {item.afterBytes} bytes</p>
             <pre>{item.plan}</pre>
             <ul>{item.verification.map(check => <li key={check}>{check}</li>)}</ul>
             {item.citations.map(({ backend, threadId, turnId }, index) => isAppServerBackendKind(backend)
@@ -141,7 +160,7 @@ export function DreamingResults(props: Props) {
                 disabled={busy} onClick={() => openThread({ backend, threadId })}>Open source {index + 1}</button>)}
             <p>Run now adds a review to-do. The file stays unchanged.</p>
           </div>
-        </details>
+        </FactorySlideover>}
       </div>)}
       {preview && preview.candidates.length > 0 && <details open={!preview.proposals?.length}>
         <summary>Scan evidence · {preview.candidates.length}</summary>
@@ -186,9 +205,15 @@ export function DreamingResults(props: Props) {
           </div>
           {label && <p>{label}</p>}
           {proposal && <Evidence candidate={proposal} proposal={proposal} />}
-          <details open={card && props.focusId === card.id ? true : undefined}>
-            <summary>Review {card ? "to-do" : "proposal"}</summary>
+          <button type="button" className={secondary} onClick={() => select(rowKey)}>
+            Review {card ? "to-do" : "proposal"}
+          </button>
+          {props.active && selected === rowKey && <FactorySlideover title={proposal?.title ?? card?.title ?? "Finding"}
+            titleId="dreaming-finding" onClose={() => { if (!busy) select(undefined); }}
+            footer={props.feedback.text ? <span role={props.feedback.failed ? "alert" : "status"}>{props.feedback.text}</span> : undefined}>
             <div className="factory-dream__review">
+            {label && <strong>{label}</strong>}
+            {proposal && <Evidence candidate={proposal} proposal={proposal} />}
             <p><strong>Why</strong> · {proposal?.detail ?? legacy?.evidence ?? card?.detail}</p>
             {proposal && <>
               <p>Last seen {timeLabel(proposal.lastAt)} · {proposal.slug}</p>
@@ -232,28 +257,42 @@ export function DreamingResults(props: Props) {
                   await recheckCard(api, card);
                   const { todo } = await api.resolveThreadTodo!({ id: card.id, status: "dismissed" });
                   if (todo.id !== card.id || todo.status !== "dismissed") throw new Error("Dismissal unconfirmed. Refresh to check.");
+                  setRemoved(previous => new Set(previous).add(card.id));
+                  select(undefined);
                   return "Dismissed · " + card.title;
                 })}>Dismiss</button>}
               {actor && <button type="button" className={secondary} disabled={busy} onClick={() => openThread(actor)}>Open Agent</button>}
             </div>
             </div>
-          </details>
+          </FactorySlideover>}
         </div>;
       })}
     </section>
     {scopedFixes.length > 0 && <section>
+      <h2>Tracked repairs</h2>
       <h3>Started fixes</h3>
       {scopedFixes.map(fix => <div className="factory-dream__row" key={fix.todoId}>
         <strong>{fix.title}</strong>
         <div className="factory-dream__line">
           {fix.startedThread && <button type="button" className={secondary} disabled={busy}
             onClick={() => openThread(fix.startedThread!)}>Open fix thread</button>}
-          {api.dreaming && trackable.has(fix.todoId) ? track(fix.todoId, fix.actor)
-            : <span>Tracking unavailable. Refresh to confirm this fix with the owner.</span>}
+          {api.dreaming && trackable.has(fix.todoId) ? <>
+            <button type="button" className={secondary} disabled={busy} onClick={() => {
+              setAdopting(fix.todoId);
+              select("live:" + fix.todoId);
+            }}>Mark live…</button>
+            {props.active && selected === "live:" + fix.todoId && adopting === fix.todoId && <FactorySlideover
+              title={fix.title} titleId="dreaming-live" onClose={() => { if (!busy) select(undefined); }}>
+              <div className="factory-dream__review">{track(fix.todoId, fix.actor)}
+                {props.feedback.failed && <span role="alert">{props.feedback.text}</span>}
+              </div>
+            </FactorySlideover>}
+          </> : <span>Tracking unavailable. Refresh to confirm this fix with the owner.</span>}
         </div>
       </div>)}
     </section>}
     <section>
+      {!scopedFixes.length && <h2>Tracked repairs</h2>}
       <h3>Measured change · Local profile</h3>
       {!evaluations.length && <p>Mark an adopted fix live to compare cost or tokens per run.</p>}
       {evaluations.map(row => {

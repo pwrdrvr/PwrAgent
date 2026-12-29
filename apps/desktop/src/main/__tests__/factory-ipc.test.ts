@@ -6,7 +6,7 @@ import {
   FACTORY_AUTOPILOT_CHANNEL, FACTORY_DELIVERY_LOOP_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL,
   FACTORY_FLEET_CHANNEL, FACTORY_READ_FEDERATION_POLICIES_CHANNEL, FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, FACTORY_SET_REFINERY_HOST_CHANNEL,
   FACTORY_OPEN_SETTINGS_CHANNEL, FACTORY_READ_SETTINGS_RETURN_CHANNEL,
-  FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, FACTORY_SETTINGS_RESTORE_READY_CHANNEL,
+  FACTORY_SELECT_DREAMING_CHANNEL, FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, FACTORY_SETTINGS_RESTORE_READY_CHANNEL,
 } from "../../shared/ipc";
 import { disposeFactoryIpcHandlers, registerFactoryIpcHandlers } from "../shell/ipc/factory-ipc";
 import { resetFactoryCommandBus, sendFactoryUiCommand } from "../shell/factory-command-bus";
@@ -68,6 +68,16 @@ afterEach(() => {
   for (const window of windows.splice(0)) window.emit("closed");
   disposeFactoryIpcHandlers();
   vi.resetAllMocks();
+});
+
+it("routes only the local operator's explicit Dreaming link into Factory", () => {
+  const send = vi.fn();
+  mocks.factoryContents.mockReturnValue({ send, isLoadingMainFrame: () => false } as ReturnType<typeof mocks.factoryContents>);
+  invoke(FACTORY_OPEN_WINDOW_CHANNEL, windowFrame(WINDOW_KIND_MAIN));
+  expect(send).not.toHaveBeenCalled();
+  expect(() => invoke(FACTORY_OPEN_WINDOW_CHANNEL, windowFrame(WINDOW_KIND_MAIN, true), "dreaming")).toThrow("local sidebar");
+  invoke(FACTORY_OPEN_WINDOW_CHANNEL, windowFrame(WINDOW_KIND_MAIN), "dreaming");
+  expect(send).toHaveBeenCalledExactlyOnceWith(FACTORY_SELECT_DREAMING_CHANNEL);
 });
 
 it("limits reads, enumeration and window creation to their authorized top-level senders", () => {

@@ -5,6 +5,7 @@ import {
   threadTodoActionProject, threadTodoBlockingItems, type ThreadTodo, type ThreadTodoStartedThread,
 } from "@pwragent/shared/contracts/thread-todos";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
+import type { FactoryScopeFilter } from "./factory-scope-filter";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { dreamingActorKey, dreamingProposal } from "../federation-activity/savings-dreaming";
 import { isDreamingBuilderKey } from "../thread-todos/dreaming-builder";
@@ -59,7 +60,36 @@ export function supportsScopedDreaming(api: DreamingApi) {
   return Boolean(api.readFactoryPortfolios && api.readDreamingSchedules);
 }
 
+// Empty string explicitly means profile. Undefined is deliberately inert:
+// even a removed project must not redirect a paid run to the whole profile.
+export function dreamingScope(projects: readonly FactoryProjectOption[], filter?: FactoryScopeFilter) {
+  if (!filter) return "";
+  const excluded = new Set(filter.exclude);
+  const keys = filter.include.length ? filter.include : projects.map(project => project.key);
+  const selected = keys.filter(key => !excluded.has(key));
+  if (selected.length !== 1) return undefined;
+  return projects.find(project => project.key === selected[0] && !project.remoteOnly)?.key;
+}
+
+export function dreamingCount(cards: readonly ThreadTodo[], proposals: readonly RankedProposal[], projectKey?: string, targetProjectKey?: string) {
+  const keys = new Set<string>();
+  const ranked = new Set<string>();
+  for (const proposal of proposals) {
+    if (proposal.todoId) ranked.add(proposal.todoId);
+    if (proposal.status !== "open" || !proposal.todoId || (projectKey && projectKey !== proposal.projectKey)
+      || (targetProjectKey && targetProjectKey !== proposal.targetProjectKey)) continue;
+    keys.add(proposal.key);
+  }
+  for (const card of cards) {
+    if (card.status !== "open" || card.federationTarget || card.ownerKind || ranked.has(card.id)
+      || targetProjectKey || (projectKey && threadTodoActionProject(card)?.key !== projectKey)) continue;
+    if (isDreamingBuilderKey(card.key) || dreamingProposal(card)) keys.add(card.key ?? card.id);
+  }
+  return keys.size;
+}
+
 export type DreamingSnapshot = {
+  scannedAt?: number;
   schedule?: ScopedSchedule;
   schedules: ScopedSchedule[];
   truncated: boolean;
@@ -77,7 +107,7 @@ export type DreamingSnapshot = {
 // The last run can belong to an Agent other than the scheduled one. Never
 // query the entire to-do inventory, or treat a viewer copy as a local card.
 export async function readFactoryDreaming(
-  api: DreamingApi, scan: boolean, projectKey?: string, targetProjectKey?: string, focusOwner?: DreamingActor,
+  api: DreamingApi, scan: boolean, projectKey?: string, targetProjectKey?: string, focusOwner?: DreamingActor, previous?: DreamingSnapshot,
 ): Promise<DreamingSnapshot> {
   const errors: string[] = [];
   async function read<T>(name: string, load: () => Promise<T>) {
@@ -113,7 +143,7 @@ export async function readFactoryDreaming(
   const truncated = inventory?.truncated ?? false;
   const schedule = schedules.find(row => row.projectKey === projectKey && row.targetProjectKey === targetProjectKey);
   const scheduleKnown = Boolean(inventory && (!truncated || schedule));
-  let preview: DreamingPreview | undefined = result?.preview;
+  let preview: DreamingPreview | undefined = result?.preview ?? previous?.preview;
   if (preview && (preview.projectKey !== projectKey || preview.targetProjectKey !== targetProjectKey)) {
     errors.push("The owner returned a different scan scope. Update the owner and preview again.");
     preview = undefined;
@@ -128,7 +158,8 @@ export async function readFactoryDreaming(
   const pages = await Promise.all([...owners.values()].map(owner =>
     read("Proposals", () => readAgentCards(api, owner))));
   const cards = pages.flatMap(page => page ?? []);
-  return { schedule, schedules, truncated, result, preview, savings, cards, errors: [...new Set(errors)], scheduleKnown };
+  return { schedule, schedules, truncated, result, preview, savings, cards,
+    scannedAt: result?.preview && preview ? Date.now() : previous?.scannedAt, errors: [...new Set(errors)], scheduleKnown };
 }
 
 async function readAgentCards(api: DesktopApi, owner: DreamingActor) {
@@ -191,6 +222,8 @@ export async function recheckCard(api: DesktopApi, card: ThreadTodo) {
 // post-action refresh. An earlier read must never restore a closed card.
 export class DreamingReader {
   private revision = 0;
+  private previous?: DreamingSnapshot;
+  private scope?: string;
 
   cancel() {
     this.revision++;
@@ -201,8 +234,14 @@ export class DreamingReader {
     publish: (data: DreamingSnapshot) => void, targetProjectKey?: string, focusOwner?: DreamingActor,
   ) {
     const ticket = ++this.revision;
-    const data = await readFactoryDreaming(api, scan, projectKey, targetProjectKey, focusOwner);
-    if (ticket === this.revision) publish(data);
+    const scope = JSON.stringify([projectKey, targetProjectKey]);
+    const data = await readFactoryDreaming(api, scan, projectKey, targetProjectKey, focusOwner,
+      scope === this.scope ? this.previous : undefined);
+    if (ticket === this.revision) {
+      this.scope = scope;
+      this.previous = data;
+      publish(data);
+    }
     return data;
   }
 }

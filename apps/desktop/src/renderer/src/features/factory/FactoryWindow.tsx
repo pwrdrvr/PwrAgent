@@ -167,6 +167,7 @@ import { FactoryModalSheet, FactoryShortcutsSheet, FactorySlideover } from "./Fa
 import { useStaleTodoKeepActiveIds } from "../thread-todos/stale-todo-keep-active";
 import { FactoryTimelineView } from "./FactoryTimelineView";
 import { FactoryBoardBar } from "./FactoryBoardBar";
+import { dreamingCount, dreamingScope } from "./factory-dreaming";
 import { FactoryDreaming } from "./FactoryDreaming";
 import { FactoryViewBar } from "./FactoryViewBar";
 import {
@@ -238,7 +239,7 @@ const MODE_LABELS: Record<FactoryAutopilotMode, string> = {
   enforce: "Enforce",
 };
 
-type FactoryOverlay = "dreaming" | "launch" | "policy" | "machines" | "brief" | "mergeAll" | "keys" | "prepare" | "remotePrs" | null;
+type FactoryOverlay = "launch" | "policy" | "machines" | "brief" | "mergeAll" | "keys" | "prepare" | "remotePrs" | null;
 
 /** Overlays that hold a form the operator may not have saved. */
 function overlayHoldsForm(overlay: FactoryOverlay): boolean {
@@ -328,6 +329,12 @@ export function FactoryWindow() {
     projectName: string;
     onOpen: () => void;
   } | undefined>(undefined);
+  const [dreamingLink, setDreamingLink] = useState(0);
+  const [emptyDreaming, setEmptyDreaming] = useState(false);
+  useEffect(() => api?.onFactoryDreamingLink?.(() => {
+    setDreamingLink(value => value + 1);
+    setEmptyDreaming(true);
+  }), [api]);
   const [overlay, setOverlay] = useState<FactoryOverlay>(null);
   const [autopilotTargetProjectKey, setAutopilotTargetProjectKey] = useState<string | undefined>(undefined);
   const [factoryFocus, setFactoryFocus] = useState<OperatorFocusSnapshot>(() => ({
@@ -592,6 +599,7 @@ export function FactoryWindow() {
           <p className="factory-initial" role="status">Factory is unavailable in this window.</p>
         ) : projects?.length ? (
           <FactoryWorkspace
+            dreamingLink={dreamingLink}
             projects={registeredProjects}
             pickerProjects={projects}
             read={api.readFactoryProject}
@@ -624,11 +632,16 @@ export function FactoryWindow() {
           />
         ) : projects || listError ? (
           <>
-            <FirstRun listError={listError} listing={listing} adding={adding} onRetry={refreshProjects}
-              onDreaming={() => setOverlay("dreaming")} />
-            {overlay === "dreaming" ? (
-              <FactoryDreaming api={api} projects={registeredProjects} current={registeredProjects} onClose={closeOverlay} />
-            ) : null}
+            {emptyDreaming ? <>
+              <div className="factory-dream__line">
+                <button className="button button--secondary" onClick={() => setEmptyDreaming(false)}>Back to projects</button>
+                <div role="tablist" aria-label="Factory views">
+                  <button type="button" role="tab" aria-selected="true">Dreaming</button>
+                </div>
+              </div>
+              <FactoryDreaming api={api} projects={registeredProjects} current={registeredProjects} active />
+            </> : <FirstRun listError={listError} listing={listing} adding={adding} onRetry={refreshProjects}
+              onDreaming={() => setEmptyDreaming(true)} />}
           </>
         ) : (
           <p className="factory-initial" role="status">Loading registered projects…</p>
@@ -731,6 +744,7 @@ function FirstRun(props: { onDreaming: () => void; listError: boolean; listing: 
 const INVENTORY_RETURN_REFRESH_MS = 15 * 60_000;
 
 function FactoryWorkspace(props: {
+  dreamingLink: number;
   projects: FactoryProjectOption[];
   pickerProjects: FactoryProjectOption[];
   read: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
@@ -765,12 +779,14 @@ function FactoryWorkspace(props: {
   const [dreamingCard, setDreamingCard] = useState<Pick<ThreadTodo, "id" | "backend" | "threadId">>();
   const openDreaming = (card?: ThreadTodo) => {
     setDreamingCard(card && { id: card.id, backend: card.backend, threadId: card.threadId });
-    props.setOverlay("dreaming");
+    handleSelectHomeView("dreaming");
   };
   const api = useDesktopApi();
   const initialPrefs = useMemo(() => readFactoryViewPreferences(), []);
 
   const [homeView, setHomeView] = useState<FactoryHomeView>(initialPrefs.homeView);
+  const [visitedDreaming, setVisitedDreaming] = useState(homeView === "dreaming");
+  const [dreamingBadge, setDreamingBadge] = useState<string>();
   const homeViewRef = useRef<FactoryHomeView>(homeView);
   homeViewRef.current = homeView;
   const [boardViewMode, setBoardViewMode] = useState<FactoryViewMode>(initialPrefs.viewMode);
@@ -2044,6 +2060,11 @@ function FactoryWorkspace(props: {
     [backlogTodos, scopedDeliveryLoopSnapshots],
   );
   const backlogCount = backlogStaleness.active.length + deliveryLoopOpenCount;
+  const initialDreamingScope = useMemo(() => dreamingScope(props.projects, scopeFilter), [props.projects, scopeFilter]);
+  const scopeIdentity = JSON.stringify([scopeFilter, initialDreamingScope]);
+  const openDreamingCount = useMemo(() => initialDreamingScope === undefined ? 0
+    : dreamingCount(federationTodos.sharedTodos.todos ?? [], [], initialDreamingScope),
+  [initialDreamingScope, federationTodos.sharedTodos.todos]);
 
   const receiptCandidates = useMemo<FactoryReceiptMatchCandidate[]>(() => (
     scopedQueueItems.map((item) => ({
@@ -3349,6 +3370,8 @@ function FactoryWorkspace(props: {
   }, [closingPrId, patchRuntime, props.autopilot, scheduleAutoAdvance, showToast]);
 
   const handleSelectHomeView = useCallback((nextView: FactoryHomeView) => {
+    if (nextView === "dreaming") setVisitedDreaming(true);
+    else setDreamingCard(undefined);
     if (nextView !== "queue") setShowQuiet(false);
     // Choosing Queue, even from inside a narrow decision, shows the Queue.
     else setNarrowPane("list");
@@ -3379,6 +3402,13 @@ function FactoryWorkspace(props: {
   // place, so the restore closes it through the guarded close path.
   const restoreOverlayRef = useRef({ overlay: props.overlay, closeOverlay: props.closeOverlay });
   restoreOverlayRef.current = { overlay: props.overlay, closeOverlay: props.closeOverlay };
+  const handledDreamingLink = useRef(0);
+  useEffect(() => {
+    if (props.dreamingLink <= handledDreamingLink.current || props.overlay) return;
+    handledDreamingLink.current = props.dreamingLink;
+    handleSelectHomeView("dreaming");
+  }, [handleSelectHomeView, props.dreamingLink, props.overlay]);
+
   const applySettingsRestoreRef = useRef((_place: FactoryReturnState) => {});
   applySettingsRestoreRef.current = (place) => {
     if (restoreOverlayRef.current.overlay !== null) restoreOverlayRef.current.closeOverlay();
@@ -3426,7 +3456,7 @@ function FactoryWorkspace(props: {
       showToast("Settings are unavailable in this window.");
       return;
     }
-    const returnState: FactoryReturnState = { projectKey: place.projectKey, view: homeViewRef.current };
+    const returnState: FactoryReturnState = { projectKey: place.projectKey, view: homeViewRef.current === "dreaming" ? "backlog" : homeViewRef.current };
     if (place.step) returnState.step = place.step;
     if (place.projectLabel) returnState.projectLabel = place.projectLabel;
     void openTrackerSettings({ tracker, returnState }).catch(() => showToast("Couldn't open Settings."));
@@ -3628,7 +3658,7 @@ function FactoryWorkspace(props: {
 
   // Operator focus + Director Voice command runner wiring.
   const currentVoiceMode = props.overlay === "policy" || props.overlay === "brief" || props.overlay === "prepare"
-    ? props.overlay : homeView;
+    ? props.overlay : homeView === "dreaming" ? "backlog" : homeView;
   const currentRepoSlug = singleProject?.origin
     ? `${singleProject.origin.owner}/${singleProject.origin.repository}`
     : primaryProjectOriginRepo;
@@ -3677,7 +3707,7 @@ function FactoryWorkspace(props: {
   }, [mergedRuntimeById, partition.background.length, partition.needs, partition.ready, snoozeClockNow]);
   const voiceQueueRows = useMemo(() => selectableRail.map((item) => item.row), [selectableRail]);
   const focusSnapshot = useMemo(
-    () => buildFactoryFocusSnapshot({
+    () => homeView === "dreaming" && !props.overlay ? { view: "factory" as const } : buildFactoryFocusSnapshot({
       projectKey: singleProject?.key ?? primaryProjectKey,
       repository: currentRepoSlug,
       mode: currentVoiceMode,
@@ -3686,7 +3716,7 @@ function FactoryWorkspace(props: {
       queueRows: voiceQueueRows,
       queueSummary: voiceQueueSummary,
     }),
-    [activeDrawerItem, currentRepoSlug, currentVoiceMode, primaryProjectKey, singleProject?.key, voiceQueueRows, voiceQueueSummary],
+    [activeDrawerItem, homeView, props.overlay, currentRepoSlug, currentVoiceMode, primaryProjectKey, singleProject?.key, voiceQueueRows, voiceQueueSummary],
   );
   useEffect(() => {
     props.onFactoryFocusChange(focusSnapshot);
@@ -4332,7 +4362,7 @@ function FactoryWorkspace(props: {
           onSelectHomeView={handleSelectHomeView}
           queueCount={openQueueCount}
           backlogCount={backlogCount}
-          onOpenDreaming={() => openDreaming()}
+          dreamingCount={dreamingBadge ?? (openDreamingCount ? openDreamingCount + "+" : undefined)}
           onOpenBrief={canStart && props.submit && briefProject ? () => openBriefForProject() : undefined}
           observedAt={oldestObservedAt}
           readHealth={readHealth.health}
@@ -5113,7 +5143,7 @@ function FactoryWorkspace(props: {
                 ) : null}
               </div>
             </div>
-          ) : (
+          ) : homeView === "backlog" ? (
             <FactoryBacklogView
               scope={activeScope}
               selectedProjectKeys={activeSelectedKeys ?? undefined}
@@ -5195,7 +5225,10 @@ function FactoryWorkspace(props: {
                 props.openPolicyOverlay(key);
               }}
             />
-          )}
+          ) : null}
+          {visitedDreaming && api && <FactoryDreaming key={scopeIdentity} api={api} projects={props.projects}
+            active={homeView === "dreaming"} initialScope={initialDreamingScope} onCount={setDreamingBadge}
+            current={scopedProjects} focusCard={dreamingCard} backends={backendCatalogs.local} failures={projectReadErrors} />}
         </div>
 
         {/* Overlays */}
@@ -5229,11 +5262,6 @@ function FactoryWorkspace(props: {
             }}
             onClose={props.closeOverlay}
           />
-        ) : null}
-
-        {props.overlay === "dreaming" && api ? (
-          <FactoryDreaming api={api} projects={props.projects} current={scopedProjects}
-            focusCard={dreamingCard} backends={backendCatalogs.local} failures={projectReadErrors} onClose={props.closeOverlay} />
         ) : null}
 
         {props.overlay === "brief" && briefProject && api ? (

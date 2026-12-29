@@ -523,7 +523,8 @@ export function UsageSavingsView({ desktopApi, lens }: { desktopApi?: DesktopApi
   const [revision, refresh] = useState(0);
   const [data, setData] = useState<AutomationSavingsSummary>();
   const [error, setError] = useState(false);
-  const [dreaming, setDreaming] = useDreaming(desktopApi, revision);
+  const [linkError, setLinkError] = useState(false);
+  const [dreaming, setDreaming] = useDreaming(desktopApi?.openFactoryWindow ? undefined : desktopApi, revision);
   useEffect(() => {
     let current = true;
     setData(undefined);
@@ -544,6 +545,14 @@ export function UsageSavingsView({ desktopApi, lens }: { desktopApi?: DesktopApi
         options={savingsWindows.map((period) => ({ value: period, label: period + "d" }))} />
       <button type="button" className="usage-button" onClick={() => refresh(revision + 1)}>Refresh</button>
     </div>
+    {desktopApi?.openFactoryWindow && <div className="savings-line">
+      <span>Review recurring costs, failures and tracked repairs in Factory.</span>
+      <button type="button" className="usage-button" onClick={() => {
+        setLinkError(false);
+        void desktopApi.openFactoryWindow!("dreaming").catch(() => setLinkError(true));
+      }}>Open Dreaming in Factory</button>
+      {linkError && <span role="alert">Open Factory on the local machine and select Dreaming.</span>}
+    </div>}
     {data?.partial && <p className="usage-coverage" role="status">
       <strong>Showing the newest 20,000 entries.</strong><span>Earlier days in this period may be undercounted.</span>
     </p>}

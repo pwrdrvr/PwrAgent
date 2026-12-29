@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import {
-  DreamingReader, dreamingRows, groupSummary, readFactoryDreaming, recheckCard, worktreeBlock,
+  DreamingReader, dreamingRows, dreamingScope, dreamingCount, groupSummary, readFactoryDreaming, recheckCard, worktreeBlock,
   type DreamingApi, type RankedProposal,
 } from "../factory-dreaming";
 
@@ -18,6 +18,28 @@ const proposal: RankedProposal = {
   verification: [], status: "open", todoId: "1", failures: 1, retries: 2, lastAt: 1,
   source: "workflow", slug: "verify", runs: 4, micros: 0, tokens: 100,
 };
+
+it("never broadens a project selection to the profile", () => {
+  const choices = [project, { ...project, key: "remote", remoteOnly: true }, { ...project, key: "b" }];
+  fc.assert(fc.property(fc.shuffledSubarray(["a", "remote", "b", "missing"]), include => {
+    const selected = dreamingScope(choices, include.length ? { include, exclude: [] } : undefined);
+    expect(selected).toEqual(!include.length ? "" : include.length === 1 && ["a", "b"].includes(include[0]!) ? include[0] : undefined);
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 10) });
+  expect(dreamingScope(choices, { include: [], exclude: ["a", "remote", "b"] })).toBeUndefined();
+});
+
+it("counts an open finding only once across native cards and rankings, in linear work", () => {
+  for (const n of [64, 128, 256]) {
+    let reads = 0;
+    const cards = Array.from({ length: n }, (_, i) => ({
+      ...card, get id() { reads++; return String(i); }, key: "dream-build-" + String(i).padStart(64, "0"),
+    }));
+    const proposals = cards.map(row => ({ ...proposal, key: row.key, todoId: row.id }));
+    const count = dreamingCount([...cards, ...cards], [...proposals, ...proposals]);
+    expect(count).toBe(n);
+    expect(reads).toBeLessThanOrEqual(n * 8);
+  }
+});
 
 function fixture(extra: object): DreamingApi {
   return {

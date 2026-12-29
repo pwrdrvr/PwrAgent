@@ -113,3 +113,109 @@
 .factory-dream__feedback[role="alert"] {
   color: var(--danger-text);
 }
+
+.factory-dream--tab {
+  display: block;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  flex: 1;
+  container-type: inline-size;
+}
+
+.factory-dream--tab[hidden] {
+  display: none;
+}
+
+.factory-dream__content {
+  max-width: 1200px;
+  margin-inline: auto;
+  padding: 18px clamp(12px, 2.5cqi, 32px) 40px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+
+.factory-dream h2 {
+  color: var(--text-primary);
+  margin: 0 auto 0 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.factory-dream .factory-dream__scope,
+.factory-dream .factory-dream__schedule {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+
+.factory-dream__scope > .factory-dream__line {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.factory-dream__scope > p,
+.factory-dream__schedule > p,
+.factory-dream__schedule > details[open] {
+  width: 100%;
+}
+
+.factory-dream__schedule > .factory-dream__line {
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.factory-dream__schedule > .factory-dream__line:first-child {
+  margin-right: auto;
+}
+
+.factory-dream .factory-dream__row > button {
+  justify-self: start;
+}
+
+.factory-dream__feedback {
+  padding: 8px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+}
+
+.factory-dream__row:has(> button) {
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 16px;
+  align-items: center;
+}
+
+.factory-dream__row:has(> button) > :not(button, .factory-scrim) {
+  grid-column: 1;
+}
+
+.factory-dream__row:has(> button) > button {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+}
+
+.factory-dream .factory-scrim {
+  container-type: normal;
+}
+
+@container (max-width: 540px) {
+  .factory-dream .factory-dream__row:has(> button) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .factory-dream .factory-dream__row:has(> button) > button {
+    grid-column: 1;
+    grid-row: auto;
+  }
+}
+
+@container (max-width: 490px) {
+  .factory-viewbar > .factory-segmented button {
+    padding-inline: 6px;
+    font-size: 12px;
+  }
+}
