@@ -90,15 +90,20 @@ describe("native bridge catalog continuations", () => {
     const gates = [0, 1].map(() => new Promise<void>((resolve) => { releases.push(resolve); }));
     const initialDeadlines: number[] = [];
     const continuationDeadlines: number[] = [];
-    bridge.request.mockImplementation(async (operation: string, params?: { cursor?: string }, _signal?: AbortSignal, deadlineAt?: number) => {
+    const reads = new Map<number, string>();
+    bridge.request.mockImplementation(async (
+      operation: string, params?: { cursor?: string }, _signal?: AbortSignal, deadlineAt?: number, discoveryId?: string,
+    ) => {
       if (operation === "describe") return { tools: true };
       if (params?.cursor === undefined) {
         const index = initialDeadlines.length;
         initialDeadlines.push(deadlineAt!);
+        if (discoveryId) reads.set(deadlineAt!, discoveryId);
         await gates[index];
         return { tools: [], nextCursor: cursor };
       }
       expect(params.cursor).toBe(cursor);
+      expect(discoveryId).toBe(reads.get(deadlineAt!));
       continuationDeadlines.push(deadlineAt!);
       return tail;
     });
@@ -123,6 +128,7 @@ describe("native bridge catalog continuations", () => {
       ])).resolves.toEqual([tail, tail]);
       expect(initialDeadlines).toEqual([1_060_000, 1_065_000]);
       expect(continuationDeadlines).toEqual(initialDeadlines);
+      expect(new Set(reads.values()).size).toBe(2);
     } finally {
       for (const release of releases) release();
     }

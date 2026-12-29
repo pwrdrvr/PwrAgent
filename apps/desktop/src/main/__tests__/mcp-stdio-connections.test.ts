@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { connect, createServer, type Socket } from "node:net";
 import os from "node:os";
@@ -45,6 +46,8 @@ if (mode === "exit") {
   process.exit(3);
 }
 let calls = 0;
+let firstTail;
+let skillsPage = 0;
 let buffer = "";
 const send = (...messages) => process.stdout.write(messages.map((message) => JSON.stringify(message) + "\n").join(""));
 process.stdin.setEncoding("utf8");
@@ -81,6 +84,13 @@ function handle(message) {
         _meta: { "io.modelcontextprotocol/serverInfo": { name: "modern", version: "1" } },
       });
       case "skills/list":
+        if (mode === "modern-repeat") {
+          if (message.params.cursor === undefined) skillsPage = 0;
+          else if (message.params.cursor !== "page") return fail();
+          const name = ["one", "two", "three"][skillsPage++];
+          return result({ skills: [{ uri: "skill://guide/" + name + "/SKILL.md", frontmatter: { name } }],
+            ...(skillsPage < 3 ? { nextCursor: "page" } : {}) });
+        }
         if (mode === "modern-changing") {
           return message.params.cursor === ""
             ? result({ skills: [{ uri: "github://org/repo/skills/turn/SKILL.md", frontmatter: { name: "turn" } }] })
@@ -91,6 +101,32 @@ function handle(message) {
       case "resources/read": return result({ contents: [{ uri, text: "Play." }] });
       case "tools/list": {
         const inputSchema = { type: "object" };
+        if (mode.startsWith("modern-overlap")) {
+          if (message.params.cursor === undefined) return result({ tools: [], nextCursor: "same" });
+          if (message.params.cursor !== "same") return fail();
+          if (++calls > 2) return result({ tools: [] });
+          // The older read ends here. The newer read reuses "same" for
+          // one more page, so either reply order can expose a stale commit.
+          const tail = (type) => result({ tools: [{ name: "read", inputSchema, outputSchema: { type } }],
+            ...(type === "string" ? { nextCursor: "same" } : {}) });
+          if (!firstTail) {
+            firstTail = () => tail("integer");
+            return;
+          }
+          if (mode === "modern-overlap-old-first") firstTail();
+          tail("string");
+          if (mode === "modern-overlap-new-first") firstTail();
+          return;
+        }
+        if (mode === "modern-malformed") {
+          return result({ tools: [calls++ === 0
+            ? { name: "read", inputSchema, outputSchema: { type: "integer" } }
+            : { name: "malformed" }] });
+        }
+        if (mode === "modern-broken-ref") {
+          return result({ tools: [{ name: "write", inputSchema, outputSchema: { $ref: "#/$defs/missing" } },
+            { name: "read", inputSchema }] });
+        }
         if (mode === "modern-changing") {
           if (message.params.cursor === "") return result({ tools: [{ name: "last", inputSchema }], ttlMs: 60000 });
           return result({ tools: [{ name: "look_" + (++calls), inputSchema }], nextCursor: "", ttlMs: calls === 1 ? 0 : 60000 });
@@ -113,6 +149,8 @@ function handle(message) {
         return result({ tools });
       }
       case "tools/call": {
+        if (message.params.name === "read") return result({ structuredContent: message.params.arguments.value });
+        if (message.params.name === "write") return result({ structuredContent: { written: true } });
         if (message.params.name === "choice") return result({ structuredContent: message.params.arguments });
         if (message.params.name === "tuple") return result({ structuredContent: message.params.arguments.values });
         if (message.params.arguments?.broken) return result({ isError: true, structuredContent: { reason: "paused" },
@@ -366,6 +404,67 @@ afterEach(async () => {
 });
 
 describe.skipIf(process.platform === "win32")("local command MCP connections", () => {
+  it.each(["old-first", "new-first"])("keeps the newer list's validator with identical cursors and %s tail replies", async (order) => {
+    const fixture = makeFixture();
+    const { service } = createService(fixture);
+    const mode = "modern-overlap-" + order;
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: mode, secret: false }]), mcpEvents: true };
+    const { id } = await service.createConnection({ displayName: "Overlap", stdio });
+    const { rpc } = await bridgeFor(service, id, "overlap");
+    const list = (read: string, cursor?: string) => rpc.request("tools/list", { cursor }, undefined, undefined, read);
+    const first = randomUUID();
+    const second = randomUUID();
+    expect(await list(first)).toMatchObject({ nextCursor: "same" });
+    expect(await list(second)).toMatchObject({ nextCursor: "same" });
+    const older = list(first, "same");
+    // The fixture identifies the first tail by arrival, then holds its reply.
+    await waitFor(() => fs.readFileSync(path.join(fixture.pidDir, "wire"), "utf8").split("tools/list").length === 4, "first tail");
+    const newer = list(second, "same");
+    const [, current] = await Promise.all([older, newer]);
+    expect(current).toMatchObject({ nextCursor: "same" });
+    expect(await list(second, "same")).not.toHaveProperty("nextCursor");
+    const call = (value: unknown) => rpc.request("tools/call", { name: "read", arguments: { value } });
+    expect(await call("current")).toMatchObject({ structuredContent: { value: "current" } });
+    await expect(call(42)).rejects.toThrow(/output schema/i);
+  });
+
+  it("retains the previous validator after the SDK rejects a malformed refresh", async () => {
+    const fixture = makeFixture();
+    const { service } = createService(fixture);
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: "modern-malformed", secret: false }]), mcpEvents: true };
+    const { id } = await service.createConnection({ displayName: "Refresh", stdio });
+    const { rpc } = await bridgeFor(service, id, "refresh");
+    await rpc.request("tools/list");
+    await expect(rpc.request("tools/list")).rejects.toThrow();
+    await expect(rpc.request("tools/call", { name: "read", arguments: { value: "invalid" } })).rejects.toThrow(/output schema/i);
+  });
+
+  it("blocks a write with an unusable output schema before dispatch and keeps its siblings usable", async () => {
+    const fixture = makeFixture();
+    const { service } = createService(fixture);
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: "modern-broken-ref", secret: false }]), mcpEvents: true };
+    const { id } = await service.createConnection({ displayName: "Invalid reference", stdio });
+    const { rpc } = await bridgeFor(service, id, "broken-ref");
+    await rpc.request("tools/list");
+    await expect(rpc.request("tools/call", { name: "write" })).rejects.toThrow(/output schema/i);
+    expect(fs.readFileSync(path.join(fixture.pidDir, "wire"), "utf8")).not.toContain("tools/call");
+    expect(await rpc.request("tools/call", { name: "read", arguments: { value: 7 } })).toMatchObject({ structuredContent: { value: 7 } });
+  });
+
+  it("indexes and counts every skill when different pages reuse the same cursor", async () => {
+    const fixture = makeFixture();
+    const { service } = createService(fixture);
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: "modern-repeat", secret: false }]), mcpEvents: true };
+    const { id } = await service.createConnection({ displayName: "Guides", stdio });
+    const { rpc } = await bridgeFor(service, id, "skill-pages");
+    const described = await rpc.request("describe") as { instructions?: string };
+    const inventory = await service.listConnectionTools({ connectionId: id, refresh: true });
+    expect({ lines: described.instructions?.split("\n").slice(1), count: inventory.skillCount }).toEqual({
+      lines: ["one", "two", "three"].map((name) => `- ${name} (skill://guide/${name}/SKILL.md)`),
+      count: 3,
+    });
+  });
+
   it.each(["modern-outputs", "modern-no-events"])("keeps array tools and their siblings usable through the SDK in %s", async (mode) => {
     const fixture = makeFixture();
     const { service } = createService(fixture);

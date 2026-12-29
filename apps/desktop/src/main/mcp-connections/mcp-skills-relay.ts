@@ -80,7 +80,7 @@ function readSkill(entry: unknown): IndexedSkill | undefined {
   // e.g. github://owner/repo/skills/refunds/SKILL.md. Preserve the exact
   // resource identifier for resources/read; never resolve its authority.
   if (typeof uri !== "string" || uri.length > MAX_URI_CHARS || /[\s\p{Cc}]/u.test(uri)
-    || !uri.endsWith("/SKILL.md") || !URL.canParse(uri)) {
+    || !URL.parse(uri)?.pathname.endsWith("/SKILL.md")) {
     return undefined;
   }
   const { name, description } = frontmatter && typeof frontmatter === "object"

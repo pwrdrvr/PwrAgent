@@ -1611,7 +1611,6 @@ export class McpConnectionGatewayService {
       if (!offersMcpSkills(client.getServerCapabilities?.())) return undefined;
       const { ResultSchema } = await mcpTypes.load();
       let count = 0;
-      const seen = new Set<string>();
       let cursor: string | undefined;
       for (let page = 0; page < MCP_SKILLS_INDEX_MAX_PAGES; page += 1) {
         const result = await client.request(
@@ -1622,8 +1621,6 @@ export class McpConnectionGatewayService {
         if (Array.isArray(result.skills)) count += result.skills.length;
         cursor = typeof result.nextCursor === "string" ? result.nextCursor : undefined;
         if (cursor === undefined) break;
-        if (seen.has(cursor)) return undefined;
-        seen.add(cursor);
       }
       return count;
     } catch {
@@ -6703,7 +6700,6 @@ export class McpConnectionGatewayService {
   ): Promise<{ skills: unknown[]; nextCursor?: string } | undefined> {
     const skills: unknown[] = [];
     let nextCursor: string | undefined;
-    const seen = new Set<string>();
     try {
       const budget = Math.min(MCP_SKILLS_INDEX_TIMEOUT_MS, Math.floor(discovery.remaining() / 2));
       const deadline = AbortSignal.any([discovery.signal, AbortSignal.timeout(Math.max(1, budget))]);
@@ -6716,8 +6712,7 @@ export class McpConnectionGatewayService {
         ) as { skills?: unknown; nextCursor?: unknown };
         if (Array.isArray(result.skills)) skills.push(...result.skills);
         nextCursor = typeof result.nextCursor === "string" ? result.nextCursor : undefined;
-        if (nextCursor === undefined || seen.has(nextCursor)) break;
-        seen.add(nextCursor);
+        if (nextCursor === undefined) break;
       }
     } catch (error) {
       if (signal?.aborted) throw error;
@@ -7143,6 +7138,7 @@ export class McpConnectionGatewayService {
     return {
       listToolNames: async () => {
         const names: string[] = [];
+        const discoveryId = randomUUID();
         let cursor: string | undefined;
         for (let page = 0; page < 5; page += 1) {
           const result = await rpc.request(
@@ -7150,6 +7146,7 @@ export class McpConnectionGatewayService {
             cursor !== undefined ? { cursor } : {},
             params.signal,
             Date.now() + MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS,
+            discoveryId,
           ) as { tools?: Array<{ name?: unknown }>; nextCursor?: unknown };
           for (const tool of result.tools ?? []) {
             if (typeof tool.name === "string") names.push(tool.name);

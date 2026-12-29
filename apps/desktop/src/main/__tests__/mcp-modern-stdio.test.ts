@@ -1,4 +1,5 @@
 import { setImmediate } from "node:timers/promises";
+import Ajv2020 from "ajv/dist/2020.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage, JSONRPCRequest, ServerCapabilities } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it, vi } from "vitest";
@@ -130,6 +131,53 @@ describe("opt-in MCP discovery", () => {
     // The first call remains valid. The current schema requires a string.
     expect(received).toContainEqual(expect.objectContaining({ id: 2, result: { structuredContent: { value: 7 } } }));
     expect(received).toContainEqual(expect.objectContaining({ id: 5, error: expect.objectContaining({ code: -32602 }) }));
+  });
+
+  it("compiles a large output schema once for concurrent and repeated calls, then replaces it on refresh", async () => {
+    const { host, received, discover, reply } = await probe();
+    discover({ tools: {} });
+    const compile = vi.spyOn(Ajv2020.prototype, "compile");
+    const description = "x".repeat(68_000);
+    const compilations = () => compile.mock.calls.filter(([schema]) => typeof schema === "object" && schema.description === description);
+    const list = async (id: number, type: string) => {
+      await host.send({ jsonrpc: "2.0", id, method: "tools/list" });
+      reply({ jsonrpc: "2.0", id, result: { tools: [
+        { name: "read", inputSchema: { type: "object" }, outputSchema: { type, description } },
+      ] } });
+    };
+    const call = async (id: number) => {
+      await host.send({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "read" } });
+      reply({ jsonrpc: "2.0", id, result: { structuredContent: 7 } });
+    };
+    try {
+      await list(1, "integer");
+      await Promise.all([call(2), call(3)]);
+      await call(4);
+      await vi.waitFor(() => expect(received).toHaveLength(5));
+      expect(compilations()).toHaveLength(1);
+      expect(received.slice(2).every((message) => "result" in message)).toBe(true);
+      await list(5, "string");
+      await call(6);
+      await vi.waitFor(() => expect(received.at(-1)).toMatchObject({ id: 6, error: { code: -32602 } }));
+      expect(compilations()).toHaveLength(2);
+    } finally {
+      compile.mockRestore();
+    }
+  });
+
+  it.each(["cancel", "close"])("prevents dispatch on %s while preparing a validator", async (action) => {
+    const { host, sent, received, discover, reply } = await probe();
+    discover({ tools: {} });
+    await host.send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    reply({ jsonrpc: "2.0", id: 1, result: { tools: [
+      { name: "write", inputSchema: { type: "object" }, outputSchema: { type: "object" } },
+    ] } });
+    const writing = host.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "write" } });
+    if (action === "close") await host.close();
+    else await host.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2 } });
+    await writing;
+    expect(sent).toMatchObject([{ method: "server/discover" }, { method: "tools/list" }]);
+    expect(received).toHaveLength(2);
   });
 
   it.each(["cancel", "close"])("retires validation in flight on %s", async (action) => {

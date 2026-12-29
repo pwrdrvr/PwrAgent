@@ -149,6 +149,16 @@ describe("structured skills for gateway search", () => {
 });
 
 describe("skills extension detection", () => {
+  it("matches SKILL.md in the resource path and preserves query and fragment identities", () => {
+    const uri = "skill://example/read/SKILL.md?rev=3#section";
+    const listed = {
+      skills: [uri, "github://org/repo/read/other.md#also=/SKILL.md", "skill://example/read/other.md?path=/SKILL.md"]
+        .map((uri) => ({ uri, frontmatter: { name: "read" } })),
+    };
+    expect(listedMcpSkills(listed)).toEqual({ skills: [{ name: "read", uri }], complete: true });
+    expect(skillsAwareInstructions({ listed })?.split("\n").slice(1)).toEqual([`- read (${uri})`]);
+  });
+
   it("preserves listed resource identities across schemes and keeps empty continuations", () => {
     const uri = "github://Org/repo/skills/refunds/SKILL.md";
     const listed = {
