@@ -13,6 +13,7 @@ import { selectedCodexSpeed } from "@pwragent/shared/codex-speed";
 import { THREAD_ENVIRONMENT_NONE } from "@pwragent/shared/contracts/agent";
 import {
   THREAD_TODO_PLACEMENT_LOCK_MESSAGES,
+  isThreadTodoScratch,
   resolveThreadTodoModelSettings,
   threadTodoActionProject,
 } from "@pwragent/shared/contracts/thread-todos";
@@ -68,6 +69,10 @@ type EnvironmentState =
   | { status: "loading" }
   | { status: "ready"; response: ListThreadTodoDispatchEnvironmentsResponse }
   | { status: "error"; message: string };
+
+function missingProjectMessage(machine: string, project?: string): string {
+  return `${machine} has no available checkout for ${project ?? "this project"}. Check the folder or choose another project.`;
+}
 
 /** What a start-thread card will start with, and the setters its chips call. */
 export type TodoDispatchTarget = {
@@ -218,7 +223,8 @@ export function useTodoDispatchTarget(params: {
   const speed = speedChoice ? { ...speedChoice, changed: speedChoice.speed !== speedDefault?.speed } : undefined;
 
   const defaultWorkMode: ThreadTodoWorkMode = action?.workMode ?? "local";
-  const workMode = choices.workMode ?? defaultWorkMode;
+  const scratch = isThreadTodoScratch(onOwner ? todo.targetProject : project);
+  const workMode = scratch ? "local" : choices.workMode ?? defaultWorkMode;
 
   const placement = todoDispatchPlacement({
     todo, ...(choices.placement ? { picked: choices.placement } : {}), onOwner,
@@ -231,7 +237,8 @@ export function useTodoDispatchTarget(params: {
     ? environmentState.response.defaultEnvironmentId ?? THREAD_ENVIRONMENT_NONE
     : undefined;
   const environmentChoice = choices.environments?.[machine.key];
-  const environmentSelected = environmentState.status === "ready" && environmentState.response.projectFound
+  const environmentSelected = scratch ? THREAD_ENVIRONMENT_NONE
+    : environmentState.status === "ready" && environmentState.response.projectFound
     ? environmentChoice !== undefined
       && (environmentChoice === THREAD_ENVIRONMENT_NONE
         || environmentState.response.environments.some((entry) => entry.id === environmentChoice))
@@ -243,7 +250,7 @@ export function useTodoDispatchTarget(params: {
   const canLoadBackends = context.api?.listBackends !== undefined;
   const startBlockedReason = programNotice ?? (fixedPeer && !chosen ? `${fixedPeer.instanceLabel} is unavailable.`
     : missingProject
-      ? `${machine.label} has no project named ${project?.label ?? "like this one"}.`
+      ? missingProjectMessage(machine.label, project?.label)
     : legacy || onOwner ? undefined
     : !model && machineBackendsError
       ? `Providers on ${machine.label} could not be loaded: ${machineBackendsError}`
@@ -563,7 +570,8 @@ export function TodoDispatchFacts(props: {
     };
   });
 
-  const localLabel = target.onOwner
+  const scratch = isThreadTodoScratch(target.onOwner ? todo.targetProject : project);
+  const localLabel = scratch ? "New Scratch folder" : target.onOwner
     ? todo.targetProject ? `${todo.targetProject.label}'s directory` : "This thread's directory"
     : `${projectLabel} checkout`;
   const whereEntries: TodoFactMenuEntry[] = [
@@ -612,7 +620,7 @@ export function TodoDispatchFacts(props: {
   const environmentTooltip = environment.status === "error"
     ? `Environments could not be read on ${machineName}: ${environment.message} The start uses that machine's default.`
     : environment.status === "ready" && !environment.response.projectFound
-      ? `${machineName} has no project named ${project?.label ?? "like this one"}.`
+      ? missingProjectMessage(machineName, project?.label)
       : undefined;
 
   const speed = target.speed;
@@ -725,7 +733,7 @@ export function TodoDispatchFacts(props: {
       value={whereValue}
       entries={whereEntries}
       changed={target.workModeChanged}
-      disabled={props.disabled}
+      disabled={props.disabled || scratch}
       testId="todo-dispatch-where"
       {...(compact
         ? { icon: target.workMode === "worktree" ? WorktreeIcon : FolderIcon, tooltip: `Where: ${whereValue}` }
@@ -772,7 +780,7 @@ export function TodoDispatchFacts(props: {
         : placementTooltip ? { tooltip: placementTooltip } : {})}
     />
   );
-  const env = target.legacy ? null : (
+  const env = target.legacy || scratch ? null : (
     <TodoFactMenu
       label="Environment for the new thread"
       value={environmentValue}
@@ -872,7 +880,7 @@ export function TodoDispatchFacts(props: {
   const blockedNote = !target.onOwner && environment.status === "ready" && !environment.response.projectFound
     ? (
         <p className="todo-model-picker__provenance" role="status" data-testid="todo-dispatch-blocked-note">
-          {`${machineName} has no project named ${project?.label ?? "like this one"}.`}
+          {missingProjectMessage(machineName, project?.label)}
         </p>
       )
     : !target.onOwner && !target.model && target.backendsError

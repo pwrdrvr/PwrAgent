@@ -437,10 +437,46 @@ the instance cannot list its backends, the projects still return and
 
 Use `create_instance_thread` from the requesting thread with the exact instance
 and project keys. A project default above the calling thread's access ceiling
-requires an operator launch, even when the agent omits `executionMode`. If
-placement is refused, report the requested destination and settings in the
-requesting conversation. Only Director can raise a machine-pinned approval
-card. Director cards recheck the chosen instance and project at dispatch.
+requires an operator launch, even when the agent omits `executionMode`.
+
+### Operator-reviewed starts across machines
+
+A thread can propose a start with `add_todo`, `action.type=start_thread`
+and the requested `action.executionMode`. For a specific destination, pass
+`instanceId` and the exact key from that instance’s `list_instance_projects`
+as `project`. The card stays in the requesting thread. The owner resolves
+the pair when recording the proposal and again at Start. A different project
+with the same name cannot replace it. To change a fixed destination, use
+a new card key. Director’s private worker still uses its own project-owned
+approval flow.
+
+Omit `instanceId` for a card whose operator chooses the machine. The
+destination matches the selected project by repository identity, with a
+path or name fallback when identity is missing. To run a helper without a
+repository, choose **Scratch** from the project menu below the card title.
+The card shows **New Scratch folder** and keeps the selected machine.
+Scratch maps only to that machine’s workspace. A
+missing repository never causes an automatic switch to Scratch.
+
+The operator reviews access on the card. The desktop confirms Full Access
+and checks that the reviewed mode still matches the stored action. Under
+[THREADS_CORE v6](rfc/pwragent-federation-protocol-v3.md), every hop must
+support Full Access. The launchpad carries `auto` plus `fullAccess: true`.
+The operator-started card travels in `messageOrigin.threadTodo`, even when
+the viewer cannot supply a local source thread. The destination restores
+operator approval for the launch. An autonomous agent still has its own
+access ceiling. Delegated callers and destinations whose policy excludes
+Full Access cannot use this route to raise access.
+
+A saved project row can outlive its folder. The destination checks its
+filesystem when offering the card’s environments and again before admitting
+a PWFv3 launch with a checkout path. A missing checkout returns
+`ERR_RESOURCE_NOT_FOUND` before creation. A prior request still resolves
+against its original receipt if the folder moves later. After a lost reply
+or uncertain effect, check the destination before starting again. The
+viewer never resubmits the command automatically.
+
+### Messaging and environment selection
 
 Messaging placement requires `federation.remote_control` with the applicable
 inspection or thread creation grant. Full Access creation also checks the

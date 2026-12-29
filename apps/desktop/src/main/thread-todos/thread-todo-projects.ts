@@ -1,7 +1,7 @@
 import type { DirectorySummaryKind } from "@pwragent/shared/contracts/navigation";
 import type { LinkedDirectorySummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ProjectRepositoryIdentity } from "@pwragent/shared/federation-project-match";
-import type { ThreadTodo, ThreadTodoProject } from "@pwragent/shared/contracts/thread-todos";
+import { isThreadTodoScratch, type ThreadTodo, type ThreadTodoProject } from "@pwragent/shared/contracts/thread-todos";
 import { canonicalizeNavigationPath, classifyDirectory, navigationPathIdentity } from "@pwragent/shared/directory-navigation";
 import { findPeerCounterpartDirectory } from "@pwragent/shared/federation-project-match";
 import { normalizeCanonicalRepositoryKey } from "@pwragent/shared/factory-federation";
@@ -16,12 +16,12 @@ export type ThreadTodoProjectCandidate = ProjectRepositoryIdentity & {
   localAvailability?: "unconfigured";
 };
 
-export function findExactThreadTodoDirectory<T extends ThreadTodoProjectCandidate>(
+export function findExactThreadTodoProject<T extends ThreadTodoProjectCandidate>(
   candidates: readonly T[],
   key: string,
 ): (T & { path: string }) | undefined {
   return candidates.find((candidate): candidate is T & { path: string } =>
-    candidate.key === key && candidate.kind === "directory"
+    candidate.key === key && (candidate.kind === "directory" || candidate.kind === "workspace")
     && candidate.localAvailability !== "unconfigured" && Boolean(candidate.path));
 }
 
@@ -45,17 +45,15 @@ function projectRepositoryFields(source: ProjectRepositoryIdentity | undefined):
   };
 }
 
-/**
- * The projects a card can name: the Directories lens rows that are real
- * directories. Workspaces and unlinked rows are not somewhere work can be
- * sent.
- */
+/** The operator can also request Scratch. A free-text name only matches a directory. */
 export function threadTodoProjectChoices(
   candidates: readonly ThreadTodoProjectCandidate[],
+  includeScratch = false,
 ): ThreadTodoProject[] {
   const projects = new Map<string, ThreadTodoProject>();
   for (const candidate of candidates) {
-    if (candidate.kind !== "directory" || typeof candidate.path !== "string") continue;
+    if (typeof candidate.path !== "string" || candidate.localAvailability === "unconfigured") continue;
+    if (candidate.kind !== "directory" && !(includeScratch && candidate.kind === "workspace")) continue;
     if (projects.has(candidate.key)) continue;
     projects.set(candidate.key, {
       key: candidate.key,
@@ -275,6 +273,9 @@ export function findPeerThreadTodoProject(
   project: ThreadTodoProject & ProjectRepositoryIdentity,
   candidates: readonly ThreadTodoProjectCandidate[],
 ): ThreadTodoProjectCandidate | undefined {
+  if (isThreadTodoScratch(project)) {
+    return candidates.find(candidate => candidate.kind === "workspace" && candidate.localAvailability !== "unconfigured");
+  }
   // A peer's request names the project, so keep only well-formed keys.
   const repositoryKey = typeof project.repositoryKey === "string" && project.repositoryKey
     ? project.repositoryKey
@@ -282,6 +283,13 @@ export function findPeerThreadTodoProject(
   const repositoryKeys = Array.isArray(project.repositoryKeys)
     ? project.repositoryKeys.filter((key): key is string => typeof key === "string" && key.length > 0)
     : [];
+  // Use the same choice for preview and dispatch. A path alone never
+  // takes precedence over a known repository identity.
+  if (!repositoryKey && !repositoryKeys.length) {
+    const exact = candidates.find(candidate => candidate.key === project.key
+      && candidate.kind === "directory" && candidate.localAvailability !== "unconfigured");
+    if (exact) return exact;
+  }
   return findPeerCounterpartDirectory({
     kind: "directory",
     label: project.label,

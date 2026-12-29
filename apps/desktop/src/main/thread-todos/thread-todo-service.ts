@@ -199,7 +199,7 @@ export type AddThreadTodoInput = {
   action?: AddThreadTodoAction;
   /** The project name or path the thread named, resolved by the runtime. */
   project?: string;
-  /** The exact instance for a Director proposal. */
+  /** The exact instance for a machine-specific start proposal. */
   instanceId?: string;
 };
 
@@ -590,6 +590,12 @@ export class ThreadTodoService {
         ? this.store.findOpenByKey({ backend, threadId, key: input.key })
         : undefined;
       if (existing) {
+        const prior = existing.action?.type === "start_thread" ? existing.action.directorDestination : undefined;
+        const next = action?.type === "start_thread" ? action.directorDestination : undefined;
+        if ((prior || next) && (prior?.instanceId !== next?.instanceId || prior?.isLocal !== next?.isLocal
+          || existing.targetProject?.key !== targetProject?.key)) {
+          throw new ThreadTodoError("conflict", "Use a new card key for a different machine or project.");
+        }
         if (params.draftsOnly && !isThreadTodoDraft(existing)) {
           throw new ThreadTodoError("conflict", "Choose a different card key.");
         }
@@ -1543,6 +1549,9 @@ export class ThreadTodoService {
       ? current.items ?? []
       : mergeThreadTodoItems(current.items, params.items, this.newId, params.prerequisites);
     const items = applyItemChecks(merged, params.check ?? [], params.uncheck ?? []);
+    if (params.targetProject !== undefined && current.action?.type === "start_thread" && current.action.directorDestination) {
+      throw new ThreadTodoError("conflict", "This card is for its named project and machine. Propose a new card to change either.");
+    }
     const action = patchAction(current.action, params.action, current);
     const targetProject = params.targetProject === undefined
       ? current.targetProject
@@ -1744,7 +1753,7 @@ export class ThreadTodoService {
       ? directorDestination.isLocal ? undefined : directorDestination.instanceId
       : options.startOnInstanceId;
     if (directorDestination && (options.messageTarget || (options.startOnInstanceId && options.startOnInstanceId !== dispatchInstanceId))) {
-      throw new ThreadTodoError("invalid_arguments", "Start this Director proposal on its named project and machine.");
+      throw new ThreadTodoError("invalid_arguments", "Start this card on its named project and machine.");
     }
     const startOnInstance = action.type === "start_thread" && dispatchInstanceId
       ? runners.startThreadOnInstance

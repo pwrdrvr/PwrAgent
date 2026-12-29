@@ -847,6 +847,20 @@ describe("to-do card access", () => {
   });
 });
 
+it("keeps the chosen machine and shows a fresh Scratch folder when the operator changes projects", async () => {
+  const { tree, rerender, onRun } = setup();
+  await settle();
+  await choose("Machine for the new thread", "win-lab / dev");
+  await settle();
+  await choose("Where the new thread works", "New worktree");
+  const scratch = { ...card, targetProject: { key: "workspace:/here", label: "Scratch", path: "/here" } };
+  rerender(tree(scratch));
+  await settle();
+  expect(chip("Where the new thread works").textContent).toBe("New Scratch folder");
+  fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
+  expect(onRun.mock.calls.at(-1)?.[1]).toMatchObject({ startOnInstanceId: "win", workMode: "local", environment: "none" });
+});
+
 it("shows the saved Director destination and starts on that machine without a picker change", async () => {
   const todo: ThreadTodo = {
     ...card, backend: "codex", ownerKind: "project", threadId: "director-todo:fixture",
