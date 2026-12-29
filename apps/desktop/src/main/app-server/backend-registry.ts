@@ -1,4 +1,4 @@
-import { prepareSteerFallback, prepareThreadFiles, stageThreadFiles, sweepThreadInbox, turnControlInputIdentity, verifiedThreadFilePrompt, type StagedThreadFiles } from "./thread-file-delivery";
+import { prepareSteerFallback, prepareThreadFiles, stageThreadFiles, sweepThreadInbox, turnControlInputIdentity, verifiedThreadAttachments, verifiedThreadFilePrompt, type StagedThreadFiles } from "./thread-file-delivery";
 import type { ThreadFileSource } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import { checkTailBounds, replayTail, type TailRequest, type TailResult } from "@pwragent/owner-core/history-tail";
 import {
@@ -1672,7 +1672,6 @@ export class DesktopBackendRegistry {
   // A persistent turn can compact repeatedly. Keep release evidence for RPCs
   // still in flight and ignore replayed starts for completed items.
   private readonly codexCompactions = new Map<string, {
-    turnId: string;
     blocking: boolean;
     itemId?: string;
     completed: Set<string>;
@@ -2399,13 +2398,20 @@ export class DesktopBackendRegistry {
         return { ok: false, error: { code: "forbidden", message: "An active receiving turn without a lock, review or pending approval is required." } };
       }
       try {
-        return await pendingThreadMessages(this.threadTurnQueue, request, this.isActiveTurnCompacting(target), ids => {
+        const result = await pendingThreadMessages(this.threadTurnQueue, request, this.isActiveTurnCompacting(target), ids => {
           const saved = ids.filter(id => this.durableRestartContinuations.has(id));
           if (!saved.length) return;
           if (!this.restartContinuationStore) throw new Error("Missing queue checkpoint store");
           this.restartContinuationStore.removeQueued(this.runtimeInstanceId, saved);
           for (const id of saved) this.durableRestartContinuations.delete(id);
         });
+        if (target.backend === "codex" && result.ok && "accepted" in result.data && result.data.accepted?.length) {
+          // Receipt is committed. A goal publication failure must not invite a retry.
+          await this.threadGoals.messageAccepted(target.threadId).catch(error => {
+            backendRegistryLog.warn("Goal update after recipient acceptance failed", { error: String(error) });
+          });
+        }
+        return result;
       } catch (error) {
         backendRegistryLog.error("Recipient queue update failed", { error: String(error) });
         return { ok: false, error: { code: "internal_error", message: "Queue update failed. Re-list pending messages before retrying." } };
@@ -13909,7 +13915,10 @@ export class DesktopBackendRegistry {
     ].some((value) => value !== undefined);
     return await this.admitThreadAttachments(entry, async (input, onAdmission) => {
       if (entry.backend === "codex") this.threadGoals.assertActivationPending(entry.threadId, queueEntryId);
-      const prepared = { ...entry, input, ...(queueEntryId ? { id: queueEntryId } : {}), origin, turnInputSource };
+      const prepared = {
+        ...entry, input, verifiedAttachments: verifiedThreadAttachments(entry.input),
+        ...(queueEntryId ? { id: queueEntryId } : {}), origin, turnInputSource,
+      };
       if (beforeFactoryLaunch) {
         await beforeFactoryLaunch();
         const started = await this.threadTurnQueue.submitIfIdle(prepared, { onAdmission });
@@ -15383,6 +15392,7 @@ export class DesktopBackendRegistry {
         this.durableRestartContinuations.delete(entry.id);
         this.durableRestartContinuations.set(next.id, next);
       },
+      verifiedThreadAttachments(request.input),
     );
     if (!updated) throw new Error("The sender's queued message is no longer waiting.");
     return {
@@ -15620,24 +15630,26 @@ export class DesktopBackendRegistry {
     if (notification.method !== "thread/compacted"
       && readOptionalString(item, ["type"])?.replace(/[-_\s]/gu, "").toLowerCase() !== "contextcompaction") return;
     const target = { backend: "codex" as const, threadId };
-    const turnId = this.getActiveTurnForThread(target)?.turnId;
-    if (!turnId || ("turnId" in notification.params && notification.params.turnId
-      && notification.params.turnId !== turnId)) return;
-    const previous = this.codexCompactions.get(threadId);
-    const current = previous?.turnId === turnId ? previous : undefined;
+    // Item ingress can overtake the async turn/started observer. Keep evidence
+    // for each matching start without overwriting a still-active predecessor.
+    const active = this.getActiveTurnForThread(target)?.turnId;
+    const turnId = ("turnId" in notification.params && notification.params.turnId) || active;
+    if (!turnId || (turnId !== active && !this.context.turnState.hasPendingStartDelivery(threadId, turnId))) return;
+    const key = buildActiveTurnKey("codex", threadId, turnId);
+    const current = this.codexCompactions.get(key);
     const id = notification.method === "thread/compacted"
       ? readOptionalString(readRecord(notification.params), ["itemId"]) : readOptionalString(item, ["id"]);
     if (id && current?.completed.has(id)) return;
     const completed = current?.completed ?? new Set<string>();
     if (notification.method === "item/started") {
-      this.codexCompactions.set(threadId, { turnId, blocking: true, itemId: id, completed });
+      this.codexCompactions.set(key, { blocking: true, itemId: id, completed });
       return;
     }
     // An unscoped legacy completion cannot release a different known item.
     if (current?.itemId && id !== current.itemId) return;
     if (id) completed.add(id);
-    this.codexCompactions.set(threadId, { turnId, blocking: false, completed });
-    this.threadTurnQueue.scheduleThreadDrain(target);
+    this.codexCompactions.set(key, { blocking: false, completed });
+    if (turnId === active) this.threadTurnQueue.scheduleThreadDrain(target);
   }
 
   isActiveTurnCompacting(params: {
@@ -15665,8 +15677,7 @@ export class DesktopBackendRegistry {
       params.backend === "codex"
       && (
         this.context.turnState.retryOperation(params.threadId)?.kind === "compact"
-        || (this.codexCompactions.get(params.threadId)?.turnId === active.turnId
-          && this.codexCompactions.get(params.threadId)?.blocking)
+        || this.codexCompactions.get(buildActiveTurnKey("codex", params.threadId, active.turnId))?.blocking
         || active.turnId.startsWith("compact:")
         || active.turnId.startsWith("pending:compact:")
       )
@@ -18102,6 +18113,7 @@ export class DesktopBackendRegistry {
             backend: request.backend,
             threadId: request.threadId,
             input,
+            verifiedAttachments: verifiedThreadAttachments(request.input ?? []),
             messageOrigin: request.messageOrigin,
             origin: "manual",
           }, { deferStart: true, onAdmission }));
@@ -19512,16 +19524,14 @@ export class DesktopBackendRegistry {
       origin: messageOrigin,
       text: extractFirstMeaningfulTextInput(params.input),
     });
-    const before = this.codexCompactions.get(params.threadId);
+    const key = buildActiveTurnKey("codex", params.threadId, params.expectedTurnId);
+    const before = this.codexCompactions.get(key);
     return {
       recordCompactTurn: () => {
         this.assertExpectedSteerTurn(params);
         // A completion can overtake the rejection. Never re-close a released gate.
-        if (this.codexCompactions.get(params.threadId) !== before) return;
-        this.codexCompactions.set(params.threadId, {
-          turnId: params.expectedTurnId, blocking: true,
-          completed: before?.turnId === params.expectedTurnId ? before.completed : new Set(),
-        });
+        if (this.codexCompactions.get(key) !== before) return;
+        this.codexCompactions.set(key, { blocking: true, completed: before?.completed ?? new Set() });
       },
       submit: () => this.withActiveCodexThreadClient(params.threadId, async (client) => {
         const recovery = this.compactionRecoveryAdmissions.get(params.requestId);
@@ -28299,9 +28309,7 @@ export class DesktopBackendRegistry {
     threadId: string,
     turnId: string,
   ): void {
-    if (backend === "codex" && this.codexCompactions.get(threadId)?.turnId === turnId) {
-      this.codexCompactions.delete(threadId);
-    }
+    if (backend === "codex") this.codexCompactions.delete(buildActiveTurnKey(backend, threadId, turnId));
     // Removing replay results while the turn is live would admit the same
     // call again. Both turn-ending paths remove that marker before eviction.
     if (this.isLiveDynamicToolCall(backend, { threadId, turnId })) return;
@@ -29152,7 +29160,7 @@ export class DesktopBackendRegistry {
       if (localThread && request.args.attachments) {
         const batch = options?.steerFiles?.localBatch
           ?? await this.stageAgentFiles(request.context, request.args.attachments);
-        message.text += batch.manifest;
+        input[0] = verifiedThreadFilePrompt(message, batch.files);
       }
       if (options?.beforeDelivery && localThread) {
         await options.beforeDelivery();

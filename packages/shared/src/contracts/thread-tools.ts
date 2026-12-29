@@ -138,7 +138,7 @@ export type PendingThreadMessage = import("./agent").QueueReceipt & {
   text: string;
   textOffset: number;
   nextTextOffset?: number;
-  attachments: Array<{ type: string; name?: string; sizeBytes?: number }>;
+  attachments: Array<{ type: string; name?: string; sizeBytes?: number; sha256?: string }>;
   attachmentCount: number;
   blockedBy?: string;
 };

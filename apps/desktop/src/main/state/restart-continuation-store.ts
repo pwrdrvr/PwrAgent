@@ -22,7 +22,7 @@ export { RESTART_CONTINUATION_SCHEMA } from "@pwragent/sqlite-storage/state-sche
 
 /** Queue settings a saved queued message keeps across the restart. */
 export type StoredRestartQueuedFields = Partial<Pick<ThreadTurnQueueEntry,
-  | "origin" | "turnInputSource" | "delivery" | "operatorEdited" | "agentMessages" | "agentMessageOrigins" | "executionMode"
+  | "origin" | "turnInputSource" | "delivery" | "operatorEdited" | "verifiedAttachments" | "agentMessages" | "agentMessageOrigins" | "executionMode"
   | "approvalPolicy" | "sandbox" | "model" | "collaborationMode" | "serviceTier"
   | "reasoningEffort" | "fastMode" | "reviewFix" | "automationRunId" | "automationName" | "title"
 >> & {

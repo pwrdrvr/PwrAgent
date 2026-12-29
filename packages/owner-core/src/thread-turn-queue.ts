@@ -42,6 +42,8 @@ export type ThreadTurnQueueEntry = {
   interruptTurnId?: string;
   /** An operator edit leaves attribution intact but retires the sender's edit rights. */
   operatorEdited?: true;
+  /** Owner-verified files represented by a text manifest in this exact input. */
+  verifiedAttachments?: { name: string; sizeBytes: number; sha256: string }[];
   agentMessages?: QueuedAgentMessage[];
   agentMessageOrigins?: AppServerThreadMessageOrigin[];
   input: AppServerTurnInputItem[];
@@ -707,6 +709,7 @@ export class ThreadTurnQueue {
   private holdRevision = 0;
   private readonly dispatchSuspensions = new Map<string, number>();
   private readonly mutationTails = new Map<string, Promise<void>>();
+  private readonly pendingSteerDrains = new Set<symbol>();
   private readonly drainTimers = new Map<string, ReturnType<typeof setImmediate>>();
   private closed = false;
 
@@ -850,6 +853,7 @@ export class ThreadTurnQueue {
     this.dispatchGuards.clear();
     for (const timer of this.drainTimers.values()) clearImmediate(timer);
     this.drainTimers.clear();
+    this.pendingSteerDrains.clear();
     for (const [key, info] of this.preAdmittedSlots) {
       this.releasePreAdmittedSlot(key, info);
     }
@@ -1647,7 +1651,7 @@ export class ThreadTurnQueue {
       const current = queue[index];
       if (!current) return undefined;
       // The title named the input being replaced.
-      const { title: _staleTitle, ...rest } = current;
+      const { title: _staleTitle, verifiedAttachments: _staleFiles, ...rest } = current;
       const updated = {
         ...rest,
         input,
@@ -1678,6 +1682,7 @@ export class ThreadTurnQueue {
     sender: NonNullable<AppServerThreadMessageOrigin["sourceThread"]>,
     origin?: AppServerThreadMessageOrigin,
     beforeRetire?: (replacement: ThreadTurnQueueEntry) => void,
+    verifiedAttachments?: ThreadTurnQueueEntry["verifiedAttachments"],
   ): Promise<ThreadTurnQueueEntry | undefined> {
     const found = this.findQueuedEntry(entryId);
     if (!found) return undefined;
@@ -1701,6 +1706,7 @@ export class ThreadTurnQueue {
         id: `thread-turn:${randomUUID()}`,
         createdAt: this.now(),
         input: structuredClone(input),
+        verifiedAttachments,
         messageOrigin: structuredClone(origin ?? entry.messageOrigin),
       };
       // Transfer an existing checkpoint before retiring its identity. A
@@ -1996,6 +2002,13 @@ export class ThreadTurnQueue {
     threadId: ThreadIdentifier;
   }): void {
     const key = this.keyFor(params);
+    const admission = this.admissions.get(key);
+    // The entire FIFO may be claimed. Coalesce external wakes on this attempt
+    // until we know whether its members need restoring.
+    if (admission?.phase === "starting" && admission.kind === "steer") {
+      this.pendingSteerDrains.add(admission.attempt);
+      return;
+    }
     if (this.queuedEntries.get(key)?.entries.length) this.scheduleDrain(key);
   }
 
@@ -2317,8 +2330,9 @@ export class ThreadTurnQueue {
           await this.emitForMembers(deliveryMembers, (member) => ({ type: "started", entry: member, turnId: result.turnId }));
           return "started";
         } finally {
+          const requested = this.pendingSteerDrains.delete(attempt);
           this.applyAdmission(key, { type: "settle", attempt });
-          if (delivered || !(this.options.isThreadActive?.(next) ?? false)) this.scheduleDrain(key);
+          if (delivered || requested || !(this.options.isThreadActive?.(next) ?? false)) this.scheduleDrain(key);
         }
       }
       await this.startEntry(next, { deferFailureEvent: true, members });

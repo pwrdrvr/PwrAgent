@@ -15,8 +15,9 @@ function invalid(message: string): PwrAgentThreadInspectionResponse {
 function project({ entry, sender, ...receipt }: Report, offset: number, maxChars: number): PendingThreadMessage | undefined {
   const text = entry.input.flatMap(item => item.type === "text" ? [item.text] : []).join("\n");
   if (offset > text.length) return undefined;
-  const attachments: PendingThreadMessage["attachments"] = [];
-  let attachmentCount = 0;
+  const attachments: PendingThreadMessage["attachments"] = (entry.verifiedAttachments ?? []).slice(0, 8)
+    .map(({ name, sizeBytes, sha256 }) => ({ type: "file", name: name.slice(0, 256), sizeBytes, sha256 }));
+  let attachmentCount = entry.verifiedAttachments?.length ?? 0;
   for (const item of entry.input) {
     if (item.type === "text") continue;
     attachmentCount++;

@@ -1,6 +1,9 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { AppServerPendingRequestNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import type { BackendClient } from "../app-server/backend-registry-types";
+import type { ThreadGoalControl } from "../app-server/thread-goal-control";
+import { threadFileManifest } from "../app-server/thread-file-delivery";
 import { StateDb } from "../state/state-db";
 import { readReviewAutoFixStatus, resetReviewAutoFixArmingForTests } from "../thread-reviews/review-auto-fix";
 import { installThreadTodoRuntime, resetThreadTodoServiceForTests } from "../thread-todos/thread-todo-runtime";
@@ -59,6 +62,67 @@ async function fixture(restartContinuationStore?: RestartContinuationStore, runt
   for (const id of ["coordinator", "peer"]) await emitStartedTurn(registry, "codex", id, runtimeInstanceId ?? id);
   return { registry, codexClient, correspondenceStore, actor };
 }
+
+it("resumes a message-paused goal only after accepting the last report in context", async () => {
+  db = StateDb.open(":memory:");
+  onTestFinished(() => db.close());
+  const { registry, actor, codexClient } = await fixture();
+  const goal = {
+    threadId: "worker", objective: "Keep working", status: "active" as const,
+    tokenBudget: null, tokensUsed: 0, timeUsedSeconds: 0, updatedAt: 1,
+  };
+  const setThreadGoal = vi.fn<NonNullable<BackendClient["setThreadGoal"]>>(async ({ status }) =>
+    ({ ...goal, status: status ?? goal.status, updatedAt: 2 }));
+  Object.assign(codexClient, { setThreadGoal });
+  await emitStartedTurn(registry, "codex", "worker", "persistent");
+  (registry as unknown as { threadGoals: ThreadGoalControl }).threadGoals.observe("worker", goal);
+  const caller = actor("coordinator", "coordinator");
+  const self = actor("worker", "persistent");
+  registry.setThreadAutoCompactionReader(() => ({ threadId: "worker", turnId: "persistent", phase: "compacting", via: "steer" }));
+  const first = await caller("send_message_to_thread", { prompt: "first" });
+  const last = await caller("send_message_to_thread", { prompt: "last" });
+  vi.spyOn(registry, "listBackends").mockResolvedValue({ backends: [], fetchedAt: 0 });
+  registry.setThreadAutoCompactionReader(() => undefined);
+  const accept = (id: string) => self("handle_pending_thread_messages", { action: "accept", queueEntryIds: [id] });
+  await accept(first.queueEntryId);
+  expect(setThreadGoal.mock.calls.map(([request]) => request.status)).toEqual(["paused"]);
+  await accept(last.queueEntryId);
+  expect(setThreadGoal.mock.calls.map(([request]) => request.status)).toEqual(["paused", "active"]);
+  expect(codexClient.startTurnCalls).toEqual([]);
+});
+
+it.each(["send_message_to_thread", "steer_thread"])("projects only verified files from %s", async tool => {
+  db = StateDb.open(":memory:");
+  onTestFinished(() => db.close());
+  const store = new RestartContinuationStore(db.raw, { processAlive: () => false });
+  const { registry, actor } = await fixture(store, "original");
+  await emitStartedTurn(registry, "codex", "worker", "persistent");
+  registry.setThreadAutoCompactionReader(() => ({ threadId: "worker", turnId: "persistent", phase: "compacting", via: "steer" }));
+  const files = [{ path: "/inbox/proof.txt", bytes: 73, sha256: "a".repeat(64) }];
+  const manifest = threadFileManifest(files);
+  vi.spyOn(registry, "stageAgentFiles").mockResolvedValue({ files, manifest, discard: async () => {} });
+  const caller = actor("coordinator", "original");
+  const report = await caller(tool, {
+    prompt: "report", attachments: [{ sourcePath: "/repo/proof.txt" }],
+    ...(tool === "steer_thread" ? { requestId: "files" } : {}),
+  });
+  const expected = [{
+    text: expect.stringContaining(manifest), attachmentCount: 1,
+    attachments: [{ type: "file", name: "proof.txt", sizeBytes: 73, sha256: files[0]!.sha256 }],
+  }];
+  expect((await actor("worker", "persistent")("list_pending_thread_messages")).messages).toMatchObject(expected);
+  registry.saveRestartContinuations(registry.beginQuietRestart());
+  await registry.close();
+  const restored = await fixture(store, "restored");
+  restored.registry.setThreadAutoCompactionReader(() => ({ threadId: "worker", turnId: "next", phase: "compacting", via: "steer" }));
+  await emitStartedTurn(restored.registry, "codex", "worker", "next");
+  const self = restored.actor("worker", "next");
+  expect((await self("list_pending_thread_messages")).messages).toMatchObject(expected);
+  await restored.actor("coordinator", "restored")("send_message_to_thread", {
+    prompt: "report" + manifest, replaceQueueEntryId: report.queueEntryId,
+  });
+  expect((await self("list_pending_thread_messages")).messages).toMatchObject([{ attachmentCount: 0, attachments: [] }]);
+});
 
 it("reports Auto-fix isolation, preserves the operator head and replaces only the selected pending steer", async () => {
   db = StateDb.open(":memory:");
