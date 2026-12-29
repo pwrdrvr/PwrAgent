@@ -219,6 +219,9 @@ export class ConnectOperations {
       const query = validatePwf3Request(method, params);
       if ((query.tag === "git.workingState" || query.tag === "git.diff") && "selected" in query.selector) {
         await visible(query.selector.thread);
+      } else if (query.tag === "git.review") {
+        if (query.selector.target.owner !== identity.owner) throw refusal(E.ERR_SCOPE_DENIED);
+        await visible(query.selector.target.thread);
       } else if (query.tag === "git.preflight" && "gitThread" in query.selector && query.selector.proposal) {
         await visible(query.selector.gitThread);
       } else if (query.tag === "pty.list") {

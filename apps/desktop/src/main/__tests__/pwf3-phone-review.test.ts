@@ -1,0 +1,102 @@
+import { expect, it, onTestFinished, vi } from "vitest";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { phoneGit } from "@pwragent/shared/contracts/pwf3-phone";
+import type { ReviewPage } from "@pwragent/shared/contracts/pwf3-registry";
+import { connectPhone } from "./helpers/connect-phone";
+import { gatewayId, link, ownerIds, topology } from "./helpers/connect-topology";
+import { gitThread, mergeTarget, ownerGit } from "./helpers/phone-git";
+
+vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({}) }));
+vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
+
+async function fixture(routed: boolean, lab: boolean, version = 19) {
+  const { gateway, owners: [owner], reads } = await topology(gatewayId, [ownerIds[0]], undefined, undefined, undefined, true);
+  gateway.grants.set(owner!.id, 7);
+  owner!.grants.set(gateway.id, 7);
+  gateway.state.git = owner!.state.git = true;
+  const hop = await link(gateway, owner!, version);
+  const phone = await connectPhone(gateway, reads, phoneGit, undefined, true, routed ? 19 : version);
+  onTestFinished(() => { phone.close(); hop.close(); });
+  const node = routed ? owner! : gateway;
+  const git = phone.viewer.git(routed ? node.id : undefined);
+  const { state, writes } = ownerGit(node.backend);
+  const repository = { provider: lab ? "gitlab" : "github", host: lab ? "gitlab.com" : "github.com", owner: "fixture", repo: "git" };
+  const url = lab ? "https://gitlab.com/fixture/git/-/merge_requests/7" : mergeTarget.url;
+  state.pr = { ...state.pr, url, provider: repository.host, baseSha: lab ? undefined : state.pr.baseSha };
+  const target = { owner: node.id, thread: gitThread, url, head: state.pr.headSha!, sourceBranch: "work", targetBranch: "main",
+    ...(!lab && { base: state.pr.baseSha! }) };
+  const source = { repository, source: "provider", fetchedAt: 123, number: 7 };
+  const message = { author: "Pat", body: { text: "<b>plain</b>", truncated: false } };
+  const live = { number: 7, head: { ref: "work", sha: target.head }, base: { ref: "main", sha: "b".repeat(40) } };
+  const reply = vi.fn(async (op: string, args: Record<string, unknown>) => {
+    expect(args.repository).toEqual(repository);
+    if (op === "get_pull_request") return { ...source, pullRequest: live };
+    await state.pause("refresh");
+    if (op === "get_commit_checks") return { ...source, headSha: args.headSha, page: args.page, checks: [],
+      statuses: [{ name: "Build", status: "completed", conclusion: "success" }], nextPage: args.page === 1 ? 2 : null };
+    if (op === "list_issue_comments") return { ...source, page: args.page, comments: [message] };
+    if (op === "list_pull_request_reviews") return { ...source, page: args.page, reviews: [{ ...message, state: "APPROVED" }] };
+    if (op === "list_pull_request_review_threads") return { ...source, threads: [{ path: "src/a", comments: [message] }],
+      next: args.after ? null : { after: lab ? "2" : "opaque" } };
+    if (op !== "get_pull_request_diff") throw Error("Unexpected forge operation");
+    const diffSnapshot = "c".repeat(64);
+    return { ...source, diff: args.startChar ? { startChar: 12000, endChar: 12002, diffSnapshot, text: "+a" }
+      : { startChar: 0, endChar: 12000, diffSnapshot, text: " ".repeat(12000), next: { startChar: 12000, diffSnapshot } } };
+  });
+  Object.assign(node.registry, {
+    inspectOwnedThread: async () => ({ thread: { id: gitThread.threadId, source: gitThread.backend,
+      prs: state.attached ? [state.pr, ...state.others] : [] } }),
+    readAttachedReview: (_thread: unknown, op: string, args: Record<string, unknown>) => reply(op, args),
+    readForgeForPeer: ({ args }: { args: Record<string, unknown> }) => reply("get_commit_checks", args),
+  });
+  return { target, git, state, live, reply, phone, writes };
+}
+
+it.each([false, true])("pages the selected review with no cross-owner fallback or writes (GitLab routed %s)", async routed => {
+  const { git, target, reply, state, writes } = await fixture(routed, routed);
+  for (const [i, section] of (["checks", "comments", "reviews", "discussion", "diff"] as const).entries()) {
+    state.others = Array.from({ length: 4 << i }, () => ({ ...state.pr, number: 9 }));
+    reply.mockClear();
+    const first = await git.review({ target, section });
+    expect(first.fetchedAt).toBe(123);
+    expect(first.rows).toHaveLength(1);
+    expect(reply).toHaveBeenCalledTimes(3);
+    if (section === "comments" || section === "reviews") expect(first.rows[0]!.text).toBe("<b>plain</b>");
+    else {
+      expect(first.next?.page).toBe(2);
+      const second = await git.review({ target: first.target, section, cursor: first.next });
+      expect(second.next).toBeUndefined();
+      expect(reply).toHaveBeenCalledTimes(6);
+      if (section === "diff") expect(second.rows[0]!.text).toBe("+a");
+    }
+  }
+  await expect(git.preflight({ gitThread, url: target.url })).rejects.toThrow();
+  expect(writes).toHaveLength(0);
+});
+
+it.each([false, true])("drops stale, detached and revoked pages, including in flight (routed %s)", async routed => {
+  const { git, target, reply, state, live, phone } = await fixture(routed, false);
+  const read = (change: Partial<ReviewPage["target"]> = {}) => git.review({ target: { ...target, ...change }, section: "comments" });
+  for (const change of [{ owner: "another" }, { head: "c".repeat(40) }, { base: "e".repeat(40) }, { targetBranch: "release" },
+    { sourceBranch: "elsewhere" }, { url: target.url + "/files" }, { url: target.url.replace("fixture", "elsewhere") }]) {
+    await expect(read(change)).rejects.toThrow();
+  }
+  expect(reply).not.toHaveBeenCalled();
+  state.pause = async () => { live.head.sha = "d".repeat(40); };
+  await expect(read()).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  live.head.sha = target.head;
+  state.pause = async () => { state.attached = false; };
+  await expect(read()).rejects.toThrow();
+  state.attached = true;
+  state.pause = async () => { phone.pin.scopes = 7n; phone.session.refresh(); };
+  await expect(read()).rejects.toThrow();
+  reply.mockClear();
+  await expect(read()).rejects.toThrow();
+  expect(reply).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("never substitutes an older route or a general forge read (routed %s)", async routed => {
+  const { git, target, reply } = await fixture(routed, false, 18);
+  await expect(git.review({ target, section: "checks" })).rejects.toThrow();
+  expect(reply).not.toHaveBeenCalled();
+});

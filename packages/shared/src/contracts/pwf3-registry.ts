@@ -22,7 +22,7 @@ import {
   Pwf3ConnectVersion as Connect, Pwf3PeerRole, Pwf3ProfileId, PWF3_CONNECT_NAVIGATION_VERSION,
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
   PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
-  PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, PWF3_LINK_REFUSAL_VERSION, PWF3_GIT_WORKSPACE_VERSION,
+  PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, PWF3_LINK_REFUSAL_VERSION, PWF3_GIT_WORKSPACE_VERSION, PWF3_GIT_REVIEW_VERSION,
   WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
@@ -960,6 +960,27 @@ const selectedWorkspace = row({ thread: threadKey, selected: lit(true) });
 const selectedDiff = row({ thread: threadKey, selected: lit(true), revision });
 const workspaceScope = row({ thread: threadKey, selected: lit(true), owner: peer });
 const workspaceScopes = Pwf3GrantScope.SCOPE_NAV_READ | Pwf3GrantScope.SCOPE_TRANSCRIPT_READ | Pwf3GrantScope.SCOPE_GIT_READ;
+// A page is always for one attached review on the named owner. GitLab
+// reports a diff base separately from the target tip used by merge preflight.
+const attachedReview = row({
+  owner: peer, thread: threadKey, url: text(1024, 1), head: text(64, 40),
+  sourceBranch: id, targetBranch: id, base: opt(text(64, 40)),
+});
+const reviewSection = one("checks", "comments", "reviews", "discussion", "diff");
+const reviewCursor = row({
+  page: integer(2, 100), after: opt(text(500, 1)), start: opt(integer(1, 1_200_000)), snapshot: opt(text(64, 64)),
+});
+const reviewPage = refine(row({ target: attachedReview, section: reviewSection, cursor: opt(reviewCursor) }),
+  "cursor for the selected review section", ({ section, cursor }) => !cursor
+    || ((section === "discussion") === (cursor.after !== undefined)
+      && (section === "diff") === (cursor.start !== undefined)
+      && (section === "diff") === (cursor.snapshot !== undefined)));
+const reviewResult = row({
+  target: attachedReview, section: reviewSection, fetchedAt: u53,
+  rows: array(row({ label: text(1024, 1), text: text(48 * 1024) }), 20), truncated: bool, next: opt(reviewCursor),
+});
+export type ReviewPage = Infer<typeof reviewPage>;
+export type ReviewResult = Infer<typeof reviewResult>;
 const workspaceOffer = row({
   workspace: row({
     revision, branch: opt(id), head: opt(id), upstream: opt(id), ahead: opt(u32), behind: opt(u32),
@@ -1294,6 +1315,7 @@ function buildQueries() {
     "files.browse": sensitive(row({ thread: threadKey, path: id, ...page }), list(file)),
     "git.forge": git(row({ projectKey: id, ...page, forgeRead: opt(forgeRead) }),
       row({ items: array(pr, 200), nextCursor: opt(cursor), forgeReply: opt(forgeReply) })),
+    "git.review": query(5, workspaceScopes)(reviewPage, reviewResult),
     "git.preflight": git(union(pull, guardedMerge), union(...previousPreflight, mergeProposal)),
     "git.heldWakes": git(row({ projectKey: id, ...page, detailed: opt(lit(true)) }),
       row({ items: array(state, 200), nextCursor: opt(cursor), wakeups: opt(array(heldWake, 200)) })),
@@ -2755,6 +2777,13 @@ function buildRegistry() {
     if (tag === "git.heldWakes") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
         selector.detailed ? { additionalProfiles: [[2, 5]] } : {});
+      continue;
+    }
+    if (tag === "git.review") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, {
+        variant: tag, profileVersion: PWF3_GIT_REVIEW_VERSION, additionalProfiles: [[ProfileId.CONNECT, Connect.review]],
+        phoneRoute: { cases: [{ version: Connect.review }] },
+      });
       continue;
     }
     if (tag === "git.preflight") {

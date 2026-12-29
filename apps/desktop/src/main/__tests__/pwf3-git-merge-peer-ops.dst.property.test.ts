@@ -628,7 +628,7 @@ it("shares guarded selections in both desktop directions and refuses queue chang
   const hosts = [ownerGit(owner.desktop.backend, thread), ownerGit(viewer.desktop.backend, thread)];
   expect(await backend.mergeThreadPullRequestV1({ ...thread, url: target.url, method: "merge" })).toMatchObject({ ok: true });
   for (const [i, peer] of [client, owner.engine.client("viewer")!].entries()) {
-    expect(peer.gitVersion()).toBe(2);
+    expect(peer.gitVersion()).toBe(3);
     const host = hosts[i]!;
     const git = gitOperations(peer, code => new Error(String(code)));
     for (const method of ["merge", "squash", "rebase"] as const) {

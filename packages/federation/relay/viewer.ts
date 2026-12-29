@@ -657,7 +657,7 @@ async function initiate(host: Machine, identity: CryptoKeyPair | PhoneIdentity) 
         encodeBytes(tuple(id, device, new Uint8Array(signature))));
       return {
         finish: encodeBytes(tuple(new Uint8Array(finish))),
-        scopes: granted, navigation, todos, routes, threads,
+        scopes: granted, navigation, todos, routes, threads, git,
         services: Number(phoneOperations(BigInt(granted), BigInt(chosen), new Map([[Profile.THREADS_CORE, threads], [Profile.WORKSPACE_GIT, git], [Profile.REALTIME_PTY, terminal], [Profile.CONNECT, routes]]))),
         direct: (chosen & direct) !== 0, features: BigInt(chosen),
         tx: await application("app-c2s", "encrypt"), rx: await application("app-s2c", "decrypt"),
@@ -1125,6 +1125,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     get historyWindow() { return !!keys && !!(keys.features & Pwf3CoreFeature.CORE_HISTORY_WINDOW); },
     get todos() { return keys?.todos ?? 0; },
     /** The CONNECT version both ends speak. */
+    get gitVersion() { return keys?.git ?? 0; },
     get connect() { return keys?.routes ?? 0; },
     // Whether this gateway can carry reads and replies for another owner.
     get routing() { return !!keys && keys.routes >= Pwf3ConnectVersion.threads; },

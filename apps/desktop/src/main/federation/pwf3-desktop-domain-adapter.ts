@@ -68,6 +68,7 @@ const queryBindings = {
   "files.recent": ["filesRecent", "file_pull"],
   "files.browse": ["filesBrowse", "file_pull"],
   "git.forge": ["gitForge", "thread_navigation"],
+  "git.review": ["gitReview", "thread_navigation"],
   "git.preflight": ["gitPreflight", "thread_navigation"],
   "git.heldWakes": ["gitHeldWakes", "thread_navigation"],
   "git.drift": ["gitDrift", "thread_navigation"],

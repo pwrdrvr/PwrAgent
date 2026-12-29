@@ -1,3 +1,4 @@
+import { readReviewPage } from "./pwf3-git-review";
 import { ownerWork } from "./pwf3-owner-work";
 import { ownerAccess } from "./pwf3-full-access";
 import { forgeReply } from "@pwragent/shared/contracts/pwf3-forge-reads";
@@ -255,7 +256,7 @@ export function bindDesktopFiles(desktop: DesktopEngineServices): DesktopPlatfor
   };
 }
 
-function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["git"] {
+function bindGitPorts(desktop: DesktopEngineServices, owner: string): DesktopPlatformServices["git"] {
   const { registry, backend } = desktop;
   async function observe(thread: ReturnType<typeof local>, url: string) {
     const ref = parsePullRequestReferenceUrl(url);
@@ -313,6 +314,7 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
     };
   }
   return {
+    review: (request, caller) => readReviewPage(registry, owner, local(request.target.thread), request, caller),
     async readForge({ backend: source, threadId, operation, args }, { signal }) {
       try {
         validateForgeReadArgs(operation, args);
@@ -1133,7 +1135,7 @@ export function buildDesktopPlatformServices(params: {
 }): DesktopPlatformServices {
   const { owner, desktop, services, isThreadServices, pty, leaseTarget, input, upload } = params;
   const { registry, backend } = desktop;
-  const git = bindGitPorts(desktop);
+  const git = bindGitPorts(desktop, owner);
   const pinPages = new FederationNavigationPageDeltas({ shiftedPinContinuations: true });
   const handoff = (automated?: boolean) => {
     if (automated) assertDesktopProviderAutomationAllowed({ provider: "codex", callerOrigin: "federated_agent" });

@@ -28,7 +28,7 @@ function roundTrip(input: DetCbor) {
 const caller = { authenticatedOrigin: "viewer", grants: 8191n, role: PeerRole.client };
 function endpoint(receiveScopes = caller.grants) {
   return {
-    profiles: new Map(Object.values(ProfileId).map(profile => [profile, 5])),
+    profiles: new Map(Object.values(ProfileId).map(profile => [profile, profile === ProfileId.CONNECT ? 19 : 5])),
     features: PWF3_CORE_FEATURE_MASK, role: PeerRole.dual, peerRole: PeerRole.dual,
     peerReceiveScopes: caller.grants, receiveScopes,
   } as unknown as Session;
@@ -149,7 +149,7 @@ it.each(offers.flatMap(published => [false, true].map(routed => ({ routed, publi
   for (const [tag, q] of Object.entries(queries)) {
     const selector = sample(q.selector.describe());
     const response = await domain.read({ tag, selector } as DomainRead, 5000, signal);
-    if (published && (tag === "queue.lookup" || tag === "tcp.servers"
+    if (published && (tag === "git.review" || tag === "queue.lookup" || tag === "tcp.servers"
       || tag === "owner.watch" || tag === "todo.cards" || tag === "operator.queue" || tag === "research.records"
       || tag === "notifications.inbox" || tag === "setup.proposals")) {
       expect(response, tag).toMatchObject({ ok: false, error: { code: E.ERR_PROFILE_UNSUPPORTED } });
