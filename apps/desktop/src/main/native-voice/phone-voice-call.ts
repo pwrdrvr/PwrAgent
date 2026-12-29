@@ -216,7 +216,7 @@ export class PhoneVoiceCall {
     const known = ARGUMENTS[tool];
     if (!known || !phoneDirectorTools(this.port.acts).includes(tool)) throw new Refusal("This tool is unavailable to a phone’s voice call.");
     if (args.executionMode !== undefined && args.executionMode !== "default") {
-      throw new Refusal("More access than usual needs a tap. Start this one from New thread on the phone.");
+      throw new Refusal("More access needs a tap, so it can wait until you’re parked.");
     }
     if (args.attachments !== undefined) throw new Refusal("A voice call can’t attach files.");
     const need = NEEDS[tool] ?? READ;
