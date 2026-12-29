@@ -2,20 +2,12 @@ import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { ConnectDreamingRow as Row } from "@pwragent/shared/contracts/pwf3-registry";
 import { threadTodoActionProject, threadTodoBlockingItems, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import { isDreamingBuilderKey, type DreamingActor, type DreamingSchedule, type DreamingScope } from "@pwragent/shared/automation-savings";
+import { isDreamingBuilderKey, oldDreamingScan, type DreamingActor, type DreamingSchedule, type DreamingScope } from "@pwragent/shared/automation-savings";
 import { correctionTargets } from "@pwragent/shared/dreaming-corrections";
 import type { readPhoneDreaming } from "../storage/desktop-automation-savings";
 import { boundedText, inventoryThreads, threadProject } from "./connect-inventory";
 
 export type PhoneDreaming = ReturnType<typeof readPhoneDreaming>;
-
-// Keep this owner rule in step with the desktop until the shared helper lands.
-function oldDreamingScan(at: number, now: number, schedule?: DreamingSchedule, newerFailed = false) {
-  if (newerFailed || now - at > 7 * 86400000) return true;
-  if (schedule?.status !== "enabled") return false;
-  return (schedule.nextRunAt !== undefined && schedule.nextRunAt > at && schedule.nextRunAt < now)
-    || (schedule.lastRunAt !== undefined && schedule.lastRunAt > at && schedule.lastRunStatus === "failed");
-}
 
 function scanKey(actor: DreamingActor, scope: DreamingScope) {
   return JSON.stringify([actor.backend, actor.threadId, scope.projectKey, scope.targetProjectKey]);
