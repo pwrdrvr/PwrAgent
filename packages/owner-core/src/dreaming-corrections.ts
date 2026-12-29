@@ -129,6 +129,21 @@ export function correctionSignals(source: Source, entries: AppServerThreadEntry[
   return rows;
 }
 
+const projectLimit = 6;
+
+/** Letters rank counts within this finding. No project names or durable identifiers. */
+export function correctionProjects({ projectCount, projectRuns }: Pick<CorrectionCluster, "projectCount" | "projectRuns">,
+  repeat = false) {
+  if (!projectCount || !Number.isSafeInteger(projectCount) || projectCount < 1) return "";
+  const total = projectCount + (projectCount === 1 ? " project" : " projects");
+  const counts = projectRuns?.slice(0, projectLimit);
+  if (!counts || counts.length !== Math.min(projectCount, projectLimit)
+    || counts.some(count => !Number.isSafeInteger(count) || count <= 0)) return total;
+  return total + (repeat ? " · Shared · repeats by project " : " · by project ")
+    + counts.map((count, i) => String.fromCharCode(65 + i) + " " + count).join(", ")
+    + (projectCount > projectLimit ? " …" : "");
+}
+
 function correctionKey(project: string, rule: CorrectionRule) {
   return "correction-" + createHash("sha256").update(JSON.stringify([project, rule])).digest("hex");
 }
@@ -206,9 +221,7 @@ function comparison(group: Repeat, reads: CorrectionRead[], now: number, destina
   const citations = [...sources.values()].sort((a, b) => a.threadId.localeCompare(b.threadId)
     || a.backend.localeCompare(b.backend)).slice(0, 4);
   const counts = [...perProject.values()].sort((a, b) => b - a);
-  const scope = shared ? counts.length + (counts.length === 1 ? " project" : " projects")
-    + " · Shared · repeats by project " + counts.slice(0, 6).map((n, i) => String.fromCharCode(65 + i) + " " + n).join(", ")
-    + (counts.length > 6 ? " …" : "")
+  const scope = shared ? correctionProjects({ projectCount: counts.length, projectRuns: counts }, true)
     : project.startsWith("repo:") ? "Repository" : "Project";
   const summary = signals.length + " corrections in 7 days · " + scope + " · Before " + before + " · After " + post
     + (declined ? " · " + declined + (declined === 1 ? " declined finding" : " declined findings") + " after adoption" : "");
@@ -253,7 +266,7 @@ export function correctionReport(rows: Signal[], now: number, registered: Readon
   loadHistory(keys);
   const active: Signal[] = [];
   const repeated = new Map<string, Repeat>();
-  const eligible = new Map<string, Set<string>>();
+  const eligible = new Map<string, Map<string, number>>();
   for (const { row, local, common } of events) {
     const own = prior.get(local);
     const profile = common ? prior.get(common) : undefined;
@@ -269,8 +282,8 @@ export function correctionReport(rows: Signal[], now: number, registered: Readon
       continue;
     }
     if (common && !scoped) {
-      const included = eligible.get(common) ?? new Set<string>();
-      included.add(row.project);
+      const included = eligible.get(common) ?? new Map<string, number>();
+      included.set(row.project, (included.get(row.project) ?? 0) + 1);
       eligible.set(common, included);
     }
     active.push(row);
@@ -282,7 +295,10 @@ export function correctionReport(rows: Signal[], now: number, registered: Readon
   const corrections = clusterCorrections(projected, now);
   for (const item of corrections) {
     const scopes = eligible.get(item.key);
-    if (scopes) item.projectCount = scopes.size;
+    if (scopes) {
+      item.projectCount = scopes.size;
+      item.projectRuns = [...scopes.values()].sort((a, b) => b - a).slice(0, projectLimit);
+    }
   }
   // Check local overrides even for projects with successful reads but
   // no matching events. Batch only the missing keys for shared adoptions.

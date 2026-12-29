@@ -15,6 +15,7 @@ import { ScriptService } from "../scripts/script-service";
 import { compileScript } from "../scripts/script-worker";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
+import { dreamingDecision } from "../workflows/dreaming-workflow";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { ThreadTodoService } from "../thread-todos/thread-todo-service";
 import { builtinWorkflows } from "../workflows/builtin-workflows";
@@ -304,7 +305,9 @@ it("reports cross-project repetition once without granting repo edits and distin
   const signal = new AbortController().signal;
   const scan = (projectKey?: string) => dreamingBatch(host, ledger, now, signal, [], projectKey, registered);
   const first = await scan();
-  expect(first.inputs).toMatchObject([{ source: "correction", runs: 2, projectCount: 2, repo: false }]);
+  expect(first.inputs).toMatchObject([{ source: "correction", runs: 2, projectCount: 2, projectRuns: [1, 1], repo: false }]);
+  const [decision] = dreamingDecision(first.inputs).inputs;
+  expect(Object.keys(decision).sort()).toEqual(["declined", "repo", "reruns", "rule", "runs", "source"]);
   expect(first.coverage).toMatchObject({ read: 2, eligible: 2, failed: 0 });
   expect(replay).toHaveBeenCalledTimes(2);
   expect((await scan("directory:/app")).inputs).toEqual([]);

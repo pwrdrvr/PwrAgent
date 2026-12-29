@@ -23,7 +23,7 @@ import { withConflictWorktree } from "./merge-conflict-git";
 import { findDatabaseMigrationChecker } from "./database-migration-check";
 import { conflictControls } from "./merge-conflict-graph";
 import { resolveConflict } from "./merge-conflict-runner";
-import { draftRule } from "@pwragent/owner-core/dreaming-corrections";
+import { correctionProjects, draftRule } from "@pwragent/owner-core/dreaming-corrections";
 import { readAutomationSavings, readDreaming } from "../automation-savings/summary";
 import { catalogMatches, mappedInput } from "./workflow-event-match";
 import { deliveries } from "./workflow-event-adapters";
@@ -215,7 +215,7 @@ export class WorkflowService {
   private async previewDreaming(input: unknown): Promise<DreamingResult> {
     const { result, batch, ranked, scope, report, guidance } = await this.scanDreaming(input, AbortSignal.timeout(30_000));
     const candidates = batch.map(item => "rule" in item ? {
-      slug: (item.projectCount ? item.projectCount + " projects · " : "") + draftRule(item.rule)!.replaceAll("**", ""),
+      slug: [correctionProjects(item), draftRule(item.rule)!.replaceAll("**", "")].filter(Boolean).join(" · "),
       source: item.source, runs: item.runs, tokens: 0, micros: 0,
     } : item);
     return { ...result, preview: { ...scope, guidance, candidates: [...candidates, ...report?.recurrences ?? []],

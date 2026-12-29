@@ -31,8 +31,19 @@ it("joins only registered evidence, independent of replay order and duplicates",
     const forward = correctionReport(rows, now, enrolled, () => []);
     expect(correctionReport([...rows, ...rows].reverse(), now, enrolled, () => [])).toEqual(forward);
     if (enrolled.size < 2) expect(forward.corrections).toEqual([]);
-    else expect(forward.corrections).toMatchObject([{ repo: false, projectCount: enrolled.size, runs: enrolled.size }]);
+    else expect(forward.corrections).toMatchObject([{ repo: false, projectCount: enrolled.size, runs: enrolled.size,
+      projectRuns: Array(Math.min(enrolled.size, 6)).fill(1) }]);
   }));
+});
+
+it("counts distinct inputs per shared project without publishing project names", () => {
+  const rows = ["a", "b", "c"].map(thread => ({ ...signal(thread), project: thread === "a" ? "private-A" : "private-B" }));
+  const enrolled = new Set(rows.map(r => r.project));
+  for (const input of [rows, [...rows, ...rows].reverse()]) {
+    const { corrections } = correctionReport(input, now, enrolled, () => []);
+    expect(corrections).toMatchObject([{ runs: 3, projectCount: 2, projectRuns: [2, 1] }]);
+    expect(JSON.stringify(corrections)).not.toContain("private-");
+  }
 });
 
 it("rejects stale, future, cross-project and same-thread evidence", () => {

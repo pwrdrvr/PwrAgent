@@ -74,7 +74,8 @@ it("reads each linked guidance file and Agent metadata once while preserving lin
     getThreadAgentMetadata: metadata,
   } as unknown as DesktopBackendRegistry;
   const proposals = ["repo_doc", "agent_instructions", "repo_doc", "agent_instructions"].map((choice, i) => ({
-    source: "correction", choice, key: "correction-" + String(i).repeat(64), repo: true, runs: 2,
+    source: "correction", choice, key: "correction-" + String(i).repeat(64), repo: i !== 1, runs: i === 1 ? 3 : 2,
+    ...(i === 1 ? { projectCount: 2, projectRuns: [2, 1] } : {}),
     rule: { action: "run", subject: i < 2 ? "lint before build" : "lint", policy: "require" },
     citations: ["a", "b"].map(threadId => ({ backend: "codex", threadId })),
   }));
@@ -86,6 +87,7 @@ it("reads each linked guidance file and Agent metadata once while preserving lin
     const cards = await correctionCards({ proposals }, host, actor, new AbortController().signal);
     expect(cards.map(card => card.key)).toEqual(proposals.map(p => p.key));
     expect(cards[0]!.detail).toContain("+++ b/docs/lint.md");
+    expect(cards[1]!.detail.split("\n")[0]).toContain("by project A 2, B 1");
     expect.soft(readFile).toHaveBeenCalledTimes(1);
     expect(metadata).toHaveBeenCalledTimes(1);
   } finally {

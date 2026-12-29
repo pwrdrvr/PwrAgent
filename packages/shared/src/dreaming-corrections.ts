@@ -17,6 +17,8 @@ export type CorrectionCluster = {
   citations: { backend: string; threadId: string }[];
   /** Present only on a profile rule corroborated across registered projects. */
   projectCount?: number;
+  /** Up to six largest counts, without persistent project identities. */
+  projectRuns?: number[];
   repo: boolean;
 };
 export type CorrectionOutcome = {
