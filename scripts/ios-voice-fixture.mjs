@@ -86,7 +86,10 @@ export function phoneSound({ allow = "granted" } = {}) {
     connectionState = "new"; iceGatheringState = "complete"; localDescription = undefined;
     constructor() { super(); sound.peers.push(this); }
     createDataChannel() {}
-    addTransceiver() { return { sender: { replaceTrack: async track => { this.sent = track; } } }; }
+    addTransceiver() { return { sender: { replaceTrack: async track => {
+      if (sound.replacing) await sound.replacing;
+      this.sent = track;
+    } } }; }
     async createOffer() { return { type: "offer", sdp: "v=0\r\n" }; }
     async setLocalDescription(value) { this.localDescription = value; }
     async setRemoteDescription() {
