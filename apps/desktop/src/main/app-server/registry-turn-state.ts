@@ -134,6 +134,9 @@ export class RegistryTurnState {
       this.transition(threadId, { type: "terminalDelivery", turnId });
     }
   }
+  hasPendingStartDelivery(threadId: string, turnId: string): boolean {
+    return this.codex(threadId).deliveries.some(delivery => delivery.phase === "pending" && delivery.turnId === turnId);
+  }
   pendingStartedTurnId(threadId: string): string | undefined {
     return this.codex(threadId).deliveries.find(delivery => delivery.phase === "pending" && !delivery.turnId.startsWith("pending:"))?.turnId;
   }

@@ -1,4 +1,4 @@
-import { prepareSteerFallback, prepareThreadFiles, stageThreadFiles, sweepThreadInbox, turnControlInputIdentity, verifiedThreadFilePrompt, type StagedThreadFiles } from "./thread-file-delivery";
+import { prepareSteerFallback, prepareThreadFiles, stageThreadFiles, sweepThreadInbox, turnControlInputIdentity, verifiedThreadAttachments, verifiedThreadFilePrompt, type StagedThreadFiles } from "./thread-file-delivery";
 import type { ThreadFileSource } from "@pwragent/shared/contracts/thread-orchestration-tools";
 import { checkTailBounds, replayTail, type TailRequest, type TailResult } from "@pwragent/owner-core/history-tail";
 import {
@@ -90,6 +90,7 @@ import { buildGuardianOverrideApprovedNotification } from "@pwragent/owner-core/
 import { ThreadCreationLifecycle, type PreparedThreadCreation, type ThreadCreationPreparation, type ThreadCreationPorts } from "@pwragent/owner-core/thread-creation-lifecycle";
 import { buildTurnStartEvent, buildTurnStartFailureEvent, ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
 import { ThreadInterruptionLifecycle } from "@pwragent/owner-core/thread-interruption-lifecycle";
+import { pendingThreadMessages } from "./pending-thread-messages";
 import { ThreadSteeringLifecycle, type ThreadSteeringSubmission } from "@pwragent/owner-core/thread-steering-lifecycle";
 import { CompactTurnSteerDeferred, ThreadSteerSubmissionLifecycle, type PreparedAcpSteer, type PreparedCodexSteer } from "@pwragent/owner-core/thread-steer-submission-lifecycle";
 import { ThreadTitleLifecycle, extractFirstMeaningfulTextInput } from "@pwragent/owner-core/thread-title-lifecycle";
@@ -1285,7 +1286,7 @@ function queuedMessageReceipt(receipt: QueueReceipt) {
     ...(receipt.position === undefined ? {} : { position: receipt.position }),
     ...(receipt.sendPosition === undefined ? {} : { sendPosition: receipt.sendPosition }),
     ...(receipt.queueBlocker ? { queueBlocker: receipt.queueBlocker } : {}),
-    guidance: "Queued for delivery. To revise this message, use send_message_to_thread with its queueEntryId as replaceQueueEntryId and a complete prompt. Recover your local pending IDs with get_thread_status on the target. A stale ID fails without adding a message.",
+    guidance: "Waiting for delivery. Do not resend. Check queueBlocker and position. Compatible steers resume together after compaction or earlier work. Use get_thread_status on the local target for your outgoing IDs. Revise with send_message_to_thread, replaceQueueEntryId and a full prompt. The recipient can use list_pending_thread_messages and handle_pending_thread_messages.",
   };
 }
 
@@ -1668,7 +1669,13 @@ export class DesktopBackendRegistry {
   });
   private readonly pendingClaudeCompactions = new Set<string>();
   private readonly inFlightClaudeCompactionStarts = new Map<string, Set<string>>();
-  private readonly rejectedCodexCompactTurns = new Map<string, string>();
+  // A persistent turn can compact repeatedly. Keep release evidence for RPCs
+  // still in flight and ignore replayed starts for completed items.
+  private readonly codexCompactions = new Map<string, {
+    blocking: boolean;
+    itemId?: string;
+    completed: Set<string>;
+  }>();
   private readonly activeClaudeCompactionTurns = new Map<string, string>();
   private readonly transcriptRepairs = new Map<string, Promise<void>>();
   private readonly pendingTranscriptRepairReplays = new Map<string, AppServerThreadReplay>();
@@ -2378,6 +2385,38 @@ export class DesktopBackendRegistry {
   };
 
   private readonly threadInspectionHandler: PwrAgentThreadInspectionHandler = async (request) => {
+    if (request.operation === "list_pending_thread_messages" || request.operation === "handle_pending_thread_messages") {
+      const target = request.context;
+      const locked = await this.isThreadLocked(target);
+      if (!target.turnId || this.getActiveTurnForThread(target)?.turnId !== target.turnId
+        || this.isFactoryBuilderCall(target.backend, target) || this.isReviewFixTurn(target)
+        || this.managedReviewService.findReviewForParentTurn({ backend: target.backend, parentThreadId: target.threadId })
+        || (target.backend === "codex" && this.threadHasActiveCodexReviewTurn(target.threadId))
+        || this.threadTurnQueue.hasActiveReviewAutoFix(target)
+        || locked || this.agentMessageProjectRefusal(target) || this.getPendingRequestForThread(target)
+        || this.threadArchiveCoordinator.checkoutRestoreRecords.has(buildThreadIdentityKey(target.backend, target.threadId))) {
+        return { ok: false, error: { code: "forbidden", message: "An active receiving turn without a lock, review or pending approval is required." } };
+      }
+      try {
+        const result = await pendingThreadMessages(this.threadTurnQueue, request, this.isActiveTurnCompacting(target), ids => {
+          const saved = ids.filter(id => this.durableRestartContinuations.has(id));
+          if (!saved.length) return;
+          if (!this.restartContinuationStore) throw new Error("Missing queue checkpoint store");
+          this.restartContinuationStore.removeQueued(this.runtimeInstanceId, saved);
+          for (const id of saved) this.durableRestartContinuations.delete(id);
+        });
+        if (target.backend === "codex" && result.ok && "accepted" in result.data && result.data.accepted?.length) {
+          // Receipt is committed. A goal publication failure must not invite a retry.
+          await this.threadGoals.messageAccepted(target.threadId).catch(error => {
+            backendRegistryLog.warn("Goal update after recipient acceptance failed", { error: String(error) });
+          });
+        }
+        return result;
+      } catch (error) {
+        backendRegistryLog.error("Recipient queue update failed", { error: String(error) });
+        return { ok: false, error: { code: "internal_error", message: "Queue update failed. Re-list pending messages before retrying." } };
+      }
+    }
     if (request.operation !== "agent_memory") {
       return await this.threadInspectionTools.handleThreadInspectionRequest(request);
     }
@@ -4721,7 +4760,7 @@ export class DesktopBackendRegistry {
   async publishLocalEvent(event: AgentEvent): Promise<void> {
     // A refused compact handoff leaves the original Antigravity turn running.
     // There may be no turn end to wake a steer queued during the handoff.
-    if (event.backend === "acp:antigravity" && event.federationTarget?.scope !== "remote"
+    if ((event.backend === "acp:antigravity" || event.backend === "codex") && event.federationTarget?.scope !== "remote"
       && event.notification.method === "thread/autoCompaction/updated") {
       const { threadId, phase } = event.notification.params;
       if (phase !== "steering" && phase !== "starting" && phase !== "compacting") {
@@ -13876,7 +13915,10 @@ export class DesktopBackendRegistry {
     ].some((value) => value !== undefined);
     return await this.admitThreadAttachments(entry, async (input, onAdmission) => {
       if (entry.backend === "codex") this.threadGoals.assertActivationPending(entry.threadId, queueEntryId);
-      const prepared = { ...entry, input, ...(queueEntryId ? { id: queueEntryId } : {}), origin, turnInputSource };
+      const prepared = {
+        ...entry, input, verifiedAttachments: verifiedThreadAttachments(entry.input),
+        ...(queueEntryId ? { id: queueEntryId } : {}), origin, turnInputSource,
+      };
       if (beforeFactoryLaunch) {
         await beforeFactoryLaunch();
         const started = await this.threadTurnQueue.submitIfIdle(prepared, { onAdmission });
@@ -15350,6 +15392,7 @@ export class DesktopBackendRegistry {
         this.durableRestartContinuations.delete(entry.id);
         this.durableRestartContinuations.set(next.id, next);
       },
+      verifiedThreadAttachments(request.input),
     );
     if (!updated) throw new Error("The sender's queued message is no longer waiting.");
     return {
@@ -15579,6 +15622,36 @@ export class DesktopBackendRegistry {
     return turnId === undefined ? undefined : { backend: params.backend, threadId: params.threadId, turnId };
   }
 
+  private observeCodexCompaction(notification: AppServerNotification): void {
+    if (notification.method !== "item/started" && notification.method !== "item/completed"
+      && notification.method !== "thread/compacted") return;
+    const { threadId } = notification.params;
+    const item = readRecord(readRecord(notification.params)?.item);
+    if (notification.method !== "thread/compacted"
+      && readOptionalString(item, ["type"])?.replace(/[-_\s]/gu, "").toLowerCase() !== "contextcompaction") return;
+    const target = { backend: "codex" as const, threadId };
+    // Item ingress can overtake the async turn/started observer. Keep evidence
+    // for each matching start without overwriting a still-active predecessor.
+    const active = this.getActiveTurnForThread(target)?.turnId;
+    const turnId = ("turnId" in notification.params && notification.params.turnId) || active;
+    if (!turnId || (turnId !== active && !this.context.turnState.hasPendingStartDelivery(threadId, turnId))) return;
+    const key = buildActiveTurnKey("codex", threadId, turnId);
+    const current = this.codexCompactions.get(key);
+    const id = notification.method === "thread/compacted"
+      ? readOptionalString(readRecord(notification.params), ["itemId"]) : readOptionalString(item, ["id"]);
+    if (id && current?.completed.has(id)) return;
+    const completed = current?.completed ?? new Set<string>();
+    if (notification.method === "item/started") {
+      this.codexCompactions.set(key, { blocking: true, itemId: id, completed });
+      return;
+    }
+    // An unscoped legacy completion cannot release a different known item.
+    if (current?.itemId && id !== current.itemId) return;
+    if (id) completed.add(id);
+    this.codexCompactions.set(key, { blocking: false, completed });
+    if (turnId === active) this.threadTurnQueue.scheduleThreadDrain(target);
+  }
+
   isActiveTurnCompacting(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -15604,7 +15677,7 @@ export class DesktopBackendRegistry {
       params.backend === "codex"
       && (
         this.context.turnState.retryOperation(params.threadId)?.kind === "compact"
-        || this.rejectedCodexCompactTurns.get(params.threadId) === active.turnId
+        || this.codexCompactions.get(buildActiveTurnKey("codex", params.threadId, active.turnId))?.blocking
         || active.turnId.startsWith("compact:")
         || active.turnId.startsWith("pending:compact:")
       )
@@ -17875,11 +17948,12 @@ export class DesktopBackendRegistry {
         };
       }
     }
-    const requestKey = [
-      request.backend,
-      request.threadId,
-      request.requestId,
-    ].join("\u0000");
+    const author = request.operation === "steer" && request.messageOrigin?.kind === "agent"
+      ? request.messageOrigin.sourceThread : undefined;
+    const requestKey = JSON.stringify([
+      request.backend, request.threadId, request.requestId,
+      author?.backend, author?.threadId, author?.instanceId,
+    ]);
     const signature = createHash("sha256")
       .update(JSON.stringify({
         expectedTurnId: request.expectedTurnId ?? null,
@@ -18039,6 +18113,7 @@ export class DesktopBackendRegistry {
             backend: request.backend,
             threadId: request.threadId,
             input,
+            verifiedAttachments: verifiedThreadAttachments(request.input ?? []),
             messageOrigin: request.messageOrigin,
             origin: "manual",
           }, { deferStart: true, onAdmission }));
@@ -18915,6 +18990,9 @@ export class DesktopBackendRegistry {
     // to the active turn and must leave its existing authority intact.
     if (messageOrigin === QUIET_RESTART_STEER_ORIGIN) return;
     if (params.backend === "codex" && result.disposition === "steered") {
+      // A direct steer confirms that a previously unavailable target is live.
+      // A FIFO dispatch schedules its own successor after acknowledgement.
+      if (!this.threadTurnQueue.isAdmittedEntry(params.requestId)) this.threadTurnQueue.scheduleThreadDrain(params);
       await this.threadGoals.messageAccepted(params.threadId);
     }
     if (result.disposition === "steered" && messageOrigin) {
@@ -19294,10 +19372,6 @@ export class DesktopBackendRegistry {
     isRestartGateClosed: () => this.isRestartGateClosed(),
     isSteerTargetCompacting: (request) => this.isSteerTargetCompacting(request),
     isQueueDispatch: (request) => this.threadTurnQueue.isAdmittedEntry(request.requestId),
-    recordCompactTurn: (request) => {
-      this.assertExpectedSteerTurn(request);
-      this.rejectedCodexCompactTurns.set(request.threadId, request.expectedTurnId);
-    },
     canDeferForQuota: (request) => !this.threadTurnQueue.isAdmittedEntry(request.requestId),
     isQuotaHeld: (request) => isAcpBackendId(request.backend)
       && this.acpBackend.quotaHeldUntil(request.backend, request.threadId) !== undefined,
@@ -19450,7 +19524,15 @@ export class DesktopBackendRegistry {
       origin: messageOrigin,
       text: extractFirstMeaningfulTextInput(params.input),
     });
+    const key = buildActiveTurnKey("codex", params.threadId, params.expectedTurnId);
+    const before = this.codexCompactions.get(key);
     return {
+      recordCompactTurn: () => {
+        this.assertExpectedSteerTurn(params);
+        // A completion can overtake the rejection. Never re-close a released gate.
+        if (this.codexCompactions.get(key) !== before) return;
+        this.codexCompactions.set(key, { blocking: true, completed: before?.completed ?? new Set() });
+      },
       submit: () => this.withActiveCodexThreadClient(params.threadId, async (client) => {
         const recovery = this.compactionRecoveryAdmissions.get(params.requestId);
         if (messageOrigin?.systemReason === "compaction-recovery") {
@@ -19461,6 +19543,11 @@ export class DesktopBackendRegistry {
           throw new Error("Selected backend does not support turn/steer");
         }
         const checkCompaction = () => {
+          if (this.threadTurnQueue.isAdmittedEntry(params.requestId) && messageOrigin?.kind === "agent"
+            && (this.getPendingRequestForThread(params) || this.isRestartGateClosed()
+              || this.threadTurnQueue.hasActiveReviewAutoFix(params) || this.threadHasActiveCodexReviewTurn(params.threadId))) {
+            throw new ThreadTurnQueueDispatchBusy("Dispatch suspended");
+          }
           if (this.isSteerTargetCompacting(params)) throw new CompactTurnSteerDeferred();
         };
         if (messageOrigin?.systemReason !== "compaction-recovery") checkCompaction();
@@ -22469,7 +22556,7 @@ export class DesktopBackendRegistry {
     const liveThreadUsageEmitBarrier =
       this.threadUsageLedger.waitForLiveThreadUsageEmitWork();
     this.threadSteering.clear();
-    this.rejectedCodexCompactTurns.clear();
+    this.codexCompactions.clear();
     this.pendingClaudeCompactions.clear();
     this.inFlightClaudeCompactionStarts.clear();
     this.activeClaudeCompactionTurns.clear();
@@ -28222,6 +28309,7 @@ export class DesktopBackendRegistry {
     threadId: string,
     turnId: string,
   ): void {
+    if (backend === "codex") this.codexCompactions.delete(buildActiveTurnKey(backend, threadId, turnId));
     // Removing replay results while the turn is live would admit the same
     // call again. Both turn-ending paths remove that marker before eviction.
     if (this.isLiveDynamicToolCall(backend, { threadId, turnId })) return;
@@ -29072,7 +29160,7 @@ export class DesktopBackendRegistry {
       if (localThread && request.args.attachments) {
         const batch = options?.steerFiles?.localBatch
           ?? await this.stageAgentFiles(request.context, request.args.attachments);
-        message.text += batch.manifest;
+        input[0] = verifiedThreadFilePrompt(message, batch.files);
       }
       if (options?.beforeDelivery && localThread) {
         await options.beforeDelivery();
@@ -29290,6 +29378,8 @@ export class DesktopBackendRegistry {
     if (refusal) return threadOrchestrationFailure(PROJECT_PAUSED_ERROR_CODE, refusal);
     const requestKey = [
       request.operation,
+      request.context.backend,
+      request.context.threadId,
       request.args.backend,
       request.args.threadId,
       request.args.instanceId ?? "local-or-discover",
@@ -30869,6 +30959,9 @@ export class DesktopBackendRegistry {
         );
       }
     }
+    if (event.backend === "codex" && event.federationTarget?.scope !== "remote") {
+      this.observeCodexCompaction(notification);
+    }
     if (!event.federationTarget
       && event.backend === "acp:antigravity"
       && notification.method === "item/completed") {
@@ -31525,9 +31618,6 @@ export class DesktopBackendRegistry {
         );
       }
       this.clearAcceptedToolCallsForEndedTurn(event.backend, notification.params.threadId, turnId);
-      if (event.backend === "codex" && this.rejectedCodexCompactTurns.get(notification.params.threadId) === turnId) {
-        this.rejectedCodexCompactTurns.delete(notification.params.threadId);
-      }
       this.threadSteering.retireTurn({
         backend: event.backend,
         threadId: notification.params.threadId,
@@ -31921,6 +32011,9 @@ export class DesktopBackendRegistry {
           },
         );
         return false;
+      }
+      if (event.backend === "codex" && event.federationTarget?.scope !== "remote") {
+        this.threadTurnQueue.scheduleThreadDrain({ backend: "codex", threadId: event.notification.params.threadId });
       }
       try {
         getDesktopNotificationService().clearAttentionKey(key);

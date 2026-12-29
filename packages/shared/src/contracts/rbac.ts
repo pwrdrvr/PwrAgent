@@ -886,6 +886,7 @@ export function permissionForDynamicTool(
 ): MessagingPermissionId | undefined {
   switch (category) {
     case "thread_inspection":
+      if (tool === "handle_pending_thread_messages") return "tools.thread_orchestration";
       if (tool === "rename_current_thread") {
         return "thread.settings.name";
       }

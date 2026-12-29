@@ -150,7 +150,7 @@ describe("pwragent thread orchestration agent tools", () => {
           expect.objectContaining({
             type: "function",
             name: "send_message_to_thread",
-            description: expect.stringMatching(/Prefer steer_thread.*delivered together.*delivery=new_turn/),
+            description: expect.stringMatching(/Prefer steer_thread.*joins a running turn when compatible.*delivery=new_turn.*replaceQueueEntryId/),
             deferLoading: false,
             inputSchema: expect.objectContaining({
               required: ["backend", "threadId", "prompt"],
@@ -164,7 +164,7 @@ describe("pwragent thread orchestration agent tools", () => {
             type: "function",
             name: "steer_thread",
             description: expect.stringMatching(
-              /next tool boundary.*starts one turn if idle.*delivered together/,
+              /next eligible boundary.*start if idle.*batch in order.*queueBlocker.*Don't resend.*list_pending_thread_messages/,
             ),
             deferLoading: false,
             inputSchema: expect.objectContaining({

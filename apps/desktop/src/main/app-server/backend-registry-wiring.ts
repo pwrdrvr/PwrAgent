@@ -2155,6 +2155,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     prepareInput: (entry) => ports.prepareQueuedTurnInput(entry),
     canSteerThread: (entry) => !ports.stoppingRunningTurnsForShutdown
       && !ports.threadHasBlockingWorkspaceMove(entry)
+      && !(entry.backend === "codex" && entry.messageOrigin?.kind === "agent" && ports.getPendingRequestForThread(entry))
       && ports.getActiveTurnForThread(entry) !== undefined
       && !ports.isActiveTurnCompacting(entry)
       && ports.findReviewForParentTurn({
@@ -2191,6 +2192,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         } catch (error) {
           if (isRetryableQueuedSteerError(error)) {
             const current = ports.getActiveTurnForThread(entry);
+            // The release wake may have raced the outstanding RPC and found
+            // this dispatch still claimed. Retry only a known non-acceptance.
+            if (entry.backend === "codex" && error instanceof CompactTurnSteerDeferred
+              && !ports.isActiveTurnCompacting(entry)) return "retry";
             return current?.turnId !== active.turnId ? "retry" : undefined;
           }
           throw error;
@@ -2240,6 +2245,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           buildThreadIdentityKey(turn.backend, turn.threadId),
         );
         managedReviewService.rebindDeferredReviewStartsForStartedTurn(turn);
+        if (turn.backend === "codex") threadTurnQueue.scheduleThreadDrain(turn);
       }),
     );
     ports.unsubscribers.push(
