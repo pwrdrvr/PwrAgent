@@ -4560,8 +4560,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   });
   /** Say what this shows, and whether its owner stands behind it now. */
   function paintLink(next = link) {
-    link = next;
     if (signal.aborted || denied) return;
+    // Only a successful newest page can clear its error. An older page,
+    // a new machine name or a grant change cannot vouch for the head.
+    if (next === "live" && unread) return paintTurn();
+    link = next;
     // The gateway reads what it carries for another owner, so name it too.
     const { tone, text } = copyState({ link, at: selected && confirmed, machine: named(),
       through: remote && displayName(host), readOnly: !!viewer && !replyable() });
@@ -6175,7 +6178,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
           && applyLive(change));
       }
       const reconnected = link !== "live";
-      paintLink(unread ? "reading" : "live");
+      paintLink("live");
       // A link can name a message that this iPhone had not saved.
       const landing = cursor ? undefined : opens.at;
       if (landing) opens.at = undefined;

@@ -8152,6 +8152,28 @@ const compactPage = (id, text, before) => ({
   ], before,
 });
 
+it.each([WireErrorCode.ERR_ITEM_TOO_LARGE, WireErrorCode.ERR_DEADLINE_EXCEEDED])(
+  "keeps an unconfirmed head status across an access change and an older page (%s)", async code => {
+    let failed = false;
+    const app = await remotePhone({ advertised: [true], windowReader: async (_cache, _thread, before) => {
+      if (before) return compactPage("first", "Earlier answer");
+      if (failed) throw new ReadError(code);
+      return compactPage("last", "Last answer", "older");
+    } });
+    app.thread("Task A").click();
+    await app.tick();
+    failed = true;
+    document.getElementById("refresh").click();
+    await app.tick();
+    const message = code === WireErrorCode.ERR_ITEM_TOO_LARGE ? "Message too large" : "Catching up";
+    await app.setAccess([3, 7]);
+    expect(app.detailStatus.textContent).toContain(message);
+    [...app.detail.querySelectorAll("button")].find(node => node.textContent === "Earlier messages").click();
+    await app.tick();
+    expect(app.detail.textContent).toContain("Earlier answer");
+    expect(app.detailStatus.textContent).toContain(message);
+  });
+
 it.each(["head", "older"])("preserves both reads when the %s times out across another request", async first => {
   const reads = [];
   let lost = false;
