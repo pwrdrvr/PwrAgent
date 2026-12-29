@@ -430,6 +430,16 @@ it("executes the full BB-6 Chief of Staff journey with instructions, Reviewer de
       resultExcerpt: reviewerFindings,
     });
 
+    // Both the operator dispatch and the nested MCP turn keep their
+    // admission project even after the worker's current project changes.
+    expect(db.raw.prepare("SELECT json_extract(metadata, '$.projectKey') FROM task_edges").pluck().all())
+      .toEqual([PROJECT_A, PROJECT_A]);
+    const workerSummary = harness.threadSummaries.get("codex:worker-1")!;
+    harness.threadSummaries.set("codex:worker-1", { ...workerSummary, projectKey: PROJECT_B });
+    expect(harness.store.reflectionOutcomes(PROJECT_A, Date.now())).toHaveLength(2);
+    expect(harness.store.reflectionOutcomes(PROJECT_B, Date.now())).toEqual([]);
+    harness.threadSummaries.set("codex:worker-1", workerSummary);
+
     // Verify SQLite persists ZERO prompt text or assistant output.
     const serializedDb = JSON.stringify({
       roles: db.raw.prepare("SELECT * FROM assigned_agents").all(),

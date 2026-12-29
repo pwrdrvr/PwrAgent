@@ -9,7 +9,7 @@ const source = { file: "AGENTS.md", text: "# Project\n", headroom: 1024 };
 
 function attempt(i: number, role: string, status = "failed"): ReflectionOutcome {
   return {
-    role, roleId: role, id: "private-turn-" + i, parent: "task-" + i,
+    role, roleId: role, backend: "codex", threadId: "worker-" + role, turnId: "turn-" + i, id: "private-turn-" + i, parent: "task-" + i,
     startedAt: now - 100 + i * 2, finishedAt: now - 99 + i * 2, status, failure: "context",
   };
 }
@@ -23,12 +23,12 @@ function scan(rows: ReflectionOutcome[], registered = () => true, read = async (
   });
 }
 
-it("counts only serial retries of the same failed handoff, never parallel work or replay", async () => {
+it("does not call unrelated queued singleton jobs or parallel work retries", async () => {
   const retry = { ...attempt(4, "build", "completed"), parent: "task-1" };
   const parallel = { ...retry, id: "another", startedAt: sample[0]!.startedAt };
   const rows = [retry, ...sample, parallel, retry, ...sample];
   const proposals = await scan(rows);
-  expect(proposals).toMatchObject([{ runs: 5, failures: 3, retries: 1, micros: 0, tokens: 0 }]);
+  expect(proposals).toMatchObject([{ runs: 5, failures: 3, retries: 0, micros: 0, tokens: 0 }]);
   expect(JSON.stringify(proposals)).not.toContain("private-turn");
   expect(await scan(rows.reverse())).toEqual(proposals);
 });
@@ -42,7 +42,7 @@ it("rejects stale previews and revoked enrollment after a read", async () => {
   })).toEqual([]);
 });
 
-it("agrees with a terminal turn census under replay, clock jumps and concurrent revocation", async () => {
+it("agrees with a terminal turn census under replay, a fixed scan time and concurrent revocation", async () => {
   await fc.assert(fc.asyncProperty(fc.scheduler(), fc.array(fc.record({
     role: fc.constantFrom("build", "review", "qa"),
     status: fc.constantFrom("failed", "completed", "running", "interrupted"),
@@ -101,7 +101,9 @@ it("finds recurring rework across roles without inferring a cause from an unclas
     { ...row, failure: null },
     { ...attempt(i + 6, row.role, "completed"), failure: null, parent: row.parent },
   ]);
-  expect(await scan(rows)).toMatchObject([{ retries: 3, title: expect.stringContaining("rework") }]);
+  expect(await scan(rows)).toEqual([]);
+  const iterations = rows.map((row, i) => ({ ...row, run: row.parent, node: "step", item: 0, iteration: i % 2 + 1 }));
+  expect(await scan(iterations)).toMatchObject([{ retries: 3, title: expect.stringContaining("rework") }]);
 });
 
 it("distinguishes workflow item retries from parallel items and intentional loops", async () => {
@@ -128,4 +130,70 @@ it("proposes a byte-exact trim without copying prompt material, only on stable s
   for (const body of ["~~~\n" + text + "~~~\n", "---\n" + text + "---\n", text.replaceAll("PRIVATE", "{{value}}")]) {
     expect(await preview(body)).toEqual([]);
   }
+});
+
+it("trims whole wrapped rules, never a matching prefix with different exceptions", async () => {
+  const preview = (text: string) => reflectProject(projectKey, {
+    now, isRegistered: () => true, outcomes: () => [],
+    sources: async () => [{ ...source, text }], reread: async () => text,
+  });
+  const prefix = "Read the scoped checks first. ".repeat(10) + "\n";
+  expect(await preview(prefix + "Only for A.\n\n" + prefix + "Only for B.\n")).toEqual([]);
+  const wrapped = "Check evidence. ".repeat(8) + "\n" + "Keep context. ".repeat(8) + "\n";
+  expect(await preview(wrapped + "\n" + wrapped)).toMatchObject([
+    { afterBytes: Buffer.byteLength(wrapped + "\n"), plan: expect.stringContaining("4–5") },
+  ]);
+  expect(await preview("A".repeat(25000) + "\n\n" + wrapped + "\n" + wrapped))
+    .toMatchObject([{ detail: expect.stringContaining("still exceeds") }]);
+  expect(await preview("- " + prefix + "\n  - A\n\n- " + prefix + "\n  - B\n")).toEqual([]);
+});
+
+it("never proposes an existing clause, a shadowed target or a change over the chain budget", async () => {
+  const [card] = await scan(sample);
+  const delta = card!.afterBytes - card!.beforeBytes;
+  for (const headroom of [undefined, delta - 1]) {
+    expect(await reflectProject(projectKey, {
+      now, isRegistered: () => true, outcomes: () => sample,
+      sources: async () => [{ ...source, headroom }], reread: async () => source.text,
+    })).toEqual([]);
+  }
+  const updated = source.text + "\n## Delegated work\n\n" + card!.plan.split("\n+ ").at(-1) + "\n";
+  expect(Buffer.byteLength(updated)).toBe(card!.afterBytes);
+  expect(await reflectProject(projectKey, {
+    now, isRegistered: () => true, outcomes: () => sample,
+    sources: async () => [{ ...source, text: updated }], reread: async () => updated,
+  })).toEqual([]);
+});
+
+it("requires separate workers, never advises on delivery errors and cites only bounded, validated turns", async () => {
+  expect(await scan(sample.map(row => ({ ...row, threadId: "shared" })))).toEqual([]);
+  expect(await scan(sample.map(row => ({ ...row, status: "completed", delivery: "failed" })))).toEqual([]);
+  const [card] = await scan(sample);
+  expect(card!.citations).toEqual([
+    { backend: "codex", threadId: "worker-build", turnId: "turn-3" },
+    { backend: "codex", threadId: "worker-review", turnId: "turn-2" },
+  ]);
+  expect(card!.plan).toContain("## Delegated work");
+  expect(await scan(sample.map(row => ({ ...row, threadId: "unsafe message" })))).toEqual([]);
+});
+
+it("offers the next ranked source after suppression and validates its snapshot", async () => {
+  const text = "Retain the acceptance evidence. ".repeat(10) + "\n";
+  const sources = ["a", "b", "c"].map(name => ({ file: ".agents/skills/" + name + "/SKILL.md", text: text.repeat(2) }));
+  const ports = {
+    now, isRegistered: () => true, outcomes: () => [], sources: async () => sources,
+    reread: async () => text.repeat(2),
+  };
+  const [a, b] = await reflectProject(projectKey, ports);
+  const suppressed = () => new Set([a!.key, b!.key]);
+  expect(await reflectProject(projectKey, { ...ports, suppressed })).toMatchObject([{ file: sources[2]!.file }]);
+});
+
+it("prefers a shared repository template and does not claim that a personal override loaded it", async () => {
+  const file = ".agents/prompts/guide.md";
+  const [card] = await reflectProject(projectKey, {
+    now, isRegistered: () => true, outcomes: () => sample.map(row => ({ ...row, template: "guide" })),
+    sources: async () => [source, { file, text: "Review the task." }], reread: async () => "Review the task.",
+  });
+  expect(card).toMatchObject({ file, edit: "clause", plan: expect.stringContaining("confirming") });
 });

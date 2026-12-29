@@ -1,22 +1,26 @@
 import { createHash } from "node:crypto";
 import type { DreamingCandidate } from "@pwragent/shared/automation-savings";
 import { taskPhase } from "@pwragent/shared/assigned-agents";
-import { sensitive } from "./dreaming-corrections";
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { sensitive, validCitation } from "./dreaming-corrections";
 import { studyWindow } from "./dreaming-study";
 
 /** Private owner inputs. Never serialize the rows or source text into a workflow. */
 export type ReflectionOutcome = {
-  id: string; roleId: string; role: string; template?: string | null; parent?: string | null;
+  id: string; backend: string; threadId: string; turnId: string;
+  roleId: string; role: string; template?: string | null; parent?: string | null;
   run?: string | null; node?: string | null; item?: number | null; iteration?: number | null;
   startedAt: number; finishedAt: number; status: string; failure?: string | null;
-  dispatch?: string | null; delivery?: string | null;
+  dispatch?: string | null;
 };
 
-export type ReflectionSource = { file: string; text: string; headroom?: number };
+export type ReflectionSource = { file: string; text: string; headroom?: number; modifiedAt?: number };
 
 export type ReflectionProposal = DreamingCandidate & {
   source: "reflection"; projectKey: string; key: string; kind: "skill"; status: "new";
   title: string; detail: string; plan: string; verification: string[];
+  edit: "trim" | "clause";
+  citations: { backend: string; threadId: string; turnId: string }[];
   failures: number; retries: number; lastAt: number;
   file: string; digest: string; beforeBytes: number; afterBytes: number;
 };
@@ -26,6 +30,7 @@ type ReflectionPorts = {
   isRegistered: (projectKey: string) => boolean;
   outcomes: (projectKey: string, now: number) => ReflectionOutcome[];
   sources: (templates: ReadonlySet<string>, needsRoom: boolean) => Promise<ReflectionSource[]>;
+  suppressed?: (keys: string[]) => ReadonlySet<string>;
   reread: (file: string) => Promise<string | undefined>;
 };
 
@@ -35,7 +40,6 @@ const clauses = {
   context: "For delegated work, pass file paths, line ranges and a short summary instead of pasting entire files.",
   deadline: "Before starting another long step near a delegation deadline, report completed checks and the next unfinished step.",
   rework: "When retrying a failed handoff, include the unmet acceptance check and the last completed step so the next role can resume there.",
-  delivery: "Before repeating a handoff after a failed result delivery, check the original dispatch status and recover the completed result.",
 };
 type Signal = keyof typeof clauses;
 type Attempt = ReflectionOutcome & { signal?: Signal; retried?: boolean };
@@ -45,12 +49,14 @@ function attempts(rows: ReflectionOutcome[], now: number) {
   for (const row of rows.slice(0, 2048)) {
     const phase = taskPhase(row.status);
     if (!row.id || !row.roleId || !safeName(row.role) || unique.has(row.id)
+      || !isAppServerBackendKind(row.backend) || sensitive(row.backend)
+      || !validCitation(row.threadId) || !validCitation(row.turnId)
       || !Number.isSafeInteger(row.startedAt) || !Number.isSafeInteger(row.finishedAt)
       || row.startedAt < now - studyWindow || row.finishedAt < row.startedAt || row.finishedAt > now
       || (phase !== "done" && phase !== "failed")
       || (row.dispatch && taskPhase(row.dispatch) !== phase)) continue;
     // An HTTP timeout is not evidence that the task overran its deadline.
-    const signal = phase === "done" ? (row.delivery === "failed" ? "delivery" : undefined)
+    const signal = phase === "done" ? undefined
       : row.status === "timeout" ? "deadline" : row.failure === "context" ? "context" : undefined;
     unique.set(row.id, { ...row, signal });
   }
@@ -58,12 +64,12 @@ function attempts(rows: ReflectionOutcome[], now: number) {
   const ordered = [...unique.values()].sort((a, b) => a.startedAt - b.startedAt || a.id.localeCompare(b.id));
   const previous = new Map<string, Attempt>();
   for (const row of ordered) {
-    const workflow = row.run && row.node && row.iteration != null;
-    if (!workflow && !row.parent) continue;
-    const key = JSON.stringify(workflow ? [row.roleId, row.run, row.node, row.item] : [row.roleId, row.parent]);
+    // Singleton queues can serialize unrelated work from one parent turn.
+    if (!row.run || !row.node || row.iteration == null) continue;
+    const key = JSON.stringify([row.roleId, row.run, row.node, row.item]);
     const prior = previous.get(key);
     if (prior && prior.finishedAt <= row.startedAt && taskPhase(prior.status) === "failed"
-      && (!workflow || row.iteration! > prior.iteration!) && (prior.signal || !prior.failure)) {
+      && row.iteration > prior.iteration! && (prior.signal || !prior.failure)) {
       prior.retried = true;
       prior.signal ??= "rework";
     }
@@ -82,7 +88,8 @@ function recurring(rows: Attempt[]) {
   }
   return [...groups].filter(([, group]) => group.length >= 3
     && new Set(group.map(row => row.roleId)).size >= 2
-    && new Set(group.map(row => row.parent ?? row.id)).size >= 2)
+    && new Set(group.map(row => JSON.stringify([row.backend, row.threadId]))).size >= 2
+    && new Set(group.map(row => row.run ? JSON.stringify([row.run, row.node, row.item]) : row.parent ?? row.id)).size >= 2)
     .sort(([, a], [, b]) => b.length - a.length || b[0]!.finishedAt - a[0]!.finishedAt);
 }
 
@@ -95,11 +102,12 @@ function trimDuplicate(text: string): Edit | undefined {
   const seen = new Map<string, number>();
   let header = lines[0]?.trim() === "---";
   let fence = "";
-  let best: { index: number; keep: number; bytes: number } | undefined;
-  for (const [index, line] of lines.entries()) {
+  let best: { start: number; end: number; keep: number; bytes: number; identity: string } | undefined;
+  for (let start = 0; start < lines.length; start++) {
+    const line = lines[start]!;
     const value = line.trim();
     if (header) {
-      if (index > 0 && value === "---") header = false;
+      if (start > 0 && value === "---") header = false;
       continue;
     }
     if (fence) {
@@ -108,66 +116,85 @@ function trimDuplicate(text: string): Edit | undefined {
     }
     fence = /^(\x60{3,}|~{3,})/.exec(value)?.[1] ?? "";
     if (fence || /^#/.test(value)) seen.clear();
-    if (fence || !/^(?:[-*] )?\p{L}/u.test(line) || /[<>{}|\x60]/.test(value)) continue;
-    const bytes = Buffer.byteLength(line);
-    if (bytes < 200) continue;
-    const keep = seen.get(value);
-    if (keep === undefined) seen.set(value, index);
-    else if (!best || bytes > best.bytes) best = { index, keep, bytes };
+    if (fence || !/^(?:[-*] )?\p{L}/u.test(line)) continue;
+    let end = start + 1;
+    while (end < lines.length && lines[end]!.trim() && !/^(?:[-*] |#|\s*(?:\x60{3,}|~{3,}))/.test(lines[end]!)) end++;
+    // Some files repeat one long line verbatim without a paragraph break.
+    if (end === start + 2 && lines[start + 1]!.trim() === value) end--;
+    const block = lines.slice(start, end).join("");
+    const key = block.trimEnd();
+    const bytes = Buffer.byteLength(block);
+    const nested = /^[-*] /.test(line) && /^\s+\S/.test(lines[end + 1] ?? "");
+    if (!nested && bytes >= 200 && !/[<>{}|\x60]/.test(block)) {
+      const keep = seen.get(key);
+      if (keep === undefined) seen.set(key, start);
+      else if (!best || bytes > best.bytes) best = { start, end, keep, bytes, identity: hash(key) };
+    }
+    start = end - 1;
   }
   if (!best) return;
-  const { keep, index } = best;
-  const identity = hash(lines[index]!.trim());
-  lines.splice(index, 1);
+  const { start, end, keep, bytes, identity } = best;
+  lines.splice(start, end - start);
+  const range = (index: number) => end - start === 1 ? `line ${index + 1}` : `lines ${index + 1}–${index + end - start}`;
   return {
     identity, after: lines.join(""), title: "Trim a duplicate instruction",
-    plan: `Keep line ${keep + 1}. Delete the identical instruction at line ${index + 1} (−${best.bytes} bytes).`,
+    plan: `Keep ${range(keep)}. Delete the identical instruction at ${range(start)} (−${bytes} bytes).`,
   };
 }
 
 function handoff(source: ReflectionSource, signal: Signal): Edit | undefined {
   const { text, headroom } = source;
   const clause = clauses[signal];
-  if (source.file !== "AGENTS.md" || headroom === undefined || text.includes(clause)) return;
+  const root = source.file === "AGENTS.md";
+  if ((root && headroom === undefined) || text.includes(clause)
+    || /^## Delegated work\s*$/m.test(text)) return;
   const newline = text.includes("\r\n") ? "\r\n" : "\n";
-  const patch = (text.endsWith("\n") ? "" : newline) + newline + clause + newline;
-  if (Buffer.byteLength(patch) > headroom || Buffer.byteLength(text + patch) > 24 * 1024) return;
+  const patch = (text.endsWith("\n") ? "" : newline) + newline + "## Delegated work" + newline + newline + clause + newline;
+  if (root && Buffer.byteLength(patch) > headroom!) return;
+  if (Buffer.byteLength(text + patch) > (root ? 24 : 64) * 1024) return;
+  const scope = root ? "For threads loading AGENTS.md" : "After confirming both roles load this repository template";
   return {
     identity: signal, after: text + patch, title: `Review recurring ${signal} failures across roles`,
-    plan: `For all project threads, append one paragraph after line ${text.trimEnd().split("\n").length} (+${Buffer.byteLength(patch)} bytes).\n+ ${clause}`,
+    plan: `${scope}, append at EOF (+${Buffer.byteLength(patch)} bytes).\n+ ## Delegated work\n+\n+ ${clause}`,
   };
 }
 
-function proposal(projectKey: string, source: ReflectionSource, edit: Edit, now: number,
+function proposal(projectKey: string, source: ReflectionSource, edit: Edit,
   evidence: Attempt[], runs: number): ReflectionProposal {
   const { file, text } = source;
   const beforeBytes = Buffer.byteLength(text);
   const afterBytes = Buffer.byteLength(edit.after);
   const digest = hash(text);
   const roles = new Set<string>();
-  const citations: string[] = [];
+  const citations: ReflectionProposal["citations"] = [];
+  const examples: string[] = [];
   for (const row of evidence) {
     if (roles.has(row.roleId)) continue;
     roles.add(row.roleId);
-    citations.push(`${row.role} at ${new Date(row.finishedAt).toISOString()} #${hash(row.id)}`);
+    const { backend, threadId, turnId } = row;
+    citations.push({ backend, threadId, turnId });
+    examples.push(`${row.role} at ${new Date(row.finishedAt).toISOString()} #${hash(row.id)}`);
     if (citations.length === 3) break;
   }
   const retries = evidence.filter(row => row.retried).length;
   const summary = evidence.length
-    ? `${evidence.length} ${evidence[0]!.signal} incidents in ${runs} sampled handoffs over 7 days, ${retries} likely retries. ${citations.join(", ")}.`
+    ? `${evidence.length} ${evidence[0]!.signal} incidents in ${runs} sampled handoffs over 7 days, ${retries} likely retries. ${examples.join(", ")}.`
     : "Repeated guidance in the current file.";
+  const over = file === "AGENTS.md" && afterBytes > 24 * 1024;
   const slug = hash(JSON.stringify([projectKey, file, edit.identity]));
   return {
     source: "reflection", projectKey, key: "reflection-" + slug, slug, kind: "skill", status: "new",
-    file, digest, beforeBytes, afterBytes, title: edit.title + " · " + file,
-    detail: `${file} @ ${digest} · ${beforeBytes} → ${afterBytes} bytes. ${summary}`,
+    file, digest, beforeBytes, afterBytes, citations, edit: afterBytes < beforeBytes ? "trim" : "clause", title: edit.title + " · " + file,
+    detail: `${file} @ ${digest} · ${beforeBytes} → ${afterBytes} bytes. ${summary}${over ? " The result still exceeds 24 KiB. Further trimming is required." : ""}`,
     plan: `Review only. ${edit.plan}`,
     verification: [
       `Confirm ${file} still matches SHA-256 prefix ${digest} and review the surrounding instructions.`,
       "Preserve all safety rules, approvals and template variables. Dismiss if the scope or wording differs.",
-      "Check the proposed diff manually and run pnpm lint:agent-instructions where available before adoption.",
+      file === "AGENTS.md"
+        ? "Check root and nested instruction limits. Run pnpm lint:agent-instructions where available before adoption."
+        : "Verify front matter, references and any variables against the original file.",
     ],
-    failures: evidence.length, retries, runs, lastAt: evidence[0]?.finishedAt ?? now, tokens: 0, micros: 0,
+    failures: evidence.length, retries, runs, lastAt: evidence.reduce((latest, row) => Math.max(latest, row.finishedAt), 0) || source.modifiedAt || 0, tokens: 0, micros: 0,
   };
 }
 
@@ -186,31 +213,40 @@ export async function reflectProject(projectKey: string, ports: ReflectionPorts)
   const sources = await ports.sources(templates, groups.length > 0);
   if (!ports.isRegistered(projectKey)) return [];
   const candidates: ReflectionProposal[] = [];
+  const targets = new Map<string, ReflectionSource>();
   for (const source of sources.slice(0, 25)) {
     const { file, text } = source;
     if (!text.trim() || text.includes("\0") || Buffer.byteLength(text) > 65536) continue;
     const skill = /^\.agents\/skills\/([a-z0-9-]+)\/SKILL\.md$/.exec(file)?.[1];
     const prompt = /^\.agents\/prompts\/([a-z0-9_.-]+)\.md$/.exec(file)?.[1];
     if (file !== "AGENTS.md" && !(skill && safeName(skill)) && !(prompt && templates.has(prompt))) continue;
-    let edit = trimDuplicate(text);
-    let evidence: Attempt[] = [];
-    if (file === "AGENTS.md") {
-      for (const [signal, group] of groups) {
-        if (edit && signal !== "context") continue;
-        edit ??= handoff(source, signal);
-        if (edit) {
-          evidence = group;
-          break;
-        }
-      }
-    }
-    if (edit) candidates.push(proposal(projectKey, source, edit, now, evidence, evidence.length ? rows.length : 0));
+    const trim = trimDuplicate(text);
+    if (trim) candidates.push(proposal(projectKey, source, trim, [], 0));
+    if (!skill) targets.set(file, source);
+  }
+
+  for (const [signal, group] of groups) {
+    const name = group[0]!.template;
+    // Never open personal or profile prompts. A matching repository file
+    // can be shadowed, so require the reviewer to confirm actual selection.
+    const shared = name && group.every(row => row.template === name)
+      ? targets.get(`.agents/prompts/${name}.md`) : undefined;
+    const target = shared ?? targets.get("AGENTS.md");
+    if (!target) continue;
+    const edit = handoff(target, signal);
+    if (edit) candidates.push(proposal(projectKey, target, edit, group, rows.length));
   }
 
   candidates.sort((a, b) => b.failures - a.failures || b.retries - a.retries
     || (b.beforeBytes - b.afterBytes) - (a.beforeBytes - a.afterBytes) || a.file.localeCompare(b.file));
   const results: ReflectionProposal[] = [];
-  for (const card of candidates.slice(0, 2)) {
+  if (!candidates.length) return [];
+  const suppressed = ports.suppressed?.(candidates.map(card => card.key));
+  const selected = new Set<string>();
+  for (const card of candidates) {
+    if (suppressed?.has(card.key) || selected.has(card.file)) continue;
+    selected.add(card.file);
+    if (selected.size > 2) break;
     const live = await ports.reread(card.file);
     if (!ports.isRegistered(projectKey)) return [];
     if (live !== undefined && hash(live) === card.digest) results.push(card);
