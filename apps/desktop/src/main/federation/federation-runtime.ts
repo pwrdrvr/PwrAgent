@@ -1,6 +1,7 @@
 import { OWNER_INTEREST_VERSIONS, type OwnerEvent } from "@pwragent/shared/contracts/pwf3-registry";
 import { isDeepStrictEqual } from "node:util";
 import { OwnerDirectory, type DirectoryRow, type DirectorySink } from "@pwragent/owner-core/owner-directory";
+import { nativeRouteRevision, preferRoute, relayWeight, routeRank, type RouteRank } from "./pwf3-route-rank";
 import { directorySummary } from "./pwf3-directory";
 import { LegacyDirectoryReceivers, type LegacyPeer, directoryDelta, directoryPage as FEDERATION_PEER_DIRECTORY_PAGE_METHOD } from "./legacy-directory";
 import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
@@ -2319,6 +2320,8 @@ export class DesktopFederationRuntime {
     peer: string; session: string; via: string; timer: ReturnType<typeof setTimeout>;
   }>();
   private readonly routeRevisions = new Map<string, { link: FederationRouterConnection; upstream?: string; revision: string }>();
+  private readonly relayWeight = relayWeight();
+  private readonly routeRanks = new WeakMap<FederationPeerSummary, RouteRank>();
   private readonly advertisedRevision = new WeakMap<FederationPeerSummary, string>();
   private readonly advertisedSupport = new WeakMap<FederationPeerSummary, PeerDirectoryEntry>();
   private readonly peerDirectoryReceivers = new LegacyDirectoryReceivers();
@@ -9036,7 +9039,8 @@ export class DesktopFederationRuntime {
       for (const [peerId, candidate] of entries) {
         if (candidate.status !== "connected") continue;
         if (this.isPeerLocallyRevoked(peerId, storedById)) continue;
-        if (!fallbackByPeer.has(peerId)) {
+        const current = fallbackByPeer.get(peerId);
+        if (!current || this.preferNativeRoute(candidate, sourceId, current.peer, current.sourceId)) {
           fallbackByPeer.set(peerId, { sourceId, peer: candidate });
         }
       }
@@ -9953,7 +9957,11 @@ export class DesktopFederationRuntime {
       if (link && peer.status === "connected") {
         stale.delete(peer.id);
         const prior = this.routeRevisions.get(peer.id);
-        routeRevision = prior?.link === link && prior.upstream === upstream ? prior.revision : randomUUID();
+        routeRevision = prior?.link === link && prior.upstream === upstream
+          ? prior.revision
+          : link.wireVersion === 3
+            ? nativeRouteRevision(this.relayWeight, advertised ? this.routeRanks.get(advertised) : undefined)
+            : randomUUID();
         if (prior?.revision !== routeRevision) this.routeRevisions.set(peer.id, { link, upstream, revision: routeRevision });
       }
       yield {
@@ -10151,7 +10159,16 @@ export class DesktopFederationRuntime {
       };
       const revision = native ? native[index].desktop?.routeRevision : sourceConnection?.peerDirectoryDelta && routeRevision;
       if (typeof revision === "string" && revision.length <= 64) this.advertisedRevision.set(entry, revision);
-      if (native) this.advertisedSupport.set(entry, native[index]);
+      if (native) {
+        const rank = typeof revision === "string" && routeRank(revision);
+        // The sender is already eight links from this destination. A ninth
+        // link could never pass native forwarding's validPath check.
+        if (rank && peer.id !== source && peer.status === "connected") {
+          if (rank.links === 8) continue;
+          this.routeRanks.set(entry, rank);
+        }
+        this.advertisedSupport.set(entry, native[index]);
+      }
       sourceEntries.set(peer.id, entry);
     }
     for (const [key, pending] of this.pendingTerminalRecovery) {
@@ -10164,6 +10181,13 @@ export class DesktopFederationRuntime {
       disconnectReason: "Federation peer is no longer advertised by the gateway.",
       storedById,
     });
+  }
+
+  private preferNativeRoute(candidate: FederationPeerSummary, source: string, current: FederationPeerSummary, via: string) {
+    const rank = this.routeRanks.get(candidate);
+    const previous = this.routeRanks.get(current);
+    if (rank && previous) return preferRoute(rank, source, previous, via);
+    return undefined;
   }
 
   private reconcileRemotePeerDirectory(options: {
@@ -10224,8 +10248,9 @@ export class DesktopFederationRuntime {
               peerId === sourceId
               || (
                 existingRoute !== undefined
-                && previousRoutes.get(peerId) === sourceId
                 && existingRoute !== sourceId
+                && (this.preferNativeRoute(candidate, sourceId, existing, existingRoute)
+                  ?? (previousRoutes.get(peerId) === sourceId))
               )
             )
           );
@@ -10237,6 +10262,8 @@ export class DesktopFederationRuntime {
           lastActivityAt: candidate.lastActivityAt ?? previous?.lastActivityAt,
           canRevoke: false,
         };
+        const rank = this.routeRanks.get(candidate);
+        if (rank) this.routeRanks.set(selected, rank);
         const revision = this.advertisedRevision.get(candidate);
         if (revision !== undefined) this.advertisedRevision.set(selected, revision);
         const hints = this.advertisedSupport.get(candidate);
