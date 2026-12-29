@@ -6,7 +6,7 @@ import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigatio
 import { explicitHigherLevelDailyLimit, factoryDailyLimitSources, resolveFactoryCodingBudgetMode } from "@pwragent/shared/factory-budget";
 import { OPENAI_FACTORY_DECISION_MAX_USD, selectFactoryDecisionRoute } from "@pwragent/shared/factory-landing-risk";
 import {
-  resolveFactoryProjectAutomation, BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_LAUNCH_REQUEST_CEILINGS, FACTORY_PR_LATE_SKILLS, factoryOpenPrAuthority,
+  resolveFactoryProjectAutomation, BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_LAUNCH_REQUEST_CEILINGS, factoryAuditSkills, FACTORY_UX_PLANNING, factoryOpenPrAuthority,
   type FactoryProjectSetupSnapshot,
 } from "@pwragent/shared/factory-workflow";
 import {
@@ -278,7 +278,8 @@ function describe(
       hold("semi_auto", "The default branch restricts automatic execution.", "policy");
     }
   }
-  for (const name of FACTORY_PR_LATE_SKILLS) {
+  const audits = factoryAuditSkills(skills, snapshot.workflow.steps.find(step => step.id === "investigate")?.auditSkills);
+  for (const name of audits) {
     if (!skills.includes(name)) hold("semi_auto", "Enable " + name + " on the implementing harness.", "configuration", "skills");
   }
   if (automation.paused) hold("semi_auto", "Automation is paused. Resume separately in Factory.", "authority", "factory");
@@ -327,7 +328,8 @@ function describe(
       { setting: "Branch intake", value: "PR Late checks idle local threads for a linked, clean branch ahead of its base. Unlinked branches are excluded." },
       { setting: "Signed commits", value: "Already enforced by the pr-late launch" },
       { setting: "Included in pr-late", value: "CI repair and conflict recovery" },
-      { setting: "Before publication", value: "Run " + FACTORY_PR_LATE_SKILLS.join(", ") + ". Fix findings, review independently with auto-fix, rebase if needed and verify signed commits." },
+      { setting: "Planning", value: FACTORY_UX_PLANNING },
+      { setting: "Before publication", value: "Run " + audits.join(", ") + ". Fix findings, review independently with auto-fix, rebase if needed and verify signed commits." },
       { setting: "Publication", value: "One ready PR requires the effective auto_ready gate and repository and thread forge permission." },
       { setting: "Attached PR recovery", value: "PR Late handles CI flakes, regressions and conflicts with repair permission. Requires Auto-fix on the winning thread and applicable project rules." },
       { setting: "Separate workflow", value: "Does not enroll ci-red-triage-and-fix." },
@@ -448,7 +450,7 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
     // The proposal snapshot and the guarded write revision must observe the
     // same settings, even if an operator edits them while Git resolves HEAD.
     const snapshot = projectSetupSnapshot(key, env, project);
-    return describe(snapshot, project, env, FACTORY_PR_LATE_SKILLS.filter((name) => skills.includes(name)), head, preferences);
+    return describe(snapshot, project, env, factoryAuditSkills(skills, snapshot.workflow.steps.find(step => step.id === "investigate")?.auditSkills).filter(name => skills.includes(name)), head, preferences);
   }
 
   async function apply(

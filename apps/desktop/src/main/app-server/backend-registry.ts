@@ -1328,6 +1328,11 @@ type QueuedExecutionMode = {
 export class ThreadInspectionUnavailable extends Error {}
 
 export class DesktopBackendRegistry {
+  /** Receipt observer only. The explicit Claude handoff retains its normal admission and routing. */
+  factoryUxAccepted?: (child: {
+    threadId: string; turnId: string; model?: string; reasoningEffort?: string;
+    origin: import("@pwragent/shared/contracts/thread-orchestration-tools").ThreadHandoffOrigin;
+  }) => void;
   private readonly factoryTurnPins = new Map<string, FactoryTurnPin>();
   /** Immediate admissions only. This authority is never restored from a receipt. */
   private readonly factoryBuilderStarts = new Map<string, {
@@ -16572,6 +16577,16 @@ export class DesktopBackendRegistry {
               });
             });
             startedTurnId = started.turnId;
+            if (overlay?.handoffOrigin && !endedTurnIds) {
+              try {
+                this.factoryUxAccepted?.({
+                  threadId: params.threadId, turnId: started.turnId, origin: overlay.handoffOrigin,
+                  model: prepared.model, reasoningEffort: prepared.reasoningEffort,
+                });
+              } catch (error) {
+                backendRegistryLog.warn("factory_ux_receipt_failed", { error: String(error) });
+              }
+            }
             if (endedTurnIds) {
               if (!endedTurnIds.has(started.turnId)) {
                 this.activeClaudeCompactionTurns.set(params.threadId, started.turnId);

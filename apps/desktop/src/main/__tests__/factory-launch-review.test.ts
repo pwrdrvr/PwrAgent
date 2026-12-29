@@ -407,3 +407,34 @@ it.each(["skills", "spend", "reservation", "uncertain"])("recovers only a provab
     clock.restore();
   }
 });
+
+it("prefers the three repository audit paths and marks only an accepted investigation", async () => {
+  const { input, ports, owner } = fixture("prompt");
+  const names = ["model-based-bug-hunt", "dst-state-machine-audit", "pwragent-scaling-audit"];
+  const paths = names.map(name => "/work/.agents/skills/" + name + "/SKILL.md");
+  ports.listSkills = async () => [
+    ...FACTORY_PR_LATE_SKILLS.map(name => ({ name })),
+    ...names.map((name, i) => ({ name, path: paths[i] })),
+  ];
+  const mark = ports.mark = vi.fn(async () => {});
+  expect(await owner().advance(input)).toMatchObject({ status: "running" });
+  const prompt = vi.mocked(ports.startTurn).mock.calls[0]![1].prompt;
+  for (const path of paths) expect(prompt).toContain(path);
+  expect(mark).toHaveBeenCalledWith(input, "👀", "work-1");
+});
+
+it("marks a validated auto-fix verdict even with open findings, never submission", async () => {
+  const { input, ports, owner, resume } = fixture();
+  const mark = ports.mark = vi.fn(async () => {});
+  await owner().advance(input);
+  expect(mark).not.toHaveBeenCalled();
+  await resume();
+  expect(mark).toHaveBeenCalledWith({ ...input, resume: true }, "🚀", "r");
+});
+
+it("holds before spend when workflow edits lack upfront design", async () => {
+  const { input, ports, owner } = fixture("prompt");
+  ports.ux = async () => { throw new Error("Missing upfront design"); };
+  expect(await owner().advance(input)).toMatchObject({ status: "blocked", reason: "Missing upfront design" });
+  expect(ports.reserveSpend).not.toHaveBeenCalled();
+});
