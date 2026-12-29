@@ -241,7 +241,9 @@ import { ThreadServers, THREAD_SERVER_SCAN_MS } from "./thread-servers";
 import type { PhoneLinkTarget } from "./connect-links";
 import { SERVICE_LEASE_MS } from "./federation-service-socket";
 import { serviceDataEnvelope } from "./federation-service-stream";
-import { pullDesktopMarkdown, FederationFilePullReader, FILE_PULL_MARKDOWN_METHOD, FILE_RESOLVE_TRANSCRIPT_METHOD, readFederatedAcpSkills, resolveFilePullThread } from "./federation-file-pull";
+import { resolveDefaultCodexHome } from "@pwrdrvr/codex-discovery";
+import { isThreadVisualizationOutput } from "../visualization-outputs";
+import { previewSelector, pullDesktopMarkdown, FederationFilePullReader, FILE_PULL_MARKDOWN_METHOD, FILE_RESOLVE_TRANSCRIPT_METHOD, readFederatedAcpSkills, resolveFilePullThread } from "./federation-file-pull";
 import type {
   HandoffInstanceThreadRequest,
   HandoffInstanceThreadResult,
@@ -5689,7 +5691,7 @@ export class DesktopFederationRuntime {
     if (native) return await pullDesktopMarkdown(native.transfers, request);
     return await this.rpcFor(target).request<ReadMarkdownFileResponse>({
       method: FILE_PULL_MARKDOWN_METHOD,
-      params: { path: request.path, thread: request.thread },
+      params: { ...previewSelector(request), thread: request.thread },
     });
   }
 
@@ -7135,6 +7137,14 @@ export class DesktopFederationRuntime {
       return await this.threadHandoffService!.prepare(params);
     });
     const filePullReader = new FederationFilePullReader({
+      isVisualizationOutput: (file, thread) => isThreadVisualizationOutput(file, thread, {
+        codexHome: thread.backend === "codex"
+          ? getDesktopSettingsService().resolveStartupCodexHome() ?? resolveDefaultCodexHome()
+          : undefined,
+        agentSessionId: thread.backend === "acp:antigravity"
+          ? getDesktopBackendRegistry().getAntigravityAgentSessionId(thread.threadId)
+          : undefined,
+      }),
       permissions: () => this.receiverPermissions(),
       resolveThread: (backend, threadId) =>
         resolveFilePullThread(getDesktopBackendRegistry(), backend, threadId),

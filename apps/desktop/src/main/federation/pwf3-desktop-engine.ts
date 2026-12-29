@@ -1200,10 +1200,11 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       async download(request, viewer) {
         if (request.purpose !== "preview") return resources.download!(request, viewer);
         const { target, selector } = request;
-        if (target.kind !== "thread" || !("path" in selector) || !access.canRead(viewer, target.thread)) {
+        if (target.kind !== "thread" || !("path" in selector || "visualizationPath" in selector)
+          || !access.canRead(viewer, target.thread)) {
           throw new CommandError(E.ERR_SCOPE_DENIED);
         }
-        const result = await desktop.preview.readPreview({ thread: target.thread, path: selector.path });
+        const result = await desktop.preview.readPreview({ thread: target.thread, ...selector });
         if (!access.canRead(viewer, target.thread)) throw new CommandError(E.ERR_SCOPE_DENIED);
         return { bytes: result.bytes, name: basename(result.path), mediaType: "text/plain" };
       },

@@ -554,7 +554,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x7ded` | `{1:2,2:20,3:1,4:1,5:2,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:18}` | 8191 |
+| Current desktop | `0x7ded` | `{1:2,2:21,3:1,4:1,5:2,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:18}` | 8191 |
 | Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:2,10:1,13:18}` | 639 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x7dec`). Set bit 9 only while a native QUIC link is available (`0x7fed` with compression).
@@ -1060,6 +1060,8 @@ Purpose is explicit. Never classify by `thread-file:`, synthetic MIME, extension
 | `resource.status` | Ref → state (prepared, transferring, committed, aborted or expired) and verified contiguous offset |
 | `resource.commit` | Ref → verified committed ref after barrier, full length and digest checks. Repeat returns the same result. |
 | `resource.abort` | `{ref, release?: true}` → final status. An ordinary abort discards uncommitted staging and releases bindings. Explicit release also surrenders the caller’s unclaimed upload stage, even after commit. Neither removes a published inbox file or revokes a claimed upload. |
+
+**Inline visualizations (THREADS_CORE v21).** A `resource.prepare` download with purpose `preview` and a thread target may select an HTML chart with `visualizationPath` at selector key 8. Require scope mask 259, as for other previews. The owner checks file-pull permission, thread ownership, the resolved HTML extension and the 1 MiB limit before transfer. If the peer lacks v21, do not retry with the ordinary path selector. Ordinary previews retain their v2 encoding and admission rules.
 
 Lane 5 BLOB_CHUNK contains only `u64_be(offset) || raw bytes`. Enforce ordered offsets, credit, bounded staging and backpressure. BLOB_ACK records hop progress. STREAM_BARRIER must traverse the downstream chain before success. Recover interrupted commit by status, never infer success from a fragment ACK. Reject foreign, corrupt, mismatched or expired refs. A turn references only committed resources. The owner verifies inbox files, sanitizes names and generates the manifest locally from actual paths, sizes and digests. Ignore peer-supplied manifests. Only the same authorized steer and its immediate, definitively safe fallback may reuse the prepared files. An uncertain steer requires receipt recovery first.
 

@@ -30,6 +30,11 @@ export function fingerprints(operations: readonly Operation[], portable = false)
       })) {
         return { ...value, variants: value.variants.slice(0, -tail.length) };
       }
+      if (key === "resource.prepare" && value?.kind === "union" && value.variants.length === 4
+        && value.variants[3].fields?.length === 1 && value.variants[3].fields[0].name === "visualizationPath"
+        && value.variants[3].fields[0].key === 8) {
+        return { ...value, variants: value.variants.slice(0, -1) };
+      }
       // Keep the published u32 arm of file.push receipts, including nested events.
       if ((key === "command.dispatch/file.push" || key === "command.receipt/file.push" || key === "events.subscribe/command")
         && value?.kind === "union" && value.variants.length === 2

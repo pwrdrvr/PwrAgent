@@ -21,6 +21,7 @@ export const PWF3_THREAD_LIST_WATCH_VERSION = 17;
 export const PWF3_PIN_PAGE_VERSION = 18;
 export const PWF3_SCHEDULED_RETURN_VERSION = 19;
 export const PWF3_WINDOW_SUMMARY_VERSION = 20;
+export const PWF3_VISUALIZATION_PREVIEW_VERSION = 21;
 export const PWF3_LINK_REFUSAL_VERSION = 4;
 
 // A scope names the legs on which the requirement applies. In particular,
@@ -68,6 +69,7 @@ export const pwf3ProfileHistory = {
     [PWF3_PIN_PAGE_VERSION, "desktop", "mountedPage"],
     [PWF3_SCHEDULED_RETURN_VERSION, "desktop", "scheduledReturn"],
     [PWF3_WINDOW_SUMMARY_VERSION, "desktop", "windowSummary"],
+    [PWF3_VISUALIZATION_PREVIEW_VERSION, "desktop", "visualizationPreview"],
   ],
   THREAD_TODOS: [[1, "todos", "threadTodos"]],
   THREAD_DEPENDENCIES: [[1, "desktop", "dependencies"]],
@@ -125,6 +127,7 @@ export const pwf3Implementations: Record<Leg, readonly string[]> = {
     "mergeMethods", "viewerOperations", "lensRange", "mcpFailures", "shortLivedServers", "launchOrigin",
     "earlierRevision", "threadList", "directories", "subAgents", "starMap", "mountedPage", "scheduledReturn",
     "windowSummary",
+    "visualizationPreview",
     "threadTodos", "dependencies", "git", "selectedWorkspace", "mergeProposal", "schedules", "messaging", "destinationLookup", "unbind", "factory",
     "research", "pty", "tcp", "declareLink", "threadServices", "servers", "stopServer", "linkRefusal", "checkouts",
   ],

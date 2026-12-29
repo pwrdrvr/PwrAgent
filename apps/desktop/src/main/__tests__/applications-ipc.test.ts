@@ -314,6 +314,42 @@ describe("application IPC", () => {
     }
   });
 
+  it("limits automatic visualization reads to bounded HTML owned by the thread", async () => {
+    registerApplicationIpcHandlers();
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-visual-"));
+    const thread = { backend: "codex", threadId: "thread-1" };
+    const read = (file: string, extra = {}) =>
+      mocks.handlers.get(MARKDOWN_FILE_READ_CHANNEL)?.({}, { path: file, thread, inlineVisualization: true, ...extra });
+    try {
+      const project = path.join(root, "project");
+      await mkdir(project);
+      const own = path.join(project, "chart.html");
+      const outside = path.join(root, "other.html");
+      const other = path.join(project, "data.json");
+      const alias = path.join(project, "alias.html");
+      for (const file of [own, outside, other]) await writeFile(file, "hello");
+      mocks.resolveThread.mockResolvedValue({ projectKey: project, linkedDirectories: [] });
+      expect(await read(own)).toEqual({ path: own, content: "hello" });
+      expect(await read(own, { thread: undefined })).toEqual({ path: own, error: expect.any(String) });
+      for (const file of [outside, other]) {
+        expect(await read(file)).toEqual({ path: file, error: expect.any(String) });
+        if (process.platform !== "win32") {
+          await symlink(file, alias);
+          expect(await read(alias)).toEqual({ path: alias, error: expect.any(String) });
+          await rm(alias);
+        }
+      }
+      await writeFile(own, "a".repeat(1024 * 1024 + 1));
+      expect(await read(own)).toEqual({ path: own, error: expect.any(String) });
+      const federationTarget = { scope: "remote", instanceId: "owner" };
+      expect(await read("/owner/page.html", { federationTarget }))
+        .toEqual({ path: "/owner/page.html", content: "<script></script>" });
+    } finally {
+      mocks.resolveThread.mockResolvedValue({ projectKey: "/owner", linkedDirectories: [] });
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("opens applications on the selected federation peer", async () => {
     const { APPLICATION_OPEN_CHANNEL } = await import("../../shared/ipc");
     registerApplicationIpcHandlers();

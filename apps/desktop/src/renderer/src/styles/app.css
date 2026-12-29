@@ -40337,6 +40337,126 @@ button.inbox-entry__thread:focus-visible {
   margin-top: 0;
 }
 
+.visualization-slot {
+  margin: 0;
+  width: min(100%, 736px);
+  min-width: 0;
+}
+
+.visualization {
+  position: static;
+  margin: 0;
+  width: 100%;
+  padding: 0;
+  color: inherit;
+  /* Clip, not hidden: focus inside a hidden box can still scroll it. */
+  overflow: clip;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+
+.visualization-slot[data-wide="true"] {
+  width: min(100%, 1024px);
+}
+
+.visualization__header,
+.visualization__status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  font-size: var(--transcript-text-size);
+  line-height: 1.4;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.visualization__header {
+  min-height: 34px;
+  padding: 2px 6px 2px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.visualization__header span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.visualization button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  width: 28px;
+  height: 28px;
+  cursor: pointer;
+}
+
+.visualization__status button {
+  width: auto;
+  margin-left: auto;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+}
+
+.visualization-slot:focus-visible,
+.visualization button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.visualization button:hover {
+  color: var(--text-primary);
+  background: var(--bg-panel-hover);
+}
+
+.visualization__loading {
+  min-height: 320px;
+  display: grid;
+  place-items: center;
+  font-size: var(--transcript-text-size);
+  color: var(--text-secondary);
+}
+
+.visualization > iframe {
+  display: block;
+  width: 100%;
+  border: 0;
+  color-scheme: inherit;
+}
+
+.visualization:modal {
+  display: flex;
+  flex-direction: column;
+  position: fixed;
+  inset: 24px;
+  margin: auto;
+  width: calc(100vw - 48px);
+  height: calc(100vh - 48px);
+  max-width: none;
+  max-height: none;
+}
+
+.visualization::backdrop {
+  background: var(--scrim-opaque);
+}
+
+.visualization:modal > :not(iframe) {
+  flex: none;
+}
+
+.visualization:modal > iframe {
+  flex: 1;
+  min-height: 0;
+}
+
 .transcript-message--table-wide {
   width: 100%;
   max-width: 100%;
