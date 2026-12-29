@@ -242,6 +242,41 @@ it.each([false, true])("shows the piece before a one-byte tail within the phone'
   expect(full).not.toHaveBeenCalled();
 });
 
+it.each([false, true])("reuses the saved piece before a short tail after a restart (routed=%s)", async routed => {
+  const g = await graph(routed);
+  g.rows.push(message(1, "a".repeat(size) + "Z"));
+  const shown = await g.open();
+  // What the phone keeps: the tail under its item and the piece under its key.
+  const saved = shown.entries.flatMap(row => row.type === "message"
+    ? [{ key: row.trailingBytes ? "pwf3:piece:" + row.key : row.id, role: row.role, text: row.text }] : []);
+  expect(saved.map(row => row.text.length)).toEqual([size, 1]);
+  const again = await g.phone.viewer.readWindow(new ViewerHistory(), { ...thread, remote: g.remote }, undefined,
+    () => routed ? 7 : 15, saved);
+  expect(again.entries.map(row => row.type === "message" && row.text)).toEqual(saved.map(row => row.text));
+  expect(bytes(again)).toBe(0);
+  expect(g.full).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("fails a first screen that a newer read replaced while it read on (routed=%s)", async routed => {
+  const g = await graph(routed);
+  g.rows.push(message(1, "a".repeat(size) + "Z"));
+  const held = Promise.withResolvers<void>();
+  g.physical.mockImplementationOnce(async request => replayTail(request, g.rows));
+  g.physical.mockImplementationOnce(async request => {
+    await held.promise;
+    return replayTail(request, g.rows);
+  });
+  const older = g.open();
+  older.catch(() => {});
+  await vi.waitFor(() => expect(g.physical).toHaveBeenCalledTimes(2));
+  // The tail alone must not be painted, or move the live cut, after this.
+  const newer = g.open();
+  held.resolve();
+  expect((await newer).entries.map(row => row.type === "message" && row.bytes)).toEqual([size, 1]);
+  await expect(older).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  expect(g.full).not.toHaveBeenCalled();
+});
+
 it.each([false, true])("offers a routed viewport only on a supporting owner session (older=%s)", async older => {
   const g = await graph(true, 16, older);
   const result = await g.phone.viewer.read("collection.read", tuple(1, tuple("gateway", "summary"), undefined, 50));

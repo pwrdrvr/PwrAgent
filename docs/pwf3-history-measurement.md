@@ -160,24 +160,38 @@ can then be one byte. Before this check, cold-opening one active
 validator in 1.6.47 allows one piece of an item in a newest page, so the
 owner cannot add the piece before it to that reply.
 
-The viewer reads on instead. When the newest message's tail is under one
-piece, it asks for the owner's own continuation until the screen holds
-one whole piece of that message or reaches its start. That is one more
-request for ASCII and at most two when a block of wide text also ends in a
-short piece. The owner charges those requests to the same screen: a
-32,767-byte answer below an 8-byte prompt fills a phone screen with
-32,767 bytes, where separate budgets sent 32,775. Every other gap stays
-explicit.
+The viewer reads on instead. While the screen starts inside a message and
+holds less than one piece of text, it asks for the owner's own
+continuation. That is one more request for ASCII and at most two when a
+block of wide text also ends in a short piece. The owner charges those
+requests to the same screen: a 32,767-byte answer below an 8-byte prompt
+fills a phone screen with 32,767 bytes, where separate budgets sent
+32,775. Every other gap stays explicit.
+
+A writer that the provider page does not hold yet joins the newest page
+at the owner. Its text counts toward the same screen. A 16,084-byte
+writer above a one-byte tail and six full older rows sent 48,852 bytes to
+a phone before that charge and 32,469 after. A writer of one piece or
+more already makes the screen useful, so the tail under it stays above
+its explicit gap in one request. After a restart the phone offers its
+saved pieces to the continuation too, so the piece before the tail costs
+no body bytes. Before that it resent 16,384.
 
 `pwf3-first-screen.dst.property.test.ts` runs the shipping owner index,
 projection and viewer store against the source rows as the oracle. It
 covers one, two and three pieces minus one byte, exactly, and plus one;
 two-byte, three-byte and paired characters on the boundary; growth;
-rewinds; and a grant withdrawn between the two requests. Its model holds
-the byte ranges the viewer already has, and a read may send only what its
-screen shows outside them. The scheduler case races one append, rewind or
-withdrawal against the provider's answers. A changed message leaves the
-tail alone above an explicit gap, and a withdrawn grant fails the read.
+rewinds; a joined live writer shorter and longer than a piece; and a
+grant withdrawn between the two requests. Its model holds the byte ranges
+the viewer already has, and a read may send only what its screen shows
+outside them. One scheduler case races an append, rewind or withdrawal
+against the provider's answers, and another races two reads of the same
+view. A changed message leaves the tail alone above an explicit gap, a
+withdrawn grant fails the read, and a read that a newer one replaced
+fails instead of painting its tail. A link that drops between the two
+requests ends the read as disconnected, so the desktop rereads the whole
+screen on the new link, and an unverifiable continuation fails it as any
+other unverifiable reply does.
 
 | Case | Requests | Body bytes |
 | --- | ---: | ---: |
@@ -322,6 +336,7 @@ Use an isolated workload if you need attribution. Older hosts omit this group.
 | Observation | Meaning |
 | --- | --- |
 | `viewer.latest`, `viewer.earlier`, `viewer.joined` | Desktop reads requested and callers that joined an existing read |
+| `viewer.screen` | Continuations a desktop first screen added because it started inside a message with less than one piece of text |
 | `viewer.warm`, `viewer.cold` | Presence of a latest-page entry on the current viewer session at read start. A hit still requires owner validation. |
 | `viewer.install`, `viewer.reset` | First accepted snapshot for a native thread subscription and subsequent reinstalls on that subscription, even when the cursor stays the same |
 | `viewer.legacyReset` | A previously established compatibility stream changed epoch. First and duplicate acknowledgements do not count. |

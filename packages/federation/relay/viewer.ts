@@ -1259,8 +1259,12 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           return verified.page;
         };
         const latest = await open(pending);
-        const page = head ? await fillHistoryScreen(latest,
-          handle => open(cache.prepare(identity, thread, "compact", handle, authorized))) : latest;
+        const page = head ? await fillHistoryScreen(latest, "compact", async handle => {
+          const part = cache.prepare(identity, thread, "compact", handle, authorized);
+          // A restart keeps these pieces only in the saved copy.
+          if (saved?.length) await part.restore(saved);
+          return open(part);
+        }) : latest;
         if (!pending.current()) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
         if (page.snapshot) {
           // Commit the verified projection before publishing its cut. Never

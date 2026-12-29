@@ -97,7 +97,7 @@ function world(perView?: number) {
     const head = await settle(read, await answer(read.request)).catch(() => { throw expired(); });
     await pause("commit");
     if (!head.commit()) throw expired();
-    const page = await fillHistoryScreen(head.page, async handle => {
+    const page = await fillHistoryScreen(head.page, v.screen, async handle => {
       const part = begin(v, handle);
       await pause("earlier");
       const next = await settle(part, await answer(part.request)).catch(() => { throw expired(); });

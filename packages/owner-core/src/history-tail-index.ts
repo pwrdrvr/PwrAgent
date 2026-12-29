@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { selectTail, tailDigest, type OwnerHistoryTail, type TailCandidate, type TailPosition, type TailRequest, type TailResult, type TailRow } from "./history-tail";
+import { chargeScreen, selectTail, tailDigest, type OwnerHistoryTail, type TailCandidate, type TailPosition, type TailRequest, type TailResult, type TailRow } from "./history-tail";
 
 type Page = Extract<TailResult, { kind: "page" }>;
 type Refusal = Exclude<TailResult, Page>;
@@ -140,7 +140,7 @@ export class OwnerTailIndex {
         // A provider's giant first item may itself already be a suffix.
         const entries = head?.start && first?.turnId === head.turnId && first.id === head.id
           && joined.entries[0] === head && !overlay ? [head, ...part.entries.slice(1)] : part.entries;
-        page = { ...part, entries, before: page.before };
+        page = { ...part, entries, before: before ? page.before : chargeScreen(page.before, entries) };
       }
     }
     const token = (overlay || page.before) && this.remember(binding, overlay ? undefined : page.before, overlay);

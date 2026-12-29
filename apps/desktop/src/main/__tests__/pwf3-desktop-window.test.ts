@@ -263,6 +263,33 @@ it.each([false, true])("paints a whole piece when the newest message ends one by
   expect(legacy).not.toHaveBeenCalled();
 });
 
+it("rereads a first screen on the new link when the old one drops between its two requests", async () => {
+  const graph = await network(false);
+  const text = "a".repeat(size) + "Z";
+  graph.owner.entries.splice(0, graph.owner.entries.length, message(2, text));
+  const old = graph.client;
+  const send = old.history.window.bind(old.history);
+  let dropped = false;
+  // The head arrives. The link drops before the piece above it is asked for.
+  const sent = vi.spyOn(old.history, "window").mockImplementation(async (...args) => {
+    if (sent.mock.calls.length === 2) {
+      graph.first.disconnect();
+      await graph.reconnect();
+      dropped = true;
+    }
+    return send(...args);
+  });
+  const reader = new DesktopRemoteBackend(() => dropped ? graph.viewer.engine.client("owner") : old, () => [],
+    new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: old.peer, sendEnvelope: graph.legacy }));
+  resetPwf3Telemetry();
+  const { replay } = await reader.readThread(view);
+  expect(replay.messages.map(row => row.text).join("")).toBe(text);
+  expect(replay.messages.map(row => row.text.length)).toEqual([size, 1]);
+  expect(sent).toHaveBeenCalledTimes(2);
+  expect(snapshotPwf3Telemetry().history).toMatchObject({ "viewer.reconnect": 1, "viewer.disconnect": 1 });
+  expect(graph.legacy).not.toHaveBeenCalled();
+});
+
 it.each([false, true])("renews a single saved item and refuses a stale position (relay=%s)", async routed => {
   const { owner, openBackend, legacy } = await network(routed, false);
   owner.entries.splice(0, owner.entries.length, message(27, "unchanged"));

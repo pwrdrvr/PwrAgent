@@ -3664,7 +3664,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     // before it. Its handle is known only once the head is committed.
     const partial = !request.before && verified.page.entries[0]?.type === "message" && verified.page.entries[0].partial;
     if (partial && !verified.commit()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
-    const page = partial ? await fillHistoryScreen(verified.page, async handle => {
+    const page = partial ? await fillHistoryScreen(verified.page, "wide", async handle => {
       const part = await open(binding.windows.prepare(binding.identity, thread, "wide", handle, binding.current));
       if (!part.commit()) throw new CommandError(E.ERR_CURSOR_EXPIRED);
       countHistory("viewer.screen");

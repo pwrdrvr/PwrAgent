@@ -22,8 +22,8 @@ export interface TailPosition {
     readonly nextEnd: number;
     readonly seam: string;
     readonly trailingBytes: number;
-    /** What the reader's first screen already holds of this message. */
-    readonly screen?: { readonly bytes: number; readonly pages: number };
+    /** What a reader's first screen holds so far, while that is under one piece. */
+    readonly screen?: { readonly bytes: number; readonly items: number };
   };
 }
 
@@ -155,11 +155,11 @@ export function selectTail(request: TailRequest, page: TailSourcePage): TailResu
   const partial = request.before?.partial;
   if (partial && !page.length) return { kind: "unavailable", reason: "changed" };
   // A newest message can end one byte past a piece. A reader then asks for
-  // the pieces before it until its first screen holds a whole one. Those
+  // the pieces before it until its first screen holds a piece of text. Those
   // requests share one budget. Never shrink a page below an aligned piece.
   const screen = partial?.screen && request.bytes - partial.screen.bytes >= tailPieceBytes ? partial.screen : undefined;
   const budget = request.bytes - (screen?.bytes ?? 0);
-  const items = Math.max(1, request.items - (screen?.pages ?? 0));
+  const items = Math.max(1, request.items - (screen?.items ?? 0));
   for (let i = 0; i < Math.min(page.length, items); i++) {
     request.signal.throwIfAborted();
     const row = page.at(i);
@@ -205,11 +205,11 @@ export function selectTail(request: TailRequest, page: TailSourcePage): TailResu
       start: piece.start, length: text.length, bytes: piece.size, trailingBytes }));
     if (piece.start) {
       // Only the newest page or its own continuation extends a first screen.
-      const shown = !request.before && !request.at ? piece.size : screen ? screen.bytes + piece.size : tailPieceBytes;
+      const shown = !request.before && !request.at ? textBytes : screen ? screen.bytes + textBytes : tailPieceBytes;
       next = { ...page.before(i), partial: Object.freeze({
         id: row.id, turnId: row.turnId, rootTurnId: row.rootTurnId, length: text.length,
         end: piece.start, nextEnd: end, seam: tailDigest(piece.body), trailingBytes: trailingBytes + piece.size,
-        ...(shown < tailPieceBytes && { screen: Object.freeze({ bytes: shown, pages: (screen?.pages ?? 0) + 1 }) }),
+        ...(shown < tailPieceBytes && { screen: Object.freeze({ bytes: shown, items: (screen?.items ?? 0) + entries.length }) }),
       }) };
       break;
     }
@@ -221,6 +221,17 @@ export function selectTail(request: TailRequest, page: TailSourcePage): TailResu
     positions: Object.freeze(positions.reverse()),
     ...(next && { before: Object.freeze(next) }),
   });
+}
+
+// A host can add a live writer's rows to the newest page after selection.
+// They are part of the same first screen, so its continuation pays for them.
+export function chargeScreen(before: TailPosition | undefined, entries: readonly TailRow[]): TailPosition | undefined {
+  const partial = before?.partial;
+  if (!partial?.screen) return before;
+  const { screen: _screen, ...rest } = partial;
+  const bytes = entries.reduce((sum, row) => sum + row.bytes, 0);
+  return Object.freeze({ ...before, partial: Object.freeze({ ...rest,
+    ...(bytes < tailPieceBytes && { screen: Object.freeze({ bytes, items: entries.length }) }) }) });
 }
 
 function boundary(id: string, turnId?: string, rootTurnId?: string | null) {
