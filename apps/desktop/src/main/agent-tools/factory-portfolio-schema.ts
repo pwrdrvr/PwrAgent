@@ -9,6 +9,7 @@ const steps = {
     type: "object", additionalProperties: false, required: ["projectKey", "title"],
     properties: {
       projectKey: key, title: { type: "string", minLength: 1, maxLength: 240 },
+      description: { type: "string", minLength: 1, maxLength: 1024 },
       after: { type: "array", items: key, maxItems: MAX_PORTFOLIO_PROJECTS },
     },
   },

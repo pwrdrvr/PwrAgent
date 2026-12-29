@@ -721,8 +721,11 @@ export class AssignedAgentStore {
     this.state.raw.prepare("INSERT INTO assigned_threads VALUES (?, ?, ?)").run(ref.backend, ref.threadId, JSON.stringify(tools));
   }
 
-  tools(ref: TaskThread, options?: { liveAssignment: boolean }): string[] | undefined {
-    if (options?.liveAssignment) return this.liveAccess(ref).tools;
+  tools(ref: TaskThread, options?: { liveAssignment: boolean; profileOnly?: boolean }): string[] | undefined {
+    if (options?.liveAssignment) {
+      const { role, tools } = this.liveAccess(ref);
+      return options.profileOnly && role && role.scope !== "profile" ? [] : tools;
+    }
     const data = this.state.raw.prepare("SELECT tools FROM assigned_threads WHERE backend = ? AND thread = ?")
       .pluck().get(ref.backend, ref.threadId);
     const saved = typeof data === "string" ? JSON.parse(data) as string[] : undefined;

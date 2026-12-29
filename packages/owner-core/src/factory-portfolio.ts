@@ -10,6 +10,7 @@ import {
 import { detectDagCycle, type DagEdgeCore } from "./factory-work-item-dag";
 
 export interface PortfolioEffort {
+  original: FactoryPortfolioGroup;
   steps: FactoryPortfolioStep[];
   queued: string[];
   receipts: string[];
@@ -33,7 +34,7 @@ export interface PortfolioRegistration {
   label: string;
   location: FactoryPortfolioProject["location"];
   /** Recheck tracking and effective launch policy inside the transaction. */
-  policy(): { revision: string; hold?: string; registered: boolean };
+  policy(): { revision: string; hold?: string; registered: boolean; partial?: boolean };
 }
 
 export function dreamingProjectKeys(status: FactoryPortfolioStatus): string[] {
@@ -67,17 +68,28 @@ function validateSteps(group: FactoryPortfolioGroup, steps: FactoryPortfolioStep
   requirePlan(!detectDagCycle(edges).hasCycle, "Prerequisites form a cycle.");
 }
 
-function deliveryState(issue: FactoryDeliveryLoopIssueInput): FactoryPortfolioRow["state"] {
+function deliveryState(issue: FactoryDeliveryLoopIssueInput): Pick<FactoryPortfolioRow, "state" | "reason"> {
+  const question = issue.lastDisposition?.question ?? issue.lastDisposition?.summary;
+  const blocked = issue.placementBlockedDetail ?? issue.dagBlockedReason;
   switch (issue.state) {
-    case "done": return "done";
+    case "done": return { state: "done" };
     case "duplicate":
-    case "canceled": return "canceled";
+    case "canceled": return { state: "canceled", reason: question || "Stopped in Factory" };
     case "input_required":
-    case "requires_human": return "needs_input";
+    case "requires_human": return { state: "needs_input", reason: question || "Open the brief in Factory to respond." };
+    case "ready_for_owner_review": return { state: "needs_input", reason: "Review the project’s pull request." };
+    case "external_review_required": return { state: "waiting", reason: "Waiting for external review" };
+    case "approved": return { state: "waiting", reason: "Approved, awaiting landing" };
+    case "pending_ci": return { state: "waiting", reason: "Waiting for CI" };
+    case "waiting_on_subtasks": return { state: "waiting", reason: "Waiting for subtasks" };
     case "backlog":
-    case "deferred": return "held";
-    case "todo": return issue.liveTask?.status === "running" ? "running" : "queued";
-    default: return "running";
+    case "deferred": return { state: "held", reason: question || "Resume this item in Factory." };
+    case "todo":
+      if (issue.liveTask?.status === "running") return { state: "running" };
+      return blocked ? { state: "held", reason: blocked }
+        : { state: "queued", reason: "Queued for Factory’s next check" };
+    case "in_progress":
+    case "applying_feedback": return blocked ? { state: "held", reason: blocked } : { state: "running" };
   }
 }
 
@@ -88,6 +100,7 @@ function plan(
   const projects = new Map(status.projects.map(p => [p.projectKey, p]));
   const queued = new Set(effort.queued);
   const done = new Set<string>();
+  const canceled = new Set<string>();
   const rows = effort.steps.map((step): FactoryPortfolioRow => {
     const { projectKey } = step;
     const project = projects.get(projectKey);
@@ -95,19 +108,19 @@ function plan(
     const row = { ...step, issueId, waitingOn: [] };
     const issue = store.issue(projectKey, issueId);
     if (queued.has(projectKey) || issue) {
-      if (!queued.has(projectKey) || !issue || issue.source !== "local_brief" || issue.title !== step.title
-        || project?.location !== "local") {
+      if (!queued.has(projectKey) || !issue || issue.source !== "local_brief") {
         status.partial = true;
         return { ...row, state: "unconfirmed", reason: "Check the original local brief. Never resubmit this step." };
       }
       if (issue.state === "done") done.add(projectKey);
+      if (issue.state === "canceled" || issue.state === "duplicate") canceled.add(projectKey);
       return {
-        ...row, state: deliveryState(issue), deliveryState: issue.state,
+        ...row, ...deliveryState(issue), deliveryState: issue.state,
         ...(issue.owningThreadId ? { threadId: issue.owningThreadId } : {}),
         ...(issue.pr ? { prUrl: issue.pr.url } : {}),
       };
     }
-    const reason = !project ? "Removed from group" : project.hold;
+    const reason = status.retired ? "Group removed" : !project ? "Removed from group" : project.hold;
     return reason ? { ...row, state: "held", reason } : { ...row, state: "ready" };
   });
   const next: string[] = [];
@@ -115,10 +128,14 @@ function plan(
     if (queued.has(row.projectKey)) continue;
     row.waitingOn = (row.after ?? []).filter(key => !done.has(key));
     if (row.state !== "ready") continue;
-    if (row.waitingOn.length) row.state = "blocked";
-    else if (next.length < MAX_PORTFOLIO_WAVE) next.push(row.projectKey);
+    if (row.waitingOn.length) {
+      row.state = "blocked";
+      row.reason = row.waitingOn.some(key => canceled.has(key))
+        ? "A prerequisite stopped. Resolve it or preview a new effort."
+        : "Wait for every prerequisite to reach Done, then read status and advance.";
+    } else if (next.length < MAX_PORTFOLIO_WAVE) next.push(row.projectKey);
   }
-  const planDigest = digest([status.group, id, started, revisions, rows, next]);
+  const planDigest = digest([status.group, id, started, revisions, effort.steps, effort.queued, next]);
   return { id, started, rows, next, planDigest, queuedNow: [] };
 }
 
@@ -150,37 +167,44 @@ export function runFactoryPortfolio(
       requirePlan(group || store.list().length < MAX_PORTFOLIOS, "Group limit reached.");
       requirePlan(args.members.length > 0 && args.members.length <= MAX_PORTFOLIO_PROJECTS
         && new Set(args.members.map(m => m.projectKey)).size === args.members.length,
-      "Use distinct member projects.");
+        "Use distinct member projects.");
       for (const member of args.members) {
         requirePlan(inventory.get(member.projectKey)?.policy().registered, "Select registered Factory projects only.");
       }
-      group = { name, revision, defaults: args.defaults, members: args.members };
+      group = { name, revision, createdRevision: group?.createdRevision ?? revision, defaults: args.defaults, members: args.members };
       store.save(name, revision, group);
+    }
+    const saved = "effortId" in args && args.effortId ? store.effort(name, args.effortId) : undefined;
+    const retired = saved && saved.original.createdRevision !== group?.createdRevision;
+    if (retired) {
+      requirePlan(args.action === "status", "This effort belongs to a removed group. Use a new effort ID.");
+      group = saved.original;
     }
     requirePlan(group, "Unknown group. List saved groups first.");
     const { defaults } = group;
     const revisions: string[] = [];
+    let partial = false;
     const projects = group.members.map((m): FactoryPortfolioProject => {
       const entry = inventory.get(m.projectKey);
       const policy = entry?.policy();
       const location = policy?.registered && entry ? entry.location : "unavailable";
-      const coordinate = m.coordinate ?? defaults.coordinate;
+      if (location !== "local" || policy?.partial) partial = true;
+      const coordinate = !retired && (m.coordinate ?? defaults.coordinate);
       const hold = location !== "local" ? location : !coordinate ? "Coordination disabled" : policy?.hold;
       revisions.push(policy?.revision ?? "");
       return {
         projectKey: m.projectKey, label: entry?.label ?? m.projectKey, location,
-        coordinate, dreaming: m.dreaming ?? defaults.dreaming, ...(hold ? { hold } : {}),
+        coordinate, dreaming: !retired && (m.dreaming ?? defaults.dreaming), ...(hold ? { hold } : {}),
       };
     });
-    const status: FactoryPortfolioStatus = { group, projects, partial: projects.some(p => p.location !== "local") };
+    const status: FactoryPortfolioStatus = { group, projects, partial, ...(retired ? { retired: true } : {}) };
     if (args.action === "save" || !args.effortId) return { ...status, effortIds: store.recent(name) };
     const id = args.effortId;
-    const saved = store.effort(name, id);
     if ("steps" in args) {
       validateSteps(group, args.steps);
       requirePlan(!saved || digest(saved.steps) === digest(args.steps), "Effort ID already used for a different plan.");
     }
-    const effort = saved ?? ("steps" in args ? { steps: args.steps, queued: [], receipts: [] } : undefined);
+    const effort = saved ?? ("steps" in args ? { original: group, steps: args.steps, queued: [], receipts: [] } : undefined);
     requirePlan(effort, "Unknown effort. Preview a new plan first.");
     status.effort = plan(store, status, id, effort, Boolean(saved), revisions);
     if (args.action === "preview" || args.action === "status") return status;
@@ -195,6 +219,7 @@ export function runFactoryPortfolio(
       if (!selected.has(row.projectKey)) continue;
       store.enqueue(row.projectKey, {
         id: row.issueId, key: "LOCAL-" + row.issueId.slice(-16), title: row.title, source: "local_brief", kind: "brief",
+        ...(row.description ? { description: row.description } : {}),
         state: "todo", labels: [], blockedBy: [], preflightStatus: "none",
         attempts: createEmptyDeliveryLoopAttempts(), updatedAt: now,
       });

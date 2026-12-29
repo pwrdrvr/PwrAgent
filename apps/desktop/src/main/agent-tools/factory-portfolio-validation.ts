@@ -7,6 +7,7 @@ const options = z.strictObject({ coordinate: z.boolean(), dreaming: z.boolean() 
 const expectedRevision = z.number().int().nonnegative();
 const steps = z.array(z.strictObject({
   projectKey: key, title: z.string().trim().min(1).max(240),
+  description: z.string().trim().min(1).max(1024).optional(),
   after: z.array(key).max(MAX_PORTFOLIO_PROJECTS).optional(),
 })).min(1).max(MAX_PORTFOLIO_PROJECTS);
 const launch = {

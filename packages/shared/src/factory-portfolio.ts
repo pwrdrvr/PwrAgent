@@ -17,6 +17,7 @@ export interface FactoryPortfolioMember extends Partial<FactoryPortfolioOptions>
 export interface FactoryPortfolioGroup {
   name: string;
   revision: number;
+  createdRevision: number;
   defaults: FactoryPortfolioOptions;
   members: FactoryPortfolioMember[];
 }
@@ -24,6 +25,7 @@ export interface FactoryPortfolioGroup {
 export interface FactoryPortfolioStep {
   projectKey: string;
   title: string;
+  description?: string;
   /** Project keys in this effort. Only Done satisfies a prerequisite. */
   after?: string[];
 }
@@ -37,7 +39,7 @@ export interface FactoryPortfolioProject extends FactoryPortfolioOptions {
 
 export interface FactoryPortfolioRow extends FactoryPortfolioStep {
   issueId: string;
-  state: "ready" | "blocked" | "held" | "queued" | "running" | "needs_input" | "done" | "canceled" | "unconfirmed";
+  state: "ready" | "blocked" | "held" | "queued" | "running" | "waiting" | "needs_input" | "done" | "canceled" | "unconfirmed";
   waitingOn: string[];
   deliveryState?: FactoryDeliveryLoopState;
   threadId?: string;
@@ -49,6 +51,7 @@ export interface FactoryPortfolioStatus {
   group: FactoryPortfolioGroup;
   projects: FactoryPortfolioProject[];
   partial: boolean;
+  retired?: true;
   effort?: {
     id: string;
     started: boolean;
