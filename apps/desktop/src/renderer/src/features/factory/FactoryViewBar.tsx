@@ -740,6 +740,9 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
           type="button"
           role="tab"
           id="factory-dreaming-tab"
+          aria-label={!dreamingCount || dreamingCount === "–" ? "Dreaming, review count unknown"
+            : "Dreaming, " + dreamingCount.split(/[+ ]/)[0] + (dreamingCount.includes("+") ? " or more" : "")
+              + " to review" + (dreamingCount.endsWith("old") ? ", scan out of date" : "")}
           aria-selected={homeView === "dreaming"}
           tabIndex={homeView === "dreaming" ? 0 : -1}
           onClick={() => onSelectHomeView("dreaming")}

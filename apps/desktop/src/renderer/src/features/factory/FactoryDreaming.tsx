@@ -8,7 +8,7 @@ import {
 } from "../federation-activity/savings-dreaming";
 import { useDreamingAgents } from "../federation-activity/useDreamingAgents";
 import {
-  DreamingReader, dreamingCount, dreamingScanLabel, groupSummary, supportsScopedDreaming, type DreamingApi, type DreamingSnapshot, type Portfolio, type ScopedSchedule,
+  DreamingReader, dreamingCount, dreamingScanLabel, groupSummary, oldDreamingScan, supportsScopedDreaming, type DreamingApi, type DreamingSnapshot, type Portfolio, type ScopedSchedule,
 } from "./factory-dreaming";
 import { DreamingResults, dollars, timeLabel } from "./FactoryDreamingResults";
 import { factoryThreadTargetUrl, formatFactoryError } from "./prepare-for-merge";
@@ -22,6 +22,7 @@ type Props = {
   backends?: readonly BackendSummary[];
   failures?: ReadonlyMap<string, string>;
   active: boolean;
+  scopeIdentity?: string;
   initialScope?: string;
   onCount?: (label?: string) => void;
 };
@@ -36,14 +37,31 @@ function cadenceLabel(schedule: DreamingSchedule["schedule"]) {
   return "Every " + schedule.every + " " + schedule.unit;
 }
 
-export function FactoryDreaming({ api, projects, current, backends, failures, active, initialScope, onCount, focusCard }: Props) {
+type Feedback = { text: string; failed?: boolean; writing?: boolean };
+
+// Keep the original scope and its admission lock mounted through a pending
+// request. Only switch the visible project once the receipt is published.
+export function FactoryDreaming(props: Props) {
+  const [pinned, pin] = useState<Props>();
+  const [feedback, setFeedback] = useState<Feedback>({ text: "" });
+  const shown = pinned ?? props;
+  return <DreamingScopePanel key={shown.scopeIdentity} {...shown} active={props.active}
+    busy={Boolean(pinned)} setBusy={value => pin(value ? props : undefined)}
+    feedback={feedback} setFeedback={setFeedback} />;
+}
+
+function DreamingScopePanel({ api, projects, current, backends, failures, active, initialScope, onCount, focusCard,
+  busy, setBusy, feedback, setFeedback }: Props & {
+  busy: boolean;
+  setBusy: (value: boolean) => void;
+  feedback: Feedback;
+  setFeedback: (feedback: Feedback) => void;
+}) {
   const [groups, setGroups] = useState<Portfolio[]>([]);
   const [groupError, setGroupError] = useState<string>();
   const [revision, setRevision] = useState(0);
   const [group, setGroup] = useState("");
   const [target, setTarget] = useState<string>();
-  const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<{ text: string; failed?: boolean; writing?: boolean }>({ text: "" });
   const scoped = supportsScopedDreaming(api);
   const [scope, setScope] = useState<string | undefined>(!onCount ? "" : scoped ? initialScope
     : initialScope === "" ? "" : undefined);
@@ -95,7 +113,7 @@ export function FactoryDreaming({ api, projects, current, backends, failures, ac
           <div className="factory-dream__line">
             <h2>{invalid ? "Choose what to scan" : target ? "Unassigned work → " + project?.label
               : project?.label ?? "Entire local profile"} · 7 days</h2>
-            {selected && <span>{summary.known} of {summary.keys.size} projects{summary.partial && " · Partial"}</span>}
+            {selected && <span>{summary.known} of {summary.keys.size} {summary.keys.size === 1 ? "project" : "projects"}{summary.partial && " · Partial"}</span>}
           </div>
           {groupError && <p role="alert">{groupError}</p>}
           {scoped && <div className="factory-dream__line">
@@ -182,14 +200,14 @@ function DreamingSession({ active, onCount, feedback, api, projects, projectKey,
   useEffect(() => {
     if (!onCount || !data) return;
     if (data.scan) {
-      onCount(dreamingScanLabel(data.scan, Date.now(), !data.result));
+      onCount(dreamingScanLabel(data.scan, Date.now(), data.statusUnavailable, data.schedule));
       return () => onCount(undefined);
     }
     const count = dreamingCount(data.cards, data.preview?.proposals ?? [], projectKey, targetProjectKey);
     const coverage = data.preview?.coverage;
     const partial = !coverage || data.preview?.sampled || data.preview?.omittedFindings
       || coverage.failed || coverage.omitted || coverage.read !== coverage.eligible || data.truncated;
-    const old = data.errors.length || (data.scannedAt && (Date.now() - data.scannedAt > 86400000
+    const old = data.errors.length || (data.scannedAt && (oldDreamingScan(data.scannedAt, Date.now(), data.schedule)
       || (data.result?.last?.at ?? 0) > data.scannedAt));
     onCount(!count && (!data.preview || partial || old) ? "–" : String(count) + (partial ? "+" : "") + (old ? " old" : ""));
     return () => onCount(undefined);
@@ -208,7 +226,7 @@ function DreamingSession({ active, onCount, feedback, api, projects, projectKey,
     : row.targetProjectKey ? "Unassigned → " + (projects.get(row.targetProjectKey)?.label ?? row.targetProjectKey)
       : "Entire local profile";
   const busy = Boolean(pending);
-  const canSchedule = data?.scheduleKnown && Boolean(result) && actor && !busy;
+  const canSchedule = data?.scheduleKnown && !data.statusUnavailable && Boolean(result) && actor && !busy;
 
   async function act(label: string, task: () => Promise<string>, refresh = true, writing = refresh) {
     if (locked.current) return;
@@ -220,7 +238,9 @@ function DreamingSession({ active, onCount, feedback, api, projects, projectKey,
     try {
       const text = await task();
       if (refresh) await load(false);
-      setFeedback({ text });
+      const source = projectKey ? projects.get(projectKey)?.label ?? projectKey
+        : targetProjectKey ? "Unassigned → " + (projects.get(targetProjectKey)?.label ?? targetProjectKey) : "Entire local profile";
+      setFeedback({ text: text && writing ? source + " · " + text : text });
     } catch (cause) {
       setFeedback({ text: formatFactoryError(cause, "Could not complete the action. Refresh and try again."), failed: true });
     } finally {
@@ -247,7 +267,7 @@ function DreamingSession({ active, onCount, feedback, api, projects, projectKey,
   return <>
     <section className="factory-dream__schedule">
       {data.scan && <p>Saved scan · {timeLabel(data.scan.at)} · {data.scan.sampled ? "Partial" : "Complete"}
-        {Date.now() - data.scan.at > 86400000 && " · Over a day old"} · {data.scan.actor.backend} · {data.scan.actor.threadId}</p>}
+        {oldDreamingScan(data.scan.at, Date.now(), schedule) && " · Out of date"} · {data.scan.actor.backend} · {data.scan.actor.threadId}</p>}
       <div className="factory-dream__line">
         <h3>{!data.scheduleKnown ? "Schedule unknown" : !schedule ? "Not scheduled"
           : (schedule.status === "enabled" ? "Scheduled" : "Paused") + " · " + cadenceLabel(schedule.schedule)}</h3>
@@ -317,7 +337,7 @@ function DreamingSession({ active, onCount, feedback, api, projects, projectKey,
       <div className="factory-dream__line factory-dream__actions">
         <button type="button" className={preview ? secondary : primary} disabled={busy || !api.dreaming}
           onClick={() => void act("Scanning…", async () => { await load(true); return ""; }, false)}>Preview scan</button>
-        <button type="button" className={preview ? primary : secondary} disabled={busy || !result || !actor || !!block || !api.dreaming}
+        <button type="button" className={preview ? primary : secondary} disabled={busy || data.statusUnavailable || !result || !actor || !!block || !api.dreaming}
           onClick={() => void act("Requesting run…", async () => {
             const request = { action: "run" as const, actor: actor!, ...scope };
             await api.dreaming!(request);
@@ -326,6 +346,7 @@ function DreamingSession({ active, onCount, feedback, api, projects, projectKey,
       </div>
       <p>Preview uses no inference. Paid runs draft to-dos and reserve {dollars(DREAMING_RESERVE_USD)} for classification.
         The reserve does not cap spending. Only you start a fix.</p>
+      {data.statusUnavailable && data.result && <p role="status">Showing the last known results. Refresh to confirm the current state.</p>}
       {data.errors.map(message => <p key={message} role="alert">{message}</p>)}
     </section>
     <DreamingResults active={active} feedback={feedback} api={api} focusId={focusCard?.id} backends={backends} data={data} projects={projects} projectKey={projectKey} targetProjectKey={targetProjectKey} busy={busy}

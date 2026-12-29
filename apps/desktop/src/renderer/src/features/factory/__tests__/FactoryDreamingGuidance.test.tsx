@@ -1,7 +1,6 @@
 import "@testing-library/jest-dom/vitest";
-import { fireEvent } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
-import { cleanup, render, screen } from "../../../test/phase-probes";
+import { cleanup, fireEvent, render, screen } from "../../../test/phase-probes";
 import { DreamingResults } from "../FactoryDreamingResults";
 import type { DreamingApi, DreamingPreview } from "../factory-dreaming";
 
@@ -10,7 +9,8 @@ afterEach(cleanup);
 const projectKey = "directory:/example";
 function show(preview: Partial<DreamingPreview>) {
   render(<DreamingResults
-    api={{} as DreamingApi} projects={new Map()} projectKey={projectKey} busy={false} active feedback={{ text: "" }}
+    active feedback={{ text: "" }} api={{ readFactoryPortfolios: async () => ({ groups: [] }),
+      readDreamingSchedules: async () => ({ schedules: [], truncated: false }) } as unknown as DreamingApi} projects={new Map()} projectKey={projectKey} busy={false}
     openThread={() => { throw new Error("Unexpected navigation"); }}
     act={async () => { throw new Error("Unexpected dispatch"); }}
     data={{ schedules: [], truncated: false, scheduleKnown: true, cards: [], errors: [],
@@ -36,6 +36,7 @@ it("never offers to track a manually completed card without a launch receipt", (
     key: "dream-build-" + "1".repeat(64), actor: { backend: "codex", threadId: "agent" }, projectKey,
     kind: "script", plan: "Review", detail: "CI", verification: [], failures: 2, errors: 0,
     lastAt: 1, threads: 2, affectedRuns: 2, retries: 1, status: "done", todoId: "card", launched: false }] });
+  expect(screen.getByText(/script · Closed/)).toBeInTheDocument();
   expect(screen.queryByText("Started fixes")).toBeNull();
   expect(screen.queryByText(/script · Started/)).toBeNull();
 });

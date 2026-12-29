@@ -322,7 +322,7 @@ test("a saved review stays on its original Agent through navigation and a pendin
     const actor = { backend: "codex", threadId: "repair-agent" };
     const key = "dream-build-" + "2".repeat(64);
     const row = { actor, key, todoId: "saved" };
-    const at = Date.now() - 2 * 86400000;
+    const at = Date.now() - 8 * 86400000;
     Object.assign(host.pwragent, {
       readFactoryPortfolios: async () => ({ groups: [] }),
       readDreamingSchedules: async () => ({
@@ -355,7 +355,20 @@ test("a saved review stays on its original Agent through navigation and a pendin
   await expect(tab).toBeHidden();
   await page.keyboard.press("4");
   await expect(run).toBeDisabled();
+  await page.getByTestId("factory-scope").click();
+  await page.getByTestId("factory-scope-menu").locator("[data-scope-filter-state]").first().click();
+  await page.keyboard.press("Escape");
+  await expect(run).toBeDisabled();
   await page.evaluate(() => (window as unknown as { finishRun: () => void }).finishRun());
   await expect(tab).toContainText("Run requested");
   expect(await actions()).toEqual(["run"]);
+  await page.setViewportSize({ width: 650, height: 900 });
+  await page.getByTestId("factory-scope").click();
+  await page.getByTestId("factory-scope-menu").locator('[data-scope-filter-state="neutral"]').first().click();
+  await page.keyboard.press("Escape");
+  await expect(tab).toContainText("Choose what to scan");
+  await expect(tab.getByRole("button", { name: "Run now" })).toHaveCount(0);
+  if (process.env.FACTORY_DREAMING_CAPTURE) {
+    await page.screenshot({ path: resolve(process.env.FACTORY_DREAMING_CAPTURE, "choose-650.png") });
+  }
 });

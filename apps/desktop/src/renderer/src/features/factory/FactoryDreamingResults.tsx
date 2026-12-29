@@ -142,7 +142,8 @@ export function DreamingResults(props: Props) {
       {preview ? <p>{partial ? "Partial scan · Some evidence may be missing"
         : complete ? "Complete scan · Last 7 days" : "Coverage unknown · Last 7 days"}
         {preview.estimatedUsd > 0 ? " · Estimated classification cost " + dollars(preview.estimatedUsd)
-          : " · No paid classification needed"}</p> : data.scan ? <p>{dreamingScanLabel(data.scan, Date.now())} open findings from the latest saved scan.</p>
+          : " · No paid classification needed"}</p> : data.scan ? <p>{data.scan.sampled && !data.scan.open.length ? "No findings in a partial scan."
+          : dreamingScanLabel(data.scan, Date.now(), data.statusUnavailable, data.schedule) + " open findings from the latest saved scan."}</p>
         : <p>Preview recurring spend and failures before drafting fixes.</p>}
       {coverage && coverage.eligible > 0 && <p>Correction threads · {coverage.read} of {coverage.eligible} read · {coverage.failed} failed · {coverage.omitted} omitted</p>}
       {!!preview?.omittedFindings && <p>{preview.omittedFindings} additional findings outside this batch.</p>}
@@ -240,6 +241,7 @@ export function DreamingResults(props: Props) {
               {settings.reasoningEffort && " · " + settings.reasoningEffort}
               {" · "}{access?.status === "ready" && (access.selected?.kind === "native" ? access.selected.label
                 : { "full-access": "Full Access", default: "Default Access", auto: "Auto" }[access.executionMode])}</p>
+              <p>Starts one repair in a new worktree on this machine. Review the project, access and prompt first.</p>
               <strong>Prompt for the new thread</strong>
               <pre>{build.prompt}</pre></>}
             {legacy?.file && <strong>{legacy.file}</strong>}
@@ -251,7 +253,7 @@ export function DreamingResults(props: Props) {
             {card?.error && <p role="alert">{card.error}</p>}
             <div className="factory-dream__line">
               {card && settings && !legacy && !reason && !checkPreview && api.runThreadTodoAction && <button type="button" className={primary}
-                disabled={busy} onClick={() => start(card, settings, proposal)}>Start in worktree</button>}
+                disabled={busy || data.statusUnavailable} onClick={() => start(card, settings, proposal)}>Start in worktree</button>}
               {card && legacy && !legacy.reviewOnly && actor && api.dreaming && <>
                 <button type="button" className={secondary} disabled={busy} onClick={() => void act("Testing draft…", async () => {
                   const { test } = await api.dreaming!({ action: "test", actor, todoId: card.id });
@@ -284,7 +286,7 @@ export function DreamingResults(props: Props) {
         <div className="factory-dream__line">
           {fix.startedThread && <button type="button" className={secondary} disabled={busy}
             onClick={() => openThread(fix.startedThread!)}>Open fix thread</button>}
-          {api.dreaming && trackable.has(fix.todoId) ? <>
+          {api.dreaming && !data.statusUnavailable && trackable.has(fix.todoId) ? <>
             <button type="button" className={secondary} disabled={busy} onClick={() => {
               setAdopting(fix.todoId);
               select("live:" + fix.todoId);

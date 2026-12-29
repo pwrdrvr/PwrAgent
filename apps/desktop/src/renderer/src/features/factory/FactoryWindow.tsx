@@ -5254,7 +5254,7 @@ function FactoryWorkspace(props: {
               }}
             />
           ) : null}
-          {visitedDreaming && api && <FactoryDreaming key={scopeIdentity} api={api} projects={props.projects}
+          {visitedDreaming && api && <FactoryDreaming scopeIdentity={scopeIdentity} api={api} projects={props.projects}
             active={homeView === "dreaming"} initialScope={initialDreamingScope} onCount={setDreamingBadge}
             current={scopedProjects} focusCard={dreamingCard} backends={backendCatalogs.local} failures={projectReadErrors} />}
         </div>

@@ -54,7 +54,10 @@ it("chooses only the latest exact receipt and counts distinct reviews, even on a
   expect(dreamingScanLabel(scan, now)).toBe("1+");
   expect(dreamingScanLabel({ ...scan, open: [] }, now)).toBe("–");
   expect(dreamingScanLabel({ ...scan, open: [], sampled: false }, now)).toBe("0");
-  expect(dreamingScanLabel(scan, now + 86400001)).toBe("1+ old");
+  expect(dreamingScanLabel(scan, now + 2 * 86400000)).toBe("1+");
+  expect(dreamingScanLabel(scan, now + 7 * 86400000 + 1)).toBe("1+ old");
+  expect(dreamingScanLabel(scan, now + 2000, false, { id: "s", ...actor, status: "enabled",
+    schedule: { kind: "interval", every: 24, unit: "hours" }, nextRunAt: now + 1000 })).toBe("1+ old");
 });
 
 it("keeps the newer session preview on refresh, reads bounded owners and never scans implicitly", async () => {
@@ -83,6 +86,21 @@ it("keeps the newer session preview on refresh, reads bounded owners and never s
   at = Date.now() + 1;
   expect((await read(false)).preview).toBeUndefined();
   expect(actions).toEqual(["status", "preview", "status", "status"]);
+});
+
+it("retains the last comparison as stale on a failed refresh without enabling run", async () => {
+  const reader = new DreamingReader();
+  let offline = false;
+  const api = fixture({ dreaming: async () => {
+    if (offline) throw new Error("offline");
+    return { evaluations: [{ id: "adopted" }] };
+  } });
+  const read = () => reader.load(api, false, undefined, () => {});
+  await read();
+  offline = true;
+  const stale = await read();
+  expect(stale.result?.evaluations.map(row => row.id)).toEqual(["adopted"]);
+  expect(stale.statusUnavailable).toBe(true);
 });
 
 function fixture(extra: object): DreamingApi {

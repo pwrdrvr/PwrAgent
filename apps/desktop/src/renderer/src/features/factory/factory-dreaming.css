@@ -177,6 +177,9 @@
 }
 
 .factory-dream__feedback {
+  position: sticky;
+  top: 0;
+  z-index: 1;
   padding: 8px 12px;
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
@@ -230,6 +233,10 @@
 
 .factory-dream__projects [aria-pressed="true"] {
   border-color: var(--text-primary);
+}
+
+.factory-dream .factory-dream__cadence {
+  flex-wrap: nowrap;
 }
 
 .factory-dream .factory-dream__cadence .select-trigger {

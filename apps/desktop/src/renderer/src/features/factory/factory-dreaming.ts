@@ -82,14 +82,22 @@ export function latestDreamingScan(
   return latest;
 }
 
-export function dreamingScanLabel(scan: DreamingScan, now: number, failed = false) {
+export function oldDreamingScan(at: number, now: number, schedule?: ScopedSchedule) {
+  if (now - at > 7 * 86400000) return true;
+  if (schedule?.status !== "enabled") return false;
+  return (schedule.nextRunAt !== undefined && schedule.nextRunAt > at && schedule.nextRunAt < now)
+    || (schedule.lastRunAt !== undefined && schedule.lastRunAt > at && schedule.lastRunStatus === "failed");
+}
+
+export function dreamingScanLabel(scan: DreamingScan, now: number, failed = false, schedule?: ScopedSchedule) {
   if (scan.sampled && !scan.open.length) return "–";
   return String(new Set(scan.open.map(row => row.key)).size) + (scan.sampled ? "+" : "")
-    + (failed || now - scan.at > 86400000 ? " old" : "");
+    + (failed || oldDreamingScan(scan.at, now, schedule) ? " old" : "");
 }
 
 export type DreamingSnapshot = {
   scan?: DreamingScan;
+  statusUnavailable?: boolean;
   scannedAt?: number;
   schedule?: ScopedSchedule;
   schedules: ScopedSchedule[];
@@ -166,7 +174,8 @@ export async function readFactoryDreaming(
     read("Proposals", () => readAgentCards(api, owner))));
   const cards = pages.flatMap(page => page ?? []);
   return {
-    schedule, schedules, truncated, result, preview, savings, cards, scan: receipt,
+    schedule, schedules, truncated, result: result ?? previous?.result, statusUnavailable: !result,
+    preview, savings, cards, scan: receipt,
     scannedAt: result?.preview && preview ? Date.now() : preview ? previous?.scannedAt : undefined,
     errors: [...new Set(errors)], scheduleKnown,
   };
