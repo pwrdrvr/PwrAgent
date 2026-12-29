@@ -36,7 +36,9 @@ async function holdPage(graph: Graph, limit?: number, before?: string) {
   const received = Promise.withResolvers<void>();
   const delivery = Promise.withResolvers<void>();
   const send = client.history.read.bind(client.history);
+  const limits: (number | undefined)[] = [];
   client.history.read = async (...args) => {
+    limits.push(args[0].limit);
     const reply = await send(...args);
     received.resolve();
     await delivery.promise;
@@ -44,7 +46,7 @@ async function holdPage(graph: Graph, limit?: number, before?: string) {
   };
   const late = reader(graph, client).readThread({ ...thread, limit, before });
   await received.promise;
-  return { late, deliver: delivery.resolve };
+  return { late, deliver: delivery.resolve, limits };
 }
 
 // A reply already through the transport can still be waiting on decoding,
@@ -503,6 +505,19 @@ it("bounds route lookups while retired history replies are still in flight", asy
   // One active group and one cache lookup per epoch. Older readers
   // already lost the right to retry, even if their replies haven't drained.
   expect(lookups).toBeLessThanOrEqual(2 * pending.length);
+});
+
+it("does not restart a retired warm probe after an earlier approval changes", async () => {
+  const { graph, read, decide } = await decisions();
+  await read(4);
+  decide("denied");
+  const { late, deliver, limits } = await holdPage(graph, 4);
+  expect(limits).toEqual([1]);
+  graph.viewer.engine.retireReads("owner");
+  deliver();
+  await expect(late).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  expect(limits).toEqual([1]);
+  expect((await read(4)).replay.entries).toEqual([approval("denied"), row("active", true)]);
 });
 
 it("does not repopulate the active page cache from a retired read", async () => {
