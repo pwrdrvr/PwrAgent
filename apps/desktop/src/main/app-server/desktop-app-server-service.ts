@@ -4588,9 +4588,9 @@ class DesktopAppServerService {
     return this.workflows.runConflict(input, settings, event);
   }
 
-  async dreaming(request: import("@pwragent/shared/automation-savings").DreamingRequest) {
+  async dreaming(request: import("@pwragent/shared/automation-savings").DreamingRequest, viewer?: "operator") {
     if (!this.workflows) throw new Error("Dreaming requires an active profile.");
-    return this.workflows.dreaming(request, id => createThreadTodoStorage().get(id));
+    return this.workflows.dreaming(request, id => createThreadTodoStorage().get(id), viewer);
   }
 
   private startWorkflows() {

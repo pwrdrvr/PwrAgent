@@ -37,6 +37,10 @@ export type DreamingScope = {
 
 export type DreamingProposal = DreamingCandidate & DreamingScope & {
   key: string;
+  sources?: (DreamingActor & { title: string })[];
+  /** Local operator preview only. Quotes never enter the repair prompt. */
+  knowledge?: { citation: string; text: string }[];
+  knowledgeMode?: "lexical" | "hybrid" | "unavailable";
   kind: "tool" | "script" | "skill";
   title: string;
   detail: string;

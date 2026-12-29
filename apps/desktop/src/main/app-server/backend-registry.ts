@@ -3997,6 +3997,10 @@ export class DesktopBackendRegistry {
 
   private knowledgeService?: KnowledgeService;
 
+  get dreamingKnowledge(): Pick<KnowledgeService, "recall"> | undefined {
+    return this.knowledgeService;
+  }
+
   async purgeRoleKnowledge(id: string): Promise<void> {
     await this.knowledgeService?.purgeRole(id);
   }

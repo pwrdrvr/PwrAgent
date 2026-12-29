@@ -797,8 +797,8 @@ export function registerAppServerIpcHandlers(
     return appServerService.workflow(request);
   });
   ipcMain.removeHandler(DREAMING_CHANNEL);
-  ipcMain.handle(DREAMING_CHANNEL, (_event, request: import("@pwragent/shared/automation-savings").DreamingRequest) =>
-    appServerService.dreaming(request));
+  ipcMain.handle(DREAMING_CHANNEL, (event, request: import("@pwragent/shared/automation-savings").DreamingRequest) =>
+    appServerService.dreaming(request, federationWindowTargetForWebContents(event.sender) ? undefined : "operator"));
   ipcMain.removeHandler(DREAMING_SCHEDULE_CHANNEL);
   ipcMain.handle(DREAMING_SCHEDULE_CHANNEL, (_event, action?: unknown) =>
     action === "list" ? readDreamingSchedules() : readDreamingSchedule());

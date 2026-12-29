@@ -51,7 +51,7 @@ import type { DreamingRequest, DreamingResult } from "@pwragent/shared/automatio
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { isAppServerBackendKind, type ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import { verifiedDraft, testDraft } from "./dreaming-controls";
-import { builderCards, dreamingProject, dreamingProposals, dreamingScope, type DreamingDirectories } from "./dreaming-builders";
+import { builderCards, citeDreamingKnowledge, dreamingProject, dreamingProposals, dreamingScope, type DreamingDirectories } from "./dreaming-builders";
 import { dreamingBatch } from "./dreaming-corrections";
 import { correctionCards } from "./dreaming-targets";
 import { dreamingCards, dreamingDecision } from "./dreaming-workflow";
@@ -197,7 +197,8 @@ export class WorkflowService {
       proposals: ranked.proposals, sampled: ranked.sampled || result.preview!.sampled || batch.some(item => "rule" in item) } };
   }
 
-  async dreaming(request: DreamingRequest, readTodo: (id: string) => ThreadTodo | undefined): Promise<DreamingResult> {
+  async dreaming(request: DreamingRequest, readTodo: (id: string) => ThreadTodo | undefined,
+    viewer?: "operator"): Promise<DreamingResult> {
     workflowCheck(!this.stopped, "owner stopped");
     if (request.action === "preview") {
       // Serialize the entire preview, including provider reads after the
@@ -208,7 +209,10 @@ export class WorkflowService {
       "Dreaming scope");
       const key = JSON.stringify([projectKey, targetProjectKey]);
       const tail = this.previewTail;
-      if (tail && !tail.started && tail.key === key) return structuredClone(await tail.result);
+      const present = (result: DreamingResult) => viewer === "operator" && projectKey
+        ? citeDreamingKnowledge(result, this.host.dreamingKnowledge, this.directories, () => !this.stopped)
+        : result;
+      if (tail && !tail.started && tail.key === key) return present(structuredClone(await tail.result));
       const start = () => {
         scan.started = true;
         workflowCheck(!this.stopped, "owner stopped");
@@ -219,7 +223,7 @@ export class WorkflowService {
       });
       const scan = { key, started: false, result };
       this.previewTail = scan;
-      return result;
+      return present(await result);
     }
     const savings = this.store.savings();
     if (request.action === "status") return readDreaming(savings, false, undefined, undefined, this.projectFor);

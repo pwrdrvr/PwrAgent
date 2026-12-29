@@ -20,6 +20,8 @@ import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { savingsWorker } from "./helpers/savings-worker";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
+import { KnowledgeService } from "../knowledge/knowledge-service";
+import { KnowledgeStore } from "../knowledge/knowledge-store";
 
 it("turns recurring low-cost failures into one isolated operator start across schedule replay and reopen", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
@@ -40,7 +42,12 @@ it("turns recurring low-cost failures into one isolated operator start across sc
   const startThread = vi.fn(async () => ({ threadId: "repair", backend: "codex" as const }));
   const todos = new ThreadTodoService({ store: records, runners: { startThread } as never });
   const overlay = new SqliteOverlayStore(db);
+  const knowledge = new KnowledgeService(new KnowledgeStore(tempDir));
+  await knowledge.change({ projectKey }, "project", { action: "save", text: "pnpm test uses the staged runtime." }, async () => {});
+  await knowledge.change({ projectKey: "directory:/elsewhere" }, "project", { action: "save", text: "pnpm test PRIVATE" }, async () => {});
+  const recall = vi.spyOn(knowledge, "recall");
   const host = {
+    dreamingKnowledge: knowledge,
     resolveThreadFileAccessRoots: async () => [tempDir], resolveAgentCallerExecutionMode: async () => "full-access",
     getThreadAgentMetadata: async () => ({}),
     getCachedThreadSummary: ({ threadId }: { threadId: string }) =>
@@ -74,11 +81,24 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     await profile;
     const before = await preview();
     expect.soft(before.preview).toMatchObject({ projectKey });
+    expect.soft(before.preview?.proposals?.[0]?.sources?.map(s => s.threadId)).toEqual(["one", "two"]);
+    expect.soft(before.preview?.proposals?.[0]?.knowledge).toBeUndefined();
     const inspected = await router.handleMcpToolCall({ ...actor, tool: "dreaming_preview", args: { projectKey } });
     expect(inspected.structuredContent).toMatchObject({ proposals: before.preview!.proposals });
     expect(before.preview?.proposals).toMatchObject([{ projectKey, slug: "pnpm-test", failures: 2, retries: 2,
       runs: 2, tokens: 400, status: "new" }]);
     expect(JSON.stringify(before)).not.toContain("PRIVATE");
+    expect(recall).not.toHaveBeenCalled();
+    const [local, agent] = await Promise.all([
+      service.dreaming({ action: "preview", projectKey }, () => undefined, "operator"),
+      preview(),
+    ]);
+    expect.soft(local.preview?.proposals?.[0]?.knowledge).toEqual([
+      { citation: expect.stringMatching(/^note-/), text: "pnpm test uses the staged runtime." },
+    ]);
+    expect.soft(agent).toEqual(before);
+    expect.soft(JSON.stringify(local)).not.toContain("PRIVATE");
+    expect.soft(recall).toHaveBeenCalledTimes(1);
     await expect(service.dreaming({ action: "run", actor, projectKey: "directory:/elsewhere" }, () => undefined)).rejects.toThrow();
     const { writes } = await measureSqliteWrites(async () => {
       await service.dreaming({ action: "run", actor, projectKey }, () => undefined);
@@ -90,6 +110,7 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     expect(card).toMatchObject({ key: before.preview!.proposals![0]!.key, targetProject: { key: projectKey, path: tempDir },
       action: { type: "start_thread", workMode: "worktree", executionMode: "default" } });
     expect(startThread).not.toHaveBeenCalled();
+    expect(JSON.stringify(card)).not.toContain("staged runtime");
     expect((await preview()).preview?.proposals).toMatchObject([{ status: "open", todoId: card!.id }]);
     await expect(todos.runAction(card!.id, { workMode: "local" })).rejects.toThrow();
     await expect(todos.runAction(card!.id, { messageTarget: { backend: "codex", threadId: "replace" } })).rejects.toThrow();

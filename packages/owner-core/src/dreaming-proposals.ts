@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import type { DreamingProposal, DreamingScope } from "@pwragent/shared/automation-savings";
+import type { DreamingActor, DreamingProposal, DreamingScope } from "@pwragent/shared/automation-savings";
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import type { Observation } from "./dreaming-study";
 
 // Only the owner sees these short-lived references. The worker has already
@@ -12,7 +13,7 @@ export type DreamingObservation = Observation & {
 };
 
 type Group = Pick<DreamingProposal, "source" | "slug" | "projectKey" | "runs" | "tokens" | "micros"
-  | "failures" | "retries" | "errors" | "lastAt"> & { threads: Set<string> };
+  | "failures" | "retries" | "errors" | "lastAt"> & { threads: Map<string, DreamingActor> };
 
 function instructions(group: Group) {
   const { slug, source, retries, failures, errors } = group;
@@ -67,7 +68,7 @@ export function rankDreaming(rows: DreamingObservation[], scope: DreamingScope,
   for (const row of rows) {
     const { source, slug, backend, threadId } = row;
     if (!/^[\w.-]{1,80}$/.test(slug)) continue;
-    if ((backend != null || threadId != null) && (!backend || !threadId)) {
+    if ((backend != null || threadId != null) && (!backend || !isAppServerBackendKind(backend) || !threadId)) {
       sampled = true;
       continue;
     }
@@ -90,11 +91,11 @@ export function rankDreaming(rows: DreamingObservation[], scope: DreamingScope,
     const key = JSON.stringify([projectKey, source, slug]);
     let group = groups.get(key);
     if (!group) {
-      group = { source, slug, projectKey, runs: 0, tokens: 0, micros: 0, lastAt: 0, threads: new Set(),
+      group = { source, slug, projectKey, runs: 0, tokens: 0, micros: 0, lastAt: 0, threads: new Map(),
         errors: 0, failures: 0, retries: 0 };
       groups.set(key, group);
     }
-    if (ref) group.threads.add(ref);
+    if (ref && backend && isAppServerBackendKind(backend) && threadId) group.threads.set(ref, { backend, threadId });
     group.runs++;
     group.tokens += row.tokens;
     group.micros += row.micros ?? 0;
@@ -121,7 +122,10 @@ export function rankDreaming(rows: DreamingObservation[], scope: DreamingScope,
       + " failed · " + group.errors + " with errors · " + group.retries + " retried · "
       + group.tokens + " tokens · " + (group.micros > 0
         ? "$" + (group.micros / 1e6).toFixed(2) + " recorded cost" : "Cost not measured");
-    return { ...counts, ...scope, key, detail, threads: threads.size, status: "new", ...instructions(group) };
+    // Do not copy a thread's title, prompt or command into evidence.
+    const sources = [...threads.keys()].sort().slice(0, 4)
+      .map((ref, index) => ({ ...threads.get(ref)!, title: "Source thread " + (index + 1) }));
+    return { ...counts, ...scope, key, detail, sources, threads: threads.size, status: "new", ...instructions(group) };
   });
   return { proposals, sampled: sampled || ranked.length > proposals.length };
 }

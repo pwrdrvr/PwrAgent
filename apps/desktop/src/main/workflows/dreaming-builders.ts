@@ -1,5 +1,5 @@
 import { rankDreaming, type DreamingObservation } from "@pwragent/owner-core/dreaming-proposals";
-import type { DreamingProposal, DreamingScope } from "@pwragent/shared/automation-savings";
+import type { DreamingProposal, DreamingResult, DreamingScope } from "@pwragent/shared/automation-savings";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import { workflowCheck, workflowObject } from "@pwragent/shared/workflow-graph";
@@ -26,6 +26,35 @@ export function dreamingProject(host: DesktopBackendRegistry, backend: string, t
   if (!isAppServerBackendKind(backend)) return;
   const directories = host.getCachedThreadSummary?.({ backend, threadId })?.linkedDirectories;
   if (directories?.length === 1) return classifyDirectory(directories[0]!).key;
+}
+
+/** Enrich the leading repair in an explicit owner preview only, after leaving the shared scan.
+ * One project lookup, even with eight proposals. No role impersonation or profile-wide search. */
+export async function citeDreamingKnowledge(result: DreamingResult, knowledge: DesktopBackendRegistry["dreamingKnowledge"],
+  directories: DreamingDirectories, current: () => boolean): Promise<DreamingResult> {
+  const preview = result.preview;
+  const proposals = preview?.proposals;
+  const first = proposals?.[0];
+  const projectKey = preview?.projectKey;
+  if (!knowledge || !projectKey || !proposals || !first || first.projectKey !== projectKey || first.targetProjectKey) return result;
+  const guard = async () => {
+    await dreamingScope({ projectKey }, directories);
+    workflowCheck(current(), "Dreaming owner changed");
+  };
+  // An MCP caller may be awaiting the same result. Never mutate the coalesced object.
+  const updated: DreamingProposal = { ...first };
+  try {
+    const evidence = await knowledge.recall({
+      projectKey, scope: "project", query: first.title, semantic: true, limit: 3,
+    }, guard, AbortSignal.timeout(4000));
+    await guard();
+    updated.knowledgeMode = evidence.mode;
+    updated.knowledge = evidence.hits.filter(h => !h.stale && !h.withheld && h.scope === "project")
+      .map(({ citation, text }) => ({ citation, text }));
+  } catch {
+    updated.knowledgeMode = "unavailable";
+  }
+  return { ...result, preview: { ...preview, proposals: [updated, ...proposals.slice(1)] } };
 }
 
 export function dreamingProposals(host: DesktopBackendRegistry, store: ReturnType<typeof automationSavingsStorage>,
