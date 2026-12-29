@@ -163,9 +163,12 @@ export async function factoryRuleOperation(
   }
   if (stepKind !== "recovery" && (setup.workflow.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID || setup.workflow.prMode !== "late"
     || !setup.workflow.steps.some(step => step.kind === stepKind))) return held("Step unavailable in this workflow.");
+  if (setup.codingBudget?.mode === "unlimited" && !setup.codingBudget.effectiveUnlimited) {
+    return { ...held(setup.codingBudget.holdReason ?? "Subscription unlimited coding is unavailable."), ...await explain() };
+  }
   const decision = await selectFactoryCoding({
     projectKey, backend, role, stepKind, threadRef, threadId: thread.threadId,
-    automation: setup.automation, planDigest: setup.plan.digest,
+    automation: setup.automation, planDigest: setup.plan.digest, unlimitedCoding: setup.codingBudget?.effectiveUnlimited === true,
   }, registry, () => rule ? [...list().filter(item => item.id !== id), { ...rule, version: 0 }] : list(), now);
   if (decision.effective) delete decision.effective.factoryAccountId;
   return decision.effective ? decision : { ...decision, ...await explain() };

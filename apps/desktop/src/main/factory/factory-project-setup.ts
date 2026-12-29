@@ -356,8 +356,8 @@ export function projectSetupSnapshot(
   if (requestedCodingMode === "unlimited") {
     if (explicitLimit) {
       codingBudgetHold = `${factoryDailyLimitSources[explicitLimit.source]} sets an explicit daily limit ($${explicitLimit.usd.toFixed(2)}). Remove it or switch coding turns back to capped mode.`;
-    } else if (plan.subscriptionCoding && !plan.subscriptionCoding.eligible) {
-      codingBudgetHold = plan.subscriptionCoding.reason ?? "All coding roles must use verified subscription plans to disable the coding dollar limit.";
+    } else if (!plan.subscriptionCoding?.eligible) {
+      codingBudgetHold = plan.subscriptionCoding?.reason ?? "All coding roles must use verified subscription plans to disable the coding dollar limit.";
     } else if (plan.holds.length) {
       codingBudgetHold = plan.holds[0];
     } else if (assignment.attestedPlanDigest !== plan.digest || resolveFactoryCodingBudgetMode(automation) !== "unlimited") {
