@@ -1366,6 +1366,7 @@ export class AcpAgentClient {
       this.appSessionIdsByAgentSessionId.delete(protocolSessionId);
       this.retainableSessionIds.delete(sessionId);
       this.sessionAdditionalDirectories.delete(sessionId);
+      this.normalizers.delete(sessionId);
       this.forgetSessionActivity(sessionId, protocolSessionId, false);
       return true;
     }, sessionId);
@@ -3285,9 +3286,10 @@ export class AcpAgentClient {
         elapsedMs: historyMs,
       });
     }
-    // Closed or deleted while local history was read: keep showing it, but
-    // do not load the session into the agent again.
+    // Closed or deleted while local history was read: discard the hydrated
+    // normalizer and do not load the session into the agent again.
     if (this.sessionCloseGenerations.get(metadata.sessionId) !== closeGeneration) {
+      this.normalizers.delete(metadata.sessionId);
       return undefined;
     }
     const fallbackNormalizer = this.normalizers.get(metadata.sessionId);
@@ -3327,12 +3329,16 @@ export class AcpAgentClient {
     }
     let loadSucceeded = false;
     let loadResult!: T;
+    const sessionClosedDuringLoad = () =>
+      this.sessionCloseGenerations.get(metadata.sessionId) !== closeGeneration;
     try {
       loadResult = await runLoad(hydratedMetadata, { transcriptReplayRequired });
-      loadSucceeded = true;
+      loadSucceeded = !sessionClosedDuringLoad();
     } catch (error) {
-      if (useFreshProviderNormalizer && fallbackNormalizer) {
+      if (useFreshProviderNormalizer && fallbackNormalizer && !sessionClosedDuringLoad()) {
         this.normalizers.set(metadata.sessionId, fallbackNormalizer);
+      } else if (sessionClosedDuringLoad()) {
+        this.normalizers.delete(metadata.sessionId);
       }
       throw error;
     } finally {
@@ -3348,6 +3354,10 @@ export class AcpAgentClient {
         // normalizer without touching a restored fallbackNormalizer.
         providerNormalizer?.endProviderPromptReplay(undefined);
       }
+    }
+    if (sessionClosedDuringLoad()) {
+      this.normalizers.delete(metadata.sessionId);
+      return undefined;
     }
     const sessionLoadReplay = this.sessionLoadReplays.get(protocolSessionId);
     const providerReplayedUsableHistory =
@@ -6324,6 +6334,9 @@ export class AcpAgentClient {
       return undefined;
     }
     const loadStartedAt = performance.now();
+    const closeGeneration = this.sessionCloseGenerations.get(metadata.sessionId);
+    const closedDuringLoad = () =>
+      this.disposed || this.sessionCloseGenerations.get(metadata.sessionId) !== closeGeneration;
     const cwd = metadata.cwd ?? process.cwd();
     const additionalDirectories =
       options.additionalDirectories
@@ -6339,7 +6352,7 @@ export class AcpAgentClient {
       sessionId: metadata.sessionId,
     });
     using pending = new PendingMcpRegistration(mcpRegistration);
-    if (this.disposed) {
+    if (closedDuringLoad()) {
       return undefined;
     }
     if (this.supportsJobMonitorControl(metadata.sessionId) && !mcpRegistration.readListedJobMonitorCreation) {
@@ -6364,7 +6377,7 @@ export class AcpAgentClient {
       this.sessionAdditionalDirectories.delete(metadata.sessionId);
     }
     const wireAdditionalDirectories = await this.wireAdditionalDirectories(cwd, additionalDirectories);
-    if (this.disposed) {
+    if (closedDuringLoad()) {
       return undefined;
     }
     const baseSessionParams: Record<string, unknown> = {
@@ -6414,7 +6427,7 @@ export class AcpAgentClient {
         return undefined;
       }
       requestMs = performance.now() - requestStartedAt;
-      if (this.disposed) {
+      if (closedDuringLoad()) {
         return undefined;
       }
       if (mode) {
@@ -6432,7 +6445,7 @@ export class AcpAgentClient {
         }
         modeConfirmMs = performance.now() - requestStartedAt - requestMs;
       }
-      loaded = !this.disposed;
+      loaded = !closedDuringLoad();
     } finally {
       this.loadingSessions.delete(protocolSessionId);
       if (requestSent) {
@@ -6448,7 +6461,10 @@ export class AcpAgentClient {
         });
       }
     }
-    if (this.disposed) {
+    if (closedDuringLoad()) {
+      if (this.sessionCloseGenerations.get(metadata.sessionId) !== closeGeneration) {
+        this.normalizers.delete(metadata.sessionId);
+      }
       return undefined;
     }
     if (loadState.replayedTranscript && !loadState.suppressTranscriptReplay) {
@@ -6476,7 +6492,10 @@ export class AcpAgentClient {
     this.rememberSessionMcpServers(metadata.sessionId, mcpRegistration, mcpServerWireConfigs, systemOrientation);
     pending.registration = undefined;
     await Promise.resolve(mcpRegistration.bindThread?.(metadata.sessionId));
-    if (this.disposed) {
+    if (closedDuringLoad()) {
+      if (this.sessionCloseGenerations.get(metadata.sessionId) !== closeGeneration) {
+        this.normalizers.delete(metadata.sessionId);
+      }
       return undefined;
     }
     const loadedRuntime = this.runtimeStateFromResponse(result, this.now());
