@@ -74,7 +74,8 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
   // Factory owner device name, turn routing,
   // setup proposals, worker reservations, result history and reports,
   // workflow setup, bindings, event rules and action journal, cache-read
-  // reporting, automation savings, Dreaming correction indexes,
+  // reporting, automation savings, Dreaming correction indexes, tool turn
+  // summaries and the incident-only marker,
   // the callback handle lookup index, and the PWF3 command log.
   // Restore the v80 SQL for the indexes replaced by v83 and v84.
   const compared = rows.filter(row =>
@@ -83,6 +84,7 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
     && row.name !== "idx_callback_handles_handle_expiry"
     && row.tbl_name !== "automation_savings"
     && row.tbl_name !== "automation_savings_usage"
+    && row.tbl_name !== "thread_tool_turn_summaries"
     && row.name !== "automation_runs_completed"
     && row.name !== "automation_dreaming_schedule"
     && row.name !== "dreaming_corrections"
@@ -210,6 +212,8 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
         return { ...row, sql: row.sql?.replace("  device_name                 TEXT,\n", "") };
       case "remote_thread_pins":
         return { ...row, sql: row.sql?.replace(", mount_token BLOB NOT NULL DEFAULT X''", "") };
+      case "thread_tool_invocations":
+        return { ...row, sql: row.sql?.replace(/^ {2}incident_only +INTEGER NOT NULL DEFAULT 0,\n/m, "") };
       case "thread_usage_lines":
         return {
           ...row,
@@ -318,6 +322,7 @@ const upgrades = [
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE assigned_agents; DROP TABLE assigned_dispatches; DROP TABLE assigned_waiters; DROP TABLE assigned_isolated_starts; DROP TABLE assigned_threads; DROP TABLE task_edges; DROP TRIGGER task_handoff_insert; DROP TRIGGER task_handoff_update; DROP TRIGGER task_handoff_delete; DROP VIEW task_handoff_source; DROP TABLE task_handoffs" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE automation_savings; DROP VIEW automation_savings_usage; DROP INDEX automation_runs_completed; DROP INDEX automation_dreaming_schedule; ALTER TABLE factory_workflow_runs DROP COLUMN turn_ids_json" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP INDEX dreaming_corrections; DROP INDEX dreaming_reviews" },
+  { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE thread_tool_turn_summaries; ALTER TABLE thread_tool_invocations DROP COLUMN incident_only" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE workflow_graph_versions; DROP TABLE workflow_graph_runs; DROP TABLE workflow_graph_steps" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE workflow_forge_admissions; DROP TABLE workflow_forge_bindings; DROP TABLE workflow_setup_history; DROP TABLE workflow_bindings" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE script_versions; DROP TABLE script_kv; DROP TABLE script_runs" },
