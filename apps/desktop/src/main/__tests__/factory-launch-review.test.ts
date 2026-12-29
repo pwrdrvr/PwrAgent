@@ -1,4 +1,7 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { equivalentLaunchChange, launchFork, uxPath } from "../factory/factory-launch-change";
+import { factoryLaunchUx } from "../factory/factory-launch-ux";
+import { runIsolatedGitSync } from "./helpers/isolated-git";
+import { mkdirSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -437,4 +440,223 @@ it("holds before spend when workflow edits lack upfront design", async () => {
   ports.ux = async () => { throw new Error("Missing upfront design"); };
   expect(await owner().advance(input)).toMatchObject({ status: "blocked", reason: "Missing upfront design" });
   expect(ports.reserveSpend).not.toHaveBeenCalled();
+});
+
+function branchFixture() {
+  const context = fixture("prompt");
+  const { input, ports } = context;
+  const cwd = input.worktreePath = join(ports.evidenceDir, "repo");
+  mkdirSync(join(cwd, "src"), { recursive: true });
+  const git = (...args: string[]) => runIsolatedGitSync(cwd, args).trim();
+  git("init", "-b", "topic");
+  git("config", "user.name", "Launch test");
+  git("config", "user.email", "launch@example.invalid");
+  function commit(path: string, text: string) {
+    mkdirSync(join(cwd, "src"), { recursive: true });
+    writeFileSync(join(cwd, path), text);
+    git("add", path);
+    git("commit", "-m", "change");
+    return input.headOid = git("rev-parse", "HEAD");
+  }
+  input.baseOid = commit(".gitlab-ci.yml", "before");
+  input.item.plan = [];
+  ports.equivalent = equivalentLaunchChange;
+  ports.mergeBase = target => launchFork(cwd, target);
+  ports.inspect = ports.mergeBase;
+  return { ...context, cwd, git, commit };
+}
+
+it("checks paid owner receipts against Git through split audit and review ranges, rejecting new CI jobs", async () => {
+  const { input, ports, owner, resume, commit, git, entry, review } = branchFixture();
+  const original = { baseOid: input.baseOid, headOid: commit("src/index.ts", "feature") };
+  ports.readTurn = async () => ({ status: "completed", text: report(input.headOid) });
+  await owner().advance(input);
+  const audit = await resume();
+  if (audit.status !== "completed") throw new Error("Audit failed");
+  const run = input.item.run = { ...identity, workflowId: "pr-late", done: [audit.evidence], updatedAt: 1, resumedGates: [] };
+  const move = () => git("commit-tree", original.baseOid + "^{tree}", "-p", input.baseOid, "-m", "base");
+  input.baseOid = move();
+  expect(await owner().reuse(input, original)).toBe(true);
+  run.done[0] = { ...audit.evidence, baseOid: input.baseOid, sourceRange: original };
+  input.step = { kind: "review", id: "review", label: "Review", gate: "auto" };
+  input.claimId = "second";
+  Object.assign(entry.context!, { workspacePath: input.worktreePath, baseBranch: input.baseOid, headCommit: input.headOid, baseCommit: original.baseOid });
+  Object.assign(entry.output!, { findings: [], overall_correctness: "patch is correct" });
+  review.items = [];
+  review.status = "handled";
+  await owner().advance(input);
+  const verdict = await resume();
+  if (verdict.status !== "completed") throw new Error("Review failed");
+  run.done.push(verdict.evidence);
+  input.step = { kind: "prompt", id: "investigate", label: "Investigate", gate: "auto" };
+  input.baseOid = move();
+  expect(await owner().reuse(input, original)).toBe(true);
+  review.status = "dismissed";
+  await expect(owner().reuse(input, original)).rejects.toThrow();
+  review.status = "handled";
+  commit(".gitlab-ci.yml", "replace every job");
+  expect(await owner().reuse(input, original)).toBe(false);
+  expect(ports.reserveSpend).toHaveBeenCalledTimes(2);
+});
+
+it("recognizes an unchanged patch rebased over another edit in the same file", async () => {
+  const { commit, git, input } = branchFixture();
+  const body = Array.from({ length: 16 }, (_, n) => String(n)).join("\n");
+  const baseOid = commit("src/index.ts", body);
+  const headOid = commit("src/index.ts", body + "\nbranch");
+  git("switch", "-c", "main", baseOid);
+  input.baseOid = commit("src/index.ts", "upstream\n" + body);
+  git("switch", "topic");
+  git("rebase", "main");
+  input.headOid = git("rev-parse", "HEAD");
+  expect(await equivalentLaunchChange(input, { headOid, baseOid })).toBe(true);
+  commit("src/index.ts", "upstream\n" + body + "\n branch");
+  expect(await equivalentLaunchChange(input, { headOid, baseOid })).toBe(false);
+});
+
+it("requires a planning child for nested workflow filenames", () => {
+  expect(uxPath("src/workflow.ts")).toBe(true);
+});
+
+function uxFixture() {
+  const context = branchFixture();
+  const { cwd, input, ports } = context;
+  const child = (turnId: string, threadId = "designer") => ({
+    turnId, threadId, model: "opus[1m]", reasoningEffort: "high",
+    origin: { sourceBackend: identity.backend, sourceThreadId: identity.threadId, taskTitle: "Factory UX design",
+      groupingMode: "subthread" as const, seedMode: "clean" as const, createdAt: 10,
+      workspace: { mode: "same_workspace" as const, cwd, branch: input.branch,
+        git: { kind: "git_worktree" as const, worktreeCreationAvailable: true as const } } },
+  });
+  const event = (turnId: string, threadId = "designer") => ({
+    backend: "claude" as const, threadId, turnId, status: "completed",
+  });
+  const replies = new Map<string, string>();
+  const ux = () => factoryLaunchUx(ports.evidenceDir, async turn => replies.get(turn.turnId));
+  ports.ux = target => ux().ux(target);
+  async function finish(id: string, design = false, threadId = "designer") {
+    const observer = ux();
+    observer.accepted(child(id, threadId));
+    replies.set(id, (design ? "Design\nFACTORY_UX_DESIGN " : "FACTORY_UX_CLEAR ") + input.headOid);
+    await observer.ended(event(id, threadId));
+  }
+  return { ...context, ux, replies, child, event, finish };
+}
+
+it("reconciles a planning receipt after restart and accepts a standalone clearance only from its child", async () => {
+  const { ux, input, child, event, replies, commit, finish, owner, ports } = uxFixture();
+  ux().accepted(child("design"));
+  replies.set("design", "Plan\nFACTORY_UX_DESIGN " + input.headOid);
+  await ux().ended(event("design"));
+  commit("src/view.tsx", "ui");
+  await finish("wrong", false, "unrelated");
+  expect(await owner().advance(input)).toMatchObject({ status: "blocked" });
+  expect(ports.reserveSpend).not.toHaveBeenCalled();
+  await finish("check");
+  expect(await ports.ux!(input)).toMatchObject({ designTurnId: "design", reviewTurnId: "check" });
+  expect(await owner().advance(input)).toMatchObject({ status: "running" });
+  expect(ports.reserveSpend).toHaveBeenCalledOnce();
+});
+
+it("rejects rollback design credit and accepts a new design on a clean baseline", async () => {
+  const { input, git, commit, finish, ports, ux, child, replies, event } = uxFixture();
+  const built = commit("src/view.tsx", "already implemented");
+  git("reset", "--hard", input.baseOid);
+  input.headOid = input.baseOid;
+  await finish("late", true);
+  git("reset", "--hard", built);
+  input.headOid = built;
+  const old = ux();
+  old.accepted(child("retroactive"));
+  replies.set("retroactive", "No remaining issues\nFACTORY_UX_CLEAR " + built);
+  await old.ended(event("retroactive"));
+  await expect(ports.ux!(input)).rejects.toThrow();
+  git("reset", "--hard", input.baseOid);
+  input.headOid = input.baseOid;
+  await finish("fresh", true, "replacement");
+  commit("src/view.tsx", "new implementation");
+  await finish("verified", false, "replacement");
+  expect(await ports.ux!(input)).toMatchObject({ childThreadId: "replacement", designTurnId: "fresh" });
+});
+
+it("retains the signed audit while awaiting clearance of a UI fix, then settles it without another charge", async () => {
+  const { input, owner, ports, commit, finish, resume } = uxFixture();
+  await finish("plan", true);
+  commit("src/view.tsx", "ui");
+  await finish("review");
+  const clear = ports.clear = vi.fn(async () => {});
+  expect(await owner().advance(input)).toMatchObject({ status: "running" });
+  const tip = commit("src/view.tsx", "fix");
+  ports.readTurn = async () => ({ status: "completed", text: report(tip, {
+    commits: [tip], regressions: [{ name: "render", red: "hidden", green: "visible" }],
+  }) });
+  expect(await resume()).toMatchObject({ status: "running", turnId: "work-1" });
+  expect(clear).toHaveBeenCalledWith(expect.anything(), ["🔭"]);
+  await finish("confirmed");
+  expect(await resume()).toMatchObject({ status: "completed", evidence: { ux: { reviewTurnId: "confirmed" } } });
+  expect(ports.reserveSpend).toHaveBeenCalledOnce();
+});
+
+it("never treats arbitrary modifications to existing CI jobs as previously reviewed work", async () => {
+  const { input, commit } = branchFixture();
+  const original = { baseOid: input.baseOid, headOid: commit("src/index.ts", "feature") };
+  commit(".gitlab-ci.yml", "replace jobs");
+  expect(await equivalentLaunchChange(input, original)).toBe(false);
+});
+
+it("recovers an early completion and retries a temporarily unreadable clearance", async () => {
+  const { input, commit, ux, child, event, replies } = uxFixture();
+  const observer = ux();
+  replies.set("design", "Plan\nFACTORY_UX_DESIGN " + input.baseOid);
+  await observer.ended(event("design"));
+  await observer.accepted(child("design"));
+  commit("src/workflow.ts", "feature");
+  await observer.accepted(child("review"));
+  await observer.ended(event("review"));
+  replies.set("review", "FACTORY_UX_CLEAR " + input.headOid);
+  expect(await ux().ux(input)).toMatchObject({ designTurnId: "design", reviewTurnId: "review" });
+});
+
+it("keeps a verified review repair waiting for UX without another review or another repair", async () => {
+  const { input, entry, review, owner, resume, ports } = fixture();
+  const clear = ports.clear = vi.fn(async () => {});
+  let ready = true;
+  ports.ux = async () => {
+    if (!ready) throw new Error("Resume the same UX child");
+    return { childThreadId: "ux", designTurnId: "d", reviewTurnId: "u", designHeadOid: baseOid, reviewHeadOid: input.headOid };
+  };
+  await owner().advance(input);
+  await resume();
+  review.status = "handled";
+  review.items[0]!.status = "addressed";
+  review.items[0]!.resolution = { actor: "agent", at: 1, note: "Fixed" };
+  input.headOid = review.fixedThroughCommit = fixed;
+  ports.readTurn = async () => ({ status: "completed", text: report(fixed, {
+    commits: [fixed], regressions: [{ name: "sort", red: "unstable", green: "stable" }], verified: ["finding"],
+  }) });
+  ready = false;
+  expect(await resume()).toMatchObject({ status: "running", turnId: "work-1", uxHold: "Resume the same UX child" });
+  expect(clear).toHaveBeenLastCalledWith(expect.anything(), ["🔭"]);
+  ready = true;
+  const result = await resume();
+  if (result.status !== "completed") throw new Error("Missing review settlement");
+  expect(result.evidence.turnId).toBe(entry.turn?.id);
+  expect(ports.reserveSpend).toHaveBeenCalledTimes(2);
+  input.item.run = { done: [result.evidence] } as FactoryWorkflowRun;
+  ready = false;
+  clear.mockClear();
+  await expect(owner().validate(input)).rejects.toThrow("Resume the same UX child");
+  expect(clear).toHaveBeenCalledWith(input, ["🔭"]);
+});
+
+it("pins the planning baseline at completion even if Claude replay becomes readable after implementation", async () => {
+  const { input, commit, ux, child, event, replies, finish } = uxFixture();
+  const observer = ux();
+  await observer.accepted(child("design"));
+  await observer.ended(event("design"));
+  commit("src/workflow.ts", "feature");
+  replies.set("design", "Design\nFACTORY_UX_DESIGN " + input.baseOid);
+  await expect(ux().ux(input)).rejects.toThrow(/Resume Claude child/);
+  await finish("clear");
+  expect(await ux().ux(input)).toMatchObject({ designHeadOid: input.baseOid, reviewHeadOid: input.headOid });
 });

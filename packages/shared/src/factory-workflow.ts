@@ -420,6 +420,8 @@ export function hasFactoryTurnReceipt(threadId: string, receipt: FactoryWorkflow
 }
 
 export interface FactoryWorkflowRunningStep {
+  /** Paid turn is durable and awaits same-child confirmation, never a new dispatch. */
+  uxHold?: string;
   stepId: string;
   startedAt: number;
   turnId?: string;
@@ -640,6 +642,8 @@ export interface FactoryProjectSkill {
 }
 
 export interface FactoryProjectSkillsResponse {
+  /** Enabled, mentionable skills actually reported by each harness, before repository deduplication. */
+  auditCatalog?: Record<string, string[]>;
   projectKey: string;
   configuredHarnesses: string[];
   skills: FactoryProjectSkill[];
@@ -1423,7 +1427,7 @@ export function deriveLocalPrePrPlan(
           subLabel = "0 open";
         } else if (thread.review.status === "running" || run?.running?.stepId === step.id) {
           status = "running";
-          subLabel = "Reviewing";
+          subLabel = run?.running?.uxHold ?? "Reviewing";
         } else if (thread.review.status === "open" && thread.review.open > 0) {
           // The launch adapter owns per-review repair counts. The summary counts unrelated reviews too.
           const outOfRounds = step.resolveFindings === false || (!late && thread.review.rounds >= maxRounds);
@@ -1479,7 +1483,7 @@ export function deriveLocalPrePrPlan(
           subLabel = badgeLabel ?? "Passed";
         } else if (run?.running?.stepId === step.id) {
           status = "running";
-          subLabel = "Running";
+          subLabel = run.running.uxHold ?? "Running";
         } else if (failureApplies && failed.stepId === step.id && (!head || normalizedOid(failed.headOid) === head)) {
           status = "blocked";
           blockedReason = failed.reason;
@@ -1811,6 +1815,14 @@ export function disposeLocalThread(params: {
   // A claimed step also waits, because its result can start a repair. Its own stopped turn is a failure instead.
   if (stoppedTurn && isSemiAuto && !isHeld && !agentRunning && run?.running?.claim && run.running.turnId !== stoppedTurn.turnId) {
     return waitForTurn(stoppedTurn, nextStep);
+  }
+
+  // A finished paid turn waiting on the design child is not still coding.
+  if (run?.running?.uxHold && !agentRunning && !isHeld) {
+    return {
+      lane: "needs_you", reasonRank: 2, pill: "UX review", pillKind: "decision",
+      reasonLine: run.running.uxHold, auto: false, nextStep,
+    };
   }
 
   // 1. Running step (or active agent turn) stays in Pre-PR background.

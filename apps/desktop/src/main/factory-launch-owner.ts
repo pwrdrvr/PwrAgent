@@ -69,7 +69,8 @@ export function createFactoryLaunchOwner(options: {
     });
     const final = replay.entries.findLast(entry => entry.turn?.id === turnId
       && entry.type === "message" && entry.role === "assistant");
-    return final?.type === "message" ? final.text : undefined;
+    const status = replay.entries.findLast(entry => entry.turn?.id === turnId && entry.turn.status)?.turn?.status;
+    return status === "completed" && final?.type === "message" ? final.text : undefined;
   });
   const review = createOwnerFactoryLaunchReview(registry, evidenceDir, {
     reserveSpend: authority.reserveSpend,

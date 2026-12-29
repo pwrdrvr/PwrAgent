@@ -12,7 +12,7 @@ it("admits at most one investigation through duplicate delivery, owner restart a
       const schedule = <T>(value: T) => scheduler.schedule(Promise.resolve(value));
       const input = {
         step: { kind: "prompt", id: "investigate" }, claimId: "claim", policyKey: "policy", planDigest: "plan",
-        backend: "codex", threadId: "worker", headOid: "head", item: { threadRef: "codex:worker" },
+        backend: "codex", threadId: "worker", worktreePath: "/repo/topic", headOid: "head", item: { threadRef: "codex:worker" },
         automation: { mode: "live", spendUsd: 10, excludedThreadRefs: [] as string[], models: { investigation: "gpt-6" } },
         authorize: () => schedule(undefined),
       } as FactoryLaunchInput;

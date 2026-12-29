@@ -307,6 +307,13 @@ export function factoryProjectWorkflowEdits(
   if (operatorGrants) {
     return [approvedProjectEdit(projectKey, before, operatorGrants, assignment, operatorTracking)];
   }
+  const policy = (value?: FactoryProjectWorkflowAssignment) => {
+    const audit = value?.override?.steps.find(step => step.id === "investigate");
+    return JSON.stringify([audit?.uxReview ?? "auto", audit?.auditSkills]);
+  };
+  if (operatorTracking === undefined && policy(before) !== policy(assignment)) {
+    throw new Error("Only the local operator can change PR Late audit skills or UX policy.");
+  }
   if (operatorTracking === undefined && raisesProjectAutomation(before, assignment)) {
     throw new Error("Only the local operator can raise Factory automation authority.");
   }

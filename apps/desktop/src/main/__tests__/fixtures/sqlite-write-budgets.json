@@ -1,4 +1,5 @@
 {
+  "factory-launch-ux-hold": {"commits": 1, "note": "Record one UX hold on a paid claim. Unchanged observations write nothing.", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},
   "factory-launch-milestones": {"commits": 9, "note": "Three activity markers, one grouped invalidation and one equivalent range with fresh refresh and verification. Duplicate observations write nothing.", "observedWalBytes": 70040, "rowsChanged": 9, "statements": 9},
   "connect-operator-decision": {"commits": 3, "note": "First routed phone answer on the owner", "observedWalBytes": 24752, "rowsChanged": 3, "statements": 4},
   "connect-git-merge-first": {"commits": 3, "note": "First guarded phone merge through a gateway", "observedWalBytes": 24752, "rowsChanged": 3, "statements": 4},

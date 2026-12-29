@@ -57,7 +57,7 @@ export class FactoryLaunchHeld extends Error {}
 export type FactoryLaunchResult =
   /** Nothing was sent. `until` holds the thread, so a daily limit isn't retried on every observation. */
   | { status: "deferred"; reason: string; until?: number }
-  | { status: "running"; turnId?: string; detail?: string; attempt?: FactoryWorkflowLogEntry["attempt"] }
+  | { status: "running"; uxHold?: string; turnId?: string; detail?: string; attempt?: FactoryWorkflowLogEntry["attempt"] }
   /** `askPerson` keeps a previous range from restarting on its own. */
   | { status: "blocked"; reason: string; askPerson?: boolean }
   | {
@@ -72,7 +72,7 @@ export type FactoryLaunchResult =
 
 export interface FactoryLaunchOwner {
   advance(input: FactoryLaunchInput): Promise<FactoryLaunchResult>;
-  /** Read-only proof check. May never dispatch, repair, resume a gate or authorize publication. */
+  /** Compare receipts without dispatching, repairing, resuming a gate or authorizing publication. */
   reuse?(input: FactoryLaunchInput, source: { headOid: string; baseOid: string }): Promise<boolean>;
   uxChildRef?(item: FactoryLocalItem): string | undefined;
   readSetup(projectKey: string): Promise<FactoryProjectSetupSnapshot>;
@@ -230,6 +230,10 @@ function publicationReceipt(result: Extract<FactoryLaunchResult, { status: "comp
 function settle(run: FactoryWorkflowRun, input: FactoryLaunchInput, result: FactoryLaunchResult, at: number) {
   const { step, headOid, baseOid, policyKey } = input;
   if (result.status === "running") {
+    if (result.uxHold) {
+      if (run.running?.uxHold === result.uxHold) return;
+      return append({ ...run, running: { ...run.running!, uxHold: result.uxHold } }, step, "note", headOid, at, result.uxHold);
+    }
     if (!result.turnId || run.running?.turnId === result.turnId) return;
     return append({ ...run, running: { ...run.running!, turnId: result.turnId } }, step, "note", headOid, at,
       result.detail, result.attempt);
@@ -334,14 +338,13 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         const paid = base.done.filter(row => row.stepId === "investigate" || row.stepId === "review");
         const audit = paid.find(row => row.stepId === "investigate");
         const review = paid.find(row => row.stepId === "review");
-        if (owner.reuse && step.id === "investigate" && !approval && !["investigate", "review"].includes(base.failed?.stepId ?? "") && !base.running
+        if (owner.reuse && step.id === "investigate" && !base.running
           && base.workflowId === item.workflowId && !item.review.open && paid.length <= 2
           && audit?.baseOid && audit.policyKey === policyKey && hasFactoryTurnReceipt(threadId, audit)
           && (audit.headOid !== headOid || audit.baseOid !== baseOid)
           && (!review || (review.policyKey === policyKey && review.headOid === audit.headOid
             && review.baseOid === audit.baseOid && review.reviewedHeadOid === audit.headOid
-            && review.reviewId && hasFactoryTurnReceipt(threadId, review)
-            && isDeepStrictEqual(review.sourceRange, audit.sourceRange)))
+            && review.reviewId && hasFactoryTurnReceipt(threadId, review)))
           && item.plan.every(entry => entry.step.kind !== "prompt" || entry.step.id === "investigate")) {
           const source = audit.sourceRange ?? { headOid: audit.headOid, baseOid: audit.baseOid };
           let reusable: boolean;
@@ -364,7 +367,7 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
               || current.plan.digest !== planDigest || current.owner.instanceId !== setup.owner.instanceId
               || await ports.confirm(item, selection) || disposed || held(item, now()) || !ports.ready(item, current)) return;
             const done = paid.map(row => ({
-              ...row, headOid, baseOid, sourceRange: source,
+              ...row, headOid, baseOid, sourceRange: row.sourceRange ?? { headOid: row.headOid, baseOid: row.baseOid! },
               ...(row.stepId === "review" ? { reviewedHeadOid: headOid } : {}),
             }));
             const next = append({ ...base, done, failed: undefined }, step, "note", headOid, now(),
