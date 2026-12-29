@@ -109,12 +109,12 @@ export async function selectedRow(viewer: Awaited<ReturnType<typeof openViewer>>
 
 export async function selectedReview(viewer: Awaited<ReturnType<typeof openViewer>>,
   thread: { id: string; backend: string }, review: { provider: string; org: string; repo: string; number: number },
-  owner?: string) {
+  owner?: string, signal?: AbortSignal) {
   const verify = (viewer.navigation ?? 0) >= 4 ? tuple(review.provider, review.org, review.repo, review.number) : undefined;
   const scope = tuple("exact", "summary", tuple(thread.id, thread.backend), verify);
   let page: Fields;
   try {
-    page = await viewer.read("collection.read", tuple(1, scope, undefined, 1), owner);
+    page = await viewer.read("collection.read", tuple(1, scope, undefined, 1), owner, signal);
   } catch (error) {
     if (error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED) return;
     throw error;

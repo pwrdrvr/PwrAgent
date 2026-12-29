@@ -291,7 +291,10 @@ then confirm with Face ID, Touch ID or the device passcode. Queues and
 trains that control the method stay on the owner. The phone saves up to 16
 unresolved receipt identities per pairing in the device-only Keychain.
 Opening the review again checks the original receipt without resending the
-merge. Forgetting the pairing removes its pending receipt identities.
+merge. If the owner has no receipt, choose **Verify current review** to
+inspect the live state. **Forget missing receipt** stops tracking a request
+that may still take effect. It never resends or cancels a merge.
+Forgetting the pairing removes its pending receipt identities.
 
 On NAVIGATION v5 owners with send access, the phone can start new threads
 (in Scratch or any owner-listed local project) from the dock or Projects

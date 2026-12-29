@@ -2,7 +2,8 @@ import { Pwf3ConnectVersion, PWF3_GIT_REVIEW_VERSION, WireErrorCode as E } from 
 import { phoneScope } from "../../packages/shared/src/contracts/pwf3-phone";
 import type { ReviewPage } from "../../packages/shared/src/contracts/pwf3-registry";
 import type { MergeChoice, MergeLookup, MergeProposal } from "../../packages/federation/src/pwf3-client/git";
-import type { Computer, Review, Thread } from "./dashboard";
+import { selectedReview } from "../../packages/federation/relay/viewer";
+import { work, type Computer, type Review, type Thread } from "./dashboard";
 import type { RemoteOwner } from "./gateway";
 import type { Viewer } from "./thread-tools";
 import { mergeReceipts, type MergeVault } from "./merge-receipts";
@@ -43,7 +44,7 @@ function refusal(error: unknown) {
 }
 
 export function showReviewActions(parent: HTMLElement, host: Computer, thread: Thread, pr: Review, viewer: Viewer,
-  access: () => number, vault: MergeVault, fresh: boolean) {
+  access: () => number, vault: MergeVault, fresh: boolean, lifetime: AbortSignal) {
   const owner = thread.remote ?? host.id;
   const lab = pr.kind === "gitlab";
   const path = lab ? "/-/merge_requests/" : "/pull/";
@@ -59,7 +60,7 @@ export function showReviewActions(parent: HTMLElement, host: Computer, thread: T
   const root = node("section");
   root.className = "review-actions";
   const pages = node("div"), merge = node("div");
-  const active = () => root.isConnected && can(phoneScope.git);
+  const active = () => !lifetime.aborted && root.isConnected && can(phoneScope.git);
   const writable = () => active() && can(phoneScope.merge);
   const verified = fresh && commit.test(pr.sha) && !!pr.head && !!pr.base && (lab && !pr.baseSha || commit.test(pr.baseSha));
   parent.append(root);
@@ -80,7 +81,7 @@ export function showReviewActions(parent: HTMLElement, host: Computer, thread: T
     const title = sections[section] + " · Page " + (cursor?.page ?? 1);
     pages.replaceChildren(node("h3", title), node("p", "Reading…"), button("Cancel", cancel));
     try {
-      const result = await git.review({ target, section, ...(cursor && { cursor }) }, controller.signal);
+      const result = await git.review({ target, section, ...(cursor && { cursor }) }, AbortSignal.any([lifetime, controller.signal]));
       if (!active() || controller.signal.aborted) return;
       target.base = result.target.base;
       const heading = node("h3", title);
@@ -110,9 +111,44 @@ export function showReviewActions(parent: HTMLElement, host: Computer, thread: T
   if (!can(phoneScope.merge)) return;
   const receipts = mergeReceipts(host.id, vault, owner, url);
   const note = (message: string) => merge.replaceChildren(node("p", message));
+  const field = (title: string, value: string) => {
+    const line = node("p", title + "\n");
+    line.append(node("code", value));
+    return line;
+  };
   function pending(lookup: MergeLookup) {
     note("Merge not confirmed. Check the original request before doing anything else.");
     merge.append(button("Check merge receipt", () => void settle(lookup)));
+  }
+  async function verifyMissing(key: MergeLookup) {
+    if (!writable()) return;
+    note("Verifying the review on its owner…");
+    try {
+      const observation = await selectedReview(viewer, thread, pr, thread.remote, lifetime);
+      if (!writable()) return;
+      if (!observation?.observed) throw Error();
+      const current = work(host, observation.row).reviews.find(item =>
+        item.kind === pr.kind && item.provider === pr.provider && item.org === pr.org && item.repo === pr.repo
+        && item.number === pr.number);
+      if (!current || !commit.test(current.sha) || !current.lifecycle || !current.base || !current.head) throw Error();
+      note("The owner has no receipt. The original merge may still take effect. Forgetting the receipt stops tracking it.");
+      merge.append(node("p", url), field("Owner", owner), node("p", "Current state · " + current.lifecycle),
+        node("p", "Checked " + new Date(observation.observed).toLocaleString()),
+        field(current.head + " → " + current.base, current.sha),
+        button("Keep receipt", () => pending(key)), button("Forget missing receipt", () => void forgetMissing(key)));
+    } catch {
+      if (writable()) pending(key);
+    }
+  }
+  async function forgetMissing(key: MergeLookup) {
+    if (!writable()) return;
+    note("Forgetting receipt…");
+    try {
+      await receipts.clear(key);
+      if (writable()) note("Receipt forgotten. Nothing resent. Check the review again before merging.");
+    } catch {
+      if (writable()) pending(key);
+    }
   }
   async function settle(key: MergeLookup, command?: ReturnType<typeof git.prepare>) {
     if (!writable()) return;
@@ -124,18 +160,26 @@ export function showReviewActions(parent: HTMLElement, host: Computer, thread: T
       if (command && error instanceof Error && "uncertain" in error && error.uncertain === false) {
         await receipts.clear(key).catch(() => {});
         if (writable()) note(refusal(error));
-      } else if (writable()) pending(key);
+      } else if (writable()) {
+        pending(key);
+        if (!command && error instanceof Error && "code" in error && error.code === E.ERR_RESOURCE_NOT_FOUND
+          && !("retryable" in error && error.retryable)) {
+          merge.append(button("Verify current review", () => void verifyMissing(key)));
+        }
+      }
       return;
     }
     if (receipt.state !== "completed") {
       if (writable()) pending(key);
       return;
     }
-    await receipts.clear(key).catch(() => {});
+    // Dispatch outlives the panel. A later visit must still be able to
+    // recover a result that this panel can no longer present.
     if (!writable()) return;
     const result = receipt.result;
     note(receipt.outcome !== "completed" || !result?.ok ? "Merge refused or failed. Check the review again."
       : result.queued ? "Queued for merge." : "Merge confirmed.");
+    await receipts.clear(key).catch(() => {});
   }
   async function confirm(offer: MergeProposal, method: MergeChoice) {
     if (!writable()) return;
@@ -164,11 +208,6 @@ export function showReviewActions(parent: HTMLElement, host: Computer, thread: T
   function choose(offer: MergeProposal, method: MergeChoice) {
     if (!writable()) return;
     const { expected } = offer.proposal;
-    const field = (title: string, value: string) => {
-      const line = node("p", title + "\n");
-      line.append(node("code", value));
-      return line;
-    };
     merge.replaceChildren(node("h3", "Confirm " + methods[method].toLowerCase()), node("p", url),
       field("Owner", owner), field("Head " + expected.sourceBranch, expected.head),
       field("Base " + expected.targetBranch, expected.base),
@@ -181,10 +220,10 @@ export function showReviewActions(parent: HTMLElement, host: Computer, thread: T
     try {
       // Require the selected owner itself to understand this exact review
       // before opening the older, independently guarded merge operation.
-      const current = await git.review({ target, section: "checks" });
+      const current = await git.review({ target, section: "checks" }, lifetime);
       if (!writable()) return;
       target.base = current.target.base;
-      const offer = await git.preflight({ gitThread, url });
+      const offer = await git.preflight({ gitThread, url }, lifetime);
       if (!writable()) return;
       const { expected, methods: allowed } = offer.proposal;
       if (offer.owner !== owner || offer.target.url !== url || expected.sourceBranch !== pr.head

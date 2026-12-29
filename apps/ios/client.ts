@@ -1614,7 +1614,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   });
   let inboxes: InboxRoute[] = [];
   let selectionId = 0;
-  let reviewView: { owner: Owner; viewer?: Viewer; item: Work; key: string; baseline: string; shown: string; back: string; verifying: boolean;
+  let reviewView: { reads: AbortController; owner: Owner; viewer?: Viewer; item: Work; key: string; baseline: string; shown: string; back: string; verifying: boolean;
     /** What the review on screen says, and when that was checked. */
     link: Review; observed?: number; services: number } | undefined;
   let routes = through(owners);
@@ -2539,6 +2539,7 @@ function openDashboard(returnTo?: ReviewReturn) {
 
   function leaveReview(pop = true) {
     const active = !!reviewView;
+    reviewView?.reads.abort();
     reviewView = undefined;
     selectionId++;
     if (pop && active) popView();
@@ -2609,7 +2610,9 @@ function openDashboard(returnTo?: ReviewReturn) {
     const fresh = !reviewView, last = reviewView?.key === key ? reviewView : undefined;
     const verifying = canCheck(owner, item);
     const services = () => viewer ? reviewAccess(viewer, item, remote ? owner.window?.owners.get(remote) : undefined) : 0;
-    reviewView = { owner, viewer, item, key, baseline, shown: baseline, back, verifying, link, observed: last?.observed, services: services() };
+    reviewView?.reads.abort();
+    const reads = new AbortController();
+    reviewView = { reads, owner, viewer, item, key, baseline, shown: baseline, back, verifying, link, observed: last?.observed, services: services() };
     const target = (): ReviewReturn => ({ tab, host: owner.host, threadKey: route(owner.host, item), reviewKey: key, label: back, scroll: detailContent.scrollTop });
     if (fresh) {
       // A card that was off screen has missed what happened to its to-do.
@@ -2620,6 +2623,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       keepPlace();
       viewSignal.addEventListener("abort", () => {
         if (reviewView) {
+          reviewView.reads.abort();
           reviewView = undefined;
           selectionId++;
         }
@@ -2640,7 +2644,7 @@ function openDashboard(returnTo?: ReviewReturn) {
         facts.after(panel);
         showReviewActions(panel, owner.host, selected, review, viewer,
           () => current() && owner.state === "Live" && !forgotten.has(owner.host) ? services() : 0,
-          (action, data = "") => keep(owner.host, action, data), state === "checked");
+          (action, data = "") => keep(owner.host, action, data), state === "checked", reads.signal);
       }
       if (scroll !== undefined && state !== "checking" && state !== "reading") {
         detailContent.scrollTop = scroll;
@@ -5294,11 +5298,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       && pr.org.toLowerCase() === link.org.toLowerCase() && pr.repo.toLowerCase() === link.repo.toLowerCase());
   }
   type Summary = Awaited<ReturnType<typeof selectedRow>>;
-  let reviewSheet: { services: number; dialog: HTMLDialogElement; check: () => void; reconcile: (row: Summary) => void } | undefined;
+  let reviewSheet: { reads: AbortController; services: number; dialog: HTMLDialogElement; check: () => void; reconcile: (row: Summary) => void } | undefined;
   let opening: { session: Viewer; result: Promise<Summary> } | undefined;
   let inFlight: { session: Viewer; key: string; result: ReturnType<typeof selectedReview> } | undefined;
   function dismissReview() {
     const sheet = reviewSheet?.dialog;
+    reviewSheet?.reads.abort();
     reviewSheet = undefined;
     sheet?.close();
     sheet?.remove();
@@ -5434,7 +5439,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
     };
     const services = () => reviewAccess(session, thread, behind());
-    reviewSheet = { services: services(), dialog: sheet, reconcile, check: () => void checkAttachment() };
+    const reads = new AbortController();
+    reviewSheet = { reads, services: services(), dialog: sheet, reconcile, check: () => void checkAttachment() };
     sheet.tabIndex = -1;
     sheet.setAttribute("aria-labelledby", "forge-title");
     const grabber = element("div", "", "sheet-grabber");
@@ -5453,6 +5459,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     sheet.append(grabber, header, state, body, external);
     bindSheetDismiss(sheet, { signal });
     sheet.onclose = () => {
+      reads.abort();
       if (reviewSheet?.dialog === sheet) reviewSheet = undefined;
       sheet.remove();
       if (!reviewSheet && !signal.aborted && trigger.isConnected) trigger.focus({ preventScroll: true });
@@ -5481,7 +5488,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         body.append(element("h1", pr.title), reviewFacts(pr));
         showReviewActions(body, host, thread, pr, session,
           () => current() && connected && !denied && !refused && !away && !forgotten.has(host) ? services() : 0,
-          (action, data = "") => keep(host, action, data), !!result?.observed);
+          (action, data = "") => keep(host, action, data), !!result?.observed, reads.signal);
       } catch {
         // A refusal here covers this check only, never the open transcript.
         if (!current()) return;
@@ -5533,7 +5540,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         body.append(element("h1", pr.title), reviewFacts(pr));
         showReviewActions(body, host, thread, pr, session,
           () => current() && connected && !denied && !refused && !away && !forgotten.has(host) ? services() : 0,
-          (action, data = "") => keep(host, action, data), !!result?.observed);
+          (action, data = "") => keep(host, action, data), !!result?.observed, reads.signal);
       } catch (error) {
         if (!current()) return;
         if (accessDenied(error)) return denyRead(error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED);

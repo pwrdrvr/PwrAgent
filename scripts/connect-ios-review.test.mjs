@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
 import { afterEach, expect, it, vi } from "vitest";
+import { WireErrorCode as E } from "../packages/shared/src/contracts/pwf3";
 import { gitOperations } from "../packages/federation/src/pwf3-client/git";
 import { review, workflowFleet } from "./ios-workflow-fixture.mjs";
 
@@ -94,7 +95,9 @@ async function phone(lab = false, services = 48, version = 19) {
   await tick();
   document.querySelector("#main .review").click();
   await tick();
-  return { tap, tick, body, find, fleet, read, bridge, command, receipt, state, saved };
+  const back = async () => { document.querySelector("#back").click(); await tick(); };
+  const reopen = async () => { document.querySelector("#main .review").click(); await tick(); };
+  return { tap, tick, body, find, fleet, read, bridge, command, receipt, state, saved, back, reopen, selected };
 }
 
 it.each([false, true])("inspects only the selected PR/MR and recovers the exact lost merge after reconnect (GitLab routed %s)", async lab => {
@@ -184,4 +187,87 @@ it("leaves only the existing summary on CONNECT 18", async () => {
   expect(body.textContent).toContain("Fix rounding");
   expect(find("Check runs")).toBeUndefined();
   expect(find("Check merge options")).toBeUndefined();
+});
+
+it.each(["Diff", "checks", "git.preflight"])("cancels %s on dismissal or replacement", async stage => {
+  const { tap, read, back, find, body } = await phone();
+  const slow = Promise.withResolvers();
+  const original = read.getMockImplementation();
+  let signal;
+  read.mockImplementation((request, life) => {
+    if (stage === "git.preflight" && request.tag !== stage) return original(request, life);
+    signal = life;
+    return slow.promise;
+  });
+  await tap(stage === "Diff" ? "Diff" : "Check merge options");
+  expect(signal?.aborted).toBe(false);
+  if (stage === "checks") await tap("Check now");
+  else await back();
+  expect(signal.aborted).toBe(true);
+  slow.reject(Error("aborted"));
+  expect(find("Rebase")).toBeUndefined();
+  expect(body.textContent).not.toContain("Couldn’t verify");
+});
+
+it("preserves a completed refusal until a visible panel can show it", async () => {
+  const { tap, tick, command, receipt, saved, body, back, reopen } = await phone(true);
+  const slow = Promise.withResolvers();
+  let result;
+  command.mockImplementation(async ({ tag, requestId, owner, target, payloadHash }) => {
+    result = { tag, requestId, owner, target, payloadHash, state: "completed", outcome: "failed" };
+    return slow.promise;
+  });
+  receipt.mockImplementation(async () => result);
+  await tap("Check merge options");
+  await tap("Squash");
+  await tap("Confirm squash");
+  await back();
+  slow.resolve(result);
+  await tick();
+  expect(saved.get("readMerges:" + host)).toContain(result.requestId);
+  await reopen();
+  expect(body.textContent).toContain("Merge refused or failed");
+  expect(saved.get("readMerges:" + host)).toBe("[]");
+  expect(command).toHaveBeenCalledTimes(1);
+  expect(receipt).toHaveBeenCalledTimes(1);
+});
+
+it.each([false, true])("retires a missing receipt only after live verification and explicit dismissal (routed %s)", async lab => {
+  const { tap, state, body, saved, command, receipt, find, selected, back, reopen } = await phone(lab);
+  const pending = () => JSON.parse(saved.get("readMerges:" + host));
+  state.lost = true;
+  await tap("Check merge options");
+  await tap("Squash");
+  await tap("Confirm squash");
+  const missing = Object.assign(Error(), { code: E.ERR_RESOURCE_NOT_FOUND });
+  receipt.mockRejectedValueOnce(Error("offline")).mockRejectedValueOnce(Object.assign(Error(),
+    { code: E.ERR_RESOURCE_NOT_FOUND, retryable: true })).mockRejectedValue(missing);
+  for (let i = 0; i < 2; i++) {
+    await tap("Check merge receipt");
+    expect(find("Verify current review")).toBeUndefined();
+    expect(pending()).toHaveLength(1);
+  }
+  await tap("Check merge receipt");
+  expect(find("Forget missing receipt")).toBeUndefined();
+  selected.set(12, "");
+  await tap("Verify current review");
+  expect(find("Forget missing receipt")).toBeUndefined();
+  expect(pending()).toHaveLength(1);
+  await tap("Check merge receipt");
+  const head = "c".repeat(40);
+  selected.set(12, head);
+  await tap("Verify current review");
+  expect(body.querySelector(".review-actions").textContent).toContain(head);
+  expect(pending()).toHaveLength(1);
+  await tap("Keep receipt");
+  expect(pending()).toHaveLength(1);
+  await tap("Check merge receipt");
+  await tap("Verify current review");
+  await tap("Forget missing receipt");
+  expect(pending()).toHaveLength(0);
+  expect(find("Check merge options")).toBeUndefined();
+  await back();
+  await reopen();
+  expect(find("Check merge options")).toBeDefined();
+  expect(command).toHaveBeenCalledTimes(1);
 });
