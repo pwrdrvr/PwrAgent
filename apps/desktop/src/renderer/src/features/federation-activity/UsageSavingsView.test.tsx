@@ -451,6 +451,18 @@ it("reports a failed read", async () => {
   expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t read savings. Refresh to try again.");
 });
 
+it("shows review-only instruction changes and never offers them as testable scripts", async () => {
+  const desktopApi = api(empty, { schedule });
+  desktopApi.listThreadTodos.mockResolvedValue({ todos: [{ ...card, key: "reflection-" + "c".repeat(16),
+    title: "Trim a duplicate instruction", detail: "AGENTS.md · 850 → 430 bytes\nReview only. Keep line 2." }] });
+  view(desktopApi);
+  const list = await screen.findByRole("list", { name: "Open Dreaming corrections" });
+  expect(list).toHaveTextContent("Trim a duplicate instruction");
+  expect(within(list).queryByRole("button", { name: /Test|I adopted/ })).toBeNull();
+  fireEvent.click(within(list).getByRole("button", { name: /review|diff/i }));
+  expect(list).toHaveTextContent("Keep line 2.");
+});
+
 it("shows the correction preview without spending or offering test and tracking actions", async () => {
   const desktopApi = api(empty, { schedule, result: {
     last: { actor: schedule, status: "succeeded", at: Date.now(), exit: "review_ready" },

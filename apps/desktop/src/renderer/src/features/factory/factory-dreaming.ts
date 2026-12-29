@@ -27,6 +27,7 @@ export type RankedProposal = DreamingCandidate & {
   lastAt: number;
   status: "new" | "open" | "done" | "dismissed";
   todoId?: string;
+  launched?: boolean;
 };
 
 export type StartedFix = ScanScope & {

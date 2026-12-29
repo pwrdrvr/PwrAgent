@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { DreamingActor, DreamingCandidate } from "@pwragent/shared/automation-savings";
 import { threadTodoActionProject, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { resolveThreadTodoStartAccess } from "@pwragent/shared/thread-todo-access";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import { dreamingProposal, evaluationDaysLeft, failurePercent, isFailureShare } from "../federation-activity/savings-dreaming";
@@ -60,7 +61,7 @@ export function DreamingResults(props: Props) {
     return true;
   });
   for (const { proposal } of visible) {
-    if (proposal?.status === "done" && proposal.todoId && proposal.actor && !fixes.has(proposal.todoId)) {
+    if (proposal?.status === "done" && proposal.launched && proposal.todoId && proposal.actor && !fixes.has(proposal.todoId)) {
       fixes.set(proposal.todoId, { ...proposal, actor: proposal.actor, todoId: proposal.todoId });
     }
   }
@@ -115,8 +116,25 @@ export function DreamingResults(props: Props) {
         && !fixes.has(props.focusId) && !tracking.has(props.focusId)
         && <p>The selected to-do is no longer open here. Check its status in To-dos.</p>}
       {preview ? <p>{partial ? "Partial scan · Older runs may be missing" : "Complete scan · Last 7 days"}
-        {" · Estimated run cost " + dollars(preview.estimatedUsd)}</p> : <p>Preview recurring spend and failures before drafting fixes.</p>}
+        {preview.estimatedUsd > 0 ? " · Estimated classification cost " + dollars(preview.estimatedUsd)
+          : " · No paid classification needed"}</p> : <p>Preview recurring spend and failures before drafting fixes.</p>}
       {coverage && <p>Correction threads · {coverage.read} of {coverage.eligible} read · {coverage.failed} failed · {coverage.omitted} omitted</p>}
+      {!!preview?.omittedFindings && <p>{preview.omittedFindings} additional findings outside this batch.</p>}
+      {preview?.guidance?.map(item => <div key={item.key} className="factory-dream__row">
+        <div className="factory-dream__line"><strong>{item.title}</strong><span>Review only</span></div>
+        <p>{item.detail}</p>
+        <details>
+          <summary>Review instructions</summary>
+          <div className="factory-dream__review">
+            <pre>{item.plan}</pre>
+            <ul>{item.verification.map(check => <li key={check}>{check}</li>)}</ul>
+            {item.citations.map(({ backend, threadId, turnId }, index) => isAppServerBackendKind(backend)
+              && <button key={backend + "/" + threadId + "/" + turnId} type="button" className={secondary}
+                disabled={busy} onClick={() => openThread({ backend, threadId })}>Open source {index + 1}</button>)}
+            <p>Run now adds a review to-do. The file stays unchanged.</p>
+          </div>
+        </details>
+      </div>)}
       {preview && preview.candidates.length > 0 && <details open={!preview.proposals?.length}>
         <summary>Scan evidence · {preview.candidates.length}</summary>
         {preview.candidates.map((candidate, index) =>
@@ -125,7 +143,7 @@ export function DreamingResults(props: Props) {
           <Evidence candidate={candidate} />
         </div>)}
       </details>}
-      {preview && !preview.candidates.length && !preview.proposals?.length
+      {preview && !preview.candidates.length && !preview.proposals?.length && !preview.guidance?.length
         && <p>{partial ? "No match in the sample." : "No recurring work found."} Preview again after more runs.</p>}
       {!visible.length && Boolean(preview?.candidates.length)
         && <p>Run now to draft to-dos from eligible work.</p>}
@@ -148,7 +166,7 @@ export function DreamingResults(props: Props) {
         return <div className="factory-dream__row" key={proposal?.key ?? card?.key ?? card?.id}>
           <div className="factory-dream__line">
             <strong>{proposal && (index + 1) + ". "}{proposal?.title ?? card?.title}</strong>
-            <span>{proposal?.kind ?? legacy?.kind ?? "Worktree"} · {proposal?.status === "done" ? "Started"
+            <span>{proposal?.kind ?? legacy?.kind ?? "Worktree"} · {proposal?.status === "done" ? (proposal.launched ? "Started" : "Closed")
               : proposal?.status === "new" ? "Suggested" : build && !reason && !checkPreview ? "Ready to start" : "For review"}</span>
           </div>
           {label && <p>{label}</p>}

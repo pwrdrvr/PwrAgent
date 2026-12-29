@@ -34,6 +34,11 @@ export type DreamingProposal = {
  */
 export function dreamingProposal(todo: ThreadTodo): DreamingProposal | undefined {
   if (todo.status !== "open" || !todo.key) return undefined;
+  if (/^reflection-[a-f0-9]{16}$/.test(todo.key) && !todo.action) {
+    const [evidence, ...draft] = (todo.detail ?? "").split("\n");
+    return { id: todo.id, kind: "Guidance", slug: todo.title, reviewOnly: true,
+      evidence, draft: draft.join("\n") || undefined };
+  }
   if (/^correction-[a-f0-9]{64}$/.test(todo.key) && !todo.action) {
     const detail = todo.detail ?? "";
     const split = detail.indexOf("\n\n--- ");
