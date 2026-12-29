@@ -733,3 +733,34 @@ it("keeps a refreshed project selected, permits a reviewed revision and confirms
   expect(page.detail.querySelector(".todo-confirm").textContent).toContain("Inherit");
   expect(fleet.calls.filter(call => call.tag === "command")).toEqual([]);
 });
+
+it("keeps a missing Factory selection through a failure, empty result and reconnect", async () => {
+  let mode = "here";
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }], {
+    version: 19, answer(owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-factory") return;
+      if (owner.id === mini && mode === "failed") throw Error("Unavailable");
+      const rows = owner.id === mini && mode === "empty" ? []
+        : [tuple("workflow", owner.id === mini ? "Chosen run" : "Other run", "same", "Store", 5, undefined, undefined, "running")];
+      return new Map([[10, tuple(rows.length)], [6, rows]]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Dreaming & Factory", page.main);
+  await page.pick("Store · Mini");
+  for (mode of ["failed", "empty", "here"]) {
+    await page.press("Refresh", page.main);
+    expect(page.main.textContent).not.toContain("Other run");
+    expect(page.main.textContent.includes("Chosen run")).toBe(mode === "here");
+  }
+  fleet.machines[1].access = 0;
+  fleet.change(fleet.machines[1]);
+  await page.tick();
+  expect(page.main.textContent).not.toMatch(/Chosen run|Other run|Store · Mini/);
+  fleet.machines[1].access = 7;
+  fleet.change(fleet.machines[1]);
+  await page.tick();
+  expect(page.main.textContent).toContain("Chosen run");
+  expect(page.main.textContent).not.toContain("Other run");
+});

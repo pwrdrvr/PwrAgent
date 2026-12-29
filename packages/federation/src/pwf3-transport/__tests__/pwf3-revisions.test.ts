@@ -138,8 +138,9 @@ function probe(w: Witness) {
   const request = decode(wire(w.request));
   const reply = decode(wire(w.reply));
   const ingress = profile === 13 && method !== "events.subscribe";
-  const gate = (v: number, scopes = grant, verified = ingress, threads = 5, features = w.features ?? 0n) => {
-    const profiles = new Map([[1, 2], [2, threads], [3, 1], [profile, v]]);
+  const gate = (v: number, scopes = grant, verified = ingress, threads = 5, features = w.features ?? 0n,
+    navigation = w.change === "factoryFeed" ? 5 : 2) => {
+    const profiles = new Map([[1, navigation], [2, threads], [3, 1], [profile, v]]);
     return authorizePwf3Operation(PeerRole.client, {
       profiles, coreFeatureBits: CORE_NATIVE | features, authenticatedConnectIngress: verified,
     }, scopes, method, request);
@@ -149,6 +150,7 @@ function probe(w: Witness) {
   expect(gate(floor)).toBeUndefined();
   expect(gate(floor, grant >> 1n)).toBe(514);
   if (w.features) expect(gate(floor, grant, true, 5, 0n)).toBe(771);
+  if (w.change === "factoryFeed") expect(gate(floor, grant, true, 5, 0n, 4)).toBe(771);
   if (profile === 5) expect(connectCallVersion(method, request)).toBe(17);
   if (profile === 11) expect(gate(floor, grant, false, 4)).toBe(771);
   if (ingress) {

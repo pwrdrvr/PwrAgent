@@ -1,5 +1,6 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import { type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { dreamingCards } from "../workflows/dreaming-workflow";
 import { connectOwnerPort } from "../federation/connect-owner";
 import { ThreadTodoStore } from "../storage/thread-todo-store";
 import { ThreadTodoService } from "../thread-todos/thread-todo-service";
@@ -10,7 +11,14 @@ import { tuple, threadTodos, todoActionDispatch, fields } from "../../../../../p
 import { link, thread, topology } from "./helpers/connect-topology";
 import { connectPhone } from "./helpers/connect-phone";
 
-const running = vi.hoisted(() => ({ service: undefined as unknown }));
+const running = vi.hoisted(() => ({ service: undefined as unknown, contained: false }));
+vi.mock("../owner-host", async importOriginal => ({
+  ...await importOriginal<typeof import("../owner-host")>(),
+  getOptionalOwnerHostServices: () => running.contained ? { runtimePolicy: {} } : undefined,
+}));
+vi.mock("../member-containment", async importOriginal => ({
+  ...await importOriginal<typeof import("../member-containment")>(), localMemberRole: () => "contained",
+}));
 vi.mock("../thread-todos/thread-todo-runtime", () => ({ getThreadTodoService: () => running.service }));
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({}) }));
 vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
@@ -71,13 +79,20 @@ it("replays an accepted worktree repair once on its target project behind a gate
   const port = connectOwnerPort({ onEvent: () => () => {} } as unknown as Parameters<typeof connectOwnerPort>[0],
     {} as Parameters<typeof connectOwnerPort>[1]);
   const { gateway, owners, reads } = await topology(undefined, undefined, () => ({
-    todos: port.todos, inbox: { ...port.inbox!, requests: () => ({ serverRequests: [], questions: [] }), dependencies: () => [] },
+    startsThroughViewer: port.startsThroughViewer, todos: port.todos, inbox: { ...port.inbox!, requests: () => ({ serverRequests: [], questions: [] }), dependencies: () => [] },
   }));
   const owner = owners[0]!;
   gateway.grants.set(owner.id, 7);
   owner.grants.set(gateway.id, 7);
   await link(gateway, owner, 19);
   const { viewer } = await connectPhone(gateway, reads, 15n);
+  running.contained = true;
+  onTestFinished(() => { running.contained = false; });
+  const limited = await viewer.read("collection.read", request, owner.id);
+  const [blocked] = limited.get(6) as Map<number, unknown>[];
+  expect(blocked!.get(8)).toBe("desktop");
+  expect(blocked!.has(7)).toBe(false);
+  running.contained = false;
   const page = await viewer.read("collection.read", request, owner.id);
   const [row] = page.get(6) as Map<number, unknown>[];
   expect(row!.get(7)).toBe(todo.id);
@@ -106,7 +121,7 @@ it("projects a current hold and completed steps without another thread's state o
     backend: "codex" as const, workflowId: "test", threadId: thread.id, done: [], resumedGates: [],
     updatedAt: now, heldUntil: now + 60000, log: [
       { stepId: "test", stepLabel: "Checks", at: now - 10, event: "passed" as const, detail: "private output" },
-      { stepId: "review", stepLabel: "Review", at: now, event: "note" as const, detail: "Waiting for budget" },
+      { stepId: "review", stepLabel: "Review", at: now, event: "note" as const, detail: "Waiting for budget · /private/diagnostics" },
     ],
   };
   const factoryRuns = vi.fn(() => [run, { ...run, threadId: "unlisted" }]);
@@ -122,4 +137,25 @@ it("projects a current hold and completed steps without another thread's state o
   const older = await connectPhone(gateway, reads, 3n, undefined, true, 18);
   await expect(older.viewer.read("collection.read", request)).rejects.toThrow();
   expect(factoryRuns).toHaveBeenCalledTimes(1);
+});
+
+it("keeps generated script arguments and private failure diagnostics on the owner", async () => {
+  const { cards } = await dreamingCards({ proposals: [
+    { source: "script", slug: "ci", choice: "script_candidate", runs: 19, tokens: 48200, micros: 0 },
+  ] }, { backend: "codex", threadId: thread.id }, {
+    workflow: () => { throw Error("Unexpected lookup"); }, catalog: async () => undefined,
+  });
+  const draft = cards[0]!;
+  expect(draft.detail).toContain("export default");
+  const failed = { backend: "codex" as const, workflowId: "test", threadId: thread.id, done: [], resumedGates: [],
+    updatedAt: 100, failed: { stepId: "verify", reason: "command output at /private/test", at: 99 } };
+  const { gateway, reads } = await topology(undefined, [], () => ({ factoryRuns: () => [failed] }));
+  gateway.owner.todos!.list = () => [{ ...draft, backend: "codex", id: "draft", kind: "handoff",
+    threadId: thread.id, status: "open", updatedAt: 50 } as ThreadTodo];
+  const { viewer } = await connectPhone(gateway, reads, 3n);
+  const rows = (await viewer.read("collection.read", request)).get(6) as Map<number, unknown>[];
+  expect(rows.map(row => row.get(6))).toEqual([
+    "script · 19 sampled runs in 7 days · 0.00 USD · 48200 tokens.",
+    "Step failed. Check the workflow on this computer for details.",
+  ]);
 });

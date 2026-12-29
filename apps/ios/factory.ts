@@ -24,6 +24,7 @@ export class FactoryScreen {
   private readonly summary = el("p", "", "factory-summary");
   private readonly gaps = el("p", "", "factory-summary");
   private readonly body = el("div", "", "factory-feed");
+  private selected = "";
   private options = "";
   private content = "";
   private lastView = "";
@@ -42,7 +43,10 @@ export class FactoryScreen {
       this.changed();
     };
     this.project.setAttribute("aria-label", "Factory project and computer");
-    this.project.onchange = this.changed;
+    this.project.onchange = () => {
+      this.selected = this.project.value;
+      this.changed();
+    };
     const reload = el("button", "Refresh");
     reload.onclick = () => { this.refresh = true; this.changed(); };
     this.controls.append(this.project, reload);
@@ -66,13 +70,14 @@ export class FactoryScreen {
       this.body.replaceChildren();
       this.content = "";
       this.lastView = "";
+      this.selected = "";
       this.options = "";
       this.project.replaceChildren();
       return [this.toggle];
     }
     // Inventory ticks can arrive many times per second. Only scan evidence
     // when a page, route or filter changes.
-    const view = JSON.stringify([this.project.value, term, routes.map(route => {
+    const view = JSON.stringify([this.selected, term, routes.map(route => {
       const read = this.reads.status(route.id);
       return [route.id, route.name, route.state, route.outdated, route.factoryGateway, !!route.factory,
         route.writable, read?.pending, !!read?.result, read?.error];
@@ -105,15 +110,17 @@ export class FactoryScreen {
         entries.push({ route, row, key });
       }
     }
+    // A failed read or revoked link cannot silently broaden the filter,
+    // nor keep displaying the removed project's name.
+    if (this.selected && !projects.has(this.selected)) projects.set(this.selected, "Selected project unavailable");
     const options = JSON.stringify([...projects]);
     if (this.options !== options) {
-      const selected = this.project.value;
       this.options = options;
       this.project.replaceChildren(new window.Option("All projects", ""),
         ...[...projects].map(([key, label]) => new window.Option(label, key)));
-      this.project.value = projects.has(selected) ? selected : "";
+      this.project.value = this.selected;
     }
-    const shown = entries.filter(({ row, key }) => (!this.project.value || key === this.project.value)
+    const shown = entries.filter(({ row, key }) => (!this.selected || key === this.selected)
       && (!term || [row.title, row.detail, projects.get(key), labels[row.kind], states[row.state], ...row.steps ?? []]
         .some(value => value?.toLowerCase().includes(term.toLowerCase()))));
     const count = new Set(shown.map(item => item.key)).size;

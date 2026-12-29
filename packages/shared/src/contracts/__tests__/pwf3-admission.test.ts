@@ -22,7 +22,7 @@ function revision(operations: readonly Operation[]) {
 
 it("pins every registered variant's declared and minimum-request admission at application revision 1", () => {
   expect(revision(pwf3Operations)).toEqual({
-    "collection.read": "euQ4S76KHFgV2An9p6t4kHG+Pwr44+29L4V6vnhG3Gw=",
+    "collection.read": "umQVTpfGtXulQQ5JBKhew7qdEEwqJWjl57dpbmS7Jqk=",
     "command.dispatch": "pWBvijWJUbqwBrSZXxbpN7uTd5YlgV5MInkM6j/T4ok=",
     "command.receipt": "BpLV7jy6H27Yyz90IVwFhOrB6WNJeNnQ9BSmSQBnSA8=",
     "connect.image": "RxtZexCOJ4kjpqRpbtAVBdbOEJlSor7FUTEzeOkIb6w=",

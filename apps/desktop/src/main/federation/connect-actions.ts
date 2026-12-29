@@ -158,6 +158,7 @@ export interface ConnectActionsPort {
     /** A v10 phone's settings. Absent, the thread starts on this computer's defaults. */
     choice?: ConnectLaunchChoice;
   }): Promise<ConnectThreadStart>;
+  startsThroughViewer?(): boolean;
   factoryRuns?(): readonly import("@pwragent/shared/factory-workflow").FactoryWorkflowRun[];
   todos?: ConnectTodoPort;
   /** Requests, questions and cards that wait on the operator (CONNECT v11). */
@@ -612,7 +613,7 @@ export class ConnectActions {
       abort.throwIfAborted();
       if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
       const feed = factoryFeed(index, cards, this.port.factoryRuns?.() ?? [],
-        id => !!this.port.todos?.isRunning?.(id), opaqueConnectProjectKey, Date.now());
+        id => !!this.port.todos?.isRunning?.(id), opaqueConnectProjectKey, Date.now(), this.port.startsThroughViewer?.());
       // Prefer proposals and holds ahead of recent thread activity. Leave room
       // for the collection envelope even for multibyte titles and checklists.
       const rows: DetCbor[] = [];
