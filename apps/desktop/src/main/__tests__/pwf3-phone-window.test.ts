@@ -9,10 +9,11 @@ import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { Pwf3CoreFeature as Feature, Pwf3FrameType, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
-import { windowRequest, type WindowReply } from "@pwragent/shared/contracts/pwf3-history-window";
+import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { windowReply, windowRequest, type WindowReply } from "@pwragent/shared/contracts/pwf3-history-window";
 import { ConnectFeed, ConnectReaders } from "../federation/connect-feed";
 import { ConnectLive } from "../federation/connect-live";
+import { historyTraffic, recordHistoryCost } from "./helpers/pwf3-history-cost";
 import { connectPhone } from "./helpers/connect-phone";
 import { gatewayId, link, ownerIds, thread, topology } from "./helpers/connect-topology";
 
@@ -60,7 +61,27 @@ async function graph(routed: boolean, version = 16, olderOwner = false, ids?: re
   gateway.grants.set(owner.id, 7);
   owner.grants.set(gateway.id, 7);
   const hop = await link(gateway, owner, version);
-  const phone = await connectPhone(gateway, reads, 15n);
+  const traffic = historyTraffic();
+  const phone = await connectPhone(gateway, reads, 15n, undefined, true, undefined, traffic);
+  const links = routed ? [traffic, hop.traffic] : [traffic];
+  let calls = 0, returned = 0;
+  const reset = () => {
+    for (const meter of links) meter.reset();
+    calls = physical.mock.calls.length;
+    returned = 0;
+  };
+  // Count decoded reply bodies before the viewer verifies and joins cached text.
+  const measure = () => {
+    const read = phone.viewer.read.bind(phone.viewer);
+    vi.spyOn(phone.viewer, "read").mockImplementation(async (...args) => {
+      const reply = await read(...args);
+      if (args[0] === "thread.window") returned += bytes(decodeValue(windowReply, reply));
+      return reply;
+    });
+    reset();
+  };
+  const report = (stage: string) => recordHistoryCost(routed ? "phone routed" : "phone direct",
+    stage, { body: returned, calls: physical.mock.calls.length - calls }, links);
   onTestFinished(() => { phone.close(); hop.close(); });
   const cache = new ViewerHistory();
   const open = (before?: string, id = thread.id) => phone.viewer.readWindow(cache, { ...thread, id, remote }, before,
@@ -77,7 +98,7 @@ async function graph(routed: boolean, version = 16, olderOwner = false, ids?: re
     if (!(sink instanceof ConnectReaders)) throw new Error("missing delegated owner reader");
     sink.invalidate(changed);
   };
-  return { ...topologyGraph, phone, remote, owner, hop, open, emit, cache, full, rows, live, physical, active, invalidate, listing,
+  return { ...topologyGraph, measure, reset, report, phone, remote, owner, hop, open, emit, cache, full, rows, live, physical, active, invalidate, listing,
     interested: (id = thread.id) => watchers.mock.calls.some(([sink]) => sink.interested(JSON.stringify([thread.backend, id]))),
     stall(block: Promise<void>) { stalled = block; } };
 }
@@ -98,10 +119,11 @@ it.each([false, true])("recovers a busy phone window without changing the route 
 });
 
 it.each([false, true])("reads a bounded verified phone screen through the shipping session (routed=%s)", async routed => {
-  const { open, rows, full, physical, phone, hop } = await graph(routed);
+  const { open, rows, full, physical, phone, hop, measure, reset, report } = await graph(routed);
   expect(phone.session.features & Feature.CORE_HISTORY_WINDOW).toBe(Feature.CORE_HISTORY_WINDOW);
   if (routed) expect(hop.client.features & Feature.CORE_HISTORY_WINDOW).toBe(Feature.CORE_HISTORY_WINDOW);
   expect(phone.viewer.historyWindow).toBe(true);
+  measure();
   let total = 0;
   for (let i = 1; i <= 64; i++) {
     rows.push(message(i));
@@ -109,9 +131,15 @@ it.each([false, true])("reads a bounded verified phone screen through the shippi
     total += bytes(page);
     expect(page.entries.map(row => row.id)).toEqual(rows.slice(-2).map(row => row.id));
     expect(page.entries.map(row => row.type === "message" && row.text)).toEqual(rows.slice(-2).map(row => row.type === "message" && row.text));
-    if ([16, 32, 64].includes(i)) expect(total).toBe(size * i);
+    if ([16, 32, 64].includes(i)) {
+      report("append-" + i);
+      expect(total).toBe(size * i);
+    }
   }
+  expect(physical).toHaveBeenCalledTimes(64);
+  reset();
   const same = await open();
+  report("reopen");
   expect(same.kind).toBe("unchanged");
   expect(bytes(same)).toBe(0);
   const earlier = await open(same.before);
@@ -631,3 +659,49 @@ for (const routed of [false, true]) {
     expect(g.full).not.toHaveBeenCalled();
   });
 }
+
+it.runIf(process.env.PWRAGENT_MEASURE_HISTORY === "1").each([false, true])(
+  "bounds phone subscription churn and background traffic (routed=%s)", async routed => {
+    const g = await graph(routed);
+    const { viewer } = g.phone;
+    const messageText = "first".padEnd(size, "x");
+    g.rows.push(message(1, messageText));
+    const changed = vi.fn();
+    const seen = vi.fn(() => true);
+    g.measure();
+    for (let i = 0; i < 4; i++) {
+      const focus = new AbortController();
+      viewer.focusThread(focus.signal, changed, vi.fn());
+      const page = await g.open();
+      expect(page.entries).toMatchObject([{ id: "m1", text: messageText }]);
+      expect(bytes(page)).toBe(i === 0 ? size : 0);
+      viewer.followThread(page, seen);
+      expect(g.interested()).toBe(true);
+      focus.abort();
+      await vi.waitFor(() => expect(g.interested()).toBe(false), { interval: 5 });
+    }
+    g.report("churn");
+    g.reset();
+    // Flush the actual owner writer on every delta with the session open
+    // but no transcript selected. A new focus proves that the input landed.
+    g.emit("turn/started", {});
+    g.emit("item/started", { item: { type: "agentMessage", id: "next" } });
+    for (let i = 0; i < 64; i++) {
+      g.emit("item/agentMessage/delta", { itemId: "next", delta: "." });
+      g.live.read(JSON.stringify([thread.backend, thread.id]));
+    }
+    await setImmediate();
+    g.report("background");
+    expect(g.interested()).toBe(false);
+    expect(seen).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+    expect(g.phone.closed).not.toHaveBeenCalled();
+    const focus = new AbortController();
+    viewer.focusThread(focus.signal, changed, vi.fn());
+    const page = await g.open();
+    expect(page.entries.at(-1)).toMatchObject({ text: ".".repeat(64) });
+    g.report("resume");
+    expect(g.full).not.toHaveBeenCalled();
+    focus.abort();
+  },
+);

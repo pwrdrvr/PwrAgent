@@ -1,4 +1,5 @@
 // Opt-in owner cost probe. See docs/pwf3-history-measurement.md.
+import { recordHistoryCost } from "./helpers/pwf3-history-cost";
 import { expect, it } from "vitest";
 import { OwnerHistoryTail, replayTail } from "@pwragent/owner-core/history-tail";
 import { OwnerTailIndex, type HistoryWindowScope } from "@pwragent/owner-core/history-tail-index";
@@ -48,6 +49,10 @@ measure.each([[1, 1], [1, 2], [1, 4], [2, 1], [4, 1], [4, 4]] as const)(
       current: () => ({ subject: String(i % identities), generation: "one", revision: String(entries.length),
         projection: i % 2 ? "text" : "transcript" }),
     }));
+    const snapshot = (stage: string) => {
+      const { calls, rows, materialized, hashedBytes, selectedBytes } = stats();
+      recordHistoryCost(`owner ${identities}×${readers}`, stage, { calls, rows, materialized, hashedBytes, selectedBytes });
+    };
     let selected = 0, expectedVisits = 0;
     const read = async () => {
       const results = await Promise.all(viewers.map(view => index.open(request, view)));
@@ -67,6 +72,7 @@ measure.each([[1, 1], [1, 2], [1, 4], [2, 1], [4, 1], [4, 4]] as const)(
       entries.push(message(n));
       await read();
       if (n !== 16 && n !== 32 && n !== 64) continue;
+      snapshot("append-" + n);
       const costs = stats();
       expect(costs).toMatchObject({ calls: n, normalized: expectedVisits, rows: expectedVisits, selectedBytes: selected,
         materialized: n, hashedBytes: n * size, running: 0, peak: 1 });
@@ -75,6 +81,7 @@ measure.each([[1, 1], [1, 2], [1, 4], [2, 1], [4, 1], [4, 4]] as const)(
       console.log(JSON.stringify({ stage: "owner", identities, readers, updates: n, ...costs }));
     }
     await read();
+    snapshot("reopen");
     expect(stats()).toMatchObject({ calls: 65, rows: expectedVisits, materialized: 64, hashedBytes: 64 * size });
     expect(await index.open(request, { ...viewers[0]!, current: () => undefined })).toMatchObject({ reason: "denied" });
     expect(stats().calls).toBe(65);
