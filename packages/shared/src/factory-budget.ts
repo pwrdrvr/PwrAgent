@@ -35,7 +35,7 @@ export function explicitHigherLevelDailyLimit(
 
 export type FactorySubscriptionEligibility =
   | { eligible: true; plan: string; disclosure?: string }
-  | { eligible: false; reason: string };
+  | { eligible: false; reason: string; quotaOnly?: true };
 
 /** Paid extra-usage (overage) state observed from Claude's usage control probe. */
 export interface FactoryClaudeExtraUsage {
@@ -108,26 +108,20 @@ export function classifyFactoryCodingSubscription(
   const paidCreditsRows = limits.filter((limit) => isCredits(limit) && limit.hasCredits === true && limit.unlimited !== true);
   const subscriptionWindows = limits.filter((limit) => !isOverage(limit) && !isCredits(limit) && !limit.expires && limit.usedPercent !== undefined);
   const quotaExhausted = subscriptionWindows.some((limit) => !Number.isFinite(limit.usedPercent) || (limit.usedPercent as number) >= 100);
-  if (overageRows.length > 0) {
-    const overageActiveOrUnverified = overageRows.some((row) => !Number.isFinite(row.usedPercent) || (row.usedPercent as number) > 0);
-    if (overageActiveOrUnverified || subscriptionWindows.length === 0 || quotaExhausted) {
+  // Both sources must rule out billing before a quota wait may resume.
+  if (overageRows.some(row => row.usedPercent !== 0)) {
+    return { eligible: false, reason: "Paid extra usage or overage may be billed; unlimited coding covers only included subscription quota." };
+  }
+  const extra = backend.kind === "claude" && backend.claudeExtraUsage?.enabled ? backend.claudeExtraUsage : undefined;
+  if (extra) {
+    const observed = [extra.usedCredits, extra.usedPercent].filter(value => value != null);
+    if (!observed.length || observed.some(value => value !== 0)) {
       return { eligible: false, reason: "Paid extra usage or overage may be billed; unlimited coding covers only included subscription quota." };
     }
-    return {
-      eligible: true, plan: planType,
-      disclosure: "Extra usage is present on this account; unlimited coding stops if included subscription quota is exhausted and never authorizes paid overages.",
-    };
   }
-  if (backend.kind === "claude" && backend.claudeExtraUsage?.enabled === true) {
-    const { usedCredits, usedPercent } = backend.claudeExtraUsage;
-    const creditsDefined = usedCredits !== undefined && usedCredits !== null;
-    const percentDefined = usedPercent !== undefined && usedPercent !== null;
-    const creditsActiveOrInvalid = creditsDefined && (!Number.isFinite(usedCredits) || usedCredits > 0);
-    const percentActiveOrInvalid = percentDefined && (!Number.isFinite(usedPercent) || usedPercent > 0);
-    const verifiedZero = (creditsDefined && Number.isFinite(usedCredits) && usedCredits === 0)
-      || (percentDefined && Number.isFinite(usedPercent) && usedPercent === 0);
-    if (creditsActiveOrInvalid || percentActiveOrInvalid || !verifiedZero || subscriptionWindows.length === 0 || quotaExhausted) {
-      return { eligible: false, reason: "Paid extra usage or overage may be billed; unlimited coding covers only included subscription quota." };
+  if (overageRows.length || extra) {
+    if (subscriptionWindows.length === 0 || quotaExhausted) {
+      return { eligible: false, quotaOnly: true, reason: "Included subscription quota is exhausted or unverified." };
     }
     return {
       eligible: true, plan: planType,
@@ -136,7 +130,7 @@ export function classifyFactoryCodingSubscription(
   }
   if (paidCreditsRows.length > 0) {
     if (subscriptionWindows.length === 0 || quotaExhausted) {
-      return { eligible: false, reason: "Included subscription quota is exhausted or unverified while paid credits are available; unlimited coding never authorizes paid overages." };
+      return { eligible: false, quotaOnly: true, reason: "Included subscription quota is exhausted or unverified while paid credits are available; unlimited coding never authorizes paid overages." };
     }
     return {
       eligible: true, plan: planType,

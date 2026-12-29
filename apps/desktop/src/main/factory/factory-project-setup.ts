@@ -102,7 +102,7 @@ export function factoryModelChoices(backends: Catalog, decisions: readonly (Deci
         model: id, backend: kind, plan: account.planType, accountRef,
         ...(subscription.eligible
           ? { subscriptionEligible: true as const, subscriptionPlan: subscription.plan, ...(subscription.disclosure ? { subscriptionDisclosure: subscription.disclosure } : {}) }
-          : { subscriptionEligible: false as const, subscriptionIneligibleReason: subscription.reason }),
+          : { subscriptionEligible: false as const, subscriptionIneligibleReason: subscription.reason, quotaOnly: subscription.quotaOnly }),
         ...(kind === "claude" ? { sessionRequirement: claudeSessionRequirement } : {}),
         roles: ["investigation", "repair", "fallback",
           ...(kind === "codex" && capabilities?.reviewRunner !== false) || (kind.startsWith("acp:") && capabilities?.reviewRunner) ? ["review"] : []],
@@ -154,6 +154,7 @@ function evaluateModelPlan(
   const coveredPlans: string[] = [];
   const subscriptionDisclosures: string[] = [];
   const subscriptionIneligible: string[] = [];
+  let quotaHolds = 0;
   let awaitingSession = false;
   function invalid(reason: string) {
     holds.push(reason);
@@ -201,6 +202,7 @@ function evaluateModelPlan(
         subscriptionDisclosures.push(route.subscriptionDisclosure);
       }
     } else {
+      if (route.quotaOnly) quotaHolds++;
       subscriptionIneligible.push(`${role} (${id}): ${route.subscriptionIneligibleReason ?? "Not on a verified coding subscription."}`);
     }
     const details = [reasoningEffort, contextWindow && `${contextWindow} tokens`].filter(Boolean).join(" · ");
@@ -210,7 +212,11 @@ function evaluateModelPlan(
   const subscriptionEligible = !holds.length && !subscriptionIneligible.length && coveredPlans.length > 0;
   const subscriptionCoding = subscriptionEligible
     ? { eligible: true, coveredPlans, ...(subscriptionDisclosures.length ? { disclosures: subscriptionDisclosures } : {}) }
-    : { eligible: false, reason: subscriptionIneligible[0] ?? holds[0] ?? "Select verified subscription coding models before disabling the coding dollar limit." };
+    : {
+      eligible: false,
+      ...(!holds.length && quotaHolds > 0 && quotaHolds === subscriptionIneligible.length ? { quotaOnly: true as const } : {}),
+      reason: subscriptionIneligible[0] ?? holds[0] ?? "Select verified subscription coding models before disabling the coding dollar limit.",
+    };
   return { digest: setupDigest(bindings), summaries, holds, subscriptionCoding, ...invalidChoices.length ? { invalidChoices } : {},
     ...awaitingSession ? { awaitingSession } : {} };
 }

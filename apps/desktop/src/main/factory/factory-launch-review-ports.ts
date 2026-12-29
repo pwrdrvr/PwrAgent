@@ -2,6 +2,7 @@ import type { StartReviewRequest, StartReviewResponse } from "@pwragent/shared/c
 import type { AppServerSkillSummary, AppServerThreadReviewEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { FactoryLaunchInput, FactoryLaunchOwner } from "../factory-automatic-scheduler";
+import type { FactoryLaunchSettlement } from "./factory-launch-spend";
 
 export type LaunchRole = "investigation" | "review" | "repair";
 export type LaunchTerminal = Parameters<FactoryLaunchOwner["onTerminal"]>[0];
@@ -15,7 +16,7 @@ export interface FactoryLaunchSpend {
     maxUsd: number;
     planDigest: string;
     unlimitedCoding?: boolean;
-  }): Promise<(actualUsd: number) => Promise<void>>;
+  }): Promise<FactoryLaunchSettlement>;
   maxTurnUsd(input: FactoryLaunchInput, role: LaunchRole, model: string): number | undefined;
 }
 

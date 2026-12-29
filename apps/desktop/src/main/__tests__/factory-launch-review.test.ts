@@ -1,3 +1,12 @@
+import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import { SqliteFactoryLaunchSpendStore } from "@pwragent/sqlite-storage/factory-launch-spend-store";
+import { SqliteFactoryWorkflowRunStore } from "@pwragent/sqlite-storage/factory-workflow-run-store";
+import { factoryLaunchAuthority } from "../factory/factory-launch-authority";
+import { factoryModelPlan } from "../factory/factory-project-setup";
+import { selectFactoryCoding } from "../factory-selection";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { StateDb } from "../state/state-db";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { equivalentLaunchChange, launchFork, uxPath } from "../factory/factory-launch-change";
 import { factoryLaunchUx } from "../factory/factory-launch-ux";
 import { runIsolatedGitSync } from "./helpers/isolated-git";
@@ -12,7 +21,7 @@ import { idleCodexThreadActivity, transition } from "../app-server/codex-thread-
 import { assertFactoryTurnPin, FactoryDispatchRefused, factoryReservation } from "../app-server/factory-turn-pin";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
 import { createSimulatedClock } from "./helpers/dst-kit";
-import { createFactoryAutomaticScheduler, type FactoryLaunchInput } from "../factory-automatic-scheduler";
+import { createFactoryAutomaticScheduler, FactoryLaunchHeld, type FactoryLaunchInput } from "../factory-automatic-scheduler";
 import { createFactoryLaunchReview } from "../factory/factory-launch-review";
 import type { LaunchReviewPorts } from "../factory/factory-launch-review-ports";
 
@@ -659,4 +668,190 @@ it("pins the planning baseline at completion even if Claude replay becomes reada
   await expect(ux().ux(input)).rejects.toThrow(/Resume Claude child/);
   await finish("clear");
   expect(await ux().ux(input)).toMatchObject({ designHeadOid: input.baseOid, reviewHeadOid: input.headOid });
+});
+
+// Drive the real policy, dispatch journal and spend ledger across a restart.
+// Only the evidence that disappears between claim and repair varies.
+it.each([
+  "observe", "authorize", "select", "reserve", "pin", "missing", "identity", "overage", "grant", "cap",
+  "overage-select", "overage-reserve", "grant-reserve", "identity-reserve",
+] as const)(
+  "keeps paid review receipts only for a quota-only hold at %s", async boundary => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const { ports: reviewPorts, review, entry } = fixture();
+    const { setup, item, ports, checkout, git, errors, projectKey } = automaticFixture();
+    const db = StateDb.open(join(reviewPorts.evidenceDir, "owner.db"));
+    try {
+      const spend = new SqliteFactoryLaunchSpendStore(db);
+      ports.store = new SqliteFactoryWorkflowRunStore(db);
+      checkout.headOid = headOid;
+      git.baseTipCommit = baseOid;
+      review.threadId = item().threadId;
+      entry.context!.workspacePath = checkout.worktreePath;
+      reviewPorts.startReview = vi.fn(async input => ({
+        backend: input.backend, threadId: input.threadId, turnId: "r", reviewThreadId: "child",
+      }));
+      const backend = (lost: boolean) => ({
+        kind: "codex", available: true, capabilities: { startTurn: true, reviewRunner: true },
+        account: { type: "chatgpt", planType: "pro", accountId: lost && boundary.startsWith("identity") ? "other" : "one" },
+        launchpadOptions: { models: [{ id: "gpt-6" }] },
+        rateLimits: [
+          ...(lost && boundary === "missing" ? [] : [{ name: "5-hour", usedPercent: lost ? 100 : 40 }]),
+          { name: "Extra usage", limitId: "extra_usage", usedPercent: lost && boundary.startsWith("overage") ? 5 : 0 },
+        ],
+      } as BackendSummary);
+      setup.automation.models = { investigation: "gpt-6", review: "gpt-6", repair: "gpt-6", decision: "jev-latest" };
+      setup.automation.codingBudgetMode = "unlimited";
+      delete setup.automation.turnMaxUsd;
+      const snapshot = (lost: boolean) => {
+        const live = structuredClone(setup);
+        live.plan = factoryModelPlan(live.automation.models, [backend(lost)], { model: "jev-latest", accountRevision: "decision" });
+        const sub = live.plan.subscriptionCoding!;
+        live.codingBudget = { mode: "unlimited", effectiveUnlimited: sub.eligible, holdReason: sub.reason };
+        if (lost && boundary.startsWith("grant")) live.eligibleThreadRefs = [];
+        return live;
+      };
+      setup.assignment.attestedPlanDigest = snapshot(false).plan.digest;
+      let interrupted = false;
+      const authority = factoryLaunchAuthority({
+        store: spend, leaseHeld: () => true, primaryRepository: async () => undefined,
+        readSetup: async () => snapshot(interrupted && (boundary.endsWith("reserve") || boundary === "cap")),
+        currentExplicitLimitUsd: () => interrupted && boundary === "cap" ? 1 : undefined,
+      });
+      let repairReserved = false;
+      reviewPorts.reserveSpend = async request => {
+        const settle = await authority.reserveSpend(request);
+        repairReserved = request.kind === "repair";
+        return settle;
+      };
+      reviewPorts.select = (input, role, authorize) => selectFactoryCoding({
+        ...input, role, stepKind: "review", threadRef: input.item.threadRef, unlimitedCoding: true,
+      }, {
+        listBackends: async () => ({ backends: [backend(interrupted && (boundary.endsWith("select")
+          || (boundary === "pin" && repairReserved)))], fetchedAt: 0 }),
+        factoryClaudeAccount: () => undefined, factoryReviewerSupported: () => true,
+        codexThreadProvider: () => undefined, factoryUsageWindows: () => [],
+      }, () => [], Date.now, authorize);
+      const complete = ports.owner.advance;
+      let claimed = false;
+      ports.owner.readSetup = async () => snapshot(interrupted && (boundary === "observe"
+        || (claimed && ["authorize", "identity", "overage", "grant", "missing"].includes(boundary))));
+      ports.owner.advance = async input => {
+        if (input.step.kind !== "review") return complete(input);
+        claimed = true;
+        try { return await createFactoryLaunchReview(reviewPorts).advance(input); }
+        finally { claimed = false; }
+      };
+      const observe = async () => {
+        const scheduler = createFactoryAutomaticScheduler(ports);
+        scheduler.request();
+        await scheduler.drain();
+        scheduler.dispose();
+        expect(errors).toEqual([]);
+      };
+      const charges = () => {
+        const day = Math.floor(Date.now() / 86_400_000);
+        return spend.charges(projectKey, day, day).turns.length;
+      };
+      await observe();
+      const paid = item().run?.running;
+      expect(paid?.turnId).toBe("r");
+      interrupted = true;
+      const { writes } = await measureSqliteWrites(observe);
+      expect(reviewPorts.startTurn).not.toHaveBeenCalled();
+      expect(charges()).toBe(1);
+      if (["identity", "overage", "grant", "cap"].some(cause => boundary.startsWith(cause))) {
+        expect(item().run?.failed?.stepId).toBe("review");
+        return;
+      }
+      expect(item().run?.failed).toBeUndefined();
+      expect(item().run?.running).toMatchObject(paid!);
+      expect(item().disposition.pill).toBe("Plan quota");
+      expect(item().run?.log?.at(-1)?.detail).toMatch(/quota/i);
+      if (boundary === "pin" || boundary === "authorize") expectSqliteWriteBudget({
+        scenario: "factory-launch-quota-" + boundary,
+        note: boundary === "pin" ? "Reserve, return one provably unsent subscription slot and record the quota hold."
+          : "Record one quota wait on a paid claim.",
+        writes,
+      });
+      if (boundary !== "pin") {
+        const repeated = await measureSqliteWrites(observe);
+        expect(repeated.writes.commits).toBe(0);
+      }
+      interrupted = false;
+      await observe();
+      expect(item().run?.running).toMatchObject({ claim: paid!.claim, turnId: "work-1" });
+      expect(item().run?.running?.quotaHold).toBeUndefined();
+      expect(reviewPorts.startReview).toHaveBeenCalledOnce();
+      expect(reviewPorts.startTurn).toHaveBeenCalledOnce();
+      expect(charges()).toBe(2);
+    } finally {
+      db.close();
+      vi.unstubAllEnvs();
+    }
+  },
+);
+
+it("retains verified investigation proof across a quota wait beyond transcript retention", async () => {
+  const { ports, input, owner, resume } = fixture("prompt");
+  await owner().advance(input);
+  input.authorize = async () => { throw FactoryLaunchHeld.quota(); };
+  expect(await resume()).toMatchObject({ status: "deferred", quotaOnly: true });
+  input.item.run = {
+    ...identity, workflowId: "pr-late", done: [], resumedGates: [], updatedAt: 1,
+    running: { stepId: input.step.id, startedAt: 1, turnId: "work-1", quotaHold: "Waiting" },
+  };
+  ports.readTurn = async () => { throw new Error("Expired transcript"); };
+  input.authorize = async () => {};
+  expect(await resume()).toMatchObject({ status: "completed", evidence: { turnId: "work-1" } });
+  expect(ports.reserveSpend).toHaveBeenCalledOnce();
+  expect(ports.startTurn).toHaveBeenCalledOnce();
+});
+
+it.each([false, true])("resumes an unsent quota claim only on its approved range (moved=%s)", async moved => {
+  const { ports, item, checkout, errors } = automaticFixture();
+  let held = true;
+  const starts: FactoryLaunchInput[] = [];
+  ports.owner.advance = async input => {
+    if (input.reconcileOnly) return { status: "blocked", reason: "Unsent" };
+    if (held) return { status: "deferred", reason: "Quota", quotaOnly: true };
+    await input.authorize();
+    starts.push(input);
+    return { status: "running", turnId: "new" };
+  };
+  const scheduler = createFactoryAutomaticScheduler(ports);
+  scheduler.request();
+  await scheduler.drain();
+  const claim = item().run?.running?.claim;
+  expect(claim).toBeDefined();
+  expect(item().disposition.pill).toBe("Plan quota");
+  held = false;
+  if (moved) checkout.headOid = fixed;
+  scheduler.request();
+  await scheduler.drain();
+  scheduler.dispose();
+  expect(errors).toEqual([]);
+  expect(starts).toHaveLength(1);
+  expect(starts[0]!.claimId === claim!.claimId).toBe(!moved);
+  expect(starts[0]!.headOid).toBe(checkout.headOid);
+});
+
+it("never treats conflicting overage evidence as a quota-only wait", () => {
+  for (const usedPercent of [100, 25]) {
+    const plan = factoryModelPlan({
+      investigation: "opus", repair: "opus", review: "gpt-6", decision: "jev-latest",
+    }, [{
+      kind: "claude", available: true, account: { accountId: "account", planType: "max" },
+      launchpadOptions: { models: [{ id: "opus" }] },
+      rateLimits: [{ name: "5-hour", usedPercent }, { name: "Extra usage", usedPercent: 0 }],
+      claudeExtraUsage: { enabled: true, usedCredits: 2 },
+    }, {
+      kind: "codex", available: true, account: { type: "chatgpt", accountId: "one", planType: "pro" },
+      launchpadOptions: { models: [{ id: "gpt-6" }] },
+      rateLimits: [{ name: "5-hour", usedPercent: 100 }, { name: "Extra usage", usedPercent: 0 }],
+    }] as Parameters<typeof factoryModelPlan>[1], { model: "jev-latest", accountRevision: "decision" });
+    expect(plan.holds).toEqual([]);
+    expect(plan.subscriptionCoding?.eligible).toBe(false);
+    expect(plan.subscriptionCoding?.quotaOnly).toBeUndefined();
+  }
 });

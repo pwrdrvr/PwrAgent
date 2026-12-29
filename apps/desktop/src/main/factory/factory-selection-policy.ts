@@ -98,6 +98,7 @@ export const CLAUDE_SESSION_UNVERIFIED = "No live Claude session verifies the ac
 /** One catalog index serves the approved slots and any model offered as an alternative. */
 export function codingResolver(owner: CodingOwner, backends: readonly BackendSummary[], now: number) {
   const catalog = new Map<string, { entry: BackendSummary; candidate: BackendModelOption }[]>();
+  const quotaHolds = new Set<Slot>();
   const subscriptionByBackend = new Map<BackendSummary["kind"], FactorySubscriptionEligibility>();
   for (const entry of backends) {
     for (const candidate of entry.launchpadOptions?.models ?? []) {
@@ -121,7 +122,6 @@ export function codingResolver(owner: CodingOwner, backends: readonly BackendSum
     const { entry, candidate } = matches[0]!;
     if (!entry.available || entry.discoveryPending || candidate.providerId || codexProviderIdOfModel(model)
       || entry.codexOpenAiProviderEnabled === false) return "Provider unavailable or unsupported endpoint.";
-    if (entry.quotaHeldUntil !== undefined && entry.quotaHeldUntil > now) return "Provider quota on hold.";
     if (role === "review") {
       if (!owner.factoryReviewerSupported(entry.kind) || (entry.kind === "codex" && !entry.capabilities.reviewRunner)) {
         return "Provider cannot run independent managed review.";
@@ -134,6 +134,7 @@ export function codingResolver(owner: CodingOwner, backends: readonly BackendSum
     const accountRef = factoryCodingAccountRef(entry);
     if (!accountRef && entry.kind === "claude") return CLAUDE_SESSION_UNVERIFIED;
     if (!accountRef || (options?.accountRef !== undefined && accountRef !== options.accountRef)) return "Account or plan unverified.";
+    let quotaOnly = false;
     if (unlimitedCoding) {
       let subscription = subscriptionByBackend.get(entry.kind);
       if (!subscription) {
@@ -144,7 +145,8 @@ export function codingResolver(owner: CodingOwner, backends: readonly BackendSum
         );
         subscriptionByBackend.set(entry.kind, subscription);
       }
-      if (!subscription.eligible) {
+      if (!subscription.eligible && subscription.quotaOnly) quotaOnly = true;
+      else if (!subscription.eligible) {
         return `Subscription unlimited coding unavailable for ${entry.kind} (${model}): ${subscription.reason}`;
       }
     }
@@ -161,18 +163,23 @@ export function codingResolver(owner: CodingOwner, backends: readonly BackendSum
       ?? (candidate.supportsReasoning ? defaultReasoningEffort(entry.launchpadOptions, candidate) : undefined);
     if (reasoningEffort !== undefined && (!reasoningEffort || !candidate.supportsReasoning
       || !reasoningEffortsForModel(entry.launchpadOptions, candidate).includes(reasoningEffort))) return "Reasoning effort unavailable: " + reasoningEffort;
+    // A quota wait may resume automatically. Check every permanent refusal first.
+    if (quotaOnly || (entry.quotaHeldUntil !== undefined && entry.quotaHeldUntil > now)) {
+      if (unlimitedCoding) quotaHolds.add(slot);
+      return quotaOnly ? "Included subscription quota is exhausted or unverified." : "Provider quota on hold.";
+    }
     return { slot, backend: entry.kind, model, reasoningEffort, accountRef, planDigest, factoryAccountId };
   }
-  return { resolve, models: [...catalog.keys()] };
+  return { resolve, quotaHolds, models: [...catalog.keys()] };
 }
 
 /** Resolve just the two operator-attested slots once, independent of rule count. */
 export function codingTargets(request: CodingRequest, owner: CodingOwner, backends: readonly BackendSummary[], now: number) {
   const { automation, role } = request;
-  const { resolve } = codingResolver(owner, backends, now);
+  const { resolve, quotaHolds } = codingResolver(owner, backends, now);
   const primary = resolve(request, role);
   const fallback = automation.models.fallback && resolve(request, "fallback");
-  return (member?: FactoryModel): CodingTarget | string => {
+  const choose = (member?: FactoryModel): CodingTarget | string => {
     if (!member) return primary;
     let reason = "Model not approved for this role or fallback.";
     for (const [slot, target] of [[role, primary], ["fallback", fallback]] as const) {
@@ -185,4 +192,5 @@ export function codingTargets(request: CodingRequest, owner: CodingOwner, backen
     }
     return reason;
   };
+  return Object.assign(choose, { quotaOnly: quotaHolds.has(role) });
 }
