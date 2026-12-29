@@ -106,17 +106,17 @@ it("binds every negotiated field and direction to the proof", () => {
 // The old releases are literal peer offers. The oracle enumerates the shared
 // prefix of each profile independently and knows nothing about the registry.
 const releases = [
-  [17, 3, 12], [18, 3, 14], [17, 4, 15], [19, 4, 16],
+  [17, 3, 12, 1], [18, 3, 14, 1], [17, 4, 15, 1], [19, 4, 16, 1], [19, 4, 17, 2], [19, 4, 18, 2],
 ] as const;
 
 async function reconnect(sequence: readonly number[], pick: (bound: number) => number) {
   for (const [step, index] of sequence.entries()) {
-    const [threads, tcp, connect] = releases[index]!;
-    const peer = new Map([[1, 2], [2, threads], [11, tcp], [13, connect]]);
+    const [threads, tcp, connect, git] = releases[index]!;
+    const peer = new Map([[1, 2], [2, threads], [5, git], [11, tcp], [13, connect]]);
     const current = pwf3ProfileOffers("desktop");
     const [left, right] = step % 2 ? [peer, current] : [current, peer];
     const expected = new Map<number, number>();
-    for (const [id, ceiling] of [[1, 2], [2, 19], [11, 4], [13, 16]]) {
+    for (const [id, ceiling] of [[1, 2], [2, 19], [5, 2], [11, 4], [13, 18]]) {
       for (let v = 1; v <= ceiling && v <= peer.get(id)!; v++) expected.set(id, v);
     }
     const grant = step % 2 ? 1n : 129n;
@@ -145,7 +145,7 @@ async function reconnect(sequence: readonly number[], pick: (bound: number) => n
 }
 
 it("renegotiates independent profiles after an upgrade, rollback and reconnect", () =>
-  reconnect([0, 1, 3, 2, 0], bound => bound - 1));
+  reconnect([0, 1, 3, 5, 4, 2, 0], bound => bound - 1));
 
 it("selects the common prefix and current grant despite fragmented carrier flights", async () => {
   await fc.assert(fc.asyncProperty(

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import {
-  type DetCbor, Pwf3ProfileId, pwf3ProfileHistory, pwf3ProfileLegs,
+  type DetCbor, Pwf3CoreFeature, Pwf3ProfileId, pwf3ProfileHistory, pwf3ProfileLegs,
 } from "@pwragent/shared/contracts/pwf3";
 import {
   authorizePwf3Operation, connectCallVersion, CORE_NATIVE, describePwf3Operation, getPwf3Operation, type Operation, PeerRole,
@@ -59,6 +59,7 @@ interface Witness {
   floor: number;
   grant: bigint;
   plain?: boolean;
+  features?: bigint;
 }
 
 function links(marked: boolean): Witness[] {
@@ -79,6 +80,16 @@ function links(marked: boolean): Witness[] {
 
 const pin = { change: "mountedPage", profile: 2, floor: 18, grant: 1n, method: "domain.read" };
 const phone = { profile: 13, grant: 3n, method: "thread.history" };
+const attachment = tuple("id", new Uint8Array(32), 1, "note", "text/plain", "owner", 30000, "turnInput");
+function receipt(tag: string, target: DetCbor) {
+  return tuple("request", "owner", new Uint8Array(32), "dispatching", 1, 2, 10,
+    undefined, undefined, undefined, tag, target, tuple(1, 2));
+}
+const create = tuple("thread.create", "owner", "request", tuple("owner"));
+const staged = new Map(create).set(6, true);
+const starting = receipt("thread.create", tuple("owner")).set(14, [tuple("setup", 1)]);
+const startup = { change: "stagedStarts", profile: 13, floor: 18, grant: 8n };
+const workspace = { change: "selectedWorkspace", profile: 5, floor: 2, grant: 19n };
 const witnesses: Witness[] = [
   { ...pin, request: pins(), reply: page, plain: true },
   { ...pin, request: pins(""), reply: first },
@@ -89,29 +100,56 @@ const witnesses: Witness[] = [
   { ...phone, change: "activity", floor: 14, request: activity, reply: live },
   { ...phone, change: "steps", floor: 14, request: tuple(thread, 1, "earlier").set(11, true), reply: steps },
   { ...phone, change: "voice", floor: 15, method: "connect.voice", request: tuple("status"), reply: tuple("ready") },
+  {
+    change: "phoneOperations", profile: 13, floor: 17, grant: 519n, features: Pwf3CoreFeature.CORE_PHONE_OPERATIONS,
+    method: "command.dispatch", request: tuple("turn.start", "owner", "request", 123, new Uint8Array(32),
+      thread, tuple("hello", [attachment], "queue").set(25, true)),
+    reply: receipt("turn.start", thread),
+  },
+  { ...startup, method: "command.receipt", request: staged, reply: starting },
+  {
+    ...startup, method: "events.subscribe", request: tuple(0, "command", staged, tuple(0, 0)),
+    reply: tuple(0, tuple(1, 2)), stream: tuple(0, 1, 2, [starting], undefined, 1),
+  },
+  {
+    ...workspace, method: "events.subscribe", request: tuple(0, "git", tuple(thread, true, "owner"), tuple(0, 0)),
+    reply: tuple(0, tuple(1, 2)), stream: tuple(0, 1, 2, [tuple("owner", "updated", thread)], undefined, 1),
+  },
+  {
+    ...workspace, method: "domain.read",
+    request: tuple("git.diff", tuple(thread, true, new Uint8Array(16))),
+    reply: tuple("patch", false, new Uint8Array(16)),
+  },
+  {
+    change: "mergeProposal", profile: 5, floor: 2, grant: 55n, method: "domain.read",
+    request: tuple("git.preflight", tuple(thread, "https://github.com/example/repo/pull/7").set(5, true)),
+    reply: tuple(tuple("squash"), tuple(tuple("a", "b", "feature", "main", false), ["squash"])),
+  },
 ];
 
 function probe(w: Witness) {
   const { method, profile, floor, grant } = w;
   const request = decode(wire(w.request));
   const reply = decode(wire(w.reply));
-  const ingress = profile === 13;
-  const gate = (v: number, scopes = grant, verified = ingress, threads = 5) => {
+  const ingress = profile === 13 && method !== "events.subscribe";
+  const gate = (v: number, scopes = grant, verified = ingress, threads = 5, features = w.features ?? 0n) => {
     const profiles = new Map([[1, 2], [2, threads], [profile, v]]);
     return authorizePwf3Operation(PeerRole.client, {
-      profiles, coreFeatureBits: CORE_NATIVE, authenticatedConnectIngress: verified,
+      profiles, coreFeatureBits: CORE_NATIVE | features, authenticatedConnectIngress: verified,
     }, scopes, method, request);
   };
   validatePwf3Request(method, request);
   expect(gate(floor - 1)).toBe(w.plain ? undefined : 771);
   expect(gate(floor)).toBeUndefined();
   expect(gate(floor, grant >> 1n)).toBe(514);
+  if (w.features) expect(gate(floor, grant, true, 5, 0n)).toBe(771);
+  if (profile === 5) expect(connectCallVersion(method, request)).toBe(17);
   if (profile === 11) expect(gate(floor, grant, false, 4)).toBe(771);
   if (ingress) {
     if (method !== "thread.history") expect(gate(floor, grant, false)).toBe(514);
     expect(connectCallVersion(method, request)).toBe(method === "connect.voice" ? undefined : floor);
   }
-  validatePwf3Response(method, request, reply);
+  validatePwf3Response(method, request, reply, CORE_NATIVE | (w.features ?? 0n));
   if (w.stream) validatePwf3StreamItem(method, request, decode(wire(w.stream)), CORE_NATIVE);
 }
 
@@ -123,6 +161,11 @@ it("binds retained slots, activity and refusal events to the exact offer", () =>
     expect(() => validatePwf3Response("domain.read", request, delta)).toThrow(SchemaError);
   }
   expect(() => validatePwf3Response("thread.history", pictures, live)).toThrow(SchemaError);
+  expect(() => validatePwf3Response("command.receipt", create, starting)).toThrow(SchemaError);
+  expect(() => validatePwf3StreamItem("events.subscribe", tuple(0, "command", create, tuple(0, 0)),
+    tuple(0, 1, 2, [starting], undefined, 1), CORE_NATIVE)).toThrow(SchemaError);
+  expect(() => validatePwf3StreamItem("events.subscribe", tuple(0, "git", tuple(thread, true, "owner"), tuple(0, 0)),
+    tuple(0, 1, 2, [tuple("other", "updated", thread)], undefined, 1), CORE_NATIVE)).toThrow(SchemaError);
   const old = links(false);
   for (const [i, marked] of links(true).entries()) {
     const { method, request } = old[i]!;
@@ -198,14 +241,14 @@ function contract(): Contract {
       + " features=" + a.features + " grants=" + a.grants
       + (a.connectIngress ? " verified" : "") + (a.connectOwner ? " owner" : "");
   }
-  function record(op: Operation, encoded: string, navigation?: number) {
+  function record(op: Operation, encoded: string, navigation?: number, features?: bigint) {
     const request = decode(encoded);
-    const selected = op.resolve(request, navigation);
+    const selected = op.resolve(request, navigation, features);
     const phone = connectCallVersion(op.method, request);
     let key = requestGate(nameOf(op), encoded);
     let decision = gate(selected) + (phone ? " phone=" + phone : "");
-    if (navigation !== undefined) {
-      key += " navigation=" + navigation;
+    if (navigation !== undefined || features !== undefined) {
+      key += features === undefined ? " navigation=" + navigation : " features=" + features;
       decision += " response=" + fingerprint(selected.responseSchema.describe());
       if (selected.streamItemSchema) decision += " stream=" + fingerprint(selected.streamItemSchema.describe());
     }
@@ -223,6 +266,15 @@ function contract(): Contract {
   for (const [method, request, floor] of Object.values(navigationCases)) {
     const op = getPwf3Operation(method)!.resolve(request);
     for (const version of [floor - 1, floor]) record(op, wire(request), version);
+  }
+  // The same dashboard request selects four wire shapes on paired phones.
+  const scope = tuple("gateway", "summary");
+  const windows = Pwf3CoreFeature.CORE_HISTORY_WINDOW;
+  const services = Pwf3CoreFeature.CORE_PHONE_OPERATIONS;
+  for (const extra of [0n, windows, services, windows | services]) {
+    record(getPwf3Operation("collection.read", 1)!, wire(tuple(1, scope)), undefined, CORE_NATIVE | extra);
+    record(getPwf3Operation("events.subscribe", "dashboard")!,
+      wire(tuple(0, "dashboard", scope, tuple(0, 0))), undefined, CORE_NATIVE | extra);
   }
   for (const w of witnesses) {
     const op = getPwf3Operation(w.method)!.resolve(w.request);
@@ -346,6 +398,17 @@ it("pins negotiated grants, replies and subscription items on each side of NAVIG
   }
 });
 
+it("preserves the negotiated dashboard reply and stream for each feature pair", () => {
+  const next = approvedContract();
+  const prior = structuredClone(next);
+  for (const [method, field] of [["collection.read", "response="], ["events.subscribe", "stream="]]) {
+    const keys = Object.keys(next.gates).filter(k => k.startsWith(method) && k.includes(" features="));
+    expect(new Set(keys.map(k => next.gates[k].split(field)[1])).size).toBe(4);
+    next.gates[keys[0]] = next.gates[keys[1]];
+    expect(checkIntegration(prior, next)).toContainEqual(expect.stringContaining("gates " + keys[0]));
+  }
+});
+
 it("accepts an output-only revision and protects both encodings from later changes", () => {
   const next = approvedContract();
   const prior = beforeRevision(next, "2@19");
@@ -367,7 +430,8 @@ it("accepts an output-only revision and protects both encodings from later chang
 it("allows new CONNECT routing rules only for the exact witnessed selectors", () => {
   const next = approvedContract();
   const method = "thread.history";
-  for (const floor of ["13@15", "13@16"]) {
+  for (const floor of Object.keys(next.revisions)) {
+    if (!floor.startsWith("13@") || Number(floor.slice(3)) <= 14) continue;
     delete next.revisions[floor];
     for (const key of Object.keys(next.witnesses)) if (key.startsWith(floor + " ")) delete next.witnesses[key];
   }

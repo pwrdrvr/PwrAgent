@@ -38,8 +38,15 @@ function fingerprint(key: string, requests: string[]) {
 }
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
-  expect(Object.keys(baseline)).toHaveLength(193);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(660);
+  expect(Object.keys(baseline)).toHaveLength(194);
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(663);
+  // Preserve the published command subscription decisions before adding the
+  // staged thread.create lookup discovered by the CONNECT 18 sweep.
+  const commands = "events.subscribe/command";
+  const staged = Buffer.from(encodeBytes(tuple(0, "command",
+    tuple("thread.create", "x", "x", tuple("x")).set(6, true), tuple(0, 0)))).toString("base64");
+  expect(fingerprint(commands, baseline[commands].slice(1).filter(request => request !== staged)))
+    .toBe("m7MkfrdFN7o8o5kMhu1jSKHs9+e2+qrqvW89Fs2zYXU=");
   // Only the route descriptor is new for these published selectors.
   const legacyRoutes = new Map<string, [number, string]>([
     ["domain.read/git.preflight", [3, "ghKpGXWiCqL+L1eOvZSUDbxO6rCrkKahWsVbTXUbNdU="]],
@@ -158,7 +165,7 @@ function discover() {
 
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
-  expect(nonMinimal).toBe(4367);
+  expect(nonMinimal).toBe(4369);
   expect(result).toEqual(baseline);
 });
 

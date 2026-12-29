@@ -16,7 +16,9 @@ does not change branch protection, grant policy or the carrier.
    limits that leg even if it implements a later feature. CONNECT 15 voice
    terminates at the verified gateway. A desktop forwarding CONNECT 16 Undo
    never acquires a voice route. A marked preview needs TCP 4, THREADS_CORE 5
-   and the TCP grant. Mounted pins need THREADS_CORE 18.
+   and the TCP grant. Mounted pins need THREADS_CORE 18. CONNECT 17 routes
+   phone operations and 18 adds startup steps. The verified dashboard still
+   needs the services opt-in to offer THREADS_CORE 2, WORKSPACE_GIT 2 and PTY 1.
 2. Extend the shared operation registry and the conditional corpus. Preserve
    earlier requests and review the selected reply and stream schemas. Add
    [wire witnesses](../packages/federation/src/pwf3-transport/__tests__/pwf3-revisions.test.ts)
@@ -39,7 +41,7 @@ does not change branch protection, grant policy or the carrier.
    `id@version` identifies a revision. The witness rows contain base64 CBOR.
    Gate rows name the operation, request size and SHA-256, required profiles,
    caller and responder roles, features, grants and phone routing. Negotiated
-   navigation rows also pin the selected reply and stream schemas. Keep old
+   navigation and dashboard rows pin the selected reply and stream schemas. Keep old
    route rules in order. Each inserted rule needs a CONNECT witness that
    selects it first and resolves to its advertised version. Shape rows
    pin the static and conditional fingerprints. An extended descriptor needs

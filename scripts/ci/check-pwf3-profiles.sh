@@ -28,8 +28,11 @@ else
   # Bootstrap only against the reviewed pre-ledger PWR-1048 corpus. If the
   # merge parent evolved first, stop and integrate its new witnesses.
   corpus=packages/federation/test-vectors/pwf3-conditional-v1.json
-  test "$(git rev-parse "$base:$corpus")" = 25ed6d8f7c51196019e6f02bb9488f483e051de6
-  git diff --exit-code --stat "$base" -- "$corpus" packages/shared/src/contracts/__tests__/pwf3-*.json
+  test "$(git rev-parse "$base:$corpus")" = 8ca4bff50f4069f1c56eee7c0f082134385ae5be
+  # CONNECT 18 landed without the staged lookup and subscription sweep cases.
+  # Pin both sides of this one-time fixture expansion.
+  test "$(git hash-object "$corpus")" = a4c043e7e20ca1f2745cb195c1de29a32c057017
+  git diff --exit-code --stat "$base" -- packages/shared/src/contracts/__tests__/pwf3-*.json
 fi
 test -s "$contract"
 PWF3_ADMISSION_SWEEP=1 pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 \

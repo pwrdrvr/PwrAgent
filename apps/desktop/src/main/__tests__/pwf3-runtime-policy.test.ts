@@ -176,11 +176,15 @@ it("makes the desktop and verified phone offers listed in RFC 6.1", async () => 
     expect(config.receiveScopes).toBe(listed["Current desktop"].scopes);
 
     const identity = Pwf3IdentityKeyStore.fromPem(randomUUID(), keys.privateKeyPem);
-    const ingress = (verified: boolean) => phoneOptions({
-      identity, origin: "null", signal: abort.signal, dashboard: true, historyWindow: true, services: true, handle: async () => {},
+    const ingress = (verified: boolean, services = true) => phoneOptions({
+      identity, origin: "null", signal: abort.signal, dashboard: true, historyWindow: true, services, handle: async () => {},
       local: { pins: () => [], pairing: () => false, observe() {}, subscribe: () => () => {} },
     }, () => [], verified);
     expect(offer(ingress(true))).toEqual(listed["Verified phone"]);
+    // A verified dashboard can negotiate history without the services opt-in.
+    expect(offer(ingress(true, false))).toEqual({
+      profiles: new Map([[1, 5], [2, 1], [3, 1], [13, 18]]), features: 0x1120n, scopes: 15n,
+    });
     // Verified ingress is required for delegated reads and negotiated windows.
     const unverified = new Map(listed["Verified phone"].profiles);
     unverified.set(2, 1);
