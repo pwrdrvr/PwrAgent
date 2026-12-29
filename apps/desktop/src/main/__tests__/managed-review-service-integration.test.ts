@@ -1129,18 +1129,10 @@ describe("DesktopBackendRegistry", () => {
       itemId: "managed-review:cmd-1",
     });
 
-    // Streamed accounting is coalesced, so nothing is written on the hot path.
+    // Neither the original nor the mirrored update enters routine history.
     expect(upsertThreadToolInvocation).not.toHaveBeenCalled();
-
     await registry.close();
-
-    // The forwarded copy is a view of activity the child already recorded.
-    // Running it back through the pipeline would bill the same command twice,
-    // so the flush writes the child's row and only the child's row.
-    expect(upsertThreadToolInvocation).toHaveBeenCalledTimes(1);
-    expect(upsertThreadToolInvocation.mock.calls[0]?.[0]).toMatchObject({
-      invocation: { threadId: "managed-review-child" },
-    });
+    expect(upsertThreadToolInvocation).not.toHaveBeenCalled();
   });
 
   it("never mirrors the review sub-agent's own prose onto the reviewed thread", async () => {

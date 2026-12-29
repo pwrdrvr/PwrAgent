@@ -1632,7 +1632,8 @@
     "rowsChanged": 1,
     "statements": 16
   },
-  "streamed-command-output": {"commits": 1, "note": "500 streamed output deltas plus the completion for one command", "observedWalBytes": 20632, "rowsChanged": 1, "statements": 1},
+  "routine-tool-history": {"commits": 0, "note": "Routine command streams, flushes and completions", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "streamed-command-output": {"commits": 0, "note": "500 streamed output deltas plus the completion for one command", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "streamed-large-output-alert-boundary": {
     "commits": 1,
     "note": "five large streamed outputs and their first repeated-output alert",

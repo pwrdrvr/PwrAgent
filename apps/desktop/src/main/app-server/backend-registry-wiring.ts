@@ -2400,7 +2400,6 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         get setThreadSpendAlertPending() { return overlayStore.setThreadSpendAlertPending?.bind(overlayStore); },
         claimMonitorJobSuggestion: (...args) => overlayStore.claimMonitorJobSuggestion(...args),
         get markThreadToolInvocationNoisy() { return overlayStore.markThreadToolInvocationNoisy?.bind(overlayStore); },
-        get readRecentThreadToolInvocations() { return overlayStore.readRecentThreadToolInvocations?.bind(overlayStore); },
         get upsertThreadToolInvocation() { return overlayStore.upsertThreadToolInvocation?.bind(overlayStore); },
         get upsertThreadToolInvocations() { return overlayStore.upsertThreadToolInvocations?.bind(overlayStore); },
         get upsertThreadToolInvocationAlert() { return overlayStore.upsertThreadToolInvocationAlert?.bind(overlayStore); },

@@ -2549,7 +2549,57 @@ describe("sqlite write metrics", () => {
     }
   });
 
-  it("holds streamed command output to one commit per flush window", async () => {
+  it("keeps routine command streams out of SQLite while retaining incident evidence", async () => {
+    const registry = createDesktopBackendRegistry({
+      codexClient: createStubBackendClient(),
+      overlayStore: store,
+      resolveToolOutputAlertPolicy: () => ALERTING_TOOL_OUTPUT_POLICY,
+    });
+    const ledger = registryModules(registry).threadUsageLedger;
+    const read = vi.spyOn(store, "readThreadToolAccounting");
+    const recent = vi.spyOn(store, "readRecentThreadToolInvocations");
+    const params = { threadId: "routine", turnId: "turn" };
+    const send = (method: string, fields: object) => ledger.recordToolInvocationAccounting({
+      backend: "codex", notification: { method, params: { ...params, ...fields } },
+    } as AgentEvent);
+    const complete = (id: string) => send("item/completed", {
+      item: { id, type: "commandExecution", command: "pwd", status: "completed", exitCode: 0 },
+    });
+    try {
+      const { writes } = await measureSqliteWrites(async () => {
+        for (let index = 0; index < 32; index++) {
+          const itemId = String(index);
+          await send("item/commandExecution/outputDelta", { itemId, delta: "small" });
+          await ledger.flushStreamedToolInvocationDeltas();
+          await complete(itemId);
+        }
+      });
+      expect(read).not.toHaveBeenCalled();
+      expect(recent).not.toHaveBeenCalled();
+      expectSqliteWriteBudget({
+        scenario: "routine-tool-history",
+        note: "Routine command streams, flushes and completions",
+        writes,
+      });
+      const itemId = "incident";
+      for (let chunk = 0; chunk < 3; chunk++) {
+        await send("item/commandExecution/outputDelta", { itemId, delta: "x".repeat(16_000) });
+        await ledger.flushStreamedToolInvocationDeltas();
+      }
+      await complete(itemId);
+      const accounting = await store.readThreadToolAccounting({ backend: "codex", threadId: params.threadId });
+      expect(accounting.alerts).toHaveLength(1);
+      expect(accounting.invocations).toEqual([
+        expect.objectContaining({ itemId, outputChars: 48_000, status: "completed" }),
+      ]);
+    } finally {
+      read.mockRestore();
+      recent.mockRestore();
+      await registry.close();
+    }
+  });
+
+  it("does not persist ordinary streamed output or its completion", async () => {
     // The regression guard for PR #1406. Tool accounting used to run one
     // implicit transaction per streamed 8 KiB chunk — 3,693 commits and 58 MB
     // of WAL for a single `find /`. Nothing caught it: every test over that

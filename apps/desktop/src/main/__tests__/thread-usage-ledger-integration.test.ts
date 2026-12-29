@@ -1175,8 +1175,8 @@ describe("DesktopBackendRegistry", () => {
       }
       await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
       expect(upsertThreadToolInvocation).not.toHaveBeenCalled();
-      // SQLite lookback is only needed before the in-memory volatile window fills.
-      expect(readRecentThreadToolInvocations.mock.calls.length).toBeLessThanOrEqual(5);
+      // The polling detector uses the bounded in-memory window even on cold start.
+      expect(readRecentThreadToolInvocations).not.toHaveBeenCalled();
       // Doubling alert boundaries (5, 10, 20, 40, 80, 160) keep both SQLite alerts and IPC broadcasts O(log n).
       expect(upsertThreadToolInvocationAlert.mock.calls.length).toBeLessThanOrEqual(8);
       expect(emitSpy.mock.calls.length).toBeLessThanOrEqual(8);
@@ -1436,7 +1436,7 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
-  it("coalesces streamed command output into one accounting write", async () => {
+  it("does not record routine command output on completion or close", async () => {
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["thread/start", "turn/start"] },
     });
@@ -1496,16 +1496,8 @@ describe("DesktopBackendRegistry", () => {
     // The accumulated stream is absorbed into the terminal completion write so
     // the full output and terminal status land in one sqlite commit without
     // draining unrelated threads' coalescing buffers.
-    expect(upsertThreadToolInvocation).toHaveBeenCalledTimes(1);
-    expect(upsertThreadToolInvocation.mock.calls[0]?.[0]).toMatchObject({
-      invocation: {
-        itemId: "cmd-1",
-        outputChars: deltas.reduce((sum, delta) => sum + delta.length, 0),
-        status: "completed",
-      },
-    });
-
     await registry.close();
+    expect(upsertThreadToolInvocation).not.toHaveBeenCalled();
   });
 
   it("persists and aggregates live large-output alerts without completion", async () => {
@@ -1564,11 +1556,9 @@ describe("DesktopBackendRegistry", () => {
 
       await stream("x".repeat(5_000));
       await vi.advanceTimersByTimeAsync(250);
-      expect(upsertThreadToolInvocation).toHaveBeenCalledTimes(1);
+      expect(upsertThreadToolInvocation).not.toHaveBeenCalled();
 
-      // The warning total spans sqlite flush windows. A detector tied to the
-      // 250ms pending-write buffer would see two harmless 5,000-char chunks
-      // and never count that the command reached the configured 25% threshold.
+      // The warning total spans chunks without periodic SQLite writes.
       await stream("x".repeat(5_000));
       await stream("x".repeat(10_000), "cmd-2");
       expect(persistThreadToolInvocationBoundary).not.toHaveBeenCalled();
@@ -1613,7 +1603,7 @@ describe("DesktopBackendRegistry", () => {
       });
 
       await registry.close();
-      expect(upsertThreadToolInvocation.mock.calls.length).toBeGreaterThan(1);
+      expect(upsertThreadToolInvocation).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
@@ -1841,7 +1831,7 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
-  it("flushes buffered command output on the timer, without a lifecycle event", async () => {
+  it("keeps a long running command in memory across timer windows", async () => {
     // A command can stream for minutes before it completes. Nothing else in
     // this suite exercises the timer — every other case flushes through
     // `item/completed` or `close()` — so a broken schedule would leave the
@@ -1885,20 +1875,10 @@ describe("DesktopBackendRegistry", () => {
       await streamChunk("chunk two\n");
       await vi.advanceTimersByTimeAsync(250);
 
-      expect(upsertThreadToolInvocation).toHaveBeenCalledTimes(1);
-      expect(upsertThreadToolInvocation.mock.calls[0]?.[0]).toMatchObject({
-        invocation: { itemId: "cmd-1", outputChars: 20, status: "in_progress" },
-      });
-
-      // The next window has to arm again, or a long command only ever records
-      // its first 250ms of output.
+      expect(upsertThreadToolInvocation).not.toHaveBeenCalled();
       await streamChunk("chunk three\n");
       await vi.advanceTimersByTimeAsync(250);
-
-      expect(upsertThreadToolInvocation).toHaveBeenCalledTimes(2);
-      expect(upsertThreadToolInvocation.mock.calls[1]?.[0]).toMatchObject({
-        invocation: { itemId: "cmd-1", outputChars: 12 },
-      });
+      expect(upsertThreadToolInvocation).not.toHaveBeenCalled();
 
       await registry.close();
     } finally {
@@ -1906,7 +1886,7 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
-  it("retries buffered command output when the accounting write fails", async () => {
+  it("retries incident counters when the boundary write fails", async () => {
     vi.useFakeTimers();
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["thread/start", "turn/start"] },
@@ -1922,13 +1902,18 @@ describe("DesktopBackendRegistry", () => {
     const registry = createDesktopBackendRegistry({
       codexClient,
       overlayStore: overlayStore as never,
+      resolveToolOutputAlertPolicy: () => ({
+        outputCapHitsEnabled: true,
+        repeatedLargeOutputsEnabled: false,
+        repeatedLargeOutputMinimumCalls: 5,
+        repeatedLargeOutputMinimumPercent: 50,
+        repeatedQueuedChecksEnabled: false,
+      }),
     });
 
     try {
-      const emit = (registry as unknown as {
-        emit(event: AgentEvent): Promise<void>;
-      }).emit.bind(registry);
-      await emit({
+      const ledger = registryModules(registry).threadUsageLedger;
+      await expect(ledger.recordToolInvocationAccounting({
         backend: "codex",
         notification: {
           method: "item/commandExecution/outputDelta",
@@ -1936,21 +1921,15 @@ describe("DesktopBackendRegistry", () => {
             threadId: "thread-1",
             turnId: "turn-1",
             itemId: "cmd-1",
-            delta: "chunk one\n",
+            delta: "x".repeat(41_000),
           },
         },
-      } as AgentEvent);
-
-      await vi.advanceTimersByTimeAsync(250);
+      } as AgentEvent)).rejects.toThrow("disk full");
       expect(upsertThreadToolInvocation).toHaveBeenCalledTimes(1);
-
-      // A coalesced record stands in for a whole window of chunks, so dropping
-      // it on a transient failure would lose far more than the per-chunk write
-      // it replaced. It goes back in the buffer and rides the next flush.
       await vi.advanceTimersByTimeAsync(250);
       expect(upsertThreadToolInvocation).toHaveBeenCalledTimes(2);
       expect(upsertThreadToolInvocation.mock.calls[1]?.[0]).toMatchObject({
-        invocation: { itemId: "cmd-1", outputChars: 10 },
+        invocation: { itemId: "cmd-1", outputChars: 41_000, noisy: true },
       });
 
       await registry.close();

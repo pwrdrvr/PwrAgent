@@ -29,9 +29,21 @@ records the follow-up measurement on an isolated profile.
   is reconsidered at a later eligible startup.
 - Retention preserves thread restoration metadata, relationships, worktree
   snapshots, settings, drafts, usage/accounting, search and routing records.
-  Only local tool invocation/alert/analysis records and Codex Token Miser
-  objects/observations are eligible for optional history deletion. Existing
-  expiry policies continue to apply independently.
+  The optional history sweep covers local tool invocation, alert and analysis
+  records, Token Miser objects for the archived backend, and Codex Code Mode
+  observations. Token Miser ownership follows the recorded backend, then the
+  capture backend, with Codex as the legacy default. A conflicting thread ID
+  or a helper charge without a matching usage line prevents object deletion.
+  Existing expiry policies continue to apply independently.
+
+## Live collection
+
+Routine tool starts, streamed output and completions no longer populate
+`thread_tool_invocations`. Live detectors keep counters and a bounded polling
+window in memory. Polling samples reset on restart. The incident explorer
+still retains flagged cases and alerts. Explicit **Analyze history** scans
+still populate inspection records on request. The removed experimental
+tracking preference has no effect on any of these paths.
 
 ## Eligibility and ownership
 

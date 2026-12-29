@@ -131,7 +131,7 @@ import {
 } from "./backend-registry-types";
 import {
   LIVE_THREAD_USAGE_FLUSH_INTERVAL_MS,
-  TOOL_INVOCATION_DELTA_FLUSH_INTERVAL_MS,
+  TOOL_INCIDENT_RETRY_INTERVAL_MS,
   USAGE_TURN_REPAIR_BATCH_LIMIT,
   USAGE_TURN_REPAIR_PEER_QUIET_MS,
 } from "./backend-registry-runtime-helpers";
@@ -202,6 +202,12 @@ type TokenMiserLedgerWriteOptions = {
   historical?: boolean;
   chargesOnly?: boolean;
   staleGateCards?: Set<string>;
+};
+
+type ToolOutputStream = {
+  total: ThreadToolInvocationRecord;
+  sinceAlert?: ThreadToolInvocationRecord;
+  alerted: boolean;
 };
 
 /** Collaborators the composition root builds for this module. */
@@ -816,12 +822,7 @@ export class ThreadUsageLedger {
 
   private readonly threadPricingPublications = new Map<string, Promise<void>>();
 
-  /**
-   * Streamed command-output accounting waiting to be written, keyed by
-   * invocation id. Deltas fold together here instead of each one paying a
-   * sqlite read+write on the event hot path; see
-   * `TOOL_INVOCATION_DELTA_FLUSH_INTERVAL_MS`.
-   */
+  /** Only failed incident writes enter the retry queue. */
   private readonly pendingToolInvocationDeltas = new Map<
     string,
     ThreadToolInvocationRecord
@@ -830,16 +831,8 @@ export class ThreadUsageLedger {
   /** Ref-counted invocation ids queued or running on `toolInvocationDeltaFlushChain`. */
   private readonly inFlightToolInvocationDeltaIds = new Map<string, number>();
 
-  /**
-   * Full in-memory output totals for active commands. Flush windows clear the
-   * sqlite write buffer every 250ms, but warning thresholds must span those
-   * windows or a steady stream of small chunks never reaches the configured
-   * large-output boundary.
-   */
-  private readonly streamedToolInvocationOutputTotals = new Map<
-    string,
-    ThreadToolInvocationRecord
-  >();
+  /** Counts for active streams. Only alert boundaries release a delta to SQLite. */
+  private readonly streamedToolInvocationOutputTotals = new Map<string, ToolOutputStream>();
 
   /**
    * Short-lived polling samples used only for replay-amplification detection.
@@ -3493,10 +3486,7 @@ export class ThreadUsageLedger {
     }
 
     if (event.notification.method === "item/commandExecution/outputDelta") {
-      // Streamed output never triggers noisy-polling detection (that only
-      // looks at `write_stdin`). Ordinary deltas can wait for the flush timer;
-      // a qualifying repeated-output or cap-hit boundary becomes durable
-      // before its live alert reaches listeners.
+      // Accumulate counters in memory, including across timer and shutdown flushes.
       const buffered = this.bufferStreamedToolInvocationDelta(invocation);
       const crossedLargeOutputBoundary =
         (
@@ -3529,9 +3519,11 @@ export class ThreadUsageLedger {
         if (!incident.shouldNotify) {
           return;
         }
+        buffered.stream.alerted = true;
+        buffered.stream.sinceAlert = undefined;
         const stored = await this.persistStreamedToolInvocationAlertBoundary({
           alert: incident.aggregate.alert,
-          invocationId: invocation.invocationId,
+          delta: buffered.delta,
         });
         await this.emitThreadToolAccountingUpdated({
           backend: stored.backend,
@@ -3542,10 +3534,11 @@ export class ThreadUsageLedger {
       return;
     }
 
+    const stream = this.streamedToolInvocationOutputTotals.get(invocation.invocationId);
     const invocationWithStreamedOutput =
       mergeToolInvocationLifecycleWithStreamedOutput(
         invocation,
-        this.streamedToolInvocationOutputTotals.get(invocation.invocationId),
+        stream?.total,
       );
     if (event.notification.method === "item/completed") {
       this.streamedToolInvocationOutputTotals.delete(invocation.invocationId);
@@ -3600,14 +3593,7 @@ export class ThreadUsageLedger {
           invocationIds: rawLargeOutputDetection!.invocationIds,
         }
       : undefined;
-    const isVolatileDeferredCheck =
-      invocationWithStreamedOutput.category === "polling"
-      && (
-        invocationWithStreamedOutput.toolName === "wait"
-        || invocationWithStreamedOutput.toolName === "write_stdin"
-        || invocationWithStreamedOutput.toolName === "exec"
-        || invocationWithStreamedOutput.toolName === "sleep"
-      );
+    const isVolatileDeferredCheck = invocationWithStreamedOutput.category === "polling";
     const pollingRecord: PollingToolInvocationRecord = {
       ...invocationWithStreamedOutput,
       ...pollingMetadata,
@@ -3627,36 +3613,8 @@ export class ThreadUsageLedger {
             pollingRecord.yieldTimeMs ?? existingVolatile.yieldTimeMs,
         }
       : pollingRecord;
-    const shouldReadPersistedRecent =
-      !isVolatileDeferredCheck || volatileRecent.length < 5;
-    const rawPollingDetection =
-      toolOutputAlertPolicy.repeatedQueuedChecksEnabled
-      && typeof this.context.stores.toolAccounting.readRecentThreadToolInvocations === "function"
-      ? detectNoisyPolling({
-          current: mergedPollingRecord,
-          now,
-          recent: [
-            ...volatileRecent,
-            ...(shouldReadPersistedRecent
-              ? this.context.stores.toolAccounting.readRecentThreadToolInvocations({
-                  backend: invocationWithStreamedOutput.backend,
-                  limit:
-                    invocationWithStreamedOutput.toolName === "commandExecution"
-                      ? 50
-                      : 12,
-                  ...(invocationWithStreamedOutput.toolName === "wait"
-                    ? {}
-                    : {
-                        processId: invocationWithStreamedOutput.processId,
-                        sessionId: invocationWithStreamedOutput.sessionId,
-                      }),
-                  since: toolAccountingLookbackSince(now),
-                  threadId: invocationWithStreamedOutput.threadId,
-                  toolName: invocationWithStreamedOutput.toolName,
-                })
-              : []),
-          ],
-        })
+    const rawPollingDetection = isVolatileDeferredCheck && toolOutputAlertPolicy.repeatedQueuedChecksEnabled
+      ? detectNoisyPolling({ current: mergedPollingRecord, now, recent: volatileRecent })
       : undefined;
     const pollingIncident = rawPollingDetection
       ? mergeLargeToolOutputIncident({
@@ -3729,10 +3687,11 @@ export class ThreadUsageLedger {
           ? "large-output"
           : deterministicNoisyReason;
 
-    // Wait only if an earlier delta flush or alert-boundary write for THIS
-    // invocation is queued or in flight, and absorb any still-buffered delta
-    // for THIS invocation into the lifecycle write below rather than draining
-    // unrelated threads' 250ms coalescing windows.
+    // The incident explorer needs flagged cases. Routine calls should never
+    // cause a write, a history summary scan or a viewer notification.
+    if (!noisyReason && !stream?.alerted) return;
+
+    // An alert on this stream must land before its terminal update.
     while ((this.inFlightToolInvocationDeltaIds.get(invocation.invocationId) ?? 0) > 0) {
       await this.toolInvocationDeltaFlushChain;
     }
@@ -3761,7 +3720,7 @@ export class ThreadUsageLedger {
         ? [readBloatIncident.aggregate.alert]
         : []),
     ];
-    if (isVolatileDeferredCheck && !largeOutputDetection) {
+    if (isVolatileDeferredCheck && !largeOutputDetection && !readBloatDetection && !deterministicNoisyReason) {
       if (
         pollingDetection
         && shouldPersistPollingAlert
@@ -3790,12 +3749,8 @@ export class ThreadUsageLedger {
     if (pendingDeltaForInvocation) {
       this.pendingToolInvocationDeltas.delete(invocation.invocationId);
     }
-    // On terminal completion (`status !== "in_progress"`), sqlite takes
-    // `MAX(existing, incoming)`, so passing `invocationWithStreamedOutput`
-    // (which carries the full streamed total across prior flushes + the
-    // un-flushed delta) lands both in one commit. For an `in_progress`
-    // lifecycle event arriving after a delta, sqlite sums `existing + incoming`,
-    // so carry only the un-flushed delta to avoid double-counting prior flushes.
+    // SQLite takes the maximum for terminal totals but sums in-progress
+    // writes. Only include failed deltas in an in-progress update.
     const invocationWithUnflushedDelta =
       event.notification.method === "item/completed"
         ? invocationWithStreamedOutput
@@ -3902,54 +3857,35 @@ export class ThreadUsageLedger {
     }
   }
 
-  private bufferStreamedToolInvocationDelta(
-    invocation: ThreadToolInvocationRecord,
-  ): {
-    current: ThreadToolInvocationRecord;
-    previousOutputChars: number;
-  } {
-    const accumulated = this.pendingToolInvocationDeltas.get(
-      invocation.invocationId,
-    );
-    const pending = accumulated
-      ? mergeStreamedToolInvocationDeltas(accumulated, invocation)
-      : invocation;
-    const accumulatedTotal = this.streamedToolInvocationOutputTotals.get(
-      invocation.invocationId,
-    );
-    const current = accumulatedTotal
-      ? mergeStreamedToolInvocationDeltas(accumulatedTotal, invocation)
-      : invocation;
-    this.pendingToolInvocationDeltas.set(
-      invocation.invocationId,
-      pending,
-    );
-    this.streamedToolInvocationOutputTotals.set(invocation.invocationId, current);
-    this.scheduleStreamedToolInvocationFlush();
-    return {
-      current,
-      previousOutputChars: accumulatedTotal?.outputChars ?? 0,
+  private bufferStreamedToolInvocationDelta(invocation: ThreadToolInvocationRecord) {
+    const id = invocation.invocationId;
+    const previous = this.streamedToolInvocationOutputTotals.get(id);
+    const current = previous ? mergeStreamedToolInvocationDeltas(previous.total, invocation) : invocation;
+    // The first alert can use the running total. Subsequent escalations must
+    // add only the bytes since the previous alert to the in-progress row.
+    const delta = !previous?.alerted
+      ? current
+      : previous.sinceAlert
+        ? mergeStreamedToolInvocationDeltas(previous.sinceAlert, invocation)
+        : invocation;
+    const stream: ToolOutputStream = {
+      total: current,
+      sinceAlert: delta,
+      alerted: previous?.alerted ?? false,
     };
+    this.streamedToolInvocationOutputTotals.set(id, stream);
+    return { current, previousOutputChars: previous?.total.outputChars ?? 0, delta, stream };
   }
 
-  /**
-   * Replace the threshold-crossing delta's ordinary buffered write with one
-   * durable invocation-plus-alert boundary. Reserving the pending delta before
-   * joining the flush chain prevents a timer drain from stealing it, while the
-   * chain still guarantees that any older window lands first.
-   */
   private persistStreamedToolInvocationAlertBoundary(params: {
     alert: ThreadToolInvocationAlert;
-    invocationId: string;
+    delta: ThreadToolInvocationRecord;
   }): Promise<ThreadToolInvocationRecord> {
-    const pending = this.pendingToolInvocationDeltas.get(params.invocationId);
-    if (!pending) {
-      return Promise.reject(
-        new Error(`Missing streamed tool invocation boundary ${params.invocationId}`),
-      );
-    }
-    this.pendingToolInvocationDeltas.delete(params.invocationId);
-    this.markToolInvocationDeltaInFlight(params.invocationId);
+    const { invocationId } = params.delta;
+    const retry = this.pendingToolInvocationDeltas.get(invocationId);
+    this.pendingToolInvocationDeltas.delete(invocationId);
+    const pending = retry ? mergeStreamedToolInvocationDeltas(retry, params.delta) : params.delta;
+    this.markToolInvocationDeltaInFlight(invocationId);
     const invocation = {
       ...pending,
       noisy: true,
@@ -3983,7 +3919,7 @@ export class ThreadUsageLedger {
         this.requeueFailedToolInvocationDelta(invocation);
         throw error;
       } finally {
-        this.unmarkToolInvocationDeltaInFlight(params.invocationId);
+        this.unmarkToolInvocationDeltaInFlight(invocationId);
       }
     });
     this.toolInvocationDeltaFlushChain = persisted.then(
@@ -4046,14 +3982,13 @@ export class ThreadUsageLedger {
     this.pendingToolInvocationDeltaTimer = setTimeout(() => {
       this.pendingToolInvocationDeltaTimer = undefined;
       void this.flushStreamedToolInvocationDeltas();
-    }, TOOL_INVOCATION_DELTA_FLUSH_INTERVAL_MS);
+    }, TOOL_INCIDENT_RETRY_INTERVAL_MS);
     this.pendingToolInvocationDeltaTimer.unref?.();
   }
 
   /**
-   * Write every accumulated stream-output record. Callers get a promise for
-   * their own flush *and* for any flush already in flight, so the terminal
-   * `item/completed` write always follows the deltas it came after.
+   * Drain failed incident writes after earlier boundaries on the same chain.
+   * Routine live counters never enter this queue, including at shutdown.
    */
   flushStreamedToolInvocationDeltas(): Promise<void> {
     const flushed = this.toolInvocationDeltaFlushChain.then(() =>
