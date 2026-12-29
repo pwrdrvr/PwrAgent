@@ -8,6 +8,8 @@ import { scriptGatewayAvailable, scriptRequestAllowed, type ScriptPolicy } from 
 import { ScriptToolError } from "@pwragent/shared/script-tools";
 import type { ScriptSdkHandler } from "../agent-tools/pwragent-script-sdk-tool";
 import { EMBEDDINGS_EMBED_TOOL } from "@pwragent/shared/embeddings";
+import { knowledgeTools } from "../knowledge/knowledge-tools";
+import type { KnowledgeService } from "../knowledge/knowledge-service";
 import type { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { factoryWorkerGrants } from "../factory/factory-worker-grants";
 import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
@@ -3217,6 +3219,7 @@ export class DesktopBackendRegistry {
       get workflowHandler() { return registry.workflowHandler; },
       get scriptHandler() { return registry.scriptHandler; },
       get scriptSdk() { return registry.scriptSdk; },
+      get knowledgeTools() { return registry.knowledgeTools; },
       get embeddingAgentTool() { return registry.readEmbeddingAgentTool?.(); },
       get openAIDecisionsHandler() { return registry.openAIDecisionsHandler; },
       get factoryHandler() { return registry.factoryHandler; },
@@ -3987,6 +3990,27 @@ export class DesktopBackendRegistry {
       const role = this.assignedAgents?.store.tools(context, { liveAssignment: true });
       if (name === "call_mcp_tool" && role && !role.includes("script_run")) return false;
       return scriptRequestAllowed(mode, name, args, policy.profile, servers, policy.capabilities, role);
+    });
+  }
+
+  private knowledgeTools?: ReturnType<typeof knowledgeTools>;
+
+  setKnowledgeService(service: KnowledgeService): void {
+    this.knowledgeTools = knowledgeTools(service, {
+      permitted: async caller => {
+        if (!this.isLiveDynamicToolCall(caller.backend, caller)
+          || await this.resolveAgentCallerExecutionMode(caller) !== "full-access") return false;
+        const origin = await this.readCausalMessagingContext(caller);
+        return !origin.causalMessagingSource && !origin.causalMessagingAmbiguous;
+      },
+      current: caller => {
+        this.assertThreadOwnership();
+        if (!this.assignedAgents || !this.isLiveDynamicToolCall(caller.backend, caller)) return;
+        return {
+          thread: this.getCachedNavigationThread(caller),
+          ...this.assignedAgents.store.liveAccess(caller),
+        };
+      },
     });
   }
 
@@ -12750,6 +12774,7 @@ export class DesktopBackendRegistry {
       fileOutlineTool: this.fileOutlineTool,
       terminalOutputHandler: this.terminalOutputHandler,
       routingTools: this.routingTools,
+      knowledgeTools: this.knowledgeTools,
       embeddingAgentTool: this.readEmbeddingAgentTool?.(),
       openAIDecisionsHandler: this.openAIDecisionsHandler,
       factoryHandler: this.factoryHandler,
@@ -23367,6 +23392,7 @@ export class DesktopBackendRegistry {
         fileOutlineTool: this.fileOutlineTool,
         terminalOutputHandler: this.terminalOutputHandler,
         routingTools: this.routingTools,
+        knowledgeTools: this.knowledgeTools,
         embeddingAgentTool: this.readEmbeddingAgentTool?.(),
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         factoryHandler: this.factoryHandler,
@@ -27732,6 +27758,7 @@ export class DesktopBackendRegistry {
         fileOutlineTool: this.fileOutlineTool,
         terminalOutputHandler: this.terminalOutputHandler,
         routingTools: this.routingTools,
+        knowledgeTools: this.knowledgeTools,
         embeddingAgentTool: this.readEmbeddingAgentTool?.(),
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         factoryHandler: this.factoryHandler,

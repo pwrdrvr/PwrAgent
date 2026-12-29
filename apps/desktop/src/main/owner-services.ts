@@ -1,4 +1,5 @@
 import { ownerCapabilities, subscribeLocalTranscript } from "./app-server/owner-capabilities";
+import { KnowledgeService } from "./knowledge/knowledge-service";
 import { embeddingAgentTool } from "./agent-tools/pwragent-embeddings-tool";
 import { createOwnerEmbeddingRuntime } from "./embeddings/embedding-runtime";
 import { installManagedEmbeddingArtifacts, readManagedEmbeddingArtifacts } from "./embeddings/managed-embedding-artifacts";
@@ -674,6 +675,11 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   const { embeddings, mcp: mcpEmbeddings } = createOwnerEmbeddingRuntime(
     settings, isRunning, undefined, managedEmbeddings?.connection,
   );
+  const knowledge = new KnowledgeService(undefined, mcpEmbeddings, () => {
+    if (!isRunning() || bootMode !== "active-profile") throw Error("Knowledge requires an active owner.");
+    registry.assertOwnerAdmission();
+  });
+  if (bootMode === "active-profile") registry.setKnowledgeService(knowledge);
   registry.setEmbeddingAgentTool(() => embeddingAgentTool(
     mcpEmbeddings,
     async (caller) => Boolean(caller.turnId) && await registry.resolveAgentCallerExecutionMode(caller) === "full-access",
@@ -2872,7 +2878,7 @@ wireOwnerRendererEvents();
   if (bootMode === "active-profile") void getManagedConnect().run({ action: "restore" });
   const outpost: OutpostOwner = federationRuntime;
   return {
-    isRunning, registry, service, config, settings, embeddings, managedEmbeddings, federationRuntime: outpost, messagingRuntime,
+    isRunning, registry, service, config, settings, embeddings, knowledge, managedEmbeddings, federationRuntime: outpost, messagingRuntime,
     mcpGateway, scheduledActions, automations, leaseManager, federationLease, messagingLease,
     queues, resourceCheckouts, factoryAdmission, factoryBranchReview, factoryScaling,
     factoryPublication: factoryCommands?.factoryPublication,

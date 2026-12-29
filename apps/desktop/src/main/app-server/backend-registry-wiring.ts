@@ -1514,6 +1514,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               threadTodoHandler: ports.threadTodoHandler,
               fileOutlineTool: ports.fileOutlineTool,
               terminalOutputHandler: ports.terminalOutputHandler,
+              knowledgeTools: ports.knowledgeTools,
               embeddingAgentTool: ports.embeddingAgentTool,
               openAIDecisionsHandler: ports.openAIDecisionsHandler,
               factoryHandler: ports.factoryHandler,
