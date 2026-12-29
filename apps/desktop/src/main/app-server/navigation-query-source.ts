@@ -772,24 +772,40 @@ function activePinnedArchiveCandidates(threads: readonly NavigationThreadSummary
   return ids;
 }
 
-/** Pinned groups can preflight display enrichment on complete active input.
- * An archived-only provider row cannot enter this index through the display
- * cache. A same-ID archived row can change more than a title, so check the
- * whole small active Codex observation, including rows outside the group. */
+/** An encountered chip reads its own title, branch and directories.
+ * Opened cards, viewer lookups and ancestry reads keep full display demand. */
+function passiveLocalLinkId(request: NavigationQueryRequest): string | undefined {
+  const query = request.query;
+  if (request.consumer !== "exact-link" || request.inventory !== "owner" || request.readReason !== undefined
+    || request.backend !== undefined || request.federationTarget || query.kind !== "exact" || query.identities.length !== 1
+    || query.includeAncestry || query.ancestryScope || query.resolveFromOwners || query.settled) return;
+  const ref = query.identities[0]!;
+  return ref.backend === "codex" && ref.ownerInstanceId === undefined ? ref.threadId : undefined;
+}
+
 export async function loadLocalNavigationDisplayIndex(
   request: NavigationQueryRequest,
   params: Parameters<typeof loadLocalNavigationQueryIndex>[0],
 ): Promise<NavigationQueryIndex> {
   const scope = params.backend ?? "all";
-  if (request.query.kind !== "group-members" || request.readReason !== "pins" || request.inventory === "viewer"
-    || (scope !== "all" && scope !== "codex")) {
-    return loadLocalNavigationQueryIndex(params);
-  }
+  const linkId = params.callerReason === "renderer-navigation-query" ? passiveLocalLinkId(request) : undefined;
+  const pins = request.query.kind === "group-members" && request.readReason === "pins" && request.inventory !== "viewer"
+    ? request.query.roots : undefined;
+  if ((!linkId && !pins) || (scope !== "all" && scope !== "codex")) return loadLocalNavigationQueryIndex(params);
+
   const archiveDisplay = new ArchiveDisplayDemand();
   const index = await loadLocalNavigationQueryIndex({ ...params, archiveDisplay });
   params.signal?.throwIfAborted();
+  if (linkId) {
+    const thread = index.coverage?.state === "complete" ? findLocalNavigationThread(index, "codex", linkId) : undefined;
+    const eligible = thread && thread.archivedAt === undefined && thread.codexNativeSubAgent === undefined && !thread.federation;
+    archiveDisplay.request(params.callerReason, eligible ? { candidateId: linkId } : {});
+    return index;
+  }
   const fallback = () => archiveDisplay.request(params.callerReason);
-  if (index.coverage?.state === "complete" && request.query.roots.every(({ backend, threadId, ownerInstanceId }) => {
+  // Group membership can depend on other rows, so check the whole small
+  // active Codex observation, including rows outside the group.
+  if (index.coverage?.state === "complete" && pins?.every(({ backend, threadId, ownerInstanceId }) => {
     if (ownerInstanceId !== undefined && ownerInstanceId !== index.localInstanceId) return false;
     const thread = findLocalNavigationThread(index, backend, threadId);
     return thread !== undefined && thread.codexNativeSubAgent === undefined;

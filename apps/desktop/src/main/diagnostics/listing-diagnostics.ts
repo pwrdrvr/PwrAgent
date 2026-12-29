@@ -45,6 +45,7 @@ const CAPACITY = 4096;
 const RETENTION_MS = 120_000;
 // Strings are code vocabulary, never request text, error messages, paths or IDs.
 const LABELS = new Set([
+  "renderer-navigation-query:link-archive-display-check",
   "runtime-preparation", "provider-thread-start", "release-draft", "directory-publication",
   "transcript", "thread-detail", "selected-detail", "submit-acceptance", "provider-turn-start", "first-send", "thread-start", "input-preparation", "mcp-registration", "mcp-inventory", "usage-durability", "workspace-preparation", "environment-setup",
   "main-sidebar", "star-map", "exact-link", "messaging-browse", "settings", "unknown", "remote-window", "search", "mentions", "agent-tool",

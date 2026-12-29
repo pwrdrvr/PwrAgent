@@ -9108,6 +9108,11 @@ export class CodexAppServerClient {
   private readonly archivedThreadMetadataScheduledByFilter = new Set<string>();
   private readonly archivedMetadataFailures = new Map<string, number>();
   private pinnedArchiveActiveIds?: { generation: number; ids: ReadonlySet<string> };
+  private linkArchiveCheck?: {
+    ids: Set<string>;
+    dispatched: boolean;
+    checkedAt?: number;
+  };
   private pinnedArchiveDisplayCheck?: {
     ids: ReadonlySet<string>;
     checkedAt?: number;
@@ -11608,6 +11613,7 @@ export class CodexAppServerClient {
       this.archivedThreadMetadataByFilter.clear();
       this.archivedThreadMetadataScheduledByFilter.clear();
       this.archivedMetadataFailures.clear();
+      this.linkArchiveCheck = undefined;
       this.pinnedArchiveDisplayCheck = undefined;
       if (typeof scope !== "object") return;
       // Complete active additions can hide a restore. Discard the old archive
@@ -11980,6 +11986,66 @@ export class CodexAppServerClient {
       || this.isArchivedThreadMetadataFresh(this.archivedMetadataFailures.get(key));
   }
 
+  /** Only same-ID archive metadata can enrich a passive link. Batch one
+   * page of encounters, then use the ordinary shared refresh for a wider
+   * request. Never certify the full display cache from this negative. */
+  checkThreadLinkArchiveDisplay(
+    id: string,
+    diagnostics: JsonRpcObserverDiagnostics,
+    supersededMembershipRead?: Promise<unknown>,
+  ): boolean {
+    if (this.shouldDeferArchivedThreadMetadataRefresh()) return true;
+    if (!this.initialized || this.pendingCloses || this.retired || this.isAuthenticationRequired()
+      || !supportsCodexThreadListIdFilter(this.initializeResult?.userAgent)
+      || this.archivedThreadMetadataByFilter.get("")?.rows.has(id)) return false;
+    const joinInventory = () => {
+      if (!this.pendingThreadInventories.has(this.threadInventoryKey({ archived: true }))) return false;
+      this.startArchivedThreadMetadataRefresh(undefined, diagnostics);
+      return true;
+    };
+    if (joinInventory()) return true;
+    const previous = this.linkArchiveCheck;
+    if (previous && this.isArchivedThreadMetadataFresh(previous.checkedAt)) return previous.ids.has(id);
+    if (previous && previous.checkedAt === undefined) {
+      if (!previous.ids.has(id)) {
+        if (previous.dispatched || previous.ids.size >= CODEX_THREAD_DISCOVERY_PAGE_SIZE) return false;
+        previous.ids.add(id);
+      }
+      return true;
+    }
+    const check: NonNullable<typeof this.linkArchiveCheck> = { ids: new Set([id]), dispatched: false };
+    this.linkArchiveCheck = check;
+    const server = this.serverGeneration;
+    setTimeout(() => {
+      if (this.linkArchiveCheck !== check) return;
+      // An explicit listing can also start between admission and dispatch.
+      if (this.serverGeneration !== server || !this.initialized || this.pendingCloses || this.retired
+        || this.isAuthenticationRequired() || this.shouldDeferArchivedThreadMetadataRefresh() || joinInventory()) {
+        this.linkArchiveCheck = undefined;
+        return;
+      }
+      check.dispatched = true;
+      const finish = (overlap?: ReadonlySet<string>) => {
+        if (this.linkArchiveCheck !== check) return;
+        if (server !== this.serverGeneration || this.isAuthenticationRequired()) {
+          this.linkArchiveCheck = undefined;
+        } else if (overlap?.size === 0) {
+          check.checkedAt = Date.now();
+        } else {
+          // Archive mutations clear linkArchiveCheck. An active-only turn
+          // can evict the original registry observation without cancelling
+          // this generation's display demand.
+          this.linkArchiveCheck = undefined;
+          this.scheduleArchivedThreadMetadataRefresh(undefined, diagnostics, supersededMembershipRead);
+        }
+      };
+      void withCodexRequestActivity({ countsAsActivity: false }, () => this.readArchivedThreadMembership(check.ids, {
+        ...diagnostics, callerReason: `${diagnostics.callerReason}:link-archive-display-check`,
+      }, true)).then((reply) => finish(reply?.isCurrent() ? reply.threadIds : undefined), () => finish());
+    }, 0);
+    return true;
+  }
+
   /** A negative scoped check can avoid display work for these active IDs.
    * Keep it separate from the full display cache and archive authority. */
   checkPinnedNavigationArchiveDisplay(
@@ -12078,20 +12144,25 @@ export class CodexAppServerClient {
       this.archivedThreadMetadataScheduledByFilter.delete(cacheKey);
       if (serverGeneration !== this.serverGeneration || !this.initialized || this.pendingCloses > 0 || this.retired) return;
       if (this.isArchivedThreadMetadataFresh(this.archivedThreadMetadataByFilter.get(cacheKey)?.refreshedAt)) return;
-      void withCodexRequestActivity({ countsAsActivity: false }, () =>
-        this.refreshArchivedThreadMetadata(filter, diagnostics)).catch((error) => {
-        if (generation !== this.archivedThreadListingGeneration) return;
-        this.host.logger.warn("archived thread metadata refresh failed", {
-          error: error instanceof Error ? error.message : String(error),
-          filter: filter?.trim() || null,
-        });
-      });
+      this.startArchivedThreadMetadataRefresh(filter, diagnostics);
     }, 0);
     // Let reconciliation start a current walk before the display's timer.
     // The display can join that walk or use the cache if it already finished.
     if (supersededMembershipRead) void supersededMembershipRead.then(enqueue, enqueue);
     else enqueue();
     return true;
+  }
+
+  private startArchivedThreadMetadataRefresh(filter?: string, diagnostics?: JsonRpcObserverDiagnostics): void {
+    const generation = this.archivedThreadListingGeneration;
+    void withCodexRequestActivity({ countsAsActivity: false }, () =>
+      this.refreshArchivedThreadMetadata(filter, diagnostics)).catch((error) => {
+      if (generation !== this.archivedThreadListingGeneration) return;
+      this.host.logger.warn("archived thread metadata refresh failed", {
+        error: error instanceof Error ? error.message : String(error),
+        filter: filter?.trim() || null,
+      });
+    });
   }
 
   private async refreshArchivedThreadMetadata(
