@@ -125,7 +125,7 @@ export function dreamingStatusLabel(status: string): string {
   return label.charAt(0).toUpperCase() + label.slice(1);
 }
 
-export const dreamingFailed = (status: string) => status === "failed" || status === "cancelled";
+export { dreamingFailed } from "@pwragent/shared/automation-savings";
 
 /**
  * How a finished run ended. "review_ready" can still leave zero cards, so the

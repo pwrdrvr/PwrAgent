@@ -774,6 +774,22 @@ it("marks a saved scan old on a missed same-scope schedule before opening Dreami
   expect(dreaming.mock.calls).toEqual([[{ action: "status" }]]);
 });
 
+it("checks the legacy owner schedule for a saved profile scan before the first visit", async () => {
+  const actor = { backend: "codex", threadId: "dreamer" };
+  const at = Date.now() - 5000;
+  const dreaming = vi.fn(async () => ({ evaluations: [], scans: [{ at, actor, open: [], sampled: false }] }));
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster], readFactoryProject: async () => list(2), openFactoryThread: vi.fn(),
+    dreaming, readDreamingSchedule: async () => ({
+      ...actor, id: "nightly", status: "enabled", nextRunAt: at + 1,
+    }),
+  });
+  render(<FactoryWindow />);
+  expect(await screen.findByLabelText(/^Dreaming, scan out of date/)).toHaveTextContent("Old");
+  expect(dreaming).toHaveBeenCalledWith({ action: "status" });
+  expect(dreaming).toHaveBeenCalledTimes(1);
+});
+
 it("moves focus into first-run Dreaming and returns it to the project screen", async () => {
   vi.stubGlobal("pwragent", {
     listFactoryProjects: async () => [], readFactoryProject: vi.fn(), openFactoryThread: vi.fn(),

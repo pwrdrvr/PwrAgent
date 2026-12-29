@@ -64,8 +64,36 @@ it("chooses only the latest exact receipt and counts distinct reviews, even on a
   expect(dreamingScanLabel({ ...scan, open: [], sampled: false }, now)).toBe("0");
   expect(dreamingScanLabel(scan, now + 2 * 86400000)).toBe("1+");
   expect(dreamingScanLabel(scan, now + 7 * 86400000 + 1)).toBe("1+ old");
-  expect(dreamingScanLabel(scan, now + 2000, false, [{ id: "s", ...actor, projectKey: "p", status: "enabled",
+  expect(dreamingScanLabel(scan, now + 2000, false, [{ id: "s", projectKey: "p", ...actor, status: "enabled",
     schedule: { kind: "interval", every: 24, unit: "hours" }, nextRunAt: now + 1000 }])).toBe("1+ old");
+});
+
+it("ages a scan for any Agent in scope without changing the scheduled owner", async () => {
+  const scan = { actor, at: 1, projectKey: "a", open: [], sampled: false };
+  for (const other of [{ ...actor, threadId: "second" }, { ...actor, backend: "claude" }]) {
+    const missed = { ...other, id: "s", projectKey: "a", status: "enabled", nextRunAt: 2 };
+    const read = async (schedules: object[], failed = false) => {
+      const data = await readFactoryDreaming(fixture({
+        dreaming: async () => ({ evaluations: [], scans: [scan],
+          last: failed ? { actor: other, projectKey: "a", at: 2, status: "failed" } : undefined }),
+        readDreamingSchedules: async () => ({ schedules, truncated: false }),
+      }), false, "a");
+      expect(data.schedule).toEqual(schedules[0]);
+      return reviewSummary(data, 3).label;
+    };
+    expect(await read([], true)).toBe("Old");
+    expect(await read([missed])).toBe("Old");
+    expect(await read([{ ...missed, nextRunAt: 4 }, { ...missed, id: "own", ...actor }])).toBe("Old");
+  }
+});
+
+it("reconciles a dismissed preview only with the exact reopened native repair", () => {
+  const dismissed = { ...proposal, actor, status: "dismissed" as const };
+  expect(dreamingRows([card], [dismissed])).toMatchObject([{ card, proposal: { status: "open" } }]);
+  expect(dreamingCount([card], [dismissed])).toBe(1);
+  for (const changed of [{ threadId: "other" }, { id: "other" }, { key: "other" }, { status: "dismissed" as const }]) {
+    expect(dreamingCount([{ ...card, ...changed }], [dismissed])).toBe(0);
+  }
 });
 
 it("keeps the newer session preview on refresh, reads bounded owners and never scans implicitly", async () => {

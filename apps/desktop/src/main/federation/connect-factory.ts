@@ -2,6 +2,7 @@ import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { threadTodoActionProject, threadTodoBlockingItems, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { factoryLocalHold, type FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
+import { correctionTitle } from "./connect-dreaming";
 import { boundedText, inventoryThreads, threadProject } from "./connect-inventory";
 import type { ConnectFactoryRow } from "@pwragent/shared/contracts/pwf3-registry";
 
@@ -34,7 +35,8 @@ export function factoryFeed(index: NavigationQueryIndex, cards: readonly ThreadT
     const state = blocked ? "desktop" : running(card.id) ? "running" : card.error ? "failed"
       : threadTodoBlockingItems(card).length ? "held" : "open";
     rows.push({
-      kind, title: boundedText(card.title, 200), ...place(project), updatedAt: card.updatedAt,
+      kind, title: boundedText(card.key?.startsWith("correction-") ? correctionTitle(card.title, card.detail ?? "") : card.title, 200),
+      ...place(project), updatedAt: card.updatedAt,
       detail: summary ? boundedText(summary, 1000) : undefined, todoId: blocked ? undefined : card.id, state,
       steps: card.items?.slice(0, 8).map(step =>
         boundedText((step.checked ? "Done · " : step.prerequisite ? "Required · " : "Next · ") + step.text, 120)),

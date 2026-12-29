@@ -1,4 +1,6 @@
 import { expect, it, onTestFinished, vi } from "vitest";
+import { factoryFeed } from "../federation/connect-factory";
+import { dreamingBatch } from "../workflows/dreaming-corrections";
 import { dreamingFeed, type PhoneDreaming } from "../federation/connect-dreaming";
 import { type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { dreamingCards } from "../workflows/dreaming-workflow";
@@ -315,6 +317,9 @@ it("ages saved scans only by the owner clock and matching actor, selection and f
     expect(read(day, [], { ...newer, status }).coverage).not.toBe("old");
   }
   expect(read(day, [], newer)).toMatchObject({ coverage: "old", count: 0, detail: "Newer run failed" });
+  expect(read(day, [], { ...newer, status: "cancelled" })).toMatchObject({
+    coverage: "old", count: 0, detail: "Newer run cancelled", until: newer.at,
+  });
   expect(read(day * 8)).toMatchObject({ coverage: "old", detail: "More than 7 days old" });
   expect(read(day, [], { ...newer, projectKey: "directory:/other" }).coverage).not.toBe("old");
   expect(read(day, [], { ...newer, at }).coverage).not.toBe("old");
@@ -333,14 +338,29 @@ it("ages saved scans only by the owner clock and matching actor, selection and f
 
 it("counts a repeated correction once without exporting rule text, patches or actions", async () => {
   const actor = { backend: "codex" as const, threadId: thread.id };
-  const key = "correction-" + "a".repeat(64);
   const at = Date.now();
+  const batch = await dreamingBatch({
+    getCachedThreadSummary: () => ({ linkedDirectories: [{ path: "/only" }] }),
+    readDreamingEntries: async () => [
+      { type: "message", role: "assistant", id: "a", createdAt: at - 1 },
+      { type: "message", role: "user", id: "b", createdAt: at, text: "Prefer pnpm." },
+    ],
+  } as unknown as Parameters<typeof dreamingBatch>[0], {
+    correctionSources: () => ({ threads: [actor], reviews: [], hasAdoptions: true }),
+    correctionOutcomes: (keys: string[]) => [{ key: keys[0], at: at - 50, status: "adopted", todoId: "first" }],
+  } as unknown as Parameters<typeof dreamingBatch>[1], at, new AbortController().signal, []);
+  const { title, key, detail } = batch.repeats[0]!;
+  expect(title).toContain("pnpm");
   const { gateway, reads } = await topology(undefined, [], () => ({ dreaming: () => ({
     truncated: false, studies: [], schedules: [], outcomes: [],
     scans: [{ actor, at, sampled: false, open: [{ key, actor, todoId: "review" }] }],
   }) }));
   const card = { ...actor, id: "review", key, status: "open", updatedAt: at, kind: "reminder",
-    title: "Repeated after adoption · private rule", detail: "4 corrections in 7 days · 2 projects\nThreads private\n--- private patch" } as ThreadTodo;
+    title, detail } as ThreadTodo;
+  const index = await gateway.owner.index(new AbortController().signal);
+  const legacy = factoryFeed(index, [card], [], () => false, String, at);
+  expect(legacy[0]?.title).toBe("Repeated after adoption");
+  expect(JSON.stringify(legacy)).not.toContain("pnpm");
   gateway.owner.todos!.list = () => [card, { ...card, id: "action",
     action: { type: "start_thread", prompt: "private command" } } as ThreadTodo];
   const { viewer } = await connectPhone(gateway, reads, 3n);
@@ -348,6 +368,6 @@ it("counts a repeated correction once without exporting rule text, patches or ac
   expect(rows.map(row => row.get(1))).toEqual(["scan", "correction"]);
   expect(rows[0]!.get(13)).toBe(1);
   expect(rows[1]!.get(2)).toBe("Repeated after adoption");
-  expect(rows[1]!.get(6)).toBe("4 corrections in 7 days · 2 projects");
+  expect(rows[1]!.get(6)).toMatch(/^1 corrections? in 7 days$/);
   expect(rows[1]!.get(7)).toBe("review");
 });

@@ -2,7 +2,7 @@ import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { ConnectDreamingRow as Row } from "@pwragent/shared/contracts/pwf3-registry";
 import { threadTodoActionProject, threadTodoBlockingItems, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import { isDreamingBuilderKey, oldDreamingScan, type DreamingActor, type DreamingSchedule, type DreamingScope } from "@pwragent/shared/automation-savings";
+import { dreamingFailed, isDreamingBuilderKey, oldDreamingScan, type DreamingActor, type DreamingSchedule, type DreamingScope } from "@pwragent/shared/automation-savings";
 import { correctionTargets } from "@pwragent/shared/dreaming-corrections";
 import type { readPhoneDreaming } from "../storage/desktop-automation-savings";
 import { boundedText, inventoryThreads, threadProject } from "./connect-inventory";
@@ -14,8 +14,8 @@ function scanKey(actor: DreamingActor, scope: DreamingScope) {
 }
 
 // The suffix on a recurrence can contain the adopted rule itself.
-function correctionTitle(title: string, detail: string) {
-  if (/repeated after adoption/iu.test(title) || /^Repeated after adoption\b/iu.test(detail)) return "Repeated after adoption";
+export function correctionTitle(title: string, detail: string) {
+  if (/^Review repeated correction\b|repeated after adoption/iu.test(title) || /^Repeated after adoption\b/iu.test(detail)) return "Repeated after adoption";
   const target = title.match(/^Review ([a-z ]+) · \d+ corrections$/u)?.[1];
   return target && correctionTargets.some(choice => choice.replaceAll("_", " ") === target) ? title : "Review correction";
 }
@@ -140,7 +140,7 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
         (row.scanScopes ??= []).push(location.projectKey ? location.scope + ":" + location.projectKey : "profile");
       }
     }
-    const failed = newer?.status === "failed";
+    const failed = newer && dreamingFailed(newer.status);
     const expired = oldDreamingScan(scan.at, now);
     const missed = expired ? undefined : schedules.get(key)?.find(schedule => oldDreamingScan(scan.at, now, schedule));
     const old = oldDreamingScan(scan.at, now, undefined, failed) || !!missed;
@@ -155,7 +155,7 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
     if (withheld) notes.push("Some results are unavailable on this phone");
     let until: number | undefined;
     if (failed) {
-      notes.push("Newer run failed");
+      notes.push("Newer run " + newer.status);
       until = newer.at;
     } else if (expired) {
       notes.push("More than 7 days old");
@@ -174,7 +174,7 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
       detail: notes.length ? notes.join(" · ") : undefined, until });
   }
   if (recent && last && !matched) rows.push({ ...recent, kind: "scan", title: last.status,
-    updatedAt: last.at, state: last.status === "failed" ? "failed" : "running", coverage: "unknown" });
+    updatedAt: last.at, state: dreamingFailed(last.status) ? "failed" : "running", coverage: "unknown" });
 
   rows.push(...reviews);
   for (const receipt of verified.values()) {

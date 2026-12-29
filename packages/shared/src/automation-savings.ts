@@ -10,12 +10,12 @@ export function sameDreamingScope(left: DreamingScope, right: DreamingScope) {
   return left.projectKey === right.projectKey && left.targetProjectKey === right.targetProjectKey;
 }
 
-export function dreamingRunFailed(status: string | undefined) {
+export function dreamingFailed(status: string | undefined) {
   return status === "failed" || status === "cancelled";
 }
 
 export function newerDreamingFailure(scan: DreamingScope & { at: number }, last?: DreamingResult["last"]) {
-  return !!last && last.at > scan.at && sameDreamingScope(scan, last) && dreamingRunFailed(last.status);
+  return !!last && last.at > scan.at && sameDreamingScope(scan, last) && dreamingFailed(last.status);
 }
 
 /** Use the same owner clock and exact scope's schedule on desktop and phone. */
@@ -23,7 +23,7 @@ export function oldDreamingScan(at: number, now: number, schedule?: DreamingSche
   if (newerFailed || now - at > 7 * 86_400_000) return true;
   if (schedule?.status !== "enabled") return false;
   return (schedule.nextRunAt !== undefined && schedule.nextRunAt > at && schedule.nextRunAt < now)
-    || (schedule.lastRunAt !== undefined && schedule.lastRunAt > at && dreamingRunFailed(schedule.lastRunStatus));
+    || (schedule.lastRunAt !== undefined && schedule.lastRunAt > at && dreamingFailed(schedule.lastRunStatus));
 }
 
 export function oldDreamingScope(scan: DreamingScope & { at: number }, now: number,

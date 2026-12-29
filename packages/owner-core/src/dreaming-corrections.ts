@@ -223,7 +223,8 @@ function comparison(group: Repeat, reads: CorrectionRead[], now: number, destina
   const counts = [...perProject.values()].sort((a, b) => b - a);
   const scope = shared ? correctionProjects({ projectCount: counts.length, projectRuns: counts }, true)
     : project.startsWith("repo:") ? "Repository" : "Project";
-  const summary = signals.length + " corrections in 7 days · " + scope + " · Before " + before + " · After " + post
+  const count = signals.filter(row => row.kind !== "declined").length;
+  const summary = count + (count === 1 ? " correction" : " corrections") + " in 7 days · " + scope + " · Before " + before + " · After " + post
     + (declined ? " · " + declined + (declined === 1 ? " declined finding" : " declined findings") + " after adoption" : "");
   const { subject, policy, action } = signals[0]!.rule;
   const verb = policy === "forbid" ? "Do not " + action : action[0]!.toUpperCase() + action.slice(1);

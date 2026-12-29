@@ -168,7 +168,8 @@ import { useStaleTodoKeepActiveIds } from "../thread-todos/stale-todo-keep-activ
 import { FactoryTimelineView } from "./FactoryTimelineView";
 import { FactoryBoardBar } from "./FactoryBoardBar";
 import {
-  dreamingScope, dreamingScanLabel, latestDreamingScan, newerFailure, type DreamingScan, type ScopedSchedule,
+  dreamingScope, dreamingScanLabel, latestDreamingScan, newerFailure, readScheduleInventory,
+  type DreamingScan, type ScopedSchedule,
 } from "./factory-dreaming";
 import { FactoryDreaming } from "./FactoryDreaming";
 import { FactoryViewBar } from "./FactoryViewBar";
@@ -2093,7 +2094,7 @@ function FactoryWorkspace(props: {
         const status = await api.dreaming!({ action: "status" });
         if (!active || revision !== ticket) return;
         const receipt = latestDreamingScan(status, initialDreamingScope || undefined);
-        const inventory = receipt && await api.readDreamingSchedules?.();
+        const inventory = receipt && await readScheduleInventory(api).catch(() => undefined);
         if (active && revision === ticket) setSavedScan({ scope: scopeIdentity, receipt, schedules: inventory?.schedules,
           failed: receipt && newerFailure(receipt, status.last) });
       } catch {

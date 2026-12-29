@@ -46,6 +46,14 @@ it("counts distinct inputs per shared project without publishing project names",
   }
 });
 
+it("counts only corrections in the headline and reports declined findings separately", () => {
+  const rows = [signal("a"), signal("b"), { ...signal("c"), kind: "declined" as const }];
+  const report = correctionReport(rows, now, new Set(), keys => [
+    { key: keys[0]!, status: "adopted", at: now - 1, todoId: "parent" },
+  ]);
+  expect(report.recurrences[0]?.summary).toMatch(/^2 corrections in 7 days .*1 declined finding after adoption$/);
+});
+
 it("rejects stale, future, cross-project and same-thread evidence", () => {
   const a = signal("a");
   const b = signal("b");

@@ -49,12 +49,18 @@ export function dreamingScope(projects: readonly FactoryProjectOption[], filter?
   return projects.find(project => project.key === selected[0] && !project.remoteOnly)?.key;
 }
 
+// A retained preview can predate Undo. Only an exact owner-bound native
+// card may override a dismissal. Completed launches stay terminal.
+function joinableProposal(proposal: RankedProposal) {
+  return proposal.status === "open" || (proposal.status === "dismissed" && !!proposal.actor);
+}
+
 export function dreamingCount(cards: readonly ThreadTodo[], proposals: readonly RankedProposal[], projectKey?: string, targetProjectKey?: string) {
   const keys = new Set<string>();
   const open = new Map(cards.filter(row => row.status === "open" && !row.federationTarget && !row.ownerKind)
     .map(row => [row.id, row]));
   for (const proposal of proposals) {
-    if (proposal.status !== "open" || !proposal.todoId || (projectKey && projectKey !== proposal.projectKey)
+    if (!joinableProposal(proposal) || !proposal.todoId || (projectKey && projectKey !== proposal.projectKey)
       || (targetProjectKey && targetProjectKey !== proposal.targetProjectKey)) continue;
     const card = open.get(proposal.todoId);
     if (card?.key === proposal.key && (!proposal.actor || dreamingActorKey(proposal.actor) === dreamingActorKey(card))) {
@@ -83,6 +89,13 @@ export function latestDreamingScan(
 }
 
 export { newerFailure, oldDreamingScan };
+
+export async function readScheduleInventory(api: DreamingApi) {
+  if (api.readDreamingSchedules) return api.readDreamingSchedules();
+  if (!api.readDreamingSchedule) throw new Error("Update the owner to manage schedules.");
+  const current = await api.readDreamingSchedule();
+  return { schedules: current ? [current] : [], truncated: false };
+}
 
 export function dreamingScanLabel(scan: DreamingScan, now: number, failed = false, schedules: ScopedSchedule[] = []) {
   return reviewCountLabel(new Set(scan.open.map(row => row.key)).size, scan.sampled,
@@ -177,12 +190,7 @@ export async function readFactoryDreaming(
     }
   }
   const [inventory, result, savings] = await Promise.all([
-    read("Schedule", async () => {
-      if (api.readDreamingSchedules) return api.readDreamingSchedules();
-      if (!api.readDreamingSchedule) throw new Error("Update the owner to manage schedules.");
-      const current = await api.readDreamingSchedule();
-      return { schedules: current ? [current] : [], truncated: false };
-    }),
+    read("Schedule", () => readScheduleInventory(api)),
     read(scan ? "Preview" : "Run history", async () => {
       if (!api.dreaming) throw new Error("Update the owner to use Dreaming.");
       const request = scan
@@ -257,10 +265,11 @@ export function dreamingRows(cards: readonly ThreadTodo[], proposals: readonly R
   const remaining = new Map(cards.map(card => [card.id, card]));
   const rows: { proposal?: RankedProposal; card?: ThreadTodo }[] = proposals.map(proposal => {
     const card = proposal.todoId ? remaining.get(proposal.todoId) : undefined;
-    if (card && proposal.status === "open" && card.key === proposal.key && isDreamingBuilderKey(card.key)
+    if (card?.status === "open" && !card.ownerKind && !card.federationTarget && joinableProposal(proposal)
+      && card.key === proposal.key && isDreamingBuilderKey(card.key)
       && (!proposal.actor || dreamingActorKey(proposal.actor) === dreamingActorKey(card))) {
       remaining.delete(card.id);
-      return { proposal, card };
+      return { proposal: proposal.status === "open" ? proposal : { ...proposal, status: "open" as const }, card };
     }
     if (card) remaining.delete(card.id);
     return { proposal };
