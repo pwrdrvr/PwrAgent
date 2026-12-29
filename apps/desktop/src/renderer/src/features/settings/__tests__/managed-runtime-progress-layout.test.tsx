@@ -207,7 +207,7 @@ describe("useManagedRuntimeProgress", () => {
   });
 
   it("hands back one starting object per install, so a memo on it holds", async () => {
-    // A fresh object per render made AntigravityUpdateNotice rebuild its
+    // A fresh object per render made the Antigravity update rebuild its
     // notice every render, and the host's state update looped forever.
     const seen = new Set<unknown>();
     function Recorder(props: { installing: boolean; tick: number }) {

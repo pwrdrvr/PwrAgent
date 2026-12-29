@@ -34,7 +34,7 @@ const STEP_STATE_LABEL = {
   todo: "waiting",
 } as const;
 
-export function ProgressStrip(props: {
+export type ProgressStripProps = {
   tone: ProgressStripTone;
   eyebrow: ReactNode;
   /** Version or release tag, beside the eyebrow once one is known. */
@@ -55,7 +55,9 @@ export function ProgressStrip(props: {
   flat?: boolean;
   testId?: string;
   children?: ReactNode;
-}) {
+};
+
+export function ProgressStrip(props: ProgressStripProps) {
   const { track } = props;
   const indeterminate = track !== undefined && track.percent === undefined && track.full !== true;
   const percent = track?.full === true ? 100 : track?.percent;

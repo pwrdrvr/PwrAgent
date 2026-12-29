@@ -4,15 +4,15 @@ import type { AcpAgentSettingsEntry } from "@pwragent/shared/contracts/backend";
 import type { AntigravitySetupRequest, AntigravitySetupResult } from "../../../../../shared/antigravity-setup";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../../lib/useBackendSummaries";
-import type { AppNoticeToastNotice } from "../AppNoticeToast";
-import { AntigravityUpdateNotice } from "../AntigravityUpdateNotice";
+import { AntigravityUpdateSource } from "../AntigravityUpdateSource";
+import { inFederationViewer, recordingStore } from "./update-source-harness";
 
 const ROOT = "/Users/contrived/.pwragent/agents/antigravity";
 const managedCommand = (version: string) => `${ROOT}/versions/${version}-${"a".repeat(128)}/agy`;
 
 type Setup = (request: AntigravitySetupRequest) => Promise<AntigravitySetupResult>;
 
-function noticeApi(params: { activeCommand?: string; enabled?: boolean; setup: Setup }) {
+function sourceApi(params: { activeCommand?: string; enabled?: boolean; setup: Setup }) {
   const entry = {
     registryId: "antigravity",
     enabled: params.enabled ?? true,
@@ -31,11 +31,7 @@ function installed(version: string): AntigravitySetupResult {
   return { ok: true, runtime: { status: "installed", runtime: { command: managedCommand(version), version } } };
 }
 
-function lastNotice(spy: ReturnType<typeof vi.fn>): AppNoticeToastNotice | undefined {
-  return spy.mock.calls.at(-1)?.[0] as AppNoticeToastNotice | undefined;
-}
-
-describe("Antigravity startup notice", () => {
+describe("Antigravity update source", () => {
   afterEach(cleanup);
 
   it("asks Google nothing for a user running their own agy, or with Antigravity off", async () => {
@@ -43,37 +39,43 @@ describe("Antigravity startup notice", () => {
       { activeCommand: "/opt/contrived/agy" },
       { activeCommand: managedCommand("1.5.15"), enabled: false },
     ]) {
-      const { api, antigravitySetup } = noticeApi({
+      const { api, antigravitySetup } = sourceApi({
         ...params,
         setup: async (request) => request.action === "check-update"
           ? { ...installed("1.5.15"), release: { latestVersion: "1.5.16", checkedAt: 1 } }
           : installed("1.5.15"),
       });
-      const onNoticeChanged = vi.fn();
-      render(<AntigravityUpdateNotice desktopApi={api} onNoticeChanged={onNoticeChanged} onOpenSettings={vi.fn()} />);
+      const updates = recordingStore("antigravity");
+      render(<AntigravityUpdateSource desktopApi={api} store={updates.store} onOpenSettings={vi.fn()} />);
       await waitFor(() => expect(api.listAcpAgents).toHaveBeenCalled());
       await act(async () => undefined);
       expect(antigravitySetup).not.toHaveBeenCalledWith(expect.objectContaining({ action: "check-update" }));
-      expect(lastNotice(onNoticeChanged)).toBeUndefined();
+      expect(updates.current()).toBeUndefined();
       cleanup();
     }
   });
 
   it("offers the newer release when the managed install runs new threads", async () => {
-    const { api } = noticeApi({
+    const { api } = sourceApi({
       activeCommand: `${ROOT}/active`,
       setup: async (request) => request.action === "check-update"
         ? { ...installed("1.5.15"), release: { latestVersion: "1.5.16", checkedAt: 1 } }
         : installed("1.5.15"),
     });
-    const onNoticeChanged = vi.fn();
-    render(<AntigravityUpdateNotice desktopApi={api} onNoticeChanged={onNoticeChanged} onOpenSettings={vi.fn()} />);
-    await waitFor(() => expect(lastNotice(onNoticeChanged)?.id).toBe("antigravity-update:1.5.16"));
+    const updates = recordingStore("antigravity");
+    render(<AntigravityUpdateSource desktopApi={api} store={updates.store} onOpenSettings={vi.fn()} />);
+    await waitFor(() => expect(updates.current()).toMatchObject({
+      state: "offer",
+      title: "Antigravity 1.5.16",
+      fact: "You have 1.5.15",
+      link: { kind: "settings" },
+      action: { kind: "update", name: "Update Antigravity to 1.5.16" },
+    }));
   });
 
-  it("goes from the running update straight to the success notice, never back to the offer", async () => {
+  it("goes from the running update straight to the success row, never back to the offer", async () => {
     let version = "1.5.15";
-    const { api } = noticeApi({
+    const { api } = sourceApi({
       activeCommand: `${ROOT}/active`,
       setup: async (request) => {
         if (request.action === "install") {
@@ -85,25 +87,48 @@ describe("Antigravity startup notice", () => {
           : installed(version);
       },
     });
-    const onNoticeChanged = vi.fn();
-    render(<AntigravityUpdateNotice desktopApi={api} onNoticeChanged={onNoticeChanged} onOpenSettings={vi.fn()} />);
-    await waitFor(() => expect(lastNotice(onNoticeChanged)?.actions?.length).toBe(2));
-    const clickedAt = onNoticeChanged.mock.calls.length;
-    await act(async () => {
-      lastNotice(onNoticeChanged)?.actions?.[0]?.onClick();
+    const updates = recordingStore("antigravity");
+    render(<AntigravityUpdateSource desktopApi={api} store={updates.store} onOpenSettings={vi.fn()} />);
+    await waitFor(() => expect(updates.current()?.state).toBe("offer"));
+    const clickedAt = updates.published.length;
+    await updates.act();
+    await waitFor(() => expect(updates.current()).toMatchObject({
+      state: "succeeded",
+      strip: { eyebrow: "Antigravity updated", tag: "1.5.16" },
+    }));
+    // Once Update is clicked, the offer does not come back: each return
+    // re-grew the row under the pointer before the success.
+    expect(updates.published.slice(clickedAt).map((item) => item?.state)).not.toContain("offer");
+  });
+
+  it("offers the same release again only as a retry once an install fails", async () => {
+    const { api } = sourceApi({
+      activeCommand: `${ROOT}/active`,
+      setup: async (request) => request.action === "install"
+        ? { ok: false, message: "The download stopped." }
+        : request.action === "check-update"
+          ? { ...installed("1.5.15"), release: { latestVersion: "1.5.16", checkedAt: 1 } }
+          : installed("1.5.15"),
     });
-    await waitFor(() => expect(lastNotice(onNoticeChanged)?.title).toBe("Antigravity updated"));
-    // Once Update is clicked, the offer's buttons do not come back: each
-    // return re-grew the card under the pointer before the success notice.
-    const after = onNoticeChanged.mock.calls.slice(clickedAt).map(([notice]) => notice as AppNoticeToastNotice | undefined);
-    expect(after.filter((notice) => notice?.id === "antigravity-update:1.5.16" && (notice.actions?.length ?? 0) > 0)).toEqual([]);
+    const updates = recordingStore("antigravity");
+    render(<AntigravityUpdateSource desktopApi={api} store={updates.store} onOpenSettings={vi.fn()} />);
+    await waitFor(() => expect(updates.current()?.state).toBe("offer"));
+    await updates.act();
+    await waitFor(() => expect(updates.current()).toMatchObject({
+      state: "failed",
+      strip: { line: "The download stopped." },
+      action: { kind: "retry", label: "Try again" },
+    }));
+    // The failure answers the offer it was for.
+    await updates.dismiss();
+    expect(updates.current()).toBeUndefined();
   });
 
   it("lets a check begun before an install never restore the old runtime", async () => {
     let version = "1.5.15";
     let releaseStale: (() => void) | undefined;
     let checks = 0;
-    const { api } = noticeApi({
+    const { api } = sourceApi({
       activeCommand: `${ROOT}/active`,
       setup: async (request) => {
         if (request.action !== "check-update") return installed(version);
@@ -114,8 +139,8 @@ describe("Antigravity startup notice", () => {
         return answer;
       },
     });
-    const onNoticeChanged = vi.fn();
-    render(<AntigravityUpdateNotice desktopApi={api} onNoticeChanged={onNoticeChanged} onOpenSettings={vi.fn()} />);
+    const updates = recordingStore("antigravity");
+    render(<AntigravityUpdateSource desktopApi={api} store={updates.store} onOpenSettings={vi.fn()} />);
     await waitFor(() => expect(releaseStale).toBeDefined());
     // Another surface installs 1.5.16 and raises a refresh.
     version = "1.5.16";
@@ -127,31 +152,25 @@ describe("Antigravity startup notice", () => {
       releaseStale?.();
     });
     await act(async () => undefined);
-    expect(onNoticeChanged.mock.calls.some(([notice]) => notice?.id === "antigravity-update:1.5.16")).toBe(false);
+    expect(updates.published.every((item) => item === undefined)).toBe(true);
   });
 
   it("stays silent and touches no local Antigravity setup APIs in a federation viewer window", async () => {
-    const win = window as typeof window & {
-      __pwragentFederationTarget?: { scope: "remote"; instanceId: string };
-    };
-    win.__pwragentFederationTarget = { scope: "remote", instanceId: "pwr_m4_mini" };
-    try {
-      const { api, antigravitySetup } = noticeApi({
+    await inFederationViewer(async () => {
+      const { api, antigravitySetup } = sourceApi({
         activeCommand: `${ROOT}/active`,
         setup: async (request) => request.action === "check-update"
           ? { ...installed("1.5.15"), release: { latestVersion: "1.5.16", checkedAt: 1 } }
           : installed("1.5.15"),
       });
-      const onNoticeChanged = vi.fn();
-      render(<AntigravityUpdateNotice desktopApi={api} onNoticeChanged={onNoticeChanged} onOpenSettings={vi.fn()} />);
+      const updates = recordingStore("antigravity");
+      render(<AntigravityUpdateSource desktopApi={api} store={updates.store} onOpenSettings={vi.fn()} />);
       await act(async () => {
         window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
       });
       expect(api.listAcpAgents).not.toHaveBeenCalled();
       expect(antigravitySetup).not.toHaveBeenCalled();
-      expect(onNoticeChanged.mock.calls.some(([notice]) => notice !== undefined)).toBe(false);
-    } finally {
-      delete win.__pwragentFederationTarget;
-    }
+      expect(updates.store.getView().rows).toEqual([]);
+    });
   });
 });

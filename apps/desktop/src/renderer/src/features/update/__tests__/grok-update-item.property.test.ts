@@ -3,14 +3,14 @@ import { describe, expect, it } from "vitest";
 import type { AcpAgentSettingsEntry } from "@pwragent/shared/contracts/backend";
 import { compareGrokVersions, type GrokReleaseStatus, type GrokRuntimeStatus } from "../../../../../shared/grok-setup";
 import { grokRuntimeView, grokUpdateNoticeVersion } from "../../settings/grok-runtime-view";
-import { buildManagedGrokUpdateNotice, buildXaiGrokCliUpdateNotice } from "../GrokCliUpdateNotice";
+import { buildXaiGrokUpdateItem } from "../GrokUpdateSource";
 
 const versionArb = fc
   .tuple(fc.constant(1), fc.constant(0), fc.integer({ min: 80, max: 105 }))
   .map(([major, minor, patch]) => `${major}.${minor}.${patch}`);
 
-describe("Grok update notice and runtime view properties", () => {
-  it("never shows both managed and external CLI notices, and obeys version/enablement/dismissal rules", () => {
+describe("Grok update offers and runtime view properties", () => {
+  it("never offers both the managed and the external CLI, and obeys version/enablement/dismissal rules", () => {
     fc.assert(
       fc.property(
         fc.record({
@@ -67,33 +67,26 @@ describe("Grok update notice and runtime view properties", () => {
 
           const view = grokRuntimeView({ runtime, release, entry });
           const managedOffer = grokUpdateNoticeVersion(view, state.dismissedManaged);
-          const managedNotice = managedOffer && view.kind === "installed"
-            ? buildManagedGrokUpdateNotice({
-                latestVersion: managedOffer,
-                currentVersion: view.version,
-                installing: false,
-                onUpdate: () => undefined,
-                onDismiss: () => undefined,
-              })
-            : undefined;
-          const externalNotice = buildXaiGrokCliUpdateNotice({
+          const externalItem = buildXaiGrokUpdateItem({
             entry,
             now: 2_000,
+            running: false,
+            onUpdate: () => undefined,
+            onCopyCommand: () => undefined,
             onOpenUpdatePage: () => undefined,
-            onDismiss: () => undefined,
-            onSnooze: () => undefined,
+            onAcknowledge: () => undefined,
           });
 
-          // Mutual exclusivity: managed and external CLI notices can NEVER both apply.
-          expect(Boolean(managedNotice && externalNotice)).toBe(false);
+          // Mutual exclusivity: they share one row, so both can never apply.
+          expect(Boolean(managedOffer && externalItem)).toBe(false);
 
-          // Disabled Grok NEVER shows either notice.
+          // Disabled Grok is never offered an update.
           if (!state.enabled) {
-            expect(managedNotice).toBeUndefined();
-            expect(externalNotice).toBeUndefined();
+            expect(managedOffer).toBeUndefined();
+            expect(externalItem).toBeUndefined();
           }
 
-          // Managed notice ONLY shows when managed install is active, enabled, newer, and not dismissed.
+          // The managed offer shows only when managed install is active, enabled, newer, and not dismissed.
           if (managedOffer) {
             expect(state.enabled).toBe(true);
             expect(isManagedActive).toBe(true);
@@ -101,14 +94,46 @@ describe("Grok update notice and runtime view properties", () => {
             expect(managedOffer).not.toBe(state.dismissedManaged);
           }
 
-          // External notice NEVER shows when PwrAgent's managed runtime is active.
+          // The external offer never shows when PwrAgent's managed runtime is active.
           if (isManagedActive) {
-            expect(externalNotice).toBeUndefined();
+            expect(externalItem).toBeUndefined();
           }
         },
       ),
       { numRuns: Number(process.env.MBT_RUNS ?? 100) },
     );
+  });
+
+  it("withdraws a cached offer when the executable advances between discovery and a read", () => {
+    const operations = ["external-update", "check", "snooze", "read"] as const;
+    fc.assert(fc.property(fc.array(fc.constantFrom(...operations), { maxLength: 24 }), (steps) => {
+      let installedVersion = "1.0.96";
+      const latestVersion = "1.0.97";
+      let entry = {
+        registryId: "grok", enabled: true, version: installedVersion,
+        update: { currentVersion: installedVersion, latestVersion, status: "available", checkedAt: 1 },
+      } as AcpAgentSettingsEntry;
+      let snoozed = false;
+      for (const step of steps) {
+        if (step === "external-update") installedVersion = latestVersion;
+        if (step === "check") {
+          entry = { ...entry, version: installedVersion, update: {
+            ...entry.update!, currentVersion: installedVersion,
+            status: installedVersion === latestVersion ? "up-to-date" : "available",
+          } };
+        }
+        if (step === "snooze" && installedVersion !== latestVersion) {
+          snoozed = true;
+          entry = { ...entry, update: { ...entry.update!, snoozedUntil: 10 } };
+        }
+        const noop = () => undefined;
+        const item = buildXaiGrokUpdateItem({
+          entry, now: 2, running: false, plan: { canRunUpdate: true, installedVersion },
+          onUpdate: noop, onCopyCommand: noop, onOpenUpdatePage: noop, onAcknowledge: noop,
+        });
+        expect(Boolean(item)).toBe(installedVersion !== latestVersion && !snoozed);
+      }
+    }), { numRuns: Number(process.env.MBT_RUNS ?? 100) });
   });
 
   it("recognizes Windows managed Grok paths regardless of drive-letter or segment casing", () => {

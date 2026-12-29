@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { DesktopCodexInstaller } from "@pwragent/shared/contracts/settings";
-import { codexNoticeAction } from "../codex-notice-action";
+import { codexUpdateAction } from "../codex-update-action";
 
 const installers: DesktopCodexInstaller[] = [
   "homebrew", "npm", "pnpm", "bun", "standalone", "application", "pwragent", "pwragent-openai", "unknown",
@@ -18,7 +18,7 @@ const inputs = fc.record({
 describe("the Codex version notice's one way out", () => {
   it("offers its own installer when PwrAgent can run it, and OpenAI's Codex only when it cannot", () => {
     fc.assert(fc.property(inputs, (input) => {
-      const action = codexNoticeAction(input);
+      const action = codexUpdateAction(input);
       const outdated = input.installer !== undefined;
       const runnable = input.canStartUserUpdate && input.userUpdate.canRunUpdate;
 
@@ -43,7 +43,7 @@ describe("the Codex version notice's one way out", () => {
   it("waits for the update state before offering either action", () => {
     fc.assert(fc.property(inputs, (input) => {
       const unread = { ...input, userUpdate: { ...input.userUpdate, loaded: false } };
-      expect(codexNoticeAction(unread)).toBe("none");
+      expect(codexUpdateAction(unread)).toBe("none");
     }));
   });
 
@@ -56,15 +56,15 @@ describe("the Codex version notice's one way out", () => {
       canInstallOpenAi: true,
       canStartUserUpdate: true,
     };
-    expect(codexNoticeAction({
+    expect(codexUpdateAction({
       ...base,
       userUpdate: { loaded: false, canRunUpdate: false, running: false },
     })).toBe("none");
-    expect(codexNoticeAction({
+    expect(codexUpdateAction({
       ...base,
       userUpdate: { loaded: true, canRunUpdate: true, running: false },
     })).toBe("user-update");
-    expect(codexNoticeAction({
+    expect(codexUpdateAction({
       ...base,
       userUpdate: { loaded: true, canRunUpdate: false, running: false },
     })).toBe("openai-install");

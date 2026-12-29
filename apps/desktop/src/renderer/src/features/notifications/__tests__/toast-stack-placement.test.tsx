@@ -14,7 +14,7 @@ afterEach(() => {
 // The stack as measured at the 960x640 minimum window: 16px in from the
 // edges, 208px tall, under a 40px chrome band.
 const STACK = { left: 16, right: 436, height: 208 };
-const GEOMETRY = { stack: STACK, viewportHeight: 640, edge: 16, chromeBand: 40 };
+const GEOMETRY = { stack: STACK, viewportHeight: 640, edge: 16, lift: 0, chromeBand: 40 };
 
 describe("placeToastStack", () => {
   it("moves to the top when the bottom hides the focused control", () => {
@@ -47,6 +47,13 @@ describe("placeToastStack", () => {
     const scroller = { left: 360, top: 40, right: 672, bottom: 454 };
     expect(placeToastStack({ ...GEOMETRY, current: "bottom", focused: scroller })).toBe("bottom");
     expect(placeToastStack({ ...GEOMETRY, current: "top", focused: scroller })).toBe("top");
+  });
+
+  it("measures the bottom from the stack's lift above the Updates tray", () => {
+    // The tray's own Update button, below a stack lifted clear of it.
+    const focused = { left: 300, top: 596, right: 352, bottom: 620 };
+    expect(placeToastStack({ ...GEOMETRY, current: "bottom", focused })).toBe("top");
+    expect(placeToastStack({ ...GEOMETRY, lift: 48, current: "bottom", focused })).toBe("bottom");
   });
 
   it("counts a sub-pixel sliver as hidden", () => {

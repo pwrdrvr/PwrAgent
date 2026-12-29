@@ -6129,54 +6129,84 @@ textarea,
   border-bottom: 0;
 }
 
-/* Codex update status at the rail's foot (`CodexUpdatePill`). A neutral
-   strip: the tone lives on the dot, not on the surface. */
-.codex-update-pill {
-  display: flex;
+/* The Updates tray at the sidebar's foot (`UpdatesTray`). A neutral strip: the
+   tone lives on the dot, not on the surface. Rows open above the summary row,
+   which is pinned at the bottom, so the control just clicked never moves. */
+.updates-tray {
   flex: 0 0 auto;
-  align-items: center;
-  gap: 8px;
   min-width: 0;
   margin: 6px var(--sidebar-masthead-pull) 10px;
-  padding: 6px 6px 6px 10px;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   background: var(--surface-overlay-soft);
   color: var(--text-primary);
 }
 
-/* From the Update click on, the run is the shared progress strip with its
-   own frame, the same card every download draws. The pill keeps only its
-   place in the rail. */
-.codex-update-pill--run {
-  display: block;
-  padding: 0;
+/* A run on its own is the shared progress strip with its own frame, the same
+   card every download draws. The tray keeps only its place. */
+.updates-tray--strip {
   border: 0;
   background: none;
 }
 
-.codex-update-pill__actions {
+/* In a short window the rows scroll and the summary stays in view. */
+.updates-tray__rows {
+  max-height: min(320px, 40vh);
+  overflow-y: auto;
+}
+
+.updates-tray--strip .updates-tray__rows {
+  max-height: none;
+  overflow: visible;
+}
+
+/* The strip caps its width for a Settings page. Here it fills the tray, so
+   its last button ends where every row's does. */
+.updates-tray .progress-strip {
+  max-width: none;
+}
+
+/* The muted step colour is 4.48:1 on the tray's tint in Tangerine light. */
+.updates-tray .progress-strip__steps {
+  color: var(--text-secondary);
+}
+
+.update-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.update-row,
+.updates-tray__summary {
+  position: relative;
   display: flex;
-  justify-content: flex-end;
-  gap: 6px;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 44px;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 10px;
 }
 
-/* A running update holds the Dismiss row's space, so the outcome's buttons
-   do not move the card. */
-.codex-update-pill__actions--reserved {
-  visibility: hidden;
+.update-row + .update-row {
+  border-top: 1px solid var(--border-subtle);
 }
 
-/* Unsized, a `.button` inherits the 16px document default and a 34px
-   height built for dialogs; the rail's foot is smaller. 24px keeps the
-   WCAG 2.2 target size. */
-.button.codex-update-pill__button {
-  min-height: 24px;
-  padding: 0 10px;
-  font-size: 12px;
+.updates-tray__rows + .updates-tray__summary {
+  border-top: 1px solid var(--border-subtle);
 }
 
-.codex-update-pill__mark {
+.update-row--strip {
+  display: block;
+  padding: 10px;
+}
+
+.update-row--strip.update-row--lone {
+  padding: 0;
+}
+
+.update-row__mark {
   display: inline-flex;
   flex: 0 0 auto;
   align-items: center;
@@ -6185,25 +6215,29 @@ textarea,
   height: 12px;
 }
 
-.codex-update-pill__dot {
+.update-row__dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: var(--accent);
+  background: var(--text-muted);
 }
 
-.codex-update-pill--error .codex-update-pill__dot {
+.update-row__dot.is-warning {
+  background: var(--status-warning);
+}
+
+.update-row__dot.is-error {
   background: var(--status-error);
 }
 
-.codex-update-pill__text {
+.update-row__text {
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
   min-width: 0;
 }
 
-.codex-update-pill__title {
+.update-row__title {
   overflow: hidden;
   font-size: 12px;
   font-weight: 600;
@@ -6212,43 +6246,103 @@ textarea,
   white-space: nowrap;
 }
 
-.codex-update-pill__description {
+.update-row__fact,
+.updates-tray__names {
   color: var(--text-secondary);
   font-size: 11px;
   line-height: 15px;
+}
+
+.update-row__fact {
   overflow-wrap: anywhere;
 }
 
-.codex-update-pill__action {
+.updates-tray__names {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A text link in the fact line. The pseudo-element gives it a 24px target
+   without making the row taller. */
+.update-row__link {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 2px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.update-row__link::before {
+  position: absolute;
+  inset: -5px -2px -4px;
+  content: "";
+}
+
+.update-row__link:hover {
+  color: var(--text-primary);
+  text-decoration-color: currentColor;
+}
+
+.update-row__action {
+  position: relative;
+  box-sizing: border-box;
   flex: 0 0 auto;
+  min-width: 24px;
+  height: 24px;
   padding: 3px 8px;
-  border: 1px solid var(--accent-border);
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
-  background: var(--accent-soft);
+  background: transparent;
   color: var(--text-primary);
   font: inherit;
   font-size: 12px;
   font-weight: 600;
   line-height: 16px;
+  white-space: nowrap;
   cursor: pointer;
 }
 
-.codex-update-pill__action:hover:not(:disabled) {
+/* One accent at most per tray, or four offers outshout the thread list. */
+.update-row__action.is-accent {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.update-row__action:hover:not(:disabled, [aria-disabled="true"]) {
   border-color: var(--accent);
 }
 
-.codex-update-pill__action:disabled {
+.update-row__action:disabled,
+.update-row__action[aria-disabled="true"] {
   cursor: default;
   opacity: 0.6;
 }
 
-.codex-update-pill__dismiss {
+/* The last column. Dismiss, the summary's chevron, or nothing: never an
+   action, so a second click in one spot cannot start one. */
+.update-row__dismiss,
+.update-row__dismiss-space,
+.updates-tray__chevron {
   display: inline-flex;
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
   width: 24px;
   height: 24px;
+}
+
+.update-row__dismiss {
   padding: 0;
   border: 0;
   border-radius: 6px;
@@ -6257,15 +6351,94 @@ textarea,
   cursor: pointer;
 }
 
-.codex-update-pill__dismiss:hover {
+.update-row__dismiss:hover {
   background: var(--surface-overlay-hover);
   color: var(--text-primary);
 }
 
-.codex-update-pill__action:focus-visible,
-.codex-update-pill__dismiss:focus-visible {
+.update-row__strip-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* A running update holds the Dismiss row's space, so the outcome's buttons
+   do not move the row. */
+.update-row__strip-actions--reserved {
+  visibility: hidden;
+}
+
+/* The whole summary row toggles. The button fills it, the text is drawn over
+   it, and Update all sits above both. */
+.updates-tray__toggle {
+  position: absolute;
+  inset: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.updates-tray__toggle:hover {
+  background: var(--surface-overlay-hover);
+}
+
+.updates-tray__summary > :not(button) {
+  position: relative;
+  pointer-events: none;
+}
+
+.updates-tray__chevron {
+  color: var(--text-muted);
+}
+
+.updates-tray__chevron svg {
+  transition: transform 120ms ease-out;
+}
+
+.updates-tray__chevron.is-open svg {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .updates-tray__chevron svg {
+    transition: none;
+  }
+}
+
+.update-row:focus-visible,
+.update-row__link:focus-visible,
+.update-row__action:focus-visible,
+.update-row__dismiss:focus-visible,
+.updates-tray__toggle:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
+}
+
+/* Inside a scroller and the tray's border, where an outer ring is cut. */
+.update-row:focus-visible,
+.updates-tray__toggle:focus-visible {
+  border-radius: 7px;
+  outline-offset: -2px;
+}
+
+.update-row:focus:not(:focus-visible) {
+  outline: none;
+}
+
+/* The same rows under the masthead, while the sidebar is hidden. */
+.updates-popover {
+  padding-bottom: 0;
+}
+
+.updates-announcer {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .sidebar__scroll-region {
@@ -16653,7 +16826,8 @@ button.stack-display__thread,
      the Settings layer (120). */
   z-index: 140;
   left: var(--app-toast-stack-edge);
-  bottom: var(--app-toast-stack-edge);
+  /* The lift clears the sidebar's Updates tray (`useToastStackLift`). */
+  bottom: calc(var(--app-toast-stack-edge) + var(--app-toast-stack-lift, 0px));
   display: flex;
   width: min(380px, calc(100vw - 32px));
   max-width: min(380px, calc(100vw - 32px));
@@ -16735,7 +16909,7 @@ button.stack-display__thread,
   width: fit-content;
   min-width: min(288px, 100%);
   max-width: 100%;
-  max-height: min(360px, calc(100vh - 96px));
+  max-height: min(360px, calc(100vh - 96px - var(--app-toast-stack-lift, 0px)));
   flex-direction: column;
   gap: 2px;
   overflow: hidden;
@@ -17091,32 +17265,6 @@ button.stack-display__thread,
 .app-notice-toast__link:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 3px;
-}
-
-.codex-version-build {
-  display: grid;
-  gap: 8px;
-}
-
-.codex-version-build__toggle {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  color: var(--text-primary);
-  font-size: 12px;
-}
-
-/* A strip's Try again and the build's own buttons sit in the body, where
-   `.button` would take the 16px document default; size them as the footer's. */
-.codex-version-build .button {
-  justify-self: start;
-  min-height: 24px;
-  padding: 0 9px;
-  font-size: 12px;
-  font-weight: var(--font-weight-medium);
-  line-height: 1.2;
-  white-space: nowrap;
 }
 
 .quit-blocker-queue__list {

@@ -337,13 +337,6 @@ import {
 import type { CodexMissingThreadsSignal } from "./features/notifications/codex-missing-threads-notice";
 import { buildPrAutoDispatchBudgetNotice } from "./features/notifications/pr-auto-dispatch-budget-notice";
 import { MessagingErrorNotices } from "./features/notifications/MessagingErrorNotices";
-import { GROK_UPDATE_NOTICE_ID_PREFIXES } from "./features/notifications/GrokCliUpdateNotice";
-import {
-  CODEX_VERSION_NOTICE_ID_PREFIXES,
-  CodexVersionNotice,
-} from "./features/notifications/CodexVersionNotice";
-import { ANTIGRAVITY_UPDATE_NOTICE_ID_PREFIXES } from "./features/notifications/AntigravityUpdateNotice";
-import { AgentUpdateNotices } from "./features/notifications/AgentUpdateNotices";
 import {
   CODEX_RESTART_NOTICE_ID_PREFIXES,
   CodexRestartNotice,
@@ -388,7 +381,10 @@ import {
 } from "../../shared/github-pr-access";
 import { buildLocalThreadDiagnosticsInfo } from "../../shared/local-diagnostics-info";
 import { AppUpdateBanner } from "./features/update/AppUpdateBanner";
-import { CodexUpdatePill } from "./features/update/CodexUpdatePill";
+import { UpdatesTray } from "./features/update/UpdatesTray";
+import { UpdatesButton } from "./features/update/UpdatesButton";
+import { UpdateSources } from "./features/update/UpdateSources";
+import { createUpdatesStore, type UpdatesStore } from "./features/update/updates-store";
 import { isNativeVoiceApi, useNativeVoiceNotices } from "./features/native-voice/NativeVoice";
 import {
   DirectorVoiceButton,
@@ -477,14 +473,6 @@ export function resolveNormalAppEnabled(params: {
     return params.bootstrapLoaded && params.bootstrapCompleted !== false;
   }
   return false;
-}
-
-/** Changes when the launched Codex does, so the update pill reads its offer again. */
-function codexUpdateIdentity(snapshot: DesktopSettingsSnapshot | undefined): string | undefined {
-  const discovery = snapshot?.models?.codex?.discovery;
-  if (!discovery?.selectedCommand) return undefined;
-  const version = discovery.candidates.find((candidate) => candidate.selected)?.version ?? "";
-  return `${discovery.selectedCommand}\0${version}`;
 }
 
 export function App() {
@@ -1032,6 +1020,8 @@ function useDesktopComposerFocus(params: {
 function buildDesktopMastheadActions(params: {
   voiceControl: ReactNode;
   notificationsControl: ReactNode;
+  /** Given while the sidebar, and so its tray, is hidden. */
+  updates: UpdatesStore | undefined;
   desktopApi: DesktopApi | undefined;
   navigation: ReturnType<typeof useThreadNavigation>;
   mainView: MainView;
@@ -1047,6 +1037,7 @@ function buildDesktopMastheadActions(params: {
   return {
     voiceControl: params.voiceControl,
     notificationsControl: params.notificationsControl,
+    updatesControl: params.updates ? <UpdatesButton store={params.updates} /> : null,
     addingProjectDirectory: params.navigation.pickingDirectory,
     automationsActive: false,
     automationsSchedulingStatus: params.automationsSchedulingStatus,
@@ -1286,15 +1277,12 @@ function DesktopAppShell(props: {
     syncCloudflareSignInNotice,
     syncCloudflareTokenExpiryNotice, openFederationSettings,
     syncMessagingErrorNotice,
-    agentUpdateNotices,
-    syncCodexVersionNotice,
+    updates,
+    updateSources,
     syncRestartGateNotice,
     syncCodexRestartNotice,
     openCodexSettings,
     syncCodexLaunchNotice,
-    changeCodexManagedBuilds,
-    checkCodexManagedBuildUpdates,
-    refreshAfterOpenAiCodexInstall,
   } = useAppOwnerNotifications(claudeSignIn.controls.onSignIn);
 
   function useAppOwnerNotifications(onClaudeLogin: (() => void) | undefined) {
@@ -1504,23 +1492,6 @@ function DesktopAppShell(props: {
         prefix: `messaging-platform-error:${platform}:`,
       });
     }, [showAppNotice]);
-    const syncGrokCliUpdateNotice = useCallback((
-      notice: AppNoticeToastNotice | undefined,
-    ): void => {
-      syncAppNoticeFamily(dispatchAppNotice, GROK_UPDATE_NOTICE_ID_PREFIXES, notice);
-    }, [dispatchAppNotice]);
-
-    const syncAntigravityUpdateNotice = useCallback((
-      notice: AppNoticeToastNotice | undefined,
-    ): void => {
-      syncAppNoticeFamily(dispatchAppNotice, ANTIGRAVITY_UPDATE_NOTICE_ID_PREFIXES, notice);
-    }, [dispatchAppNotice]);
-
-    const syncCodexVersionNotice = useCallback((
-      notice: AppNoticeToastNotice | undefined,
-    ): void => {
-      syncAppNoticeFamily(dispatchAppNotice, CODEX_VERSION_NOTICE_ID_PREFIXES, notice);
-    }, [dispatchAppNotice]);
     const syncRestartGateNotice = useCallback((
       notice: AppNoticeToastNotice | undefined,
     ): void => {
@@ -1572,15 +1543,7 @@ function DesktopAppShell(props: {
       dispatchAppNotice({ type: "dismiss", id: CODEX_LAUNCH_NOTICE_ID });
       if (notice) showAppNotice(notice);
     }, [showAppNotice]);
-    const { writeConfig: writeSettingsConfig, refresh: refreshSettings } = props.settings;
-    const changeCodexManagedBuilds = useCallback(async (managedBuilds: boolean) => {
-      const saved = await writeSettingsConfig({ models: { codex: { managedBuilds } } });
-      if (saved) {
-        await refreshSettings();
-        await refreshManagedCodexModelCatalog(desktopApi);
-      }
-      return saved;
-    }, [desktopApi, writeSettingsConfig, refreshSettings]);
+    const { refresh: refreshSettings } = props.settings;
     const checkCodexManagedBuildUpdates = useCallback(async () => {
       await checkForManagedCodexUpdates(desktopApi);
       await refreshSettings();
@@ -1592,6 +1555,19 @@ function DesktopAppShell(props: {
       await refreshSettings();
       await refreshManagedCodexModelCatalog(desktopApi).catch(() => undefined);
     }, [desktopApi, refreshSettings]);
+    const [updates] = useState(createUpdatesStore);
+    const updateSources = (
+      <UpdateSources
+        desktopApi={desktopApi}
+        snapshot={props.settings.snapshot}
+        store={updates}
+        onOpenCodexSettings={openCodexSettings}
+        onOpenGrokSettings={openGrokSettings}
+        onOpenAntigravitySettings={openAntigravitySettings}
+        onCheckManagedBuildUpdates={checkCodexManagedBuildUpdates}
+        onOpenAiCodexInstalled={refreshAfterOpenAiCodexInstall}
+      />
+    );
 
     useEffect(() => {
       if (readRendererFederationTarget()) return;
@@ -2245,21 +2221,12 @@ function DesktopAppShell(props: {
       syncCloudflareSignInNotice,
       syncCloudflareTokenExpiryNotice, openFederationSettings,
       syncMessagingErrorNotice,
-      agentUpdateNotices: {
-        desktopApi,
-        onGrokNoticeChanged: syncGrokCliUpdateNotice,
-        onOpenGrokSettings: openGrokSettings,
-        onAntigravityNoticeChanged: syncAntigravityUpdateNotice,
-        onOpenAntigravitySettings: openAntigravitySettings,
-      },
-      syncCodexVersionNotice,
+      updates,
+      updateSources,
       syncRestartGateNotice,
       syncCodexRestartNotice,
       openCodexSettings,
       syncCodexLaunchNotice,
-      changeCodexManagedBuilds,
-      checkCodexManagedBuildUpdates,
-      refreshAfterOpenAiCodexInstall,
     };
   }
 
@@ -4308,6 +4275,7 @@ function DesktopAppShell(props: {
   const mastheadActions = buildDesktopMastheadActions({
     voiceControl: directorVoiceControl,
     notificationsControl: agentNotices.control,
+    updates: sidebarHidden ? updates : undefined,
     desktopApi,
     navigation,
     mainView,
@@ -5048,12 +5016,7 @@ function DesktopAppShell(props: {
             mastheadVoiceControl={directorVoiceControl}
             mastheadNotificationsControl={agentNotices.control}
             onOpenFactory={desktopApi?.openFactoryWindow}
-            footerStatus={windowFederationTarget ? undefined : (
-              <CodexUpdatePill
-                desktopApi={desktopApi}
-                codexIdentity={codexUpdateIdentity(settings.snapshot)}
-              />
-            )}
+            footerStatus={<UpdatesTray store={updates} />}
             inert={layerView !== undefined}
             directoryDisclosure={navigation.directoryDisclosure}
             pendingLaunchpadCreations={navigation.sidebarLaunchpadCreations}
@@ -5638,16 +5601,7 @@ function DesktopAppShell(props: {
                 desktopApi={desktopApi}
                 onNoticeChanged={syncMessagingErrorNotice}
               />
-              <AgentUpdateNotices handlers={agentUpdateNotices} />
-              <CodexVersionNotice
-                desktopApi={desktopApi}
-                snapshot={settings.snapshot}
-                onNoticeChanged={syncCodexVersionNotice}
-                onOpenCodexSettings={openCodexSettings}
-                onManagedBuildsChange={changeCodexManagedBuilds}
-                onCheckManagedBuildUpdates={checkCodexManagedBuildUpdates}
-                onOpenAiCodexInstalled={refreshAfterOpenAiCodexInstall}
-              />
+              {updateSources}
               <CodexLaunchNotice
                 discovery={settings.snapshot?.models?.codex?.discovery}
                 onNoticeChanged={syncCodexLaunchNotice}
@@ -5667,6 +5621,8 @@ function DesktopAppShell(props: {
           <AppNoticeStack
             desktopApi={desktopApi}
             durableNotices={agentNotices.durable}
+            floor={updates}
+            floorCovered={layerView !== undefined}
             onDismissDurable={(id) => {
               const acknowledge = monitorWakeNotices.find((notice) => notice.id === id)?.onDismiss;
               if (acknowledge) acknowledge();
@@ -5706,6 +5662,7 @@ function DesktopAppShell(props: {
                 desktopApi={desktopApi}
                 showNotice={showAppNotice}
                 dismissNotice={dismissAppNotice}
+                updates={updates}
               />
             ) : null}
             {Object.values(handoffTransfers)

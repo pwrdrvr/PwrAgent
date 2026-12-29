@@ -18,6 +18,8 @@ export type MastheadActionsProps = {
   voiceControl?: ReactNode;
   /** The agent notices bell; it renders nothing while there is none. */
   notificationsControl?: ReactNode;
+  /** The Updates button, while the sidebar that lists them is hidden. */
+  updatesControl?: ReactNode;
   addingProjectDirectory?: boolean;
   automationsActive?: boolean;
   /** Shown paused when another instance on the profile runs automations. */
@@ -62,6 +64,7 @@ export function MastheadActions(props: MastheadActionsProps): ReactElement {
         </button>
       ) : null}
       {isFederationWindow ? null : props.notificationsControl}
+      {isFederationWindow ? null : props.updatesControl}
       {isFederationWindow ? null : (
         <AutomationsButton
           active={props.automationsActive}
