@@ -279,7 +279,10 @@ export class DesktopDirectoryGitStatus {
     };
 
     try {
-      for await (const entry of this.ports.readDirectoryStatusEntries([statusDirectory], { selected: true })) {
+      for await (const entry of this.ports.readDirectoryStatusEntries([statusDirectory], {
+        selected: true,
+        ...(request.registeredAt !== undefined && statusSourcePath === launchpadPath ? { validatedDirectory: true } : {}),
+      })) {
         const fetchedAt = Date.now();
         // Non-Git workspaces have no status; the reader reports actual probe
         // failures as status-unavailable. An explicit source path is used for

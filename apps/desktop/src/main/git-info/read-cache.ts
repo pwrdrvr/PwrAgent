@@ -1,6 +1,8 @@
 import { getMainLogger } from "../log";
 
 export type GitReadRequest = {
+  /** Folder registration has just verified this path on disk. */
+  validatedDirectory?: boolean;
   userAction?: boolean;
   selected?: boolean;
   caller?: string;
@@ -74,6 +76,14 @@ export class GitReadCache<T> {
   /** Join an existing read without admitting a new load. */
   readExisting(key: string): Promise<T> | undefined {
     return this.pending.get(key) ?? this.readCompleted(key);
+  }
+
+  /** Discard just the contradicted observation, leaving any newer load intact. */
+  discardValue(key: string, value: T): void {
+    const entry = this.entries.get(key);
+    if (!entry || entry.failed || entry.value !== value) return;
+    this.entries.delete(key);
+    if (!this.pending.has(key)) this.unindex(key);
   }
 
   /** Serve the last observation immediately and coalesce any refresh in the background. */

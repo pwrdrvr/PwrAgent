@@ -1109,6 +1109,16 @@ export class GitDirectoryService {
       return undefined;
     }
 
+    // Registration can race a probe started before the folder appeared. Join
+    // it first so concurrent picks share the replacement probe as well.
+    if (request.validatedDirectory) {
+      const previous = this.statusCache.readExisting(cwd);
+      if (previous) {
+        const status = await previous;
+        if (!status?.directoryMissing) return status;
+        this.statusCache.discardValue(cwd, status);
+      }
+    }
     return this.statusCache.read(cwd, async ({ userRefresh }) => {
       try {
         const status = await this.loadDirectoryStatus(cwd, userRefresh, request.selected === true);
