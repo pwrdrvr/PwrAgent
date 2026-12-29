@@ -30,6 +30,8 @@ export interface ConnectInboxPort {
   /** Open cards, without the settings that only one card's detail needs. */
   todos(): readonly ThreadTodo[];
   todo(card: ThreadTodo): Promise<ThreadTodo>;
+  /** Only the owner can check this implementation thread's live forge settings. */
+  permitsVoiceMerge?(card: ThreadTodo): Promise<boolean>;
   /** The thread's latest entries, for an edit that does not list its files. */
   entries(thread: { backend: AppServerBackendKind; threadId: string }): Promise<AppServerThreadEntry[]>;
   respond(request: SubmitServerRequestRequest): Promise<unknown>;
@@ -244,6 +246,11 @@ export class ConnectInbox {
     if (todo) {
       const card = await this.port.todo(todo);
       const detail = todoDetail(card, connectTodoRow(card, thread, this.todos));
+      if (card.action?.type === "merge_pull_request" && detail.todo.action?.mergeMethod === "squash"
+        && card.action.expectedHeadSha !== "" && card.action.commitMessage === undefined
+        && card.action.commitTitle === undefined && await this.port.permitsVoiceMerge?.(card).catch(() => false)) {
+        detail.sections.push({ kind: "fact", label: "Voice confirmation", text: "Squash merge" });
+      }
       // A default that its start would use can change while the card does not.
       return { item, digest: sha256(todo.id, String(todo.updatedAt), JSON.stringify(detail.sections)), request: undefined, todo: detail };
     }

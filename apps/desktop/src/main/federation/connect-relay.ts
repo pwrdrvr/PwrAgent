@@ -8,8 +8,8 @@ import { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/na
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
 import { Pwf3ConnectVersion, WireErrorCode as E, wireRetryable, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
-import { isResourceMethod, route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
-import { phoneGit, phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
+import { isResourceMethod, phoneService, route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
+import { phoneGit, phoneMerge, phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
 import type { ConnectOperations } from "./connect-operations";
 import { deviceCallerNamespace } from "./pwf3-thread-authority";
 
@@ -53,7 +53,8 @@ export class ConnectRelay {
 
   /** One call for this phone that starts here, such as from its voice call. It passes every check of a call the phone sent. */
   request(phone: Session, owner: string, method: string, params: DetCbor, signal: AbortSignal, budget: number) {
-    const required = method === "command.dispatch" || method === "command.receipt"
+    const required = phoneService(method, params) === phoneMerge ? phoneMerge
+      : method === "command.dispatch" || method === "command.receipt"
       || (params instanceof Map && params.get(1) === "decide") ? 15n : 3n;
     if (!phone.peer) return Promise.resolve(failure(E.ERR_SCOPE_DENIED));
     const route = encodeValue(routeSchema, { destination: owner, path: [phone.peer], effectiveScopeMask: required });

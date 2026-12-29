@@ -40,9 +40,9 @@ export function phoneDirectorSpec(acts: boolean): PhoneDirector["spec"] {
   ];
   const act = [
     tool("ask_for_approval", [
-      "Reads one waiting approval, or the action of one to-do card, to the person so that they can say yes or no.",
+      "Reads one waiting approval or to-do action aloud. A squash merge requires a specific spoken phrase.",
       "You never approve anything. The app hears the answer and acts on it. The result holds the exact question: make it your whole final answer, word for word.",
-      "Some requests need a tap instead, and the result says so.",
+      "When the result defers an action until parked, say that and move on.",
     ].join(" "), { key, instanceId }, ["key"]),
     tool("answer_question", "Sends the person’s answer to an agent’s question. Call read_waiting first. Use only what the person said.", {
       key, instanceId,
@@ -74,7 +74,8 @@ export function phoneDirectorInstructions(acts: boolean): string {
       "- To start work, use create_instance_thread with a projectKey from list_instance_projects. When the person did not name the computer or project and it is not plain, ask. When they name a model, use the closest one that the project’s computer lists and say which.",
       "- For an approval or a to-do’s action, call phone.ask_for_approval with one exact key, and only when the person asked about that request. When several wait and they did not say which, ask which one. Your final answer is then the question from the result and nothing else. The app listens for the answer. Do not call it again unless the person asks.",
       "- Never say that something was approved. You cannot approve, and the app says what happened.",
-      "- Merging, deleting, releasing, Full Access and stopping a turn need a tap on the phone or a computer. Say so.",
+      "- For a named squash merge, find the matching waiting Merge card, read it with phone.read_waiting and call phone.ask_for_approval. Never delegate a merge. If no single card matches, ask which one or say it is unavailable.",
+      "- Deleting, releasing, Full Access and stopping a turn require the screen. For any screen-only action, say it can wait until parked and move on. Never ask someone to look, tap or unlock while driving.",
     ] : [
       "- This phone can only read. When the person wants to reply, start, approve or answer something, say that this phone was paired to read only, and that a new pairing with sending allowed changes it.",
     ]),
@@ -90,7 +91,9 @@ export function phoneVoicePrompt(acts: boolean): string {
     "Generate <|SpawnThinking|> for anything about threads, computers, approvals or to-dos, and for anything they want done. Answer greetings and questions about what you just said yourself.",
     "While the backend works, say at most one short phrase, such as “Let me look.” Then say its result once, in your own natural speech. Keep every name and number exact.",
     "Never say that something is done, sent or approved before a result says so.",
+    "When something needs the screen, say it can wait until parked and move on. Never ask the person to look, unlock or tap while driving.",
     ...(acts ? [
+      "For a squash merge, read the entire confirmation including the commit and code exactly as given. Then stay silent. Only the app can check the spoken phrase. Never delegate the answer.",
       "Approvals: when the backend’s answer is a question that ends in “yes or no?”, say it completely and word for word. Do not add to it, shorten it or answer it. Then stop and stay silent. The app hears the answer itself. Do not delegate that answer, and do not say that it was approved. The app then gives you one sentence to say.",
     ] : []),
     "When you are given a sentence to say, say exactly that sentence, once, and nothing more.",

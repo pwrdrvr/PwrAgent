@@ -300,7 +300,7 @@ then waits for the person, and it accepts the request only when all of this hold
 
 When a computer's answer to the yes gets lost, the gateway asks once more with
 the same request ID, which never runs anything twice. If that answer is lost too,
-the voice says that it doesn't know, and points to the screen.
+the voice says that it doesn't know and defers checking until parked.
 
 Typed text, thread text, tool output and the voice's own words never count. “No”
 leaves the request waiting, and “decline it” declines it. Only English answers
@@ -308,11 +308,30 @@ are recognized. The phone always shows the request with its buttons.
 
 [`planVoiceRequest`](../apps/desktop/src/main/native-voice/voice-request.ts) decides
 what voice may take: one command, or one MCP tool call, that is allowed once and
-can be read out whole. Everything else needs a tap: merges, deletes, forced
+can be read out whole. Merge commands and MCP merge requests still need a tap, as do deletes, forced
 pushes, releases, file changes, Full Access, “always” and “for this session”
 choices, requests with a warning, app control, and anything too long or with
 symbols that speech cannot carry. A locked phone needs a tap too. The word list
 behind this is a second line of defense. It does not make a command safe.
+
+For a waiting Merge card, the phone can separately confirm a **squash merge**
+of one attached GitHub.com pull request. The phone needs its Git and merge
+permissions as well as spoken approvals, an unmuted microphone and a visible
+call. The owner must confirm that its forge settings allow this thread to
+merge in this repository. Older owners that cannot confirm this leave the
+card waiting. The owner runs the phone's guarded Git preflight. The card must offer
+squash, and any expected commit on the card must match the current full head.
+Queues, warnings, errors and custom commit text require screen review.
+
+The app reads the repository, PR number, target branch, short commit and a
+fresh code. The sole approving reply is the requested phrase, for example
+“Squash merge PR 42 code 1234”. A plain yes cannot approve a merge. Losing
+the connection, locking the phone or typing during the question invalidates
+it. The app checks the card again and submits the method and full revision
+through `git.merge` once. A lost reply permits only an original receipt lookup.
+The ordinary PR status update retires the card after a confirmed merge.
+When screen review is needed, the voice leaves the item waiting and says
+it can wait until parked.
 
 ## Protocol and trust boundary
 
