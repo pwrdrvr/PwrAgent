@@ -617,6 +617,7 @@ import {
 } from "./acp-backend-adapter";
 import { routeAcpTitleHelper } from "./acp-thread-title-generator";
 import { acpStartedExecutionMode, applyAcpRuntimeSelection } from "./acp-runtime-selection";
+import { exceedsRestrictedAcpAccess, NATIVE_ACCESS_REFUSAL } from "./acp-launch-access";
 import {
   CodexThreadBusyBeforeStartError,
   extractRateLimitSummaries,
@@ -8830,6 +8831,7 @@ export class DesktopBackendRegistry {
     backend: AcpBackendId;
     cwd?: string;
     executionMode: ThreadExecutionMode;
+    rejectExecutionModePromotion?: true;
     title?: string;
     titleSource?: AcpSessionMetadata["titleSource"];
     promptPlaceholderTitle?: true;
@@ -8928,6 +8930,15 @@ export class DesktopBackendRegistry {
           effectiveAcpRuntime,
           params.reasoningEffort,
         );
+        // The session can keep its own mode if it lacks a choice the cached
+        // menu offered. Check what was applied while failed-start cleanup owns it.
+        if (params.rejectExecutionModePromotion && params.executionMode !== "full-access") {
+          const applied = this.acpBackend.getSession(params.backend, session.sessionId);
+          if (!applied) throw new Error("The destination could not confirm the session's access.");
+          if (exceedsRestrictedAcpAccess(applied.acpRuntime, this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities)) {
+            throw new Error(NATIVE_ACCESS_REFUSAL);
+          }
+        }
       } catch (error) {
         await cleanupFailedStartSession();
         const requestedModel = extractRequestedAcpModel();
@@ -12673,12 +12684,12 @@ export class DesktopBackendRegistry {
     });
     // Recheck the owner's actual native settings, including defaults that
     // were unavailable or changed since the caller read the project.
-    const nativeFullAccess = isAcpBackendId(backend) && executionMode !== "full-access"
-      && acpRuntimeStateRequiresFullAccess({ runtime: acpRuntime, runtimeCapabilities: acpRuntimeCapabilities });
-    if (rejectExecutionModePromotion && nativeFullAccess) {
-      throw new Error("The destination's native mode requires Full Access. Operator authorization is required for that launch.");
+    if (rejectExecutionModePromotion && executionMode !== "full-access" && isAcpBackendId(backend)
+      && exceedsRestrictedAcpAccess(acpRuntime, acpRuntimeCapabilities)) {
+      throw new Error(NATIVE_ACCESS_REFUSAL);
     }
-    const effectiveExecutionMode = acpAgent?.registryId === "qwen" && executionMode === "default" && nativeFullAccess
+    const effectiveExecutionMode = acpAgent?.registryId === "qwen" && executionMode === "default"
+      && acpRuntimeStateRequiresFullAccess({ runtime: acpRuntime, runtimeCapabilities: acpRuntimeCapabilities })
       ? "full-access"
       : executionMode;
     const modeSettings = executionModeSettings(effectiveExecutionMode);
@@ -12885,6 +12896,7 @@ export class DesktopBackendRegistry {
             backend: backend as AcpBackendId,
             cwd,
             executionMode: effectiveExecutionMode,
+            rejectExecutionModePromotion,
             ...(initialPromptTitle
               ? {
                   title: initialPromptTitle,

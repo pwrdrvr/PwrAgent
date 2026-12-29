@@ -5,7 +5,6 @@ import { isProviderAutomationRestrictedError } from "../settings/provider-automa
 import { hasFederationErrorCode } from "./federation-rpc";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { isOutcomeUnknown } from "./pwf3-command-outcome";
-import { acpRuntimeModeIsFullAccess } from "@pwragent/shared/acp-permission-mode";
 import { threadTodoStartUnconfirmedMessage } from "@pwragent/shared/contracts/thread-todos";
 import type {
   AppServerThreadMessageOrigin,
@@ -77,12 +76,7 @@ import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federati
 import { normalizePwrAgentFederationRequest } from "../agent-tools/pwragent-federation-agent-tools";
 import { listCodexEnvironmentOptions } from "../app-server/codex-environment-config";
 import { describeCreatedThreadEnvironment } from "../app-server/created-thread-environment";
-import {
-  acpRuntimeStateRequiresFullAccess,
-  acpRuntimeModeDefaultsFromCapabilities,
-  resolveAcpLaunchRuntime,
-} from "../app-server/thread-model-options";
-import { mergeAcpRuntimeState } from "../app-server/acp-backend-adapter";
+import { exceedsRestrictedAcpLaunchAccess } from "../app-server/acp-launch-access";
 import { getMainLogger } from "../log";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import type { RemoteThreadTargetStore } from "../storage/remote-thread-target-store";
@@ -920,18 +914,8 @@ async function createInstanceThread(
   });
   const draft = environment.draft;
   // Check the same native selection as the owner before workspace setup can run.
-  if (checkNativeAccess && draft.executionMode !== "full-access") {
-    const selected = resolveAcpLaunchRuntime({
-      backend: draft.backend,
-      executionMode: draft.executionMode,
-      runtime: mergeAcpRuntimeState(acpRuntimeModeDefaultsFromCapabilities(runtimeCapabilities, 0), draft.acpRuntime),
-      runtimeCapabilities,
-    });
-    // Qwen can promote by default. Custom option keys need a menu to identify permissions.
-    const needsMenu = draft.backend === "acp:qwen" || Object.values(selected?.configValues ?? {}).some(acpRuntimeModeIsFullAccess);
-    if ((!runtimeCapabilities && needsMenu) || acpRuntimeStateRequiresFullAccess({ runtime: selected, runtimeCapabilities })) {
-      return failure("forbidden", "The selected runtime may require Full Access. Select a non-privileged project runtime or request a separately authorized Full Access launch.");
-    }
+  if (checkNativeAccess && exceedsRestrictedAcpLaunchAccess(draft, runtimeCapabilities)) {
+    return failure("forbidden", "The selected runtime may require Full Access. Select a non-privileged project runtime or request a separately authorized Full Access launch.");
   }
   const attachmentInput = resolveSourceTurnAttachments
     ? await resolveSourceTurnAttachments(context)

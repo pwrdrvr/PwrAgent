@@ -7159,6 +7159,83 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
+  it.each(["default", "yolo"] as const)("checks the mode the live session kept (%s) before accepting a restricted launch", async kept => {
+    const { acpBackendId, registry, acpClient, sessions } = createKimiAcpRegistry({
+      runtimeCapabilities: {
+        schemaVersion: 1, status: "discovered",
+        configOptions: [{ id: "mode", category: "mode", label: "Mode", type: "select", currentValue: "yolo",
+          values: [{ value: "default" }, { value: "yolo" }] }],
+      },
+    });
+    // Model the live menu declining a write the cached menu offered. The
+    // client records what the new session kept, even if the write didn't fail.
+    acpClient.setRuntimeOption.mockImplementation(async () => {
+      const applied = { currentModeId: kept, configValues: { mode: kept } };
+      sessions[0].acpRuntime = applied;
+      return applied;
+    });
+    const deleteSession = vi.fn(async (id: string) => {
+      expect(id).toBe(sessions[0].sessionId);
+      sessions.splice(0, 1);
+      return true;
+    });
+    Object.assign(acpClient, { deleteSession });
+    try {
+      const launch = registry.startThread({
+        backend: acpBackendId, cwd: "/repo/project", executionMode: "default",
+        rejectExecutionModePromotion: true, acpRuntime: { currentModeId: "default" },
+      });
+      if (kept === "default") {
+        await expect(launch).resolves.toMatchObject({ executionMode: "default" });
+        expect(deleteSession).not.toHaveBeenCalled();
+      } else {
+        await expect(launch).rejects.toThrow("native mode requires Full Access");
+        expect(deleteSession).toHaveBeenCalledOnce();
+        expect(sessions).toHaveLength(0);
+      }
+      expect(acpClient.setRuntimeOption).toHaveBeenCalledWith(expect.objectContaining({ optionId: "mode", value: "default" }));
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each(["permission_mode", "custom"])("rejects unclassified %s Yolo with partial owner discovery", async key => {
+    const { acpBackendId, registry, acpClient } = createKimiAcpRegistry({
+      runtimeCapabilities: { schemaVersion: 1, status: "failed" },
+    });
+    try {
+      await expect(registry.startThread({
+        backend: acpBackendId, cwd: "/repo/project", executionMode: "default",
+        rejectExecutionModePromotion: true, acpRuntime: { configValues: { [key]: "yolo" } },
+      })).rejects.toThrow("native mode requires Full Access");
+      expect(acpClient.startSession).not.toHaveBeenCalled();
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each([false, true])("checks the owner's native default before preparing an agent worktree (approved %s)", async operatorApproved => {
+    const prepareLaunchpadWorkspace = vi.fn(async () => { throw new Error("reached workspace preparation"); });
+    const { acpBackendId, registry } = createKimiAcpRegistry({
+      runtimeCapabilities: { schemaVersion: 1, status: "discovered", modes: { currentModeId: "yolo", availableModes: [] } },
+      gitDirectoryService: { prepareLaunchpadWorkspace },
+    });
+    const directoryKey = "directory:/repo/project";
+    try {
+      await expect(registry.materializeDirectoryLaunchpad({
+        directoryKey,
+        launchpad: {
+          directoryKey, directoryKind: "directory", directoryLabel: "project", directoryPath: "/repo/project",
+          backend: acpBackendId, executionMode: "default", prompt: "", workMode: "worktree", createdAt: 1, updatedAt: 1,
+        },
+      }, { messageOrigin: { kind: "agent", ...(operatorApproved ? { operatorApproved: true } : {}) } }))
+        .rejects.toThrow(operatorApproved ? "reached workspace preparation" : "native mode requires Full Access");
+      expect(prepareLaunchpadWorkspace).toHaveBeenCalledTimes(operatorApproved ? 1 : 0);
+    } finally {
+      await registry.close();
+    }
+  });
+
   it.each(["preset", "owner"] as const)("rejects native Full Access from the %s before starting a Default Access Kimi session", async source => {
     const { acpBackendId, registry, sessions } = createKimiAcpRegistry({
       runtimeCapabilities: source === "owner" ? {

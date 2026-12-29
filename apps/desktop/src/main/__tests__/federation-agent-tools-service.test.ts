@@ -3146,6 +3146,9 @@ describe("create_instance_thread access ceiling", () => {
   it.each([
     { backend: "acp:kimi", key: "custom", mode: "yolo", menu: true, allowed: false },
     { backend: "acp:kimi", key: "custom", mode: "yolo", menu: false, allowed: false },
+    { backend: "acp:kimi", key: "custom", mode: "yolo", menu: "unrelated", allowed: false },
+    { backend: "acp:kimi", key: "custom", mode: "yolo", menu: "model", allowed: true },
+    { backend: "acp:grok", key: "permission_mode", mode: "yolo", menu: "partial", allowed: false },
     { backend: "acp:kimi", key: "custom", mode: "default", menu: true, allowed: true },
     { backend: "acp:gemini", key: "approval-mode", mode: "yolo", menu: false, allowed: true },
   ] as const)("checks $backend native $mode preset (menu $menu) before starting at Default Access", async ({ backend, key, mode, menu, allowed }) => {
@@ -3162,7 +3165,11 @@ describe("create_instance_thread access ceiling", () => {
             launchpad: { ...projectLaunchpad, backend, acpRuntime: { configValues: { [key]: mode }, updatedAt: 1 } },
           }] }),
           listBackends: async () => ({ backends: menu ? [{ kind: backend, acp: { runtime: {
-            configOptions: [{ id: key, category: "mode", values: [{ value: "yolo", label: "Yolo" }] }],
+            status: "discovered",
+            configOptions: menu === "partial" ? undefined : [{
+              id: menu === "unrelated" ? "another" : key, category: menu === "model" ? "model" : "mode",
+              values: [{ value: "yolo", label: "Yolo" }],
+            }],
           } } }] : [] }),
           materializeDirectoryLaunchpad,
         })) as never,
