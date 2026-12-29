@@ -96,7 +96,7 @@ export async function readFactoryLaunchRemote(input: FactoryLaunchTarget, git: T
   const { head, base } = await remoteHeads(input, git, input.baseBranch);
   if (base !== input.baseOid) {
     if (base) await fetchBase(input, git);
-    throw new Error("The delivery base changed. Repeat investigation, review and checks.");
+    throw new Error("The delivery base changed. Recheck evidence and verify the new range.");
   }
   await cleanHead(input, git);
   return head;

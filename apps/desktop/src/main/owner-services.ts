@@ -1902,6 +1902,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   }).conditionalMerge;
   const launch = createFactoryLaunchOwner({
     registry,
+    react: request => service.mutateThreadReactions(request),
     evidenceDir: path.join(resolveActiveProfileDir(), "state", "factory-launch"),
     authority: launchAuthority,
     readSetup: readLaunchSetup,
@@ -1919,6 +1920,8 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     verify: launch.verifyRecovery,
     push: input => pushFactoryLaunchHead(input),
   }));
+  registry.factoryUxAccepted = launch.uxAccepted;
+  ownerSubscriptions.add(() => { registry.factoryUxAccepted = undefined; });
   service.installFactoryLaunchOwner(launch.scheduler);
   const researchEnabled = () => getDesktopSettingsService().resolveResearchEnabled?.() === true;
   const readReadyDecisionProviders = async () =>

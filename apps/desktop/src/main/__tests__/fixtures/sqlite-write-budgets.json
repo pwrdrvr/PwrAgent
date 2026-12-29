@@ -6,6 +6,7 @@
   "factory-portfolio-advance": {"commits": 1, "note": "Queue only the newly unblocked dependent", "observedWalBytes": 32960, "rowsChanged": 3, "statements": 3},
   "factory-portfolio-start": {"commits": 1, "note": "Record one effort, brief and DAG node atomically", "observedWalBytes": 37080, "rowsChanged": 3, "statements": 3},
   "factory-portfolio-save": {"commits": 1, "note": "Create one profile-local group", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
+  "factory-launch-milestones": {"commits": 9, "note": "Three activity markers, one grouped invalidation and one equivalent range with fresh refresh and verification. Duplicate observations write nothing.", "observedWalBytes": 70040, "rowsChanged": 9, "statements": 9},
   "token-miser-helper-already-saved": {"commits": 0, "note": "Two forced drains after terminal failure with one overlapping helper. Only an unsaved charge needs a retry.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "token-miser-helper-retry": {"commits": 1, "note": "Two forced drains after terminal failure with one overlapping helper. Only an unsaved charge needs a retry.", "observedWalBytes": 86520, "rowsChanged": 3, "statements": 3},
   "legacy-tool-retirement-repeat": {"commits": 0, "note": "Completed retirement skips later startup scans and writes", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},

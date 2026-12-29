@@ -60,6 +60,10 @@ export const MAX_FACTORY_PROMPT_TEXT_LENGTH = 16_000;
 export const DEFAULT_FACTORY_REVIEW_FIX_ROUNDS = 2;
 
 export interface FactoryWorkflowStep {
+  /** PR Late investigation policy. "off" is an explicit operator exemption, never UX evidence. */
+  uxReview?: "auto" | "required" | "off";
+  /** Operator-selected catalog names, in model, simulation, scaling order. */
+  auditSkills?: [string, string, string];
   /** Stable identifier within a workflow; workflow runs key step records on this id. */
   id: string;
   kind: FactoryWorkflowStepKind;
@@ -375,11 +379,23 @@ export interface FactoryVerificationEvidence {
   signature: string;
 }
 
+export interface FactoryLaunchUxEvidence {
+  childThreadId: string;
+  designTurnId: string;
+  designHeadOid: string;
+  reviewTurnId: string;
+  reviewHeadOid: string;
+}
+
 export interface FactoryWorkflowCompletedStep {
   stepId: string;
   headOid: string;
   baseOid?: string;
   patchIds?: string[];
+  /** Original paid evidence. Never use this range to approve or publish. */
+  sourceRange?: { headOid: string; baseOid: string };
+  auditClaimId?: string;
+  ux?: FactoryLaunchUxEvidence;
   /** Hash of the effective owner policy, never prompt text. */
   policyKey?: string;
   /** Independent review verified through this commit, including signed repairs. */
@@ -721,7 +737,17 @@ export const FACTORY_PR_LATE_SKILLS = [
   "model-based-bug-hunt", "ge-deterministic-simulation-testing", "ge-scaling-audit",
 ] as const;
 
-export const FACTORY_PR_LATE_INVESTIGATION_PROMPT = "Use `model-based-bug-hunt`, `ge-deterministic-simulation-testing` and `ge-scaling-audit` on this branch’s changes. Find and fix problems before publication. Test the rules against an independent model, replay credible async failures, and measure growing work at matched sizes where applicable. Record why any technique does not apply. Reproduce failures before fixing them, keep small named regressions, and commit signed fixes locally. Do not push or open a PR.";
+export const FACTORY_REPO_AUDITS = ["model-based-bug-hunt", "dst-state-machine-audit", "pwragent-scaling-audit"] as const;
+
+export function factoryAuditSkills(available: readonly string[], override?: FactoryWorkflowStep["auditSkills"]) {
+  const names = new Set(available);
+  return override ?? FACTORY_REPO_AUDITS.map((name, index) => names.has(name) ? name : FACTORY_PR_LATE_SKILLS[index]!);
+}
+
+export const FACTORY_UX_TITLE = "Factory UX design";
+export const FACTORY_UX_PLANNING = 'Before UI or workflow work, request operator authority for a Claude handoff_task titled "Factory UX design" (model opus[1m], high, same_workspace, subthread, environment none). Ask for design ending with FACTORY_UX_DESIGN <full HEAD>. Wait for completion before editing. Resume that child after implementation to review and confirm all fixes, ending with FACTORY_UX_CLEAR <full HEAD> only when clear.';
+
+export const FACTORY_PR_LATE_INVESTIGATION_PROMPT = "Use the three selected project audits on this branch’s changes. Find and fix problems before publication. Test the rules against an independent model, replay credible async failures, and measure growing work at matched sizes where applicable. Record why any technique does not apply. Reproduce failures before fixing them, keep small named regressions, and commit signed fixes locally. Do not push or open a PR.";
 
 export const BUILTIN_FACTORY_WORKFLOWS: readonly FactoryWorkflow[] = [
   {
@@ -820,6 +846,7 @@ export function factoryWorkflowPolicyKey(workflow: FactoryWorkflow | ResolvedPro
   return JSON.stringify([id, revision, workflow.steps.map((step) => [
     step.id, step.kind, step.label, step.badge, step.gate, isStepEnabled(step),
     step.when, step.text, step.snippetId, step.autoCommitIdleMin, step.resolveFindings, step.fixRounds, step.draft,
+    ...(step.uxReview || step.auditSkills ? [step.uxReview, step.auditSkills] : []),
   ])]);
 }
 
@@ -851,6 +878,8 @@ export function normalizeFactoryPrLateSteps(steps: readonly FactoryWorkflowStep[
       step.badge = custom.badge;
       if (custom.gate === "pause") step.gate = "pause";
       if (step.kind === "prompt") {
+        if (custom.uxReview) step.uxReview = custom.uxReview;
+        if (custom.auditSkills) step.auditSkills = [...custom.auditSkills];
         if (custom.snippetId) {
           step.snippetId = custom.snippetId;
           // The owner binds the resolved text to this step before planning.

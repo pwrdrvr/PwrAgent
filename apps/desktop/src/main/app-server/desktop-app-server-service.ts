@@ -6401,7 +6401,10 @@ class DesktopAppServerService {
     // A reservation proves that its owner holds the thread, so it needs no turn history.
     const turn = reservation ? undefined
       : this.factoryStoppedTurns.decide(buildThreadIdentityKey(backend, threadId), item.run, selected, activity);
+    const uxChild = this.factoryLaunchOwner?.uxChildRef?.(item);
     const otherPublisher = threads.some((thread) => thread.threadRef !== item.threadRef
+      && !(thread.threadRef === uxChild && thread.status === "idle" && !thread.pullRequests.length
+        && thread.worktreePath === item.worktreePath && thread.branches.includes(item.branch!))
       && (thread.pullRequests.some((pr) => pr.headBranch === item.branch
           || owner?.pullRequests.some((mine) => mine.number === pr.number))
         || (thread.branches.includes(item.branch!)

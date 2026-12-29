@@ -89,6 +89,11 @@ function parseStepRow(row: TomlRow): { owner: string; position: number; step: Fa
       gate,
       enabled: kind === "commit" || kind === "open_pr" ? true : enabled,
       ...(when ? { when } : {}),
+      ...(kind === "prompt" && (row.ux_review === "auto" || row.ux_review === "required" || row.ux_review === "off")
+        ? { uxReview: row.ux_review } : {}),
+      ...(kind === "prompt" && Array.isArray(row.audit_skills) && row.audit_skills.length === 3
+        && row.audit_skills.every(name => typeof name === "string")
+        ? { auditSkills: row.audit_skills as [string, string, string] } : {}),
       ...(snippetId ? { snippetId } : text !== undefined ? { text } : {}),
       ...(kind === "commit" ? { autoCommitIdleMin: autoCommitIdleMin ?? null } : {}),
       ...(resolveFindings !== undefined ? { resolveFindings } : {}),
@@ -112,6 +117,8 @@ function serializeStepRow(owner: string, position: number, step: FactoryWorkflow
   if (step.kind !== "commit" && step.kind !== "open_pr" && step.enabled === false) row.enabled = false;
   if (step.kind === "prompt") {
     if (step.when) row.when = step.when;
+    if (step.uxReview) row.ux_review = step.uxReview;
+    if (step.auditSkills) row.audit_skills = step.auditSkills;
     if (step.snippetId?.trim()) row.snippet_id = step.snippetId.trim();
     else if (step.text !== undefined) row.text = step.text.slice(0, MAX_FACTORY_PROMPT_TEXT_LENGTH);
   }

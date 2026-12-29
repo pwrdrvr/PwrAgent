@@ -37,6 +37,11 @@ export interface LaunchAttempt {
 
 export interface LaunchReviewPorts extends FactoryLaunchSpend {
   evidenceDir: string;
+  mergeBase?(input: FactoryLaunchInput): Promise<string>;
+  equivalent?(input: FactoryLaunchInput, source: { headOid: string; baseOid: string }): Promise<boolean>;
+  mark?(input: FactoryLaunchInput, emoji: "👀" | "🚀" | "🔭", turnId: string): Promise<void>;
+  clear?(input: FactoryLaunchInput, emojis: ("👀" | "🚀" | "🔭")[]): Promise<void>;
+  ux?(input: FactoryLaunchInput): Promise<import("@pwragent/shared/factory-workflow").FactoryLaunchUxEvidence | undefined>;
   /** Inspect the current worktree without fetching. Return the merge base of the two immutable commits. */
   inspect(input: FactoryLaunchInput): Promise<string>;
   verifySignedRange(input: FactoryLaunchInput, from: string, to: string, commits: string[]): Promise<void>;

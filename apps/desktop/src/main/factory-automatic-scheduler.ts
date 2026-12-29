@@ -72,6 +72,9 @@ export type FactoryLaunchResult =
 
 export interface FactoryLaunchOwner {
   advance(input: FactoryLaunchInput): Promise<FactoryLaunchResult>;
+  /** Read-only proof check. May never dispatch, repair, resume a gate or authorize publication. */
+  reuse?(input: FactoryLaunchInput, source: { headOid: string; baseOid: string }): Promise<boolean>;
+  uxChildRef?(item: FactoryLocalItem): string | undefined;
   readSetup(projectKey: string): Promise<FactoryProjectSetupSnapshot>;
   onTerminal(event: { backend: AppServerBackendKind; threadId: string; turnId: string; status: string }): void;
 }
@@ -325,6 +328,50 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
           if (!store.compareAndSet(item.run, resumed)) return;
           request();
           return { status: "gate_resumed" as const };
+        }
+        // Only the two standard paid phases can follow a proven equivalent change.
+        // Keep their source range immutable across arbitrarily many base advances.
+        const paid = base.done.filter(row => row.stepId === "investigate" || row.stepId === "review");
+        const audit = paid.find(row => row.stepId === "investigate");
+        const review = paid.find(row => row.stepId === "review");
+        if (owner.reuse && step.id === "investigate" && !approval && !["investigate", "review"].includes(base.failed?.stepId ?? "") && !base.running
+          && base.workflowId === item.workflowId && !item.review.open && paid.length <= 2
+          && audit?.baseOid && audit.policyKey === policyKey && hasFactoryTurnReceipt(threadId, audit)
+          && (audit.headOid !== headOid || audit.baseOid !== baseOid)
+          && (!review || (review.policyKey === policyKey && review.headOid === audit.headOid
+            && review.baseOid === audit.baseOid && review.reviewedHeadOid === audit.headOid
+            && review.reviewId && hasFactoryTurnReceipt(threadId, review)
+            && isDeepStrictEqual(review.sourceRange, audit.sourceRange)))
+          && item.plan.every(entry => entry.step.kind !== "prompt" || entry.step.id === "investigate")) {
+          const source = audit.sourceRange ?? { headOid: audit.headOid, baseOid: audit.baseOid };
+          let reusable: boolean;
+          try {
+            reusable = await owner.reuse({
+              ...claim, backend, threadId, item, step, ownerProjectKey: projectKey, automation: setup.automation,
+              openPrAuthority: setup.openPrAuthority, resume: false,
+              authorize: async () => { throw new Error("Evidence comparison cannot authorize work."); },
+            }, source);
+          } catch (error) {
+            const reason = error instanceof Error ? error.message : "Check prior Factory evidence before retrying.";
+            if (!disposed && ports.ready(item, setup)) store.compareAndSet(item.run, append({ ...base,
+              failed: { stepId: step.id, headOid, baseOid, policyKey, reason, at },
+            }, step, "failed", headOid, at, reason));
+            return;
+          }
+          if (reusable) {
+            const current = await owner.readSetup(projectKey);
+            if (!authorized(current, item, step, approved) || current.revision !== setup.revision
+              || current.plan.digest !== planDigest || current.owner.instanceId !== setup.owner.instanceId
+              || await ports.confirm(item, selection) || disposed || held(item, now()) || !ports.ready(item, current)) return;
+            const done = paid.map(row => ({
+              ...row, headOid, baseOid, sourceRange: source,
+              ...(row.stepId === "review" ? { reviewedHeadOid: headOid } : {}),
+            }));
+            const next = append({ ...base, done, failed: undefined }, step, "note", headOid, now(),
+              "Reused equivalent branch work from " + source.headOid + ". Refresh and verify this exact range.");
+            if (store.compareAndSet(item.run, next)) request();
+            return;
+          }
         }
         // A replacement review invalidates even a same-SHA verification:
         // verification signs the identity of the prerequisite receipts.
