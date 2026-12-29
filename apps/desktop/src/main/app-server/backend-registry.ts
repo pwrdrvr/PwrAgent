@@ -12675,15 +12675,21 @@ export class DesktopBackendRegistry {
       })
         ? "full-access"
         : executionMode;
-    if (rejectExecutionModePromotion && effectiveExecutionMode !== executionMode) {
-      throw new Error("The destination's native mode requires Full Access. Operator authorization is required for that launch.");
-    }
-    const modeSettings = executionModeSettings(effectiveExecutionMode);
     const acpRuntime = sanitizeAcpRuntimeForExecutionMode({
       backend,
       executionMode: effectiveExecutionMode,
       runtime: acpRuntimeWithModel,
     });
+    // Recheck the owner's actual native settings, including defaults that
+    // were unavailable or changed since the caller read the project.
+    if (rejectExecutionModePromotion && (
+      effectiveExecutionMode !== executionMode
+      || (executionMode !== "full-access" && isAcpBackendId(backend)
+        && acpRuntimeStateRequiresFullAccess({ runtime: acpRuntime, runtimeCapabilities: acpRuntimeCapabilities }))
+    )) {
+      throw new Error("The destination's native mode requires Full Access. Operator authorization is required for that launch.");
+    }
+    const modeSettings = executionModeSettings(effectiveExecutionMode);
     const client = backend === "codex"
       ? this.getClient(backend, effectiveExecutionMode)
       : undefined;

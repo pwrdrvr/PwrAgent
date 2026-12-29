@@ -5,6 +5,7 @@ import { isProviderAutomationRestrictedError } from "../settings/provider-automa
 import { hasFederationErrorCode } from "./federation-rpc";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { isOutcomeUnknown } from "./pwf3-command-outcome";
+import { acpRuntimeModeIsFullAccess } from "@pwragent/shared/acp-permission-mode";
 import { threadTodoStartUnconfirmedMessage } from "@pwragent/shared/contracts/thread-todos";
 import type {
   AppServerThreadMessageOrigin,
@@ -63,6 +64,7 @@ import {
 } from "@pwragent/shared/contracts/federation";
 import {
   applyNavigationLaunchpadProviderSettingsPatch,
+  isAcpBackendId,
   NAVIGATION_QUERY_MAX_PAGE_ROWS,
 } from "@pwragent/shared/contracts/navigation";
 import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
@@ -75,7 +77,11 @@ import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federati
 import { normalizePwrAgentFederationRequest } from "../agent-tools/pwragent-federation-agent-tools";
 import { listCodexEnvironmentOptions } from "../app-server/codex-environment-config";
 import { describeCreatedThreadEnvironment } from "../app-server/created-thread-environment";
-import { acpRuntimeStateRequiresFullAccess, acpRuntimeModeDefaultsFromCapabilities } from "../app-server/thread-model-options";
+import {
+  acpRuntimeStateRequiresFullAccess,
+  acpRuntimeModeDefaultsFromCapabilities,
+  sanitizeAcpRuntimeForExecutionMode,
+} from "../app-server/thread-model-options";
 import { mergeAcpRuntimeState } from "../app-server/acp-backend-adapter";
 import { getMainLogger } from "../log";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
@@ -908,18 +914,25 @@ async function createInstanceThread(
     readCallerDetail,
   });
   const draft = environment.draft;
-  if (!operatorApproved && messageOrigin.kind === "agent" && draft.backend === "acp:qwen" && draft.executionMode === "default") {
-    const refusal = "The selected Qwen runtime may require Full Access. Select a non-privileged project runtime or request a separately authorized Full Access launch.";
-    // Also check the destination menu for native mode keys and project defaults.
-    // A peer without that menu cannot prove a Default Access request stays there.
-    if (acpRuntimeStateRequiresFullAccess({ runtime: draft.acpRuntime })) return failure("forbidden", refusal);
-    const listed = await backend.listBackends({}).catch(() => undefined);
-    const summary = listed?.backends.find((entry) => entry.kind === draft.backend)?.acp;
-    const capabilities = summary?.runtime;
-    if (!capabilities || acpRuntimeStateRequiresFullAccess({
-      runtime: mergeAcpRuntimeState(acpRuntimeModeDefaultsFromCapabilities(capabilities, 0), draft.acpRuntime),
-      runtimeCapabilities: capabilities,
-    })) return failure("forbidden", refusal);
+  // A lower executionMode can still carry the project's native permission mode.
+  // Qwen also promotes from its runtime defaults without a saved selection.
+  if (!operatorApproved && messageOrigin.kind === "agent" && draft.executionMode !== "full-access"
+    && isAcpBackendId(draft.backend)) {
+    const refusal = "The selected runtime may require Full Access. Select a non-privileged project runtime or request a separately authorized Full Access launch.";
+    // Match owner admission: Gemini can lower its own privileged modes.
+    const sanitize = (runtime: NavigationLaunchpadDraft["acpRuntime"]) =>
+      sanitizeAcpRuntimeForExecutionMode({ backend: draft.backend, executionMode: draft.executionMode, runtime });
+    const runtime = sanitize(draft.acpRuntime);
+    if (acpRuntimeStateRequiresFullAccess({ runtime })) return failure("forbidden", refusal);
+    // Only the destination knows which custom config keys select native modes.
+    if (draft.backend === "acp:qwen" || Object.values(runtime?.configValues ?? {}).some(acpRuntimeModeIsFullAccess)) {
+      const capabilities = summary?.acp?.runtime ?? (await backend.listBackends({}).catch(() => undefined))
+        ?.backends.find((entry) => entry.kind === draft.backend)?.acp?.runtime;
+      if (!capabilities || acpRuntimeStateRequiresFullAccess({
+        runtime: sanitize(mergeAcpRuntimeState(acpRuntimeModeDefaultsFromCapabilities(capabilities, 0), draft.acpRuntime)),
+        runtimeCapabilities: capabilities,
+      })) return failure("forbidden", refusal);
+    }
   }
   const attachmentInput = resolveSourceTurnAttachments
     ? await resolveSourceTurnAttachments(context)

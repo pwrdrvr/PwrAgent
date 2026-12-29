@@ -7127,6 +7127,26 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
+  it.each(["preset", "owner"] as const)("rejects native Full Access from the %s before starting a Default Access Kimi session", async source => {
+    const { acpBackendId, registry, sessions } = createKimiAcpRegistry({
+      runtimeCapabilities: source === "owner" ? {
+        schemaVersion: 1, status: "discovered", modes: { currentModeId: "yolo", availableModes: [] },
+      } : undefined,
+    });
+    try {
+      await expect(registry.startThread({
+        backend: acpBackendId,
+        cwd: "/repo/project",
+        executionMode: "default",
+        rejectExecutionModePromotion: true,
+        acpRuntime: source === "preset" ? { currentModeId: "yolo", updatedAt: 1 } : undefined,
+      })).rejects.toThrow("native mode requires Full Access");
+      expect(sessions).toHaveLength(0);
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("keeps new Kimi sessions at default when startup /yolo fails", async () => {
     const { acpBackendId, registry, sessions } = createKimiAcpRegistry({
       sendControlPrompt: vi.fn(async () => {
@@ -7358,6 +7378,7 @@ describe("DesktopBackendRegistry", () => {
       backend: acpBackendId,
       cwd: "/repo/project",
       executionMode: "default",
+      rejectExecutionModePromotion: true,
       acpRuntime: {
         configValues: { "approval-mode": "yolo" },
         currentModeId: "yolo",

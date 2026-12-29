@@ -224,6 +224,9 @@ export class PhoneVoiceCall {
     this.allow(everywhere ? undefined : owner, need);
     await this.shared(owner);
     const passed: Record<string, unknown> = Object.fromEntries(known.filter(name => args[name] !== undefined).map(name => [name, args[name]]));
+    // An omitted mode inherits the project's preset, which may be Full Access.
+    // Phone launches always request Default Access, even if the model left it out.
+    if (tool === "create_instance_thread") passed.executionMode = "default";
     if (THREAD_TOOLS.has(tool)) {
       // Without an owner the tool may find the thread on a computer that this phone may not reach.
       if (owner === undefined) {
