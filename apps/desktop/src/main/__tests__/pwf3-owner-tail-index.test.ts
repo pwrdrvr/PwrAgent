@@ -1,6 +1,10 @@
 import { expect, it, vi } from "vitest";
 import { OwnerHistoryTail, replayTail, type TailRequest, type TailResult } from "@pwragent/owner-core/history-tail";
-import { OwnerTailIndex, type HistoryWindowScope } from "@pwragent/owner-core/history-tail-index";
+import {
+  DEFAULT_HISTORY_CURSOR_LIFETIME_MS,
+  OwnerTailIndex,
+  type HistoryWindowScope,
+} from "@pwragent/owner-core/history-tail-index";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 
 const request = { backend: "claude", threadId: "t", signal: new AbortController().signal, items: 2, bytes: 16384 } as const;
@@ -68,9 +72,35 @@ it("keeps provider positions private and bound to the original principal, route,
   expect(readHistoryTail).toHaveBeenCalledOnce();
   expect(page(await index.open(older, scope)).entries[0]!.id).toBe("older");
   expect(readHistoryTail.mock.calls[1]![0].before).toEqual({ page: "private-provider-cursor" });
-  now += 60_000;
+  // Reading for a couple of minutes must not expire an otherwise valid cursor.
+  now += 2 * 60_000;
+  expect(page(await index.open(older, scope)).entries[0]!.id).toBe("older");
+  now += DEFAULT_HISTORY_CURSOR_LIFETIME_MS;
   expect(await index.open(older, scope)).toMatchObject({ reason: "changed" });
-  expect(readHistoryTail).toHaveBeenCalledTimes(2);
+  expect(readHistoryTail).toHaveBeenCalledTimes(3);
+});
+
+it("keeps before cursors valid across live head revision advances when cursorRevision is stable", async () => {
+  const entries = [message("a"), message("b"), message("c")];
+  const readHistoryTail = vi.fn(async (params: TailRequest) => replayTail(params, entries));
+  const index = new OwnerTailIndex(new OwnerHistoryTail({ readHistoryTail }));
+  let liveRevision = "1/1/1";
+  let cursorRevision = "1/0/1";
+  const activeScope: HistoryWindowScope = {
+    session: scope.session,
+    current: () => ({ ...grant, revision: liveRevision, cursorRevision }),
+  };
+  const head = page(await index.open(request, activeScope));
+  expect(head.before).toBeTruthy();
+
+  // Active-turn progress advances `revision` without changing `cursorRevision`.
+  liveRevision = "1/9/1";
+  const older = page(await index.open({ ...request, before: head.before }, activeScope));
+  expect(older.entries.map((item) => item.id)).toEqual(["a"]);
+
+  // A real rewind or earlier-turn edit advances `cursorRevision` and invalidates the handle.
+  cursorRevision = "1/10/1";
+  expect(await index.open({ ...request, before: head.before }, activeScope)).toMatchObject({ reason: "changed" });
 });
 
 it("a routed session replacement, revocation or projection change cannot admit an old page", async () => {

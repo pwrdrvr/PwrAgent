@@ -21,6 +21,8 @@ export interface HistoryWindowScope {
     readonly generation: string;
     readonly projection: "text" | "transcript";
     readonly revision: string;
+    /** Optional revision for stored `before` cursors; defaults to `revision`. */
+    readonly cursorRevision?: string;
   } | undefined;
 }
 
@@ -49,7 +51,7 @@ const maxPieceStorage = 1024 * 1024;
 const maxCursors = 128;
 const maxPositionBytes = 8192;
 const maxCursorStorage = 512 * 1024;
-const cursorLifetimeMs = 60_000;
+export const DEFAULT_HISTORY_CURSOR_LIFETIME_MS = 15 * 60_000;
 
 function oldestKey(map: Map<string, unknown>): string {
   return map.keys().next().value!;
@@ -70,7 +72,11 @@ export class OwnerTailIndex {
   private materialized = 0;
   private hashedBytes = 0;
 
-  constructor(private readonly source: OwnerHistoryTail, private readonly now = () => performance.now()) {}
+  constructor(
+    private readonly source: OwnerHistoryTail,
+    private readonly now = () => performance.now(),
+    private readonly cursorLifetimeMs = DEFAULT_HISTORY_CURSOR_LIFETIME_MS,
+  ) {}
 
   pressure() {
     return {
@@ -88,8 +94,10 @@ export class OwnerTailIndex {
     if (!grant) return { kind: "unavailable", reason: "denied" };
     let session = this.sessions.get(scope.session);
     if (!session) this.sessions.set(scope.session, session = ++this.nextSession);
-    const { subject, generation, projection, revision } = grant;
-    const binding = tailDigest(JSON.stringify([session, subject, generation, projection, backend, threadId, revision]));
+    const { subject, generation, projection, revision, cursorRevision } = grant;
+    const binding = tailDigest(JSON.stringify([
+      session, subject, generation, projection, backend, threadId, cursorRevision ?? revision,
+    ]));
     const cursor = before !== undefined ? this.cursors.get(before) : undefined;
     if (before !== undefined && (!cursor || cursor.scope !== binding || cursor.expires <= this.now())) {
       return { kind: "unavailable", reason: "changed" };
@@ -206,7 +214,7 @@ export class OwnerTailIndex {
     if (cost > maxPositionBytes) return;
     const token = randomUUID();
     const now = this.now();
-    this.cursors.set(token, { scope, position, overlay, expires: now + cursorLifetimeMs, cost });
+    this.cursors.set(token, { scope, position, overlay, expires: now + this.cursorLifetimeMs, cost });
     this.cursorBytes += cost;
     while (this.cursors.size) {
       const oldest = oldestKey(this.cursors);

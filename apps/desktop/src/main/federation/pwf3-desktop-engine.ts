@@ -368,12 +368,29 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
                 current() {
                   if (ingress(viewer) !== link || !visible(viewer, thread) || group.all.get(id) !== feed
                     || (link.receiveScopes & 3n) !== 3n) return;
-                  // Name the cut we actually read. A later completion must
-                  // never make a continuation valid for the new revision.
+                  // Fence live head reads with the full thread cursor, while
+                  // binding `before` continuations to `earlierRevision` so
+                  // active-turn progress never invalidates older-page cursors.
                   const value = finish && completes() ? start : cursor(thread);
+                  const earlier = journal.earlierRevision(thread);
                   const currentEpoch = feed.cursor().epoch;
-                  const revision = String(value.epoch) + "/" + value.seq + "/" + (currentEpoch === finish?.epoch ? epoch : currentEpoch);
-                  return { subject: viewer, generation: String(link.receiveScopes), projection: "transcript", revision };
+                  const stableEpoch = currentEpoch === finish?.epoch ? epoch : currentEpoch;
+                  // Mid-turn tool completions rotate `feed.cursor().epoch` to
+                  // notify head subscribers, without mutating earlier history.
+                  // Bind `before` cursors to `journal.earlierRevision` so
+                  // loading earlier pages succeeds throughout an active turn
+                  // while still rejecting rewinds and earlier-turn edits.
+                  const cursorRevision = String(earlier.epoch) + "/" + earlier.seq;
+                  const revision = request.before || request.at
+                    ? cursorRevision
+                    : String(value.epoch) + "/" + value.seq + "/" + stableEpoch;
+                  return {
+                    subject: viewer,
+                    generation: String(link.receiveScopes),
+                    projection: "transcript",
+                    revision,
+                    cursorRevision,
+                  };
                 },
                 join(rows) {
                   if (feed.cursor().epoch !== (finish?.epoch ?? epoch)) throw new CommandError(E.ERR_CURSOR_EXPIRED);

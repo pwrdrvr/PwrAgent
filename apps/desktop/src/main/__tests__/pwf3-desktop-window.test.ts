@@ -244,3 +244,29 @@ it.each([false, true])("renews a single saved item and refuses a stale position 
   await expect(point()).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
   expect(legacy).not.toHaveBeenCalled();
 });
+
+it.each([false, true])("keeps before cursors valid while the active turn emits tool completions (relay=%s)", async routed => {
+  const graph = await network(routed);
+  const { owner, backend } = graph;
+  const source = Array.from({ length: 12 }, (_, i) => message(i));
+  owner.entries.splice(0, owner.entries.length, ...source);
+
+  const head = await backend.readThread(view);
+  const before = head.replay.pagination.previousCursor;
+  expect(before).toBeTruthy();
+
+  // Active-turn item completions advance the thread journal sequence without
+  // invalidating older pages behind the active turn.
+  emit(graph, "item/completed", { turnId: "active", item: { id: "tool-1", type: "commandExecution" } });
+  emit(graph, "item/completed", { turnId: "active", item: { id: "tool-2", type: "reasoning" } });
+  await setImmediate();
+
+  const older = await backend.readThread({ ...view, before });
+  expect(older.replay.entries).toEqual(source.slice(0, 6));
+  expect(older.replay.pagination.hasPreviousPage).toBe(false);
+
+  // An edit to an earlier (non-active) turn still invalidates the continuation.
+  emit(graph, "item/completed", { turnId: "prior-turn", item: { id: "old-1", type: "agentMessage" } });
+  await setImmediate();
+  await expect(backend.readThread({ ...view, before })).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+});
