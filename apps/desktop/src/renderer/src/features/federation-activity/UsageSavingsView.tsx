@@ -300,7 +300,7 @@ function DreamingSection({ dreaming, update, desktopApi }: {
   const corrections = dreaming.proposals.filter(row => row.reviewOnly);
   const evaluations = result?.evaluations ?? [];
   const last = result?.last;
-  const { agents, loading } = useDreamingAgents(desktopApi, !schedule);
+  const { agents, loading, loadMore, error: agentError } = useDreamingAgents(desktopApi, !schedule);
   const [chosen, setChosen] = useState<DreamingActor>();
   const [busy, setBusy] = useState<"run" | "preview" | "schedule">();
   const [failure, setFailure] = useState<string>();
@@ -349,9 +349,11 @@ function DreamingSection({ dreaming, update, desktopApi }: {
         <Select className="savings-agent" aria-labelledby={agentLabelId}
           value={actor ? dreamingActorKey(actor) : ""}
           disabled={!options.size}
-          placeholder={loading ? "Loading Agents…" : options.size ? "Choose an Agent" : "No Full Access Agents"}
+          placeholder={loading ? "Loading Agents…" : options.size || loadMore || agentError ? "Choose an Agent" : "No Full Access Agents"}
           options={[...options].map(([value, agent]) => ({ value, label: agent.label }))}
           onChange={(value) => setChosen(options.get(value)?.actor)} />
+        {loadMore && <button type="button" className="usage-button" disabled={loading || Boolean(busy)}
+          onClick={() => void loadMore()}>Load more Agents</button>}
       </span>}
       {desktopApi?.dreaming && <>
         <button type="button" className="usage-button savings-cta" disabled={block !== undefined || busy !== undefined}
@@ -393,7 +395,9 @@ function DreamingSection({ dreaming, update, desktopApi }: {
         : <span>No runs yet</span>}
       {block?.reason === "running" && <span>Refresh to see results</span>}
       {block?.reason === "cooldown" && <span>Run now available {timeLabel(block.until)}</span>}
-      {block?.reason === "agent" && !loading && <span>{options.size
+      {block?.reason === "agent" && !loading && <span>{agentError ? "Could not read Agents. Refresh to retry."
+        : loadMore ? "Showing part of the Agent list. Load more to see other local Full Access Agents."
+        : options.size
         ? "Choose an Agent to run Dreaming"
         : "Give an Agent Full Access in the main window, then Refresh"}</span>}
     </p>

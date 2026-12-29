@@ -11,6 +11,7 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
     const project = { key: "directory:/Users/harold/pwrdrvr/PwrAgnt", path: "/Users/harold/pwrdrvr/PwrAgnt", label: "PwrAgnt" };
     const todo = {
       ...actor, id: "fix-1", key: "dream-build-" + "a".repeat(64), status: "open", title: "Cache unchanged checks", sourceProject: project,
+      dispatchDefaults: { thread: { backend: actor.backend }, lastDispatch: { backend: "claude", model: "opus", reasoningEffort: "high" } },
       action: { type: "start_thread", workMode: "worktree", executionMode: "default", prompt: "Reuse checks by revision. Verify cache invalidation." },
     };
     const mutations: unknown[] = [];
@@ -48,6 +49,9 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
         };
         return {
           last: { actor, status: "completed", at: proposal.lastAt }, evaluations,
+          startedFixes: todo.status === "done" && !evaluations.length ? [{
+            actor, todoId: todo.id, title: todo.title, projectKey: project.key, startedThread: { backend: "claude", threadId: "fix-thread" },
+          }] : [],
           preview: request.action === "preview" && request.projectKey === project.key
             ? { projectKey: project.key, candidates: [proposal], proposals: [proposal], estimatedUsd: 0.001, sampled: true } : undefined,
         };
@@ -57,7 +61,7 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
       runThreadTodoAction: async (request: object) => {
         mutations.push(request);
         todo.status = "done";
-        return { todo: { ...todo, startedThread: { backend: "codex", threadId: "fix-thread" } } };
+        return { todo: { ...todo, startedThread: { backend: "claude", threadId: "fix-thread" } } };
       },
     });
   });
@@ -76,6 +80,7 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
   await expect(dialog).toContainText("3 failures");
   await dialog.getByText("Review to-do").click();
   await expect(dialog.getByText("docs/checks.md")).toBeVisible();
+  await expect(dialog).toContainText("claude · opus · high");
   expect(await mutations()).toEqual([]);
   const start = dialog.getByRole("button", { name: "Start in worktree" });
   for (const theme of ["dark", "light"] as const) {
@@ -130,11 +135,87 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
   expect(await mutations()).toEqual([
     expect.objectContaining({ scriptInput: { projectKey }, enabled: true, dailyRunLimit: 1 }),
     expect.objectContaining({ action: "run", projectKey }),
-    expect.objectContaining({ id: "fix-1", seenExecutionMode: "default", workMode: "worktree" }),
+    expect.objectContaining({ id: "fix-1", seenExecutionMode: "default", workMode: "worktree",
+      modelSettings: { backend: "claude", model: "opus", reasoningEffort: "high" } }),
     expect.objectContaining({ action: "track", todoId: "fix-1" }),
   ]);
   await page.keyboard.press("Escape");
   await expect(trigger).toBeFocused();
+});
+
+test("a profile-only owner cannot imply scope or complete coverage", async ({ page }) => {
+  await page.goto("/factory-v3-1.html");
+  const trigger = page.getByRole("button", { name: "Dreaming", exact: true });
+  await expect(trigger).toBeVisible();
+  await page.evaluate(() => {
+    Object.assign((window as unknown as { pwragent: object }).pwragent, {
+      readFactoryPortfolios: async () => ({ groups: [] }),
+      readDreamingSchedule: async () => undefined,
+      dreaming: async () => ({ evaluations: [], preview: { candidates: [], sampled: false, estimatedUsd: 0 } }),
+    });
+  });
+  await trigger.click();
+  const dialog = page.getByRole("dialog", { name: "Dreaming" });
+  await dialog.getByRole("button", { name: "Preview scan" }).click();
+  await expect(dialog).toContainText("Coverage unknown");
+  await expect(dialog).not.toContainText("No recurring work found");
+  await expect(dialog.getByRole("combobox", { name: "Scan scope" })).toHaveCount(0);
+});
+
+test("a completed proposal alone does not authorize tracking", async ({ page }) => {
+  await page.goto("/factory-v3-1.html");
+  const trigger = page.getByRole("button", { name: "Dreaming", exact: true });
+  await expect(trigger).toBeVisible();
+  await page.evaluate(() => {
+    const actor = { backend: "codex", threadId: "agent" };
+    Object.assign((window as unknown as { pwragent: object }).pwragent, {
+      readFactoryPortfolios: async () => ({ groups: [] }),
+      readDreamingSchedules: async () => ({ schedules: [], truncated: false }),
+      dreaming: async ({ projectKey }: { projectKey?: string }) => ({ evaluations: [], preview: {
+        projectKey, candidates: [], sampled: false, estimatedUsd: 0, coverage: { eligible: 1, read: 1, failed: 0, omitted: 0 },
+        proposals: [{ actor, projectKey, key: "dream-build-" + "a".repeat(64), todoId: "older", title: "Repair",
+          kind: "script", status: "done", verification: [], runs: 2, tokens: 0, micros: 0, lastAt: 1 }],
+      } }),
+    });
+  });
+  await trigger.click();
+  const dialog = page.getByRole("dialog", { name: "Dreaming" });
+  await dialog.getByRole("button", { name: "Preview scan" }).click();
+  await expect(dialog).toContainText("Complete scan");
+  await expect(dialog).toContainText("Started fixes");
+  await expect(dialog.getByRole("button", { name: "Mark live…" })).toHaveCount(0);
+});
+
+test("identical proposal hashes on different Agents keep separate expanded reviews", async ({ page }) => {
+  await page.goto("/factory-v3-1.html");
+  const trigger = page.getByRole("button", { name: "Dreaming", exact: true });
+  await expect(trigger).toBeVisible();
+  await page.evaluate(() => {
+    let reverse = false;
+    Object.assign((window as unknown as { pwragent: object }).pwragent, {
+      readFactoryPortfolios: async () => ({ groups: [] }),
+      readDreamingSchedules: async () => ({ schedules: [], truncated: false }),
+      dreaming: async ({ projectKey, action }: { projectKey?: string; action: string }) => {
+        const proposals = ["first", "second"].map(threadId => ({
+          actor: { backend: "codex", threadId }, projectKey, key: "dream-build-" + "a".repeat(64),
+          title: threadId, detail: threadId + " evidence", kind: "script", status: "new",
+          verification: [], runs: 2, tokens: 0, micros: 0, lastAt: 1,
+        }));
+        if (reverse) proposals.reverse();
+        if (action === "preview") reverse = true;
+        return { evaluations: [], preview: { projectKey, candidates: [], sampled: false, estimatedUsd: 0, proposals } };
+      },
+    });
+  });
+  await trigger.click();
+  const dialog = page.getByRole("dialog", { name: "Dreaming" });
+  const preview = dialog.getByRole("button", { name: "Preview scan" });
+  await preview.click();
+  await dialog.getByText("Review proposal").first().click();
+  await expect(dialog.getByText(/first evidence/)).toBeVisible();
+  await preview.click();
+  await expect(dialog).toContainText("1. second");
+  await expect(dialog.getByText(/first evidence/)).toBeVisible();
 });
 
 test("an unassigned scan requires an explicit target and a fresh matching to-do", async ({ page }) => {

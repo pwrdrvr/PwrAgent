@@ -22,5 +22,10 @@ export function useDreamingAgents(desktopApi: DesktopApi | undefined, active: bo
     row.agent && !row.federation && row.executionMode === "full-access"
       ? [{ actor: { backend: row.source, threadId: row.id }, label: row.agent.name || row.title }]
       : []), [page]);
-  return { agents, refresh: inventory.refresh, error: inventory.state?.error, loading: active && Boolean(desktopApi?.getNavigationQueryPage) && !page && !inventory.state?.error };
+  return {
+    agents, refresh: inventory.refresh, error: inventory.state?.error,
+    loadMore: active && page?.nextCursor ? inventory.loadMore : undefined,
+    loading: active && Boolean(desktopApi?.getNavigationQueryPage)
+      && (inventory.loading || (!page && !inventory.state?.error)),
+  };
 }

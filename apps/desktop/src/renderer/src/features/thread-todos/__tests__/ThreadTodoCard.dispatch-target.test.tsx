@@ -757,6 +757,23 @@ describe("to-do card access", () => {
     expect(screen.getByRole("alert").textContent).toContain("Access not set");
   });
 
+  it("discards a previous peer selection when a handoff becomes owner-only", async () => {
+    const { onRun, tree, rerender } = setup();
+    await settle();
+    await choose("Machine for the new thread", "win-lab / dev");
+    await settle();
+    const builder: ThreadTodo = {
+      ...card, key: "dream-build-" + "e".repeat(64),
+      action: { type: "start_thread", prompt: "Verify", workMode: "worktree", executionMode: "default" },
+    };
+    rerender(tree(builder));
+    await settle();
+    expect(screen.queryByRole("button", { name: /^Machine for the new thread/ })).toBeNull();
+    fireEvent.click(startButton());
+    expect(onRun).toHaveBeenCalledTimes(1);
+    expect(onRun.mock.calls[0]?.[1]).not.toHaveProperty("startOnInstanceId");
+  });
+
   it.each([false, true])("only ordinary handoffs allow redirecting a fix or editing its access (builder %s)", async builder => {
     const { onRun } = setup({
       todo: { ...card, dispatchDefaults: { thread, threadExecutionMode: "auto" }, key: builder ? "dream-build-" + "a".repeat(64) : "handoff",

@@ -52,6 +52,13 @@ export type DreamingApi = DesktopApi & {
   readDreamingSchedules?: () => Promise<{ schedules: ScopedSchedule[]; truncated: boolean }>;
   readFactoryPortfolios?: () => Promise<{ groups: Portfolio[] }>;
 };
+
+// A portfolio alone says nothing about the owner's Dreaming script. Keep
+// single-schedule owners on the original profile-only workflow.
+export function supportsScopedDreaming(api: DreamingApi) {
+  return Boolean(api.readFactoryPortfolios && api.readDreamingSchedules);
+}
+
 export type DreamingSnapshot = {
   schedule?: ScopedSchedule;
   schedules: ScopedSchedule[];

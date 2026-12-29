@@ -110,6 +110,22 @@ async function chooseAgent(name: string) {
   await act(async () => { fireEvent.click(screen.getByRole("option", { name })); });
 }
 
+it("keeps the Agent inventory open when only a later page has local Full Access", async () => {
+  const desktopApi = api(empty);
+  desktopApi.getNavigationQueryPage.mockImplementation(async request => {
+    const page = await inventory(request.cursor ? [agentRows[0]!] : agentRows.slice(1))(request);
+    return { ...page, collectionSize: 3, rangeStart: request.cursor ? 2 : 0,
+      complete: Boolean(request.cursor), nextCursor: request.cursor ? undefined : "more" };
+  });
+  view(desktopApi);
+  const more = await screen.findByRole("button", { name: "Load more Agents" });
+  expect(screen.queryByText(/Give an Agent Full Access/)).toBeNull();
+  fireEvent.click(more);
+  await chooseAgent("Ops");
+  expect(desktopApi.getNavigationQueryPage.mock.calls[1]?.[0].cursor).toBe("more");
+  expect(screen.queryByRole("button", { name: "Load more Agents" })).toBeNull();
+});
+
 it("starts with the steps and offers only local Full Access Agents", async () => {
   const desktopApi = api(empty);
   view(desktopApi);

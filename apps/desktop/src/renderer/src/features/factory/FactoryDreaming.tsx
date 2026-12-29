@@ -8,7 +8,7 @@ import {
 } from "../federation-activity/savings-dreaming";
 import { useDreamingAgents } from "../federation-activity/useDreamingAgents";
 import {
-  DreamingReader, groupSummary, type DreamingApi, type DreamingSnapshot, type Portfolio, type ScopedSchedule,
+  DreamingReader, groupSummary, supportsScopedDreaming, type DreamingApi, type DreamingSnapshot, type Portfolio, type ScopedSchedule,
 } from "./factory-dreaming";
 import { DreamingResults, dollars, timeLabel } from "./FactoryDreamingResults";
 import { FactorySlideover } from "./FactorySlideover";
@@ -43,11 +43,12 @@ export function FactoryDreaming({ api, projects, current, backends, failures, on
   const [target, setTarget] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; failed?: boolean; writing?: boolean }>({ text: "" });
-  const [key, setKey] = useState(!focusCard && api.readFactoryPortfolios && current.length === 1 && !current[0]?.remoteOnly
+  const scoped = supportsScopedDreaming(api);
+  const [key, setKey] = useState(!focusCard && scoped && current.length === 1 && !current[0]?.remoteOnly
     ? current[0]?.key : undefined);
   const byKey = useMemo(() => new Map(projects.map(project => [project.key, project])), [projects]);
   useEffect(() => {
-    if (!api.readFactoryPortfolios) return;
+    if (!scoped || !api.readFactoryPortfolios) return;
     let active = true;
     void api.readFactoryPortfolios().then(response => {
       if (active) {
@@ -61,7 +62,7 @@ export function FactoryDreaming({ api, projects, current, backends, failures, on
       }
     });
     return () => { active = false; };
-  }, [api, revision]);
+  }, [api, revision, scoped]);
 
   const selected = groups.find(row => row.name === group);
   const members = selected ?? { members: current.map(p => ({ projectKey: p.key })), name: "", revision: 0 };
@@ -88,7 +89,7 @@ export function FactoryDreaming({ api, projects, current, backends, failures, on
             {selected && <span>{summary.known} of {summary.keys.size} projects{summary.partial && " · Partial"}</span>}
           </div>
           {groupError && <p role="alert">{groupError}</p>}
-          {api.readFactoryPortfolios && <div className="factory-dream__line">
+          {scoped && <div className="factory-dream__line">
             {groups.length > 0 && <Select aria-label="Project group" disabled={busy} value={group}
               options={[{ value: "", label: "Factory selection" }, ...groups.map(g => ({ value: g.name, label: g.name }))]}
               onChange={name => {
@@ -111,8 +112,7 @@ export function FactoryDreaming({ api, projects, current, backends, failures, on
           {selected && <p>{selected.name} · {choices.slice(0, 4).map(p => p.label).join(" · ")}
             {choices.length > 4 && " and " + (choices.length - 4) + " more"}</p>}
           {project && failures?.get(project.key) && <p role="alert">{failures.get(project.key)}</p>}
-          {!api.readFactoryPortfolios && current.length > 0 && <p>{current.slice(0, 4).map(p => p.label).join(" · ")}
-            {current.length > 4 && " and " + (current.length - 4) + " more"} · Project scans require an updated owner.</p>}
+          {!scoped && <p>Profile only. Update the owner for project scans and worktree proposals.</p>}
         </section>
         {!invalid && <DreamingSession key={JSON.stringify([key, target])} api={api} projects={byKey} projectKey={key} targetProjectKey={target}
           setBusy={setBusy} focusCard={!key && !target ? focusCard : undefined} backends={backends} setFeedback={setFeedback} refreshGroups={() => setRevision(value => value + 1)} />}
@@ -228,10 +228,13 @@ function DreamingSession({ api, projects, projectKey, targetProjectKey, setBusy,
           placeholder={agents.loading ? "Reading Agents…" : "Choose an Agent"} value={actor ? dreamingActorKey(actor) : ""}
           options={[...options].map(([value, entry]) => ({ value, label: entry.label }))}
           onChange={key => setChosen(options.get(key)?.actor)} />}
+        {!schedule && agents.loadMore && <button type="button" className={secondary}
+          disabled={busy || agents.loading} onClick={() => void agents.loadMore?.()}>Load more Agents</button>}
         {actor && <button type="button" className={secondary} disabled={busy}
           onClick={() => openThread(actor)}>Owner · {actor.backend} · {actor.threadId}</button>}
       </div>
       {!actor && !agents.loading && <p>{agents.error ? "Could not read Agents. Refresh to retry."
+        : agents.loadMore ? "Showing part of the Agent list. Load more to see other local Full Access Agents."
         : options.size ? "Choose a local Full Access Agent to draft proposals."
           : "No local Full Access Agent found. Check Agents in the main window, then refresh."}</p>}
       <div className="factory-dream__line">

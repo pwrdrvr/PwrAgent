@@ -1,6 +1,8 @@
 import { useState } from "react";
 import type { DreamingActor, DreamingCandidate } from "@pwragent/shared/automation-savings";
-import { threadTodoActionProject, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import {
+  resolveThreadTodoModelSettings, threadTodoActionProject, type ThreadTodo, type ThreadTodoModelSettings,
+} from "@pwragent/shared/contracts/thread-todos";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { resolveThreadTodoStartAccess } from "@pwragent/shared/thread-todo-access";
@@ -8,7 +10,8 @@ import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import { dreamingProposal, evaluationDaysLeft, failurePercent, isFailureShare } from "../federation-activity/savings-dreaming";
 import { useThreadTodoFullAccessGate, withSeenExecutionMode } from "../thread-todos/useThreadTodoFullAccessGate";
 import {
-  dreamingRows, recheckCard, worktreeBlock, type DreamingApi, type DreamingSnapshot, type RankedProposal, type StartedFix,
+  dreamingRows, recheckCard, supportsScopedDreaming, worktreeBlock,
+  type DreamingApi, type DreamingSnapshot, type RankedProposal, type StartedFix,
 } from "./factory-dreaming";
 
 export function dollars(value: number) {
@@ -52,7 +55,9 @@ export function DreamingResults(props: Props) {
   const [adopting, setAdopting] = useState<string>();
   const evaluations = result?.evaluations ?? [];
   const tracking = new Set(evaluations.map(item => item.id));
-  const rows = dreamingRows(cards, preview?.proposals ?? []);
+  const scoped = supportsScopedDreaming(api);
+  const rows = dreamingRows(scoped ? cards : cards.filter(card => dreamingProposal(card)), scoped ? preview?.proposals ?? [] : []);
+  const trackable = new Set(result?.startedFixes?.map(fix => fix.todoId));
   const fixes = new Map([...started, ...result?.startedFixes ?? []].map(fix => [fix.todoId, fix]));
   const visible = rows.filter(({ proposal, card }) => {
     if (proposal?.status === "dismissed") return false;
@@ -69,10 +74,12 @@ export function DreamingResults(props: Props) {
     && (!projectKey || fix.projectKey === projectKey) && (!targetProjectKey || fix.targetProjectKey === targetProjectKey));
   const coverage = preview?.coverage;
   const partial = preview?.sampled || (coverage && (coverage.failed > 0 || coverage.omitted > 0 || coverage.read < coverage.eligible));
+  const complete = preview?.sampled === false && coverage && coverage.failed === 0
+    && coverage.omitted === 0 && coverage.read === coverage.eligible;
   const backends = new Map(props.backends?.map(entry => [entry.kind, entry]));
 
-  function start(card: ThreadTodo, proposal?: RankedProposal) {
-    const options = { workMode: "worktree" as const };
+  function start(card: ThreadTodo, modelSettings: ThreadTodoModelSettings, proposal?: RankedProposal) {
+    const options = { workMode: "worktree" as const, modelSettings };
     void gate.gateRun(card, options, () => act("Starting worktree…", async () => {
       const current = await recheckCard(api, card);
       const reason = worktreeBlock(current, projects);
@@ -115,7 +122,8 @@ export function DreamingResults(props: Props) {
       {props.focusId && !cards.some(card => card.id === props.focusId)
         && !fixes.has(props.focusId) && !tracking.has(props.focusId)
         && <p>The selected to-do is no longer open here. Check its status in To-dos.</p>}
-      {preview ? <p>{partial ? "Partial scan · Older runs may be missing" : "Complete scan · Last 7 days"}
+      {preview ? <p>{partial ? "Partial scan · Some evidence may be missing"
+        : complete ? "Complete scan · Last 7 days" : "Coverage unknown · Last 7 days"}
         {preview.estimatedUsd > 0 ? " · Estimated classification cost " + dollars(preview.estimatedUsd)
           : " · No paid classification needed"}</p> : <p>Preview recurring spend and failures before drafting fixes.</p>}
       {coverage && <p>Correction threads · {coverage.read} of {coverage.eligible} read · {coverage.failed} failed · {coverage.omitted} omitted</p>}
@@ -144,7 +152,7 @@ export function DreamingResults(props: Props) {
         </div>)}
       </details>}
       {preview && !preview.candidates.length && !preview.proposals?.length && !preview.guidance?.length
-        && <p>{partial ? "No match in the sample." : "No recurring work found."} Preview again after more runs.</p>}
+        && <p>{complete ? "No recurring work found." : "No match in the available evidence."} Preview again after more runs.</p>}
       {!visible.length && Boolean(preview?.candidates.length)
         && <p>Run now to draft to-dos from eligible work.</p>}
       {visible.map(({ proposal, card }, index) => {
@@ -152,18 +160,25 @@ export function DreamingResults(props: Props) {
         const legacy = card && dreamingProposal(card);
         const build = card?.action?.type === "start_thread" ? card.action : undefined;
         const destination = proposal?.projectKey ?? proposal?.targetProjectKey;
-        const backend = build?.backend ?? card?.backend;
+        const settings = card && build && resolveThreadTodoModelSettings({
+          thread: card.dispatchDefaults?.thread ?? { backend: card.backend },
+          action: build, lastDispatch: card.dispatchDefaults?.lastDispatch,
+        }).settings;
+        const backend = settings?.backend;
         const access = card && build?.executionMode && backend && resolveThreadTodoStartAccess({
           card: build, sourceBackend: card.backend, sourceExecutionMode: card.dispatchDefaults?.threadExecutionMode ?? "default",
           destination: backends.get(backend), destinationBackend: backend,
         });
-        const checkPreview = !proposal && api.readFactoryPortfolios && build;
+        const checkPreview = !proposal && build;
         const reason = card && !legacy && ((access?.status === "refused" ? access.message : undefined)
           ?? worktreeBlock(card, projects)
           ?? (proposal && destination !== target?.key ? "Project mismatch. Refresh and check the original to-do." : undefined));
         const actor = card ? { backend: card.backend, threadId: card.threadId } : proposal?.actor;
         const label = destination ? projects.get(destination)?.label ?? destination : target?.label;
-        return <div className="factory-dream__row" key={proposal?.key ?? card?.key ?? card?.id}>
+        const rowKey = card ? "card:" + card.id : JSON.stringify([
+          actor?.backend, actor?.threadId, proposal?.todoId, destination, proposal?.key,
+        ]);
+        return <div className="factory-dream__row" key={rowKey}>
           <div className="factory-dream__line">
             <strong>{proposal && (index + 1) + ". "}{proposal?.title ?? card?.title}</strong>
             <span>{proposal?.kind ?? legacy?.kind ?? "Worktree"} · {proposal?.status === "done" ? (proposal.launched ? "Started" : "Closed")
@@ -190,7 +205,8 @@ export function DreamingResults(props: Props) {
               {proposal.status === "new" && destination && <p>Run now to draft a to-do for review.</p>}
               {proposal.status === "open" && !card && <p>To-do unavailable. Refresh or inspect the original Agent.</p>}
             </>}
-            {build && <><p>{target?.path} · {build.backend ?? card?.backend} · {build.model ?? "Inherited model"}
+            {build && settings && <><p>{target?.path} · {settings.backend} · {settings.model ?? "Provider default"}
+              {settings.reasoningEffort && " · " + settings.reasoningEffort}
               {" · "}{access?.status === "ready" && (access.selected?.kind === "native" ? access.selected.label
                 : { "full-access": "Full Access", default: "Default Access", auto: "Auto" }[access.executionMode])}</p>
               <strong>Prompt for the new thread</strong>
@@ -201,8 +217,8 @@ export function DreamingResults(props: Props) {
             {reason && <p role="alert">{reason}</p>}
             {card?.error && <p role="alert">{card.error}</p>}
             <div className="factory-dream__line">
-              {card && build && !legacy && !reason && !checkPreview && api.runThreadTodoAction && <button type="button" className={primary}
-                disabled={busy} onClick={() => start(card, proposal)}>Start in worktree</button>}
+              {card && settings && !legacy && !reason && !checkPreview && api.runThreadTodoAction && <button type="button" className={primary}
+                disabled={busy} onClick={() => start(card, settings, proposal)}>Start in worktree</button>}
               {card && legacy && !legacy.reviewOnly && actor && api.dreaming && <>
                 <button type="button" className={secondary} disabled={busy} onClick={() => void act("Testing draft…", async () => {
                   const { test } = await api.dreaming!({ action: "test", actor, todoId: card.id });
@@ -232,7 +248,8 @@ export function DreamingResults(props: Props) {
         <div className="factory-dream__line">
           {fix.startedThread && <button type="button" className={secondary} disabled={busy}
             onClick={() => openThread(fix.startedThread!)}>Open fix thread</button>}
-          {api.dreaming && track(fix.todoId, fix.actor)}
+          {api.dreaming && trackable.has(fix.todoId) ? track(fix.todoId, fix.actor)
+            : <span>Tracking unavailable. Refresh to confirm this fix with the owner.</span>}
         </div>
       </div>)}
     </section>}
