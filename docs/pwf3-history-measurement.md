@@ -91,6 +91,62 @@ fresh phone cache, 500 available saved rows produce at most one compact
 screen of claims. The four-message example transfers 10 of 19 UTF-8
 bytes after a six-byte edit and a four-byte append.
 
+## Reuse across several views
+
+A viewer keeps verified message text in memory per thread, screen, owner
+and grant. Reuse depends on the bytes held, not on how many threads are open.
+Only one transcript is subscribed at a time, and these reads add none.
+
+Run the following after checking out local CPU capacity.
+
+```sh
+PWRAGENT_MEASURE_HISTORY=1 pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 \
+  --silent=false pwf3-viewer-reuse pwf3-phone-window.test.ts
+```
+
+`pwf3-viewer-reuse.test.ts` reads one 16 KiB active message in each of 1,
+4, 5 and 8 threads through the encrypted desktop graph, in order, twice.
+`pwf3-phone-window.test.ts` does the same through the phone session. Both
+count message text in decoded replies at the viewer, direct and routed.
+
+| Body bytes on the next pass | Four views kept | Shared 8 MiB |
+| --- | ---: | ---: |
+| 1 or 4 threads | 0 | 0 |
+| 5 threads | 81,920 | 0 |
+| 8 threads | 131,072 | 0 |
+| 8 threads after one 16 KiB edit | 131,072 | 16,384 |
+| 8 threads after each gains 24 bytes | 131,264 | 192 |
+| 5 threads after a relink, promotion or stream reset | 81,920 | 0 |
+| 4 threads on each of two owners | 131,072 | 0 |
+| 8 threads after access is withdrawn and restored | 131,072 | 131,072 |
+
+The first three rows are the same on the phone. The rest are desktop
+readings on the routed graph. The edit and growth rows match on a direct link.
+
+A store holds at most 8 MiB of text, 8,192 pieces, 1,024 pages and 512
+saved positions, which is what four full views held before. Each view is
+still limited to 2 MiB. A view is charged its text or one 16 KiB piece,
+whichever is larger, so a store has at most 512 views. When a limit is
+reached the least recently opened view leaves whole. The four most recently
+opened always fit. A read in flight on a view that leaves ends with an
+expired position.
+
+With 1 MiB read into each view, eight reopen with no body. A ninth sends
+its own 1 MiB and displaces one view. Cycling through all nine in order
+then resends 9 MiB, because each read displaces the view needed next.
+
+Revocation, a changed grant and a lost listing drop every affected view at
+once, whatever the count. A view is reused only for the same profile,
+viewer, owner, grant, screen and thread, and the owner proves every piece
+again on each read. A view whose grant changed without the client retiring
+it can no longer be claimed. It used to leave after four further opens and
+now stays until a limit needs its place.
+
+`pwf3-viewer-reuse.dst.property.test.ts` compares the store with the
+four-view rule over generated opens, edits, rewinds, grant changes and
+resets, against an independent replay, and schedules revocation between a
+request and its commit.
+
 ## Passive owner window
 
 To measure the owner independently of the wire, reserve CPU as above and run
