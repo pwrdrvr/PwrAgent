@@ -5167,7 +5167,7 @@ class DesktopAppServerService {
         (summaries?.backends ?? [])
           .filter((entry) => entry.available)
           .map((entry) => entry.kind === "claude"
-            ? { ...entry, claudeExtraUsage: getDesktopBackendRegistry().factoryClaudeExtraUsage() }
+            ? { ...entry, claudeExtraUsage: getDesktopBackendRegistry().factoryClaudeExtraUsage?.() }
             : entry),
         [bindings?.jev, bindings?.openai],
       ),

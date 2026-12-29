@@ -183,7 +183,9 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
 
   const costsOf = (projectKey: string) => {
     const { spendUsd, turnMaxUsd, jevMaxUsd, codingBudgetMode } = deps.costs(projectKey);
-    return digest([spendUsd, turnMaxUsd, jevMaxUsd, codingBudgetMode ?? "capped"]);
+    return codingBudgetMode === "unlimited"
+      ? digest([spendUsd, turnMaxUsd, jevMaxUsd, codingBudgetMode])
+      : digest([spendUsd, turnMaxUsd, jevMaxUsd]);
   };
   const waitOver = ({ until, costs }: NonNullable<RecoveryRecord["wait"]>, projectKey: string) =>
     (until !== undefined && deps.now() >= until) || costs !== costsOf(projectKey);

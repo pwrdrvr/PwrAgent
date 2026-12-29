@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import { buildPullRequestStatusKey } from "@pwragent/shared/contracts/navigation";
 import { BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_LAUNCH_REQUEST_CEILINGS, resolveEffectiveProjectWorkflow, resolveFactoryProjectAutomation, type FactoryProjectSetupSnapshot } from "@pwragent/shared/factory-workflow";
 import { SqliteFactoryLaunchSpendStore } from "@pwragent/sqlite-storage/factory-launch-spend-store";
 import { operatorSetup } from "../agent-tools/factory-project-setup-validation";
@@ -583,5 +585,82 @@ describe("subscription unlimited coding DST & scaling audit", () => {
       preview: [],
     }));
     expect(result).toEqual({ budget });
+  });
+
+  it("property: persisted recovery wait.costs stays compatible for capped projects and flips bidirectionally on codingBudgetMode changes", () => {
+    const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+    fc.assert(
+      fc.property(
+        fc.double({ min: 1, max: 500, noNaN: true, noDefaultInfinity: true }),
+        fc.double({ min: 0.05, max: 50, noNaN: true, noDefaultInfinity: true }),
+        fc.double({ min: 0.01, max: 5, noNaN: true, noDefaultInfinity: true }),
+        fc.constantFrom<undefined | "capped">(undefined, "capped"),
+        (spendUsd, turnMaxUsd, jevMaxUsd, cappedMode) => {
+          let currentMode: undefined | "capped" | "unlimited" = cappedMode;
+          const pr = {
+            provider: "github.com",
+            org: "example",
+            repo: "orchard",
+            number: 42,
+            headSha: "1".repeat(40),
+          };
+          const claimId = digest([buildPullRequestStatusKey(pr as never), pr.headSha]);
+          const storeMap = new Map<string, string>();
+          storeMap.set(claimId, JSON.stringify({
+            claimId,
+            projectKey: "directory:/proj",
+            threadRef: "pwragent://thread/t1?backend=codex",
+            phase: "held",
+            detail: "Factory daily budget exceeded.",
+            models: [],
+            counters: {},
+            wait: { costs: digest([spendUsd, turnMaxUsd, jevMaxUsd]) },
+          }));
+          const engine = createFactoryLaunchRecovery({
+            costs: () => ({ spendUsd, turnMaxUsd, jevMaxUsd, codingBudgetMode: currentMode }),
+            store: {
+              read: (key) => storeMap.get(key),
+              replace: () => false,
+            },
+            ci: {} as never,
+            now: () => 1_700_000_000_000,
+            report: () => undefined,
+            directory: async () => "/proj",
+            validateModel: async () => undefined,
+            idle: () => true,
+            check: async () => undefined,
+            readAutomation: async () => undefined,
+            classify: async () => ({ answers: {} }),
+            reserveSpend: async () => async () => undefined,
+            repair: async () => "",
+            conflict: async () => null,
+            verify: async () => undefined,
+            push: async () => undefined,
+          });
+
+          expect(engine.resumable(pr as never, "directory:/proj")).toBe(false);
+          currentMode = "unlimited";
+          expect(engine.resumable(pr as never, "directory:/proj")).toBe(true);
+          currentMode = cappedMode;
+          expect(engine.resumable(pr as never, "directory:/proj")).toBe(false);
+
+          storeMap.set(claimId, JSON.stringify({
+            claimId,
+            projectKey: "directory:/proj",
+            threadRef: "pwragent://thread/t1?backend=codex",
+            phase: "held",
+            detail: "Factory daily budget exceeded.",
+            models: [],
+            counters: {},
+            wait: { costs: digest([spendUsd, turnMaxUsd, jevMaxUsd, "unlimited"]) },
+          }));
+          currentMode = "unlimited";
+          expect(engine.resumable(pr as never, "directory:/proj")).toBe(false);
+          currentMode = cappedMode;
+          expect(engine.resumable(pr as never, "directory:/proj")).toBe(true);
+        },
+      ),
+      { numRuns: 5 },
+    );
   });
 });
