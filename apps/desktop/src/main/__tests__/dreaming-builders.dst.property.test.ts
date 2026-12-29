@@ -3,6 +3,8 @@ import { expect, it } from "vitest";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { ThreadTodoStorage } from "@pwragent/owner-core/thread-todo-storage";
 import { rankDreaming, type DreamingObservation } from "@pwragent/owner-core/dreaming-proposals";
+import { evaluateStudies } from "@pwragent/owner-core/dreaming-study";
+import { builderCards } from "../workflows/dreaming-builders";
 import { hydrateLocalTodosAsDeliveryLoopItems } from "../factory/factory-tracker-local";
 import { ThreadTodoService, type ThreadTodoActionRunners } from "../thread-todos/thread-todo-service";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
@@ -90,6 +92,18 @@ it("visits each owner thread once and rejects cross-project recurrence regardles
     expect(result.proposals.map(p => p.runs)).toEqual(own.length < 2 ? [] : [own.length]);
     expect(rankDreaming(rows.reverse(), { projectKey }, resolve)).toEqual(result);
   }), { numRuns: dstRunCount(12) });
+});
+
+it("uses priced completions for both cost means and every outcome for success rates", () => {
+  const scope = { targetProjectKey: projectKey };
+  const priced = { source: "automation", slug: "poll", at: 1, success: 1, micros: 1_000_000, tokens: 0 };
+  const failed = { ...priced, success: 0, micros: null };
+  const { proposals } = rankDreaming([priced, failed, priced], scope, () => undefined);
+  const { baseline } = builderCards(proposals, scope)[0]!.evidence;
+  expect(baseline).toMatchObject({ metric: "usd", before: 1, beforeRuns: 2, beforeSuccessPct: 200 / 3 });
+  const study = { ...baseline, metric: "usd" as const, source: priced.source, slug: priced.slug, startedAt: 2, id: "study" };
+  const after = { ...priced, at: 3 };
+  expect(evaluateStudies([study], [after, after], 4)).toMatchObject([{ status: "unchanged", after: 1 }]);
 });
 
 it("bounds distinct thread reads and flags partial coverage", () => {

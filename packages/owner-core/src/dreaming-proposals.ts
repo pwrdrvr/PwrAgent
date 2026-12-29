@@ -14,7 +14,7 @@ export type DreamingObservation = Observation & {
 };
 
 type Group = Pick<DreamingProposal, "source" | "slug" | "projectKey" | "runs" | "tokens" | "micros"
-  | "affectedRuns" | "failures" | "retries" | "errors" | "lastAt"> & { threads: Map<string, DreamingActor> };
+  | "affectedRuns" | "failures" | "retries" | "errors" | "lastAt"> & { measuredRuns: number; threads: Map<string, DreamingActor> };
 
 function instructions(group: Group) {
   const { slug, source, retries, failures, errors } = group;
@@ -99,14 +99,17 @@ export function rankDreaming(rows: DreamingObservation[], scope: DreamingScope,
     const key = JSON.stringify([projectKey, source, slug]);
     let group = groups.get(key);
     if (!group) {
-      group = { source, slug, projectKey, runs: 0, tokens: 0, micros: 0, lastAt: 0, threads: new Map(),
+      group = { source, slug, projectKey, runs: 0, measuredRuns: 0, tokens: 0, micros: 0, lastAt: 0, threads: new Map(),
         affectedRuns: 0, errors: 0, failures: 0, retries: 0 };
       groups.set(key, group);
     }
     if (ref && backend && isAppServerBackendKind(backend) && threadId) group.threads.set(ref, { backend, threadId });
     group.runs++;
-    group.tokens += row.tokens;
-    group.micros += row.micros ?? 0;
+    if (row.micros !== null) {
+      group.measuredRuns++;
+      group.tokens += row.tokens;
+      group.micros += row.micros;
+    }
     group.affectedRuns += Number(row.success === 0 || !!row.errors || !!row.retries);
     group.failures += Number(row.success === 0);
     group.retries += row.retries ?? 0;
@@ -128,7 +131,7 @@ export function rankDreaming(rows: DreamingObservation[], scope: DreamingScope,
   const prior = feedback?.(keyed.map(row => row.key));
   // Settled cards must not permanently hide lower-ranked new work.
   if (prior?.size) keyed.sort((a, b) => Number(prior.has(a.key)) - Number(prior.has(b.key)));
-  const proposals = keyed.slice(0, 8).map(({ group, key }): DreamingProposal => {
+  const proposals = keyed.slice(0, 8).map(({ group, key }): DreamingProposal & { measuredRuns: number } => {
     const { threads, ...counts } = group;
     const detail = (group.projectKey ? "Project" : "Unattributed profile") + " · " + group.source + " · "
       + group.runs + " sampled runs in 7 days · " + threads.size + " linked threads · " + group.failures
