@@ -159,7 +159,10 @@ export function factoryBudgetOutlook(budget: FactoryDayBudget, turnMaxUsd?: numb
       + (source ? `, set by ${factoryDailyLimitSources[source]}` : "")
       + `: ${usd(budget.spentUsd)} charged, ${held}. `
       + (reserves === undefined
-        ? known ? "A coding turn reserves $0.00, so the limit holds none back. "
+        ? known
+          ? budget.limitUsd > 0
+            ? "A coding turn reserves $0.00, so the limit holds none back. "
+            : "The $0.00 daily limit stops coding turns until it is raised. "
           : "No coding turn is reserved until Project setup has a daily limit and a confirmed per-turn maximum. "
         : `Each coding turn reserves ${usd(reserves)}: ${turns(left!)} left today, ${turns(perDay!)} in a whole day. `)
       + "Resets at 00:00 UTC.",

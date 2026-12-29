@@ -7,11 +7,11 @@ import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import {
   BUILTIN_FACTORY_WORKFLOWS, BUILTIN_PR_LATE_WORKFLOW_ID, deriveLocalPrePrPlan, disposeLocalThread,
-  FactoryDailyLimitReached, factoryDailyLimitReason,
+  FactoryDailyLimitReached, factoryDailyLimitReason, resolveFactoryProjectAutomation,
   type FactoryLocalItem, type FactoryWorkflowRun,
 } from "@pwragent/shared/factory-workflow";
 import { SqliteFactoryWorkflowRunStore } from "@pwragent/sqlite-storage/factory-workflow-run-store";
-import { createFactoryAgentToolsHandler } from "../factory/factory-agent-tools-service";
+import { createFactoryAgentToolsHandler, handleFactoryProjectSetup } from "../factory/factory-agent-tools-service";
 import { drainSchedulerUntil } from "./helpers/dst-kit";
 import { budgetMachine, projectKey, T0, threadRef, type BudgetMachine } from "./helpers/factory-budget-machine";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
@@ -234,6 +234,84 @@ describe("a branch held by the daily limit", () => {
     const state = await readState(m, [runningItem]);
     expect(state.queue.summary.heldCount).toBe(0);
     expect(state.queue.needsYou).toEqual([]);
+  });
+
+  it("keeps hold metadata and heldCount when a review repair round is budget-held while retaining run.running", async () => {
+    const m = machine();
+    await m.reserve("investigate", TURN_USD, "pwr-1044");
+    const refused = await refusal(m.reserve("review", TURN_USD, "pwr-1044", "review"));
+    const reason = factoryDailyLimitReason(refused, ", then resume");
+    const repairHeldRun: FactoryWorkflowRun = {
+      backend: "codex", threadId: "pwr-1044", workflowId: BUILTIN_PR_LATE_WORKFLOW_ID, resumedGates: [], updatedAt: T0,
+      done: [{ stepId: "investigate", headOid: head, baseOid: base, policyKey, at: T0, turnId: "turn-1" }],
+      running: {
+        stepId: "review", startedAt: T0,
+        claim: {
+          claimId: "claim-1", planDigest: "plan-1", projectKey, worktreePath: "/workspace/orchard",
+          branch: "pwr-1044", baseBranch: "origin/main", headOid: head, baseOid: base, policyKey,
+        },
+      },
+      heldUntil: refused.until,
+      log: [{ at: T0, stepId: "review", stepLabel: "/review", event: "note", headOid: head, detail: reason }],
+    };
+    const item = localItem(repairHeldRun, base);
+    expect(item.disposition.nextStep).toMatchObject({ step: { id: "review" }, status: "running" });
+    const state = await readState(m, [item]);
+    expect(state.queue.summary.heldCount).toBe(1);
+    const heldEntry = [...state.queue.needsYou, ...((state.queue as { prePr?: Record<string, unknown>[] }).prePr ?? [])]
+      .find((entry) => entry.title === "PWR-1044");
+    expect(heldEntry).toMatchObject({
+      hold: { step: "/review", until: new Date(MIDNIGHT).toISOString(), reason },
+    });
+  });
+
+  it("omits coding turn reservations in read_factory_project_setup for non-PR-Late workflows and $0 daily limits", async () => {
+    const policy = {
+      directory: "/workspace/orchard",
+      origin: { host: "github.com", owner: "acme", repo: "orchard" },
+      policy: defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: base, found: false }),
+      warnings: [] as string[],
+    };
+    const readSetup = async (workflowId: string, spendUsd: number) => {
+      const assignment = {
+        workflowId, attestedPlanDigest: "plan-1",
+        automation: { ...resolveFactoryProjectAutomation(), spendUsd, turnMaxUsd: 35, models: { investigation: "m", review: "m", repair: "m", decision: "d" } },
+      };
+      const config = {
+        tracking: { [projectKey]: true },
+        workflowLibrary: { workflows: [], snippets: [], assignments: { [projectKey]: assignment } },
+      };
+      const response = await handleFactoryProjectSetup({
+        readRegisteredPolicy: async () => policy,
+        environment: async () => ({
+          owner: { instanceId: "local", label: "Local" },
+          ownership: { complete: true, warnings: [] },
+          localOnly: false, localThreadRefs: [], config,
+          modelPlan: () => ({ digest: "plan-1", summaries: [], holds: [] }),
+          costToday: { day: "2026-12-26", spentUsd: 0, heldUsd: 0, usedUsd: 0 },
+        }),
+        listSkills: async () => [],
+        readLoopConfig: () => undefined,
+        linearDiscovery: () => "missing",
+        enroll: async () => { throw new Error("unused"); },
+        readLibrary: () => config.workflowLibrary,
+        authorizedAgent: async () => true,
+        saveAssignment: async () => config.workflowLibrary,
+      }, { operation: "read_factory_project_setup", args: { projectKey }, context: { now: T0 } });
+      if (!response.ok) throw new Error(response.error.message);
+      return (response.data as { budget: ReturnType<typeof factoryBudgetOutlook> }).budget;
+    };
+    // Non-PR-Late workflow reserves no coding turns even if turnMaxUsd remained on automation.
+    const prEarly = await readSetup("pr-early", 500);
+    expect(prEarly).not.toHaveProperty("nextReservationUsd");
+    expect(prEarly).not.toHaveProperty("fullTurnsLeft");
+    // $0 daily limit stops coding turns and omits turn reservations.
+    const zeroLimit = await readSetup(BUILTIN_PR_LATE_WORKFLOW_ID, 0);
+    expect(zeroLimit).not.toHaveProperty("nextReservationUsd");
+    expect(zeroLimit).not.toHaveProperty("fullTurnsLeft");
+    // Active PR Late with positive daily limit reports turn reservations as expected.
+    const prLate = await readSetup(BUILTIN_PR_LATE_WORKFLOW_ID, 500);
+    expect(prLate).toMatchObject({ nextReservationUsd: 35, fullTurnsLeft: 1, fullTurnsPerDay: 1 });
   });
 
   it("scans each launch turn once across threads in readFactoryCost (O(T + L), not O(T * L))", () => {

@@ -240,11 +240,16 @@ export async function handleFactoryProjectSetup(
       ...env, localOnly: environment?.localOnly ?? githubStatus?.hasGithubOrigin === false,
     }, project));
     // The same reading as the cap, divided by what one coding turn reserves.
+    const turnMaxUsd = snapshot.workflow.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+      && snapshot.workflow.prMode === "late"
+      && snapshot.automation.spendUsd > 0
+      ? snapshot.automation.turnMaxUsd
+      : undefined;
     const budget = env.costToday && factoryBudgetOutlook(
-      factoryDayBudget(env.costToday, snapshot.dailyLimits ?? []), snapshot.automation.turnMaxUsd,
+      factoryDayBudget(env.costToday, snapshot.dailyLimits ?? []), turnMaxUsd,
     );
     const turnsNote = factoryDailyTurnsNote(
-      snapshot.automation.spendUsd, snapshot.automation.turnMaxUsd, factoryLaunchTurnsPerBranch(snapshot.workflow),
+      snapshot.automation.spendUsd, turnMaxUsd, factoryLaunchTurnsPerBranch(snapshot.workflow),
     );
     return { ok: true, data: {
       ...snapshot,
@@ -1309,7 +1314,13 @@ export function createFactoryAgentToolsHandler(
     for (const item of locals?.slice(0, limit) ?? []) {
       const { disposition } = item;
       const next = disposition.nextStep;
-      const hold = !item.agentRunning && next && next.status !== "running" ? factoryLocalHold(item.run, now) : undefined;
+      // A budget-held review repair round intentionally retains `run.running` (giving `next.status === "running"`),
+      // so gate on actual active execution rather than `next.status`.
+      const activeExecution = item.agentRunning
+        || item.review?.status === "running"
+        || item.git?.rebaseInProgress === true
+        || Boolean(item.run?.running?.manualActionId);
+      const hold = next && !activeExecution ? factoryLocalHold(item.run, now) : undefined;
       if (hold) queueHeldCount += 1;
       const rerun = next?.stale ? factoryReceiptStaleReason(item.run?.done.findLast((receipt) => receipt.stepId === next.step.id), {
         headOid: item.headOid, baseOid: item.git.baseTipCommit, policyKey: item.policyKey,

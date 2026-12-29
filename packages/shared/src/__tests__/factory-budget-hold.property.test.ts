@@ -140,10 +140,13 @@ describe("the budget outlook", () => {
     expect(outlook.summary).toContain("No coding turn is reserved until Project setup has a daily limit and a confirmed per-turn maximum.");
   });
 
-  it("counts no turns when a turn reserves nothing", () => {
+  it("counts no turns when a turn reserves nothing, and says a $0 daily limit stops coding turns", () => {
     const outlook = factoryBudgetOutlook(budget(0, 0), 0);
     expect(outlook).toMatchObject({ nextReservationUsd: 0, summary: expect.stringContaining("A coding turn reserves $0.00, so the limit holds none back.") });
     expect(outlook).not.toHaveProperty("fullTurnsLeft");
+    const blocked = factoryBudgetOutlook(budget(0, 0, [{ source: "setup", usd: 500 }, { source: "machine", usd: 0 }]), 0);
+    expect(blocked.summary).not.toContain("holds none back");
+    expect(blocked.summary).toContain("The $0.00 daily limit stops coding turns until it is raised.");
   });
 
   // Oracle: the ledger admits a turn exactly while used + reserved <= limit, in whole micros.
