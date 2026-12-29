@@ -41,8 +41,8 @@ export function completedDreamingScan(run: WorkflowRun, read: (key: string) => u
   if (!Array.isArray(scan?.openKeys) || typeof scan.sampled !== "boolean") return;
   const draft = frame.outputs.draft ? read(frame.outputs.draft) as { cards: { key: string }[] } : undefined;
   const keys = new Set([...scan.openKeys, ...scan.cards.map(c => c.key), ...(draft?.cards ?? []).map(c => c.key)]);
-  // Eight ranked repairs, two guidance reviews and at most eight decisions.
-  if (keys.size > 18) return;
+  // Eight ranked repairs, two guidance reviews, two repeats and eight decisions.
+  if (keys.size > 20) return;
   // The source is the owner's pinned observation, never text from the
   // classifier, to-do, or diff. Store no titles, commands or conversation.
   const citations = new Map<string, DreamingActor[]>();
@@ -82,7 +82,16 @@ export function saveDreamingScan(state: StateDb, id: string,
   const open = [...openBuilders(state, result.keys), ...cards.map(card => ({ ...card, actor }))];
   const prior = recent(state);
   const saved = new Map(prior.flatMap(scan => scan.open.map(row => [reviewId(row), row.citations] as const)));
-  const scan: StoredScan = { ...scope, actor, at, sampled: result.sampled, open: open.map(row => {
+  // A repeat drops out of ranking once offered. Preserve outstanding reviews
+  // only for the same scope, original actor, card and key.
+  const previous = prior.find(s => s.projectKey === scope.projectKey && s.targetProjectKey === scope.targetProjectKey);
+  if (previous?.open.some(row => row.key.startsWith("correction-"))) {
+    const seen = new Set(open.map(reviewId));
+    for (const review of reconcileScans(state, [previous])[0]!.open) {
+      if (review.key.startsWith("correction-") && !seen.has(reviewId(review))) open.push(review);
+    }
+  }
+  const scan: StoredScan = { ...scope, actor, at, sampled: result.sampled || open.length > 40, open: open.slice(0, 40).map(row => {
     const citations = saved.get(reviewId(row)) ?? result.citations.get(row.key);
     return citations ? { ...row, citations } : row;
   }) };
@@ -93,7 +102,10 @@ export function saveDreamingScan(state: StateDb, id: string,
 // Reconcile the last scan with native card state in two bounded reads. An
 // unrelated card reusing a dismissed key must never revive an old finding.
 export function readDreamingScans(state: StateDb): DreamingScan[] {
-  const scans = recent(state);
+  return reconcileScans(state, recent(state));
+}
+
+function reconcileScans(state: StateDb, scans: StoredScan[]): DreamingScan[] {
   const refs = scans.flatMap(scan => scan.open);
   if (!refs.length) return scans;
   const ids = refs.filter(r => !isDreamingBuilderKey(r.key)).map(r => r.todoId);

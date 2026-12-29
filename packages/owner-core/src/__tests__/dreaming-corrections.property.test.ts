@@ -102,3 +102,47 @@ it("keeps a negative instruction distinct and canonicalizes equivalent redirects
   expect(correctionRule("Actually, use pnpm rather than npm.")).toEqual(a);
   expect(correctionRule("Don't use pnpm.")).toEqual({ policy: "forbid", action: "use", subject: "pnpm" });
 });
+
+it("uses one generation per adoption, independent of source order, changing counts and duplicate deliveries", () => {
+  const key = clusterCorrections([signal("a"), signal("b")], now)[0]!.key;
+  const outcome = { key, at: now - 5, todoId: "adopted", status: "adopted" };
+  const reads = [
+    { project: "local", first: now - 10, last: now },
+    { project: "local", first: now - 9, last: now - 8 },
+    { project: "outside", first: now - 20, last: now },
+  ];
+  const samples = (ids: number[], history = outcome) => correctionReport([
+    { ...signal("a"), at: now - 5, id: "old" },
+    ...ids.map(id => ({ ...signal("a"), id: String(id) })),
+  ], now, new Set(), () => [history], reads).recurrences;
+  const generation = samples([0])[0]!.key;
+  fc.assert(fc.property(fc.array(fc.integer({ min: 0, max: 16 }), { minLength: 1, maxLength: 48 }), ids => {
+    const matches = samples(ids);
+    expect(matches).toEqual(samples([...ids, ...ids].reverse()));
+    expect(matches).toMatchObject([{ key: generation, runs: new Set(ids).size }]);
+    expect(matches[0]!.summary).toContain("Before 1 correction / 2 threads read");
+    expect(matches[0]!.summary).toContain(" / 1 thread read");
+    expect(matches[0]!.citations).toEqual([{ backend: "codex", threadId: "a" }]);
+  }), { numRuns: 20 });
+  expect(samples([1], { ...outcome, status: "dismissed" })).toEqual([]);
+  expect(samples([1], { ...outcome, status: "drafted" })).toEqual([]);
+  expect(samples([1], { ...outcome, at: now })).toEqual([]);
+  expect(samples([1], { ...outcome, todoId: "second" })[0]?.key).not.toBe(generation);
+});
+
+it("keeps a shared adoption in one scope and separates declined findings from thread reads", () => {
+  const projects = new Set(["/private/library", "/private/app"]);
+  const rows = [...projects].map((project, i) => ({ ...signal("t" + i), project }));
+  const root = correctionReport(rows, now, projects, () => []).corrections[0]!;
+  const history = { key: root.key, status: "adopted", at: now - studyWindow - 1, todoId: "first" };
+  const result = correctionReport([...rows, { ...rows[0]!, id: "r", kind: "declined" }], now, projects, () => [history],
+    [...projects, "elsewhere"].map(project => ({ project, first: now, last: now })));
+  expect(result.corrections).toEqual([]);
+  expect(result.recurrences).toHaveLength(1);
+  const [repeat] = result.recurrences;
+  expect(repeat?.summary).toContain("baseline unavailable");
+  expect(repeat?.summary).toContain("After 2 corrections / 2 threads read");
+  expect(repeat?.summary).toContain("2 projects");
+  expect(repeat?.summary).toContain("A 2, B 1");
+  expect(JSON.stringify(result)).not.toContain("private");
+});

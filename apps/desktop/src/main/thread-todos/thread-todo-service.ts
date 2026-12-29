@@ -1,4 +1,4 @@
-import { dreamingOffer } from "./dreaming-offer";
+import { correctionOffer, dreamingOffer } from "./dreaming-offer";
 import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { DIRECTOR_TODO_OWNER_PREFIX, type DirectorTodoDestination } from "@pwragent/shared/contracts/thread-todos";
@@ -74,6 +74,10 @@ import {
   threadTodoPlanTitle,
   type ThreadTodoPlan,
 } from "./thread-todo-plan.js";
+
+function correctionReview(todo: ThreadTodo) {
+  return !todo.action && /^correction-[a-f0-9]{64}$/.test(todo.key ?? "");
+}
 
 type StartThreadAction = Extract<ThreadTodoAction, { type: "start_thread" }>;
 export type AddThreadTodoAction =
@@ -569,6 +573,11 @@ export class ThreadTodoService {
     mayReplace?: (open: ThreadTodo) => boolean;
   }): { todo: ThreadTodo; created: boolean } {
     const { backend, threadId, input, sourceProject } = params;
+    const repeat = correctionOffer.getStore();
+    if (repeat && (repeat.key !== input.key || repeat.actor.backend !== backend || repeat.actor.threadId !== threadId
+      || input.action || input.items?.length || input.prerequisites?.length)) {
+      throw new ThreadTodoError("conflict", "Dreaming corrections are for review only.");
+    }
     const offer = isDreamingBuilderKey(input.key) ? dreamingOffer.getStore() : undefined;
     if (isDreamingBuilderKey(input.key) && (!offer || offer.actor.backend !== backend
       || offer.actor.threadId !== threadId || offer.card.key !== input.key || !this.store.registerBuilder)) {
@@ -609,7 +618,7 @@ export class ThreadTodoService {
         ? this.store.findOpenByKey({ backend, threadId, key: input.key })
         : undefined;
       if (existing) {
-        if (offer) throw new ThreadTodoError("conflict", "Dreaming has already offered this proposal.");
+        if (offer || repeat || correctionReview(existing)) throw new ThreadTodoError("conflict", "Dreaming has already offered this proposal.");
         const prior = existing.action?.type === "start_thread" ? existing.action.directorDestination : undefined;
         const next = action?.type === "start_thread" ? action.directorDestination : undefined;
         if ((prior || next) && (prior?.instanceId !== next?.instanceId || prior?.isLocal !== next?.isLocal
@@ -651,6 +660,7 @@ export class ThreadTodoService {
           `This thread already has ${THREAD_TODO_MAX_OPEN_PER_THREAD} open to-dos. Resolve some with resolve_todo, or reuse a key to update one.`,
         );
       }
+      repeat?.claim();
       const todo = this.store.insert({
         id: this.newId(),
         backend,
@@ -1325,7 +1335,7 @@ export class ThreadTodoService {
     allowOpenItems?: boolean;
   }): ThreadTodo {
     const target = this.findForThread(params);
-    if (isDreamingBuilderKey(target.key)) {
+    if (isDreamingBuilderKey(target.key) || correctionReview(target)) {
       throw new ThreadTodoError("conflict", "Only the operator can settle a Dreaming proposal.");
     }
     return this.resolve({
@@ -1447,7 +1457,7 @@ export class ThreadTodoService {
       if (this.running.has(current.id)) {
         throw new ThreadTodoError("conflict", "This to-do's action is running now.");
       }
-      if (isDreamingBuilderKey(current.key)) {
+      if (isDreamingBuilderKey(current.key) || correctionReview(current)) {
         throw new ThreadTodoError("conflict", "Dreaming proposals cannot change project or content.");
       }
       return this.replaceOpenContent(current, params);

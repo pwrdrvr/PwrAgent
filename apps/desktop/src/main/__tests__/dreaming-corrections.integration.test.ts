@@ -173,6 +173,7 @@ it.each([false, true])("keeps corrections in their scan scope with one decision 
     expectSqliteWriteBudget({ scenario: "corrections-drafted", note: "Two reviewed targets in one Dreaming batch", writes });
   } finally {
     service.stop();
+    vi.restoreAllMocks();
     db.close();
     removeTempStateDbDir(tempDir);
     vi.restoreAllMocks();
@@ -312,4 +313,117 @@ it("reserves spend slots and reports partial correction coverage independent of 
   expect(batch.inputs.slice(-2)).toEqual(spend.slice(0, 2));
   expect(batch.omittedFindings).toBe(5);
   expect(replay).toHaveBeenCalledTimes(24);
+});
+
+it("delivers one inert recurrence per adoption across schedule, restart, partial rescan and decline", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { dbPath, tempDir } = createTempStateDb("repeat-");
+  const projectKey = "directory:" + tempDir;
+  const actor = { backend: "codex" as const, threadId: "operator", turnId: "one" };
+  const now = Date.now();
+  const adoption = now - 50_000;
+  let unavailable = false;
+  let repeatAt = adoption + 1;
+  const deliveries: Record<string, unknown>[] = [];
+  const start = () => {
+    const db = StateDb.open(dbPath);
+    let terminal = Promise.withResolvers<WorkflowRun>();
+    class Observed extends WorkflowGraphStore {
+      override save(run: WorkflowRun, ...steps: WorkflowStep[]) {
+        super.save(run, ...steps);
+        if (run.status === "failed" || run.status === "succeeded") terminal.resolve(run);
+      }
+    }
+    const store = new Observed(db, path.join(tempDir, "graphs"), builtinWorkflows);
+    const records = new ThreadTodoStore(db);
+    const todos = new ThreadTodoService({ store: records });
+    const host = {
+      resolveThreadFileAccessRoots: async () => [tempDir], resolveAgentCallerExecutionMode: async () => "full-access",
+      getThreadAgentMetadata: async () => ({}),
+      getCachedThreadSummary: () => ({ linkedDirectories: [{ path: tempDir }] }),
+      readDreamingEntries: async ({ threadId }: { threadId: string }) => {
+        if (unavailable) throw new Error("missing");
+        const pair = (at: number) => [
+          { type: "message", id: "a" + at, role: "assistant", text: "private", createdAt: at },
+          { type: "message", id: "u" + at, role: "user", text: "Prefer pnpm.", createdAt: at },
+        ];
+        return [...pair(adoption - 500), ...(threadId === "a" ? pair(repeatAt) : [])];
+      },
+      callScriptTool: async (_caller: unknown, name: string, args: Record<string, unknown>) => {
+        if (name === "workflow_trigger") return service.handle(name, args, { ...actor, transport: "mcp" });
+        if (name !== "add_todo") throw new Error("Unexpected inference or action " + name);
+        deliveries.push(args);
+        return todos.add({ ...actor, input: args as { title: string } });
+      },
+    } as unknown as DesktopBackendRegistry;
+    const script = new ScriptService(host, new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), builtinScripts, compileScript));
+    const service: WorkflowService = new WorkflowService(host, async () => { throw new Error(); }, () => false,
+      String, store, script, async () => [{ key: projectKey, kind: "directory", label: "Project", path: tempDir }]);
+    const run = async (scheduled = false) => {
+      terminal = Promise.withResolvers<WorkflowRun>();
+      if (scheduled) {
+        const binding = await script.bind(actor, { executionMode: "script", scriptSlug: "dreaming", scriptInput: { projectKey } });
+        const input = { backend: actor.backend, threadId: actor.threadId, ...binding };
+        await script.automate(input as Parameters<ScriptService["automate"]>[0], new AbortController().signal);
+      } else await service.dreaming({ action: "run", actor, projectKey }, () => undefined);
+      const result = await terminal.promise;
+      if (result.status === "failed") throw new Error(JSON.stringify(result));
+      return result;
+    };
+    return { db, store, records, todos, host, run, close() { service.stop(); db.close(); } };
+  };
+  let owner = start();
+  try {
+    await savingsWorker(tempDir);
+    for (const id of ["a", "b"]) {
+      owner.db.raw.prepare(`INSERT INTO thread_usage_turns
+        (usage_turn_id, provider, backend, thread_id, observed_at, completed_at, updated_at)
+        VALUES (?, 'openai', 'codex', ?, ?, ?, ?)`).run(id, id, now, now, now);
+    }
+    const ledger = owner.store.savings();
+    const [initial] = await scanCorrections(owner.host, ledger, now, new AbortController().signal, projectKey);
+    const root = owner.todos.add({ ...actor, input: { title: "Original", key: initial!.key } }).todo;
+    owner.records.setStatus({ id: root.id, now: adoption, status: "done" });
+    const { writes } = await measureSqliteWrites(async () => {
+      expect(await owner.run()).toMatchObject({ status: "succeeded", exit: "improvements_ready", micros: 0 });
+    });
+    const [repeat] = owner.todos.list();
+    expect(repeat?.key).toMatch(/^correction-[a-f0-9]{64}$/);
+    expect(repeat?.key).not.toBe(initial!.key);
+    expect(repeat?.action).toBeUndefined();
+    expect(() => owner.todos.update({ id: repeat!.id, action: { type: "start_thread", prompt: "bypass" } })).toThrow();
+    expect(() => owner.todos.resolveFromThread({ ...actor, id: repeat!.id, status: "done" })).toThrow();
+    expect(() => owner.todos.add({ ...actor, input: { key: repeat!.key, title: "Edited" } })).toThrow();
+    expect(repeat?.detail?.split("\n")[0]).toMatch(/Before 2 corrections \/ 2 threads read.*After 1 correction \/ 1 thread read/);
+    expect(repeat?.detail).toContain("Threads codex/a");
+    expect(JSON.stringify(deliveries)).not.toMatch(/private|Prefer pnpm\.|start_thread/);
+    const receipt = () => owner.store.savings().dreamingStatus().scans?.[0];
+    expect(receipt()).toMatchObject({ projectKey, open: [{ key: repeat!.key, todoId: repeat!.id, actor: { threadId: actor.threadId } }] });
+    expectSqliteWriteBudget({ scenario: "correction-recurrence", note: "One model-free review and generation receipt", writes });
+    owner.close();
+    owner = start();
+    unavailable = true;
+    expect(await owner.run(true)).toMatchObject({ status: "succeeded", micros: 0 });
+    expect(receipt()).toMatchObject({ sampled: true, open: [{ todoId: repeat!.id }] });
+    unavailable = false;
+    expect(await owner.run()).toMatchObject({ status: "succeeded", micros: 0 });
+    expect(deliveries).toHaveLength(1);
+    owner.records.setStatus({ id: repeat!.id, now: adoption + 100, status: "done" });
+    expect(await owner.run()).toMatchObject({ exit: "no_waste" });
+    repeatAt += 200;
+    expect(await owner.run(true)).toMatchObject({ exit: "improvements_ready", micros: 0 });
+    const [next] = owner.todos.list();
+    expect(next!.key).not.toBe(repeat!.key);
+    expect(receipt()?.open).toHaveLength(1);
+    owner.records.setStatus({ id: next!.id, now: adoption + 500, status: "dismissed" });
+    repeatAt += 600;
+    expect(await owner.run()).toMatchObject({ exit: "no_waste" });
+    expect(receipt()?.open).toEqual([]);
+    expect(deliveries).toHaveLength(2);
+  } finally {
+    owner.close();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    removeTempStateDbDir(tempDir);
+  }
 });

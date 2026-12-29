@@ -53,7 +53,7 @@ import type { DreamingCandidate, DreamingRequest, DreamingResult } from "@pwrage
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { isAppServerBackendKind, type ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import { verifiedDraft, testDraft } from "./dreaming-controls";
-import { dreamingOffer } from "../thread-todos/dreaming-offer";
+import { correctionOffer, dreamingOffer } from "../thread-todos/dreaming-offer";
 import { builderCards, citeDreamingKnowledge, dreamingProject, dreamingProposals, dreamingScope,
   savedDreamingSources, type DreamingDirectories } from "./dreaming-builders";
 import { dreamingBatch } from "./dreaming-corrections";
@@ -201,12 +201,12 @@ export class WorkflowService {
     const guidance = scope.projectKey && options ? await dreamingReflection(scope.projectKey, options) : [];
     if (guidance.length) await dreamingScope(scope, this.directories);
     signal.throwIfAborted();
-    const cards = [...builderCards(ranked.proposals, scope), ...guidance.map(guidanceOffer)];
     // Do not send project evidence to a classifier. Preserve the legacy
     // profile spend lane when it has no actionable local destination.
     const spend = selection.key ? [] : profileSpend;
     const report = scope.targetProjectKey ? undefined
       : await dreamingBatch(this.host, savings, Date.now(), signal, spend, scope.projectKey, selection.projects);
+    const cards = [...report?.repeats ?? [], ...builderCards(ranked.proposals, scope), ...guidance.map(guidanceOffer)];
     return { result, batch: report?.inputs ?? [], cards, ranked, scope, report, guidance };
   }
 
@@ -963,6 +963,20 @@ export class WorkflowService {
               const { evidence, ...card } = args;
               const savings = this.store.savings();
               const key = String(card.key);
+              if (/^correction-[a-f0-9]{64}$/.test(key)) {
+                const { root, todoId, at } = workflowObject(evidence, ["root", "todoId", "at"]);
+                workflowCheck(typeof root === "string" && typeof todoId === "string" && typeof at === "number"
+                  && card.action === null && (card.project === null || typeof card.project === "string"), "Repeat review");
+                const project = card.project;
+                if (project) await dreamingScope({ projectKey: project }, this.directories);
+                signal.throwIfAborted();
+                if (!savings.repeatAvailable(key, root, todoId, at)) return { duplicate: true };
+                await correctionOffer.run({ actor, key, claim: () => savings.claimRepeat(key, root, todoId, at) },
+                  () => this.host.callScriptTool(actor, node.name, {
+                    key, title: card.title, detail: card.detail, ...(project ? { project } : {}),
+                  }, signal));
+                return { offered: true };
+              }
               if (/^reflection-[a-f0-9]{16}$/.test(key)) {
                 const projectKey = card.project;
                 workflowCheck(typeof projectKey === "string", "Guidance requires a registered project");

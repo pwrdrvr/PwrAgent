@@ -170,18 +170,66 @@ export function clusterCorrections(rows: Signal[], now: number,
     .sort((a, b) => b.runs - a.runs || a.key.localeCompare(b.key));
 }
 
+type Outcome = { key: string; status: string; at: number; todoId?: string };
+export type CorrectionRead = { project: string; first: number; last: number };
+
+export function repeatKey(root: string, todoId: string, at: number) {
+  return "correction-" + createHash("sha256").update(JSON.stringify([root, todoId, at])).digest("hex");
+}
+
+type Event = { row: Signal; local: string; common?: string };
+type Repeat = { adopted: Outcome; shared: boolean; project: string; signals: Signal[] };
+
+function comparison(group: Repeat, reads: CorrectionRead[], now: number) {
+  const { adopted, shared, project, signals } = group;
+  const after = signals.filter(row => row.at > adopted.at);
+  if (!after.length) return [];
+  const beforeCount = signals.filter(row => row.at <= adopted.at && row.kind !== "declined").length;
+  const afterCount = after.filter(row => row.kind !== "declined").length;
+  const beforeReads = reads.filter(r => r.first <= adopted.at).length;
+  const afterReads = reads.filter(r => r.last > adopted.at).length;
+  const rate = (count: number, denominator: number) =>
+    count + (count === 1 ? " correction" : " corrections") + " / "
+      + denominator + (denominator === 1 ? " thread read" : " threads read");
+  const before = !recent(adopted.at, now) || !beforeReads ? "baseline unavailable" : rate(beforeCount, beforeReads);
+  const post = afterReads ? rate(afterCount, afterReads) : "thread reads unavailable";
+  const declined = after.length - afterCount;
+  const perProject = new Map<string, number>();
+  const sources = new Map<string, CorrectionCluster["citations"][number]>();
+  for (const { backend, threadId, project } of after) {
+    perProject.set(project, (perProject.get(project) ?? 0) + 1);
+    sources.set(JSON.stringify([backend, threadId]), { backend, threadId });
+  }
+  const citations = [...sources.values()].sort((a, b) => a.threadId.localeCompare(b.threadId)
+    || a.backend.localeCompare(b.backend)).slice(0, 4);
+  const counts = [...perProject.values()].sort((a, b) => b - a);
+  const scope = shared ? counts.length + (counts.length === 1 ? " project" : " projects")
+    + " · Shared · repeats by project " + counts.slice(0, 6).map((n, i) => String.fromCharCode(65 + i) + " " + n).join(", ")
+    + (counts.length > 6 ? " …" : "")
+    : project.startsWith("repo:") ? "Repository" : "Project";
+  const summary = signals.length + " corrections in 7 days · " + scope + " · Before " + before + " · After " + post
+    + (declined ? " · " + declined + (declined === 1 ? " declined finding" : " declined findings") + " after adoption" : "");
+  const { subject, policy, action } = signals[0]!.rule;
+  const rule = subject + " · " + (policy === "forbid" ? "do not " : "") + action;
+  const todoId = adopted.todoId ?? "";
+  return [{
+    source: "correction", slug: "Repeated after adoption · " + rule, runs: after.length, tokens: 0, micros: 0,
+    key: repeatKey(adopted.key, todoId, adopted.at), rule, summary, citations,
+    evidence: { root: adopted.key, todoId, at: adopted.at },
+  }];
+}
+
 /** Only a profile scan can join identical rule slots across registered
  * projects. Never select a repository as the destination of a shared rule. */
 export function correctionReport(rows: Signal[], now: number, registered: ReadonlySet<string>,
-  outcomes: (keys: string[]) => { key: string; status: string; at: number }[]) {
+  outcomes: (keys: string[]) => Outcome[], reads: CorrectionRead[] = [], scoped = false) {
   const shared = "profile:registered";
   const keys = new Set<string>();
   const seen = new Set<string>();
-  const events = [];
+  const events: Event[] = [];
   for (const row of rows) {
     if (!recent(row.at, now) || !validCitation(row.threadId) || sensitive(row.backend)) continue;
-    const draft = draftRule(row.rule);
-    if (!draft) continue;
+    if (!draftRule(row.rule)) continue;
     const id = JSON.stringify([row.backend, row.threadId, row.id]);
     if (seen.has(id)) continue;
     seen.add(id);
@@ -189,27 +237,30 @@ export function correctionReport(rows: Signal[], now: number, registered: Readon
     const common = registered.has(row.project) ? correctionKey(shared, row.rule) : undefined;
     keys.add(local);
     if (common) keys.add(common);
-    events.push({ row, local, common, draft });
+    events.push({ row, local, common });
   }
-  const prior = new Map<string, { status: string; at: number }>();
-  for (const result of outcomes([...keys])) {
-    if ((prior.get(result.key)?.at ?? -1) < result.at) prior.set(result.key, result);
+  const prior = new Map<string, Outcome>();
+  for (const outcome of outcomes([...keys])) {
+    if ((prior.get(outcome.key)?.at ?? -1) < outcome.at) prior.set(outcome.key, outcome);
   }
   const active: Signal[] = [];
-  const repeated = new Map<string, { slug: string; runs: number }>();
+  const repeated = new Map<string, Repeat>();
   const eligible = new Map<string, Set<string>>();
-  for (const { row, local, common, draft } of events) {
-    const history = prior.get(local) ?? (common ? prior.get(common) : undefined);
+  for (const { row, local, common } of events) {
+    const own = prior.get(local);
+    const profile = common ? prior.get(common) : undefined;
+    // A previously dismissed or still-open review in either applicable
+    // scope must not be re-offered by switching scan scope.
+    if (own && own.status !== "adopted" || profile && profile.status !== "adopted") continue;
+    const history = own && profile ? own.at >= profile.at ? own : profile : own ?? profile;
     if (history) {
-      if (history.status === "adopted" && row.at > history.at) {
-        const key = prior.has(local) ? local : common!;
-        const repeat = repeated.get(key) ?? { slug: "Repeated after adoption · " + draft.replaceAll("**", ""), runs: 0 };
-        repeat.runs++;
-        repeated.set(key, repeat);
-      }
+      const group: Repeat = repeated.get(history.key) ?? { adopted: history, shared: history === profile,
+        project: row.project, signals: [] };
+      group.signals.push(row);
+      repeated.set(history.key, group);
       continue;
     }
-    if (common) {
+    if (common && !scoped) {
       const included = eligible.get(common) ?? new Set<string>();
       included.add(row.project);
       eligible.set(common, included);
@@ -225,7 +276,10 @@ export function correctionReport(rows: Signal[], now: number, registered: Readon
     const scopes = eligible.get(item.key);
     if (scopes) item.projectCount = scopes.size;
   }
-  const recurrences = [...repeated.values()].sort((a, b) => b.runs - a.runs || a.slug.localeCompare(b.slug))
-    .map(r => ({ source: "correction", ...r, tokens: 0, micros: 0 }));
+  // There are at most 24 successful thread reads, regardless of the
+  // number of review items or corrections. Count each read once per side.
+  const recurrences = [...repeated.values()].flatMap(group => comparison(group, reads.filter(read =>
+    group.shared ? registered.has(read.project) : read.project === group.project), now))
+    .sort((a, b) => b.runs - a.runs || a.key.localeCompare(b.key));
   return { corrections, recurrences };
 }

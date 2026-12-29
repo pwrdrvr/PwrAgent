@@ -1,4 +1,5 @@
 {
+  "correction-recurrence": {"commits": 17, "note": "One model-free review and generation receipt", "observedWalBytes": 329600, "rowsChanged": 32, "statements": 33},
   "tool-family-success": {"commits": 0, "note": "One ordinary successful family with settlement", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "tool-family-retry": {"commits": 1, "note": "One failed family and its repeated completion", "observedWalBytes": 8272, "rowsChanged": 1, "statements": 1},
   "dreaming-guidance": {"commits": 17, "note": "One project scan offering an inert guidance review", "observedWalBytes": 321392, "rowsChanged": 31, "statements": 32},

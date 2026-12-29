@@ -9,3 +9,11 @@ export const dreamingOffer = new AsyncLocalStorage<{
   card: Record<string, unknown>;
   evidence: unknown;
 }>();
+
+// Only the workflow can attach a generation check to an inert review.
+// Execute it inside the same transaction that inserts the native card.
+export const correctionOffer = new AsyncLocalStorage<{
+  actor: DreamingActor;
+  key: string;
+  claim: () => void;
+}>();

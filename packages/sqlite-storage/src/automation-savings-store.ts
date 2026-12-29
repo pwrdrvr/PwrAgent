@@ -2,6 +2,7 @@ import { listTokenUsagePricingRates } from "@pwragent/shared/token-usage-pricing
 import { normalizeThreadReview, type ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { CorrectionOutcome } from "@pwragent/shared/dreaming-corrections";
+import { repeatKey } from "@pwragent/owner-core/dreaming-corrections";
 import { dreamingOverhead, type SavingsEvent, type SavingsReader } from "@pwragent/owner-core/automation-savings-ledger";
 import {
   dreamingCooldown, evaluateStudies, recurringSpend, startStudy, studyWindow, type Study,
@@ -341,7 +342,9 @@ export class AutomationSavingsStore implements SavingsReader {
         if (!review.federationTarget && Array.isArray(review.items)) reviews.push(normalizeThreadReview(review));
       } catch { truncated = true; }
     }
-    return { threads, reviews, truncated };
+    const hasAdoptions = !!this.state.raw.prepare(`SELECT 1 FROM thread_todos
+      WHERE todo_key GLOB 'correction-*' AND status = 'done' AND action_json IS NULL LIMIT 1`).get();
+    return { threads, reviews, truncated, hasAdoptions };
   }
 
   // The To-do is the lifecycle record. Resolve it in place, including after
@@ -363,10 +366,31 @@ export class AutomationSavingsStore implements SavingsReader {
 
   correctionOutcomes(keys: string[]): CorrectionOutcome[] {
     if (!keys.length) return [];
-    return this.state.raw.prepare(`SELECT todo_key AS key, updated_at AS at,
-      CASE status WHEN 'done' THEN 'adopted' WHEN 'dismissed' THEN 'dismissed' ELSE 'drafted' END AS status
-      FROM thread_todos WHERE todo_key GLOB 'correction-*' AND todo_key IN (SELECT value FROM json_each(?))`)
+    // Follow the latest generation in one indexed join, even after many
+    // adoptions. A terminal card's resolution time is its adoption boundary.
+    return this.state.raw.prepare(`SELECT k.value AS key, t.todo_id AS todoId,
+      COALESCE(t.resolved_at, t.updated_at) AS at,
+      CASE t.status WHEN 'done' THEN 'adopted' WHEN 'dismissed' THEN 'dismissed' ELSE 'drafted' END AS status
+      FROM json_each(?) k LEFT JOIN meta m ON m.key = 'dreaming.repeat.' || k.value
+      JOIN thread_todos t ON t.todo_key = COALESCE(m.value, k.value)
+      WHERE t.todo_key GLOB 'correction-*' AND t.action_json IS NULL`)
       .all(JSON.stringify(keys)) as CorrectionOutcome[];
+  }
+
+  repeatAvailable(key: string, root: string, todoId: string, at: number) {
+    if (!/^correction-[a-f0-9]{64}$/.test(root) || key !== repeatKey(root, todoId, at)) return false;
+    const outcomes = this.correctionOutcomes([root, key]);
+    return outcomes.length === 1 && outcomes[0]!.key === root && outcomes[0]!.status === "adopted"
+      && outcomes[0]!.todoId === todoId && outcomes[0]!.at === at;
+  }
+
+  // Called under the native add_todo IMMEDIATE transaction. Rollback covers
+  // both the card and the generation pointer, including across owner races.
+  claimRepeat(key: string, root: string, todoId: string, at: number) {
+    if (!this.state.raw.inTransaction || !this.repeatAvailable(key, root, todoId, at)) {
+      throw new Error("The Dreaming correction changed. Scan again.");
+    }
+    this.state.setMeta("dreaming.repeat." + root, key);
   }
 
   // Pin one latest run. The graph checkpoint remains the authority for
