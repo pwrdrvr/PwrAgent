@@ -20,8 +20,10 @@ with identical sums have no guarantee of symmetric tie resolution.
 
 The existing opaque desktop route revision carries the optional rank and a fresh
 128-bit nonce for each changed link or upstream binding. Replaying unchanged
-rows keeps the binding. Unknown revisions keep the previous fallback preference.
-The rank grants no authority. Native forwarding independently checks session,
+rows keeps the binding. With mixed offers, the existing fallback policy picks
+the incumbent or the first eligible source. If that choice has a rank, all
+ranked offers compete, including those seen before an opaque offer. The rank
+grants no authority. Native forwarding independently checks session,
 path, scopes and origin. A relay can use an eight-link route locally but withholds
 it from further directory publication, including checkout readers. With modern
 relays every reflection increases distance until it disappears. Under eventual
@@ -37,9 +39,11 @@ That source is a live direct peer already visible to the recipient. The mark is
 a 96-bit SHA-256 prefix over the JSON array of the fresh nonce in hex,
 destination ID and source ID. It only suppresses exporting that destination back
 to the matching source. It never suppresses a direct connection. Transit and
-ordinary views have separate encoding caches. A recipient knowing a candidate
-ID can test it offline for this destination and binding. The salt changes with
-the binding. No raw hop ID is added. The mark stays in memory on the encrypted
+ordinary views have separate encoding caches. A relay role change republishes
+the affected recipient's retained rows and any concurrent withdrawals.
+
+A recipient who knows a candidate ID can test it offline for this destination
+and binding. The salt changes with the binding. No raw hop ID is added. The mark stays in memory on the encrypted
 desktop directory path and is absent from portable projections, legacy output,
 storage and telemetry.
 

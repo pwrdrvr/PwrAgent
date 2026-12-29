@@ -9578,6 +9578,10 @@ export class DesktopFederationRuntime {
     storedById?: ReadonlyMap<FederationInstanceId, FederationPeerSummary>,
   ): boolean {
     const stored = storedById ? storedById.get(id) : this.safeGetStoredPeer(id);
+    return this.revokedEnrollment(stored);
+  }
+
+  private revokedEnrollment(stored: FederationPeerSummary | undefined): boolean {
     return Boolean(stored && (stored.status === "revoked" || stored.revokedAt !== undefined));
   }
 
@@ -9996,6 +10000,19 @@ export class DesktopFederationRuntime {
   private *directorySubscribers(): IterableIterator<DirectorySink> {
     if (!this.canOriginateNotification(FEDERATION_PEER_DIRECTORY_PAGE_METHOD)) return;
     const local = this.ensureLocalInstanceId();
+    // nativeEntry caches metadata by row identity. Share the alternate
+    // encoding across relay subscribers, never across visibility cohorts.
+    const transitRows = new Map<DirectoryRow, DirectoryRow>();
+    const forTransit = (row: DirectoryRow) => {
+      const binding = this.routeRevisions.get(row.peer.id);
+      if (!binding?.transit || binding.revision !== row.routeRevision) return row;
+      let projected = transitRows.get(row);
+      if (!projected) {
+        projected = { ...row, routeRevision: binding.transit };
+        transitRows.set(row, projected);
+      }
+      return projected;
+    };
     const transitWithBuild = new Map<string, Uint8Array>();
     const transitWithoutBuild = new Map<string, Uint8Array>();
     const encodedWithBuild = new Map<string, Uint8Array>();
@@ -10003,16 +10020,17 @@ export class DesktopFederationRuntime {
     const gateway = this.configuredGatewayInstanceId();
     for (const connection of this.router?.listConnections() ?? []) {
       const principal = connection.peerId;
-      if (this.isPeerLocallyRevoked(principal)) continue;
+      const stored = this.safeGetStoredPeer(principal);
+      if (this.revokedEnrollment(stored)) continue;
       const port = connection.wireVersion === 3 ? this.application?.directoryPort(principal) : undefined;
       if (connection.wireVersion === 3 && !port) continue;
-      const transit = port && connection.capabilities.includes("gateway_relay") && this.peerRole(principal) === "full";
+      const transit = port && connection.capabilities.includes("gateway_relay") && this.effectivePeerRole(principal, stored) === "full";
       const build = port && this.peerSupportsHostBuild(principal);
       const encoded = transit
         ? build ? transitWithBuild : transitWithoutBuild
         : build ? encodedWithBuild : encodedWithoutBuild;
       yield FederationCoordinator.directory({
-        principal, binding: connection,
+        principal, binding: connection, projection: transit ? "relay" : undefined,
         visible: row => row.peer.id === local || this.visibleTo(row.peer, principal, gateway),
         failed(error) {
           log.warn("Could not publish Federation peer directory", error);
@@ -10022,11 +10040,7 @@ export class DesktopFederationRuntime {
         native: () => port && Pwf3Engine.directory(transit ? {
           publish: (change, cache) => port.publish({
             ...change,
-            upserts: change.upserts.map(row => {
-              const binding = this.routeRevisions.get(row.peer.id);
-              return binding?.transit && binding.revision === row.routeRevision
-                ? { ...row, routeRevision: binding.transit } : row;
-            }),
+            upserts: change.upserts.map(forTransit),
           }, cache),
         } : port, encoded),
         legacy: () => {
@@ -10237,6 +10251,10 @@ export class DesktopFederationRuntime {
     const nextRoutes = new Map<FederationInstanceId, FederationInstanceId>();
     const nextSources = new Map<FederationInstanceId, FederationInstanceId>();
 
+    // Opaque offers keep the incumbent/first-source policy. Independently
+    // select the best ranked offer, so an earlier opaque source cannot
+    // hide it when a ranked incumbent appears later in the scan.
+    const ranked = new Map<string, { source: string; peer: FederationPeerSummary }>();
     const orderedSources: Array<[FederationInstanceId, Map<FederationInstanceId, FederationPeerSummary>]> = [];
     const gatewayId = this.configuredGatewayInstanceId();
     if (gatewayId) {
@@ -10262,6 +10280,12 @@ export class DesktopFederationRuntime {
         if (this.isPeerLocallyRevoked(peerId, storedById)) continue;
         const direct = Boolean(this.router?.getConnection(peerId));
         if (direct && peerId !== sourceId) continue;
+        if (this.routeRanks.has(candidate)) {
+          const best = ranked.get(peerId);
+          if (!best || this.preferNativeRoute(candidate, sourceId, best.peer, best.source)) {
+            ranked.set(peerId, { source: sourceId, peer: candidate });
+          }
+        }
         const existing = nextPeers.get(peerId);
         const existingRoute = nextRoutes.get(peerId);
         const preferCandidate =
@@ -10274,14 +10298,12 @@ export class DesktopFederationRuntime {
               || (
                 existingRoute !== undefined
                 && existingRoute !== sourceId
-                && (this.preferNativeRoute(candidate, sourceId, existing, existingRoute)
-                  ?? (previousRoutes.get(peerId) === sourceId))
+                && previousRoutes.get(peerId) === sourceId
               )
             )
           );
         if (!preferCandidate) continue;
-        const previous = previousPeers.get(peerId);
-        nextPeers.set(peerId, this.selectedDirectoryPeer(candidate, previous));
+        nextPeers.set(peerId, candidate);
         nextSources.set(peerId, sourceId);
         if (!direct && peerId !== sourceId && candidate.status === "connected") {
           nextRoutes.set(peerId, sourceId);
@@ -10289,6 +10311,15 @@ export class DesktopFederationRuntime {
           nextRoutes.delete(peerId);
         }
       }
+    }
+
+    for (const [peerId, candidate] of nextPeers) {
+      const best = this.routeRanks.has(candidate) && ranked.get(peerId);
+      if (best) {
+        nextRoutes.set(peerId, best.source);
+        nextSources.set(peerId, best.source);
+      }
+      nextPeers.set(peerId, this.selectedDirectoryPeer(best ? best.peer : candidate, previousPeers.get(peerId)));
     }
 
     const changedProxyPeerIds = new Set<string>();

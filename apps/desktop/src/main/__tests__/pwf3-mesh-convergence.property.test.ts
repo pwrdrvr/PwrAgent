@@ -36,6 +36,8 @@ type Runtime = {
   retireRelayedRoute(id: string): void;
   revokePeer(id: string): Promise<unknown>;
   peerRole(id: string): string;
+  setPeerRole(id: string, role: "full" | "contained"): Promise<unknown>;
+  directorySubscribers(): Iterable<unknown>;
   registerGatewayConnection(connection: FederationGatewayConnection): void;
   unregisterGatewayConnection(connection: FederationGatewayConnection): void;
   installNativeDirectory(source: string, rows: readonly PeerDirectoryEntry[], removes?: readonly string[]): void;
@@ -59,6 +61,7 @@ function node(localInstanceId: string, send: (target: string, change: DirectoryC
     resolveRelayNextHop: target => runtime.nextHopPeerId(target),
   });
   const stored = new Map<string, FederationPeerSummary>();
+  let lookups = 0;
   const next = (id: string) => router.getConnection(id)?.peerId ?? runtime.nextHopPeerId(id);
   const sessions = new Map<string, Session>();
   const native = nativeApplication({
@@ -79,10 +82,15 @@ function node(localInstanceId: string, send: (target: string, change: DirectoryC
       }),
       directorySupport: () => undefined,
       client: () => undefined,
+      peerRoles: () => undefined,
       refreshNative: native.refresh,
     },
     store: () => ({
-      getPeer: (id: string) => stored.get(id), listPeers: () => [...stored.values()],
+      getPeer(id: string) { lookups++; return stored.get(id); },
+      listPeers: () => [...stored.values()],
+      setPeerRole(id: string, permissionRole: "contained" | "full") {
+        stored.set(id, { ...stored.get(id)!, permissionRole });
+      },
       revokePeer(id: string, revokedAt: number) { stored.set(id, { ...stored.get(id)!, status: "revoked", revokedAt }); },
     }),
     cleanupRemoteThreadPins() {}, removeCelestialAssignment() {},
@@ -95,7 +103,7 @@ function node(localInstanceId: string, send: (target: string, change: DirectoryC
     scheduleOutpostModelProxyReconcileIfConfigured() {},
     declareMemberRole() {},
   });
-  return { runtime, stored, next, native, sessions };
+  return { runtime, stored, next, native, sessions, lookups: () => lookups };
 }
 
 // Bidirectional physical links are the only input to the reachability oracle.
@@ -106,12 +114,19 @@ function mesh(ids: string, opaque?: string) {
   const queues = new Map<string, (() => void)[]>();
   const nodes = new Map<string, ReturnType<typeof node>>();
   const at = (id: string) => nodes.get(id)!;
+  const decoded = new Map<string, Map<string, PeerDirectoryEntry>>();
+  const projections = new Map<string, Set<PeerDirectoryEntry>>();
   let generation = 0;
   let packets = 0;
   let rows = 0;
   for (const id of ids) nodes.set(id, node(id, (target, change, encoded) => {
     const upserts = change.upserts.map(row => nativeEntry(id === opaque && row.routeRevision
       ? { ...row, routeRevision: row.routeRevision.slice(-32) } : row));
+    for (const entry of upserts) {
+      const key = id + entry.peerId + Date.now();
+      if (!projections.has(key)) projections.set(key, new Set());
+      projections.get(key)!.add(entry);
+    }
     publishers.get(id + target)!.publish(upserts, change.removes, encoded);
   }));
 
@@ -126,6 +141,8 @@ function mesh(ids: string, opaque?: string) {
       links.set(key, connection);
       const queue: (() => void)[] = [];
       queues.set(key, queue);
+      const received = new Map<string, PeerDirectoryEntry>();
+      decoded.set(key, received);
       // Match the production encoding cache shared by same-epoch views.
       const publisher = new PeerDirectoryPublisher(1n);
       publishers.set(key, publisher);
@@ -133,6 +150,8 @@ function mesh(ids: string, opaque?: string) {
         packets++;
         queue.push(() => {
           const delta = readDelta(payload);
+          for (const row of delta.upserts) received.set(row.peerId, row);
+          for (const id of delta.removes) received.delete(id);
           rows += delta.upserts.length + delta.removes.length;
           // The old hop also treats incoming revisions only as binding IDs.
           if (peerId === opaque) for (const row of delta.upserts) {
@@ -146,6 +165,7 @@ function mesh(ids: string, opaque?: string) {
         if (links.get(key) === connection) {
           links.delete(key);
           queues.delete(key);
+          decoded.delete(key);
           publishers.delete(key);
           const { runtime } = at(local);
           if (peerId === runtime.gatewayInstanceId) {
@@ -214,7 +234,8 @@ function mesh(ids: string, opaque?: string) {
   function replay(edge: string) {
     at(edge[1]).runtime.installNativeDirectory(edge[0], [...publishers.get(edge)!.snapshot().peers.values()]);
   }
-  return { connect, deliver, settle, at, revision, replay };
+  const delivered = (edge: string, id: string) => decoded.get(edge)?.get(id)?.desktop?.routeRevision;
+  return { connect, deliver, settle, at, revision, replay, delivered, projections };
 }
 
 it("withdraws a leaf after a delayed advertisement circles a triangle", () => {
@@ -283,12 +304,15 @@ it("survives simultaneous promotion, withdrawal, replacement and late closes", (
 });
 
 it("retains the promoted directory binding when the gateway disappears", () => {
-  const net = mesh("AGBX");
+  const net = mesh("AGCBX");
   const a = net.at("A");
   a.runtime.gatewayInstanceId = "G";
   Object.assign(net.at("G").runtime, { relayWeight: 1n });
   const drop = net.connect("AG");
   const offline = net.connect("GX");
+  // C is learned before B but carries the higher weight.
+  net.connect("AC");
+  net.connect("CX");
   net.connect("AB");
   net.connect("BX");
   net.settle();
@@ -455,16 +479,16 @@ it("limits opaque-source equality to relay views and changes the salt on replace
   net.settle();
   const close = net.connect("BX");
   net.settle();
-  const before = routeRank(net.revision("AC", "X")!)!;
+  const before = routeRank(net.delivered("AC", "X")!)!;
   expect(before.links).toBe(2);
   expect(reflects(before, "X", "B")).toBe(true);
   expect(reflects(before, "X", "Y")).toBe(false);
   expect(reflects(before, "Y", "B")).toBe(false);
-  expect(routeRank(net.revision("AY", "X")!)).toEqual({ links: 2, weight: before.weight });
+  expect(routeRank(net.delivered("AY", "X")!)).toEqual({ links: 2, weight: before.weight });
   net.connect("BX");
   close();
   net.settle();
-  const after = routeRank(net.revision("AC", "X")!)!;
+  const after = routeRank(net.delivered("AC", "X")!)!;
   expect(after.reflection?.salt).not.toBe(before.reflection?.salt);
   expect(after.reflection?.digest).not.toBe(before.reflection?.digest);
   expect(reflects(after, "X", "B")).toBe(true);
@@ -512,4 +536,67 @@ it("restores a direct route over a stale opaque reflection without suppressing u
   net.settle();
   expect(net.at("B").next("X")).toBe("C");
   expect(net.at("D").next("X")).toBe("C");
+});
+
+it("reprojects a retained route on relay demotion and promotion without losing concurrent removes", async () => {
+  const net = mesh("ABCXY", "B");
+  const a = net.at("A");
+  a.stored.set("C", { id: "C", label: "C", role: "dual", status: "connected", capabilities: caps, permissionRole: "full" });
+  for (const edge of ["AB", "AC", "BX"]) net.connect(edge);
+  const remove = net.connect("AY");
+  net.settle();
+  const tagged = net.delivered("AC", "X")!;
+  expect(routeRank(tagged)?.reflection).toBeDefined();
+  expect(net.delivered("AC", "Y")).toBeDefined();
+  remove();
+  await a.runtime.setPeerRole("C", "contained");
+  net.settle();
+  expect(net.delivered("AC", "Y")).toBeUndefined();
+  expect(net.delivered("AC", "X")).toBeDefined();
+  expect(routeRank(net.delivered("AC", "X")!)?.reflection).toBeUndefined();
+  expect(net.revision("AC", "X")).toBe(net.delivered("AC", "X"));
+  await a.runtime.setPeerRole("C", "full");
+  net.settle();
+  expect(net.delivered("AC", "X")).toBe(tagged);
+});
+
+it("compares a shorter ranked path with the ranked incumbent behind an opaque offer", () => {
+  const net = mesh("AOBWDX", "O");
+  for (const edge of ["AO", "AB", "AW", "WD", "DX"]) net.connect(edge);
+  vi.advanceTimersByTime(100);
+  for (const key of ["OA", "BA", "WA", "DW"]) net.deliver(key);
+  vi.advanceTimersByTime(100);
+  net.deliver("WA");
+  expect(net.at("A").next("X")).toBe("W");
+  net.connect("OX");
+  net.connect("BX");
+  vi.advanceTimersByTime(100);
+  net.deliver("OA");
+  expect(net.at("A").next("X")).toBe("W");
+  net.deliver("BA");
+  expect(net.at("A").next("X")).toBe("B");
+  net.replay("WA");
+  expect(net.at("A").next("X")).toBe("B");
+});
+
+it("reads each subscriber enrollment once when assembling a native broadcast", () => {
+  const net = mesh("ABCDE");
+  for (const peer of "BCDE") net.connect("A" + peer);
+  net.settle();
+  const a = net.at("A");
+  const before = a.lookups();
+  expect([...a.runtime.directorySubscribers()]).toHaveLength(4);
+  expect(a.lookups() - before).toBe(4);
+});
+
+it("projects an opaque route once per flush across relay subscribers", () => {
+  const net = mesh("ABCDX", "B");
+  for (const edge of ["AB", "AC", "AD"]) net.connect(edge);
+  net.settle();
+  net.connect("BX");
+  net.settle();
+  expect(net.delivered("AC", "X")).toBeDefined();
+  expect(net.delivered("AC", "X")).toBe(net.delivered("AD", "X"));
+  const counts = [...net.projections].filter(([key]) => key.startsWith("AX")).map(([, entries]) => entries.size);
+  expect(Math.max(...counts)).toBe(1);
 });
