@@ -85,6 +85,11 @@ export class Pwf3NavigationBridge {
     this.seeded.abort();
   }
 
+  /** Join only an already requested first snapshot, never start or retry one. */
+  get pendingInitialDirectory() {
+    return this.receiving && !this.directory ? this.recovering : undefined;
+  }
+
   private async sources(request: CollectionRead, signal: AbortSignal) {
     const publisher = this.publisher;
     if (publisher && request.collection_id === Id.PEER_DIRECTORY) {

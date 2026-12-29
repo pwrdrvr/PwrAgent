@@ -3335,6 +3335,7 @@ export function wireAppServerOwnerServices(): void {
   findHeldFactoryThread = async (repositoryKey, workItemKey) => await dispatchHost().heldThread(repositoryKey, workItemKey);
   ownerSubscriptions.add(() => { findHeldFactoryThread = undefined; });
   federationRuntime.setFactoryPeerHandler({
+    syncPeer: async (instanceId) => { await activeFactoryFleet?.syncPeer(instanceId); },
     readPeerStatus: async (request, callerId) => await requireFactoryFleet().status(request, callerId),
     configurePeer: async (request, callerId) => await requireFactoryFleet().configure(request, callerId),
     dispatchPeerThread: async (request, callerId) => await dispatchHost().handle(callerId, request),

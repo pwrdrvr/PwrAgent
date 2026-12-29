@@ -32,6 +32,8 @@ export interface FactoryPlacementCandidateHost {
   hasCheckout: boolean;
   /** True when this host supports thread dispatch (`turn_control` + automation allowed). */
   canDispatchThreads: boolean;
+  /** Discovery saw a keyed Factory owner. Never fall back to a legacy thread start. */
+  requiresKeyedDispatch?: boolean;
   /** Optional list of available backends/harnesses on this host. */
   availableBackends?: readonly string[];
   /** True when `hostInfo.outpost?.kind === "outpost"`. */

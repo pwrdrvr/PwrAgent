@@ -1128,7 +1128,25 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       });
     },
     domain: {
-      read: (...args) => get().read(...args),
+      async read(request, context, signal) {
+        // The gateway can start its sync as soon as it connects, before this
+        // end has installed its self row. Join the in-flight snapshot, then
+        // let the ordinary dispatcher check all live grants and capabilities.
+        const origin = context.authenticatedOrigin;
+        if (request.tag === "factory.policies" && request.selector.fleet && !context.callerNamespace
+          && context.route?.length === 1 && context.route[0] === origin) {
+          const saved = capabilities(origin);
+          if (saved.includes("factory_federation_v2") && saved.includes("thread_navigation")
+            && !saved.includes("factory_federation_v3")) {
+            const pending = app.navigation(origin)?.pendingInitialDirectory;
+            if (pending) {
+              await pending.catch(() => undefined);
+              signal?.throwIfAborted();
+            }
+          }
+        }
+        return get().read(request, context, signal);
+      },
       async dispatch(request, context) {
         if (host.draining?.() && request.tag !== "outpost.shutdown" && request.tag !== "tcp.release"
           && request.tag !== "tcp.close" && request.tag !== "pty.close" && request.tag !== "turn.interrupt") {

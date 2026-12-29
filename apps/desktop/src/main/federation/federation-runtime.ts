@@ -1472,6 +1472,7 @@ function eventClassAllowedByCapabilities(
 }
 
 type FactoryPeerHandler = {
+  syncPeer?: (instanceId: string) => Promise<void>;
   readPeerLocalItems: (request: FactoryPeerLocalItemsRequest) => Promise<FactoryPeerLocalItemsResponse>;
   readPeerPrStates: (request: FactoryPeerPrStatesRequest) => Promise<FactoryPeerPrStatesResponse>;
   advanceLocalStep: (
@@ -10030,9 +10031,29 @@ export class DesktopFederationRuntime {
   }
 
   private installNativeDirectory(source: string, rows: readonly PeerDirectoryEntry[], removes?: readonly string[]) {
-    if (this.router?.getConnection(source)?.wireVersion !== 3 || !this.isAuthorizedPeerDirectorySource(source)) return;
+    const connection = this.router?.getConnection(source);
+    if (connection?.wireVersion !== 3 || !this.isAuthorizedPeerDirectorySource(source)) return;
     const peers = rows.map(directorySummary);
     this.installDirectory(source, peers, removes, source, undefined, rows);
+
+    // A migrated connection can publish "connected" before its first self row.
+    // Retry just Factory on the unsupported -> supported edge. The bridge commits
+    // its replica synchronously after this callback, so read it on the next turn.
+    const saved = connection.capabilities;
+    if (!this.factoryPeerHandler?.syncPeer || saved.includes("factory_federation_v3")) return;
+    const navigation = this.application?.navigation(source);
+    const supportsFleet = (row?: PeerDirectoryEntry) =>
+      factoryPeerCapabilities(source, saved, row).includes("factory_federation_v3");
+    if (!navigation || supportsFleet(navigation.directory?.peers.get(source))
+      || !supportsFleet(rows.find(row => row.peerId === source))) return;
+    queueMicrotask(() => {
+      if (this.stopping || this.router?.getConnection(source) !== connection
+        || this.application?.navigation(source) !== navigation
+        || !supportsFleet(navigation.directory?.peers.get(source))) return;
+      void this.factoryPeerHandler?.syncPeer?.(source).catch(error => {
+        log.warn("Factory project sync failed after fleet discovery", { source, error: String(error) });
+      });
+    });
   }
 
   private isAuthorizedPeerDirectorySource(
