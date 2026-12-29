@@ -212,7 +212,7 @@ export class FactoryScreen {
         if (completed) box.append(el("p", (old ? "Old · " : "") + label + " · 7-day window"), el("p", open));
         else box.append(el("p", "This run has no saved scan"));
         if (row.detail) box.append(el("p", row.detail + (row.until ? " · " + scanTime(row.until) : "")));
-        if (row.source) box.append(el("small", "Agent · " + row.source, "todo-sub"));
+        if (row.source) box.append(el("small", (completed ? "Scan by " : "Run by ") + row.source, "todo-sub"));
         if (computers.has(route.id)) more.append(box);
         else parts.push(box);
         computers.add(route.id);

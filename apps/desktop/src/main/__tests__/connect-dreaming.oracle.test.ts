@@ -466,7 +466,7 @@ it("carries dreamingBatch recurrence rates through Dreaming and Inbox without th
   const legacy = (await viewer.read("collection.read", request, owner.id)).get(6);
   expect(JSON.stringify([rows, review, legacy, (await threadTodos(viewer, undefined, owner.id)).get(6)],
     (_, value) => value instanceof Map ? Object.fromEntries(value) : typeof value === "bigint" ? Number(value) : value))
-    .not.toMatch(/pnpm|private-|Adopted /i);
+    .not.toMatch(/pnpm|private-|Adopted [0-9]/i);
 });
 
 it("withholds malformed comparisons and keeps unavailable baselines distinct from zeros", async () => {

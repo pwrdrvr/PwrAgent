@@ -32,7 +32,7 @@ import { FALLBACK_PROJECT_UNAVAILABLE_LABEL, sanitizeProjectDisplayName } from "
 import { createCollectionService, projectCollection } from "../app-server/pwf3-collection-service";
 import { prSummariesEqual } from "../app-server/thread-pull-request-summaries";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
-import { dreamingFeed, type PhoneDreaming } from "./connect-dreaming";
+import { dreamingFeed, phoneRepeat, type PhoneDreaming } from "./connect-dreaming";
 import { factoryFeed } from "./connect-factory";
 import { boundedText, threadRow } from "./connect-inventory";
 import type { ConnectInboxPort } from "./connect-inbox";
@@ -382,7 +382,9 @@ export function connectTodoRow(todo: ThreadTodo, thread: NavigationThreadSummary
   const githubOnlyNote = !action && todo.ciApprovals?.length
     ? ["Review on GitHub:", ...todo.ciApprovals.slice(0, 2).map(e => e.url)].join(" ")
     : undefined;
-  const detailText = [todo.detail, githubOnlyNote].filter(Boolean).join("\n") || undefined;
+  const repeat = phoneRepeat(todo);
+  const detailText = repeat ? repeat.detail + "\nRead the adopted rule on the owning computer before marking Done."
+    : [todo.detail, githubOnlyNote].filter(Boolean).join("\n") || undefined;
   const steps = todo.items?.length
     ? todo.items.slice(0, 32).map(step => tuple(step.id, boundedText(step.text, 300), step.checked, step.prerequisite || undefined))
     : undefined;
@@ -392,7 +394,7 @@ export function connectTodoRow(todo: ThreadTodo, thread: NavigationThreadSummary
     todo.threadId,
     thread.title ? boundedText(thread.title, 160) : undefined,
     projectLabel ? boundedText(projectLabel, 100) : undefined,
-    boundedText(todo.title, 200),
+    boundedText(repeat?.title ?? todo.title, 200),
     detailText ? boundedText(detailText, 1000) : undefined,
     todo.kind,
     BigInt(todo.updatedAt),

@@ -19,6 +19,7 @@ import type { ThreadDependencyOperatorRequest } from "@pwragent/shared/contracts
 import { resolveThreadTodoModelSettings, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { dependencyRequestKeys, dependencyRequestWaits } from "@pwragent/shared/dependency-request-waits";
 import { buildOperatorWaits, isBlockingWait, operatorWaitLabel, type OperatorWait } from "@pwragent/shared/operator-waits";
+import { phoneRepeat } from "./connect-dreaming";
 import { boundedText, inventoryThreads, threadProject } from "./connect-inventory";
 import { connectTodoRow, opaqueConnectProjectKey, type ConnectTodoPort } from "./connect-actions";
 
@@ -178,11 +179,12 @@ export class ConnectInbox {
       const key = operatorTodoItemKey(todo.id);
       if (only !== undefined && only !== key) continue;
       add(key, todo.backend, todo.threadId, thread => {
+        const { title, detail } = phoneRepeat(todo) ?? todo;
         const named = todo.targetProject ?? todo.sourceProject;
         const project = threadProject(thread, index, named);
         return { todo, project: project ? { ...project, key: opaqueConnectProjectKey(project.key) } : noProject, item: {
-          key, kind: "todo", label: "To-do", title: boundedText(todo.title, 200),
-          detail: todo.detail && boundedText(firstLine(todo.detail), 200), openedAtMs: todo.createdAt,
+          key, kind: "todo", label: "To-do", title: boundedText(title, 200),
+          detail: detail && boundedText(firstLine(detail), 200), openedAtMs: todo.createdAt,
           ...place(thread), project: undefined, blocking: undefined, answered: undefined,
         } };
       });

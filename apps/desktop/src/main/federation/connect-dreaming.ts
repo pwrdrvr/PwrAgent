@@ -9,8 +9,28 @@ import { boundedText, inventoryThreads, threadProject } from "./connect-inventor
 
 export type PhoneDreaming = ReturnType<typeof readPhoneDreaming>;
 
-function scanKey(actor: DreamingActor, scope: DreamingScope) {
-  return JSON.stringify([actor.backend, actor.threadId, scope.projectKey, scope.targetProjectKey]);
+function scanKey(scope: DreamingScope) {
+  return JSON.stringify([scope.projectKey, scope.targetProjectKey]);
+}
+
+const correctionKey = /^correction-[a-f0-9]{64}$/;
+
+// dreamingBatch puts the rule in both the title and the body. Only its
+// first line contains the comparison. Use the same projection in full review.
+export function phoneRepeat(card: ThreadTodo) {
+  if (card.action || !card.key || !correctionKey.test(card.key)
+    || !card.title.startsWith("Review repeated correction · ")) return;
+  const title = "Repeated after adoption";
+  const parts = card.detail?.split("\n", 1)[0]?.split(" · ") ?? [];
+  const partial = parts.at(-1) === "Partial sample" ? parts.pop() : undefined;
+  const declined = /^\d+ declined findings? after adoption$/.test(parts.at(-1) ?? "") ? parts.pop() : undefined;
+  const after = parts.pop();
+  const before = parts.pop();
+  if (!before || !/^Before (?:baseline unavailable|\d+ corrections? \/ \d+ threads? read)$/.test(before)
+    || !after || !/^After (?:thread reads unavailable|\d+ corrections? \/ \d+ threads? read)$/.test(after)) {
+    return { title, detail: "Comparison unavailable" };
+  }
+  return { title, detail: [before, after, declined, partial].filter(Boolean).join("\n") };
 }
 
 // The suffix on a recurrence can contain the adopted rule itself.
@@ -75,7 +95,7 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
     if (!card.key) continue;
     const repair = isDreamingBuilderKey(card.key);
     const kind = repair ? "repair" : /^reflection-[a-f0-9]{16}$/.test(card.key) ? "reflection"
-      : /^correction-[a-f0-9]{64}$/.test(card.key) ? "correction"
+      : correctionKey.test(card.key) ? "correction"
         : /^dreaming-[a-f0-9]{64}$/.test(card.key) ? "draft" : undefined;
     if (!kind) continue;
     const receipt = verified.get(card.id);
@@ -96,35 +116,47 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
       : threadTodoBlockingItems(card).length ? "held" : "open";
     // Legacy drafts contain script bodies, corrections contain patches, and
     // reflection cards contain citations. Only carry their numeric summaries.
+    const repeat = kind === "correction" && phoneRepeat(card);
     const text = card.detail ?? "";
-    const evidence = repair ? text.match(/^(?:Project|Unattributed profile) · [\w.-]+ · \d+ sampled runs in 7 days · \d+ linked threads · \d+ failed · \d+ with errors · \d+ retried · \d+ tokens · (?:Cost not measured|\$\d+\.\d+ recorded cost)/u)?.[0]
+    const evidence = repeat ? repeat.detail : repair ? text.match(/^(?:Project|Unattributed profile) · [\w.-]+ · \d+ sampled runs in 7 days · \d+ linked threads · \d+ failed · \d+ with errors · \d+ retried · \d+ tokens · (?:Cost not measured|\$\d+\.\d+ recorded cost)/u)?.[0]
       : kind === "reflection" ? text.match(/\d+ [\w -]+ incidents in \d+ sampled handoffs over 7 days, \d+ likely retries\.|\d+ → \d+ bytes\./u)?.[0]
         : kind === "correction" ? text.match(/^(?:Repeated after adoption · )?(\d+ corrections? in 7 days(?: · \d+ (?:projects?|retry|retries|declined findings?))*)/u)?.[1]
           : text.match(/^[\w.-]+ · \d+ sampled runs in 7 days · \d+\.\d{2} USD · \d+ tokens\./u)?.[0];
     const steps = blocked ? [blocked] : repair ? ["Review the proposed checks in the full repair prompt."]
       : kind === "reflection" ? ["Check the current instructions and preserve approvals before applying changes on the computer."] : undefined;
-    const title = kind === "correction" ? correctionTitle(card.title, text) : card.title;
+    const title = repeat ? repeat.title : kind === "correction" ? correctionTitle(card.title, text) : card.title;
     const row: Row = { ...location, kind, title: boundedText(title, 200), updatedAt: card.updatedAt, state,
       detail: evidence, steps, todoId: blocked ? undefined : card.id };
     open.set(card.id, { card, row });
     reviews.push(row);
   }
 
-  const schedules = new Map<string, DreamingSchedule[]>();
+  // Visibility belongs to each actor. Freshness belongs to the selection.
+  // Index only the most recent adverse scheduled event per visible scope.
+  const schedules: Row[] = [];
+  const events = new Map<string, { schedule: DreamingSchedule; source: string; at: number; reason: string }>();
   for (const schedule of status.schedules) {
-    const key = scanKey(schedule, schedule);
-    const group = schedules.get(key) ?? [];
-    group.push(schedule);
-    schedules.set(key, group);
+    const location = place(schedule, schedule);
+    if (!location) continue;
+    schedules.push({ ...location, kind: "schedule", state: "recent", updatedAt: schedule.lastRunAt ?? 0,
+      title: boundedText(cadence(schedule), 200), detail: schedule.lastRunStatus && "Last run · " + schedule.lastRunStatus,
+      until: schedule.nextRunAt, coverage: status.truncated ? "partial" : undefined });
+    if (schedule.status !== "enabled") continue;
+    const key = scanKey(schedule);
+    const missed = schedule.nextRunAt && schedule.nextRunAt < now ? schedule.nextRunAt : 0;
+    const failed = schedule.lastRunStatus === "failed" ? schedule.lastRunAt ?? 0 : 0;
+    const at = Math.max(missed, failed);
+    if (at > (events.get(key)?.at ?? 0)) events.set(key, { schedule, source: location.source, at,
+      reason: failed >= missed ? "Scheduled run failed" : "Scheduled scan missed" });
   }
   const last = status.last;
   const recent = last && place(last.actor, last);
-  const lastKey = recent && last && scanKey(last.actor, last);
+  const lastKey = recent && last && scanKey(last);
   let matched = false;
   for (const scan of status.scans ?? []) {
     const location = place(scan.actor, scan);
     if (!location) continue;
-    const key = scanKey(scan.actor, scan);
+    const key = scanKey(scan);
     matched ||= key === lastKey;
     const newer = key === lastKey && last && last.at > scan.at ? last : undefined;
     const visible = new Set<string>();
@@ -140,10 +172,9 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
         (row.scanScopes ??= []).push(location.projectKey ? location.scope + ":" + location.projectKey : "profile");
       }
     }
-    const failed = newer && dreamingFailed(newer.status);
-    const expired = oldDreamingScan(scan.at, now);
-    const missed = expired ? undefined : schedules.get(key)?.find(schedule => oldDreamingScan(scan.at, now, schedule));
-    const old = oldDreamingScan(scan.at, now, undefined, failed) || !!missed;
+    const failed = newer?.status === "failed" || newer?.status === "cancelled";
+    const event = events.get(key);
+    const old = oldDreamingScan(scan.at, now, event?.schedule, failed);
     const withheld = matchedRefs < scan.open.length;
     // A complete sample can still have limited visibility on this phone.
     // Keep the existing CONNECT 19 coverage flag for old or lower-bound counts.
@@ -154,19 +185,24 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
     const notes: string[] = [];
     if (withheld) notes.push("Some results are unavailable on this phone");
     let until: number | undefined;
-    if (failed) {
-      notes.push("Newer run " + newer.status);
+    const reason = (text: string, actor: DreamingActor, source: string) => {
+      if (actor.backend === scan.actor.backend && actor.threadId === scan.actor.threadId) return text;
+      return text + " · " + (source === location.source ? "Another agent" : source);
+    };
+    if (event && event.at > scan.at && (!failed || event.at > newer.at)) {
+      notes.push(reason(event.reason, event.schedule, event.source));
+      until = event.at;
+    } else if (failed && recent) {
+      notes.push(reason("Newer run " + newer.status, newer.actor, recent.source));
       until = newer.at;
-    } else if (expired) {
+    } else if (old) {
       notes.push("More than 7 days old");
-    } else if (missed) {
-      const failure = dreamingFailed(missed.lastRunStatus) && (missed.lastRunAt ?? 0) > scan.at;
-      notes.push(failure ? "Scheduled run " + missed.lastRunStatus : "Scheduled scan missed");
-      until = failure ? missed.lastRunAt : missed.nextRunAt;
+
     }
-    if (newer && !failed) {
-      notes.push(newer.status === "running" ? "Newer run in progress" : newer.status === "pending" ? "Newer run pending"
-        : "Newer run finished without a saved scan");
+    if (newer && recent && !failed) {
+      const progress = newer.status === "running" ? "in progress" : newer.status === "pending" ? "pending"
+        : newer.status === "waiting" ? "waiting" : newer.status === "approval" ? "needs approval" : "finished without a saved scan";
+      notes.push(reason("Newer run " + progress, newer.actor, recent.source));
       until = old ? undefined : newer.at;
     }
     rows.push({ ...location, kind: "scan", state: "recent", title, updatedAt: scan.at, coverage,
@@ -205,11 +241,6 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
     if (location) rows.push({ ...location, kind: "measurement", state: "recent", updatedAt: study.startedAt,
       title: boundedText(study.slug + " · " + label, 200), detail: measured(study) });
   }
-  for (const schedule of status.schedules) {
-    const location = place(schedule, schedule);
-    if (location) rows.push({ ...location, kind: "schedule", state: "recent", updatedAt: schedule.lastRunAt ?? 0,
-      title: boundedText(cadence(schedule), 200), detail: schedule.lastRunStatus && "Last run · " + schedule.lastRunStatus,
-      until: schedule.nextRunAt, coverage: status.truncated ? "partial" : undefined });
-  }
+  rows.push(...schedules);
   return rows;
 }

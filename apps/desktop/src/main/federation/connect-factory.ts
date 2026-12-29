@@ -2,7 +2,7 @@ import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { threadTodoActionProject, threadTodoBlockingItems, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { factoryLocalHold, type FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
-import { correctionTitle } from "./connect-dreaming";
+import { correctionTitle, phoneRepeat } from "./connect-dreaming";
 import { boundedText, inventoryThreads, threadProject } from "./connect-inventory";
 import type { ConnectFactoryRow } from "@pwragent/shared/contracts/pwf3-registry";
 
@@ -29,7 +29,8 @@ export function factoryFeed(index: NavigationQueryIndex, cards: readonly ThreadT
     const blocked = repair && (!named || other || viewerOnly);
     // A legacy draft appends executable arguments after the sampled totals.
     // Match the evidence itself, never an arbitrary prefix of its prompt.
-    const summary = kind === "draft"
+    const repeat = phoneRepeat(card);
+    const summary = repeat ? repeat.detail : kind === "draft"
       ? card.detail?.match(/^[\w.-]+ · \d+ sampled runs in 7 days · \d+\.\d{2} USD · \d+ tokens\./u)?.[0]
       : card.detail;
     const state = blocked ? "desktop" : running(card.id) ? "running" : card.error ? "failed"
