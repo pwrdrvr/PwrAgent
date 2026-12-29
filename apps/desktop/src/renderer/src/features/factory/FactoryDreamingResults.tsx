@@ -306,7 +306,7 @@ export function DreamingResults(props: Props) {
       <h3>Measured change · Local profile</h3>
       {!evaluations.length && <p>Mark an adopted fix live to compare cost or tokens per run.</p>}
       {evaluations.map(row => {
-        const thread = fixes.get(row.id)?.startedThread;
+        const thread = row.startedThread ?? fixes.get(row.id)?.startedThread;
         const failure = isFailureShare(row.metric);
         const amount = (n: number) => failure ? failurePercent(n) : row.metric === "usd" ? dollars(n) : n.toLocaleString() + " tokens";
         const days = evaluationDaysLeft(row, Date.now());

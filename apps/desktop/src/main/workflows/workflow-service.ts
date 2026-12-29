@@ -222,6 +222,14 @@ export class WorkflowService {
 
   async dreaming(request: DreamingRequest, readTodo: (id: string) => ThreadTodo | undefined,
     viewer?: "operator"): Promise<DreamingResult> {
+    const result = await this.dreamingResult(request, readTodo, viewer);
+    if (viewer !== "operator" || !result.evaluations.length) return result;
+    workflowCheck(!this.stopped, "owner stopped");
+    return { ...result, evaluations: this.store.savings().linkTrackedRepairs(result.evaluations) };
+  }
+
+  private async dreamingResult(request: DreamingRequest, readTodo: (id: string) => ThreadTodo | undefined,
+    viewer?: "operator"): Promise<DreamingResult> {
     workflowCheck(!this.stopped, "owner stopped");
     if (request.action === "preview") {
       // Serialize the entire preview, including provider reads after the

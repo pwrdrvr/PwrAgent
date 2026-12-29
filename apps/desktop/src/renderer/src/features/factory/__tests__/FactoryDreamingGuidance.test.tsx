@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "../../../test/phase-probes";
 import { DreamingResults } from "../FactoryDreamingResults";
 import type { DreamingApi, DreamingPreview } from "../factory-dreaming";
@@ -7,6 +7,21 @@ import type { DreamingApi, DreamingPreview } from "../factory-dreaming";
 afterEach(cleanup);
 
 const projectKey = "directory:/example";
+it("opens a previously tracked repair without offering a second launch after a restart", () => {
+  const openThread = vi.fn();
+  const startedThread = { backend: "codex" as const, threadId: "saved-child" };
+  render(<DreamingResults
+    active feedback={{ text: "" }} api={{} as DreamingApi} projects={new Map()} projectKey={projectKey} busy={false}
+    openThread={openThread} act={async () => { throw new Error("Unexpected dispatch"); }}
+    data={{ schedules: [], truncated: false, scheduleKnown: true, cards: [], errors: [],
+      result: { evaluations: [{ id: "adopted", slug: "ci", startedAt: 1, status: "improved", projectKey,
+        metric: "failurePct", before: 100, after: 20, beforeRuns: 6, afterRuns: 5, startedThread }] } }}
+  />);
+  expect(screen.queryByRole("button", { name: /Start|Mark live/ })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Open fix thread" }));
+  expect(openThread).toHaveBeenCalledWith(startedThread);
+});
+
 function show(preview: Partial<DreamingPreview>) {
   render(<DreamingResults
     active feedback={{ text: "" }} api={{ readFactoryPortfolios: async () => ({ groups: [] }),

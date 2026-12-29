@@ -394,6 +394,26 @@ export class AutomationSavingsStore implements SavingsReader {
     return JSON.parse(this.state.getMeta("dreaming.studies") ?? "[]") as Study[];
   }
 
+  // Keep navigation out of persisted measurements and phone feeds. Resolve
+  // all eight studies in one card query, including completed comparisons.
+  linkTrackedRepairs(rows: DreamingResult["evaluations"]) {
+    const studies = new Map(this.studies().filter(study => study.builderKey).map(study => [study.id, study]));
+    const cards = new ThreadTodoStore(this.state).verifiedBuilders([...studies.values()].map(study => study.builderKey!));
+    const threads = new Map<string, DreamingActor & { instanceId?: string }>();
+    for (const { todo, receipt } of cards) {
+      const study = studies.get(todo.id);
+      const child = todo.startedThread;
+      if (!study || study.builderKey !== todo.key || !receipt.tracked || !receipt.claimed
+        || todo.status !== "done" || !child || child.setupFailure || study.projectKey !== receipt.projectKey) continue;
+      threads.set(todo.id, { backend: child.backend, threadId: child.threadId,
+        ...(child.instanceId ? { instanceId: child.instanceId } : {}) });
+    }
+    return rows.map(row => {
+      const startedThread = threads.get(row.id);
+      return startedThread && studies.get(row.id)?.startedAt === row.startedAt ? { ...row, startedThread } : row;
+    });
+  }
+
   builderAdoption(todo: import("@pwragent/shared/contracts/thread-todos").ThreadTodo, actor: DreamingActor): Adoption {
     const receipt = new ThreadTodoStore(this.state).builderReceipt(todo);
     if (!receipt?.claimed || todo.status !== "done" || !todo.startedThread || todo.startedThread.setupFailure

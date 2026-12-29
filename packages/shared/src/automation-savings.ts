@@ -65,6 +65,8 @@ export type DreamingProposal = DreamingCandidate & DreamingScope & {
 
 export type DreamingEvaluation = DreamingScope & {
   id: string; slug: string; startedAt: number; status: "collecting" | "improved" | "regressed" | "unchanged" | "inconclusive";
+  /** Local operator navigation only, resolved from the current launch receipt. */
+  startedThread?: DreamingActor & { instanceId?: string };
   sampled?: boolean;
   metric: "usd" | "tokens" | "failurePct"; before: number; after?: number; beforeRuns: number; afterRuns: number;
   beforeSuccessPct?: number; afterSuccessPct?: number;

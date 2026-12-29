@@ -192,6 +192,14 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     });
     expectSqliteWriteBudget({ scenario: "dreaming-live", note: "Mark a launched repair live twice", writes: tracked });
     expect((await preview()).startedFixes).toEqual([]);
+    // A new viewer has no session-local start response. Only the operator
+    // should be able to reopen a verified repair from an ongoing comparison.
+    const trackedStatus = async () => (await service.dreaming({ action: "status" }, () => undefined, "operator")).evaluations;
+    expect.soft(await trackedStatus()).toMatchObject([{ id: card!.id, startedThread: fix.startedThread }]);
+    expect.soft((await preview()).evaluations[0]).not.toHaveProperty("startedThread");
+    records.replaceContent({ ...card!, title: "Mismatched receipt", now: Date.now() });
+    expect.soft((await trackedStatus())[0]).not.toHaveProperty("startedThread");
+    records.replaceContent({ ...card!, now: Date.now() });
     const reopened = new ThreadTodoService({ store: records, runners });
     await expect(reopened.runAction(card!.id)).rejects.toThrow();
     expect(() => reopened.resolve({ id: card!.id, status: "open" })).toThrow();
@@ -230,6 +238,9 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     expect(store.savings().studies().find(item => item.id === card!.id)?.final).toMatchObject({
       afterRuns: 2, after: 0, afterSuccessPct: 100, status: "improved", sampled: true,
     });
+    const finished = await trackedStatus();
+    expect.soft(finished.find(item => item.id === card!.id)).toMatchObject({ status: "improved", startedThread: fix.startedThread });
+    expect.soft(finished.filter(item => "startedThread" in item)).toHaveLength(1);
   } finally {
     service.stop();
     vi.restoreAllMocks();
