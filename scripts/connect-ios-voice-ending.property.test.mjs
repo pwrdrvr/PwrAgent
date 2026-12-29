@@ -81,6 +81,50 @@ it("joins early playback to the matching request across independent channel sche
   });
 });
 
+it("keeps an interruption with its output across delayed user finals and reordered transcript delivery", () => {
+  const schedule = fc.shuffledSubarray(["words", "stop", "gateway", "interrupt"], { minLength: 4 });
+  fc.assert(fc.property(schedule, fc.boolean(), fc.boolean(), (order, earlier, interrupt) => {
+    const end = new VoiceEnding();
+    end.event({ type: "output_audio_buffer.started", response_id: "r" }, 0);
+    end.heard(100);
+    let now = 100;
+    function apply(result) {
+      if (result === "cancel") end.cancel();
+    }
+    for (const action of order) {
+      now += 100;
+      if (action === "words") apply(end.event({ type: "response.output_audio_transcript.done", response_id: "r", transcript: "Done." }, now));
+      if (action === "stop") apply(end.event({ type: "output_audio_buffer.stopped", response_id: "r" }, now));
+      if (action === "interrupt" && interrupt) apply(end.event({ type: "input_audio_buffer.speech_started" }, now));
+      if (action === "gateway") {
+        if (earlier) end.person(1, "Goodbye.");
+        end.person(2, "Hang up.");
+        apply(end.arm(2, "Done.", now));
+      }
+    }
+    expect([end.pending, end.ready(now + 3500), end.ready(now + 38_500)]).toEqual([!interrupt, !interrupt, !interrupt]);
+  }), {
+    numRuns: Number(process.env.MBT_RUNS) || 50,
+    examples: [[["words", "interrupt", "stop", "gateway"], false, true]],
+  });
+});
+
+it("does not let interrupted output cancel a different summary or a duplicate start select old audio", () => {
+  const end = new VoiceEnding();
+  end.event({ type: "output_audio_buffer.started", response_id: "old" }, 0);
+  end.heard(100);
+  end.event({ type: "input_audio_buffer.speech_started" }, 200);
+  end.event({ type: "output_audio_buffer.started", response_id: "new" }, 300);
+  end.event({ type: "output_audio_buffer.started", response_id: "old" }, 400);
+  end.heard(500);
+  end.event({ type: "response.output_audio_transcript.done", response_id: "old", transcript: "Working." }, 600);
+  end.person(5, "Hang up.");
+  end.arm(5, "Done.", 700);
+  end.event({ type: "response.output_audio_transcript.done", response_id: "new", transcript: "Done." }, 800);
+  end.event({ type: "output_audio_buffer.stopped", response_id: "new" }, 900);
+  expect(end.ready(3500)).toBe(true);
+});
+
 it.each(["expired", "cleared", "cancelled", "replaced"])("does not reuse %s playback for an identical summary", stale => {
   const end = new VoiceEnding();
   end.event({ type: "output_audio_buffer.started", response_id: "a" }, 0);

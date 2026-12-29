@@ -452,6 +452,65 @@ it("drains playback ahead of both gateway events but waits for both to authorize
   expect(state.tones).toEqual([[880]]);
 });
 
+it.each(["mic", "vad", "earlier goodbye", "control"])("resolves early output after a delayed gateway batch: %s", async scenario => {
+  const { line, sound, call, state } = await running({ fleet: { version: 19 } });
+  service(sound, "output_audio_buffer.started");
+  sound.voice = .3;
+  await tick(800);
+  sound.voice = 0;
+  service(sound, "response.output_audio_transcript.done", "final", { transcript: summary });
+  if (scenario === "mic") {
+    sound.mic = .5;
+    await tick(550);
+    sound.mic = 0;
+    await tick(400);
+  }
+  if (scenario === "vad") service(sound, "input_audio_buffer.speech_started");
+  await tick(1200);
+  const earlier = scenario === "earlier goodbye" ? [said("Goodbye.", "user")] : [];
+  const request = line.seq + earlier.length + 1;
+  line.tell(...earlier, said("End the call", "user"), { kind: "closing", request, summary });
+  await tick(120);
+  service(sound, "output_audio_buffer.stopped");
+  const interrupted = scenario === "mic" || scenario === "vad";
+  await tick(3500);
+  const drained = call.over;
+  await tick(35_000);
+  expect({ drained, over: call.over, resumed: line.resumed, tones: state.tones }).toEqual({
+    drained: !interrupted, over: !interrupted, resumed: interrupted ? [request] : [], tones: interrupted ? [] : [[880]],
+  });
+  call.end();
+});
+
+it.each(["before", "after"])("does not borrow identical words from a previous assistant turn reported %s the provider transcript", async when => {
+  const { line, sound, call, state } = await running({ fleet: { version: 19 } });
+  service(sound, "output_audio_buffer.started", "old");
+  sound.voice = .3;
+  await tick(800);
+  sound.voice = 0;
+  if (when === "before") {
+    line.tell(said(summary));
+    await tick();
+  }
+  service(sound, "response.output_audio_transcript.done", "old", { transcript: summary });
+  service(sound, "output_audio_buffer.stopped", "old");
+  if (when === "after") line.tell(said(summary));
+  await tick(1200);
+  closing(line);
+  await tick(3500);
+  expect(call.over).toBe(false);
+  expect(state.tones).toEqual([]);
+  service(sound, "output_audio_buffer.started");
+  sound.voice = .3;
+  await tick(400);
+  sound.voice = 0;
+  service(sound, "response.output_audio_transcript.done", "final", { transcript: summary });
+  service(sound, "output_audio_buffer.stopped");
+  await tick(3500);
+  expect(state.tones).toEqual([[880]]);
+  expect(call.over).toBe(true);
+});
+
 it("waits through a long pause and a stale stop, then plays one cue and ends once", async () => {
   const it = await running({ fleet: { version: 19 } });
   const { line, sound, call } = it;

@@ -286,9 +286,13 @@ even if a development build advertises the same CONNECT version.
 
 The phone matches the WebRTC output transcript and buffer start and stop by
 response ID. While waiting for the gateway, it keeps evidence for up to four
-responses in memory for at most 35 seconds. Only the finished user request
-and its matching `closing` can authorize ending. An audio interruption
-cancels the request, including one delivered while paused.
+responses and the last unmatched assistant transcript in memory for up to
+35 seconds. Replaying an earlier “Goodbye” cannot erase newer audio. The
+phone excludes playback already accounted for by a previous assistant turn.
+Only the finished user request and its matching `closing` authorize ending.
+If speech interrupts early output, the phone cancels a delayed closing
+that matches the interrupted response's words. An audio interruption also
+cancels a request delivered while paused.
 A server stop only means the server drained its buffer. The
 phone also waits for audio on the incoming stream and a quiet interval that
 includes the output route's reported latency. If that evidence never comes,

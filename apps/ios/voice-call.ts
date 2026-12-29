@@ -266,7 +266,7 @@ export class PhoneCall {
 
   private cancelEnding() {
     if (this.cueing) return;
-    if (!this.ending.pending) return this.ending.cancel();
+    if (this.ending.interrupt() !== "cancel") return;
     const lost = this.ending.armed && !this.line;
     this.resumeRequest = this.ending.request;
     this.ending.cancel();
@@ -672,6 +672,7 @@ export class PhoneCall {
         void this.openMicrophone();
         return this.publish({});
       case "said":
+        if (this.playback && event.done && event.role === "assistant") this.ending.assistant(event.text, this.platform.now());
         if (this.playback && this.line?.canEnd && event.role === "user") {
           if (event.done) {
             this.ending.person(this.after, event.text);
@@ -680,7 +681,7 @@ export class PhoneCall {
         }
         return this.said(event);
       case "closing":
-        this.ending.arm(event.request, event.summary, this.platform.now());
+        if (this.ending.arm(event.request, event.summary, this.platform.now()) === "cancel") return this.cancelEnding();
         if (this.ending.armed) {
           void this.platform.native("latency").then(value => this.ending.outputLatency(Number(value))).catch(() => {});
         }
