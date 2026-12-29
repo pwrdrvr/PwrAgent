@@ -189,6 +189,12 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
       if (actor.backend === scan.actor.backend && actor.threadId === scan.actor.threadId) return text;
       return text + " · " + (source === location.source ? "Another agent" : source);
     };
+    if (newer && recent && !failed) {
+      const progress = newer.status === "running" ? "in progress" : newer.status === "pending" ? "pending"
+        : newer.status === "waiting" ? "waiting" : newer.status === "approval" ? "needs approval" : "finished without a saved scan";
+      notes.push(reason("Newer run " + progress, newer.actor, recent.source));
+      until = old ? undefined : newer.at;
+    }
     if (event && event.at > scan.at && (!failed || event.at > newer.at)) {
       notes.push(reason(event.reason, event.schedule, event.source));
       until = event.at;
@@ -198,12 +204,6 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
     } else if (old) {
       notes.push("More than 7 days old");
 
-    }
-    if (newer && recent && !failed) {
-      const progress = newer.status === "running" ? "in progress" : newer.status === "pending" ? "pending"
-        : newer.status === "waiting" ? "waiting" : newer.status === "approval" ? "needs approval" : "finished without a saved scan";
-      notes.push(reason("Newer run " + progress, newer.actor, recent.source));
-      until = old ? undefined : newer.at;
     }
     rows.push({ ...location, kind: "scan", state: "recent", title, updatedAt: scan.at, coverage,
       count: exact || visible.size > 0 && !(old && complete) ? visible.size : undefined,

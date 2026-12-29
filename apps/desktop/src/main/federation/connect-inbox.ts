@@ -179,7 +179,9 @@ export class ConnectInbox {
       const key = operatorTodoItemKey(todo.id);
       if (only !== undefined && only !== key) continue;
       add(key, todo.backend, todo.threadId, thread => {
-        const { title, detail } = phoneRepeat(todo) ?? todo;
+        const repeat = phoneRepeat(todo);
+        const title = repeat?.title ?? todo.title;
+        const detail = repeat ? repeat.detail.replaceAll("\n", " · ") : todo.detail;
         const named = todo.targetProject ?? todo.sourceProject;
         const project = threadProject(thread, index, named);
         return { todo, project: project ? { ...project, key: opaqueConnectProjectKey(project.key) } : noProject, item: {

@@ -383,7 +383,7 @@ export function connectTodoRow(todo: ThreadTodo, thread: NavigationThreadSummary
     ? ["Review on GitHub:", ...todo.ciApprovals.slice(0, 2).map(e => e.url)].join(" ")
     : undefined;
   const repeat = phoneRepeat(todo);
-  const detailText = repeat ? repeat.detail + "\nRead the adopted rule on the owning computer before marking Done."
+  const detailText = repeat ? repeat.detail + "\nRead the adopted rule on the owning computer before marking Done. Dismiss stops reminders for this repeat."
     : [todo.detail, githubOnlyNote].filter(Boolean).join("\n") || undefined;
   const steps = todo.items?.length
     ? todo.items.slice(0, 32).map(step => tuple(step.id, boundedText(step.text, 300), step.checked, step.prerequisite || undefined))

@@ -367,6 +367,9 @@ it("ages saved scans by the owner clock and events from any visible agent in the
     last: { ...newer, actor: hidden }, truncated: false, studies: [], outcomes: [],
   }, () => false, String, at + day);
   expect(visibleOnly).toEqual([read(day)]);
+  expect(read(day, [scheduled], { ...newer, status: "running", at: at + 3 })).toMatchObject({
+    coverage: "old", detail: "Newer run in progress · Scheduled run failed · Release checks", until: scheduled.lastRunAt,
+  });
   expect(read(day, [missed, scheduled], newer).detail).toBe("Scheduled run failed · Release checks");
   expect(read(day, [scheduled, missed], { ...newer, at: at + 3 }).detail).toBe("Newer run failed");
   expect(read(day, [missed])).toMatchObject({ coverage: "old", count: 0, detail: "Scheduled scan missed", until: missed.nextRunAt });
@@ -462,6 +465,8 @@ it("carries dreamingBatch recurrence rates through Dreaming and Inbox without th
   const review = decodeInboxReply("item", await viewer.read("connect.inbox", item, owner.id));
   expect(review.item.title).toBe(rows[1]!.get(2));
   expect(review.todo!.todo.detail).toContain(rows[1]!.get(6));
+  expect(review.item.detail).toBe("Before 0 corrections / 1 thread read · After 2 corrections / 2 threads read");
+  expect(review.todo!.todo.detail).toContain("Dismiss stops reminders for this repeat.");
   expect(review.todo!.todo.action).toBeUndefined();
   const legacy = (await viewer.read("collection.read", request, owner.id)).get(6);
   expect(JSON.stringify([rows, review, legacy, (await threadTodos(viewer, undefined, owner.id)).get(6)],
