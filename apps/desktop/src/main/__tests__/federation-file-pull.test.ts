@@ -31,6 +31,25 @@ describe("Federation file pull", () => {
   });
   afterEach(async () => { await rm(root, { recursive: true, force: true }); });
 
+  it("limits visualization pulls to thread-owned HTML even with wider file access", async () => {
+    permissions.filePullOutsideThreadDirectories = true;
+    const read = (visualizationPath: string) => reader.readMarkdown({ visualizationPath, thread: identity });
+    const chart = path.join(directory, "chart.html");
+    const alias = path.join(directory, "alias.html");
+    const outside = path.join(root, "other.html");
+    await writeFile(chart, "<p>chart</p>");
+    await writeFile(outside, "other");
+    await symlink(path.join(directory, "report.md"), alias);
+    await expect(read(chart)).resolves.toMatchObject({ content: "<p>chart</p>" });
+    await expect(read(alias)).rejects.toThrow(/HTML/);
+    await expect(read(outside)).rejects.toThrow(/outside/);
+    await writeFile(chart, Buffer.alloc(1024 * 1024 + 1));
+    await expect(read(chart)).rejects.toThrow(/1 MiB/);
+    await expect(pull(chart)).resolves.toHaveProperty("content");
+    permissions.filePull = false;
+    await expect(read(chart)).rejects.toThrow(/disabled/);
+  });
+
   it("reads an owner-resolved thread file without writing a copy", async () => {
     expect(await pull(path.join(directory, "report.md"))).toEqual({ path: path.join(directory, "report.md"), content: "# Owner report\n" });
     expect(resolveThread).toHaveBeenCalledWith("codex", "owner-thread");

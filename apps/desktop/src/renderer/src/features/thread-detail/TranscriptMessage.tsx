@@ -1414,7 +1414,7 @@ export function splitMarkdownTableBlocksFromLines(
       ];
       let longestRowLength = line.length;
       index += 2;
-      while (index < lines.length && isMarkdownTableRow(lines[index] ?? "")) {
+      while (index < lines.length && !placements?.has(index) && isMarkdownTableRow(lines[index] ?? "")) {
         const rowLine = lines[index] ?? "";
         tableLines.push(rowLine);
         if (rowLine.length > longestRowLength) {

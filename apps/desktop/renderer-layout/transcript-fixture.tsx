@@ -209,7 +209,7 @@ const transcriptLayout = {
     ));
   },
   visualizationControls() {
-    const card = document.querySelector<HTMLElement>("figure.visualization")!;
+    const card = document.querySelector<HTMLElement>(".visualization")!;
     const surface = "Inline visualization";
     return {
       overflow: checkNoHorizontalOverflow(card, { surface }),

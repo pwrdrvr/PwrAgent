@@ -877,6 +877,13 @@ it("uses the owner's project-only preview resolver and enforces 2 MiB before str
   const request = { path, thread: { ...thread, threadId: "archived" } };
   await expect(pullDesktopMarkdown(client.transfers, request)).resolves.toMatchObject({ content: "project only" });
   methods.length = 0;
+  const chart = { ...request, path: join(root, "chart.html"), inlineVisualization: true };
+  writeFileSync(chart.path, "<p>chart</p>");
+  await expect(pullDesktopMarkdown(client.transfers, chart)).resolves.toMatchObject({ content: "<p>chart</p>" });
+  methods.length = 0;
+  writeFileSync(chart.path, Buffer.alloc(1048577));
+  await expect(pullDesktopMarkdown(client.transfers, chart).then((result) => result.content?.length)).rejects.toThrow();
+  expect(methods).not.toContain("resource.open");
   writeFileSync(path, Buffer.alloc(2097153));
   await expect(pullDesktopMarkdown(client.transfers, { ...request, thread })).rejects.toThrow();
   expect(methods).not.toContain("resource.open");

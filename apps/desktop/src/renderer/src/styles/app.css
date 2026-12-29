@@ -40216,10 +40216,18 @@ button.inbox-entry__thread:focus-visible {
   margin-top: 0;
 }
 
-.visualization {
+.visualization-slot {
   margin: 0;
   width: min(100%, 736px);
   min-width: 0;
+}
+
+.visualization {
+  position: static;
+  margin: 0;
+  width: 100%;
+  padding: 0;
+  color: inherit;
   /* Clip, not hidden: focus inside a hidden box can still scroll it. */
   overflow: clip;
   border: 1px solid var(--border-subtle);
@@ -40227,7 +40235,7 @@ button.inbox-entry__thread:focus-visible {
   background: var(--bg-panel);
 }
 
-.visualization[data-wide="true"] {
+.visualization-slot[data-wide="true"] {
   width: min(100%, 1024px);
 }
 
@@ -40237,7 +40245,7 @@ button.inbox-entry__thread:focus-visible {
   align-items: center;
   gap: 6px;
   padding: 8px 12px;
-  font-size: 13px;
+  font-size: var(--transcript-text-size);
   line-height: 1.4;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
@@ -40277,7 +40285,7 @@ button.inbox-entry__thread:focus-visible {
   border: 1px solid var(--border-strong);
 }
 
-.visualization:focus-visible,
+.visualization-slot:focus-visible,
 .visualization button:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
@@ -40292,7 +40300,7 @@ button.inbox-entry__thread:focus-visible {
   min-height: 320px;
   display: grid;
   place-items: center;
-  font-size: 13px;
+  font-size: var(--transcript-text-size);
   color: var(--text-secondary);
 }
 
@@ -40303,17 +40311,27 @@ button.inbox-entry__thread:focus-visible {
   color-scheme: inherit;
 }
 
-.markdown-document-modal__content.visualization--expanded {
-  width: 100%;
-  height: 100%;
-  max-height: 100%;
+.visualization:modal {
+  display: flex;
+  flex-direction: column;
+  position: fixed;
+  inset: 24px;
+  margin: auto;
+  width: calc(100vw - 48px);
+  height: calc(100vh - 48px);
+  max-width: none;
+  max-height: none;
 }
 
-.visualization--expanded > :not(iframe) {
+.visualization::backdrop {
+  background: var(--scrim-opaque);
+}
+
+.visualization:modal > :not(iframe) {
   flex: none;
 }
 
-.visualization--expanded > iframe {
+.visualization:modal > iframe {
   flex: 1;
   min-height: 0;
 }

@@ -6,17 +6,16 @@ import { createHash } from "node:crypto";
 export const PLOT_MODULE = "https://persistent.oaistatic.com/plugins/visualize/charts/1.13.7/plot.js";
 const PLOT_SHA256 = "0e18471ff907f74f47f6be94a0d31a3b38696ee9ee0ae83fb75c87970ac28058";
 const PLOT_BYTES = 593089;
-let plot: Promise<string> | undefined;
 
-async function loadPlot(): Promise<string> {
-  const response = await fetch(PLOT_MODULE, {
+async function loadPlot(size: number, sha256: string, fetchModule: typeof fetch): Promise<string> {
+  const response = await fetchModule(PLOT_MODULE, {
     redirect: "error",
     credentials: "omit",
     signal: AbortSignal.timeout(10_000),
   });
   if (!response.ok || !response.body) throw new Error("Plot unavailable");
   const reader = response.body.getReader();
-  const bytes = Buffer.alloc(PLOT_BYTES);
+  const bytes = Buffer.alloc(size);
   let offset = 0;
   try {
     while (true) {
@@ -28,18 +27,23 @@ async function loadPlot(): Promise<string> {
   } finally {
     await reader.cancel();
   }
-  if (offset !== PLOT_BYTES || createHash("sha256").update(bytes).digest("hex") !== PLOT_SHA256) {
+  if (offset !== size || createHash("sha256").update(bytes).digest("hex") !== sha256) {
     throw new Error("Unexpected Plot module");
   }
   return `data:text/javascript;base64,${bytes.toString("base64")}`;
 }
 
-export async function withVisualizationRuntime(content: string): Promise<string> {
-  if (!content.includes(PLOT_MODULE)) return content;
-  plot ??= loadPlot().catch((error: unknown) => {
-    plot = undefined;
-    throw error;
-  });
-  const imports = { [PLOT_MODULE]: await plot };
-  return `<script type="importmap">${JSON.stringify({ imports })}</script>${content}`;
+export function createVisualizationRuntime(size: number, sha256: string, fetchModule?: typeof fetch) {
+  let plot: Promise<string> | undefined;
+  return async (content: string): Promise<string> => {
+    if (!content.includes(PLOT_MODULE)) return content;
+    plot ??= loadPlot(size, sha256, fetchModule ?? fetch).catch((error: unknown) => {
+      plot = undefined;
+      throw error;
+    });
+    const imports = { [PLOT_MODULE]: await plot };
+    return `<script type="importmap">${JSON.stringify({ imports })}</script>${content}`;
+  };
 }
+
+export const withVisualizationRuntime = createVisualizationRuntime(PLOT_BYTES, PLOT_SHA256);

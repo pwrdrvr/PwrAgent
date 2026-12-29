@@ -4,6 +4,8 @@ import { dirname, relative, sep } from "node:path";
 import type { ReadMarkdownFileRequest } from "@pwragent/shared/contracts/settings";
 import { antigravityThreadBrainRoots } from "./transcript-images";
 
+export const MAX_VISUALIZATION_BYTES = 1024 * 1024;
+
 /** Apart from working folders, accept only the current thread's explicit
  * HTML output location. Compare the real file against the real home, not
  * the real output subdirectory: a symlink there must not grant a new root. */

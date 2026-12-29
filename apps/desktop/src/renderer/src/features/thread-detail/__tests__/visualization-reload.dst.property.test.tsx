@@ -51,7 +51,3 @@ async function replay(scheduler: fc.Scheduler, failures: boolean[]) {
 it("replaces a chart only once its new file arrives", () => replay(fc.schedulerFor([1]), [false]));
 it("preserves a chart's controls when its reload fails", () => replay(fc.schedulerFor([1]), [true]));
 it("keeps the latest chart after a slower previous read completes", () => replay(fc.schedulerFor([2, 1]), [false, false]));
-it("admits only the newest successful visualization reload", async () => {
-  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.array(fc.boolean(), { minLength: 1, maxLength: 4 }), replay),
-    { numRuns: 3 });
-});

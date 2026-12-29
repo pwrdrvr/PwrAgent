@@ -34,6 +34,14 @@ function message(input: string | string[], backend: AppServerBackendKind, role: 
 }
 
 describe("inline visualizations", () => {
+  it("ends a table before a chart with a pipe in its title", async () => {
+    const table = "| Run | Rate |\n| --- | --- |\n| 1 | 10 |";
+    const { element } = message(table + "\n" + portable.replace("BBR comparison", "Read | Write"), "codex");
+    const { container } = render(element);
+    expect(container.textContent).not.toContain(path);
+    expect(await screen.findByTitle("Read | Write")).toBeVisible();
+  });
+
   it("bounds reads across all text parts of a reply", async () => {
     const parts = Array.from({ length: 6 }, (_, i) => `::visualize{"path":"/work/chart-${i}.html"}`);
     const { element, readMarkdownFile } = message(parts, "codex");

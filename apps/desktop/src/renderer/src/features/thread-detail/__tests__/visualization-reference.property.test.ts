@@ -31,6 +31,22 @@ describe("visualization line grammar", () => {
     ), { numRuns: 5 });
   });
 
+  it("rechecks Markdown delimiters that change an earlier chart line", () => {
+    const base = { id: "reply", type: "message", role: "assistant" } as const;
+    for (const chunks of [
+      [portable + "\n", "Next", "\n=", "==", " text"],
+      [portable + "\n---", " and more"],
+      ["`code\n" + native + "\n", "end", "`"],
+    ]) {
+      let live = appendAssistantText(base, undefined, "");
+      for (const chunk of chunks) {
+        live = appendAssistantText(base, live, chunk);
+        const { text } = live;
+        expect([...visualizationLines(text, text.split("\n"), true, assistantTextStream(live))]).toEqual(parse(text, true));
+      }
+    }
+  });
+
   it("copies a Markdown link where the chart appeared, leaving examples intact", () => {
     expect(visualizationCopyText(`Before\n${native}\nAfter`)).toBe("Before\n[result.html](</work/result.html>)\nAfter");
     expect(visualizationCopyText("~~~\n" + portable + "\n~~~")).toBe("~~~\n" + portable + "\n~~~");

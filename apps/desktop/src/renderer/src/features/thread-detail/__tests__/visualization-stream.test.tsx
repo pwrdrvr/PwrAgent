@@ -16,12 +16,12 @@ vi.mock("mdast-util-from-markdown", async (load) => {
   } };
 });
 
-function measure(chunks: number, width: number) {
+function measure(chunks: number, width: number, separator = "\n\n") {
   work.calls = work.bytes = 0;
   const base = { type: "message", role: "assistant", id: "stream" } as const;
   const answer = (message: AppServerThreadMessageEntry) =>
     <TranscriptMessage message={message} skills={[]} parentThreadId="stream" />;
-  let message = appendAssistantText(base, undefined, 'Before\n\n::visualize{"path":"/work/chart.html"}\n\n');
+  let message = appendAssistantText(base, undefined, 'Before\n\n::visualize{"path":"/work/chart.html"}' + separator);
   const view = render(answer(message));
   try {
     for (let i = 0; i < chunks; i++) {
@@ -37,5 +37,6 @@ function measure(chunks: number, width: number) {
 }
 
 it("parses a settled visualization once while later prose streams", () => {
+  expect(measure(32, 32, "\n")).toEqual({ calls: 1, bytes: 47 });
   expect(measure(4, 32)).toEqual({ calls: 1, bytes: 48 });
 });

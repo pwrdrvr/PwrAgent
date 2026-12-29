@@ -250,6 +250,8 @@ const prepare = tagged("direction", 1, [
     // URL/kind and turn/item are both pairs of strings. Their wire keys
     // must be disjoint or a retained URL silently decodes as a turn ID.
     selector: union(row({ path: id }), row({ turnId: id, itemId: id }),
+      // Distinct wire key so an older owner cannot treat a visualization as an ordinary preview.
+      row({ visualizationPath: id }, { visualizationPath: 8 }),
       row({
         url: text(8192, 1), kind: one("image", "audio", "pdf", "pdfCover"), preview: opt(lit(true)),
         offset: opt(u53), maxBytes: opt(integer(1, Number.MAX_SAFE_INTEGER)),
@@ -3191,6 +3193,9 @@ function buildRegistry() {
     profileVersion: 2, phoneRoute: { cases: [{ version: Connect.viewer, equals: [[1, "upload"], [7, "turnInput"]] }] },
   }, v => {
     const gate = resourceGate(v);
+    if (v.direction === "download" && "visualizationPath" in v.selector && v.purpose !== "preview") {
+      throw new SchemaError("constraint", ["selector"], "visualization requires a preview");
+    }
     if (v.direction === "download" && "url" in v.selector) {
       const { preview, offset, maxBytes, kind } = v.selector;
       if (v.purpose !== "transcriptMedia" || (preview && kind !== "image")

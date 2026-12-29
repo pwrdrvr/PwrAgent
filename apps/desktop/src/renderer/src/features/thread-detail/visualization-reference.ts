@@ -50,6 +50,8 @@ const settled = new WeakMap<AssistantTextStream["lineage"], {
   revision: number;
   length: number;
   pending: boolean;
+  openParagraph: boolean;
+  underline: boolean;
   placements: Placements;
 }>();
 
@@ -71,7 +73,12 @@ export function visualizationLines(
     settled.set(live.lineage, { ...previous, length: text.length, revision: live.revision });
     return previous.placements;
   }
-  const fresh = previous?.pending || partial || text.includes("\ue200", start)
+  // Prose on the next line cannot change an earlier placement. A closing
+  // code span, link or HTML tag, or a setext underline, can change it.
+  const delta = text.slice(start);
+  const reconsider = previous?.openParagraph && (previous.underline
+    || /[\x60\]>]/.test(delta) || /(?:^|\n)[ \t]*[=-]/.test(delta));
+  const fresh = reconsider || previous?.pending || partial || text.includes("\ue200", start)
     || text.includes(PORTABLE, Math.max(0, start - PORTABLE.length + 1));
   const placements = fresh ? parsePlacements(text, lines, streaming) : previous?.placements ?? empty;
   // A blank line ends the paragraph. Until then a later delimiter can
@@ -79,19 +86,22 @@ export function visualizationLines(
   if (live) {
     const pending = placements.get(lines.length - 1)?.kind === "pending"
       && /^ {0,3}(?:\ue200visualize\ue202|::visualize)\{/.test(tail);
-    if (!fresh || pending || (!partial && paragraphEnded(text, start))) {
-      settled.set(live.lineage, { revision: live.revision, length: text.length, placements, pending });
+    const suffix = text.slice(Math.max(0, start - PORTABLE.length + 1));
+    const last = Math.max(suffix.lastIndexOf("\ue200"), suffix.lastIndexOf(PORTABLE));
+    const afterMarker = last >= 0 ? suffix.slice(last) : delta;
+    const completeLine = (last >= 0 || previous?.pending) && afterMarker.includes("\n");
+    if (!partial && (!fresh || pending || completeLine || (last < 0 && !previous?.pending && previous?.openParagraph))) {
+      const openParagraph = Boolean((completeLine || previous?.openParagraph)
+        && !/\n[ \t\r]*\n/.test(last >= 0 ? afterMarker : text.slice(Math.max(0, start - 1))));
+      const underline = Boolean(openParagraph && fresh && /^ {0,3}(?:=+|-+)[ \t]*$/.test(tail));
+      settled.set(live.lineage, {
+        revision: live.revision, length: text.length, placements, pending, openParagraph, underline,
+      });
     } else if (previous?.pending) {
       settled.delete(live.lineage);
     }
   }
   return placements;
-}
-
-function paragraphEnded(text: string, start: number): boolean {
-  const suffix = text.slice(Math.max(0, start - PORTABLE.length + 1));
-  const last = Math.max(suffix.lastIndexOf("\ue200"), suffix.lastIndexOf(PORTABLE), 0);
-  return /\n[ \t\r]*\n/.test(suffix.slice(last));
 }
 
 /** Only top-level prose lines can place a chart. Parse the original Markdown

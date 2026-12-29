@@ -5,7 +5,7 @@ import { prepareHtmlPreviewDocument } from "./html-preview-document";
 // into the opaque frame, never a desktop API, file handle or message body.
 const fragmentStyles = `
 :root {
-  --font-size-base: 14px; --font-sans: system-ui, sans-serif;
+  --font-sans: system-ui, sans-serif;
   --color-text-primary: var(--foreground); --color-text-secondary: var(--muted-foreground);
   --color-bg-primary: var(--background); --color-border: var(--border);
   --card: var(--surface); --card-foreground: var(--foreground); --popover: var(--surface);
@@ -18,7 +18,7 @@ const fragmentStyles = `
   --viz-series-3: var(--green); --viz-series-4: var(--red);
 }
 * { box-sizing: border-box }
-body { margin: 0; padding: 14px; font: 400 var(--font-size-base)/1.5 var(--font-sans);
+body { margin: 0; padding: 14px; font: 400 var(--font-size-base, 14px)/1.5 var(--font-sans);
   color: var(--foreground, CanvasText); background: var(--background, Canvas); overflow-wrap: anywhere }
 h1,h2,h3,h4,p { margin: 0; font-size: inherit }
 h1,h2,h3,h4 { font-weight: 600; font-size: 1.12em }
@@ -100,6 +100,7 @@ export function visualizationTheme() {
   const token = (name: string) => style.getPropertyValue(name).trim();
   const values: Record<string, string> = {
     "color-scheme": style.colorScheme,
+    "--font-size-base": token("--transcript-text-size"),
     "--foreground": token("--text-primary"),
     "--muted-foreground": token("--text-secondary"),
     "--background": token("--bg-panel"),

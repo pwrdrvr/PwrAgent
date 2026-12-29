@@ -7,6 +7,8 @@ it("keeps paths off text-only surfaces throughout streaming, preserving fenced e
     for (let end = 1; end <= line.length; end += 1) {
       expect(assistantTextWithoutVisualizations(line.slice(0, end))).not.toContain("/work");
     }
+    const span = "```code```\n\n";
+    expect(assistantTextWithoutVisualizations(span + line)).toBe(span + assistantTextWithoutVisualizations(line));
     const example = "~~~\n" + line + "\n~~~";
     expect(assistantTextWithoutVisualizations(example)).toBe(example);
     expect(assistantTextWithoutVisualizations(line)).toContain("Interactive visualization");

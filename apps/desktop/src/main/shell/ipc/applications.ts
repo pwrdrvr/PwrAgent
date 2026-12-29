@@ -4,7 +4,7 @@ import { access, open, realpath, rename, unlink, writeFile } from "node:fs/promi
 import { BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { resolveDefaultCodexHome } from "@pwrdrvr/codex-discovery";
 import { getDesktopSettingsService } from "../../settings/desktop-settings-singleton";
-import { isThreadVisualizationOutput } from "../../visualization-outputs";
+import { isThreadVisualizationOutput, MAX_VISUALIZATION_BYTES } from "../../visualization-outputs";
 import { withVisualizationRuntime } from "../../visualization-runtime";
 import { openPath } from "../open-external";
 import {
@@ -203,8 +203,6 @@ async function readMarkdownFile(
     return { path, error: "Could not load the chart library." };
   }
 }
-
-const MAX_VISUALIZATION_BYTES = 1024 * 1024;
 
 async function readPreviewFile(request: ReadMarkdownFileRequest): Promise<ReadMarkdownFileResponse> {
   if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {

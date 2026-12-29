@@ -124,7 +124,7 @@ export function useFilePreviewRead(
 }
 
 /** Loaded content outlives a re-read of its document, and a failed one. */
-function nextShownState(shown: LoadState, next: LoadState): LoadState {
+export function nextShownState(shown: LoadState, next: LoadState): LoadState {
   if (shown.status !== "loaded") {
     return next;
   }

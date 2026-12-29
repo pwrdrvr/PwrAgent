@@ -89,7 +89,8 @@ function classifyLines(lines: string[], textOnly = false): ClassifiedLine[] {
       const marker = fence[1] ?? "";
       const suffix = fence[2] ?? "";
       const markerCharacter = marker[0] as "`" | "~";
-      if (!fenceCharacter) {
+      // A backtick fence cannot have a backtick in its info string.
+      if (!fenceCharacter && !(markerCharacter === "`" && suffix.includes("`"))) {
         fenceCharacter = markerCharacter;
         fenceLength = marker.length;
       } else if (

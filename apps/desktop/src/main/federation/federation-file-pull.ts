@@ -4,6 +4,7 @@ import { isAppServerBackendKind, type NavigationLaunchpadDraft } from "@pwragent
 import { isFilePreviewPath } from "@pwragent/shared/file-preview";
 import type { AppServerListSkillsRequest, AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import {
+  type ReadMarkdownFileRequest,
   type ReadMarkdownFileResponse,
   type ResolveTranscriptFilesRequest,
   type ResolveTranscriptFilesResponse,
@@ -16,13 +17,19 @@ import {
   resolveCanonicalPwragentRoots,
   SAFE_READ_OPEN_FLAGS,
 } from "../host-path-safety";
+import { MAX_VISUALIZATION_BYTES } from "../visualization-outputs";
 import { resolveTranscriptFiles, transcriptThreadDirectories } from "../transcript-files";
 
 export const FILE_PULL_MARKDOWN_METHOD = "file.pull.markdown";
 export const FILE_RESOLVE_TRANSCRIPT_METHOD = "file.resolve.transcript";
 export const FILE_PULL_MAX_BYTES = 2 * 1024 * 1024;
 
+export function previewSelector(request: ReadMarkdownFileRequest) {
+  return request.inlineVisualization ? { visualizationPath: request.path } : { path: request.path };
+}
+
 type Options = {
+  isVisualizationOutput?: (file: string, thread: NonNullable<ReadMarkdownFileRequest["thread"]>) => Promise<boolean>;
   permissions: () => { filePull: boolean; filePullOutsideThreadDirectories: boolean };
   resolveThread: (backend: AppServerThreadSummary["source"], threadId: string) => Promise<AppServerThreadSummary | undefined>;
 };
@@ -214,9 +221,11 @@ export class FederationFilePullReader {
   private async read(input: unknown) {
     const permissions = { ...this.options.permissions() };
     if (!permissions.filePull) throw new Error("File pull is disabled on the owning machine. Enable Allow file pull in its Federation settings.");
-    const request = input as { path?: unknown; thread?: { backend?: unknown; threadId?: unknown } } | null;
-    if (!request || typeof request.path !== "string" || !path.isAbsolute(request.path)
-      || request.path.includes("\0") || !isFilePreviewPath(request.path)) {
+    const request = input as { path?: unknown; visualizationPath?: unknown; thread?: { backend?: unknown; threadId?: unknown } } | null;
+    const visualization = request?.visualizationPath !== undefined;
+    const requestedPath = visualization ? request?.visualizationPath : request?.path;
+    if (!request || typeof requestedPath !== "string" || !path.isAbsolute(requestedPath)
+      || requestedPath.includes("\0") || !isFilePreviewPath(requestedPath)) {
       throw new Error("Select an absolute path to a file type that can be previewed.");
     }
     const identity = request.thread;
@@ -235,14 +244,14 @@ export class FederationFilePullReader {
     // Reject network/UNC/WSL shares (outside thread directories), device
     // namespaces/reserved names, POSIX virtual paths, and PwrAgent internal
     // state/config/secrets BEFORE `realpath` touches the OS.
-    const preCheck = checkHostFilePathSafety(request.path, {
+    const preCheck = checkHostFilePathSafety(requestedPath, {
       approvedRoots: threadDirectories,
     });
     if (!preCheck.ok) {
       throw new Error("Select an absolute path to a file type that can be previewed.");
     }
 
-    const target = await realpath(request.path);
+    const target = await realpath(requestedPath);
     // A previewable name can be a symlink to a file that must stay out.
     if (!isFilePreviewPath(target)) {
       throw new Error("Select an absolute path to a file type that can be previewed.");
@@ -259,19 +268,31 @@ export class FederationFilePullReader {
     if (!postCheck.ok) {
       throw new Error("Select an absolute path to a file type that can be previewed.");
     }
-    if (!permissions.filePullOutsideThreadDirectories) {
-      if (!roots.some((root) => root && isWithin(root, target))) {
-        throw new Error("File is outside the thread’s directories. The owning machine has not allowed file pull outside thread directories.");
+    const inWorkspace = roots.some((root) => root && isWithin(root, target));
+    if (!inWorkspace && !permissions.filePullOutsideThreadDirectories) {
+      throw new Error("File is outside the thread’s directories. The owning machine has not allowed file pull outside thread directories.");
+    }
+    if (visualization) {
+      if (!/\.html$/i.test(requestedPath) || !/\.html$/i.test(target)) {
+        throw new Error("Visualizations must be HTML files.");
+      }
+      if (!inWorkspace && !await this.options.isVisualizationOutput?.(target, {
+        backend: identity.backend, threadId: identity.threadId,
+      })) {
+        throw new Error("This visualization is outside the thread’s folders.");
       }
     }
+    const limit = visualization ? MAX_VISUALIZATION_BYTES : FILE_PULL_MAX_BYTES;
     // NOFOLLOW rejects a substituted final symlink; NONBLOCK prevents special
     // files such as FIFOs from hanging before the regular-file check.
     const file = await open(target, SAFE_READ_OPEN_FLAGS);
     try {
       const before = await file.stat();
       if (!before.isFile()) throw new Error("File pull requires a regular file.");
-      if (before.size > FILE_PULL_MAX_BYTES) throw new Error("File is too large to preview (maximum 2 MiB).");
-      const buffer = Buffer.alloc(FILE_PULL_MAX_BYTES + 1);
+      if (before.size > limit) {
+        throw new Error(visualization ? "Visualization exceeds 1 MiB." : "File is too large to preview (maximum 2 MiB).");
+      }
+      const buffer = Buffer.alloc(limit + 1);
       let size = 0;
       while (size < buffer.length) {
         const { bytesRead } = await file.read(buffer, size, buffer.length - size, size);
@@ -280,16 +301,16 @@ export class FederationFilePullReader {
       }
       const after = await file.stat();
       const currentPath = await stat(target);
-      if (size > FILE_PULL_MAX_BYTES || size !== before.size || after.size !== before.size
+      if (size > limit || size !== before.size || after.size !== before.size
         || after.mtimeMs !== before.mtimeMs || currentPath.dev !== before.dev || currentPath.ino !== before.ino
-        || await realpath(request.path) !== target || await realpath(target) !== target) {
+        || await realpath(requestedPath) !== target || await realpath(target) !== target) {
         throw new Error("File changed during pull. Try again.");
       }
       const current = this.options.permissions();
       if (!current.filePull || (permissions.filePullOutsideThreadDirectories && !current.filePullOutsideThreadDirectories)) {
         throw new Error("File pull permissions changed. Try again.");
       }
-      return { path: request.path, bytes: buffer.subarray(0, size) };
+      return { path: requestedPath, bytes: buffer.subarray(0, size) };
     } finally {
       await file.close();
     }
@@ -308,8 +329,9 @@ export async function pullDesktopMarkdown(
   if (!request.thread || !isFilePreviewPath(request.path)) throw new Error("File preview requires a thread and a supported file.");
   const { backend, threadId } = request.thread;
   const { bytes } = await client.download({
-    purpose: "preview", target: { kind: "thread", thread: { backend, threadId } }, selector: { path: request.path },
+    purpose: "preview", target: { kind: "thread", thread: { backend, threadId } }, selector: previewSelector(request),
   });
+  if (request.inlineVisualization && bytes.length > MAX_VISUALIZATION_BYTES) throw new Error("Visualization exceeds 1 MiB.");
   if (bytes.length > FILE_PULL_MAX_BYTES) throw new Error("File is too large to preview (maximum 2 MiB).");
   return { path: request.path, content: Buffer.from(bytes).toString("utf8") };
 }
