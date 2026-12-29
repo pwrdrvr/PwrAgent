@@ -2,7 +2,7 @@ import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { PWF3_MAGIC, WireErrorCode } from "../packages/shared/src/contracts/pwf3";
-import { createThreadDispatch, inventory, openViewer, transcriptItems, tuple } from "../packages/federation/relay/viewer";
+import { createThreadDispatch, inventory, lookupTurn, openViewer, transcriptItems, tuple } from "../packages/federation/relay/viewer";
 import { ConnectBridge } from "../packages/federation/src/pwf3-transport/connect-bridge";
 import { ConnectReads } from "../apps/desktop/src/main/federation/connect-reads";
 import { phoneOptions } from "../packages/federation/src/pwf3-transport/connect-host";
@@ -387,6 +387,26 @@ it("gives command.dispatch a 30s deadline and cancels the RPC without closing th
     const err = await result;
     expect(err).toMatchObject({ code: WireErrorCode.ERR_DEADLINE_EXCEEDED, retryable: true });
     expect(closed).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+    viewer.close();
+  }
+});
+
+it("gives up on a slow receipt lookup without closing the session", async () => {
+  const { send, opening, take, closed } = await handshake(undefined, 5);
+  send(message(1, 11, 2, 15));
+  const viewer = await opening;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    // The thread list asks on the link that everything else of this computer uses.
+    const result = lookupTurn({ owner: "owner", requestId: randomUUID(), target: { threadId: "thread", backend: "codex" } },
+      new Uint8Array(32))(viewer)
+      .catch(error => error);
+    await take();
+    await vi.advanceTimersByTimeAsync(15050);
+    expect(closed).not.toHaveBeenCalled();
+    expect(await result).toMatchObject({ code: WireErrorCode.ERR_DEADLINE_EXCEEDED, retryable: true });
   } finally {
     vi.useRealTimers();
     viewer.close();

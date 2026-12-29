@@ -24,6 +24,8 @@ export class PendingReplies {
   private revision = 0;
   private writing?: Promise<void>;
   ready = false;
+  /** The last reply did not fit. Any release makes room to try again. */
+  full = false;
 
   constructor(private host: Computer, private vault: (action: string, slot: string, data?: string) => Promise<string>) {}
 
@@ -71,11 +73,17 @@ export class PendingReplies {
     const all = [...next.values()];
     // Keep the original representation when only one reply remains.
     const data = all.length ? JSON.stringify(all.length === 1 ? all[0] : all) : "";
-    if (new TextEncoder().encode(data).byteLength > keychainItemBytes) throw new PendingRepliesFull();
+    if (new TextEncoder().encode(data).byteLength > keychainItemBytes) {
+      this.full = true;
+      throw new PendingRepliesFull();
+    }
     this.revision++;
     this.writing = this.vault("write", this.host.id, data).then(() => {
       if (action === "hold") this.items.set(key, item);
-      else this.items.delete(key);
+      else {
+        this.items.delete(key);
+        this.full = false;
+      }
     }).finally(() => {
       this.revision++;
       this.writing = undefined;

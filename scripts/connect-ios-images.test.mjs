@@ -275,7 +275,10 @@ async function launch(net, { frame, version } = {}) {
       return keychain.get("local." + slot) ?? "";
     }
     if (action === "write") keychain.set(slot, data);
-    if (action === "writeLocal") keychain.set("local." + slot, data);
+    if (action === "writeLocal") {
+      await net.saving?.();
+      keychain.set("local." + slot, data);
+    }
     if (action === "public") return user.key.toString("base64");
     if (action === "sign") return sign(null, Buffer.from(data, "base64"), user.privateKey).toString("base64");
     if (action === "writeImage") {
@@ -716,8 +719,9 @@ it("keeps the images of two queued replies apart through a restart, a failure an
   expect([...net.files.keys()].sort()).toEqual([first, second].sort());
   states.set("Second", "sent");
   page = await launch(net);
+  // The list settles it before its thread opens.
+  await soon(() => expect(held()).toEqual([]));
   editor = await page.thread("same on " + gatewayId);
-  await said(page, "Sent");
   await soon(() => expect([...net.files.keys()]).toEqual([first]));
   await page.ready(composer, 1);
   expect(held()).toEqual([]);
@@ -1586,11 +1590,12 @@ it("requires a new model choice instead of silently using another machine’s de
 it("admits a first turn with its image once despite an unresolved reply behind the same gateway", async () => {
   const net = await network();
   const page = await launch(net);
-  const { submit } = net.box.port.replies;
-  net.box.port.replies.submit = async (...args) => {
-    const receipt = await submit(...args);
-    return { ...receipt, state: "accepted", result: undefined };
+  const { submit, get } = net.box.port.replies;
+  const unsettled = call => async (...args) => {
+    const receipt = await call(...args);
+    return receipt && { ...receipt, state: "accepted", result: undefined };
   };
+  Object.assign(net.box.port.replies, { submit: unsettled(submit), get: unsettled(get) });
   const editor = await page.thread("same on " + boxId);
   page.paste(editor, { files: [png(7)] });
   await page.ready(composer, 1);
@@ -1610,10 +1615,13 @@ it("admits a first turn with its image once despite an unresolved reply behind t
   expect(net.studio.turns).toEqual([{ thread: "new-1", text: "Picker\nFull prompt", images: [9] }]);
   expect(JSON.parse(net.keychain.get(gatewayId))).toEqual(original);
   expect([...net.files.keys()]).toEqual([original.images[0].id]);
+  net.box.port.replies.get = get;
   const again = await launch(net);
+  // The list settles it. Nobody has to open the thread.
+  await soon(() => expect(net.keychain.get(gatewayId)).toBe(""));
+  await soon(() => expect(net.files.size).toBe(0));
   await again.thread("same on " + boxId);
-  await said(again, "Sent");
-  expect(net.files.size).toBe(0);
+  expect(again.$("#receipt").textContent).toBe("");
   expect(net.box.turns).toEqual([{ thread: "same", text: "Older reply", images: [7] }]);
   expect(net.studio.turns).toHaveLength(1);
 });
@@ -1910,6 +1918,27 @@ it.each(["on its page", "in the list"])("keeps what was written during the setup
   }
   await soon(() => expect(page.$("#composer textarea").value).toBe("And then lint"));
   await pass(5000);
+  expect(desk.turns).toHaveLength(1);
+});
+
+it("never offers to resolve a first message that is held and still to be sent", async () => {
+  const net = await network(), stored = Promise.withResolvers();
+  const { page, desk, setup } = await slowStart(net);
+  page.$("#back").click();
+  // Its computer has no record of it yet, and this iPhone's storage is slow.
+  net.saving = () => net.keychain.get(gatewayId) ? stored.promise : undefined;
+  setup.finish();
+  await soon(() => expect(net.keychain.get(gatewayId)).toContain("Fix the build"));
+  await pass(10_000);
+  expect(page.$$("#main .notice.unconfirmed").map(node => node.textContent)).toEqual([]);
+  await page.thread("new-1 on " + gatewayId);
+  await pass(5000);
+  expect(desk.turns).toEqual([]);
+  expect(page.$("#receipt").textContent).toBe("Sending…");
+  stored.resolve();
+  await soon(() => expect(desk.turns).toEqual([{ thread: "new-1", text: "Fix the build", images: [] }]));
+  await pass(5000);
+  expect(page.$("#receipt").textContent).not.toMatch(/Resolve|Sending/);
   expect(desk.turns).toHaveLength(1);
 });
 

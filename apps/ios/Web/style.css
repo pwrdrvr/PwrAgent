@@ -73,6 +73,9 @@ h2:first-child { margin-top: 6px; }
   display: block; width: 100%; text-align: left; padding: 13px; color: var(--bright); margin: 8px 0;
   background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
 }
+.notice.unconfirmed { display: flex; align-items: center; gap: 12px; }
+.notice.unconfirmed > span:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.notice.unconfirmed .go { flex: none; font-size: .84rem; color: var(--secondary); }
 .compact #base nav, .compact #status.live, .compact .group-label {
   position: absolute; width: 1px; height: 1px; min-height: 0; overflow: hidden;
   clip-path: inset(50%); white-space: nowrap; margin: 0; padding: 0; border: 0;

@@ -397,16 +397,26 @@ an access change each end a queued answer, so the phone asks again before it
 sends more. An app version from before this change cannot open a pairing that
 holds two replies for one thread. It keeps them, and shows a storage error until
 the app is updated again. Pending replies for a pairing share 128 KiB including
-metadata. If a new reply would exceed that limit, the draft stays unsent. Use
-**Check delivery** on earlier replies to free space before trying again.
+metadata. If a new reply would exceed that limit, the draft stays unsent. The
+dashboard then lists every thread that holds replies, queued ones too, until one
+of them starts or is resolved.
 The computer validates the pinned device, grant and local thread,
 constructs the turn itself and uses its durable request ledger. Only a confirmed
 queue result shows **Queued on computer**. On ambiguous delivery, use **Check
 delivery**. The phone checks the original receipt after reconnect and never
-resubmits automatically. The dashboard lists unconfirmed replies by machine
-and thread. Only the matching composer waits for resolution. **Resolve** lets
+resubmits automatically. The dashboard asks the same way, after each refresh
+and on return from a thread. It releases the receipts of replies that arrived
+and says nothing about those the computer queued, also when that computer is slow
+or away later. It lists the rest as **Reply
+not confirmed**, or says that the turn failed, by machine and thread, and a tap
+opens that thread. It asks about those again by itself, at most a minute apart.
+**Resolve** stays available there while a check runs or the computer is away.
+A thread opened again while its reply is still being sent says **Sending…** and
+offers it once that ends.
+Only the matching composer waits for resolution. **Resolve** lets
 you copy the original text or restore
-it to an empty draft before clearing the receipt. Check the thread before
+it to an empty draft before clearing the receipt. A reply that the computer
+queued can only be copied, because it can still run. Check the thread before
 sending another copy. Clearing the receipt cannot cancel work on the computer.
 While a thread is working, the composer offers **Steer** and **Queue**. Steer
 is selected first and puts the reply into the running turn at its next step.
