@@ -16,12 +16,12 @@ export function UpdatesTray(props: { store: UpdatesStore }) {
 
 function Tray(props: { store: UpdatesStore }) {
   const { store } = props;
-  const { rows, summary, open } = useUpdatesView(store);
+  const { reveal, rows, summary, open } = useUpdatesView(store);
   const listId = useId();
   const trayRef = useCallback((element: HTMLDivElement | null) => {
     store.trayRef.current = element;
   }, [store]);
-  const hold = useUpdatesHold(store);
+  const hold = useUpdatesHold(store, store.trayRef);
   const lone = !summary;
   return (
     <div
@@ -34,7 +34,7 @@ function Tray(props: { store: UpdatesStore }) {
     >
       {lone || open ? (
         <div className="updates-tray__rows">
-          <UpdateRows id={listId} lone={lone} rows={rows} store={store} />
+          <UpdateRows id={listId} lone={lone} reveal={reveal} rows={rows} store={store} />
         </div>
       ) : null}
       {summary ? (

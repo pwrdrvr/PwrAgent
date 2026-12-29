@@ -25,11 +25,14 @@ export function useAnchoredPopover(available: boolean): {
   position: CSSProperties | undefined;
 } {
   const [open, setOpen] = useState(false);
+  // Its content left while it was open. Kept open, it would come back by
+  // itself with the next thing to show, whenever that is.
+  if (open && !available) setOpen(false);
   const [position, setPosition] = useState<CSSProperties>();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const surfaceRef = useRef<HTMLDivElement>(null);
   useDismissableLayer({
-    open: open && available,
+    open,
     onDismiss: () => setOpen(false),
     surfaceRef,
     triggerRef,

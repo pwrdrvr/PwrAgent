@@ -3,14 +3,15 @@ import { ProgressStrip } from "../../components/ProgressStrip";
 import { CloseIcon } from "../../icons";
 import { isFocusVisible } from "../../lib/DataTooltipLayer";
 import { ReleaseNotesLink } from "./ReleaseNotesLink";
-import type {
-  UpdateItem,
-  UpdateItemAction,
-  UpdateItemKey,
-  UpdateItemLink,
-  UpdateRow,
-  UpdatesStore,
-  UpdatesView,
+import {
+  STARTS_WORK,
+  type UpdateItem,
+  type UpdateItemAction,
+  type UpdateItemKey,
+  type UpdateItemLink,
+  type UpdateRow,
+  type UpdatesStore,
+  type UpdatesView,
 } from "./updates-store";
 
 export function useUpdatesView(store: UpdatesStore): UpdatesView {
@@ -18,11 +19,14 @@ export function useUpdatesView(store: UpdatesStore): UpdatesView {
 }
 
 /**
- * Holds the rows still while the pointer is over `ref`, or keyboard focus is
- * inside it. Focus a click left behind does not count: the rows would stay
- * frozen until the next click elsewhere.
+ * Holds the rows still while the pointer is over the container, or keyboard
+ * focus is inside it. Focus a click left behind does not count: the rows would
+ * stay frozen until the next click elsewhere.
  */
-export function useUpdatesHold(store: UpdatesStore): {
+export function useUpdatesHold(
+  store: UpdatesStore,
+  containerRef: { readonly current: HTMLElement | null },
+): {
   onPointerEnter: () => void;
   onPointerLeave: () => void;
   onFocus: (event: FocusEvent<HTMLElement>) => void;
@@ -30,7 +34,27 @@ export function useUpdatesHold(store: UpdatesStore): {
 } {
   const pointer = useRef(false);
   const focus = useRef(false);
+  const focusedRow = useRef<HTMLElement | null>(null);
   const apply = useCallback(() => store.hold(pointer.current || focus.current), [store]);
+  // React sends no blur for a control its own commit removes, such as Update
+  // all once nothing is left to run. Without this the rows would stay held,
+  // and the keyboard on `<body>`. `UpdateRows` places focus first when it
+  // knows better, because a child's effects run before its parent's.
+  useLayoutEffect(() => {
+    if (!focus.current) return;
+    const container = containerRef.current;
+    const active = document.activeElement;
+    if (container?.contains(active)) return;
+    if (!active || active === document.body) {
+      const next = focusedRow.current?.isConnected
+        ? focusedRow.current
+        : container?.querySelector<HTMLElement>(".updates-tray__toggle") ?? container;
+      next?.focus();
+      if (container?.contains(document.activeElement)) return;
+    }
+    focus.current = false;
+    apply();
+  });
   // Unmounting under the pointer sends no leave event.
   useEffect(() => () => store.hold(false), [store]);
   return {
@@ -44,6 +68,7 @@ export function useUpdatesHold(store: UpdatesStore): {
     },
     onFocus: (event) => {
       focus.current = isFocusVisible(event.target);
+      focusedRow.current = event.target.closest<HTMLElement>("[data-update-item]");
       apply();
     },
     onBlur: (event) => {
@@ -60,22 +85,37 @@ type FocusTarget =
   /** The row that takes the place of one that left. */
   | { kind: "dismiss"; key: UpdateItemKey };
 
-/** Kinds that replace their own row's buttons with a strip. */
-const STARTS_WORK: ReadonlySet<UpdateItemAction["kind"]> = new Set([
-  "update", "install", "check", "retry", "restart",
-]);
+/** Clears the scroller's edge fade, which paints over its last 24px. */
+const REVEAL_MARGIN_PX = 16;
+
+/**
+ * Scrolls a row's end into view, where its buttons are. Not `scrollIntoView`,
+ * which also scrolls whatever is around the list.
+ */
+function revealRow(row: HTMLElement | null | undefined): void {
+  const scroller = row?.closest<HTMLElement>(".updates-tray__rows, .updates-popover");
+  if (!row || !scroller) return;
+  const view = scroller.getBoundingClientRect();
+  const box = row.getBoundingClientRect();
+  const below = box.bottom + REVEAL_MARGIN_PX - view.bottom;
+  const above = view.top + REVEAL_MARGIN_PX - box.top;
+  if (below > 0) scroller.scrollTop += below;
+  else if (above > 0) scroller.scrollTop -= above;
+}
 
 /** The rows both hosts list. */
 export function UpdateRows(props: {
   id?: string;
   store: UpdatesStore;
   rows: readonly UpdateRow[];
+  reveal: UpdatesView["reveal"];
   /** One row on its own: it keeps its strip's frame, and its action the accent. */
   lone: boolean;
 }) {
-  const { rows, store } = props;
+  const { reveal, rows, store } = props;
   const listRef = useRef<HTMLUListElement>(null);
   const pending = useRef<FocusTarget | undefined>(undefined);
+  const revealed = useRef<{ reveal: UpdatesView["reveal"] } | undefined>(undefined);
 
   const rowElement = (key: UpdateItemKey): HTMLElement | null | undefined =>
     listRef.current?.querySelector<HTMLElement>(`[data-update-item="${key}"]`);
@@ -101,6 +141,16 @@ export function UpdateRows(props: {
     (row?.querySelector<HTMLElement>("[data-update-dismiss]:not(:disabled)") ?? row)?.focus();
   });
 
+  // A failure below the fold would leave its Try again unseen, so the list
+  // opens at one, and scrolls to the row the store names after that.
+  useLayoutEffect(() => {
+    const opening = revealed.current === undefined;
+    if (revealed.current && revealed.current.reveal === reveal) return;
+    revealed.current = { reveal };
+    const key = opening ? rows.find((row) => row.item.state === "failed")?.item.key : reveal?.key;
+    if (key !== undefined) revealRow(rowElement(key));
+  });
+
   const leave = (key: UpdateItemKey, act: (key: UpdateItemKey) => void) => {
     if (holdsFocus(key)) {
       const index = rows.findIndex((row) => row.item.key === key);
@@ -122,7 +172,7 @@ export function UpdateRows(props: {
             if (STARTS_WORK.has(action.kind) && holdsFocus(row.item.key)) {
               pending.current = { kind: "row", key: row.item.key };
             }
-            action.run();
+            store.press(row.item.key, action);
           }}
           onDismiss={() => leave(row.item.key, store.dismiss)}
           onSnooze={() => leave(row.item.key, store.snooze)}
@@ -248,7 +298,10 @@ function RowLink(props: { item: UpdateItem; link: UpdateItemLink; onSnooze: () =
   );
 }
 
-/** Under the strip, with the way out last. A run holds the row's space. */
+/**
+ * Under the strip, with the way out last. A run holds Dismiss's space, so its
+ * result does not move the row.
+ */
 function StripActions(props: {
   item: UpdateItem;
   withdrawn: boolean;
@@ -256,13 +309,16 @@ function StripActions(props: {
   onAction: (action: UpdateItemAction) => void;
   onDismiss: () => void;
 }) {
-  const { action, cancel, dismiss, product } = props.item;
-  const reserved = !action && !cancel && !dismiss;
+  const { action, cancel, dismiss, link, product } = props.item;
   return (
-    <div
-      aria-hidden={reserved || undefined}
-      className={`update-row__strip-actions${reserved ? " update-row__strip-actions--reserved" : ""}`}
-    >
+    <div className="update-row__strip-actions">
+      {link?.kind === "release-notes" ? (
+        <ReleaseNotesLink
+          ariaLabel={`Release notes for ${product}`}
+          className="update-row__link update-row__notes"
+          url={link.url}
+        />
+      ) : null}
       {action ? (
         <button
           className={`update-row__action tooltip-target${props.lone ? " is-accent" : ""}`}
@@ -283,8 +339,9 @@ function StripActions(props: {
         </button>
       ) : (
         <button
-          className="update-row__action"
+          className={`update-row__action${dismiss ? "" : " update-row__action--reserved"}`}
           type="button"
+          aria-hidden={dismiss ? undefined : true}
           aria-label={`Dismiss ${product} update`}
           data-update-dismiss=""
           disabled={!dismiss}

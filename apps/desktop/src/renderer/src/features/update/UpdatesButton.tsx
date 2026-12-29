@@ -20,11 +20,13 @@ export function UpdatesButton(props: { store: UpdatesStore }): ReactElement | nu
   const { open, setOpen, triggerRef, surfaceRef, position } = useAnchoredPopover(rows.length > 0);
   if (rows.length === 0) return null;
   const summary = updatesSummary(rows);
-  const settled = rows.every((row) => row.item.state === "offer");
+  const offers = rows.every((row) => row.item.state === "offer");
+  const failed = summary.tone === "error";
+  const running = rows.some((row) => row.item.state === "running");
   // Both say the count the badge shows (WCAG 2.5.3).
-  const label = settled
+  const label = offers
     ? `Updates, ${rows.length} available`
-    : `Updates, ${rows.length} listed, ${summary.title}`;
+    : `Updates, ${rows.length} listed${failed || running ? `, ${summary.title}` : ""}`;
   return (
     <span className="agent-notifications">
       <button
@@ -45,7 +47,9 @@ export function UpdatesButton(props: { store: UpdatesStore }): ReactElement | nu
         onMouseLeave={tooltip.hide}
       >
         <PackageIcon size={16} strokeWidth={1.5} aria-hidden="true" />
-        <span aria-hidden="true" className="agent-notifications__count">{rows.length}</span>
+        <span aria-hidden="true" className={`agent-notifications__count${failed ? " is-error" : ""}`}>
+          {rows.length}
+        </span>
       </button>
       {tooltip.tooltipNode}
       {open ? createPortal(
@@ -63,8 +67,8 @@ function UpdatesPopover(props: {
   surfaceRef: React.RefObject<HTMLDivElement | null>;
 }) {
   const { store } = props;
-  const { rows } = useUpdatesView(store);
-  const hold = useUpdatesHold(store);
+  const { reveal, rows } = useUpdatesView(store);
+  const hold = useUpdatesHold(store, props.surfaceRef);
   // The toast stack may still sit where it cleared the tray, over this list.
   useEffect(() => store.opened(), [store]);
   return (
@@ -82,7 +86,7 @@ function UpdatesPopover(props: {
         <h2 id={props.headingId}>Updates</h2>
         <UpdateAllButton rows={rows} store={store} />
       </div>
-      <UpdateRows lone={false} rows={rows} store={store} />
+      <UpdateRows lone={false} reveal={reveal} rows={rows} store={store} />
     </div>
   );
 }

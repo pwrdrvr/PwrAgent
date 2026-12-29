@@ -108,6 +108,29 @@ describe("useToastStackLift", () => {
     expect(lift()).toBe("0px");
   });
 
+  // An approval that arrived over Settings would otherwise cover the tray.
+  it("makes room for the tray when the operator closes Settings, or shows the sidebar", () => {
+    const { store, size, lift, settle, cover } = mount();
+    cover(true);
+    size.stack = 208;
+    act(() => store.set("codex", offerItem("codex").item));
+    settle();
+    expect(lift()).toBe("0px");
+    cover(false);
+    expect(lift()).toBe(`${window.innerHeight - 700 + 8}px`);
+
+    size.stack = 0;
+    size.trayHeight = 0;
+    act(() => store.set("codex", offerItem("codex").item));
+    settle();
+    expect(lift()).toBe("0px");
+    size.stack = 208;
+    size.trayHeight = 46;
+    act(() => store.set("codex", offerItem("codex").item));
+    settle();
+    expect(lift()).toBe(`${window.innerHeight - 700 + 8}px`);
+  });
+
   it("has nothing to clear while Settings covers the sidebar, or the sidebar is hidden", () => {
     const { store, size, lift, settle, cover } = mount();
     cover(true);

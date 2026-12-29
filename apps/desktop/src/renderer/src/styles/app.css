@@ -5672,6 +5672,11 @@ textarea,
   pointer-events: none;
 }
 
+.agent-notifications__count.is-error {
+  background: var(--status-error);
+  color: var(--bg-app);
+}
+
 .agent-notifications__popover {
   position: fixed;
   z-index: 60;
@@ -6153,6 +6158,66 @@ textarea,
 .updates-tray__rows {
   max-height: min(320px, 40vh);
   overflow-y: auto;
+  --updates-fade-color: color-mix(in srgb, var(--text-primary) 4%, var(--bg-sidebar));
+}
+
+/* Rows below the fold can end exactly at a divider and look complete, and
+   overlay scrollbars give no hint. The same zero-height fades as
+   `.composer__band`: drawn over the rows, not as a mask, which would dim a
+   focus ring. */
+.updates-tray__rows,
+.updates-popover {
+  container-type: scroll-state;
+}
+
+.updates-tray__rows::before,
+.updates-tray__rows::after,
+.updates-popover::before,
+.updates-popover::after {
+  content: "";
+  position: sticky;
+  z-index: 2;
+  display: block;
+  height: 0;
+  border-image-slice: 0 fill;
+  border-image-width: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+
+.updates-tray__rows::before,
+.updates-popover::before {
+  top: 0;
+  border-image-source: linear-gradient(to bottom, var(--updates-fade-color) 0%, transparent 100%);
+  border-image-outset: 0 0 24px;
+}
+
+.updates-tray__rows::after,
+.updates-popover::after {
+  bottom: 0;
+  border-image-source: linear-gradient(to top, var(--updates-fade-color) 0%, transparent 100%);
+  border-image-outset: 24px 0 0;
+}
+
+@container scroll-state(scrollable: top) {
+  .updates-tray__rows::before,
+  .updates-popover::before {
+    opacity: 1;
+  }
+}
+
+@container scroll-state(scrollable: bottom) {
+  .updates-tray__rows::after,
+  .updates-popover::after {
+    opacity: 1;
+  }
+}
+
+/* A control that Tab scrolls to an edge stops clear of the fade. */
+.updates-tray__rows :focus-visible,
+.updates-popover :focus-visible {
+  scroll-margin-block: 28px;
 }
 
 .updates-tray--strip .updates-tray__rows {
@@ -6329,6 +6394,14 @@ textarea,
   opacity: 0.6;
 }
 
+/* The fade would dim its focus ring too. */
+.update-row__action[aria-disabled="true"]:focus-visible {
+  border-color: var(--border-subtle);
+  background: transparent;
+  color: var(--text-subtle);
+  opacity: 1;
+}
+
 /* The last column. Dismiss, the summary's chevron, or nothing: never an
    action, so a second click in one spot cannot start one. */
 .update-row__dismiss,
@@ -6358,13 +6431,21 @@ textarea,
 
 .update-row__strip-actions {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: flex-end;
   gap: 6px;
 }
 
+.update-row__notes {
+  margin-right: auto;
+  font-size: 11px;
+  line-height: 15px;
+}
+
 /* A running update holds the Dismiss row's space, so the outcome's buttons
    do not move the row. */
-.update-row__strip-actions--reserved {
+.update-row__action--reserved {
   visibility: hidden;
 }
 
@@ -6430,6 +6511,7 @@ textarea,
 /* The same rows under the masthead, while the sidebar is hidden. */
 .updates-popover {
   padding-bottom: 0;
+  --updates-fade-color: var(--bg-panel-elevated);
 }
 
 .updates-announcer {

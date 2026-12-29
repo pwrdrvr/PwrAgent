@@ -25,6 +25,7 @@ type Step =
   | { type: "hold"; held: boolean }
   | { type: "dismiss" | "snooze"; key: UpdateItemKey }
   | { type: "toggle" }
+  | { type: "press"; key: UpdateItemKey }
   | { type: "updateAll" };
 
 const key = fc.constantFrom(...UPDATE_ITEM_ORDER);
@@ -47,6 +48,7 @@ const step: fc.Arbitrary<Step> = fc.oneof(
   { weight: 3, arbitrary: fc.record({ type: fc.constant("hold" as const), held: fc.boolean() }) },
   { weight: 2, arbitrary: fc.record({ type: fc.constantFrom("dismiss" as const, "snooze" as const), key }) },
   { weight: 1, arbitrary: fc.constant({ type: "toggle" as const }) },
+  { weight: 1, arbitrary: fc.record({ type: fc.constant("press" as const), key }) },
   { weight: 1, arbitrary: fc.constant({ type: "updateAll" as const }) },
 );
 
@@ -80,19 +82,36 @@ function replay(steps: Step[]): void {
   let shown: UpdateItemKey[] = [];
   let held = false;
   let choice: boolean | undefined;
+  // Work the operator started, until its producer next speaks. The value says
+  // whether they pressed that row, rather than Update all.
+  const started = new Map<UpdateItemKey, boolean>();
+  const failedUnseen = new Set<UpdateItemKey>();
+  const inUse: boolean[] = [];
+  store.subscribe(() => inUse.push(store.inUse()));
   const latestKeys = () => UPDATE_ITEM_ORDER.filter((candidate) => latest.has(candidate));
 
   for (const current of steps) {
     const before = store.getView();
     calls.length = 0;
+    inUse.length = 0;
+    let pressed: boolean | undefined;
+    const published = (itemKey: UpdateItemKey, item: UpdateItem | undefined) => {
+      pressed = started.get(itemKey);
+      started.delete(itemKey);
+      if (item?.state !== "failed") failedUnseen.delete(itemKey);
+      else if (latest.get(itemKey)?.state !== "failed") failedUnseen.add(itemKey);
+    };
     switch (current.type) {
       case "publish": {
         const item = publication(current, calls);
+        published(current.key, item);
         latest.set(current.key, item);
         store.set(current.key, item);
         break;
       }
       case "withdraw":
+        // A producer with nothing to say again is not a change.
+        if (latest.has(current.key)) published(current.key, undefined);
         latest.delete(current.key);
         store.set(current.key, undefined);
         break;
@@ -106,6 +125,7 @@ function replay(steps: Step[]): void {
         store[current.type](current.key);
         if (row) {
           latest.delete(current.key);
+          failedUnseen.delete(current.key);
           shown = shown.filter((candidate) => candidate !== current.key);
           if (shown.length === 0) {
             held = false;
@@ -123,8 +143,19 @@ function replay(steps: Step[]): void {
         store.toggle();
         if (before.summary) choice = !before.open;
         break;
+      case "press": {
+        const action = before.rows.find((row) => row.item.key === current.key)?.item.action;
+        if (!action) break;
+        store.press(current.key, action);
+        expect(calls).toEqual([`${current.key}:${action.kind}`]);
+        if (action.kind !== "copy" && action.kind !== "releases") started.set(current.key, true);
+        break;
+      }
       case "updateAll": {
         store.updateAll();
+        // Rows the operator closed over the offers open for the runs.
+        if (choice === false) choice = undefined;
+        for (const call of calls) started.set(call.split(":")[0] as UpdateItemKey, false);
         // Invariant 7: exactly the enabled Update offers, once each.
         const expected = before.rows.flatMap(({ item, withdrawn }) =>
           !withdrawn && item.state === "offer" && item.action?.kind === "update" && !item.action.disabled
@@ -151,6 +182,22 @@ function replay(steps: Step[]): void {
       // Rows still update their own content while held.
       if (item) expect(row.item).toBe(item);
     }
+    // The stack may move a card only for the operator: held rows, or what
+    // follows their own press. Every other publication leaves it still.
+    if (current.type === "publish" || current.type === "withdraw") {
+      expect(inUse.every((used) => used === (view.held || pressed !== undefined))).toBe(true);
+    }
+    // The list scrolls to a row the operator started, or to a failure nobody
+    // has seen, and to a failure only once the rows are released.
+    if (view.reveal !== before.reveal) {
+      const revealed = view.reveal!.key;
+      expect((pressed && "key" in current && revealed === current.key)
+        || (!held && failedUnseen.has(revealed))).toBe(true);
+    } else {
+      expect(pressed === true).toBe(false);
+      if (!held) expect(shown.some((candidate) => failedUnseen.has(candidate))).toBe(false);
+    }
+    if (!held) for (const candidate of shown) failedUnseen.delete(candidate);
     // Two rows never show without the summary, and one never keeps it unheld.
     if (keys.length >= 2) expect(view.summary).toBe(true);
     if (keys.length < 2 && !held) expect(view.summary).toBe(false);
@@ -210,6 +257,18 @@ describe("Updates store", () => {
     expect(store.getView().rows.map((row) => row.item.key)).toEqual(["codex"]);
     store.dismiss("codex");
     expect(store.getView().rows.map((row) => row.item.key)).toEqual(["grok"]);
+  });
+
+  // Found by the model: the list was empty for a moment between the two, and
+  // the failure was forgotten there.
+  it("scrolls to a failure that arrived under the pointer once the last held row is dismissed", () => {
+    const store = createUpdatesStore();
+    store.set("grok", offerItem("grok").item);
+    store.hold(true);
+    store.set("pwragent", failedItem("pwragent"));
+    expect(store.getView().reveal).toBeUndefined();
+    store.dismiss("grok");
+    expect(store.getView().reveal).toEqual({ key: "pwragent" });
   });
 
   it("keeps the summary until release when a dismissal leaves one row", () => {

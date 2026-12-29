@@ -41,7 +41,13 @@ const noop = () => undefined;
 /** A row in each state a producer can publish, with the longest real copy. */
 function buildItem(key: UpdateItemKey, state: RowState): UpdateItem {
   const { product, latest, current } = PRODUCTS[key];
-  const base = { key, product };
+  const base = {
+    key,
+    product,
+    ...(key === "pwragent"
+      ? { link: { kind: "release-notes" as const, url: "https://example.com/release" } }
+      : {}),
+  };
   const run = (phase: "updating" | "succeeded" | "failed") => {
     const strip = buildCodexUpdateStrip({
       phase,
@@ -75,7 +81,7 @@ function buildItem(key: UpdateItemKey, state: RowState): UpdateItem {
         state: "offer",
         warning: state !== "offer",
         ...(key === "pwragent"
-          ? { link: { kind: "release-notes" as const, url: "https://example.com/release" } }
+          ? {}
           : {
               fact: state === "offer"
                 ? `You have ${current}`

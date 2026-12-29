@@ -69,6 +69,8 @@ export type UpdatesView = {
   summary: boolean;
   open: boolean;
   held: boolean;
+  /** The row to scroll into view. A new object asks again. */
+  reveal?: { key: UpdateItemKey };
 };
 
 export type UpdateAnnouncement = { id: number; text: string };
@@ -81,6 +83,8 @@ export type UpdatesStore = {
   dismiss: (key: UpdateItemKey) => void;
   snooze: (key: UpdateItemKey) => void;
   toggle: () => void;
+  /** The operator pressed a row's own button. */
+  press: (key: UpdateItemKey, action: UpdateItemAction) => void;
   updateAll: () => void;
   subscribe: (listener: () => void) => () => void;
   getView: () => UpdatesView;
@@ -97,6 +101,11 @@ export type UpdatesStore = {
   trayRef: { current: HTMLElement | null };
 };
 
+/** Kinds that replace their own row's buttons with a strip. */
+export const STARTS_WORK: ReadonlySet<UpdateItemAction["kind"]> = new Set([
+  "update", "install", "check", "retry", "restart",
+]);
+
 /** Enough to outlast a burst at launch without the region growing. */
 const ANNOUNCEMENTS_KEPT = UPDATE_ITEM_ORDER.length * 2;
 
@@ -109,6 +118,12 @@ export function createUpdatesStore(): UpdatesStore {
   let choice: boolean | undefined;
   let autoOpen = false;
   let acting = false;
+  // The operator started these. Their producers publish the run in a later
+  // commit, which still counts as the operator's doing.
+  const started = new Map<UpdateItemKey, { reveal: boolean }>();
+  // Failed while the rows were held, so not scrolled to yet.
+  const unseenFailures = new Set<UpdateItemKey>();
+  let reveal: UpdatesView["reveal"];
   let view: UpdatesView = { rows: [], summary: false, open: false, held: false };
 
   const commit = (rows: readonly UpdateRow[], wantsHold: boolean): void => {
@@ -120,7 +135,13 @@ export function createUpdatesStore(): UpdatesStore {
     const summary = rows.length >= 2 || (held && view.summary);
     autoOpen = active || (held && autoOpen);
     if (!summary) choice = undefined;
-    view = { rows, summary, held, open: summary && (choice ?? autoOpen) };
+    if (!held) {
+      const failed = rows.find((row) => unseenFailures.has(row.item.key));
+      if (failed) reveal = { key: failed.item.key };
+      // One that is still to be listed keeps its turn.
+      for (const row of rows) unseenFailures.delete(row.item.key);
+    }
+    view = { rows, summary, held, open: summary && (choice ?? autoOpen), reveal };
     for (const listener of listeners) listener();
   };
 
@@ -176,6 +197,7 @@ export function createUpdatesStore(): UpdatesStore {
     // publishes the item again and the row returns like any arrival.
     byOperator(() => {
       latest.delete(key);
+      unseenFailures.delete(key);
       commit(view.rows.filter((candidate) => candidate !== row), view.held);
       // Released by the last row leaving: show what arrived meanwhile.
       if (!view.held) refresh(false);
@@ -185,11 +207,21 @@ export function createUpdatesStore(): UpdatesStore {
 
   return {
     set(key, item) {
-      if (latest.get(key) === item) return;
+      const previous = latest.get(key);
+      if (previous === item) return;
       if (item) latest.set(key, item);
       else latest.delete(key);
       announce(key, item);
-      refresh();
+      if (item?.state !== "failed") unseenFailures.delete(key);
+      else if (previous?.state !== "failed") unseenFailures.add(key);
+      const start = started.get(key);
+      if (!start) {
+        refresh();
+        return;
+      }
+      started.delete(key);
+      if (start.reveal) reveal = { key };
+      byOperator(refresh);
     },
     hold(held) {
       if (held === view.held || (held && view.rows.length === 0)) return;
@@ -211,9 +243,22 @@ export function createUpdatesStore(): UpdatesStore {
     opened() {
       byOperator(() => commit(view.rows, view.held));
     },
+    press(key, action) {
+      if (STARTS_WORK.has(action.kind)) started.set(key, { reveal: true });
+      action.run();
+    },
     updateAll() {
       // Read once: the first run publishes, which replaces the view's rows.
-      for (const item of updateAllItems(view.rows)) item.action?.run();
+      const items = updateAllItems(view.rows);
+      // Rows closed over the offers would hide the runs this starts.
+      if (choice === false) {
+        choice = undefined;
+        byOperator(() => commit(view.rows, view.held));
+      }
+      for (const item of items) {
+        started.set(item.key, { reveal: false });
+        item.action?.run();
+      }
     },
     subscribe(listener) {
       listeners.add(listener);

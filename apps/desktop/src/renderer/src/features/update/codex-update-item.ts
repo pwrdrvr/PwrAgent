@@ -134,7 +134,7 @@ function requestResultItem(input: CodexUpdateInput, request: CodexRequest): Upda
       strip: {
         tone: "notice",
         eyebrow: "Codex not updated",
-        line: "There is no newer PwrAgent build yet. Try again later.",
+        line: "There is no newer PwrAgent Codex build yet. Try again later.",
         reservedLines: [],
       },
       dismiss: input.onDismiss,

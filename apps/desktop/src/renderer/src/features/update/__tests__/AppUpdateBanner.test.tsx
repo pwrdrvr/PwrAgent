@@ -723,7 +723,7 @@ describe("who owns a downloaded PwrAgent update", () => {
     } as never);
     fireEvent.click(await screen.findByRole("button", { name: "Restart to update PwrAgent to 1.2.3" }));
     expect(await screen.findByText("The package manager is not available.")).toBeInTheDocument();
-    expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["Copy command", "Dismiss"]);
+    expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["Release notes", "Copy command", "Dismiss"]);
     // A card for it would put an update back in front of an approval.
     expect(notices).toEqual([]);
     expect(homes()).toEqual(["tray"]);
@@ -746,12 +746,12 @@ describe("who owns a downloaded PwrAgent update", () => {
       version: "1.6.17", phase: "waiting-for-package-manager", lockHolder: "Ubuntu's automatic updates", cancelable: true,
     }));
     expect(screen.getByText("Waiting for Ubuntu's automatic updates to finish before installing v1.6.17.")).toBeInTheDocument();
-    expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["Cancel"]);
+    expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["Release notes", "Cancel"]);
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(cancelAppUpdateInstall).toHaveBeenCalledOnce();
     act(() => progressListener?.({ version: "1.6.17", phase: "authorizing", cancelable: false }));
     // The password prompt is the way out now, so the row offers none.
-    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["Release notes"]);
   });
 });
 

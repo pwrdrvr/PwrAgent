@@ -85,7 +85,7 @@ describe("UpdatesTray", () => {
   it("ends a run with nothing, and holds the room its result needs", () => {
     renderTray(seeded(runningItem("codex", 40)));
     expect(within(tray()).queryByRole("button")).toBeNull();
-    expect(tray().querySelector(".update-row__strip-actions--reserved")).not.toBeNull();
+    expect(tray().querySelector(".update-row__action--reserved")).not.toBeNull();
   });
 
   it("holds rows still under the pointer, with a gone offer's button off", () => {
@@ -158,6 +158,56 @@ describe("Keyboard focus in the tray", () => {
     expect(screen.getByRole("listitem", { name: "Codex update" })).toHaveFocus();
     await user.tab();
     expect(screen.getByRole("button", { name: "Try again to update Codex" })).toHaveFocus();
+  });
+
+  it("moves from Update all to the summary, and still lets the rows go", async () => {
+    const user = userEvent.setup();
+    const store = createUpdatesStore();
+    const result = Promise.withResolvers<void>();
+    render(
+      <>
+        <button type="button">Elsewhere</button>
+        <Producer store={store} itemKey="codex" result={result.promise} />
+        <Producer store={store} itemKey="grok" result={result.promise} />
+        <UpdatesTray store={store} />
+      </>,
+    );
+    act(() => screen.getByRole("button", { name: "Update all: Codex and Grok Build" }).focus());
+    await user.keyboard("{Enter}");
+    expect(rowNames()).toEqual(["codex", "grok"]);
+    expect(within(tray()).getByRole("button", { expanded: true })).toHaveFocus();
+    act(() => screen.getByRole("button", { name: "Elsewhere" }).focus());
+    expect(store.inUse()).toBe(false);
+  });
+
+  // Settings can start the run, or main can take a Cancel away: no click here
+  // asked for focus to move.
+  it("keeps focus in the row when something else takes its button away", () => {
+    const store = seeded(offerItem("codex").item, runningItem("grok"));
+    renderTray(store);
+    act(() => screen.getByRole("button", { name: "Update Codex to 2.0.0" }).focus());
+    act(() => store.set("codex", runningItem("codex", 1)));
+    expect(screen.getByRole("listitem", { name: "Codex update" })).toHaveFocus();
+    expect(store.inUse()).toBe(true);
+  });
+
+  it("releases the rows when focus has gone elsewhere without a blur", () => {
+    const store = seeded(offerItem("codex").item, runningItem("grok"));
+    renderTray(store);
+    const update = screen.getByRole("button", { name: "Update Codex to 2.0.0" });
+    act(() => update.focus());
+    // What React does while it commits: the event is never delivered.
+    const swallow = (event: Event) => event.stopImmediatePropagation();
+    document.addEventListener("focusout", swallow, true);
+    window.addEventListener("focusout", swallow, true);
+    act(() => screen.getByRole("button", { name: "Open thread" }).focus());
+    document.removeEventListener("focusout", swallow, true);
+    window.removeEventListener("focusout", swallow, true);
+    expect(store.inUse()).toBe(true);
+    act(() => store.set("antigravity", offerItem("antigravity").item));
+    expect(store.inUse()).toBe(false);
+    expect(rowNames()).toEqual(["codex", "grok", "antigravity"]);
+    expect(screen.getByRole("button", { name: "Open thread" })).toHaveFocus();
   });
 
   it("moves to the Dismiss above after a Dismiss, else below, else the open thread", async () => {
@@ -246,6 +296,42 @@ describe("UpdatesButton", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.queryByTestId("updates-button")).toBeNull();
     expect(document.body).not.toHaveFocus();
+  });
+
+  it("names a success by its count alone, and marks a failure on the badge", () => {
+    const store = seeded(succeededItem("codex"), offerItem("grok").item);
+    render(<UpdatesButton store={store} />);
+    const button = screen.getByRole("button", { name: "Updates, 2 listed" });
+    expect(button.querySelector(".is-error")).toBeNull();
+    act(() => store.set("codex", failedItem("codex")));
+    expect(screen.getByRole("button", { name: "Updates, 2 listed, Codex update failed" }).querySelector(".is-error"))
+      .toHaveTextContent("2");
+  });
+
+  it("stays closed for the next offer after its last row was dismissed", async () => {
+    const user = userEvent.setup();
+    const store = seeded(offerItem("codex").item);
+    render(<UpdatesButton store={store} />);
+    await user.click(screen.getByTestId("updates-button"));
+    act(() => dismissButton("Codex").focus());
+    await user.keyboard("{Enter}");
+    act(() => store.set("grok", offerItem("grok").item));
+    expect(screen.getByTestId("updates-button")).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("moves focus from Update all to the open list", async () => {
+    const user = userEvent.setup();
+    const store = createUpdatesStore();
+    for (const key of ["codex", "grok"] as const) {
+      const { item } = offerItem(key);
+      store.set(key, { ...item, action: { ...item.action!, run: () => store.set(key, runningItem(key)) } });
+    }
+    render(<UpdatesButton store={store} />);
+    await user.click(screen.getByTestId("updates-button"));
+    act(() => screen.getByRole("button", { name: "Update all: Codex and Grok Build" }).focus());
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("dialog", { name: "Updates" })).toHaveFocus();
   });
 
   it("keeps a run through a move between the sidebar and the masthead", () => {

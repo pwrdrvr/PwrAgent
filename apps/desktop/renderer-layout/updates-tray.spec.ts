@@ -21,6 +21,10 @@ async function settle(page: Page): Promise<void> {
 async function open(page: Page, rows: Partial<Record<Key, State>>, sidebarWidth = 408): Promise<void> {
   await page.goto("/updates-tray.html");
   await page.waitForFunction(() => Boolean(window.updatesWorkbench));
+  // A strip is the first mono text. Its font arriving late moves the tray 1px.
+  await page.evaluate(async () => {
+    await Promise.all([...document.fonts].map((font) => font.load()));
+  });
   await page.evaluate((width) => window.updatesWorkbench!.configure({ sidebarWidth: width }), sidebarWidth);
   for (const [key, state] of Object.entries(rows)) await publish(page, key as Key, state);
   await settle(page);
@@ -137,6 +141,64 @@ test("the summary does not move when it opens the rows above it", async ({ page 
   }
 });
 
+/** Whether a control's box is inside what its scroller shows, clear of the fade. */
+async function inView(page: Page, name: string, scroller: string): Promise<boolean> {
+  const list = await box(page, scroller);
+  const control = await box(page, `button[aria-label="${name}"]`);
+  return control.top >= list.top - 0.5 && control.bottom <= list.bottom + 0.5;
+}
+
+test("a failure below the fold is scrolled to, when it happens and when the list opens", async ({ page }) => {
+  const last = "Try again to update Antigravity";
+  for (const [width, height, sidebar] of [[1280, 900, 280], [960, 640, 280], [960, 640, 408]] as const) {
+    const at = `${width}x${height}, ${sidebar}px`;
+    await page.setViewportSize({ width, height });
+    await open(page, { pwragent: "failed", codex: "running", grok: "running", antigravity: "running" }, sidebar);
+    await away(page);
+    await page.locator(".updates-tray__rows").evaluate((element) => { element.scrollTop = 0; });
+    await publish(page, "antigravity", "failed");
+    expect(await inView(page, last, ".updates-tray__rows"), at).toBe(true);
+
+    // Not from under the pointer: it waits until the pointer leaves.
+    await publish(page, "antigravity", "running");
+    await page.locator(".updates-tray__rows").evaluate((element) => { element.scrollTop = 0; });
+    await page.locator(".updates-tray__summary").hover();
+    await publish(page, "antigravity", "failed");
+    expect(await page.locator(".updates-tray__rows").evaluate((element) => element.scrollTop), at).toBe(0);
+    await away(page);
+    await settle(page);
+    expect(await inView(page, last, ".updates-tray__rows"), at).toBe(true);
+
+    await publish(page, "pwragent", "offer");
+    await toggle(page).click();
+    await settle(page);
+    await toggle(page).click();
+    await settle(page);
+    expect(await inView(page, last, ".updates-tray__rows"), at).toBe(true);
+  }
+});
+
+test("an edge fades only while rows continue past it", async ({ page }) => {
+  await page.setViewportSize({ width: 960, height: 640 });
+  const fades = () => page.locator(".updates-tray__rows").evaluate(async (element) => {
+    await Promise.all(element.getAnimations({ subtree: true }).map((animation) => animation.finished.catch(() => undefined)));
+    return ["::before", "::after"].map((edge) => getComputedStyle(element, edge).opacity);
+  });
+  await open(page, { codex: "running", grok: "running", antigravity: "running" }, 280);
+  const rows = page.locator(".updates-tray__rows");
+  await rows.evaluate((element) => { element.scrollTop = 0; });
+  await expect.poll(fades).toEqual(["0", "1"]);
+  await rows.evaluate((element) => { element.scrollTop = 60; });
+  await expect.poll(fades).toEqual(["1", "1"]);
+  await rows.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+  await expect.poll(fades).toEqual(["1", "0"]);
+  // The fades add nothing to scroll to.
+  await open(page, { codex: "offer", grok: "offer" }, 280);
+  await toggle(page).click();
+  await expect.poll(fades).toEqual(["0", "0"]);
+  expect(await rows.evaluate((element) => element.scrollHeight - element.clientHeight)).toBe(0);
+});
+
 test("a card that arrives sits 8px above the tray, closed or open", async ({ page }) => {
   await page.setViewportSize({ width: 960, height: 640 });
   for (const opened of [false, true]) {
@@ -186,6 +248,28 @@ test("an approval stays clear of a row that grows because its Update was clicked
   await page.getByRole("button", { name: /^Update Codex/ }).click();
   await settle(page);
   await expect(page.locator("[data-update-item='codex']")).toHaveAttribute("data-state", "running");
+  const card = await box(page, ".app-notice-toast");
+  expect((await box(page, ".updates-tray")).top - card.bottom).toBeCloseTo(8, 0);
+
+  // A tap has no hover left by the time its run is published.
+  await open(page, { codex: "offer" });
+  await away(page);
+  await setApproval(page, true);
+  await page.getByRole("button", { name: /^Update Codex/ }).evaluate((element) => (element as HTMLElement).click());
+  await settle(page);
+  await expect(page.locator("[data-update-item='codex']")).toHaveAttribute("data-state", "running");
+  const lifted = await box(page, ".app-notice-toast");
+  expect((await box(page, ".updates-tray")).top - lifted.bottom).toBeCloseTo(8, 0);
+});
+
+test("showing the sidebar makes room for the tray under an approval", async ({ page }) => {
+  await page.setViewportSize({ width: 960, height: 640 });
+  await open(page, { codex: "offer" });
+  await page.evaluate(() => window.updatesWorkbench!.configure({ sidebarHidden: true }));
+  await settle(page);
+  await setApproval(page, true);
+  await page.evaluate(() => window.updatesWorkbench!.configure({ sidebarHidden: false }));
+  await settle(page);
   const card = await box(page, ".app-notice-toast");
   expect((await box(page, ".updates-tray")).top - card.bottom).toBeCloseTo(8, 0);
 });

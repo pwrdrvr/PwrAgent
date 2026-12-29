@@ -57,7 +57,15 @@ ask.
 **Rows hold still.** While the pointer is on the rows, or visible keyboard focus
 is in them, nothing in the background adds, removes or reorders one. A gone
 offer's row stays with its action off. Use `:focus-visible`, not focus: the
-focus a click leaves behind would freeze the tray.
+focus a click leaves behind would freeze the tray. React sends no blur for a
+control its own commit removes, so `useUpdatesHold` also checks after each
+commit that focus is still inside. If focus fell to `<body>`, it moves to the
+row, the summary or the popover.
+
+**A failure is never left below the fold.** The rows scroll at 320px or 40vh.
+The store names the row to `reveal`: one the operator just started, or a new
+failure, once the rows are released. A list that opens with a failure opens at
+it, and an edge fades while rows continue past it.
 
 **The last column is the way out.** It holds Dismiss, Cancel, or nothing, in
 every state, for the reason the card's action row ends with Dismiss. Rows open
@@ -68,7 +76,10 @@ Check, Copy and Try again each do something its label does not say.
 
 **The stack makes room, but not under the operator's pointer.** Its lowest card
 sits 8px above the tray (`useToastStackLift`). That lift changes only while the
-stack is empty or the operator is using the tray. An offer that arrives beside
+stack is empty, or for something the operator did: they used the tray, or
+brought it back by closing Settings or showing the sidebar. A producer
+publishes a run after the click, so the store remembers which rows the operator
+`press`ed. An offer that arrives beside
 an approval may sit under it until it closes.
 
 **One announcer.** `UpdatesAnnouncer` mounts with the producers, because the tray can
@@ -285,7 +296,7 @@ from `releaseNotesUrl` in
 | Settings → Updates, the status line and `Downloaded version:` | `Release notes` inline, scoped to the version that line names |
 | Banner live card (`available` / `downloading`) | `Release notes` leading the action row, Cancel trailing |
 | Banner offer card (`downloaded`) | `Release notes` leading the action row, Restart then Dismiss trailing |
-| Updates tray, PwrAgent row | `Release notes` in the fact line, Restart then Dismiss trailing |
+| Updates tray, PwrAgent row | `Release notes` in the fact line, or leading the action row under a strip. Restart then Dismiss trailing |
 | Settled-check notice (`no-update` / `canceled`) | `Release notes` as a notice action |
 | Settings → About, Build → Version | `Release notes` beside the version |
 | Settings → About, Changelog | `Open release notes` beside `Open changelog` |

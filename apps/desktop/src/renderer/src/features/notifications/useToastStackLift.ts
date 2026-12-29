@@ -29,8 +29,9 @@ export function toastStackLift(input: {
 /**
  * Keeps the stack above the Updates tray without ever moving a card the
  * operator might be reaching for (see `toast-stack-placement.ts`). The lift
- * changes only while the stack is empty, or while the operator is using the
- * tray itself, as when they open it. An offer that arrives beside an approval
+ * changes only while the stack is empty, or for something the operator did:
+ * they used the tray, or brought it back by closing Settings or showing the
+ * sidebar. An offer that arrives beside an approval
  * may sit under the approval until it closes: the blocking card wins.
  */
 export function useToastStackLift(
@@ -40,10 +41,11 @@ export function useToastStackLift(
   covered: boolean,
 ): void {
   const coveredRef = useRef(covered);
-  const applyRef = useRef<() => void>(undefined);
+  const applyRef = useRef<(byOperator: boolean) => void>(undefined);
   useEffect(() => {
+    const uncovered = coveredRef.current && !covered;
     coveredRef.current = covered;
-    applyRef.current?.();
+    applyRef.current?.(uncovered);
   }, [covered]);
 
   useEffect(() => {
@@ -51,25 +53,29 @@ export function useToastStackLift(
     if (!stack || !floor) return undefined;
     let applied = 0;
     let observed: HTMLElement | null = null;
+    // A hidden sidebar leaves the tray mounted with no box.
+    let hidden = false;
     // Read when the store speaks: by the frame that measures, a quick pointer
     // may have left and a tap always has.
     let operatorActed = false;
-    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => apply());
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => apply(false));
 
-    const apply = () => {
+    const apply = (byOperator: boolean) => {
       const tray = floor.trayRef.current;
+      const trayBox = tray?.getBoundingClientRect();
+      const shown = trayBox !== undefined && trayBox.height > 0;
+      const unhidden = shown && hidden && tray === observed;
+      hidden = tray !== null && !shown;
       if (tray !== observed) {
         if (observed) observer?.unobserve(observed);
         if (tray) observer?.observe(tray);
         observed = tray;
       }
       const empty = stack.getBoundingClientRect().height <= 0;
-      if (!empty && !operatorActed && !floor.inUse()) return;
-      // A hidden sidebar leaves the tray mounted with no box.
-      const box = coveredRef.current ? undefined : tray?.getBoundingClientRect();
+      if (!empty && !byOperator && !unhidden && !floor.inUse()) return;
       const edge = Number.parseFloat(getComputedStyle(stack).getPropertyValue("--app-toast-stack-edge"));
       const lift = toastStackLift({
-        trayTop: box && box.height > 0 ? box.top : undefined,
+        trayTop: shown && !coveredRef.current ? trayBox.top : undefined,
         viewportHeight: window.innerHeight,
         edge: Number.isFinite(edge) ? edge : 0,
       });
@@ -86,17 +92,18 @@ export function useToastStackLift(
       operatorActed ||= floor.inUse();
       frame ??= window.requestAnimationFrame(() => {
         frame = undefined;
-        apply();
+        apply(operatorActed);
         operatorActed = false;
       });
     };
     const unsubscribe = floor.subscribe(schedule);
-    window.addEventListener("resize", apply);
-    apply();
+    const onResize = () => apply(false);
+    window.addEventListener("resize", onResize);
+    apply(false);
     return () => {
       applyRef.current = undefined;
       unsubscribe();
-      window.removeEventListener("resize", apply);
+      window.removeEventListener("resize", onResize);
       if (frame !== undefined) window.cancelAnimationFrame(frame);
       observer?.disconnect();
     };

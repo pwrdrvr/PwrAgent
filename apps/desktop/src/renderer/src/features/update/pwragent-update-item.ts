@@ -35,7 +35,14 @@ export type PwrAgentUpdateInput = {
  */
 export function buildPwrAgentUpdateItem(input: PwrAgentUpdateInput): UpdateItem | undefined {
   const { install, version } = input;
-  const base = { key: "pwragent", product: PRODUCT, title: `${PRODUCT} ${version} ready` } as const;
+  const url = releaseNotesUrl(version);
+  // In every state: whether to try again is when the notes matter most.
+  const base = {
+    key: "pwragent",
+    product: PRODUCT,
+    title: `${PRODUCT} ${version} ready`,
+    ...(url ? { link: { kind: "release-notes" as const, url } } : {}),
+  } as const;
   if (install) {
     const copy = updateInstallProgressCopy(install);
     return {
@@ -85,12 +92,10 @@ export function buildPwrAgentUpdateItem(input: PwrAgentUpdateInput): UpdateItem 
       announcement: `${PRODUCT} update failed`,
     };
   }
-  const url = releaseNotesUrl(version);
   return {
     ...base,
     state: "offer",
     fact: input.note ?? (input.switchingBack ? "Switches channel" : undefined),
-    ...(url ? { link: { kind: "release-notes" as const, url } } : {}),
     action: {
       kind: "restart",
       label: input.restarting ? "Restarting..." : "Restart",
