@@ -1,7 +1,7 @@
 import type { TaskThread } from "@pwragent/shared/assigned-agents";
 
 type Authority = {
-  assignedAgents?: { store: { tools(ref: TaskThread, options: { liveAssignment: boolean }): string[] | undefined } };
+  assignedAgents?: { store: { tools(ref: TaskThread, options: { liveAssignment: boolean; profileOnly?: boolean }): string[] | undefined } };
   getThreadAgentMetadata(ref: TaskThread): Promise<{ name: string } | undefined>;
   resolveAgentCallerExecutionMode(ref: TaskThread & { turnId?: string }): Promise<string>;
 };

@@ -17,12 +17,12 @@ function fixture(n: number, projects = n) {
   const steps = keys.slice(0, n).map((projectKey, i) =>
     ({ projectKey, title: "step " + i, after: [] as string[] }));
   const group: FactoryPortfolioGroup = {
-    name: scope.name, revision: 1, defaults: { coordinate: true, dreaming: false },
+    name: scope.name, revision: 1, createdRevision: 1, defaults: { coordinate: true, dreaming: false },
     members: steps.map(({ projectKey }) => ({ projectKey })),
   };
   const work = new Map<string, FactoryDeliveryLoopIssueInput>();
   let effort: PortfolioEffort | undefined;
-  const counts = { directories: 0, inventories: 0, policies: 0, issues: 0, writes: 0 };
+  const counts = { directories: 0, inventories: 0, policies: 0, inspections: 0, issues: 0, writes: 0 };
   const store: FactoryPortfolioStore = {
     transaction: (_, run) => run(),
     group: () => group, revision: () => group.revision, list: () => [group],
@@ -48,6 +48,7 @@ function fixture(n: number, projects = n) {
       counts.policies++;
       return { ...defaultFactoryDeliveryLoopConfig(key, { now: 1 }), enrolled: true, mode: "live" as const };
     } } }),
+    readiness: async () => { counts.inspections++; return { revision: "local" }; },
     authorized: async () => true, owner: () => "local", config: () => config, now: () => 1,
     listProjects: async () => {
       counts.inventories++;
@@ -110,7 +111,7 @@ it("does one inventory and one scoped policy and item lookup per member, indepen
     });
     expect(result.ok).toBe(true);
     if (process.env.PORTFOLIO_TRACE) console.info({ n, projects, counts });
-    expect(counts).toEqual({ inventories: 1, directories: projects, policies: n, issues: n, writes: 0 });
+    expect(counts).toEqual({ inventories: 1, directories: projects, policies: n, inspections: n, issues: n, writes: 0 });
   }
 });
 
@@ -128,6 +129,7 @@ it("serializes duplicate starts after reordered discovery, fencing revoked assig
       const launch = snapshot.effort!;
       const list = ports.listProjects.bind(ports);
       ports.listProjects = () => scheduler.schedule(list(), "registration");
+      ports.readiness = key => scheduler.schedule(Promise.resolve({ revision: "local" }), key);
       let authorized = true;
       ports.authorized = async () => {
         await scheduler.schedule(Promise.resolve(), "check live role");
@@ -160,4 +162,84 @@ it("serializes duplicate starts after reordered discovery, fencing revoked assig
       clock.restore();
     }
   }), { numRuns: dstRunCount(8) });
+});
+
+it("holds unavailable policy and exhausted budget independently of another project's allowance", async () => {
+  const { ports, steps } = fixture(3);
+  ports.readiness = async key => {
+    if (key === steps[0]!.projectKey) throw new Error("offline");
+    return { revision: "policy", hold: key === steps[1]!.projectKey ? "Daily budget exhausted" : undefined };
+  };
+  const preview = await handleFactoryPortfolio(ports, {
+    operation: "read_factory_portfolio", context, args: { action: "preview", steps, ...scope },
+  });
+  expect(preview).toMatchObject({ ok: true, data: { partial: true, effort: {
+    next: [steps[2]!.projectKey], rows: [
+      { state: "held" }, { state: "held", reason: "Daily budget exhausted" }, { state: "ready" },
+    ],
+  } } });
+});
+
+it("keeps issued results visible after renames or member edits and explains every non-running gate", () => {
+  const { group, steps, preview, work, store, inventory } = fixture(2);
+  const key = steps[0]!.projectKey;
+  steps[1]!.after = [key];
+  const first = preview().effort!;
+  runFactoryPortfolio(store, inventory, {
+    action: "start", ...scope, steps, expectedPlanDigest: first.planDigest, projectKeys: [key],
+  }, 2);
+  const issue = work.get(key)!;
+  const states = {
+    backlog: "held", todo: "queued", in_progress: "running", pending_ci: "waiting",
+    applying_feedback: "running", ready_for_owner_review: "needs_input", external_review_required: "waiting",
+    approved: "waiting", input_required: "needs_input", deferred: "held", waiting_on_subtasks: "waiting",
+    requires_human: "needs_input", done: "done", canceled: "canceled", duplicate: "canceled",
+  } as const satisfies Record<FactoryDeliveryLoopIssueInput["state"], string>;
+  const rows = () => (runFactoryPortfolio(store, inventory, {
+    action: "status", ...scope,
+  }, 3) as FactoryPortfolioStatus).effort!.rows;
+  for (const state of Object.keys(states) as (keyof typeof states)[]) {
+    issue.state = state;
+    const [row, dependent] = rows();
+    expect(row?.state).toBe(states[state]);
+    if (!["running", "done"].includes(states[state])) expect(row?.reason).toBeTruthy();
+    if (state === "canceled") expect(dependent?.reason).toContain("new effort");
+  }
+  issue.title = "Renamed by owner";
+  issue.state = "done";
+  group.members.shift();
+  expect(rows().map(row => row.state)).toEqual(["done", "ready"]);
+});
+
+it("unrelated progress cannot invalidate a confirmed release for an independent project", () => {
+  const { steps, preview, work, store, inventory } = fixture(3);
+  const [a, b, c] = steps.map(s => s.projectKey);
+  steps[2]!.after = [a!];
+  const start = preview().effort!;
+  runFactoryPortfolio(store, inventory, {
+    action: "start", ...scope, steps, expectedPlanDigest: start.planDigest, projectKeys: start.next,
+  }, 2);
+  work.get(a!)!.state = "done";
+  const release = preview().effort!;
+  work.get(b!)!.state = "pending_ci";
+  runFactoryPortfolio(store, inventory, {
+    action: "advance", ...scope, expectedPlanDigest: release.planDigest, projectKeys: [c!],
+  }, 3);
+  expect(work.has(c!)).toBe(true);
+});
+
+it("a lost directory read makes all members unavailable and cannot release the previously ready wave", async () => {
+  const { ports, steps, work } = fixture(2);
+  const args = { action: "preview" as const, ...scope, steps };
+  const read = () => handleFactoryPortfolio(ports, { operation: "read_factory_portfolio", args, context });
+  const preview = await read();
+  if (!preview.ok) throw new Error(preview.error.message);
+  const { planDigest, next } = (preview.data as unknown as FactoryPortfolioStatus).effort!;
+  ports.listProjects = async () => { throw new Error("owner unavailable"); };
+  expect(await read()).toMatchObject({ ok: true, data: { partial: true, effort: { next: [] } } });
+  expect(await handleFactoryPortfolio(ports, {
+    operation: "manage_factory_portfolio", context,
+    args: { ...args, action: "start", projectKeys: next, expectedPlanDigest: planDigest },
+  })).toMatchObject({ ok: false });
+  expect(work.size).toBe(0);
 });

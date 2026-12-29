@@ -721,7 +721,7 @@ export class AssignedAgentStore {
     this.state.raw.prepare("INSERT INTO assigned_threads VALUES (?, ?, ?)").run(ref.backend, ref.threadId, JSON.stringify(tools));
   }
 
-  tools(ref: TaskThread, options?: { liveAssignment: boolean }): string[] | undefined {
+  tools(ref: TaskThread, options?: { liveAssignment: boolean; profileOnly?: boolean }): string[] | undefined {
     const data = this.state.raw.prepare("SELECT tools FROM assigned_threads WHERE backend = ? AND thread = ?")
       .pluck().get(ref.backend, ref.threadId);
     const saved = typeof data === "string" ? JSON.parse(data) as string[] : undefined;
@@ -745,6 +745,7 @@ export class AssignedAgentStore {
     if (typeof definition !== "string") return [];
     const role = JSON.parse(definition) as AssignedAgent;
     const bound = role.activeSingletonThreadRef;
+    if (options.profileOnly && role.scope !== "profile") return [];
     if (role.paused || role.mode !== edge.agentMode || (role.mode === "singleton"
       && (bound?.backend !== ref.backend || bound.threadId !== ref.threadId))) return [];
     if (!role.toolAllowlist) return saved;

@@ -1,4 +1,4 @@
-import { handleFactoryPortfolio, portfolioStorage } from "./factory-portfolio";
+import { handleFactoryPortfolio, portfolioAuthorized, portfolioStorage, portfolioReadiness } from "./factory-portfolio";
 import { factoryWorkerGrants } from "./factory-worker-grants";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
@@ -701,20 +701,17 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
   const factoryHandler = createFactoryAgentToolsHandler({
     portfolio: request => handleFactoryPortfolio({
       store: portfolioStorage(),
+      readiness: async key => {
+        const parsed = await service.readFactorySetupProject(key);
+        const env = await service.readFactorySetupEnvironment(key, parsed.origin);
+        return portfolioReadiness(key, env, parsed, readOwnerFactoryCost(key));
+      },
       listProjects: () => service.listFactoryProjects(),
       owner: () => options.factoryLeaseHeld?.() && getDeliveryLoop?.()
         ? federationRuntime.factoryLocalIdentity().instanceId : undefined,
       config: () => getDesktopConfigStore().read("factory"),
       now: Date.now,
-      authorized: async caller => {
-        if (!isAppServerBackendKind(caller.backend) || !caller.threadId) return false;
-        const active = registry.getActiveTurnForThread(caller)?.turnId;
-        if (!active || (caller.turnId && caller.turnId !== active)) return false;
-        const grants = await factoryWorkerGrants(registry, caller, active);
-        return grants.includes("configure_factory_project_workflow")
-          && registry.assignedAgents?.store.tools(caller, { liveAssignment: true })?.includes("manage_factory_portfolio") === true
-          && registry.getActiveTurnForThread(caller)?.turnId === active;
-      },
+      authorized: caller => portfolioAuthorized(registry, caller),
     }, request),
     projectSetup: factoryAutopilot && getDeliveryLoop && mcpGateway ? {
       readRegisteredPolicy: (projectKey) => service.readFactorySetupProject(projectKey),

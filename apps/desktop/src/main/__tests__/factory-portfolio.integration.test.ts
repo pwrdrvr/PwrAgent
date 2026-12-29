@@ -3,14 +3,17 @@ import { defaultFactoryDeliveryLoopConfig } from "@pwragent/shared/factory-deliv
 import type { FactoryPortfolioStatus } from "@pwragent/shared/factory-portfolio";
 import { BUILTIN_PR_LATE_WORKFLOW_ID, resolveFactoryProjectAutomation } from "@pwragent/shared/factory-workflow";
 import { SqliteFactoryWorkItemDagStore } from "@pwragent/sqlite-storage/factory-work-item-dag-store";
-import { handleFactoryPortfolio, type PortfolioPorts } from "../factory/factory-portfolio";
+import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
+import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { setupOwner } from "./helpers/factory-setup";
+import { handleFactoryPortfolio, portfolioAuthorized, portfolioReadiness, type PortfolioPorts } from "../factory/factory-portfolio";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
 import { syncMutatedDeliveryLoopIssuesToDag } from "../factory/factory-work-item-dag-hydration";
 import { createFactoryPortfolioStorage } from "../storage/factory-admission-storage";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { StateDb } from "../state/state-db";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
-import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+import { createTempStateDb, openInMemoryStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import { expect, it, vi } from "vitest";
 import { buildPwrAgentFactoryToolDefinitions } from "../agent-tools/pwragent-factory-agent-tools";
 
@@ -46,7 +49,7 @@ it("queues each wave once through native tools, SQLite and the owner delivery lo
   const scope = { name: "toolchain", effortId: "upgrade" };
   const steps = [
     { projectKey: b, title: "Update dependency", after: [a] },
-    { projectKey: a, title: "Add helper" },
+    { projectKey: a, title: "Add helper", description: "Expose the stable API and test it." },
     { projectKey: c, title: "Update docs" },
     { projectKey: remote, title: "Check integration" },
   ];
@@ -62,6 +65,7 @@ it("queues each wave once through native tools, SQLite and the owner delivery lo
       syncMutatedDeliveryLoopIssuesToDag({ projectKey, dagStore, issues: [issue], now: issue.updatedAt });
     }, db);
     const ports: PortfolioPorts = {
+      readiness: async () => ({ revision: "fixture" }),
       store, owner: () => "owner", authorized: async () => authorized, now: () => 42,
       config: () => ({
         tracking: { [remote]: true },
@@ -139,6 +143,7 @@ it("queues each wave once through native tools, SQLite and the owner delivery lo
       await runtime.runScheduledSweep();
       expect(dispatched).toEqual([a]);
       const issue = store.listIssues(a)[0]!;
+      expect(issue.description).toBe(steps[1]?.description);
       expect(issue.liveTask?.taskId).toBe("fixture-task");
       const status = () => second.use(reader, { action: "status", ...scope });
       expect((await status()).effort?.next).toEqual([]);
@@ -159,6 +164,10 @@ it("queues each wave once through native tools, SQLite and the owner delivery lo
       }));
       expectSqliteWriteBudget({ scenario: "factory-portfolio-remove", note: "Remove one group without touching queued work", writes: removal.writes });
       expect(store.listIssues(b)).toHaveLength(1);
+      expect(await status()).toMatchObject({ retired: true, effort: { next: [] } });
+      await second.use(manager, save);
+      expect(await second.call(manager, advance)).toMatchObject({ ok: false });
+      expect(dreamingProjectKeys(await status())).toEqual([]);
     } finally {
       runtime.stop();
     }
@@ -167,4 +176,55 @@ it("queues each wave once through native tools, SQLite and the owner delivery lo
     removeTempStateDbDir(tempDir);
     vi.unstubAllEnvs();
   }
+});
+
+it("only accepts both explicit grants on a live profile assignment with a current full-access turn", async () => {
+  const db = openInMemoryStateDb();
+  try {
+    const store = new AssignedAgentStore(db, () => true);
+    const tools = [manager, "configure_factory_project_workflow"];
+    const registry = {
+      assignedAgents: { store }, getActiveTurnForThread: () => ({ turnId: "plan" }),
+      getThreadAgentMetadata: async () => ({ name: "Coordinator" }),
+      resolveAgentCallerExecutionMode: async () => "full-access",
+    };
+    for (const scope of ["project", "profile"] as const) {
+      const worker = { ...context, threadId: scope };
+      const role = store.upsert({
+        name: "Coordinator", slug: "coordinator-" + scope, description: "", mode: "isolated", scope,
+        ...(scope === "project" ? { projectKey: "directory:/a" } : {}),
+        defaultBackend: "codex", defaultModel: "fixture", defaultReasoningEffort: "medium", toolAllowlist: tools,
+      });
+      store.restrict(worker, tools);
+      store.start({
+        child: worker, parent: context, roleId: role.id, agentMode: role.mode, title: role.name,
+        status: "running", startedAt: 1,
+      });
+      expect(await portfolioAuthorized(registry, worker)).toBe(scope === "profile");
+      expect(await portfolioAuthorized(registry, { ...worker, turnId: "old" })).toBe(false);
+      expect(await portfolioAuthorized({ ...registry, resolveAgentCallerExecutionMode: async () => "default" }, worker)).toBe(false);
+      store.changeRole({ ...role, toolAllowlist: [tools[1]!] }, role);
+      expect(await portfolioAuthorized(registry, worker)).toBe(false);
+    }
+  } finally {
+    db.close();
+  }
+});
+
+it("reads the repository intake rule and checks only that project's remaining coding allowance", async () => {
+  const key = "directory:/fixture";
+  const parsed = parseFactoryPolicy([
+    "---", "autopilot: {mode: enforce, daily_spend_usd: 50}", "intake: {trackers: [github]}", "---",
+  ].join("\n"), { ref: "origin/main", commitOid: "a".repeat(40), found: true });
+  const env = await setupOwner(() => ({ workflows: [], snippets: [], assignments: {
+    [key]: {
+      workflowId: BUILTIN_PR_LATE_WORKFLOW_ID, attestedPlanDigest: "a".repeat(64),
+      automation: { ...resolveFactoryProjectAutomation(), mode: "live", spendUsd: 5, turnMaxUsd: 2 },
+    },
+  } })).environment(key);
+  const check = (usedUsd: number) => portfolioReadiness(key, env, parsed, {
+    day: "2026-12-29", usedUsd, spentUsd: usedUsd, heldUsd: 0,
+  });
+  expect(check(3)).toMatchObject({ hold: undefined, localIntake: false });
+  expect(check(4).hold).toMatch(/budget/);
 });
