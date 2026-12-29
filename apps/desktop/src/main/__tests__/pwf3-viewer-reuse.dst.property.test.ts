@@ -307,6 +307,26 @@ async function replay(steps: readonly Step[], perView = 6 * piece) {
     for (const entry of set) bytes += entry.length;
     return bytes;
   };
+  // An upper bound on what each view can hold, taken from the replay. Every
+  // page counts, whichever read brought it.
+  const keep = (key: string, window: Map<string, string>) => {
+    const seen = charge.get(key) ?? charge.set(key, new Set()).get(key)!;
+    for (const [slot, text] of window) seen.add(slot + text);
+    let total = 0;
+    for (const set of charge.values()) total += Math.max(Math.min(weigh(set), perView), floor);
+    overflowed ||= total > 4 * perView;
+  };
+  // Whether the reference still holds a view as it is read again. One it
+  // displaced starts over with nothing, so what was read before no longer
+  // counts. Its four slots are kept as they were, so a view that left them
+  // does not return when the views that displaced it are revoked. A view that
+  // passed its own allowance trimmed itself, under either rule.
+  const touch = (key: string) => {
+    const kept = recent.includes(key) || !overflowed;
+    if (!kept) windows.delete(key);
+    recent = [...recent.filter(other => other !== key), key].slice(-4);
+    return kept && weigh(charge.get(key) ?? []) <= perView;
+  };
   const forget = (gone: (key: string) => boolean) => {
     recent = recent.filter(key => !gone(key));
     for (const key of [...heads.keys()]) if (gone(key)) heads.delete(key);
@@ -317,8 +337,7 @@ async function replay(steps: readonly Step[], perView = 6 * piece) {
   for (const item of steps) {
     if (item.kind === "open") {
       const v = pick(item.view), key = w.id(v);
-      const before = windows.get(key);
-      const kept = recent.slice(-4).includes(key) || !overflowed;
+      const kept = touch(key), before = windows.get(key);
       const result = await w.open(v);
       if (before && kept) {
         let changed = 0;
@@ -326,16 +345,10 @@ async function replay(steps: readonly Step[], perView = 6 * piece) {
         expect(result.bytes).toBeLessThanOrEqual(changed);
         if (!changed) reused++;
       }
-      recent = [...recent.filter(other => other !== key), key];
       windows.set(key, result.window);
       heads.set(key, { before: result.reply.before, version: version(v),
         keys: result.reply.entries.flatMap(row => row.type === "message" ? [row.key] : []) });
-      const seen = charge.get(key) ?? charge.set(key, new Set()).get(key)!;
-      for (const [slot, text] of result.window) seen.add(slot + text);
-      // An upper bound on what each view can hold, taken from the replay.
-      let total = 0;
-      for (const set of charge.values()) total += Math.max(Math.min(weigh(set), perView), floor);
-      overflowed ||= total > 4 * perView;
+      keep(key, result.window);
     } else if (item.kind === "earlier" || item.kind === "point") {
       // An explicit gap or one saved message, from the last head read.
       const v = pick(item.view), key = w.id(v), head = heads.get(key);
@@ -343,8 +356,7 @@ async function replay(steps: readonly Step[], perView = 6 * piece) {
       const same = head.version === version(v);
       const read = item.kind === "earlier" ? head.before && w.begin(v, head.before) : w.point(v, head.keys);
       if (!read) continue;
-      const kept = recent.slice(-4).includes(key) || !overflowed;
-      recent = [...recent.filter(other => other !== key), key];
+      const kept = touch(key);
       const reply = await w.answer(read.request).catch(() => undefined);
       // Only a thread that changed since its head was read may refuse.
       if (!reply) {
@@ -353,14 +365,13 @@ async function replay(steps: readonly Step[], perView = 6 * piece) {
       }
       const result = await w.settle(read, reply);
       expect(result.commit()).toBe(true);
-      const seen = charge.get(key) ?? charge.set(key, new Set()).get(key)!;
       const place = item.kind + head.before + "@" + head.version;
       // A held message checks for nothing. So does a gap read twice, while
       // the view kept everything it was sent.
       if (same && item.kind === "point") expect(result.bytes).toBe(0);
-      if (same && kept && pages.get(key) === place && weigh(seen) <= perView) expect(result.bytes).toBe(0);
+      if (same && kept && pages.get(key) === place) expect(result.bytes).toBe(0);
       pages.set(key, place);
-      for (const [slot, text] of result.window) seen.add(slot + text);
+      keep(key, result.window);
     } else if (item.kind === "clear") {
       w.cache.clear();
       forget(() => true);
@@ -395,6 +406,43 @@ it("reuses a fifth view that four slots displaced", async () => {
   const steps: Step[] = [0, 1, 2, 4, 5].map(i => ({ kind: "append", view: i, size: piece }));
   for (let pass = 0; pass < 2; pass++) for (const i of [0, 1, 2, 4, 5]) steps.push({ kind: "open", view: i });
   expect(await replay(steps)).toBe(5);
+});
+
+// Eight one-piece views fill the small allowance exactly. The earlier page of
+// the long thread then passes it, so the oldest view leaves and is sent again.
+// The reference once missed that, because it only added up after a head read.
+it("counts an earlier page toward the shared bytes", async () => {
+  const steps: Step[] = [{ kind: "append", view: 7, size: 40000 }, { kind: "append", view: 0, size: 8 }];
+  for (const i of [0, 7, 3, 8, 1, 2, 4, 5]) steps.push({ kind: "open", view: i });
+  steps.push({ kind: "earlier", view: 7 }, { kind: "append", view: 0, size: 8 }, { kind: "open", view: 0 });
+  expect(await replay(steps, 2 * piece)).toBe(0);
+});
+
+// The long thread is read while a ninth view displaces it. Its earlier page
+// then comes back alone, so its newest screen is sent again in both rules.
+it("expects nothing of a view the reference displaced", async () => {
+  const steps: Step[] = [{ kind: "append", view: 7, size: 40000 }];
+  for (const i of [7, 0, 9, 3, 8, 1, 2, 4, 5]) steps.push({ kind: "open", view: i });
+  steps.push({ kind: "earlier", view: 7 }, { kind: "open", view: 7 }, { kind: "earlier", view: 7 }, { kind: "open", view: 7 });
+  expect(await replay(steps, 2 * piece)).toBe(1);
+});
+
+// The first view leaves when the ninth opens. Revoking the other owner's
+// views afterwards does not bring it back.
+it("expects nothing of a displaced view after the others were revoked", async () => {
+  const steps: Step[] = [{ kind: "append", view: 7, size: 8 }];
+  for (const i of [7, 4, 5, 1, 0, 3, 8, 6, 2]) steps.push({ kind: "open", view: i });
+  steps.push({ kind: "retire", owner: 0 }, { kind: "open", view: 0 }, { kind: "open", view: 7 }, { kind: "open", view: 7 });
+  expect(await replay(steps, 2 * piece)).toBe(1);
+});
+
+// Two pieces is all the small allowance gives one view. The earlier page
+// takes it past that, so the view trims itself as it always did.
+it("expects nothing of a view that passed its own allowance", async () => {
+  const steps: Step[] = [piece, piece, 8].map(size => ({ kind: "append", view: 0, size }));
+  steps.push({ kind: "open", view: 0 }, { kind: "earlier", view: 0 }, { kind: "open", view: 0 });
+  expect(await replay(steps, 2 * piece)).toBe(0);
+  expect(await replay(steps)).toBe(1);
 });
 
 it("never reuses less than four slots did, within the same bytes", async () => {
