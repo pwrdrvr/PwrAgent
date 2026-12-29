@@ -713,6 +713,13 @@ describe("ThreadMarkdown", () => {
     expect(frame.getAttribute("srcdoc")).toContain("<h1>Brief</h1>");
     expect(screen.getByRole("button", { name: "Copy HTML" })).toBeInTheDocument();
 
+    act(() => navigate?.({ url: "https://example.org/", frameName: document.querySelector("iframe")!.name }));
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    expect(cancel).toHaveFocus();
+    fireEvent.keyDown(cancel, { key: "Escape" });
+    expect(screen.queryByRole("group", { name: "Link from the page" })).toBeNull();
+    expect(frame).toBeInTheDocument();
+
     const link = new URL("https://local-file.pwragent.invalid");
     link.searchParams.set("path", "/work/brief/appendix.html");
     act(() => navigate?.({ url: link.href, frameName: document.querySelector("iframe")!.name }));

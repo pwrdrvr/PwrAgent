@@ -190,7 +190,7 @@ const fixtureEntries = {
 
 const requests: string[] = [];
 const transcriptLayout = {
-  visualization(content: string, text = '::visualize{"path":"/work/chart.html","title":"Throughput","mode":"wide"}', remote = false) {
+  visualization(content: string | null, text = '::visualize{"path":"/work/chart.html","title":"Throughput","mode":"wide"}', remote = false) {
     const thread = { backend: "codex", threadId: "visual" } as const;
     flushSync(() => root.render(
       <main>
@@ -204,7 +204,7 @@ const transcriptLayout = {
           }}
           desktopApi={{
             copyText: async () => undefined,
-            readMarkdownFile: async ({ path }) => ({ path, content }),
+            readMarkdownFile: async ({ path }) => content === null ? { path, error: "Offline" } : { path, content },
           }}
           message={{ type: "message", id: "visual", role: "assistant", text, parts: [{ type: "text", text }] }}
         />

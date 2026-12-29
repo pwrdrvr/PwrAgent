@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
-import { deleteThreadAssets, threadAssetRoot } from "../app-server/thread-assets";
+import { deleteThreadAssets, threadAssetRoot, withAssetDirectory } from "../app-server/thread-assets";
 import { captureVisualizations, completedVisualization, readVisualizationSnapshot } from "../visualization-snapshots";
 
 const owner = { backend: "codex", threadId: "one" } as const;
@@ -92,6 +92,13 @@ it("bounds capture work and disk even across replays, then removes it with the t
   expect(sizes.reduce((sum, size) => sum + size, 0)).toBe(32 * (97 + 4));
   expect(await readVisualizationSnapshot(owner, key(paths[0]!, "4"))).toBeUndefined();
   expect((await readVisualizationSnapshot(owner, key(paths[0]!, "reply-5")))?.toString()).toBe("1234");
+  await writeFile(paths[0]!, "overwritten");
+  await save(line(paths[0]!), "4");
+  expect(await readVisualizationSnapshot(owner, key(paths[0]!, "4"))).toBeUndefined();
+  expect((await readdir(dir)).sort()).toEqual(files.sort());
+  const history = (await readdir(threadAssetRoot(owner))).filter((name) => name.includes(".retired-"));
+  const metadata = await Promise.all(history.map(async (name) => (await stat(join(threadAssetRoot(owner), name))).size));
+  expect(metadata.reduce((sum, size) => sum + size, 0)).toBe(4 * 32); // Four evictions, no extra write on replay.
   await deleteThreadAssets(owner);
   expect(await readVisualizationSnapshot(owner, key(paths[0]!, "reply-5"))).toBeUndefined();
 });
@@ -125,11 +132,18 @@ it("releases message delivery on timeout without later freezing the wrong versio
     }, {});
     await vi.advanceTimersByTimeAsync(2000);
     await capture;
+    const queued = vi.fn(async () => undefined);
+    const next = withAssetDirectory(threadAssetRoot(owner), queued);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(queued).toHaveBeenCalledOnce();
+    await next;
+    await deleteThreadAssets(owner);
     held.resolve();
     await save(line(path), "two");
     expect(await readVisualizationSnapshot(owner, key(path))).toBeUndefined();
     expect((await readVisualizationSnapshot(owner, key(path, "two")))?.toString()).toBe("new");
   } finally {
+    held.resolve();
     vi.useRealTimers();
   }
 });

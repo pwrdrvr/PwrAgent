@@ -84,7 +84,7 @@ test("shares the verified Plot module and draws through the pinned import", asyn
       return new Response(url === PLOT_MODULE ? source : controls);
     },
   );
-  const markup = `<script type="module">import "${CONTROLS_MODULE}"; import { plot } from "${PLOT_MODULE}"; if (customElements.get("dash-tabs")) document.body.append(plot());</script>`;
+  const markup = `<script type="module">import "${CONTROLS_MODULE}"; const { plot } = await import(\`${PLOT_MODULE}\`); if (customElements.get("dash-tabs")) document.body.append(plot());</script>`;
   const [first, second] = await Promise.all([prepare(markup), prepare(markup)]);
   expect(calls).toBe(2);
   expect(first).toBe(second);
@@ -109,6 +109,27 @@ test("only the clicked chart offers a link and cancellation leaves the frame int
   await expect(charts.first().getByText("https://example.org/report")).toHaveCount(0);
   await charts.last().getByRole("button", { name: "Cancel" }).click();
   await expect(frame.locator("input")).toHaveValue("keep");
+});
+
+test("status buttons leave room for their labels at narrow widths", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.goto("/transcript.html");
+  await page.waitForFunction(() => Boolean(window.transcriptLayout));
+  await page.evaluate(() => window.transcriptLayout.visualization(null, undefined, true));
+  for (const name of ["Run", "Try again"]) {
+    const button = page.getByRole("button", { name });
+    await expect(button).toBeVisible();
+    const fits = await button.evaluate((element) => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const style = getComputedStyle(element);
+      return range.getClientRects().length === 1
+        && range.getBoundingClientRect().width + parseFloat(style.paddingLeft) + parseFloat(style.paddingRight)
+          <= element.clientWidth + 1;
+    });
+    expect(fits, name).toBe(true);
+    if (name === "Run") await button.click();
+  }
 });
 
 test("remote Plot marks need Run and a separate confirmation, including modified clicks", async ({ page }) => {

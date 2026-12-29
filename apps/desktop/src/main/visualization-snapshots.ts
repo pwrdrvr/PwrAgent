@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { link, mkdir, readdir, realpath, stat, unlink, writeFile } from "node:fs/promises";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { constants } from "node:fs";
+import { appendFile, link, mkdir, readdir, realpath, stat, unlink, writeFile } from "node:fs/promises";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { MAX_VISUALIZATION_FRAMES, parsePlacements, OPENAI, PORTABLE } from "../shared/visualization-placements";
@@ -29,7 +30,38 @@ function locate(owner: ThreadAssetOwner, key: Key) {
   return { root, file: join(root, id.toString("hex")), id };
 }
 
-async function trim(root: string) {
+// Remember evictions before removing their bytes. Shard by the first byte
+// of the identity hash so each lookup reads at most 4 KiB, even in a long
+// thread. A full shard falls back to live files rather than forgetting IDs.
+const HISTORY_BYTES = 4096;
+
+function historyFile(root: string, id: Buffer) {
+  return root + ".retired-" + id.subarray(0, 1).toString("hex");
+}
+
+async function retired(root: string, id: Buffer) {
+  try {
+    const { bytes } = await readSafeRegularFileBounded(historyFile(root, id), { maxBytes: HISTORY_BYTES });
+    return bytes.length >= HISTORY_BYTES || bytes.length % id.length !== 0 || bytes.includes(id);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return false;
+    if (code === "too-large") return true;
+    // Do not delete a snapshot on a transient history read failure.
+    throw error;
+  }
+}
+
+async function retire(root: string, id: Buffer, signal: AbortSignal) {
+  if (await retired(root, id)) return;
+  signal.throwIfAborted();
+  await appendFile(historyFile(root, id), id, {
+    flag: constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0),
+    mode: 0o600,
+  });
+}
+
+async function trim(root: string, signal: AbortSignal) {
   const files = (await readdir(root)).filter((name) => /^[a-f0-9]{64}$/.test(name));
   if (files.length <= SLOTS) return;
   const entries = await Promise.all(files.map(async (file) => {
@@ -37,7 +69,12 @@ async function trim(root: string) {
     return { path, time: (await stat(path).catch(() => undefined))?.mtimeMs ?? 0 };
   }));
   entries.sort((a, b) => a.time - b.time || a.path.localeCompare(b.path));
-  for (const { path } of entries.slice(0, -SLOTS)) await unlink(path).catch(() => undefined);
+  for (const { path } of entries.slice(0, -SLOTS)) {
+    signal.throwIfAborted();
+    await retire(root, Buffer.from(basename(path), "hex"), signal);
+    signal.throwIfAborted();
+    await unlink(path).catch(() => undefined);
+  }
 }
 
 export async function readVisualizationSnapshot(
@@ -62,7 +99,7 @@ async function capture(
   owner: ThreadAssetOwner, thread: AppServerThreadSummary, key: Key, options: Options, signal: AbortSignal,
 ) {
   const slot = locate(owner, key);
-  if (!isAbsolute(key.path) || await stat(slot.file).catch(() => undefined)) return;
+  if (!isAbsolute(key.path) || await stat(slot.file).catch(() => undefined) || await retired(slot.root, slot.id)) return;
   const directories = transcriptThreadDirectories(thread);
   if (!checkHostFilePathSafety(key.path, { approvedRoots: directories }).ok) return;
   const target = await realpath(key.path);
@@ -91,7 +128,10 @@ async function capture(
   await mkdir(slot.root, { recursive: true, mode: 0o700 });
   const temp = join(slot.root, randomUUID());
   try {
+    signal.throwIfAborted();
     await writeFile(temp, record, { flag: "wx", mode: 0o600 });
+    // Another instance could have saved and evicted this key during the read.
+    if (await retired(slot.root, slot.id)) return;
     // First writer wins even with several instances sharing a profile.
     signal.throwIfAborted();
     await link(temp, slot.file);
@@ -134,7 +174,7 @@ export async function captureVisualizations(
   const deadline = setTimeout(() => controller.abort(), 2000);
   const { signal } = controller;
   const expired = new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
-  const work = withAssetDirectory(threadAssetRoot(owner), async () => {
+  const captureFiles = async () => {
     if (signal.aborted) return;
     const thread = await resolve(owner);
     if (!thread || thread.id !== owner.threadId || thread.source !== owner.backend) return;
@@ -145,8 +185,11 @@ export async function captureVisualizations(
       const saved = await capture(owner, thread, key, options, signal).catch(() => undefined);
       if (saved) directory = saved;
     }
-    if (directory) await trim(directory);
-  });
+    if (directory && !signal.aborted) await trim(directory, signal);
+  };
+  // Bound both waits. The outer race covers waiting to enter the queue.
+  // The inner race releases the queue even if a source mount never replies.
+  const work = withAssetDirectory(threadAssetRoot(owner), () => Promise.race([captureFiles(), expired]));
   try {
     await Promise.race([work, expired]);
   } finally {

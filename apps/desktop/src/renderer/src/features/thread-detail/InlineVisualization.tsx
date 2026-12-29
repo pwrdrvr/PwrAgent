@@ -60,7 +60,7 @@ function VisualizationCard({
   // The transcript unmounts rows that scroll away. Consent covers this chart
   // in this message, from this owner, until the thread's window closes.
   const [approved, setApproved] = useTranscriptDisclosure(
-    `visualization:${JSON.stringify([thread, federationTarget, reference.path, messageId, turnId])}`,
+    `visualization:${JSON.stringify([thread, federationTarget, reference.path, messageId])}`,
   );
   const run = federationTarget?.scope !== "remote" || approved;
   const [revision, setRevision] = useState(0);
@@ -135,12 +135,6 @@ function VisualizationCard({
         onCancel={(event) => {
           event.preventDefault();
           escape();
-        }}
-        onKeyDown={(event) => {
-          if (offer && event.key === "Escape") {
-            event.preventDefault();
-            dismiss();
-          }
         }}
         onClick={(event) => {
           if (expanded && event.target === event.currentTarget) collapse();

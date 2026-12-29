@@ -1,5 +1,6 @@
 import { useId, useLayoutEffect, useRef } from "react";
 import { isFilePreviewPath } from "@pwragent/shared/file-preview";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { isLoopbackHost } from "../../lib/loopback-host";
 import { splitFilePath } from "./FileViewerHeader";
 import { htmlPreviewLocalLinkPath } from "./html-preview-document";
@@ -15,6 +16,8 @@ export function PendingLinkBar(props: {
   onOpen: () => void;
 }) {
   const { link } = props;
+  const surfaceRef = useRef<HTMLDivElement>(null);
+  useDismissableLayer({ open: true, surfaceRef, onDismiss: props.onDismiss });
   const dismiss = useRef<HTMLButtonElement>(null);
   const textId = useId();
   useLayoutEffect(() => dismiss.current?.focus({ preventScroll: true }), [link]);
@@ -25,7 +28,7 @@ export function PendingLinkBar(props: {
       : "This link cannot be opened from a preview.";
   const target = link.kind === "web" ? link.url : link.kind === "file" ? link.path : link.target;
   return (
-    <div className="html-preview__link" role="group" aria-label="Link from the page">
+    <div ref={surfaceRef} className="html-preview__link" role="group" aria-label="Link from the page">
       <div id={textId} className="html-preview__link-text">
         <p className="html-preview__link-question">{question}</p>
         <p className="html-preview__link-target" title={target}>{target}</p>

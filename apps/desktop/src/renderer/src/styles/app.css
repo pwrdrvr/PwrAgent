@@ -40407,7 +40407,7 @@ button.inbox-entry__thread:focus-visible {
   -webkit-line-clamp: 2;
 }
 
-.visualization button:not(.html-preview__button) {
+.visualization button:where(:not(.html-preview__button)) {
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -40434,7 +40434,7 @@ button.inbox-entry__thread:focus-visible {
   outline-offset: -2px;
 }
 
-.visualization button:not(.html-preview__button):hover {
+.visualization button:where(:not(.html-preview__button)):hover {
   color: var(--text-primary);
   background: var(--bg-panel-hover);
 }

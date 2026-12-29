@@ -95,7 +95,9 @@ export function createVisualizationRuntime(pins: readonly ModulePin[] = modules,
   return async (content: string, directory?: string): Promise<string> => {
     // Do not multiply the payload or start an unbounded burst when a
     // document mentions every release. One dashboard normally needs two.
-    const requested = pins.filter(({ url }) => content.includes(url + '"') || content.includes(url + "'")).slice(0, 4);
+    const requested = pins.filter(({ url }) =>
+      content.includes(url + '"') || content.includes(url + "'") || content.includes(url + "`"),
+    ).slice(0, 4);
     if (!requested.length) return content;
     const imports: Record<string, string> = {};
     await Promise.all(requested.map(async (pin) => {
