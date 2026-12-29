@@ -70,19 +70,23 @@ export function buildPwrAgentCapabilityOrientation(
   const forge = forgeInstruction(has);
   const setup = has(SETUP_DISCOVER);
   if (!handoff && !monitor && !outline && !forge && !setup) return undefined;
+  const guide = has(READ_TOOL_GUIDE);
   return [
     "PwrAgent capabilities.",
     ...(handoff ? ["Delegate scoped work to another PwrAgent thread with handoff_task."] : []),
     ...(monitor ? [monitorInstruction] : []),
     ...(outline ? ["Use file_outline to locate symbols in a source file before reading selected lines."] : []),
     ...(forge ? [forge] : []),
-    ...(setup ? ["To configure PwrAgent on this machine, start with setup_discover even without an Agent. Only the operator approves."] : []),
+    ...(setup ? ["Local setup starts with setup_discover, even without an Agent. Only the operator approves."] : []),
+    ...(setup && guide && handoff
+      ? ["Before PR Late UI or workflow edits, check the design handoff in pwragent-factory-project-setup (skill://factory-project-setup/SKILL.md)."]
+      : []),
     ...(route === "codex" || route === "codexDirect"
       ? ["For wait or write_stdin on running commands or cells, avoid tiny yields (5000ms or less) or repeated empty polls; pass large yield_time_ms (60000-300000ms) or use a durable wait/monitor."]
       : []),
     searchInstructions[route],
-    ...(has(READ_TOOL_GUIDE) ? ["Use read_tool_guide for workflow guidance."] : []),
+    ...(guide ? ["Use read_tool_guide for workflow guidance."] : []),
     "For an inline chart, save self-contained offline .html in the workspace. On its own line write ::visualize immediately followed by JSON with absolute path and optional title.",
-    ...(skills && has(READ_TOOL_GUIDE) ? [skills] : []),
+    ...(skills && guide ? [skills] : []),
   ].join(" ");
 }
