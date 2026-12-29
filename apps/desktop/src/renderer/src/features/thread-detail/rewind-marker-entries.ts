@@ -3,7 +3,10 @@ import type {
   AppServerThreadEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadRewindRecord } from "@pwragent/shared/contracts/navigation";
-import { insertSyntheticEntriesByTime } from "./synthetic-transcript-entries";
+import {
+  insertSyntheticEntriesByTime,
+  type SyntheticTranscriptWindowOptions,
+} from "./synthetic-transcript-entries";
 
 /**
  * One marker row stands where a rewind removed turns. Built from the thread's
@@ -29,6 +32,7 @@ export function rewindMarkerLabel(rewind: ThreadRewindRecord): string {
 export function injectRewindMarkers(
   entries: AppServerThreadEntry[],
   rewinds: ThreadRewindRecord[] | undefined,
+  options?: SyntheticTranscriptWindowOptions,
 ): AppServerThreadEntry[] {
   const synthetic: AppServerThreadActivityEntry[] = (rewinds ?? [])
     .filter((rewind) => rewind.undoneAt === undefined)
@@ -39,7 +43,7 @@ export function injectRewindMarkers(
       createdAt: rewind.occurredAt,
       details: [],
     }));
-  return insertSyntheticEntriesByTime(entries, synthetic);
+  return insertSyntheticEntriesByTime(entries, synthetic, options);
 }
 
 export function isRewindMarkerEntry(entry: AppServerThreadEntry): boolean {

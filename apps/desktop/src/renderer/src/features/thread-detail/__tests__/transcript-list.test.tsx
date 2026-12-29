@@ -7690,4 +7690,193 @@ describe("TranscriptList unified live thinking surface", () => {
     expect(screen.getByRole("status").querySelector("button")).toBeNull();
     expect(screen.queryByRole("region", { name: "Latest thinking" })).toBeNull();
   });
+
+  it("hides prior SQLite augmentation markers while loading or before a bounded history window", () => {
+    const oldRewind = { id: "rw-old", occurredAt: 1_000, removedTurnCount: 1 };
+    const recentRewind = { id: "rw-new", occurredAt: 5_500, removedTurnCount: 2 };
+    const oldPermission = {
+      id: "perm-old",
+      fromExecutionMode: "default" as const,
+      toExecutionMode: "full-access" as const,
+      status: "applied" as const,
+      occurredAt: 1_200,
+    };
+    const oldBinding = {
+      id: "bind-old",
+      action: "bound" as const,
+      bindingId: "b-1",
+      platform: "telegram" as const,
+      conversationKind: "topic" as const,
+      conversationTitle: "Release",
+      occurredAt: 1_300,
+    };
+    const oldFailure = {
+      id: "fail-old",
+      turnId: "turn-old",
+      error: "Timed out weeks ago",
+      occurredAt: 1_400,
+    };
+
+    // 1. Before initial thread history loads, do not flash historical SQLite rows
+    //    or bypass the loading state.
+    const { rerender } = render(
+      <TranscriptList
+        entries={[]}
+        loading={true}
+        loadingMore={false}
+        messagingBindingTransitions={[oldBinding]}
+        permissionTransitions={[oldPermission]}
+        rewinds={[oldRewind]}
+        threadId="thread-remote-window"
+        turnFailures={[oldFailure]}
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    expect(screen.queryByText("Rewound 1 turn")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Permissions changed/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Channel bound/)).not.toBeInTheDocument();
+    expect(screen.queryByText("Turn failed")).not.toBeInTheDocument();
+
+    // 2. When a bounded remote tail window loads (hasPreviousPage = true),
+    //    markers from before the loaded window stay hidden while markers inside
+    //    the window still appear.
+    rerender(
+      <TranscriptList
+        entries={[
+          {
+            type: "message",
+            id: "msg-latest-user",
+            role: "user",
+            text: "how many commits since 1.6.47?",
+            createdAt: 5_000,
+          },
+          {
+            type: "message",
+            id: "msg-latest-assistant",
+            role: "assistant",
+            text: "Checking origin/main.",
+            createdAt: 6_000,
+          },
+        ]}
+        loading={false}
+        loadingMore={false}
+        messagingBindingTransitions={[oldBinding]}
+        pagination={{
+          supportsPagination: true,
+          hasPreviousPage: true,
+          previousCursor: "pwf3:window:older",
+          window: { membership: "now", deferred: false, fragments: [] },
+        }}
+        permissionTransitions={[oldPermission]}
+        rewinds={[oldRewind, recentRewind]}
+        threadId="thread-remote-window"
+        turnFailures={[oldFailure]}
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    expect(screen.queryByText("Rewound 1 turn")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Permissions changed/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Channel bound/)).not.toBeInTheDocument();
+    expect(screen.queryByText("Turn failed")).not.toBeInTheDocument();
+    expect(screen.getByText("Rewound 2 turns")).toBeInTheDocument();
+
+    // 3. Once older history loads back past the old markers (or reaches the start),
+    //    the old markers appear in their chronological position.
+    rerender(
+      <TranscriptList
+        entries={[
+          {
+            type: "message",
+            id: "msg-early",
+            role: "user",
+            text: "First prompt",
+            createdAt: 500,
+          },
+          {
+            type: "message",
+            id: "msg-latest-user",
+            role: "user",
+            text: "how many commits since 1.6.47?",
+            createdAt: 5_000,
+          },
+        ]}
+        loading={false}
+        loadingMore={false}
+        messagingBindingTransitions={[oldBinding]}
+        pagination={{
+          supportsPagination: true,
+          hasPreviousPage: false,
+        }}
+        permissionTransitions={[oldPermission]}
+        rewinds={[oldRewind, recentRewind]}
+        threadId="thread-remote-window"
+        turnFailures={[oldFailure]}
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    expect(screen.getByText("Rewound 1 turn")).toBeInTheDocument();
+    expect(screen.getByText("Rewound 2 turns")).toBeInTheDocument();
+  });
+
+  it("arms on the first top-edge upward scroll bump and loads earlier on the second bump for remote windows", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-29T10:00:00.000Z"));
+      const onLoadOlder = vi.fn(async () => undefined);
+
+      render(
+        <TranscriptList
+          entries={[
+            {
+              type: "message",
+              id: "remote-msg-1",
+              role: "assistant",
+              text: "Latest reply",
+              createdAt: 5_000,
+            },
+          ]}
+          loading={false}
+          loadingMore={false}
+          pagination={{
+            supportsPagination: true,
+            hasPreviousPage: true,
+            previousCursor: "pwf3:window:older",
+            window: { membership: "now", deferred: true, fragments: [] },
+          }}
+          threadId="thread-remote-bump"
+          onLoadDetails={async () => undefined}
+          onLoadOlder={onLoadOlder}
+        />,
+      );
+
+      const list = screen.getByRole("list");
+      list.scrollTop = 0;
+
+      // Opening a short remote thread does not auto-fetch.
+      expect(onLoadOlder).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", { name: "Load earlier" })).toBeInTheDocument();
+
+      // First upward bump + continuous momentum tail arms the hairline cue without loading.
+      fireEvent.wheel(list, { deltaY: -40 });
+      expect(onLoadOlder).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", { name: "Scroll up again to load earlier" })).toBeInTheDocument();
+
+      vi.advanceTimersByTime(40);
+      fireEvent.wheel(list, { deltaY: -30 });
+      expect(onLoadOlder).not.toHaveBeenCalled();
+
+      // A second distinct upward bump after pausing triggers loading once and disarms.
+      vi.advanceTimersByTime(220);
+      await act(async () => {
+        fireEvent.wheel(list, { deltaY: -24 });
+      });
+      expect(onLoadOlder).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("button", { name: "Load earlier" })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
