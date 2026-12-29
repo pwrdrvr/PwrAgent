@@ -369,7 +369,10 @@ describe("ordinary tools", () => {
     const message = { backend: "codex", threadId: "same", prompt: "Go on" };
     expect((await gateway.voice.tool("send_message_to_thread", { ...message, instanceId: gateway.remote }, forward)).value.message).toContain("may only read on Studio 1");
     expect((await gateway.voice.tool("send_message_to_thread", { ...message, attachments: [{ sourcePath: "/etc/hosts" }] }, forward)).ok).toBe(false);
-    expect((await gateway.voice.tool("create_instance_thread", { instanceId: gatewayId, projectKey: "p", input: "x", executionMode: "full-access" }, forward)).value.message).toContain("needs a tap");
+    const denied = await gateway.voice.tool("create_instance_thread", {
+      instanceId: gatewayId, projectKey: "p", input: "x", executionMode: "full-access",
+    }, forward);
+    expect(denied.value.message).toBe("More access needs a tap, so it can wait until you’re parked.");
     expect(forward).not.toHaveBeenCalled();
     // Without an owner the tool must not go and look for the thread elsewhere.
     expect((await gateway.voice.tool("send_message_to_thread", { ...message, sandbox: "danger-full-access" }, forward)).ok).toBe(true);

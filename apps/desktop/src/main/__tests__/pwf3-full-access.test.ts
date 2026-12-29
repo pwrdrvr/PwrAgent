@@ -145,6 +145,16 @@ it.each([false, true])("matches PWF2 for a Full Access agent launching a remote 
   await expect(backend.materializeDirectoryLaunchpad({ ...request, operationId: "restricted" }, { messageOrigin: agent }))
     .rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   expect(seen).toHaveBeenCalledTimes(2);
+
+  // The same owner must admit an explicitly lower request without a Full Access marker.
+  await backend.materializeDirectoryLaunchpad({
+    ...request, operationId: "default-worktree",
+    launchpad: { ...request.launchpad, model: "gpt-6.3-astra", reasoningEffort: "high", executionMode: "default" },
+  }, { messageOrigin: agent });
+  expect(launch.mock.lastCall?.[0].launchpad).toMatchObject({
+    executionMode: "default", workMode: "worktree", model: "gpt-6.3-astra", reasoningEffort: "high",
+  });
+  expect(seen).toHaveBeenCalledTimes(3);
   expect(graph.legacy).not.toHaveBeenCalled();
 });
 

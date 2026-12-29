@@ -221,7 +221,7 @@ export class PhoneVoiceCall {
     const known = ARGUMENTS[tool];
     if (!known || !phoneDirectorTools(this.port.acts).includes(tool)) throw new Refusal("This tool is unavailable to a phone’s voice call.");
     if (args.executionMode !== undefined && args.executionMode !== "default") {
-      throw new Refusal("More access than usual needs a tap. Start this one from New thread on the phone.");
+      throw new Refusal("More access needs a tap, so it can wait until you’re parked.");
     }
     if (args.attachments !== undefined) throw new Refusal("A voice call can’t attach files.");
     const instanceId = typeof args.instanceId === "string" ? args.instanceId.trim() : undefined;
@@ -233,6 +233,9 @@ export class PhoneVoiceCall {
     this.allow(owner, need);
     await this.shared(owner);
     const passed: Record<string, unknown> = Object.fromEntries(known.filter(name => args[name] !== undefined).map(name => [name, args[name]]));
+    // An omitted mode inherits the project's preset, which may be Full Access.
+    // Phone launches always request Default Access, even if the model left it out.
+    if (tool === "create_instance_thread") passed.executionMode = "default";
     if (THREAD_TOOLS.has(tool)) {
       // Without an owner the tool may find the thread on a computer that this phone may not reach.
       if (owner === undefined) {
