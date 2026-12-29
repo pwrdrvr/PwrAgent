@@ -387,6 +387,16 @@ pages retry automatically with backoff. For an expired page or new activity,
 refresh the affected computer to reload the browsed range. The phone replaces
 those pages together only after they all load.
 
+A late dashboard page does not by itself close the session shared with an
+open thread. The page retries after a second, doubling the wait up to
+30 seconds with jitter. A lost connection resumes the feed and checks
+whether the partially read range still belongs to that revision. A thread
+retries a timed-out title or history page separately, starting at two
+seconds. A network change shortens local waits to at most a second.
+**Recheck dashboard** skips the dashboard's local wait. Both respect a
+longer wait requested by the owner. Refresh taps during the same read
+share its result.
+
 An approved sender can submit replies with up to 16 KiB of text. The phone
 stores each ID and pending reply in the device Keychain before transmission.
 It takes another reply in the same thread once the computer confirms every

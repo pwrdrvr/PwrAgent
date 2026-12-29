@@ -39,7 +39,7 @@ import type { Asset } from "../../packages/federation/src/pwf3-client/resources"
 import { connectKey, hostId } from "../../packages/federation/src/connect";
 import { bindBack, bindSheetDismiss, chooseProject, listControls, openModalDialog, reducedMotion } from "./list-controls";
 import type { Way } from "./carriers";
-import { DashboardSupervisor, hiddenGrace } from "./connection-supervisor";
+import { DashboardSupervisor, ReadRetry, hiddenGrace } from "./connection-supervisor";
 import { ViewerRoute } from "../../packages/federation/src/pwf3-client/session";
 import { DashboardState, type Tab } from "./dashboard-state";
 import { stepCount, stepList, stepRows, stepsBefore, stepSummary } from "./steps";
@@ -1387,6 +1387,7 @@ type Owner = {
   viewerGen?: number;
   load?: (cursor?: Cursor) => Promise<void>;
   reading?: () => boolean;
+  wakeRead?: (manual?: boolean) => boolean;
   busy?: boolean;
   coverage?: "checking" | "degraded";
   depth: number;
@@ -3675,13 +3676,14 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
   let retry: ReturnType<typeof setTimeout> | undefined;
   let update: ReturnType<typeof setTimeout> | undefined;
   let loadRetry: ReturnType<typeof setTimeout> | undefined;
+  let stopPages: (() => void) | undefined;
   const clearLoadRetry = () => {
     if (loadRetry !== undefined) {
       clearTimeout(loadRetry);
       loadRetry = undefined;
     }
   };
-  signal.addEventListener("abort", () => { clearTimeout(retry); clearTimeout(update); clearLoadRetry(); });
+  signal.addEventListener("abort", () => { clearTimeout(retry); clearTimeout(update); clearLoadRetry(); stopPages?.(); });
   signal.addEventListener("abort", () => ended(), { once: true });
   const connection = connectionOf(host);
   /** A session ended. Say until when it was there. */
@@ -3733,6 +3735,9 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
       clearTimeout(update);
       update = undefined;
       clearLoadRetry();
+      stopPages?.();
+      stopPages = undefined;
+      owner.wakeRead = undefined;
       for (const { timer } of owner.settling?.rounds.values() ?? []) clearTimeout(timer);
       owner.viewer = owner.next = owner.pending = owner.settling = undefined;
       owner.viewerGen = (owner.viewerGen ?? 0) + 1;
@@ -4009,6 +4014,11 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
             render();
           },
           fail: error => offline(accessDenied(error) ? "Access removed" : "Offline", failure(error)),
+          retrying(head) {
+            if (head) owner.state = "Catching up";
+            supervisor.recheck.settle(owner);
+            render();
+          },
           publish(view, refreshing) {
             const name = safeName(view.name, view.local);
             if (name && ownerNames.get(host) !== name) {
@@ -4049,6 +4059,8 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
         // The dashboard says which computer changed. Read only that one.
         owner.loadTodos = async () => { if (owner.window) owner.todoReads?.refresh(owner.window.local); };
         owner.load = session.load;
+        stopPages = session.stop;
+        owner.wakeRead = session.wake;
         owner.reading = session.reading;
         await session.start();
       } else {
@@ -4444,8 +4456,15 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let access = remote ? activeDashboard?.remote(host, remote)?.access : undefined;
   // Whether that owner also takes to-do actions and review checks from here.
   const remoteActions = () => !!remote && !refused && !!viewer?.actions && serves(activeDashboard?.remote(host, remote));
-  let refused = false, away = false, awayAttempts = 0;
-  let awayRetry: ReturnType<typeof setTimeout> | undefined;
+  let refused = false, away = false, titleChanged = true, readingOlder = false;
+  const headRetry = new ReadRetry(), olderRetry = new ReadRetry(), titleRetry = new ReadRetry();
+  let owedOlder: Cursor | undefined;
+  function clearReadRetries() {
+    headRetry.reset();
+    olderRetry.reset();
+    titleRetry.reset();
+    owedOlder = undefined;
+  }
   // A message on screen, with the row it shows.
   type MessageEntry = { streaming?: boolean; row: Row; answer: boolean; node: HTMLElement;
     worked?: { of: string; node: HTMLElement } };
@@ -4535,7 +4554,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   signal.addEventListener("abort", () => {
     clearTimeout(retry);
     clearTimeout(update);
-    clearTimeout(awayRetry);
+    clearReadRetries();
     clearTimeout(placed);
     connection.abort();
   });
@@ -5894,6 +5913,17 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
    * messages that are in view, and to reach what the person asked for.
    */
   function readInView() {
+    // A feed refresh can overtake a delayed Earlier request. Only resume
+    // it if the refreshed transcript kept that same continuation.
+    if (owedOlder && !loading) {
+      if (owedOlder !== copy.next) {
+        owedOlder = undefined;
+        olderRetry.reset();
+      } else {
+        if (!olderRetry.pending) void load(owedOlder);
+        return;
+      }
+    }
     if (manualPages || loading || stalled || !viewer || away || copy.next === undefined || signal.aborted) return;
     const gap = closing > 0 && copy.rows.some(row => row.gap);
     const top = copy.fresh > 0 ? inView() : undefined;
@@ -5992,15 +6022,59 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     signal.addEventListener("abort", () => { if (shots.removed === removed) shots.removed = undefined; }, { once: true });
   }
 
-  async function load(cursor?: Cursor, showDetails = false) {
+  // The summary and the transcript can finish in either order. A failure
+  // of one must not request the other again. Never let a late refusal go
+  // unnoticed, even when another history read has already started.
+  let titleFlight: Promise<void> | undefined;
+  async function readTitle(session: Viewer, thread: Thread) {
+    const lifetime = connection.signal;
+    const current = () => !signal.aborted && !lifetime.aborted && session === viewer && !denied;
+    if (titleFlight) {
+      await titleFlight;
+      if (!current() || !titleChanged) return;
+    }
+    if (titleRetry.pending) return;
+    titleChanged = false;
+    const sheet = reviewSheet;
+    const request = selectedRow(session, thread, sheet ? "summary" : "compact").then(row => {
+      if (!current()) return;
+      titleRetry.reset();
+      sheet?.reconcile(row);
+      const name = String(row.get(4) || "Untitled thread");
+      if (name !== thread.title) {
+        detailTitle.textContent = thread.title = name;
+        keepCopy(5000);
+        keepPlace();
+      }
+    }).catch(error => {
+      if (!current()) return;
+      if (sheet && sheet === reviewSheet) dismissReview();
+      if (accessDenied(error)) return denyRead(error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED);
+      if (!(error instanceof ReadError && wireRetryable[error.code as WireErrorCode])) return;
+      titleRetry.schedule(() => {
+        if (current()) void readTitle(session, thread);
+      }, error.retry_after_ms);
+    }).finally(() => {
+      if (titleFlight === request) titleFlight = undefined;
+    });
+    titleFlight = request;
+  }
+
+  async function load(cursor?: Cursor, showDetails = false, retrying = false) {
     if (signal.aborted || !viewer || !selected || route(host, selected) !== expectedKey) return;
     if (loading) {
       // A second tap on the in-flight cursor must not reset paged history.
       if (!cursor) dirty = true;
       return;
     }
-    if (!cursor) clearUpdate();
-    clearTimeout(awayRetry);
+    if (cursor) {
+      olderRetry.clear();
+      owedOlder = undefined;
+    } else {
+      clearUpdate();
+      headRetry.clear();
+    }
+    readingOlder = !!cursor;
     loading = true;
     dirty = false;
     const version = ++revision;
@@ -6013,9 +6087,6 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const target = behind();
       return target?.historyWindow ? target.access ?? 0 : 0;
     };
-    let received = false;
-    // Promise.all reports only the first rejection. A later refusal from
-    // either read still revokes this snapshot, even after a transient error.
     function handleRefusal(error: unknown): never {
       if (version === revision && session === viewer && accessDenied(error)) {
         denyRead(!!remote || error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED);
@@ -6023,20 +6094,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       throw error;
     }
     try {
-      // The exact summary already includes the title needed by the transcript.
-      // Another owner's title came with its list row.
-      const sheet = reviewSheet;
-      const title = cursor || remote ? undefined : selectedRow(session, thread, sheet ? "summary" : "compact").then(row => {
-        sheet?.reconcile(row);
-        return row;
-      }).catch(error => {
-        // A failed summary cannot confirm the attachment. A replacement
-        // sheet owns its own check, even if it names the same review.
-        if (sheet && sheet === reviewSheet && session === viewer && version === revision) dismissReview();
-        return handleRefusal(error);
-      });
-      // Awaited below, after the page binds. Observe it if the page fails.
-      title?.catch(() => {});
+      if (!cursor && !remote && (!retrying || titleChanged)) void readTitle(session, thread);
       // Render and bind the page as soon as it arrives. Its feed batches can
       // follow the reply before a slower title read finishes.
       const carries = remote ? behind()?.version ?? 0 : connectActivityVersion;
@@ -6060,11 +6118,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         unread = false;
       }
       away = false;
-      awayAttempts = 0;
+      if (cursor) olderRetry.reset();
+      else headRetry.reset();
       const rows = page instanceof Map ? transcriptItems(page.get(1)) : [];
       await restored;
       if (signal.aborted || revision !== version) return;
-      received = true;
+      if (!cursor) attempts = 0;
       stalled = false;
       retryPage = undefined;
       const seen = new Set<string>(), fresh: Row[] = page instanceof Map ? [] : compactRows(page);
@@ -6094,7 +6153,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
       // The person asked for older messages. Saved ones above them come first.
       if (cursor && !above && fresh.some(({ key }) => !shown.has(key)) || copy.next === undefined) climbing = false;
-      confirmed = Date.now();
+      if (!unread) confirmed = Date.now();
       // The operator can move or focus a link while the owner is reading.
       // draw() measures immediately before it commits the response.
       if (!cursor && !stick && shown.size) arrived += fresh.filter(({ key }) => !shown.has(key)).length;
@@ -6116,7 +6175,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
           && applyLive(change));
       }
       const reconnected = link !== "live";
-      paintLink("live");
+      paintLink(unread ? "reading" : "live");
       // A link can name a message that this iPhone had not saved.
       const landing = cursor ? undefined : opens.at;
       if (landing) opens.at = undefined;
@@ -6149,16 +6208,6 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         problem = undefined;
       }
       if (!cursor) void refreshDetailTodos(session);
-      const header = await title;
-      if (signal.aborted || revision !== version) return;
-      if (header) {
-        const name = String(header.get(4) || "Untitled thread");
-        if (name !== thread.title) {
-          detailTitle.textContent = thread.title = name;
-          keepCopy(5000);
-          keepPlace();
-        }
-      }
     } catch (error) {
       // A failed read never blocks a reply. The status says what failed.
       if (!signal.aborted && version === revision) {
@@ -6166,35 +6215,42 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         const expired = code === WireErrorCode.ERR_CURSOR_EXPIRED;
         retryPage = expired ? undefined : cursor;
         if (expired && cursor) copy.expire();
-        closing = 0;
-        climbing = false;
-        stalled = !received;
+        const earlier = cursor && (code === WireErrorCode.ERR_DEADLINE_EXCEEDED
+          || code === WireErrorCode.ERR_OVERLOADED_BUSY || code === WireErrorCode.ERR_RATE_LIMITED);
+        if (!earlier) {
+          closing = 0;
+          climbing = false;
+        }
+        stalled = true;
         // The thread changed and could not say how. Only the list knows now.
-        if (!cursor && !received) unread = true;
-        const kept = link === "live" || confirmed === undefined ? "" : " · Saved copy from " + savedAt(confirmed);
-        say((received ? "Couldn’t update the title · Try again"
-          : expired ? "History changed · Refresh to continue"
+        if (!cursor) unread = true;
+        const kept = confirmed === undefined ? "" : " · Saved copy from " + savedAt(confirmed);
+        const transient = earlier || expired || !cursor && code !== undefined && wireRetryable[code as WireErrorCode];
+        say((transient ? "Catching up…"
           : code === WireErrorCode.ERR_ITEM_TOO_LARGE ? "Message too large · Update the owning computer"
-          : code === WireErrorCode.ERR_DEADLINE_EXCEEDED ? "History timed out · Try again"
           : "Couldn’t load these messages · Try again") + kept);
         paintTurn();
         if (compact && !cursor && code === WireErrorCode.ERR_PROFILE_UNSUPPORTED) offerDetails = true;
         if (offerDetails || copy.rows.some(row => row.gap)) draw();
-        if (!received && error instanceof ReadError) {
+        if (error instanceof ReadError) {
           const offline = !!remote && error.code === WireErrorCode.ERR_PEER_OFFLINE;
-          // Reread only the newest page, and only after a passing failure. A
-          // failed earlier page keeps what the reader already loaded.
-          if (offline || !cursor && wireRetryable[error.code as WireErrorCode]) ownerAway(offline);
+          if (earlier) {
+            owedOlder = cursor;
+            olderRetry.schedule(readInView, error.retry_after_ms);
+          } else if (offline || transient) ownerAway(offline, showDetails, error.retry_after_ms);
         }
       }
     } finally {
-      loading = false;
-      if (dirty) changed();
-      else readInView();
+      if (version === revision) {
+        loading = false;
+        if (dirty) changed();
+        else readInView();
+      }
     }
   }
 
   function changed() {
+    titleChanged = true;
     // A pending summary may predate an attachment change. Stop sharing it
     // immediately, even when transcript refresh is deferred or coalesced.
     opening = undefined;
@@ -6206,6 +6262,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     }
     updateSend();
     if (loading) { dirty = true; return; }
+    // The pending head retry already includes these changes.
+    if (headRetry.pending && !away) return;
     // Coalesce from the first event. A busy owner may never be quiet for 400 ms.
     // The resync keeps the reader's position, so it runs even when scrolled up.
     if (update !== undefined) return;
@@ -6216,7 +6274,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
   // The pill only scrolls. It never gates or triggers a read.
   latest.onclick = toBottom;
-  refresh.onclick = () => void load(retryPage);
+  refresh.onclick = () => {
+    if (!loading) void load(unread ? undefined : retryPage);
+    else if (readingOlder) dirty = true;
+  };
   function denyRead(threadOnly = false, update?: string) {
     if (denied || signal.aborted) return;
     denied = true;
@@ -6233,7 +6294,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     }
     clearUpdate();
     clearTimeout(retry);
-    clearTimeout(awayRetry);
+    clearReadRetries();
     revision++;
     dirty = false;
     refresh.hidden = latest.hidden = watchButton.hidden = true;
@@ -6251,11 +6312,12 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
   // This phone still reaches the gateway. Only the thread's owner is away, so
   // keep the session and read again. One read is in flight at a time.
-  function ownerAway(offline: boolean) {
+  function ownerAway(offline: boolean, showDetails: boolean, hint = 0) {
     if (offline) {
       away = true;
       forget();
       revision++;
+      loading = false;
       latest.hidden = true;
       working = false;
       detach();
@@ -6263,8 +6325,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       updateSend();
       drawDetailTodos();
     }
-    clearTimeout(awayRetry);
-    awayRetry = setTimeout(() => void load(), Math.min(30000, 2000 * 2 ** Math.min(4, awayAttempts++)));
+    headRetry.schedule(() => void load(undefined, showDetails, true), hint);
   }
   if (remote) {
     let acting = remoteActions();
@@ -6321,6 +6382,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     }
     prompt = Date.now();
     viewer.checkLiveness();
+    headRetry.wake();
+    olderRetry.wake();
+    titleRetry.wake();
   }
   window.addEventListener("online", wake);
   window.addEventListener("pwragent-network-change", wake);
@@ -6351,7 +6415,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     // A failed Keychain read can close the socket and also reject dial().
     if (signal.aborted || denied || retry !== undefined) return;
     clearUpdate();
-    clearTimeout(awayRetry);
+    clearReadRetries();
+    titleFlight = undefined;
+    loading = dirty = false;
     away = working = false;
     revision++;
     viewer = undefined;
@@ -6395,7 +6461,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (held().length) pendingInitialPrompt = undefined;
     // A reply tapped during the read is still sending and shows its own line.
     if (held().length && (busy || !submitting) && (viewer.scopes & 7) === 7) showHeld();
-    attempts = dials = 0;
+    dials = 0;
     refresh.hidden = false;
     paintLink("reading");
     editor.value = drafts.get(draftKey(selected)) ?? "";

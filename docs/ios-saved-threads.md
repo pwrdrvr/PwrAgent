@@ -155,7 +155,38 @@ until the pages that replace them are read, so the list never gets shorter only 
 it is still loading. A gateway that changes all the time can keep those rows a while.
 They are saved like any others, and never count as complete.
 
+During that catch-up, a timeout on one page leaves the feed and any open
+thread connected. The phone waits before asking for the missing page again.
+If the connection itself breaks, the phone resumes the feed first. It can
+continue from the pages already checked against that same revision. A change
+to the head replaces that starting point. Losing the pairing or its read
+access discards it. The phone never writes this position to disk.
+
+The title and messages of an open thread can arrive separately. If only the
+title times out, the messages stay live while the phone checks the title
+again. A timeout while reading earlier messages retries that page on the
+same connection. A new connection must confirm the newest messages before
+it can go further back. None of these reads resubmits a reply.
+
 ## Checks
+
+The gateway test cuts the link during the last page of a list that the
+phone is checking after a restart. Each page contains three synthetic rows.
+The phone reconnects to the same revision. The figures count the resume
+cursor, collection read parameters and returned pages encoded as CBOR.
+They exclude authentication, framing, encryption and lower network layers.
+
+| Pages in view | Requests and bytes at `fc269fbb0d` | Requests and bytes with resume |
+| --- | --- | --- |
+| 4 | 4 requests, 645 bytes | 2 requests, 219 bytes |
+| 8 | 8 requests, 1,507 bytes | 2 requests, 220 bytes |
+| 16 | 16 requests, 3,231 bytes | 2 requests, 220 bytes |
+
+With nothing missing, both versions send one five-byte cursor at all three
+depths. The four-page case checks both budgets on every run. These counts
+cover the list alone. An open thread verifies its text separately. The
+fixture drops replies and connections at the viewer boundary and cannot
+measure cellular packet loss or behavior on a locked device.
 
 * `scripts/connect-ios-gateway.dst.property.test.mjs` restarts the app at any moment
   while the computers change.

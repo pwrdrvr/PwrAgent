@@ -1,10 +1,11 @@
-import { WireErrorCode, type DetCbor } from "../../packages/shared/src/contracts/pwf3";
+import { WireErrorCode, wireRetryable, type DetCbor } from "../../packages/shared/src/contracts/pwf3";
 import { replayCursor } from "../../packages/shared/src/contracts/pwf3-registry";
 import { decodeValue } from "../../packages/shared/src/contracts/pwf3-schema";
 import { fields, ReadError, tuple, type openViewer } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import { route, work, type Computer, type Work } from "./dashboard";
 import { hex } from "./inbox-reads";
+import { ReadRetry } from "./connection-supervisor";
 
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
 type Fields = ReturnType<typeof fields>;
@@ -144,6 +145,11 @@ export function dashboardBatch(host: Computer, window: GatewayWindow, batch: Fie
   return result;
 }
 
+// The visible range can still contain older rows below the live head. Only
+// the exact retained object may resume its verified prefix and pending page.
+// Purging that range also loses the checkpoint. Nothing goes to storage.
+const partial = new WeakMap<GatewayWindow, { prefix: GatewayWindow; depth: number }>();
+
 export function gatewaySession(host: Computer, viewer: Viewer, port: {
   active(): boolean;
   retained(): GatewayWindow | undefined;
@@ -151,6 +157,7 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
   saved?(): Pick<GatewayWindow, "items" | "depth"> | undefined;
   invalidate(): void;
   publish(view: GatewayWindow, refreshing: boolean): void;
+  retrying?(head: boolean): void;
   fail(error: unknown): void;
 }) {
   let view: GatewayWindow | undefined;
@@ -165,6 +172,7 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
   let settling = 0, settleAt = 0, changed = false;
   let settle: ReturnType<typeof setTimeout> | undefined;
   let refused: GatewayWindow | undefined;
+  const retry = new ReadRetry();
 
   function pause() {
     settling = Math.min(longestSettleMs, settling * 2 || settleMs);
@@ -180,6 +188,13 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
         if (!active()) return;
         if (resuming && port.retained()?.epoch !== epoch) return rebuild();
         live = true;
+        // The shared thread can use this authorized connection as soon as
+        // replay is complete, even if a lower list page keeps timing out.
+        if (resuming && view?.next && view.depth < depth) {
+          const shown = above(view);
+          partial.set(shown, { prefix: view, depth });
+          port.publish(shown, true);
+        }
         advance();
       },
       batch(batch) {
@@ -263,6 +278,8 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
       // Keep the committed range and its applied cursor intact until the
       // replacement reaches the prior depth or the end of the collection.
       if (!view.next || view.depth >= depth) {
+        retry.reset();
+        partial.delete(view);
         rebuilding = false;
         depth = view.depth;
         settling = 0;
@@ -274,7 +291,7 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
         // until the pages that replace them are read.
         const saved = port.retained() ? undefined : port.saved?.();
         if (saved) port.publish(above(view, saved), true);
-        if (!refreshRequested) {
+        if (!refreshRequested && !retry.pending) {
           const wait = settleAt - performance.now();
           if (wait > 0) settle = setTimeout(advance, wait);
           else void load(view.next);
@@ -297,6 +314,9 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
     }
     if (cursor && (!live || cursor !== view?.next)) return;
     if (!cursor) {
+      retry.clear();
+      const shown = port.retained();
+      if (shown) partial.delete(shown);
       generation++;
       live = changed = false;
       settling = settleAt = 0;
@@ -304,12 +324,17 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
     }
     const current = generation;
     const prior = cursor ? view : undefined;
+    const shown = port.retained();
+    if (prior && shown && shown.epoch === prior.epoch && shown.seq === prior.seq) {
+      partial.set(shown, { prefix: prior, depth });
+    }
     reading = true;
     try {
       const page = await viewer.read("collection.read", tuple(1, tuple("gateway", "summary"), cursor, 50));
       if (!port.active() || current !== generation) return;
       if (prior && prior !== view) return;
       view = dashboardPage(host, page, prior);
+      retry.reset();
       if (!prior) {
         withhold(view);
         follow(view);
@@ -328,6 +353,15 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
           refused = view;
           pause();
         }
+      } else if (error instanceof ReadError && wireRetryable[error.code as WireErrorCode]) {
+        // The viewer probes liveness separately. A late page alone must
+        // not tear down the feed and every thread sharing this connection.
+        retry.schedule(() => {
+          if (!port.active() || generation !== current) return;
+          if (prior) advance();
+          else void load();
+        }, error.retry_after_ms, 1000 + Math.random() * 250);
+        port.retrying?.(!prior);
       } else port.fail(error);
     } finally {
       reading = false;
@@ -340,6 +374,7 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
 
   return {
     async load(cursor?: string | Uint8Array) {
+      if (cursor && retry.pending) return;
       // The next page is the one after what is on screen, however often a
       // change comes first. Pages between that are not current are read on the way.
       const shown = port.retained();
@@ -351,16 +386,20 @@ export function gatewaySession(host: Computer, viewer: Viewer, port: {
       }
       return load(cursor);
     },
-    reading: () => reading,
+    reading: () => reading || retry.pending,
+    wake: retry.wake,
+    stop() { retry.clear(); clearTimeout(settle); },
     start() {
       view = port.retained();
       if (!view) {
         depth = port.saved?.()?.depth ?? 1;
         return load();
       }
-      depth = view.depth;
-      // Only the head goes with this cursor.
-      if (view.behind) view = { ...view, items: index(view.head), depth: 1, behind: undefined };
+      const pending = partial.get(view);
+      depth = pending?.depth ?? view.depth;
+      // Resume the feed before reading more. A batch replaces the prefix.
+      if (pending) view = pending.prefix;
+      else if (view.behind) view = { ...view, items: index(view.head), depth: 1, behind: undefined };
       follow(view, true);
     },
   };
