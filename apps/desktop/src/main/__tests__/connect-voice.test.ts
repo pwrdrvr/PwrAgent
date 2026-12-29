@@ -9,6 +9,8 @@ import { approval, offer, send, talk, voiceGateway, type VoiceGateway } from "./
 
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({}) }));
 vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
+// The owner answers the phone's sharing probe from its own navigation index.
+vi.mock("../app-server/navigation-query-source", () => ({ loadLocalNavigationQueryIndex: async () => ({ threads: [], directories: [] }) }));
 
 // Only the clock that measures speech is a fake. Encryption runs on the real one.
 beforeEach(() => { vi.useFakeTimers({ toFake: ["performance"] }); });
@@ -163,7 +165,7 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
       expect((await gateway.voice.tool(tool, { key, ...where, choice: "accept", answers: [{ id: "0", values: ["yes"] }] })).ok).toBe(false);
     }
     expect(target.respond).not.toHaveBeenCalled();
-    expect(gateway.voice.state.director!.spec.tools.map(({ name }) => name)).toEqual(["list_waiting", "read_waiting", "ask_for_approval", "answer_question", "mark_todo_done"]);
+    expect(gateway.voice.state.director!.spec.tools.map(({ name }) => name)).toEqual(["list_waiting", "read_waiting", "set_computer_use", "ask_for_approval", "answer_question", "mark_todo_done"]);
   });
 
   it("asks again when the request changed under the same name", async () => {
@@ -303,6 +305,20 @@ describe("ordinary tools", () => {
     expect(ok).toBe(false);
     expect(value.message).toContain("Studio 1 doesn’t share its threads with this phone");
     expect(forward).not.toHaveBeenCalled();
+  });
+
+  it.each([0, 3, 7] as const)("lists only owner-shared profiles and recommends only manageable ones (grant %i)", async grant => {
+    const gateway = await voiceGateway(grant);
+    await talk(await gateway.dial());
+    const instances = [gatewayId, gateway.remote].map(instanceId => ({
+      instanceId, isLocal: instanceId === gatewayId, status: "connected", capabilities: ["thread_navigation", "turn_control"],
+    }));
+    const { ok, value } = await gateway.voice.tool("list_federation_instances", { includeLoad: true },
+      async () => result({ instances, totalCount: instances.length }));
+    expect(ok).toBe(true);
+    expect(value.instances.map((item: { instanceId: string }) => item.instanceId)).toEqual(grant ? [gatewayId, gateway.remote] : [gatewayId]);
+    // An operating owner link supplies manage only when the phone itself has it.
+    expect(new Set(value.suggestedInstanceIds)).toEqual(new Set(grant === 7 ? [gatewayId, gateway.remote] : [gatewayId]));
   });
 
   it("acts only where this phone may act, on the thread that was named, and passes on no file or access", async () => {

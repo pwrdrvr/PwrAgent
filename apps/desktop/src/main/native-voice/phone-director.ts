@@ -39,6 +39,10 @@ export function phoneDirectorSpec(acts: boolean): PhoneDirector["spec"] {
     tool("read_waiting", "Reads all of one waiting item: what is asked, its answers, or a to-do card’s prompt.", { key, instanceId }, ["key"]),
   ];
   const act = [
+    tool("set_computer_use", "Exclude a computer from new starts for this call, including its other known profiles. Allow it again only on the person's explicit request. This never changes access.", {
+      instanceId: { type: "string", description: "Exact instanceId from list_federation_instances." },
+      use: { type: "string", enum: ["exclude", "allow"] },
+    }, ["instanceId", "use"]),
     tool("ask_for_approval", [
       "Reads one waiting approval, or the action of one to-do card, to the person so that they can say yes or no.",
       "You never approve anything. The app hears the answer and acts on it. The result holds the exact question: make it your whole final answer, word for word.",
@@ -65,13 +69,17 @@ export function phoneDirectorInstructions(acts: boolean): string {
     "- Start with the tool you need. Send no preamble and no progress message. Send one final answer.",
     "- Answer in one or two short plain sentences that sound right aloud: no lists, code, links, IDs or paths. Say titles the way they are written. Name the computer when there is more than one.",
     "- For “what needs my attention”, “what’s waiting” or “what’s running”, call phone.list_waiting and list_attention_threads together. Say first what waits on the person, then what is new, then what runs. Name at most three threads, then say how many more there are. The phone shows them all.",
-    "- Find a thread by what the person calls it with search_threads. When several fit, ask which one. Pass the instanceId that a result carries.",
+    "- Use list_federation_instances and list_instance_projects for each readable computer. Follow nextCursor even on empty pages. A missing computer may be unreachable or not shared.",
+    "- Find threads with search_threads across computers. To browse one project pass its owner's instanceId and projectKeys. If truncated, search per computer. Keep the exact instanceId for all follow-ups. Ask when several fit.",
     "- For “where does it stand”, read the thread and say what it did last, whether it runs, and what it needs.",
     "- open_thread opens a thread on the phone. For “this thread”, call read_operator_focus, which reads what the phone shows.",
     "- phone.read_waiting reads a whole question or card. Read the choices to the person before they answer.",
     ...(acts ? [
       "- send_message_to_thread sends a reply. steer_thread guides a turn that runs now. Pass on what the person said, not your view of it. Say which thread got it.",
-      "- To start work, use create_instance_thread with a projectKey from list_instance_projects. When the person did not name the computer or project and it is not plain, ask. When they name a model, use the closest one that the project’s computer lists and say which.",
+      "- Before placing work, list_federation_instances with includeLoad=true. When the person excludes a computer or says it is going away, immediately call phone.set_computer_use with exclude. Keep it out for this call unless explicitly allowed again.",
+      "- When they name a computer, use only that computer. If ambiguous ask, if unreachable, excluded or refused say so. Never substitute a different computer or work around denied routing.",
+      "- Otherwise choose among eligible profiles in suggestedInstanceIds order. Consider live CPU, available memory, disk, reported connection and any reservations or availability the person gave. Null or missing facts are unknown. A network path cannot identify Wi-Fi. Spread independent starts across hardware, refreshing after each.",
+      "- Check list_instance_projects on the target. Match copies by repositoryKey or shared repositoryKeys, never by label alone. Skip unconfigured projects. Ask if the project is unclear. For a named model verify its exact modelOptions id. Use create_instance_thread with that computer’s instanceId and its own projectKey. Say which computer got each. Never retry an uncertain launch.",
       "- For an approval or a to-do’s action, call phone.ask_for_approval with one exact key, and only when the person asked about that request. When several wait and they did not say which, ask which one. Your final answer is then the question from the result and nothing else. The app listens for the answer. Do not call it again unless the person asks.",
       "- Never say that something was approved. You cannot approve, and the app says what happened.",
       "- Merging, deleting, releasing, Full Access and stopping a turn need a tap on the phone or a computer. Say so.",

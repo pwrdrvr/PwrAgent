@@ -659,6 +659,12 @@ describe("federation agent tools service", () => {
       runtime: buildRuntime({
         health: async () =>
           buildHealth({
+            activeConnections: [
+              { peerId: "pwr_studio", direction: "outgoing", path: { kind: "direct-lan", vpn: true }, endpoint: "private" },
+              { peerId: "pwr_slow", direction: "incoming", path: { kind: "direct-wan" } },
+              { peerId: "pwr_slow", direction: "outgoing", path: { kind: "connect-relay" } },
+            ],
+            shutdownNotices: [{ instanceId: "pwr_slow", label: "Mini", shutdownId: "q", state: "scheduled", reason: "quit", deadlineAt: null, revision: 1 }],
             peers: [
               {
                 id: "pwr_studio",
@@ -708,6 +714,10 @@ describe("federation agent tools service", () => {
       data.instances.map((instance) => [instance.instanceId, instance]),
     );
     expect(byId.get("pwr_local")?.load).toEqual(localLoad);
+    expect(byId.get("pwr_studio")).toMatchObject({ connection: { kind: "direct-lan", vpn: true } });
+    expect(JSON.stringify(data)).not.toContain("private");
+    expect(byId.get("pwr_slow")).not.toHaveProperty("connection");
+    expect(byId.get("pwr_slow")).toMatchObject({ shutdown: "scheduled" });
     expect(byId.get("pwr_studio")?.load).toEqual(studioLoad);
     // Timed-out, capability-less, and disconnected peers degrade to no
     // load block — the listing itself never fails.

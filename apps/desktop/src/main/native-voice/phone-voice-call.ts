@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { ViewerInboxCall as InboxCall } from "@pwragent/federation/pwf3-client/operator";
+import type { FederationInstanceDescriptor } from "@pwragent/shared/contracts/federation-tools";
 import type { InboxReply, InboxWireItem, VoiceAsk, VoiceEvent, VoiceThread } from "@pwragent/shared/contracts/pwf3-registry";
 import { getMainLogger } from "../log";
 import { phoneDirectorInstructions, phoneDirectorSpec, phoneDirectorTools, PHONE_VOICE_LABEL, type PhoneDirector, type PhoneToolCall } from "./phone-director";
 import { SpokenConsent, type ConsentEffect, type PhoneSound } from "./spoken-consent";
 import { planVoiceRequest } from "./voice-request";
+import { PhonePlacement } from "./phone-placement";
 
 const log = getMainLogger("pwragent:phone-voice");
 
@@ -46,10 +48,10 @@ type Place = { owner?: string; backend: string; threadId: string };
 /** The arguments each ordinary tool may get from a phone. A file path is never one. */
 const ARGUMENTS: Record<string, readonly string[]> = {
   list_attention_threads: ["instanceId", "limit"],
-  search_threads: ["query", "backend", "instanceId", "includeArchived", "updatedAfter", "updatedBefore", "contentMode", "limit"],
+  search_threads: ["query", "backend", "instanceId", "includeRemote", "projectKeys", "includeArchived", "updatedAfter", "updatedBefore", "contentMode", "limit"],
   get_thread_status: ["backend", "threadId", "instanceId"],
   read_thread: ["backend", "threadId", "instanceId", "before", "verbatim", "itemId", "textOffset", "textCursor", "limit"],
-  list_federation_instances: ["query", "limit", "cursor"],
+  list_federation_instances: ["query", "limit", "cursor", "includeLoad"],
   list_instance_projects: ["instanceId", "projectKey", "cursor", "limit"],
   send_message_to_thread: ["backend", "threadId", "instanceId", "prompt", "delivery"],
   steer_thread: ["backend", "threadId", "instanceId", "prompt", "requestId"],
@@ -86,6 +88,7 @@ export class PhoneVoiceCall {
   private spoken: boolean;
   private readonly watchers = new Set<() => void>();
   private readonly titles = new Map<string, VoiceThread>();
+  private readonly placement = new PhonePlacement();
   private shown: { title: string; threads: Map<string, VoiceThread> } | undefined;
   private readonly read = new Map<string, Detail>();
 
@@ -219,21 +222,32 @@ export class PhoneVoiceCall {
       throw new Refusal("More access than usual needs a tap. Start this one from New thread on the phone.");
     }
     if (args.attachments !== undefined) throw new Refusal("A voice call can’t attach files.");
+    const instanceId = typeof args.instanceId === "string" ? args.instanceId.trim() : undefined;
+    if (!instanceId && (args.instanceId !== undefined || tool === "create_instance_thread" || tool === "list_instance_projects")) {
+      throw new Refusal("Use an exact computer ID from list_federation_instances.");
+    }
+    if (owner && args.includeRemote === false) throw new Refusal("A local-only request cannot name another computer.");
     const need = NEEDS[tool] ?? READ;
-    const everywhere = !THREAD_TOOLS.has(tool) && tool !== "create_instance_thread" && tool !== "list_instance_projects" && owner === undefined && args.instanceId === undefined;
-    this.allow(everywhere ? undefined : owner, need);
+    this.allow(owner, need);
     await this.shared(owner);
     const passed: Record<string, unknown> = Object.fromEntries(known.filter(name => args[name] !== undefined).map(name => [name, args[name]]));
-    if (THREAD_TOOLS.has(tool)) {
+    if (THREAD_TOOLS.has(tool) || (tool === "search_threads" && args.instanceId !== undefined)) {
       // Without an owner the tool may find the thread on a computer that this phone may not reach.
       if (owner === undefined) {
         delete passed.instanceId;
         passed.includeRemote = false;
       } else passed.instanceId = owner;
     }
+    if (this.ended) throw new Refusal("The call ended.");
+    this.allow(owner, need);
+    if (tool === "create_instance_thread" && instanceId) {
+      if (this.placement.excludes(instanceId)) throw new Refusal("That computer is excluded from new work for this call.");
+      passed.instanceId = instanceId;
+    }
     const result = record(await forward(passed));
+    if (tool === "create_instance_thread" && instanceId && result.success === true) this.placement.started(instanceId);
     // Access can end while a computer works. Then nothing it said is passed on.
-    this.allow(everywhere ? undefined : owner, need);
+    this.allow(owner, need);
     return await this.present(tool, result, owner, args);
   }
 
@@ -263,7 +277,12 @@ export class PhoneVoiceCall {
     const shared = new Set<string>();
     await Promise.all([...ids].map(async id => {
       const from = this.owner(id);
-      if (from === undefined || await this.reach.shares(from)) shared.add(id);
+      if (!id.trim()) return;
+      if (from === undefined) shared.add(id);
+      else {
+        const access = this.reach.access(from);
+        if (access !== "offline" && (access & READ) === READ && await this.reach.shares(from)) shared.add(id);
+      }
     }));
     // Nothing below waits, so one look at each computer holds for all of its rows.
     const readable = new Set([...shared].filter(id => {
@@ -275,8 +294,27 @@ export class PhoneVoiceCall {
       if (!value || typeof value !== "object") return value;
       return Object.fromEntries(Object.entries(value).filter(([name]) => !HIDDEN_FIELDS.has(name)).map(([name, entry]) => [name, clean(entry)]));
     };
+    if (this.ended) throw new Refusal("The call ended.");
+    this.allow(owner, NEEDS[tool] ?? READ);
+    if (owner && ids.has(owner) && !readable.has(owner)) throw new Refusal("This computer is no longer shared.");
     const cleaned = values.map(clean);
-    if (result.success === true) this.keep(tool, record(cleaned[0]), owner, args);
+    if (result.success === true) {
+      const data = record(cleaned[0]);
+      if (tool === "list_federation_instances" && Array.isArray(data.instances)) {
+        const connected = data.instances.filter((row): row is FederationInstanceDescriptor =>
+          typeof row?.instanceId === "string" && readable.has(row.instanceId) && row.status === "connected"
+          && Array.isArray(row.capabilities));
+        const page = this.placement.page(connected, id => {
+          const access = this.reach.access(this.owner(id));
+          return this.port.acts && access !== "offline" && (access & MANAGE) === MANAGE;
+        }, Date.now());
+        Object.assign(data, page, { totalCount: connected.length });
+      }
+      if (tool === "search_threads" && Array.isArray(data.threads) && owner === undefined && args.instanceId === undefined && args.includeRemote !== false) {
+        data.totalCount = data.threads.length;
+      }
+      this.keep(tool, data, owner, args);
+    }
     return { success: result.success === true, contentItems: cleaned.map(value => ({ type: "inputText", text: typeof value === "string" ? value : JSON.stringify(value) })) };
   }
 
@@ -357,6 +395,18 @@ export class PhoneVoiceCall {
 
   private async own(tool: string, args: Record<string, unknown>, owner: string | undefined): Promise<unknown> {
     if (tool === "list_waiting") return await this.waiting();
+    if (tool === "set_computer_use") {
+      if (!this.port.acts) throw new Refusal("This phone was paired to read only.");
+      if (typeof args.instanceId !== "string" || !args.instanceId.trim() || (args.use !== "exclude" && args.use !== "allow")) {
+        throw new Refusal("Choose an exact computer and either exclude or allow.");
+      }
+      this.allow(owner, READ);
+      await this.shared(owner);
+      if (this.ended) throw new Refusal("The call ended.");
+      this.allow(owner, READ);
+      this.placement.setExcluded(args.instanceId.trim(), args.use === "exclude");
+      return { computer: this.label(owner), use: args.use };
+    }
     if (typeof args.key !== "string" || !args.key) throw new Refusal("Pass the item’s key from list_waiting.");
     const { key } = args;
     if (tool === "read_waiting") {
