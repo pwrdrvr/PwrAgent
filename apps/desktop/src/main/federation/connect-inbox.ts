@@ -6,6 +6,7 @@ import {
   buildInboxRequestDetail, INBOX_DISMISS_CHOICE, inboxNeedsTranscript, InboxDecisionError, resolveInboxDecision,
   type InboxRequestOptions,
 } from "@pwragent/shared/action-inbox-request";
+import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
 import { codexAsyncQuestionReplyMessageId, parseCodexAsyncQuestionReply } from "@pwragent/shared/codex-async-questions";
 import type { SubmitServerRequestRequest } from "@pwragent/shared/contracts/agent";
 import { buildThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
@@ -446,12 +447,14 @@ function todoDetail(card: ThreadTodo, row: DetCbor): NonNullable<InboxReply<"ite
     if (card.dispatchDefaults?.startThroughViewer) {
       sections.push({ kind: "warning", text: "This computer can’t start the thread itself. Start it from a desktop." });
     }
-    if (card.key?.startsWith("dream-build-")) {
+    if (isDreamingBuilderKey(card.key)) {
       fact("Workspace", action.workMode === "worktree" ? "New worktree" : action.workMode === "local" ? "Local" : "Project default");
       fact("Access", action.executionMode === "default" ? "Default access" : action.executionMode === "full-access"
         ? "Full access" : action.executionMode === "auto" ? "Automatic" : "Inherit from the source thread");
+      fact("Provider", settings.backend === "codex" ? "Codex" : settings.backend === "claude" ? "Claude" : settings.backend);
+    } else {
+      fact("Provider", settings.backend);
     }
-    fact("Provider", settings.backend === "codex" ? "Codex" : settings.backend === "claude" ? "Claude" : settings.backend);
     fact("Model", settings.model ?? "Provider default");
     fact("Effort", settings.reasoningEffort);
     fact("Computer", action.directorDestination?.instanceLabel);

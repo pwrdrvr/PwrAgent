@@ -1,4 +1,5 @@
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
+import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { threadTodoActionProject, threadTodoBlockingItems, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { factoryLocalHold, type FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
@@ -17,7 +18,7 @@ export function factoryFeed(index: NavigationQueryIndex, cards: readonly ThreadT
   }
   for (const card of cards) {
     if (card.status !== "open") continue;
-    const repair = card.key?.startsWith("dream-build-") && card.action?.type === "start_thread";
+    const repair = isDreamingBuilderKey(card.key) && card.action?.type === "start_thread";
     const kind = repair ? "repair" : card.key?.startsWith("dreaming-") || card.key?.startsWith("correction-") ? "draft"
       : card.dependencyId?.startsWith("factory-notice:") ? "notice" : undefined;
     if (!kind) continue;

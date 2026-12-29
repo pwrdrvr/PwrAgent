@@ -39,10 +39,10 @@ it("reads only visible open proposals and thread steps on the selected computer,
   const { gateway, owners, reads } = await topology();
   for (const computer of [gateway, ...owners]) {
     const card = { backend: "codex", threadId: thread.id, kind: "handoff", title: computer.id, id: "card",
-      key: "dream-build-lint", status: "open", updatedAt: 42, detail: "12 runs, 3 failures. Estimated savings $4.",
+      key: "dream-build-" + "b".repeat(64), status: "open", updatedAt: 42, detail: "12 runs, 3 failures. Estimated savings $4.",
       sourceProject: { key: "/private/repo", path: "/private/repo", label: "Repo" }, targetProject: { key: "/private/dest", path: "/private/dest", label: "Dest" },
       action: { type: "start_thread", prompt: "private prompt", workMode: "worktree" } } as ThreadTodo;
-    computer.owner.todos!.list = () => [card, { ...card, id: "other", key: "unrelated" },
+    computer.owner.todos!.list = () => [card, { ...card, id: "other", key: "dream-build-lint" },
       { ...card, threadId: "hidden", id: "hidden" }, { ...card, id: "closed", status: "done" }];
     if (computer === gateway) continue;
     gateway.grants.set(computer.id, 3);
@@ -120,7 +120,10 @@ it.each([false, true])("replays a repair once on its owner and keeps the visible
   const item = fields(encodeInboxCall({ tag: "item", key: operatorTodoItemKey(todo.id) }));
   const detail = decodeInboxReply("item", await viewer.read("connect.inbox", item, owner.id)).todo!;
   expect(detail.prompt).toBe(prompt);
+  expect(detail.todo.action?.label).toBe("Start repair");
   expect(detail.sections).toContainEqual({ kind: "fact", label: "Workspace", text: "New worktree" });
+  expect(detail.sections).toContainEqual({ kind: "fact", label: "Access", text: "Default access" });
+  expect(detail.sections).toContainEqual({ kind: "fact", label: "Provider", text: "Codex" });
   const dispatch = (n: number, digest: Uint8Array) => todoActionDispatch(owner.id, thread,
     "10000000-0000-4000-8000-00000000000" + n, Date.now(), todo.id, todo.updatedAt, "start_thread",
     tuple("default", "daybreakBlue", digest, "default", "none"));

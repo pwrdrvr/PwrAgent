@@ -8,6 +8,7 @@ import { record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import { actionIdentity, connectActionTags, connectLifetimeMs, type ConnectActionReceipts, type ConnectActionRequest } from "@pwragent/owner-core/connect-action-receipts";
 import { CommandError, type CommandWork, type ConnectRefusal } from "@pwragent/owner-core/pwf3-command-receipts";
+import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
 import {
   commandSchemas, commands, dispatchHashInput, dispatchKeys, lookupKeys, validatePwf3Request, type Dispatch, type Receipt,
 } from "@pwragent/shared/contracts/pwf3-registry";
@@ -353,7 +354,7 @@ function formatTodoAction(todo: ThreadTodo, todos: ConnectTodoPort) {
       : undefined;
     const executionMode = threadTodoSeenExecutionMode(action);
     const nativeMode = threadTodoSeenNativeAccessMode(action);
-    return tuple("start_thread", todo.key?.startsWith("dream-build-") ? "Start repair" : "Start thread", undefined, undefined,
+    return tuple("start_thread", isDreamingBuilderKey(todo.key) ? "Start repair" : "Start thread", undefined, undefined,
       preview, promptHash,
       action.backend ?? todo.dispatchDefaults?.thread.backend,
       action.title ? boundedText(action.title, 160) : undefined,
