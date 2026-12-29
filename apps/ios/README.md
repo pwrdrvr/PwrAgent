@@ -280,6 +280,19 @@ the list never polls individual reviews. An open review stays open. It checks
 again when its pull request changes or the computer reconnects, and a merge
 that waits for you is on it.
 
+On WORKSPACE_GIT 3 and CONNECT 19, Git read permission adds individual
+checks, comments, reviews, discussions and diff pages. Each page comes
+from the attached review on its original computer. Refresh the review if
+the branch or commit changed. Pages stay in memory only while reading.
+
+With the additional merge permission, choose **Check merge options**, pick
+one allowed method, check the owner, repository, branches and full revisions,
+then confirm with Face ID, Touch ID or the device passcode. Queues and
+trains that control the method stay on the owner. The phone saves up to 16
+unresolved receipt identities per pairing in the device-only Keychain.
+Opening the review again checks the original receipt without resending the
+merge. Forgetting the pairing removes its pending receipt identities.
+
 On NAVIGATION v5 owners with send access, the phone can start new threads
 (in Scratch or any owner-listed local project) from the dock or Projects
 drawer, and view and act on open PwrAgent To-do cards (Start review, Merge
