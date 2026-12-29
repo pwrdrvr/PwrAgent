@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
 import { afterEach, expect, it, vi } from "vitest";
-import { openViewer } from "../packages/federation/relay/viewer";
+import { openViewer, tuple } from "../packages/federation/relay/viewer";
 import { buildOperatorWaits } from "../packages/shared/src/operator-waits";
 import { decisions, inboxFleet, waiting } from "./ios-inbox-fixture.mjs";
 
@@ -615,4 +615,121 @@ it("starts a fresh decision after the owner confirms a pre-write refusal", async
   expect(button("Check answer")).toBeUndefined();
   await press("Approve once");
   expect(new Set(ids).size).toBe(2);
+});
+
+it("reviews one full repair and confirms its project and owner before dispatch, even on a double tap", async () => {
+  const prompt = "Verify in a worktree. ".repeat(90), promptHash = Uint8Array.from(createHash("sha256").update(prompt).digest());
+  const card = { id: "card", backend: "codex", threadId: "thread-t", title: "Reuse successful checks", project: "App",
+    kind: "action", updatedAtMs: 5n, action: { type: "start_thread", label: "Start thread", executionMode: "inherit" } };
+  const entry = waiting("todo:card", "todo", card.title, minutes(9), { todo: { todo: card, sections: [], prompt, promptHash } });
+  const seen = [];
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", items: [entry] }], {
+    version: 19, answer(owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-factory") return;
+      seen.push(owner.id);
+      return new Map([[10, tuple(1)], [6, [tuple("repair", card.title, "app", "App", 5, "19 runs · 4 retries", "card", "open")]]]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  expect(seen).toEqual([]);
+  await page.press("Dreaming & Factory", page.main);
+  expect(seen.sort()).toEqual([studio, mini]);
+  expect(page.main.textContent).toContain("4 retries");
+  await page.pick("App · Mini");
+  await page.press("Review repair", page.main);
+  expect(page.detail.querySelector(".todo-prompt").textContent).toBe(prompt);
+  await page.press("Start thread");
+  const confirm = page.detail.querySelector(".todo-confirm");
+  expect(confirm.textContent).toMatch(/App.*Mini.*inherit/i);
+  const sent = () => fleet.calls.filter(call => call.tag === "command").map(call => call.machine);
+  expect(sent()).toEqual([]);
+  const button = confirm.querySelector("[data-part=confirm]");
+  button.click();
+  button.click();
+  await page.tick();
+  expect(sent()).toEqual([mini]);
+});
+
+it("shows read-only, older, held and revoked owners without promoting a failed read to an empty list", async () => {
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", access: 3 },
+    { id: travel, name: "Travel", version: 18 }], {
+    version: 19, answer(owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-factory") return;
+      if (owner.id !== mini) throw Error("unreachable");
+      return new Map([[10, tuple(1)], [6, [tuple("workflow", "Release checks", "app", "App", 5, "Review paused", undefined, "held",
+        ["Smoke test · passed", "Review · failed"], start + 60000)]]]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Dreaming & Factory", page.main);
+  expect(page.main.textContent).toContain("Read only");
+  expect(page.main.textContent).toContain("Review paused");
+  expect(page.main.textContent).toContain("Smoke test");
+  expect(page.main.textContent).toMatch(/Update.*Travel/);
+  expect(page.main.textContent).toMatch(/Couldn’t.*Studio/);
+  fleet.machines[1].access = 0;
+  fleet.change(fleet.machines[1]);
+  await page.tick();
+  expect(page.main.textContent).not.toContain("Review paused");
+});
+
+it("keeps an older draft informational and refuses a repair replaced between list and review", async () => {
+  const replacement = { id: "repair", backend: "codex", threadId: "thread-t", title: "Changed",
+    project: "Different", kind: "handoff", updatedAtMs: 6n, action: { type: "start_thread", executionMode: "default" } };
+  const fleet = inboxFleet([{ id: studio, name: "Studio", items: [waiting("todo:repair", "todo", "Changed", minutes(1), {
+    todo: { todo: replacement, sections: [], prompt: "Changed", promptHash: new Uint8Array(32) },
+  })] }], {
+    version: 19, answer(_owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-factory") return;
+      return new Map([[10, tuple(2)], [6, [
+        tuple("draft", "Original", undefined, undefined, 4, "script · 3 sampled runs in 7 days · 0.00 USD · 120 tokens.", "draft", "open"),
+        tuple("repair", "First repair", "a", "App", 5, "Four failures", "repair", "open"),
+      ]]]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Dreaming & Factory", page.main);
+  expect(page.main.textContent).toContain("cost unmeasured");
+  expect(page.main.textContent).not.toContain("0.00 USD");
+  expect(page.main.textContent).toContain("No project recorded");
+  await page.press("Review repair", page.main);
+  expect(page.detail.textContent).toContain("proposal changed");
+  expect(page.button("Start thread")).toBeUndefined();
+  expect(fleet.calls.filter(call => call.tag === "command")).toEqual([]);
+});
+
+it("keeps a refreshed project selected, permits a reviewed revision and confirms inherited access from Inbox too", async () => {
+  const prompt = "Repair ci", promptHash = Uint8Array.from(createHash("sha256").update(prompt).digest());
+  const card = { id: "fix", backend: "codex", threadId: "thread-t", title: "Repair ci", project: "Kit",
+    kind: "action", updatedAtMs: 5n, action: { type: "start_thread", label: "Start thread", executionMode: "inherit" } };
+  const entry = waiting("todo:fix", "todo", card.title, minutes(9), { todo: { todo: card, sections: [], prompt, promptHash } });
+  const fleet = inboxFleet([{ id: studio, name: "Studio", items: [entry] }], {
+    version: 19, answer(_owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-factory") return;
+      return new Map([[10, tuple(1)], [6, [tuple("repair", card.title, "kit", "Kit", 5, "7 runs", "fix", "open")]]]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Dreaming & Factory", page.main);
+  await page.pick("Kit · Studio");
+  await page.press("Refresh", page.main);
+  expect(page.main.querySelector(".factory-bar select").selectedOptions[0].textContent).toBe("Kit · Studio");
+  await page.press("Review repair", page.main);
+  entry.version = 2;
+  Object.assign(card, { updatedAtMs: 6n, error: "Workspace is unavailable" });
+  fleet.change(fleet.machines[0]);
+  await page.tick(1000);
+  expect(page.detail.textContent).toContain("Workspace is unavailable");
+  expect(page.button("Start thread")).toBeDefined();
+  document.getElementById("back").click();
+  await page.tick();
+  await page.show();
+  await page.open("Repair ci");
+  await page.press("Start thread");
+  expect(page.detail.querySelector(".todo-confirm").textContent).toContain("Inherit");
+  expect(fleet.calls.filter(call => call.tag === "command")).toEqual([]);
 });
