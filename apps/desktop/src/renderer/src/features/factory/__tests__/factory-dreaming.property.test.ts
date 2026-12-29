@@ -1,0 +1,125 @@
+import fc from "fast-check";
+import { expect, it } from "vitest";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import {
+  DreamingReader, dreamingRows, groupSummary, readFactoryDreaming, recheckCard, worktreeBlock,
+  type DreamingApi, type RankedProposal,
+} from "../factory-dreaming";
+
+const actor = { backend: "codex", threadId: "dreamer" } as const;
+const project = { key: "a", label: "A", path: "/a" };
+const projects = new Map([[project.key, project]]);
+const card: ThreadTodo = {
+  ...actor, id: "1", key: "dream-build-1", kind: "handoff", status: "open", sourceProject: project,
+  createdAt: 1, updatedAt: 2, title: "Fix", action: { type: "start_thread", workMode: "worktree", prompt: "Fix one script" },
+};
+const proposal: RankedProposal = {
+  title: "Fix", key: "dream-build-1", projectKey: "a", kind: "script", detail: "", plan: "",
+  verification: [], status: "open", todoId: "1", failures: 1, retries: 2, lastAt: 1,
+  source: "workflow", slug: "verify", runs: 4, micros: 0, tokens: 100,
+};
+
+function fixture(extra: object): DreamingApi {
+  return {
+    dreaming: async () => ({ evaluations: [] }),
+    readAutomationSavings: async () => ({}),
+    readDreamingSchedule: async () => ({ ...actor, id: "global" }),
+    listThreadTodos: async () => ({ todos: [card] }),
+    ...extra,
+  } as unknown as DreamingApi;
+}
+
+it("a profile schedule is not a schedule for a project, even with only one returned row", async () => {
+  const data = await readFactoryDreaming(fixture({}), false, "a");
+  expect(data.schedule).toBeUndefined();
+});
+
+it("a truncated list cannot authorize creating a schedule for an unseen scope", async () => {
+  const data = await readFactoryDreaming(fixture({
+    readDreamingSchedules: async () => ({ schedules: [{ ...actor, id: "b", projectKey: "b" }], truncated: true }),
+  }), false, "a");
+  expect(data.scheduleKnown).toBe(false);
+});
+
+it("the selected scope agrees with the owner even when the list is reordered", async () => {
+  await fc.assert(fc.asyncProperty(fc.shuffledSubarray(["a", "b", "global", "target"]), async keys => {
+    const schedules = keys.map(id => ({
+      ...actor, id, ...(id === "target" ? { targetProjectKey: "a" } : id === "global" ? {} : { projectKey: id }),
+    }));
+    const api = fixture({ readDreamingSchedules: async () => ({ schedules, truncated: false }) });
+    const data = await readFactoryDreaming(api, false, "a");
+    expect(data.schedule?.id).toBe(keys.includes("a") ? "a" : undefined);
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 10) });
+});
+
+it("only the last requested read may publish, even on a partial owner failure", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.boolean(), async (scheduler, fail) => {
+    const reader = new DreamingReader();
+    const observed: number[] = [];
+    const requests = [1, 2, 3].map(n => {
+      const api = fixture({
+        readDreamingSchedule: () => scheduler.schedule(Promise.resolve(actor), "schedule " + n),
+        dreaming: () => scheduler.schedule(Promise.resolve({ evaluations: [], nextAllowedAt: n }), "status " + n),
+        listThreadTodos: () => scheduler.schedule(Promise.resolve({ todos: [card] }), "cards " + n),
+        readAutomationSavings: async () => {
+          await scheduler.schedule(Promise.resolve(), "savings " + n);
+          if (fail) throw new Error("Offline");
+          return {};
+        },
+      });
+      return reader.load(api, false, undefined, data => {
+        expect(data.errors.length).toBe(fail ? 1 : 0);
+        observed.push(data.result!.nextAllowedAt!);
+      });
+    });
+    let done = false;
+    const settled = Promise.all(requests).finally(() => { done = true; });
+    for (let step = 0; !done && step < 40; step++) {
+      if (scheduler.count()) await scheduler.waitOne();
+      else await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    expect(done).toBe(true);
+    await settled;
+    expect(observed).toEqual([3]);
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 10) });
+});
+
+it("a changed prompt, project or access cannot reuse a pending confirmation", async () => {
+  const read = (row: ThreadTodo) => recheckCard(fixture({ listThreadTodos: async () => ({ todos: [row] }) }), card);
+  await expect(read(card)).resolves.toEqual(card);
+  for (const patch of [
+    { targetProject: { ...project, key: "b" } },
+    { action: { ...card.action, prompt: "Another task" } },
+    { dispatchDefaults: { threadExecutionMode: "full-access" } },
+    { threadId: "changed" }, { key: "changed" }, { status: "done" },
+  ]) {
+    await expect(read({ ...card, ...patch } as ThreadTodo)).rejects.toThrow("changed");
+  }
+});
+
+it("only a confirmed local worktree card is eligible", () => {
+  expect(worktreeBlock(card, projects)).toBeUndefined();
+  for (const patch of [
+    { sourceProject: undefined }, { key: "other" }, { federationTarget: { scope: "remote", instanceId: "x" } },
+    { action: { ...card.action, workMode: "local" } }, { status: "dismissed" },
+  ]) expect(worktreeBlock({ ...card, ...patch } as ThreadTodo, projects)).toBeTruthy();
+});
+
+it("joins ranked proposals and project summaries with one pass per input", () => {
+  for (const n of [64, 128, 256]) {
+    let visits = 0;
+    const cards = Array.from({ length: n }, (_, i) => ({
+      ...card, get id() { visits++; return String(i); }, key: "dream-build-" + i,
+    }));
+    const proposals = Array.from({ length: n }, (_, i) => ({
+      ...proposal, todoId: String(i), key: "dream-build-" + i,
+    })).reverse();
+    const rows = dreamingRows(cards, proposals);
+    expect(rows.map(r => r.card?.key)).toEqual(proposals.map(p => p.key));
+    const members = cards.map(row => ({ get projectKey() { visits++; return row.key; } }));
+    const summary = groupSummary({ name: "Tools", revision: 1, members }, projects);
+    expect(summary.keys.size).toBe(n);
+    if (process.env.MBT_RUNS) console.log({ n, visits });
+    expect(visits).toBeLessThanOrEqual(3 * n);
+  }
+});

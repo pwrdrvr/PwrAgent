@@ -7,7 +7,7 @@ import {
 } from "../federation-activity/savings-dreaming";
 import { useDreamingAgents } from "../federation-activity/useDreamingAgents";
 import {
-  DreamingReader, groupSummary, type DreamingApi, type DreamingSnapshot, type Portfolio,
+  DreamingReader, groupSummary, type DreamingApi, type DreamingSnapshot, type Portfolio, type ScopedSchedule,
 } from "./factory-dreaming";
 import { DreamingResults, dollars, timeLabel } from "./FactoryDreamingResults";
 import { FactorySlideover } from "./FactorySlideover";
@@ -38,6 +38,7 @@ export function FactoryDreaming({ api, projects, current, counts, failures, onCl
   const [groupError, setGroupError] = useState<string>();
   const [revision, setRevision] = useState(0);
   const [group, setGroup] = useState("");
+  const [target, setTarget] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [key, setKey] = useState(api.readFactoryPortfolios && current.length === 1 && !current[0]?.remoteOnly
     ? current[0]?.key : undefined);
@@ -63,8 +64,13 @@ export function FactoryDreaming({ api, projects, current, counts, failures, onCl
   const members = selected ?? { members: current.map(p => ({ projectKey: p.key })), name: "", revision: 0 };
   const summary = groupSummary(members, byKey, counts);
   const choices = projects.filter(p => summary.keys.has(p.key));
-  const project = key ? byKey.get(key) : undefined;
-  const invalid = key && (!project || project.remoteOnly || !summary.keys.has(key));
+  const selectedKey = key ?? target;
+  const project = selectedKey ? byKey.get(selectedKey) : undefined;
+  const invalid = selectedKey && (!project || project.remoteOnly || !summary.keys.has(selectedKey));
+  const options = choices.map(p => ({
+    value: p.key, label: p.label, disabled: p.remoteOnly,
+    description: p.remoteOnly ? "Open Factory on the owner" : failures?.get(p.key) ?? p.path,
+  }));
   return (
     <FactorySlideover title="Dreaming" titleId="factory-dreaming-title" testId="factory-dreaming"
       onClose={() => { if (!busy) onClose(); }}>
@@ -78,30 +84,33 @@ export function FactoryDreaming({ api, projects, current, counts, failures, onCl
           {api.readFactoryPortfolios && <div className="factory-dream__line">
             {groups.length > 0 && <Select aria-label="Project group" disabled={busy} value={group}
               options={[{ value: "", label: "Factory selection" }, ...groups.map(g => ({ value: g.name, label: g.name }))]}
-              onChange={name => { setGroup(name); setKey(undefined); }} />}
+              onChange={name => { setGroup(name); setKey(undefined); setTarget(undefined); }} />}
             <Select aria-label="Scan scope" disabled={busy} value={key ?? ""}
-              options={[{ value: "", label: "Entire local profile" }, ...choices.map(p => ({
-                value: p.key, label: p.label, disabled: p.remoteOnly,
-                description: p.remoteOnly ? "Open Factory on the owner" : failures?.get(p.key) ?? p.path,
-              }))]} onChange={value => setKey(value || undefined)} />
+              options={[{ value: "", label: "Entire local profile" }, ...options]}
+              onChange={value => { setKey(value || undefined); setTarget(undefined); }} />
+            {!key && options.length > 0 && <Select aria-label="Unassigned work destination" disabled={busy}
+              value={target ?? ""} options={[{ value: "", label: "Unassigned · Preview only" },
+                ...options.map(option => ({ ...option, label: "Unassigned → " + option.label }))]}
+              onChange={value => setTarget(value || undefined)} />}
           </div>}
           {invalid ? <p role="alert">Project unavailable. Choose a local checkout or the entire profile.</p>
-            : <p>Scan · {project?.label ?? "Entire local profile, across project groups"} · Last 7 days</p>}
+            : <p>Scan · {target ? "Unassigned work only → " + project?.label : project?.label ?? "Entire local profile, across project groups"} · Last 7 days</p>}
           {project && failures?.get(project.key) && <p role="alert">{failures.get(project.key)}</p>}
           {!api.readFactoryPortfolios && current.length > 0 && <p>{current.slice(0, 4).map(p => p.label).join(" · ")}
             {current.length > 4 && " and " + (current.length - 4) + " more"} · Project scans require an updated owner.</p>}
         </section>
-        {!invalid && <DreamingSession key={key ?? ""} api={api} projects={byKey} project={project}
+        {!invalid && <DreamingSession key={JSON.stringify([key, target])} api={api} projects={byKey} projectKey={key} targetProjectKey={target}
           setBusy={setBusy} refreshGroups={() => setRevision(value => value + 1)} />}
       </div>
     </FactorySlideover>
   );
 }
 
-function DreamingSession({ api, projects, project, setBusy, refreshGroups }: {
+function DreamingSession({ api, projects, projectKey, targetProjectKey, setBusy, refreshGroups }: {
   api: DreamingApi;
   projects: ReadonlyMap<string, FactoryProjectOption>;
-  project?: FactoryProjectOption;
+  projectKey?: string;
+  targetProjectKey?: string;
   setBusy: (busy: boolean) => void;
   refreshGroups: () => void;
 }) {
@@ -113,8 +122,7 @@ function DreamingSession({ api, projects, project, setBusy, refreshGroups }: {
   const [error, setError] = useState("");
   const [pending, setPending] = useState("");
   const locked = useRef(false);
-  const projectKey = project?.key;
-  const load = useCallback((scan: boolean) => reader.load(api, scan, projectKey, setData), [api, reader, projectKey]);
+  const load = useCallback((scan: boolean) => reader.load(api, scan, projectKey, setData, targetProjectKey), [api, reader, projectKey, targetProjectKey]);
   useEffect(() => {
     void load(false);
     return () => reader.cancel();
@@ -130,7 +138,10 @@ function DreamingSession({ api, projects, project, setBusy, refreshGroups }: {
   }
   const block = dreamingRunBlock({ now: Date.now(), actor, last, nextAllowedAt: result?.nextAllowedAt });
   const toggle = schedule?.status === "enabled" ? api.pauseAutomation : api.resumeAutomation;
-  const scope = projectKey ? { projectKey } : {};
+  const scope = projectKey ? { projectKey } : targetProjectKey ? { targetProjectKey } : {};
+  const describe = (row: ScopedSchedule) => row.projectKey ? projects.get(row.projectKey)?.label ?? row.projectKey
+    : row.targetProjectKey ? "Unassigned → " + (projects.get(row.targetProjectKey)?.label ?? row.targetProjectKey)
+      : "Entire local profile";
   const busy = Boolean(pending);
   const canSchedule = data?.scheduleKnown && Boolean(result) && actor && !busy;
 
@@ -175,8 +186,20 @@ function DreamingSession({ api, projects, project, setBusy, refreshGroups }: {
           return "";
         }, false)}>Refresh</button>
       </div>
-      {schedule && <p>{schedule.projectKey ? projects.get(schedule.projectKey)?.label ?? schedule.projectKey : "Entire local profile"}
+      {schedule && <p>{describe(schedule)}
         {schedule.status === "enabled" && schedule.nextRunAt && " · Next " + timeLabel(schedule.nextRunAt)}</p>}
+      {data.schedules.length > 0 && <details>
+        <summary>{api.readDreamingSchedules ? "All schedules" : "Owner schedule"} · {data.schedules.length}{data.truncated && "+"}</summary>
+        {data.schedules.map(row => <div key={row.id} className="factory-dream__row">
+          <strong>{describe(row)} · {row.status === "enabled" ? "Scheduled" : "Paused"} · {cadenceLabel(row.schedule)}</strong>
+          {row.status === "enabled" && row.nextRunAt !== undefined && <p>Next {timeLabel(row.nextRunAt)}</p>}
+          {row.lastRunAt !== undefined && <p>Last scheduled run · {row.lastRunStatus} · {timeLabel(row.lastRunAt)}</p>}
+          <button type="button" className={secondary} disabled={busy} onClick={() => openThread(row)}>
+            Owner · {row.backend} · {row.threadId}
+          </button>
+        </div>)}
+      </details>}
+      {data.truncated && <p role="alert">Partial schedule list. Check Automations for other scopes before scheduling.</p>}
       <div className="factory-dream__line">
         {!schedule && <Select aria-label="Dreaming Agent" disabled={busy || !options.size}
           placeholder={agents.loading ? "Reading Agents…" : "Choose an Agent"} value={actor ? dreamingActorKey(actor) : ""}
@@ -197,7 +220,7 @@ function DreamingSession({ api, projects, project, setBusy, refreshGroups }: {
             const every = Number(hours);
             const response = schedule ? await toggle!({ automationId: schedule.id }) : await api.createAutomation!({
               ...actor, executionMode: "script", scriptSlug: "dreaming", name: "Dreaming",
-              ...(projectKey ? { scriptInput: scope } : {}),
+              ...(projectKey || targetProjectKey ? { scriptInput: scope } : {}),
               taskPrompt: "Scan recurring spend and propose optimizations for review.",
               schedule: { kind: "interval", every, unit: "hours" }, dailyRunLimit: 1, enabled: true,
               nextRunAt: Date.now() + every * 3600000,
@@ -207,8 +230,9 @@ function DreamingSession({ api, projects, project, setBusy, refreshGroups }: {
             return expected === "enabled" ? "Schedule enabled." : "Schedule paused.";
           })}>{schedule ? schedule.status === "enabled" ? "Pause" : "Resume" : "Schedule " + (hours === "24" ? "daily" : "weekly")}</button>
       </div>
-      {last && <p>Last run · {dreamingStatusLabel(last.status)} · {timeLabel(last.at)}
-        {last.exit && " · " + dreamingExitLabel(last.exit, data.cards.length)}</p>}
+      {last && <p>Last profile run · {dreamingStatusLabel(last.status)} · {timeLabel(last.at)}
+        {last.exit && " · " + dreamingExitLabel(last.exit, data.cards.length)}
+        {" · "}{last.actor.backend} · {last.actor.threadId}</p>}
       {block?.reason === "running" && <p>Dreaming is active. Refresh to check for proposals.</p>}
       {block?.reason === "cooldown" && <p>Run now available {timeLabel(block.until)}. Preview is still available.</p>}
       <div className="factory-dream__line">
@@ -227,7 +251,7 @@ function DreamingSession({ api, projects, project, setBusy, refreshGroups }: {
       {error && <p role="alert">{error}</p>}
       <p role="status">{pending || notice}</p>
     </section>
-    <DreamingResults api={api} data={data} projects={projects} projectKey={projectKey} busy={busy}
+    <DreamingResults api={api} data={data} projects={projects} projectKey={projectKey} targetProjectKey={targetProjectKey} busy={busy}
       act={act} openThread={openThread} />
   </>;
 }

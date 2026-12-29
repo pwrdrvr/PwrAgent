@@ -20,7 +20,13 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
     host.mutations = mutations;
     Object.assign(host.pwragent, {
       readFactoryPortfolios: async () => ({ groups: [{ name: "Tools", revision: 1, members: [{ projectKey: project.key }] }] }),
-      readDreamingSchedule: async () => schedule,
+      readDreamingSchedules: async () => ({
+        schedules: [
+          { ...actor, threadId: "profile-agent", id: "profile", status: "paused", schedule: { kind: "interval", every: 24, unit: "hours" } },
+          ...(schedule ? [schedule] : []),
+        ],
+        truncated: false,
+      }),
       createAutomation: async (request: { scriptInput: object }) => {
         mutations.push(request);
         schedule = { ...request, ...request.scriptInput, status: "enabled", id: "dream" };
@@ -60,6 +66,10 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
   await page.getByRole("option", { name: "Tools" }).click();
   await dialog.getByRole("combobox", { name: "Scan scope" }).click();
   await page.getByRole("option", { name: /PwrAgnt/ }).click();
+  await expect(dialog).toContainText("Not scheduled");
+  await dialog.getByText("All schedules", { exact: false }).click();
+  await expect(dialog.getByText("Entire local profile · Paused · Daily")).toBeVisible();
+  await dialog.getByText("All schedules", { exact: false }).click();
   await dialog.getByRole("button", { name: "Preview scan" }).click();
   await expect(dialog).toContainText("3 failures");
   await dialog.getByText("Review to-do").click();
@@ -68,7 +78,7 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
   const start = dialog.getByRole("button", { name: "Start in worktree" });
   for (const theme of ["dark", "light"] as const) {
     await page.evaluate(value => window.factoryInvariants!.setTheme(value), theme);
-    for (const width of [420, 650, 1440]) {
+    for (const width of [420, 650, 1100, 1440]) {
       await page.setViewportSize({ width, height: 900 });
       await start.scrollIntoViewIfNeeded();
       await page.evaluate(() => window.factoryInvariants!.waitSettled());
@@ -94,6 +104,20 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
   await dialog.getByRole("button", { name: "Mark live…" }).click();
   await dialog.getByRole("button", { name: "Track 7 days" }).click();
   await expect(dialog).toContainText("ci-checks · improved");
+  await page.setViewportSize({ width: 650, height: 900 });
+  await page.evaluate(() => window.factoryInvariants!.waitSettled());
+  expect(await page.evaluate(() => !!document.activeElement?.closest(".factory-split"))).toBe(false);
+  if (process.env.FACTORY_DREAMING_CAPTURE) {
+    for (const theme of ["light", "dark"] as const) {
+      await page.evaluate(value => window.factoryInvariants!.setTheme(value), theme);
+      for (const width of [650, 1100, 1440]) {
+        await page.setViewportSize({ width, height: 900 });
+        await dialog.getByText("ci-checks · improved").scrollIntoViewIfNeeded();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+        await page.screenshot({ path: resolve(process.env.FACTORY_DREAMING_CAPTURE, theme + "-" + width + "-tracked.png") });
+      }
+    }
+  }
   const projectKey = "directory:/Users/harold/pwrdrvr/PwrAgnt";
   expect(await mutations()).toEqual([
     expect.objectContaining({ scriptInput: { projectKey }, enabled: true, dailyRunLimit: 1 }),

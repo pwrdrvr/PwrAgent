@@ -3060,7 +3060,9 @@ function FactoryWorkspace(props: {
     const previous = prevShownNarrowPaneRef.current;
     prevShownNarrowPaneRef.current = shownNarrowPane;
     const split = splitRef.current;
-    if (!split || shownNarrowPane === undefined || previous === shownNarrowPane) return;
+    // A sheet may have just removed its focused control (for example,
+    // Mark live). A resize must not pull focus into the Queue behind it.
+    if (props.overlay || !split || shownNarrowPane === undefined || previous === shownNarrowPane) return;
     const rail = split.querySelector<HTMLElement>("[data-testid='factory-queue-rail']");
     const active = document.activeElement;
     const focusLost = !active || active === document.body;
@@ -3080,7 +3082,7 @@ function FactoryWorkspace(props: {
       ? origin
       : selectedRow;
     target?.focus({ preventScroll: true });
-  }, [activeQueueItem, shownNarrowPane]);
+  }, [activeQueueItem, props.overlay, shownNarrowPane]);
 
   const handleSelectScope = useCallback((nextScope: "all" | string) => {
     const picked = props.pickerProjects.find((p) => p.key === nextScope);

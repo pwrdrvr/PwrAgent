@@ -11,6 +11,7 @@ import { formatFactoryError } from "./prepare-for-merge";
 
 export type RankedProposal = DreamingCandidate & {
   projectKey?: string;
+  targetProjectKey?: string;
   knowledge?: { citation: string; text: string }[];
   key: string;
   kind: "tool" | "script" | "skill";
@@ -32,11 +33,16 @@ export type Portfolio = {
   members: { projectKey: string }[];
   partial?: boolean;
 };
+export type ScanScope = { projectKey?: string; targetProjectKey?: string };
+export type ScopedSchedule = DreamingSchedule & ScanScope;
 export type DreamingApi = DesktopApi & {
+  readDreamingSchedules?: () => Promise<{ schedules: ScopedSchedule[]; truncated: boolean }>;
   readFactoryPortfolios?: () => Promise<{ groups: Portfolio[] }>;
 };
 export type DreamingSnapshot = {
-  schedule?: DreamingSchedule & { projectKey?: string };
+  schedule?: ScopedSchedule;
+  schedules: ScopedSchedule[];
+  truncated: boolean;
   result?: DreamingResult;
   preview?: DreamingPreview;
   savings?: AutomationSavingsSummary;
@@ -47,7 +53,7 @@ export type DreamingSnapshot = {
 
 // The last run can belong to an Agent other than the scheduled one. Never
 // query the entire to-do inventory, or treat a viewer copy as a local card.
-export async function readFactoryDreaming(api: DreamingApi, scan: boolean, projectKey?: string): Promise<DreamingSnapshot> {
+export async function readFactoryDreaming(api: DreamingApi, scan: boolean, projectKey?: string, targetProjectKey?: string): Promise<DreamingSnapshot> {
   const errors: string[] = [];
   async function read<T>(name: string, load: () => Promise<T>) {
     try {
@@ -57,18 +63,17 @@ export async function readFactoryDreaming(api: DreamingApi, scan: boolean, proje
       return undefined;
     }
   }
-  let scheduleKnown = false;
-  const [schedule, result, savings] = await Promise.all([
+  const [inventory, result, savings] = await Promise.all([
     read("Schedule", async () => {
+      if (api.readDreamingSchedules) return api.readDreamingSchedules();
       if (!api.readDreamingSchedule) throw new Error("Update the owner to manage schedules.");
       const current = await api.readDreamingSchedule();
-      scheduleKnown = true;
-      return current;
+      return { schedules: current ? [current] : [], truncated: false };
     }),
     read(scan ? "Preview" : "Run history", async () => {
       if (!api.dreaming) throw new Error("Update the owner to use Dreaming.");
       const request = scan
-        ? { action: "preview" as const, ...(projectKey ? { projectKey } : {}) }
+        ? { action: "preview" as const, ...(projectKey ? { projectKey } : targetProjectKey ? { targetProjectKey } : {}) }
         : { action: "status" as const };
       const data = await api.dreaming(request);
       if (scan && !data.preview) errors.push("The owner returned no preview. Try Preview scan again.");
@@ -79,9 +84,13 @@ export async function readFactoryDreaming(api: DreamingApi, scan: boolean, proje
       return api.readAutomationSavings({ days: 7, baseline: "regular" });
     }),
   ]);
+  const schedules: ScopedSchedule[] = inventory?.schedules ?? [];
+  const truncated = inventory?.truncated ?? false;
+  const schedule = schedules.find(row => row.projectKey === projectKey && row.targetProjectKey === targetProjectKey);
+  const scheduleKnown = Boolean(inventory && (!truncated || schedule));
   const owner = dreamingActor({ last: result?.last?.actor ?? schedule });
   const cards = owner && await read("Proposals", () => readAgentCards(api, owner));
-  return { schedule, result, preview: result?.preview, savings, cards: cards ?? [], errors, scheduleKnown };
+  return { schedule, schedules, truncated, result, preview: result?.preview, savings, cards: cards ?? [], errors, scheduleKnown };
 }
 
 async function readAgentCards(api: DesktopApi, owner: DreamingActor) {
@@ -147,9 +156,12 @@ export class DreamingReader {
     this.revision++;
   }
 
-  async load(api: DreamingApi, scan: boolean, projectKey: string | undefined, publish: (data: DreamingSnapshot) => void) {
+  async load(
+    api: DreamingApi, scan: boolean, projectKey: string | undefined,
+    publish: (data: DreamingSnapshot) => void, targetProjectKey?: string,
+  ) {
     const ticket = ++this.revision;
-    const data = await readFactoryDreaming(api, scan, projectKey);
+    const data = await readFactoryDreaming(api, scan, projectKey, targetProjectKey);
     if (ticket === this.revision) publish(data);
   }
 }

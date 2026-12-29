@@ -23,6 +23,7 @@ type Props = {
   api: DreamingApi;
   projects: ReadonlyMap<string, FactoryProjectOption>;
   projectKey?: string;
+  targetProjectKey?: string;
   data: DreamingSnapshot;
   busy: boolean;
   act: (label: string, task: () => Promise<string>, refresh?: boolean) => Promise<void>;
@@ -32,20 +33,27 @@ type Props = {
 function Evidence({ candidate, proposal }: { candidate: DreamingCandidate; proposal?: RankedProposal }) {
   return <p>{candidate.source} · {candidate.runs} runs
     {candidate.micros > 0 && " · " + dollars(candidate.micros / 1e6) + " spend"}
+    {candidate.micros <= 0 && " · Cost unmeasured"}
     {candidate.tokens > 0 && " · " + candidate.tokens.toLocaleString() + " tokens"}
     {proposal && " · " + proposal.failures + " failures · " + proposal.retries + " retries"}</p>;
 }
 
 export function DreamingResults(props: Props) {
-  const { api, data, projects, projectKey, busy, act, openThread } = props;
+  const { api, data, projects, projectKey, targetProjectKey, busy, act, openThread } = props;
   const { preview, savings, result, cards } = data;
   const gate = useThreadTodoFullAccessGate({ desktopApi: api });
   const [adopting, setAdopting] = useState<string>();
   const evaluations = result?.evaluations ?? [];
   const tracking = new Set(evaluations.map(item => item.id));
   const rows = dreamingRows(cards, preview?.proposals ?? []);
-  const visible = rows.filter(({ proposal, card }) => !projectKey
-    || (proposal ? proposal.projectKey : card && threadTodoActionProject(card)?.key) === projectKey);
+  const visible = rows.filter(({ proposal, card }) => {
+    if (targetProjectKey) return proposal?.targetProjectKey === targetProjectKey && !proposal.projectKey;
+    if (projectKey) return (proposal ? proposal.projectKey : card && threadTodoActionProject(card)?.key) === projectKey;
+    return true;
+  });
+  const missingScope = preview && (projectKey || targetProjectKey) && (
+    !preview.proposals || visible.filter(row => row.proposal).length !== preview.proposals.length
+  );
 
   function start(card: ThreadTodo) {
     const options = { workMode: "worktree" as const };
@@ -84,24 +92,28 @@ export function DreamingResults(props: Props) {
     {gate.fullAccessRiskDialog}
     <section>
       <h3>Recurring work</h3>
-      {preview ? <p>{preview.sampled ? "Sampled activity · Older runs may be missing" : "Last 7 days"}
+      {preview ? <p>{preview.sampled ? "Partial scan · Older runs may be missing" : "Complete scan · Last 7 days"}
         {" · Estimated run cost " + dollars(preview.estimatedUsd)}</p> : <p>Preview recurring spend and failures before drafting fixes.</p>}
-      {preview && !preview.proposals?.length && preview.candidates.map((candidate, index) =>
+      {missingScope && <p role="alert">The owner did not confirm the selected scope. Refresh or check the profile scan.</p>}
+      {preview && !missingScope && !preview.proposals?.length && preview.candidates.map((candidate, index) =>
         <div key={index} className="factory-dream__row">
           <strong>{index + 1}. {candidate.slug}</strong>
           <Evidence candidate={candidate} />
         </div>)}
-      {preview && !preview.candidates.length && !preview.proposals?.length
-        && <p>No recurring work found. Preview again after more runs.</p>}
-      {!visible.length && <p>No proposals in this scope. Run now to draft to-dos from eligible work.</p>}
+      {preview && !missingScope && !preview.candidates.length && !preview.proposals?.length
+        && <p>{preview.sampled ? "No match in the sample." : "No recurring work found."} Preview again after more runs.</p>}
+      {!visible.length && !missingScope && Boolean(preview?.candidates.length)
+        && <p>Run now to draft to-dos from eligible work.</p>}
       {visible.map(({ proposal, card }, index) => {
         const target = card && threadTodoActionProject(card);
         const legacy = card && dreamingProposal(card);
         const build = card?.action?.type === "start_thread" ? card.action : undefined;
-        const reason = card && !legacy && (worktreeBlock(card, projects)
-          ?? (proposal && proposal.projectKey !== target?.key ? "Project mismatch. Refresh and check the original to-do." : undefined));
+        const destination = proposal?.projectKey ?? proposal?.targetProjectKey;
+        const reason = card && !legacy && ((!proposal && api.readFactoryPortfolios ? "Preview this scope to verify the proposal." : undefined)
+          ?? worktreeBlock(card, projects)
+          ?? (proposal && destination !== target?.key ? "Project mismatch. Refresh and check the original to-do." : undefined));
         const actor = card ? { backend: card.backend, threadId: card.threadId } : result?.last?.actor;
-        const label = proposal?.projectKey ? projects.get(proposal.projectKey)?.label ?? proposal.projectKey : target?.label;
+        const label = destination ? projects.get(destination)?.label ?? destination : target?.label;
         return <div className="factory-dream__row" key={card?.id ?? proposal?.key}>
           <div className="factory-dream__line">
             <strong>{proposal && (index + 1) + ". "}{proposal?.title ?? card?.title}</strong>
@@ -118,8 +130,9 @@ export function DreamingResults(props: Props) {
               <ul>{proposal.verification.map((check, i) => <li key={i}>{check}</li>)}</ul>
               {proposal.projectKey && proposal.knowledge?.map((note, i) =>
                 <blockquote key={i}>{note.text}<cite>{note.citation}</cite></blockquote>)}
-              {!proposal.projectKey && <p>Unassigned work · Preview only. Choose a project to scope a fix.</p>}
-              {proposal.status === "new" && proposal.projectKey && <p>Run now to draft a to-do for review.</p>}
+              {!proposal.projectKey && <p>{proposal.targetProjectKey ? "Unassigned work · Target " + label
+                : "Unassigned work · Preview only. Choose a destination to scope a fix."}</p>}
+              {proposal.status === "new" && destination && <p>Run now to draft a to-do for review.</p>}
               {proposal.status === "open" && !card && <p>To-do unavailable. Refresh or inspect the original Agent.</p>}
             </>}
             {build && <><p>{target?.path} · {build.backend ?? card?.backend} · {build.model ?? "Inherited model"}
@@ -139,7 +152,7 @@ export function DreamingResults(props: Props) {
                 }, false)}>Test draft</button>
                 {track(card.id, actor)}
               </>}
-              {proposal?.status === "done" && proposal.projectKey && proposal.todoId && actor && api.dreaming
+              {proposal?.status === "done" && destination && proposal.todoId && actor && api.dreaming
                 && track(proposal.todoId, actor)}
               {card && api.resolveThreadTodo && <button type="button" className={secondary} disabled={busy}
                 onClick={() => void act("Dismissing…", async () => {
@@ -171,7 +184,7 @@ export function DreamingResults(props: Props) {
       {savings && <>
         <h3>Automation savings · Local profile · 7 days</h3>
         <p>Estimated savings · {dollars(savings.savedUsd.p50)} · Regular baseline{savings.partial && " · Partial data"}</p>
-        <p>Measured spend · {dollars(savings.measuredUsd)} · Estimated spend · {dollars(savings.estimatedUsd)}</p>
+        <p>Measured spend · {savings.measuredUsd ? dollars(savings.measuredUsd) : "Unmeasured"} · Estimated spend · {dollars(savings.estimatedUsd)}</p>
         <p>Profile totals include other automations. A change in cost alone does not establish its cause.</p>
       </>}
     </section>
