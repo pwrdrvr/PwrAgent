@@ -126,15 +126,25 @@ readings on the routed graph. The edit and growth rows match on a direct link.
 A store holds at most 8 MiB of text, 8,192 pieces, 1,024 pages and 512
 saved positions, which is what four full views held before. Each view is
 still limited to 2 MiB. A view is charged its text or one 16 KiB piece,
-whichever is larger, so a store has at most 512 views. When a limit is
-reached the least recently opened view leaves whole. The view being read
-never leaves, and it always fits beside the three opened most recently
-before it. A read in flight on another view that leaves ends with an
-expired position.
+whichever is larger, so a store has at most 512 views. Opening a view
+within the limits accounts for that view alone. A replaced cursor can
+cost an old position hint without displacing any text.
 
-With 1 MiB read into each view, eight reopen with no body. A ninth sends
-its own 1 MiB and displaces one view. Cycling through all nine in order
-then resends 9 MiB, because each read displaces the view needed next.
+Under text pressure the store reclaims older pieces from the largest
+histories outside the current view and its three most recent neighbours.
+It spares each first screen, including the preceding piece when the last
+piece is short. If those screens cannot fit, the oldest other view leaves
+whole and an outstanding read of that view expires. Four views at the
+full 2 MiB each use the entire budget, so repeatedly reading five such
+views in order can still miss every time.
+
+The opt-in test in `pwf3-viewer-reuse.dst.property.test.ts` reads 64
+messages of 16 KiB in each view and explicitly follows every gap. Eight
+views reopen for zero body bytes. A ninth adds 1 MiB. Previously, reading
+all nine in order again displaced each next view and resent 9 MiB. The
+same pass now sends 2,048,000 bytes for earlier pages and zero for the
+first screens. The test caps a full second traversal at 3 MiB. This is
+decoded text in the owner and viewer fixture, before wire overhead.
 
 Revocation, a changed grant and a lost listing drop every affected view at
 once, whatever the count. A view is reused only for the same profile,
