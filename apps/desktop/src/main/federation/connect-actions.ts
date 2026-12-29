@@ -227,9 +227,10 @@ function recovered(receipt: Receipt) {
 type RunningCommand = {
   target: Buffer;
   hash: Buffer;
+  readonly claimed: boolean;
   promise: Promise<Map<number, DetCbor>>;
   /** What to answer while a new thread is still starting. */
-  running?: (stages?: boolean) => Map<number, DetCbor>;
+  running?: (source: "dispatch" | "lookup" | "stages") => Map<number, DetCbor>;
   /** Settles when this computer has taken on a start that it knows to be slow. */
   slow?: Promise<void>;
 };
@@ -661,11 +662,12 @@ export class ConnectActions {
     const receipts = receiptOperation(() => this.port.actionReceipts!());
     const pending = this.inFlight.get(cacheKey);
     const targetBytes = Buffer.from(encodeCbor(target));
-    if (pending && !pending.target.equals(targetBytes)) throw refusal(E.ERR_CONFLICT);
     const failed = this.refused.get(cacheKey);
+    // Until this handler claims the request, another handler can win with
+    // different input or a different target. Its receipt takes precedence.
     if (!command) {
-      if (pending?.running) return pending.running(args.has(lookupStagesField));
-      const existing = receiptOperation(() => receipts.lookup(cacheKey, request));
+      const existing = pending?.running && pending.claimed
+        ? undefined : receiptOperation(() => receipts.lookup(cacheKey, request));
       if (existing) {
         const setup = this.setupMessages.get(cacheKey);
         if (existing.tag === "thread.create" && existing.result?.codexEnvironmentStartupFailure && setup
@@ -677,6 +679,8 @@ export class ConnectActions {
         }
         return recovered(existing);
       }
+      if (pending && !pending.target.equals(targetBytes)) throw refusal(E.ERR_CONFLICT);
+      if (pending?.running) return pending.running(args.has(lookupStagesField) ? "stages" : "lookup");
       if (failed && failed.expires > Date.now()) throw failed.error;
       throw refusal(E.ERR_RESOURCE_NOT_FOUND);
     }
@@ -684,11 +688,11 @@ export class ConnectActions {
     const input = record(args.get(dispatchKeys.typedInput));
     const digest = createHash("sha256").update(encodeCbor(dispatchHashInput(command))).digest();
     if (!digest.equals(command.payloadHash) || !Number.isSafeInteger(createdAt)) throw refusal(E.ERR_INVALID_REQUEST);
+    const lookup = () => receiptOperation(() => receipts.lookup(cacheKey, request, digest));
+    const existing = pending?.claimed ? undefined : lookup();
+    if (existing) return recovered(existing);
     if (pending && !pending.hash.equals(digest)) throw refusal(E.ERR_CONFLICT);
     if (pending) return this.answer(pending, caller);
-    const lookup = () => receiptOperation(() => receipts.lookup(cacheKey, request, digest));
-    const existing = lookup();
-    if (existing) return recovered(existing);
     if (failed && failed.expires > Date.now() && !failed.hash.equals(digest)) throw refusal(E.ERR_CONFLICT);
     // A phone that chooses its settings also follows a slow start's receipt.
     const choice = command.tag === "thread.create" ? launchChoice(command.typedInput) : undefined;
@@ -912,6 +916,7 @@ export class ConnectActions {
     this.refused.delete(cacheKey);
     const job: RunningCommand = {
       hash: digest, target: targetBytes,
+      get claimed() { return work !== undefined; },
       promise: Promise.race([execute(), timeout.promise]).catch((error: unknown) => {
         if (work && (!terminalRefusal || error !== terminalRefusal)) throw unconfirmed();
         if (!attemptedClaim) {
@@ -929,10 +934,15 @@ export class ConnectActions {
         clearTimeout(timer);
         this.inFlight.delete(cacheKey);
       }),
-      ...(follows ? { slow: slow.promise, running: (ask = false) => {
+      ...(follows ? { slow: slow.promise, running: (source: "dispatch" | "lookup" | "stages") => {
+        // The dispatch timer can fire while preparation is still pending.
+        if (source === "dispatch" && !work) {
+          const prior = lookup();
+          if (prior) return recovered(prior);
+        }
         following = true;
         return startingSnapshot({ requestId, localId: caller.owner, hash: digest, tag, target, acceptedAt,
-          ...(ask && { stages: stages?.() ?? [] }) });
+          ...(source === "stages" && { stages: stages?.() ?? [] }) });
       } } : {}),
     };
     this.inFlight.set(cacheKey, job);
@@ -953,8 +963,15 @@ export class ConnectActions {
     const { promise, running, slow } = job;
     if (!running) return promise;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => resolve(running()), startAnswerMs);
-      void slow?.then(() => resolve(running()));
+      const report = () => {
+        try {
+          resolve(running("dispatch"));
+        } catch (error) {
+          reject(error);
+        }
+      };
+      const timer = setTimeout(report, startAnswerMs);
+      void slow?.then(report);
       void promise.then(resolve, reject).finally(() => clearTimeout(timer));
     });
   }

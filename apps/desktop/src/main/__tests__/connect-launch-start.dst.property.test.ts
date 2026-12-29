@@ -335,6 +335,52 @@ it.each([300_000, 300_001])("checks clock skew at claim after a %i ms rollback",
   { kind: "settle", at: 0, ok: true }, { kind: "lookup", id: 0 },
 ], fc.sample(fc.scheduler(), 1)[0]!));
 
+it.each(["same", "changed"])("uses the winning receipt during stalled preparation with %s input", async input => {
+  const { actionReceipts, counts } = memoryActionReceipts();
+  const reached = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const effects: string[] = [];
+  const open = (slow: boolean) => new ConnectActions({
+    actionReceipts,
+    backends: () => [{ id: "codex", label: "Codex" }],
+    prepareThread: async ({ title }: { title: string }) => {
+      if (slow) {
+        reached.resolve();
+        await gate.promise;
+      }
+      return async () => {
+        effects.push(title);
+        return { backend: "codex", threadId: title, executionMode: "default" };
+      };
+    },
+  } as unknown as ConnectActionsPort, () => {}, clock.monotonic);
+  const caller = { owner, receipts: "phone", allows: () => true };
+  const request = async (title: string) => await createThreadDispatch(owner, ids[0]!, Date.now(),
+    "codex", undefined, undefined, title, { access: "default" }) as Args;
+  const slow = open(true);
+  const first = slow.command("thread.create", true, await request(input === "same" ? "winner" : "other"), caller).catch(actionRefusal);
+  await reached.promise;
+  const winning = await request("winner");
+  const receipt = await open(false).command("thread.create", true, winning, caller);
+  // The winner's response is lost. The phone reaches the stalled handler again.
+  const query = createThreadLookup(owner, ids[0]!) as Args;
+  const lookup = await slow.command("thread.create", false, query, caller);
+  const progress = await slow.command("thread.create", false, new Map(query).set(lookupStagesField, true), caller);
+  const retry = slow.command("thread.create", true, winning, caller).catch(actionRefusal);
+  clock.advance(startAnswerMs);
+  vi.advanceTimersByTime(startAnswerMs);
+  const answers = [lookup, progress, await retry, await first];
+  gate.resolve();
+  await turn();
+  expect(effects).toEqual(["winner"]);
+  expect(counts.writes).toBe(2);
+  const expected = encodeCbor(receipt);
+  expect(answers.map(answer => answer instanceof Map ? encodeCbor(answer) : answer))
+    .toEqual([expected, expected, expected, input === "same" ? expected : { code: E.ERR_CONFLICT }]);
+  // Two handlers preparing, one claim and completion, four answers and one late claim.
+  expect(counts.reads).toBeLessThanOrEqual(9);
+});
+
 it("keeps an admitted start across the preparation timeout and answers with its eventual result", async () => {
   const gate = Promise.withResolvers<void>();
   let effects = 0;

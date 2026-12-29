@@ -181,6 +181,35 @@ it.each([
   expect({ effects, writes: counts.writes }).toEqual({ effects: 1, writes: 2 });
 });
 
+it("recovers the admitted to-do target while another target waits for inventory", async () => {
+  const { actionReceipts, counts } = memoryActionReceipts();
+  const gate = Promise.withResolvers<void>();
+  const effects: string[] = [];
+  const open = (slow: boolean) => new ConnectActions({
+    actionReceipts,
+    index: async () => {
+      if (slow) await gate.promise;
+      return { threads: ["local", "other"].map(id => ({ id, source: "codex" })) };
+    },
+    todos: { runAction: async ({ threadId }: { threadId: string }) => {
+      effects.push(threadId);
+      return { updatedAt: 42 };
+    } },
+  } as unknown as ConnectActionsPort, () => {});
+  const caller = { owner, receipts: callers[0]!, allows: () => true };
+  const slow = open(true);
+  const first = slow.command("todo.action", true, action("card", "other"), caller).catch(actionRefusal);
+  const request = action("card");
+  const winner = await open(false).command("todo.action", true, request, caller);
+  const read = await slow.command("todo.action", false, lookup(), caller).then(encodeCbor, actionRefusal);
+  const retry = slow.command("todo.action", true, request, caller).then(encodeCbor, actionRefusal);
+  gate.resolve();
+  expect(await first).toEqual({ code: E.ERR_CONFLICT });
+  expect([read, await retry]).toEqual([encodeCbor(winner), encodeCbor(winner)]);
+  expect(effects).toEqual(["local"]);
+  expect(counts.writes).toBe(2);
+});
+
 it("keeps the claim between an effect and its lost completion, and after restart", async () => {
   let effects = 0;
   const reached = Promise.withResolvers<void>();
