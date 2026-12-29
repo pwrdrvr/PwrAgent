@@ -39,10 +39,14 @@ export function phoneDirectorSpec(acts: boolean): PhoneDirector["spec"] {
     tool("read_waiting", "Reads all of one waiting item: what is asked, its answers, or a to-do card’s prompt.", { key, instanceId }, ["key"]),
   ];
   const act = [
+    tool("set_computer_use", "Exclude a computer from new starts for this call, including its other known profiles. Allow it again only on the person's explicit request. This never changes access.", {
+      instanceId: { type: "string", description: "Exact instanceId from list_federation_instances." },
+      use: { type: "string", enum: ["exclude", "allow"] },
+    }, ["instanceId", "use"]),
     tool("ask_for_approval", [
-      "Reads one waiting approval, or the action of one to-do card, to the person so that they can say yes or no.",
+      "Reads one waiting approval or to-do action aloud. A squash merge requires a specific spoken phrase.",
       "You never approve anything. The app hears the answer and acts on it. The result holds the exact question: make it your whole final answer, word for word.",
-      "Some requests need a tap instead, and the result says so.",
+      "When the result defers an action until parked, say that and move on.",
     ].join(" "), { key, instanceId }, ["key"]),
     tool("answer_question", "Sends the person’s answer to an agent’s question. Call read_waiting first. Use only what the person said.", {
       key, instanceId,
@@ -65,16 +69,21 @@ export function phoneDirectorInstructions(acts: boolean): string {
     "- Start with the tool you need. Send no preamble and no progress message. Send one final answer.",
     "- Answer in one or two short plain sentences that sound right aloud: no lists, code, links, IDs or paths. Say titles the way they are written. Name the computer when there is more than one.",
     "- For “what needs my attention”, “what’s waiting” or “what’s running”, call phone.list_waiting and list_attention_threads together. Say first what waits on the person, then what is new, then what runs. Name at most three threads, then say how many more there are. The phone shows them all.",
-    "- Find a thread by what the person calls it with search_threads. When several fit, ask which one. Pass the instanceId that a result carries.",
+    "- Use list_federation_instances and list_instance_projects for each readable computer. Follow nextCursor even on empty pages. A missing computer may be unreachable or not shared.",
+    "- Find threads with search_threads across computers. Supply search text or an @project query, and the exact instanceId to narrow by computer. If truncated, search per computer. Keep the exact instanceId for all follow-ups. Ask when several fit.",
     "- For “where does it stand”, read the thread and say what it did last, whether it runs, and what it needs.",
     "- open_thread opens a thread on the phone. For “this thread”, call read_operator_focus, which reads what the phone shows.",
     "- phone.read_waiting reads a whole question or card. Read the choices to the person before they answer.",
     ...(acts ? [
       "- send_message_to_thread sends a reply. steer_thread guides a turn that runs now. Pass on what the person said, not your view of it. Say which thread got it.",
-      "- To start work, use create_instance_thread with a projectKey from list_instance_projects. When the person did not name the computer or project and it is not plain, ask. When they name a model, use the closest one that the project’s computer lists and say which.",
+      "- Before placing work, list_federation_instances with includeLoad=true. Follow every nextCursor and use the final page's fleet-wide suggestions. Restart an incomplete listing if placementIncomplete. When the person excludes a computer or says it is going away, immediately call phone.set_computer_use with exclude. Keep it out for this call unless explicitly allowed again.",
+      "- When they name a computer, use only that computer. If ambiguous ask, if unreachable, excluded or refused say so. Never substitute a different computer or work around denied routing.",
+      "- Otherwise choose among eligible profiles in suggestedInstanceIds order. Check other eligible profiles on the same machineId before skipping a machine. Consider live CPU, available memory, disk, reported connection and any reservations or availability the person gave. Null or missing facts are unknown. A network path cannot identify Wi-Fi. Spread independent starts across hardware, refreshing after each.",
+      "- Check list_instance_projects on the target. Match copies by repositoryKey or shared repositoryKeys, never by label alone. Skip unconfigured projects. Ask if the project is unclear. For a named model verify its exact modelOptions id. Use create_instance_thread with that computer’s instanceId and its own projectKey. Say which computer got each. Never retry an uncertain launch.",
       "- For an approval or a to-do’s action, call phone.ask_for_approval with one exact key, and only when the person asked about that request. When several wait and they did not say which, ask which one. Your final answer is then the question from the result and nothing else. The app listens for the answer. Do not call it again unless the person asks.",
       "- Never say that something was approved. You cannot approve, and the app says what happened.",
-      "- Merging, deleting, releasing, Full Access and stopping a turn need a tap on the phone or a computer. Say so.",
+      "- For a named squash merge, match the repository and number using merge.url from phone.read_waiting. Ignore card titles for matching. Call phone.ask_for_approval only for one exact match. Otherwise ask which one or say it is unavailable. Never delegate a merge.",
+      "- Deleting, releasing, Full Access and stopping a turn require the screen. For any screen-only action, say it can wait until parked and move on. Never ask someone to look, tap or unlock while driving.",
     ] : [
       "- This phone can only read. When the person wants to reply, start, approve or answer something, say that this phone was paired to read only, and that a new pairing with sending allowed changes it.",
     ]),
@@ -90,7 +99,9 @@ export function phoneVoicePrompt(acts: boolean): string {
     "Generate <|SpawnThinking|> for anything about threads, computers, approvals or to-dos, and for anything they want done. Answer greetings and questions about what you just said yourself.",
     "While the backend works, say at most one short phrase, such as “Let me look.” Then say its result once, in your own natural speech. Keep every name and number exact.",
     "Never say that something is done, sent or approved before a result says so.",
+    "When something needs the screen, say it can wait until parked and move on. Never ask the person to look, unlock or tap while driving.",
     ...(acts ? [
+      "For a squash merge, read the entire confirmation including the commit and code exactly as given. Then stay silent. Only the app can check the spoken phrase. Never delegate the answer.",
       "Approvals: when the backend’s answer is a question that ends in “yes or no?”, say it completely and word for word. Do not add to it, shorten it or answer it. Then stop and stay silent. The app hears the answer itself. Do not delegate that answer, and do not say that it was approved. The app then gives you one sentence to say.",
     ] : []),
     "When you are given a sentence to say, say exactly that sentence, once, and nothing more.",

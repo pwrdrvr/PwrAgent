@@ -30,6 +30,8 @@ export interface ConnectInboxPort {
   /** Open cards, without the settings that only one card's detail needs. */
   todos(): readonly ThreadTodo[];
   todo(card: ThreadTodo): Promise<ThreadTodo>;
+  /** Only the owner can check this implementation thread's live forge settings. */
+  prepareVoiceMergePolicy?(card: ThreadTodo): Promise<() => void>;
   /** The thread's latest entries, for an edit that does not list its files. */
   entries(thread: { backend: AppServerBackendKind; threadId: string }): Promise<AppServerThreadEntry[]>;
   respond(request: SubmitServerRequestRequest): Promise<unknown>;
@@ -107,6 +109,15 @@ export class ConnectInbox {
 
   constructor(private readonly port: ConnectInboxPort, private readonly todos: ConnectTodoPort,
     private readonly index: (signal: AbortSignal) => Promise<Inventory>) {}
+
+  /** The phone wire carries a display label only. Resolve a local card's
+   * exact start destination from the same owner revision that was read. */
+  startDestination(card: NonNullable<InboxReply<"item">["todo"]>["todo"]) {
+    const current = this.port.todos().find(todo => todo.id === card.id && todo.backend === card.backend
+      && todo.threadId === card.threadId && BigInt(todo.updatedAt) === card.updatedAtMs);
+    if (current?.action?.type !== "start_thread") throw new Error("This card changed. Read it again.");
+    return current.action.directorDestination?.instanceId;
+  }
 
   /** A reply that never reached its thread leaves the question to be answered. */
   private hasReply({ key, question }: OperatorWait, queues?: Map<string, Set<string>>) {
@@ -239,13 +250,49 @@ export class ConnectInbox {
     return entry;
   }
 
+  /** The guard runs synchronously at forge admission, after the last await.
+   * A voice binding only restricts a command already authorized for this phone. */
+  async voiceMergeGuard(binding: { key: string; digest: Uint8Array }, target: {
+    gitThread: { backend: string; threadId: string }; url: string; head: string;
+  }, signal: AbortSignal) {
+    const { key, digest } = binding;
+    const index = await this.index(signal);
+    const { todo, thread } = this.find(key, index, true);
+    if (!todo || !this.port.prepareVoiceMergePolicy || todo.threadId !== target.gitThread.threadId
+      || todo.backend !== target.gitThread.backend || todo.action?.type !== "merge_pull_request"
+      || todo.action.pullRequest !== target.url) throw new Error("Missing voice merge policy");
+    const check = await this.port.prepareVoiceMergePolicy(todo);
+    return () => {
+      check();
+      const live = this.port.todos().find(card => card.id === todo.id && card.status === "open");
+      if (!live || live.backend !== target.gitThread.backend || live.threadId !== target.gitThread.threadId
+        || live.kind !== "merge" || live.error || live.items?.length || this.todos.isRunning?.(live.id)
+        || live.action?.type !== "merge_pull_request" || live.action.pullRequest !== target.url
+        || (live.action.expectedHeadSha !== undefined && live.action.expectedHeadSha.toLowerCase() !== target.head.toLowerCase())) {
+        throw new Error("The merge card changed.");
+      }
+      const detail = todoDetail(live, connectTodoRow(live, thread, this.todos));
+      if (!voiceCandidate(live, detail) || !cardDigest(live, detail, true).equals(digest)) {
+        throw new Error("The merge card changed.");
+      }
+    };
+  }
+
   private async item(key: string, index: Inventory, decides: boolean): Promise<InboxReply<"item">> {
     const { item, wait, todo, thread } = this.find(key, index, decides);
     if (todo) {
       const card = await this.port.todo(todo);
       const detail = todoDetail(card, connectTodoRow(card, thread, this.todos));
+      let voice = false;
+      if (voiceCandidate(card, detail) && this.port.prepareVoiceMergePolicy) {
+        try {
+          const check = await this.port.prepareVoiceMergePolicy(card);
+          check();
+          voice = true;
+        } catch { /* An unavailable policy leaves the ordinary card waiting. */ }
+      }
       // A default that its start would use can change while the card does not.
-      return { item, digest: sha256(todo.id, String(todo.updatedAt), JSON.stringify(detail.sections)), request: undefined, todo: detail };
+      return { item, digest: cardDigest(card, detail, voice), request: undefined, todo: detail };
     }
     const { digest, detail } = this.present(wait!, await this.options(wait!, thread));
     const answered = this.hasReply(wait!);
@@ -371,6 +418,16 @@ export class ConnectInbox {
     }
     return { outcome: "answered" };
   }
+}
+
+function voiceCandidate(card: ThreadTodo, detail: ReturnType<typeof todoDetail>) {
+  return card.action?.type === "merge_pull_request" && detail.todo.action?.mergeMethod === "squash"
+    && card.action.expectedHeadSha !== "" && card.action.commitMessage === undefined && card.action.commitTitle === undefined;
+}
+
+function cardDigest(card: ThreadTodo, detail: ReturnType<typeof todoDetail>, voice: boolean) {
+  if (voice) detail.sections.push({ kind: "fact", label: "Voice confirmation", text: "Squash merge" });
+  return sha256(card.id, String(card.updatedAt), JSON.stringify(detail.sections));
 }
 
 /** A card with nothing cut: its whole prompt, and what its action will use. */

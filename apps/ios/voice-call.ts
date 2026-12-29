@@ -1,10 +1,13 @@
 import type { ViewerInboxCall as InboxCall } from "../../packages/federation/src/pwf3-client/operator";
 import type { InboxReply, VoiceAsk, VoiceCall, VoiceEvent, VoiceReply, VoiceThread } from "../../packages/shared/src/contracts/pwf3-registry";
+import type { Way } from "./carriers";
+import { VoiceRoute } from "./voice-route";
 
 /** The encrypted line to the computer that holds the call. */
 export type VoiceLine = {
   /** Whether that computer knows voice at all. */
   readonly voice: boolean;
+  way?(): Way;
   call<K extends VoiceCall["tag"]>(call: Extract<VoiceCall, { tag: K }>): Promise<VoiceReply<K>>;
   /** The same reads and answers as the inbox on this phone. */
   inbox<K extends InboxCall["tag"]>(owner: string | undefined, call: Extract<InboxCall, { tag: K }>): Promise<InboxReply<K>>;
@@ -23,6 +26,7 @@ export type VoicePlatform = {
   peer(): RTCPeerConnection;
   microphone(): Promise<MediaStream>;
   audio(): HTMLAudioElement;
+  tones?(notes: readonly number[]): void;
   /** How loud a stream is now, from 0 to 1. */
   meter(stream: MediaStream): { read(): number; close(): void } | undefined;
   hidden(): boolean;
@@ -51,7 +55,7 @@ export type VoiceView = {
   acts?: boolean;
 };
 
-const ANSWER_MS = 25_000, ICE_MS = 1_500, SOUNDLESS_MS = 5_000, END_MS = 2_000, DIAL_MS = 6_000;
+const ANSWER_MS = 25_000, ICE_MS = 1_500, SOUNDLESS_MS = 15_000, END_MS = 2_000, DIAL_MS = 6_000;
 /** The computer keeps a call this long without its phone. */
 export const LOST_MS = 20_000;
 /** A muted call has nobody to hear. It ends when its last answer is over. */
@@ -69,6 +73,10 @@ const pause = (ms: number, signal: AbortSignal) => new Promise<void>(resolve => 
 });
 
 type Change = Omit<Extract<VoiceCall, { tag: "push" }>, "tag" | "call" | "line">;
+
+function revokesApproval(change: Change) {
+  return change.visible === false || change.muted === true || change.approvals === false;
+}
 
 /**
  * One live voice call on this iPhone. Sound goes straight to the voice service.
@@ -92,8 +100,17 @@ export class PhoneCall {
   private after = 0;
   private live = false;
   private connected = false;
-  private soundless = false;
+  /** Startup is complete once the connected peer accepts the microphone, even if muted. */
+  private attached = false;
+  private soundless?: ReturnType<typeof setTimeout>;
+  private readonly route: VoiceRoute;
+  private lossTimer?: ReturnType<typeof setTimeout>;
+  private sounded = false;
+  private replacement = false;
   private lostAt?: number;
+  private replaying = false;
+  private confirmBy?: ReturnType<typeof setTimeout>;
+  private readonly unconfirmed = new Set<string>();
   private opening?: Promise<void>;
   /** True facts about this phone, which the computer hears in order. */
   private readonly facts = { speaking: false, hearing: false, muted: false, visible: true, approvals: false };
@@ -111,22 +128,26 @@ export class PhoneCall {
   constructor(private readonly platform: VoicePlatform, private readonly changed: (view: VoiceView) => void,
     private readonly open: (thread: VoiceThread) => void) {
     this.quietSince = platform.now();
+    this.route = new VoiceRoute(this.quietSince);
   }
 
   private get interrupted() { return this.holders.size > 0; }
   get over() { return this.life.signal.aborted; }
 
-  /** Runs from the person's own tap. */
-  async start(): Promise<void> {
+  diagnostics() { return this.route.describe(this.platform.now(), this.line?.way?.()); }
+
+  /** A tap starts the first call. Only a dropped live call can request a replacement. */
+  async start(replacement = false): Promise<void> {
+    this.replacement = replacement;
     try {
       this.facts.visible = !this.platform.hidden();
       this.facts.approvals = this.platform.approvals();
       // Ask for the microphone at once, while the line opens.
       const allowed = this.platform.native("begin");
-      const offered = this.offer();
+      const offered = replacement ? undefined : this.offer();
       // Both are awaited below. A failure in the first must not leave these unhandled.
-      offered.catch(() => {});
-      const dialed = this.dial();
+      offered?.catch(() => {});
+      const dialed = replacement ? this.reconnect() : this.dial();
       dialed.catch(() => {});
       if (await allowed !== "granted") {
         this.finish("PwrAgent can’t use the microphone. Allow it in Settings, then try again.", { denied: true });
@@ -139,17 +160,47 @@ export class PhoneCall {
       if (this.over) return;
       if (status.state !== "ready") return this.finish(status.detail ?? "Voice isn’t available on that computer.");
       this.publish({ acts: status.acts === true });
-      const sdp = await offered;
+      // Gather fresh candidates after a replacement actually has a network.
+      const sdp = await (offered ?? this.offer());
       if (this.over) return;
       await line.call({ tag: "start", call: this.id, sdp, ...(this.facts.approvals ? { approvals: true as const } : {}) });
       if (this.over) return;
-      this.timer(() => { if (!this.live) this.finish("Voice didn’t connect. Check the phone’s connection and try again."); }, ANSWER_MS);
+      this.timer(() => { if (!this.attached) this.finish("Voice didn’t connect. Check the phone’s connection and try again."); }, ANSWER_MS);
       this.sample();
       void this.listen(line);
       this.resend();
     } catch (error) {
       if (!this.over) this.finish(this.sentence(error));
     }
+  }
+
+  /** Retry only opening a transport. Never retry start, a tool or an answer. */
+  private async reconnect(): Promise<VoiceLine> {
+    const start = this.platform.now(), until = start + LOST_MS;
+    // Space quick failures across a short outage. Slow ones already spent that time.
+    for (const offset of [0, 2_000, 12_000]) {
+      const delay = start + offset - this.platform.now();
+      if (delay > 0) await pause(delay, this.life.signal);
+      const left = until - this.platform.now();
+      if (this.over || this.interrupted || this.platform.hidden() || left <= 0) break;
+      const attempt = new AbortController();
+      try {
+        const line = await Promise.race([this.dial(attempt.signal), pause(Math.min(left, DIAL_MS), this.life.signal)]);
+        if (line && !this.over && !this.interrupted && !this.platform.hidden() && this.platform.now() < until) return line;
+      } catch (error) {
+        if (error instanceof VoiceBlocked || error instanceof VoiceRefused) throw error;
+      }
+      attempt.abort();
+      if (this.over || this.line) break;
+    }
+    throw new Error("Disconnected");
+  }
+
+  /** Settings calls this synchronously, even for a brief opt-out between audio samples. */
+  approvalChanged() {
+    if (this.over) return;
+    const approvals = this.platform.approvals();
+    if (approvals !== this.facts.approvals) this.push({ approvals: this.facts.approvals = approvals });
   }
 
   mute(muted: boolean) {
@@ -168,6 +219,7 @@ export class PhoneCall {
     if (on) this.holders.add(source);
     else this.holders.delete(source);
     if (this.interrupted === before) return;
+    if (on && this.replacement) return this.finish("Another app used the sound, so the call ended.");
     this.quietSince = this.platform.now();
     this.applyMicrophone();
     if (on) {
@@ -184,6 +236,7 @@ export class PhoneCall {
   /** The phone locked, or another app is in front. The call goes on. */
   visible(visible: boolean) {
     if (this.over || this.facts.visible === visible) return;
+    if (!visible && this.replacement) return this.finish("The call dropped. Tap to talk again.");
     this.facts.visible = visible;
     this.push({ visible });
   }
@@ -198,7 +251,17 @@ export class PhoneCall {
   /** One waiting request, over this call's own line. */
   async request<K extends InboxCall["tag"]>(owner: string | undefined, call: Extract<InboxCall, { tag: K }>): Promise<InboxReply<K>> {
     if (!this.line) throw new Error("Disconnected");
-    return await this.line.inbox(owner, call);
+    // Dismissing the spoken question does not confirm a separate tap.
+    const attempt = "attempt" in call ? call.attempt : undefined;
+    if (attempt) this.unconfirmed.add(attempt.id);
+    try {
+      const result = await this.line.inbox(owner, call);
+      if (attempt) this.unconfirmed.delete(attempt.id);
+      return result;
+    } catch (error) {
+      if (attempt?.checking === false) this.unconfirmed.delete(attempt.id);
+      throw error;
+    }
   }
 
   end() { this.finish(); }
@@ -211,6 +274,7 @@ export class PhoneCall {
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
     const { line } = this;
+    this.route.remember(line?.way?.());
     this.line = undefined;
     // The computer also ends a call whose phone stays away.
     void Promise.race([line?.call({ tag: "end", call: this.id }).catch(() => {}), pause(END_MS, this.wire.signal)]).finally(() => {
@@ -243,31 +307,55 @@ export class PhoneCall {
       : "Couldn’t reach your computer. Check the phone’s connection and try again.";
   }
 
+  private cancel(timer: ReturnType<typeof setTimeout>) {
+    clearTimeout(timer);
+    this.timers.delete(timer);
+  }
+
   private timer(run: () => void, ms: number) {
     const timer = setTimeout(() => {
       this.timers.delete(timer);
       if (!this.over) run();
     }, ms);
     this.timers.add(timer);
+    return timer;
   }
 
   private state(): VoiceState {
     if (this.over) return "ended";
-    if (this.lostAt !== undefined || this.soundless) return "lost";
+    if (this.replaying || this.soundless) return "lost";
     if (!this.live) return "connecting";
     if (this.interrupted) return "paused";
+    if (!this.attached) return this.facts.muted ? "muted" : "connecting";
     if (this.facts.speaking) return "speaking";
     if (this.tools.size) return "tool";
     if (this.thinking) return "thinking";
-    return this.facts.muted ? "muted" : "listening";
+    if (this.facts.muted) return "muted";
+    return this.view.microphone === "on" ? "listening" : "connecting";
   }
 
   private publish(change: Partial<VoiceView>) {
     this.view = { ...this.view, ...change };
-    this.view.state = this.state();
     this.view.tool = this.over ? undefined : [...this.tools.values()].at(-1);
     const [track] = this.stream?.getAudioTracks() ?? [];
     this.view.microphone = !track || track.readyState !== "live" ? "off" : track.enabled ? "on" : "muted";
+    this.view.state = this.state();
+    const lost = this.view.state === "lost";
+    const ready = this.attached && !this.interrupted && this.view.microphone !== "off";
+    this.route.observe(this.platform.now(), ready, lost, this.over);
+    if (lost && !this.lossTimer && !this.sounded) {
+      this.lossTimer = this.timer(() => {
+        this.lossTimer = undefined;
+        this.lossCue();
+      }, 1_500);
+    } else if (!lost) {
+      if (this.lossTimer) this.cancel(this.lossTimer);
+      this.lossTimer = undefined;
+      if (ready && !this.over && (this.sounded || this.replacement)) {
+        this.platform.tones?.(this.replacement ? [440, 550, 660] : [440, 660]);
+        this.sounded = this.replacement = false;
+      }
+    }
     this.changed(this.view);
   }
 
@@ -300,26 +388,47 @@ export class PhoneCall {
     this.watch("speaking", stream);
   }
 
+  private measure(peer: RTCPeerConnection) {
+    void this.route.measure(peer, () => this.platform.now());
+    this.timer(() => this.measure(peer), 5_000);
+  }
+
   private peerChanged(peer: RTCPeerConnection) {
     if (this.over || peer !== this.peer) return;
     if (peer.connectionState === "connected") {
+      if (!this.connected) this.measure(peer);
       this.connected = true;
       void this.openMicrophone();
       const back = this.soundless;
-      this.soundless = false;
+      if (back) this.cancel(back);
+      this.soundless = undefined;
       if (back) this.publish({});
     } else if (peer.connectionState === "failed" || peer.connectionState === "closed") this.dropped();
     else if (peer.connectionState === "disconnected" && !this.soundless) {
       // Wi-Fi changed to cellular, or a short gap. The service offers no way to move a call.
-      this.soundless = true;
+      this.soundless = this.timer(() => this.dropped(), SOUNDLESS_MS);
       this.publish({});
-      this.timer(() => { if (this.soundless) this.dropped(); }, SOUNDLESS_MS);
     }
+  }
+
+  private lossCue() {
+    if (!this.live || this.interrupted || this.sounded) return;
+    this.sounded = true;
+    this.platform.tones?.([660, 440]);
+  }
+
+  private disconnected(reason: string, replace = false) {
+    this.route.observe(this.platform.now(), false, true, false);
+    this.lossCue();
+    if (this.unconfirmed.size || this.tools.size || (this.view.ask && !settled(this.view.ask))) {
+      return this.finish("The call dropped. An action may have finished. Check before asking again.");
+    }
+    this.finish(reason, replace ? { dropped: true } : {});
   }
 
   private dropped() {
     // While another app has the sound, a new call would open the microphone into it.
-    this.finish("The sound connection was lost. Tap to talk again.", this.live && !this.interrupted ? { dropped: true } : {});
+    this.disconnected("The sound connection was lost. Tap to talk again.", this.attached && !this.interrupted);
   }
 
   /** Only once the voice can hear, so the light on the phone never runs ahead of it. */
@@ -344,8 +453,13 @@ export class PhoneCall {
       track!.onunmute = () => this.interrupt("track", false);
       // Those only report changes. It may open silenced.
       if (track!.muted) this.interrupt("track", true);
+      if (this.over) return;
       this.applyMicrophone();
+      this.publish({});
       await this.sender!.replaceTrack(track!);
+      if (this.over) return;
+      if (track!.readyState !== "live") return this.finish("The microphone stopped. Tap to talk again.");
+      this.attached = true;
       this.watch("hearing", stream);
       this.quietSince = this.platform.now();
       this.publish({});
@@ -373,9 +487,7 @@ export class PhoneCall {
   private sample() {
     this.timer(() => {
       for (const meter of this.meters) meter.read();
-      // Settings can change it during the call.
-      const approvals = this.platform.approvals();
-      if (approvals !== this.facts.approvals) this.push({ approvals: this.facts.approvals = approvals });
+      this.approvalChanged();
       const now = this.platform.now();
       this.sound("speaking", now - this.heardAt.speaking < SPEAKING_END_MS && !this.interrupted);
       this.sound("hearing", now - this.heardAt.hearing < HEARING_END_MS);
@@ -421,18 +533,23 @@ export class PhoneCall {
 
   private lostLine(line: VoiceLine) {
     if (this.over || this.line !== line) return;
+    this.route.remember(line.way?.());
     this.line = undefined;
     line.close();
     // Before the start was answered there is no call to return to.
     if (!this.listening) return this.finish(this.sentence(undefined));
-    this.lostAt = this.platform.now();
+    const retry = this.lostAt !== undefined;
+    this.lostAt ??= this.platform.now();
+    this.replaying = true;
+    if (this.confirmBy) this.cancel(this.confirmBy);
+    this.confirmBy = undefined;
     this.publish({});
-    void this.redial();
+    void this.redial(retry);
   }
 
   /** The sound may go on meanwhile. The computer keeps the call for a while. */
-  private async redial() {
-    for (let attempt = 0; !this.over; attempt++) {
+  private async redial(retry: boolean) {
+    for (let attempt = retry ? 1 : 0; !this.over; attempt++) {
       const left = () => LOST_MS - (this.platform.now() - this.lostAt!);
       await pause(Math.min(3_000, attempt * 500, left()), this.life.signal);
       if (this.over) return;
@@ -446,17 +563,21 @@ export class PhoneCall {
           tried.abort();
           continue;
         }
-        this.lostAt = undefined;
+        if (line !== this.line) return;
+        if (left() <= 0) break;
+        // Older gateways can hold a quiet pull for eight seconds. Allow that
+        // plus a round trip on this line, without extending the dial window.
+        this.confirmBy = this.timer(() => this.disconnected("The connection to your computer was lost. Tap to talk again."),
+          Math.max(left(), 8_000 + DIAL_MS));
         // The computer may have missed any of these while the line was down.
         this.resend();
-        this.publish({});
         void this.listen(line);
         return;
       } catch (error) {
-        if (error instanceof VoiceBlocked) return this.finish(error.message);
+        if (error instanceof VoiceBlocked) return this.disconnected(error.message);
       }
     }
-    this.finish("The connection to your computer was lost. Tap to talk again.");
+    this.disconnected("The connection to your computer was lost. Tap to talk again.");
   }
 
   private listening = false;
@@ -467,7 +588,10 @@ export class PhoneCall {
       try { ({ events } = await line.call({ tag: "pull", call: this.id, line: this.dials, after: this.after })); }
       catch (error) {
         if (this.over || line !== this.line) return;
-        if (error instanceof VoiceRefused) return this.finish(this.sentence(error));
+        if (error instanceof VoiceRefused) {
+          if (this.replaying) return this.disconnected(error.message);
+          return this.finish(error.message);
+        }
         return this.lostLine(line);
       }
       for (const { seq, event } of events) {
@@ -476,6 +600,16 @@ export class PhoneCall {
         if (seq <= this.after) continue;
         this.after = seq;
         await this.apply(event);
+      }
+      // Any reply confirms the line. Only an empty pull confirms that no
+      // later replay batch holds the end of this call.
+      if (!this.over && line === this.line && this.replaying) {
+        if (this.confirmBy) this.cancel(this.confirmBy);
+        this.confirmBy = this.lostAt = undefined;
+        if (!events.length) {
+          this.replaying = false;
+          this.publish({});
+        }
       }
     }
   }
@@ -521,11 +655,19 @@ export class PhoneCall {
 
   private push(change: Change) {
     if (this.over) return;
-    // On a slow line only the last of these matters. What was heard keeps its order.
-    const [name] = Object.keys(change) as (keyof Change)[];
-    if (name === "muted" || name === "visible" || name === "viewing" || name === "approvals") {
-      const same = this.changes.findIndex(waiting => name! in waiting);
+    // Keep one pending revocation per setting ahead of ordinary updates.
+    // A restore can replace another restore but never erase a brief lock,
+    // mute or opt-out. Preserve the order of sound edges and dismissals.
+    const key = (["visible", "muted", "approvals", "viewing"] as const).find(name => name in change);
+    if (key) {
+      const same = this.changes.findIndex(waiting => key in waiting && !revokesApproval(waiting));
       if (same >= 0) this.changes.splice(same, 1);
+      if (revokesApproval(change)) {
+        if (this.changes.some(waiting => key in waiting)) return;
+        const first = this.changes.findIndex(waiting => !revokesApproval(waiting));
+        this.changes.splice(first < 0 ? this.changes.length : first, 0, change);
+        return this.flush();
+      }
     }
     this.changes.push(change);
     this.flush();
@@ -541,8 +683,8 @@ export class PhoneCall {
 
   private flush() {
     const { line } = this;
-    // The one that waits for events keeps the fourth place on this line.
-    while (line && this.listening && this.sending < 3 && this.changes.length) {
+    // Reserve one place for listening and one for ending the call.
+    while (line && this.listening && this.sending < 2 && this.changes.length) {
       const change = this.changes.shift()!;
       this.sending++;
       void line.call({ tag: "push", call: this.id, line: this.dials, ...change }).catch((error: unknown) => {

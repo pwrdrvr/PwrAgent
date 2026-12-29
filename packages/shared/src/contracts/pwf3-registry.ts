@@ -28,7 +28,7 @@ import {
   PWF3_VISUALIZATION_PREVIEW_VERSION,
   PWF3_VISUALIZATION_SNAPSHOT_VERSION,
   PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, PWF3_LINK_REFUSAL_VERSION, PWF3_GIT_WORKSPACE_VERSION,
-  PWF3_WINDOW_SUMMARY_VERSION,
+  PWF3_WINDOW_SUMMARY_VERSION, PWF3_VOICE_MERGE_VERSION,
   WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
@@ -2074,7 +2074,8 @@ function buildCommands() {
       row({ outcome: one("revoked", "not_found"), notifiedPlatform: bool })),
     "setup.decide": operate(ownerTarget, ownerWork.setupDecideRequest, ownerWork.setupDecideReply),
     "git.merge": command(5, mergeScopes, Connect.viewer)(mergeTarget,
-      row({ expected: mergeExpected, method: prMethod, rememberMethod: opt(bool) }), mergeOutcome),
+      row({ expected: mergeExpected, method: prMethod, rememberMethod: opt(bool),
+        voiceCard: opt(row({ key: ownerWork.inboxKey, digest })) }), mergeOutcome),
   });
   return { ...placementCommands(), ...turnCommands(), ...workspaceCommands(), ...administration() };
 }
@@ -2929,7 +2930,8 @@ function buildRegistry() {
     const { dispatch, lookup, receipt } = commandSchemas(tag);
     if (tag === "git.merge") {
       const options = { variant: tag, profileVersion: PWF3_GIT_WORKSPACE_VERSION, phoneRoute: viewerRoute };
-      register("command.dispatch", profileId, mask, dispatch, receipt, options);
+      register("command.dispatch", profileId, mask, dispatch, receipt, options, ({ typedInput }) =>
+        "voiceCard" in typedInput ? { profileVersion: PWF3_VOICE_MERGE_VERSION } : {});
       register("command.receipt", profileId, mask, lookup, receipt, options);
       continue;
     }

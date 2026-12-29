@@ -85,6 +85,17 @@ function receipt(tag: string, target: DetCbor) {
   return tuple("request", "owner", new Uint8Array(32), "dispatching", 1, 2, 10,
     undefined, undefined, undefined, tag, target, tuple(1, 2));
 }
+function voiceMerge(marked: boolean): Witness {
+  // Match the published minimum dispatch byte for byte apart from the card.
+  const target = tuple(tuple("x", "x"), "x");
+  const input = tuple(tuple("x", "x", "x", "x", false), "squash");
+  if (marked) input.set(4, tuple("x", new Uint8Array(32)));
+  return {
+    change: "voiceMergeCard", profile: 5, floor: 3, grant: 55n, method: "command.dispatch", plain: !marked,
+    request: tuple("git.merge", "x", "x", 0, new Uint8Array(32), target, input),
+    reply: receipt("git.merge", target).set(1, "x").set(2, "x"),
+  };
+}
 const create = tuple("thread.create", "owner", "request", tuple("owner"));
 const staged = new Map(create).set(6, true);
 const starting = receipt("thread.create", tuple("owner")).set(14, [tuple("setup", 1)]);
@@ -107,6 +118,7 @@ const witnesses: Witness[] = [
   { ...snapshot, request: tuple("download", "preview", previewTarget, tuple().set(8, "/chart.html").set(9, "message").set(10, "turn")),
     reply: tuple(tuple("id", new Uint8Array(32), 1, "chart.html", "application/vnd.pwragent.visualization+html", "owner", 30000, "preview"),
       tuple("prepared", 0)) },
+  voiceMerge(false), voiceMerge(true),
   { ...preview, request: tuple("download", "preview", previewTarget, tuple("/reports/chart.html")), reply: previewReply, plain: true },
   { ...preview, request: tuple("download", "preview", previewTarget, tuple().set(8, "/chart.html")), reply: previewReply },
   { ...pin, request: pins(), reply: page, plain: true },

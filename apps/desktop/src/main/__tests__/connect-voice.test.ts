@@ -9,6 +9,8 @@ import { approval, offer, send, talk, voiceGateway, type VoiceGateway } from "./
 
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({}) }));
 vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
+// The owner answers the phone's sharing probe from its own navigation index.
+vi.mock("../app-server/navigation-query-source", () => ({ loadLocalNavigationQueryIndex: async () => ({ threads: [], directories: [] }) }));
 
 // Only the clock that measures speech is a fake. Encryption runs on the real one.
 beforeEach(() => { vi.useFakeTimers({ toFake: ["performance"] }); });
@@ -163,7 +165,7 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
       expect((await gateway.voice.tool(tool, { key, ...where, choice: "accept", answers: [{ id: "0", values: ["yes"] }] })).ok).toBe(false);
     }
     expect(target.respond).not.toHaveBeenCalled();
-    expect(gateway.voice.state.director!.spec.tools.map(({ name }) => name)).toEqual(["list_waiting", "read_waiting", "ask_for_approval", "answer_question", "mark_todo_done"]);
+    expect(gateway.voice.state.director!.spec.tools.map(({ name }) => name)).toEqual(["list_waiting", "read_waiting", "set_computer_use", "ask_for_approval", "answer_question", "mark_todo_done"]);
   });
 
   it("asks again when the request changed under the same name", async () => {
@@ -220,14 +222,22 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
   it("needs a tap for what cannot be undone, and when the phone is locked", async () => {
     const { gateway, target, line, key, where } = await setup("git push --force");
     const { value } = await gateway.voice.tool("ask_for_approval", { key, ...where });
-    expect(value).toMatchObject({ needsTap: true });
+    expect(value).toMatchObject({ needsTap: true, say: expect.stringContaining("parked") });
+    expect(value.say).not.toMatch(/tap|unlock|screen|button/iu);
     await vi.waitFor(() => expect(line.state()).toBe("tap"));
     await readOut(gateway, line, value.say);
     await person(gateway, line, "Yes.");
     target.state.serverRequests = [approval("one")];
     await line.say({ visible: false });
-    expect((await gateway.voice.tool("ask_for_approval", { key, ...where })).value).toMatchObject({ needsTap: true, say: expect.stringContaining("Unlock your phone") });
+    expect((await gateway.voice.tool("ask_for_approval", { key, ...where })).value).toMatchObject({ needsTap: true, say: expect.stringContaining("parked") });
     await person(gateway, line, "Yes.");
+    expect(target.respond).not.toHaveBeenCalled();
+    expect(await waitingKey(gateway, "approval")).toBe(key);
+    await line.say({ visible: true });
+    const again = await gateway.voice.tool("ask_for_approval", { key, ...where });
+    await readOut(gateway, line, again.value.say);
+    await line.say({ visible: false });
+    expect(gateway.voice.speak).toHaveBeenCalledWith(expect.stringContaining("parked"));
     expect(target.respond).not.toHaveBeenCalled();
   });
 
@@ -247,6 +257,41 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
   });
 });
 
+it.each(["owner", "pinned"] as const)("applies exclusions set while the person is answering a start card (%s)", async route => {
+  const gateway = await voiceGateway();
+  const destination = route === "pinned" ? gateway.remote : gatewayId;
+  gateway.desks.get(gatewayId)!.state.todos = [{
+    id: "card", backend: "codex", threadId: "same", title: "Audit", kind: "handoff", status: "open", createdAt: 1, updatedAt: 1,
+    action: { type: "start_thread", prompt: "Audit it.", executionMode: "default",
+      ...(route === "pinned" ? { directorDestination: { instanceId: destination, instanceLabel: "Studio 1", isLocal: false } } : {}) },
+  } as ThreadTodo];
+  const run = vi.spyOn(gateway.gateway.owner.todos!, "runAction");
+  const line = await talk(await gateway.dial());
+  const key = await waitingKey(gateway, "todo");
+  await gateway.voice.tool("read_waiting", { key });
+  const { value } = await gateway.voice.tool("ask_for_approval", { key });
+  await readOut(gateway, line, value.say);
+  await vi.waitFor(() => expect(line.state()).toBe("listening"));
+  expect((await gateway.voice.tool("set_computer_use", { instanceId: destination, use: "exclude" })).ok).toBe(true);
+  await person(gateway, line, "Go ahead and approve it.");
+  await vi.waitFor(() => expect(["allowed", "closed"]).toContain(line.state()));
+  expect(run).not.toHaveBeenCalled();
+  expect(line.asks().at(-1)?.note).toContain("excluded");
+});
+
+it("does not guess a remote card's pinned destination from its display label", async () => {
+  const gateway = await voiceGateway();
+  gateway.desks.get(gateway.remote)!.state.todos = [{
+    id: "card", backend: "codex", threadId: "same", title: "Audit", kind: "handoff", status: "open", createdAt: 1, updatedAt: 1,
+    action: { type: "start_thread", prompt: "Audit it.", executionMode: "default",
+      directorDestination: { instanceId: gatewayId, instanceLabel: "Laptop", isLocal: false } },
+  } as ThreadTodo];
+  await talk(await gateway.dial());
+  const args = { key: await waitingKey(gateway, "todo"), instanceId: gateway.remote };
+  await gateway.voice.tool("read_waiting", args);
+  expect((await gateway.voice.tool("ask_for_approval", args)).value).toMatchObject({ needsTap: true });
+});
+
 it("reads a card before its action can be asked for, and runs exactly that action", async () => {
   const gateway = await voiceGateway();
   const { state } = gateway.desks.get(gatewayId)!;
@@ -264,6 +309,12 @@ it("reads a card before its action can be asked for, and runs exactly that actio
   await person(gateway, line, "Go ahead and approve it.");
   await vi.waitFor(() => expect(line.state()).toBe("allowed"));
   expect(runAction).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "card", actionId: "start_thread", start: expect.objectContaining({ executionMode: "default" }) }));
+  const listing = await gateway.voice.tool("list_federation_instances", {}, async () => ({
+    success: true, contentItems: [{ type: "inputText", text: JSON.stringify({
+      instances: [{ instanceId: gatewayId, isLocal: true, status: "connected", capabilities: [] }],
+    }) }],
+  }));
+  expect(listing.value.instances[0].placement.startsThisCall).toBe(1);
   state.todos = [card("full-access")];
   await gateway.voice.tool("read_waiting", { key });
   expect((await gateway.voice.tool("ask_for_approval", { key })).value).toMatchObject({ needsTap: true });
@@ -305,6 +356,20 @@ describe("ordinary tools", () => {
     expect(forward).not.toHaveBeenCalled();
   });
 
+  it.each([0, 3, 7] as const)("lists only owner-shared profiles and recommends only manageable ones (grant %i)", async grant => {
+    const gateway = await voiceGateway(grant);
+    await talk(await gateway.dial());
+    const instances = [gatewayId, gateway.remote].map(instanceId => ({
+      instanceId, isLocal: instanceId === gatewayId, status: "connected", capabilities: ["thread_navigation", "turn_control", "launchpad_metadata"],
+    }));
+    const { ok, value } = await gateway.voice.tool("list_federation_instances", { includeLoad: true },
+      async () => result({ instances, totalCount: instances.length }));
+    expect(ok).toBe(true);
+    expect(value.instances.map((item: { instanceId: string }) => item.instanceId)).toEqual(grant ? [gatewayId, gateway.remote] : [gatewayId]);
+    // An operating owner link supplies manage only when the phone itself has it.
+    expect(new Set(value.suggestedInstanceIds)).toEqual(new Set(grant === 7 ? [gatewayId, gateway.remote] : [gatewayId]));
+  });
+
   it("acts only where this phone may act, on the thread that was named, and passes on no file or access", async () => {
     const gateway = await voiceGateway(3);
     await talk(await gateway.dial());
@@ -312,7 +377,10 @@ describe("ordinary tools", () => {
     const message = { backend: "codex", threadId: "same", prompt: "Go on" };
     expect((await gateway.voice.tool("send_message_to_thread", { ...message, instanceId: gateway.remote }, forward)).value.message).toContain("may only read on Studio 1");
     expect((await gateway.voice.tool("send_message_to_thread", { ...message, attachments: [{ sourcePath: "/etc/hosts" }] }, forward)).ok).toBe(false);
-    expect((await gateway.voice.tool("create_instance_thread", { instanceId: gatewayId, projectKey: "p", input: "x", executionMode: "full-access" }, forward)).value.message).toContain("needs a tap");
+    const denied = await gateway.voice.tool("create_instance_thread", {
+      instanceId: gatewayId, projectKey: "p", input: "x", executionMode: "full-access",
+    }, forward);
+    expect(denied.value.message).toBe("More access needs a tap, so it can wait until you’re parked.");
     expect(forward).not.toHaveBeenCalled();
     // Without an owner the tool must not go and look for the thread elsewhere.
     expect((await gateway.voice.tool("send_message_to_thread", { ...message, sandbox: "danger-full-access" }, forward)).ok).toBe(true);

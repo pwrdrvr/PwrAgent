@@ -554,8 +554,8 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x7ded` | `{1:2,2:22,3:1,4:1,5:2,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:18}` | 8191 |
-| Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:2,10:1,13:18}` | 639 |
+| Current desktop | `0x7ded` | `{1:2,2:22,3:1,4:1,5:3,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:18}` | 8191 |
+| Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:3,10:1,13:18}` | 639 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x7dec`). Set bit 9 only while a native QUIC link is available (`0x7fed` with compression).
 - *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. Unverified ingress and initial pairing omit bits 7, 12 and 14 and profiles 5 and 10 and offer THREADS_CORE 1 with a scope ceiling of 15. Dashboard coverage key 7 is true only for a reachable, authorized thread owner when both legs negotiate bit 12. Each device starts with read (3) or read and send (15). The offered mask is a ceiling. Only a local operator on the paired computer can add optional permissions to a sending phone.
@@ -564,6 +564,8 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 **CONNECT 17 viewer operations.** Feature bit 14 (`CORE_PHONE_OPERATIONS`) allows a verified phone to receive dashboard coverage key 8. This optional field carries the approved extra scope bits for that owner. It requires thread access 7 and CONNECT 17 on both links. The gateway intersects the device approval with both directions of the current owner link and the corresponding owner policy and profile versions. Missing coverage never authorizes an operation. Narrow live grants immediately. Wider grants require a new session.
 
 For Git, require WORKSPACE_GIT 2. A verified phone needs explicit Git read permission (16) plus 7. A merge also needs explicit merge permission (32), for 55 in total. A proposal uses `git.preflight` selector key 5 with a thread and an attached PR URL. The owner returns allowed methods and the exact source and target branches, head, base tip and queue requirement. `git.merge` binds this observation to a selected method and thread. The owner rechecks the current grants, holds, attachment, forge state and selection before publication. The GitHub queue may select the actual method. A viewer must never convert a queue proposal to a direct merge. Reuse the command identity and payload hash to look up an uncertain effect or replay a dropped answer. No phone call may request an admin bypass or remember a preference. Desktop peers retain `git.squashMerge` for WORKSPACE_GIT 1 and explicit desktop admin operations. Never retry a failed new operation through this older command.
+
+A spoken squash confirmation requires WORKSPACE_GIT 3 on both the paired phone and any owner link. A phone offering this revision must preserve pending locks, mutes and approval opt-outs even if the user restores a setting before the next send. The gateway cancels the question on reconnect. The `git.merge` dispatch adds typed input key 4 with the Inbox key and 32-byte digest. The owner must recheck the card and policy at the write. Never remove this binding to reach an older owner. Ordinary merges and receipt lookups retain revision 2.
 
 For the selected checkout, use `git.workingState` or `git.diff` with the thread in selector field 1 and `true` in field 2. The owner resolves the checkout. No caller path, ref or provider credentials are accepted. Status returns branch and change counts, a partial indicator, up to eight attached pull requests, a revision and a replay cursor. Pass the status revision in diff selector field 3. The diff covers tracked changes relative to the observed HEAD, up to 48 KiB of UTF-8 with explicit truncation. A status revision identifies the checkout, HEAD and porcelain state. Two edits can have identical counts and flags. Never use this revision as a content hash or as merge authority.
 
@@ -637,6 +639,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 4 THREAD_DEPENDENCIES | — | 1 / 8 | `collection.read` / D | R→O | edges / mutations |
 | 5 WORKSPACE_GIT | — | 17 / 32 | `collection.read`, Q / D | R→O | dirs, branches, commits, PRs, status, diff / writes |
 | 5 WORKSPACE_GIT v2 | 14 on phone routes | 19 (23 on phone routes) / 55 | Q, `events.subscribe/git`, D | R→O via optional G | selected checkout reads and changes / conditional preflight, merge and receipt |
+| 5 WORKSPACE_GIT v3 | 14 on phone routes | 55 | D | R→O via optional G | squash merge bound to a voice confirmation and Inbox card |
 | 6 SCHEDULED_ACTIONS | — | 1 / 8 | `collection.read` / D | R→O | actions / upsert, cancel, run |
 | 7 MESSAGING | — | 2048 | Q, D | R→O | destinations and bindings / delivery |
 | 8 FACTORY | — | 1024 | Q, D | R→O | projects, runs and policies / steps and fencing |

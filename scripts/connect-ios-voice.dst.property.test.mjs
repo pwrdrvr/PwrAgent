@@ -11,9 +11,9 @@ const studio = "00000000-0000-4000-8000-000000000001";
 
 function rig({ fleet: options, sound: heard, approvals = true } = {}) {
   const fleet = voiceFleet([{ id: studio, name: "Studio" }], options), sound = phoneSound(heard);
-  const state = { hidden: false, blocked: undefined, dials: 0, opened: [], sockets: [], views: 0, wrong: undefined };
+  const state = { tones: [], hidden: false, approvals, blocked: undefined, dials: 0, opened: [], sockets: [], views: 0, wrong: undefined };
   const call = new PhoneCall({
-    ...sound.platform, hidden: () => state.hidden, approvals: () => approvals, now: () => performance.now(),
+    ...sound.platform, tones: notes => state.tones.push(notes), hidden: () => state.hidden, approvals: () => state.approvals, now: () => performance.now(),
     async dial(signal, lost) {
       state.dials++;
       await state.slow;
@@ -22,13 +22,16 @@ function rig({ fleet: options, sound: heard, approvals = true } = {}) {
       state.sockets.push(socket);
       // The app's own socket closes with the signal, whatever is still on its way.
       signal.addEventListener("abort", () => socket.close(), { once: true });
-      return voiceLine(await fleet.openViewer({ id: studio }, { socket }, signal, () => {}, lost));
+      const line = voiceLine(await fleet.openViewer({ id: studio }, { socket }, signal, () => {}, lost));
+      state.line = line;
+      return line;
     },
   }, view => {
     state.views++;
     // Whoever looks at the phone must be told the truth about the microphone, at every moment.
     const open = sound.live > 0 && sound.track.enabled;
     if ((view.microphone === "on") !== open) state.wrong ??= `${view.state} says ${view.microphone} with ${sound.live} live`;
+    if (view.state === "listening" && (!open || sound.peers[0]?.sent !== sound.track)) state.wrong ??= "Listening before audio";
   }, thread => state.opened.push(thread));
   return { fleet, line: fleet.line, sound, state, call };
 }
@@ -75,9 +78,12 @@ it("tells the truth about the microphone, loses no words, and leaves nothing ope
   await fc.assert(fc.asyncProperty(fc.array(op, { minLength: 1, maxLength: 25, size: "max" }), async list => {
     const it = await running(), { call, line, sound, state } = it;
     const told = [];
-    let muted = false, hidden = false, thinking = false;
+    let muted = false, hidden = false, thinking = false, disconnected = false;
     const held = new Set();
     for (const { kind, who, side, ms } of list) {
+      // A terminal event can arrive while the next dial is backing off. Only
+      // an open wire can deliver end. Take the observation before local teardown.
+      if (!call.over) disconnected = line.open === 0;
       if (kind === "words") {
         const text = "Line " + told.length + ".";
         if (!call.over && !line.refuse) told.push(text);
@@ -116,9 +122,10 @@ it("tells the truth about the microphone, loses no words, and leaves nothing ope
         expect(believed(line)).toMatchObject({ speaking: false, hearing: false, muted, visible: !hidden });
         expect(call.view.words.map(({ text }) => text)).toEqual(told.slice(-40));
       }
+      if (!call.over) disconnected = line.open === 0;
       call.end();
     }
-    await gone(it);
+    await gone(it, disconnected);
   }), { numRuns: Number(process.env.MBT_RUNS) || 40 });
 }, process.env.MBT_RUNS ? 120_000 : undefined);
 
@@ -128,6 +135,7 @@ it("closes everything when the person ends it at any point of the start", async 
     // Every answer from iOS and from the computer comes in any order.
     it.state.slow = s.schedule(Promise.resolve());
     sound.wait = s.schedule(Promise.resolve());
+    sound.replacing = s.schedule(Promise.resolve());
     void call.start();
     line.tell({ kind: "answer", sdp: "v=0\r\n" }, { kind: "live" });
     for (let step = 0; step < steps; step++) {
@@ -138,6 +146,7 @@ it("closes everything when the person ends it at any point of the start", async 
     call.end();
     while (s.count()) await s.waitOne();
     await gone(it);
+    expect(it.state.wrong).toBeUndefined();
   }), { numRuns: Number(process.env.MBT_RUNS) || 40 });
 }, process.env.MBT_RUNS ? 120_000 : undefined);
 
@@ -169,6 +178,99 @@ it("ends when the voice service never answers", async () => {
   await gone(it);
 });
 
+// Gateway control and the four steps on the audio path can finish independently.
+async function waitingFor(step, replacement = false) {
+  const it = rig(), { call, sound, line } = it;
+  const gate = Promise.withResolvers();
+  if (step === "microphone") sound.wait = gate.promise;
+  if (step === "replaceTrack") sound.replacing = gate.promise;
+  void call.start(replacement);
+  await tick();
+  const peer = sound.peers[0], answer = { kind: "answer", sdp: "v=0\r\n" };
+  if (step === "peer") peer.setRemoteDescription = async () => {
+    peer.ontrack({ streams: [{ getTracks: () => [] }] });
+    peer.become("connecting");
+  };
+  if (step !== "answer") line.tell(answer);
+  line.tell({ kind: "live" });
+  await tick(9_050);
+  return { ...it, release() {
+    if (step === "answer") line.tell(answer);
+    else if (step === "peer") peer.become("connected");
+    else gate.resolve();
+  } };
+}
+
+const startup = ["answer", "peer", "microphone", "replaceTrack"];
+it.each(startup)("waits for %s before listening and keeps the established call", async step => {
+  const it = await waitingFor(step), { call, state, sound } = it;
+  expect(call.view.state).toBe("connecting");
+  expect(call.view.microphone).toBe(step === "replaceTrack" ? "on" : "off");
+  it.release();
+  await tick();
+  expect(call.view).toMatchObject({ state: "listening", microphone: "on" });
+  expect(state.wrong).toBeUndefined();
+  expect(sound.opened).toBe(1);
+  await tick(14_000);
+  sound.peers[0].become("disconnected");
+  await tick(3_000);
+  expect(call.view.state).toBe("lost");
+  call.end();
+  await gone(it);
+});
+
+it.each(startup)("ends once at the original deadline even if %s completes late", async step => {
+  const it = await waitingFor(step), { call, state, sound, line } = it;
+  await tick(25_000 - 9_050 - 1);
+  expect(call.over).toBe(false);
+  await tick(1);
+  expect(call.view.reason).toContain("didn’t connect");
+  expect(call.view.dropped).toBeUndefined();
+  expect(sound.live).toBe(0);
+  const { views } = state;
+  it.release();
+  await gone(it);
+  expect(state.views).toBe(views);
+  expect(state.wrong).toBeUndefined();
+  expect(line.tags.filter(tag => tag === "start" || tag === "end")).toEqual(["start", "end"]);
+});
+
+it("does not replace a failed peer that never carried microphone audio", async () => {
+  const it = await waitingFor("peer");
+  it.sound.peers[0].become("failed");
+  expect(it.call.view.dropped).toBeUndefined();
+  await gone(it);
+});
+
+it.each([true, false])("waits for attachment before confirming a replacement (hidden: %s)", async hidden => {
+  const it = await waitingFor("replaceTrack", true), { call, state } = it;
+  call.mute(true);
+  expect(state.tones).toEqual([]);
+  if (hidden) call.visible(false);
+  it.release();
+  await tick();
+  expect(call.over).toBe(hidden);
+  expect(state.tones).toEqual(hidden ? [] : [[440, 550, 660]]);
+  call.end();
+  await gone(it);
+});
+
+it("keeps mute and interruption in force through microphone attachment", async () => {
+  const it = await waitingFor("replaceTrack"), { call, sound } = it;
+  call.mute(true);
+  expect(call.view).toMatchObject({ state: "muted", microphone: "muted" });
+  call.interrupt("phone", true);
+  it.release();
+  await tick(17_000);
+  expect(call.view).toMatchObject({ state: "paused", microphone: "muted" });
+  call.interrupt("phone", false);
+  expect(sound.track.enabled).toBe(false);
+  call.mute(false);
+  expect(call.view).toMatchObject({ state: "listening", microphone: "on" });
+  call.end();
+  await gone(it);
+});
+
 it("comes back to its call after a break, and gives up when the computer has", async () => {
   const it = await running(), { call, line, state } = it;
   line.tell(said("One."));
@@ -181,6 +283,8 @@ it("comes back to its call after a break, and gives up when the computer has", a
   line.tell(said("Two."));
   signal.resolve();
   await tick(2_000);
+  line.waiting?.();
+  await tick();
   expect(call.view.state).toBe("listening");
   expect(call.view.words.map(({ text }) => text)).toEqual(["One.", "Two."]);
   expect(line.tags.filter(tag => tag === "start")).toHaveLength(1);
@@ -202,6 +306,8 @@ it("gives up an attempt that hangs on the network it left, and tries again", asy
   await tick(1_000);
   state.slow = undefined;
   await tick(8_000);
+  line.waiting?.(); // An empty successful pull confirms this call.
+  await tick();
   expect(call.view).toMatchObject({ state: "listening", microphone: "on" });
   // The first attempt answers late. It must not take the call over, or stay open.
   stuck.resolve();
@@ -210,6 +316,35 @@ it("gives up an attempt that hangs on the network it left, and tries again", asy
   line.tell(said("Still here."));
   await tick();
   expect(call.view.words.at(-1).text).toBe("Still here.");
+  call.end();
+  await gone(it);
+});
+
+it("keeps cancellation edges when a busy phone immediately restores its settings", async () => {
+  const it = await running(), { call, line, state } = it;
+  line.pushes.length = 0;
+  const gate = Promise.withResolvers();
+  const send = state.line.call;
+  state.line.call = async request => {
+    if (request.dismiss) await gate.promise;
+    return send(request);
+  };
+  // Occupy both sends and leave another dismissal waiting behind them.
+  for (const id of [1, 2, 3]) call.dismiss(id);
+  for (let i = 0; i < 40; i++) {
+    const on = i % 2 === 1;
+    call.visible(on);
+    call.mute(!on);
+    state.approvals = on;
+    await tick(300);
+  }
+  gate.resolve();
+  await tick();
+  expect(line.pushes).toEqual([
+    { dismiss: 1 }, { dismiss: 2 },
+    { visible: false }, { muted: true }, { approvals: false },
+    { dismiss: 3 }, { visible: true }, { muted: false }, { approvals: true },
+  ]);
   call.end();
   await gone(it);
 });
@@ -296,12 +431,19 @@ it("joins the pieces of a sentence, and applies an event that comes twice once",
   await gone(it);
 });
 
-it("ends at once when the computer no longer knows the call", async () => {
-  const it = await running(), { call, line } = it;
+it.each([false, true])("signals a refused reconnect at once (action pending %s)", async pending => {
+  const it = await running(), { call, line, state } = it;
+  if (pending) {
+    line.tell({ kind: "tool", use: 1, tool: "send_message_to_thread", state: "running" });
+    await tick();
+  }
   line.call = "another";
   line.cut();
-  await tick(1_500);
-  expect(call.view.reason).toBe("This call ended.");
+  await tick(100);
+  expect(state.tones).toEqual([[660, 440]]);
+  if (pending) expect(call.view.reason).toContain("Check before asking again");
+  else expect(call.view.reason).toBe("This call ended.");
+  expect(call.view.dropped).toBeFalsy();
   line.call = undefined;
   await gone(it);
 });
@@ -342,7 +484,7 @@ it("carries on in a new call only when the sound broke", async () => {
   await tick(5_000);
   expect(broken.call.view.state).toBe("listening");
   broken.sound.peers[0].become("disconnected");
-  await tick(5_100);
+  await tick(15_000);
   expect(broken.call.view).toMatchObject({ dropped: true, state: "ended" });
   await gone(broken);
   const over = await running();
@@ -351,4 +493,153 @@ it("carries on in a new call only when the sound broke", async () => {
   expect(over.call.view).toMatchObject({ reason: "Voice stopped: Limit reached." });
   expect(over.call.view.dropped).toBeUndefined();
   await gone(over);
+});
+
+it("gives every interruption its own full grace period, even across a lock and a line change", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom(100, 2_000, 4_900, 10_000, 14_999), { minLength: 2, maxLength: 5, size: "max" }), async gaps => {
+    const it = await running(), { sound, line, state, call } = it;
+    for (const ms of gaps) {
+      sound.peers[0].become("disconnected");
+      call.visible(!(state.hidden = !state.hidden));
+      line.cut();
+      await tick(ms);
+      line.waiting?.();
+      await tick();
+      expect(call.view.state).toBe("lost");
+      sound.peers[0].become("connected");
+      await tick(100);
+      expect(call.view.state).toBe("listening");
+    }
+    expect(line.tags.filter(tag => tag === "start")).toHaveLength(1);
+    expect(sound.opened).toBe(1);
+    call.end();
+    await gone(it);
+  }), { numRuns: 5 });
+});
+
+it("does not let the timer from a healed gap end a second gap", async () => {
+  const it = await running(), { sound, call } = it;
+  const peer = sound.peers[0];
+  peer.become("disconnected");
+  await tick(2_000);
+  peer.become("connected");
+  await tick(2_900);
+  peer.become("disconnected");
+  await tick(14_999);
+  expect(call.view.state).toBe("lost");
+  await tick(1);
+  expect(call.view.dropped).toBe(true);
+  await gone(it);
+});
+
+it("survives a ten-second gap followed by two brief gaps in the same call", async () => {
+  const it = await running(), { sound, line, call } = it;
+  for (const duration of [10_000, 100, 100]) {
+    sound.peers[0].become("disconnected");
+    line.cut();
+    await tick(duration);
+    line.waiting?.();
+    await tick();
+    sound.peers[0].become("connected");
+    await tick(100);
+    expect(call.view.state).toBe("listening");
+  }
+  expect(call.diagnostics()).toContain("gaps 3, last recovery 100 ms");
+  call.end();
+  await gone(it);
+});
+
+it.each(["discarded", "ended", "live"])("waits for replay to finish on a reconnected line with a %s call", async outcome => {
+  const it = await running(), { call, line, state } = it;
+  const gate = Promise.withResolvers();
+  state.slow = gate.promise;
+  line.cut();
+  await tick(2_000);
+  if (outcome === "discarded") line.call = "another";
+  if (outcome === "ended") line.tell({ kind: "ended", reason: "backend" });
+  gate.resolve();
+  await tick();
+  expect(state.tones).toEqual([[660, 440]]);
+  expect(call.diagnostics()).toContain("last recovery unknown");
+  if (outcome === "live") {
+    expect(call.view.state).toBe("lost");
+    await tick(500);
+    line.tell(said("Back."));
+    await tick();
+    expect(state.tones).toEqual([[660, 440]]);
+    line.waiting?.();
+    await tick();
+    expect(state.tones).toEqual([[660, 440], [440, 660]]);
+    expect(call.diagnostics()).toContain("last recovery 2500 ms");
+    call.end();
+  }
+  expect(call.over).toBe(true);
+  await gone(it, outcome !== "live");
+});
+
+it("allows an older gateway's eight-second quiet pull after a late reconnect", async () => {
+  const it = await running(), { call, line } = it;
+  line.refuse = new Error("Offline");
+  line.cut();
+  await tick(13_000);
+  line.refuse = undefined;
+  await tick(8_500);
+  expect(call.view.state).toBe("lost");
+  line.waiting?.();
+  await tick();
+  expect(call.view.state).toBe("listening");
+  call.end();
+  await gone(it);
+});
+
+it("does not renew the recovery deadline when an open viewer never confirms the call", async () => {
+  const it = await running(), { call, line } = it;
+  line.cut();
+  await tick(LOST_MS);
+  expect(call.over).toBe(true);
+  expect(call.diagnostics()).toContain("last recovery unknown");
+  await gone(it);
+});
+
+it("does not borrow the quiet pull allowance for another dial", async () => {
+  const it = await running(), { call, line, state } = it;
+  line.refuse = new Error("Offline");
+  line.cut();
+  await tick(13_000);
+  line.refuse = undefined;
+  await tick(LOST_MS - 13_000 + 100);
+  expect(line.open).toBe(1);
+  const { dials } = state;
+  line.cut();
+  await tick(100);
+  expect(call.over).toBe(true);
+  expect(state.dials).toBe(dials);
+  await gone(it);
+});
+
+it("closes locally without another dial when audio fails between control attempts", async () => {
+  const it = await running(), { line, sound, state } = it;
+  line.cut();
+  await tick();
+  line.cut();
+  await tick();
+  expect(line.open).toBe(0);
+  const { dials } = state;
+  sound.peers[0].become("failed");
+  await tick(50);
+  await gone(it, true);
+  expect(state.dials).toBe(dials);
+  expect(line.tags).not.toContain("end");
+});
+
+it("releases the gap timers immediately on every healed disconnect", async () => {
+  const it = await running(), { sound, call } = it;
+  const timers = vi.getTimerCount();
+  for (let i = 0; i < 100; i++) {
+    sound.peers[0].become("disconnected");
+    sound.peers[0].become("connected");
+    expect(vi.getTimerCount()).toBe(timers);
+  }
+  call.end();
+  await gone(it);
 });

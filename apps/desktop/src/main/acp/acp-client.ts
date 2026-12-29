@@ -285,6 +285,8 @@ type AcpRuntimeOptionWrite = {
    * does not list falls back by `acpSessionStartMode` instead of failing.
    */
   sessionStartMode?: true;
+  /** A restricted start must check what the provider actually applied. */
+  verifyStartAccess?: true;
 };
 
 /** The mode selectors a session's own session/new or session/load reply listed. */
@@ -3999,10 +4001,11 @@ export class AcpAgentClient {
                 reasoningEffort,
               updatedAt: now,
             };
-    const runtimeState = mergeAcpRuntimeState(
-      responseRuntimeState ?? { updatedAt: now },
-      requestedRuntimeState,
-    );
+    // Some agents acknowledge a write with an empty reply. Keep the requested
+    // fields as fallback, but never overwrite reported access on a restricted start.
+    const runtimeState = params.verifyStartAccess && responseRuntimeState
+      ? mergeAcpRuntimeState(requestedRuntimeState, responseRuntimeState)
+      : mergeAcpRuntimeState(responseRuntimeState, requestedRuntimeState);
     this.updateSessionRuntimeState(params.sessionId, runtimeState);
     this.notifyRuntimeCapabilities(result, {
       sessionId: params.sessionId,

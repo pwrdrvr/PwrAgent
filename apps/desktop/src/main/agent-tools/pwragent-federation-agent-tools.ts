@@ -234,7 +234,7 @@ function inputSchemaForOperation(
           includeLoad: {
             type: "boolean",
             description:
-              "Set true to get current load, available memory, free disk, and sampledAt. A slow peer can omit `load`. Count each machineId once.",
+              "Set true for current load, available memory, free disk, sampledAt and the reported connection path when known. A slow peer can omit `load`. Count each machineId once. Check shutdown even without load.",
           },
         },
       };

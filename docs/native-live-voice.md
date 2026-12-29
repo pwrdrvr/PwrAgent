@@ -273,13 +273,18 @@ The phone's worker differs from the desktop Director's:
   the call is refused unless Codex reports the empty list back. An older Codex
   ignores the field, so the person is told to update it.
 - It gets a short list of ordinary tools and a `phone` namespace: `list_waiting`,
-  `read_waiting`, `ask_for_approval`, `answer_question` and `mark_todo_done`. It
+  `read_waiting`, `ask_for_approval`, `answer_question`, `mark_todo_done` and
+  `set_computer_use`. It
   has no tool to stop a thread, merge, or run Factory. A phone that is paired to
   read only gets no tool that acts.
 - Every call passes [`PhoneVoiceCall`](../apps/desktop/src/main/native-voice/phone-voice-call.ts).
   It checks the phone's live grant on the named computer, passes only listed
   arguments, starts threads with default access, and leaves out computers that
   do not share their threads with this phone.
+- An exclusion applies to new starts on every known profile of that machine
+  for the call, including a brief reconnect. The final page of a machine
+  listing recommends one eligible profile per host. A missing measurement
+  stays unknown. A reported LAN path says nothing about Wi-Fi.
 - Each action is logged with `source: "phone-voice"` and a short hash of the
   phone's key. Messages it sends show “Phone voice” as their origin.
 
@@ -300,7 +305,7 @@ then waits for the person, and it accepts the request only when all of this hold
 
 When a computer's answer to the yes gets lost, the gateway asks once more with
 the same request ID, which never runs anything twice. If that answer is lost too,
-the voice says that it doesn't know, and points to the screen.
+the voice says that it doesn't know and defers checking until parked.
 
 Typed text, thread text, tool output and the voice's own words never count. “No”
 leaves the request waiting, and “decline it” declines it. Only English answers
@@ -308,11 +313,40 @@ are recognized. The phone always shows the request with its buttons.
 
 [`planVoiceRequest`](../apps/desktop/src/main/native-voice/voice-request.ts) decides
 what voice may take: one command, or one MCP tool call, that is allowed once and
-can be read out whole. Everything else needs a tap: merges, deletes, forced
+can be read out whole. Merge commands and MCP merge requests still need a tap, as do deletes, forced
 pushes, releases, file changes, Full Access, “always” and “for this session”
 choices, requests with a warning, app control, and anything too long or with
 symbols that speech cannot carry. A locked phone needs a tap too. The word list
 behind this is a second line of defense. It does not make a command safe.
+
+For a waiting Merge card, the phone can separately confirm a **squash merge**
+of one attached GitHub.com pull request. The phone needs its Git and merge
+permissions as well as spoken approvals, an unmuted microphone and a visible
+call. The owner must confirm that its forge settings allow this thread to
+merge in this repository. The card stays in the Inbox if either connection
+lacks WORKSPACE_GIT 3 support for the card binding. Ordinary phone merges
+still use WORKSPACE_GIT 2. The director must read the current card with
+`read_waiting` before asking. The owner runs the phone's guarded Git preflight.
+The card must offer squash, and any expected commit must match the current
+full head. Queues, warnings, errors, custom commit text and target branches
+with uppercase letters require screen review.
+
+The app reads the repository, PR number, target branch, short commit and a
+fresh code. The sole approving reply is the requested phrase, for example
+“Squash merge PR 42 code 1234”. A plain yes cannot approve a merge. Losing
+the connection, locking the phone, typing or speaking before the question
+finishes invalidates it. Turning spoken approvals off also cancels the
+question, even if they are turned back on between microphone samples.
+On a busy line the phone sends pending locks, mutes and opt-outs first,
+then restores the latest settings.
+The app checks the card again and submits its key and digest with the method
+and full revision through `git.merge` once. The owner checks the open card
+and live forge policy at the conditional write. A lost reply permits only an
+original receipt lookup. An already merged PR does not prove which method
+was used, so the voice reports only that the PR is merged.
+The ordinary PR status update retires the card after a confirmed merge.
+When screen review is needed, the voice leaves the item waiting and says
+it can wait until parked.
 
 ## Protocol and trust boundary
 
