@@ -5,7 +5,7 @@ import type { InboxReply, InboxWireItem, VoiceAsk, VoiceEvent, VoiceThread } fro
 import { getMainLogger } from "../log";
 import { phoneDirectorInstructions, phoneDirectorSpec, phoneDirectorTools, PHONE_VOICE_LABEL, type PhoneDirector, type PhoneToolCall } from "./phone-director";
 import { SpokenConsent, type ConsentEffect, type PhoneSound } from "./spoken-consent";
-import { planVoiceRequest } from "./voice-request";
+import { isVoiceApproval, planVoiceRequest } from "./voice-request";
 
 const log = getMainLogger("pwragent:phone-voice");
 
@@ -83,7 +83,7 @@ export class PhoneVoiceCall {
   private uses = 0;
   private timer?: ReturnType<typeof setInterval>;
   private ended = false;
-  private endRequest?: number;
+  private endRequest?: { seq: number; openDecision: boolean };
   private closing = false;
   private running = 0;
   private viewing?: Place;
@@ -128,12 +128,21 @@ export class PhoneVoiceCall {
   assistant(text: string) { this.finish(this.asked?.consent?.assistant(text, performance.now()) ?? []); }
   person(text: string, seq?: number) {
     this.interruptEnding();
-    if (this.port.canEnd && requestsCallEnd(text)) this.endRequest = seq;
+    if (this.port.canEnd && seq && requestsCallEnd(text)) {
+      // Keep only the fact that a spoken card decision was open. Its
+      // question and any one-use confirmation must never reach the summary.
+      const openDecision = this.asked?.item.kind === "todo" && this.asked.consent?.open === true;
+      this.endRequest = { seq, openDecision };
+      // Even “yes, end the call” isn't a reply to a pending approval.
+      // Retire only the spoken prompt. Its Inbox item remains unanswered.
+      if (this.asked) this.dismiss(this.asked.ask);
+      return;
+    }
     this.finish(this.asked?.consent?.user(text, performance.now()) ?? []);
   }
 
   interruptEnding(request?: number) {
-    if (request !== undefined && request !== this.endRequest) return;
+    if (request !== undefined && request !== this.endRequest?.seq) return;
     this.endRequest = undefined;
     this.closing = false;
   }
@@ -216,24 +225,24 @@ export class PhoneVoiceCall {
       return reply(false, "Give a brief summary of at most 35 words and 320 characters.");
     }
     this.closing = true;
-    const note = await this.approvalReminder();
+    const note = request.openDecision ? "Check your inbox for the decision we left open." : await this.approvalReminder();
     if (this.ended || this.endRequest !== request) return reply(false, "The person interrupted. Stay on the line.");
     if (this.asked) this.dismiss(this.asked.ask);
     const summary = [raw.trim(), note].filter(Boolean).join(" ");
-    this.port.emit({ kind: "closing", request, summary });
+    this.port.emit({ kind: "closing", request: request.seq, summary });
     return reply(true, { say: summary });
   }
 
   private async approvalReminder() {
     const pending = "An approval is still in your inbox.";
-    if (this.asked?.what === "request") return pending;
+    if (this.asked && isVoiceApproval(this.asked.item.kind)) return pending;
     const unknown = "Check your inbox for any pending approvals.";
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const pages = await Promise.race([
         this.waitingPages(), new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 2_000); }),
       ]);
-      if (pages?.some(({ page }) => page?.items.some(item => item.kind === "approval" && !item.answered))) return pending;
+      if (pages?.some(({ page }) => page?.items.some(item => isVoiceApproval(item.kind) && !item.answered))) return pending;
       return !pages || pages.some(({ page }) => !page || page.withheld || page.total > page.items.length) ? unknown : "";
     } catch {
       return unknown;

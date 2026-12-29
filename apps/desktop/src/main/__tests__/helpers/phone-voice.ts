@@ -126,7 +126,7 @@ export async function talk(phone: Phone, call: string = randomUUID(), start = tr
       }
     },
   };
-  if (start) await send(phone, { tag: "start", call, sdp: offer, ...(approvals ? { approvals: true } : {}) });
+  if (start) await send(phone, { tag: phone.viewer.connect >= Pwf3ConnectVersion.voiceEnding ? "startPlayback" : "start", call, sdp: offer, ...(approvals ? { approvals: true } : {}) });
   const heard = line.listen().catch(() => {});
   onTestFinished(async () => {
     line.on = false;

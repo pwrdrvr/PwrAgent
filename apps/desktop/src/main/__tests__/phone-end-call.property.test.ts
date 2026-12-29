@@ -156,3 +156,27 @@ it("ignores late noise and a stale resume, but a matching resume frees the coord
   await expect(run()).resolves.toMatchObject({ success: true });
   expect(await end()).toBe(false);
 });
+
+it.each([
+  ["approval", false, true],
+  ["mcp-approval", false, true],
+  ["approval", true, false],
+  ["mcp-approval", true, false],
+  ["mcp-input", false, false],
+  ["todo", false, false],
+  ["question", false, false],
+] as const)("mentions pending approvals only — %s answered=%s", async (kind, answered, pending) => {
+  const events: VoiceEvent[] = [];
+  const reach: PhoneReach = {
+    local: () => "studio", computers: () => [{ label: "Studio" }], access: () => 3,
+    shares: async () => true, todo: async () => {},
+    inbox: (async () => ({ total: 1, withheld: false, items: [{ kind, answered }] })) as unknown as PhoneReach["inbox"],
+  };
+  const call = new PhoneVoiceCall(reach, {
+    emit: event => events.push(event), speak: async () => {}, device: "test", acts: false, approvals: false, canEnd: true,
+  });
+  call.person(request, 1);
+  await call.director().call({ own: true, tool: "end_call", arguments: { summary: "Work continues." } }, async () => {});
+  expect(events.flatMap(event => event.kind === "closing" ? [/inbox/iu.test(event.summary)] : [])).toEqual([pending]);
+  call.end();
+});

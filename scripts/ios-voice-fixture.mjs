@@ -11,6 +11,8 @@ export function voiceFleet(machines, { voice = true, status = { state: "ready", 
   const fleet = inboxFleet(machines, { version: 15, ...options });
   /** What the computer knows of the call. `pushes` keeps the order in which they arrived. */
   const line = { status, call: undefined, sdp: undefined, approvals: undefined, pushes: [], tags: [], seq: 0, log: [], all: [], waiting: undefined, opened: 0, open: 0, ended: false };
+  line.resumed = [];
+  line.maxCalls = 0;
   const wake = () => { line.waiting?.(); };
   /** The computer has something for the phone. */
   line.tell = (...events) => {
@@ -22,9 +24,10 @@ export function voiceFleet(machines, { voice = true, status = { state: "ready", 
     const call = validatePwf3Request("connect.voice", params);
     line.tags.push(call.tag);
     if (call.tag === "status") return encodeVoiceReply("status", line.status);
-    if (call.tag === "start") {
+    if (call.tag === "start" || call.tag === "startPlayback") {
+      if (call.tag === "startPlayback" && options.noPlayback) throw new ReadError(WireErrorCode.ERR_INVALID_REQUEST, "Unsupported voice request.");
       Object.assign(line, { call: call.call, sdp: call.sdp, approvals: call.approvals === true, seq: 0, log: [], all: [], ended: false });
-      return encodeVoiceReply("start", {});
+      return encodeVoiceReply(call.tag, {});
     }
     if (call.call !== line.call) throw new ReadError(WireErrorCode.ERR_RESOURCE_NOT_FOUND, "This call ended.");
     // The line breaks before the computer hears of the person's tap.
@@ -32,6 +35,14 @@ export function voiceFleet(machines, { voice = true, status = { state: "ready", 
       line.drops--;
       line.cut();
       return closed;
+    }
+    if (call.tag === "resume") {
+      if (line.dropResume) {
+        line.dropResume = false;
+        line.cut();
+        return closed;
+      }
+      line.resumed.push(call.request);
     }
     if (call.tag === "end") line.ended = true;
     if (call.tag !== "pull" && call.tag !== "listen") {
@@ -51,7 +62,7 @@ export function voiceFleet(machines, { voice = true, status = { state: "ready", 
       if (line.refuse) throw line.refuse;
       const viewer = await openViewer(host, identity, signal, changed, offline);
       const closed = Promise.withResolvers();
-      let used = false, shut = false;
+      let used = false, shut = false, active = 0;
       closed.promise.catch(() => {});
       identity.socket.addEventListener("close", () => {
         if (used && !shut) line.open--;
@@ -68,7 +79,9 @@ export function voiceFleet(machines, { voice = true, status = { state: "ready", 
           /** The line of the call breaks, and no other. */
           line.cut = () => identity.socket.close();
         }
-        return answer(params, closed.promise);
+        line.maxCalls = Math.max(line.maxCalls, ++active);
+        try { return await answer(params, closed.promise); }
+        finally { active--; }
       } };
     },
   });

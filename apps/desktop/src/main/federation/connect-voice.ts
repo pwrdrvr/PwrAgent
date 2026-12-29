@@ -94,9 +94,9 @@ export class ConnectVoice {
     const request = validatePwf3Request("connect.voice", params) as VoiceCall;
     const device = this.authorize(session);
     if (request.tag === "status") return encodeVoiceReply("status", await this.status(device, session));
-    if (request.tag === "start") {
+    if (request.tag === "start" || request.tag === "startPlayback") {
       await this.start(request, device, session);
-      return encodeVoiceReply("start", {});
+      return encodeVoiceReply(request.tag, {});
     }
     const live = this.calls.get(device);
     if (request.tag === "end") {
@@ -149,7 +149,7 @@ export class ConnectVoice {
     }
   }
 
-  private async start({ call, sdp, approvals }: VoiceCall<"start">, device: string, session: Session): Promise<void> {
+  private async start({ tag, call, sdp, approvals }: VoiceCall<"start" | "startPlayback">, device: string, session: Session): Promise<void> {
     if (!sdp.startsWith("v=0")) throw new VoiceRefusal(E.ERR_INVALID_REQUEST, "The phone’s audio offer was not valid.");
     const previous = this.calls.get(device);
     if (previous?.id === call) {
@@ -166,7 +166,7 @@ export class ConnectVoice {
     if (this.calls.has(device) || this.port.busy()) throw new VoiceRefusal(E.ERR_OVERLOADED_BUSY, this.inUse(device));
     if (session.signal.aborted) throw new VoiceRefusal(E.ERR_SCOPE_DENIED, "The phone disconnected.");
     const acts = (session.scopes & 15n) === 15n;
-    const canEnd = (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) >= Pwf3ConnectVersion.voiceEnding;
+    const canEnd = tag === "startPlayback" && (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) >= Pwf3ConnectVersion.voiceEnding;
     const live: Live = { id: call, device, owner: --owners, session, line: 0, log: [], seq: 0, sent: 0, usedAt: this.now(), started: Promise.resolve(), brain: undefined! };
     live.brain = new PhoneVoiceCall(this.reach(() => live.session), {
       emit: event => this.emit(live, event), speak: text => this.port.sessions.speak(live.owner, call, text),

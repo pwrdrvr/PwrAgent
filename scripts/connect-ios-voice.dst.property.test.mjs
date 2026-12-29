@@ -11,9 +11,9 @@ const studio = "00000000-0000-4000-8000-000000000001";
 
 function rig({ fleet: options, sound: heard, approvals = true } = {}) {
   const fleet = voiceFleet([{ id: studio, name: "Studio" }], options), sound = phoneSound(heard);
-  const state = { hidden: false, blocked: undefined, dials: 0, opened: [], sockets: [], views: 0, wrong: undefined };
+  const state = { tones: [], hidden: false, blocked: undefined, dials: 0, opened: [], sockets: [], views: 0, wrong: undefined };
   const call = new PhoneCall({
-    ...sound.platform, hidden: () => state.hidden, approvals: () => approvals, now: () => performance.now(),
+    ...sound.platform, tones: notes => state.tones.push(notes), hidden: () => state.hidden, approvals: () => approvals, now: () => performance.now(),
     async dial(signal, lost) {
       state.dials++;
       await state.slow;
@@ -358,13 +358,15 @@ it("never redials when the operator asked to end and the control line breaks dur
   line.tell(said("End the call", "user"), { kind: "closing", request: line.seq + 1, summary: "The work is running." });
   await tick();
   line.cut();
-  await tick(1000);
+  await tick(2_000);
+  expect(state.tones).toEqual([]);
   expect(state.dials).toBe(1);
   expect(call.over).toBe(false);
   expect(call.view.dropped).toBeFalsy();
   await tick(36_000);
   expect(call.over).toBe(true);
   expect(state.dials).toBe(1);
+  expect(state.tones).toEqual([[880]]);
 });
 
 const summary = "The build is running. An approval is still in your inbox.";
@@ -398,13 +400,13 @@ it("waits through a long pause and a stale stop, then plays one cue and ends onc
   expect(call.over).toBe(false);
   await tick(3500);
   expect(call.over).toBe(true);
-  expect(sound.cues).toBe(1);
+  expect(it.state.tones).toEqual([[880]]);
   expect(line.tags.filter(tag => tag === "end")).toHaveLength(1);
   await gone(it);
 });
 
 it.each(["user", "mic", "vad", "cleared"])("cancels the fallback and ignores late playback after %s", async source => {
-  const { line, sound, call } = await running({ fleet: { version: 19 } });
+  const { line, sound, call, state } = await running({ fleet: { version: 19 } });
   closing(line);
   await tick();
   service(sound, "output_audio_buffer.started");
@@ -420,7 +422,7 @@ it.each(["user", "mic", "vad", "cleared"])("cancels the fallback and ignores lat
   service(sound, "output_audio_buffer.stopped");
   await tick(61_000);
   expect(call.over).toBe(false);
-  expect(sound.cues).toBeFalsy();
+  expect(state.tones).toEqual([]);
   call.end();
 });
 
@@ -431,18 +433,20 @@ it("has a deadline even without playback evidence, and no fresh call after a sou
   expect(first.call.over).toBe(false);
   await tick(35_000);
   expect(first.call.over).toBe(true);
-  expect(first.sound.cues).toBe(1);
+  expect(first.state.tones).toEqual([[880]]);
   const second = await running({ fleet: { version: 19 } });
   closing(second.line);
   await tick();
+  second.line.cut();
   second.sound.peers[0].become("failed");
   await tick();
   expect(second.call.over).toBe(true);
   expect(second.call.view.dropped).toBeFalsy();
+  expect(second.state.tones).toEqual([]);
 });
 
 it("resumes the line after a call interruption cancels a disconnected ending", async () => {
-  const { line, call, state, sound } = await running({ fleet: { version: 19 } });
+  const { line, call, state } = await running({ fleet: { version: 19 } });
   closing(line);
   await tick();
   line.cut();
@@ -450,11 +454,83 @@ it("resumes the line after a call interruption cancels a disconnected ending", a
   expect(call.over).toBe(false);
   call.interrupt("phone", true);
   await tick(500);
+  expect(state.dials).toBe(2);
+  line.tell(said("Still here."));
+  await tick();
   call.interrupt("phone", false);
   await tick(36_000);
-  expect(line.tags).toContain("resume");
+  expect(line.tags.filter(tag => tag === "resume")).toHaveLength(1);
+  expect(line.maxCalls).toBeLessThanOrEqual(4);
   expect(state.dials).toBe(2);
-  expect(sound.cues).toBeFalsy();
+  expect(state.tones).toEqual([]);
   expect(call.over).toBe(false);
   call.end();
+});
+
+it("replays cancellation if the line breaks before the gateway sees resume", async () => {
+  const { line, call, state } = await running({ fleet: { version: 19 } });
+  const request = line.seq + 1;
+  closing(line);
+  await tick();
+  line.dropResume = true;
+  call.interrupt("phone", true);
+  await tick(500);
+  call.interrupt("phone", false);
+  expect(state.dials).toBe(2);
+  expect(line.resumed).toEqual([request]);
+  expect(line.maxCalls).toBeLessThanOrEqual(4);
+  expect(state.tones).toEqual([]);
+  // A later loss must not replay the now-acknowledged request.
+  line.cut();
+  await tick(500);
+  expect(state.dials).toBe(3);
+  expect(line.resumed).toEqual([request]);
+  call.end();
+});
+
+it("keeps a voice slot for End while cancellation and phone changes are in flight", async () => {
+  const { line, call } = await running({ fleet: { version: 19 } });
+  closing(line);
+  await tick();
+  call.interrupt("phone", true);
+  call.visible(false);
+  call.mute(true);
+  call.end();
+  await tick();
+  expect(line.maxCalls).toBeLessThanOrEqual(4);
+  expect(line.ended).toBe(true);
+});
+
+it("keeps resume within the voice budget across disconnects and concurrent phone changes", async () => {
+  await fc.assert(fc.asyncProperty(fc.boolean(), fc.boolean(), fc.shuffledSubarray(["hide", "interrupt", "mute", "view"], { minLength: 4 }),
+    async (lost, loseResume, actions) => {
+      const { line, call } = await running({ fleet: { version: 19 } });
+      const request = line.seq + 1;
+      closing(line);
+      await tick();
+      if (lost) line.cut();
+      line.dropResume = loseResume;
+      for (const action of actions) {
+        if (action === "interrupt") call.interrupt("phone", true);
+        if (action === "mute") call.mute(true);
+        if (action === "hide") call.visible(false);
+        if (action === "view") call.viewing({});
+      }
+      await tick(500);
+      expect(line.resumed).toEqual([request]);
+      expect(line.maxCalls).toBeLessThanOrEqual(4);
+      call.end();
+      await tick();
+    }), { numRuns: 12, examples: [[false, false, ["hide", "view", "mute", "interrupt"]]] });
+});
+
+it("doesn't assume playback support from a conflicting profile number", async () => {
+  const it = rig({ fleet: { version: 19, noPlayback: true } });
+  void it.call.start();
+  await tick(500);
+  expect(it.call.over).toBe(true);
+  expect(it.line.tags).not.toContain("listen");
+  expect(it.sound.opened).toBe(0);
+  expect(it.state.dials).toBe(1);
+  it.call.end();
 });

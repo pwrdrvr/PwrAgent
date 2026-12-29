@@ -75,8 +75,9 @@ function defaultPlatform(native: Native): Omit<VoicePlatform, "dial" | "approval
           source.disconnect();
           // Left running, it would keep the phone's audio awake after the call.
           if (!--meters) {
-            const suspend = () => { if (!meters) void context!.suspend().catch(() => {}); };
-            const left = audibleUntil - performance.now();
+            const lastCue = audibleUntil;
+            const suspend = () => { if (!meters && lastCue === audibleUntil) void context!.suspend().catch(() => {}); };
+            const left = (audibleUntil - context!.currentTime) * 1000;
             if (left > 0) setTimeout(suspend, left);
             else suspend();
           }
@@ -86,7 +87,7 @@ function defaultPlatform(native: Native): Omit<VoicePlatform, "dial" | "approval
     tones(notes) {
       if (!context || context.state === "suspended" || !meters) return;
       try {
-        const start = context.currentTime;
+        const start = Math.max(context.currentTime, audibleUntil);
         for (const [index, frequency] of notes.slice(0, 3).entries()) {
           const at = start + index * .16;
           const oscillator = context.createOscillator(), gain = context.createGain();
@@ -98,7 +99,7 @@ function defaultPlatform(native: Native): Omit<VoicePlatform, "dial" | "approval
           gain.connect(context.destination);
           oscillator.start(at);
           oscillator.stop(at + .12);
-          audibleUntil = performance.now() + index * 160 + 130;
+          audibleUntil = at + .16;
         }
       } catch { /* Audio cues must never hold up a call. */ }
     },

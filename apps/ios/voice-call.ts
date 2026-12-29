@@ -85,6 +85,7 @@ export class PhoneCall {
   private readonly ending = new VoiceEnding();
   private cueing = false;
   private resumeRequest?: number;
+  private resuming?: VoiceLine;
   private micSamples = 0;
   private readonly life = new AbortController();
   /** The line outlives the call by one message, which ends it on the computer. */
@@ -148,7 +149,7 @@ export class PhoneCall {
       this.publish({ acts: status.acts === true });
       const sdp = await offered;
       if (this.over) return;
-      await line.call({ tag: "start", call: this.id, sdp, ...(this.facts.approvals ? { approvals: true as const } : {}) });
+      await line.call({ tag: line.canEnd ? "startPlayback" : "start", call: this.id, sdp, ...(this.facts.approvals ? { approvals: true as const } : {}) });
       if (this.over) return;
       this.timer(() => { if (!this.live) this.finish("Voice didn’t connect. Check the phone’s connection and try again."); }, ANSWER_MS);
       this.sample();
@@ -213,22 +214,11 @@ export class PhoneCall {
 
   private cancelEnding() {
     if (this.cueing || !this.ending.pending) return;
-    const lost = this.ending.armed && this.lostAt !== undefined;
+    const lost = this.ending.armed && !this.line;
     this.resumeRequest = this.ending.request;
     this.ending.cancel();
-    if (lost) void this.redial();
-    else this.resumeCall();
-  }
-
-  private resumeCall() {
-    const { line, resumeRequest: request } = this;
-    if (!line?.canEnd || !request || this.over) return;
-    this.resumeRequest = undefined;
-    void line.call({ tag: "resume", call: this.id, line: this.dials, request }).catch(error => {
-      if (this.over || this.line !== line || error instanceof VoiceRefused) return;
-      this.resumeRequest = request;
-      this.lostLine(line);
-    });
+    if (lost) this.recoverLine();
+    else this.flush();
   }
 
   private playEndCue() {
@@ -237,7 +227,7 @@ export class PhoneCall {
     this.applyMicrophone();
     this.publish({});
     this.timer(() => this.finish(), 400);
-    if (!this.interrupted) this.platform.tones?.([520, 350]);
+    if (!this.interrupted) this.platform.tones?.([880]);
   }
 
   private finish(reason?: string, why: Pick<VoiceView, "denied" | "dropped"> = {}) {
@@ -482,11 +472,14 @@ export class PhoneCall {
     if (this.ending.armed || this.cueing) {
       // WebRTC is independent. Let the phone drain it without reconnecting
       // the control line. Only a subsequent interruption can resume recovery.
-      this.lostAt = this.platform.now();
       return;
     }
     // Before the start was answered there is no call to return to.
     if (!this.listening) return this.finish(this.sentence(undefined));
+    this.recoverLine();
+  }
+
+  private recoverLine() {
     this.lostAt = this.platform.now();
     this.publish({});
     void this.redial();
@@ -510,7 +503,6 @@ export class PhoneCall {
         }
         this.lostAt = undefined;
         // The computer may have missed any of these while the line was down.
-        this.resumeCall();
         this.resend();
         this.publish({});
         void this.listen(line);
@@ -616,8 +608,27 @@ export class PhoneCall {
 
   private flush() {
     const { line } = this;
-    // The one that waits for events keeps the fourth place on this line.
-    while (line && this.listening && this.sending < 3 && this.changes.length) {
+    if (!line || !this.listening) return;
+    // Reserve one slot each for listen and end. A cancellation shares two slots
+    // with pushes and survives a broken line until its own acknowledgement.
+    const slots = 2;
+    if (line.canEnd && this.sending < slots && this.resumeRequest && this.resuming !== line) {
+      const request = this.resumeRequest;
+      this.resuming = line;
+      this.sending++;
+      void line.call({ tag: "resume", call: this.id, line: this.dials, request }).then(() => {
+        if (line === this.line && this.resumeRequest === request) this.resumeRequest = undefined;
+      }, (error: unknown) => {
+        if (this.over || line !== this.line) return;
+        if (error instanceof VoiceRefused) return this.finish(this.sentence(error));
+        this.lostLine(line);
+      }).finally(() => {
+        if (this.resuming === line) this.resuming = undefined;
+        this.sending--;
+        this.flush();
+      });
+    }
+    while (line === this.line && this.sending < slots && this.changes.length) {
       const change = this.changes.shift()!;
       this.sending++;
       void line.call({ tag: "push", call: this.id, line: this.dials, ...change }).catch((error: unknown) => {

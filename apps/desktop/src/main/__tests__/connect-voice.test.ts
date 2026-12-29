@@ -458,24 +458,49 @@ it("says why voice cannot start", async () => {
   expect(old.viewer.voice).toBe(false);
 });
 
-it("leaves an unanswered approval in Inbox and hands one summary to the live voice", async () => {
+it.each([
+  "After this, let's end the call.", "Okay, hang up.", "Yes, end the call.",
+])("leaves an unanswered approval in Inbox without repeating it for %s", async words => {
   const gateway = await voiceGateway();
   const desk = gateway.desks.get(gatewayId)!;
   desk.state.serverRequests.push(approval("wait"));
   const phone = await gateway.dial();
   const line = await talk(phone);
   const key = await waitingKey(gateway, "approval");
-  await gateway.voice.tool("ask_for_approval", { key });
-  await person(gateway, line, "After this, let's end the call.");
+  const question = await gateway.voice.tool("ask_for_approval", { key });
+  await readOut(gateway, line, question.value.say);
+  await vi.waitFor(() => expect(line.state()).toBe("listening"));
+  await person(gateway, line, words);
   const { ok, value } = await gateway.voice.tool("end_call", { summary: "Your build is running." });
   expect(ok).toBe(true);
   expect(value.say).toMatch(/Your build is running.*approval.*inbox/iu);
   await vi.waitFor(() => expect(line.events).toContainEqual(expect.objectContaining({ kind: "closing", summary: value.say })));
+  expect(line.state()).toBe("closed");
   expect(gateway.voice.speak).not.toHaveBeenCalled();
   expect(gateway.voice.state.live).toBe(1);
   await line.end();
   expect(desk.state.serverRequests).toHaveLength(1);
   expect(desk.respond).not.toHaveBeenCalled();
+});
+
+it("reminds the person about an open spoken card decision without answering or repeating it", async () => {
+  const gateway = await voiceGateway();
+  const { state } = gateway.desks.get(gatewayId)!;
+  state.todos = [{ id: "card", backend: "codex", threadId: "same", title: "Audit the importer", kind: "handoff", status: "open",
+    createdAt: 1, updatedAt: 1, action: { type: "start_thread", prompt: "Audit it.", executionMode: "default" } } as ThreadTodo];
+  const run = vi.spyOn(gateway.gateway.owner.todos!, "runAction");
+  const line = await talk(await gateway.dial());
+  const key = await waitingKey(gateway, "todo");
+  await gateway.voice.tool("read_waiting", { key });
+  const question = await gateway.voice.tool("ask_for_approval", { key });
+  await readOut(gateway, line, question.value.say);
+  await vi.waitFor(() => expect(line.state()).toBe("listening"));
+  await person(gateway, line, "End the call.");
+  const { value } = await gateway.voice.tool("end_call", { summary: "The task is running." });
+  expect(value.say).toBe("The task is running. Check your inbox for the decision we left open.");
+  expect(gateway.voice.speak).not.toHaveBeenCalled();
+  expect(run).not.toHaveBeenCalled();
+  await line.end();
 });
 
 it("keeps CONNECT 18 on manual hang-up", async () => {
@@ -484,5 +509,16 @@ it("keeps CONNECT 18 on manual hang-up", async () => {
   const line = await talk(phone);
   await person(gateway, line, "Hang up.");
   expect(gateway.voice.state.director!.spec.tools.map(tool => tool.name)).not.toContain("end_call");
+  expect(gateway.voice.state.director!.instructions).toContain("parked");
   await line.end();
+});
+
+it("requires a playback offer even if another development build advertises the same version", async () => {
+  const gateway = await voiceGateway();
+  const phone = await gateway.dial();
+  const call = randomUUID();
+  await send(phone, { tag: "start", call, sdp: offer });
+  await vi.waitFor(() => expect(gateway.voice.state.director).toBeDefined());
+  expect(gateway.voice.state.director!.spec.tools.map(tool => tool.name)).not.toContain("end_call");
+  await send(phone, { tag: "end", call });
 });
