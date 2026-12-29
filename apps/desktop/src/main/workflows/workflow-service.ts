@@ -876,13 +876,20 @@ export class WorkflowService {
             }
             workflowCheck(!node.pin || this.pinsAvailable, "script revision pinning unavailable");
             let input = args;
-            let cards: Awaited<ReturnType<WorkflowService["scanDreaming"]>>["cards"] | undefined;
+            let offer: { cards: Awaited<ReturnType<WorkflowService["scanDreaming"]>>["cards"];
+              openKeys: string[]; sampled: boolean } | undefined;
             if (node.slug === "dreaming-scan" && step.slug === "dreaming") {
               const started = Date.now();
               const scan = await this.scanDreaming(step.version === 1 ? {} : args.scope, signal);
               signal.throwIfAborted();
               this.store.savings().finishStudies(scan.result.evaluations, started);
-              if (step.version !== 1) cards = scan.cards;
+              if (step.version !== 1) {
+                offer = {
+                  cards: scan.cards,
+                  openKeys: scan.ranked.proposals.filter(p => p.status === "open").map(p => p.key),
+                  sampled: scan.ranked.sampled || scan.result.preview!.sampled || !!scan.report?.sampled,
+                };
+              }
               input = { signals: scan.batch };
             } else if (node.slug === "dreaming-scan") {
               const savings = this.store.savings();
@@ -901,9 +908,10 @@ export class WorkflowService {
             const output = await this.scripts.workflow(actor, node.slug, input, signal, node.pin,
               node.inference === "bounded" ? reportSpend : undefined, forge, record, reportRoute, false, journal);
             if (latest?.skipped) return suppressedScript;
-            if (cards) {
+            if (offer) {
               const { inputs, count } = workflowObject(output);
-              return { inputs, cards, buildCount: cards.length, legacyCount: count, count: Number(count) + cards.length };
+              const buildCount = offer.cards.length;
+              return { inputs, ...offer, buildCount, legacyCount: count, count: Number(count) + buildCount };
             }
             if (node.slug !== "dreaming-select") return output;
             const drafts = await dreamingCards(output, actor, this.draftEnvironment());

@@ -124,6 +124,7 @@ it("turns recurring low-cost failures into one isolated operator start across sc
       { citation: expect.stringMatching(/^note-/), text: "pnpm test uses the staged runtime." },
     ]);
     expect.soft(agent).toEqual(before);
+    expect(before.scans ?? []).toEqual([]);
     expect.soft(JSON.stringify(local)).not.toContain("PRIVATE");
     expect.soft(recall).toHaveBeenCalledTimes(1);
     await expect(service.dreaming({ action: "run", actor, projectKey: "directory:/elsewhere" }, () => undefined)).rejects.toThrow();
@@ -134,6 +135,16 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     expectSqliteWriteBudget({ scenario: "dreaming-build", note: "One scoped repair card and its receipt in one transaction, without inference", writes });
     expect.soft(store.savings().dreamingStatus().last).toMatchObject({ projectKey });
     const [card] = todos.list();
+    const owner = { backend: actor.backend, threadId: actor.threadId };
+    const second = StateDb.open(dbPath);
+    try {
+      const saved = new WorkflowGraphStore(second, path.join(tempDir, "graphs"), builtinWorkflows).savings().dreamingStatus();
+      expect(saved.scans).toEqual([{ projectKey, actor: owner, sampled: true, at: expect.any(Number),
+        open: [{ actor: owner, key: card!.key, todoId: card!.id }] }]);
+      expect(JSON.stringify(saved.scans)).not.toContain("PRIVATE");
+    } finally {
+      second.close();
+    }
     expect(card).toMatchObject({ key: before.preview!.proposals![0]!.key, targetProject: { key: projectKey, path: tempDir },
       action: { type: "start_thread", workMode: "worktree", executionMode: "default" } });
     expect(startThread).not.toHaveBeenCalled();
@@ -156,6 +167,7 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     expectSqliteWriteBudget({ scenario: "dreaming-launch", note: "Claim one builder and record the start", writes: launch });
     expect((await preview()).preview?.proposals).toMatchObject([{ status: "done", launched: true }]);
     const status = await service.dreaming({ action: "status" }, () => undefined);
+    expect(status.scans).toMatchObject([{ projectKey, open: [] }]);
     expect(status.startedFixes).toMatchObject([{ actor: { threadId: actor.threadId }, todoId: card!.id, projectKey,
       startedThread: { backend: "codex", threadId: "repair" } }]);
     const fix = status.startedFixes![0]!;
@@ -194,6 +206,7 @@ it("turns recurring low-cost failures into one isolated operator start across sc
     const scheduled = await script.automate({ backend: actor.backend, threadId: actor.threadId, ...binding } as Parameters<ScriptService["automate"]>[0], new AbortController().signal);
     expect(scheduled).toMatchObject({ status: "succeeded" });
     expect(await terminal.promise).toMatchObject({ exit: "no_waste", micros: 0 });
+    expect(store.savings().dreamingStatus().scans).toMatchObject([{ projectKey, open: [] }]);
     expect(todos.list({ status: "all" })).toHaveLength(1);
     expect(startThread).toHaveBeenCalledTimes(1);
     const end = baseline.startedAt + 7 * 86_400_000;
@@ -285,11 +298,14 @@ it("offers review-only guidance once for an enrolled project and never submits t
     const [card] = todos.list();
     expect(card).toMatchObject({ key: expect.stringMatching(/^reflection-/), detail: expect.stringContaining("Review only") });
     expect(card?.action).toBeUndefined();
+    expect(store.savings().dreamingStatus().scans).toMatchObject([{ projectKey,
+      open: [{ key: card!.key, todoId: card!.id, actor: { threadId: actor.threadId } }] }]);
     expect(JSON.stringify(tools.mock.calls)).not.toContain("PRIVATE");
     expect((await preview()).preview?.guidance).toEqual([]);
     terminal = Promise.withResolvers<WorkflowRun>();
     await service.dreaming({ action: "run", actor, projectKey }, () => undefined);
     expect(await terminal.promise).toMatchObject({ exit: "no_waste", micros: 0 });
+    expect(store.savings().dreamingStatus().scans).toMatchObject([{ projectKey, open: [] }]);
     expect(tools).toHaveBeenCalledTimes(1);
     expect(await readFile(file, "utf8")).toEqual(original);
     expectSqliteWriteBudget({ scenario: "dreaming-guidance", note: "One project scan offering an inert guidance review", writes });
@@ -298,6 +314,61 @@ it("offers review-only guidance once for an enrolled project and never submits t
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("keeps one completed scan per exact scope, retains the offering Agent and never revives a resolved key", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { dbPath, tempDir } = createTempStateDb("scan-history-");
+  const db = StateDb.open(dbPath);
+  try {
+    const store = new WorkflowGraphStore(db, path.join(tempDir, "graphs"), builtinWorkflows);
+    const todos = new ThreadTodoStore(db);
+    const actor = { backend: "codex" as const, threadId: "owner" };
+    const projectKey = "directory:/example";
+    const key = "correction-" + "a".repeat(64);
+    const offer = { ...actor, kind: "reminder" as const, key, title: "Review", now: 1 };
+    todos.insert({ ...offer, id: "sibling", threadId: "other" });
+    todos.insert({ ...offer, id: "original" });
+    let seq = 0;
+    const finish = (scope: { projectKey?: string; targetProjectKey?: string }, status: "failed" | "succeeded" = "succeeded") => {
+      const id = String(++seq);
+      const run: WorkflowRun = {
+        id, actor: { ...actor, turnId: id }, count: 1, micros: 0, status: "running", revision: 0,
+        frames: [{ slug: "dreaming", version: 2, input: store.write({ scope }), outputs: {},
+          trail: [], cycles: {}, count: 1, micros: 0, node: "scan" }],
+      };
+      store.save(run);
+      run.frames[0]!.outputs = {
+        scan: store.write({ openKeys: [], cards: [], sampled: false }),
+        draft: store.write({ cards: [{ key }, { key }] }),
+      };
+      run.status = status;
+      if (status === "succeeded") run.exit = "review_ready";
+      store.save(run);
+    };
+    const status = () => store.savings().dreamingStatus().scans!;
+    finish({});
+    finish({ projectKey });
+    finish({ targetProjectKey: projectKey });
+    finish({ projectKey }, "failed");
+    expect(status().map(s => [s.projectKey, s.targetProjectKey, s.open.map(item => item.todoId)])).toEqual([
+      [undefined, projectKey, ["original"]], [projectKey, undefined, ["original"]], [undefined, undefined, ["original"]],
+    ]);
+    todos.setStatus({ id: "original", status: "dismissed", now: 2 });
+    todos.insert({ ...offer, id: "later", now: 3 });
+    expect(status().flatMap(s => s.open)).toEqual([]);
+    finish({ projectKey });
+    expect(status()).toHaveLength(3);
+    expect(status()[0]).toMatchObject({ projectKey, open: [{ todoId: "later", actor, key }] });
+    for (let i = 0; i < 17; i++) finish({ projectKey: "directory:/" + i });
+    expect(status().map(s => s.projectKey)).toEqual(Array.from({ length: 16 }, (_, i) => "directory:/" + (16 - i)));
+    const idle = await measureSqliteWrites(async () => { status(); });
+    expect(idle.writes.commits).toBe(0);
+  } finally {
+    db.close();
+    vi.unstubAllEnvs();
     removeTempStateDbDir(tempDir);
   }
 });

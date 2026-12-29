@@ -88,7 +88,16 @@ export type DreamingGuidance = {
   citations: { backend: string; threadId: string; turnId: string }[];
 };
 
+/** Most recent completed v2 run in this exact scope. Preview never writes this. */
+export type DreamingScan = DreamingScope & {
+  at: number;
+  sampled: boolean;
+  actor: DreamingActor;
+  open: { key: string; todoId: string; actor: DreamingActor }[];
+};
+
 export type DreamingResult = {
+  scans?: DreamingScan[];
   /** A start is not an adoption. The operator confirms deployment with track. */
   startedFixes?: (DreamingScope & {
     todoId: string;

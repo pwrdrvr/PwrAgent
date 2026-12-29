@@ -8,6 +8,7 @@ import {
 } from "@pwragent/owner-core/dreaming-study";
 import { dreamingScopeFields, type DreamingActor, type DreamingResult, type DreamingScope } from "@pwragent/shared/automation-savings";
 import { ThreadTodoStore } from "./thread-todo-store";
+import { readDreamingScans } from "./dreaming-scans";
 import { toolControls } from "./tool-turn-evidence";
 import type { StateDb } from "./state-db";
 import { sqliteUsageActivityChangeVersion } from "./sqlite-usage-activity-change-version";
@@ -446,10 +447,10 @@ export class AutomationSavingsStore implements SavingsReader {
     }).immediate();
   }
 
-  dreamingStatus(): Pick<DreamingResult, "last" | "nextAllowedAt" | "startedFixes"> {
+  dreamingStatus(): Pick<DreamingResult, "last" | "nextAllowedAt" | "startedFixes" | "scans"> {
     const latest = this.latest();
     const pending = new ThreadTodoStore(this.state).verifiedBuilders();
-    return { last: latest?.last, nextAllowedAt: latest?.nextAllowedAt,
+    return { last: latest?.last, nextAllowedAt: latest?.nextAllowedAt, scans: readDreamingScans(this.state),
       startedFixes: pending.flatMap(({ todo, receipt }) => {
         const child = todo.startedThread;
         const destination = todo.targetProject ?? todo.sourceProject;

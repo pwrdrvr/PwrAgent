@@ -10,6 +10,7 @@ import {
 } from "@pwragent/owner-core/workflow-graph-engine";
 import { validateWorkflowGraph, type WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import { AutomationSavingsStore } from "./automation-savings-store";
+import { completedDreamingScan, saveDreamingScan } from "./dreaming-scans";
 import type { WorkflowTaskDetail, WorkflowTaskStatus } from "@pwragent/shared/workflow-setup";
 import type { WorkflowAccounting } from "@pwragent/owner-core/workflow-graph-engine";
 import type { StateDb } from "./state-db";
@@ -423,6 +424,7 @@ export class WorkflowGraphStore implements WorkflowStore {
       const dreaming = revision === 1 && first?.slug === "dreaming";
       const runScope = dreaming ? dreamingScopeFields((this.read(first.input) as { scope?: unknown }).scope) : undefined;
       if (dreaming && !runScope) throw new Error("Invalid Dreaming run scope.");
+      const scan = completedDreamingScan(run, key => this.read(key));
       checkpoint = this.write({ ...run, revision });
       db.transaction(() => {
         if (revision === 1) {
@@ -459,6 +461,7 @@ export class WorkflowGraphStore implements WorkflowStore {
           db.prepare("UPDATE workflow_graph_runs SET owner = ?, revision = ?, active = ?, summary = ?, checkpoint = ? WHERE id = ?")
             .run(process.pid, revision, active, summary, checkpoint, run.id);
         }
+        if (scan) saveDreamingScan(this.state, run.id, scan);
         const completed = active || steps.length ? steps : run.frames.flatMap((f) => f.step ?? []);
         for (const step of completed) {
           // The checkpoint CAS and dedup claim must commit or roll back together.
