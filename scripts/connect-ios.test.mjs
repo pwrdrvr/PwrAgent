@@ -181,7 +181,7 @@ async function phone({ readHosts = JSON.stringify, device = phoneKey, extra = []
       if (exact) return new Map(response).set(6, response.get(6).filter(row => row.get(1) === args.get(2).get(3).get(1)));
       return response;
     } };
-    configureViewer?.(active, { disconnected: offline });
+    configureViewer?.(active, { disconnected: offline, host: _host });
     const read = active.read;
     active.read = (method, params, remote) => {
       if ((method !== "command.dispatch" && method !== "command.receipt") || params.get(1) !== "turn.start") {
@@ -1099,7 +1099,7 @@ async function remotePhone({ access = [7, 7], versions = [5, 5], names = ["Lapto
   let grants = access;
   const page = () => tuple(3, new Uint8Array(32).fill(revision), tuple(9, revision), undefined, undefined, rows).set(10, coverage(grants));
   const routed = [], closes = [];
-  let changed;
+  let changed, calling = 0;
   const result = await phone({ page, followDashboard: follow, ...options, configureViewer(viewer) {
     viewer.routing = true;
     viewer.actions = versions.some(version => version >= 7);
@@ -1116,7 +1116,10 @@ async function remotePhone({ access = [7, 7], versions = [5, 5], names = ["Lapto
     viewer.read = async (method, params, owner) => {
       if (method === "collection.read" && !owner && params.get(1) !== 11) return read(method, params);
       routed.push([method, owner, params]);
-      const reply = await answer?.(method, owner, params);
+      // The viewer refuses a ninth ordinary call. It does not queue it.
+      if (calling >= 8) throw new Error("Protocol check failed");
+      calling++;
+      const reply = await Promise.resolve(answer?.(method, owner, params)).finally(() => { calling--; });
       if (reply) return reply;
       if ((method === "command.receipt" || method === "command.dispatch") && params.get(1) === "turn.start") {
         return ownerAnswer(params.get(3), owner ?? ownerId, "dispatched");
@@ -5828,16 +5831,51 @@ it.each([["dispatched", "Sent", 0], ["queued", "2 replies queued on Laptop", 1]]
   expect(sent().map(({ text }) => text)).toEqual(["Next"]);
 });
 
-it("can send again when a reply is confirmed behind its open Resolve panel", async () => {
+it.each([["dispatched", "", 0], ["queued", "Queued on Laptop", 1], ["lost", "Reply not confirmed", 1]])(
+  "says that a reply is being sent when its thread opens again, and offers nothing else until it is %s", async (state, says, left) => {
+    const save = Promise.withResolvers(), go = Promise.withResolvers();
+    let arrived = false;
+    const { thread, tick, held, line, sent, send } = await queueingPhone({
+      async answer(method, owner, params) {
+        if (method === "command.dispatch" && params.get(7).get(1) === "First") {
+          await go.promise;
+          if (state === "lost") throw new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
+          arrived = true;
+          return ownerAnswer(params.get(3), owner, state);
+        }
+        if (method !== "command.receipt") return;
+        if (!arrived) throw new ReadError(WireErrorCode.ERR_RESOURCE_NOT_FOUND);
+        return ownerAnswer(params.get(3), owner, state);
+      }, async write(action) { if (action === "writeLocal" && held?.().length) await save.promise; } });
+    thread("Task A").click();
+    await tick();
+    await send("First", "queue");
+    back();
+    save.resolve();
+    await tick();
+    thread("Task A").click();
+    await tick();
+    // Resolve would offer the text again while the computer is getting it.
+    expect(line.textContent).toBe("Sending…");
+    expect(type("Second")).toBe(true);
+    go.resolve();
+    await tick();
+    expect(line.textContent).toContain(says);
+    expect(line.textContent).not.toContain("Sending…");
+    expect(held()).toHaveLength(left);
+    expect(sent()).toHaveLength(1);
+    if (state === "lost") return;
+    await send("Second", "queue");
+    expect(sent().map(({ text }) => text)).toEqual(["First", "Second"]);
+  });
+
+it("offers Resolve again when the link that was sending a reply drops", async () => {
   const save = Promise.withResolvers(), go = Promise.withResolvers();
-  const { thread, tick, held, line, click, sent, send } = await queueingPhone({
-    async answer(method, owner, params) {
-      if (method === "command.dispatch" && params.get(7).get(1) === "First") {
-        await go.promise;
-        return ownerAnswer(params.get(3), owner, "dispatched");
-      }
+  const { thread, tick, held, line, send, disconnect } = await queueingPhone({
+    async answer(method) {
+      if (method === "command.dispatch") await go.promise.then(() => { throw new Error("Disconnected"); });
       if (method === "command.receipt") throw new ReadError(WireErrorCode.ERR_RESOURCE_NOT_FOUND);
-    }, async write(action, data) { if (action === "writeLocal" && held?.().length) await save.promise; } });
+    }, async write(action) { if (action === "writeLocal" && held?.().length) await save.promise; } });
   thread("Task A").click();
   await tick();
   await send("First", "queue");
@@ -5846,13 +5884,224 @@ it("can send again when a reply is confirmed behind its open Resolve panel", asy
   await tick();
   thread("Task A").click();
   await tick();
-  click("Resolve");
+  disconnect(ownerId);
+  expect(line.textContent).not.toContain("Resolve");
   go.resolve();
   await tick();
-  expect(held()).toEqual([]);
-  expect(line.querySelector("textarea")).toBeNull();
+  expect(line.textContent).toContain("Resolve");
+});
+
+it.each([["does not answer", () => new Promise(() => {})], ["is away", () => { throw new ReadError(WireErrorCode.ERR_PEER_OFFLINE); }]])(
+  "stands by what a computer said it queued when it %s later", async (_, later) => {
+    let gone = false, missing = false;
+    const { thread, main, tick, send, line, click, setAccess } = await queueingPhone({ answer(method) {
+      if (method !== "command.receipt") return;
+      if (missing) throw new ReadError(WireErrorCode.ERR_RESOURCE_NOT_FOUND);
+      if (gone) return later();
+    } });
+    thread("Task A").click();
+    await tick();
+    await send("First", "queue");
+    gone = true;
+    back();
+    await tick(6000);
+    expect(notices(main)).toEqual([]);
+    thread("Task A").click();
+    await tick();
+    click("Resolve");
+    expect(line.textContent).toContain("This reply was queued on Laptop and can still run.");
+    expect(line.querySelector("textarea").value).toBe("First");
+    expect([...line.querySelectorAll("button")].map(node => node.textContent)).toEqual(["Back", "Clear local receipt"]);
+    back();
+    await tick();
+    if (_ !== "is away") return;
+    // Only the computer itself takes it back.
+    missing = true;
+    await setAccess([7, 7]);
+    await tick(3000);
+    expect(notices(main)).toHaveLength(1);
+  });
+
+it("asks only the computer whose reply settled", async () => {
+  const at = name => ({ id: heldId(name === "Owner" ? 1 : 2), created: 1, text: "Held", device: phoneKey,
+    host: name === "Owner" ? ownerId : officeId, thread: { id: "1", backend: "codex", title: "Thread 1" } });
+  const asked = [], go = Promise.withResolvers();
+  const { main, tick } = await phone({ multiple: true, durableVault: true, pending: [at("Owner"), at("Office")],
+    reply: async id => { await go.promise; return ownerAnswer(id, ownerId, "queued"); },
+    configureViewer(viewer, { host }) {
+      const read = viewer.read;
+      viewer.scopes = 7;
+      viewer.read = async (method, args) => {
+        if (method !== "command.receipt") return read(method, args);
+        asked.push(host.id);
+        return ownerAnswer(args.get(3), host.id, "queued");
+      };
+    } });
+  await tick();
+  expect(new Set(asked)).toEqual(new Set([ownerId, officeId]));
+  main.querySelector(".thread").click();
+  await tick();
+  type("Next");
+  document.getElementById("send").click();
+  await tick();
+  back();
+  await tick();
+  asked.length = 0;
+  go.resolve();
+  await tick();
+  expect(new Set(asked)).toEqual(new Set([ownerId]));
+});
+
+// Found by the walk below: the status line is the page's, and the screen that
+// put the text back was gone by the time its receipt could be cleared.
+it.each([0, 1])("keeps the end of a send that stopped out of the thread that is open by then (%i more held)", async more => {
+  const saves = [];
+  let saving = false;
+  const { thread, tick, held, line, send, sent, disconnect } = await queueingPhone({
+    write: action => action === "writeLocal" && saving ? new Promise(done => saves.push(done)) : undefined });
+  const editor = document.querySelector("footer textarea");
+  thread("Task A").click();
+  await tick();
+  if (more) await send("Earlier", "queue");
+  saving = true;
+  await send("First", "queue");
+  // The link drops before the reply leaves, so its text goes back to the draft.
+  disconnect(ownerId);
+  saves.shift()();
+  await tick();
+  back();
+  saving = false;
+  thread("Task B").click();
+  await tick(32_000);
+  await send("Other", "queue");
+  expect(line.textContent).toContain("Queued on Office · Other");
+  for (const done of saves) done();
+  await tick();
+  expect({ line: line.textContent, text: editor.value }).toEqual({ line: expect.stringContaining("Queued on Office · Other"), text: "" });
+  // It is kept once, as the draft.
+  expect(held().map(({ text }) => text)).toEqual(more ? ["Earlier", "Other"] : ["Other"]);
+  back();
+  thread("Task A").click();
+  await tick();
+  expect(editor.value).toBe("First");
+  expect(sent()).toHaveLength(more + 1);
+});
+
+it("asks again when a reply lands while its thread is still clearing an earlier one", async () => {
+  const save = Promise.withResolvers(), go = Promise.withResolvers(), clear = Promise.withResolvers();
+  let clearing = false, arrived = false;
+  const { thread, tick, held, line, send, set } = await queueingPhone({
+    async answer(method, owner, params) {
+      const second = held?.().find(({ text }) => text === "Second")?.id === params.get(3);
+      if (method === "command.dispatch" && second) {
+        await go.promise;
+        arrived = true;
+      } else if (method !== "command.receipt" || !second) return;
+      if (!arrived) throw new ReadError(WireErrorCode.ERR_RESOURCE_NOT_FOUND);
+      return ownerAnswer(params.get(3), owner, "queued");
+    }, async write(action) {
+      if (action === "writeLocal" && held?.().length > 1) await save.promise;
+      if (action === "write" && clearing) await clear.promise;
+    } });
+  thread("Task A").click();
+  await tick();
+  await send("First", "queue");
   await send("Second", "queue");
-  expect(sent().map(({ text }) => text)).toEqual(["First", "Second"]);
+  back();
+  save.resolve();
+  set(held()[0], "dispatched");
+  clearing = true;
+  thread("Task A").click();
+  await tick();
+  go.resolve();
+  await tick();
+  clear.resolve();
+  await tick();
+  expect(held().map(({ text }) => text)).toEqual(["Second"]);
+  expect(line.textContent).toContain("Queued on Laptop · Second");
+});
+
+it("clears the notice of a thread that opened again while its receipt was being cleared", async () => {
+  const clear = Promise.withResolvers();
+  let clearing = false;
+  const { thread, tick, held, line, click } = await queueingPhone({ pending: heldFor("Task A", heldId(1)),
+    answer(method) { if (method === "command.receipt") throw new ReadError(WireErrorCode.ERR_RESOURCE_NOT_FOUND); },
+    // The draft is saved first, and only then the receipt goes.
+    async write(action) { if (action === "writeLocal" && clearing) await clear.promise; } });
+  thread("Task A").click();
+  await tick();
+  click("Resolve");
+  clearing = true;
+  click("Clear local receipt");
+  await tick();
+  back();
+  thread("Task A").click();
+  await tick();
+  expect(line.textContent).toContain("Reply not confirmed");
+  clear.resolve();
+  await tick();
+  expect(held()).toEqual([]);
+  expect(line.textContent).toBe("");
+});
+
+it("keeps a reply confirmed when a question from before it arrived is answered last", async () => {
+  const save = Promise.withResolvers(), late = Promise.withResolvers();
+  let asked = 0, away = false;
+  const { thread, main, tick, line, send, held } = await queueingPhone({
+    async answer(method) {
+      if (method === "command.receipt" && away) throw new ReadError(WireErrorCode.ERR_PEER_OFFLINE);
+      if (method !== "command.receipt" || asked++) return;
+      await late.promise;
+      throw new ReadError(WireErrorCode.ERR_RESOURCE_NOT_FOUND);
+    }, async write(action) { if (action === "writeLocal" && held?.().length) await save.promise; } });
+  thread("Task A").click();
+  await tick();
+  await send("First", "queue");
+  back();
+  await tick();
+  thread("Task A").click();
+  await tick();
+  // The question is out, and the reply goes now.
+  save.resolve();
+  await tick();
+  away = true;
+  late.resolve();
+  await tick();
+  back();
+  await tick();
+  expect(notices(main)).toEqual([]);
+});
+
+it("forgets that a reply was unconfirmed once its thread hears that it is queued", async () => {
+  let away = true;
+  const { thread, main, tick } = await queueingPhone({ pending: heldFor("Task A", heldId(1)), answer(method, owner, params) {
+    if (method !== "command.receipt") return;
+    if (away) throw new ReadError(WireErrorCode.ERR_PEER_OFFLINE);
+    return ownerAnswer(params.get(3), owner, "queued");
+  } });
+  expect(notices(main)).toHaveLength(1);
+  away = false;
+  thread("Task A").click();
+  await tick();
+  away = true;
+  back();
+  await tick();
+  expect(notices(main)).toEqual([]);
+});
+
+it.each([8, 20])("confirms %i queued replies in one thread within the link's 8 calls", async count => {
+  const { thread, tick, line, send, sent } = await queueingPhone({
+    pending: Array.from({ length: count }, (_, i) => heldFor("Task A", heldId(i))),
+    async answer(method, owner, params) {
+      if (method !== "command.receipt") return;
+      await new Promise(done => setTimeout(done, 100));
+      return ownerAnswer(params.get(3), owner, "queued");
+    } });
+  thread("Task A").click();
+  await tick(100 * count);
+  expect(line.textContent).toContain(count + " replies queued on Laptop");
+  await send("Next", "queue");
+  expect(sent().map(({ text }) => text)).toEqual(["Next"]);
 });
 
 it.each(["queued", "lost"])("does not name a reply that is still on its way after Back (%s)", async state => {
@@ -6279,6 +6528,184 @@ it.each([
 ])("asks again before it sends more when %s", async (_, steps) => {
   await replayFaults(steps, inOrder());
 });
+
+// DST across the list and the threads: a send, the lookups of a thread and those
+// of the list each travel to their computer and back in any order, while the
+// operator leaves, comes back and resolves. Promises: a reply leaves at most
+// once and only while its receipt is held; its text is never offered again while
+// it is on its way or once its computer was heard to have it; the list names no
+// reply on its way and none whose computer last said "queued"; and once quiet,
+// what is held and what the list says follow from the computers alone.
+const leaveStep = fc.oneof(
+  { weight: 5, arbitrary: fc.record({ op: fc.constant("send"), answer: fc.constantFrom("queued", "queued", "dispatched", "dispatched", "failed", "lost", "refused") }) },
+  { weight: 4, arbitrary: fc.constant({ op: "back" }) },
+  { weight: 5, arbitrary: fc.record({ op: fc.constant("open"), at: fc.constantFrom(0, 0, 1) }) },
+  { weight: 4, arbitrary: fc.record({ op: fc.constant("tap"), name: fc.constantFrom("Resolve", "Resolve", "Restore draft", "Clear local receipt", "Back", "Check delivery") }) },
+  { weight: 3, arbitrary: fc.record({ op: fc.constant("owner"), nth: fc.nat(2), state: fc.constantFrom("dispatched", "dispatched", "failed") }) },
+  { weight: 9, arbitrary: fc.constant({ op: "step" }) },
+  { weight: 2, arbitrary: fc.constant({ op: "settle" }) },
+  { weight: 2, arbitrary: fc.constant({ op: "refresh" }) },
+  { weight: 1, arbitrary: fc.constant({ op: "keychain" }) },
+  { weight: 1, arbitrary: fc.record({ op: fc.constant("away"), away: fc.boolean() }) },
+  { weight: 1, arbitrary: fc.constant({ op: "link" }) },
+  { weight: 2, arbitrary: fc.record({ op: fc.constant("wait"), ms: fc.constantFrom(400, 3100, 5100) }) },
+);
+async function replayLeaving(steps, scheduler) {
+  dom?.window.close();
+  // The page of the last run would go on in this run's clock.
+  if (vi.isFakeTimers()) vi.clearAllTimers();
+  vi.resetModules();
+  const names = ["Task A", "Task B"], wrong = [];
+  // What each computer has, what it last told the phone, and what is out.
+  const owner = new Map(), heard = new Map(), text = new Map(), sending = new Set(), looking = new Map();
+  let next = "queued", broken = false, away = false, links = 0, words = 0, taps = 0, at, receipts = () => [];
+  const typed = new Map();
+  const queuedOnce = new Set();
+  const travel = label => scheduler.schedule(Promise.resolve(), label);
+  const fixture = await remotePhone({ versions: [12, 12], durableVault: true,
+    async write(action) {
+      await travel(action);
+      if (action === "write" && broken) {
+        broken = false;
+        throw new Error("storage-error");
+      }
+    },
+    async answer(method, to, params) {
+      if (method === "thread.history") return historyPage(to, params.has(7) ? true : undefined);
+      if (!method.startsWith("command.")) return;
+      const id = params.get(3), dispatch = method === "command.dispatch", state = next, link = links, known = queuedOnce.has(id);
+      if (dispatch) {
+        if (text.has(id)) wrong.push("sent twice");
+        if (!receipts().some(item => item.id === id)) wrong.push("sent without a receipt: " + params.get(7).get(1));
+        text.set(id, params.get(7).get(1));
+        sending.add(id);
+      } else {
+        looking.set(id, (looking.get(id) ?? 0) + 1);
+        if (at === undefined && [...looking.values()].filter(Boolean).length > 2 + leaving) wrong.push("more than two lookups for the list");
+      }
+      try {
+        await travel(method + " there");
+        if (dispatch && state !== "refused" && !away) owner.set(id, state === "lost" ? "queued" : state);
+        const lost = away || dispatch && (state === "lost" || state === "refused"), said = lost ? undefined : owner.get(id);
+        await travel(method + " back");
+        // Neither a dead link nor a computer that is away says what it has.
+        if (link !== links) throw new Error("Disconnected");
+        if (lost) throw new ReadError(WireErrorCode.ERR_PEER_OFFLINE);
+        // An answer never takes back that a turn began.
+        // Nor does "no record" to a question from before it was queued.
+        if (heard.get(id) !== "dispatched" && (said || known || !queuedOnce.has(id))) heard.set(id, said ?? "unknown");
+        if (said === "queued") queuedOnce.add(id);
+        if (!said) throw new ReadError(WireErrorCode.ERR_RESOURCE_NOT_FOUND);
+        return ownerAnswer(id, to, said);
+      } finally {
+        if (dispatch) sending.delete(id);
+        else looking.set(id, looking.get(id) - 1);
+      }
+    } });
+  receipts = () => [fixture.receipt()].flat().filter(Boolean);
+  const { main, thread, tick, setAccess, disconnect, follow } = fixture;
+  const line = document.getElementById("receipt");
+  let leaving = 0;
+  const drain = async () => {
+    for (let round = 0; round < 80; round++) {
+      while (scheduler.count()) {
+        await scheduler.waitOne();
+        await tick();
+      }
+      await tick(1000);
+      if (!scheduler.count()) return;
+    }
+  };
+  const button = name => [...line.querySelectorAll("button")].find(node => node.textContent === name);
+  const leave = async () => {
+    // What the thread asked is still out when the list asks.
+    leaving = [...looking.values()].filter(Boolean).length;
+    back();
+    at = undefined;
+    await tick();
+  };
+  const check = step => {
+    expect({ step, wrong }).toEqual({ step, wrong: [] });
+    expect(text.size).toBeLessThanOrEqual(taps);
+    const written = document.querySelector("footer textarea").value;
+    if (at !== undefined && written) expect({ step, written, in: at }).toEqual({ step, written, in: typed.get(written) });
+    if (at !== undefined && button("Restore draft")) {
+      const shown = line.querySelector("textarea")?.value;
+      const [id] = [...text].find(([, value]) => value === shown) ?? [];
+      expect({ step, shown, offered: sending.has(id) ? "while it is sent" : /^(queued|dispatched)$/.test(heard.get(id)) ? "after " + heard.get(id) : "" })
+        .toEqual({ step, shown, offered: "" });
+    }
+    if (at === undefined) {
+      const open = receipts().filter(({ id }) => !sending.has(id) && heard.get(id) !== "queued").map(({ thread }) => thread.title);
+      for (const notice of notices(main)) expect({ step, notice, open: open.some(title => notice.includes(title)) }).toEqual({ step, notice, open: true });
+    }
+  };
+  await drain();
+  for (const step of steps) {
+    if (step.op === "open") {
+      if (at !== undefined) await leave();
+      thread(names[at = step.at]).click();
+    } else if (step.op === "back") {
+      if (at !== undefined) await leave();
+    } else if (step.op === "send") {
+      if (at === undefined) continue;
+      type("Reply " + ++words);
+      typed.set("Reply " + words, at);
+      document.querySelector("#delivery input[value=queue]").click();
+      if (!sendBlocked()) taps++;
+      next = step.answer;
+      document.getElementById("send").click();
+    } else if (step.op === "tap") {
+      if (at !== undefined) button(step.name)?.click();
+    } else if (step.op === "owner") {
+      const id = receipts()[step.nth]?.id;
+      if (owner.get(id) === "queued") owner.set(id, step.state);
+    } else if (step.op === "step") {
+      if (scheduler.count()) await scheduler.waitOne();
+    } else if (step.op === "settle") await drain();
+    else if (step.op === "refresh") {
+      if (follow.mock.calls.length > links) await setAccess([7, 7]);
+    } else if (step.op === "keychain") broken = true;
+    else if (step.op === "away") away = step.away;
+    else if (step.op === "link") {
+      links++;
+      disconnect(ownerId);
+    }
+    else await tick(step.ms);
+    await tick();
+    check(step);
+  }
+  broken = away = false;
+  await drain();
+  // The longest wait for a new link.
+  await tick(32_000);
+  await drain();
+  if (at !== undefined) {
+    // An open thread says what is true, and takes the next reply only past replies known to be queued.
+    button("Back")?.click();
+    // What its computer said while it was away does not open Send. Asking again does.
+    button("Check delivery")?.click();
+    await drain();
+    type("Next");
+    const open = receipts().filter(({ id, thread }) => thread.title === names[at] && heard.get(id) !== "queued").length;
+    expect({ line: line.textContent, blocked: sendBlocked() }).toEqual({ line: open ? expect.stringMatching(/Resolve$/) : expect.not.stringMatching(/…$|Resolve/), blocked: !!open });
+    await leave();
+  }
+  // A turn that began changes the list.
+  await setAccess([7, 7]);
+  await drain();
+  // The longest pause between two checks is a minute.
+  await tick(61_000);
+  await drain();
+  check("quiet");
+  const held = receipts();
+  expect(held.filter(({ id }) => owner.get(id) === "dispatched")).toEqual([]);
+  expect(notices(main)).toHaveLength(new Set(held.filter(({ id }) => owner.get(id) !== "queued").map(({ thread }) => thread.title)).size);
+}
+it("sends once, offers nothing twice and names only what is unconfirmed, however the operator comes and goes", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(leaveStep, { minLength: 6, maxLength: 24, size: "max" }), fc.scheduler(), replayLeaving),
+    { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+}, Number(process.env.MBT_TIMEOUT ?? 5000));
 
 // Cost: a refresh follows each change of a busy thread. The lookups of a whole
 // turn must follow its refreshes, not refreshes times queued replies.
