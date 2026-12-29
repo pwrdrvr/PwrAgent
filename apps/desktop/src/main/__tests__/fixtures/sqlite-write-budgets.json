@@ -1,4 +1,6 @@
 {
+  "legacy-tool-retirement-repeat": {"commits": 0, "note": "Completed retirement skips later startup scans and writes", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "legacy-tool-retirement": {"commits": 1, "note": "One startup transaction for replay counts, routine rows and completion", "observedWalBytes": 32960, "rowsChanged": 9, "statements": 3},
   "small-procedure-turn": {"commits": 1, "note": "One aggregate for small commands and duplicate events", "observedWalBytes": 8272, "rowsChanged": 1, "statements": 1},
   "deterministic-large-wait": {"commits": 1, "note": "One flagged wait with live banners disabled", "observedWalBytes": 20632, "rowsChanged": 1, "statements": 1},
   "tool-procedure-summary": {"commits": 1, "note": "One summary per turn with procedure evidence", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},

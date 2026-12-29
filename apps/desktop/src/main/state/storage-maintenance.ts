@@ -27,6 +27,7 @@ export function readStorageMaintenance(db: Database.Database): StorageMaintenanc
       antigravityRolloutsCompactionAttemptedAt: Number.isFinite(value.antigravityRolloutsCompactionAttemptedAt)
         ? value.antigravityRolloutsCompactionAttemptedAt : undefined,
       antigravityRolloutsCompacted: value.antigravityRolloutsCompacted === true ? true : undefined,
+      legacyToolHistoryRetired: value.legacyToolHistoryRetired === true ? true : undefined,
     };
   } catch { return {}; }
 }

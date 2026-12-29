@@ -45,6 +45,34 @@ still retains flagged cases and alerts. Explicit **Analyze history** scans
 still populate inspection records on request. The removed experimental
 tracking preference has no effect on any of these paths.
 
+## One-time retirement of routine tool history
+
+The first admitted database maintenance run after the writer change retires
+obsolete routine calls from older versions. This runs in the startup worker
+on the existing size and time schedule. It applies to active and archived
+threads independently of the archived-history checkbox. Rollout-only runs
+skip it. A successful pass, including one with no eligible calls, records
+`legacyToolHistoryRetired` in the existing maintenance record. Subsequent
+runs skip the scan even when previously recent calls age past seven days.
+
+Only completed or failed live calls below both the current and default warning
+thresholds are candidates. Keep truncated, noisy and explicit findings.
+Keep entire turns with recent activity (seven days), incomplete items,
+ambiguous item IDs, alerts, legacy replay gates or existing turn summaries.
+Keep explicitly analyzed threads. For mixed turns, save the later-call counts
+for survivors using the same timestamp and invocation-ID ordering as the
+incident reader. Historical replay summaries precede live procedure summaries
+so they do not displace recent Dreaming evidence.
+
+The worker checks for other live owners under the SQLite writer lock and
+requires free space for three database images before processing history.
+The one-time transaction includes selection, replay counts, deletion, the
+receipt and incremental reclamation of newly freed pages. This intentionally
+exceeds the recurring sweep's slice limits to avoid re-writing pages over
+many transactions. Interruption rolls the transaction back. Once committed,
+the normal checkpoint path can finish a pending shrink without repeating
+the migration. No persisted candidate list or per-batch heartbeat is needed.
+
 ## Eligibility and ownership
 
 Schema 65 adds an empty `thread_storage_retention` table. There is no historical
