@@ -837,3 +837,46 @@ it("shows the project repair counted by its profile scan and limits child naviga
   expect(feed.textContent).not.toContain("Started on Studio");
   expect(page.button("Open fix thread", feed)).toBeDefined();
 });
+
+it("uses owner freshness despite phone clock skew and distinguishes a last scan zero from withheld results", async () => {
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }], {
+    version: 19, answer(_owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
+      const scan = (project, title, count, coverage) => tuple("scan", title, project, project, start - 12 * 86400000,
+        undefined, undefined, "recent", undefined, undefined, "project", "Agent", count, coverage);
+      const rows = [scan("Fresh", "Complete scan", 1), scan("Stale", "Complete scan", 0, "old"),
+        scan("Limited", "Partial scan", undefined, "old"), scan("Legacy", "Completed", 0, "unknown")];
+      return new Map([[10, tuple(rows.length)], [6, rows]]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Dreaming", page.main);
+  const scans = [...page.main.querySelectorAll(".dream-scan")].map(box => box.textContent);
+  expect(scans[0]).toMatch(/Complete scan.*1 still open/);
+  expect(scans[0]).not.toMatch(/Old|unknown/);
+  expect(scans[1]).toMatch(/Old.*Complete scan.*0 still open from this scan/);
+  expect(scans[2]).toMatch(/Old.*Partial scan.*unavailable/);
+  expect(scans[3]).toContain("Coverage unavailable");
+  for (const scan of scans.slice(2)) expect(scan).not.toMatch(/0 still open|Nothing still open/);
+});
+
+it("keeps correction reviews inert even when the full card offers an unexpected action", async () => {
+  const todo = { id: "repeat", backend: "codex", threadId: "thread-t", title: "Repeated after adoption",
+    project: "App", kind: "handoff", updatedAtMs: 5n, action: { type: "start_thread", executionMode: "default" } };
+  const fleet = inboxFleet([{ id: studio, name: "Studio", items: [waiting("todo:repeat", "todo", todo.title, minutes(1), {
+    todo: { todo, sections: [], prompt: "private draft", promptHash: new Uint8Array(32) },
+  })] }], {
+    version: 19, answer(_owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
+      return new Map([[10, tuple(1)], [6, [tuple("correction", todo.title, "a", "App", 5, "3 corrections in 7 days", todo.id, "open")]]]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Dreaming", page.main);
+  await page.press("Review correction", page.main);
+  expect(page.detail.textContent).toContain("proposal changed");
+  expect(page.detail.textContent).not.toContain("private draft");
+  expect(page.button("Start thread")).toBeUndefined();
+});

@@ -17,6 +17,20 @@ const labels = { scan: "Last scan", correction: "Correction", reflection: "Guida
   measurement: "Measured change", schedule: "Schedule", repair: "Dreaming repair", draft: "Dreaming draft", notice: "Factory notice", workflow: "Factory" };
 const states = { open: "Open", held: "On hold", running: "Running", failed: "Failed", recent: "Recent", desktop: "Review on computer" };
 
+// Older owners used "Completed" with no evidence of completeness.
+// A phone clock or a refresh timestamp cannot make a saved scan old.
+function scanSummary(row: ConnectDreamingRow) {
+  const old = row.coverage === "old";
+  const complete = row.state === "recent" && row.title === "Complete scan"
+    && (old || row.coverage === undefined);
+  const partial = row.coverage === "partial" || row.title === "Partial scan";
+  const label = complete ? "Complete scan" : partial ? "Partial scan" : "Coverage unavailable";
+  const count = complete || partial && row.count ? row.count : undefined;
+  const open = count === undefined ? "Open count unavailable"
+    : (partial ? "At least " : "") + count + " still open from this scan";
+  return { label, open, old, count, partial };
+}
+
 export class FactoryScreen {
   private readonly reads: FactoryReads;
   private readonly toggle = el("button", "Dreaming", "factory-toggle");
@@ -124,6 +138,7 @@ export class FactoryScreen {
     let loaded = 0, checked = Infinity;
     const entries: { route: InboxRoute; row: ConnectDreamingRow; key: string }[] = [];
     const projects = new Map<string, string>();
+    const summaries = new Map<string, string>();
     for (const route of routes) {
       const { name, id, state } = route;
       const page = this.reads.get(id);
@@ -145,17 +160,22 @@ export class FactoryScreen {
         const subject = row.scope === "profile" ? "Local profile" : row.scope === "target" ? "Profile → " + row.project
           : row.project ?? "No project recorded";
         projects.set(key, subject + " · " + name);
+        if (row.kind === "scan" && row.state === "recent" && !summaries.has(key)) {
+          const { count, old, partial } = scanSummary(row);
+          if (count !== undefined) summaries.set(key, " · " + count + (partial ? "+" : "") + " open from last scan" + (old ? " (old)" : ""));
+        }
         entries.push({ route, row, key });
       }
     }
     // A failed read or revoked link cannot silently broaden the filter,
     // nor keep displaying the removed project's name.
     if (this.selected && !projects.has(this.selected)) projects.set(this.selected, "Selected project unavailable");
-    const options = JSON.stringify([...projects]);
+    const choicesByScope = [...projects].map(([key, label]) => [key, label + (summaries.get(key) ?? "")] as const);
+    const options = JSON.stringify(choicesByScope);
     if (this.options !== options) {
       this.options = options;
       this.project.replaceChildren(new window.Option("All scopes", ""),
-        ...[...projects].map(([key, label]) => new window.Option(label, key)));
+        ...choicesByScope.map(([key, label]) => new window.Option(label, key)));
       this.project.value = this.selected;
     }
     const shown = entries.filter(({ row, key, route }) => (!this.selected || key === this.selected
@@ -181,12 +201,11 @@ export class FactoryScreen {
       for (const { row, key, route } of scans) {
         const box = el("article", "", "dream-scan");
         const completed = row.state === "recent";
-        const old = row.coverage === "old" || Date.now() - row.updatedAt > 86_400_000;
-        const coverage = (old ? "Old · " : "") + (row.coverage === "partial" ? "Partial scan" : "Coverage unknown");
-        const when = new Date(row.updatedAt).toLocaleString();
+        const { old, label, open } = scanSummary(row);
+        const when = new Date(row.updatedAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
         box.append(el("strong", projects.get(key)!), el("h3", (completed ? "Last scan" : "Last run · " + row.title) + " · " + when),
-          el("p", coverage + " · 7 days" + (row.count ? " · " + (row.coverage === "partial" ? "At least " : "") + row.count + " still open" :
-            row.count === 0 && completed && row.coverage === "unknown" ? " · Nothing still open from this scan" : " · Open count unknown")));
+          el("p", completed ? (old ? "Old · " : "") + label + " · 7 days" : "No completed scan available"),
+          el("p", open));
         if (row.detail) box.append(el("p", row.detail + (row.until ? " · " + new Date(row.until).toLocaleString() : "")));
         if (row.source) box.append(el("small", "Scanned by " + row.source, "todo-sub"));
         if (computers.has(route.id)) more.append(box);
@@ -197,7 +216,7 @@ export class FactoryScreen {
         more.prepend(el("summary", "More scan details (" + more.childElementCount + ")"));
         parts.push(more);
       }
-      if (loaded && !scans.length) parts.push(el("p", "Last scan unknown for this selection.", "todo-sub"));
+      if (loaded && !scans.length) parts.push(el("p", "No saved scan available for this selection.", "todo-sub"));
       const groups: [string, ConnectDreamingRow["kind"][], string][] = [
         ["To review", ["repair", "correction", "reflection", "draft"], "No visible proposals in this selection."],
         ["In progress", ["started"], "No started fixes visible."],

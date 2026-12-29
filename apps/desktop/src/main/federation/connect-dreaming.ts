@@ -3,10 +3,30 @@ import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { ConnectDreamingRow as Row } from "@pwragent/shared/contracts/pwf3-registry";
 import { threadTodoActionProject, threadTodoBlockingItems, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { isDreamingBuilderKey, type DreamingActor, type DreamingSchedule, type DreamingScope } from "@pwragent/shared/automation-savings";
+import { correctionTargets } from "@pwragent/shared/dreaming-corrections";
 import type { readPhoneDreaming } from "../storage/desktop-automation-savings";
 import { boundedText, inventoryThreads, threadProject } from "./connect-inventory";
 
 export type PhoneDreaming = ReturnType<typeof readPhoneDreaming>;
+
+// Keep this owner rule in step with the desktop until the shared helper lands.
+function oldDreamingScan(at: number, now: number, schedule?: DreamingSchedule, newerFailed = false) {
+  if (newerFailed || now - at > 7 * 86400000) return true;
+  if (schedule?.status !== "enabled") return false;
+  return (schedule.nextRunAt !== undefined && schedule.nextRunAt > at && schedule.nextRunAt < now)
+    || (schedule.lastRunAt !== undefined && schedule.lastRunAt > at && schedule.lastRunStatus === "failed");
+}
+
+function scanKey(actor: DreamingActor, scope: DreamingScope) {
+  return JSON.stringify([actor.backend, actor.threadId, scope.projectKey, scope.targetProjectKey]);
+}
+
+// The suffix on a recurrence can contain the adopted rule itself.
+function correctionTitle(title: string, detail: string) {
+  if (/repeated after adoption/iu.test(title) || /^Repeated after adoption\b/iu.test(detail)) return "Repeated after adoption";
+  const target = title.match(/^Review ([a-z ]+) · \d+ corrections$/u)?.[1];
+  return target && correctionTargets.some(choice => choice.replaceAll("_", " ") === target) ? title : "Review correction";
+}
 
 function cadence({ schedule, status }: DreamingSchedule) {
   const mode = status === "enabled" ? "Enabled" : "Paused";
@@ -87,41 +107,58 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
     const text = card.detail ?? "";
     const evidence = repair ? text.match(/^(?:Project|Unattributed profile) · [\w.-]+ · \d+ sampled runs in 7 days · \d+ linked threads · \d+ failed · \d+ with errors · \d+ retried · \d+ tokens · (?:Cost not measured|\$\d+\.\d+ recorded cost)/u)?.[0]
       : kind === "reflection" ? text.match(/\d+ [\w -]+ incidents in \d+ sampled handoffs over 7 days, \d+ likely retries\.|\d+ → \d+ bytes\./u)?.[0]
-        : kind === "correction" ? text.match(/^\d+ corrections in 7 days(?: · \d+ (?:projects|retry|retries|declined findings?))*/u)?.[0]
+        : kind === "correction" ? text.match(/^(?:Repeated after adoption · )?(\d+ corrections? in 7 days(?: · \d+ (?:projects?|retry|retries|declined findings?))*)/u)?.[1]
           : text.match(/^[\w.-]+ · \d+ sampled runs in 7 days · \d+\.\d{2} USD · \d+ tokens\./u)?.[0];
     const steps = blocked ? [blocked] : repair ? ["Review the proposed checks in the full repair prompt."]
       : kind === "reflection" ? ["Check the current instructions and preserve approvals before applying changes on the computer."] : undefined;
-    const row: Row = { ...location, kind, title: boundedText(card.title, 200), updatedAt: card.updatedAt, state,
+    const title = kind === "correction" ? correctionTitle(card.title, text) : card.title;
+    const row: Row = { ...location, kind, title: boundedText(title, 200), updatedAt: card.updatedAt, state,
       detail: evidence, steps, todoId: blocked ? undefined : card.id };
     open.set(card.id, { card, row });
     reviews.push(row);
   }
 
+  const schedules = new Map<string, DreamingSchedule[]>();
+  for (const schedule of status.schedules) {
+    const key = scanKey(schedule, schedule);
+    const group = schedules.get(key) ?? [];
+    group.push(schedule);
+    schedules.set(key, group);
+  }
   const last = status.last;
   const recent = last && place(last.actor, last);
+  const lastKey = recent && last && scanKey(last.actor, last);
   let matched = false;
   for (const scan of status.scans ?? []) {
     const location = place(scan.actor, scan);
     if (!location) continue;
-    const latest = recent && last?.projectKey === scan.projectKey && last?.targetProjectKey === scan.targetProjectKey ? last : undefined;
-    matched ||= !!latest;
-    let count = 0;
+    const key = scanKey(scan.actor, scan);
+    matched ||= key === lastKey;
+    const newer = key === lastKey && last && last.at > scan.at ? last : undefined;
+    const visible = new Set<string>();
+    let matchedRefs = 0;
     for (const ref of scan.open) {
       const review = open.get(ref.todoId);
       if (!review) continue;
       const { card, row } = review;
-      if (card?.key === ref.key && card.backend === ref.actor.backend && card.threadId === ref.actor.threadId
+      if (card.key === ref.key && card.backend === ref.actor.backend && card.threadId === ref.actor.threadId
         && (!location.projectKey || threadTodoActionProject(card)?.key === (scan.projectKey ?? scan.targetProjectKey))) {
-        count++;
+        matchedRefs++;
+        visible.add(ref.key);
         (row.scanScopes ??= []).push(location.projectKey ? location.scope + ":" + location.projectKey : "profile");
       }
     }
-    const old = now - scan.at > 86_400_000 || !!latest && latest.at > scan.at;
-    const coverage = scan.sampled || count < scan.open.length ? "partial" : old ? "old" : "unknown";
-    rows.push({ ...location, kind: "scan", state: "recent", title: "Completed", updatedAt: scan.at,
-      count: count || coverage === "unknown" ? count : undefined, coverage,
-      detail: latest && latest.at > scan.at ? "Newer run · " + latest.status : undefined,
-      until: latest && latest.at > scan.at ? latest.at : undefined });
+    const old = oldDreamingScan(scan.at, now, undefined, newer?.status === "failed")
+      || schedules.get(key)?.some(schedule => oldDreamingScan(scan.at, now, schedule));
+    const partial = scan.sampled || matchedRefs < scan.open.length;
+    // The existing CONNECT 19 title carries completeness even when the
+    // coverage flag is occupied by freshness. Withheld results are never zero.
+    const complete = scan.sampled === false && !partial;
+    const title = partial ? "Partial scan" : complete ? "Complete scan" : "Coverage unavailable";
+    const coverage = old ? "old" : partial ? "partial" : complete ? undefined : "unknown";
+    rows.push({ ...location, kind: "scan", state: "recent", title, updatedAt: scan.at, coverage,
+      count: complete || visible.size > 0 ? visible.size : undefined,
+      detail: newer ? "Newer run · " + newer.status : undefined, until: newer?.at });
   }
   if (recent && last && !matched) rows.unshift({ ...recent, kind: "scan", title: last.status,
     updatedAt: last.at, state: last.status === "failed" ? "failed" : "running", coverage: "unknown" });

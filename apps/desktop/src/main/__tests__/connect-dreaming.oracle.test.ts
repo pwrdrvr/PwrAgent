@@ -1,4 +1,5 @@
 import { expect, it, onTestFinished, vi } from "vitest";
+import { dreamingFeed, type PhoneDreaming } from "../federation/connect-dreaming";
 import { type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { dreamingCards } from "../workflows/dreaming-workflow";
 import { connectOwnerPort } from "../federation/connect-owner";
@@ -287,4 +288,62 @@ it("exposes only matching open identities from the last exact scope, never the p
   expect(rows[0]!.get(13)).toBe(1);
   expect(rows[0]!.get(14)).toBe("partial");
   expect(rows[1]!.get(6)).toBe("333 → 300 bytes.");
+});
+
+it("ages saved scans only by the owner clock and matching actor, selection and failed run", async () => {
+  const { gateway } = await topology(undefined, []);
+  const inventory = await gateway.owner.index(new AbortController().signal);
+  const actor = { backend: "codex" as const, threadId: thread.id };
+  const other = { ...actor, threadId: "second" };
+  const index = { ...inventory, threads: [...inventory.threads, { ...inventory.threads[0]!, id: other.threadId }] };
+  const at = 1000, day = 86_400_000;
+  const missed = { ...actor, status: "enabled" as const, id: "nightly", nextRunAt: at + 1 };
+  const newer = { at: at + 1, actor, status: "failed" };
+  function read(age: number, schedules: PhoneDreaming["schedules"] = [], last?: PhoneDreaming["last"], sampled = false) {
+    const rows = dreamingFeed(index, [], { scans: [{ at, actor, open: [], sampled }], schedules, last,
+      truncated: false, studies: [], outcomes: [] }, () => false, String, at + age);
+    return rows.find(row => row.kind === "scan" && row.updatedAt === at)!;
+  }
+  for (const age of [2 * day, 7 * day, 7 * day + 1]) {
+    const row = read(age);
+    expect(row).toMatchObject({ title: "Complete scan", count: 0 });
+    expect(row.coverage === "old").toBe(age > 7 * day);
+  }
+  for (const status of ["pending", "running", "succeeded"]) {
+    expect(read(day, [], { ...newer, status }).coverage).not.toBe("old");
+  }
+  expect(read(day, [], newer)).toMatchObject({ coverage: "old", count: 0 });
+  expect(read(day, [], { ...newer, projectKey: "directory:/other" }).coverage).not.toBe("old");
+  expect(read(day, [], { ...newer, at }).coverage).not.toBe("old");
+  expect(read(day, [], { ...newer, actor: other }).detail).toBeUndefined();
+  expect(read(day, [], { ...newer, actor: other }).coverage).not.toBe("old");
+  expect(read(day, [], { ...newer, actor: { ...actor, threadId: "hidden" } }).coverage).not.toBe("old");
+  expect(read(day, [{ ...missed, ...other }, { ...missed, projectKey: "directory:/other" },
+    { ...missed, targetProjectKey: "directory:/other" }, { ...missed, status: "paused" }]).coverage).not.toBe("old");
+  expect(read(day, [missed])).toMatchObject({ coverage: "old", count: 0 });
+  expect(read(day, [{ ...missed, nextRunAt: at + day, lastRunAt: at + 2, lastRunStatus: "failed" }]).coverage).toBe("old");
+  const partial = read(day, [missed], undefined, true);
+  expect(partial).toMatchObject({ title: "Partial scan", coverage: "old" });
+  expect(partial.count).toBeUndefined();
+});
+
+it("counts a repeated correction once without exporting rule text, patches or actions", async () => {
+  const actor = { backend: "codex" as const, threadId: thread.id };
+  const key = "correction-" + "a".repeat(64);
+  const at = Date.now();
+  const { gateway, reads } = await topology(undefined, [], () => ({ dreaming: () => ({
+    truncated: false, studies: [], schedules: [], outcomes: [],
+    scans: [{ actor, at, sampled: false, open: [{ key, actor, todoId: "review" }] }],
+  }) }));
+  const card = { ...actor, id: "review", key, status: "open", updatedAt: at, kind: "reminder",
+    title: "Repeated after adoption · private rule", detail: "4 corrections in 7 days · 2 projects\nThreads private\n--- private patch" } as ThreadTodo;
+  gateway.owner.todos!.list = () => [card, { ...card, id: "action",
+    action: { type: "start_thread", prompt: "private command" } } as ThreadTodo];
+  const { viewer } = await connectPhone(gateway, reads, 3n);
+  const rows = (await viewer.read("collection.read", dreaming)).get(6) as Map<number, unknown>[];
+  expect(rows.map(row => row.get(1))).toEqual(["scan", "correction"]);
+  expect(rows[0]!.get(13)).toBe(1);
+  expect(rows[1]!.get(2)).toBe("Repeated after adoption");
+  expect(rows[1]!.get(6)).toBe("4 corrections in 7 days · 2 projects");
+  expect(rows[1]!.get(7)).toBe("review");
 });

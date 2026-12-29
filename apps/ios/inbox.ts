@@ -491,6 +491,7 @@ class InboxDetail {
     const [card] = decodeTodos(route.host, tuple(undefined, undefined, undefined, undefined, undefined, [row]), route.remote);
     const proposal = this.from.factory;
     if (proposal && (card?.id !== proposal.todoId || !this.inspected && card?.updatedAt !== proposal.updatedAt
+      || (proposal.kind === "correction" || proposal.kind === "reflection") && card?.action
       || proposal.kind === "repair" && (card?.action?.type !== "start_thread" || !card.project))) {
       return el("p", "This proposal changed. Return to Dreaming and review the latest card.", "todo-error");
     }
