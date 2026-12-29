@@ -33,7 +33,7 @@
   "command.dispatch/tcp.declareLink": "xFVrLp9yM0zJqtAJPcHqv7d6Z3cmCLVxr3NzN/gepPE=",
   "command.receipt/tcp.declareLink": "AYmwDW5jaw1stvvATyg6mQ8FL5JEI4JXXnUqFNJKXr4=",
   "events.subscribe/git": "WhDBF5G2exYKrTBUo4/iYJu4OqFi0D3L48RRP60Forc=",
-  "events.subscribe/command": "ysVX/V0cO1Z298CScGJVtArpUZypan7kuib3vZYC5/k=",
+  "events.subscribe/command": "CNiaNe2w4q9lyaZHK4GKRzkx66CuPUlgWgotOYLo3dw=",
   "events.subscribe/dashboard": "pzF91jM3WPoGDd54SrFZADYskhY3RkP8SZDJmKIHezE=",
   "thread.subscribe/thread": "AK2NgEiz3RVYuXqk7tHbm/51f2C4lNK9CBsGLSNZCKY=",
   "resource.prepare": "U0WTfu37KE7kqCOo8aBOpn/evZ7e78xASHg+6fC4ESY=",
@@ -305,5 +305,8 @@
   "thread.describe": "LpRdPJpArjiiIh0Bnnn8vgQFodQ5g8Qiex64J6q5qmM=",
   "command.receipt/admin.launch": "Tozc4yUNueyYG5qgFJsNBNHDtXNnzyNjSlT+hynrleY=",
   "command.receipt/admin.reloadMcp": "nKWvAywiG3+FMKwOFrF8+6FG24GnM07hsBGrykQx4vc=",
-  "domain.read/admin.workspace": "6TrWa8wjyyIhtFW0LLa+vXyIDJ3S4IwweWwgWDygpRs="
+  "domain.read/admin.workspace": "6TrWa8wjyyIhtFW0LLa+vXyIDJ3S4IwweWwgWDygpRs=",
+  "command.dispatch/thread.create": "7Sk52ywhQ0nexF2sKhedCaMLVwevC6S9HmHDT9ngapw=",
+  "command.receipt/thread.create": "9ZDy4kh+pggoF/HCm74VucONAzKQmg4ACncoyNqQi6w=",
+  "domain.read/queue.lookup": "Ttt3MAPN4bVx7eGu9IugxaBrMxr0D1jY9xiOOl9cfDM="
 }

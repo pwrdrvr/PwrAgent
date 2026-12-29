@@ -246,6 +246,7 @@ jobs:
               "packages/shared/src/openrouter-assumed-pricing.ts",
               "packages/shared/src/provider-picker.ts",
               "packages/shared/src/queued-display-text.ts",
+              "packages/shared/src/thread-startup-stages.ts",
               "packages/shared/src/token-usage-pricing.ts",
             ]);
             const isIosInput = (path) => !isNonProductPath(path) && (

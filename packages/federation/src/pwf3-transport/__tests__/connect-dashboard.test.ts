@@ -51,7 +51,7 @@ it.each([[2, 2], [4, 2], [8, 2], [2, 4], [2, 8], [4, 4], [8, 8]])(
     const bridge = new ConnectBridge();
     const link = (peer: string, signal = new AbortController().signal) => ({
       peer, signal, receiveScopes: 7n, peerReceiveScopes: 7n,
-      profiles: new Map([[Pwf3ProfileId.CONNECT, 17], [Pwf3ProfileId.NAVIGATION, 1]]),
+      profiles: new Map([[Pwf3ProfileId.CONNECT, 18], [Pwf3ProfileId.NAVIGATION, 1]]),
       role: Pwf3PeerRole.dual, peerRole: Pwf3PeerRole.dual, features: Pwf3CoreFeature.CORE_NATIVE,
       authenticatedConnectIngress: peer === "phone", onConnectNarrowed() {},
     }) as unknown as Session;

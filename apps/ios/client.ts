@@ -12,13 +12,13 @@ import {
 } from "../../packages/shared/src/connect-display-labels";
 import {
   ReadError, answerInbox, startViewerThread, imageRefusal, inventory, openViewer, projectTargets, readHistory, readPicture, readSteps, selectedReview, selectedRow,
-  lookupTurn, prepareTurn, sendImage, threadTodos, transcriptItems, tuple, type LiveChange, type PhoneIdentity,
+  lookupTurn, prepareTurn, sendImage, threadTodos, transcriptItems, tuple, type LiveChange, type PhoneIdentity, type StartProgress,
 } from "../../packages/federation/relay/viewer";
 import { maxConnectImages } from "../../packages/shared/src/contracts/pwf3-registry";
 import { messageDecision } from "../../packages/federation/src/pwf3-client/messages";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import {
-  activityField, connectActivityVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectPictureVersion, connectReopenVersion, connectSteerVersion, workingField,
+  activityField, connectActivityVersion, connectImageVersion, connectInboxVersion, connectLaunchVersion, connectPictureVersion, connectReopenVersion, connectStartsVersion, connectSteerVersion, workingField,
 } from "../../packages/federation/src/pwf3-transport/connect-route";
 import type { OpenReview, ReviewLink } from "./forge-links";
 import { operatorTodoItemKey } from "../../packages/shared/src/contracts/operator-requests";
@@ -50,6 +50,7 @@ import { ViewerHistory, type VerifiedWindow } from "../../packages/federation/sr
 import { gatewaySession, type GatewayWindow, type RemoteOwner } from "./gateway";
 import { age, groups, route, work, type Computer, type Review, type Thread, type Work } from "./dashboard";
 import { awayLimit, belongs, combine, linked, pairedWith, serves, through } from "./combined";
+import { clock, joined, plannedSteps, Starts, startSteps, type Start as Starting } from "./starting";
 import { copyState, savedAt, type CopyState } from "./copy-state";
 import { Saved } from "./saved";
 import { listContent, listed } from "./saved-list";
@@ -61,7 +62,7 @@ import { ThreadStrip } from "./thread-strip";
 import { hideToast, toast } from "./toast";
 import { mergeState, renderTodoCard, reviewFor } from "./todo-card";
 import { forgetOffers, type UndoPort } from "./todo-undo";
-import { LaunchControls, launchState, launchValues, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
+import { LaunchControls, launchState, launchValues, modelLabel, Pick, pickModel, pickSetting, type LaunchPicks, type LaunchPlace } from "./launch";
 import { ModelPicker } from "./model-picker";
 import { recentRows, rememberRecent, storedRecents, type Recent } from "./recents";
 import { appFacts, type PhoneApp } from "./build";
@@ -209,6 +210,8 @@ let openView: OpenView | undefined;
 type LastPlace = {
   tab: Exclude<Tab, "Settings">; scope: string; filter: string; project: string; scroll: number;
   thread?: { host: string; thread: Thread; returnTo?: SavedReturn };
+  /** A thread that was still being made. */
+  starting?: { host: string; id: string };
   review?: SavedReturn;
   /** Builds before the pages had names saved only that Settings was open. */
   settings?: SettingsPage | true;
@@ -240,6 +243,9 @@ type ActiveDashboard = {
   gateway(host: Computer): { id: string; carries: number };
   /** Open the sheet, unless no computer can take a new thread just now. */
   newThread(): boolean;
+  canStart(): boolean;
+  /** Draw the list again, where a thread that is being made has its row. */
+  startsChanged(): void;
   reopenReview(target: ReviewReturn): void;
   openSettings(page?: SettingsPage): void;
   openInbox(from: InboxReturn): void;
@@ -311,10 +317,13 @@ type NewThreadDraft = {
   places?: Map<string, LaunchPlace>;
   /** A refused default must be replaced on that computer before starting there. */
   refused?: { owner: string; backend: string; defaults: LaunchPicks };
-  /** A Start is on its way. It outlives the sheet it began in. */
+  /** A Start is on its way, and has not left the sheet yet. */
   starting?: boolean;
-  /** The computer that said it is still working on this Start. */
-  following?: string;
+  /** The person closed the sheet on it. Nothing opens by itself any more. */
+  left?: boolean;
+  /** Give this Start a life of its own, and New to another thread. */
+  adopt?: () => Start;
+  start?: Start;
   /** Why the last Start failed, for a sheet that was closed by then. */
   problem?: string;
   /** Redraws the sheet that shows this draft now, with why a Start failed. */
@@ -344,13 +353,27 @@ function bringBack(draft: NewThreadDraft) {
   newThread = draft;
 }
 
-/**
- * A slow Start shows its thread, or why there is none, only over the list. It
- * never covers what a person is reading, or another thread they are writing.
- */
-async function listShown(draft: NewThreadDraft) {
-  while (!activeDashboard || activeDashboard.signal.aborted || document.hidden || !detailPane.hidden
-    || (newThreadSheet.open && !draft.show)) await pause(500);
+type Start = Starting<NewThreadDraft>;
+// Each new thread that a computer is still making, from here until its message is sent.
+const starts = new Starts<NewThreadDraft>(() => paintStarts());
+
+/** A wait between two questions. Coming back to the app ends it, as iOS stops a timer in a hidden one. */
+const pauseSeen = (ms: number) => new Promise<void>(resolve => {
+  const end = () => {
+    if (document.hidden) return;
+    clearTimeout(timer);
+    document.removeEventListener("visibilitychange", end);
+    resolve();
+  };
+  const timer = setTimeout(() => {
+    document.removeEventListener("visibilitychange", end);
+    resolve();
+  }, ms);
+  document.addEventListener("visibilitychange", end);
+});
+/** iOS can have ended the list meanwhile. */
+async function listReady() {
+  while (!activeDashboard || activeDashboard.signal.aborted || document.hidden) await pause(500);
   return activeDashboard;
 }
 const watched = new Set<string>();
@@ -478,6 +501,8 @@ async function readLocal(host: Computer) {
     for (const [key, stored] of images) {
       if (JSON.parse(key)[0] === host.id) imagesOf(host, key).reopen(stored);
     }
+    // One that cannot be read must not take the drafts with it.
+    for (const item of Array.isArray(local.starting) ? local.starting : []) try { restoreStart(host, item); } catch { /* It is still in the computer's list. */ }
   }
   localReady.add(host);
 }
@@ -582,8 +607,7 @@ async function inLanes<T, R>(items: readonly T[], lanes: number, ask: (item: T) 
  * a thread right after Send must not leave the reply behind. It keeps its ID,
  * so whatever asks about it later finds the same one.
  */
-async function carry(host: Computer, item: Pending) {
-  const settled = underWay(item);
+async function carry(host: Computer, item: Pending, said = "Sent", settled = underWay(item)) {
   const { thread } = item, session = activeDashboard?.viewer(host);
   const action = { label: "Open", run: () => connect(host, thread) };
   try {
@@ -597,7 +621,7 @@ async function carry(host: Computer, item: Pending) {
     // Its own screen can be back, and have settled it first.
     if (replies(host).has(item)) await replies(host).change(item, "release").catch(() => {});
     if (item.images) void sweepImages(host).catch(() => {});
-    toast("Sent · " + thread.title, { action });
+    toast(said + " · " + thread.title, { action });
   } catch {
     if (replies(host).has(item)) toast("Reply not confirmed · " + thread.title, { action, warn: true });
   } finally {
@@ -614,23 +638,75 @@ function notSent(host: Computer, thread: Thread, text: string) {
   toast("Your first message wasn’t sent yet.", { action: { label: "Send", run: () => connect(host, thread, undefined, undefined, waits() ? text : undefined) }, warn: true });
 }
 
-/** Send a new thread's first message after its screen was left. */
-async function sendLeft(host: Computer, thread: Thread, text: string) {
-  const key = route(host, thread), item: Pending = { id: crypto.randomUUID(), created: Date.now(), text, thread, device: host.device, host: host.id };
+/** Bring a left draft's attachments to the thread's computer. Its own screen does the same where it is open. */
+async function sendAttachments(host: Computer, thread: Thread, images: DraftImages, session: Viewer) {
+  const { remote } = thread, owner = remote ? activeDashboard?.remote(host, remote) : undefined;
+  const stop = AbortSignal.timeout(120_000), linked = () => activeDashboard?.viewer(host) === session && (session.scopes & 7) === 7;
+  await images.load();
+  await images.saved();
+  check(!images.waiting);
+  if (canAttach(session, remote, owner)) return draftFiles(images, host, thread).stage(session, stop, linked);
+  check(!imagesNeedUpdate(host, session, remote, owner, "") && !(await imageRefusal(session, { thread }, remote)));
+  for (const { stored, bytes } of images.list) {
+    check(stored && stored.type !== "application/octet-stream" && linked());
+    await sendImage(session, { digest: imageBytes(stored.digest), type: stored.type, bytes: bytes! }, remote, stop, () => {});
+  }
+}
+
+/** By thread: what was written after a first message that is still the draft. It is saved with that draft. */
+const following = new Map<string, string>();
+
+/**
+ * Take a new thread's first message out of its draft and hold it, for a screen
+ * that was left. What was written after it becomes the draft. Without a result
+ * all of it is still the draft, and nothing was sent. The message is on its way
+ * from the moment it is held, so no screen offers it again: give `carry` its `settled`.
+ */
+async function holdLeft(host: Computer, thread: Thread, text: string, later = "") {
+  const key = route(host, thread), images = draftImages.get(key), ids = JSON.stringify(images?.ids);
+  const item: Pending = { id: crypto.randomUUID(), created: Date.now(), text, thread, device: host.device, host: host.id };
+  // It was edited, or sent by a screen that opened since.
+  const waits = () => (following.get(key) ?? "") === later && (drafts.get(key) ?? "") === text && JSON.stringify(images?.ids) === ids;
+  if (later) following.set(key, later);
+  const settled = underWay(item);
   try {
-    check(!!activeDashboard?.viewer(host));
-    await readPending(host);
-    item.payloadHash = to64((await prepareReply(host, item)).payloadHash);
-    // It was edited, or sent by a screen that opened since.
-    if (drafts.get(key) !== text) return;
-    await replies(host).change(item, "hold");
-    setDraft(key, "");
+    const session = activeDashboard?.viewer(host);
+    check(!!session && (session.scopes & 7) === 7);
+    // From here on this iPhone no longer waits for the start, so it can never send this again.
     await saveLocal(host);
+    await readPending(host);
+    const assets = images?.count ? await sendAttachments(host, thread, images, session) : undefined;
+    if (!waits()) return { taken: true };
+    if (images?.count) item.images = images.stored;
+    item.payloadHash = to64((await prepareReply(host, item, assets)).payloadHash);
+    if (!waits()) return { taken: true };
+    await replies(host).change(item, "hold");
+    if (assets) draftFiles(images!, host, thread).held(item, assets);
+    images?.clear();
+    following.delete(key);
+    setDraft(key, later);
+    await saveLocal(host);
+    return { item, settled };
   } catch {
     activeDashboard?.receiptsChanged(host);
-    if (!replies(host).has(item)) return notSent(host, thread, text);
+    if (replies(host).has(item)) return { item, settled };
+    if (later && waits()) {
+      following.delete(key);
+      setDraft(key, joined(text, later));
+      void saveLocal(host).catch(storageFailure);
+    }
+    return {};
+  } finally {
+    if (!replies(host).has(item)) settled();
+    following.delete(key);
   }
-  await carry(host, item);
+}
+
+/** Send a new thread's first message after its screen was left. */
+async function sendLeft(host: Computer, thread: Thread, text: string, later = "", said?: string) {
+  const { item, settled, taken } = await holdLeft(host, thread, text, later);
+  if (item) await carry(host, item, said, settled);
+  else if (!taken) notSent(host, thread, joined(text, later));
 }
 
 // Delete files that no draft and no unconfirmed reply names. The bridge runs
@@ -641,6 +717,7 @@ async function sweepImages(host: Computer) {
   const kept = new Set<string>();
   for (const item of held.items.values()) for (const image of item.images ?? []) kept.add(image.id);
   for (const [key, images] of draftImages) if (JSON.parse(key)[0] === host.id) for (const id of images.ids) kept.add(id);
+  for (const { images } of [newThread, ...shelved, ...starts.items.map(({ draft }) => draft)]) for (const id of images.ids) kept.add(id);
   await vault("sweepImages", host.id, JSON.stringify([...kept]));
 }
 
@@ -699,18 +776,28 @@ function saveLocal(host: Computer) {
   dirtyLocal.delete(host);
   const belongs = (key: string) => JSON.parse(key)[0] === host.id;
   const images = [...draftImages].flatMap(([key, { stored }]) => stored.length && belongs(key) ? [[key, stored]] : []);
+  const starting = starts.items.filter(start => start.host === host).map(storedStart);
   const local = {
     device: host.device,
     watched: [...watched].filter(belongs),
-    drafts: [...drafts].filter(([key]) => belongs(key)),
+    drafts: [...[...drafts].filter(([key]) => belongs(key) && !following.has(key)),
+      ...[...following].filter(([key]) => belongs(key)).map(([key, later]) => [key, joined(drafts.get(key) ?? "", later)])],
     ...(images.length && { images }),
   };
   const ownerName = ownerNames.get(host), recent = recents.get(host.id);
-  let data = JSON.stringify({ ...local, ownerName, ...(recent?.length && { recents: recent }) });
+  const fits = (data: string) => new TextEncoder().encode(data).byteLength <= keychainItemBytes;
+  const started = { ...local, ...(starting.length && { starting }) };
+  let data = JSON.stringify({ ...started, ownerName, ...(recent?.length && { recents: recent }) });
   // Mirror Vault.write's UTF-8 limit. A display cache must never take
   // space needed by watches, draft edits or delivery transitions.
-  if ((ownerName || recent?.length) && new TextEncoder().encode(data).byteLength > keychainItemBytes) data = JSON.stringify(local);
+  if ((ownerName || recent?.length) && !fits(data)) data = JSON.stringify(started);
+  // Its computer makes the thread all the same.
+  if (starting.length && !fits(data)) data = JSON.stringify(local);
   return keep(host, "writeLocal", data);
+}
+function saveSoon(host: Computer) {
+  clearTimeout(dirtyLocal.get(host));
+  dirtyLocal.set(host, setTimeout(() => void saveLocal(host).catch(storageFailure), 400));
 }
 
 function setDraft(key: string, value: string) {
@@ -733,8 +820,7 @@ function changeDraft(host: Computer, key: string, value: string) {
   const before = drafted(key);
   setDraft(key, value);
   if (before !== drafted(key)) activeDashboard?.receiptsChanged(host);
-  clearTimeout(dirtyLocal.get(host));
-  dirtyLocal.set(host, setTimeout(() => void saveLocal(host).catch(storageFailure), 400));
+  saveSoon(host);
 }
 
 /**
@@ -810,6 +896,316 @@ function clearDetailControls() {
   refresh.onclick = dashboardSupervisor ? checkAgain : null;
 }
 
+type Launched = Awaited<ReturnType<typeof startViewerThread>>;
+type Request = NonNullable<NewThreadDraft["request"]>;
+
+/** Ask a computer for a new thread, and stay with it until there is one. A repeat finds the one it began. */
+async function launchThread({ host, remote, machine, title, project, request }: {
+  host: Computer; remote?: string; machine: string; title?: string; project?: string; request: Request;
+}, selected: Viewer, starting: (progress: StartProgress) => void) {
+  const { device } = host, { id, created, backend, model, choice } = request;
+  const paired = () => !forgotten.has(host) && host.device === device
+    && computers.some(item => item.id === host.id && item.device === device);
+  const current = () => paired() ? activeDashboard?.viewer(host) : undefined;
+  const result = await startViewerThread({ selected, remote, current,
+    stages: () => !!current()?.starts && (!remote || (activeDashboard?.remote(host, remote)?.version ?? 0) >= connectStartsVersion),
+  }, { visible: () => !document.hidden, starting, followLoss: !!choice, pause: pauseSeen },
+  remote ?? host.id, id, created, backend, project, model, title, choice);
+  await listReady();
+  if (!paired()) throw new Error(machine + " is no longer paired with this iPhone.");
+  return result;
+}
+
+const startedThread = ({ remote, machine, title }: { remote?: string; machine: string; title: string }, { threadId, backend }: Launched): Thread =>
+  ({ id: threadId, backend, title, ...(remote && { remote, machine }) });
+
+function noteRecent(host: Computer, { model, choice }: Request, { backend }: Thread) {
+  recents.set(host.id, rememberRecent(recents.get(host.id) ?? [],
+    { backend, model: choice && model, effort: choice?.effort, speed: choice?.speed, at: Date.now() }));
+}
+
+/** An agent must not begin in a workspace that is not ready. The message waits for the person. */
+const setupProblem = (machine: string, { codexEnvironmentStartupFailure: failed }: Launched, message: boolean) => failed
+  && "Setup failed on " + machine + ". " + (message ? "Your message wasn’t sent. " : "") + sanitizeUserVisibleErrorText(failed.message);
+
+const startProblem = (error: unknown, name: string) =>
+  refusalText(error, name) ?? (error instanceof Error ? error.message : "Couldn’t start thread.");
+
+/**
+ * Keep the request ID after any other failure. Access can change after the
+ * computer started the thread, so even a refusal proves nothing. It answers a
+ * repeated request once and runs one that never ran. Only a request it would
+ * not run at all may change, as its model may be gone.
+ */
+function refusedRequest(draft: NewThreadDraft, error: unknown, owner: string, project: string) {
+  if (!(error instanceof ReadError) || error.code !== WireErrorCode.ERR_INVALID_REQUEST) return false;
+  const { backend, choice } = draft.request ?? {};
+  draft.request = undefined;
+  if (backend !== undefined && choice) {
+    const { model, effort, speed, access, workspace, environment } = choice, key = JSON.stringify([owner, project]);
+    draft.refused = { owner, backend, defaults: { model, effort, speed, access } };
+    (draft.places ??= new Map()).set(key, { ...draft.places.get(key), workspace, environment });
+  }
+  return true;
+}
+
+/** There is a thread. Its page becomes it. Anywhere else, it takes nobody away from what they do. */
+async function land(start: Start, result: Launched) {
+  const { host, machine, text, draft: { images, request } } = start, thread = startedThread(start, result), key = route(host, thread);
+  const why = setupProblem(machine, result, !!(text || images.count));
+  const next = starts.finish(start, { thread, problem: why });
+  if (!next) return;
+  if (request) noteRecent(host, request, thread);
+  activeDashboard?.reconnect(host);
+  // The start is over and its message is this thread's draft, in one write.
+  const { later } = start, message = !!(text || images.count);
+  if (images.count) draftImages.set(key, images);
+  // What was written after a first message, even one of photos alone, waits until that one is held.
+  setDraft(key, why || !message ? joined(text, later) : text);
+  if (next === "open" && (why || !later || !message)) {
+    void saveLocal(host).catch(storageFailure);
+    return connect(host, thread, undefined, undefined, !why && message ? text : undefined, why, why || !message ? {} : { first: firstMessage(start) });
+  }
+  if (why || !message) {
+    void saveLocal(host).catch(storageFailure);
+    const open = () => { if (why) openStart(start); else connect(host, thread); };
+    return toast((why ? "Setup failed · " : "Started · ") + thread.title, { warn: !!why, action: { label: "Open", run: open } });
+  }
+  if (next === "tell") return sendLeft(host, thread, text, later, "Started");
+  // Something was written after the first message. Hold that one first, so the composer can have the other.
+  const page = detailLifetime.signal, { item, settled, taken } = await holdLeft(host, thread, text, later);
+  if (taken) {
+    if (!page.aborted) connect(host, thread);
+    return;
+  }
+  // The page took more words while the first message was on its way.
+  const now = (rest: string) => item ? rest : joined(text, rest);
+  if (start.later !== later && (drafts.get(key) ?? "") === now(later)) setDraft(key, now(start.later));
+  if (!page.aborted) connect(host, thread, undefined, undefined, undefined, item ? undefined : "Your first message wasn’t sent. Your draft is still here.",
+    item ? { first: firstMessage(start) } : {});
+  else if (!item) return notSent(host, thread, now(start.later));
+  if (item) await carry(host, item, "Started", settled);
+}
+
+/** There is no thread, or nobody can say. What was written stays with the start until the person takes it. */
+function failStart(start: Start, problem: string) {
+  const next = starts.finish(start, { problem });
+  if (!next) return;
+  void saveLocal(start.host).catch(storageFailure);
+  if (next === "tell") toast("Couldn’t start · " + start.title, { warn: true, action: { label: "Open", run: () => openStart(start) } });
+}
+
+type StoredStart = Omit<Start, "host" | "draft" | "waiting" | "report"> & {
+  images?: StoredAttachment[]; owner?: string; key?: string; backend?: string; request?: Request;
+};
+function storedStart({ id, remote, machine, project, title, text, later, at, names, problem, thread, draft }: Start): StoredStart {
+  const { images: { stored }, owner, project: key, backend, request } = draft;
+  return { id, remote, machine, project, title, text, later, at, names, problem, thread, owner, key, backend, request, ...(stored.length && !thread && { images: stored }) };
+}
+/** iOS ended the app meanwhile. The computer went on, so find out how that went. */
+function restoreStart(host: Computer, { images: stored, owner, key, backend, request, ...item }: StoredStart) {
+  const images = new DraftImages(imageStore(host)), { choice } = request ?? {};
+  check(hostId.test(item.id) && typeof item.title === "string" && typeof item.text === "string" && Array.isArray(item.names));
+  if (stored) images.reopen(stored);
+  void images.load();
+  const { model, effort, speed, access, workspace, environment } = choice ?? {};
+  const draft: NewThreadDraft = { text: item.text, images, owner, project: key, backend, request,
+    ...(choice && backend !== undefined && { picks: new Map([[backend, { model, effort, speed, access }]]),
+      places: new Map([[JSON.stringify([owner, key]), { workspace, environment }]]) }) };
+  const start: Start = { ...item, host, draft, ...(item.problem === undefined && { waiting: true }) };
+  starts.add(start);
+  if (start.waiting) void resumeStart(start);
+}
+async function resumeStart(start: Start) {
+  const { host, remote, machine, draft, title } = start, { request, project } = draft;
+  const ready = () => {
+    const viewer = document.hidden ? undefined : activeDashboard?.viewer(host);
+    return viewer && (viewer.scopes & 15) === 15 && (!remote || activeDashboard?.remote(host, remote)?.state === "included") ? viewer : undefined;
+  };
+  let viewer: Viewer | undefined;
+  while (starts.has(start) && !(viewer = ready())) await pauseSeen(1000);
+  if (!viewer) return;
+  try {
+    check(request);
+    await land(start, await launchThread({ host, remote, machine, title: start.text ? title : undefined, project, request }, viewer, progress => {
+      const waited = start.waiting;
+      starts.report(start, progress);
+      // Its row says that it waits, until a first answer.
+      if (waited) paintStarts();
+      else drawStart?.();
+    }));
+  } catch (error) {
+    refusedRequest(draft, error, remote ?? host.id, project ?? "");
+    failStart(start, startProblem(error, machine));
+  }
+}
+
+const startMark = (state: "now" | "done" | "failed" | "later") => icon("0 0 16 16",
+  { now: SEND_ARC, done: "m3 8.5 3.2 3.2L13 4.8", failed: "m4 4 8 8M12 4l-8 8", later: "M5 8h6" }[state], { now: "ring", done: "tick", failed: "cross", later: "dash" }[state]);
+const startRows = new WeakMap<Start, { node: HTMLButtonElement; when: HTMLElement; drawn?: string }>();
+/** Its row in every list. The computer that makes it has nothing to list yet. */
+function startRow(start: Start) {
+  let row = startRows.get(start);
+  if (!row) {
+    const node = button("", () => openStart(start), "thread");
+    node.type = "button";
+    node.dataset.key = "start:" + start.id;
+    startRows.set(start, row = { node, when: element("span", "", "row-age") });
+  }
+  const { title, project, machine, waiting, problem, thread } = start, failed = problem !== undefined;
+  const drawn = JSON.stringify([title, project, machine, waiting, failed, !!thread]);
+  if (row.drawn !== drawn) {
+    row.drawn = drawn;
+    const mark = element("b", failed ? "×" : "", failed ? "failed" : "running"), meta = element("small", "", "row-meta");
+    mark.setAttribute("aria-hidden", "true");
+    if (!failed) mark.append(startMark("now"));
+    meta.append(element("strong", thread ? "Setup failed" : failed ? "Couldn’t start" : waiting ? "Waiting" : "Setting up", failed ? "failed" : "running"),
+      " · " + (project ? project + " · " : ""), element("span", machine, "row-host"));
+    row.node.replaceChildren(mark, element("span", title, "row-title"), row.when, meta);
+    if (failed || waiting) row.when.textContent = "";
+  }
+  tickRow(start);
+  return row.node;
+}
+const running = ({ at }: Start) => clock(Date.now() - at);
+function tickRow(start: Start) {
+  const when = startRows.get(start)?.when, text = start.problem !== undefined || start.waiting ? "" : running(start);
+  if (when && when.textContent !== text) when.textContent = text;
+}
+
+// The open starting page, and the one clock that all of them share.
+let drawStart: (() => void) | undefined;
+let startClock: ReturnType<typeof setInterval> | undefined;
+const startingButton = byId("starting") as HTMLButtonElement;
+/** The ring over another thread. */
+function paintRing() {
+  const { working } = starts, others = working.filter(start => start !== starts.shown);
+  startingButton.hidden = !others.length || detailPane.hidden;
+  if (!startingButton.hidden) {
+    const label = others.length === 1 ? "A thread is starting. Show it" : others.length + " threads are starting. Show them";
+    if (startingButton.getAttribute("aria-label") !== label) {
+      startingButton.setAttribute("aria-label", label);
+      startingButton.replaceChildren(startMark("now"), ...others.length > 1 ? [element("i", String(others.length))] : []);
+    }
+    startingButton.onclick = () => { if (others.length === 1) openStart(others[0]!); else popView(); };
+  }
+}
+/** Everything that says a thread is being made. */
+function paintStarts() {
+  paintRing();
+  if (starts.working.length) startClock ??= setInterval(() => {
+    if (document.hidden) return;
+    if (detailPane.hidden) for (const start of starts.working) tickRow(start);
+    else drawStart?.();
+  }, 1000);
+  else {
+    clearInterval(startClock);
+    startClock = undefined;
+  }
+  drawStart?.();
+  activeDashboard?.startsChanged();
+}
+
+function openStart(start: Start) {
+  if (!starts.has(start)) return;
+  if (!start.thread) return showStart(start);
+  connect(start.host, start.thread);
+}
+
+/** The first message, as the thread will show it. */
+function firstMessage({ text, draft: { images } }: Start) {
+  return messageArticle("user", undefined, text, false, () => {}, body => {
+    const shots = images.list.filter(({ url }) => url).map(({ url }) => {
+      const shot = element("img", "", "start-shot");
+      shot.src = url!;
+      shot.alt = "Image in this message";
+      return shot;
+    });
+    body.append(...shots);
+    if (images.count > shots.length) body.append(imageCount(images.count - shots.length, attachmentCount(images.stored.slice(shots.length))));
+  });
+}
+
+/** A new thread's page while its computer still makes it. The thread takes its place. */
+function showStart(start: Start) {
+  const { host, machine, draft } = start;
+  const back = () => { if (!activeDashboard || activeDashboard.signal.aborted) openDashboard(); else popView(); };
+  const signal = pushView(start.title, back, "‹ " + tab);
+  const steps = element("ul", "", "startup"), why = element("p", "", "start-problem"), actions = element("div", "", "start-again");
+  const said = element("p", "", "start-said");
+  steps.setAttribute("aria-label", "Setup steps");
+  why.setAttribute("role", "alert");
+  said.setAttribute("role", "status");
+  actions.append(button("Change and try again", () => {
+    if (!starts.has(start)) return;
+    if (!activeDashboard?.canStart()) return toast("No computer that can start a thread is connected.", { warn: true });
+    draft.text = joined(start.text, start.later);
+    draft.problem = start.problem;
+    starts.drop(start);
+    void saveLocal(host).catch(storageFailure);
+    bringBack(draft);
+    back();
+    activeDashboard?.newThread();
+  }, "primary"), button("Discard", () => {
+    if (!starts.drop(start)) return;
+    void saveLocal(host).then(() => sweepImages(host)).catch(storageFailure);
+    back();
+  }));
+  if (start.text || draft.images.count) detailContent.append(firstMessage(start));
+  detailContent.append(steps, why, actions, said);
+  drawImages(replyImages, undefined, true);
+  replyFiles.draw(false, true);
+  editor.value = start.later;
+  editor.oninput = () => {
+    start.later = editor.value;
+    grow(editor);
+    saveSoon(host);
+  };
+  send.onclick = () => receiptLine(receipt, undefined, "clock", "You can send this once the thread has started.");
+  returnSends(editor, () => send.click());
+  let drawn = "";
+  const draw = () => {
+    const failed = start.problem !== undefined, list = startSteps(start);
+    const label = turnLine.querySelector("strong")!, when = turnLine.querySelector("span")!;
+    const state = failed ? "Couldn’t start" : (start.waiting ? "Waiting for " : "Setting up on ") + machine, time = failed || start.waiting ? "" : running(start);
+    turnLine.hidden = false;
+    turnLine.className = failed ? "failed" : "working";
+    if (label.textContent !== state) label.textContent = state;
+    if (when.textContent !== time) when.textContent = time;
+    if (footer.hidden !== failed) footer.hidden = failed;
+    why.hidden = !failed;
+    if (why.textContent !== (start.problem ?? "")) why.textContent = start.problem ?? "";
+    actions.hidden = !failed && !start.waiting;
+    // Only a step that changed is drawn again, and read out once.
+    const signature = JSON.stringify(list.map(({ id, state }) => [id, state]));
+    if (drawn !== signature) {
+      drawn = signature;
+      steps.replaceChildren(...list.map(({ label, state }) => {
+        const item = element("li", "", state);
+        item.append(startMark(state), element("span", label), element("time", ""));
+        return item;
+      }));
+      said.textContent = list.find(({ state }) => state === "now")?.label ?? "";
+    }
+    steps.hidden = !list.length;
+    for (const [i, { ms }] of list.entries()) {
+      const node = steps.children[i]!.querySelector("time")!, text = ms === undefined ? "" : clock(ms);
+      if (node.textContent !== text) node.textContent = text;
+    }
+  };
+  signal.addEventListener("abort", () => {
+    if (starts.shown === start) starts.shown = undefined;
+    if (drawStart === draw) drawStart = undefined;
+  }, { once: true });
+  starts.shown = start;
+  drawStart = draw;
+  openView = { place: () => ({ starting: { host: host.id, id: start.id } }) };
+  keepPlace();
+  paintRing();
+  draw();
+  grow(editor);
+}
+
 function pushView(name: string, previous: () => void, backLabel = "Back") {
   cancelBack();
   flushPendingPop(false, false);
@@ -847,6 +1243,7 @@ function pushView(name: string, previous: () => void, backLabel = "Back") {
       ];
     }
   }
+  paintRing();
   return detailLifetime.signal;
 }
 
@@ -871,6 +1268,7 @@ function popView(afterPop?: () => void) {
   const finish = (restoreFocus: boolean, runAfterPop: boolean) => {
     detailPane.hidden = true;
     activeDashboard?.flushReceipts();
+    for (const start of starts.working) tickRow(start);
     detailPane.style.pointerEvents = "";
     detailContent.replaceChildren();
     if (restoreFocus) {
@@ -1062,6 +1460,8 @@ type Place = {
   back?: () => void;
   /** A message, and how far below the top of the view it was. */
   at?: { key: string; offset: number };
+  /** A new thread's first message as its starting page showed it, until its computer lists it. */
+  first?: HTMLElement;
 };
 
 function home() {
@@ -1410,7 +1810,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   let followLaunch: (() => void) | undefined;
   // An iPhone that was locked or put away comes back to the sheet it left.
   // A tap on New before the first computer has connected waits for it too.
-  let resumeSheet: { project?: string } | undefined = resumeNewThread ? {} : undefined;
+  let resumeSheet: { project?: string; draft: NewThreadDraft } | undefined = resumeNewThread ? { draft: newThread } : undefined;
   resumeNewThread = false;
   type LaunchTarget = { owner: Owner; id: string; remote?: string; name: string };
   /** Which computer needs a newer build before a new thread there takes choices. */
@@ -1448,7 +1848,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     resumeSheet = undefined;
     if (!eligible.length) {
       if (!owners.some(({ state }) => state === "Connecting" || state === "Catching up")) return toast(cannotCreate(), { warn: true });
-      resumeSheet = { project: preferredProject };
+      resumeSheet = { project: preferredProject, draft: newThread };
       return toast("Connecting… New thread opens when a computer is ready.");
     }
     // The browser says a sheet closed only later. It can be opened again first.
@@ -1465,7 +1865,16 @@ function openDashboard(returnTo?: ReviewReturn) {
       draft.show = undefined;
       newThreadForm.replaceChildren();
     };
-    newThreadSheet.addEventListener("close", () => { if (!newThreadSheet.open) leaveNewThread(); }, { signal: shownSheet.signal });
+    newThreadSheet.addEventListener("close", () => {
+      if (newThreadSheet.open) return;
+      leaveNewThread();
+      // The person went on. The Start does as well, and shows in the list.
+      if (draft.starting && !signal.aborted) {
+        draft.left = true;
+        draft.adopt?.();
+      }
+    }, { signal: shownSheet.signal });
+    draft.left = undefined;
     const kept = inUse(draft);
     if (!kept) {
       draft.request = draft.picks = draft.places = draft.refused = undefined;
@@ -1569,8 +1978,6 @@ function openDashboard(returnTo?: ReviewReturn) {
     const old = element("p", "", "launch-old");
     const foot = element("div", "", "new-how");
     foot.append(old, controls.access.node, controls.workspace.node, controls.environment.node, clear);
-    const progress = element("p", "", "new-thread-progress");
-    progress.setAttribute("role", "status");
     const reset = button("Reset unavailable settings", () => {
       const state = settings();
       if (!state || draft.starting) return;
@@ -1593,7 +2000,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     const away = element("p", "", "new-thread-away");
     away.setAttribute("role", "status");
     away.hidden = true;
-    newThreadForm.append(box, errorNode, reload, away, progress, reset, foot);
+    newThreadForm.append(box, errorNode, reload, away, reset, foot);
 
     let targetLoadGen = 0;
     let cachedTargets: ConnectLaunchTargets | undefined;
@@ -1699,10 +2106,6 @@ function openDashboard(returnTo?: ReviewReturn) {
       if (starting) model.node.disabled = true;
       submitBtn.setAttribute("aria-label", starting ? "Starting…" : "Start thread");
       submitBtn.setAttribute("aria-busy", String(starting));
-      const working = draft.following ? "Setting up on " + draft.following
-        + ". This can take a few minutes. You can close this. The thread opens when it’s ready." : "";
-      if (progress.textContent !== working) progress.textContent = working;
-      progress.hidden = !working;
       dot.replaceChildren(icon("0 0 16 16", starting ? SEND_ARC : SEND_ARROW));
       const cut = !starting && !missingNow() && !reachable() ? selected.name + " isn’t connected. Your draft is kept, and you can start when it reconnects." : "";
       if (away.textContent !== cut) away.textContent = cut;
@@ -1859,90 +2262,74 @@ function openDashboard(returnTo?: ReviewReturn) {
       userPickedProject = userPickedBackend = true;
       draft.show?.();
       let problem: string | undefined, stale = false;
+      const { host } = owner, projectName = cachedTargets?.projects.find(({ key }) => key === projectKey)?.label;
+      const shows = settings();
+      const names = plannedSteps(sent?.workspace, sent?.environment && (shows?.environments.find(({ id }) => id === sent.environment)?.name ?? sent.environment),
+        shows?.model ? modelLabel(shows.model) : provider()?.label ?? asking);
+      // From here the Start has a life of its own, and New is free for another.
+      const adopt = draft.adopt = () => {
+        if (draft.start) return draft.start;
+        const start: Start = draft.start = { id: reqId, host, remote, machine: name, project: projectName, title: titleHint || "New thread",
+          text: initialPrompt, later: "", at: created, names, draft };
+        if (newThread === draft) newThread = emptyThread();
+        starts.add(start);
+        void draft.images.keep(imageStore(host)).then(() => saveLocal(host)).catch(storageFailure);
+        return start;
+      };
       try {
         // A thread that cannot take its first message should never start.
         if (draft.images.stored.some(item => !item.name)) {
           refusedImages = await imageRefusal(viewer, { backend: asking, model }, remote);
           // This model never got as far as a thread. Ask with the next default.
           if (refusedImages) draft.request = undefined;
+          if (refusedImages && draft.start) throw new Error(refusedImages + " Remove them or pick another model.");
+          if (signal.aborted && draft.start) throw new Error("The connection to " + name + " was lost before the thread started.");
           if (signal.aborted || refusedImages) return;
         }
-        const device = owner.host.device;
-        const paired = () => !forgotten.has(owner.host) && owner.host.device === device
-          && computers.some(host => host.id === owner.host.id && host.device === device);
-        // From here the Start has a life of its own, and New is free for another.
-        const slow = () => {
-          if (draft.following) return;
-          draft.following = name;
-          if (newThread === draft) newThread = emptyThread();
-          draft.show?.();
-        };
-        const result = await startViewerThread({
-          selected: viewer, remote, current: () => paired() ? activeDashboard?.viewer(owner.host) : undefined,
-        }, {
-          kind: "foreground", visible: () => !document.hidden, starting: slow, followLoss: !!sent, pause,
-        }, remote ?? owner.host.id, reqId, created, asking, projectKey, model, titleHint, sent);
-        // The list can be another one by now, as this iPhone may have slept.
-        const list = await listShown(draft);
-        if (!paired()) throw new Error(name + " is no longer paired with this iPhone.");
-        const { backend: createdBackend, threadId: createdThreadId } = result;
+        const result = await launchThread({ host, remote, machine: name, title: titleHint, project: projectKey, request }, viewer, progress => {
+          const known = !!draft.start && !!draft.start.report, start = adopt();
+          starts.report(start, progress);
+          drawStart?.();
+          if (known || draft.left) return;
+          // The computer has it. Get out of the way, and show the thread it is making.
+          if (draft.show) newThreadSheet.close();
+          if (detailPane.hidden && !newThreadSheet.open) showStart(start);
+        });
+        // Nobody waits at this sheet any more, or they are somewhere else.
+        if (!draft.start && (draft.left || !detailPane.hidden || newThreadSheet.open && !draft.show)) adopt();
+        if (draft.start) return land(draft.start, result);
+        // It is over, so closing the sheet here leaves nothing behind.
+        draft.starting = false;
         newThreadSheet.close();
         if (newThread === draft) newThread = emptyThread();
-        list.reconnect(owner.host);
-        const thread: Thread = { id: createdThreadId, backend: createdBackend, title: titleHint || "New thread",
-          ...(remote && { remote, machine: name }) };
-        if (initialPrompt) setDraft(route(owner.host, thread), initialPrompt);
-        recents.set(owner.host.id, rememberRecent(recents.get(owner.host.id) ?? [],
-          { backend: createdBackend, model: sent && model, effort: sent?.effort, speed: sent?.speed, at: Date.now() }));
-        void saveLocal(owner.host).catch(storageFailure);
+        const thread = startedThread({ remote, machine: name, title: titleHint || "New thread" }, result);
+        noteRecent(host, request, thread);
+        void activeDashboard?.reconnect(host);
+        const images = draft.images.count, why = setupProblem(name, result, !!(initialPrompt || images));
+        if (initialPrompt) setDraft(route(host, thread), initialPrompt);
         // The new thread's composer owns the message from here. It sends it
         // once, and keeps it if sending fails.
-        const images = draft.images.count;
         if (images) {
-          draftImages.set(route(owner.host, thread), draft.images);
-          void draft.images.keep(imageStore(owner.host)).catch(storageFailure);
+          draftImages.set(route(host, thread), draft.images);
+          void draft.images.keep(imageStore(host)).catch(storageFailure);
         }
-        // An agent must not begin in a workspace that is not ready. The message waits for the person.
-        const failed = result.codexEnvironmentStartupFailure;
-        const why = failed
-          ? "Setup failed on " + name + ". " + (initialPrompt || images ? "Your message wasn’t sent. " : "")
-            + sanitizeUserVisibleErrorText(failed.message) : undefined;
-        connect(owner.host, thread, undefined, undefined, !why && (initialPrompt || images) ? initialPrompt : undefined, why);
+        void saveLocal(host).catch(storageFailure);
+        connect(host, thread, undefined, undefined, !why && (initialPrompt || images) ? initialPrompt : undefined, why);
       } catch (error) {
-        // Keep the request ID after any failure. Access can change after the
-        // computer started the thread, so even a refusal proves nothing. It
-        // answers a repeated request once and runs one that never ran. Only a
-        // request it would not run at all may change, as its model may be gone.
-        if (error instanceof ReadError && error.code === WireErrorCode.ERR_INVALID_REQUEST) {
-          draft.request = undefined;
-          if (sent) {
-            const { model, effort, speed, access, workspace, environment } = sent;
-            draft.refused = { owner: selected.id, backend: asking, defaults: { model, effort, speed, access } };
-            putPlace({ workspace, environment });
-          }
-          stale = true;
-        }
-        problem = refusalText(error, name) ?? (error instanceof Error ? error.message : "Couldn’t start thread.");
+        stale = refusedRequest(draft, error, selected.id, projectKey);
+        problem = startProblem(error, name);
       } finally {
-        const followed = !!draft.following;
         draft.starting = false;
-        draft.following = undefined;
+        draft.adopt = undefined;
+        const { start } = draft;
+        draft.start = undefined;
+        if (start) {
+          if (problem) failStart(start, problem);
         // The sheet can have been closed, or opened again, since Start.
-        if (draft.show) {
+        } else if (draft.show) {
           if (problem) bringBack(draft);
           draft.show(problem, stale);
-        } else if (problem) {
-          draft.problem = problem;
-          // Nobody is waiting at the sheet after minutes. Bring back what they wrote, and why.
-          if (followed) void (async () => {
-            while (draft.problem) {
-              const list = await listShown(draft);
-              bringBack(draft);
-              if (list.newThread()) return;
-              await pause(3000);
-            }
-          })();
-        }
+        } else if (problem) draft.problem = problem;
       }
     };
 
@@ -2467,8 +2854,9 @@ function openDashboard(returnTo?: ReviewReturn) {
       const reach = byHost.get(host)?.window;
       return { id: reach?.local ?? host.id, carries: reach?.owners.size ?? 0 };
     },
+    startsChanged: () => render(),
+    canStart: () => launchTargets().length > 0,
     newThread: () => {
-      // Asked again and again until it can open. Only a tap deserves an answer in words.
       if (!launchTargets().length) return false;
       openNewThreadSheet();
       return newThreadSheet.open;
@@ -2652,6 +3040,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     inboxReads.follow(inboxes, tab === "Inbox");
     inboxChanged?.();
     followLaunch?.();
+    // What it was opened for has started meanwhile.
+    if (resumeSheet && resumeSheet.draft !== newThread) resumeSheet = undefined;
     if (resumeSheet && detailPane.hidden && launchTargets().length) {
       hideToast();
       openNewThreadSheet(resumeSheet.project);
@@ -2756,6 +3146,8 @@ function openDashboard(returnTo?: ReviewReturn) {
         nodes.push(element("p", displayName(owner.host) + " · " + warning));
       }
     }
+    // A thread that is being made comes first, whatever the list shows.
+    for (const start of starts.items) nodes.push(startRow(start));
     const ids = new Set<string>(), duplicates = new Set<string>();
     for (const item of items) {
       if (ids.has(item.id)) duplicates.add(item.id);
@@ -3689,8 +4081,9 @@ async function forgetComputer(host: Computer) {
   forgetOffers(host.id);
   retainedRemoteNames.delete(host);
   for (const key of watched) if (JSON.parse(key)[0] === host.id) watched.delete(key);
-  for (const key of drafts.keys()) if (JSON.parse(key)[0] === host.id) drafts.delete(key);
+  for (const map of [drafts, following]) for (const key of map.keys()) if (JSON.parse(key)[0] === host.id) map.delete(key);
   for (const key of draftImages.keys()) if (JSON.parse(key)[0] === host.id) draftImages.delete(key);
+  starts.forget(host);
   recents.delete(host.id);
   filter = "";
   // Ask for this first, so that a page that opens now counts what is left.
@@ -3893,7 +4286,13 @@ function returnTo(last: LastPlace) {
   }
   openDashboard(review(last.review));
   const host = last.thread && at(last.thread.host);
-  if (host) connect(host, last.thread!.thread, undefined, review(last.thread!.returnTo));
+  const made = last.starting && at(last.starting.host);
+  // It can be a thread by now. Then it is said in the list, and nothing opens.
+  if (made) void loadLocal(made).then(() => {
+    const start = starts.items.find(({ id }) => id === last.starting!.id);
+    if (start && detailPane.hidden && !newThreadSheet.open) openStart(start);
+  }, () => {});
+  else if (host) connect(host, last.thread!.thread, undefined, review(last.thread!.returnTo));
   else if (last.settings) activeDashboard?.openSettings(last.settings === true ? undefined : last.settings);
 }
 
@@ -4020,6 +4419,19 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let pairing = invite;
   const remote = selected?.remote;
   const expectedKey = selected ? route(host, selected) : undefined;
+  // Opened before its first message was on its way: the composer has all of it, and sends nothing by itself.
+  const after = expectedKey && following.get(expectedKey);
+  if (after) {
+    following.delete(expectedKey);
+    setDraft(expectedKey, joined(drafts.get(expectedKey) ?? "", after));
+  }
+  // Whichever way it was opened, the person has seen that its setup failed.
+  const seen = starts.items.find(start => start.host === host && start.thread && route(host, start.thread) === expectedKey);
+  if (seen) {
+    problem ??= seen.problem;
+    starts.drop(seen);
+    void saveLocal(host).catch(storageFailure);
+  }
   const fallbackMachine = remote
     ? sanitizeMachineDisplayName(selected.machine, { instanceId: remote }) ?? FALLBACK_REMOTE_MACHINE_LABEL
     : undefined;
@@ -4342,10 +4754,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   signal.addEventListener("abort", () => {
     const text = pendingInitialPrompt;
     if (text === undefined || !selected || denied) return;
-    if (!shots?.count) {
-      if (text) void sendLeft(host, selected, text);
-    } else notSent(host, selected, text);
+    if (text || shots?.count) void sendLeft(host, selected, text);
   }, { once: true });
+  // The message that started this thread stays in place until its computer lists it, or it comes back.
+  const unsaid = () => {
+    if (!opens.first) return;
+    opens.first = undefined;
+    if (!signal.aborted) draw();
+  };
   const strip = selected && new ThreadStrip({
     node: detailTodos, thread: selected, name: named, signal,
     route: () => activeDashboard?.inboxRoute(host, remote),
@@ -4567,6 +4983,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       fit();
     }
     await saveLocal(host);
+    unsaid();
     return finish(item);
   }
   function sent() {
@@ -4809,7 +5226,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         // The model can change on the computer after the image was pasted.
         refusedImages = native ? undefined : await imageRefusal(session, { thread }, remote);
         stop.signal.throwIfAborted();
-        if (refusedImages) return clearNotice();
+        if (refusedImages) {
+          unsaid();
+          return clearNotice();
+        }
         // A new thread's images can still be on their way to this iPhone's
         // storage. A refused message comes back from there.
         await shots.saved().catch(error => {
@@ -4831,6 +5251,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         images = shots.stored;
       } catch (error) {
         if (signal.aborted) return;
+        unsaid();
         if (stop.signal.aborted) line(undefined, "alert", "Stopped. Nothing was sent.");
         else line("fail", "alert", (reasonIn(error) || why)
           + " Nothing was sent, and your draft is still here.");
@@ -5427,7 +5848,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       next.set(row.key, entry);
       nodes.push(entry.node);
     }
-    if (!copy.rows.length && !copy.earlier && !offerDetails && confirmed !== undefined) nodes.push(element("p", "No messages yet.", "empty-transcript"));
+    if (copy.rows.length || denied) opens.first = undefined;
+    if (opens.first) nodes.push(opens.first);
+    else if (!copy.rows.length && !copy.earlier && !offerDetails && confirmed !== undefined) nodes.push(element("p", "No messages yet.", "empty-transcript"));
     if (recent && !nodes.includes(recent.node)) nodes.push(recent.node);
     if (signInNote.isConnected) nodes.push(signInNote);
     displayed = next;
@@ -5528,9 +5951,11 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     fit();
     void shots?.load();
   }
+  if (opens.first) detailContent.append(opens.first);
   const restored = restore();
 
   editor.oninput = () => {
+    if (pendingInitialPrompt !== undefined) unsaid();
     pendingInitialPrompt = undefined;
     if (selected && route(host, selected) === expectedKey) changeDraft(host, draftKey(selected), editor.value);
     fit();
@@ -5717,6 +6142,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         pendingInitialPrompt = undefined;
         // A draft whose images cannot go stays in the composer, with the reason.
         if ((text || shots?.count) && !blocker()) void submitReply(text);
+        else unsaid();
       }
       if (problem) {
         line("fail", "alert", problem);

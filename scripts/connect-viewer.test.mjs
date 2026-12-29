@@ -61,7 +61,7 @@ async function handshake(grantReduced, navigation = 4) {
   expect(init.profiles.get(3)).toBe(1);
   // Every view of a paired computer offers CONNECT. A thread view that did not
   // told the reader to update a current computer to open its localhost links.
-  expect(init.profiles.get(13)).toBe(17);
+  expect(init.profiles.get(13)).toBe(18);
   expect(init.pq).toBeUndefined();
   // Exercise the original navigation and thread dialect on today's viewer.
   const server = respond(host, init, { ...init, features: 0x120n, scopes: 15n, profiles: new Map([[1, navigation], [2, 1]]) });

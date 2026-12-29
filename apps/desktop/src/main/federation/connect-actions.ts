@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { hostId } from "@pwragent/federation/connect";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import type { Read } from "@pwragent/federation/pwf3-navigation/rpc";
-import { todoReopenField } from "@pwragent/federation/pwf3-transport/connect-route";
+import { lookupStagesField, receiptStagesField, todoReopenField } from "@pwragent/federation/pwf3-transport/connect-route";
 import { commandIdentity } from "@pwragent/federation/pwf3-client/commands";
 import { record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
@@ -15,6 +15,7 @@ import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { commandHandlers } from "../app-server/pwf3-domain-dispatch";
 import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
 import { isAppServerBackendKind, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import type { ThreadStartupStage } from "@pwragent/shared/contracts/agent";
 import type { AppServerBackendKind, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import { Pwf3CollectionId as Id, Pwf3PeerRole, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import {
@@ -126,6 +127,14 @@ export interface ConnectTodoPort {
   }): Promise<{ updatedAt: number; result?: string }>;
 }
 
+/** Runs the prepared start. */
+export type ConnectThreadStart = (() => Promise<{
+  backend: AppServerBackendKind; threadId: string; executionMode: ThreadExecutionMode; setupFailure?: ConnectSetupFailure;
+}>) & {
+  /** Only a start that has a worktree or a setup to make first: the steps it has begun. */
+  stages?: () => readonly ThreadStartupStage[];
+};
+
 /** This computer's own to-dos, launch targets and forge status. */
 export interface ConnectActionsPort {
   index(signal: AbortSignal): Promise<Inventory>;
@@ -147,7 +156,7 @@ export interface ConnectActionsPort {
     title?: string;
     /** A v10 phone's settings. Absent, the thread starts on this computer's defaults. */
     choice?: ConnectLaunchChoice;
-  }): Promise<() => Promise<{ backend: AppServerBackendKind; threadId: string; executionMode: ThreadExecutionMode; setupFailure?: ConnectSetupFailure }>>;
+  }): Promise<ConnectThreadStart>;
   todos?: ConnectTodoPort;
   /** Requests, questions and cards that wait on the operator (CONNECT v11). */
   inbox?: ConnectInboxPort;
@@ -177,7 +186,10 @@ function launchChoice(input: CreateInput): ConnectLaunchChoice | undefined {
     ...(environment && { environment: environment.environmentId ?? null }) };
 }
 
-/** A start that takes longer is answered as still running. The phone then asks for its receipt. */
+/**
+ * A start that takes longer is answered as still running. The phone then asks
+ * for its receipt. One with a worktree or a setup is answered once accepted.
+ */
 export const startAnswerMs = 5_000;
 const maxActions = 8;
 const preparationMs = 30_000;
@@ -217,7 +229,9 @@ type RunningCommand = {
   hash: Buffer;
   promise: Promise<Map<number, DetCbor>>;
   /** What to answer while a new thread is still starting. */
-  running?: () => Map<number, DetCbor>;
+  running?: (stages?: boolean) => Map<number, DetCbor>;
+  /** Settles when this computer has taken on a start that it knows to be slow. */
+  slow?: Promise<void>;
 };
 
 const TODO_PRIORITY: Record<string, number> = {
@@ -407,6 +421,8 @@ function startingSnapshot(params: {
   tag: string;
   target: ReadonlyMap<number, DetCbor>;
   acceptedAt: number;
+  /** The steps, for a phone that asked. */
+  stages?: readonly ThreadStartupStage[];
 }) {
   const snapshot = tuple(
     params.requestId,
@@ -414,7 +430,8 @@ function startingSnapshot(params: {
     params.hash,
     "dispatching",
     params.acceptedAt,
-    params.acceptedAt,
+    // The answer's own time dates the step that is still running.
+    params.stages ? Math.min(Math.max(params.acceptedAt, Date.now()), params.acceptedAt + connectLifetimeMs) : params.acceptedAt,
     params.acceptedAt + connectLifetimeMs,
     undefined,
     undefined,
@@ -422,9 +439,12 @@ function startingSnapshot(params: {
     params.tag,
     params.target,
   );
-  const epoch = createHash("sha256").update(encodeCbor(snapshot)).digest().readBigUInt64BE();
-  snapshot.set(13, tuple(epoch, 0n));
-  return snapshot;
+  const at = (ms: number) => Math.max(0, Math.round(ms));
+  const steps = new Map(params.stages && [[receiptStagesField, params.stages.map(({ id, startedAt, endedAt, outcome }) =>
+    tuple(id, at(startedAt), endedAt === undefined ? undefined : at(endedAt), outcome))]]);
+  const epoch = createHash("sha256").update(encodeCbor(new Map([...snapshot, ...steps]))).digest().readBigUInt64BE();
+  // The keys of a record go up, so the steps come after the snapshot.
+  return new Map([...snapshot, [13, tuple(epoch, 0n)] as const, ...steps]);
 }
 
 type Collection = Parameters<Read>[0];
@@ -644,7 +664,7 @@ export class ConnectActions {
     if (pending && !pending.target.equals(targetBytes)) throw refusal(E.ERR_CONFLICT);
     const failed = this.refused.get(cacheKey);
     if (!command) {
-      if (pending?.running) return pending.running();
+      if (pending?.running) return pending.running(args.has(lookupStagesField));
       const existing = receiptOperation(() => receipts.lookup(cacheKey, request));
       if (existing) {
         const setup = this.setupMessages.get(cacheKey);
@@ -695,6 +715,8 @@ export class ConnectActions {
     let attemptedClaim = false;
     let work: CommandWork | undefined;
     let terminalRefusal: ThreadTodoError | undefined;
+    let stages: ConnectThreadStart["stages"];
+    const slow = Promise.withResolvers<void>();
     const claim = () => {
       if (opSignal.aborted || this.monotonic() >= deadline) throw refusal(E.ERR_DEADLINE_EXCEEDED);
       if (!caller.allows(15n)) throw refusal(E.ERR_SCOPE_DENIED);
@@ -751,6 +773,10 @@ export class ConnectActions {
         });
         const prior = claim();
         if (prior) return prior;
+        if (start.stages) {
+          stages = start.stages;
+          slow.resolve();
+        }
         // Use the same typed owner handler as native peers with only the prepared
         // creation port installed. Retain the principal's original durable claim.
         const progress = await commandHandlers["thread.create"]({
@@ -903,9 +929,10 @@ export class ConnectActions {
         clearTimeout(timer);
         this.inFlight.delete(cacheKey);
       }),
-      ...(follows ? { running: () => {
+      ...(follows ? { slow: slow.promise, running: (ask = false) => {
         following = true;
-        return startingSnapshot({ requestId, localId: caller.owner, hash: digest, tag, target, acceptedAt });
+        return startingSnapshot({ requestId, localId: caller.owner, hash: digest, tag, target, acceptedAt,
+          ...(ask && { stages: stages?.() ?? [] }) });
       } } : {}),
     };
     this.inFlight.set(cacheKey, job);
@@ -923,10 +950,11 @@ export class ConnectActions {
   }
 
   private wait(job: RunningCommand): Promise<Map<number, DetCbor>> {
-    const { promise, running } = job;
+    const { promise, running, slow } = job;
     if (!running) return promise;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => resolve(running()), startAnswerMs);
+      void slow?.then(() => resolve(running()));
       void promise.then(resolve, reject).finally(() => clearTimeout(timer));
     });
   }

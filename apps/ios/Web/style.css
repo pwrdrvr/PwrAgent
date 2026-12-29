@@ -35,7 +35,7 @@ nav { padding: 0 14px; border-bottom: 1px solid var(--line); min-height: 52px; }
 nav strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .dashboard #base nav { border: 0; padding: 10px 16px 6px; min-height: 64px; }
 .dashboard #base nav strong, h1 { font-size: 1.88rem; letter-spacing: -.035em; }
-#refresh { width: 44px; font-size: 1.55rem; }
+#refresh { flex: none; width: 44px; font-size: 1.55rem; }
 main, #detail-main {
   flex: 1; overflow-y: auto; padding: 0 16px calc(24px + env(safe-area-inset-bottom, 0px));
   overflow-wrap: anywhere; touch-action: pan-y pinch-zoom;
@@ -340,6 +340,28 @@ footer.read-only #read-only {
 }
 #detail-status[data-tone=live]::before { background: currentColor; color: var(--ready); }
 #detail-status[data-tone=busy]::before { animation: writing 1s ease-in-out infinite alternate; }
+/* A thread that its computer is still making. */
+.ring { flex: none; width: 15px; height: 15px; fill: none; stroke: #9fc8ff; stroke-width: 2; stroke-linecap: round; animation: send-spin .9s linear infinite; }
+.thread b .ring { display: inline-block; vertical-align: -3px; }
+.start-said { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); }
+.startup { list-style: none; margin: 6px 0 0; padding: 0; font-size: .88rem; color: var(--secondary); }
+.startup li { display: flex; align-items: center; gap: 10px; min-height: 34px; }
+.startup svg { flex: none; width: 15px; height: 15px; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.startup li > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.startup li > time { flex: none; font-size: .8rem; font-variant-numeric: tabular-nums; }
+.startup .now { color: #f7f3eb; }
+.startup .later { color: var(--muted); }
+.startup .tick { stroke: var(--ready); }
+.startup .cross { stroke: #ffb0a1; }
+.startup .dash { stroke: #6f675e; }
+.start-problem { margin: 10px 0 0; padding: 10px 12px; border: 1px solid #5c2f27; border-radius: 10px; color: #ffb0a1; font-size: .86rem; line-height: 1.4; overflow-wrap: anywhere; }
+.start-again { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+.start-shot { display: block; max-width: 100%; max-height: 160px; margin-top: 8px; border-radius: 10px; }
+#starting { flex: none; position: relative; display: grid; place-items: center; width: 44px; height: 44px; padding: 0; }
+/* It takes the place of Refresh, so a title keeps its room. */
+#refresh:has(+ #starting:not([hidden])) { display: none; }
+#starting .ring { width: 24px; height: 24px; stroke-width: 1.5; }
+#starting i { position: absolute; inset: 0; display: grid; place-items: center; font: 600 11px/1 system-ui; color: #9fc8ff; }
 .gap { display: flex; align-items: center; gap: 10px; margin: 14px 0; color: var(--muted); font-size: .85rem; line-height: 1.35; text-align: center; }
 .gap::before, .gap::after { content: ""; flex: 1 1 12px; min-width: 12px; border-top: 1px dashed #4a453e; }
 .gap > * { flex: 0 1 auto; min-width: 0; }
@@ -363,7 +385,7 @@ article.streaming > .message-body::after {
 @keyframes writing { to { opacity: .25; } }
 @media (prefers-reduced-motion: reduce) {
   #send[aria-busy=true] svg, .start[aria-busy=true] svg, article.streaming > .message-body::after, #receipt.pulse,
-  #detail-status::before, #turn-state.working::before { animation: none !important; }
+  #detail-status::before, #turn-state.working::before, .ring { animation: none !important; }
 }
 #dock {
   flex: none; gap: 0; padding: 0 0 env(safe-area-inset-bottom, 0px);
@@ -655,7 +677,6 @@ article.streaming > .message-body::after {
 .new-how button { margin-left: auto; min-height: 44px; margin-block: -4px; padding: 0 4px; font-size: .84rem; }
 /* What a thread may do always shows in full. An environment's name gives way. */
 .new-how .pick:not(.environment) { flex: none; }
-.new-thread-progress { margin: 0; padding: 7px 14px 0; font-size: .85rem; line-height: 1.35; color: var(--secondary); }
 .reset-settings { min-height: 44px; padding-inline: 14px; }
 .launch-old { margin: 0; padding-block: 3px; line-height: 1.35; }
 @media (max-width: 359px) {

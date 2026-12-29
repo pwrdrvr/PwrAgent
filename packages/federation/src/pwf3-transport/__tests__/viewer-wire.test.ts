@@ -14,7 +14,7 @@ import { viewerCases, type ViewerCase } from "./viewer-wire-cases";
 const device = "device-" + "v".repeat(43);
 const native = 0x100n, relay = 0x80n, window = 0x1000n, services = 0x4000n;
 const features = native | relay | window | services;
-const profiles = new Map([[1, 5], [2, 5], [5, 2], [10, 1], [13, 17]]);
+const profiles = new Map([[1, 5], [2, 5], [5, 2], [10, 1], [13, 18]]);
 
 function roundTrip(value: DetCbor) {
   const bytes = encodeBytes(value);

@@ -554,8 +554,8 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x7ded` | `{1:2,2:19,3:1,4:1,5:2,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:17}` | 8191 |
-| Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:2,10:1,13:17}` | 639 |
+| Current desktop | `0x7ded` | `{1:2,2:19,3:1,4:1,5:2,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:18}` | 8191 |
+| Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:2,10:1,13:18}` | 639 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x7dec`). Set bit 9 only while a native QUIC link is available (`0x7fed` with compression).
 - *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. Unverified ingress and initial pairing omit bits 7, 12 and 14 and profiles 5 and 10 and offer THREADS_CORE 1 with a scope ceiling of 15. Dashboard coverage key 7 is true only for a reachable, authorized thread owner when both legs negotiate bit 12. Each device starts with read (3) or read and send (15). The offered mask is a ceiling. Only a local operator on the paired computer can add optional permissions to a sending phone.
@@ -644,7 +644,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
 | 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |
 | 12 RESOURCE_CHECKOUTS | — | 1024 | Q, D | R→O | authority v2 state / allocation and generation |
-| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 action inbox, v12 steering, v13 transcript pictures, v14 turn activity, v15 live voice (phone ingress only), v16 taking back a dismissed to-do, v17 authorized viewer services and durable inbox decisions (§6.1) | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
+| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 action inbox, v12 steering, v13 transcript pictures, v14 turn activity, v15 live voice (phone ingress only), v16 taking back a dismissed to-do, v17 authorized viewer services and durable inbox decisions (§6.1), v18 steps of a slow thread start | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
 | 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration, including shutdown and update snapshots |
 
 Every collection additionally requires profile 1. Bit 2 gates RangeUnchanged and Delta for all collections. Without it return Page or Unchanged. Require bit 5 for cancellable operations and propagate RPC_CANCEL with the original route. Composite operations require the union of prerequisites, e.g. Git write for a Factory PR, profile 2 v2 and blob-write for attached files, transcript access for transcript media. Preserve stricter operation-specific policy. The table assigns **new** native semantics to existing numbers. No grant is inferred from a legacy capability.
@@ -1547,7 +1547,7 @@ Offsets are multiples of 60 KiB, and only the last piece is shorter. `turn.start
 * *Admission.* The owner checks every value against its own catalog when the request arrives, and never against what it offered. It replaces nothing: a model, effort, speed, access level, environment or worktree that is gone refuses the start with a sentence for the person.
 * *Access.* A phone that may start threads may start one with any access the provider has here, `full-access` included. A start that names none runs on `default`. The owner never raises it.
 * *Setup.* The owner runs the environment’s setup in the thread’s workspace, as New Chat does. When it fails the thread still exists, and result field 7 says why. The phone then opens the thread and keeps the first message unsent.
-* *Slow starts.* A start that names any of these settings is answered within 5 seconds. If the owner is still working, the receipt has the state `dispatching` and no result. The caller then asks `command.receipt` until the state is `completed` or the start is refused, and never dispatches again by itself. The owner keeps the outcome for a caller that has left. A progress answer can precede the durable claim while the owner checks launch settings. `ERR_RESOURCE_NOT_FOUND` means the owner has no live receipt. The outcome is unknown.
+* *Slow starts.* A start that names any of these settings is answered within 5 seconds, and one with a worktree or a setup to make as soon as the owner has claimed it. If the owner is still working, the receipt has the state `dispatching` and no result. The caller then asks `command.receipt` until the state is `completed` or the start is refused, and never dispatches again by itself. The owner keeps the outcome for a caller that has left. A progress answer can precede the durable claim while the owner checks launch settings. `ERR_RESOURCE_NOT_FOUND` means the owner has no live receipt. The outcome is unknown.
 * *Retry.* A receipt answers a repeated request before admission, so an uncertain start that already ran returns its thread even if its model has gone since.
 * *Memory.* The owner keeps the model, effort, speed, access and workspace of a start as New Chat’s last used for that provider, and the environment as the project’s.
 * *Versions.* Links between computers offer v10. A caller never sends these fields on a lower version. The phone then starts threads on the computer’s defaults and says which computer needs an update.
@@ -1578,6 +1578,13 @@ With CONNECT 17 and bit 14 on the required legs, use `command.dispatch` with tag
 * *Meaning.* The owner opens the card only while it is dismissed at exactly that revision. It refuses a card that is open, done or changed since with `ERR_CONFLICT`. The refusals of the desktop's Undo also apply: a pull request that merged or closed, and a newer card with the same key. The error detail is a sentence for the person.
 * *Repeats.* A retry carries the same request ID and gets the first receipt, even if the card was dismissed again in between.
 * *Versions.* Links between computers offer v16. A caller never sends the field on a lower version, and the phone then offers no Undo. A computer cannot send it for itself.
+
+**Steps of a slow start (CONNECT ≥18, verified phone ingress).** A phone can show how far a thread start is. It adds no operation.
+
+* *Request.* The `command.receipt` lookup for `thread.create` adds field 6, `stages: true`. It is no part of the command, so it changes neither the hash nor the request ID. `command.dispatch` never carries it.
+* *Answer.* While the state is `dispatching`, the receipt adds field 14, `stages`: up to 3 records of `id` (`worktree`, `setup` or `provider`), `startedAtMs`, optional `endedAtMs` and optional `outcome` (`failed`, `cancelled` or `skipped`). Only steps that have begun are listed, in order. All times are the owner's, and `updatedAtMs` is then the time of the answer, so the phone can count without comparing clocks. No output of a setup is sent.
+* *Refusals.* A receipt in any other state, one that answers a dispatch, and one that answers a lookup without field 6 must not carry field 14.
+* *Versions.* Links between computers offer v18. A caller never sends field 6 on a lower version, on any leg, and the phone then shows only that the start is running.
 
 **Steering from a phone (CONNECT ≥12, verified phone ingress).** A reply can join the turn that is running. It adds no operation.
 
@@ -1625,6 +1632,7 @@ Connect a phone client C to G1 with owners A and B. Add G2, a G1–G2 link and p
 | CONNECT v11 (action inbox, §11.3.2) | Neither document covers it. Its own tests list, open and answer items over encrypted sessions, at the gateway and at one owner behind it, and refuse a v10 owner and a link without `pending_request_control`. The registry that takes the answers is a fake. | A dated record. A real provider, a published build on either end, a physical phone and a live Cloudflare route |
 | CONNECT v15 (live voice, §11.3.2) | Neither document covers it. Its own tests run whole calls over encrypted sessions, with approvals at the gateway and at one owner behind it. The realtime service is a fake there |
 | CONNECT v16 (taking back a dismissed to-do, §11.3.2) | Neither document covers it. Its own tests run the owner's to-do service and table over encrypted sessions, at the gateway and at one owner behind it, and refuse v15 on either. The thread list is a fake | A dated record. A published build on either end, a physical phone and a live Cloudflare route |
+| CONNECT v18 (steps of a slow start, §11.3.2) | Neither document covers it. Its own tests run the shipped phone page and owner port over encrypted sessions, at the gateway and at one owner behind it, and against v17 behind the gateway. The provider and its setup are fakes | A dated record. A published build on either end, a physical phone and a live Cloudflare route |
 
 **Tier 1 — before wire freeze and before default auto**
 

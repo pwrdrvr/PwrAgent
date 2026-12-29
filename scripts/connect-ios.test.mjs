@@ -1657,6 +1657,9 @@ it("keeps the prompt local if a launch lookup returns the same key with another 
   expect(routed.filter(([method]) => method === "command.receipt")).toHaveLength(1);
   expect(commands(routed)).toEqual([["thread.create", "remote-a", "remote-a"]]);
   const sheet = document.getElementById("new-thread-sheet");
+  expect(sheet.open).toBe(false);
+  expect(document.querySelector("#detail .start-problem").hidden).toBe(false);
+  document.querySelector("#detail .start-again .primary").click();
   expect(sheet.open).toBe(true);
   expect(sheet.querySelector("textarea").value).toBe("First message");
 });
@@ -1756,7 +1759,7 @@ it.each(["", "Edited"])("cancels the automatic first turn on edit to %j before h
   expect(document.querySelector("footer textarea").value).toBe(text);
 });
 
-it("keeps Start blocked after a late refusal refreshes a reopened draft with no computer", async () => {
+it("keeps Start blocked for a message that comes back while its computer cannot take it", async () => {
   const held = Promise.withResolvers();
   const fixture = await remotePhone({ scopes: 15, versions: [7, 7], navigation: 5,
     answer: actionsAnswer({ fail: method => method === "command.dispatch" ? held.promise : undefined }) });
@@ -1767,11 +1770,16 @@ it("keeps Start blocked after a late refusal refreshes a reopened draft with no 
   await fixture.tick();
   sheet.close();
   await fixture.setAccess([3, 3]);
-  document.getElementById("new-thread").click();
   await fixture.tick();
   const reads = fixture.routed.length;
   held.resolve(new ReadError(WireErrorCode.ERR_INVALID_REQUEST));
   await fixture.tick();
+  const row = () => document.querySelector("#main [data-key^='start:']");
+  expect(row().querySelector(".row-meta strong").textContent).toBe("Couldn’t start");
+  row().click();
+  document.querySelector("#detail .start-again .primary").click();
+  expect(row()).toBeNull();
+  expect(sheet.querySelector("textarea").value).toBe("Only on Laptop");
   expect(sheet.querySelector('select[aria-label="Computer"]').value).toBe("");
   expect(sheet.querySelector("button.start").disabled).toBe(true);
   expect(fixture.routed).toHaveLength(reads);

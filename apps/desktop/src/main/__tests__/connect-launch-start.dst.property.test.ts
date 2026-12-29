@@ -3,7 +3,9 @@ import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
-import { validatePwf3Response } from "@pwragent/shared/contracts/pwf3-registry";
+import { lookupStagesField, receiptStagesField, validatePwf3Response } from "@pwragent/shared/contracts/pwf3-registry";
+import type { ThreadStartupStage, ThreadStartupStageId } from "@pwragent/shared/contracts/agent";
+import { changeThreadStartupStage, threadStartupStagesProgress } from "@pwragent/shared/thread-startup-stages";
 import { createThreadDispatch, createThreadLookup } from "../../../../../packages/federation/relay/viewer";
 import { actionRefusal, ConnectActions, startAnswerMs, type ConnectActionsPort } from "../federation/connect-actions";
 import { createSimulatedClock, dstRunCount, type SimulatedClock } from "./helpers/dst-kit";
@@ -160,6 +162,112 @@ it("completes a receipt when the clock went back during the setup", () => replay
 it("keeps why a start failed after its phone stopped waiting, and lets it try again", () => replay([
   { kind: "dispatch", id: 0 }, step, { kind: "wait", ms: startAnswerMs }, { kind: "settle", at: 0, ok: false }, { kind: "lookup", id: 0 },
   { kind: "dispatch", id: 0 }, { kind: "lookup", id: 0 }, step, { kind: "settle", at: 0, ok: true }, { kind: "lookup", id: 0 },
+], fc.sample(fc.scheduler(), 1)[0]!));
+
+type SlowOp =
+  | { kind: "dispatch" | "step" }
+  | { kind: "lookup"; ask: boolean }
+  | { kind: "stage"; change: "begin" | "end" | "fail" | "skip"; id: ThreadStartupStageId }
+  | { kind: "wait" | "jump"; ms: number }
+  | { kind: "settle"; ok: boolean };
+
+/** One start that says itself that it has a worktree or a setup to make. */
+async function replaySlow(ops: readonly SlowOp[], s: fc.Scheduler) {
+  let stages: ThreadStartupStage[] = [], state = "none" as "none" | "preparing" | "running" | "done" | "failed" | "timeout";
+  let made = 0, deadline = 0, seen = 0;
+  let settle: ((ok: boolean) => void) | undefined;
+  const actions = new ConnectActions({
+    backends: s.scheduleFunction(async () => [{ id: "codex", label: "Codex" }]),
+    actionReceipts: memoryActionReceipts().actionReceipts,
+    prepareThread: async () => Object.assign(() => new Promise((resolve, reject) => {
+      state = "running";
+      settle = ok => {
+        settle = undefined;
+        state = ok ? "done" : "failed";
+        if (ok) resolve({ backend: "codex", threadId: "t" + ++made, executionMode: "default" });
+        else reject(actionRefused());
+      };
+    }), { stages: () => stages }),
+  } as unknown as ConnectActionsPort, () => {}, clock.monotonic);
+  const caller = { owner, receipts: "phone", allows: () => true };
+  const request = await createThreadDispatch(owner, ids[0]!, clock.now(), "codex", undefined, undefined, undefined, { access: "default" });
+  const ask = async (method: "command.dispatch" | "command.receipt", params: Args) => {
+    try {
+      const page = await actions.command("thread.create", method === "command.dispatch", params, caller) as Args;
+      validatePwf3Response(method, params, page);
+      return page;
+    } catch (error) { return actionRefusal(error); }
+  };
+  const answers: { answered: boolean }[] = [];
+  for (const op of ops) {
+    if (op.kind === "dispatch") {
+      if (state === "none" || state === "timeout") {
+        state = "preparing";
+        deadline = clock.monotonic() + 30_000;
+      }
+      const entry = { answered: false };
+      answers.push(entry);
+      void ask("command.dispatch", request as Args).then(() => { entry.answered = true; });
+    } else if (op.kind === "step") {
+      if (s.count()) await s.waitOne();
+    } else if (op.kind === "stage") {
+      if (state === "running") stages = changeThreadStartupStage(stages, op.id, op.change, clock.now());
+    } else if (op.kind === "settle") {
+      settle?.(op.ok);
+    } else if (op.kind === "jump") {
+      // The claim compares this computer's clock with the request's own time.
+      if (state === "running") clock.jump(op.ms);
+    } else if (op.kind === "wait") {
+      clock.advance(op.ms);
+      if (state === "preparing" && clock.monotonic() >= deadline) state = "timeout";
+      vi.advanceTimersByTime(op.ms);
+    }
+    await turn();
+    // Nobody waits for a start that is known to be slow. Its phone goes on at once.
+    if (state === "running") for (const { answered } of answers) expect(answered).toBe(true);
+    if (op.kind !== "lookup" || state === "none") continue;
+    const lookup = createThreadLookup(owner, ids[0]!) as Args;
+    if (op.ask) lookup.set(lookupStagesField, true);
+    const found = await ask("command.receipt", lookup);
+    if (!(found instanceof Map)) {
+      expect({ state, found }).toEqual({ state: expect.stringMatching(/failed|timeout/), found: expect.anything() });
+      continue;
+    }
+    expect(found.get(4)).toBe(state === "done" ? "completed" : "dispatching");
+    const steps = found.get(receiptStagesField) as Args[] | undefined;
+    if (!op.ask || state === "done") expect(steps).toBeUndefined();
+    else {
+      expect(steps!.map(step => [step.get(1), step.get(3) !== undefined, step.get(4)]))
+        .toEqual(stages.map(({ id, endedAt, outcome }) => [id, endedAt !== undefined, outcome]));
+      const progress = threadStartupStagesProgress(stages);
+      expect(progress).toBeGreaterThanOrEqual(seen);
+      seen = progress;
+    }
+  }
+  while (s.count()) { await s.waitOne(); await turn(); }
+  settle?.(true);
+  await turn();
+  expect(answers.every(({ answered }) => answered)).toBe(true);
+  expect(made).toBeLessThanOrEqual(1);
+}
+const actionRefused = () => new Error("The disk is full.");
+const slowOp: fc.Arbitrary<SlowOp> = fc.oneof(
+  fc.constant({ kind: "dispatch" as const }), { weight: 2, arbitrary: fc.constant({ kind: "step" as const }) },
+  { weight: 3, arbitrary: fc.record({ kind: fc.constant("lookup" as const), ask: fc.boolean() }) },
+  { weight: 3, arbitrary: fc.record({ kind: fc.constant("stage" as const), change: fc.constantFrom("begin", "begin", "end", "fail", "skip"),
+    id: fc.constantFrom("worktree", "setup", "provider") }) },
+  fc.record({ kind: fc.constant("wait" as const), ms: fc.constantFrom(1000, startAnswerMs, 60_000) }),
+  fc.record({ kind: fc.constant("jump" as const), ms: fc.constantFrom(-60_000, 60_000) }),
+  fc.record({ kind: fc.constant("settle" as const), ok: fc.boolean() }),
+);
+
+it("property: a start with a setup is answered at once, and tells its steps only to a phone that asks", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(slowOp, { maxLength: 24, size: "max" }).map(ops => [{ kind: "dispatch" } as const, ...ops]), fc.scheduler(), replaySlow),
+    { numRuns: dstRunCount(20) });
+}, process.env.MBT_RUNS ? 120_000 : undefined);
+
+it("answers a lookup for the steps with its keys in order, before there are any", () => replaySlow([
+  { kind: "dispatch" }, { kind: "lookup", ask: true },
 ], fc.sample(fc.scheduler(), 1)[0]!));
 
 it("starts no more than eight threads at a time, and frees each place when it ends", async () => {

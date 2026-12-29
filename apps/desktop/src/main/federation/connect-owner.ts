@@ -3,6 +3,7 @@ import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { ConnectActionReceipts } from "@pwragent/owner-core/connect-action-receipts";
 import { createPwf3ReceiptStore } from "../storage/desktop-pwf3-receipts";
 import { selectableNewThreadBackends } from "@pwragent/shared/backend-selection";
+import type { ThreadStartupStage } from "@pwragent/shared/contracts/agent";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { CodexEnvironmentOption } from "@pwragent/shared/contracts/navigation";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
@@ -188,7 +189,11 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
         }
       }
       const worktree = choice?.workMode === "worktree";
-      return async () => {
+      // A worktree and its setup take a while, so every list shows the start.
+      const pendingStart = worktree || environment?.setupScript ? {
+        startId: randomUUID(), title: title ?? "New thread", directoryKey: projectKey, directoryLabel: projectLabel,
+      } : undefined;
+      const start = async () => {
         const created = await startOwnedThread(registry, {
           backend,
           cwd,
@@ -213,12 +218,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
             },
             rerunCodexEnvironmentSetup: true,
           } : {}),
-          // A worktree and its setup take a while, so every list shows the start.
-          ...(worktree || environment?.setupScript ? {
-            pendingStart: {
-              startId: randomUUID(), title: title ?? "New thread", directoryKey: projectKey, directoryLabel: projectLabel,
-            },
-          } : {}),
+          ...(pendingStart ? { pendingStart } : {}),
           executionMode: choice?.executionMode ?? "default",
         }, {
           title, optionalTitle: true,
@@ -234,6 +234,13 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
           ...(created.codexEnvironmentStartupFailure ? { setupFailure: created.codexEnvironmentStartupFailure } : {}),
         };
       };
+      if (!pendingStart) return start;
+      let begun: readonly ThreadStartupStage[] = [];
+      return Object.assign(start, {
+        // The registry forgets a start as it ends, just before its receipt.
+        stages: () => begun = registry.listPendingThreadStarts()
+          .find(({ start: { startId } }) => startId === pendingStart.startId)?.stages ?? begun,
+      });
     },
     inbox: {
       // Read on every dashboard refresh. Seen marks cover weeks of items, and no phone shows them.
