@@ -135,6 +135,19 @@ export const ROLE_CONFIGURABLE_TOOLS: readonly PersonaToolOption[] = [
     category: "factory",
   },
   {
+    name: "read_factory_portfolio",
+    label: "Read Factory groups",
+    description: "Preview project dependencies and read coordinated work.",
+    category: "factory",
+  },
+  {
+    name: "manage_factory_portfolio",
+    label: "Coordinate Factory projects",
+    description: "Manage local groups and queue ready work. Requires Configure Factory workflow and Full access.",
+    category: "factory",
+    requiresFullAccess: true,
+  },
+  {
     name: "configure_factory_project_workflow",
     label: "Configure Factory workflow",
     description: "Update a project’s Factory workflow settings. Also requires Full access on the worker.",
