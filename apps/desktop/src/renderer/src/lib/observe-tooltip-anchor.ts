@@ -89,18 +89,25 @@ export function observeTooltipAnchor(
     }
     const portal = tooltip();
     let ancestorChanged = false;
-    const relevant = records.some((record) => {
-      if (portal?.contains(record.target)) return false;
+    let relevant = false;
+    for (const record of records) {
+      if (portal?.contains(record.target)) continue;
       if (!target.contains(record.target)) {
         ancestorChanged = true;
       }
       // Removal and reparenting were handled above. Ancestor records still
       // take the frame: they are rare, and a class there can restyle the path.
-      if (nativeGeometry && target.contains(record.target)) return false;
-      if (record.type !== "childList" || !portal) return true;
-      return [...record.addedNodes, ...record.removedNodes]
-        .some((node) => node !== portal);
-    });
+      if (relevant || (nativeGeometry && target.contains(record.target))) {
+        if (relevant && ancestorChanged) break;
+        continue;
+      }
+      if (record.type !== "childList" || !portal) {
+        relevant = true;
+      } else if ([...record.addedNodes, ...record.removedNodes].some((node) => node !== portal)) {
+        relevant = true;
+      }
+      if (relevant && ancestorChanged) break;
+    }
     if (ancestorChanged && !reparented) {
       onAncestorChange?.();
     }

@@ -521,6 +521,13 @@ describe("Tangerine Terminal theme contract", () => {
     expect(addReactionRule).toMatch(/position:\s*absolute;/);
     expect(addReactionRule).toMatch(/width:\s*30px;/);
     expect(addReactionRule).not.toMatch(/transition:[^;]*(?:width|margin)/);
+    expect(extractRuleBody(css, ".thread-row__pin-lane")).toMatch(/position:\s*relative;/);
+    expect(
+      extractRuleBody(
+        css,
+        ".thread-row__actions--with-add-reaction::before,\n.thread-row__actions--with-pin-button::before",
+      ),
+    ).toMatch(/opacity:\s*0;/);
     expect(extractRuleBody(css, ".path-copy-target:hover")).not.toMatch(/filter:/);
     expect(extractRuleBody(css, ".turn-outline__tick")).not.toMatch(/transition:[^;]*width/);
     // The 24px controls give their overhang back at every title notch, so

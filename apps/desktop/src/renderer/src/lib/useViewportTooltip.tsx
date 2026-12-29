@@ -627,6 +627,8 @@ export function useViewportTooltip(options: {
    */
   update: (content: ReactNode, options?: { keep?: TooltipKeep }) => void;
   hide: () => void;
+  /** Cancel any pending `showAfterDelay` without closing a currently visible tooltip. */
+  cancelPendingDelay: () => void;
   /** The shown tooltip's element, if any. */
   getElement: () => HTMLElement | null;
   /** Whether the tooltip is currently shown. */
@@ -1567,6 +1569,7 @@ export function useViewportTooltip(options: {
     showAfterDelay,
     update,
     hide,
+    cancelPendingDelay: clearHoverDelay,
     visible,
     tooltipNode,
   };

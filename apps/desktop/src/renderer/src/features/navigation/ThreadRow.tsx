@@ -715,161 +715,177 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
               unpinned row) open toward the title instead. It used to
               follow the title, where a hover reserve slid it left under
               the pointer and turned a click on the title into an unpin. */}
-          <span
-            className={`thread-row__actions${
-              !hasPinMark && onSetThreadPin && !props.nested
-                ? " thread-row__actions--with-pin-button"
-                : ""
-            }`}
-          >
-            {canReact ? (
-              <AddReactionChip
-                anchorRef={addReactionRef}
-                open={pickerOpen}
-                onToggle={toggleReactionPicker}
-              />
-            ) : null}
+          {(() => {
+            const hasHoverPinButton = !hasPinMark && Boolean(onSetThreadPin) && !props.nested;
+            const hasTitleReactions = density === "minimal" && reactions.length > 0;
+            const trailingControls = (
+              <>
+                {/* A pinned row, and the dashed pin on a selection-retained
+                    row, show their pin at rest; it is the unpin control.
+                    Other unpinned rows reveal the pin button in the same
+                    slot on hover. Visibly nested sub-threads cannot be
+                    pinned. A remote child whose parent is absent from a full
+                    remote-viewer snapshot is rendered as a top-level row and
+                    remains pinnable. */}
+                {hasPinMark ? (
+                  onSetThreadPin ? (
+                    <button
+                      aria-label={pinAction}
+                      aria-describedby={pinTooltipController.visible ? pinTooltipController.tooltipId : undefined}
+                      className={`thread-row__pin${pinGlyphClass}`}
+                      onMouseEnter={(event) => pinTooltipController.show(event.currentTarget, pinTooltip)}
+                      onMouseLeave={pinTooltipController.hide}
+                      onFocus={(event) => pinTooltipController.show(event.currentTarget, pinTooltip)}
+                      onBlur={pinTooltipController.hide}
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        // This button unmounts as soon as pinnedRank clears
+                        // (the pin affordances are state-exclusive), which
+                        // would drop keyboard focus to <body>. Park focus on
+                        // the row's persistent open button first — but only
+                        // for keyboard activation (detail === 0), so a mouse
+                        // click doesn't paint the row's :focus ring.
+                        if (event.detail === 0) {
+                          openButtonRef.current?.focus();
+                        }
+                        pinTooltipController.hide();
+                        void onSetThreadPin(props.thread, !isPinnedRow);
+                      }}
+                    >
+                      <PinIcon size={12} strokeDasharray={isRetainedRow ? "3 3" : undefined} aria-hidden="true" />
+                    </button>
+                  ) : (
+                    <span
+                      aria-hidden="true"
+                      className={`thread-row__pin thread-row__pin--static${pinGlyphClass}`}
+                    >
+                      <PinIcon size={12} strokeDasharray={isRetainedRow ? "3 3" : undefined} />
+                    </span>
+                  )
+                ) : onSetThreadPin && !props.nested ? (
+                  <button
+                    aria-label="Pin thread"
+                    className="thread-row__pin-button"
+                    title="Pin thread"
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      // Same focus-parking as the unpin button: this one-shot
+                      // control unmounts on activation (replaced by the pinned
+                      // row's pin), so keep keyboard focus in the row.
+                      if (event.detail === 0) {
+                        openButtonRef.current?.focus();
+                      }
+                      void onSetThreadPin(props.thread, true);
+                    }}
+                  >
+                    <PinIcon size={12} aria-hidden="true" />
+                  </button>
+                ) : null}
+                {pinTooltipController.tooltipNode}
 
-            {/* Minimal density's reactions ride the title line, beside the
-                add-reaction control, and the title gives up the room. CSS
-                hides them while X-ray is held, when the chip flow's own
-                reaction chips come back. */}
-            {density === "minimal" && reactions.length > 0 ? (
-              <span className="thread-row__title-reactions">
-                {reactions.map((emoji) => (
-                  <ReactionChip
-                    key={emoji}
-                    emoji={emoji}
-                    onToggle={() => toggleReaction(emoji)}
-                  />
-                ))}
-              </span>
-            ) : null}
-
-            {/* A pinned row, and the dashed pin on a selection-retained
-                row, show their pin at rest; it is the unpin control.
-                Other unpinned rows reveal the pin button in the same
-                slot on hover. Visibly nested sub-threads cannot be
-                pinned. A remote child whose parent is absent from a full
-                remote-viewer snapshot is rendered as a top-level row and
-                remains pinnable. */}
-            {hasPinMark ? (
-              onSetThreadPin ? (
-                <button
-                  aria-label={pinAction}
-                  aria-describedby={pinTooltipController.visible ? pinTooltipController.tooltipId : undefined}
-                  className={`thread-row__pin${pinGlyphClass}`}
-                  onMouseEnter={(event) => pinTooltipController.show(event.currentTarget, pinTooltip)}
-                  onMouseLeave={pinTooltipController.hide}
-                  onFocus={(event) => pinTooltipController.show(event.currentTarget, pinTooltip)}
-                  onBlur={pinTooltipController.hide}
-                  type="button"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    // This button unmounts as soon as pinnedRank clears
-                    // (the pin affordances are state-exclusive), which
-                    // would drop keyboard focus to <body>. Park focus on
-                    // the row's persistent open button first — but only
-                    // for keyboard activation (detail === 0), so a mouse
-                    // click doesn't paint the row's :focus ring.
-                    if (event.detail === 0) {
-                      openButtonRef.current?.focus();
+                {/* Minimal density's one PR chip. CSS hides it while X-ray is
+                    held, so a peek re-renders no row. It sits right of the pin
+                    so the hover-only pin button never shifts it. */}
+                {density === "minimal" && attachedPrs.length > 0 ? (
+                  <ThreadRowPrRollupChip
+                    thread={props.thread}
+                    prs={attachedPrs}
+                    heldPrUrls={heldPrUrlList}
+                    threadTitle={props.thread.title}
+                    repoPrefixedUrls={repoPrefixedPrUrls}
+                    attachmentThread={attachmentThread}
+                    needsRepoPrefix={attachmentThread ? needsPrRepoPrefix : undefined}
+                    branchDrifts={branchDrifts}
+                    onHoverStart={armRollupHoverPrefetch}
+                    onHoverEnd={cancelRollupHoverPrefetch}
+                    onOpen={openPrStable}
+                    onOpenContextMenu={
+                      props.onOpenPullRequestContextMenu
+                        ? openPrContextMenu
+                        : undefined
                     }
-                    pinTooltipController.hide();
-                    void onSetThreadPin(props.thread, !isPinnedRow);
-                  }}
-                >
-                  <PinIcon size={12} strokeDasharray={isRetainedRow ? "3 3" : undefined} aria-hidden="true" />
-                </button>
-              ) : (
-                <span
-                  aria-hidden="true"
-                  className={`thread-row__pin thread-row__pin--static${pinGlyphClass}`}
-                >
-                  <PinIcon size={12} strokeDasharray={isRetainedRow ? "3 3" : undefined} />
+                    onDetach={props.onDetachPullRequests ? detachPr : undefined}
+                    onDetachAll={props.onDetachPullRequests ? detachPrs : undefined}
+                  />
+                ) : null}
+
+                <span className="thread-row__time-lane">
+                  <span className="thread-row__time">
+                    {formatRelativeTime(props.thread.updatedAt)}
+                  </span>
+                  <button
+                    aria-expanded={props.actionsMenuOpen === true}
+                    aria-haspopup="menu"
+                    aria-label="Open thread actions"
+                    className="thread-row__overflow-button"
+                    title={`Open thread actions for ${props.thread.title}`}
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      const rect = event.currentTarget.getBoundingClientRect();
+                      props.onOpenContextMenu(props.thread, {
+                        x: rect.left,
+                        y: rect.bottom + 4,
+                        anchorTop: rect.top,
+                        anchorLeft: rect.left,
+                        anchorRight: rect.right,
+                      });
+                    }}
+                  >
+                    {/* Vertical dots (⋮), not a horizontal ellipsis: two glyphs to
+                        the left the title ellipsizes, so "…" here reads as the
+                        truncation mark rather than a menu affordance. Shares
+                        MoreVerticalIcon with the pricing-panel and automations
+                        kebabs. (StarMapCardMenu and CompactComposer still draw a
+                        literal ⋯ — separate surfaces, not yet unified.) */}
+                    <MoreVerticalIcon size={14} aria-hidden="true" />
+                  </button>
                 </span>
-              )
-            ) : onSetThreadPin && !props.nested ? (
-              <button
-                aria-label="Pin thread"
-                className="thread-row__pin-button"
-                title="Pin thread"
-                type="button"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  // Same focus-parking as the unpin button: this one-shot
-                  // control unmounts on activation (replaced by the pinned
-                  // row's pin), so keep keyboard focus in the row.
-                  if (event.detail === 0) {
-                    openButtonRef.current?.focus();
-                  }
-                  void onSetThreadPin(props.thread, true);
-                }}
+              </>
+            );
+            return (
+              <span
+                className={`thread-row__actions${
+                  canReact ? " thread-row__actions--with-add-reaction" : ""
+                }${hasHoverPinButton ? " thread-row__actions--with-pin-button" : ""}`}
               >
-                <PinIcon size={12} aria-hidden="true" />
-              </button>
-            ) : null}
-            {pinTooltipController.tooltipNode}
+                {canReact ? (
+                  <AddReactionChip
+                    anchorRef={addReactionRef}
+                    open={pickerOpen}
+                    onToggle={toggleReactionPicker}
+                  />
+                ) : null}
 
-            {/* Minimal density's one PR chip. CSS hides it while X-ray is
-                held, so a peek re-renders no row. It sits right of the pin
-                so the hover-only pin button never shifts it. */}
-            {density === "minimal" && attachedPrs.length > 0 ? (
-              <ThreadRowPrRollupChip
-                thread={props.thread}
-                prs={attachedPrs}
-                heldPrUrls={heldPrUrlList}
-                threadTitle={props.thread.title}
-                repoPrefixedUrls={repoPrefixedPrUrls}
-                attachmentThread={attachmentThread}
-                needsRepoPrefix={attachmentThread ? needsPrRepoPrefix : undefined}
-                branchDrifts={branchDrifts}
-                onHoverStart={armRollupHoverPrefetch}
-                onHoverEnd={cancelRollupHoverPrefetch}
-                onOpen={openPrStable}
-                onOpenContextMenu={
-                  props.onOpenPullRequestContextMenu
-                    ? openPrContextMenu
-                    : undefined
-                }
-                onDetach={props.onDetachPullRequests ? detachPr : undefined}
-                onDetachAll={props.onDetachPullRequests ? detachPrs : undefined}
-              />
-            ) : null}
+                {/* Minimal density's reactions ride the title line, beside the
+                    add-reaction control, and the title gives up the room. CSS
+                    hides them while X-ray is held, when the chip flow's own
+                    reaction chips come back. */}
+                {hasTitleReactions ? (
+                  <span className="thread-row__title-reactions">
+                    {reactions.map((emoji) => (
+                      <ReactionChip
+                        key={emoji}
+                        emoji={emoji}
+                        onToggle={() => toggleReaction(emoji)}
+                      />
+                    ))}
+                  </span>
+                ) : null}
 
-            <span className="thread-row__time-lane">
-              <span className="thread-row__time">
-                {formatRelativeTime(props.thread.updatedAt)}
+                {/* When Minimal-density title reactions are present, anchor the
+                    hover pin button to the post-reactions lane so unpinned and
+                    pinned rows place the pin in the exact same slot. */}
+                {hasTitleReactions ? (
+                  <span className="thread-row__pin-lane">{trailingControls}</span>
+                ) : (
+                  trailingControls
+                )}
               </span>
-              <button
-                aria-expanded={props.actionsMenuOpen === true}
-                aria-haspopup="menu"
-                aria-label="Open thread actions"
-                className="thread-row__overflow-button"
-                title={`Open thread actions for ${props.thread.title}`}
-                type="button"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  const rect = event.currentTarget.getBoundingClientRect();
-                  props.onOpenContextMenu(props.thread, {
-                    x: rect.left,
-                    y: rect.bottom + 4,
-                    anchorTop: rect.top,
-                    anchorLeft: rect.left,
-                    anchorRight: rect.right,
-                  });
-                }}
-              >
-                {/* Vertical dots (⋮), not a horizontal ellipsis: two glyphs to
-                    the left the title ellipsizes, so "…" here reads as the
-                    truncation mark rather than a menu affordance. Shares
-                    MoreVerticalIcon with the pricing-panel and automations
-                    kebabs. (StarMapCardMenu and CompactComposer still draw a
-                    literal ⋯ — separate surfaces, not yet unified.) */}
-                <MoreVerticalIcon size={14} aria-hidden="true" />
-              </button>
-            </span>
-          </span>
+            );
+          })()}
         </span>
 
         {/* Single ordered chip flow: meta (provider / location → PR chips

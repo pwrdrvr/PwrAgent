@@ -9178,9 +9178,12 @@ button.stack-display__thread,
   margin-block: calc((var(--sidebar-title-size) * 1.25 + 2px - 24px) / 2);
 }
 
-/* Soft fade behind the hover-only controls (reaction + unpinned pin) so the
-   title recedes cleanly underneath without re-laying out the row on hover. */
-.thread-row__actions::before {
+/* Soft fade behind the hover-only controls (reaction and/or unpinned pin) so
+   the title recedes cleanly underneath without re-laying out the row on hover.
+   Scoped strictly to rows that actually render at least one hover control so
+   rows without them never fade out title text over empty space. */
+.thread-row__actions--with-add-reaction::before,
+.thread-row__actions--with-pin-button::before {
   content: "";
   position: absolute;
   top: 0;
@@ -9198,25 +9201,60 @@ button.stack-display__thread,
 }
 
 .thread-row__actions--with-pin-button::before {
+  width: calc(24px + var(--thread-row-action-gap, 4px) + 14px);
+}
+
+.thread-row__actions--with-add-reaction.thread-row__actions--with-pin-button::before {
   width: calc(30px + 24px + var(--thread-row-action-gap, 4px) * 2 + 14px);
 }
 
-.thread-row-shell:hover .thread-row__actions::before {
+.thread-row-shell:hover .thread-row__actions--with-add-reaction::before,
+.thread-row-shell:hover .thread-row__actions--with-pin-button::before {
   --thread-row-hover-surface: var(--bg-panel-hover);
   opacity: 1;
 }
 
-.thread-row.is-selected .thread-row__actions::before {
+.thread-row.is-selected .thread-row__actions--with-add-reaction::before,
+.thread-row.is-selected .thread-row__actions--with-pin-button::before {
   --thread-row-hover-surface: var(--bg-row-active);
 }
 
-.thread-row.is-composer-source .thread-row__actions::before,
-.thread-row.is-link-target .thread-row__actions::before {
+.thread-row.is-composer-source .thread-row__actions--with-add-reaction::before,
+.thread-row.is-composer-source .thread-row__actions--with-pin-button::before,
+.thread-row.is-link-target .thread-row__actions--with-add-reaction::before,
+.thread-row.is-link-target .thread-row__actions--with-pin-button::before {
   --thread-row-hover-surface: var(--accent-fill);
 }
 
-.thread-row__actions:has(> .thread-row__pin-button:focus-visible, > .thread-row__chip--add-reaction:focus-visible, > .thread-row__chip--add-reaction.is-open)::before {
+.thread-row__actions:has(.thread-row__pin-button:focus-visible, > .thread-row__chip--add-reaction:focus-visible, > .thread-row__chip--add-reaction.is-open)::before {
   opacity: 1;
+}
+
+/* Positioning anchor for `.thread-row__pin-button` when Minimal-density title
+   reactions sit before the pin: keeps the unpinned hover pin in the exact
+   post-reactions slot that `.thread-row__pin` holds at rest, while the
+   reactions glide left via paint-only `transform` on hover. */
+.thread-row__pin-lane {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--thread-row-action-gap, 4px);
+  flex: 0 0 auto;
+}
+
+.thread-row__actions--with-pin-button > .thread-row__title-reactions {
+  transition: transform 120ms ease;
+}
+
+.thread-row-shell:hover .thread-row__actions--with-pin-button > .thread-row__title-reactions,
+.thread-row__actions--with-pin-button:has(.thread-row__pin-button:focus-visible, > .thread-row__chip--add-reaction:focus-visible, > .thread-row__chip--add-reaction.is-open) > .thread-row__title-reactions {
+  transform: translateX(calc(-1 * (24px + var(--thread-row-action-gap, 4px))));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .thread-row__actions--with-pin-button > .thread-row__title-reactions {
+    transition: none;
+  }
 }
 
 /* The timestamp and the kebab share one grid cell; hover fades one out

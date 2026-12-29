@@ -206,7 +206,16 @@ export const SidebarThreadCardHost = forwardRef<
       bridge: true,
     },
   });
-  const { getElement, hide, show, showAfterDelay, tooltipId, update, visible } = tooltip;
+  const {
+    cancelPendingDelay,
+    getElement,
+    hide,
+    show,
+    showAfterDelay,
+    tooltipId,
+    update,
+    visible,
+  } = tooltip;
   // Another card taking over also ends a wait on the host's own timer.
   bridgeCardRef.current.hide = () => {
     cancelSwap();
@@ -252,6 +261,7 @@ export const SidebarThreadCardHost = forwardRef<
     window.clearTimeout(swapTimerRef.current);
     swapTimerRef.current = undefined;
     waitListenersRef.current?.();
+    cancelPendingDelay();
   };
   useEffect(() => {
     if (visible) return;
@@ -529,7 +539,7 @@ export const SidebarThreadCardHost = forwardRef<
       },
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [getElement, hide, show, showAfterDelay]);
+  }, [cancelPendingDelay, getElement, hide, show, showAfterDelay]);
 
   return <>{tooltip.tooltipNode}</>;
 });

@@ -169,6 +169,45 @@ it("restores mutation-frame fallback when updateBaseline collapses to zero heigh
   }
 });
 
+it("still notifies onAncestorChange when target and ancestor mutate in the same batch", async () => {
+  const ancestor = document.createElement("div");
+  const target = document.createElement("span");
+  target.style.display = "inline";
+  target.textContent = "before";
+  ancestor.append(target);
+  document.body.append(ancestor);
+
+  vi.stubGlobal("ResizeObserver", class {
+    observe(): void {}
+    disconnect(): void {}
+  });
+  vi.stubGlobal("IntersectionObserver", class {
+    observe(): void {}
+    disconnect(): void {}
+  });
+
+  const onAncestorChange = vi.fn();
+  const stop = observeTooltipAnchor(
+    target,
+    { left: 20, top: 100, right: 120, bottom: 124 },
+    () => null,
+    () => {},
+    onAncestorChange,
+  );
+  try {
+    // Mutate target FIRST (which marks the batch relevant because inline
+    // anchors keep `nativeGeometry = false`), then mutate the ancestor in the
+    // same microtask so both land in one MutationObserver delivery batch.
+    target.textContent = "after";
+    ancestor.style.overflowY = "hidden";
+    await Promise.resolve();
+    expect(onAncestorChange).toHaveBeenCalledTimes(1);
+  } finally {
+    stop();
+    ancestor.remove();
+  }
+});
+
 it("coalesces updateBaseline re-observes without recreating ResizeObserver or dropping active IO", async () => {
   type Op =
     | { kind: "updateBaseline"; top: number; height: number }

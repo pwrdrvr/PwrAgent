@@ -2851,3 +2851,67 @@ it("preserves a pending row swap when the previous card's leave grace expires af
     mockRect.mockRestore();
   }
 });
+
+it("cancels a post-scroll swap delay when leaving, entering a nested chip, or switching rows while the previous card is in grace", () => {
+  vi.useFakeTimers();
+  vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+  for (const action of ["leave", "chip", "switch"] as const) {
+    const view = renderSidebar({
+      threads: [
+        thread("a", { updatedAt: 30 }),
+        thread("b", { updatedAt: 20, prs: [pr(42)] }),
+        thread("c", { updatedAt: 10 }),
+      ],
+    });
+    const sidebar = document.querySelector<HTMLElement>(".sidebar")!;
+    const rowA = row("a");
+    const rowB = row("b");
+    const rowC = row("c");
+    const chipB = rowB.querySelector<HTMLElement>("[data-hover-card-trigger]")!;
+    let scrollOffset = 0;
+    const mockRect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this === sidebar) return new DOMRect(0, 0, 340, 800);
+      if (this === rowA) return new DOMRect(12, 60 - scrollOffset, 300, 44);
+      if (this === rowB) return new DOMRect(12, 108 - scrollOffset, 300, 44);
+      if (this === rowC) return new DOMRect(12, 156 - scrollOffset, 300, 44);
+      return new DOMRect(350, 80, 300, 200);
+    });
+    try {
+      // Open card A, enter it, leave it so its 300ms leave grace is active.
+      fireEvent.mouseOver(rowA, { clientX: 80, clientY: 80 });
+      fireEvent.mouseMove(rowA, { clientX: 80, clientY: 80 });
+      act(() => vi.advanceTimersByTime(PROJECT_CARD_HOVER_DELAY_MS + 50));
+      const cardA = document.querySelector<HTMLElement>(".sidebar-thread-card")!;
+      fireEvent.mouseEnter(cardA, { clientX: 380, clientY: 100 });
+      fireEvent.mouseLeave(cardA, { relatedTarget: document.body, clientX: 400, clientY: 100 });
+      act(() => vi.advanceTimersByTime(200));
+
+      // Hover row B and scroll 8px to arm row B's post-scroll showAfterDelay
+      // while card A is still visible in leave grace.
+      fireEvent.mouseOver(rowB, { relatedTarget: document.body, clientX: 80, clientY: 120 });
+      fireEvent.mouseMove(rowB, { clientX: 80, clientY: 120 });
+      scrollOffset = 8;
+      fireEvent.scroll(sidebar);
+
+      if (action === "leave") {
+        fireEvent.mouseOut(rowB, { relatedTarget: document.body, clientX: 500, clientY: 500 });
+        act(() => vi.advanceTimersByTime(HOVER_TRANSITION_GRACE_MS + 2000));
+        expect(document.querySelector(".sidebar-thread-card")).toBeNull();
+      } else if (action === "chip") {
+        fireEvent.mouseOver(chipB, { relatedTarget: rowB, clientX: 120, clientY: 120 });
+        act(() => vi.advanceTimersByTime(HOVER_TRANSITION_GRACE_MS + 2000));
+        expect(document.querySelector(".sidebar-thread-card")).toBeNull();
+      } else {
+        fireEvent.mouseOut(rowB, { relatedTarget: rowC, clientX: 80, clientY: 168 });
+        fireEvent.mouseOver(rowC, { relatedTarget: rowB, clientX: 80, clientY: 168 });
+        fireEvent.mouseMove(rowC, { clientX: 80, clientY: 168 });
+        // Before row C settles, row B's stale delay must NEVER mount Thread b.
+        act(() => vi.advanceTimersByTime(140));
+        expect(document.querySelector(".sidebar-thread-card")?.textContent ?? "").not.toContain("Thread b");
+      }
+    } finally {
+      mockRect.mockRestore();
+      view.unmount();
+    }
+  }
+});
