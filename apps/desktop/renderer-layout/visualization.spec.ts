@@ -209,3 +209,64 @@ test("reports an unsupported chart library without contacting its host", async (
   await expect(page.getByText(/uses a library PwrAgent/)).toBeVisible();
   expect(attempted).toEqual([]);
 });
+
+test("a passive tooltip does not keep Escape from closing an expanded chart", async ({ page }) => {
+  await page.goto("/transcript.html");
+  await page.waitForFunction(() => Boolean(window.transcriptLayout));
+  // Plot shows its readout as a manual popover, which Escape never closes.
+  await page.evaluate(() => window.transcriptLayout.visualization(`
+    <button>Mark</button><div id="tip" popover="manual">Readout</div>
+    <script>document.querySelector("button").onclick = () => document.querySelector("#tip").showPopover();</script>
+  `));
+  const frame = page.frameLocator("figure iframe");
+  await page.getByRole("button", { name: /Expand visualization/ }).click();
+  await frame.getByText("Mark").click();
+  await expect(frame.getByText("Readout")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: "Close visualization" })).toHaveCount(0);
+});
+
+test("an offer at the foot of a tall chart is visible, uncovered, and leaves the chart in place", async ({ page }) => {
+  await page.goto("/transcript.html");
+  await page.waitForFunction(() => Boolean(window.transcriptLayout));
+  const address = "https://example.org/" + "long-address-segment/".repeat(12);
+  await page.evaluate((url) => {
+    window.transcriptLayout.visualization(`<a href="${url}">Head</a><div style="height:1000px"></div><a href="${url}">Foot</a>`);
+    const scroller = document.querySelector("main")!;
+    scroller.className = "transcript-list__items";
+    scroller.style.cssText = "display: block; height: 400px";
+    scroller.insertAdjacentHTML("beforeend", '<div style="height: 600px"></div>');
+  }, address);
+  const chart = page.locator("figure iframe");
+  const frame = page.frameLocator("figure iframe");
+  const cancel = page.getByRole("button", { name: "Cancel" });
+  const offer = page.locator(".html-preview__link");
+  await expect.poll(async () => (await chart.boundingBox())!.height).toBeGreaterThan(1000);
+  await page.evaluate(() => document.fonts.ready.then(() => undefined));
+  // The card's end is offscreen for Head and in view for Foot.
+  for (const [link, width] of [["Head", 820], ["Foot", 820], ["Head", 320], ["Foot", 320]] as const) {
+    await page.setViewportSize({ width, height: 400 });
+    await frame.getByText(link).scrollIntoViewIfNeeded();
+    const before = (await chart.boundingBox())!.y;
+    await frame.getByText(link).click();
+    await expect(cancel).toBeFocused();
+    await expect(offer).toBeVisible();
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    expect((await chart.boundingBox())!.y, link).toBe(before);
+    // Sample the whole address, since the buttons can be clear while the URL is obscured.
+    const covered = await offer.evaluate((bar) => {
+      const { left, right, top, bottom } = bar.getBoundingClientRect();
+      const points: string[] = [];
+      for (let x = left + 2; x < right; x += 8) {
+        for (let y = top + 2; y < bottom; y += 4) {
+          const hit = document.elementFromPoint(x, y);
+          if (!hit || !bar.contains(hit)) points.push(`${Math.round(x)},${Math.round(y)} ${hit?.className}`);
+        }
+      }
+      return points;
+    });
+    expect(covered, `${link} at ${width}px`).toEqual([]);
+    await cancel.press("Escape");
+    await expect(cancel).toHaveCount(0);
+  }
+});

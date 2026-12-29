@@ -40395,6 +40395,12 @@ button.inbox-entry__thread:focus-visible {
   background: var(--bg-panel);
 }
 
+/* An answer's action row sticks to the same edge, and focus in the bar keeps
+   it shown. It returns to the message's end so it never covers the address. */
+.transcript-message:has(.visualization .html-preview__link) > .transcript-message__answer-actions {
+  position: static;
+}
+
 .visualization .html-preview__link-text {
   flex: 1 1 160px;
 }

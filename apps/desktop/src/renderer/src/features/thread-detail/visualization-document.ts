@@ -85,8 +85,10 @@ const bridge = `<script>
   addEventListener("securitypolicyviolation", () => send("error"));
   addEventListener("keydown", event => {
     // The browser closes an open popup after this event. That Escape must
-    // not also close the expanded view around the chart.
-    if (event.key !== "Escape" || document.querySelector(":popover-open, dialog:modal")) return;
+    // not also close the expanded view around the chart. Escape never closes
+    // a manual popover, and Plot leaves its readout open as one.
+    if (event.key !== "Escape"
+      || document.querySelector(":popover-open:not([popover=manual i]), dialog:modal")) return;
     queueMicrotask(() => {
       if (!event.defaultPrevented) send("escape");
     });
