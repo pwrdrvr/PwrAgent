@@ -12,6 +12,7 @@ type Ports = {
   primaryRepository(projectKey: string): Promise<string | undefined>;
   store: Parameters<typeof factoryLaunchSpend>[0];
   currentLimitUsd?(projectKey: string): number | undefined;
+  currentExplicitLimitUsd?(projectKey: string): number | undefined;
   usedTodayUsd?(projectKey: string, now: number): number;
 };
 
@@ -46,7 +47,12 @@ export function factoryLaunchAuthority(ports: Ports) {
   }
   function confirmedAutomation(setup: FactoryProjectSetupSnapshot) {
     if (automationHold(setup)) return;
-    return { ...setup.automation, planDigest: setup.plan.digest };
+    return {
+      ...setup.automation,
+      planDigest: setup.plan.digest,
+      ...(setup.codingBudget ? { codingBudget: setup.codingBudget } : {}),
+      unlimitedCoding: setup.codingBudget?.effectiveUnlimited === true,
+    };
   }
   /** Risk classifications only. This needs neither Semi-auto nor confirmed coding costs, so it
    * must never admit a coding turn, publication or merge. Recovery still needs confirmed costs. */
@@ -70,12 +76,15 @@ export function factoryLaunchAuthority(ports: Ports) {
     const limits = current.dailyLimits ?? [];
     const lowest = effectiveFactoryDailyLimit(limits);
     return authority && {
-      ...authority, limitNote: factoryDailyLimitNote(limits),
+      ...authority, limitNote: factoryDailyLimitNote(limits, kind !== "decision" ? current.codingBudget?.mode : undefined),
+      // Decision calls never disable the Factory daily dollar limit.
+      unlimitedCoding: kind !== "decision" && current.codingBudget?.effectiveUnlimited === true,
       // The resolved policy can hold a lower amount than any limit that is still listed.
       ...(lowest && lowest.usd === authority.spendUsd ? { limitSource: lowest.source } : {}),
     };
   }, Date.now, (projectKey) => ports.currentLimitUsd?.(projectKey),
-  ports.usedTodayUsd && ((projectKey, now) => ports.usedTodayUsd!(projectKey, now)));
+  ports.usedTodayUsd && ((projectKey, now) => ports.usedTodayUsd!(projectKey, now)),
+  ports.currentExplicitLimitUsd && ((projectKey) => ports.currentExplicitLimitUsd!(projectKey)));
   return {
     readAutomation,
     /** One setup read explains `readAutomation` for every thread in the project. It grants nothing. */
@@ -83,7 +92,9 @@ export function factoryLaunchAuthority(ports: Ports) {
       if (!ports.leaseHeld()) return;
       const setup = await ports.readSetup(projectKey);
       if (!ports.leaseHeld()) return;
-      const hold = projectHold(setup, projectKey) ?? automationHold(setup);
+      const hold = projectHold(setup, projectKey) ?? automationHold(setup)
+        ?? (setup.codingBudget?.mode === "unlimited" && !setup.codingBudget.effectiveUnlimited
+          ? setup.codingBudget.holdReason : undefined);
       const { heldThreads } = setup.ownership;
       const excluded = new Set(setup.automation.excludedThreadRefs);
       const eligible = new Set(setup.eligibleThreadRefs);

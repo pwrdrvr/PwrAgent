@@ -1,5 +1,6 @@
 import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
+import { classifyFactoryCodingSubscription } from "@pwragent/shared/factory-budget";
 import type { FactoryProjectAutomation } from "@pwragent/shared/factory-workflow";
 import { usageAccountKey } from "../usage-account-identity";
 import { defaultReasoningEffort, reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
@@ -24,6 +25,8 @@ export type CodingRequest = {
   threadRef: string;
   automation: Plan;
   planDigest: string;
+  /** True only when the owner's live setup authorizes subscription unlimited coding turns. */
+  unlimitedCoding?: boolean;
 };
 export type CodingTarget = {
   backend: BackendSummary["kind"];
@@ -67,12 +70,16 @@ export function factoryUsage(owner: CodingOwner, backends: readonly BackendSumma
 }
 
 export function codingHold(request: CodingRequest) {
-  const { automation, threadRef, role, stepKind } = request;
+  const { automation, threadRef, role, stepKind, unlimitedCoding } = request;
   if (automation.excludedThreadRefs.includes(threadRef)) return "Thread excluded.";
   if (automation.mode !== "live" || automation.paused) return "Factory automation inactive.";
-  if (!request.planDigest || !Number.isFinite(automation.spendUsd) || automation.spendUsd <= 0
-    || automation.turnMaxUsd === undefined || !Number.isFinite(automation.turnMaxUsd)
-    || automation.turnMaxUsd < 0 || automation.turnMaxUsd > automation.spendUsd) return "Confirm model costs and spend ceilings.";
+  if (!request.planDigest || !Number.isFinite(automation.spendUsd) || automation.spendUsd <= 0) {
+    return "Confirm model costs and spend ceilings.";
+  }
+  if (!unlimitedCoding && (automation.turnMaxUsd === undefined || !Number.isFinite(automation.turnMaxUsd)
+    || automation.turnMaxUsd < 0 || automation.turnMaxUsd > automation.spendUsd)) {
+    return "Confirm model costs and spend ceilings.";
+  }
   if ((stepKind === "prompt" && role !== "investigation") || (stepKind === "review" && role === "investigation")
     || (stepKind === "recovery" && (role !== "repair" || automation.repairAuthority !== "auto_push"))) return "Role unavailable for this step.";
   if (!automation.models[role]) return "No approved model for this role.";
@@ -98,12 +105,12 @@ export function codingResolver(owner: CodingOwner, backends: readonly BackendSum
     }
   }
   function resolve(
-    request: Pick<CodingRequest, "automation" | "role" | "backend" | "threadId" | "planDigest">, slot: Slot,
+    request: Pick<CodingRequest, "automation" | "role" | "backend" | "threadId" | "planDigest" | "unlimitedCoding">, slot: Slot,
     { model, options }: { model?: string; options?: Options } = {
       model: request.automation.models[slot], options: request.automation.modelOptions?.[slot],
     },
   ): CodingTarget | string {
-    const { role, backend, threadId, planDigest } = request;
+    const { role, backend, threadId, planDigest, unlimitedCoding } = request;
     if (!capableCodingModel(model)) {
       return "Choose a capable coding model.";
     }
@@ -125,6 +132,12 @@ export function codingResolver(owner: CodingOwner, backends: readonly BackendSum
     const accountRef = factoryCodingAccountRef(entry);
     if (!accountRef && entry.kind === "claude") return CLAUDE_SESSION_UNVERIFIED;
     if (!accountRef || (options?.accountRef !== undefined && accountRef !== options.accountRef)) return "Account or plan unverified.";
+    if (unlimitedCoding) {
+      const subscription = classifyFactoryCodingSubscription(entry);
+      if (!subscription.eligible) {
+        return `Subscription unlimited coding unavailable for ${entry.kind} (${model}): ${subscription.reason}`;
+      }
+    }
     if (options?.contextWindow !== undefined && (!Number.isSafeInteger(options.contextWindow)
       || options.contextWindow <= 0 || candidate.contextWindow !== options.contextWindow)) return "Context window mismatch.";
     const factoryAccountId = entry.kind === "claude" ? owner.factoryClaudeAccount(threadId, model) : undefined;

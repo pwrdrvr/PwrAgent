@@ -5,6 +5,7 @@ import {
 } from "@pwragent/shared/factory-atlassian-scope";
 import { FACTORY_EXECUTION_TARGETS } from "@pwragent/shared/factory-placement";
 import {
+  FACTORY_CODING_BUDGET_MODES,
   FACTORY_WORKFLOW_STEP_KINDS, FACTORY_WORKFLOW_GATES, FACTORY_OPEN_PR_AUTHORITIES,
   MAX_FACTORY_WORKFLOW_STEP_LABEL_LENGTH, MAX_FACTORY_WORKFLOW_BADGE_LENGTH, MAX_FACTORY_PROMPT_TEXT_LENGTH,
 } from "@pwragent/shared/factory-workflow";
@@ -63,9 +64,14 @@ export const setupPreferences = selection.partial().extend({
   dailyUsd: amount.positive().optional(),
   decisionMaxUsd: amount.positive().optional(),
   turnMaxUsd: amount.optional(),
+  codingBudgetMode: z.enum(FACTORY_CODING_BUDGET_MODES).optional(),
   semiAuto: z.boolean().optional(),
   autoMergeLow: z.boolean().optional(),
-}).refine((value) => Object.keys(value).length > 0, "Supply the requested settings.");
+}).refine((value) => Object.keys(value).length > 0, "Supply the requested settings.")
+  .refine(
+    (value) => !(value.codingBudgetMode === "unlimited" && value.turnMaxUsd !== undefined),
+    "Unlimited subscription mode does not use a per-turn dollar maximum.",
+  );
 
 const automation = selection.extend({
   mode: z.enum(["observe", "live"]),
@@ -106,6 +112,7 @@ export const operatorSetup = z.union([setupRead, setupRead.extend({
     automation: automation.extend({
       jevMaxUsd: z.number().nonnegative().optional(),
       turnMaxUsd: z.number().nonnegative().optional(),
+      codingBudgetMode: z.enum(FACTORY_CODING_BUDGET_MODES).optional(),
     }).optional(),
     override: z.strictObject({
       basedOnRevision: z.int().positive(),

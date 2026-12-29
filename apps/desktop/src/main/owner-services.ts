@@ -1855,6 +1855,11 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       const { setupUsd = Infinity, machineUsd = Infinity, fleetUsd = Infinity } = readSpendingLimits(projectKey);
       return Math.min(setupUsd, machineUsd, fleetUsd);
     },
+    currentExplicitLimitUsd: (projectKey) => {
+      const { machineUsd = Infinity, fleetUsd = Infinity } = readSpendingLimits(projectKey);
+      const lowest = Math.min(machineUsd, fleetUsd);
+      return Number.isFinite(lowest) ? lowest : undefined;
+    },
     primaryRepository: async projectKey => {
       const project = await registeredFactoryProject(projectKey);
       if (!project) return;

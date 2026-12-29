@@ -5,7 +5,18 @@ import type { FactoryAutopilotMode } from "./factory-autopilot";
 import type { FactoryPostMergeContinuationProjection } from "./factory-continuation";
 import { isPendingTurnId } from "./turn-placeholder";
 import { classifyFactoryChangedFileGroup } from "./factory-proof";
-import { factoryDailyLimitRefusalReason, type FactoryDailyLimitRefusal } from "./factory-budget";
+import {
+  FACTORY_CODING_BUDGET_MODES,
+  factoryDailyLimitRefusalReason,
+  resolveFactoryCodingBudgetMode,
+  type FactoryCodingBudgetMode,
+  type FactoryDailyLimitRefusal,
+} from "./factory-budget";
+export {
+  FACTORY_CODING_BUDGET_MODES,
+  resolveFactoryCodingBudgetMode,
+  type FactoryCodingBudgetMode,
+};
 
 export const FACTORY_WORKFLOW_STEP_KINDS = [
   "commit",
@@ -124,6 +135,11 @@ export interface FactoryProjectAutomation extends FactoryModelSelection {
   jevMaxUsd?: number;
   /** Operator-attested upper bound per coding turn, including retries. */
   turnMaxUsd?: number;
+  /**
+   * Optional explicit operator opt-in (`"unlimited"`) to disable the Factory dollar budget
+   * for eligible subscription-covered coding turns. Defaults to `"capped"` when omitted.
+   */
+  codingBudgetMode?: FactoryCodingBudgetMode;
 }
 
 export function resolveFactoryProjectAutomation(assignment?: FactoryProjectWorkflowAssignment): FactoryProjectAutomation {
@@ -258,11 +274,29 @@ export interface FactoryProjectDispatchHold extends FactoryDispatchHold {
   threads: number;
 }
 
+export interface FactorySubscriptionCodingPlanSummary {
+  eligible: boolean;
+  reason?: string;
+  coveredPlans?: string[];
+  disclosures?: string[];
+}
+
+export interface FactoryCodingBudgetState {
+  /** Requested/saved project option (`"capped"` default or `"unlimited"` opt-in). */
+  mode: FactoryCodingBudgetMode;
+  /** True only when subscription unlimited coding is attested, eligible, and not blocked by an explicit higher-level dollar cap or pause. */
+  effectiveUnlimited: boolean;
+  /** Why `mode === "unlimited"` is currently held and cannot bypass the dollar budget. */
+  holdReason?: string;
+}
+
 export interface FactoryProjectSetupSnapshot {
   requestCeilings?: typeof FACTORY_LAUNCH_REQUEST_CEILINGS;
   localPolicy?: import("./factory-autopilot").FactoryLocalProjectPolicy;
   effectiveMode: FactoryAutopilotMode;
-  plan: { digest: string; summaries: string[]; holds: string[] };
+  plan: { digest: string; summaries: string[]; holds: string[]; subscriptionCoding?: FactorySubscriptionCodingPlanSummary };
+  /** Effective coding budget evaluation for this setup snapshot. */
+  codingBudget?: FactoryCodingBudgetState;
   /** Present on operator and Agent readback only. Schedulers decide from the authority itself. */
   dispatchHolds?: FactoryProjectDispatchHold[];
   /** Present only while the saved approval matches the current model and account. */
@@ -406,6 +440,8 @@ export interface FactoryWorkflowLogEntry {
     model: string;
     reasoningEffort?: string;
     reservedUsd: number;
+    /** True when admitted under subscription unlimited coding mode (no dollar reservation). */
+    unlimitedCoding?: boolean;
   };
   at: number;
   stepId: string;

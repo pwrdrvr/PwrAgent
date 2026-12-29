@@ -804,9 +804,10 @@ export function resolveFactoryLaunchPlan(
   }) : effectiveWorkflow.steps;
   // Bind the saved attestation, resolved snippet text, automation, workspace
   // and branch names. The scheduler also checks live plan attestation on use.
-  // The daily limit bounds later turns, and the ledger reads it live. It says
-  // nothing about finished work, so changing it must not discard paid reviews.
-  const { spendUsd: _spendUsd, ...automation } = library.assignments[projectKey]?.automation ?? {};
+  // The daily limit and coding budget mode bound later turns, and the ledger reads them live.
+  // They say nothing about finished work, so changing them must not discard paid reviews.
+  const { spendUsd: _spendUsd, turnMaxUsd: _turnMaxUsd, codingBudgetMode: _codingBudgetMode, ...automation } =
+    library.assignments[projectKey]?.automation ?? {};
   const policyKey = late ? createHash("sha256").update(JSON.stringify([
     "pr-late-v2", projectKey, worktreePath, branch, baseBranch,
     library.assignments[projectKey] && { ...library.assignments[projectKey], automation },

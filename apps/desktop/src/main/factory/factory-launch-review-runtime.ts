@@ -68,6 +68,7 @@ export function createOwnerFactoryLaunchReview(
       return selectFactoryCoding({
         ...input, projectKey: input.ownerProjectKey, role, threadRef: input.item.threadRef,
         stepKind: input.step.kind === "review" ? "review" : "prompt",
+        unlimitedCoding: input.codingBudget?.effectiveUnlimited === true,
       }, registry, () => registry.turnRouting?.storage?.list() ?? [], Date.now, authorize);
     },
     async listSkills(input) {

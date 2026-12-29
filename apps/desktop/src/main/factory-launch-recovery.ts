@@ -3,7 +3,7 @@ import type { MergeConflictDispatch } from "./pr-status/pr-auto-dispatch";
 import { conflictPrerequisite, normalizeBranch } from "./pr-status/pr-auto-dispatch";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { createHash } from "node:crypto";
-import { FactoryDailyLimitReached, factoryDailyLimitReason } from "@pwragent/shared/factory-workflow";
+import { FactoryDailyLimitReached, factoryDailyLimitReason, type FactoryCodingBudgetMode } from "@pwragent/shared/factory-workflow";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
 
@@ -16,6 +16,8 @@ export type FactoryRecoveryAutomation = {
   planDigest: string;
   turnMaxUsd?: number;
   jevMaxUsd?: number;
+  codingBudgetMode?: FactoryCodingBudgetMode;
+  unlimitedCoding?: boolean;
   models: { investigation?: string; review?: string; decision?: string; repair?: string; fallback?: string };
 };
 
@@ -25,6 +27,7 @@ export type FactoryRecoveryOwnerPorts = {
   reserveSpend(request: {
     projectKey: string; threadRef: string; claimId: string; planDigest: string; maxUsd: number;
     kind: "decision" | "repair" | "fallback";
+    unlimitedCoding?: boolean;
   }): Promise<(actualUsd: number) => Promise<void>>;
   classify: RecoveryClassifier;
   verify(input: {
@@ -100,7 +103,7 @@ export type RecoveryStore = {
 
 export type RecoveryDeps = FactoryRecoveryOwnerPorts & {
   /** The project's saved cost settings, without reading its setup. */
-  costs(projectKey: string): Pick<FactoryRecoveryAutomation, "spendUsd" | "turnMaxUsd" | "jevMaxUsd">;
+  costs(projectKey: string): Pick<FactoryRecoveryAutomation, "spendUsd" | "turnMaxUsd" | "jevMaxUsd" | "codingBudgetMode">;
   store: RecoveryStore;
   ci: ReturnType<typeof createRecoveryCi>;
   now(): number;
@@ -179,8 +182,8 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
   }
 
   const costsOf = (projectKey: string) => {
-    const { spendUsd, turnMaxUsd, jevMaxUsd } = deps.costs(projectKey);
-    return digest([spendUsd, turnMaxUsd, jevMaxUsd]);
+    const { spendUsd, turnMaxUsd, jevMaxUsd, codingBudgetMode } = deps.costs(projectKey);
+    return digest([spendUsd, turnMaxUsd, jevMaxUsd, codingBudgetMode ?? "capped"]);
   };
   const waitOver = ({ until, costs }: NonNullable<RecoveryRecord["wait"]>, projectKey: string) =>
     (until !== undefined && deps.now() >= until) || costs !== costsOf(projectKey);
@@ -285,16 +288,18 @@ export function createFactoryLaunchRecovery(deps: RecoveryDeps) {
           : { estimatedCostUsd: result.estimatedUsd, priceStatus: "estimated" } };
       };
       const admitTurn = async (model: string, backend: AppServerBackendKind, fallback = false) => {
-        const maxUsd = automation.turnMaxUsd;
-        if (!model || !(automation.spendUsd > 0) || maxUsd === undefined || !Number.isFinite(maxUsd) || maxUsd < 0
+        const unlimitedCoding = automation.unlimitedCoding === true;
+        const maxUsd = unlimitedCoding ? 0 : automation.turnMaxUsd;
+        if (!model || !(automation.spendUsd > 0)
+          || (!unlimitedCoding && (maxUsd === undefined || !Number.isFinite(maxUsd) || maxUsd < 0))
           || !Object.values(automation.models).includes(model)) throw new Hold("Confirm the exact repair model and turn cost in Factory setup.");
         await deps.validateModel(model, backend);
         await deps.check(event, cwd!);
         await authorize();
-        await withinLimit(deps.reserveSpend({ projectKey, threadRef, claimId: charge(), planDigest: automation.planDigest, maxUsd,
-          kind: fallback ? "fallback" : "repair" }));
+        await withinLimit(deps.reserveSpend({ projectKey, threadRef, claimId: charge(), planDigest: automation.planDigest, maxUsd: maxUsd!,
+          kind: fallback ? "fallback" : "repair", ...(unlimitedCoding ? { unlimitedCoding: true } : {}) }));
         // No provider invoice is available for an owner turn. Retain the entire reservation.
-        reserved(model, maxUsd);
+        reserved(model, maxUsd!);
         update({ counters: { ...record.counters, repairTurns: record.counters.repairTurns + 1 } });
         await authorize();
       };

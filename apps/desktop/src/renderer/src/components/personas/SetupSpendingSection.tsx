@@ -21,13 +21,27 @@ export function useSetupSpending(plan: FactorySetupPlan, grants: readonly Factor
   const [daily, setDaily] = useState(() => plan.spending ? String(plan.spending.offeredDailyUsd) : "");
   const [perCall, setPerCall] = useState(() => plan.preferences?.decisionMaxUsd?.toString() ?? "");
   const [perTurn, setPerTurn] = useState(() => plan.preferences?.turnMaxUsd?.toString() ?? "");
+  const [codingUnlimited, setCodingUnlimited] = useState(
+    () => plan.preferences?.codingBudgetMode === "unlimited" && plan.spending?.codingTurns.unlimitedEligible === true,
+  );
   const decision = plan.spending?.decision;
+  const unlimitedSelected = selected.includes("coding_turns") && codingUnlimited;
   const spending: FactorySpendingApproval = {
-    ...(selected.includes("coding_turns") ? { turnMaxUsd: amount(perTurn) } : {}),
+    ...(selected.includes("coding_turns")
+      ? unlimitedSelected
+        ? { codingBudgetMode: "unlimited" as const }
+        : {
+          turnMaxUsd: amount(perTurn),
+          ...(plan.spending?.codingTurns.budgetMode === "unlimited" ? { codingBudgetMode: "capped" as const } : {}),
+        }
+      : {}),
     ...(selected.includes("daily_spend") ? { dailyUsd: amount(daily) } : {}),
     ...(selected.includes("decision_calls") && decision?.bound === "operator" ? { decisionMaxUsd: amount(perCall) } : {}),
   };
-  const typed: Partial<Record<FactorySetupGrant, string>> = { daily_spend: daily, decision_calls: perCall, coding_turns: perTurn };
+  const typed: Partial<Record<FactorySetupGrant, string>> = {
+    daily_spend: daily, decision_calls: perCall,
+    ...(unlimitedSelected ? {} : { coding_turns: perTurn }),
+  };
   const issues = setupSpendingIssues(plan, [...grants, ...selected], spending).map((issue) => {
     const text = issue.grant && selected.some((grant) => grant === issue.grant) ? typed[issue.grant]?.trim() : undefined;
     return text && Number.isNaN(amount(text))
@@ -36,6 +50,7 @@ export function useSetupSpending(plan: FactorySetupPlan, grants: readonly Factor
   const order = (grant?: FactorySetupGrant) => grant ? spendingOrder.indexOf(grant) : -1;
   return {
     selected, daily, setDaily, perCall, setPerCall, perTurn, setPerTurn,
+    codingUnlimited, setCodingUnlimited,
     toggle: (grant: FactorySpendingGrant) => setSelected((prev) => prev.includes(grant)
       ? prev.filter((item) => item !== grant) : [...prev, grant]),
     approval: selected.length ? spending : undefined,
@@ -91,6 +106,9 @@ export function SetupSpendingSection({ plan, state, editable, busy, approved, ob
   const maximum = observed
     ? observed.get(observed.has("effectiveTurnMaxUsd") ? "effectiveTurnMaxUsd" : "turnMaxUsd")
     : codingTurns.maxUsd;
+  const unlimitedDisabled = observed
+    ? observed.get("codingDollarLimitDisabled") === true
+    : codingTurns.budgetMode === "unlimited" && codingTurns.confirmed;
   const offered = offeredSetupGrants(plan);
   const selected = (grant: FactorySpendingGrant) => state.selected.includes(grant);
   const entered = selected("daily_spend") ? amount(state.daily) : spending.currentDailyUsd;
@@ -155,15 +173,43 @@ export function SetupSpendingSection({ plan, state, editable, busy, approved, ob
         {offered.includes("coding_turns") && <>
           {choice("coding_turns", "Confirm coding costs for the reviewed models and accounts")}
           {needed("coding_turns")}
-          {editable && selected("coding_turns") && <SpendingAmount grant="coding_turns"
-            label="Most one turn can cost, including retries and fallback (USD)" value={state.perTurn} unit="coding turn"
-            busy={busy} problem={problem("coding_turns")} caution={state.coverage?.short}
-            covers={state.coverage && ` · Covers ${state.coverage.turns} turns a day`} noteId={noteId + "coding_turns"} onChange={state.setPerTurn} />}
-          <div>Confirm the Jev maximum above too. Use zero for coding only if there is no marginal cost.</div>
+          {editable && selected("coding_turns") && codingTurns.unlimitedEligible && (
+            <label className="persona-spending__choice">
+              <input type="checkbox" data-setup-control="coding_turns_unlimited" checked={state.codingUnlimited} disabled={busy}
+                onChange={(event) => state.setCodingUnlimited(event.target.checked)} />
+              Disable Factory dollar budget for eligible subscription coding turns
+            </label>
+          )}
+          {editable && selected("coding_turns") && !codingTurns.unlimitedEligible && codingTurns.unlimitedHoldReason && (
+            <div>Subscription unlimited coding unavailable · {codingTurns.unlimitedHoldReason}</div>
+          )}
+          {editable && selected("coding_turns") && state.codingUnlimited && codingTurns.unlimitedEligible ? (
+            <>
+              <div>Covers verified subscription coding turns (investigation, review, repair, eligible fallback) with no invented per-turn dollar maximum.</div>
+              {codingTurns.subscriptionPlans && codingTurns.subscriptionPlans.length > 0 && (
+                <div>Covered plans · {codingTurns.subscriptionPlans.join(" · ")}</div>
+              )}
+              {codingTurns.disclosures?.map((note) => <div key={note}>{note}</div>)}
+              <div>Metered calls (Jev, OpenAI Decisions) still use the daily dollar limit above. Changing models or accounts clears this confirmation.</div>
+            </>
+          ) : editable && selected("coding_turns") && (
+            <>
+              <SpendingAmount grant="coding_turns"
+                label="Most one turn can cost, including retries and fallback (USD)" value={state.perTurn} unit="coding turn"
+                busy={busy} problem={problem("coding_turns")} caution={state.coverage?.short}
+                covers={state.coverage && ` · Covers ${state.coverage.turns} turns a day`} noteId={noteId + "coding_turns"} onChange={state.setPerTurn} />
+              <div>Confirm the Jev maximum above too. Use zero for coding only if there is no marginal cost.</div>
+            </>
+          )}
         </>}
+        {approved?.codingBudgetMode === "unlimited" && <div>Approved coding turns · Subscription unlimited (Factory coding dollar limit disabled)</div>}
         {approved?.turnMaxUsd !== undefined && <div>Approved per turn · {usd(approved.turnMaxUsd)}</div>}
         <div>Coding turns · {editable && selected("coding_turns")
-          ? "Approval confirms these costs. A running turn isn’t stopped at that amount."
+          ? state.codingUnlimited && codingTurns.unlimitedEligible
+            ? "Approval disables the Factory dollar cap for these verified subscription coding turns. Non-dollar ceilings and provider limits still apply."
+            : "Approval confirms these costs. A running turn isn’t stopped at that amount."
+          : unlimitedDisabled
+          ? "Factory dollar limit disabled for eligible subscription coding turns. Metered decision calls remain under the daily limit; non-dollar ceilings and provider limits still apply."
           : confirmed === true && typeof maximum === "number"
           ? "Costs confirmed. They share this limit, up to " + usd(maximum) + " counted per turn. A running turn isn’t stopped at that amount."
           : confirmed === false || maximum === null

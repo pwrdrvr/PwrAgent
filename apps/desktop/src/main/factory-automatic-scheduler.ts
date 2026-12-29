@@ -37,6 +37,7 @@ export interface FactoryLaunchInput {
   step: FactoryWorkflowStep;
   policyKey: string;
   automation: FactoryProjectAutomation;
+  codingBudget?: FactoryProjectSetupSnapshot["codingBudget"];
   openPrAuthority: FactoryOpenPrAuthority;
   approved?: boolean;
   claimId: string;
@@ -200,7 +201,8 @@ function authorized(setup: FactoryProjectSetupSnapshot, item: FactoryLocalItem, 
     && (setup.effectiveMode === "semi_auto" || setup.effectiveMode === "enforce")
     && automation.mode === "live" && !automation.paused && !automation.excludedThreadRefs.includes(item.threadRef)
     && (step.kind !== "review" && step.kind !== "prompt" || (Number.isFinite(automation.spendUsd) && automation.spendUsd > 0
-      && typeof automation.turnMaxUsd === "number" && Number.isFinite(automation.turnMaxUsd) && automation.turnMaxUsd >= 0))
+      && (setup.codingBudget?.effectiveUnlimited === true
+        || (typeof automation.turnMaxUsd === "number" && Number.isFinite(automation.turnMaxUsd) && automation.turnMaxUsd >= 0))))
     && Boolean(plan.digest) && !plan.holds.length && plan.digest === setup.assignment.attestedPlanDigest
     && workflow.workflowId === item.workflowId && workflow.prMode === item.prMode
     && isDeepStrictEqual(effective, step)
@@ -381,7 +383,7 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       const input: FactoryLaunchInput = {
         item: { ...item, run }, backend, threadId, projectKey, ownerProjectKey: projectKey, baseBranch,
         step, approved, branch, worktreePath, headOid, baseOid, policyKey, reconcileOnly: selection.reconcileOnly,
-        automation: setup.automation, openPrAuthority: setup.openPrAuthority, planDigest,
+        automation: setup.automation, codingBudget: setup.codingBudget, openPrAuthority: setup.openPrAuthority, planDigest,
         claimId: claim.claimId, resume: Boolean(previous),
         authorize: () => authorize(), authorizeReserved: (reservation) => authorize(reservation),
       };

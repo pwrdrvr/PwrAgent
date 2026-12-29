@@ -743,3 +743,72 @@ it.each([0, null])("uses the effective coding maximum even when the saved amount
     value === null ? "Costs not confirmed." : "Costs confirmed. They share this limit, up to $0.00",
   );
 });
+
+it("approves subscription unlimited coding without turnMaxUsd, displays disclosures/readback, and hides toggle when ineligible", () => {
+  const decide = vi.fn();
+  const basePlan: SetupProposal["plan"] = {
+    ...spendingProposal.plan,
+    requiredGrants: ["semi_auto"],
+    changes: [{ grant: "semi_auto", setting: "automationMode", before: "observe", after: "live" }],
+    codingPlan: { digest: "verified", requiresConfirmation: true },
+    preferences: { dailyUsd: 5, decisionMaxUsd: 0.03, codingBudgetMode: "unlimited", semiAuto: true },
+    optIns: [...spendingProposal.plan.optIns!, { grant: "coding_turns", setting: "codingBudgetMode", before: "capped", after: "unlimited" }],
+    spending: {
+      ...spendingProposal.plan.spending!,
+      limits: [],
+      codingTurns: {
+        confirmed: false,
+        budgetMode: "capped",
+        unlimitedEligible: true,
+        subscriptionPlans: ["Codex (pro)", "Claude (max)"],
+        disclosures: ["Extra usage is present on this account; unlimited coding never authorizes paid overages."],
+      },
+    },
+  };
+  const view = render(<SetupProposalCard proposal={{ ...spendingProposal, plan: basePlan }} busy={false} decide={decide} />);
+  fireEvent.click(screen.getByLabelText("Set a daily limit for this project"));
+  fireEvent.click(screen.getByLabelText("Allow decision calls"));
+  fireEvent.click(screen.getByLabelText(/Confirm coding costs/));
+  const toggle = screen.getByLabelText("Disable Factory dollar budget for eligible subscription coding turns");
+  expect(toggle).toBeChecked();
+  expect(screen.queryByLabelText(/Most one turn/)).toBeNull();
+  expect(screen.getByText(/Covered plans · Codex \(pro\) · Claude \(max\)/)).toBeVisible();
+  expect(screen.getByText(/never authorizes paid overages/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+  expect(decide).toHaveBeenCalledExactlyOnceWith({
+    id: proposal.id, version: proposal.version, action: "approve",
+    grants: ["semi_auto", "daily_spend", "decision_calls", "coding_turns"],
+    spending: { dailyUsd: 5, decisionMaxUsd: 0.03, codingBudgetMode: "unlimited" },
+  });
+
+  // Applied readback explicitly distinguishes disabled coding dollar cap from capped turns.
+  view.rerender(<SetupProposalCard proposal={{
+    ...spendingProposal, plan: basePlan, status: "applied",
+    approvedGrants: ["semi_auto", "daily_spend", "decision_calls", "coding_turns"],
+    approvedSpending: { dailyUsd: 5, decisionMaxUsd: 0.03, codingBudgetMode: "unlimited" },
+    outcome: { status: "applied", remaining: [], readback: [
+      { setting: "costsConfirmed", value: true },
+      { setting: "codingBudgetMode", value: "unlimited" },
+      { setting: "codingDollarLimitDisabled", value: true },
+    ] },
+  }} busy={false} />);
+  expect(screen.getByRole("region", { name: "Spending" })).toHaveTextContent(
+    "Factory dollar limit disabled for eligible subscription coding turns. Metered decision calls remain under the daily limit; non-dollar ceilings and provider limits still apply.",
+  );
+
+  // Ineligible plan never shows the unlimited toggle and explains why.
+  const ineligiblePlan: SetupProposal["plan"] = {
+    ...basePlan,
+    spending: {
+      ...basePlan.spending!,
+      codingTurns: {
+        confirmed: false,
+        unlimitedEligible: false,
+        unlimitedHoldReason: "API-key accounts are metered and cannot disable the coding dollar limit.",
+      },
+    },
+  };
+  view.rerender(<SetupProposalCard proposal={{ ...spendingProposal, plan: ineligiblePlan }} busy={false} decide={vi.fn()} />);
+  expect(screen.queryByLabelText("Disable Factory dollar budget for eligible subscription coding turns")).toBeNull();
+  expect(screen.getByText(/Subscription unlimited coding unavailable · API-key accounts are metered/)).toBeVisible();
+});

@@ -138,3 +138,51 @@ it("counts the turns a day really covers, and suggests only an amount that finis
     if (entry) expect(admitted(dailyUsd, decisionMaxUsd, Number(entry))).toBeGreaterThanOrEqual(4);
   }), { examples: [[5, 0.03, 5], [5, 0.03, 1.25], [5, 0.03, 1.24]] });
 });
+
+it("accepts subscription unlimited coding only when eligible, with no turnMaxUsd and a valid metered daily budget", () => {
+  fc.assert(fc.property(
+    fc.boolean(),
+    fc.constantFrom(undefined, 0, 5, 35),
+    fc.constantFrom(0.03, 2, 10),
+    fc.constantFrom(undefined, 0.5, 35),
+    (unlimitedEligible, dailyUsd, decisionMaxUsd, turnMaxUsd) => {
+      const base = grouped([]);
+      const p: FactorySetupPlan = {
+        ...base,
+        spending: {
+          ...base.spending!,
+          codingTurns: {
+            confirmed: false,
+            unlimitedEligible,
+            ...unlimitedEligible ? { subscriptionPlans: ["Codex (pro)"] } : { unlimitedHoldReason: "API-key account is metered." },
+          },
+        },
+      };
+      const sent: FactorySpendingApproval = {
+        dailyUsd, decisionMaxUsd, turnMaxUsd, codingBudgetMode: "unlimited",
+      };
+      const issues = setupSpendingIssues(p, everyChoice, sent);
+      const codingIssue = issues.find((issue) => issue.grant === "coding_turns");
+      if (turnMaxUsd !== undefined) {
+        expect(codingIssue?.message).toContain("does not use a per-turn dollar maximum");
+      } else if (!unlimitedEligible) {
+        expect(codingIssue?.message).toBe("API-key account is metered.");
+      } else {
+        expect(codingIssue).toBeUndefined();
+      }
+      if (issues.length === 0) {
+        expect(unlimitedEligible).toBe(true);
+        expect(turnMaxUsd).toBeUndefined();
+        expect(dailyUsd).toBeGreaterThan(0);
+        expect(decisionMaxUsd).toBeLessThanOrEqual(dailyUsd!);
+        expect(codingTurnCoverage(p, everyChoice, sent)).toBeUndefined();
+      }
+    },
+  ));
+  // Unlimited mode cannot be submitted without the coding_turns grant.
+  const eligible = grouped([]);
+  eligible.spending!.codingTurns = { confirmed: false, unlimitedEligible: true, subscriptionPlans: ["Codex (pro)"] };
+  expect(setupSpendingIssues(eligible, ["daily_spend", "decision_calls"], {
+    dailyUsd: 5, decisionMaxUsd: 0.03, codingBudgetMode: "unlimited",
+  })).toEqual([expect.objectContaining({ message: expect.stringContaining("Review the coding cost approval again.") })]);
+});

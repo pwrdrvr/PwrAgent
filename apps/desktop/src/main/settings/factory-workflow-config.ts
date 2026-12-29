@@ -229,7 +229,7 @@ function approvedProjectEdit(
   if (grants.includes("route_jev")) {
     if (!decision?.startsWith("jev-")) throw new Error("Select a bound Jev model.");
     row.decision_model = decision;
-    remove.push("decision_account_ref", "attested_plan_digest", "turn_max_usd", "jev_max_usd", "decision_call_plan_digest", "decision_call_max_usd");
+    remove.push("decision_account_ref", "attested_plan_digest", "turn_max_usd", "jev_max_usd", "coding_budget_mode", "decision_call_plan_digest", "decision_call_max_usd");
   }
   if (grants.includes("model_plan")) {
     const fields = [...Object.values(modelFields), ...modelOptionFields];
@@ -239,17 +239,29 @@ function approvedProjectEdit(
       if (value !== undefined) row[field] = value;
       else remove.push(field);
     }
-    remove.push("attested_plan_digest", "turn_max_usd", "jev_max_usd");
+    remove.push("attested_plan_digest", "turn_max_usd", "jev_max_usd", "coding_budget_mode");
   }
   if (grants.includes("coding_turns")) {
     const turn = approved.automation?.turnMaxUsd;
     const jev = approved.automation?.jevMaxUsd;
-    if (!approved.attestedPlanDigest || turn === undefined || !Number.isFinite(turn) || turn < 0 || !isSpendAmount(jev)) {
-      throw new Error("Confirm the model plan and both cost guarantees.");
+    const unlimited = approved.automation?.codingBudgetMode === "unlimited";
+    if (unlimited) {
+      if (!approved.attestedPlanDigest || turn !== undefined || !isSpendAmount(jev)) {
+        throw new Error("Confirm the subscription model plan and Jev cost guarantee without a per-turn dollar maximum.");
+      }
+      row.attested_plan_digest = approved.attestedPlanDigest;
+      row.coding_budget_mode = "unlimited";
+      row.jev_max_usd = jev;
+      remove.push("turn_max_usd");
+    } else {
+      if (!approved.attestedPlanDigest || turn === undefined || !Number.isFinite(turn) || turn < 0 || !isSpendAmount(jev)) {
+        throw new Error("Confirm the model plan and both cost guarantees.");
+      }
+      row.attested_plan_digest = approved.attestedPlanDigest;
+      row.turn_max_usd = turn;
+      row.jev_max_usd = jev;
+      remove.push("coding_budget_mode");
     }
-    row.attested_plan_digest = approved.attestedPlanDigest;
-    row.turn_max_usd = turn;
-    row.jev_max_usd = jev;
   }
   if (grants.includes("daily_spend")) {
     const usd = approved.automation?.spendUsd;

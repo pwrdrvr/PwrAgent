@@ -76,7 +76,7 @@ export const modelOptionFields = modelRoles.flatMap((role) => [
 export const automationFields = [
   ...modelOptionFields,
   "automation_mode", "automation_paused", "excluded_thread_refs", "repair_authority",
-  "merge_authority", "automation_spend_usd", "jev_max_usd", "turn_max_usd", "attested_plan_digest",
+  "merge_authority", "automation_spend_usd", "jev_max_usd", "turn_max_usd", "coding_budget_mode", "attested_plan_digest",
   "decision_call_plan_digest", "decision_call_max_usd",
   ...Object.values(modelFields),
 ];
@@ -91,13 +91,14 @@ export function readProjectAutomation(row: Record<string, unknown>): Pick<
   const invalid = { automation: { ...resolveFactoryProjectAutomation(), paused: true } };
   const { automation_mode: mode, automation_paused: paused, excluded_thread_refs: excludedThreadRefs,
     repair_authority: repairAuthority, merge_authority: mergeAuthority, automation_spend_usd: spendUsd,
-    jev_max_usd: jevMaxUsd, turn_max_usd: turnMaxUsd, attested_plan_digest: digest,
+    jev_max_usd: jevMaxUsd, turn_max_usd: turnMaxUsd, coding_budget_mode: codingBudgetMode, attested_plan_digest: digest,
     decision_call_plan_digest: callDigest, decision_call_max_usd: callMaxUsd } = row;
   if ((mode !== "observe" && mode !== "live") || typeof paused !== "boolean"
     || !Array.isArray(excludedThreadRefs) || !excludedThreadRefs.every((ref) => typeof ref === "string" && ref.trim())
     || (repairAuthority !== "ask" && repairAuthority !== "auto_push")
     || (mergeAuthority !== "observe" && mergeAuthority !== "auto_low") || !cost(spendUsd)
-    || (jevMaxUsd !== undefined && !cost(jevMaxUsd)) || (turnMaxUsd !== undefined && !cost(turnMaxUsd))) return invalid;
+    || (jevMaxUsd !== undefined && !cost(jevMaxUsd)) || (turnMaxUsd !== undefined && !cost(turnMaxUsd))
+    || (codingBudgetMode !== undefined && codingBudgetMode !== "capped" && codingBudgetMode !== "unlimited")) return invalid;
   const models: FactoryProjectAutomation["models"] = {};
   for (const role of modelRoles) {
     const value = row[modelFields[role]];
@@ -114,6 +115,7 @@ export function readProjectAutomation(row: Record<string, unknown>): Pick<
       ...Object.keys(modelOptions).length ? { modelOptions } : {},
       ...(attested && jevMaxUsd !== undefined ? { jevMaxUsd } : {}),
       ...(attested && turnMaxUsd !== undefined ? { turnMaxUsd } : {}),
+      ...(attested && codingBudgetMode === "unlimited" ? { codingBudgetMode } : {}),
     },
     ...(attested ? { attestedPlanDigest: digest } : {}),
     ...(isDigest(callDigest) && isSpendAmount(callMaxUsd)
@@ -132,7 +134,11 @@ export function projectAutomationFields({ automation, attestedPlanDigest, decisi
   if (attestedPlanDigest) {
     row.attested_plan_digest = attestedPlanDigest;
     if (automation.jevMaxUsd !== undefined) row.jev_max_usd = automation.jevMaxUsd;
-    if (automation.turnMaxUsd !== undefined) row.turn_max_usd = automation.turnMaxUsd;
+    if (automation.codingBudgetMode === "unlimited") {
+      row.coding_budget_mode = "unlimited";
+    } else if (automation.turnMaxUsd !== undefined) {
+      row.turn_max_usd = automation.turnMaxUsd;
+    }
   }
   if (decisionCalls) {
     row.decision_call_plan_digest = decisionCalls.planDigest;
@@ -189,6 +195,7 @@ export function raisesProjectAutomation(before: FactoryProjectWorkflowAssignment
     || (b.mergeAuthority === "auto_low" && a.mergeAuthority !== "auto_low")
     || b.spendUsd > a.spendUsd || (b.jevMaxUsd !== undefined && a.jevMaxUsd !== b.jevMaxUsd)
     || (b.turnMaxUsd !== undefined && a.turnMaxUsd !== b.turnMaxUsd)
+    || (b.codingBudgetMode === "unlimited" && a.codingBudgetMode !== "unlimited")
     || (next.attestedPlanDigest !== undefined && before?.attestedPlanDigest !== next.attestedPlanDigest)
     || (next.decisionCalls !== undefined && (before?.decisionCalls?.planDigest !== next.decisionCalls.planDigest
       || before.decisionCalls.maxUsd !== next.decisionCalls.maxUsd || a.models.decision !== b.models.decision))

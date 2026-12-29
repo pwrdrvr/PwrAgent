@@ -762,9 +762,21 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
     readLocalItems: (projectKey) => service.readFactoryLocalItems({ projectKeys: [projectKey] }, { readOnly: true }),
     readBudget: async (projectKey) => {
       if (!factoryAutopilot) return undefined;
+      const budget = await factoryAutopilot.readBudget(projectKey);
       const assignment = getDesktopConfigStore().read("factory").workflowLibrary?.assignments[projectKey];
+      const codingMode = assignment?.automation?.codingBudgetMode;
+      if (codingMode === "unlimited") {
+        const setup = await service.factoryProjectSetup({ projectKey }, { explainDispatch: false }).catch(() => undefined);
+        const holdReason = setup?.codingBudget?.holdReason
+          ?? (!setup ? "Unable to verify subscription eligibility for unlimited coding." : undefined);
+        return {
+          budget,
+          codingBudgetMode: "unlimited" as const,
+          ...(holdReason ? { codingBudgetHoldReason: holdReason } : {}),
+        };
+      }
       return {
-        budget: await factoryAutopilot.readBudget(projectKey),
+        budget,
         // Without confirmed costs and a daily limit in PR Late Project setup, no coding turn is reserved at all.
         ...(assignment?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && assignment.attestedPlanDigest && (assignment.automation?.spendUsd ?? 0) > 0
           ? { turnMaxUsd: assignment.automation?.turnMaxUsd } : {}),
