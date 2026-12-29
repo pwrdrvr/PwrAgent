@@ -140,6 +140,7 @@ it("mines local corrections once, with one capped decision and only human-review
     expect(readdirSync(tempDir).filter(name => name !== "graphs")).toEqual(before);
     const ledger = store.savings();
     const keys = cards.map(card => card.key!);
+    expect(ledger.dreamingStatus().scans?.[0]?.open.map(row => row.key).sort()).toEqual([...keys].sort());
     const scan = () => scanCorrections(host, ledger, now, new AbortController().signal);
     expect(ledger.correctionOutcomes(keys).map(entry => entry.status)).toEqual(["drafted", "drafted"]);
     expect(await scan()).toEqual([]);
@@ -148,6 +149,7 @@ it("mines local corrections once, with one capped decision and only human-review
       records.setStatus({ id: cards[1]!.id, status: "dismissed", now });
     });
     const { writes: idle } = await measureSqliteWrites(async () => {
+      expect(ledger.dreamingStatus().scans?.[0]?.open).toEqual([]);
       expect(ledger.correctionOutcomes(keys).map(entry => entry.status).sort()).toEqual(["adopted", "dismissed"]);
       expect(await scan()).toEqual([]);
     });
