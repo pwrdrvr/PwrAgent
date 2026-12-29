@@ -68,7 +68,7 @@ async function inspect(root: string, file: string) {
   throw new Error("Directory target");
 }
 
-async function guidanceBudget(root: string, signal: AbortSignal) {
+export async function guidanceBudget(root: string, signal: AbortSignal) {
   const rootSize = await inspect(root, "AGENTS.md");
   if (rootSize !== undefined && rootSize >= 24576) return;
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
