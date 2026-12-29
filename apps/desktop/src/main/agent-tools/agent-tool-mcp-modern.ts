@@ -61,6 +61,8 @@ export function checkAgentMcpRequest(
   const version = headers?.get("Mcp-Protocol-Version");
   const modernHeader = version != null ? !legacyVersions.includes(version) : headers?.has("Mcp-Method");
   if (!modernHeader && !(Array.isArray(body) ? body.some(modernBody) : modernBody(body))) return { kind: "legacy" };
+  // A failed POST parse has no value. Even JSON null is a parsed envelope.
+  if (body === undefined) return error(undefined, -32700, "Parse error.");
   if (!record(body)) return error(undefined, -32600, "Expected a single MCP request.");
   const id = typeof body.id === "string" || (typeof body.id === "number" && Number.isSafeInteger(body.id))
     ? body.id : undefined;
@@ -91,6 +93,21 @@ export function checkAgentMcpRequest(
     }
   }
   if (!methods.has(method)) return error(id, -32601, "Method not found.");
+  // Every supported listing fits on one page. Check before the SDK's
+  // string-only cursor schema can turn a bad parameter into an internal error.
+  if (method.endsWith("/list") && params.cursor !== undefined) {
+    return error(id, -32602, "Invalid cursor.");
+  }
+  // The SDK validates these two fields while decoding the JSON-RPC envelope.
+  // Report bad metadata on just this request, even on a shared stdio stream.
+  const progressToken = meta.progressToken;
+  if (progressToken !== undefined && typeof progressToken !== "string" && !Number.isSafeInteger(progressToken)) {
+    return error(id, -32602, "Invalid progress token.");
+  }
+  const relatedTask = meta["io.modelcontextprotocol/related-task"];
+  if (relatedTask !== undefined && (!record(relatedTask) || typeof relatedTask.taskId !== "string")) {
+    return error(id, -32602, "Invalid related task metadata.");
+  }
   if (method === "tools/call" && params.arguments !== undefined && !record(params.arguments)) {
     return error(id, -32602, "Expected an arguments object.");
   }

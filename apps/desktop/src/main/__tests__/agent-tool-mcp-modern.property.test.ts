@@ -33,6 +33,19 @@ it("requires all HTTP mirrors, accepts exact UTF-8 and rejects ambiguous sentine
   }
 });
 
+it("accepts only absent cursors for every single-page catalog on either transport", () => {
+  for (const method of ["tools/list", "skills/list", "resources/list", "resources/templates/list"]) {
+    for (const headers of [undefined, header(method, "")]) {
+      for (const cursor of [undefined, "", "opaque", null, 1, false, {}, []]) {
+        const params = { _meta: { [protocol]: revision, [capabilities]: {} }, cursor };
+        const result = checkAgentMcpRequest({ jsonrpc: "2.0", id: 0, method, params }, legacy, headers);
+        expect(result.kind === "error" ? result.response.error.code : result.kind)
+          .toBe(cursor === undefined ? "modern" : -32602);
+      }
+    }
+  }
+});
+
 it("keeps initialization-era traffic usable and checks modern metadata on every transport", () => {
   const legacyRequest = call("read", { threadId: "t" });
   expect(checkAgentMcpRequest(legacyRequest, legacy)).toEqual({ kind: "legacy" });
@@ -43,10 +56,17 @@ it("keeps initialization-era traffic usable and checks modern metadata on every 
       { [capabilities]: {} },
       { [protocol]: revision, [capabilities]: null },
       { [protocol]: revision, [capabilities]: [] },
+      { [protocol]: revision, [capabilities]: {}, progressToken: false },
+      { [protocol]: revision, [capabilities]: {}, "io.modelcontextprotocol/related-task": null },
+      { [protocol]: revision, [capabilities]: {}, "io.modelcontextprotocol/related-task": { taskId: 1 } },
     ]) {
       expect(checkAgentMcpRequest(call("read", meta), legacy, headers)).toMatchObject({
         kind: "error", status: 400, response: { id: 0, error: { code: -32602 } },
       });
+    }
+    for (const progressToken of [0, ""]) {
+      const meta = { [protocol]: revision, [capabilities]: {}, progressToken };
+      expect(checkAgentMcpRequest(call("read", meta), legacy, headers)).toEqual({ kind: "modern" });
     }
     expect(checkAgentMcpRequest([legacyRequest, call("read")], legacy, headers)).toMatchObject({
       kind: "error", status: 400, response: { error: { code: -32600 } },

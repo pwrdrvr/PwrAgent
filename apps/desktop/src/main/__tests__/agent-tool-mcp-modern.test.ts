@@ -14,6 +14,7 @@ import { buildCurrentTurnInputSourceTool } from "../agent-tools/current-turn-inp
 import { buildResearchToolDefinitions } from "../agent-tools/pwragent-research-agent-tools";
 import { buildPwrAgentThreadOrchestrationToolRouter } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
 import { buildPwrAgentToolGuideDefinition } from "../agent-tools/pwragent-tool-guide";
+import { buildRedirectTodoDedupeKey } from "../app-server/provider-automation-todo-redirect";
 
 const revision = "2026-07-28";
 const protocol = "io.modelcontextprotocol/protocolVersion";
@@ -94,6 +95,7 @@ async function post(
   registration: AgentToolHttpMcpServerConfig,
   body: ReturnType<typeof request>,
   overrides: Record<string, string | undefined> = {},
+  encodedBody = JSON.stringify(body),
 ) {
   const headers = new Headers(registration.headers.map(({ name, value }) => [name, value] as [string, string]));
   headers.set("Content-Type", "application/json");
@@ -104,7 +106,7 @@ async function post(
     if (value === undefined) headers.delete(key);
     else headers.set(key, value);
   }
-  const response = await fetch(registration.url, { method: "POST", headers, body: JSON.stringify(body) });
+  const response = await fetch(registration.url, { method: "POST", headers, body: encodedBody });
   const text = await response.text();
   const stream = response.headers.get("Content-Type")?.startsWith("text/event-stream");
   const frames = stream ? text.split("\n").filter(line => line.startsWith("data:") && line.slice(5).trim())
@@ -220,8 +222,21 @@ it("returns modern protocol errors before tool dispatch and preserves the reques
   }
 });
 
-it("keeps the authenticated stdio channel open for version recovery, inline calls and cancellation", async () => {
-  const { owner, source } = setup();
+it("distinguishes malformed JSON from invalid envelopes on modern HTTP", async () => {
+  const { owner } = setup();
+  try {
+    const { server } = await owner.registerClient(identity);
+    for (const [body, code] of [["{", -32700], ["", -32700], ["null", -32600], ["{}", -32600]] as const) {
+      expect(await post(server, request("server/discover"), {}, body)).toMatchObject({
+        status: 400, reply: { jsonrpc: "2.0", error: { code } },
+      });
+    }
+  } finally {
+    await owner.close();
+  }
+});
+
+async function openStdio(owner: AgentToolMcpServer) {
   const replies: unknown[] = [];
   const socket = new Duplex({
     read() {},
@@ -233,9 +248,77 @@ it("keeps the authenticated stdio channel open for version recovery, inline call
   socket.setTimeout = () => socket;
   owner["contextsByToken"].set("fixture", identity);
   owner["codexStdioTokens"].add("fixture");
+  await owner["openCodexSession"](socket, "fixture", () => !socket.destroyed);
+  const send = (...frames: object[]) => socket.emit("data", Buffer.from(frames.map(frame => JSON.stringify(frame) + "\n").join("")));
+  return { socket, replies, send };
+}
+
+it("returns invalid params for malformed metadata without losing concurrent stdio requests", async () => {
+  const { owner, source } = setup();
+  const { socket, replies, send } = await openStdio(owner);
   try {
-    await owner["openCodexSession"](socket, "fixture", () => !socket.destroyed);
-    const send = (...frames: object[]) => socket.emit("data", Buffer.from(frames.map(frame => JSON.stringify(frame) + "\n").join("")));
+    send(request("tools/call", { name: sourceName }, "pending"),
+      request("server/discover", { _meta: null }, 0),
+      request("server/discover", { _meta: [] }, ""),
+      request("tools/call", { name: sourceName, _meta: { ...meta, progressToken: null } }, 1),
+      request("server/discover", { _meta: { ...meta, "io.modelcontextprotocol/related-task": {} } }, "bad-task"),
+      request("tools/list", {}, "after"));
+    await setImmediate();
+    expect(socket.destroyed).toBe(false);
+    expect(source).toHaveBeenCalledOnce();
+    expect(replies).toHaveLength(6);
+    for (const id of [0, "", 1, "bad-task"]) expect(replies).toContainEqual(expect.objectContaining({
+      id, error: expect.objectContaining({ code: -32602 }),
+    }));
+    for (const id of ["pending", "after"]) expect(replies).toContainEqual(expect.objectContaining({
+      id, result: expect.objectContaining({ resultType: "complete" }),
+    }));
+  } finally {
+    socket.destroy();
+    await owner.close();
+  }
+});
+
+it("rejects non-string list cursors on HTTP and stdio without an internal SDK error", async () => {
+  const { owner } = setup();
+  const { socket, replies, send } = await openStdio(owner);
+  try {
+    const { server } = await owner.registerClient(identity);
+    for (const cursor of [null, 1]) {
+      const body = request("tools/list", { cursor });
+      const reply = { id: body.id, error: { code: -32602 } };
+      send(body);
+      await setImmediate();
+      expect.soft(replies.at(-1)).toMatchObject(reply);
+      expect.soft(await post(server, body)).toMatchObject({ status: 400, reply });
+    }
+    expect(socket.destroyed).toBe(false);
+  } finally {
+    socket.destroy();
+    await owner.close();
+  }
+});
+
+it.each([0, "", 2])("cancels only the original stdio call when an ID is reused in one read (%j)", async (id) => {
+  const { owner, source } = setup();
+  const { socket, replies, send } = await openStdio(owner);
+  try {
+    send(request("tools/call", { name: sourceName }, id),
+      { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id } },
+      request("tools/list", {}, id));
+    await setImmediate();
+    expect.soft(source).not.toHaveBeenCalled();
+    expect(replies).toMatchObject([{ id, result: { tools: [{ name: sourceName }] } }]);
+  } finally {
+    socket.destroy();
+    await owner.close();
+  }
+});
+
+it("keeps the authenticated stdio channel open for version recovery, inline calls and cancellation", async () => {
+  const { owner, source } = setup();
+  const { socket, replies, send } = await openStdio(owner);
+  try {
     send(request("server/discover", { _meta: { ...meta, [protocol]: "2099-04-01" } }, 0));
     await setImmediate();
     expect(replies).toMatchObject([{ id: 0, error: { code: -32022 } }]);
@@ -294,6 +377,51 @@ it("reports invalid deferred handoff arguments before requiring a retry key, aft
     expect(handoff).not.toHaveBeenCalled();
     expect(await call("Inspect the fixture", "one")).toMatchObject({ assigned: true });
     expect(handoff).toHaveBeenCalledOnce();
+  } finally {
+    await owner.close();
+  }
+});
+
+it("reuses the redirect card key only for explicit message retries in the same registration and turn", async () => {
+  const name = "send_message_to_thread";
+  const target = { backend: "codex", threadId: "recipient" } as const;
+  const cards = new Set<string>();
+  let turnId = "first";
+  const router = buildPwrAgentThreadOrchestrationToolRouter(({ operation, context }) => {
+    if (operation !== name) throw new Error("Unexpected tool");
+    const id = buildRedirectTodoDedupeKey({ operation, turnId: context.turnId, callId: context.callId })!;
+    cards.add(id);
+    return { ok: true, data: {
+      ...target, redirectedToTodo: true, disposition: "redirected_to_todo", reason: "Operator required",
+      message: "Redirected", todo: { id, title: "Review the message", actionType: "send_message" },
+    } };
+  });
+  const owner = new AgentToolMcpServer({
+    verifyCodexThreadId: true, resolveCallContext: () => ({ ...identity, turnId }),
+    resolveCatalogs: () => [{ id: "thread_orchestration", router }],
+  });
+  try {
+    const { server } = await owner.registerClient(identity);
+    const send = (id: number, key?: string, endpoint = server) => post(endpoint, request("tools/call", {
+      name, arguments: { ...target, prompt: "Check the fixture" },
+      _meta: { ...meta, "com.pwrdrvr.pwragent/idempotencyKey": key },
+    }, id), { "Mcp-Name": name });
+    expect(await send(1, " ")).toMatchObject({ reply: { result: { isError: true } } });
+    expect(cards.size).toBe(0);
+    const first = await send(1, "retry");
+    const retry = await send(2, "retry");
+    expect(first.reply.result.structuredContent.todo.id).toEqual(expect.any(String));
+    expect(retry.reply.result.structuredContent.todo.id).toBe(first.reply.result.structuredContent.todo.id);
+    expect(cards.size).toBe(1);
+    await send(2, "new");
+    await send(2);
+    await send(2);
+    expect(cards.size).toBe(4);
+    turnId = "next";
+    await send(2, "retry");
+    const replacement = await owner.registerClient({ ...identity, sessionRegistration: true });
+    await send(2, "retry", replacement.server);
+    expect(cards.size).toBe(6);
   } finally {
     await owner.close();
   }

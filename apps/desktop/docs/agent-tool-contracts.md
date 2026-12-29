@@ -39,7 +39,7 @@ returns private, zero-TTL catalogs because the authorized tools and bundled
 Skills can change between requests. When discovery offers the Skills extension,
 use `skills/list` or `skills/get` for the manifest and `resources/read` for bytes.
 
-Seven mutations use a call ID for admission or receipts. They are
+Seven mutations require a stable call ID for admission or receipts. They are
 `create_instance_thread`, `handoff_task`, `move_thread_workspace`, `research_assign`,
 `research_start`, `research_update` and `start_review`.
 
@@ -49,6 +49,10 @@ Seven mutations use a call ID for admission or receipts. They are
   This PwrAgent convention also applies to calls through `call_pwragent_tool`.
   Reuse the key only for a retry of the same operation on the same registration,
   thread and turn. A new request ID is fine. There is no MCP session header.
+  This field is optional for `send_message_to_thread`. If operator policy
+  redirects the message to a To-do card, a keyed retry updates the same open card.
+  Each unkeyed send is independent. Direct delivery has no deduplication
+  guarantee.
 - **Earlier MCP versions** use the negotiated `Mcp-Session-Id` on HTTP or the
   existing stdio session. Reuse that session and the original JSON-RPC ID
   within the same turn to preserve the call identity.

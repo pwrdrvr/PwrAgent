@@ -18,13 +18,11 @@ import {
 } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import type {
   CallToolRequest,
+  JSONRPCMessage,
   Progress,
   RequestId,
-  ServerNotification,
-  ServerRequest,
 } from "@modelcontextprotocol/sdk/types.js";
 import { PWRAGENT_MCP_HTTP_MAX_REQUEST_BYTES, PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { FEDERATION_THREAD_PLACEMENT_TOOLS } from "@pwragent/shared/contracts/federation-tools";
@@ -32,7 +30,7 @@ import { type AppServerBackendKind } from "@pwragent/shared/contracts/normalized
 import { getMainLogger } from "../log.js";
 import { lazyModule } from "../lazy-module.js";
 import { prepareJsonSchemaValidator } from "../mcp-connections/mcp-gateway-catalog.js";
-import { loadedMcpTypes, mcpServer as mcpServerSdk, mcpServerStreamableHttp, mcpSharedStdio, mcpTypes } from "../mcp-connections/mcp-sdk.js";
+import { loadedMcpTypes, mcpServer as mcpServerSdk, mcpServerStreamableHttp, mcpTypes } from "../mcp-connections/mcp-sdk.js";
 import {
   AGENT_MCP_SERVER_INFO, MCP_IDEMPOTENCY_KEY, MODERN_MCP_VERSION,
   agentMcpResult, checkAgentMcpRequest, missingMetadata, usesModernMcp, type AgentMcpRequest,
@@ -128,7 +126,7 @@ export function buildPwrAgentMcpInstructions(toolNames: readonly string[], orien
       : "");
 }
 
-type CallToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
+type CallToolExtra = { requestId: RequestId; signal: AbortSignal; responseFlushed?: Promise<void> };
 
 const LOOPBACK_HOST = "127.0.0.1";
 const MCP_PATH = "/mcp";
@@ -687,7 +685,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       sessionNonce,
       token: params.token,
       disconnectSignal,
-      responseFlushed: () => params.responseFlushed,
+      beginToolCall: (requestId, signal) => ({ requestId, signal, responseFlushed: params.responseFlushed }),
       onToolCall: (call) => toolCalls.push(call.catch(() => undefined)),
       ...(observedListing ? { observedListing } : {}),
       ...(modern ? { isAuthorized: () => this.contextsByToken.get(params.token) === params.clientContext } : {}),
@@ -741,7 +739,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     sessionNonce?: string;
     token: string;
     disconnectSignal: AbortSignal;
-    responseFlushed: (id: RequestId) => Promise<void> | undefined;
+    beginToolCall: (id: RequestId, signal: AbortSignal) => CallToolExtra;
     onToolCall?: (call: Promise<unknown>) => void;
     observedListing?: JobMonitorCatalogListing;
     isAuthorized?: () => boolean;
@@ -847,9 +845,6 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       return agentMcpResult(request, { contents: [content] });
     });
     mcpServer.setRequestHandler(ListToolsRequestSchema, async (request, extra) => {
-      if (usesModernMcp(request) && request.params?.cursor !== undefined) {
-        throw new McpError(ErrorCode.InvalidParams, "Invalid cursor.");
-      }
       const current = params.readContext();
       const catalog = await this.resolveMcpTools(current);
       const discoveryTools = await this.resolveAcpDiscoveryTools(current, catalog);
@@ -902,9 +897,10 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       async (request, extra) => {
         // Cancellation can arrive in the same read, before this SDK callback
         // runs. An aborted request will never send a reply to settle a flush.
-        const stopped = AbortSignal.any([params.disconnectSignal, extra.signal]);
         extra.signal.throwIfAborted();
-        if (usesModernMcp(request)) stopped.throwIfAborted();
+        if (usesModernMcp(request)) params.disconnectSignal.throwIfAborted();
+        const invocation = params.beginToolCall(extra.requestId, extra.signal);
+        const stopped = AbortSignal.any([params.disconnectSignal, invocation.signal]);
         const progressToken = request.params._meta?.progressToken;
         // One counter for heartbeats and reported lines: MCP requires the
         // progress value to increase with every notification.
@@ -946,8 +942,8 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
               message = line;
               if (Date.now() - lastSentAt >= AGENT_TOOL_MCP_REPORTED_PROGRESS_MIN_GAP_MS) sendProgress();
             };
-        const call = this.callTool(request, extra, params.token, stopped, params.sessionNonce,
-          params.responseFlushed(extra.requestId), reportProgress, reportMcpProgress, params.isAuthorized);
+        const call = this.callTool(request, invocation, params.token, stopped, params.sessionNonce,
+          reportProgress, reportMcpProgress, params.isAuthorized);
         params.onToolCall?.(call);
         try {
           return agentMcpResult(request, await call, false);
@@ -966,10 +962,25 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       socket.destroy();
       return;
     }
-    const [{ deserializeMessage }, types] = await Promise.all([mcpSharedStdio.load(), mcpTypes.load()]);
+    const types = await mcpTypes.load();
     const disconnected = new AbortController();
-    const responses = new Map<RequestId, ReturnType<typeof createResponseFlush>>();
-    const inFlight = new Set<RequestId>();
+    // The SDK ignores falsy cancellation IDs and processes notifications
+    // asynchronously. A fresh positive ID per request keeps a late cancellation
+    // from reaching a replacement that reused the same wire ID.
+    let lastSdkId = 0;
+    const sdkIds = new Map<RequestId, number>();
+    const pending = new Map<RequestId, {
+      wireId: RequestId;
+      call?: { cancel: AbortController; flush: ReturnType<typeof createResponseFlush> };
+    }>();
+    const retire = (sdkId: RequestId) => {
+      const entry = pending.get(sdkId);
+      if (entry) {
+        pending.delete(sdkId);
+        sdkIds.delete(entry.wireId);
+      }
+      return entry;
+    };
     const server = await this.createProtocolServer({
       metadata: "full",
       readContext: () => this.contextsByToken.get(token) ?? context,
@@ -978,10 +989,16 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       disconnectSignal: disconnected.signal,
       observedListing: this.jobMonitorListings.get(token),
       isAuthorized,
-      responseFlushed: (id) => {
-        const flush = createResponseFlush();
-        responses.set(id, flush);
-        return flush.promise;
+      beginToolCall: (id, signal) => {
+        const entry = pending.get(id);
+        if (!entry) throw new Error("The Codex MCP request has ended.");
+        const call = { cancel: new AbortController(), flush: createResponseFlush() };
+        entry.call = call;
+        return {
+          requestId: entry.wireId,
+          signal: AbortSignal.any([signal, call.cancel.signal]),
+          responseFlushed: call.flush.promise,
+        };
       },
     });
     if (!isAuthorized()) {
@@ -989,36 +1006,41 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       return;
     }
     socket.setTimeout(10_000, () => socket.destroy());
-    let initializeId: RequestId | undefined;
+    let initializeId: number | undefined;
     let initializeAnswered = false;
+    const write = async (message: JSONRPCMessage, flush?: ReturnType<typeof createResponseFlush>) => {
+      if (!isAuthorized() || socket.writableLength > 4 * PWRAGENT_MCP_HTTP_MAX_REQUEST_BYTES) {
+        const error = new Error("Codex MCP connection is unavailable.");
+        flush?.finish(error);
+        socket.destroy();
+        throw error;
+      }
+      await new Promise<void>((resolve, reject) => {
+        socket.write(JSON.stringify(message) + "\n", (error) => {
+          flush?.finish(error ?? undefined);
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+    };
     const transport: Transport = {
       async start() {},
       async close() { socket.destroy(); },
       async send(message) {
-        if (!isAuthorized() || socket.writableLength > 4 * PWRAGENT_MCP_HTTP_MAX_REQUEST_BYTES) {
-          socket.destroy();
-          throw new Error("Codex MCP connection is unavailable.");
-        }
-        let flush: ReturnType<typeof createResponseFlush> | undefined;
         if ((types.isJSONRPCResultResponse(message) || types.isJSONRPCErrorResponse(message)) && message.id !== undefined) {
-          flush = responses.get(message.id);
-          responses.delete(message.id);
-          inFlight.delete(message.id);
+          const entry = retire(message.id);
+          if (!entry) return;
           if (message.id === initializeId) initializeAnswered = types.isJSONRPCResultResponse(message);
+          return write({ ...message, id: entry.wireId }, entry.call?.flush);
         }
-        await new Promise<void>((resolve, reject) => {
-          socket.write(JSON.stringify(message) + "\n", (error) => {
-            flush?.finish(error ?? undefined);
-            if (error) reject(error);
-            else resolve();
-          });
-        });
+        return write(message);
       },
     };
     socket.once("close", () => {
       disconnected.abort();
-      for (const flush of responses.values()) flush.finish(new Error("Codex MCP connection closed."));
-      responses.clear();
+      for (const entry of pending.values()) entry.call?.flush.finish(new Error("Codex MCP connection closed."));
+      pending.clear();
+      sdkIds.clear();
       transport.onclose?.();
     });
     await server.connect(transport);
@@ -1027,39 +1049,55 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     // Reserve one byte of the existing wire limit for the newline.
     const frames = new McpStdioFrameReader(PWRAGENT_MCP_HTTP_MAX_REQUEST_BYTES - 1);
     let initialized = false;
-    const receive = (message: ReturnType<typeof deserializeMessage>) => {
+    const receive = (line: string) => {
       if (!isAuthorized()) return void socket.destroy();
+      // Check modern metadata before the SDK can reject the whole frame.
+      // Write protocol errors directly using the caller's original ID.
+      const raw: unknown = JSON.parse(line);
+      let modern = false;
+      if (raw && typeof raw === "object" && "method" in raw && "id" in raw
+        && (typeof raw.id === "string" || typeof raw.id === "number")) {
+        if (sdkIds.has(raw.id) || pending.size >= 64) return void socket.destroy();
+        let check = checkAgentMcpRequest(raw, types.SUPPORTED_PROTOCOL_VERSIONS);
+        if (!initialized && check.kind === "legacy" && raw.method !== "initialize") {
+          check = missingMetadata(raw.id);
+        }
+        if (check.kind === "error") {
+          void write(check.response).catch(() => socket.destroy());
+          return;
+        }
+        modern = check.kind === "modern";
+      }
+      const message = types.JSONRPCMessageSchema.parse(raw);
       const request = types.isJSONRPCRequest(message);
-      if (request && (inFlight.has(message.id) || inFlight.size >= 64)) return void socket.destroy();
-      let check = request ? checkAgentMcpRequest(message, types.SUPPORTED_PROTOCOL_VERSIONS) : undefined;
-      if (request && !initialized && check?.kind === "legacy" && !types.isInitializeRequest(message)) {
-        check = missingMetadata(message.id);
-      }
-      if (check?.kind === "error") {
-        void transport.send(check.response).catch(() => socket.destroy());
-        return;
-      }
-      if (check?.kind === "modern") {
+      if (modern) {
         socket.setTimeout(0);
       } else if (!initialized && !(types.isJSONRPCNotification(message) && message.method === "notifications/cancelled")) {
-        if (initializeId === undefined && request && types.isInitializeRequest(message)) {
-          initializeId = message.id;
-        } else if (initializeAnswered && types.isInitializedNotification(message)) {
+        if (initializeAnswered && types.isInitializedNotification(message)) {
           initialized = true;
           socket.setTimeout(0);
+        } else if (initializeId !== undefined || !request || !types.isInitializeRequest(message)) {
+          return void socket.destroy();
         }
-        else return void socket.destroy();
       }
       if (request) {
-        inFlight.add(message.id);
-      } else if (types.isJSONRPCNotification(message) && message.method === "notifications/cancelled") {
+        const sdkId = ++lastSdkId;
+        if (!initialized && !modern) initializeId = sdkId;
+        sdkIds.set(message.id, sdkId);
+        pending.set(sdkId, { wireId: message.id });
+        transport.onmessage?.({ ...message, id: sdkId });
+        return;
+      }
+      if (types.isJSONRPCNotification(message) && message.method === "notifications/cancelled") {
         const cancelled = types.CancelledNotificationSchema.safeParse(message);
-        const id = cancelled.data?.params.requestId;
-        if (id !== undefined) {
-          inFlight.delete(id);
-          responses.get(id)?.finish(new Error("The Codex MCP request was cancelled."));
-          responses.delete(id);
-        }
+        if (!cancelled.success || cancelled.data.params.requestId === undefined) return;
+        const sdkId = sdkIds.get(cancelled.data.params.requestId);
+        if (sdkId === undefined) return;
+        const call = retire(sdkId)?.call;
+        call?.cancel.abort();
+        call?.flush.finish(new Error("The Codex MCP request was cancelled."));
+        transport.onmessage?.({ ...message, params: { ...cancelled.data.params, requestId: sdkId } });
+        return;
       }
       transport.onmessage?.(message);
     };
@@ -1067,7 +1105,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       try {
         for (const frame of frames.push(chunk)) {
           if (frame.kind === "oversized") return void socket.destroy();
-          receive(deserializeMessage(frame.text));
+          receive(frame.text);
           if (socket.destroyed) return;
         }
         if (frames.skippingOversizedLine) socket.destroy();
@@ -1085,7 +1123,6 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     token: string,
     stopped: AbortSignal,
     sessionNonce: string | undefined,
-    responseFlushed?: Promise<void>,
     reportProgress?: (message: string) => void,
     reportMcpProgress?: (update: Progress) => void,
     isAuthorized?: () => boolean,
@@ -1177,7 +1214,10 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     if (denial) return denial;
     const needsReceipt = MCP_TOOLS_REQUIRING_RECEIPT.has(name);
     const key = request.params._meta?.[MCP_IDEMPOTENCY_KEY];
-    if (modern && needsReceipt && (typeof key !== "string" || !key.trim() || key.length > 256)) {
+    // A message redirected by operator policy uses the call ID to identify
+    // its To-do card. Unkeyed messages remain independent sends.
+    const useRetryKey = needsReceipt || (name === "send_message_to_thread" && key !== undefined);
+    if (modern && useRetryKey && (typeof key !== "string" || !key.trim() || key.length > 256)) {
       // A deferred call can have both invalid arguments and no retry key.
       // Report the authorized target's input error without dispatching it.
       const [tool] = catalog.router.buildMcpTools(new Set([name]));
@@ -1214,7 +1254,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     // Modern request IDs are reusable after a reply. Only an explicit
     // application key can identify a retry within this registration and turn.
     let callId: string;
-    if (modern && needsReceipt) {
+    if (modern && useRetryKey) {
       callId = createHmac("sha256", this.sessionSigningKey)
         .update(JSON.stringify([token, callContext.threadId, callContext.turnId, name, key])).digest("base64url");
     } else if (!modern && sessionNonce) {
@@ -1230,7 +1270,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       tool: name,
       args,
       signal,
-      responseFlushed,
+      responseFlushed: extra.responseFlushed,
       ...(reportMcpProgress ? { reportMcpProgress } : {}),
       ...(reportProgress ? { reportProgress } : {}),
     });
