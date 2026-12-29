@@ -198,16 +198,19 @@ async function replaySlow(ops: readonly SlowOp[], s: fc.Scheduler) {
       return page;
     } catch (error) { return actionRefusal(error); }
   };
-  const answers: { answered: boolean }[] = [];
+  const answers: (Awaited<ReturnType<typeof ask>> | undefined)[] = [];
+  let firstWaiter = 0;
   for (const op of ops) {
     if (op.kind === "dispatch") {
       if (state === "none" || state === "timeout") {
+        // An earlier attempt may have timed out before this setup began.
+        firstWaiter = answers.length;
         state = "preparing";
         deadline = clock.monotonic() + 30_000;
       }
-      const entry = { answered: false };
-      answers.push(entry);
-      void ask("command.dispatch", request as Args).then(() => { entry.answered = true; });
+      const index = answers.length;
+      answers.push(undefined);
+      void ask("command.dispatch", request as Args).then(reply => { answers[index] = reply; });
     } else if (op.kind === "step") {
       if (s.count()) await s.waitOne();
     } else if (op.kind === "stage") {
@@ -227,7 +230,10 @@ async function replaySlow(ops: readonly SlowOp[], s: fc.Scheduler) {
     // Until then, one preparation timeout and one response timer cover all retries.
     if (state === "preparing") expect(vi.getTimerCount()).toBeLessThanOrEqual(2);
     if (state === "running") {
-      for (const { answered } of answers) expect(answered).toBe(true);
+      for (const reply of answers.slice(firstWaiter)) {
+        // Only a response validated against this dispatch reaches us as a map.
+        expect(reply instanceof Map ? reply.get(4) : reply).toBe("dispatching");
+      }
       expect(vi.getTimerCount()).toBe(0);
     }
     if (op.kind !== "lookup" || state === "none") continue;
@@ -252,7 +258,7 @@ async function replaySlow(ops: readonly SlowOp[], s: fc.Scheduler) {
   while (s.count()) { await s.waitOne(); await turn(); }
   settle?.(true);
   await turn();
-  expect(answers.every(({ answered }) => answered)).toBe(true);
+  expect(answers.every(reply => reply !== undefined)).toBe(true);
   expect(made).toBeLessThanOrEqual(1);
 }
 const actionRefused = () => new Error("The disk is full.");
