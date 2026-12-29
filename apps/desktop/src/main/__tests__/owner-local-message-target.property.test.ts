@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { stageThreadFiles, threadInboxRoot, THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
+import { stageThreadFiles, threadFileManifest, threadInboxRoot, THREAD_FILE_MIME } from "../app-server/thread-file-delivery";
 import { FederationTurnInputAttachmentReceiver, prepareOutgoingFederationTurnInput } from "../federation/federation-turn-input-attachments";
 import type { AppServerThreadSummary, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
@@ -233,12 +233,18 @@ it("local steering compares verified file contents across fresh inbox paths", as
   }));
 });
 
+function stagedAgentFiles() {
+  const files = [{ path: "/inbox/big.py", bytes: 42, sha256: "a".repeat(64) }];
+  return { files, manifest: threadFileManifest(files), discard: async () => {} };
+}
+
 it.each(["local", "remote"])("reuses %s steer files on idle fallback even if the source disappears", async (route) => {
   await withAttachment(async (sourcePath) => withOwner({ localInstanceId, peers }, async ({ registry, submit }) => {
     await registry.publishLocalEvent({ backend: "codex", notification: { method: "turn/started", params: {
       threadId: "sender", turnId: "turn", turn: { id: "turn" },
     } } });
-    const stage = vi.spyOn(registry, "stageAgentFiles").mockResolvedValueOnce({ manifest: "\nmanifest", files: [], discard: async () => {} }).mockRejectedValue(new Error("gone"));
+    const staged = stagedAgentFiles();
+    const stage = vi.spyOn(registry, "stageAgentFiles").mockResolvedValueOnce(staged).mockRejectedValue(new Error("gone"));
     const prepare = vi.spyOn(registry, "prepareRemoteAgentFiles").mockResolvedValue([
       { type: "localFile", path: sourcePath, name: "big.py", mimeType: THREAD_FILE_MIME },
     ]);
@@ -273,7 +279,7 @@ it.each(["local", "remote"])("reuses %s steer files on idle fallback even if the
     expect(prepare).toHaveBeenCalledTimes(route === "local" ? 0 : 1);
     expect(chunks).toHaveLength(route === "local" ? 0 : 1);
     if (route === "local") expect(submit).toHaveBeenCalledWith(expect.objectContaining({
-      input: [{ type: "text", text: "Review\nmanifest" }],
+      input: [{ type: "text", text: "Review" + staged.manifest }],
     }));
   }));
 });
@@ -284,7 +290,8 @@ it("resolves the owner before choosing local staging or remote attachment prepar
       threadId: "sender", turnId: "turn", turn: { id: "turn" },
     } } });
     const sender = registry as unknown as Internals;
-    const stage = vi.spyOn(registry, "stageAgentFiles").mockResolvedValue({ manifest: "\nmanifest", files: [], discard: async () => {} });
+    const staged = stagedAgentFiles();
+    const stage = vi.spyOn(registry, "stageAgentFiles").mockResolvedValue(staged);
     const context = { backend: "codex" as const, threadId: "sender", turnId: "turn" };
     const args = {
       backend: "codex" as const, threadId: "target", prompt: "Review",
@@ -307,7 +314,7 @@ it("resolves the owner before choosing local staging or remote attachment prepar
     })).toMatchObject({ ok: true });
     expect(stage).toHaveBeenCalledWith(context, args.attachments);
     expect(submit).toHaveBeenCalledWith(expect.objectContaining({
-      input: [{ type: "text", text: "Review\nmanifest" }],
+      input: [{ type: "text", text: "Review" + staged.manifest }],
     }));
   });
 });

@@ -12,7 +12,7 @@ import {
   MCP_GATEWAY_CATALOG_TTL_MS,
   MCP_GATEWAY_MULTI_SEARCH_CONNECTION_TIMEOUT_MS,
 } from "../mcp-connections/mcp-connection-timeouts";
-import type { McpGatewayTool } from "../mcp-connections/mcp-gateway-catalog";
+import { validateJsonSchemaValue, type McpGatewayTool } from "../mcp-connections/mcp-gateway-catalog";
 import {
   McpGatewayCatalogCache,
   type GatewayCatalogCacheKey,
@@ -382,6 +382,10 @@ describe("DST audit counterexamples and invariants", () => {
       fc.constant({ kind: "deselectAndReselect" as const }),
       fc.record({ kind: fc.constant("rename" as const), name: fc.constantFrom("Linear", "Linear EU") }),
     );
+
+    // Module I/O runs outside fast-check. Load the SDK and schema validators
+    // before the first search or call can spend the scheduler's step budget.
+    await Promise.all([mcpTypes.load(), validateJsonSchemaValue({ type: "object" }, {})]);
 
     await fc.assert(
       fc.asyncProperty(

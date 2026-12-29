@@ -63,11 +63,14 @@ describe("PwrAgent task monitor agent tools", () => {
     // 132 with the four GitHub pull request artifact tools,
     // 133 with get_federation_telemetry,
     // 134 with configure_federation_observability,
-    // 135 with export_thread_message.
-    expect(dynamicTools).toHaveLength(135);
+    // 135 with export_thread_message,
+    // 137 with recipient inbox inspection and handling.
+    expect(dynamicTools).toHaveLength(137);
     for (const name of [
       "agent_memory",
       "export_thread_message",
+      "list_pending_thread_messages",
+      "handle_pending_thread_messages",
       "get_federation_telemetry",
       "configure_federation_observability",
       "detach_thread_pull_request",
