@@ -43,10 +43,17 @@ it("hides a dismissed proposal only until the owner reports it open again", asyn
     listThreadTodos: async () => ({ todos: [card] }),
     resolveThreadTodo: async () => ({ todo: { ...card, status: "dismissed", updatedAt: 3 } }),
   } as unknown as DreamingApi;
-  const view = (updatedAt: number) => <DreamingResults
+  const preview: DreamingPreview = {
+    projectKey, candidates: [], sampled: false, estimatedUsd: 0,
+    proposals: [{ actor: { backend: card.backend, threadId: card.threadId }, projectKey, key: card.key,
+      todoId: card.id, status: "dismissed", title: card.title, source: "workflow", slug: "verify", kind: "script",
+      detail: "", plan: "", verification: [], runs: 2, micros: 0, tokens: 0, failures: 2, affectedRuns: 2,
+      retries: 0, errors: 0, threads: 1, lastAt: 1 }],
+  };
+  const view = (updatedAt: number, retained?: DreamingPreview) => <DreamingResults
     active feedback={{ text: "" }} api={api} projects={new Map()} projectKey={projectKey} busy={false}
     openThread={vi.fn()} act={async (_, task) => { await task(); }}
-    data={{ schedules: [], truncated: false, scheduleKnown: true, cards: [{ ...card, updatedAt }], errors: [] }}
+    data={{ schedules: [], truncated: false, scheduleKnown: true, preview: retained, cards: [{ ...card, updatedAt }], errors: [] }}
   />;
   const { rerender } = render(view(2));
   fireEvent.click(screen.getByRole("button", { name: "Review to-do" }));
@@ -56,6 +63,9 @@ it("hides a dismissed proposal only until the owner reports it open again", asyn
   expect(screen.queryByText(card.title)).toBeNull();
   rerender(view(4));
   expect(screen.getByText(card.title)).toBeInTheDocument();
+  rerender(view(4, preview));
+  expect(screen.getByRole("button", { name: "Review to-do" })).toBeVisible();
+  expect(screen.getByText("1. " + card.title)).toBeVisible();
 });
 
 function show(preview: Partial<DreamingPreview>) {

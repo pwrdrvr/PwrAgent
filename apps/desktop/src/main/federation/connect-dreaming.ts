@@ -160,8 +160,8 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
     } else if (expired) {
       notes.push("More than 7 days old");
     } else if (missed) {
-      const failure = missed.lastRunStatus === "failed" && (missed.lastRunAt ?? 0) > scan.at;
-      notes.push(failure ? "Scheduled run failed" : "Scheduled scan missed");
+      const failure = dreamingFailed(missed.lastRunStatus) && (missed.lastRunAt ?? 0) > scan.at;
+      notes.push(failure ? "Scheduled run " + missed.lastRunStatus : "Scheduled scan missed");
       until = failure ? missed.lastRunAt : missed.nextRunAt;
     }
     if (newer && !failed) {

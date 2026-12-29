@@ -331,6 +331,8 @@ it("ages saved scans only by the owner clock and matching actor, selection and f
   expect(read(day, [missed])).toMatchObject({ coverage: "old", count: 0, detail: "Scheduled scan missed", until: missed.nextRunAt });
   expect(read(day, [{ ...missed, nextRunAt: at + day, lastRunAt: at + 2, lastRunStatus: "failed" }]).coverage).toBe("old");
   expect(read(day, [{ ...missed, lastRunAt: at + 2, lastRunStatus: "failed" }]).detail).toBe("Scheduled run failed");
+  expect(read(day, [{ ...missed, nextRunAt: at + day, lastRunAt: at + 2, lastRunStatus: "cancelled" }]))
+    .toMatchObject({ coverage: "old", detail: "Scheduled run cancelled", until: at + 2 });
   const partial = read(day, [missed], undefined, true);
   expect(partial).toMatchObject({ title: "Partial scan", coverage: "old" });
   expect(partial.count).toBeUndefined();

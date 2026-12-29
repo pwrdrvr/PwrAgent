@@ -16,6 +16,7 @@ it("ages an exact scan only after its seven-day window or a missed or failed run
     expect(oldDreamingScan(at, now, undefined, true)).toBe(true);
   }
   const failed: DreamingSchedule = { ...schedule, lastRunAt: at + 1, lastRunStatus: "failed" };
+  expect(oldDreamingScan(at, at + 2, { ...failed, lastRunStatus: "cancelled" })).toBe(true);
   expect(oldDreamingScan(at, at + 2, failed)).toBe(true);
   expect(oldDreamingScan(at + 2, at + 3, failed)).toBe(false);
 });
