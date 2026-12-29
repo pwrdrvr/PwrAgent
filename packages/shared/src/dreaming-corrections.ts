@@ -15,6 +15,8 @@ export type CorrectionCluster = {
   reruns: number;
   declined: number;
   citations: { backend: string; threadId: string }[];
+  /** Present only on a profile rule corroborated across registered projects. */
+  projectCount?: number;
   repo: boolean;
 };
 export type CorrectionOutcome = {

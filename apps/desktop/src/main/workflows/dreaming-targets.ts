@@ -197,7 +197,8 @@ async function preview(p: Proposal, host: DesktopBackendRegistry, reads: ReturnT
     "@@ -0,0 +1," + lines.length + " @@", ...lines.map(line => "+" + line)].join("\n");
   const citations = p.citations.slice(0, 2).map(c => c.backend + "/" + c.threadId).join(", ");
   const detail = [
-    [p.runs + " corrections in 7 days", p.reruns && p.reruns + (p.reruns === 1 ? " retry" : " retries"),
+    [p.runs + " corrections in 7 days", p.projectCount && p.projectCount + " projects",
+      p.reruns && p.reruns + (p.reruns === 1 ? " retry" : " retries"),
       p.declined && p.declined + (p.declined === 1 ? " declined finding" : " declined findings")].filter(Boolean).join(" · "),
     "Threads " + citations, "Review only. Apply manually and mark Done to record adoption, or dismiss.", "", patch,
   ].join("\n");

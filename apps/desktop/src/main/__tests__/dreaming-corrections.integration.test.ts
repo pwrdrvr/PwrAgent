@@ -17,7 +17,7 @@ import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { ThreadTodoService } from "../thread-todos/thread-todo-service";
 import { builtinWorkflows } from "../workflows/builtin-workflows";
-import { scanCorrections } from "../workflows/dreaming-corrections";
+import { dreamingBatch, scanCorrections } from "../workflows/dreaming-corrections";
 import { WorkflowService } from "../workflows/workflow-service";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { savingsWorker } from "./helpers/savings-worker";
@@ -195,7 +195,7 @@ it("skips singleton projects but keeps a corroborating review outside the replay
   const now = Date.now();
   const threads = Array.from({ length: 25 }, (_, i) => ({ backend: "codex", threadId: "t" + i }));
   const ledger = {
-    correctionSources: () => ({ threads, reviews: [{ ...threads[24], items: [
+    correctionSources: () => ({ threads: threads.slice(0, 24), reviews: [{ ...threads[24], items: [
       { id: "r", status: "declined", resolution: { actor: "user", at: now, note: "Prefer pnpm." } },
     ] }] }),
     correctionOutcomes: () => [],
@@ -214,4 +214,84 @@ it("skips singleton projects but keeps a corroborating review outside the replay
   expect(result).toMatchObject([{ runs: 2, declined: 1 }]);
   expect(read).toHaveBeenCalledTimes(1);
   expect(read).toHaveBeenCalledWith(threads[0]);
+});
+
+it("allocates the replay budget to eligible threads after filtering singleton projects", async () => {
+  const now = Date.now();
+  const threads = Array.from({ length: 26 }, (_, i) => ({ backend: "codex", threadId: "t" + i }));
+  const ledger = {
+    correctionSources: () => ({ threads, reviews: [] }), correctionOutcomes: () => [],
+  } as unknown as ReturnType<WorkflowGraphStore["savings"]>;
+  const replay = vi.fn(async () => [
+    { type: "message", role: "assistant", id: "a", createdAt: now },
+    { type: "message", role: "user", id: "b", createdAt: now, text: "Prefer pnpm." },
+  ]);
+  const host = {
+    getCachedThreadSummary: ({ threadId }: { threadId: string }) => ({
+      linkedDirectories: [], projectKey: ["t24", "t25"].includes(threadId) ? "shared" : threadId,
+    }),
+    readDreamingEntries: replay,
+  } as unknown as DesktopBackendRegistry;
+  const result = await scanCorrections(host, ledger, now, new AbortController().signal);
+  expect(result).toMatchObject([{ runs: 2 }]);
+  expect(replay.mock.calls).toEqual([[threads[24]], [threads[25]]]);
+});
+
+it("reports cross-project repetition once without granting repo edits and distinguishes new recurrence after adoption", async () => {
+  const now = Date.now();
+  const threads = ["library", "app", "other"].map(threadId => ({ backend: "codex", threadId }));
+  const registered = new Set(["directory:/library", "directory:/app"]);
+  const outcomes: { key: string; at: number; status: string }[] = [];
+  const ledger = {
+    correctionSources: () => ({ threads, reviews: [] }), correctionOutcomes: () => outcomes,
+  } as unknown as ReturnType<WorkflowGraphStore["savings"]>;
+  const replay = vi.fn(async () => [
+    { type: "message", role: "assistant", id: "a", createdAt: now - 1 },
+    { type: "message", role: "user", id: "b", createdAt: now, text: "Prefer pnpm." },
+  ]);
+  const host = {
+    getCachedThreadSummary: ({ threadId }: { threadId: string }) => ({ linkedDirectories: [{ path: "/" + threadId }] }),
+    readDreamingEntries: replay,
+  } as unknown as DesktopBackendRegistry;
+  const signal = new AbortController().signal;
+  const scan = (projectKey?: string) => dreamingBatch(host, ledger, now, signal, [], projectKey, registered);
+  const first = await scan();
+  expect(first.inputs).toMatchObject([{ source: "correction", runs: 2, projectCount: 2, repo: false }]);
+  expect(first.coverage).toMatchObject({ read: 2, eligible: 2, failed: 0 });
+  expect(replay).toHaveBeenCalledTimes(2);
+  expect((await scan("directory:/app")).inputs).toEqual([]);
+  expect(replay).toHaveBeenCalledTimes(2);
+  const [item] = first.inputs;
+  if (!item || !("rule" in item)) throw new Error("Expected a correction");
+  outcomes.push({ key: item.key, at: now, status: "adopted" });
+  expect((await scan()).recurrences).toEqual([]);
+  outcomes[0]!.at = now - 1;
+  const after = await scan();
+  expect(after.inputs).toEqual([]);
+  expect(after.recurrences).toMatchObject([{ runs: 2, slug: expect.stringContaining("Repeated after") }]);
+  outcomes[0]!.status = "dismissed";
+  expect((await scan()).recurrences).toEqual([]);
+});
+
+it("reserves spend slots and reports partial correction coverage independent of missing or late sources", async () => {
+  const now = Date.now();
+  const threads = Array.from({ length: 32 }, (_, i) => ({ backend: "codex", threadId: String(i) }));
+  const ledger = { correctionSources: () => ({ threads, reviews: [] }), correctionOutcomes: () => [] } as unknown as ReturnType<WorkflowGraphStore["savings"]>;
+  const tools = ["pnpm", "git", "node", "bun", "tsc", "cargo", "eslint", "pytest", "vitest", "go"];
+  const replay = vi.fn(async ({ threadId }: { threadId: string }) => {
+    if (threadId === "0") throw new Error("Source unavailable");
+    return tools.flatMap(tool => [
+      { type: "message", role: "assistant", id: "a-" + tool, createdAt: now },
+      { type: "message", role: "user", id: tool, createdAt: now, text: "Prefer " + tool + "." },
+    ]);
+  });
+  const host = { getCachedThreadSummary: () => ({ linkedDirectories: [], projectKey: "shared" }),
+    readDreamingEntries: replay } as unknown as DesktopBackendRegistry;
+  const spend = ["one", "two", "three"].map(slug => ({ source: "workflow", runs: 3, slug, tokens: 40_000, micros: 0 }));
+  const batch = await dreamingBatch(host, ledger, now, new AbortController().signal, spend);
+  expect(batch.coverage).toMatchObject({ eligible: 32, read: 23, failed: 1, omitted: 8 });
+  expect(batch.inputs).toHaveLength(8);
+  expect(batch.inputs.slice(-2)).toEqual(spend.slice(0, 2));
+  expect(batch.omittedFindings).toBe(5);
+  expect(replay).toHaveBeenCalledTimes(24);
 });

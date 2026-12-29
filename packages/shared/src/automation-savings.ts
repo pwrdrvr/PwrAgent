@@ -70,7 +70,14 @@ export type DreamingRequest =
 export type DreamingResult = {
   last?: DreamingScope & { status: string; exit?: string; at: number; actor: DreamingActor };
   nextAllowedAt?: number;
-  preview?: DreamingScope & { candidates: DreamingCandidate[]; proposals?: DreamingProposal[]; sampled: boolean; estimatedUsd: number };
+  preview?: DreamingScope & {
+    candidates: DreamingCandidate[];
+    proposals?: DreamingProposal[];
+    sampled: boolean;
+    estimatedUsd: number;
+    coverage?: { eligible: number; read: number; failed: number; omitted: number };
+    omittedFindings?: number;
+  };
   test?: { passed: boolean; detail: string };
   evaluations: DreamingEvaluation[];
 };

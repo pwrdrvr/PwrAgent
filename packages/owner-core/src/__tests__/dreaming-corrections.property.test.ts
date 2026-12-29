@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { clusterCorrections, correctionSignals, correctionRule, sensitive } from "../dreaming-corrections";
+import { clusterCorrections, correctionReport, correctionSignals, correctionRule, sensitive } from "../dreaming-corrections";
 import { studyWindow } from "../dreaming-study";
 
 const now = studyWindow * 2;
@@ -21,6 +21,17 @@ it("requires two threads, counts distinct evidence monotonically and suppresses 
     expect(clusterCorrections([...rows].reverse(), now)).toEqual(groups);
     expect(clusterCorrections([...rows, signal("more")], now)[0]).toMatchObject({ key: first.key, runs: count + 1 });
     expect(clusterCorrections(rows, now, () => new Set([first.key]))).toEqual([]);
+  }));
+});
+
+it("joins only registered evidence, independent of replay order and duplicates", () => {
+  fc.assert(fc.property(fc.array(fc.integer({ min: 0, max: 12 }), { maxLength: 24 }), ids => {
+    const rows = ids.map(id => ({ ...signal("t" + id), project: "p" + id, repo: true }));
+    const enrolled = new Set(ids.filter(id => id % 2 === 0).map(id => "p" + id));
+    const forward = correctionReport(rows, now, enrolled, () => []);
+    expect(correctionReport([...rows, ...rows].reverse(), now, enrolled, () => [])).toEqual(forward);
+    if (enrolled.size < 2) expect(forward.corrections).toEqual([]);
+    else expect(forward.corrections).toMatchObject([{ repo: false, projectCount: enrolled.size, runs: enrolled.size }]);
   }));
 });
 

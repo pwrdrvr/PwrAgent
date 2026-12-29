@@ -129,6 +129,10 @@ export function correctionSignals(source: Source, entries: AppServerThreadEntry[
   return rows;
 }
 
+function correctionKey(project: string, rule: CorrectionRule) {
+  return "correction-" + createHash("sha256").update(JSON.stringify([project, rule])).digest("hex");
+}
+
 export function clusterCorrections(rows: Signal[], now: number,
   prior?: (keys: string[]) => ReadonlySet<string>): CorrectionCluster[] {
   const groups = new Map<string, { cluster: CorrectionCluster; threads: Set<string> }>();
@@ -140,7 +144,7 @@ export function clusterCorrections(rows: Signal[], now: number,
     const event = thread + ":" + row.id;
     if (seen.has(event)) continue;
     seen.add(event);
-    const key = "correction-" + createHash("sha256").update(JSON.stringify([project, rule])).digest("hex");
+    const key = correctionKey(project, rule);
     let group = groups.get(key);
     if (!group) {
       group = { threads: new Set(), cluster: { source: "correction", key, rule, runs: 0, reruns: 0,
@@ -164,4 +168,64 @@ export function clusterCorrections(rows: Signal[], now: number,
   const suppressed = prior?.(result.map(cluster => cluster.key));
   return result.filter(cluster => !suppressed?.has(cluster.key))
     .sort((a, b) => b.runs - a.runs || a.key.localeCompare(b.key));
+}
+
+/** Only a profile scan can join identical rule slots across registered
+ * projects. Never select a repository as the destination of a shared rule. */
+export function correctionReport(rows: Signal[], now: number, registered: ReadonlySet<string>,
+  outcomes: (keys: string[]) => { key: string; status: string; at: number }[]) {
+  const shared = "profile:registered";
+  const keys = new Set<string>();
+  const seen = new Set<string>();
+  const events = [];
+  for (const row of rows) {
+    if (!recent(row.at, now) || !validCitation(row.threadId) || sensitive(row.backend)) continue;
+    const draft = draftRule(row.rule);
+    if (!draft) continue;
+    const id = JSON.stringify([row.backend, row.threadId, row.id]);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const local = correctionKey(row.project, row.rule);
+    const common = registered.has(row.project) ? correctionKey(shared, row.rule) : undefined;
+    keys.add(local);
+    if (common) keys.add(common);
+    events.push({ row, local, common, draft });
+  }
+  const prior = new Map<string, { status: string; at: number }>();
+  for (const result of outcomes([...keys])) {
+    if ((prior.get(result.key)?.at ?? -1) < result.at) prior.set(result.key, result);
+  }
+  const active: Signal[] = [];
+  const repeated = new Map<string, { slug: string; runs: number }>();
+  const eligible = new Map<string, Set<string>>();
+  for (const { row, local, common, draft } of events) {
+    const history = prior.get(local) ?? (common ? prior.get(common) : undefined);
+    if (history) {
+      if (history.status === "adopted" && row.at > history.at) {
+        const key = prior.has(local) ? local : common!;
+        const repeat = repeated.get(key) ?? { slug: "Repeated after adoption · " + draft.replaceAll("**", ""), runs: 0 };
+        repeat.runs++;
+        repeated.set(key, repeat);
+      }
+      continue;
+    }
+    if (common) {
+      const included = eligible.get(common) ?? new Set<string>();
+      included.add(row.project);
+      eligible.set(common, included);
+    }
+    active.push(row);
+  }
+  const projected = active.map(row => {
+    if (!registered.has(row.project) || (eligible.get(correctionKey(shared, row.rule))?.size ?? 0) < 2) return row;
+    return { ...row, project: shared, repo: false };
+  });
+  const corrections = clusterCorrections(projected, now);
+  for (const item of corrections) {
+    const scopes = eligible.get(item.key);
+    if (scopes) item.projectCount = scopes.size;
+  }
+  const recurrences = [...repeated.values()].sort((a, b) => b.runs - a.runs || a.slug.localeCompare(b.slug))
+    .map(r => ({ source: "correction", ...r, tokens: 0, micros: 0 }));
+  return { corrections, recurrences };
 }

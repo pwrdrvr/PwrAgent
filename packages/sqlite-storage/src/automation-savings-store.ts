@@ -286,20 +286,26 @@ export class AutomationSavingsStore implements SavingsReader {
   correctionSources(now: number) {
     const from = now - studyWindow;
     const threads = this.state.raw.prepare(`SELECT backend, thread_id AS threadId FROM thread_usage_turns
-      WHERE completed_at BETWEEN ? AND ? ORDER BY completed_at DESC, usage_turn_id LIMIT 512`)
+      WHERE completed_at BETWEEN ? AND ? ORDER BY completed_at DESC, usage_turn_id LIMIT 513`)
       .all(from, now) as { backend: string; threadId: string }[];
+    let truncated = threads.length > 512;
+    if (truncated) threads.pop();
     const reviews: ThreadReview[] = [];
     const rows = this.state.raw.prepare(`SELECT CASE WHEN length(CAST(payload AS BLOB)) <= 65536 THEN payload END
-      FROM thread_reviews WHERE updated_at BETWEEN ? AND ? ORDER BY updated_at DESC, review_id LIMIT 64`)
+      FROM thread_reviews WHERE updated_at BETWEEN ? AND ? ORDER BY updated_at DESC, review_id LIMIT 65`)
       .pluck().iterate(from, now);
+    let read = 0;
     for (const payload of rows) {
-      if (typeof payload !== "string") continue;
+      if (++read > 64 || typeof payload !== "string") {
+        truncated = true;
+        continue;
+      }
       try {
         const review = JSON.parse(payload) as ThreadReview;
         if (!review.federationTarget && Array.isArray(review.items)) reviews.push(normalizeThreadReview(review));
-      } catch { /* An unreadable review is not evidence. */ }
+      } catch { truncated = true; }
     }
-    return { threads, reviews };
+    return { threads, reviews, truncated };
   }
 
   // The To-do is the lifecycle record. Resolve it in place, including after
