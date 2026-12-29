@@ -259,6 +259,7 @@ export async function registerDirectoryFromDisk(
     currentBranch,
     launchpad: ensured.launchpad,
     defaults: ensured.defaults,
+    ...(ensured.gitStatus !== undefined ? { gitStatus: ensured.gitStatus } : {}),
   };
 }
 

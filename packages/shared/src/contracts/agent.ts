@@ -1802,6 +1802,8 @@ export type RegisterDirectoryFromDiskResponse =
       currentBranch?: string;
       launchpad: NavigationLaunchpadDraft;
       defaults: NavigationLaunchpadDefaults;
+      /** Git status read during registration; null means the folder is not a Git repository. */
+      gitStatus?: NavigationDirectoryGitStatus | null;
     }
   | {
       ok: false;
