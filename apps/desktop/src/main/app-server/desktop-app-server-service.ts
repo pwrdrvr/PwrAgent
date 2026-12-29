@@ -4599,6 +4599,9 @@ class DesktopAppServerService {
     const canonicalize = (url: string) => this.prRepositoryAliases.canonicalizeUrl(url);
     const registry = getDesktopBackendRegistry();
     registry.assignedAgents = new DesktopAssignedAgents(registry);
+    void registry.reconcileRoleKnowledge().catch(() => {
+      appServerLog.warn("Could not finish retired role knowledge cleanup. Will retry on owner restart.");
+    });
     void registry.assignedAgents.recoverPendingDeliveries().catch(() => undefined);
     this.workflows = new WorkflowService(getDesktopBackendRegistry(), (actor, node) =>
       observeWorkflowCondition(actor, node,

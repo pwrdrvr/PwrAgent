@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { expect, it } from "vitest";
+import { createEmbeddingSpace, createEmbeddingService } from "@pwragent/owner-core/embeddings";
 import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
 import type { EmbeddingSettings } from "@pwragent/shared/embeddings";
-import { resolveConfigurableRoleTools } from "../assigned-agents/persona-directory";
+import { resolveConfigurableRoleTools, roleChange } from "../assigned-agents/persona-directory";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
 import { createEmbeddingRuntime } from "../embeddings/embedding-runtime";
 import { KnowledgeService } from "../knowledge/knowledge-service";
@@ -200,4 +201,88 @@ it("keeps an unreadable legacy note deletable without hiding other evidence", as
   } finally {
     await rm(temp, { recursive: true, force: true });
   }
+});
+
+it.each([2, 3, 4])("fences a real deletion during recall authorization %i", async step => {
+  const temp = await mkdtemp(path.join(tmpdir(), "knowledge-"));
+  try {
+    const store = new KnowledgeStore(temp);
+    const writer = new KnowledgeStore(temp);
+    const saved = await writer.change(project, "project", { action: "save", text: "release procedure" }, guard);
+    if (!("citation" in saved)) throw Error("Missing fixture citation");
+    const space = createEmbeddingSpace({
+      provider: "local", locality: "local", model: "test", configVersion: "1", dimensions: 2,
+      queryPrefix: "", documentPrefix: "",
+    }, "local");
+    const documents: string[] = [];
+    const service = new KnowledgeService(store, createEmbeddingService(() => ({
+      space, async embed(inputs, purpose) {
+        if (purpose === "document") documents.push(...inputs);
+        return { vectors: [[1, 0]] };
+      },
+    })));
+    let checks = 0;
+    const result = await service.recall({ ...project, query: "release", semantic: step !== 2 }, async () => {
+      if (++checks === step) {
+        await writer.change(project, "project", { action: "delete", citation: saved.citation }, guard);
+      }
+    });
+    expect(checks).toBeGreaterThanOrEqual(step);
+    expect(documents).toEqual(step === 4 ? ["release procedure"] : []);
+    expect(result.hits).toEqual([]);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+it("reconciles interrupted role removal on restart and fences concurrent citation readback", async () => {
+  const { dbPath, tempDir } = createTempStateDb("knowledge-restart-");
+  const db = StateDb.open(dbPath);
+  try {
+    const roles = new AssignedAgentStore(db, () => true);
+    const definition = {
+      mode: "isolated", scope: "profile", slug: "editor", name: "Editor", description: "Edits",
+      defaultBackend: "codex", defaultModel: "test", defaultReasoningEffort: "high",
+    } as const;
+    const original = roles.upsert(definition);
+    const store = new KnowledgeStore(tempDir);
+    const save = { action: "save", text: "release procedure" } as const;
+    const gone = { ...project, roleId: original.id };
+    await store.change(gone, "role", save, guard);
+    // Simulate shutdown after the SQLite deletion and before the purge.
+    roles.changeRole(definition, original, true);
+    const live = { ...project, roleId: roles.upsert(definition).id };
+    const saved = await store.change(live, "role", save, guard);
+    await store.change(project, "project", save, guard);
+    const restarted = new KnowledgeService(new KnowledgeStore(tempDir));
+    let lookups = 0;
+    await restarted.reconcileRoles(() => {
+      lookups++;
+      return roles.roleIds();
+    });
+    expect(lookups).toBe(1);
+    expect(await store.read(gone, "role")).toEqual([]);
+    expect(await store.read(live, "role")).toHaveLength(1);
+    expect(await store.read(project, "project")).toHaveLength(1);
+    if (!("citation" in saved)) throw Error("Missing fixture citation");
+    expect(await restarted.inspect(live, "role", () => restarted.purgeRole(live.roleId), saved.citation))
+      .toEqual({ status: "gone" });
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("offers the separate semantic prerequisite without granting it alongside recall", () => {
+  const options = { allowedGrantTools: new Set(resolveConfigurableRoleTools().map(tool => tool.name)) };
+  const { definition } = roleChange({ action: "create", definition: {
+    mode: "isolated", scope: "profile", slug: "editor", name: "Editor", description: "Edits",
+    defaultBackend: "codex", defaultModel: "test", defaultReasoningEffort: "high",
+  } }, [], []);
+  const role = { ...definition, id: "role", createdAt: 1, updatedAt: 1 };
+  const grant = { action: "grant" as const, id: role.id, updatedAt: role.updatedAt };
+  const read = roleChange({ ...grant, tools: ["knowledge_recall"] }, [role], [], options);
+  expect(read.definition.toolAllowlist).toEqual(["knowledge_recall"]);
+  const semantic = roleChange({ ...grant, tools: ["embeddings_embed"] }, [{ ...role, ...read.definition }], [], options);
+  expect(semantic.definition.toolAllowlist).toEqual(["knowledge_recall", "embeddings_embed"]);
 });

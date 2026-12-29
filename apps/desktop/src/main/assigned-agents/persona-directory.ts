@@ -11,6 +11,7 @@ import type {
   PersonaToolOption,
   PersonaWorker,
 } from "@pwragent/shared/persona-directory";
+import { EMBEDDINGS_EMBED_TOOL } from "@pwragent/shared/embeddings";
 import { toSavedPromptName } from "@pwragent/shared/saved-prompts";
 import type { AssignedDispatchRecord } from "@pwragent/sqlite-storage/assigned-agent-store";
 import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
@@ -90,6 +91,12 @@ export const ROLE_CONFIGURABLE_TOOLS: readonly PersonaToolOption[] = [
     description: "Search notes shared with this project and role. Requires Full Access.",
     category: "memory",
     requiresFullAccess: true,
+  },
+  {
+    name: EMBEDDINGS_EMBED_TOOL,
+    label: "Use embeddings",
+    description: "Enable local semantic recall with Read shared knowledge. Also allows direct embedding calls. With Full Access and hosted access enabled, direct calls can send text to OpenAI and incur charges.",
+    category: "memory",
   },
   {
     name: "knowledge_note",

@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import { createEmbeddingService, createEmbeddingSpace } from "@pwragent/owner-core/embeddings";
 import { KnowledgeService } from "../knowledge/knowledge-service";
-import { cleanText, type KnowledgeNote } from "../knowledge/knowledge-store";
+import { cleanText, projectIdentity, type KnowledgeNote } from "../knowledge/knowledge-store";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 const space = createEmbeddingSpace({
@@ -14,10 +14,14 @@ const note = (id: number, text = "release " + id): KnowledgeNote => ({
   citation: "n" + id, text, scope: "project", updatedAt: 1_700_000_000_000 + id,
 });
 const noChange = async (): Promise<never> => { throw Error("read only"); };
+const readOnly = {
+  change: noChange, purgeRole: noChange, reconcileRoles: noChange,
+  observe: () => ({ current: () => true, release: () => {} }),
+};
 
 it("drops a citation deleted while embedding documents", async () => {
   let rows = [note(1)];
-  const service = new KnowledgeService({ read: async () => rows, change: noChange }, createEmbeddingService(() => ({
+  const service = new KnowledgeService({ read: async () => rows, ...readOnly }, createEmbeddingService(() => ({
     space, async embed(_inputs, purpose) {
       if (purpose === "document") rows = [];
       return { vectors: [[1, 0]] };
@@ -29,7 +33,7 @@ it("drops a citation deleted while embedding documents", async () => {
 it("never sends a note removed during query embedding", async () => {
   let rows = [note(1)];
   const sent: string[] = [];
-  const service = new KnowledgeService({ read: async () => rows, change: noChange }, createEmbeddingService(() => ({
+  const service = new KnowledgeService({ read: async () => rows, ...readOnly }, createEmbeddingService(() => ({
     space, async embed(inputs) {
       rows = [];
       sent.push(...inputs);
@@ -51,7 +55,7 @@ it("bounds reads and documents independently of corpus size, unrelated projects 
       reads++;
       return scope === "project" ? rows : rows.map(row => ({ ...row, scope }));
     },
-    change: noChange,
+    ...readOnly,
   }, createEmbeddingService(() => ({
     space, async embed(inputs) {
       batches.push(inputs.length);
@@ -71,7 +75,7 @@ it("ranks fresh evidence ahead of aging matches and suppresses secrets before re
     const old = note(1);
     clock.advance(91 * 86400000);
     const recent = { ...note(2), updatedAt: clock.now() };
-    const service = new KnowledgeService({ read: async () => [old, recent], change: noChange });
+    const service = new KnowledgeService({ read: async () => [old, recent], ...readOnly });
     expect((await service.recall({ ...project, semantic: false })).hits).toMatchObject([
       { citation: "n2", stale: false }, { citation: "n1", stale: true },
     ]);
@@ -84,7 +88,7 @@ it("ranks fresh evidence ahead of aging matches and suppresses secrets before re
 });
 
 it("matches a visibility and deletion oracle across scheduled owner reads and provider responses", async () => {
-  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.constantFrom("delete", "revoke", "switch", "fault"), async (scheduler, event) => {
+  await fc.assert(fc.asyncProperty(fc.constantFrom("delete", "revoke", "switch", "fault"), fc.scheduler(), async (event, scheduler) => {
     let visible = true;
     let granted = true;
     let switched = false;
@@ -97,7 +101,11 @@ it("matches a visibility and deletion oracle across scheduled owner reads and pr
         await leaf("read");
         return visible ? [note(1)] : [];
       },
-      change: noChange,
+      ...readOnly,
+      observe: () => {
+        const original = visible;
+        return { current: () => original === visible, release: () => {} };
+      },
     }, createEmbeddingService(() => switched ? null : {
       space, async embed(_inputs, purpose) {
         calls++;
@@ -145,6 +153,11 @@ it.each(["DB_PASSWORD=abc", "AWS_SECRET_ACCESS_KEY=abc", "SECRET_KEY_BASE=abc", 
 );
 
 it("never cites a note on the strength of a stopword alone", async () => {
-  const service = new KnowledgeService({ read: async () => [note(1, "Stage the payload")], change: noChange });
+  const service = new KnowledgeService({ read: async () => [note(1, "Stage the payload")], ...readOnly });
   expect((await service.recall({ ...project, query: "how do I sign the build", semantic: false })).hits).toEqual([]);
+});
+
+it("canonicalizes Windows project keys without collapsing case-sensitive POSIX projects", () => {
+  expect(projectIdentity("directory:C:\\Repos\\Example", true)).toBe(projectIdentity("c:/repos/example/", true));
+  expect(projectIdentity("/Repos/A", false)).not.toBe(projectIdentity("/repos/a", false));
 });
