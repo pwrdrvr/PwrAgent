@@ -11,6 +11,7 @@ export type ReflectionOptions = {
   /** Consult current local enrollment, never a project chosen by a model. */
   isRegistered: (projectKey: string) => boolean;
   store?: Pick<ReturnType<typeof assignedAgentStorage>, "reflectionOutcomes">;
+  suppressed?: (keys: string[]) => ReadonlySet<string>;
   now?: number;
   signal?: AbortSignal;
 };
@@ -39,7 +40,8 @@ async function readSource(root: string, file: string) {
     const bytes = Buffer.alloc(info.size + 1);
     const { bytesRead } = await handle.read(bytes);
     if (bytesRead !== info.size) return;
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, bytesRead));
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, bytesRead));
+    return { text, modifiedAt: Math.trunc(current.mtimeMs) };
   } finally {
     await handle.close();
   }
@@ -81,7 +83,7 @@ export async function dreamingReflection(projectKey: string, options: Reflection
 
   const read = (file: string) => readSource(root, file).catch(() => undefined);
   return reflectProject(projectKey, {
-    now: options.now ?? Date.now(), isRegistered: enrolled,
+    now: options.now ?? Date.now(), isRegistered: enrolled, suppressed: options.suppressed,
     outcomes: (key, now) => (options.store ?? assignedAgentStorage()).reflectionOutcomes(key, now),
     sources: async (templates, needsRoom) => {
       const results: ReflectionSource[] = [];
@@ -92,19 +94,38 @@ export async function dreamingReflection(projectKey: string, options: Reflection
       ];
       for (const file of files) {
         if (!enrolled()) return [];
-        const text = await read(file);
-        if (!text) continue;
-        if (file.startsWith(".agents/skills/") && !await validSkill(text, file.split("/")[2]!)) continue;
+        const source = await read(file);
+        if (!source) continue;
+        const { text, modifiedAt } = source;
+        if (file.startsWith(".agents/skills/")) {
+          // Only the filename and line numbers leave this process. Validate
+          // structure without treating URLs in the body as copied content.
+          const header = /^---\n[\s\S]+?\n---\n/.exec(text.replaceAll("\r\n", "\n"))?.[0];
+          if (!header || !await validSkill(header, file.split("/")[2]!)) continue;
+        }
         if (file.startsWith(".agents/prompts/")) {
-          const prompt = parseSavedPromptFile({ text, filePath: file, source: "repository", projectPath: project });
-          if (prompt.name !== path.basename(file, ".md")) continue;
+          try {
+            const prompt = parseSavedPromptFile({ text, filePath: file, source: "repository", projectPath: project });
+            if (prompt.name !== path.basename(file, ".md")) continue;
+          } catch {
+            // A malformed prompt cannot veto findings on other sources.
+            continue;
+          }
         }
         const headroom = file === "AGENTS.md" && needsRoom
           ? await rootRoom(root, signal).catch(() => undefined) : undefined;
-        results.push({ file, text, headroom });
+        results.push({ file, text, headroom, modifiedAt });
       }
       return results;
     },
-    reread: read,
+    reread: async file => (await read(file))?.text,
   });
+}
+
+/** Rerun scope, evidence, budget and source checks. Only return the fresh
+ * canonical preview, never caller-supplied text or an executable action. */
+export async function validateDreamingReflection(projectKey: string, preview: Pick<ReflectionProposal, "key" | "digest">,
+  options: ReflectionOptions): Promise<ReflectionProposal | undefined> {
+  const current = await dreamingReflection(projectKey, options);
+  return current.find(card => card.key === preview.key && card.digest === preview.digest);
 }

@@ -198,18 +198,19 @@ export class AssignedAgentStore {
         SELECT rowid AS seq FROM assigned_dispatches ORDER BY rowid DESC LIMIT 2048
       ), candidates AS (
         SELECT e.id, json_extract(e.metadata, '$.roleId') AS role,
-          NULL AS project_key, NULL AS dispatch, NULL AS delivery
+          NULL AS project_key, NULL AS dispatch
         FROM recent CROSS JOIN task_edges e ON e.rowid = recent.seq
         UNION ALL
         SELECT json_array(d.worker_backend, d.worker_thread_id, d.worker_turn_id),
-          d.role_id, d.project_key, d.status, d.delivery_state
+          d.role_id, d.project_key, d.status
         FROM requests CROSS JOIN assigned_dispatches d ON d.rowid = requests.seq
         WHERE d.worker_turn_id IS NOT NULL AND d.project_key = @project
       ), turns AS (
-        SELECT id, role, max(project_key) AS project_key, max(dispatch) AS dispatch, max(delivery) AS delivery
+        SELECT id, role, max(project_key) AS project_key, max(dispatch) AS dispatch
         FROM candidates GROUP BY id, role
       )
-      SELECT e.id, a.id AS roleId, a.slug AS role,
+      SELECT e.id, e.backend, e.thread AS threadId, json_extract(e.metadata, '$.child.turnId') AS turnId,
+        a.id AS roleId, a.slug AS role,
         json_extract(a.definition, '$.instructionsTemplateId') AS template,
         CASE WHEN json_extract(e.metadata, '$.parent.turnId') <> ''
           THEN json_array(e.parent_backend, e.parent_thread, json_extract(e.metadata, '$.parent.turnId')) END AS parent,
@@ -221,7 +222,7 @@ export class AssignedAgentStore {
         json_extract(e.metadata, '$.finishedAt') AS finishedAt,
         json_extract(e.metadata, '$.status') AS status,
         json_extract(e.metadata, '$.failure') AS failure,
-        turns.dispatch, turns.delivery
+        turns.dispatch
       FROM turns CROSS JOIN task_edges e ON e.id = turns.id
       CROSS JOIN assigned_agents a ON a.id = json_extract(e.metadata, '$.roleId')
       WHERE a.id = turns.role AND a.project IN ('', @project)

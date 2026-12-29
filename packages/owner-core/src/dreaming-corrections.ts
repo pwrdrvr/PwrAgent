@@ -68,7 +68,7 @@ export function draftRule(rule: CorrectionRule) {
   return (policy === "forbid" ? "Do not **" + action : "**" + action[0]!.toUpperCase() + action.slice(1)) + "** " + subject + ".";
 }
 
-function validCitation(id: string) {
+export function validCitation(id: string) {
   return /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id)
     || (/^[\w.-]{1,96}$/.test(id) && !sensitive(id));
 }
