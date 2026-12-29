@@ -3,7 +3,9 @@ import { type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { dreamingCards } from "../workflows/dreaming-workflow";
 import { connectOwnerPort } from "../federation/connect-owner";
 import { ThreadTodoStore } from "../storage/thread-todo-store";
-import { ThreadTodoService } from "../thread-todos/thread-todo-service";
+import { dreamingOffer } from "../thread-todos/dreaming-offer";
+import { automationSavingsStorage, readPhoneDreaming } from "../storage/desktop-automation-savings";
+import { ThreadTodoService, type ThreadTodoActionRunners } from "../thread-todos/thread-todo-service";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
 import { connectCallVersion, decodeInboxReply, encodeInboxCall } from "@pwragent/shared/contracts/pwf3-registry";
@@ -66,22 +68,32 @@ it("replays an accepted worktree repair once on its target project behind a gate
   onTestFinished(() => { db.close(); });
   const service = new ThreadTodoService({ store: new ThreadTodoStore(db), now: () => 1000 });
   running.service = service;
-  const startThread = vi.fn(async () => ({ backend: "codex" as const, threadId: "new" }));
-  service.setRunners({ startThread, mergePullRequest: vi.fn() });
-  const targetProject = { key: "dest", path: "/work/dest", label: "Shop" };
-  const prompt = "Eliminate repeat checks. ".repeat(60);
-  const { todo } = service.add({ backend: "codex", threadId: thread.id,
-    sourceProject: { key: "source", path: "/work/source", label: "Source" }, targetProject,
-    input: { title: "Improve checks", key: "dream-build-repair", action: {
-      type: "start_thread", workMode: "worktree", prompt, executionMode: "default",
-    } },
+  const startThread = vi.fn<ThreadTodoActionRunners["startThread"]>(async ({ claimBuilder }) => {
+    claimBuilder!(targetProject);
+    return { backend: "codex", threadId: "new" };
   });
+  service.setRunners({ startThread, mergePullRequest: vi.fn() });
+  const targetProject = { key: "directory:/work/A", path: "/work/A", label: "Shop", kind: "directory" as const };
+  const prompt = "Eliminate repeat checks. ".repeat(60);
+  const actor = { backend: "codex" as const, threadId: thread.id };
+  const card = { title: "Improve checks", key: "dream-build-" + "a".repeat(64), project: targetProject.key,
+    detail: "Project · script · 19 sampled runs in 7 days · 3 linked threads · 6 failed · 2 with errors · 4 retried · 48200 tokens · Cost not measured",
+    action: { type: "start_thread", workMode: "worktree", prompt, executionMode: "default" } } as const;
+  const evidence = { projectKey: targetProject.key, source: "script", slug: "ci" };
+  const { todo } = dreamingOffer.run({ actor, card, evidence }, () => service.add({ ...actor,
+    sourceProject: { key: "source", path: "/work/source", label: "Source" }, targetProject, input: card }));
+  db.setMeta("dreaming.scans", JSON.stringify([{ actor, at: Date.now(), projectKey: targetProject.key,
+    sampled: false, open: [{ actor, todoId: todo.id, key: card.key }] }]));
   const port = connectOwnerPort({ onEvent: () => () => {} } as unknown as Parameters<typeof connectOwnerPort>[0],
     {} as Parameters<typeof connectOwnerPort>[1]);
   const { gateway, owners, reads } = await topology(undefined, undefined, () => ({
-    startsThroughViewer: port.startsThroughViewer, todos: port.todos, inbox: { ...port.inbox!, requests: () => ({ serverRequests: [], questions: [] }), dependencies: () => [] },
+    dreaming: cards => readPhoneDreaming(cards, db), startsThroughViewer: port.startsThroughViewer, todos: port.todos, inbox: { ...port.inbox!, requests: () => ({ serverRequests: [], questions: [] }), dependencies: () => [] },
   }));
   const owner = owners[0]!;
+  const inventory = await owner.owner.index(new AbortController().signal);
+  const current = inventory.threads[0]!;
+  owner.owner.index = async () => ({ ...inventory, directories: [{ ...inventory.directories![0]!, ...targetProject }],
+    threads: [current, { ...current, id: "new", title: "Started builder" }] });
   gateway.grants.set(owner.id, 7);
   owner.grants.set(gateway.id, 7);
   await link(gateway, owner, 19);
@@ -96,6 +108,12 @@ it("replays an accepted worktree repair once on its target project behind a gate
   const page = await viewer.read("collection.read", request, owner.id);
   const [row] = page.get(6) as Map<number, unknown>[];
   expect(row!.get(7)).toBe(todo.id);
+  const saved = async () => (await viewer.read("collection.read", dreaming, owner.id)).get(6) as Map<number, unknown>[];
+  const before = await saved();
+  expect(before.map(row => row.get(1))).toEqual(["scan", "repair"]);
+  expect(before[0]!.get(13)).toBe(1);
+  expect(before[1]!.get(6)).toBe(card.detail);
+  expect(before[1]!.get(7)).toBe(todo.id);
   const item = fields(encodeInboxCall({ tag: "item", key: operatorTodoItemKey(todo.id) }));
   const detail = decodeInboxReply("item", await viewer.read("connect.inbox", item, owner.id)).todo!;
   expect(detail.prompt).toBe(prompt);
@@ -109,9 +127,21 @@ it("replays an accepted worktree repair once on its target project behind a gate
   await viewer.read("command.dispatch", command, owner.id);
   await viewer.read("command.dispatch", command, owner.id);
   expect(startThread).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-    project: targetProject, crossProject: true, action: expect.objectContaining({ prompt, workMode: "worktree" }),
+    project: { key: targetProject.key, path: targetProject.path, label: targetProject.label }, crossProject: true, action: expect.objectContaining({ prompt, workMode: "worktree" }),
   }));
   expect(service.get(todo.id).status).toBe("done");
+  const after = await saved();
+  expect(after.map(row => row.get(1))).toEqual(["scan", "started"]);
+  expect(after[0]!.get(13)).toBe(0);
+  const ledger = automationSavingsStorage(db);
+  const study = { id: todo.id, ...evidence, builderKey: card.key, metric: "failurePct" as const,
+    startedAt: 1000, before: 30, beforeRuns: 20 };
+  ledger.track(study);
+  expect((await saved()).map(item => item.get(1))).toEqual(["scan", "measurement"]);
+  ledger.finishStudies([{ ...study, after: 10, afterRuns: 30, status: "improved" }], Date.now());
+  const measured = (await saved())[1]!;
+  expect(measured.get(6)).toContain("30% (20 runs) → 10% (30 runs)");
+  expect(measured.has(7)).toBe(false);
   expect((await viewer.read("collection.read", request, owner.id)).get(6)).toEqual([]);
 });
 
@@ -158,4 +188,78 @@ it("keeps generated script arguments and private failure diagnostics on the owne
     "script · 19 sampled runs in 7 days · 0.00 USD · 48200 tokens.",
     "Step failed. Check the workflow on this computer for details.",
   ]);
+});
+
+const dreaming = tuple(11, tuple("feed", "connect-dreaming"), undefined, 200);
+
+it("gates persisted Dreaming on both legs and never counts withheld cards as a clean zero", async () => {
+  const actor = { backend: "codex" as const, threadId: thread.id };
+  const hidden = { ...actor, threadId: "private" };
+  const at = Date.now();
+  const status = vi.fn(() => ({
+    scans: [
+      { at, actor, sampled: false, open: [{ key: "private", todoId: "secret", actor: hidden }] },
+      { at, actor: hidden, sampled: false, open: [] },
+    ],
+    last: { at, actor, status: "succeeded" }, truncated: false, schedules: [], outcomes: [], studies: [],
+    startedFixes: [{ actor: hidden, todoId: "private", title: "Private fix" }],
+  }));
+  const { gateway, owners, reads } = await topology(undefined, undefined, () => ({ dreaming: status }));
+  for (const owner of owners) {
+    gateway.grants.set(owner.id, 3);
+    owner.grants.set(gateway.id, 3);
+    await link(gateway, owner, owner === owners[0] ? 19 : 18);
+  }
+  const { viewer } = await connectPhone(gateway, reads, 3n);
+  const older = await connectPhone(gateway, reads, 3n, undefined, true, 18);
+  await expect(older.viewer.read("collection.read", dreaming)).rejects.toThrow();
+  await expect(viewer.read("collection.read", dreaming, owners[1]!.id)).rejects.toThrow();
+  expect(status).not.toHaveBeenCalled();
+  for (const id of [undefined, owners[0]!.id]) {
+    const rows = (await viewer.read("collection.read", dreaming, id)).get(6) as Map<number, unknown>[];
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.get(1)).toBe("scan");
+    expect(rows[0]!.get(13)).toBeUndefined();
+    expect(rows[0]!.get(14)).toBe("partial");
+  }
+  expect(status).toHaveBeenCalledTimes(2);
+});
+
+it("refuses a phone without thread detail and a revoked owner before projecting any receipt", async () => {
+  const status = vi.fn(() => ({ schedules: [], truncated: false, studies: [], outcomes: [] }));
+  const { gateway, owners, reads } = await topology(undefined, undefined, () => ({ dreaming: status }));
+  const owner = owners[0]!;
+  gateway.grants.set(owner.id, 3);
+  owner.grants.set(gateway.id, 3);
+  await link(gateway, owner, 19);
+  const limited = await connectPhone(gateway, reads, 1n);
+  await expect(limited.viewer.read("collection.read", dreaming)).rejects.toThrow();
+  await expect(limited.viewer.read("collection.read", dreaming, owner.id)).rejects.toThrow();
+  const { viewer } = await connectPhone(gateway, reads, 3n);
+  owner.grants.set(gateway.id, 0);
+  await expect(viewer.read("collection.read", dreaming, owner.id)).rejects.toThrow();
+  expect(status).not.toHaveBeenCalled();
+});
+
+it("exposes only matching open identities from the last exact scope, never the private half of a scan", async () => {
+  const actor = { backend: "codex" as const, threadId: thread.id };
+  const hidden = { ...actor, threadId: "withheld" };
+  const at = Date.now(), key = "reflection-" + "f".repeat(16);
+  const visible = { key, actor, todoId: "first" };
+  const privateRef = { key, actor: hidden, todoId: "secret" };
+  const { gateway, reads } = await topology(undefined, [], () => ({ dreaming: () => ({
+    truncated: false, studies: [], schedules: [], outcomes: [],
+    scans: [{ actor, at, sampled: false, open: [visible, privateRef] },
+      { actor, at, sampled: false, projectKey: "directory:/not-listed", open: [] }],
+  }) }));
+  gateway.owner.todos!.list = () => [visible, privateRef].map(ref => ({
+    ...ref.actor, id: ref.todoId, key, status: "open", updatedAt: at, title: ref.todoId, kind: "reminder",
+    detail: "AGENTS.md · 333 → 300 bytes. Sensitive source text.",
+  } as ThreadTodo));
+  const { viewer } = await connectPhone(gateway, reads, 3n);
+  const rows = (await viewer.read("collection.read", dreaming)).get(6) as Map<number, unknown>[];
+  expect(rows.map(row => row.get(1))).toEqual(["scan", "reflection"]);
+  expect(rows[0]!.get(13)).toBe(1);
+  expect(rows[0]!.get(14)).toBe("partial");
+  expect(rows[1]!.get(6)).toBe("333 → 300 bytes.");
 });

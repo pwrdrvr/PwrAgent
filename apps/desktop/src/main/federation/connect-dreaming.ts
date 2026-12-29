@@ -1,0 +1,148 @@
+import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
+import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import type { ConnectDreamingRow as Row } from "@pwragent/shared/contracts/pwf3-registry";
+import { threadTodoActionProject, threadTodoBlockingItems, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { isDreamingBuilderKey, type DreamingActor, type DreamingSchedule, type DreamingScope } from "@pwragent/shared/automation-savings";
+import type { readPhoneDreaming } from "../storage/desktop-automation-savings";
+import { boundedText, inventoryThreads, threadProject } from "./connect-inventory";
+
+export type PhoneDreaming = ReturnType<typeof readPhoneDreaming>;
+
+function cadence({ schedule, status }: DreamingSchedule) {
+  const mode = status === "enabled" ? "Enabled" : "Paused";
+  if (!schedule) return mode;
+  if (schedule.kind === "interval") return mode + " · Every " + schedule.every + " " + schedule.unit;
+  const days = schedule.kind === "weekdays" ? "Weekdays" : schedule.daysOfWeek.map(day => day.slice(0, 3)).join(", ");
+  const { hour, minute } = schedule.timeOfDay;
+  return mode + " · " + days + " at " + hour + ":" + String(minute).padStart(2, "0") + " on owner";
+}
+
+function measured(study: PhoneDreaming["studies"][number]) {
+  const { before, beforeRuns, metric, final } = study;
+  const unit = metric === "failurePct" ? "Turns with failure, error or retry" : metric === "tokens" ? "Tokens per run" : "USD per run";
+  const value = (n: number) => metric === "failurePct" ? Number(n.toFixed(1)) + "%"
+    : metric === "tokens" ? String(Math.round(n)) : n > 0 && n < 0.01 ? "<$0.01" : "$" + n.toFixed(2);
+  return unit + " · Lower is better\n" + value(before) + " (" + beforeRuns + " runs) → "
+    + (final?.after === undefined ? "Awaiting data" : value(final.after) + " (" + final.afterRuns + " runs)")
+    + (final?.sampled ? " · Partial sample" : "");
+}
+
+// Stored receipts, never a preview. Require a local actor and an exact visible
+// directory for every scoped row. A profile scan and a profile repair aimed at
+// a project are different from a scan of that project.
+export function dreamingFeed(index: NavigationQueryIndex, cards: readonly ThreadTodo[], status: PhoneDreaming,
+  running: (id: string) => boolean, opaqueKey: (key: string) => string, now: number, viewerOnly = false) {
+  const rows: Row[] = [];
+  const threads = inventoryThreads(index);
+  const actorOf = (actor: DreamingActor) => threads.get(buildThreadIdentityKey(actor.backend, actor.threadId));
+  const projects = new Set(index.directories?.filter(d => d.kind === "directory").map(d => d.key));
+  function place(actor: DreamingActor, scope: DreamingScope) {
+    const thread = actorOf(actor);
+    if (!thread || scope.projectKey && scope.targetProjectKey) return;
+    const source = boundedText(thread.title || "Source thread", 160);
+    const key = scope.projectKey ?? scope.targetProjectKey;
+    if (!key) return { scope: "profile" as const, source };
+    if (!projects.has(key)) return;
+    const project = threadProject(thread, index, { key, label: "" });
+    if (!project) return;
+    return { scope: scope.projectKey ? "project" as const : "target" as const, source,
+      projectKey: opaqueKey(key), project: project.label };
+  }
+
+  const verified = new Map(status.outcomes.map(item => [item.todoId, item]));
+  const open = new Map<string, ThreadTodo>();
+  const reviews: Row[] = [];
+  for (const card of cards) {
+    if (card.status !== "open") continue;
+    if (card.dependencyId?.startsWith("factory-notice:")) {
+      const location = place(card, { projectKey: threadTodoActionProject(card)?.key });
+      if (location) reviews.push({ ...location, kind: "notice", title: boundedText(card.title, 200),
+        updatedAt: card.updatedAt, state: "open", todoId: card.id });
+      continue;
+    }
+    if (!card.key) continue;
+    const repair = isDreamingBuilderKey(card.key);
+    const kind = repair ? "repair" : /^reflection-[a-f0-9]{16}$/.test(card.key) ? "reflection"
+      : /^correction-[a-f0-9]{64}$/.test(card.key) ? "correction"
+        : /^dreaming-[a-f0-9]{64}$/.test(card.key) ? "draft" : undefined;
+    if (!kind) continue;
+    const receipt = verified.get(card.id);
+    const projectKey = threadTodoActionProject(card)?.key;
+    if (repair && (!projectKey || !receipt || receipt.key !== card.key || receipt.backend !== card.backend
+      || receipt.threadId !== card.threadId || receipt.status !== "open" || receipt.child)) continue;
+    if ((kind === "reflection" || kind === "correction") && card.action) continue;
+    const profile = repair && receipt?.projectKey === null;
+    if (repair && !profile && receipt?.projectKey !== projectKey) continue;
+    const location = place(card, profile ? { targetProjectKey: projectKey } : { projectKey });
+    if (!location) continue;
+    const action = card.action;
+    const blocked = repair && (receipt?.claimed || viewerOnly || action?.type !== "start_thread" || action.workMode !== "worktree"
+      || action.executionMode !== "default" || action.directorDestination || card.dispatchDefaults?.startThroughViewer);
+    const state = blocked ? "desktop" : running(card.id) ? "running" : card.error ? "failed"
+      : threadTodoBlockingItems(card).length ? "held" : "open";
+    // Legacy drafts contain script bodies, corrections contain patches, and
+    // reflection cards contain citations. Only carry their numeric summaries.
+    const text = card.detail ?? "";
+    const evidence = repair ? text.match(/^(?:Project|Unattributed profile) · [\w.-]+ · \d+ sampled runs in 7 days · \d+ linked threads · \d+ failed · \d+ with errors · \d+ retried · \d+ tokens · (?:Cost not measured|\$\d+\.\d+ recorded cost)/u)?.[0]
+      : kind === "reflection" ? text.match(/\d+ [\w -]+ incidents in \d+ sampled handoffs over 7 days, \d+ likely retries\.|\d+ → \d+ bytes\./u)?.[0]
+        : kind === "correction" ? text.match(/^\d+ corrections in 7 days(?: · \d+ (?:projects|retry|retries|declined findings?))*/u)?.[0]
+          : text.match(/^[\w.-]+ · \d+ sampled runs in 7 days · \d+\.\d{2} USD · \d+ tokens\./u)?.[0];
+    const failures = evidence?.match(/(\d+) failed · (\d+) with errors · (\d+) retried/u);
+    const recurring = failures?.slice(1).some(value => Number(value) >= 2);
+    const steps = repair ? recurring
+      ? ["Replay the failure with synthetic inputs.", "Check that failures stay visible and corrected input runs once."]
+      : ["Compare calls and tokens on identical, changed and failed inputs.", "Verify equivalent results before adoption."]
+      : kind === "reflection" ? ["Check the current instructions and preserve approvals before applying changes on the computer."] : undefined;
+    open.set(card.id, card);
+    reviews.push({ ...location, kind, title: boundedText(card.title, 200), updatedAt: card.updatedAt, state,
+      detail: evidence, steps, todoId: blocked ? undefined : card.id });
+  }
+
+  const last = status.last;
+  const recent = last && place(last.actor, last);
+  let matched = false;
+  for (const scan of status.scans ?? []) {
+    const location = place(scan.actor, scan);
+    if (!location) continue;
+    const latest = recent && last?.projectKey === scan.projectKey && last?.targetProjectKey === scan.targetProjectKey ? last : undefined;
+    matched ||= !!latest;
+    let count = 0;
+    for (const ref of scan.open) {
+      const card = open.get(ref.todoId);
+      if (card?.key === ref.key && card.backend === ref.actor.backend && card.threadId === ref.actor.threadId
+        && (!location.projectKey || threadTodoActionProject(card)?.key === (scan.projectKey ?? scan.targetProjectKey))) count++;
+    }
+    const old = now - scan.at > 86_400_000 || !!latest && latest.at > scan.at;
+    const coverage = scan.sampled || count < scan.open.length ? "partial" : old ? "old" : "unknown";
+    rows.push({ ...location, kind: "scan", state: "recent", title: "Completed", updatedAt: scan.at,
+      count: count || coverage === "unknown" ? count : undefined, coverage,
+      detail: latest && latest.at > scan.at ? "Newer run · " + latest.status : undefined,
+      until: latest && latest.at > scan.at ? latest.at : undefined });
+  }
+  if (recent && last && !matched) rows.unshift({ ...recent, kind: "scan", title: last.status,
+    updatedAt: last.at, state: last.status === "failed" ? "failed" : "running", coverage: "unknown" });
+
+  rows.push(...reviews);
+  for (const start of status.startedFixes ?? []) {
+    const location = place(start.actor, start);
+    if (!location || !start.startedThread || start.startedThread.instanceId || !actorOf(start.startedThread)) continue;
+    rows.push({ ...location, kind: "started", state: "running", title: boundedText(start.title, 200),
+      updatedAt: 0, detail: "Started · Awaiting adoption" });
+  }
+  for (const study of status.studies) {
+    const owner = verified.get(study.id);
+    if (!owner?.tracked || owner.key !== study.builderKey || owner.status !== "done" || !owner.child
+      || owner.child.instanceId || !actorOf(owner.child) || owner.projectKey !== study.projectKey
+      || !owner.destination || owner.destination !== (study.projectKey ?? study.targetProjectKey)) continue;
+    const location = place(owner, { projectKey: study.projectKey ?? undefined, targetProjectKey: study.targetProjectKey });
+    if (location) rows.push({ ...location, kind: "measurement", state: "recent", updatedAt: study.startedAt,
+      title: boundedText(study.slug + " · " + (study.final?.status ?? "collecting"), 200), detail: measured(study) });
+  }
+  for (const schedule of status.schedules) {
+    const location = place(schedule, schedule);
+    if (location) rows.push({ ...location, kind: "schedule", state: "recent", updatedAt: schedule.lastRunAt ?? 0,
+      title: boundedText(cadence(schedule), 200), detail: schedule.lastRunStatus && "Last run · " + schedule.lastRunStatus,
+      until: schedule.nextRunAt, coverage: status.truncated ? "partial" : undefined });
+  }
+  return rows;
+}

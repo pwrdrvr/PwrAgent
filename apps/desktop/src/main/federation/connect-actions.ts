@@ -32,6 +32,7 @@ import { FALLBACK_PROJECT_UNAVAILABLE_LABEL, sanitizeProjectDisplayName } from "
 import { createCollectionService, projectCollection } from "../app-server/pwf3-collection-service";
 import { prSummariesEqual } from "../app-server/thread-pull-request-summaries";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
+import { dreamingFeed, type PhoneDreaming } from "./connect-dreaming";
 import { factoryFeed } from "./connect-factory";
 import { boundedText, threadRow } from "./connect-inventory";
 import type { ConnectInboxPort } from "./connect-inbox";
@@ -159,6 +160,7 @@ export interface ConnectActionsPort {
     choice?: ConnectLaunchChoice;
   }): Promise<ConnectThreadStart>;
   startsThroughViewer?(): boolean;
+  dreaming?(cards: readonly ThreadTodo[]): PhoneDreaming;
   factoryRuns?(): readonly import("@pwragent/shared/factory-workflow").FactoryWorkflowRun[];
   todos?: ConnectTodoPort;
   /** Requests, questions and cards that wait on the operator (CONNECT v11). */
@@ -351,7 +353,7 @@ function formatTodoAction(todo: ThreadTodo, todos: ConnectTodoPort) {
       : undefined;
     const executionMode = threadTodoSeenExecutionMode(action);
     const nativeMode = threadTodoSeenNativeAccessMode(action);
-    return tuple("start_thread", "Start thread", undefined, undefined,
+    return tuple("start_thread", todo.key?.startsWith("dream-build-") ? "Start repair" : "Start thread", undefined, undefined,
       preview, promptHash,
       action.backend ?? todo.dispatchDefaults?.thread.backend,
       action.title ? boundedText(action.title, 160) : undefined,
@@ -605,22 +607,30 @@ export class ConnectActions {
     if (!(scope instanceof Map) || !this.port.todos) return failure(E.ERR_SCOPE_DENIED);
     const index = await this.inventory(abort);
     let list: readonly ThreadTodo[];
-    if (scope.get(1) === "feed" && scope.get(2) === "connect-factory") {
+    const dreaming = scope.get(1) === "feed" && scope.get(2) === "connect-dreaming";
+    if (dreaming || scope.get(1) === "feed" && scope.get(2) === "connect-factory") {
       if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
       // The normal feed enriches every card with provider defaults. Only
       // the reviewed Inbox item needs those settings here.
       const cards = this.port.inbox?.todos() ?? await this.port.todos.list();
       abort.throwIfAborted();
       if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
-      const feed = factoryFeed(index, cards, this.port.factoryRuns?.() ?? [],
-        id => !!this.port.todos?.isRunning?.(id), opaqueConnectProjectKey, Date.now(), this.port.startsThroughViewer?.());
+      if (dreaming && !this.port.dreaming) return failure(E.ERR_SCOPE_DENIED);
+      const running = (id: string) => !!this.port.todos?.isRunning?.(id);
+      const now = Date.now(), viewerOnly = this.port.startsThroughViewer?.();
+      const factory = factoryFeed(index, dreaming ? [] : cards,
+        this.port.factoryRuns?.() ?? [], running, opaqueConnectProjectKey, now, viewerOnly);
+      const feed: import("@pwragent/shared/contracts/pwf3-registry").ConnectDreamingRow[] = dreaming
+        ? [...dreamingFeed(index, cards, this.port.dreaming!(cards), running, opaqueConnectProjectKey, now, viewerOnly), ...factory]
+        : factory;
       // Prefer proposals and holds ahead of recent thread activity. Leave room
       // for the collection envelope even for multibyte titles and checklists.
       const rows: DetCbor[] = [];
       let budget = 180 * 1024;
       for (const entry of feed) {
         const row = tuple(entry.kind, entry.title, entry.projectKey, entry.project, entry.updatedAt,
-          entry.detail, entry.todoId, entry.state, entry.steps, entry.until);
+          entry.detail, entry.todoId, entry.state, entry.steps, entry.until,
+          entry.scope, entry.source, entry.count, entry.coverage);
         budget -= encodeCbor(row).length;
         if (budget < 0 || rows.length === 100) break;
         rows.push(row);

@@ -39,7 +39,7 @@ function fingerprint(key: string, requests: string[]) {
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
   expect(Object.keys(baseline)).toHaveLength(195);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(667);
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(668);
   // A chart preview appends one decision. The five published requests
   // must retain their exact admission and response schemas.
   expect(fingerprint("resource.prepare", baseline["resource.prepare"].slice(1, -1)))
@@ -117,6 +117,7 @@ function* candidates(op: (typeof pwf3Operations)[number]) {
   }
   if (op.method === "collection.read" && op.variant === 11) {
     yield tuple(11, tuple("feed", "connect-factory"), undefined, 200);
+    yield tuple(11, tuple("feed", "connect-dreaming"), undefined, 200);
   }
   if (op.method === "domain.read" && op.variant === "git.preflight") {
     yield tuple("git.preflight", tuple(tuple("thread", "codex"), "https://github.com/example/repo/pull/7").set(5, true));
@@ -308,7 +309,7 @@ it("pins negotiated navigation replies and the stream selected by collection sub
     inventory: ["C3duEHfcYg7ueJLk/5/S9AX95sgBkaYtwcj2GgMD3TY=", "TRBCbWkLLXEkR6HHWLJ9fyb/NOGAHSQZWVIOrINOpI4="],
     projects: ["uD02PKpLRmm3onKPCziYeNKvxJu2G0H27mtS0fcHdzE=", "xa4TcNGDQd061cdG7EMgnj/BmYgYJYYJr3OE8Ktod7k="],
     launch: ["8zdWLYU+k+F1+Rpb9xhMYgZJth9YPT0Swfu8Er7X+bE=", "8XrhSHzm95HVGyvYzzfCjg+FPzIGObzzHjRNEMVwy1M="],
-    todos: ["ba1iJ6oJfoD2zCnWKeyL9mM30eG3U4KoRzTkXFNjZyA=", "1/W1Nlyv/ePWdnGr7fmv2Ilo1OIMUITvd+U5bK/13Rg="],
+    todos: ["PrB265x20ZBbISVAivaKvJvbvR3fodlVD/jgTCNi1mI=", "DVwolP7UBFBXrfXzv2kb4udQcNjQxg/vYXtgUw2CCNc="],
     inventoryStream: ["lBJ6rUY7u+XrQQbWnomOuGERv6vd+QlJMCPRF8OJ2VM=", "DLqLqmkfjvgJzgCHJ7CW0ADvoO6rhz0/f8cHBaU+spk="],
     projectStream: ["vmMuhZOCZDFN4DpIjSNF/p0o/FyMpvqucltFFJd8t4k=", "nn8jft8rvBGr5iPgRRtSE/EHFdxwHHyeYDMAlfD3SoU="],
   });

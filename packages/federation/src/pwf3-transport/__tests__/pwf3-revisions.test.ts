@@ -141,6 +141,13 @@ const witnesses: Witness[] = [
     reply: tuple(3, new Uint8Array(32), tuple(1, 0), new Uint8Array(32), new Uint8Array(16),
       [tuple("repair", "Reuse checks", "proj:a", "App", 42, "12 runs", "card", "open")]).set(10, tuple(1)),
   },
+  {
+    ...phone, change: "factoryFeed", floor: 19, method: "collection.read",
+    request: tuple(11, tuple("feed", "connect-dreaming"), undefined, 200),
+    reply: tuple(3, new Uint8Array(32), tuple(1, 0), new Uint8Array(32), new Uint8Array(16),
+      [tuple("scan", "Completed", undefined, undefined, 42, undefined, undefined, "recent")
+        .set(11, "profile").set(14, "partial")]).set(10, tuple(1)),
+  },
   { ...startup, method: "command.receipt", request: staged, reply: starting },
   {
     ...startup, method: "events.subscribe", request: tuple(0, "command", staged, tuple(0, 0)),

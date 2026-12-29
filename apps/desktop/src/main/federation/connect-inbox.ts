@@ -444,9 +444,10 @@ function todoDetail(card: ThreadTodo, row: DetCbor): NonNullable<InboxReply<"ite
     }
     if (card.key?.startsWith("dream-build-")) {
       fact("Workspace", action.workMode === "worktree" ? "New worktree" : action.workMode === "local" ? "Local" : "Project default");
-      fact("Access", action.executionMode ?? "Inherit from the source thread");
+      fact("Access", action.executionMode === "default" ? "Default access" : action.executionMode === "full-access"
+        ? "Full access" : action.executionMode === "auto" ? "Automatic" : "Inherit from the source thread");
     }
-    fact("Provider", settings.backend);
+    fact("Provider", settings.backend === "codex" ? "Codex" : settings.backend === "claude" ? "Claude" : settings.backend);
     fact("Model", settings.model ?? "Provider default");
     fact("Effort", settings.reasoningEffort);
     fact("Computer", action.directorDestination?.instanceLabel);

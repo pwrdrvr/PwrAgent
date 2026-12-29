@@ -22,7 +22,7 @@ function revision(operations: readonly Operation[]) {
 
 it("pins every registered variant's declared and minimum-request admission at application revision 1", () => {
   expect(revision(pwf3Operations)).toEqual({
-    "collection.read": "umQVTpfGtXulQQ5JBKhew7qdEEwqJWjl57dpbmS7Jqk=",
+    "collection.read": "2vFAdSjY4Knh8d9KFC+ilkCQY4TKszKyXyww6TETecQ=",
     // git.merge now selects WORKSPACE_GIT 3 only for a voice card.
     "command.dispatch": "D8pkcYXgTKi0fy9jPrvmf27zfkikNkrxyO2WGClwYoA=",
     "command.receipt": "BpLV7jy6H27Yyz90IVwFhOrB6WNJeNnQ9BSmSQBnSA8=",
