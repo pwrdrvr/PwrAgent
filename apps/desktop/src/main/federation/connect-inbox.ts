@@ -385,6 +385,10 @@ function todoDetail(card: ThreadTodo, row: DetCbor): NonNullable<InboxReply<"ite
     if (card.dispatchDefaults?.startThroughViewer) {
       sections.push({ kind: "warning", text: "This computer can’t start the thread itself. Start it from a desktop." });
     }
+    if (card.key?.startsWith("dream-build-")) {
+      fact("Workspace", action.workMode === "worktree" ? "New worktree" : action.workMode === "local" ? "Local" : "Project default");
+      fact("Access", action.executionMode ?? "Inherit from the source thread");
+    }
     fact("Provider", settings.backend);
     fact("Model", settings.model ?? "Provider default");
     fact("Effort", settings.reasoningEffort);

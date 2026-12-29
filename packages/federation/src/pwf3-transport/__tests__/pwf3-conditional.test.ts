@@ -39,7 +39,7 @@ function fingerprint(key: string, requests: string[]) {
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
   expect(Object.keys(baseline)).toHaveLength(194);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(663);
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(664);
   // Preserve the published command subscription decisions before adding the
   // staged thread.create lookup discovered by the CONNECT 18 sweep.
   const commands = "events.subscribe/command";
@@ -47,6 +47,16 @@ it("pins conditional admission and selected reply and stream schemas at applicat
     tuple("thread.create", "x", "x", tuple("x")).set(6, true), tuple(0, 0)))).toString("base64");
   expect(fingerprint(commands, baseline[commands].slice(1).filter(request => request !== staged)))
     .toBe("m7MkfrdFN7o8o5kMhu1jSKHs9+e2+qrqvW89Fs2zYXU=");
+  // CONNECT 19 appends a phone route. Replay the two published requests
+  // with the original descriptor, including their negotiated decisions.
+  const todos = "collection.read/11";
+  const publishedTodos = baseline[todos].slice(1, 3).map(request => {
+    const previous = resolve(todos, Buffer.from(request, "base64"));
+    const { phone } = previous.admission;
+    return [request, { ...previous, admission: { ...previous.admission,
+      phone: { ...phone, cases: phone!.cases.slice(0, 2) } } }];
+  });
+  expect(hash(publishedTodos)).toBe("5lMXaRaek7VTErENlliORda/WDq6qtkUbmr3ACxSWxI=");
   // Only the route descriptor is new for these published selectors.
   const legacyRoutes = new Map<string, [number, string]>([
     ["domain.read/git.preflight", [3, "ghKpGXWiCqL+L1eOvZSUDbxO6rCrkKahWsVbTXUbNdU="]],
@@ -96,6 +106,9 @@ function* candidates(op: (typeof pwf3Operations)[number]) {
     if (op.method === "thread.describe" && value instanceof Map && value.has(3)) {
       yield tuple(tuple("t", "codex"), true, value.get(3));
     }
+  }
+  if (op.method === "collection.read" && op.variant === 11) {
+    yield tuple(11, tuple("feed", "connect-factory"), undefined, 200);
   }
   if (op.method === "domain.read" && op.variant === "git.preflight") {
     yield tuple("git.preflight", tuple(tuple("thread", "codex"), "https://github.com/example/repo/pull/7").set(5, true));
@@ -165,7 +178,7 @@ function discover() {
 
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
-  expect(nonMinimal).toBe(4369);
+  expect(nonMinimal).toBe(4370);
   expect(result).toEqual(baseline);
 });
 
@@ -287,7 +300,7 @@ it("pins negotiated navigation replies and the stream selected by collection sub
     inventory: ["C3duEHfcYg7ueJLk/5/S9AX95sgBkaYtwcj2GgMD3TY=", "TRBCbWkLLXEkR6HHWLJ9fyb/NOGAHSQZWVIOrINOpI4="],
     projects: ["uD02PKpLRmm3onKPCziYeNKvxJu2G0H27mtS0fcHdzE=", "xa4TcNGDQd061cdG7EMgnj/BmYgYJYYJr3OE8Ktod7k="],
     launch: ["8zdWLYU+k+F1+Rpb9xhMYgZJth9YPT0Swfu8Er7X+bE=", "8XrhSHzm95HVGyvYzzfCjg+FPzIGObzzHjRNEMVwy1M="],
-    todos: ["nkHUpijKcU1mnT/lY3hsV0heqA1J2MAo+p+ThLliEZ0=", "7GjgH3aYG3UsO2Mi8N1eBdUivaIuKddQK64Y+ffI3YI="],
+    todos: ["ba1iJ6oJfoD2zCnWKeyL9mM30eG3U4KoRzTkXFNjZyA=", "1/W1Nlyv/ePWdnGr7fmv2Ilo1OIMUITvd+U5bK/13Rg="],
     inventoryStream: ["lBJ6rUY7u+XrQQbWnomOuGERv6vd+QlJMCPRF8OJ2VM=", "DLqLqmkfjvgJzgCHJ7CW0ADvoO6rhz0/f8cHBaU+spk="],
     projectStream: ["vmMuhZOCZDFN4DpIjSNF/p0o/FyMpvqucltFFJd8t4k=", "nn8jft8rvBGr5iPgRRtSE/EHFdxwHHyeYDMAlfD3SoU="],
   });
