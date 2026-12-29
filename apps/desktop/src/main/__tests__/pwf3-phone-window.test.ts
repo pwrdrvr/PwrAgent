@@ -65,6 +65,16 @@ async function graph(routed: boolean, version = 16, olderOwner = false, ids?: re
   const phone = await connectPhone(gateway, reads, 15n, undefined, true, undefined, traffic);
   const links = routed ? [traffic, hop.traffic] : [traffic];
   let calls = 0, returned = 0;
+  function watchSubscriptions() {
+    const events = vi.spyOn(ViewerInterests.prototype, "receive");
+    onTestFinished(() => { events.mockRestore(); });
+    // readWindow resolves before WebCrypto sends the subscription. Wait for
+    // the phone to receive the ACK before sampling or cancelling the view.
+    return async (opens: number) => {
+      await vi.waitFor(() => expect(events.mock.calls.filter(([, type]) =>
+        type === Pwf3FrameType.EventStream.SUB_ACK)).toHaveLength(opens), { interval: 5 });
+    };
+  }
   const reset = () => {
     for (const meter of links) meter.reset();
     calls = physical.mock.calls.length;
@@ -79,6 +89,7 @@ async function graph(routed: boolean, version = 16, olderOwner = false, ids?: re
       return reply;
     });
     reset();
+    return watchSubscriptions();
   };
   const report = (stage: string) => recordHistoryCost(routed ? "phone routed" : "phone direct",
     stage, { body: returned, calls: physical.mock.calls.length - calls }, links);
@@ -123,7 +134,7 @@ it.each([false, true])("reads a bounded verified phone screen through the shippi
   expect(phone.session.features & Feature.CORE_HISTORY_WINDOW).toBe(Feature.CORE_HISTORY_WINDOW);
   if (routed) expect(hop.client.features & Feature.CORE_HISTORY_WINDOW).toBe(Feature.CORE_HISTORY_WINDOW);
   expect(phone.viewer.historyWindow).toBe(true);
-  measure();
+  const subscribed = measure();
   let total = 0;
   for (let i = 1; i <= 64; i++) {
     rows.push(message(i));
@@ -132,6 +143,7 @@ it.each([false, true])("reads a bounded verified phone screen through the shippi
     expect(page.entries.map(row => row.id)).toEqual(rows.slice(-2).map(row => row.id));
     expect(page.entries.map(row => row.type === "message" && row.text)).toEqual(rows.slice(-2).map(row => row.type === "message" && row.text));
     if ([16, 32, 64].includes(i)) {
+      await subscribed(i);
       report("append-" + i);
       expect(total).toBe(size * i);
     }
@@ -139,6 +151,7 @@ it.each([false, true])("reads a bounded verified phone screen through the shippi
   expect(physical).toHaveBeenCalledTimes(64);
   reset();
   const same = await open();
+  await subscribed(65);
   report("reopen");
   expect(same.kind).toBe("unchanged");
   expect(bytes(same)).toBe(0);
@@ -668,7 +681,7 @@ it.runIf(process.env.PWRAGENT_MEASURE_HISTORY === "1").each([false, true])(
     g.rows.push(message(1, messageText));
     const changed = vi.fn();
     const seen = vi.fn(() => true);
-    g.measure();
+    const subscribed = g.measure();
     for (let i = 0; i < 4; i++) {
       const focus = new AbortController();
       viewer.focusThread(focus.signal, changed, vi.fn());
@@ -676,6 +689,7 @@ it.runIf(process.env.PWRAGENT_MEASURE_HISTORY === "1").each([false, true])(
       expect(page.entries).toMatchObject([{ id: "m1", text: messageText }]);
       expect(bytes(page)).toBe(i === 0 ? size : 0);
       viewer.followThread(page, seen);
+      await subscribed(i + 1);
       expect(g.interested()).toBe(true);
       focus.abort();
       await vi.waitFor(() => expect(g.interested()).toBe(false), { interval: 5 });
@@ -700,6 +714,7 @@ it.runIf(process.env.PWRAGENT_MEASURE_HISTORY === "1").each([false, true])(
     viewer.focusThread(focus.signal, changed, vi.fn());
     const page = await g.open();
     expect(page.entries.at(-1)).toMatchObject({ text: ".".repeat(64) });
+    await subscribed(5);
     g.report("resume");
     expect(g.full).not.toHaveBeenCalled();
     focus.abort();
