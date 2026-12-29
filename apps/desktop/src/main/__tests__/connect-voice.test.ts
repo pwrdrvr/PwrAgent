@@ -222,14 +222,22 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
   it("needs a tap for what cannot be undone, and when the phone is locked", async () => {
     const { gateway, target, line, key, where } = await setup("git push --force");
     const { value } = await gateway.voice.tool("ask_for_approval", { key, ...where });
-    expect(value).toMatchObject({ needsTap: true });
+    expect(value).toMatchObject({ needsTap: true, say: expect.stringContaining("parked") });
+    expect(value.say).not.toMatch(/tap|unlock|screen|button/iu);
     await vi.waitFor(() => expect(line.state()).toBe("tap"));
     await readOut(gateway, line, value.say);
     await person(gateway, line, "Yes.");
     target.state.serverRequests = [approval("one")];
     await line.say({ visible: false });
-    expect((await gateway.voice.tool("ask_for_approval", { key, ...where })).value).toMatchObject({ needsTap: true, say: expect.stringContaining("Unlock your phone") });
+    expect((await gateway.voice.tool("ask_for_approval", { key, ...where })).value).toMatchObject({ needsTap: true, say: expect.stringContaining("parked") });
     await person(gateway, line, "Yes.");
+    expect(target.respond).not.toHaveBeenCalled();
+    expect(await waitingKey(gateway, "approval")).toBe(key);
+    await line.say({ visible: true });
+    const again = await gateway.voice.tool("ask_for_approval", { key, ...where });
+    await readOut(gateway, line, again.value.say);
+    await line.say({ visible: false });
+    expect(gateway.voice.speak).toHaveBeenCalledWith(expect.stringContaining("parked"));
     expect(target.respond).not.toHaveBeenCalled();
   });
 

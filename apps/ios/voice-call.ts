@@ -74,6 +74,10 @@ const pause = (ms: number, signal: AbortSignal) => new Promise<void>(resolve => 
 
 type Change = Omit<Extract<VoiceCall, { tag: "push" }>, "tag" | "call" | "line">;
 
+function revokesApproval(change: Change) {
+  return change.visible === false || change.muted === true || change.approvals === false;
+}
+
 /**
  * One live voice call on this iPhone. Sound goes straight to the voice service.
  * Everything else goes through one encrypted line to the paired computer.
@@ -188,6 +192,13 @@ export class PhoneCall {
       if (this.over || this.line) break;
     }
     throw new Error("Disconnected");
+  }
+
+  /** Settings calls this synchronously, even for a brief opt-out between audio samples. */
+  approvalChanged() {
+    if (this.over) return;
+    const approvals = this.platform.approvals();
+    if (approvals !== this.facts.approvals) this.push({ approvals: this.facts.approvals = approvals });
   }
 
   mute(muted: boolean) {
@@ -467,9 +478,7 @@ export class PhoneCall {
   private sample() {
     this.timer(() => {
       for (const meter of this.meters) meter.read();
-      // Settings can change it during the call.
-      const approvals = this.platform.approvals();
-      if (approvals !== this.facts.approvals) this.push({ approvals: this.facts.approvals = approvals });
+      this.approvalChanged();
       const now = this.platform.now();
       this.sound("speaking", now - this.heardAt.speaking < SPEAKING_END_MS && !this.interrupted);
       this.sound("hearing", now - this.heardAt.hearing < HEARING_END_MS);
@@ -637,11 +646,19 @@ export class PhoneCall {
 
   private push(change: Change) {
     if (this.over) return;
-    // On a slow line only the last of these matters. What was heard keeps its order.
-    const [name] = Object.keys(change) as (keyof Change)[];
-    if (name === "muted" || name === "visible" || name === "viewing" || name === "approvals") {
-      const same = this.changes.findIndex(waiting => name! in waiting);
+    // Keep one pending revocation per setting ahead of ordinary updates.
+    // A restore can replace another restore but never erase a brief lock,
+    // mute or opt-out. Preserve the order of sound edges and dismissals.
+    const key = (["visible", "muted", "approvals", "viewing"] as const).find(name => name in change);
+    if (key) {
+      const same = this.changes.findIndex(waiting => key in waiting && !revokesApproval(waiting));
       if (same >= 0) this.changes.splice(same, 1);
+      if (revokesApproval(change)) {
+        if (this.changes.some(waiting => key in waiting)) return;
+        const first = this.changes.findIndex(waiting => !revokesApproval(waiting));
+        this.changes.splice(first < 0 ? this.changes.length : first, 0, change);
+        return this.flush();
+      }
     }
     this.changes.push(change);
     this.flush();
@@ -657,8 +674,8 @@ export class PhoneCall {
 
   private flush() {
     const { line } = this;
-    // The one that waits for events keeps the fourth place on this line.
-    while (line && this.listening && this.sending < 3 && this.changes.length) {
+    // Reserve one place for listening and one for ending the call.
+    while (line && this.listening && this.sending < 2 && this.changes.length) {
       const change = this.changes.shift()!;
       this.sending++;
       void line.call({ tag: "push", call: this.id, line: this.dials, ...change }).catch((error: unknown) => {

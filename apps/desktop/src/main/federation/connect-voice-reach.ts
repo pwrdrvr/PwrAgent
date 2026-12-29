@@ -1,13 +1,15 @@
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { bindDecision, decideOperator, type ViewerInboxCall } from "@pwragent/federation/pwf3-client/operator";
-import { Pwf3ConnectVersion, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
-import { phoneRouteVersion } from "@pwragent/shared/contracts/pwf3-phone";
+import { Pwf3ConnectVersion, Pwf3ProfileId, PWF3_VOICE_MERGE_VERSION, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { phoneMerge, phoneRouteVersion } from "@pwragent/shared/contracts/pwf3-phone";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { commandSchemas, decodeInboxReply, encodeInboxCall, validatePwf3Response, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
 import { UnansweredError, type PhoneReach } from "../native-voice/phone-voice-call";
+import { prepareVoiceMerge, VoiceMergeNotSent } from "./connect-voice-merge";
 import type { ConnectActions } from "./connect-actions";
 import type { DashboardGateway } from "./connect-dashboard";
 import type { ConnectInbox } from "./connect-inbox";
@@ -15,6 +17,8 @@ import type { ConnectRelay } from "./connect-relay";
 import type { ConnectCaller } from "./connect-threads";
 
 const BUDGET_MS = 20_000;
+// Allow the same time for owner checks and the write as a desktop merge.
+const MERGE_MS = 180_000;
 /** How long an owner's answer about this phone stands, and how long it may take. */
 const SHARES_MS = 10_000, SHARES_WAIT_MS = 5_000;
 
@@ -113,6 +117,36 @@ export function phoneReach({ session, gateway, inbox, relay, actions, caller, na
     },
     inbox: async <K extends ViewerInboxCall["tag"]>(owner: string | undefined, call: Extract<ViewerInboxCall, { tag: K }>) =>
       await request(owner, call) as InboxReply<K>,
+    prepareMerge: async (owner, target, signal, card) => {
+      const phone = session(), peer = owner ?? phone.localId;
+      const supportsCard = (leg: Session) => (leg.profiles?.get(Pwf3ProfileId.WORKSPACE_GIT) ?? 0) >= PWF3_VOICE_MERGE_VERSION;
+      if (!peer || !phone.authenticatedConnectIngress || !supportsCard(phone)) return;
+      if (owner !== undefined) {
+        const link = gateway.threads?.(phone, owner);
+        if (!link || typeof link === "string" || !supportsCard(link.session)) return;
+      }
+      return prepareVoiceMerge(peer, target, card, async (method, params) => {
+        // A replacement line can only learn the outcome of this exact command.
+        const lookup = method === "command.receipt";
+        // Cancellation drops the relay's reply immediately, even when the
+        // owner is finishing a write. Give it and the phone one brief grace
+        // period before the only lookup. No session or receipt means unknown.
+        if (lookup && owner && (signal.aborted || phone.signal.aborted)) await delay(1_500);
+        const current = session();
+        current.refresh();
+        const required = phoneMerge | 15n;
+        if ((!lookup && (current !== phone || signal.aborted)) || !current.authenticatedConnectIngress
+          || current.peer !== phone.peer || current.localId !== phone.localId || current.signal.aborted || (current.scopes & required) !== required) {
+          throw new VoiceMergeNotSent("This phone can’t approve that merge now.");
+        }
+        const budget = method === "command.dispatch" ? MERGE_MS : BUDGET_MS;
+        const active = AbortSignal.any([current.signal, AbortSignal.timeout(budget), ...lookup ? [] : [signal]]);
+        if (owner === undefined) return localCommand(current, method, params, active, budget);
+        const result = await relay.request(current, owner, method, params, active, budget);
+        if (!result.ok) throw new Error(refused(result.error.code));
+        return result.value;
+      });
+    },
     todo: async (owner, { todo }, action, as) => {
       const card = todo!.todo;
       const id = owner ?? session().localId;

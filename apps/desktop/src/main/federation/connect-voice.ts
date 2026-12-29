@@ -108,6 +108,7 @@ export class ConnectVoice {
     if (live?.id !== request.call) throw new VoiceRefusal(E.ERR_RESOURCE_NOT_FOUND, "This call ended.");
     // The newest connection speaks for the phone. A broken one can still deliver what it held.
     if (request.line < live.line) throw new VoiceRefusal(E.ERR_RESOURCE_NOT_FOUND, "The phone connected again.");
+    if (session !== live.session || (live.line && live.line !== request.line)) live.brain.reconnect();
     if (live.line && request.line > live.line) live.resumeThrough = live.seq;
     live.line = request.line;
     live.session = session;
@@ -146,6 +147,7 @@ export class ConnectVoice {
     const previous = this.calls.get(device);
     if (previous?.id === call) {
       // The reply to the first one was lost. Its events are all still here.
+      if (previous.session !== session) previous.brain.reconnect();
       previous.session = session;
       previous.usedAt = this.now();
       return;
@@ -232,12 +234,14 @@ export class ConnectVoice {
     if (speaking !== undefined) brain.phone({ speaking });
     if (hearing !== undefined) brain.phone({ hearing });
     // A closed microphone hears nobody, whatever the phone said last.
+    if (muted !== undefined) brain.mute(muted);
     if (muted) brain.phone({ hearing: false });
     if (visible !== undefined) brain.phone({ visible });
     if (viewing) brain.view(viewing.thread && { ...viewing.thread, ...(viewing.owner ? { owner: viewing.owner } : {}) });
     if (dismiss !== undefined) brain.dismiss(dismiss);
     if (approvals !== undefined) brain.allowSpoken(approvals);
     if (text !== undefined) {
+      brain.cancelMerge();
       try { await this.port.sessions.text(live.owner, { sessionId: live.id, text }); }
       catch { throw new VoiceRefusal(E.ERR_INVALID_REQUEST, "The voice didn’t get that message. Try again."); }
     }

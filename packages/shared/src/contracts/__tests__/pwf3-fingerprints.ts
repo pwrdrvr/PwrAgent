@@ -182,6 +182,7 @@ const optionalSuffixes = new Map([
   ["command.dispatch/git.remove", []],
   ["command.receipt/git.remove", []],
   ["domain.read/git.preflight", []],
+  ["command.dispatch/git.merge", ["voiceCard/4"]],
   ["command.dispatch/git.autoDispatch", ["autoFix/2"]],
   ["command.receipt/git.autoDispatch", ["autoFix/2"]],
   ["command.dispatch/git.cancelDispatch", ["cancellation/2"]],
