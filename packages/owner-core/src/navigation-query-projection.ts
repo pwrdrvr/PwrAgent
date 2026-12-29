@@ -1998,6 +1998,7 @@ function buildDirectoryRows(params: {
         ? { peerProject: directory.peerProject }
         : {}),
       ...(gitStatus ? { gitStatus } : {}),
+      ...(gitStatus && directory.gitStatusFetchedAt !== undefined ? { gitStatusFetchedAt: directory.gitStatusFetchedAt } : {}),
       launchpadPresent: Boolean(directory.launchpad),
       ...(directory.launchpad?.backend ? { launchpadBackend: directory.launchpad.backend } : {}),
     };

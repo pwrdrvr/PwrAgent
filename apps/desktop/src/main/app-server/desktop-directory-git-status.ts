@@ -252,6 +252,7 @@ export class DesktopDirectoryGitStatus {
     request: EnsureDirectoryLaunchpadRequest,
   ): Promise<{
     gitStatus?: NavigationDirectoryGitStatus | null;
+    gitStatusFetchedAt?: number;
     request: EnsureDirectoryLaunchpadRequest;
   }> {
     const launchpadPath = request.directoryPath?.trim();
@@ -311,6 +312,7 @@ export class DesktopDirectoryGitStatus {
         }
         return {
           gitStatus: gitStatus ?? null,
+          gitStatusFetchedAt: fetchedAt,
           request: gitStatus?.currentBranch
             ? {
                 ...request,

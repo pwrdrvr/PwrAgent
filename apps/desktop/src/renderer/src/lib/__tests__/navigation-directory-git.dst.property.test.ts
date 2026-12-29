@@ -1,6 +1,32 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { DirectoryGitObservations, directoryGitReadOrder } from "../navigation-directory-git";
+import { DirectoryGitObservations, directoryGitReadOrder, withDirectoryGitDetails } from "../navigation-directory-git";
+
+it("keeps a same-branch inventory through upstream failure and clears obsolete sync fields", () => {
+  const inventory = { branches: ["main"], baseBranches: ["origin/main"], recentCommits: [] };
+  const previous = { ...inventory, currentBranch: "main", ahead: 1 };
+  const failed = { currentBranch: "main", syncState: "status-unavailable" as const, statusUnavailableReason: "upstream" };
+  const status = withDirectoryGitDetails(failed, previous);
+  expect(status).toEqual({ ...inventory, ...failed });
+  expect(withDirectoryGitDetails({ currentBranch: "main" }, status)).toEqual({ ...inventory, currentBranch: "main" });
+  expect(withDirectoryGitDetails({ currentBranch: "other" }, status)).toEqual({ currentBranch: "other" });
+  expect(withDirectoryGitDetails({ ...failed, directoryMissing: true }, status)?.branches).toBeUndefined();
+});
+
+it("keeps the newest owner sample across index refreshes regardless of cache age", () => {
+  fc.assert(fc.property(fc.array(fc.nat(50), { minLength: 1, maxLength: 20 }), (samples) => {
+    const observations = new DirectoryGitObservations();
+    const key = "riser";
+    let displayed = 25;
+    observations.accept(key, directoryGitReadOrder(), displayed);
+    for (const fetchedAt of samples) {
+      if (observations.accept(key, directoryGitReadOrder(), fetchedAt)) displayed = fetchedAt;
+    }
+    expect(displayed).toBe(Math.max(25, ...samples));
+    observations.resetOwner();
+    expect(observations.accept(key, directoryGitReadOrder(), 1)).toBe(true);
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 20) });
+});
 
 // Model the owner's history, independently of the renderer's read tickets.
 // Index and configuration replies may finish in any order. A pick's own

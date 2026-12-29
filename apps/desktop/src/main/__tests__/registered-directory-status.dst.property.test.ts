@@ -36,7 +36,7 @@ it("registers a newly created folder even while the old missing result is warm",
   try {
     expect(await git.readDirectoryStatus({ path: folder })).toMatchObject({ directoryMissing: true });
     await mkdir(folder);
-    await expect(register(folder, git)).resolves.toMatchObject({ ok: true, gitStatus: null });
+    await expect(register(folder, git)).resolves.toMatchObject({ ok: true, gitStatus: null, gitStatusFetchedAt: expect.any(Number) });
     expect(await git.readDirectoryStatus({ path: folder })).toBeUndefined();
   } finally {
     await rm(parent, { recursive: true, force: true });

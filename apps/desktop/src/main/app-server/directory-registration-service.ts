@@ -260,6 +260,7 @@ export async function registerDirectoryFromDisk(
     launchpad: ensured.launchpad,
     defaults: ensured.defaults,
     ...(ensured.gitStatus !== undefined ? { gitStatus: ensured.gitStatus } : {}),
+    ...(ensured.gitStatusFetchedAt !== undefined ? { gitStatusFetchedAt: ensured.gitStatusFetchedAt } : {}),
   };
 }
 

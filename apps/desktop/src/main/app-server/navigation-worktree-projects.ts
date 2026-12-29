@@ -10,7 +10,7 @@ const PROJECT_PROBE_BATCH_SIZE = 16;
 type WorktreeProjectOptions = {
   signal?: AbortSignal;
   directoryOverlays?: Record<string, DirectoryOverlayState>;
-  gitStatusByKey?: Record<string, { gitStatus?: NavigationDirectoryGitStatus } | undefined>;
+  gitStatusByKey?: Record<string, { gitStatus?: NavigationDirectoryGitStatus; gitStatusFetchedAt?: number } | undefined>;
 };
 type WorktreeProjects = Pick<NavigationQueryIndex, "directories" | "worktreeProjectAliases" | "worktreeRepositorySources">;
 
@@ -104,6 +104,7 @@ async function resolveGitWorktreeProjects(
         key, kind: "directory", path: parentPath, label: path.posix.basename(parentPath) || parentPath,
         threadKeys: [], needsAttentionCount: 0,
         gitStatus: options.gitStatusByKey?.[key]?.gitStatus,
+        gitStatusFetchedAt: options.gitStatusByKey?.[key]?.gitStatusFetchedAt,
         repositoryKey: worktree.gitStatus?.originRepository ?? worktree.repositoryKey,
         repositoryKeys: worktree.gitStatus?.remoteRepositories ?? worktree.repositoryKeys,
       };

@@ -714,25 +714,24 @@ function upsertLaunchpadDirectory(
     && existingDirectory
     ? existingDirectory.label
     : displayLaunchpadDirectoryLabel(launchpad, existingDirectory);
-  const detailedGitStatus = existingDirectory?.gitStatus && "branches" in existingDirectory.gitStatus
+  const detailedGitStatus = options?.preserveExistingDirectoryAuthority && launchpad.branchName
+    && existingDirectory?.gitStatus && "branches" in existingDirectory.gitStatus
     ? existingDirectory.gitStatus : undefined;
-  const authoritativeBranchNames = new Set([
-    ...(detailedGitStatus?.branches ?? []),
-    ...(detailedGitStatus?.branchDetails ?? []).map(
+  const authoritativeBranchNames = detailedGitStatus && new Set([
+    ...(detailedGitStatus.branches ?? []),
+    ...(detailedGitStatus.branchDetails ?? []).map(
       (branch) => branch.name,
     ),
-    ...(detailedGitStatus?.baseBranches ?? []),
-    ...(detailedGitStatus?.baseBranchDetails ?? []).map(
+    ...(detailedGitStatus.baseBranches ?? []),
+    ...(detailedGitStatus.baseBranchDetails ?? []).map(
       (branch) => branch.name,
     ),
   ]);
   const branchName =
-    options?.preserveExistingDirectoryAuthority
-    && existingDirectory
-    && authoritativeBranchNames.size > 0
+    authoritativeBranchNames?.size
     && launchpad.branchName
     && !authoritativeBranchNames.has(launchpad.branchName)
-      ? existingDirectory.gitStatus?.currentBranch
+      ? detailedGitStatus?.currentBranch
       : launchpad.branchName;
   const normalizedLaunchpad = {
     ...launchpad,
@@ -4766,6 +4765,7 @@ export function useThreadNavigation(
     if (optimisticOverlayOwnerRef.current !== currentOverlayOwner) {
       optimisticOverlayOwnerRef.current = currentOverlayOwner;
       optimisticOverlayRef.current?.clear();
+      directoryGit.resetOwner();
     }
     const pages = new Map([...boundedNavigation.resources].flatMap(([id, resource]) => resource.state.page ? [[id, resource.state.page] as const] : []));
     const changed = pages.size !== acceptedPages.size
@@ -4813,7 +4813,21 @@ export function useThreadNavigation(
       // selection page can land together. Eligibility of the index must not
       // admit the selection page's pre-command pin or disclosure fields.
       const directoryIndexPage = pages.get("directory-index");
+      const config = launchpadConfiguration.value;
+      const directoryRows = indexLoadedDirectoryRows(boundedNavigation.directories.filter((directory) => !removedDirectoryKeysRef.current.has(directory.key)).map((directory) => ({ ...directory,
+        ...(config?.directoryKey === directory.key
+          ? { launchpad: config.launchpad ? { ...config.launchpad,
+              prompt: draftStore?.get(buildLaunchpadComposerScopeKey(directory.key))?.draft ?? "",
+              imageAttachments: draftStore?.get(buildLaunchpadComposerScopeKey(directory.key))?.imageAttachments,
+              fileAttachments: draftStore?.get(buildLaunchpadComposerScopeKey(directory.key))?.fileAttachments } : undefined } : {}),
+      })));
       const gitObservations = new Map<string, NavigationDirectoryGitStatus>();
+      // A history selection may have only its configuration at first. Do
+      // not consume that observation before there is a row to receive it.
+      if (config?.directoryKey && directoryRows.has(config.directoryKey) && config.directoryGitStatus && launchpadConfiguration.directoryGitOrder
+        && directoryGit.accept(config.directoryKey, launchpadConfiguration.directoryGitOrder, config.gitStatusFetchedAt)) {
+        gitObservations.set(config.directoryKey, config.directoryGitStatus);
+      }
       const changedDirectoryFields = new Map<string, NavigationDirectorySummary>();
       for (const [id, page] of changedPages) {
         const resource = boundedNavigation.resources.get(id);
@@ -4821,9 +4835,15 @@ export function useThreadNavigation(
         if (!state || state.stale || !federationTargetsEqual(state.request.federationTarget, rendererFederationTarget)) continue;
         if (directoryIndexPage && navigationPagePredates(page, directoryIndexPage)) continue;
         for (const directory of [...page.directories ?? [], ...page.selectionDirectory ? [page.selectionDirectory] : []]) {
-          if (directory.gitStatus && resource.directoryGitOrder && !resource.restoredFromCache
-            && directoryGit.accept(directory.key, resource.directoryGitOrder)) {
-            gitObservations.set(directory.key, directory.gitStatus);
+          // Owners predating sample times cannot establish that their
+          // cached index is fresher than a selected checkout probe.
+          const preferConfiguration = config?.directoryKey === directory.key && config.directoryGitStatus
+            && (config.gitStatusFetchedAt === undefined || directory.gitStatusFetchedAt === undefined
+              || config.gitStatusFetchedAt >= directory.gitStatusFetchedAt);
+          if (directory.gitStatus && resource.directoryGitOrder && !resource.restoredFromCache && !preferConfiguration
+            && directoryGit.accept(directory.key, resource.directoryGitOrder, directory.gitStatusFetchedAt)) {
+            const detailed = gitObservations.get(directory.key);
+            gitObservations.set(directory.key, withDirectoryGitDetails(directory.gitStatus, detailed) ?? directory.gitStatus);
           }
           const patched = directoryPatchReadsRef.current.get(directory.key)?.get(id);
           if (!patched || patched.request !== state.request
@@ -4831,11 +4851,6 @@ export function useThreadNavigation(
             changedDirectoryFields.set(directory.key, directory);
           }
         }
-      }
-      const config = launchpadConfiguration.value;
-      if (config?.directoryKey && config.directoryGitStatus && launchpadConfiguration.directoryGitOrder
-        && directoryGit.accept(config.directoryKey, launchpadConfiguration.directoryGitOrder)) {
-        gitObservations.set(config.directoryKey, config.directoryGitStatus);
       }
       const pendingDirectoryPins = new Set(pendingDirectoryPinsRef.current.keys());
       // A late exact, lens or tray reply can still be current for its own
@@ -4897,13 +4912,6 @@ export function useThreadNavigation(
       setAcceptedPages(pages);
       acceptedDefaultsRef.current = launchpadConfiguration.value;
       acceptedDraftHydrationRef.current = draftStore?.hydrationVersion;
-      const directoryRows = indexLoadedDirectoryRows(boundedNavigation.directories.filter((directory) => !removedDirectoryKeysRef.current.has(directory.key)).map((directory) => ({ ...directory,
-        ...(launchpadConfiguration.value?.directoryKey === directory.key
-          ? { launchpad: launchpadConfiguration.value.launchpad ? { ...launchpadConfiguration.value.launchpad,
-              prompt: draftStore?.get(buildLaunchpadComposerScopeKey(directory.key))?.draft ?? "",
-              imageAttachments: draftStore?.get(buildLaunchpadComposerScopeKey(directory.key))?.imageAttachments,
-              fileAttachments: draftStore?.get(buildLaunchpadComposerScopeKey(directory.key))?.fileAttachments } : undefined } : {}),
-      })));
       directoryGit.retain(directoryRows, getLaunchpadSelectionDirectoryKey(selectedItemKeyRef.current));
       // A directory that left the list needs no record of its last patch.
       for (const key of directoryPatchReadsRef.current.keys()) {
@@ -5705,9 +5713,7 @@ export function useThreadNavigation(
         const params = event.notification
           .params as NavigationDirectoryGitStatusUpdatedNotification["params"];
         const hasDirectoryNow = stateRef.current.rows?.directoryRows.has(params.directoryKey);
-        if (hasDirectoryNow || pendingPickedLaunchpadRef.current.has(params.directoryKey)) {
-          directoryGit.patch(params.directoryKey);
-        }
+        if (!directoryGit.live(params, Boolean(hasDirectoryNow) || pendingPickedLaunchpadRef.current.has(params.directoryKey))) return;
         if (!hasDirectoryNow) {
           pendingDirectoryGitStatusRef.current.set(
             params.directoryKey,
@@ -8988,10 +8994,10 @@ export function useThreadNavigation(
         if (pick.canceled) {
           return undefined;
         }
-        const result = await desktopApi.registerDirectoryFromDisk({
+        const result = await directoryGit.register(() => desktopApi.registerDirectoryFromDisk!({
           path: pick.path,
           preferredBackend,
-        });
+        }));
         if (!result.ok) {
           recordPickDirectoryError(result.message);
           return undefined;
@@ -8999,7 +9005,7 @@ export function useThreadNavigation(
         updateRemovedDirectoryKey(result.directoryKey, false);
         pendingPickedDirectoryKey = result.directoryKey;
         pendingPickedLaunchpadRef.current.set(result.directoryKey, result.launchpad);
-        if (result.gitStatus === undefined) directoryGit.patch(result.directoryKey);
+        if (result.gitStatus === undefined) directoryGit.patch(result.directoryKey, result.gitStatusFetchedAt);
         pendingDirectoryGitStatusRef.current.delete(result.directoryKey);
         setLocalLaunchpads((current) => ({
           ...current,
@@ -9012,7 +9018,7 @@ export function useThreadNavigation(
         const selectionKey = buildLaunchpadSelectionKey(result.directoryKey);
         setSelectedItemKey(selectionKey);
         const finishRefresh = result.gitStatus !== undefined
-          ? directoryGit.beginRegistrationRefresh(result.directoryKey) : undefined;
+          ? directoryGit.beginRegistrationRefresh(result.directoryKey, result.gitStatusFetchedAt) : undefined;
         try {
           await refresh(selectionKey, undefined, true);
         } finally {
@@ -9079,15 +9085,15 @@ export function useThreadNavigation(
       if (pick.canceled) {
         return undefined;
       }
-      const result = await desktopApi.registerDirectoryFromDisk({
+      const result = await directoryGit.register(() => desktopApi.registerDirectoryFromDisk!({
         path: pick.path,
-      });
+      }));
       if (!result.ok) {
         recordPickDirectoryError(result.message);
         return undefined;
       }
       updateRemovedDirectoryKey(result.directoryKey, false);
-      directoryGit.patch(result.directoryKey);
+      directoryGit.patch(result.directoryKey, result.gitStatusFetchedAt);
       pendingDirectoryGitStatusRef.current.delete(result.directoryKey);
       setLocalLaunchpads((current) => ({
         ...current,

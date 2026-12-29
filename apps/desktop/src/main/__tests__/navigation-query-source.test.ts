@@ -38,7 +38,7 @@ const mocks = vi.hoisted(() => {
       readNavigationSourceVersion: vi.fn(() => "unchanged"),
       getThreadPrAutoDispatchPending: vi.fn(async () => undefined),
       readNavigationQueryIndex: vi.fn((_params: { threads: NavigationThreadSummary[] }): NavigationQueryIndex => ({ threads: [], directories: [] })),
-      readDirectoryGitStatusCache: vi.fn(async (): Promise<Record<string, { gitStatus: NavigationDirectoryGitStatus }>> => ({})),
+      readDirectoryGitStatusCache: vi.fn(async (): Promise<Record<string, { gitStatus: NavigationDirectoryGitStatus; fetchedAt?: number }>> => ({})),
       listAllActivePrStatusWatches: vi.fn(async (): Promise<ThreadPullRequestWatchSummary[]> => []),
     },
     messaging: {
@@ -1067,8 +1067,8 @@ it("publishes the repository once when a same-named worktree has a saved project
         } }).map((directory) => ({ ...directory, repositoryKey })),
       }));
       mocks.store.readDirectoryGitStatusCache.mockResolvedValue({
-        [repoKey]: { gitStatus: { currentBranch: "main" } },
-        [worktreeKey]: { gitStatus: { currentBranch: "topic", originRepository: repositoryKey } },
+        [repoKey]: { fetchedAt: 10, gitStatus: { currentBranch: "main" } },
+        [worktreeKey]: { fetchedAt: 20, gitStatus: { currentBranch: "topic", originRepository: repositoryKey } },
       });
 
       const index = await source.read();
@@ -1077,6 +1077,7 @@ it("publishes the repository once when a same-named worktree has a saved project
         protocol: 2, inventory: "owner", consumer: "agent-tool", query: { kind: "directory-index" },
       } }).directories!.filter((row) => row.kind === "directory");
       expect(projects.map((row) => row.path)).toEqual([repo]);
+      expect(projects[0]?.gitStatusFetchedAt).toBe(10);
       expect(findPeerCounterpartDirectory({ kind: "directory", label: "Project", repositoryKey }, projects))
         .toMatchObject({ key: repoKey, counts: { total: 1 }, gitStatus: { currentBranch: "main" }, pinnedRank: "1024", directoryThreadsCollapsed: true });
       const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", inventory: "owner", query: { kind: "directory-index" } };

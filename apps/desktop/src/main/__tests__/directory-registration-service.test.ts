@@ -111,6 +111,7 @@ describe("registerDirectoryFromDisk", () => {
     ensure.mockImplementation(async (request) => ({
       ...await baseEnsure(request),
       gitStatus,
+      gitStatusFetchedAt: 123,
     }));
     const result = await registerDirectoryFromDisk({ path: "/tmp/sample" }, {
       ensureDirectoryLaunchpad: ensure,
@@ -119,6 +120,7 @@ describe("registerDirectoryFromDisk", () => {
     });
     assertOk(result);
     expect(result).toHaveProperty("gitStatus", gitStatus);
+    expect(result).toHaveProperty("gitStatusFetchedAt", 123);
   });
 
   it("seeds a launchpad and returns canonical metadata for a git repo", async () => {
