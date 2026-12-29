@@ -1098,6 +1098,7 @@ main:has(> .dreaming-header) { container-type: inline-size; }
   .factory-bar select { flex-basis: auto; width: 100%; }
 }
 .factory-summary { margin: 4px 0 8px; }
+.dream-scans summary { min-height: 44px; padding-block: 12px; color: var(--bright); }
 .factory-feed h2 { margin: 24px 0 6px; font-size: 1.16rem; text-transform: none; color: inherit; }
 .factory-feed article.dream-scan {
   margin-top: 8px; padding: 12px 14px; border: 1px solid var(--line);

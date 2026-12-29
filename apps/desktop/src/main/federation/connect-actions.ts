@@ -630,7 +630,8 @@ export class ConnectActions {
       for (const entry of feed) {
         const row = tuple(entry.kind, entry.title, entry.projectKey, entry.project, entry.updatedAt,
           entry.detail, entry.todoId, entry.state, entry.steps, entry.until,
-          entry.scope, entry.source, entry.count, entry.coverage);
+          entry.scope, entry.source, entry.count, entry.coverage,
+          entry.child && tuple(entry.child.threadId, entry.child.backend), entry.scanScopes);
         budget -= encodeCbor(row).length;
         if (budget < 0 || rows.length === 100) break;
         rows.push(row);

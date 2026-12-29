@@ -29,7 +29,7 @@ export class FactoryReads {
 
   status(id: string) { return this.entries.get(id); }
 
-  follow(sources: Source[], refresh = false) {
+  follow(sources: Source[], refresh = false, supersede = false) {
     const wanted = new Set(sources.map(source => source.id));
     for (const [id, entry] of this.entries) if (!wanted.has(id)) {
       this.entries.delete(id);
@@ -37,7 +37,7 @@ export class FactoryReads {
     }
     for (const source of sources) {
       const prior = this.entries.get(source.id);
-      if (prior && prior.source.link === source.link && (!refresh || prior.pending)) continue;
+      if (prior && prior.source.link === source.link && (!refresh || prior.pending && !supersede)) continue;
       if (prior) this.waiting.delete(prior);
       const entry: Entry = { source, pending: true };
       if (prior?.source.link === source.link) entry.result = prior.result;

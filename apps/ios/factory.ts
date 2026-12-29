@@ -34,9 +34,11 @@ export class FactoryScreen {
   private content = "";
   private lastView = "";
   private refresh = false;
+  private supersede = false;
   active = false;
 
-  constructor(private readonly changed: () => void, private readonly open: (from: InboxReturn) => void) {
+  constructor(private readonly changed: () => void, private readonly open: (from: InboxReturn) => void,
+    private readonly openFix: (route: InboxRoute, child: NonNullable<ConnectDreamingRow["child"]>, title: string) => void) {
     this.reads = new FactoryReads(() => {
       this.lastView = "";
       changed();
@@ -73,7 +75,7 @@ export class FactoryScreen {
   returned() {
     // A refresh issued before the receipt can still be in flight. Give
     // the returning screen a new read lifetime, retaining both filters.
-    this.reads.follow([]);
+    this.supersede = true;
     this.refresh = true;
     this.changed();
   }
@@ -82,8 +84,8 @@ export class FactoryScreen {
     this.reads.follow(!this.active ? [] : routes.flatMap(({ id, state, factory }) => {
       const token = link(id);
       return state === "live" && factory && token ? [{ id, link: token, read: factory }] : [];
-    }), this.refresh && visible);
-    if (visible) this.refresh = false;
+    }), this.refresh && visible, this.supersede);
+    if (visible) this.refresh = this.supersede = false;
   }
 
   render(routes: InboxRoute[], term: string) {
@@ -156,7 +158,11 @@ export class FactoryScreen {
         ...[...projects].map(([key, label]) => new window.Option(label, key)));
       this.project.value = this.selected;
     }
-    const shown = entries.filter(({ row, key }) => (!this.selected || key === this.selected)
+    const shown = entries.filter(({ row, key, route }) => (!this.selected || key === this.selected
+      || row.scanScopes?.some(scope => {
+        const [kind, ...project] = scope.split(":");
+        return JSON.stringify([route.id, project.join(":") || undefined, kind]) === this.selected;
+      }))
       && (!term || [row.title, row.detail, projects.get(key), labels[row.kind], states[row.state], ...row.steps ?? []]
         .some(value => value?.toLowerCase().includes(term.toLowerCase()))));
     const status = loaded ? [Number.isFinite(checked) && "Phone refreshed " + new Date(checked).toLocaleTimeString(),
@@ -165,22 +171,31 @@ export class FactoryScreen {
     this.gaps.hidden = !warnings;
     if (this.gaps.textContent !== warnings) this.gaps.textContent = warnings;
     if (this.summary.textContent !== status) this.summary.textContent = status;
-    const signature = JSON.stringify([!!loaded, shown.map(({ row, route }) => [row, route.id, route.name, route.writable])]);
+    const signature = JSON.stringify([!!loaded, shown.map(({ row, route }) => [row, route.id, route.name, route.writable, this.reads.status(route.id)?.pending])]);
     if (signature !== this.content) {
       this.content = signature;
       const parts: HTMLElement[] = [];
       const scans = shown.filter(item => item.row.kind === "scan");
-      for (const { row, key } of scans) {
+      const more = el("details", "", "dream-scans");
+      const computers = new Set<string>();
+      for (const { row, key, route } of scans) {
         const box = el("article", "", "dream-scan");
         const completed = row.state === "recent";
-        const coverage = row.coverage === "partial" ? "Partial scan" : row.coverage === "old" ? "Old scan" : "Coverage unknown";
+        const old = row.coverage === "old" || Date.now() - row.updatedAt > 86_400_000;
+        const coverage = (old ? "Old · " : "") + (row.coverage === "partial" ? "Partial scan" : "Coverage unknown");
         const when = new Date(row.updatedAt).toLocaleString();
         box.append(el("strong", projects.get(key)!), el("h3", (completed ? "Last scan" : "Last run · " + row.title) + " · " + when),
-          el("p", coverage + " · 7 days" + (row.count ? " · " + row.count + " still open" :
+          el("p", coverage + " · 7 days" + (row.count ? " · " + (row.coverage === "partial" ? "At least " : "") + row.count + " still open" :
             row.count === 0 && completed && row.coverage === "unknown" ? " · Nothing still open from this scan" : " · Open count unknown")));
         if (row.detail) box.append(el("p", row.detail + (row.until ? " · " + new Date(row.until).toLocaleString() : "")));
         if (row.source) box.append(el("small", "Scanned by " + row.source, "todo-sub"));
-        parts.push(box);
+        if (computers.has(route.id)) more.append(box);
+        else parts.push(box);
+        computers.add(route.id);
+      }
+      if (more.childElementCount) {
+        more.prepend(el("summary", "More scan details (" + more.childElementCount + ")"));
+        parts.push(more);
       }
       if (loaded && !scans.length) parts.push(el("p", "Last scan unknown for this selection.", "todo-sub"));
       const groups: [string, ConnectDreamingRow["kind"][], string][] = [
@@ -195,7 +210,7 @@ export class FactoryScreen {
         if (!loaded || !rows.length && !empty) continue;
         parts.push(el("h2", name));
         if (!rows.length) parts.push(el("p", empty, "todo-sub"));
-        if (name === "In progress" && rows.length) parts.push(el("p", "Choose Mark live on the owner’s desktop after adoption.", "todo-sub"));
+        if (name === "In progress" && rows.some(item => item.row.state !== "failed")) parts.push(el("p", "Choose Mark live on the owner’s desktop after adoption.", "todo-sub"));
         if (name === "Schedules") parts.push(el("p", "Manage schedules on the owner’s desktop.", "todo-sub"));
         if (name === "Factory") parts.push(el("p", "Latest 100 workflow runs per computer. Older holds may be missing.", "todo-sub"));
         const rank = (row: ConnectDreamingRow) => name !== "Factory" ? kinds.indexOf(row.kind)
@@ -222,17 +237,24 @@ export class FactoryScreen {
     }
     if (row.kind === "repair" && !row.detail) node.append(el("p", "No evidence supplied · Cost unmeasured", "todo-sub"));
     if (row.until) node.append(el("p", (row.kind === "schedule" ? "Next run · " : "Held until ") + new Date(row.until).toLocaleString()));
-    if (row.steps?.length) {
-      if (row.kind === "repair") node.append(el("small", "Checks before adoption"));
+    if (row.kind === "repair" && row.steps?.length) node.append(el("p", row.steps.join(" "), "todo-sub"));
+    else if (row.steps?.length) {
       if (row.kind === "workflow") node.append(el("small", "Recent activity"));
       const list = el("ol");
       list.append(...row.steps.map(step => el("li", step)));
       node.append(list);
     }
-    const { todoId } = row;
+    const { todoId, child } = row;
+    if (row.kind === "started" && child) {
+      const button = el("button", "Open fix thread", "todo-act");
+      button.setAttribute("aria-label", "Open fix thread · " + row.title + " · " + location);
+      button.onclick = () => { if (button.isConnected) this.openFix(route, child, row.title); };
+      node.append(button);
+    }
     if (todoId && row.state !== "running") {
       const review = el("button", row.kind === "repair" ? "Review repair" : row.kind === "reflection" ? "Review guidance" : reviewOnly ? "Review correction" : "Review to-do", "todo-act");
       review.setAttribute("aria-label", review.textContent + " · " + row.title + " · " + location);
+      review.disabled = !!this.reads.status(route.id)?.pending;
       review.dataset.key = JSON.stringify([route.id, todoId]);
       review.onclick = () => {
         if (!review.isConnected) return;

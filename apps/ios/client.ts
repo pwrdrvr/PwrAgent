@@ -1618,7 +1618,10 @@ function openDashboard(returnTo?: ReviewReturn) {
     detail: detailContent, status: detailStatus, announce: toast,
     reopen: from => activeDashboard?.openInbox(from),
   });
-  const factory = new FactoryScreen(() => { render(); }, from => inbox.open(from));
+  const factory = new FactoryScreen(() => { render(); }, from => inbox.open(from), (route, child, title) => {
+    connect(route.host, { id: child.threadId, backend: child.backend, remote: route.remote, machine: route.name, title },
+      undefined, { label: "Dreaming", dreaming: () => factory.returned() });
+  });
   signal.addEventListener("abort", () => factory.follow([], () => undefined), { once: true });
   let inboxes: InboxRoute[] = [];
   let selectionId = 0;

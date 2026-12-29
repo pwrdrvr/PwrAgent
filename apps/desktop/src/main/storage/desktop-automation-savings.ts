@@ -22,10 +22,16 @@ export function automationSavingsStorage(db = getAppStateDb()) {
 export function readPhoneDreaming(cards: readonly ThreadTodo[], db = getAppStateDb()) {
   const store = automationSavingsStorage(db);
   const studies = store.studies().filter(item => item.builderKey);
-  const keys = new Set([...cards.map(c => c.key), ...studies.map(s => s.builderKey)].filter(isDreamingBuilderKey));
-  const outcomes = new ThreadTodoStore(db).verifiedBuilders([...keys]).map(({ todo, receipt }) => ({
-    key: todo.key!, todoId: todo.id, status: todo.status, backend: todo.backend, threadId: todo.threadId,
-    destination: (todo.targetProject ?? todo.sourceProject)?.key, projectKey: receipt.projectKey, claimed: receipt.claimed, tracked: receipt.tracked, child: todo.startedThread,
+  const todos = new ThreadTodoStore(db);
+  // Failed environment setup is intentionally ineligible for adoption.
+  // Check recent completions separately and verify each builder receipt.
+  const recent = todos.list({ status: "done", limit: 100 }).filter(todo => todo.startedThread);
+  const keys = new Set([...cards.map(c => c.key), ...recent.map(c => c.key), ...studies.map(s => s.builderKey)].filter(isDreamingBuilderKey));
+  const outcomes = todos.verifiedBuilders([...keys]).map(({ todo, receipt }) => ({
+    title: todo.title, updatedAt: todo.resolvedAt ?? todo.updatedAt, key: todo.key!, todoId: todo.id,
+    status: todo.status, backend: todo.backend, threadId: todo.threadId,
+    destination: (todo.targetProject ?? todo.sourceProject)?.key, projectKey: receipt.projectKey,
+    claimed: receipt.claimed, tracked: receipt.tracked, child: todo.startedThread,
   }));
   return { ...store.dreamingStatus(), ...new AutomationStore(db).dreamingSchedules(), outcomes, studies };
 }

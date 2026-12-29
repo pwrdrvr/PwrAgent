@@ -63,14 +63,14 @@ it("reads only visible open proposals and thread steps on the selected computer,
 
 // Exercise the production card store, gateway, Inbox review, prompt binding,
 // receipt and resolve. Only the final provider launch is replaced.
-it("replays an accepted worktree repair once on its target project behind a gateway", async () => {
+it.each([false, true])("replays a repair once on its owner and keeps the visible child after setup failure = %s", async failed => {
   const db = openInMemoryStateDb();
   onTestFinished(() => { db.close(); });
   const service = new ThreadTodoService({ store: new ThreadTodoStore(db), now: () => 1000 });
   running.service = service;
   const startThread = vi.fn<ThreadTodoActionRunners["startThread"]>(async ({ claimBuilder }) => {
     claimBuilder!(targetProject);
-    return { backend: "codex", threadId: "new" };
+    return { backend: "codex", threadId: "new", ...(failed && { setupFailure: "private setup log" }) };
   });
   service.setRunners({ startThread, mergePullRequest: vi.fn() });
   const targetProject = { key: "directory:/work/A", path: "/work/A", label: "Shop", kind: "directory" as const };
@@ -133,6 +133,16 @@ it("replays an accepted worktree repair once on its target project behind a gate
   const after = await saved();
   expect(after.map(row => row.get(1))).toEqual(["scan", "started"]);
   expect(after[0]!.get(13)).toBe(0);
+  expect(after[1]!.get(15)).toEqual(tuple("new", "codex"));
+  expect(after[1]!.get(8)).toBe(failed ? "failed" : "running");
+  expect(after[1]!.get(6)).not.toContain("private");
+  expect(after[1]!.get(5)).toBeGreaterThan(0);
+  if (failed) {
+    const prior = owner.owner.index;
+    owner.owner.index = async signal => ({ ...await prior(signal), threads: [current] });
+    expect((await saved()).map(item => item.get(1))).toEqual(["scan"]);
+    return;
+  }
   const ledger = automationSavingsStorage(db);
   const study = { id: todo.id, ...evidence, builderKey: card.key, metric: "failurePct" as const,
     startedAt: 1000, before: 30, beforeRuns: 20 };

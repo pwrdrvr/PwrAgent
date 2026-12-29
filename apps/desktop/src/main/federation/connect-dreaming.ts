@@ -50,7 +50,7 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
   }
 
   const verified = new Map(status.outcomes.map(item => [item.todoId, item]));
-  const open = new Map<string, ThreadTodo>();
+  const open = new Map<string, { card: ThreadTodo; row: Row }>();
   const reviews: Row[] = [];
   for (const card of cards) {
     if (card.status !== "open") continue;
@@ -76,8 +76,10 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
     const location = place(card, profile ? { targetProjectKey: projectKey } : { projectKey });
     if (!location) continue;
     const action = card.action;
-    const blocked = repair && (receipt?.claimed || viewerOnly || action?.type !== "start_thread" || action.workMode !== "worktree"
-      || action.executionMode !== "default" || action.directorDestination || card.dispatchDefaults?.startThroughViewer);
+    const blocked = !repair ? undefined : receipt?.claimed ? "Start already claimed. Check the owner’s desktop."
+      : viewerOnly || card.dispatchDefaults?.startThroughViewer ? "Requires the desktop viewer."
+        : action?.type !== "start_thread" || action.workMode !== "worktree" || action.executionMode !== "default"
+          || action.directorDestination ? "Different destination, workspace or access required." : undefined;
     const state = blocked ? "desktop" : running(card.id) ? "running" : card.error ? "failed"
       : threadTodoBlockingItems(card).length ? "held" : "open";
     // Legacy drafts contain script bodies, corrections contain patches, and
@@ -87,15 +89,12 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
       : kind === "reflection" ? text.match(/\d+ [\w -]+ incidents in \d+ sampled handoffs over 7 days, \d+ likely retries\.|\d+ → \d+ bytes\./u)?.[0]
         : kind === "correction" ? text.match(/^\d+ corrections in 7 days(?: · \d+ (?:projects|retry|retries|declined findings?))*/u)?.[0]
           : text.match(/^[\w.-]+ · \d+ sampled runs in 7 days · \d+\.\d{2} USD · \d+ tokens\./u)?.[0];
-    const failures = evidence?.match(/(\d+) failed · (\d+) with errors · (\d+) retried/u);
-    const recurring = failures?.slice(1).some(value => Number(value) >= 2);
-    const steps = repair ? recurring
-      ? ["Replay the failure with synthetic inputs.", "Check that failures stay visible and corrected input runs once."]
-      : ["Compare calls and tokens on identical, changed and failed inputs.", "Verify equivalent results before adoption."]
+    const steps = blocked ? [blocked] : repair ? ["Review the proposed checks in the full repair prompt."]
       : kind === "reflection" ? ["Check the current instructions and preserve approvals before applying changes on the computer."] : undefined;
-    open.set(card.id, card);
-    reviews.push({ ...location, kind, title: boundedText(card.title, 200), updatedAt: card.updatedAt, state,
-      detail: evidence, steps, todoId: blocked ? undefined : card.id });
+    const row: Row = { ...location, kind, title: boundedText(card.title, 200), updatedAt: card.updatedAt, state,
+      detail: evidence, steps, todoId: blocked ? undefined : card.id };
+    open.set(card.id, { card, row });
+    reviews.push(row);
   }
 
   const last = status.last;
@@ -108,9 +107,14 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
     matched ||= !!latest;
     let count = 0;
     for (const ref of scan.open) {
-      const card = open.get(ref.todoId);
+      const review = open.get(ref.todoId);
+      if (!review) continue;
+      const { card, row } = review;
       if (card?.key === ref.key && card.backend === ref.actor.backend && card.threadId === ref.actor.threadId
-        && (!location.projectKey || threadTodoActionProject(card)?.key === (scan.projectKey ?? scan.targetProjectKey))) count++;
+        && (!location.projectKey || threadTodoActionProject(card)?.key === (scan.projectKey ?? scan.targetProjectKey))) {
+        count++;
+        (row.scanScopes ??= []).push(location.projectKey ? location.scope + ":" + location.projectKey : "profile");
+      }
     }
     const old = now - scan.at > 86_400_000 || !!latest && latest.at > scan.at;
     const coverage = scan.sampled || count < scan.open.length ? "partial" : old ? "old" : "unknown";
@@ -123,11 +127,20 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
     updatedAt: last.at, state: last.status === "failed" ? "failed" : "running", coverage: "unknown" });
 
   rows.push(...reviews);
+  for (const receipt of verified.values()) {
+    const child = receipt.child;
+    if (!child?.setupFailure || child.instanceId || !actorOf(child) || !receipt.claimed || receipt.tracked
+      || receipt.status !== "done" || !receipt.destination || receipt.projectKey && receipt.projectKey !== receipt.destination) continue;
+    const location = place(receipt, receipt.projectKey ? { projectKey: receipt.projectKey } : { targetProjectKey: receipt.destination });
+    if (location) rows.push({ ...location, kind: "started", state: "failed", title: boundedText(receipt.title, 200),
+      updatedAt: receipt.updatedAt, detail: "Setup failed · Check the fix thread", child: { threadId: child.threadId, backend: child.backend } });
+  }
   for (const start of status.startedFixes ?? []) {
     const location = place(start.actor, start);
     if (!location || !start.startedThread || start.startedThread.instanceId || !actorOf(start.startedThread)) continue;
     rows.push({ ...location, kind: "started", state: "running", title: boundedText(start.title, 200),
-      updatedAt: 0, detail: "Started · Awaiting adoption" });
+      updatedAt: verified.get(start.todoId)?.updatedAt ?? 0, detail: "Started · Awaiting adoption",
+      child: { threadId: start.startedThread.threadId, backend: start.startedThread.backend } });
   }
   for (const study of status.studies) {
     const owner = verified.get(study.id);
@@ -135,8 +148,12 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
       || owner.child.instanceId || !actorOf(owner.child) || owner.projectKey !== study.projectKey
       || !owner.destination || owner.destination !== (study.projectKey ?? study.targetProjectKey)) continue;
     const location = place(owner, { projectKey: study.projectKey ?? undefined, targetProjectKey: study.targetProjectKey });
+    const result = study.final?.status;
+    const label = result === "improved" ? "Better after" : result === "regressed" ? "Worse after"
+      : result === "unchanged" ? "Unchanged" : result === "inconclusive" ? "Inconclusive"
+        : now - study.startedAt >= 7 * 86_400_000 ? "Ready to update on desktop" : "Collecting";
     if (location) rows.push({ ...location, kind: "measurement", state: "recent", updatedAt: study.startedAt,
-      title: boundedText(study.slug + " · " + (study.final?.status ?? "collecting"), 200), detail: measured(study) });
+      title: boundedText(study.slug + " · " + label, 200), detail: measured(study) });
   }
   for (const schedule of status.schedules) {
     const location = place(schedule, schedule);

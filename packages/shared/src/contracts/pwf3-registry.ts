@@ -703,6 +703,7 @@ export const connectDreamingRow = row({
   steps: opt(array(units(120), 8)), until: opt(u53),
   scope: opt(one("profile", "project", "target")), source: opt(units(160)),
   count: opt(u32), coverage: opt(one("partial", "unknown", "old")),
+  child: opt(threadKey), scanScopes: opt(array(text(80, 1), 16)),
 });
 export type ConnectDreamingRow = Infer<typeof connectDreamingRow>;
 export type ConnectFactoryRow = Infer<typeof connectFactoryRow>;

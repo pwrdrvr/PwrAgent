@@ -811,3 +811,29 @@ it("does not let a refresh from before a start undo the receipt on Back", async 
   expect(page.main.querySelector(".factory-bar select").selectedOptions[0].textContent).toBe("Shop · Studio");
   expect(factory).toHaveBeenCalledTimes(3);
 });
+
+it("shows the project repair counted by its profile scan and limits child navigation to its owner", async () => {
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }], {
+    version: 19, answer(owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
+      const rows = [tuple("scan", "Completed", undefined, undefined, start, undefined, undefined, "recent")
+        .set(11, "profile").set(13, 1).set(14, "unknown"),
+      tuple("repair", "Fix " + owner.name, "project", "App", start, undefined, "fix", "open")
+        .set(11, "target").set(16, ["profile"]),
+      tuple("started", "Started on " + owner.name, "project", "App", start, "Setup failed", undefined, "failed")
+        .set(11, "project").set(15, tuple("new", "codex"))];
+      return new Map([[10, tuple(rows.length)], [6, rows]]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Dreaming", page.main);
+  await page.pick("Local profile · Mini");
+  const feed = page.main.querySelector(".factory-feed");
+  expect(feed.textContent).toContain("Fix Mini");
+  expect(feed.textContent).not.toContain("Fix Studio");
+  await page.pick("App · Mini");
+  expect(feed.textContent).toContain("Started on Mini");
+  expect(feed.textContent).not.toContain("Started on Studio");
+  expect(page.button("Open fix thread", feed)).toBeDefined();
+});
