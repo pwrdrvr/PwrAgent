@@ -29,9 +29,11 @@ Unless the operator overrides, use `manage_thread_reactions` on the work thread.
 
 - 👀 Add when starting all three audits on a committed branch. Run [DST](.agents/skills/dst-state-machine-audit/SKILL.md), [model-based bug hunting](.agents/skills/model-based-bug-hunt/SKILL.md) and [scaling](.agents/skills/pwragent-scaling-audit/SKILL.md) before PR.
 - 🚀 Add once review with auto-fix has run.
-- 🔭 For UX or workflow changes, use a Claude Opus 5.6 1M high child in the same worktree for upfront design. Add after the same child reviews the implementation and fixes are addressed.
+- 🔭 For UX or workflow changes, use a same-worktree child for upfront design via the Claude provider, Opus 5.6 (1M, high). Use Antigravity only on operator request. Add after the same child reviews the implementation and you address its findings.
 
 For major development, clear only affected reactions and restore them on rerun. Keep 🔭 for unrelated changes. CI fixes and conflict rebases alone require no reruns.
+
+After merge, remove only 👀, 🚀 and 🔭. After a direct push to `main`, remove those markers and add ✅ once `origin/main` contains the intended commits.
 
 ## Bounded Command Output
 

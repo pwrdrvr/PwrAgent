@@ -11,6 +11,7 @@ export const Pwf3ConnectVersion = {
 } as const;
 export const PWF3_CONNECT_NAVIGATION_VERSION = 5;
 export const PWF3_GIT_WORKSPACE_VERSION = 2;
+export const PWF3_VOICE_MERGE_VERSION = 3;
 
 export const PWF3_LENS_RANGE_VERSION = 12;
 export const PWF3_MCP_AUTHORIZATION_FAILURES_VERSION = 13;
@@ -73,7 +74,10 @@ export const pwf3ProfileHistory = {
   ],
   THREAD_TODOS: [[1, "todos", "threadTodos"]],
   THREAD_DEPENDENCIES: [[1, "desktop", "dependencies"]],
-  WORKSPACE_GIT: [[1, "services", "git"], [PWF3_GIT_WORKSPACE_VERSION, "services", "selectedWorkspace", "mergeProposal"]],
+  WORKSPACE_GIT: [
+    [1, "services", "git"], [PWF3_GIT_WORKSPACE_VERSION, "services", "selectedWorkspace", "mergeProposal"],
+    [PWF3_VOICE_MERGE_VERSION, "services", "voiceMergeCard"],
+  ],
   SCHEDULED_ACTIONS: [[1, "desktop", "schedules"]],
   MESSAGING: [[1, "desktop", "messaging"], [2, "desktop", "destinationLookup"], [3, "desktop", "unbind"]],
   FACTORY: [[1, "desktop", "factory"]],
@@ -121,7 +125,7 @@ const routed = [
 const gateway = [...local, ...routed, "partialCoverage", "preview", "voice", "voiceEnding"];
 export const pwf3Implementations: Record<Leg, readonly string[]> = {
   viewer, relay, local, gateway,
-  services: [...gateway, "resources", "git", "selectedWorkspace", "mergeProposal", "pty"],
+  services: [...gateway, "resources", "git", "selectedWorkspace", "mergeProposal", "voiceMergeCard", "pty"],
   desktop: [
     ...viewer, ...routed, "resources", "durableFiles", "desktopHistory", "ownerOperations", "ownerEvents",
     "ownerSearch", "fullAccess", "messagingOrigin", "scheduledContacts", "dependencyWatch", "contactRefusal",
@@ -129,7 +133,8 @@ export const pwf3Implementations: Record<Leg, readonly string[]> = {
     "earlierRevision", "threadList", "directories", "subAgents", "starMap", "mountedPage", "scheduledReturn",
     "windowSummary",
     "visualizationPreview",
-    "threadTodos", "dependencies", "git", "selectedWorkspace", "mergeProposal", "schedules", "messaging", "destinationLookup", "unbind", "factory",
+    "threadTodos", "dependencies", "git", "selectedWorkspace", "mergeProposal", "voiceMergeCard",
+    "schedules", "messaging", "destinationLookup", "unbind", "factory",
     "research", "pty", "tcp", "declareLink", "threadServices", "servers", "stopServer", "linkRefusal", "checkouts",
   ],
 };

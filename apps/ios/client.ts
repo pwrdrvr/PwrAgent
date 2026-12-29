@@ -97,7 +97,8 @@ function vault(action: string, slot: string, data = "", extra: Record<string, st
 }
 
 const preferences = new PreferenceStore(window.phoneApp?.preferences,
-  json => window.webkit.messageHandlers.phone.postMessage({ action: "writePreferences", data: json }));
+  json => window.webkit.messageHandlers.phone.postMessage({ action: "writePreferences", data: json }),
+  () => voice.approvalChanged());
 applyTextSize(preferences.current.text);
 
 // The one page open behind a localhost link. Swift numbers its connections

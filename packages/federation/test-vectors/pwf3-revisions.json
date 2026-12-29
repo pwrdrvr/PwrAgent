@@ -30,6 +30,7 @@
     "4@1": {"profile":"THREAD_DEPENDENCIES","legs":["desktop"],"requires":["dependencies"]},
     "5@1": {"profile":"WORKSPACE_GIT","legs":["desktop","services"],"requires":["git"]},
     "5@2": {"profile":"WORKSPACE_GIT","legs":["desktop","services"],"requires":["selectedWorkspace","mergeProposal"]},
+    "5@3": {"profile":"WORKSPACE_GIT","legs":["desktop","services"],"requires":["voiceMergeCard"]},
     "6@1": {"profile":"SCHEDULED_ACTIONS","legs":["desktop"],"requires":["schedules"]},
     "7@1": {"profile":"MESSAGING","legs":["desktop"],"requires":["messaging"]},
     "7@2": {"profile":"MESSAGING","legs":["desktop"],"requires":["destinationLookup"]},
@@ -63,6 +64,8 @@
     "13@19": {"profile":"CONNECT","legs":["gateway","services"],"requires":["voiceEnding"]}
   },
   "witnesses": {
+    "5@3 voiceMergeCard command.dispatch/git.merge 94B": {"operation":"command.dispatch/git.merge","below":0,"grant":"55","request":"pwFpZ2l0Lm1lcmdlAmF4A2F4BAAFWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaiAaIBYXgCYXgCYXgHogGlAWF4AmF4A2F4BGF4BfQCZnNxdWFzaA==","reply":"qgFheAJheANYIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABGtkaXNwYXRjaGluZwUBBgIHCgtpZ2l0Lm1lcmdlDKIBogFheAJheAJheA2iAQECAg=="},
+    "5@3 voiceMergeCard command.dispatch/git.merge 134B": {"operation":"command.dispatch/git.merge","below":771,"grant":"55","request":"pwFpZ2l0Lm1lcmdlAmF4A2F4BAAFWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaiAaIBYXgCYXgCYXgHowGlAWF4AmF4A2F4BGF4BfQCZnNxdWFzaASiAWF4AlggAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","reply":"qgFheAJheANYIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABGtkaXNwYXRjaGluZwUBBgIHCgtpZ2l0Lm1lcmdlDKIBogFheAJheAJheA2iAQECAg=="},
     "2@21 visualizationPreview resource.prepare 70B": {"operation":"resource.prepare","below":0,"grant":"259","request":"pAFoZG93bmxvYWQCZ3ByZXZpZXcDogFmdGhyZWFkAqIBZnRocmVhZAJlY29kZXgEoQFzL3JlcG9ydHMvY2hhcnQuaHRtbA==","reply":"ogGoAWJpZAJYIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwEEamNoYXJ0Lmh0bWwFanRleHQvcGxhaW4GZW93bmVyBxl1MAhncHJldmlldwKiAWhwcmVwYXJlZAIA"},
     "2@21 visualizationPreview resource.prepare 62B": {"operation":"resource.prepare","below":771,"grant":"259","request":"pAFoZG93bmxvYWQCZ3ByZXZpZXcDogFmdGhyZWFkAqIBZnRocmVhZAJlY29kZXgEoQhrL2NoYXJ0Lmh0bWw=","reply":"ogGoAWJpZAJYIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwEEamNoYXJ0Lmh0bWwFanRleHQvcGxhaW4GZW93bmVyBxl1MAhncHJldmlldwKiAWhwcmVwYXJlZAIA"},
     "2@18 mountedPage domain.read/navigation.workspace 82B": {"operation":"domain.read/navigation.workspace","below":0,"grant":"1","request":"ogF0bmF2aWdhdGlvbi53b3Jrc3BhY2UCpQGiAW1ncm91cC1tZW1iZXJzAoGiAWRyb290AmVjb2RleAJsbWFpbi1zaWRlYmFyBGRwaW5zBQMK9Q==","reply":"pQFhcgJhZQaAB4ALowFhcQJhYwT1"},
@@ -857,6 +860,7 @@
     "command.dispatch/setup.decide 92B qDpPpTYFb5RTWSF5yfQeXtHHfBRYVPwXwv18KJoTKyI=": "2@1+2@5 roles=1,2,4->2,4 features=256 grants=4 response=kl+RCvILG6mX6g8FgxdzTjvx5/gs8qWU0zQi4PZOtEI=",
     "command.dispatch/git.merge": "5@2 roles=1,2,4->2,4 features=256 grants=55",
     "command.dispatch/git.merge 94B SWF1lQR5PyBYqtSDcpvE2vtmuzUduMcbxSNreFhWDbI=": "5@2 roles=1,2,4->2,4 features=256 grants=55 response=hyLousA3S6WOvGMNP1Yi/wdxrAxHnOUMrXLfJujETF0= phone=17",
+    "command.dispatch/git.merge 134B YNjmLOJmb4enhy/gjlhRgB4VXN71Hr9Y5BY2XBZ9tq4=": "5@3 roles=1,2,4->2,4 features=256 grants=55 response=hyLousA3S6WOvGMNP1Yi/wdxrAxHnOUMrXLfJujETF0= phone=17",
     "command.receipt/directory.register": "1@1 roles=1,2,4->2,4 features=256 grants=8",
     "command.receipt/directory.register 32B gAl5Srgp5kwDWiGuDg7NwnBYjTlCFA4hVAZh0kBDl/w=": "1@1 roles=1,2,4->2,4 features=256 grants=8 response=Kh+nU8Y6l9oaMgwzJN8gJOnhWQ9WcCqZyhUVjWa2k8E=",
     "command.receipt/directory.remove": "1@1 roles=1,2,4->2,4 features=256 grants=8",
@@ -1630,7 +1634,7 @@
     "command.dispatch/git.draft": "XqLA0tqIb4p1a8L8kDaG2H2SQTbf50qFVwpsrwap+Ks= c4ytqQ30P3A025ImTmARfdjEwL7PjFYjGiutpTvnB0c=",
     "command.dispatch/git.expectedBranch": "aRBorXnn7xW3KIVLY0jzU8zIoqm2V86CKzzR451+nA0= glpgjZTRrvQ6xpfRW6CoxNhUHFVfqqL2jP9qyyiS2UY=",
     "command.dispatch/git.handoff": "LpiyOURD+hXIawnECQi25pOpwmuMs+X8lMWpAijme6g= /mNLv6ft2mvwrzpYZnRDHZf8v3J//nT+Cpqg3q5UOCM=",
-    "command.dispatch/git.merge": "I7vszTUi53EOfw+vqoUwk3AISY4FxK8pPasUtc7bRgo=",
+    "command.dispatch/git.merge": "ygS2blP5YZnKB7X63TgzP+Gd4WxaYLR8Al/hsPtK2iM= 2yh8+XQ+1HW6/D8XAYRAGFV6XtAJYVyvHdqYunv3j8M=",
     "command.dispatch/git.moveMain": "zNbP85p9K7NO3x1NGl4YyrrhymoYLAfc/7V0N8iqGqo= tLnmrYhhETCKE+iNSzNfmOTb8vL8pJzu6XJ37DTp2eI=",
     "command.dispatch/git.newWorktree": "+7UM7TzvMTQ3COLOezl03uVcudJA0DeIqqy3Sj8cWR0= T9/fVeYQNbQDYA8ADXov214YMhf0KZYn19ImRqL1VWw=",
     "command.dispatch/git.recreate": "4Y3h72dCCeZLxM4pyHDKc/zDFHFmYHnc6LXUW+7ZqcE= ee9MjGdAu3je20fyJci0Deu1bi8EWd3N/3ogYBw22oY=",

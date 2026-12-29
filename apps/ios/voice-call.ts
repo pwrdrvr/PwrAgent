@@ -76,6 +76,10 @@ const pause = (ms: number, signal: AbortSignal) => new Promise<void>(resolve => 
 
 type Change = Omit<Extract<VoiceCall, { tag: "push" }>, "tag" | "call" | "line">;
 
+function revokesApproval(change: Change) {
+  return change.visible === false || change.muted === true || change.approvals === false;
+}
+
 /**
  * One live voice call on this iPhone. Sound goes straight to the voice service.
  * Everything else goes through one encrypted line to the paired computer.
@@ -105,6 +109,8 @@ export class PhoneCall {
   private after = 0;
   private live = false;
   private connected = false;
+  /** Startup is complete once the connected peer accepts the microphone, even if muted. */
+  private attached = false;
   private soundless?: ReturnType<typeof setTimeout>;
   private readonly route: VoiceRoute;
   private lossTimer?: ReturnType<typeof setTimeout>;
@@ -169,7 +175,7 @@ export class PhoneCall {
       this.playback = !!line.canEnd;
       await line.call({ tag: this.playback ? "startPlayback" : "start", call: this.id, sdp, ...(this.facts.approvals ? { approvals: true as const } : {}) });
       if (this.over) return;
-      this.timer(() => { if (!this.live) this.finish("Voice didn’t connect. Check the phone’s connection and try again."); }, ANSWER_MS);
+      this.timer(() => { if (!this.attached) this.finish("Voice didn’t connect. Check the phone’s connection and try again."); }, ANSWER_MS);
       this.sample();
       void this.listen(line);
       this.resend();
@@ -198,6 +204,13 @@ export class PhoneCall {
       if (this.over || this.line) break;
     }
     throw new Error("Disconnected");
+  }
+
+  /** Settings calls this synchronously, even for a brief opt-out between audio samples. */
+  approvalChanged() {
+    if (this.over) return;
+    const approvals = this.platform.approvals();
+    if (approvals !== this.facts.approvals) this.push({ approvals: this.facts.approvals = approvals });
   }
 
   mute(muted: boolean) {
@@ -345,20 +358,22 @@ export class PhoneCall {
     if (this.replaying || this.soundless) return "lost";
     if (!this.live) return "connecting";
     if (this.interrupted) return "paused";
+    if (!this.attached) return this.facts.muted ? "muted" : "connecting";
     if (this.facts.speaking) return "speaking";
     if (this.tools.size) return "tool";
     if (this.thinking) return "thinking";
-    return this.facts.muted ? "muted" : "listening";
+    if (this.facts.muted) return "muted";
+    return this.view.microphone === "on" ? "listening" : "connecting";
   }
 
   private publish(change: Partial<VoiceView>) {
     this.view = { ...this.view, ...change };
-    this.view.state = this.state();
     this.view.tool = this.over ? undefined : [...this.tools.values()].at(-1);
     const [track] = this.stream?.getAudioTracks() ?? [];
     this.view.microphone = !track || track.readyState !== "live" ? "off" : track.enabled ? "on" : "muted";
+    this.view.state = this.state();
     const lost = this.view.state === "lost";
-    const ready = this.live && this.connected && !this.interrupted && this.view.microphone !== "off";
+    const ready = this.attached && !this.interrupted && this.view.microphone !== "off";
     this.route.observe(this.platform.now(), ready, lost, this.over);
     if (lost && !this.lossTimer && !this.sounded) {
       this.lossTimer = this.timer(() => {
@@ -453,7 +468,7 @@ export class PhoneCall {
 
   private dropped() {
     // While another app has the sound, a new call would open the microphone into it.
-    this.disconnected("The sound connection was lost. Tap to talk again.", this.live && !this.interrupted);
+    this.disconnected("The sound connection was lost. Tap to talk again.", this.attached && !this.interrupted);
   }
 
   /** Only once the voice can hear, so the light on the phone never runs ahead of it. */
@@ -478,8 +493,13 @@ export class PhoneCall {
       track!.onunmute = () => this.interrupt("track", false);
       // Those only report changes. It may open silenced.
       if (track!.muted) this.interrupt("track", true);
+      if (this.over) return;
       this.applyMicrophone();
+      this.publish({});
       await this.sender!.replaceTrack(track!);
+      if (this.over) return;
+      if (track!.readyState !== "live") return this.finish("The microphone stopped. Tap to talk again.");
+      this.attached = true;
       this.watch("hearing", stream);
       this.quietSince = this.platform.now();
       this.publish({});
@@ -515,9 +535,7 @@ export class PhoneCall {
   private sample() {
     this.timer(() => {
       for (const meter of this.meters) meter.read();
-      // Settings can change it during the call.
-      const approvals = this.platform.approvals();
-      if (approvals !== this.facts.approvals) this.push({ approvals: this.facts.approvals = approvals });
+      this.approvalChanged();
       const now = this.platform.now();
       this.sound("speaking", now - this.heardAt.speaking < SPEAKING_END_MS && !this.interrupted);
       this.sound("hearing", now - this.heardAt.hearing < HEARING_END_MS);
@@ -715,11 +733,19 @@ export class PhoneCall {
 
   private push(change: Change) {
     if (this.over) return;
-    // On a slow line only the last of these matters. What was heard keeps its order.
-    const [name] = Object.keys(change) as (keyof Change)[];
-    if (name === "muted" || name === "visible" || name === "viewing" || name === "approvals") {
-      const same = this.changes.findIndex(waiting => name! in waiting);
+    // Keep one pending revocation per setting ahead of ordinary updates.
+    // A restore can replace another restore but never erase a brief lock,
+    // mute or opt-out. Preserve the order of sound edges and dismissals.
+    const key = (["visible", "muted", "approvals", "viewing"] as const).find(name => name in change);
+    if (key) {
+      const same = this.changes.findIndex(waiting => key in waiting && !revokesApproval(waiting));
       if (same >= 0) this.changes.splice(same, 1);
+      if (revokesApproval(change)) {
+        if (this.changes.some(waiting => key in waiting)) return;
+        const first = this.changes.findIndex(waiting => !revokesApproval(waiting));
+        this.changes.splice(first < 0 ? this.changes.length : first, 0, change);
+        return this.flush();
+      }
     }
     this.changes.push(change);
     this.flush();

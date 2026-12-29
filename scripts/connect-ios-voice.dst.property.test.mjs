@@ -11,9 +11,9 @@ const studio = "00000000-0000-4000-8000-000000000001";
 
 function rig({ fleet: options, sound: heard, approvals = true } = {}) {
   const fleet = voiceFleet([{ id: studio, name: "Studio" }], options), sound = phoneSound(heard);
-  const state = { tones: [], hidden: false, blocked: undefined, dials: 0, opened: [], sockets: [], views: 0, wrong: undefined };
+  const state = { tones: [], hidden: false, approvals, blocked: undefined, dials: 0, opened: [], sockets: [], views: 0, wrong: undefined };
   const call = new PhoneCall({
-    ...sound.platform, tones: notes => state.tones.push(notes), hidden: () => state.hidden, approvals: () => approvals, now: () => performance.now(),
+    ...sound.platform, tones: notes => state.tones.push(notes), hidden: () => state.hidden, approvals: () => state.approvals, now: () => performance.now(),
     async dial(signal, lost) {
       state.dials++;
       await state.slow;
@@ -22,13 +22,16 @@ function rig({ fleet: options, sound: heard, approvals = true } = {}) {
       state.sockets.push(socket);
       // The app's own socket closes with the signal, whatever is still on its way.
       signal.addEventListener("abort", () => socket.close(), { once: true });
-      return voiceLine(await fleet.openViewer({ id: studio }, { socket }, signal, () => {}, lost));
+      const line = voiceLine(await fleet.openViewer({ id: studio }, { socket }, signal, () => {}, lost));
+      state.line = line;
+      return line;
     },
   }, view => {
     state.views++;
     // Whoever looks at the phone must be told the truth about the microphone, at every moment.
     const open = sound.live > 0 && sound.track.enabled;
     if ((view.microphone === "on") !== open) state.wrong ??= `${view.state} says ${view.microphone} with ${sound.live} live`;
+    if (view.state === "listening" && (!open || sound.peers[0]?.sent !== sound.track)) state.wrong ??= "Listening before audio";
   }, thread => state.opened.push(thread));
   return { fleet, line: fleet.line, sound, state, call };
 }
@@ -132,6 +135,7 @@ it("closes everything when the person ends it at any point of the start", async 
     // Every answer from iOS and from the computer comes in any order.
     it.state.slow = s.schedule(Promise.resolve());
     sound.wait = s.schedule(Promise.resolve());
+    sound.replacing = s.schedule(Promise.resolve());
     void call.start();
     line.tell({ kind: "answer", sdp: "v=0\r\n" }, { kind: "live" });
     for (let step = 0; step < steps; step++) {
@@ -142,6 +146,7 @@ it("closes everything when the person ends it at any point of the start", async 
     call.end();
     while (s.count()) await s.waitOne();
     await gone(it);
+    expect(it.state.wrong).toBeUndefined();
   }), { numRuns: Number(process.env.MBT_RUNS) || 40 });
 }, process.env.MBT_RUNS ? 120_000 : undefined);
 
@@ -170,6 +175,99 @@ it("ends when the voice service never answers", async () => {
   expect(it.call.view.state).toBe("connecting");
   await tick(2_000);
   expect(it.call.view.reason).toContain("didn’t connect");
+  await gone(it);
+});
+
+// Gateway control and the four steps on the audio path can finish independently.
+async function waitingFor(step, replacement = false) {
+  const it = rig(), { call, sound, line } = it;
+  const gate = Promise.withResolvers();
+  if (step === "microphone") sound.wait = gate.promise;
+  if (step === "replaceTrack") sound.replacing = gate.promise;
+  void call.start(replacement);
+  await tick();
+  const peer = sound.peers[0], answer = { kind: "answer", sdp: "v=0\r\n" };
+  if (step === "peer") peer.setRemoteDescription = async () => {
+    peer.ontrack({ streams: [{ getTracks: () => [] }] });
+    peer.become("connecting");
+  };
+  if (step !== "answer") line.tell(answer);
+  line.tell({ kind: "live" });
+  await tick(9_050);
+  return { ...it, release() {
+    if (step === "answer") line.tell(answer);
+    else if (step === "peer") peer.become("connected");
+    else gate.resolve();
+  } };
+}
+
+const startup = ["answer", "peer", "microphone", "replaceTrack"];
+it.each(startup)("waits for %s before listening and keeps the established call", async step => {
+  const it = await waitingFor(step), { call, state, sound } = it;
+  expect(call.view.state).toBe("connecting");
+  expect(call.view.microphone).toBe(step === "replaceTrack" ? "on" : "off");
+  it.release();
+  await tick();
+  expect(call.view).toMatchObject({ state: "listening", microphone: "on" });
+  expect(state.wrong).toBeUndefined();
+  expect(sound.opened).toBe(1);
+  await tick(14_000);
+  sound.peers[0].become("disconnected");
+  await tick(3_000);
+  expect(call.view.state).toBe("lost");
+  call.end();
+  await gone(it);
+});
+
+it.each(startup)("ends once at the original deadline even if %s completes late", async step => {
+  const it = await waitingFor(step), { call, state, sound, line } = it;
+  await tick(25_000 - 9_050 - 1);
+  expect(call.over).toBe(false);
+  await tick(1);
+  expect(call.view.reason).toContain("didn’t connect");
+  expect(call.view.dropped).toBeUndefined();
+  expect(sound.live).toBe(0);
+  const { views } = state;
+  it.release();
+  await gone(it);
+  expect(state.views).toBe(views);
+  expect(state.wrong).toBeUndefined();
+  expect(line.tags.filter(tag => tag === "start" || tag === "end")).toEqual(["start", "end"]);
+});
+
+it("does not replace a failed peer that never carried microphone audio", async () => {
+  const it = await waitingFor("peer");
+  it.sound.peers[0].become("failed");
+  expect(it.call.view.dropped).toBeUndefined();
+  await gone(it);
+});
+
+it.each([true, false])("waits for attachment before confirming a replacement (hidden: %s)", async hidden => {
+  const it = await waitingFor("replaceTrack", true), { call, state } = it;
+  call.mute(true);
+  expect(state.tones).toEqual([]);
+  if (hidden) call.visible(false);
+  it.release();
+  await tick();
+  expect(call.over).toBe(hidden);
+  expect(state.tones).toEqual(hidden ? [] : [[440, 550, 660]]);
+  call.end();
+  await gone(it);
+});
+
+it("keeps mute and interruption in force through microphone attachment", async () => {
+  const it = await waitingFor("replaceTrack"), { call, sound } = it;
+  call.mute(true);
+  expect(call.view).toMatchObject({ state: "muted", microphone: "muted" });
+  call.interrupt("phone", true);
+  it.release();
+  await tick(17_000);
+  expect(call.view).toMatchObject({ state: "paused", microphone: "muted" });
+  call.interrupt("phone", false);
+  expect(sound.track.enabled).toBe(false);
+  call.mute(false);
+  expect(call.view).toMatchObject({ state: "listening", microphone: "on" });
+  call.end();
   await gone(it);
 });
 
@@ -218,6 +316,35 @@ it("gives up an attempt that hangs on the network it left, and tries again", asy
   line.tell(said("Still here."));
   await tick();
   expect(call.view.words.at(-1).text).toBe("Still here.");
+  call.end();
+  await gone(it);
+});
+
+it("keeps cancellation edges when a busy phone immediately restores its settings", async () => {
+  const it = await running(), { call, line, state } = it;
+  line.pushes.length = 0;
+  const gate = Promise.withResolvers();
+  const send = state.line.call;
+  state.line.call = async request => {
+    if (request.dismiss) await gate.promise;
+    return send(request);
+  };
+  // Occupy both sends and leave another dismissal waiting behind them.
+  for (const id of [1, 2, 3]) call.dismiss(id);
+  for (let i = 0; i < 40; i++) {
+    const on = i % 2 === 1;
+    call.visible(on);
+    call.mute(!on);
+    state.approvals = on;
+    await tick(300);
+  }
+  gate.resolve();
+  await tick();
+  expect(line.pushes).toEqual([
+    { dismiss: 1 }, { dismiss: 2 },
+    { visible: false }, { muted: true }, { approvals: false },
+    { dismiss: 3 }, { visible: true }, { muted: false }, { approvals: true },
+  ]);
   call.end();
   await gone(it);
 });

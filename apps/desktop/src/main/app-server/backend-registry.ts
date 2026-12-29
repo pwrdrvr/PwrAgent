@@ -617,6 +617,7 @@ import {
 } from "./acp-backend-adapter";
 import { routeAcpTitleHelper } from "./acp-thread-title-generator";
 import { acpStartedExecutionMode, applyAcpRuntimeSelection } from "./acp-runtime-selection";
+import { exceedsRestrictedAcpAccess, exceedsRestrictedAcpLaunchAccess, NATIVE_ACCESS_REFUSAL } from "./acp-launch-access";
 import {
   CodexThreadBusyBeforeStartError,
   extractRateLimitSummaries,
@@ -1103,6 +1104,7 @@ import {
   BACKEND_LABELS,
   EXECUTION_MODE_SUMMARIES,
   acpModelWriteWouldApplyThoughtLevel,
+  acpRuntimeForSessionStart,
   acpRuntimeModeDefaultsFromCapabilities,
   acpRuntimeStateRequiresFullAccess,
   backendMethodCommands,
@@ -1121,7 +1123,7 @@ import {
   readClientAccount,
   readClientRateLimits,
   resolveModelSettingsFromOptions,
-  sanitizeAcpRuntimeForExecutionMode,
+  resolveAcpLaunchRuntime,
 } from "./thread-model-options";
 import {
   buildLocalLinkedDirectory,
@@ -8830,6 +8832,7 @@ export class DesktopBackendRegistry {
     backend: AcpBackendId;
     cwd?: string;
     executionMode: ThreadExecutionMode;
+    rejectExecutionModePromotion?: true;
     title?: string;
     titleSource?: AcpSessionMetadata["titleSource"];
     promptPlaceholderTitle?: true;
@@ -8921,13 +8924,24 @@ export class DesktopBackendRegistry {
             executionMode: params.executionMode,
           });
         }
+        const verifyStartAccess = params.rejectExecutionModePromotion && params.executionMode !== "full-access";
         await this.applyAcpRuntimeSelection(
           params.backend,
           client,
           session.sessionId,
           effectiveAcpRuntime,
           params.reasoningEffort,
+          verifyStartAccess ? true : undefined,
         );
+        // The session can keep its own mode if it lacks a choice the cached
+        // menu offered. Check what was applied while failed-start cleanup owns it.
+        if (verifyStartAccess) {
+          const applied = this.acpBackend.getSession(params.backend, session.sessionId);
+          if (!applied) throw new Error("The destination could not confirm the session's access.");
+          if (exceedsRestrictedAcpAccess(applied.acpRuntime, this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities)) {
+            throw new Error(NATIVE_ACCESS_REFUSAL);
+          }
+        }
       } catch (error) {
         await cleanupFailedStartSession();
         const requestedModel = extractRequestedAcpModel();
@@ -9406,6 +9420,7 @@ export class DesktopBackendRegistry {
     sessionId: string,
     runtime: BackendAcpSessionRuntimeState | undefined,
     reasoningEffort?: string,
+    verifyStartAccess?: true,
   ): Promise<void> {
     await applyAcpRuntimeSelection({
       capabilities: this.acpBackend.getInstalledAgent(backend)?.runtimeCapabilities,
@@ -9413,6 +9428,7 @@ export class DesktopBackendRegistry {
       sessionId,
       runtime,
       reasoningEffort,
+      verifyStartAccess,
     });
   }
 
@@ -12572,6 +12588,13 @@ export class DesktopBackendRegistry {
     const mcpConnectionIds = requestedMcpConnectionIds
       ?? await this.threadMcpConnections.resolveNewThreadMcpConnectionIds();
     const modelSettings = await this.admitNewThreadModelSettings(backend, request);
+    // Direct phone and peer starts can bypass ThreadDirectoryService. Check
+    // the owner's defaults before creating a directory or running setup.
+    if (rejectExecutionModePromotion && isAcpBackendId(backend)
+      && exceedsRestrictedAcpLaunchAccess({ backend, executionMode, acpRuntime: request.acpRuntime },
+        this.acpBackend.getInstalledAgent(backend)?.runtimeCapabilities)) {
+      throw new Error(NATIVE_ACCESS_REFUSAL);
+    }
     let cwd: string | undefined =
       !request.cwd?.trim()
         ? await this.createScratchProjectDirectory()
@@ -12665,25 +12688,24 @@ export class DesktopBackendRegistry {
           now: acpRuntimeStartedAt,
         })
       : acpRuntimeWithDefaults;
-    const effectiveExecutionMode =
-      isAcpBackendId(backend) &&
-      acpAgent?.registryId === "qwen" &&
-      executionMode === "default" &&
-      acpRuntimeStateRequiresFullAccess({
-        runtime: acpRuntimeWithModel,
-        runtimeCapabilities: acpRuntimeCapabilities,
-      })
-        ? "full-access"
-        : executionMode;
-    if (rejectExecutionModePromotion && effectiveExecutionMode !== executionMode) {
-      throw new Error("The destination's native mode requires Full Access. Operator authorization is required for that launch.");
-    }
-    const modeSettings = executionModeSettings(effectiveExecutionMode);
-    const acpRuntime = sanitizeAcpRuntimeForExecutionMode({
+    const selection = {
       backend,
-      executionMode: effectiveExecutionMode,
+      executionMode,
       runtime: acpRuntimeWithModel,
-    });
+      runtimeCapabilities: acpRuntimeCapabilities,
+    };
+    // Recheck the owner's actual native settings, including defaults that
+    // were unavailable or changed since the caller read the project.
+    if (rejectExecutionModePromotion && isAcpBackendId(backend)
+      && exceedsRestrictedAcpLaunchAccess({ backend, executionMode, acpRuntime: acpRuntimeWithModel }, acpRuntimeCapabilities)) {
+      throw new Error(NATIVE_ACCESS_REFUSAL);
+    }
+    const acpRuntime = acpRuntimeForSessionStart(selection);
+    const effectiveExecutionMode = acpAgent?.registryId === "qwen" && executionMode === "default"
+      && acpRuntimeStateRequiresFullAccess({ runtime: resolveAcpLaunchRuntime(selection), runtimeCapabilities: acpRuntimeCapabilities })
+      ? "full-access"
+      : executionMode;
+    const modeSettings = executionModeSettings(effectiveExecutionMode);
     const client = backend === "codex"
       ? this.getClient(backend, effectiveExecutionMode)
       : undefined;
@@ -12887,6 +12909,7 @@ export class DesktopBackendRegistry {
             backend: backend as AcpBackendId,
             cwd,
             executionMode: effectiveExecutionMode,
+            rejectExecutionModePromotion,
             ...(initialPromptTitle
               ? {
                   title: initialPromptTitle,

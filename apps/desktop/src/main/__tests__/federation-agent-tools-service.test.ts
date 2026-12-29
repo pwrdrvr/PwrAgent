@@ -1,7 +1,8 @@
 import { FederationShutdown } from "../federation/federation-shutdown";
 import { PhonePlacement } from "../native-voice/phone-placement";
 import { threadTodoStartUnconfirmedMessage } from "@pwragent/shared/contracts/thread-todos";
-import { buildPwrAgentFederationToolDefinitions, normalizePwrAgentFederationRequest } from "../agent-tools/pwragent-federation-agent-tools";
+import { PhoneVoiceCall } from "../native-voice/phone-voice-call";
+import { buildPwrAgentFederationToolRouter, buildPwrAgentFederationToolDefinitions, normalizePwrAgentFederationRequest } from "../agent-tools/pwragent-federation-agent-tools";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -20,6 +21,7 @@ import type {
   FederationHostInfo,
   FederationLoadStatus,
 } from "@pwragent/shared/contracts/federation";
+import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ListBackendsRequest } from "@pwragent/shared/contracts/backend";
 import type { MaterializeDirectoryLaunchpadRequest } from "@pwragent/shared/contracts/agent";
 import type {
@@ -3035,6 +3037,7 @@ describe("create_instance_thread access ceiling", () => {
   function buildCase(
     resolveCallerExecutionMode?: () => "default" | "auto" | "full-access",
     extra: { operatorApproved?: boolean } = {},
+    preset: ThreadExecutionMode = "full-access",
   ) {
     const materializeDirectoryLaunchpad = vi.fn(
       async (request: MaterializeDirectoryLaunchpadRequest) => ({
@@ -3047,6 +3050,23 @@ describe("create_instance_thread access ceiling", () => {
     const resolver = resolveCallerExecutionMode
       ? vi.fn(resolveCallerExecutionMode)
       : undefined;
+    const backend = (() => ({
+      listBackends: async () => ({ backends: [{ kind: "codex", available: true, launchpadOptions: {
+        models: [{ id: "gpt-6.3-astra", supportsReasoning: true, reasoningEfforts: ["high"] }],
+      } }] }),
+      readPopulation: async () => buildSnapshot({
+        directories: [{
+          key: "dir:/repo",
+          kind: "directory",
+          label: "Repo",
+          path: "/repo",
+          threadKeys: [],
+          needsAttentionCount: 0,
+          launchpad: { ...projectLaunchpad, executionMode: preset, providerSettings: { codex: { executionMode: preset } } },
+        }] as NavigationSnapshot["directories"],
+      }),
+      materializeDirectoryLaunchpad,
+    })) as never;
     const handler = createFederationAgentToolsHandler({
       collectHostInfo: async () => localHostInfo,
       ...(resolver ? { resolveCallerExecutionMode: resolver } : {}),
@@ -3059,20 +3079,8 @@ describe("create_instance_thread access ceiling", () => {
           status: "connected",
           capabilities: ["thread_navigation"],
         }] }),
-        remoteBackend: (() => ({
-          readPopulation: async () => buildSnapshot({
-            directories: [{
-              key: "dir:/repo",
-              kind: "directory",
-              label: "Repo",
-              path: "/repo",
-              threadKeys: [],
-              needsAttentionCount: 0,
-              launchpad: projectLaunchpad,
-            }] as NavigationSnapshot["directories"],
-          }),
-          materializeDirectoryLaunchpad,
-        })) as never,
+        localBackend: backend,
+        remoteBackend: backend,
       }),
     });
     const create = async (executionMode?: "default" | "auto" | "full-access") =>
@@ -3085,8 +3093,152 @@ describe("create_instance_thread access ceiling", () => {
           ...(executionMode ? { executionMode } : {}),
         },
       });
-    return { create, materializeDirectoryLaunchpad, resolver };
+    return { create, handler, materializeDirectoryLaunchpad, resolver };
   }
+
+  function phoneLaunch(instanceId: string, preset: ThreadExecutionMode, access = 15, shared = true) {
+    const { handler, materializeDirectoryLaunchpad } = buildCase(() => "default", {}, preset);
+    const router = buildPwrAgentFederationToolRouter(handler);
+    const phone = new PhoneVoiceCall({
+      local: () => "pwr_local",
+      computers: () => [{ label: "Gateway" }, { owner: "pwr_studio", label: "M4 Mini" }],
+      access: () => access,
+      shares: async () => shared,
+      inbox: async () => { throw new Error("Unexpected inbox call"); },
+      todo: async () => { throw new Error("Unexpected card"); },
+    }, { emit: () => {}, speak: async () => {}, acts: true, approvals: false, device: "phone" });
+    const tool = "create_instance_thread";
+    const args = { instanceId, projectKey: "dir:/repo", input: "Review the importer", backend: "codex",
+      model: "gpt-6.3-astra", reasoningEffort: "high", workMode: "worktree", requiredWorkMode: "worktree" };
+    const forward = vi.fn(async (passed: unknown) => router.handleDynamicToolCall({
+      backend: context.backend, call: { ...context, namespace: "pwragent", tool, arguments: JSON.parse(JSON.stringify(passed)) },
+    }));
+    const run = async (executionMode?: unknown) => {
+      try {
+        return await phone.director().call({ own: false, tool, arguments: JSON.stringify({
+          ...args, executionMode, sandbox: "danger-full-access", approvalPolicy: "never",
+        }) }, forward);
+      } finally {
+        phone.end();
+      }
+    };
+    return { run, args, forward, materializeDirectoryLaunchpad };
+  }
+
+  describe.each(["pwr_local", "pwr_studio"])("phone launch on %s", instanceId => {
+    it.each(THREAD_EXECUTION_MODES_BY_ACCESS.flatMap(preset => [{ preset, mode: "default" }, { preset, mode: undefined }]))(
+      "starts an Astra high worktree at Default Access with $mode over $preset", async ({ preset, mode }) => {
+        const { run, args, forward, materializeDirectoryLaunchpad } = phoneLaunch(instanceId, preset);
+        const result = await run(mode);
+        expect(result, JSON.stringify(result)).toMatchObject({ success: true });
+        expect(forward).toHaveBeenCalledExactlyOnceWith({ ...args, executionMode: "default" });
+        expect(materializeDirectoryLaunchpad).toHaveBeenCalledOnce();
+        expect(materializeDirectoryLaunchpad.mock.calls[0][0].launchpad).toMatchObject({
+          backend: "codex", model: args.model, reasoningEffort: "high", workMode: "worktree",
+          executionMode: "default", providerSettings: { codex: { executionMode: "default" } },
+        });
+      },
+    );
+
+    it.each(["auto", "full-access", null, "", "unknown"])("refuses %j without retrying at a different mode", async mode => {
+      const { run, forward, materializeDirectoryLaunchpad } = phoneLaunch(instanceId, "full-access");
+      expect(await run(mode)).toMatchObject({ success: false });
+      expect(forward).not.toHaveBeenCalled();
+      expect(materializeDirectoryLaunchpad).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([[7, true], [15, false]] as const)("requires management access (%i) and sharing (%s)", async (access, shared) => {
+    const { run, forward } = phoneLaunch("pwr_studio", "full-access", access, shared);
+    expect(await run("default")).toMatchObject({ success: false });
+    expect(forward).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { key: "mode", selected: undefined, named: true, saved: false, allowed: false },
+    { key: "mode", selected: undefined, named: false, saved: false, allowed: false },
+    { key: "mode", selected: "default", named: true, saved: false, allowed: true },
+    { key: "mode", selected: "default", named: true, saved: true, allowed: true },
+    { key: "permission_mode", selected: "default", named: true, saved: false, allowed: false },
+    { key: "permission_mode", selected: undefined, named: true, saved: false, allowed: false },
+    { key: "custom", selected: undefined, named: false, saved: false, allowed: false },
+    { key: "model", selected: undefined, named: false, saved: false, allowed: true },
+    { key: "thought_level", selected: undefined, named: false, saved: false, allowed: true },
+  ])("checks the owner's $key default before setup (selected $selected, named model $named, saved $saved)", async ({ key, selected, named, saved, allowed }) => {
+    const backend = "acp:kimi";
+    const listBackends = vi.fn(async () => ({ backends: [{ kind: backend, available: true,
+      launchpadOptions: { models: [{ id: "sample" }] },
+      acp: { runtime: { status: "discovered", configOptions: [{ id: key,
+        category: key === "custom" || (key === "permission_mode" && !selected) ? undefined
+          : key === "permission_mode" ? "mode" : key, currentValue: "yolo",
+        values: [{ value: "default" }, { value: "yolo" }] }] } },
+    }] }));
+    const materializeDirectoryLaunchpad = vi.fn(async () => ({
+      backend, threadId: "child", workMode: "worktree", executionMode: "default",
+    }));
+    const handler = createFederationAgentToolsHandler({
+      collectHostInfo: async () => localHostInfo,
+      runtime: buildRuntime({
+        health: async () => buildHealth({ peers: [{ id: "pwr_studio", label: "Studio Mac", role: "client",
+          status: "connected", capabilities: ["thread_navigation"] }] }),
+        remoteBackend: (() => ({
+          readPopulation: async () => buildSnapshot({ directories: [{
+            key: "dir:/repo", kind: "directory", label: "Repo", path: "/repo", threadKeys: [], needsAttentionCount: 0,
+            launchpad: { ...projectLaunchpad, backend, acpRuntime: selected ? {
+              currentModeId: selected, configValues: saved ? { [key]: "yolo" } : undefined,
+            } : undefined },
+          }] }),
+          listBackends,
+          materializeDirectoryLaunchpad,
+        })) as never,
+      }),
+    });
+    const result = await handler({ operation: "create_instance_thread", context, args: {
+      instanceId: "pwr_studio", projectKey: "dir:/repo", executionMode: "default", ...(named ? { model: "sample" } : {}),
+    } });
+    expect(result).toMatchObject(allowed ? { ok: true } : { ok: false, error: { code: "forbidden" } });
+    expect(materializeDirectoryLaunchpad).toHaveBeenCalledTimes(allowed ? 1 : 0);
+    expect(listBackends).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { backend: "acp:kimi", key: "custom", mode: "yolo", menu: true, allowed: false },
+    { backend: "acp:kimi", key: "custom", mode: "yolo", menu: false, allowed: false },
+    { backend: "acp:kimi", key: "custom", mode: "yolo", menu: "unrelated", allowed: false },
+    { backend: "acp:kimi", key: "custom", mode: "yolo", menu: "model", allowed: true },
+    { backend: "acp:grok", key: "permission_mode", mode: "yolo", menu: "partial", allowed: false },
+    { backend: "acp:kimi", key: "custom", mode: "default", menu: true, allowed: true },
+    { backend: "acp:gemini", key: "approval-mode", mode: "yolo", menu: false, allowed: true },
+  ] as const)("checks $backend native $mode preset (menu $menu) before starting at Default Access", async ({ backend, key, mode, menu, allowed }) => {
+    const materializeDirectoryLaunchpad = vi.fn(async () => ({
+      backend, threadId: "child", workMode: "worktree", executionMode: "default",
+    }));
+    const handler = createFederationAgentToolsHandler({
+      collectHostInfo: async () => localHostInfo,
+      runtime: buildRuntime({
+        health: async () => buildHealth(),
+        localBackend: (() => ({
+          readPopulation: async () => buildSnapshot({ directories: [{
+            key: "dir:/repo", kind: "directory", label: "Repo", path: "/repo", threadKeys: [], needsAttentionCount: 0,
+            launchpad: { ...projectLaunchpad, backend, acpRuntime: { configValues: { [key]: mode }, updatedAt: 1 } },
+          }] }),
+          listBackends: async () => ({ backends: menu ? [{ kind: backend, acp: { runtime: {
+            status: "discovered",
+            configOptions: menu === "partial" ? undefined : [{
+              id: menu === "unrelated" ? "another" : key, category: menu === "model" ? "model" : "mode",
+              values: [{ value: "yolo", label: "Yolo" }],
+            }],
+          } } }] : [] }),
+          materializeDirectoryLaunchpad,
+        })) as never,
+      }),
+    });
+    expect(await handler({ operation: "create_instance_thread", context,
+      args: { instanceId: "pwr_local", projectKey: "dir:/repo", executionMode: "default" } })).toMatchObject(
+      allowed ? { ok: true } : { ok: false, error: { code: "forbidden" } },
+    );
+    expect(materializeDirectoryLaunchpad).toHaveBeenCalledTimes(allowed ? 1 : 0);
+  });
 
   it.each(["auto", "full-access"] as const)(
     "refuses a Default Access caller asking a peer for %s before the peer is called",

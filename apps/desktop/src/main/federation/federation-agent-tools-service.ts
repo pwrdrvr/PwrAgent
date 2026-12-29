@@ -13,7 +13,7 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { createModelOptionDescriber, resolveModelOptions } from "@pwragent/shared/model-option-selections";
-import type { BackendLaunchpadOptions, BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
+import type { BackendAcpRuntimeCapabilities, BackendLaunchpadOptions, BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import type {
   CreateInstanceThreadResult,
   CreateInstanceThreadToolArgs,
@@ -63,6 +63,7 @@ import {
 } from "@pwragent/shared/contracts/federation";
 import {
   applyNavigationLaunchpadProviderSettingsPatch,
+  isAcpBackendId,
   NAVIGATION_QUERY_MAX_PAGE_ROWS,
 } from "@pwragent/shared/contracts/navigation";
 import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
@@ -75,8 +76,7 @@ import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federati
 import { normalizePwrAgentFederationRequest } from "../agent-tools/pwragent-federation-agent-tools";
 import { listCodexEnvironmentOptions } from "../app-server/codex-environment-config";
 import { describeCreatedThreadEnvironment } from "../app-server/created-thread-environment";
-import { acpRuntimeStateRequiresFullAccess, acpRuntimeModeDefaultsFromCapabilities } from "../app-server/thread-model-options";
-import { mergeAcpRuntimeState } from "../app-server/acp-backend-adapter";
+import { exceedsRestrictedAcpLaunchAccess } from "../app-server/acp-launch-access";
 import { getMainLogger } from "../log";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import type { RemoteThreadTargetStore } from "../storage/remote-thread-target-store";
@@ -828,13 +828,18 @@ async function createInstanceThread(
   let catalog: BackendLaunchpadOptions | undefined;
   let modelOption: BackendModelOption | undefined;
   let summary: BackendSummary | undefined;
+  let runtimeCapabilities: BackendAcpRuntimeCapabilities | undefined;
+  const checkNativeAccess = !operatorApproved && messageOrigin.kind === "agent"
+    && isAcpBackendId(projectBackend) && args.executionMode !== "full-access";
   const requestsSpeed = projectBackend === "codex" && (args.fastMode === true || args.serviceTier !== undefined);
-  if (args.model || requestsSpeed) {
+  if (args.model || requestsSpeed || checkNativeAccess) {
     // Only discovery needs menus for every model. Apply owner policy just to
     // the selected model, even when the project uses a large catalog.
     try {
       const listed = await backend.listBackends({});
-      summary = listed.backends.find((entry) => entry.available && entry.kind === projectBackend);
+      const destination = listed.backends.find((entry) => entry.kind === projectBackend);
+      runtimeCapabilities = destination?.acp?.runtime;
+      summary = destination?.available ? destination : undefined;
       catalog = summary?.launchpadOptions;
     } catch (error) {
       if (args.modelOptions && Object.keys(args.modelOptions).length) {
@@ -925,18 +930,9 @@ async function createInstanceThread(
     readCallerDetail,
   });
   const draft = environment.draft;
-  if (!operatorApproved && messageOrigin.kind === "agent" && draft.backend === "acp:qwen" && draft.executionMode === "default") {
-    const refusal = "The selected Qwen runtime may require Full Access. Select a non-privileged project runtime or request a separately authorized Full Access launch.";
-    // Also check the destination menu for native mode keys and project defaults.
-    // A peer without that menu cannot prove a Default Access request stays there.
-    if (acpRuntimeStateRequiresFullAccess({ runtime: draft.acpRuntime })) return failure("forbidden", refusal);
-    const listed = await backend.listBackends({}).catch(() => undefined);
-    const summary = listed?.backends.find((entry) => entry.kind === draft.backend)?.acp;
-    const capabilities = summary?.runtime;
-    if (!capabilities || acpRuntimeStateRequiresFullAccess({
-      runtime: mergeAcpRuntimeState(acpRuntimeModeDefaultsFromCapabilities(capabilities, 0), draft.acpRuntime),
-      runtimeCapabilities: capabilities,
-    })) return failure("forbidden", refusal);
+  // Check the same native selection as the owner before workspace setup can run.
+  if (checkNativeAccess && exceedsRestrictedAcpLaunchAccess(draft, runtimeCapabilities)) {
+    return failure("forbidden", "The selected runtime may require Full Access. Select a non-privileged project runtime or request a separately authorized Full Access launch.");
   }
   const attachmentInput = resolveSourceTurnAttachments
     ? await resolveSourceTurnAttachments(context)

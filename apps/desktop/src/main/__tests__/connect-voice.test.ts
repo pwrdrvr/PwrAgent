@@ -222,14 +222,22 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
   it("needs a tap for what cannot be undone, and when the phone is locked", async () => {
     const { gateway, target, line, key, where } = await setup("git push --force");
     const { value } = await gateway.voice.tool("ask_for_approval", { key, ...where });
-    expect(value).toMatchObject({ needsTap: true });
+    expect(value).toMatchObject({ needsTap: true, say: expect.stringContaining("parked") });
+    expect(value.say).not.toMatch(/tap|unlock|screen|button/iu);
     await vi.waitFor(() => expect(line.state()).toBe("tap"));
     await readOut(gateway, line, value.say);
     await person(gateway, line, "Yes.");
     target.state.serverRequests = [approval("one")];
     await line.say({ visible: false });
-    expect((await gateway.voice.tool("ask_for_approval", { key, ...where })).value).toMatchObject({ needsTap: true, say: expect.stringContaining("Unlock your phone") });
+    expect((await gateway.voice.tool("ask_for_approval", { key, ...where })).value).toMatchObject({ needsTap: true, say: expect.stringContaining("parked") });
     await person(gateway, line, "Yes.");
+    expect(target.respond).not.toHaveBeenCalled();
+    expect(await waitingKey(gateway, "approval")).toBe(key);
+    await line.say({ visible: true });
+    const again = await gateway.voice.tool("ask_for_approval", { key, ...where });
+    await readOut(gateway, line, again.value.say);
+    await line.say({ visible: false });
+    expect(gateway.voice.speak).toHaveBeenCalledWith(expect.stringContaining("parked"));
     expect(target.respond).not.toHaveBeenCalled();
   });
 
@@ -369,7 +377,10 @@ describe("ordinary tools", () => {
     const message = { backend: "codex", threadId: "same", prompt: "Go on" };
     expect((await gateway.voice.tool("send_message_to_thread", { ...message, instanceId: gateway.remote }, forward)).value.message).toContain("may only read on Studio 1");
     expect((await gateway.voice.tool("send_message_to_thread", { ...message, attachments: [{ sourcePath: "/etc/hosts" }] }, forward)).ok).toBe(false);
-    expect((await gateway.voice.tool("create_instance_thread", { instanceId: gatewayId, projectKey: "p", input: "x", executionMode: "full-access" }, forward)).value.message).toContain("needs a tap");
+    const denied = await gateway.voice.tool("create_instance_thread", {
+      instanceId: gatewayId, projectKey: "p", input: "x", executionMode: "full-access",
+    }, forward);
+    expect(denied.value.message).toBe("More access needs a tap, so it can wait until you’re parked.");
     expect(forward).not.toHaveBeenCalled();
     // Without an owner the tool must not go and look for the thread elsewhere.
     expect((await gateway.voice.tool("send_message_to_thread", { ...message, sandbox: "danger-full-access" }, forward)).ok).toBe(true);

@@ -18,7 +18,7 @@ export function ownerGit(backend: object, thread: { backend: "codex"; threadId: 
     lifecycleState: "open", viewerCanMerge: true, allowedMergeMethods: ["merge", "squash", "rebase"],
   };
   const state = {
-    pr, attached: true, held: false, queue: false, loseAnswer: false,
+    pr, attached: true, held: false, queue: false, loseAnswer: false, alreadyMerged: false,
     others: [] as PrSummary[], gitlab: undefined as GitLabPrFetcher | undefined,
     pause: async (_at: "refresh" | "gate" | "write") => {},
   };
@@ -38,7 +38,7 @@ export function ownerGit(backend: object, thread: { backend: "codex"; threadId: 
       writes.push([...args]);
       await state.pause("write");
       if (state.loseAnswer) throw new Error("Lost forge reply");
-      return { stdout: "" };
+      return { stdout: state.alreadyMerged ? `#${state.pr.number} was already merged` : "" };
     },
   });
   const refresh = vi.fn(async () => {
