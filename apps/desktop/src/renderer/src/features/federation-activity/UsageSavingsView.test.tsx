@@ -232,6 +232,31 @@ it("previews a scan without inference and shows sample coverage", async () => {
   expect(table).toHaveTextContent("610K");
 });
 
+it("counts targeted, already offered and unassigned builders even without classification candidates", async () => {
+  const desktopApi = api(summary, { schedule });
+  const fix = { source: "tool", slug: "pnpm", kind: "script" as const, status: "new" as const, runs: 5,
+    tokens: 4500, micros: 0, detail: "Repeated failure", failures: 3, retries: 1, lastAt: 1, errors: 0,
+    threads: 2, plan: "Test with a fixture", verification: ["Replay fixture"] };
+  desktopApi.dreaming.mockImplementation(async request => request.action === "preview" ? {
+    evaluations: [], preview: { sampled: true, estimatedUsd: 0, candidates: [], proposals: [
+      { ...fix, key: "one", title: "Fix the script", projectKey: "directory:/example" },
+      { ...fix, key: "two", title: "Review another", targetProjectKey: "directory:/tools" },
+      { ...fix, key: "three", title: "Old offer", status: "open", todoId: "already" },
+      { ...fix, key: "four", title: "Unassigned" },
+    ] },
+  } : { evaluations: [] });
+  view(desktopApi);
+  await screen.findByRole("region", { name: "Dreaming" });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Preview scan" })); });
+  const scan = await screen.findByRole("region", { name: "Preview scan" });
+  expect(scan).toHaveTextContent("4 proposed fixes");
+  expect(scan).toHaveTextContent("2 ready for review");
+  expect(scan).toHaveTextContent("1 already offered");
+  expect(scan).toHaveTextContent("1 without a project");
+  expect(scan).not.toHaveTextContent(/0 candidates|No repeated|\$0\.00/);
+  expect(desktopApi.dreaming.mock.calls.some(([request]) => request.action === "run")).toBe(false);
+});
+
 it("tests a draft inline and tracks it only after the adoption is confirmed", async () => {
   const desktopApi = api(summary, { schedule });
   const tracked: DreamingEvaluation = {

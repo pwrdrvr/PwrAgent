@@ -131,15 +131,26 @@ function Leaders({ title, rows }: { title: string; rows: SavingsLeader[] }) {
 
 function PreviewScan({ preview }: { preview: NonNullable<DreamingResult["preview"]> }) {
   const headingId = useId();
-  const { candidates } = preview;
+  const { candidates, proposals = [] } = preview;
+  const offered = proposals.filter(item => item.status !== "new").length;
+  const untargeted = proposals.filter(item => item.status === "new"
+    && !item.projectKey && !item.targetProjectKey && !preview.targetProjectKey).length;
+  const ready = proposals.length - offered - untargeted;
+  const fixes = proposals.length === 1 ? "1 proposed fix" : proposals.length + " proposed fixes";
   return <section className="savings-preview" aria-labelledby={headingId}>
     <div className="savings-line">
       <h4 id={headingId}>Preview scan</h4>
       <span className="savings-note">
-        {count(candidates.length, "candidate")} · {preview.sampled ? "Sampled activity" : "All activity in 7 days"}
-        {" · "}A run would cost about {dollars(preview.estimatedUsd)}
+        {proposals.length ? fixes : count(candidates.length, "candidate")}
+        {proposals.length > 0 && candidates.length > 0 && " · " + count(candidates.length, "candidate")}
+        {" · "}{preview.sampled ? "Sampled activity" : "All activity in 7 days"}
+        {preview.estimatedUsd > 0 && " · A run would cost about " + dollars(preview.estimatedUsd)}
       </span>
     </div>
+    {proposals.length > 0 && <p className="savings-note">
+      {ready} ready for review · {offered} already offered · {untargeted} without a project.
+      {" "}Open Dreaming in Factory to inspect the evidence and choose a project.
+    </p>}
     {candidates.length
       ? <table aria-label="Preview candidates">
         <thead><tr><th scope="col">Name</th><th scope="col">Source</th><th scope="col">Runs</th>
@@ -150,7 +161,7 @@ function PreviewScan({ preview }: { preview: NonNullable<DreamingResult["preview
             : <><td>{dollars(candidate.micros / 1e6)}</td><td>{compact.format(candidate.tokens)}</td></>}
         </tr>)}</tbody>
       </table>
-      : <p>No repeated corrections or recurring spend to review.</p>}
+      : !proposals.length && <p>No repeated corrections or recurring spend to review.</p>}
   </section>;
 }
 
