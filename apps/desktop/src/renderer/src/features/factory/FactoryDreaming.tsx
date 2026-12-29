@@ -44,6 +44,11 @@ type Feedback = { text: string; failed?: boolean; writing?: boolean };
 export function FactoryDreaming(props: Props) {
   const [pinned, pin] = useState<Props>();
   const [feedback, setFeedback] = useState<Feedback>({ text: "" });
+  const lastFilter = useRef(props.scopeIdentity);
+  useEffect(() => {
+    if (!pinned && lastFilter.current !== props.scopeIdentity) setFeedback({ text: "" });
+    lastFilter.current = props.scopeIdentity;
+  }, [pinned, props.scopeIdentity]);
   const shown = pinned ?? props;
   return <DreamingScopePanel key={shown.scopeIdentity} {...shown} active={props.active}
     busy={Boolean(pinned)} setBusy={value => pin(value ? props : undefined)}
@@ -136,7 +141,9 @@ function DreamingScopePanel({ api, projects, current, backends, failures, active
                 ...options.map(option => ({ ...option, label: "Unassigned → " + option.label }))]}
               onChange={value => { setFeedback({ text: "" }); setTarget(value || undefined); }} />}
           </div>}
-          {invalid && <p>Only local projects can be scanned. Choose a local project, open Factory on its owner, or select Entire local profile.</p>}
+          {invalid && <p>{choices.length && choices.every(p => !p.remoteOnly)
+            ? "Choose one project to scan, or select Entire local profile."
+            : "Choose a local project, open Factory on the project’s owner, or select Entire local profile."}</p>}
           {choices.length > 1 && <div className="factory-dream__projects">
             {choices.slice(0, 4).map(p => <button type="button" key={p.key} className={secondary}
               disabled={busy || p.remoteOnly} aria-pressed={p.key === scope} onClick={() => {
@@ -234,15 +241,15 @@ function DreamingSession({ active, onCount, feedback, api, projects, projectKey,
     reader.cancel();
     setPending(label);
     setBusy(true);
+    const source = projectKey ? projects.get(projectKey)?.label ?? projectKey
+      : targetProjectKey ? "Unassigned → " + (projects.get(targetProjectKey)?.label ?? targetProjectKey) : "Entire local profile";
     setFeedback({ text: label, writing });
     try {
       const text = await task();
       if (refresh) await load(false);
-      const source = projectKey ? projects.get(projectKey)?.label ?? projectKey
-        : targetProjectKey ? "Unassigned → " + (projects.get(targetProjectKey)?.label ?? targetProjectKey) : "Entire local profile";
       setFeedback({ text: text && writing ? source + " · " + text : text });
     } catch (cause) {
-      setFeedback({ text: formatFactoryError(cause, "Could not complete the action. Refresh and try again."), failed: true });
+      setFeedback({ text: source + " · " + formatFactoryError(cause, "Could not complete the action. Refresh and try again."), failed: true });
     } finally {
       locked.current = false;
       setBusy(false);
@@ -349,7 +356,7 @@ function DreamingSession({ active, onCount, feedback, api, projects, projectKey,
       {data.statusUnavailable && data.result && <p role="status">Showing the last known results. Refresh to confirm the current state.</p>}
       {data.errors.map(message => <p key={message} role="alert">{message}</p>)}
     </section>
-    <DreamingResults active={active} feedback={feedback} api={api} focusId={focusCard?.id} backends={backends} data={data} projects={projects} projectKey={projectKey} targetProjectKey={targetProjectKey} busy={busy}
+    <DreamingResults active={active} feedback={feedback} clearFeedback={() => setFeedback({ text: "" })} api={api} focusId={focusCard?.id} backends={backends} data={data} projects={projects} projectKey={projectKey} targetProjectKey={targetProjectKey} busy={busy}
       act={act} openThread={openThread} />
   </>;
 }

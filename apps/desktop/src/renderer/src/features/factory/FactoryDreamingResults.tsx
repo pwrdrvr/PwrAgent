@@ -37,6 +37,7 @@ type Props = {
   focusId?: string;
   active: boolean;
   feedback: { text: string; failed?: boolean };
+  clearFeedback?: () => void;
   act: (label: string, task: () => Promise<string>, refresh?: boolean) => Promise<void>;
   openThread: (target: DreamingActor & { instanceId?: string }) => void;
 };
@@ -114,6 +115,7 @@ export function DreamingResults(props: Props) {
 
   function track(id: string, actor: DreamingActor) {
     if (tracking.has(id)) return <span>Tracking started</span>;
+    if (data.statusUnavailable) return <span>Refresh to confirm tracking status.</span>;
     return adopting !== id ? (
       <button type="button" className={secondary} disabled={busy} onClick={() => setAdopting(id)}>Mark live…</button>
     ) : <>
@@ -212,7 +214,7 @@ export function DreamingResults(props: Props) {
           {label && <p>{label}</p>}
           {proposal && !destination && <p>Unassigned · Choose a destination above to preview a scoped fix.</p>}
           {proposal && <Evidence candidate={proposal} proposal={proposal} />}
-          <button type="button" className={secondary} onClick={() => select(rowKey)}>
+          <button type="button" className={secondary} onClick={() => { props.clearFeedback?.(); select(rowKey); }}>
             Review {card ? "to-do" : "proposal"}
           </button>
           {props.active && selected === rowKey && <FactorySlideover title={proposal?.title ?? card?.title ?? "Finding"}
@@ -288,6 +290,7 @@ export function DreamingResults(props: Props) {
             onClick={() => openThread(fix.startedThread!)}>Open fix thread</button>}
           {api.dreaming && !data.statusUnavailable && trackable.has(fix.todoId) ? <>
             <button type="button" className={secondary} disabled={busy} onClick={() => {
+              props.clearFeedback?.();
               setAdopting(fix.todoId);
               select("live:" + fix.todoId);
             }}>Mark live…</button>

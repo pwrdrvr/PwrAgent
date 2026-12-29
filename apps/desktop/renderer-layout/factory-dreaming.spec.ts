@@ -303,7 +303,7 @@ test("an unassigned scan requires an explicit target and a fresh matching to-do"
   await dialog.getByText("Review to-do").click();
   await expect(dialog).toContainText("Replace lockfile");
   await dialog.getByRole("button", { name: "Dismiss" }).click();
-  await expect(dialog).toContainText("Owner is offline");
+  await expect(dialog).toContainText("Unassigned → PwrAgnt · Owner is offline");
   await dialog.getByRole("button", { name: "Dismiss" }).click();
   await expect(dialog).toContainText("Dismissed · Add cache");
   await expect(start).toHaveCount(0);
@@ -367,6 +367,7 @@ test("a saved review stays on its original Agent through navigation and a pendin
   await page.getByTestId("factory-scope-menu").locator('[data-scope-filter-state="neutral"]').first().click();
   await page.keyboard.press("Escape");
   await expect(tab).toContainText("Choose what to scan");
+  await expect(tab).not.toContainText("Run requested");
   await expect(tab.getByRole("button", { name: "Run now" })).toHaveCount(0);
   if (process.env.FACTORY_DREAMING_CAPTURE) {
     await page.screenshot({ path: resolve(process.env.FACTORY_DREAMING_CAPTURE, "choose-650.png") });
