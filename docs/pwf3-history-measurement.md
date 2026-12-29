@@ -390,6 +390,32 @@ Its cold replay can still materialize the whole source. The only positions
 available to viewers are opaque, short-lived handles bound to the principal,
 grant generation, session, thread, projection and revision.
 
+### Passive ACP reads
+
+The adapter reads an already running client or the PwrAgent-owned rollout.
+It can select an explicitly tagged, time-ordered head from the client without
+cloning the prefix. Turn inference, timestamp repair, workspace handoffs and
+synthetic history can still require the full replay. The passive path reads
+legacy directories in place and includes buffered text without flushing it.
+
+Different windows share a cold file read at the same file identity, length
+and timestamps. Cancellation stops the file read when its last reader leaves.
+A same-process append can extend a normalized prefix. A replacement,
+workspace change or a changed provisional chunk invalidates reuse. The
+disposable normalizers represent at most four files, 8 MiB of input and 8,192
+records in total. These limits describe source data, not JavaScript heap
+usage. They do not create another disk store.
+
+In a temporary Kimi fixture, each prompt was 16 KiB and each reader asked
+for the head after every append. Across one, two and four readers, one
+normalizer applied 16, 32 and 64 records respectively at the three append
+checkpoints. Four independent full replays applied 544, 2,112 and 8,320
+records cumulatively. Reopening the unchanged cut applied zero records.
+After 64 prompts a buffered answer added one application across four readers,
+then zero on another read. This does not measure provider latency. See
+`pwf3-owner-tail-registry.test.ts` and `acp-rollout-store.model.property.test.ts`
+for the cancellation, replacement, buffering and replay checks.
+
 ## Diagnosing a running host
 
 Compare two snapshots of `get_federation_telemetry` with counters included.
