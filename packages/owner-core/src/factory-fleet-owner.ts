@@ -63,6 +63,11 @@ export interface FactoryFleetPeer {
   isContainedOutpost: boolean;
 }
 
+interface ListedPeer extends FactoryFleetPeer {
+  /** From this listing only. No status RPC is possible for this peer. */
+  unavailable?: Exclude<FactoryFleetPeerRead, { reach: "ready" }>;
+}
+
 export type FactoryFleetPeerRead =
   | { reach: "ready"; status: FactoryPeerStatusResponse }
   | { reach: Exclude<FactoryPeerReachState, "ready">; detail: string };
@@ -99,7 +104,7 @@ export interface FactoryFleetOwnerPorts {
   /** Why the caller is not accepted as the project's coordinator. */
   coordinatorRefusal(repositoryKey: string, coordinatorId: string, epoch: number): Promise<string | undefined>;
   conditions(): FactoryHostConditions;
-  peers(): FactoryFleetPeer[];
+  peers(): ListedPeer[];
   /** Whether each known peer has a checkout, as last seen. */
   repositoryHosts(repositoryKey: string): ReadonlyMap<string, "yes" | "no" | "unknown">;
   readPeer(instanceId: string, request: FactoryPeerStatusRequest): Promise<FactoryFleetPeerRead>;
@@ -142,7 +147,7 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     projects: Map<string, { order: number; project?: FactoryFleetProjectStatus }>;
   }>();
   let lastRead = 0;
-  const reads = new Map<string, Promise<FactoryFleetPeerRead>>();
+  const reads = new Map<string, Map<string, Promise<FactoryFleetPeerRead>>>();
   const settingsErrors = new Map<string, string>();
   /** `instanceId repositoryKey` pairs whose owner answered that it has neither checkout nor record. */
   const absent = new Set<string>();
@@ -410,15 +415,25 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     return answer;
   }
 
+  function indexProjects(status: FactoryPeerStatusResponse | undefined) {
+    const index = new Map<string, FactoryFleetProjectStatus>();
+    for (const project of status?.projects ?? []) {
+      const key = project.repositoryKey;
+      if (!index.has(key)) index.set(key, project);
+    }
+    return index;
+  }
+
   function remember(
     instanceId: string, request: FactoryPeerStatusRequest, status: FactoryPeerStatusResponse, order: number,
   ): void {
     const last = seen.get(instanceId);
     const projects = new Map(last?.projects);
+    const reported = indexProjects(status);
     for (const repositoryKey of request.repositoryKeys) {
       const known = projects.get(repositoryKey);
       if (known && known.order > order) continue;
-      let project = status.projects.find((entry) => entry.repositoryKey === repositoryKey);
+      let project = reported.get(repositoryKey);
       if (project) absent.delete(`${instanceId} ${repositoryKey}`);
       else absent.add(`${instanceId} ${repositoryKey}`);
       // A budget round does not ask for the settings, so the ones read for the same workflow stay known.
@@ -438,22 +453,34 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     });
   }
 
-  async function readPeer(instanceId: string, request: FactoryPeerStatusRequest): Promise<FactoryFleetPeerRead> {
-    // On a slow link a second identical request would only queue behind the first.
-    const key = JSON.stringify([instanceId, request]);
-    const active = reads.get(key);
+  async function readPeer(peer: ListedPeer, request: FactoryPeerStatusRequest): Promise<FactoryFleetPeerRead> {
+    const { instanceId } = peer;
+    // Once disconnected, none of the outstanding requests can attest to
+    // the next connection, even if the old response is still in flight.
+    if (peer.unavailable) {
+      reads.delete(instanceId);
+      return peer.unavailable;
+    }
+    const pending = reads.get(instanceId) ?? new Map<string, Promise<FactoryFleetPeerRead>>();
+    const key = JSON.stringify(request);
+    const active = pending.get(key);
     if (active) return await active;
     lastRead += 1;
     const order = lastRead;
-    const read = ports.readPeer(instanceId, request).then((answer) => {
+    const read = ports.readPeer(instanceId, request).then((answer): FactoryFleetPeerRead => {
+      if (reads.get(instanceId) !== pending) {
+        return { reach: "disconnected", detail: "The connection changed before this machine answered." };
+      }
       if (answer.reach === "ready") remember(instanceId, request, answer.status, order);
       return answer;
     });
-    reads.set(key, read);
+    pending.set(key, read);
+    reads.set(instanceId, pending);
     try {
       return await read;
     } finally {
-      reads.delete(key);
+      pending.delete(key);
+      if (!pending.size && reads.get(instanceId) === pending) reads.delete(instanceId);
     }
   }
 
@@ -463,7 +490,7 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
       : await ports.configurePeer(instanceId, request);
   }
 
-  function involvedPeers(repositoryKey: string, members: readonly string[]): FactoryFleetPeer[] {
+  function involvedPeers(repositoryKey: string, members: readonly string[]): ListedPeer[] {
     const hosts = ports.repositoryHosts(repositoryKey);
     return ports.peers().filter((peer) => !peer.isContainedOutpost
       && (members.includes(peer.instanceId)
@@ -522,9 +549,10 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
       };
     };
     const peers = involvedPeers(repositoryKey, members);
-    const readings = await Promise.all(peers.map(async ({ instanceId }) => {
+    const readings = await Promise.all(peers.map(async (peer) => {
+      const { instanceId } = peer;
       const member = members.includes(instanceId);
-      const read = await readPeer(instanceId, { repositoryKeys: [repositoryKey] })
+      const read = await readPeer(peer, { repositoryKeys: [repositoryKey] })
         .catch((error: unknown): FactoryFleetPeerRead => ({ reach: "stale", detail: text(error) }));
       if (read.reach !== "ready") {
         // A machine that cannot hold a share cannot be waited for either.
@@ -606,8 +634,9 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     const before = recordFor(repositoryKey)?.workflow;
     const peers = involvedPeers(repositoryKey, [...input.members, ...before?.members ?? []]);
     const reached = new Map<string, FactoryFleetPeerRead>();
-    await Promise.all(peers.map(async ({ instanceId }) => {
-      reached.set(instanceId, await readPeer(instanceId, { repositoryKeys: [repositoryKey] })
+    await Promise.all(peers.map(async (peer) => {
+      const { instanceId } = peer;
+      reached.set(instanceId, await readPeer(peer, { repositoryKeys: [repositoryKey] })
         .catch((error: unknown): FactoryFleetPeerRead => ({ reach: "stale", detail: text(error) })));
     }));
     const newest = newestFactoryFleetWorkflow([before, ...[...reached.values()].map((read) => read.reach === "ready"
@@ -628,7 +657,8 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
       grants: factoryFleetGrants.filter((grant) => input.grants.includes(grant)),
       dailyBudgetUsd: input.dailyBudgetUsd,
     };
-    const labelFor = (id: string) => ports.peers().find((peer) => peer.instanceId === id)?.label ?? id;
+    const labels = new Map(peers.map((peer) => [peer.instanceId, peer.label]));
+    const labelFor = (id: string) => labels.get(id) ?? id;
     const tell = async (instanceId: string) => {
       const read = reached.get(instanceId);
       const answer = read && read.reach !== "ready"
@@ -702,7 +732,7 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     const repositoryKeys = [...new Set([...Object.keys(fleet), ...alsoRepositoryKeys])]
       .slice(0, MAX_FACTORY_FLEET_REPOSITORIES);
     if (!peer || peer.isContainedOutpost || !repositoryKeys.length) return;
-    const read = await readPeer(instanceId, { repositoryKeys });
+    const read = await readPeer(peer, { repositoryKeys });
     if (read.reach !== "ready") return;
     await mapLimited(repositoryKeys, async (repositoryKey) => {
       const ours = recordFor(repositoryKey)?.workflow;
@@ -732,8 +762,9 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
         ...me, isLocal: true, reach: "ready", statusAt: ports.now(), status: await status(request, me.instanceId),
       }]
       : [];
-    const hosts = [...own, ...await Promise.all(ports.peers().map(async (peer): Promise<FactoryFleetHostView> => {
-      const read = await readPeer(peer.instanceId, request)
+    const hosts = [...own, ...await Promise.all(ports.peers().map(async (entry): Promise<FactoryFleetHostView> => {
+      const { unavailable: _, ...peer } = entry;
+      const read = await readPeer(entry, request)
         .catch((error: unknown): FactoryFleetPeerRead => ({ reach: "stale", detail: text(error) }));
       const last = seen.get(peer.instanceId);
       return {
@@ -743,10 +774,9 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
       };
     }))];
     const today = utcDay(ports.now());
+    const byHost = hosts.map(host => indexProjects(host.status));
     const projects = await mapLimited(keys, async (repositoryKey) => {
-      const rows = hosts.map((host) => ({
-        host, project: host.status?.projects.find((entry) => entry.repositoryKey === repositoryKey),
-      }));
+      const rows = hosts.map((host, i) => ({ host, project: byHost[i]!.get(repositoryKey) }));
       const desired = newestFactoryFleetWorkflow(rows.map(({ project }) => project?.desired));
       const authority = await ports.readAuthority(repositoryKey).catch(() => undefined);
       const active = authority?.authorized ? me?.instanceId : authority?.activeHostInstanceId;
@@ -788,7 +818,9 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     localEnrolled: (): boolean => ports.readState().enrollment !== undefined,
     /** Undefined when the peer has no plan to read. Rejects when it did not answer. */
     async peerAvailability(instanceId: string): Promise<(FactoryAvailabilitySnapshot & { enrolled: boolean }) | undefined> {
-      const read = await readPeer(instanceId, { repositoryKeys: [] });
+      const peer = ports.peers().find((entry) => entry.instanceId === instanceId);
+      if (!peer) throw new Error("This machine is not connected.");
+      const read = await readPeer(peer, { repositoryKeys: [] });
       if (read.reach === "ready") return { ...read.status.availability, enrolled: read.status.enrollment !== undefined };
       if (read.reach === "unsupported") return undefined;
       throw new Error(read.detail);
