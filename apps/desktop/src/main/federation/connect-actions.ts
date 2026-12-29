@@ -224,16 +224,46 @@ function recovered(receipt: Receipt) {
   return record(encodeValue(commandSchemas(receipt.tag).receipt, receipt)) as Map<number, DetCbor>;
 }
 
+type ActionPage = Map<number, DetCbor>;
+
 type RunningCommand = {
   target: Buffer;
   hash: Buffer;
   readonly claimed: boolean;
-  promise: Promise<Map<number, DetCbor>>;
+  wait: () => Promise<ActionPage | undefined>;
   /** What to answer while a new thread is still starting. */
-  running?: (source: "dispatch" | "lookup" | "stages") => Map<number, DetCbor>;
-  /** Settles when this computer has taken on a start that it knows to be slow. */
-  slow?: Promise<void>;
+  running?: (stages?: boolean) => ActionPage;
 };
+
+/** Share a deadline across overlapping dispatches. Only one listener on the
+ * owner operation survives a progress reply, however many phones retry. */
+function launchWait(completion: Promise<ActionPage>, slow: Promise<void>) {
+  let announced = false;
+  let pending: PromiseWithResolvers<ActionPage | undefined> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const finish = (page?: ActionPage) => {
+    clearTimeout(timer);
+    pending?.resolve(page);
+    pending = undefined;
+  };
+  void slow.then(() => {
+    announced = true;
+    finish();
+  });
+  void completion.then(finish, error => {
+    clearTimeout(timer);
+    pending?.reject(error);
+    pending = undefined;
+  });
+  return () => {
+    if (announced) return Promise.resolve(undefined);
+    if (!pending) {
+      pending = Promise.withResolvers<ActionPage | undefined>();
+      timer = setTimeout(finish, startAnswerMs);
+    }
+    return pending.promise;
+  };
+}
 
 const TODO_PRIORITY: Record<string, number> = {
   start_review: 1,
@@ -680,7 +710,7 @@ export class ConnectActions {
         return recovered(existing);
       }
       if (pending && !pending.target.equals(targetBytes)) throw refusal(E.ERR_CONFLICT);
-      if (pending?.running) return pending.running(args.has(lookupStagesField) ? "stages" : "lookup");
+      if (pending?.running) return pending.running(args.has(lookupStagesField));
       if (failed && failed.expires > Date.now()) throw failed.error;
       throw refusal(E.ERR_RESOURCE_NOT_FOUND);
     }
@@ -692,7 +722,7 @@ export class ConnectActions {
     const existing = pending?.claimed ? undefined : lookup();
     if (existing) return recovered(existing);
     if (pending && !pending.hash.equals(digest)) throw refusal(E.ERR_CONFLICT);
-    if (pending) return this.answer(pending, caller);
+    if (pending) return this.answer(pending, caller, lookup);
     if (failed && failed.expires > Date.now() && !failed.hash.equals(digest)) throw refusal(E.ERR_CONFLICT);
     // A phone that chooses its settings also follows a slow start's receipt.
     const choice = command.tag === "thread.create" ? launchChoice(command.typedInput) : undefined;
@@ -914,65 +944,58 @@ export class ConnectActions {
     };
 
     this.refused.delete(cacheKey);
+    const completion = Promise.race([execute(), timeout.promise]).catch((error: unknown) => {
+      if (work && (!terminalRefusal || error !== terminalRefusal)) throw unconfirmed();
+      if (!attemptedClaim) {
+        // A competing handler may have won while this one was preparing.
+        if (!caller.allows(15n)) throw refusal(E.ERR_SCOPE_DENIED);
+        const prior = lookup();
+        if (prior) return recovered(prior);
+      }
+      if (follows && !work) {
+        this.refused.set(cacheKey, { hash: digest, error, expires: acceptedAt + connectLifetimeMs });
+        if (this.refused.size > 128) this.refused.delete(this.refused.keys().next().value!);
+      }
+      throw error;
+    }).finally(() => {
+      clearTimeout(timer);
+      this.inFlight.delete(cacheKey);
+    });
     const job: RunningCommand = {
       hash: digest, target: targetBytes,
       get claimed() { return work !== undefined; },
-      promise: Promise.race([execute(), timeout.promise]).catch((error: unknown) => {
-        if (work && (!terminalRefusal || error !== terminalRefusal)) throw unconfirmed();
-        if (!attemptedClaim) {
-          // A competing handler may have won while this one was preparing.
-          if (!caller.allows(15n)) throw refusal(E.ERR_SCOPE_DENIED);
-          const prior = lookup();
-          if (prior) return recovered(prior);
-        }
-        if (follows && !work) {
-          this.refused.set(cacheKey, { hash: digest, error, expires: acceptedAt + connectLifetimeMs });
-          if (this.refused.size > 128) this.refused.delete(this.refused.keys().next().value!);
-        }
-        throw error;
-      }).finally(() => {
-        clearTimeout(timer);
-        this.inFlight.delete(cacheKey);
-      }),
-      ...(follows ? { slow: slow.promise, running: (source: "dispatch" | "lookup" | "stages") => {
-        // The dispatch timer can fire while preparation is still pending.
-        if (source === "dispatch" && !work) {
-          const prior = lookup();
-          if (prior) return recovered(prior);
-        }
+      wait: follows ? launchWait(completion, slow.promise) : () => completion,
+      ...(follows ? { running: (ask = false) => {
         following = true;
         return startingSnapshot({ requestId, localId: caller.owner, hash: digest, tag, target, acceptedAt,
-          ...(source === "stages" && { stages: stages?.() ?? [] }) });
+          ...(ask && { stages: stages?.() ?? [] }) });
       } } : {}),
     };
     this.inFlight.set(cacheKey, job);
-    return this.answer(job, caller);
+    return this.answer(job, caller, lookup);
   }
 
   /** The result, or for a new thread that takes a while, that it is still starting. */
-  private async answer(job: RunningCommand, caller: ConnectCaller): Promise<Map<number, DetCbor>> {
-    const result = await this.wait(job).catch((error: unknown) => {
+  private async answer(job: RunningCommand, caller: ConnectCaller, lookup: () => Receipt | undefined) {
+    const result = await job.wait().catch((error: unknown) => {
       if (!caller.allows(15n)) throw refusal(E.ERR_SCOPE_DENIED);
+      // A replacement session can still read the winner when the session
+      // that began preparation has disconnected. Never inherit its grant.
+      if (!job.claimed && refusalCode(error) === E.ERR_SCOPE_DENIED) {
+        const prior = lookup();
+        if (prior) return recovered(prior);
+      }
       throw error;
     });
-    if (!caller.allows(15n)) throw unconfirmed();
-    return result;
-  }
-
-  private wait(job: RunningCommand): Promise<Map<number, DetCbor>> {
-    const { promise, running, slow } = job;
-    if (!running) return promise;
-    return new Promise((resolve, reject) => {
-      const report = () => {
-        try {
-          resolve(running("dispatch"));
-        } catch (error) {
-          reject(error);
-        }
-      };
-      const timer = setTimeout(report, startAnswerMs);
-      void slow?.then(report);
-      void promise.then(resolve, reject).finally(() => clearTimeout(timer));
-    });
+    if (!caller.allows(15n)) {
+      if (result || job.claimed) throw unconfirmed();
+      throw refusal(E.ERR_SCOPE_DENIED);
+    }
+    if (result) return result;
+    if (!job.claimed) {
+      const prior = lookup();
+      if (prior) return recovered(prior);
+    }
+    return job.running!();
   }
 }
