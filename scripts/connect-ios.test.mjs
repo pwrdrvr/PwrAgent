@@ -1863,7 +1863,7 @@ it("explains a full pending reply store and keeps the next 16 KiB draft unsent",
   type(text);
   document.getElementById("send").click();
   await tick();
-  expect(document.getElementById("receipt").textContent).toContain("Check delivery");
+  expect(document.getElementById("receipt").textContent).toContain("Go back to see which threads have them");
   expect(writes).toEqual([]);
   expect(receipt()).toEqual(pending);
   expect(document.querySelector("footer textarea").value).toBe(text);
@@ -5733,7 +5733,7 @@ it("asks again by itself while nothing else changes, less and less often", async
 
 it("leaves the link's slots to the list, however many replies it holds", async () => {
   let out = 0, most = 0;
-  const { main, tick, held } = await queueingPhone({ pending: Array.from({ length: 12 }, (_, i) => heldFor("Task A", heldId(i))),
+  const { main, tick, held } = await queueingPhone({ pending: Array.from({ length: 12 }, (_, i) => heldFor(i % 2 ? "Task A" : "Task B", heldId(i))),
     async answer(method, owner, params) {
       if (method !== "command.receipt") return;
       most = Math.max(most, ++out);
@@ -5781,6 +5781,141 @@ it.each([
   expect(held()).toEqual([]);
   back();
   await tick();
+  expect(notices(main)).toEqual([]);
+});
+
+it("does not let one computer hold up the replies of another, or name what it has not asked about", async () => {
+  let out = 0, most = 0;
+  const { main, tick, held } = await queueingPhone({
+    pending: [heldFor("Task A", heldId(1)), heldFor("Task A", heldId(2)), heldFor("Task B", heldId(3)), heldFor("Task B", heldId(4))],
+    async answer(method, owner, params) {
+      if (method !== "command.receipt") return;
+      most = Math.max(most, ++out);
+      if (owner === "remote-a") await new Promise(() => {});
+      out--;
+      return ownerAnswer(params.get(3), owner, params.get(3) === heldId(3) ? "queued" : "dispatched");
+    } });
+  await tick();
+  expect(held().map(({ id }) => id)).toEqual([heldId(1), heldId(2), heldId(3)]);
+  await tick(5000);
+  // Only the first reply for the stalled computer has been out for that long.
+  expect(notices(main)).toEqual(["Reply not confirmedTask A · LaptopOpen thread ›"]);
+  expect(most).toBeLessThanOrEqual(2);
+});
+
+it.each([["dispatched", "Sent", 0], ["queued", "2 replies queued on Laptop", 1]])("closes the Resolve panel when its reply turns out to be %s", async (state, says, left) => {
+  const answer = Promise.withResolvers();
+  let open = false;
+  const { thread, tick, held, line, click, sent, send } = await queueingPhone({
+    pending: [heldFor("Task A", heldId(1)), heldFor("Task A", heldId(2))], async answer(method, owner, params) {
+      if (method !== "command.receipt" || params.get(3) !== heldId(1) && params.get(3) !== heldId(2)) return;
+      if (!open) throw new ReadError(WireErrorCode.ERR_PEER_OFFLINE);
+      if (params.get(3) === heldId(2)) return ownerAnswer(heldId(2), owner, "queued");
+      await answer.promise;
+      return ownerAnswer(heldId(1), owner, state);
+    } });
+  open = true;
+  thread("Task A").click();
+  await tick();
+  click("Resolve");
+  expect(line.textContent).toContain("This reply may have arrived");
+  answer.resolve();
+  await tick();
+  expect(line.textContent).toContain(says);
+  expect(line.textContent).not.toContain("Restore draft");
+  expect(held()).toHaveLength(1 + left);
+  await send("Next", "queue");
+  expect(sent().map(({ text }) => text)).toEqual(["Next"]);
+});
+
+it("can send again when a reply is confirmed behind its open Resolve panel", async () => {
+  const save = Promise.withResolvers(), go = Promise.withResolvers();
+  const { thread, tick, held, line, click, sent, send } = await queueingPhone({
+    async answer(method, owner, params) {
+      if (method === "command.dispatch" && params.get(7).get(1) === "First") {
+        await go.promise;
+        return ownerAnswer(params.get(3), owner, "dispatched");
+      }
+      if (method === "command.receipt") throw new ReadError(WireErrorCode.ERR_RESOURCE_NOT_FOUND);
+    }, async write(action, data) { if (action === "writeLocal" && held?.().length) await save.promise; } });
+  thread("Task A").click();
+  await tick();
+  await send("First", "queue");
+  back();
+  save.resolve();
+  await tick();
+  thread("Task A").click();
+  await tick();
+  click("Resolve");
+  go.resolve();
+  await tick();
+  expect(held()).toEqual([]);
+  expect(line.querySelector("textarea")).toBeNull();
+  await send("Second", "queue");
+  expect(sent().map(({ text }) => text)).toEqual(["First", "Second"]);
+});
+
+it.each(["queued", "lost"])("does not name a reply that is still on its way after Back (%s)", async state => {
+  const go = Promise.withResolvers();
+  let arrived = false;
+  const { thread, main, tick, held, sent, send } = await queueingPhone({ async answer(method, owner, params) {
+    if (method === "command.dispatch") {
+      await go.promise;
+      if (state === "lost") throw new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED);
+      arrived = true;
+      return ownerAnswer(params.get(3), owner, "queued");
+    }
+    if (method === "command.receipt") {
+      if (!arrived) throw new ReadError(WireErrorCode.ERR_RESOURCE_NOT_FOUND);
+      return ownerAnswer(params.get(3), owner, "queued");
+    }
+  } });
+  thread("Task A").click();
+  await tick();
+  await send("First", "queue");
+  back();
+  await tick(9000);
+  expect(held()).toHaveLength(1);
+  expect(notices(main)).toEqual([]);
+  go.resolve();
+  await tick();
+  expect(notices(main)).toHaveLength(state === "lost" ? 1 : 0);
+  expect(sent()).toHaveLength(1);
+});
+
+it("blames storage, not delivery, when a confirmed receipt cannot be cleared", async () => {
+  let locked = true;
+  const { main, tick, held } = await queueingPhone({ pending: heldFor("Task A", heldId(1)),
+    write(action) { if (action === "write" && locked) throw new Error("storage-error"); },
+    answer: (method, owner, params) => method === "command.receipt" ? ownerAnswer(params.get(3), owner, "dispatched") : undefined });
+  expect(notices(main)).toEqual([]);
+  expect(document.getElementById("status").textContent).toContain("Couldn’t access device storage");
+  expect(held()).toHaveLength(1);
+  locked = false;
+  await tick(60_000);
+  expect(held()).toEqual([]);
+});
+
+it("shows which threads hold replies once this iPhone can keep no more", async () => {
+  const { thread, main, tick, send, held, set, line, setAccess } = await queueingPhone();
+  thread("Task A").click();
+  await tick();
+  for (let i = 0; i < 7; i++) await send("λ".repeat(8192), "queue");
+  back();
+  await tick();
+  expect(notices(main)).toEqual([]);
+  thread("Task B").click();
+  await tick();
+  await send("λ".repeat(8192), "queue");
+  expect(line.textContent).toContain("Nothing was sent");
+  expect(line.textContent).not.toContain("Check delivery");
+  back();
+  await tick();
+  expect(notices(main)).toEqual(["7 replies queuedTask A · LaptopOpen thread ›"]);
+  set(held()[0], "dispatched");
+  await setAccess([7, 7]);
+  await tick(3000);
+  expect(held()).toHaveLength(6);
   expect(notices(main)).toEqual([]);
 });
 

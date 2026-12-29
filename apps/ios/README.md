@@ -388,8 +388,9 @@ an access change each end a queued answer, so the phone asks again before it
 sends more. An app version from before this change cannot open a pairing that
 holds two replies for one thread. It keeps them, and shows a storage error until
 the app is updated again. Pending replies for a pairing share 128 KiB including
-metadata. If a new reply would exceed that limit, the draft stays unsent. Use
-**Check delivery** on earlier replies to free space before trying again.
+metadata. If a new reply would exceed that limit, the draft stays unsent. The
+dashboard then lists every thread that holds replies, queued ones too, until one
+of them starts or is resolved.
 The computer validates the pinned device, grant and local thread,
 constructs the turn itself and uses its durable request ledger. Only a confirmed
 queue result shows **Queued on computer**. On ambiguous delivery, use **Check
