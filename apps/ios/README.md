@@ -199,6 +199,10 @@ thread moves nothing. Tap **Newest first** to turn the order around, or choose o
 project. A project is its repository, so its clones and worktrees on every
 computer count as one, and another repository with the same name does not.
 
+In **Inbox → Dreaming & Factory**, choose a project and computer or keep all of them in view. **Refresh** reads published proposals and recent Factory steps on visible threads. A hold belongs to the named workflow. The project shown on a repair is where it will run. Evidence from the computer’s profile can span projects. A missing price means the cost was not measured. Proposed savings are estimates.
+
+**Review repair** opens the whole to-do. Check the project, computer, access and prompt before confirming **Start thread**. Read-only phones can inspect the card. This view requires CONNECT v19 on each computer along the route. Older computers keep their existing Inbox and Attention actions.
+
 Tap an item to read all of it: the command, the changes, the questions, or the whole
 prompt a to-do starts. Then answer it there. The phone sends what you read along
 with your answer, so a computer refuses an answer to a request that changed. The

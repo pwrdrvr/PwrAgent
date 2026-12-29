@@ -1065,3 +1065,21 @@ button.voice-end { flex: none; padding: 0 16px; border-radius: 24px; color: #ffd
 .shell-ctrl[aria-pressed=true] { background: var(--soft); outline: 1px solid var(--accent); outline-offset: -1px; }
 .shell-keyboard { font-size: max(16px, .95rem); min-height: 44px; }
 .shell-keyboard:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
+
+.factory-toggle {
+  width: 100%; text-align: left; padding: 8px 14px; border-bottom: 1px solid var(--line);
+  color: var(--bright); font-size: .94rem; white-space: normal;
+}
+.factory-toggle::after { content: "›"; float: right; }
+.factory-toggle.factory-return::after { content: "‹"; float: left; margin-right: 8px; }
+.factory-toggle, .factory-bar > *, .factory-feed button { min-height: 44px; }
+.factory-summary, .factory-feed { padding: 0 14px; }
+.factory-summary, .factory-feed ol { color: var(--secondary); line-height: 1.4; font-size: .85rem; }
+.factory-feed h2 { margin: 18px 0 6px; font-size: 1.18rem; }
+.factory-feed .todo-meta { margin-inline-start: 0; }
+.factory-feed h3 { margin: 0; font-size: 1rem; }
+.factory-feed article { display: grid; gap: 6px; padding: 14px 0; border-bottom: 1px solid var(--line); }
+.factory-feed article strong { font-size: .82rem; color: var(--bright); }
+.factory-feed p, .factory-feed ol { margin: 0; }
+.factory-feed ol { padding-left: 1.3em; }
+.factory-feed button { justify-self: start; margin-top: 4px; white-space: normal; }

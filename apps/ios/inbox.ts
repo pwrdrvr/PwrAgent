@@ -22,6 +22,7 @@ const unsentKey = ({ owner, item }: InboxReturn) => JSON.stringify([owner, item.
 export type InboxReturn = { owner: string; item: InboxItem["item"]; answers: Answers;
   /** The questions as they were asked. An answer stays only with the same question. */
   asked?: Map<string, string>;
+  factory?: import("../../packages/shared/src/contracts/pwf3-registry").ConnectFactoryRow;
   /** The request that was read. */
   digest?: string;
   /** The thread it was opened from. Without one, Back is the list. */
@@ -112,8 +113,10 @@ export class InboxScreen {
     if (this.opened?.owner === owner && this.opened.key === key) this.opened.reopened();
   }
 
+  changed() { this.opened?.changed(); }
+
   render(): HTMLElement[] {
-    this.opened?.changed();
+    this.changed();
     const { items, more, coverage } = this.port.reads.view(this.port.only);
     this.projects = new Map(this.port.reads.groups().flatMap(({ label, members }) =>
       members.map(({ owner, key }) => [JSON.stringify([owner, key]), sanitizeProjectDisplayName(label) ?? ""] as const)));
@@ -243,7 +246,8 @@ export class InboxScreen {
     const { port } = this, key = unsentKey(from), kept = unsent.get(key);
     if (kept && !from.answers.size) from = { ...from, answers: kept.answers, asked: kept.asked, digest: kept.digest };
     let view: InboxDetail | undefined;
-    const lifetime = port.push(from.item.label, () => (from.back?.run ?? port.pop)(), () => view?.left() ?? from, from.back?.label ?? "Inbox");
+    const lifetime = port.push(from.item.label, () => (from.back?.run ?? port.pop)(), () => view?.left() ?? from, from.back?.label ?? (from.factory ? "Dreaming & Factory" : "Inbox"));
+    if (from.factory) document.getElementById("back")?.focus({ preventScroll: true });
     view = new InboxDetail(port, from, lifetime);
     this.opened = view;
     lifetime.addEventListener("abort", () => {
@@ -307,7 +311,7 @@ class InboxDetail {
     if (!this.shown) return this.from;
     const secret = new Set(this.shown.reply.request?.fields.filter(field => field.secret).map(({ id }) => id));
     return { owner: this.owner, item: this.item, answers: new Map([...this.answers].filter(([id]) => !secret.has(id))),
-      asked: this.asked, digest: hex(this.shown.reply.digest), ...(this.from.back && { back: this.from.back }) };
+      factory: this.from.factory, asked: this.asked, digest: hex(this.shown.reply.digest), ...(this.from.back && { back: this.from.back }) };
   }
 
   get answered() { return this.done; }
@@ -323,6 +327,7 @@ class InboxDetail {
 
   private leave() { (this.from.back?.run ?? this.port.pop)(); }
 
+  private inspected = false;
   private get route() { return this.port.reads.route(this.owner); }
 
   /** Its computer's inbox moved, or the link to it did. */
@@ -484,10 +489,20 @@ class InboxDetail {
     if (!route) return el("p", "That computer is no longer connected.", "todo-sub");
     const row = fields(fields(raw.get(4)).get(1));
     const [card] = decodeTodos(route.host, tuple(undefined, undefined, undefined, undefined, undefined, [row]), route.remote);
+    const proposal = this.from.factory;
+    if (proposal && (card?.id !== proposal.todoId || !this.inspected && card?.updatedAt !== proposal.updatedAt
+      || proposal.kind === "repair" && (card?.action?.type !== "start_thread" || !card.project))) {
+      return el("p", "This proposal changed. Return to Dreaming & Factory and review the latest card.", "todo-error");
+    }
     if (!card) return el("p", "Update this app to see this to-do.", "todo-sub");
+    this.inspected = true;
     // The list cuts a long prompt. This one is whole, and so can be started.
     if (card.action && todo!.prompt) Object.assign(card.action, { prompt: todo!.prompt, promptHash: todo!.promptHash });
+    const reviewedLink = port.reads.link(this.owner);
     const node = renderTodoCard(card, {
+      confirmRepair: proposal?.kind === "repair",
+      current: () => !this.lifetime.aborted && this.route?.state === "live" && this.route.session === route.session
+        && this.route.writable && this.port.reads.link(this.owner) === reviewedLink,
       onRefreshDetail: () => void this.read(),
       hostLabel: route.name, viewer: port.viewer(route.host), writable: route.writable && route.state === "live", showThreadLink: false,
       undo: port.undo(route.host, route.remote),

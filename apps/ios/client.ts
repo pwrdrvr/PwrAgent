@@ -1,5 +1,5 @@
 import type { DetCbor } from "../../packages/shared/src/contracts/pwf3";
-import { WireErrorCode, wireRetryable } from "../../packages/shared/src/contracts/pwf3";
+import { Pwf3ConnectVersion, WireErrorCode, wireRetryable } from "../../packages/shared/src/contracts/pwf3";
 import {
   disambiguateMachineLabels,
   FALLBACK_LOCAL_MACHINE_LABEL,
@@ -57,6 +57,8 @@ import { listContent, listed } from "./saved-list";
 import { firstRows, gapPages, moreRows, mostRows, newest, sameMessage, storable, ThreadCopy, type Row } from "./thread-copy";
 import { TodoReads } from "./todo-reads";
 import { InboxScreen, type InboxReturn } from "./inbox";
+import { FactoryScreen } from "./factory";
+import { factoryPage } from "./factory-reads";
 import { InboxReads, type InboxRoute } from "./inbox-reads";
 import { ThreadStrip } from "./thread-strip";
 import { hideToast, toast } from "./toast";
@@ -1610,10 +1612,12 @@ function openDashboard(returnTo?: ReviewReturn) {
       };
       return view;
     },
-    pop: () => popView(),
+    pop: () => popView(() => { if (factory.active) render(); }),
     detail: detailContent, status: detailStatus, announce: toast,
     reopen: from => activeDashboard?.openInbox(from),
   });
+  const factory = new FactoryScreen(() => { render(); }, from => inbox.open(from));
+  signal.addEventListener("abort", () => factory.follow([], () => undefined), { once: true });
   let inboxes: InboxRoute[] = [];
   let selectionId = 0;
   let reviewView: { owner: Owner; viewer?: Viewer; item: Work; key: string; baseline: string; shown: string; back: string; verifying: boolean;
@@ -2503,7 +2507,10 @@ function openDashboard(returnTo?: ReviewReturn) {
   for (const node of dock.querySelectorAll<HTMLButtonElement>("[data-tab]")) {
     node.onclick = () => {
       const next = node.dataset.tab as Exclude<Tab, "Settings">;
-      if (tab !== next || reviewView || settingsScreen.open) show(next);
+      if (next === "Inbox" && factory.active) {
+        factory.close();
+        show(next);
+      } else if (tab !== next || reviewView || settingsScreen.open) show(next);
     };
   }
 
@@ -2513,7 +2520,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   }
 
   function loadMore() {
-    if (tab === "Inbox") return inbox.more();
+    if (tab === "Inbox") return factory.active ? undefined : inbox.more();
     let available = 4 - owners.filter(o => o.busy || o.reading?.()).length;
     for (const owner of owners) {
       if (available <= 0) break;
@@ -3046,7 +3053,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     remoteLabels = resolveRemoteLabels(owners, routes, filter || undefined);
     for (const owner of owners) if (owner.window) owner.todoReads?.follow(owner.window);
     inboxes = inboxRoutes(owners, routes, id => remoteLabels.get(id));
-    inboxReads.follow(inboxes, tab === "Inbox");
+    inboxReads.follow(inboxes, tab === "Inbox" && !factory.active);
+    factory.follow(tab === "Inbox" ? inboxes.filter(inboxFilter) : [], id => inboxReads.link(id), !!detailPane.hidden);
     inboxChanged?.();
     followLaunch?.();
     // What it was opened for has started meanwhile.
@@ -3065,7 +3073,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       drawReviewTodo();
     }
     settingsScreen.update();
-    title.textContent = tab;
+    title.textContent = tab === "Inbox" && factory.active ? "Dreaming & Factory" : tab;
     for (const node of dock.querySelectorAll<HTMLButtonElement>("[data-tab]")) {
       if (node.dataset.tab === tab) node.setAttribute("aria-current", "page");
       else node.removeAttribute("aria-current");
@@ -3230,7 +3238,9 @@ function openDashboard(returnTo?: ReviewReturn) {
       for (const group of groups) if (group !== "Needs you") threads(group);
     } else if (tab === "Inbox") {
       todoCards.clear();
-      nodes.push(...inbox.render());
+      nodes.push(...factory.render(inboxes.filter(inboxFilter), controls.viewFilter("Inbox").query));
+      if (factory.active) inbox.changed();
+      else nodes.push(...inbox.render());
     } else if (tab === "Threads") {
       todoCards.clear();
       choices(["All", "Projects", "Drafts", "Unread"]);
@@ -3476,6 +3486,11 @@ function inboxRoutes(owners: Owner[], routes: ReturnType<typeof through<Owner>>,
     const { host, viewer } = owner, { remote } = route;
     found.set(route.id, { host, session: viewer, state,
       ...(viewer && {
+        ...(viewer.connect < Pwf3ConnectVersion.factoryFeed && { factoryGateway: displayName(host) }),
+        ...(viewer.connect >= Pwf3ConnectVersion.factoryFeed && (version ?? viewer.connect) >= Pwf3ConnectVersion.factoryFeed
+          && (viewer.scopes & 3) === 3 && route.todos && {
+            factory: async () => factoryPage(await viewer.read("collection.read", tuple(11, tuple("feed", "connect-factory"), undefined, 200), remote)),
+          }),
         read: params => viewer.read("connect.inbox", params, remote),
         decide: (attempt, item, answer) => answerInbox(viewer, remote, version, attempt, item, answer),
       }), ...route });
