@@ -2225,6 +2225,8 @@ export type NavigationDirectorySummary = {
   needsAttentionCount: number;
   latestUpdatedAt?: number;
   gitStatus?: NavigationDirectoryGitStatus;
+  /** Owner sample time, independent of the index page's observation. */
+  gitStatusFetchedAt?: number;
   launchpad?: NavigationLaunchpadDraft;
   /**
    * User-curated position in the pinned section of the Directories
@@ -3197,6 +3199,8 @@ export type NavigationDirectoryRow = {
    * owner that does not report a thread's project.
    */
   peerProject?: NavigationPeerProject;
+  /** Time of the cached Git sample on the owning machine. */
+  gitStatusFetchedAt?: number;
   gitStatus?: {
     currentBranch?: string;
     defaultBranch?: string;
@@ -3711,6 +3715,7 @@ export type NavigationLaunchpadConfigResponse = {
   directoryKey?: string;
   launchpad?: NavigationLaunchpadConfiguration;
   directoryGitStatus?: NavigationDirectoryGitStatus;
+  gitStatusFetchedAt?: number;
   unchanged?: boolean;
 };
 

@@ -15817,6 +15817,7 @@ class DesktopAppServerService {
       ...(refreshed.gitStatus !== undefined
         ? { gitStatus: refreshed.gitStatus }
         : {}),
+      ...(refreshed.gitStatusFetchedAt !== undefined ? { gitStatusFetchedAt: refreshed.gitStatusFetchedAt } : {}),
       ...preferredBackendFallback(request.preferredBackend, response.defaults.backend),
     };
   }
