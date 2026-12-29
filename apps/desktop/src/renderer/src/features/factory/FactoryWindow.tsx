@@ -8,7 +8,7 @@ import type {
   OperatorFocusSnapshot,
 } from "@pwragent/shared/contracts/star-map-tools";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
-import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { threadTodoActionProject, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { FactoryContinuationControlAction } from "@pwragent/shared/factory-continuation";
 import type {
   FactoryFederationRepositoryPolicySummary,
@@ -776,9 +776,10 @@ function FactoryWorkspace(props: {
   onFactoryFocusChange: (snapshot: OperatorFocusSnapshot) => void;
   onRegisterCommandRunner: (runner: ((command: FactoryUiCommand) => Promise<FactoryUiCommandResult>) | null) => void;
 }) {
-  const [dreamingCard, setDreamingCard] = useState<Pick<ThreadTodo, "id" | "backend" | "threadId">>();
+  const [dreamingCard, setDreamingCard] = useState<(Pick<ThreadTodo, "id" | "backend" | "threadId"> & { projectKey?: string })>();
   const openDreaming = (card?: ThreadTodo) => {
-    setDreamingCard(card && { id: card.id, backend: card.backend, threadId: card.threadId });
+    setDreamingCard(card && { id: card.id, backend: card.backend, threadId: card.threadId,
+      projectKey: threadTodoActionProject(card)?.key });
     handleSelectHomeView("dreaming");
   };
   const api = useDesktopApi();

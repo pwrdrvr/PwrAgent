@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { DreamingActor, DreamingCandidate } from "@pwragent/shared/automation-savings";
 import {
   resolveThreadTodoModelSettings, threadTodoActionProject, type ThreadTodo, type ThreadTodoModelSettings,
@@ -55,6 +55,7 @@ export function DreamingResults(props: Props) {
   const { preview, savings, result, cards } = data;
   const gate = useThreadTodoFullAccessGate({ desktopApi: api });
   const [started, setStarted] = useState<StartedFix[]>([]);
+  const heading = useRef<HTMLHeadingElement>(null);
   const [selected, select] = useState<string>();
   const [removed, setRemoved] = useState<Set<string>>(() => new Set());
   useEffect(() => {
@@ -132,7 +133,7 @@ export function DreamingResults(props: Props) {
     {gate.fullAccessRiskDialog}
     <section>
       <div className="factory-dream__line">
-        <h2>To review</h2>
+        <h2 tabIndex={-1} ref={heading}>To review</h2>
         {data.scannedAt && <span>Last preview · {timeLabel(data.scannedAt)}</span>}
       </div>
       {props.focusId && !cards.some(card => card.id === props.focusId)
@@ -150,7 +151,7 @@ export function DreamingResults(props: Props) {
         <p>{item.detail}</p>
         <button type="button" className={secondary} onClick={() => select("guide:" + item.key)}>Review instructions</button>
         {props.active && selected === "guide:" + item.key && <FactorySlideover title={item.title}
-          titleId="dreaming-guidance" onClose={() => select(undefined)}>
+          titleId="dreaming-guidance" returnFocus={heading} onClose={() => select(undefined)}>
           <div className="factory-dream__review">
             <strong>{item.file} · Review only</strong>
             <p>{item.beforeBytes} → {item.afterBytes} bytes</p>
@@ -214,7 +215,7 @@ export function DreamingResults(props: Props) {
             Review {card ? "to-do" : "proposal"}
           </button>
           {props.active && selected === rowKey && <FactorySlideover title={proposal?.title ?? card?.title ?? "Finding"}
-            titleId="dreaming-finding" onClose={() => { if (!busy) select(undefined); }}
+            titleId="dreaming-finding" returnFocus={heading} onClose={() => { if (!busy) select(undefined); }}
             footer={props.feedback.text ? <span role={props.feedback.failed ? "alert" : "status"}>{props.feedback.text}</span> : undefined}>
             <div className="factory-dream__review">
             {label && <strong>{label}</strong>}
@@ -289,7 +290,7 @@ export function DreamingResults(props: Props) {
               select("live:" + fix.todoId);
             }}>Mark live…</button>
             {props.active && selected === "live:" + fix.todoId && adopting === fix.todoId && <FactorySlideover
-              title={fix.title} titleId="dreaming-live" onClose={() => { if (!busy) select(undefined); }}>
+              title={fix.title} titleId="dreaming-live" returnFocus={heading} onClose={() => { if (!busy) select(undefined); }}>
               <div className="factory-dream__review">{track(fix.todoId, fix.actor)}
                 {props.feedback.failed && <span role="alert">{props.feedback.text}</span>}
               </div>

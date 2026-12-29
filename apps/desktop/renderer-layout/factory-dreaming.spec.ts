@@ -17,8 +17,9 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
     const mutations: unknown[] = [];
     let schedule: unknown;
     const evaluations: unknown[] = [];
-    const host = window as unknown as { pwragent: object; mutations: unknown[] };
+    const host = window as unknown as { pwragent: object; mutations: unknown[]; scans: number };
     host.mutations = mutations;
+    host.scans = 0;
     Object.assign(host.pwragent, {
       readFactoryPortfolios: async () => ({ groups: [{ name: "Tools", revision: 1, members: [{ projectKey: project.key }] }] }),
       readDreamingSchedules: async () => ({
@@ -36,6 +37,7 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
       pauseAutomation: async () => {},
       readAutomationSavings: async () => ({ savedUsd: { p50: 82, low: 30, high: 130 }, measuredUsd: 21, estimatedUsd: 2 }),
       dreaming: async (request: { action: string; projectKey?: string }) => {
+        if (request.action === "preview") host.scans++;
         if (request.action === "run" || request.action === "track") mutations.push(request);
         if (request.action === "track") evaluations.push({
           id: todo.id, slug: "ci-checks", metric: "failurePct", before: 37.5, beforeRuns: 8, afterRuns: 0,
@@ -87,13 +89,17 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
   await expect(dialog.getByText("Review to-do")).toBeFocused();
   for (const theme of ["dark", "light"] as const) {
     await page.evaluate(value => window.factoryInvariants!.setTheme(value), theme);
-    for (const width of [420, 650, 1100, 1440]) {
+    for (const width of [420, 650, 959, 960, 1100, 1440]) {
       await page.setViewportSize({ width, height: 900 });
       if (process.env.FACTORY_DREAMING_CAPTURE) {
         await dialog.evaluate(element => { element.scrollTop = 0; });
         await page.evaluate(() => window.factoryInvariants!.waitSettled());
         await page.screenshot({ path: resolve(process.env.FACTORY_DREAMING_CAPTURE, theme + "-" + width + "-top.png") });
       }
+      const surface = await page.evaluate(() => window.factoryInvariants!.checkSurface({
+        rootSelector: ".factory-dream--tab", surface: "Dreaming tab",
+      }));
+      expect(surface.violations).toEqual([]);
       await dialog.getByText("Review to-do").click();
       await start.scrollIntoViewIfNeeded();
       await page.evaluate(() => window.factoryInvariants!.waitSettled());
@@ -136,6 +142,7 @@ test("Dreaming separates scanning, scheduling, starting and tracking at every Fa
       }
     }
   }
+  expect(await page.evaluate(() => (window as unknown as { scans: number }).scans)).toBe(1);
   const projectKey = "directory:/Users/harold/pwrdrvr/PwrAgnt";
   expect(await mutations()).toEqual([
     expect.objectContaining({ scriptInput: { projectKey }, enabled: true, dailyRunLimit: 1 }),
@@ -303,4 +310,52 @@ test("an unassigned scan requires an explicit target and a fresh matching to-do"
   await page.keyboard.press("Escape");
   const dismiss = { id: "draft", status: "dismissed" };
   expect(await page.evaluate(() => (window as unknown as { mutations: unknown[] }).mutations)).toEqual([dismiss, dismiss]);
+});
+
+test("a saved review stays on its original Agent through navigation and a pending run", async ({ page }) => {
+  await page.goto("/factory-v3-1.html");
+  const trigger = page.getByRole("tab", { name: /^Dreaming/ });
+  await expect(trigger).toBeVisible();
+  await page.evaluate(() => {
+    const host = window as unknown as { pwragent: object; calls: string[]; finishRun: () => void };
+    host.calls = [];
+    const actor = { backend: "codex", threadId: "repair-agent" };
+    const key = "dream-build-" + "2".repeat(64);
+    const row = { actor, key, todoId: "saved" };
+    const at = Date.now() - 2 * 86400000;
+    Object.assign(host.pwragent, {
+      readFactoryPortfolios: async () => ({ groups: [] }),
+      readDreamingSchedules: async () => ({
+        schedules: [{ ...actor, id: "profile", status: "paused", schedule: { kind: "interval", every: 24, unit: "hours" } }],
+        truncated: false,
+      }),
+      dreaming: async ({ action }: { action: string }) => {
+        host.calls.push(action);
+        if (action === "run") await new Promise<void>(resolve => { host.finishRun = resolve; });
+        return {
+          evaluations: [], scans: [{ at, sampled: true, actor, open: [row, row] }],
+        };
+      },
+      listThreadTodos: async ({ threadId }: { threadId: string }) => ({
+        todos: threadId === actor.threadId ? [{ id: row.todoId, key, ...actor, status: "open",
+          title: "Reconcile manifests", action: { type: "start_thread", workMode: "worktree", prompt: "Verify" } }] : [],
+      }),
+    });
+  });
+  await page.keyboard.press("4");
+  const tab = page.getByRole("tabpanel", { name: "Dreaming" });
+  await expect(trigger).toContainText("1+ old");
+  await expect(tab).toContainText("Reconcile manifests");
+  const actions = () => page.evaluate(() => (window as unknown as { calls: string[] }).calls.filter(action => action !== "status"));
+  expect(await actions()).toEqual([]);
+  const run = tab.getByRole("button", { name: "Run now" });
+  await run.click();
+  await expect(run).toBeDisabled();
+  await page.keyboard.press("3");
+  await expect(tab).toBeHidden();
+  await page.keyboard.press("4");
+  await expect(run).toBeDisabled();
+  await page.evaluate(() => (window as unknown as { finishRun: () => void }).finishRun());
+  await expect(tab).toContainText("Run requested");
+  expect(await actions()).toEqual(["run"]);
 });

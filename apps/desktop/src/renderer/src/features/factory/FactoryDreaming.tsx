@@ -18,7 +18,7 @@ type Props = {
   api: DreamingApi;
   projects: readonly FactoryProjectOption[];
   current: readonly FactoryProjectOption[];
-  focusCard?: DreamingActor & { id: string };
+  focusCard?: DreamingActor & { id: string; projectKey?: string };
   backends?: readonly BackendSummary[];
   failures?: ReadonlyMap<string, string>;
   active: boolean;
@@ -48,6 +48,15 @@ export function FactoryDreaming({ api, projects, current, backends, failures, ac
   const [scope, setScope] = useState<string | undefined>(!onCount ? "" : scoped ? initialScope
     : initialScope === "" ? "" : undefined);
   const key = scope || undefined;
+  const appliedCard = useRef<Props["focusCard"]>(undefined);
+  useEffect(() => {
+    if (appliedCard.current === focusCard || !focusCard?.projectKey || !scoped || busy) return;
+    if (!current.some(p => p.key === focusCard.projectKey && !p.remoteOnly)) return;
+    appliedCard.current = focusCard;
+    setGroup("");
+    setScope(focusCard.projectKey);
+    setTarget(undefined);
+  }, [busy, current, focusCard, scoped]);
   useEffect(() => () => onCount?.(undefined), [onCount]);
   const byKey = useMemo(() => new Map(projects.map(project => [project.key, project])), [projects]);
   useEffect(() => {
