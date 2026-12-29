@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { createHash, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -82,7 +83,7 @@ function desk(id) {
     readLaunchpadDefaults: async () => ({ backend: "codex", executionMode: "default", ...desk.defaults }),
     rememberPhoneLaunchSettings: async (backend, settings, project) => { desk.remembered.push({ backend, ...settings, ...project && { environment: project.environmentId } }); },
     startThread: request => desk.create(request),
-    listPendingThreadStarts: () => desk.pending,
+    listPendingThreadStarts: () => { desk.looked = (desk.looked ?? 0) + 1; return desk.pending; },
     renameThread: async () => {},
   }, {});
   desk.live = new ConnectLive(listener => { desk.emit = (method, params) => listener({ backend: "codex", notification: { method, params: { threadId: "same", ...params } } }); return () => {}; });
@@ -174,6 +175,11 @@ async function network({ box = 14, attachments = false, shells = false, git = fa
 
 /** The page, on one launch of the app. Swift's storage outlives it. */
 async function launch(net, { frame, version } = {}) {
+  // iOS closes the connection of an app it ends. The computer clears up on this clock.
+  if (net.ended) {
+    net.ended();
+    await pass(100);
+  }
   quit();
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const source = path => readFileSync(new URL("../apps/ios/" + path, import.meta.url), "utf8");
@@ -299,7 +305,7 @@ async function launch(net, { frame, version } = {}) {
   const page = {
     $, $$, posted, urls, blobs, window,
     dials: () => sockets.size,
-    drop: () => { for (const socket of sockets.values()) socket.session.close(); },
+    drop: net.ended = () => { for (const socket of sockets.values()) socket.session.close(); },
     refresh: () => { for (const socket of sockets.values()) socket.session.refresh(); },
     /** What WebKit dispatches: one file per clipboard item, then its text. */
     paste(target, { files = [], text = "", uri = "" }) {
@@ -2051,6 +2057,113 @@ it.each(["still going", "over"])("comes back to a start that is %s after iOS end
   expect(desk.created).toHaveLength(1);
   expect(desk.turns).toHaveLength(1);
 });
+
+it.each(["as they began", "after a restart"])("does the same small work for each slow start while it runs, %s", async when => {
+  const work = [];
+  for (const count of [1, 2, 4]) {
+    const net = await network();
+    let { page, desk, setup } = await slowStart(net);
+    for (let i = 1; i < count; i++) {
+      page.$("#back").click();
+      page.type(await page.newThread(), "Fix " + i);
+      start(page).click();
+      await soon(() => expect(state(page)).toContain("Setting up on"));
+    }
+    page.$("#back").click();
+    if (when !== "as they began") page = await launch(net);
+    await soon(() => expect(starting(page).filter(row => row.textContent.includes("Setting up"))).toHaveLength(count));
+    // Past the first seconds, in which it asks more often.
+    await pass(20_000);
+    const { posted } = page, looked = desk.looked, before = posted.length;
+    let rebuilt = 0;
+    const observer = new page.window.MutationObserver(changes => { for (const { addedNodes } of changes) rebuilt += [...addedNodes].filter(node => node.nodeType === 1).length; });
+    observer.observe(page.$("#main"), { childList: true, subtree: true });
+    const drawn = vi.spyOn(page.window.document, "createElement");
+    setup.steps(["worktree", 9, 4], ["setup", 4]);
+    await pass(60_000);
+    observer.disconnect();
+    work.push({ asks: desk.looked - looked, rebuilt, drawn: drawn.mock.calls.length, writes: posted.slice(before).filter(({ action }) => action === "writeLocal").length });
+  }
+  for (const [i, { asks, drawn, ...rest }] of work.entries()) {
+    expect(asks / 2 ** i).toBeLessThanOrEqual(21);
+    // A clock that ticks and an answer draw no list and save nothing. The list
+    // can draw itself once in a while. Drawing it for each answer made 80 nodes.
+    expect(drawn).toBeLessThan(30);
+    expect(rest).toEqual({ rebuilt: 0, writes: 0 });
+  }
+});
+
+// The promises of a slow start, whatever the person does meanwhile: one thread,
+// its message sent once or given back, no word lost, and nobody taken away from
+// where they went. `settle` is the step at which the computer is done.
+async function live({ ops, settle, end }) {
+  const net = await network();
+  net.saved = savedStore();
+  let { page, desk, setup } = await slowStart(net);
+  let where = "start", later = "", reading;
+  const over = () => !page.$("#detail").hidden;
+  const waits = () => over() && /^(Setting up on|Waiting for) /.test(state(page));
+  const done = () => end === "ok" ? setup.finish() : end === "setup" ? setup.finish(failedSetup) : setup.fail("No");
+  const went = place => { where = place; reading = page.$("#detail-title").textContent; };
+  for (const [i, op] of [...ops, "wait"].entries()) {
+    if (i === Math.min(settle, ops.length)) done();
+    if (op === "back" && over()) { page.$("#back").click(); went("list"); }
+    if (op === "row" && !over()) { const [row] = starting(page); row?.click(); if (row) went("start"); }
+    if (op === "ring" && over() && !page.$("#starting").hidden) { page.$("#starting").click(); went(over() ? "start" : "list"); }
+    if (op === "other" && !over()) {
+      const row = page.$$("#main button.thread").find(row => row.textContent.includes("same on " + gatewayId));
+      row?.click();
+      if (row) went("other");
+    }
+    if (op === "type" && waits()) page.type(page.$("#composer textarea"), later = "Then " + i);
+    if (op === "steps") setup.steps(["worktree", 9, 4], ["setup", 4]);
+    if (op === "drop") page.drop();
+    if (op === "short") await pass(200);
+    if (op === "wait") await pass(5000);
+    if (op === "restart") {
+      await pass(500);
+      page = await launch(net);
+      await soon(() => expect(page.$$("#main button.thread").length).toBeGreaterThan(0));
+      went(waits() ? "start" : over() ? "thread" : "list");
+    }
+    // Only the person leaves a list or a thread.
+    if (where === "list") expect(over()).toBe(false);
+    if (where === "other") expect([over(), page.$("#detail-title").textContent]).toEqual([true, reading]);
+  }
+  await soon(() => expect([waits(), ...starting(page).map(row => row.querySelector(".row-age").textContent + row.textContent)].join())
+    .not.toMatch(/true|Setting up|Waiting/), 120_000);
+  if (end === "ok") await soon(() => expect(desk.turns).toHaveLength(1), 120_000);
+  await pass(10_000);
+  expect(desk.created).toHaveLength(1);
+  expect(desk.turns).toEqual(end === "ok" ? [{ thread: "new-1", text: "Fix the build", images: [] }] : []);
+  const words = end === "ok" ? later : later ? "Fix the build\n\n" + later : "Fix the build";
+  if (end === "lost") {
+    if (!page.$("#detail .start-problem")) {
+      if (over()) page.$("#back").click();
+      starting(page)[0].click();
+    }
+    page.$("#detail .start-again .primary").click();
+    expect(page.$("#first-message").value).toBe(words);
+  } else {
+    if (over()) page.$("#back").click();
+    const [row] = starting(page);
+    if (row) row.click();
+    else await page.thread("new-1 on " + gatewayId);
+    await pass(1000);
+    expect(page.$("#composer textarea").value).toBe(words);
+    page.$("#back").click();
+  }
+  expect(starting(page)).toEqual([]);
+}
+const doing = fc.record({
+  ops: fc.array(fc.constantFrom("back", "back", "row", "ring", "other", "type", "type", "steps", "drop", "short", "wait", "restart"), { maxLength: 10, size: "max" }),
+  settle: fc.nat(10), end: fc.constantFrom("ok", "ok", "setup", "lost"),
+});
+it("keeps the words written before a person left and the thread started", () => live({ ops: ["type", "back"], settle: 0, end: "ok" }));
+it("property: a slow start sends its message once and loses no word, wherever the person goes", async () => {
+  // Locally, MBT_RUNS repeats it with other seeds.
+  for (let left = Number(process.env.MBT_RUNS ?? 1); left > 0; left--) await fc.assert(fc.asyncProperty(doing, live), { numRuns: 3 });
+}, process.env.MBT_RUNS ? 600_000 : 20_000);
 
 it.each([["an older computer behind the gateway", { box: 9 }, {}, boxId, "Other computer"], ["an older paired computer", {}, { version: 9 }, undefined, "Studio"]])(
   "starts on the defaults of %s, and says why there is no choice", async (_name, wire, phone, computer, name) => {

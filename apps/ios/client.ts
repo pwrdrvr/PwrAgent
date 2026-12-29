@@ -953,9 +953,11 @@ async function resumeStart(start: Start) {
   try {
     check(request);
     await land(start, await launchThread({ host, remote, machine, title: start.text ? title : undefined, project, request }, viewer, progress => {
+      const waited = start.waiting;
       starts.report(start, progress);
-      drawStart?.();
-      paintStarts();
+      // Its row says that it waits, until a first answer.
+      if (waited) paintStarts();
+      else drawStart?.();
     }));
   } catch (error) {
     refusedRequest(draft, error, remote ?? host.id, project ?? "");
@@ -2205,6 +2207,8 @@ function openDashboard(returnTo?: ReviewReturn) {
         // Nobody waits at this sheet any more, or they are somewhere else.
         if (!draft.start && (draft.left || !detailPane.hidden || newThreadSheet.open && !draft.show)) adopt();
         if (draft.start) return land(draft.start, result);
+        // It is over, so closing the sheet here leaves nothing behind.
+        draft.starting = false;
         newThreadSheet.close();
         if (newThread === draft) newThread = emptyThread();
         const thread = startedThread({ remote, machine: name, title: titleHint || "New thread" }, result);

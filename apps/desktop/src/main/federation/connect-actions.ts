@@ -132,7 +132,7 @@ export type ConnectThreadStart = (() => Promise<{
   backend: AppServerBackendKind; threadId: string; executionMode: ThreadExecutionMode; setupFailure?: ConnectSetupFailure;
 }>) & {
   /** Only a start that has a worktree or a setup to make first: the steps it has begun. */
-  stages?(): readonly ThreadStartupStage[];
+  stages?: () => readonly ThreadStartupStage[];
 };
 
 /** This computer's own to-dos, launch targets and forge status. */
@@ -439,14 +439,12 @@ function startingSnapshot(params: {
     params.tag,
     params.target,
   );
-  if (params.stages) {
-    const at = (ms: number) => Math.max(0, Math.round(ms));
-    snapshot.set(receiptStagesField, params.stages.map(({ id, startedAt, endedAt, outcome }) =>
-      tuple(id, at(startedAt), endedAt === undefined ? undefined : at(endedAt), outcome)));
-  }
-  const epoch = createHash("sha256").update(encodeCbor(snapshot)).digest().readBigUInt64BE();
-  snapshot.set(13, tuple(epoch, 0n));
-  return snapshot;
+  const at = (ms: number) => Math.max(0, Math.round(ms));
+  const steps = new Map(params.stages && [[receiptStagesField, params.stages.map(({ id, startedAt, endedAt, outcome }) =>
+    tuple(id, at(startedAt), endedAt === undefined ? undefined : at(endedAt), outcome))]]);
+  const epoch = createHash("sha256").update(encodeCbor(new Map([...snapshot, ...steps]))).digest().readBigUInt64BE();
+  // The keys of a record go up, so the steps come after the snapshot.
+  return new Map([...snapshot, [13, tuple(epoch, 0n)] as const, ...steps]);
 }
 
 type Collection = Parameters<Read>[0];
