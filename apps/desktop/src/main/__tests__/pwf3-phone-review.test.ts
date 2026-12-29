@@ -161,12 +161,26 @@ it("pages the complete GitLab approval list returned by the owner", async () => 
   expect(labels).toEqual(reviews.map(row => row.author + " · APPROVED"));
 });
 
-it("rejects a redirected provider context, a changed cursor and a denied read without exposing diagnostics", async () => {
-  const { git, target, source, reply, live } = await fixture(false, false);
+it.each([false, true])("requires every provider identity field before reading content (routed %s)", async routed => {
+  const { git, target, source, reply, live } = await fixture(routed, routed);
+  const redirected = [
+    { threadId: "other" }, { backend: "other" }, { source: "cache" },
+    ...["host", "provider", "owner", "repo"].map(field => ({
+      repository: { ...source.repository, [field]: "other" },
+    })),
+  ];
+  for (const change of redirected) {
+    reply.mockClear();
+    reply.mockResolvedValueOnce({ ...source, ...change, pullRequest: live });
+    await expect(git.review({ target, section: "comments" }), JSON.stringify(change))
+      .rejects.toMatchObject({ code: E.ERR_CONFLICT });
+    expect(reply.mock.calls.map(([op]) => op)).toEqual(["get_pull_request"]);
+  }
+});
+
+it("rejects a changed cursor and a denied read without exposing diagnostics", async () => {
+  const { git, target, reply } = await fixture(false, false);
   const comments = () => git.review({ target, section: "comments" });
-  const redirected = { ...source, threadId: "different", pullRequest: live };
-  reply.mockResolvedValueOnce(redirected);
-  await expect(comments()).rejects.toMatchObject({ code: E.ERR_CONFLICT });
   const { next } = await git.review({ target, section: "diff" });
   await expect(git.review({ target, section: "diff", cursor: { ...next!, snapshot: "f".repeat(64) } })).rejects.toThrow();
   await expect(git.review({ target, section: "diff", cursor: { ...next!, start: 1 } })).rejects.toThrow();
