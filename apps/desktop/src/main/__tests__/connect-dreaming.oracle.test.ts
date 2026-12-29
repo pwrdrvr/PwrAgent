@@ -1,6 +1,5 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import { factoryFeed } from "../federation/connect-factory";
-import { dreamingBatch } from "../workflows/dreaming-corrections";
 import { dreamingFeed, type PhoneDreaming } from "../federation/connect-dreaming";
 import { type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { dreamingBatch } from "../workflows/dreaming-corrections";
