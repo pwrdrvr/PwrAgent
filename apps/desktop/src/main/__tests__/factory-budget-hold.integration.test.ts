@@ -1,0 +1,170 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { FACTORY_RUN_NOTE_MAX_LENGTH, factoryBudgetOutlook } from "@pwragent/shared/factory-budget";
+import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
+import {
+  BUILTIN_FACTORY_WORKFLOWS, BUILTIN_PR_LATE_WORKFLOW_ID, deriveLocalPrePrPlan, disposeLocalThread,
+  FactoryDailyLimitReached, factoryDailyLimitReason,
+  type FactoryLocalItem, type FactoryWorkflowRun,
+} from "@pwragent/shared/factory-workflow";
+import { SqliteFactoryWorkflowRunStore } from "@pwragent/sqlite-storage/factory-workflow-run-store";
+import { createFactoryAgentToolsHandler } from "../factory/factory-agent-tools-service";
+import { budgetMachine, projectKey, T0, threadRef, type BudgetMachine } from "./helpers/factory-budget-machine";
+import { openInMemoryStateDb } from "./sqlite-test-utils";
+
+const cleanups: (() => void)[] = [];
+afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
+
+const TURN_USD = 35;
+const MIDNIGHT = (Math.floor(T0 / 86_400_000) + 1) * 86_400_000;
+const head = "a".repeat(40);
+const base = "b".repeat(40);
+const policyKey = "policy";
+const late = BUILTIN_FACTORY_WORKFLOWS.find((workflow) => workflow.id === BUILTIN_PR_LATE_WORKFLOW_ID)!;
+const project: FactoryProjectOption = { key: projectKey, path: "/workspace/orchard", label: "Orchard" };
+
+/** Project setup allows $500. Neither the repository nor the machine sets a limit, so PwrAgent's $60 default applies. */
+function machine() {
+  const m = budgetMachine(openInMemoryStateDb(), { setupUsd: 500 });
+  cleanups.push(() => m.db.close());
+  return m;
+}
+
+async function refusal(work: Promise<unknown>) {
+  const error = await work.then(() => undefined, (reason: unknown) => reason);
+  expect(error).toBeInstanceOf(FactoryDailyLimitReached);
+  return error as FactoryDailyLimitReached;
+}
+
+/** PWR-1044 as the scheduler leaves it: investigation passed at `base`, then review was refused and held. */
+function holdReview(m: BudgetMachine, refused: FactoryDailyLimitReached) {
+  const runs = new SqliteFactoryWorkflowRunStore(m.db);
+  const run: FactoryWorkflowRun = {
+    backend: "codex", threadId: "pwr-1044", workflowId: BUILTIN_PR_LATE_WORKFLOW_ID, resumedGates: [], updatedAt: T0,
+    done: [{ stepId: "investigate", headOid: head, baseOid: base, policyKey, at: T0, turnId: "turn-1" }],
+    heldUntil: refused.until,
+    log: [{ at: T0, stepId: "review", stepLabel: "/review", event: "note", headOid: head,
+      detail: factoryDailyLimitReason(refused, ", then resume") }],
+  };
+  runs.upsert(run);
+  return runs.get("codex", "pwr-1044")!;
+}
+
+function localItem(run: FactoryWorkflowRun, baseTipCommit: string): FactoryLocalItem {
+  const git = {
+    dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 1, baseAheadCommitCount: 1, baseTipCommit,
+  };
+  const review = { status: "none" as const, open: 0, rounds: 0 };
+  const { plan, badges } = deriveLocalPrePrPlan({
+    workflowId: BUILTIN_PR_LATE_WORKFLOW_ID, policyKey, branchReady: true, headOid: head, agentRunning: false, git, review,
+  }, late.steps, run);
+  return {
+    key: "thread:codex:pwr-1044", projectKey, projectLabel: "Orchard", backend: "codex", threadId: "pwr-1044",
+    threadRef: threadRef("pwr-1044"), title: "PWR-1044", detached: false, branch: "pwr-1044", baseBranch: "origin/main",
+    headOid: head, agentRunning: false, lastActivityAt: T0, git, review, workflowId: BUILTIN_PR_LATE_WORKFLOW_ID,
+    workflowName: late.name, policyKey, prMode: "late", plan, badges, run,
+    disposition: disposeLocalThread({ plan, autopilotMode: "semi_auto", headOid: head, agentRunning: false, now: T0, run }),
+  };
+}
+
+async function readState(m: BudgetMachine, items: FactoryLocalItem[]) {
+  const handler = createFactoryAgentToolsHandler({
+    listProjects: async () => [project],
+    readProject: async () => { throw new Error("A project without a remote has no PR inventory."); },
+    readLocalItems: async () => items,
+    readBudget: async () => ({ budget: await m.runtime.readBudget(projectKey), turnMaxUsd: TURN_USD }),
+    readPolicy: async () => defaultFactoryPolicy({ ref: "refs/remotes/origin/main", commitOid: base, found: false }),
+    readFocus: () => undefined, sendUiCommand: vi.fn(), readGuards: vi.fn(), resolveDecisionAuthority: vi.fn(),
+    invokeFactoryAssessment: vi.fn(), dispatchFollowUp: vi.fn(), mergePullRequest: vi.fn(),
+  });
+  const response = await handler({ operation: "read_factory_state", args: { projectKey }, context: { now: T0 } });
+  if (!response.ok) throw new Error(response.error.message);
+  return response.data as {
+    budget: ReturnType<typeof factoryBudgetOutlook>;
+    queue: { needsYou: Record<string, unknown>[]; summary: Record<string, number> };
+  };
+}
+
+describe("a branch held by the daily limit", () => {
+  it("explains the reported hold: $500 in setup, $60 in force, $35 held, review refused", async () => {
+    const m = machine();
+    await m.reserve("investigate", TURN_USD, "pwr-1044");
+    const refused = await refusal(m.reserve("review", TURN_USD, "pwr-1044", "review"));
+    expect(refused).toMatchObject({
+      dollars: "spent", until: MIDNIGHT, refusal: { needUsd: 35, remainingUsd: 25, limitUsd: 60, source: "default" },
+    });
+    // A refusal reserves nothing, and the investigation's reservation stays whole with no final charge known.
+    expect(m.today()).toMatchObject({ spentUsd: 0, heldUsd: 35, usedUsd: 35 });
+
+    // The run store keeps a note of this length. Before the fix it cut this one at "…daily_spend_usd in".
+    const run = holdReview(m, refused);
+    const reason = "Needs $35.00; $25.00 left of $60.00 (PwrAgent’s default). Held until 00:00 UTC, "
+      + "or set autopilot.daily_spend_usd in .pwragent/FACTORY.md, then resume.";
+    expect(run.log!.at(-1)).toMatchObject({ stepLabel: "/review", detail: reason });
+    expect(reason.length).toBeLessThanOrEqual(FACTORY_RUN_NOTE_MAX_LENGTH);
+
+    const state = await readState(m, [localItem(run, base)]);
+    expect(state.budget).toMatchObject({
+      limitUsd: 60, limitSource: "default", chargedUsd: 0, heldUsd: 35, remainingUsd: 25,
+      nextReservationUsd: 35, fullTurnsLeft: 0, fullTurnsPerDay: 1, resetsAt: new Date(MIDNIGHT).toISOString(),
+    });
+    expect(state.queue.summary.heldCount).toBe(1);
+    expect(state.queue.needsYou).toEqual([expect.objectContaining({
+      title: "PWR-1044", reason: "/review · " + reason,
+      nextStep: { id: "review", label: "/review", status: "current", detail: "Not run", reservesUsd: 35 },
+      hold: { step: "/review", until: new Date(MIDNIGHT).toISOString(), reason },
+    })]);
+  });
+
+  it("keeps the held step apart from the next step once the base moves", async () => {
+    const m = machine();
+    await m.reserve("investigate", TURN_USD, "pwr-1044");
+    const run = holdReview(m, await refusal(m.reserve("review", TURN_USD, "pwr-1044", "review")));
+    const [item] = (await readState(m, [localItem(run, "c".repeat(40))])).queue.needsYou;
+    // Before the fix this read "Investigate · Factory daily budget exceeded…", as if Investigate had been refused.
+    expect(item!.reason).toMatch(/^Investigate is next \(Re-run · new work\) · \/review was held: Needs \$35\.00; \$25\.00 left of \$60\.00/);
+    expect(item).toMatchObject({
+      nextStep: {
+        id: "investigate", label: "Investigate", status: "current", reservesUsd: 35,
+        rerunBecause: "The base branch moved since this step passed.",
+      },
+      hold: { step: "/review", until: new Date(MIDNIGHT).toISOString() },
+    });
+  });
+
+  it("shows a settled charge as charged, and returns only the part the charge left unused", async () => {
+    const m = machine();
+    const settle = await m.reserve("investigate", TURN_USD, "pwr-1044");
+    await settle(12.4);
+    expect(m.today()).toMatchObject({ spentUsd: 12.4, heldUsd: 0, usedUsd: 12.4 });
+    expect((await readState(m, [])).budget).toMatchObject({
+      chargedUsd: 12.4, heldUsd: 0, remainingUsd: 47.6, fullTurnsLeft: 1,
+      summary: expect.stringContaining("$12.40 charged, nothing held."),
+    });
+    // The freed $22.60 admits the review, whose own reservation is held in full.
+    await m.reserve("review", TURN_USD, "pwr-1044", "review");
+    expect((await readState(m, [])).budget).toMatchObject({
+      chargedUsd: 12.4, heldUsd: 35, fullTurnsLeft: 0,
+      summary: expect.stringContaining("$12.40 charged, $35.00 held for started turns with no final charge."),
+    });
+    expect(m.today().usedUsd).toBeCloseTo(47.4, 6);
+  });
+
+  it("still refuses the review after a charge settled at its full reservation", async () => {
+    const m = machine();
+    await (await m.reserve("investigate", TURN_USD, "pwr-1044"))(TURN_USD);
+    const refused = await refusal(m.reserve("review", TURN_USD, "pwr-1044", "review"));
+    expect(refused.refusal).toEqual({ needUsd: 35, remainingUsd: 25, limitUsd: 60, source: "default" });
+    expect((await readState(m, [])).budget).toMatchObject({ chargedUsd: 35, heldUsd: 0, remainingUsd: 25, fullTurnsLeft: 0 });
+  });
+
+  it("names a limit that one turn exceeds, where waiting for a new day cannot help", async () => {
+    const m = budgetMachine(openInMemoryStateDb(), { setupUsd: 500, machineUsd: 20 });
+    cleanups.push(() => m.db.close());
+    const refused = await refusal(m.reserve("investigate", TURN_USD, "pwr-1044"));
+    expect(refused).toMatchObject({ dollars: "turn", refusal: { needUsd: 35, remainingUsd: 20, limitUsd: 20, source: "machine" } });
+    expect(factoryDailyLimitReason(refused, ", then resume")).toBe("One turn needs $35.00, over the $20.00 daily limit (this machine). "
+      + "Raise daily_spend_usd in this machine’s config.toml, then resume.");
+    expect(m.today().usedUsd).toBe(0);
+  });
+});

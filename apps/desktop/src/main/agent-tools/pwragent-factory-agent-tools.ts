@@ -196,7 +196,7 @@ function descriptionForOperation(operation: PwrAgentFactoryOperationName): strin
     case "configure_factory_project_workflow":
       return "Authorized full-access Agent only. Use set_models for a role patch (models, modelOptions) or assign_workflow. Preview with expectedRevision from setup, then save set_models with expectedPlanDigest from preview.plan.digest. Only the local Factory operator can raise authority or attest costs. Assign a workflow, enroll in dry run, adopt issues from this thread, resize the pool, or purge cached checkouts. Set Linear or Jira intake scope. Existing live enrollment stays live. Use factory-project-setup for repository policy PRs.";
     case "read_factory_state":
-      return "Read Factory projects, board lanes, PR summaries, Project to-dos, backlog, and focus. includeFleet adds machines.";
+      return "Read Factory projects, board lanes, PR summaries, Project to-dos, backlog, and focus. budget gives today's limit, charges, holds and coding turns left. A held item names its held step, next step and reset time. includeFleet adds machines.";
     case "read_factory_pr_evidence":
       return "Read a Factory PR's CI checks, changed files, linked threads, reviews, and review-vs-logic staleness.";
     case "focus_factory_item":

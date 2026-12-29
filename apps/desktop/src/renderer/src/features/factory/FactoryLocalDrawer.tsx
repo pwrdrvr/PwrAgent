@@ -1,7 +1,8 @@
 import { useId, useMemo, useRef, useState, type RefObject } from "react";
 import type { FactoryContinuationControlAction } from "@pwragent/shared/factory-continuation";
 import {
-  factoryHoldReason,
+  factoryHeldStepReason,
+  factoryLocalHold,
   inspectOpenPrNowOverride,
   resolveStepPromptText,
   type FactoryAdvanceLocalStepOverrideKind,
@@ -698,7 +699,7 @@ function FactoryLocalDrawerSheet(props: {
             {protectedLate ? (
               <>
                 <span>
-                  {isHeld ? factoryHoldReason(item.run) ?? "This thread is paused."
+                  {isHeld ? factoryHeldStepReason(factoryLocalHold(item.run, Date.now()), nextStep?.step.id) ?? "This thread is paused."
                     : stoppedTurn && nextStep
                       ? `The last turn in this thread ${stoppedTurn.status === "failed" ? "failed" : "was stopped"}, so Factory is waiting. `
                         + `It continues after another turn completes${decision ? `, or ${item.run?.running ? "continue" : "start"} ${nextStep.step.label} now` : ""}.`

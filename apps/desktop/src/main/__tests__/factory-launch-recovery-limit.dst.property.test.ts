@@ -79,7 +79,8 @@ async function recoverUnderLimit({ cause, limit, turn, steps }: LimitScenario) {
       expect(sent().length).toBeLessThanOrEqual(1);
       expect(new Set(asked).size).toBe(asked.length);
       if (refused > denied) {
-        expect(row).toMatchObject({ phase: "held", detail: expect.stringMatching(/^(Factory daily budget exceeded|One turn can cost more than the daily limit)/) });
+        expect(row).toMatchObject({ phase: "held", detail: expect.stringMatching(
+          /^((Needs \$\d+\.\d\d; \$\d+\.\d\d left of|One turn needs) \$\d+\.\d\d|(Factory daily budget exceeded|One turn can cost more than the daily limit) after a repair turn ran)/) });
         // Only work that never started can wait. Anything else belongs to a person.
         expect(Boolean(row!.wait)).toBe(work().length === 0);
         expect(sent()).toEqual([]);

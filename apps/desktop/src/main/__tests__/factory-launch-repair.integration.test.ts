@@ -98,8 +98,10 @@ it.each([["transient"], ["regression"], ["shared"], ["regression", 9.99], ["regr
         await owner.reserveSpend({ projectKey, threadRef: event.threadRef, claimId: "earlier", kind: "investigation",
           planDigest: (await owner.readAutomation(projectKey, event.threadRef))!.planDigest, maxUsd: spent });
         const waiting = await active().handle(event);
-        expect(waiting).toMatchObject({ phase: "held", detail: "Factory daily budget exceeded. Continues after 00:00 UTC. "
-          + "To continue sooner, raise the daily limit in Project setup.", counters: { repairTurns: 0, pushes: 0 } });
+        // The refusal names what was asked for and what the day had left. Nothing more was held for it.
+        expect(waiting).toMatchObject({ phase: "held", detail: (spent === 9.99 ? "Needs $0.02; $0.01" : "Needs $0.50; $0.38")
+          + " left of $10.00 (Project setup). Held until 00:00 UTC, or raise the daily limit in Project setup.",
+        counters: { repairTurns: 0, pushes: 0 } });
         expect(active().resumable(event.pr, event.projectKey)).toBe(false);
         expect(await active().handle(event)).toEqual(waiting);
         expect(fetcher).toHaveBeenCalledTimes(spent === 9.99 ? 0 : 1);

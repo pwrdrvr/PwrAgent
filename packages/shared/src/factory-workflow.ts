@@ -5,6 +5,7 @@ import type { FactoryAutopilotMode } from "./factory-autopilot";
 import type { FactoryPostMergeContinuationProjection } from "./factory-continuation";
 import { isPendingTurnId } from "./turn-placeholder";
 import { classifyFactoryChangedFileGroup } from "./factory-proof";
+import { factoryDailyLimitRefusalReason, type FactoryDailyLimitRefusal } from "./factory-budget";
 
 export const FACTORY_WORKFLOW_STEP_KINDS = [
   "commit",
@@ -151,8 +152,59 @@ export const FACTORY_LAUNCH_REQUEST_CEILINGS = {
 
 /** Why Factory itself paused a held thread. An operator's own pause has no reason to repeat. */
 export function factoryHoldReason(run?: Pick<FactoryWorkflowRun, "log">): string | undefined {
+  return factoryHoldNote(run)?.detail;
+}
+
+/** The note Factory wrote when it held a thread. It names the step that was refused, which the plan may have left since. */
+function factoryHoldNote(run?: Pick<FactoryWorkflowRun, "log">): FactoryWorkflowLogEntry | undefined {
   const note = run?.log?.findLast((entry) => entry.event === "note");
-  return note?.stepLabel === "Autopilot" ? undefined : note?.detail;
+  return note?.stepLabel === "Autopilot" ? undefined : note;
+}
+
+/** A hold in force on a thread. `stepLabel` is the step Factory refused, absent for an operator's own pause. */
+export interface FactoryLocalHold {
+  until: number;
+  stepId?: string;
+  stepLabel?: string;
+  reason?: string;
+}
+
+/**
+ * A hold's reason for display. It is led by the step that was refused once the
+ * plan has moved to another, so a reader never takes it for that step's refusal.
+ */
+export function factoryHeldStepReason(hold: FactoryLocalHold | undefined, nextStepId: string | undefined): string | undefined {
+  if (!hold?.reason) return undefined;
+  return hold.stepLabel && hold.stepId !== nextStepId ? `${hold.stepLabel} was held: ${hold.reason}` : hold.reason;
+}
+
+/**
+ * Why a PR Late receipt no longer covers the branch, so its step runs again.
+ * Undefined when it still does, or when there is no receipt.
+ */
+export function factoryReceiptStaleReason(
+  receipt: Pick<FactoryWorkflowCompletedStep, "headOid" | "baseOid" | "policyKey"> | undefined,
+  current: { headOid?: string; baseOid?: string; policyKey?: string },
+): string | undefined {
+  if (!receipt) return undefined;
+  if (receipt.policyKey && current.policyKey && receipt.policyKey !== current.policyKey) {
+    return "The workflow or its settings changed since this step passed.";
+  }
+  if (receipt.baseOid && current.baseOid && receipt.baseOid !== current.baseOid) {
+    return "The base branch moved since this step passed.";
+  }
+  if (current.headOid && receipt.headOid !== current.headOid) return "The branch has new commits since this step passed.";
+  return undefined;
+}
+
+export function factoryLocalHold(run: Pick<FactoryWorkflowRun, "log" | "heldUntil"> | undefined, now: number): FactoryLocalHold | undefined {
+  if (!run?.heldUntil || run.heldUntil <= now) return undefined;
+  const note = factoryHoldNote(run);
+  return {
+    until: run.heldUntil,
+    ...(note ? { stepId: note.stepId, stepLabel: note.stepLabel } : {}),
+    ...(note?.detail ? { reason: note.detail } : {}),
+  };
 }
 
 /** Nothing was charged or sent. The same request can be admitted once `until` starts a new UTC day. */
@@ -162,17 +214,21 @@ export class FactoryDailyLimitReached extends Error {
   readonly dollars?: "spent" | "turn";
   /** Set when a limit other than Project setup's applies, so raising that one changes nothing. */
   readonly limitNote?: string;
-  constructor(message: string, until: number, dollars?: "spent" | "turn", limitNote?: string) {
+  /** The amounts that were compared. Set with `dollars` by the ledger. */
+  readonly refusal?: FactoryDailyLimitRefusal;
+  constructor(message: string, until: number, dollars?: "spent" | "turn", limitNote?: string, refusal?: FactoryDailyLimitRefusal) {
     super(message);
     this.until = until;
     this.dollars = dollars;
     this.limitNote = limitNote;
+    this.refusal = refusal;
   }
 }
 
 /** `then` finishes the advice for a surface that needs one more action after the limit is raised. */
-export function factoryDailyLimitReason({ message, dollars, limitNote }: FactoryDailyLimitReached, then = ""): string {
+export function factoryDailyLimitReason({ message, dollars, limitNote, refusal }: FactoryDailyLimitReached, then = ""): string {
   const never = dollars === "turn";
+  if (dollars && refusal) return factoryDailyLimitRefusalReason(refusal, !never, then);
   if (dollars && limitNote) return message + "." + (never ? "" : " Continues after 00:00 UTC.") + " " + limitNote;
   return message + "." + (never ? "" : " Continues after 00:00 UTC.")
     + (dollars ? ` ${never ? "R" : "To continue sooner, r"}aise the daily limit in Project setup${then}.` : "");
@@ -729,6 +785,17 @@ export function factoryWorkflowPolicyKey(workflow: FactoryWorkflow | ResolvedPro
     step.id, step.kind, step.label, step.badge, step.gate, isStepEnabled(step),
     step.when, step.text, step.snippetId, step.autoCommitIdleMin, step.resolveFindings, step.fixRounds, step.draft,
   ])]);
+}
+
+/**
+ * Coding turns one PR Late branch reserves before its PR: its review and each
+ * prompt that always runs. Repairs add more. Zero for every other workflow,
+ * whose steps reserve nothing.
+ */
+export function factoryLaunchTurnsPerBranch(workflow: Pick<ResolvedProjectWorkflow, "workflowId" | "steps">): number {
+  if (workflow.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID) return 0;
+  return partitionWorkflowStepsByPhase(workflow.steps).prePr.filter((step) =>
+    isStepEnabled(step) && (step.kind === "review" || (step.kind === "prompt" && step.when !== "logic"))).length;
 }
 
 /** Migrate saved overrides in memory. Mandatory gates retain their stable receipt ids. */
@@ -1762,13 +1829,19 @@ export function disposeLocalThread(params: {
   // 5. Waiting on operator.
   const pill = decisionPillForStep(nextStep.step);
   // Without its reason, a waiting branch looks like one Factory ignored.
-  const holdReason = isHeld ? factoryHoldReason(run) : undefined;
+  const hold = factoryLocalHold(run, now);
+  // The reason belongs to the step that was refused. New commits or a newer base can
+  // send the plan back to an earlier step, which must not be shown as the one refused.
+  const held = factoryHeldStepReason(hold, nextStep.step.id);
   return {
     lane: "needs_you",
     reasonRank: 2,
     pill,
     pillKind: "decision",
-    reasonLine: holdReason ? `${nextStep.step.label} · ${holdReason}` : nextStep.subLabel ? `${nextStep.step.label} · ${nextStep.subLabel}` : `Next: ${nextStep.step.label}`,
+    reasonLine: held && held !== hold?.reason
+      ? `${nextStep.step.label} is next${nextStep.subLabel ? ` (${nextStep.subLabel})` : ""} · ${held}`
+      : held ? `${nextStep.step.label} · ${held}`
+        : nextStep.subLabel ? `${nextStep.step.label} · ${nextStep.subLabel}` : `Next: ${nextStep.step.label}`,
     auto: false,
     nextStep,
   };
