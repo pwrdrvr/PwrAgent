@@ -1,7 +1,9 @@
 import type {
   AutomationSavingsSummary, DreamingActor, DreamingProposal, DreamingResult, DreamingSchedule, DreamingScope,
 } from "@pwragent/shared/automation-savings";
-import { oldDreamingScan } from "@pwragent/shared/automation-savings";
+import {
+  newerDreamingFailure as newerFailure, oldDreamingScan, oldDreamingScope, sameDreamingScope,
+} from "@pwragent/shared/automation-savings";
 import {
   threadTodoActionProject, threadTodoBlockingItems, type ThreadTodo, type ThreadTodoStartedThread,
 } from "@pwragent/shared/contracts/thread-todos";
@@ -9,7 +11,7 @@ import type { DreamingPortfolios } from "@pwragent/shared/factory-portfolio";
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import type { FactoryScopeFilter } from "./factory-scope-filter";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { dreamingActorKey, dreamingFailed, dreamingProposal } from "../federation-activity/savings-dreaming";
+import { dreamingActorKey, dreamingProposal } from "../federation-activity/savings-dreaming";
 import { isDreamingBuilderKey } from "../thread-todos/dreaming-builder";
 import { formatFactoryError } from "./prepare-for-merge";
 
@@ -74,22 +76,17 @@ export function latestDreamingScan(
 ) {
   let latest: DreamingScan | undefined;
   for (const scan of result?.scans ?? []) {
-    if (scan.projectKey === projectKey && scan.targetProjectKey === targetProjectKey
+    if (sameDreamingScope(scan, { projectKey, targetProjectKey })
       && (!latest || latest.at < scan.at)) latest = scan;
   }
   return latest;
 }
 
-export { oldDreamingScan };
+export { newerFailure, oldDreamingScan };
 
-export function newerFailure(scan: DreamingScope & { at: number }, last?: DreamingResult["last"]) {
-  return !!last && last.at > scan.at && last.projectKey === scan.projectKey
-    && last.targetProjectKey === scan.targetProjectKey && dreamingFailed(last.status);
-}
-
-export function dreamingScanLabel(scan: DreamingScan, now: number, failed = false, schedule?: ScopedSchedule) {
+export function dreamingScanLabel(scan: DreamingScan, now: number, failed = false, schedules: ScopedSchedule[] = []) {
   return reviewCountLabel(new Set(scan.open.map(row => row.key)).size, scan.sampled,
-    oldDreamingScan(scan.at, now, schedule, failed));
+    oldDreamingScope(scan, now, schedules, failed));
 }
 
 function reviewCountLabel(count: number, partial: boolean, old: boolean) {
@@ -143,20 +140,20 @@ export type DreamingSnapshot = {
 };
 
 export function reviewSummary(data: DreamingSnapshot, now: number) {
-  const { scan, preview, schedule, statusUnavailable, scannedAt } = data;
+  const { scan, preview, schedules, statusUnavailable, scannedAt } = data;
   const last = data.result?.last;
   if (scan) {
     const failed = statusUnavailable || newerFailure(scan, last);
     const count = new Set(scan.open.map(row => row.key)).size;
-    const old = oldDreamingScan(scan.at, now, schedule, failed);
+    const old = oldDreamingScope(scan, now, schedules, failed);
     return { label: reviewCountLabel(count, scan.sampled, old), count, partial: scan.sampled, old };
   }
   if (!preview) return { label: "–", count: undefined, partial: false, old: false };
   const coverage = preview.coverage;
   const partial = !!(preview.sampled || preview.omittedFindings || (coverage
     && (coverage.failed || coverage.omitted || coverage.read !== coverage.eligible)));
-  const old = !!scannedAt && oldDreamingScan(scannedAt, now, schedule,
-    statusUnavailable || newerFailure({ ...preview, at: scannedAt }, last));
+  const evidence = { projectKey: preview.projectKey, targetProjectKey: preview.targetProjectKey, at: scannedAt ?? 0 };
+  const old = !!scannedAt && oldDreamingScope(evidence, now, schedules, statusUnavailable || newerFailure(evidence, last));
   const count = dreamingCount(data.cards, preview.proposals ?? [], preview.projectKey, preview.targetProjectKey)
     + new Set(data.reviewOnly?.map(row => row.key)).size;
   const unknown = !coverage || preview.sampled === undefined || data.errors.some(error => error.startsWith("Proposals ")
@@ -202,7 +199,7 @@ export async function readFactoryDreaming(
   ]);
   const schedules: ScopedSchedule[] = inventory?.schedules ?? [];
   const truncated = inventory?.truncated ?? false;
-  const schedule = schedules.find(row => row.projectKey === projectKey && row.targetProjectKey === targetProjectKey);
+  const schedule = schedules.find(row => sameDreamingScope(row, { projectKey, targetProjectKey }));
   const scheduleKnown = Boolean(inventory && (!truncated || schedule));
   const saved = latestDreamingScan(result as (DreamingResult & { scans?: DreamingScan[] }) | undefined,
     projectKey, targetProjectKey) ?? (!result ? previous?.scan : undefined);

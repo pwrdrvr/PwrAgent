@@ -64,8 +64,8 @@ it("chooses only the latest exact receipt and counts distinct reviews, even on a
   expect(dreamingScanLabel({ ...scan, open: [], sampled: false }, now)).toBe("0");
   expect(dreamingScanLabel(scan, now + 2 * 86400000)).toBe("1+");
   expect(dreamingScanLabel(scan, now + 7 * 86400000 + 1)).toBe("1+ old");
-  expect(dreamingScanLabel(scan, now + 2000, false, { id: "s", ...actor, status: "enabled",
-    schedule: { kind: "interval", every: 24, unit: "hours" }, nextRunAt: now + 1000 })).toBe("1+ old");
+  expect(dreamingScanLabel(scan, now + 2000, false, [{ id: "s", ...actor, projectKey: "p", status: "enabled",
+    schedule: { kind: "interval", every: 24, unit: "hours" }, nextRunAt: now + 1000 }])).toBe("1+ old");
 });
 
 it("keeps the newer session preview on refresh, reads bounded owners and never scans implicitly", async () => {
@@ -299,6 +299,37 @@ it("joins saved sources once per receipt regardless of card order", () => {
       expect(resolve({ ...card, id: String(i) })?.sources[0]?.threadId).toBe("source" + i);
     }
     expect(reads).toBeLessThanOrEqual(n * 2);
+  }
+});
+
+it("checks every schedule in the exact scan scope, independent of owner and order", () => {
+  const scopes = [{ projectKey: "a" }, { targetProjectKey: "a" }, {}];
+  for (const scope of scopes) {
+    const scan = { ...scope, actor, at: 50, open: [], sampled: false };
+    const fresh = { ...scope, ...actor, id: "s", status: "enabled" as const,
+      schedule: { kind: "interval" as const, every: 24, unit: "hours" as const }, nextRunAt: 120 };
+    const other = { ...actor, id: "t", threadId: "other", status: fresh.status, schedule: fresh.schedule };
+    const base = { truncated: false, scheduleKnown: true, cards: [], errors: [] };
+    const preview = { ...scope, candidates: [], sampled: false, estimatedUsd: 0,
+      coverage: { eligible: 1, read: 1, omitted: 0, failed: 0 } };
+    for (const evidence of [{ scan }, { preview, scannedAt: scan.at }]) {
+      const data = { ...base, ...evidence, schedule: fresh, schedules: [fresh] };
+      for (const alternate of scopes) {
+        const expected = alternate === scope ? "Old" : "0";
+        for (const condition of [{ nextRunAt: 80 }, { lastRunAt: 80, lastRunStatus: "failed" as const },
+          { lastRunAt: 80, lastRunStatus: "cancelled" as const }]) {
+          const missed = { ...alternate, ...other, ...condition };
+          for (const schedules of [[fresh, missed], [missed, fresh]]) {
+            expect(reviewSummary({ ...data, schedules, schedule: schedules[0] }, 100).label).toBe(expected);
+          }
+          expect(reviewSummary({ ...data, schedules: [fresh, { ...missed, status: "paused" }] }, 100).label).toBe("0");
+        }
+        for (const status of ["cancelled", "failed"]) {
+          const last = { ...alternate, actor: other, at: 81, status };
+          expect(reviewSummary({ ...data, result: { evaluations: [], last } }, 100).label).toBe(expected);
+        }
+      }
+    }
   }
 });
 

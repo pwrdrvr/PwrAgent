@@ -5,12 +5,31 @@ type ScheduleFields = Pick<AutomationDetail,
 export type DreamingSchedule = ScheduleFields & DreamingScope;
 export type DreamingSchedules = { schedules: DreamingSchedule[]; truncated: boolean };
 
+/** Visibility must be checked first. Any visible Agent may run a scan for a scope. */
+export function sameDreamingScope(left: DreamingScope, right: DreamingScope) {
+  return left.projectKey === right.projectKey && left.targetProjectKey === right.targetProjectKey;
+}
+
+export function dreamingRunFailed(status: string | undefined) {
+  return status === "failed" || status === "cancelled";
+}
+
+export function newerDreamingFailure(scan: DreamingScope & { at: number }, last?: DreamingResult["last"]) {
+  return !!last && last.at > scan.at && sameDreamingScope(scan, last) && dreamingRunFailed(last.status);
+}
+
 /** Use the same owner clock and exact scope's schedule on desktop and phone. */
 export function oldDreamingScan(at: number, now: number, schedule?: DreamingSchedule, newerFailed = false) {
   if (newerFailed || now - at > 7 * 86_400_000) return true;
   if (schedule?.status !== "enabled") return false;
   return (schedule.nextRunAt !== undefined && schedule.nextRunAt > at && schedule.nextRunAt < now)
-    || (schedule.lastRunAt !== undefined && schedule.lastRunAt > at && schedule.lastRunStatus === "failed");
+    || (schedule.lastRunAt !== undefined && schedule.lastRunAt > at && dreamingRunFailed(schedule.lastRunStatus));
+}
+
+export function oldDreamingScope(scan: DreamingScope & { at: number }, now: number,
+  schedules: readonly DreamingSchedule[], newerFailed = false) {
+  return oldDreamingScan(scan.at, now, undefined, newerFailed)
+    || schedules.some(row => sameDreamingScope(scan, row) && oldDreamingScan(scan.at, now, row));
 }
 
 /** This only checks the wire format. The owner resolves the registered directory at run time. */

@@ -167,7 +167,9 @@ import { FactoryModalSheet, FactoryShortcutsSheet, FactorySlideover } from "./Fa
 import { useStaleTodoKeepActiveIds } from "../thread-todos/stale-todo-keep-active";
 import { FactoryTimelineView } from "./FactoryTimelineView";
 import { FactoryBoardBar } from "./FactoryBoardBar";
-import { dreamingScope, dreamingScanLabel, latestDreamingScan, newerFailure, type DreamingScan } from "./factory-dreaming";
+import {
+  dreamingScope, dreamingScanLabel, latestDreamingScan, newerFailure, type DreamingScan, type ScopedSchedule,
+} from "./factory-dreaming";
 import { FactoryDreaming } from "./FactoryDreaming";
 import { FactoryViewBar } from "./FactoryViewBar";
 import {
@@ -2075,8 +2077,10 @@ function FactoryWorkspace(props: {
   const backlogCount = backlogStaleness.active.length + deliveryLoopOpenCount;
   const initialDreamingScope = useMemo(() => dreamingScope(props.projects, scopeFilter), [props.projects, scopeFilter]);
   const scopeIdentity = JSON.stringify([scopeFilter, initialDreamingScope]);
-  const [savedScan, setSavedScan] = useState<{ scope: string; receipt?: DreamingScan; failed?: boolean }>();
-  // Read only the cheap saved status until the tab is visited. A burst of
+  const [savedScan, setSavedScan] = useState<{
+    scope: string; receipt?: DreamingScan; failed?: boolean; schedules?: ScopedSchedule[];
+  }>();
+  // Read only saved status and its bounded schedule inventory before visiting. A burst of
   // to-do events coalesces, and a stale request cannot replace a new scope.
   useEffect(() => {
     if (visitedDreaming || initialDreamingScope === undefined || !api?.dreaming) return;
@@ -2087,8 +2091,10 @@ function FactoryWorkspace(props: {
       const ticket = ++revision;
       try {
         const status = await api.dreaming!({ action: "status" });
-        const receipt = latestDreamingScan(status as typeof status & { scans?: DreamingScan[] }, initialDreamingScope || undefined);
-        if (active && revision === ticket) setSavedScan({ scope: scopeIdentity, receipt,
+        if (!active || revision !== ticket) return;
+        const receipt = latestDreamingScan(status, initialDreamingScope || undefined);
+        const inventory = receipt && await api.readDreamingSchedules?.();
+        if (active && revision === ticket) setSavedScan({ scope: scopeIdentity, receipt, schedules: inventory?.schedules,
           failed: receipt && newerFailure(receipt, status.last) });
       } catch {
         if (active && revision === ticket) setSavedScan(last => last && { ...last, failed: true });
@@ -2102,7 +2108,7 @@ function FactoryWorkspace(props: {
     return () => { active = false; clearTimeout(timer); unsubscribe?.(); };
   }, [api, initialDreamingScope, scopeIdentity, visitedDreaming]);
   const savedBadge = !visitedDreaming && savedScan?.scope === scopeIdentity && savedScan.receipt
-    ? dreamingScanLabel(savedScan.receipt, Date.now(), savedScan.failed) : undefined;
+    ? dreamingScanLabel(savedScan.receipt, Date.now(), savedScan.failed, savedScan.schedules) : undefined;
 
   const receiptCandidates = useMemo<FactoryReceiptMatchCandidate[]>(() => (
     scopedQueueItems.map((item) => ({

@@ -753,6 +753,27 @@ it("selects the canonical checkout on each successful pick of a pinned subfolder
   await waitFor(() => expect(screen.getByTestId("factory-scope")).toHaveTextContent("Aster"));
 });
 
+it("marks a saved scan old on a missed same-scope schedule before opening Dreaming", async () => {
+  const actor = { backend: "codex", threadId: "one" };
+  const at = Date.now() - 5000;
+  const dreaming = vi.fn(async () => ({
+    evaluations: [],
+    scans: [{ actor, at, open: [], sampled: false }],
+  }));
+  const readDreamingSchedules = vi.fn(async () => ({
+    truncated: false, schedules: [{ ...actor, threadId: "two", id: "s", status: "enabled",
+      schedule: { kind: "interval", every: 24, unit: "hours" }, nextRunAt: at + 1000 }],
+  }));
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster], readFactoryProject: async () => list(2),
+    openFactoryThread: vi.fn(), dreaming, readDreamingSchedules,
+  });
+  render(<FactoryWindow />);
+  expect(await screen.findByRole("tab", { name: /Dreaming, scan out of date/ })).toBeVisible();
+  expect(readDreamingSchedules).toHaveBeenCalledTimes(1);
+  expect(dreaming.mock.calls).toEqual([[{ action: "status" }]]);
+});
+
 it("moves focus into first-run Dreaming and returns it to the project screen", async () => {
   vi.stubGlobal("pwragent", {
     listFactoryProjects: async () => [], readFactoryProject: vi.fn(), openFactoryThread: vi.fn(),
