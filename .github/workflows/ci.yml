@@ -699,6 +699,11 @@ jobs:
           PWF3_PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: bash scripts/ci/check-pwf3-profiles.sh
 
+      # Run the encrypted workload once, independent of unit test selection.
+      - name: Check PWF3 history work and wire budgets
+        timeout-minutes: 2
+        run: node scripts/ci/pwf3-history-budget.mjs
+
       - name: Enforce native PWF3 cutover and wire compatibility
         run: >-
           pnpm exec vitest run --config vitest.workspace.mts

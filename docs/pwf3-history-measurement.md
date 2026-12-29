@@ -13,6 +13,54 @@ PWRAGENT_MEASURE_HISTORY=1 pnpm exec vitest run --config vitest.workspace.mts \
   --maxWorkers=4 --silent=false --reporter=verbose pwf3-history-wire-measurement.test.ts
 ```
 
+## CI history budgets
+
+The Linux **Lint** job runs `node scripts/ci/pwf3-history-budget.mjs` once
+on workspace PRs, independently of unit test selection. Run the same command
+from the repository root with two CPUs checked out. The GitHub step summary
+and local output show measured counts, with more checkpoints under **Other
+checkpoints and verified reopens**. A missing phase or link fails the job.
+The two-minute step timeout limits CI use. Only work counts determine the
+performance verdict.
+
+The desktop and phone must each return exactly 256 KiB, 512 KiB and 1 MiB
+of cumulative message bodies at 16, 32 and 64 appends on both routes. A
+direct full replay with repeated text supplies the quadratic control below.
+The fixtures check the reconstructed screens against ordered source rows
+and count bodies in decoded replies before cache reuse. Each read costs one
+physical provider call. Active and settled desktop reopens, promotion to a
+different relay and the phone reopen all require zero body bytes.
+
+Each encrypted link has separate limits in each direction. Counts include
+credits and subscription changes after session setup. The phone waits for
+subscription acknowledgment at each checkpoint. The byte allowances cover
+variable encoding and compression of metadata. Repeated text must fit
+inside the compressed reply allowance where compression is enabled.
+
+| Link | Toward owner per read | Toward viewer per read |
+| --- | --- | --- |
+| Desktop, either hop | 3 KiB, 2 writes | 1 KiB plus new variable text, 2 writes |
+| Phone to gateway | 4 KiB, 4 writes | 1 KiB plus new text, 5 writes |
+| Gateway to phone's owner | 4 KiB, 5 writes | 1 KiB, 5 writes |
+
+Four phone opens and closes transfer one 16 KiB message in total. After
+the owner releases interest, 64 one-byte live updates must cause zero
+provider calls and zero traffic on either link. Refocusing must recover
+exactly those 64 bytes. This measures an open session with its transcript
+closed, outside idle heartbeat intervals.
+
+The [owner workload](#passive-owner-window) checks all six reader groups.
+At 64 appends and one reopen each must have made 65 shared calls, visited
+375 rows and hashed only 1 MiB. The gate also makes copies of the measured
+results and verifies that it rejects full replay in place of a viewport,
+resends, extra provider work, extra or missing link traffic and incomplete
+reports. It never reruns the workload for those checks.
+
+The other full replay variants, 1,024-row paging, giant bodies, prefix
+scaling and wire probe for piece boundaries remain opt-in. Regular unit
+tests still exercise phone and desktop window behavior. The gate uses
+synthetic provider data and makes no latency or device claims.
+
 ## Reading the results
 
 Each append adds one new 16 KiB assistant message to the same running turn
