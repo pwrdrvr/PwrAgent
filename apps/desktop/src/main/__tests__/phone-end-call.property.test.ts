@@ -143,6 +143,30 @@ it("checks each reachable inbox once per request, independent of rows or duplica
   }
 });
 
+it("distinguishes an unreachable inventory after a disconnect from a checked, empty inbox", async () => {
+  let access = 3;
+  const events: VoiceEvent[] = [];
+  const reach: PhoneReach = {
+    local: () => "studio", computers: () => [{ label: "Studio" }], access: () => access,
+    shares: async () => true, todo: async () => {},
+    inbox: (async () => ({ total: 0, withheld: false, items: [] })) as unknown as PhoneReach["inbox"],
+  };
+  const call = new PhoneVoiceCall(reach, {
+    emit: event => events.push(event), speak: async () => {}, device: "test", acts: false, approvals: false, canEnd: true,
+  });
+  const end = () => call.director().call({ own: true, tool: "end_call", arguments: { summary: "Work continues." } }, async () => {});
+  call.person(request, 1);
+  access = 0;
+  await end();
+  access = 3;
+  call.person(request, 2);
+  await end();
+  call.end();
+  expect(events.flatMap(event => event.kind === "closing" ? [event.summary] : [])).toEqual([
+    "Work continues. Check your inbox for any pending approvals.", "Work continues.",
+  ]);
+});
+
 it("ignores late noise and a stale resume, but a matching resume frees the coordinator", async () => {
   const { call, director, end } = rig();
   call.person(request, 4);

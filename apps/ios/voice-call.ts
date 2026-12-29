@@ -86,10 +86,12 @@ type Change = Omit<Extract<VoiceCall, { tag: "push" }>, "tag" | "call" | "line">
 export class PhoneCall {
   view: VoiceView = { state: "connecting", microphone: "off", muted: false, words: [] };
   private readonly ending = new VoiceEnding();
+  private playback = false;
   private cueing = false;
   private resumeRequest?: number;
   private resuming?: VoiceLine;
   private micSamples = 0;
+  private micRequest?: number;
   private readonly life = new AbortController();
   /** The line outlives the call by one message, which ends it on the computer. */
   private readonly wire = new AbortController();
@@ -164,7 +166,8 @@ export class PhoneCall {
       // Gather fresh candidates after a replacement actually has a network.
       const sdp = await (offered ?? this.offer());
       if (this.over) return;
-      await line.call({ tag: line.canEnd ? "startPlayback" : "start", call: this.id, sdp, ...(this.facts.approvals ? { approvals: true as const } : {}) });
+      this.playback = !!line.canEnd;
+      await line.call({ tag: this.playback ? "startPlayback" : "start", call: this.id, sdp, ...(this.facts.approvals ? { approvals: true as const } : {}) });
       if (this.over) return;
       this.timer(() => { if (!this.live) this.finish("Voice didn’t connect. Check the phone’s connection and try again."); }, ANSWER_MS);
       this.sample();
@@ -262,7 +265,8 @@ export class PhoneCall {
   end() { this.finish(); }
 
   private cancelEnding() {
-    if (this.cueing || !this.ending.pending) return;
+    if (this.cueing) return;
+    if (!this.ending.pending) return this.ending.cancel();
     const lost = this.ending.armed && !this.line;
     this.resumeRequest = this.ending.request;
     this.ending.cancel();
@@ -382,7 +386,7 @@ export class PhoneCall {
     // The gateway alone can authorize ending, over the paired line.
     const channel = peer.createDataChannel("oai-events");
     channel.onmessage = ({ data }) => {
-      if (this.over || this.cueing || !this.ending.pending || typeof data !== "string" || data.length > 16_384) return;
+      if (!this.playback || this.over || this.cueing || this.interrupted || typeof data !== "string" || data.length > 16_384) return;
       try {
         if (this.ending.event(JSON.parse(data), this.platform.now()) === "cancel") this.cancelEnding();
       }
@@ -493,7 +497,10 @@ export class PhoneCall {
       close: () => meter.close(),
       read: () => {
         const level = meter.read();
-        if (name === "hearing") this.micSamples = level >= SOUND && !this.facts.muted && !this.interrupted ? this.micSamples + 1 : 0;
+        if (name === "hearing") {
+          this.micSamples = level >= SOUND && !this.facts.muted && !this.interrupted ? this.micSamples + 1 : 0;
+          if (this.micSamples === 1) this.micRequest = this.ending.request;
+        }
         if (level >= SOUND && !(name === "hearing" && (this.facts.muted || this.interrupted))) {
           const now = this.heardAt[name] = this.platform.now();
           // A live incoming stream can still be metered if play() failed.
@@ -514,9 +521,9 @@ export class PhoneCall {
       const now = this.platform.now();
       this.sound("speaking", now - this.heardAt.speaking < SPEAKING_END_MS && !this.interrupted);
       this.sound("hearing", now - this.heardAt.hearing < HEARING_END_MS);
-      // A single noisy sample is common in a car. Hold through it; sustained
-      // microphone activity can cancel even if the transcript never arrives.
-      if (this.ending.armed && this.micSamples >= 2) this.cancelEnding();
+      // Ignore an isolated spike and the tail of the original request. A
+      // fresh interval cancels even while the coordinator is still working.
+      if (this.micSamples === 2 && this.micRequest === this.ending.request) this.cancelEnding();
       if (this.ending.ready(now) && (!this.facts.hearing || this.ending.expired(now))) return this.playEndCue();
       const busy = this.ending.armed || this.facts.speaking || this.facts.hearing || this.thinking || this.tools.size > 0;
       if (busy) this.quietSince = now;
@@ -665,9 +672,11 @@ export class PhoneCall {
         void this.openMicrophone();
         return this.publish({});
       case "said":
-        if (this.line?.canEnd && event.role === "user") {
-          if (event.done) this.ending.person(this.after, event.text);
-          else this.cancelEnding();
+        if (this.playback && this.line?.canEnd && event.role === "user") {
+          if (event.done) {
+            this.ending.person(this.after, event.text);
+            if (this.interrupted) this.cancelEnding();
+          } else if (this.ending.pending) this.cancelEnding();
         }
         return this.said(event);
       case "closing":

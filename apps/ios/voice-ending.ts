@@ -7,7 +7,7 @@ const digits = ["zero", "one", "two", "three", "four", "five", "six", "seven", "
 const words = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()
   .replace(/^(?:ok|okay|sure) /u, "").replace(/\b[0-9]\b/gu, digit => digits[Number(digit)]!);
 
-type Playback = { transcript?: string; stopped?: number; heard?: number };
+type Playback = { since: number; transcript?: string; stopped?: number; heard?: number };
 
 export class VoiceEnding {
   request?: number;
@@ -20,8 +20,11 @@ export class VoiceEnding {
   get armed() { return !!this.final; }
 
   person(seq: number, text: string) {
-    this.cancel();
-    if (requestsCallEnd(text)) this.request = seq;
+    if (!requestsCallEnd(text)) return this.cancel();
+    // An earlier request must never lend its audio to a new one. Otherwise
+    // the data channel may already have delivered this turn's response.
+    if (this.pending) this.cancel();
+    this.request = seq;
   }
 
   cancel() {
@@ -32,6 +35,7 @@ export class VoiceEnding {
 
   arm(request: number, summary: string, now: number) {
     if (this.request !== request || this.final) return;
+    this.forgetOld(now);
     this.final = { summary: words(summary), at: now };
   }
 
@@ -39,10 +43,17 @@ export class VoiceEnding {
     if (Number.isFinite(seconds) && seconds > 0) this.tail = 1_200 + Math.max(400, seconds * 1_000);
   }
 
-  // No commands or tool input travel over this channel. Keep evidence
-  // only for the lifetime of an explicit request.
+  private forgetOld(now: number) {
+    for (const [id, response] of this.responses) {
+      if (this.responses.size <= 4 && now - response.since < DEADLINE_MS) break;
+      this.responses.delete(id);
+      if (this.response === response) this.response = undefined;
+    }
+  }
+
+  // Evidence can precede the control line. It cannot create or arm a request.
   event(value: unknown, now: number) {
-    if (!this.pending || !value || typeof value !== "object") return;
+    if (!value || typeof value !== "object") return;
     const { type, response_id: id, transcript } = value as Record<string, unknown>;
     if (type === "input_audio_buffer.speech_started") return "cancel";
     if (typeof id !== "string" || !id || id.length > 256) return;
@@ -57,9 +68,9 @@ export class VoiceEnding {
     if (!response) {
       // A short transcript can arrive before its start. Keep a bounded
       // window, never let a late transcript or stop select the active audio.
-      if (this.responses.size === 4) this.responses.delete(this.responses.keys().next().value!);
-      response = {};
+      response = { since: now };
       this.responses.set(id, response);
+      this.forgetOld(now);
     }
     if (type === "output_audio_buffer.started") this.response = response;
     if (type === "output_audio_buffer.stopped") response.stopped ??= now;
@@ -78,7 +89,10 @@ export class VoiceEnding {
 
   ready(now: number) {
     const { final, response } = this;
-    if (!final) return false;
+    if (!final) {
+      if (this.responses.size) this.forgetOld(now);
+      return false;
+    }
     if (this.expired(now)) return true;
     return !!final.summary && response?.transcript === final.summary
       && response.heard !== undefined && response.stopped !== undefined

@@ -58,6 +58,46 @@ it("needs the requested summary's complete playback, cancellation or the fixed d
   }));
 });
 
+it("joins early playback to the matching request across independent channel schedules", () => {
+  const schedule = fc.shuffledSubarray(["user", "tool", "start", "audio", "words", "stop"], { minLength: 6 });
+  fc.assert(fc.property(schedule, fc.boolean(), fc.boolean(), (order, matches, valid) => {
+    const end = new VoiceEnding();
+    let now = 0;
+    for (const step of order) {
+      now += 100;
+      if (step === "user") end.person(7, "Hang up.");
+      if (step === "tool") end.arm(valid ? 7 : 6, "Done.", now);
+      if (step === "start") end.event({ type: "output_audio_buffer.started", response_id: "r" }, now);
+      if (step === "audio") end.heard(now);
+      if (step === "words") end.event({ type: "response.output_audio_transcript.done", response_id: "r", transcript: "Done." }, now);
+      if (step === "stop") end.event({ type: "output_audio_buffer.stopped", response_id: matches ? "r" : "other" }, now);
+    }
+    const authorized = valid && order.indexOf("user") < order.indexOf("tool");
+    const audible = order.indexOf("start") < order.indexOf("audio");
+    expect(end.ready(now + 3000)).toBe(authorized && audible && matches);
+  }), {
+    numRuns: Number(process.env.MBT_RUNS) || 50,
+    examples: [[["stop", "user", "start", "words", "tool", "audio"], true, true]],
+  });
+});
+
+it.each(["expired", "cleared", "cancelled", "replaced"])("does not reuse %s playback for an identical summary", stale => {
+  const end = new VoiceEnding();
+  end.event({ type: "output_audio_buffer.started", response_id: "a" }, 0);
+  end.heard(100);
+  end.event({ type: "response.output_audio_transcript.done", response_id: "a", transcript: "Done." }, 150);
+  end.event({ type: "output_audio_buffer.stopped", response_id: "a" }, 200);
+  if (stale === "cleared") {
+    if (end.event({ type: "output_audio_buffer.cleared", response_id: "a" }, 300) === "cancel") end.cancel();
+  }
+  if (stale === "cancelled") end.cancel();
+  if (stale === "replaced") end.event({ type: "output_audio_buffer.started", response_id: "b" }, 300);
+  const at = stale === "expired" ? 36_000 : 400;
+  end.person(2, "Hang up.");
+  end.arm(2, "Done.", at);
+  expect(end.ready(at + 3000)).toBe(false);
+});
+
 it("bounds a missing drain from the first tool result, even on replay", () => {
   const end = new VoiceEnding();
   end.person(4, "Can you hang up?");

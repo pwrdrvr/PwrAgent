@@ -272,8 +272,8 @@ doesn't confirm that a request went through.
 ### Finishing a voice call
 
 With CONNECT v19 at both ends, say “end the call”, “hang up”, or “after this,
-let’s end the call”. Goodbye alone does nothing. Speak again during the
-summary to stay on the line. Ending leaves work running and unanswered
+let’s end the call”. Goodbye alone does nothing. Speak again while the
+summary is being prepared or spoken to stay on the line. Ending leaves work running and unanswered
 approvals in Inbox. With an older phone or computer, wait until parked
 before tapping **End call**.
 
@@ -285,7 +285,11 @@ the `startPlayback` offer. A legacy `start` always keeps manual hang-up,
 even if a development build advertises the same CONNECT version.
 
 The phone matches the WebRTC output transcript and buffer start and stop by
-response ID. A server stop only means the server drained its buffer. The
+response ID. While waiting for the gateway, it keeps evidence for up to four
+responses in memory for at most 35 seconds. Only the finished user request
+and its matching `closing` can authorize ending. An audio interruption
+cancels the request, including one delivered while paused.
+A server stop only means the server drained its buffer. The
 phone also waits for audio on the incoming stream and a quiet interval that
 includes the output route's reported latency. If that evidence never comes,
 the phone ends 35 seconds after arming. A single short chime marks completion

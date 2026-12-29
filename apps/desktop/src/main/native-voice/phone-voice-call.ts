@@ -248,7 +248,8 @@ export class PhoneVoiceCall {
         this.waitingPages(), new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 2_000); }),
       ]);
       if (pages?.some(({ page }) => page?.items.some(item => isVoiceApproval(item.kind) && !item.answered))) return pending;
-      return !pages || pages.some(({ page }) => !page || page.withheld || page.total > page.items.length) ? unknown : "";
+      // A disconnected phone can lose access to every computer at once.
+      return !pages?.length || pages.some(({ page }) => !page || page.withheld || page.total > page.items.length) ? unknown : "";
     } catch {
       return unknown;
     } finally {

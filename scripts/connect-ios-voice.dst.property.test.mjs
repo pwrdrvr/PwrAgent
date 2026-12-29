@@ -392,6 +392,66 @@ function service(sound, type, id = "final", extra = {}) {
   sound.peers[0].channel.onmessage({ data: JSON.stringify({ type, response_id: id, ...extra }) });
 }
 
+it("cancels on fresh sustained speech while the gateway is still preparing the summary", async () => {
+  const { line, sound, call, state } = await running({ fleet: { version: 19 } });
+  const request = line.seq + 1;
+  sound.mic = .3;
+  await tick(100);
+  line.tell(said("End the call", "user"));
+  await tick(300); // The end of the original utterance is not an interruption.
+  sound.mic = 0;
+  await tick(400);
+  sound.mic = .3;
+  await tick(100);
+  expect(line.resumed).toEqual([]);
+  await tick(200);
+  sound.mic = 0;
+  await tick(400);
+  line.tell({ kind: "closing", request, summary });
+  await tick(36_000);
+  expect(line.resumed).toEqual([request]);
+  expect(call.over).toBe(false);
+  expect(state.tones).toEqual([]);
+  call.end();
+});
+
+it.each(["during", "after"])("rejects a delayed request with closing %s a phone interruption", async when => {
+  const { line, call, state } = await running({ fleet: { version: 19 } });
+  const request = line.seq + 1;
+  call.interrupt("phone", true);
+  line.tell(said("End the call", "user"));
+  await tick(400);
+  if (when === "after") call.interrupt("phone", false);
+  line.tell({ kind: "closing", request, summary });
+  await tick(400);
+  if (when === "during") call.interrupt("phone", false);
+  await tick(36_000);
+  expect(line.resumed).toEqual([request]);
+  expect(call.over).toBe(false);
+  expect(state.tones).toEqual([]);
+  call.end();
+});
+
+it("drains playback ahead of both gateway events but waits for both to authorize ending", async () => {
+  const { line, sound, call, state } = await running({ fleet: { version: 19 } });
+  service(sound, "output_audio_buffer.started");
+  sound.voice = .3;
+  await tick(400);
+  sound.voice = 0;
+  service(sound, "response.output_audio_transcript.done", "final", { transcript: summary });
+  service(sound, "output_audio_buffer.stopped");
+  await tick(3500);
+  expect(call.over).toBe(false);
+  const request = line.seq + 1;
+  line.tell(said("End the call", "user"));
+  await tick(3500);
+  expect(state.tones).toEqual([]);
+  line.tell({ kind: "closing", request, summary });
+  await tick(3500);
+  expect(call.over).toBe(true);
+  expect(state.tones).toEqual([[880]]);
+});
+
 it("waits through a long pause and a stale stop, then plays one cue and ends once", async () => {
   const it = await running({ fleet: { version: 19 } });
   const { line, sound, call } = it;
