@@ -1,4 +1,8 @@
 {
+  "factory-portfolio-remove": {"commits": 1, "note": "Remove one group without touching queued work", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},
+  "factory-portfolio-advance": {"commits": 1, "note": "Queue only the newly unblocked dependent", "observedWalBytes": 32960, "rowsChanged": 3, "statements": 3},
+  "factory-portfolio-start": {"commits": 1, "note": "Record one effort, brief and DAG node atomically", "observedWalBytes": 37080, "rowsChanged": 3, "statements": 3},
+  "factory-portfolio-save": {"commits": 1, "note": "Create one profile-local group", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "connect-operator-decision": {"commits": 3, "note": "First routed phone answer on the owner", "observedWalBytes": 24752, "rowsChanged": 3, "statements": 4},
   "connect-git-merge-first": {"commits": 3, "note": "First guarded phone merge through a gateway", "observedWalBytes": 24752, "rowsChanged": 3, "statements": 4},
   "connect-git-merge": {"commits": 3, "note": "One guarded phone merge through a gateway", "observedWalBytes": 32960, "rowsChanged": 3, "statements": 3},
