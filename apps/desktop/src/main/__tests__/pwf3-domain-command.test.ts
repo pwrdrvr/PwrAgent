@@ -149,6 +149,7 @@ it.each(["direct", "dual", "gateway"])("uses only native Lane 2 and preserves ow
   } });
   expect(await first.rpc.receipt(lookup, 3000, signal, hop)).toEqual(accepted);
   expect(turnActive).toHaveBeenCalledTimes(1);
+  expect(turnActive.mock.calls[0]?.[1].route).toEqual(routed ? ["viewer", "gateway"] : ["viewer"]);
   expect(turnQueue).toHaveBeenCalledExactlyOnceWith(target, { input: "go" }, expect.objectContaining({
     authenticatedOrigin: "viewer", callerNamespace: callerScope, grants: routed ? 7n : 8191n,
   }), expect.objectContaining({ queueEntryId: expect.any(String) }));

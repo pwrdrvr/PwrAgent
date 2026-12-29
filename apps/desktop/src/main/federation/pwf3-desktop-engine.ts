@@ -92,6 +92,7 @@ import {
   desktopTransfers, desktopTurnInput,
 } from "./pwf3-desktop-resource-adapter";
 import { createContactQueueTracker, type ContactQueueWatchClient } from "./pwf3-contact-queue-outcomes";
+import { factoryPeerCapabilities } from "./pwf3-directory";
 import { gatewayOffer, nativeScopes } from "./pwf3-production-policy";
 import { START_TURN_TIMEOUT_MS } from "./start-turn-timeout";
 
@@ -823,12 +824,19 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           const action = request.typedInput.factoryAction;
           if ("threadId" in action && !context.threadAuthority?.allows(() => [app.origins.get(action.backend, action.threadId)])) return false;
         }
-        if (request.tag === "factory.policies" && request.selector.fleet) {
-          if (context.callerNamespace || !caps.includes("factory_federation_v3") || !caps.includes("thread_navigation")) return false;
-        }
-        if ("typedInput" in request && ((request.tag === "factory.step" && "dispatch" in request.typedInput && request.typedInput.dispatch)
-          || (request.tag === "factory.autopilot" && "configure" in request.typedInput && request.typedInput.configure))) {
-          if (context.callerNamespace || !caps.includes("factory_federation_v3") || !caps.includes("turn_control")) return false;
+        const fleetRead = request.tag === "factory.policies" && request.selector.fleet;
+        const fleetWrite = "typedInput" in request && (
+          (request.tag === "factory.step" && "dispatch" in request.typedInput && request.typedInput.dispatch)
+          || (request.tag === "factory.autopilot" && "configure" in request.typedInput && request.typedInput.configure)
+        );
+        if (fleetRead || fleetWrite) {
+          if (context.callerNamespace || !caps.includes(fleetRead ? "thread_navigation" : "turn_control")) return false;
+          // A relay cannot attest fleet support for its caller. Use the live
+          // session only at this gate, including the pre-execution recheck.
+          const origin = context.authenticatedOrigin;
+          const self = context.route?.length === 1 && context.route[0] === origin
+            ? app.navigation(origin)?.directory?.peers.get(origin) : undefined;
+          if (!factoryPeerCapabilities(origin, caps, self).includes("factory_federation_v3")) return false;
         }
         if (request.tag.startsWith("checkout.")) {
           if (context.callerNamespace) return false;

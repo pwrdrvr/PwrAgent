@@ -1,7 +1,7 @@
 import { OWNER_INTEREST_VERSIONS, type OwnerEvent } from "@pwragent/shared/contracts/pwf3-registry";
 import { isDeepStrictEqual } from "node:util";
 import { OwnerDirectory, type DirectoryRow, type DirectorySink } from "@pwragent/owner-core/owner-directory";
-import { directorySummary } from "./pwf3-directory";
+import { directorySummary, factoryPeerCapabilities } from "./pwf3-directory";
 import { LegacyDirectoryReceivers, type LegacyPeer, directoryDelta, directoryPage as FEDERATION_PEER_DIRECTORY_PAGE_METHOD } from "./legacy-directory";
 import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
 import type { LinkOpen } from "@pwragent/shared/contracts/pwf3-registry";
@@ -2988,7 +2988,9 @@ export class DesktopFederationRuntime {
           instanceId: peer.id,
           label: formatted.shortLabel ?? formatted.label,
           status: peer.status,
-          capabilities: [...peer.capabilities],
+          capabilities: effectiveRole === "full" && peer.status === "connected"
+            ? [...factoryPeerCapabilities(peer.id, peer.capabilities, this.application?.navigation(peer.id)?.directory?.peers.get(peer.id))]
+            : [...peer.capabilities],
           ...(host?.machineId ? { machineId: host.machineId } : {}),
           isOutpost,
           effectiveRole,
