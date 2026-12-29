@@ -197,6 +197,60 @@ describe("Token Miser persistence work budgets", () => {
     }),
   );
 
+  it.each(["read", "card write", "usage write", "notification"] as const)(
+    "recovers overlapping helper usage exactly once across a failed terminal %s",
+    ownLedgerTest(async (failure) => {
+      vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+      const temp = createTempStateDb("pwragent-gate-retry-");
+      const { db, store, ledger } = fixture(StateDb.open(temp.dbPath));
+      const entry = gate(1);
+      const error = new Error("terminal failure");
+      const entered = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<ThreadUsageLineRecord[]>();
+      vi.spyOn(store, "readTokenMiserGatePricingLines").mockImplementationOnce(() => {
+        entered.resolve();
+        return reply.promise;
+      });
+      ledger.rememberPendingTokenMiserInterception(entry);
+      const publishing = ledger.publishLiveTokenMiserLedgerEntryInOrder(entry);
+      const getMany = store.getThreadSubAgents.bind(store);
+      vi.spyOn(store, "getThreadSubAgents").mockImplementationOnce(async (params) => {
+        // Finish live pricing after the initial usage drain and before persistence.
+        reply.resolve([]);
+        await publishing;
+        if (failure === "read") throw error;
+        if (failure === "card write") vi.spyOn(store, "upsertThreadSubAgents").mockRejectedValueOnce(error);
+        if (failure === "usage write") vi.spyOn(store, "upsertThreadUsageLines").mockRejectedValueOnce(error);
+        if (failure === "notification") vi.mocked(ledger.emitThreadPricingUpdated).mockRejectedValueOnce(error);
+        return getMany(params);
+      });
+      try {
+        await entered.promise;
+        await expect(ledger.flushPendingTokenMiserLedger({ threadId: THREAD })).rejects.toBe(error);
+        const durable = failure === "notification";
+        expect(ledger.pendingLiveThreadUsageLineRecords.size).toBe(durable ? 0 : 1);
+        const { writes } = await measureSqliteWrites(async () => {
+          await ledger.flushLiveThreadUsageLines({ force: true });
+          await ledger.flushLiveThreadUsageLines({ force: true });
+        });
+        expectSqliteWriteBudget({
+          scenario: durable ? "token-miser-helper-already-saved" : "token-miser-helper-retry",
+          note: "Two forced drains after terminal failure with one overlapping helper. Only an unsaved charge needs a retry.",
+          writes,
+        });
+        expect(ledger.pendingLiveThreadUsageLineRecords.size).toBe(0);
+        const usage = await store.readThreadPricing({ backend: "codex", threadId: THREAD });
+        expect(usage.lines).toMatchObject([{ sourceItemId: "system:token-miser:gate-1", totalTokens: 1_100 }]);
+      } finally {
+        reply.resolve([]);
+        await publishing;
+        await ledger.flushLiveThreadUsageLines({ force: true });
+        db.close();
+        removeTempStateDbDir(temp.tempDir);
+      }
+    }),
+  );
+
   it("prices a burst of gates without walking the growing pending usage buffer per card", ownLedgerTest(async () => {
     const { db, ledger } = fixture();
     const pending = ledger.pendingLiveThreadUsageLineRecords;

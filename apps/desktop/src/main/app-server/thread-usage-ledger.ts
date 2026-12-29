@@ -805,7 +805,7 @@ export class ThreadUsageLedger {
    * for this, so gate cards update in the order the store reported them.
    */
   private tokenMiserLivePublishChain: Promise<void> = Promise.resolve();
-  private savingTokenMiserGates?: ReadonlySet<string>;
+  private savingTokenMiserGates?: Map<string, PendingLiveThreadUsageLine | undefined>;
   private tokenMiserLedgerPersistenceChain: Promise<void> = Promise.resolve();
 
   private readonly tokenMiserHistoryRepairs = new Map<string | undefined, Promise<void>>();
@@ -5463,9 +5463,6 @@ export class ThreadUsageLedger {
     });
     if (
       artifact.gateUsageLine
-      // Once the terminal drain starts it owns the durable helper line.
-      // Do not queue a second write behind that drain.
-      && !this.savingTokenMiserGates?.has(entry.objectId)
       && !storedLines.some((line) =>
         line.usageLineId === artifact.gateUsageLine?.usageLineId
       )
@@ -5474,12 +5471,22 @@ export class ThreadUsageLedger {
       )
     ) {
       if (typeof this.context.stores.usage.upsertThreadUsageLines === "function") {
-        this.bufferLiveThreadUsageLine({
+        const helper = {
           backend: entryBackend,
           line: artifact.gateUsageLine,
           observationSequence: ++this.liveThreadUsageObservationSequence,
-        });
-      } else if (typeof this.context.stores.usage.upsertThreadUsageLine === "function") {
+        };
+        // The terminal save owns this write until it either commits or
+        // returns the original observation to the normal retry buffer.
+        if (this.savingTokenMiserGates?.has(entry.objectId)) {
+          this.savingTokenMiserGates.set(entry.objectId, helper);
+        } else {
+          this.bufferLiveThreadUsageLine(helper);
+        }
+      } else if (
+        !this.savingTokenMiserGates?.has(entry.objectId)
+        && typeof this.context.stores.usage.upsertThreadUsageLine === "function"
+      ) {
         await this.context.stores.usage.upsertThreadUsageLine({
           line: artifact.gateUsageLine,
         });
@@ -5641,9 +5648,14 @@ export class ThreadUsageLedger {
     // chain. A failed batch rejects its caller without blocking the next one.
     const persisted = this.tokenMiserLedgerPersistenceChain.then(async () => {
       if (options.historical || !metadata.length) return this.writeTokenMiserLedgerEntries(metadata, options);
-      this.savingTokenMiserGates = new Set(metadata.map((entry) => entry.objectId));
+      this.savingTokenMiserGates = new Map(metadata.map((entry) => [entry.objectId, undefined]));
       try {
         return await this.writeTokenMiserLedgerEntries(metadata, options);
+      } catch (error) {
+        for (const helper of this.savingTokenMiserGates.values()) {
+          if (helper) this.requeueFailedLiveThreadUsageLine(helper);
+        }
+        throw error;
       } finally {
         this.savingTokenMiserGates = undefined;
       }
@@ -5794,6 +5806,8 @@ export class ThreadUsageLedger {
       // only the version we persisted; its replacement stays live and pending
       // until a later flush records it.
       const settledEntries = options.historical ? [] : entries.filter((entry) => {
+        // The charge is durable even if a notification or later thread fails.
+        this.savingTokenMiserGates?.delete(entry.objectId);
         const pending = this.pendingTokenMiserInterceptions.get(entry.objectId);
         return pending === undefined || pending === entry;
       });
