@@ -279,6 +279,8 @@ export interface FactoryProjectDispatchHold extends FactoryDispatchHold {
 }
 
 export interface FactorySubscriptionCodingPlanSummary {
+  /** Every ineligible role has verified identity and billing policy, but lacks included quota. */
+  quotaOnly?: true;
   eligible: boolean;
   reason?: string;
   coveredPlans?: string[];
@@ -420,6 +422,8 @@ export function hasFactoryTurnReceipt(threadId: string, receipt: FactoryWorkflow
 }
 
 export interface FactoryWorkflowRunningStep {
+  /** The next provider effect awaits verified subscription quota on this same claim. */
+  quotaHold?: string;
   /** Paid turn is durable and awaits same-child confirmation, never a new dispatch. */
   uxHold?: string;
   stepId: string;
@@ -1815,6 +1819,13 @@ export function disposeLocalThread(params: {
   // A claimed step also waits, because its result can start a repair. Its own stopped turn is a failure instead.
   if (stoppedTurn && isSemiAuto && !isHeld && !agentRunning && run?.running?.claim && run.running.turnId !== stoppedTurn.turnId) {
     return waitForTurn(stoppedTurn, nextStep);
+  }
+
+  if (run?.running?.quotaHold && !agentRunning && !isHeld) {
+    return {
+      lane: "needs_you", reasonRank: 2, pill: "Plan quota", pillKind: "decision",
+      reasonLine: run.running.quotaHold, auto: false, nextStep,
+    };
   }
 
   // A finished paid turn waiting on the design child is not still coding.

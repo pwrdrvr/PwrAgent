@@ -35,7 +35,7 @@ export function explicitHigherLevelDailyLimit(
 
 export type FactorySubscriptionEligibility =
   | { eligible: true; plan: string; disclosure?: string }
-  | { eligible: false; reason: string };
+  | { eligible: false; reason: string; quotaOnly?: true };
 
 /** Paid extra-usage (overage) state observed from Claude's usage control probe. */
 export interface FactoryClaudeExtraUsage {
@@ -150,11 +150,12 @@ export function factorySubscriptionClassifier(backend: SubscriptionBackend): (mo
       // Without a selection only shared windows can establish coverage.
       for (const hasQuota of remaining.values()) if (!hasQuota) available = false;
     }
-    if (paidOrUnknown || (overage && !available)) {
+    if (paidOrUnknown) {
       return { eligible: false, reason: "Paid extra usage or overage may be billed; unlimited coding covers only included subscription quota." };
     }
-    if (!available && (credits || backend.kind === "codex" || backend.kind === "claude")) {
-      return { eligible: false, reason: "Included subscription quota is exhausted or unverified. Wait for an updated usage reading or use capped coding." };
+    if (!available && (overage || credits || backend.kind === "codex" || backend.kind === "claude")) {
+      return { eligible: false, quotaOnly: true,
+        reason: "Included subscription quota is exhausted or unverified. Wait for an updated usage reading or use capped coding." };
     }
     if (!overage && !credits) return plan;
     const source = overage ? "Extra usage is" : "Paid credits are";

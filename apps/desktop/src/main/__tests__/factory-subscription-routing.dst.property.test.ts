@@ -152,3 +152,29 @@ it("uses the provider's Codex model label for a separately metered bucket", () =
   expect(eligible([weekly, { ...spark, usedPercent: 100 }])).toEqual([true, false]);
   expect(eligible([{ ...spark, usedPercent: 10 }])).toEqual([false, true]);
 });
+
+it("classifies a depleted selected model as resumable only while identity and paid-usage gates hold", () => {
+  const f = fixture(async () => "included");
+  const original = provider("included", 2, () => {});
+  const accountRef = factoryCodingAccountRef(original);
+  const check = (paid: number, usedPercent: number, account = accountRef) => {
+    const backend: BackendSummary = { ...original, rateLimits: [
+      { name: "Weekly", usedPercent: 25 },
+      { name: "Model", limitId: "model_scoped:model-1", usedPercent },
+      { name: "Extra usage", usedPercent: paid },
+    ] };
+    const { resolve, quotaHolds } = codingResolver(f.factory.registry, [backend], 100);
+    const request = { backend: backend.kind, threadId: "idle", planDigest: "plan", unlimitedCoding: true,
+      role: "investigation" as const, automation: { ...f.setup.automation,
+        models: { ...f.setup.automation.models, investigation: "model-1" },
+        modelOptions: { investigation: { accountRef: account } } } };
+    const selected = resolve(request, "investigation");
+    const route = factoryModelChoices([backend], []).coding.find(option => option.model === "model-1");
+    return { held: typeof selected === "string", resumable: quotaHolds.has("investigation"),
+      setupWait: Boolean(route && "quotaOnly" in route && route.quotaOnly) };
+  };
+  expect(check(0, 100)).toEqual({ held: true, resumable: true, setupWait: true });
+  expect(check(0, 10)).toEqual({ held: false, resumable: false, setupWait: false });
+  expect(check(1, 100)).toEqual({ held: true, resumable: false, setupWait: false });
+  expect(check(0, 100, "different")).toEqual({ held: true, resumable: false, setupWait: true });
+});

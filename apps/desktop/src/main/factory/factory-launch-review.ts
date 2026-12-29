@@ -49,14 +49,25 @@ async function dispatch(
 ): Promise<Result> {
   const selection = await ports.select?.(input, role);
   const target = selection?.effective;
-  if (selection && !target) return blocked(selection.diagnostics.join(" "));
+  if (selection && !target) {
+    if (selection.quotaOnly && input.codingBudget?.effectiveUnlimited) {
+      await input.authorize();
+      throw FactoryLaunchHeld.quota();
+    }
+    return blocked(selection.diagnostics.join(" "));
+  }
   const model = target?.model ?? roleModel(input, role);
   const provider = target?.backend ?? await ports.backendForModel?.(model) ?? input.backend;
   if (target) {
     const original = input;
     const recheck = async (authorize: () => Promise<void>) => {
-      const current = (await ports.select!(original, role, authorize)).effective;
-      if (!current || current.backend !== provider || current.model !== model || current.slot !== target.slot
+      const decision = await ports.select!(original, role, authorize);
+      const current = decision.effective;
+      if (!current) {
+        if (decision.quotaOnly && original.codingBudget?.effectiveUnlimited) throw FactoryLaunchHeld.quota();
+        throw new Error(decision.diagnostics.join(" ") || "Factory selection is no longer authorized.");
+      }
+      if (current.backend !== provider || current.model !== model || current.slot !== target.slot
         || current.reasoningEffort !== target.reasoningEffort || current.accountRef !== target.accountRef
         || current.planDigest !== target.planDigest) {
         throw new FactoryLaunchHeld("Factory selection changed. Replan before starting a provider turn.");
@@ -83,12 +94,7 @@ async function dispatch(
   const prompt = role === "review" ? undefined : investigationPrompt(
     input, await ports.listSkills(input), repair ? "" : ports.savedPrompt(input), repair,
   );
-  try {
-    await input.authorize();
-  } catch (error) {
-    if (error instanceof FactoryLaunchHeld) return { status: "deferred", reason: error.message };
-    throw error;
-  }
+  await input.authorize();
   const id = journal.reserve(input, round);
   // A provider turn has no reliable final marginal charge on every backend.
   // Keep the full reservation unless a charge can be proven.
@@ -100,6 +106,11 @@ async function dispatch(
       ...(unlimitedCoding ? { unlimitedCoding: true } : {}),
     });
   } catch (error) {
+    if (error instanceof FactoryLaunchHeld) {
+      // The authority refused before writing to the ledger. Free only the unsent round.
+      journal.release(input, round);
+      throw error;
+    }
     if (!(error instanceof FactoryDailyLimitReached)) throw error;
     // The ledger refused inside its own transaction, so this step was never charged or sent.
     journal.release(input, round);
@@ -140,12 +151,16 @@ async function dispatch(
     return running(attempt);
   } catch (error) {
     if (!submitting || error instanceof FactoryDispatchRefused) {
-      await settle(0);
       const cause = error instanceof FactoryDispatchRefused ? error.cause : error;
+      if (cause instanceof FactoryLaunchHeld && cause.quotaOnly && unlimitedCoding && settle.returnUnsentSlot) {
+        settle.returnUnsentSlot();
+      } else {
+        await settle(0);
+      }
       // A pause can offer the same claim again. A denial stays denied.
       if (cause instanceof FactoryLaunchHeld) {
         journal.release(input, round, true);
-        return { status: "deferred", reason: cause.message };
+        throw cause;
       }
     }
     throw error;
@@ -155,9 +170,10 @@ async function dispatch(
 async function readProof(ports: LaunchReviewPorts, journal: Journal, input: FactoryLaunchInput, attempt: LaunchAttempt) {
   const terminal = journal.terminal(input, attempt);
   if (terminal && terminal !== "completed") throw new Error(`Factory ${attempt.role} turn ${attempt.turnId} ${terminal}.`);
-  // A UX wait can outlive the backend's replay window. Revalidate the
+  // A UX or quota wait can outlive the backend's replay window. Revalidate the
   // saved proof and signatures without asking for, or buying, a new turn.
-  const saved = input.item.run?.running?.uxHold ? journal.proof(attempt) : undefined;
+  const pending = input.item.run?.running;
+  const saved = pending?.uxHold || pending?.quotaHold ? journal.proof(attempt) : undefined;
   const turn = saved ? { status: "completed", text: "FACTORY_EVIDENCE " + JSON.stringify(saved) }
     : await ports.readTurn(input, attempt);
   if (!turn || turn.status === "in_progress" || (!turn.status && !terminal)) {
@@ -370,7 +386,9 @@ export function createFactoryLaunchReview(ports: LaunchReviewPorts, journal = la
       return { status: "completed", evidence: { ...evidence(input, initial, proof.detail), ...(ux ? { ux } : {}) }, detail: proof.detail };
     } catch (error) {
       // A pause or a saved setting never discards a finished turn. Record it on a later pass.
-      if (error instanceof FactoryLaunchHeld) return { status: "deferred", reason: error.message };
+      if (error instanceof FactoryLaunchHeld) {
+        return { status: "deferred", reason: error.message, ...(error.quotaOnly ? { quotaOnly: true } : {}) };
+      }
       return blocked(error instanceof Error ? error.message : "Factory could not verify the owner turn.");
     } finally {
       active.delete(input.claimId);

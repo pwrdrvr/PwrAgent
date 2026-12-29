@@ -193,6 +193,7 @@ export async function resolveFactorySelection(
 }
 
 export type CodingDecision = {
+  quotaOnly?: true;
   effective?: CodingTarget;
   source: "rule" | "default" | "held";
   ruleId?: string;
@@ -262,8 +263,10 @@ export async function selectFactoryCoding(
   }
   if (!result.effective) {
     const target = resolve();
-    if (typeof target === "string") result.diagnostics.push(target);
-    else {
+    if (typeof target === "string") {
+      result.diagnostics.push(target);
+      if (resolve.quotaOnly) result.quotaOnly = true;
+    } else {
       result.effective = target;
       result.source = "default";
       result.reason = "No active preference supplied an eligible target. Using the approved role default.";
