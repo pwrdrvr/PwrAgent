@@ -4,9 +4,10 @@ import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized
 import type { CorrectionOutcome } from "@pwragent/shared/dreaming-corrections";
 import { dreamingOverhead, type SavingsEvent, type SavingsReader } from "@pwragent/owner-core/automation-savings-ledger";
 import {
-  dreamingCooldown, evaluateStudies, recurringSpend, startStudy, studyWindow, type Observation, type Study,
+  dreamingCooldown, evaluateStudies, recurringSpend, startStudy, studyWindow, type Study,
 } from "@pwragent/owner-core/dreaming-study";
 import type { DreamingActor, DreamingResult } from "@pwragent/shared/automation-savings";
+import { ThreadTodoStore } from "./thread-todo-store";
 import type { StateDb } from "./state-db";
 import { sqliteUsageActivityChangeVersion } from "./sqlite-usage-activity-change-version";
 
@@ -18,6 +19,8 @@ export const AUTOMATION_SAVINGS_SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS dreaming_corrections ON thread_todos(todo_key, updated_at DESC)
     WHERE todo_key GLOB 'correction-*';
+  CREATE INDEX IF NOT EXISTS dreaming_builds ON thread_todos(todo_key, updated_at DESC)
+    WHERE todo_key GLOB 'dream-build-*';
   CREATE INDEX IF NOT EXISTS dreaming_reviews ON thread_reviews(updated_at DESC, review_id);
   CREATE INDEX IF NOT EXISTS automation_dreaming_schedule ON automations(status, updated_at DESC, automation_id)
     WHERE status IN ('enabled', 'paused')
@@ -123,7 +126,8 @@ export const savingsSignalsSql = `
   ), tools AS MATERIALIZED (
     -- Never project command text or paths out of SQLite. Preserve unknown
     -- actions as boundaries so filtering cannot manufacture adjacency.
-    SELECT rowid AS seq, backend, thread_id, turn_id, observed_at, status, estimated_output_tokens, incident_only,
+    SELECT rowid AS seq, backend, thread_id, turn_id, observed_at, status, estimated_output_tokens, incident_only, error_lines,
+      CASE WHEN length(normalized_command) BETWEEN 1 AND 512 THEN normalized_command END AS command,
       CASE
         WHEN normalized_command GLOB 'git diff *' OR normalized_command = 'git diff' THEN 'git-diff'
         WHEN normalized_command GLOB 'git status*' THEN 'git-status'
@@ -138,9 +142,10 @@ export const savingsSignalsSql = `
       END AS family
     FROM thread_tool_invocations ORDER BY rowid DESC LIMIT 2048
   ), settled AS MATERIALIZED (
-    SELECT procedures FROM thread_tool_turn_summaries ORDER BY rowid DESC LIMIT 2048
+    SELECT backend, thread_id, procedures FROM thread_tool_turn_summaries ORDER BY rowid DESC LIMIT 2048
   ), procedures AS (
-    SELECT *, lag(family) OVER turn_order AS prior, lag(status) OVER turn_order AS prior_status
+    SELECT *, lag(family) OVER turn_order AS prior, lag(status) OVER turn_order AS prior_status,
+      lag(command) OVER turn_order AS prior_command
     -- Live incident rows are sparse even before the summary lands. Never
     -- infer adjacency across omitted commands or an interrupted session.
     FROM tools WHERE incident_only = 0 AND observed_at BETWEEN ?1 AND ?2 AND length(turn_id) > 0
@@ -149,6 +154,10 @@ export const savingsSignalsSql = `
         WHERE s.backend = tools.backend AND s.thread_id = tools.thread_id AND s.turn_id = tools.turn_id
       )
     WINDOW turn_order AS (PARTITION BY backend, thread_id, turn_id ORDER BY observed_at, seq)
+  ), roles AS MATERIALIZED (
+    SELECT parent_backend, parent_thread, json_extract(metadata, '$.finishedAt') AS at,
+      json_extract(metadata, '$.roleSlug') AS role, json_extract(metadata, '$.failure') AS failure
+    FROM task_edges ORDER BY rowid DESC LIMIT 512
   ), runs AS MATERIALIZED (
     SELECT automation_id, accounted_cost_micros, completed_at FROM automation_runs INDEXED BY automation_runs_completed
     WHERE status = 'completed' AND completed_at BETWEEN ?1 AND ?2 ORDER BY completed_at DESC LIMIT 512
@@ -159,7 +168,7 @@ export const savingsSignalsSql = `
     SELECT workflow_id, thread_key, thread_id, backend, turn_ids_json, failed_json, updated_at
     FROM factory_workflow_runs ORDER BY rowid DESC LIMIT 128
   ), executions AS MATERIALIZED (
-    SELECT f.workflow_id, f.thread_key, f.failed_json, MAX(COALESCE(t.completed_at, l.completed_at, l.created_at)) AS at,
+    SELECT f.workflow_id, f.thread_key, f.failed_json, f.backend, f.thread_id, MAX(COALESCE(t.completed_at, l.completed_at, l.created_at)) AS at,
       SUM(l.total_cost_micros) AS spend, SUM(l.total_tokens) AS tokens
     FROM factory f CROSS JOIN json_each(f.turn_ids_json) turns
     LEFT JOIN thread_usage_lines l ON l.rowid = (
@@ -177,26 +186,35 @@ export const savingsSignalsSql = `
     SELECT * FROM window WHERE kind = 'workflow' AND slug != 'dreaming' LIMIT 512
   ), observations AS (
     SELECT 'token_miser' AS source, prior || '_then_' || name AS slug, MAX(created_at) AS at,
-      SUM(COALESCE(tokens, 0)) AS tokens, 0 AS micros, NULL AS success
+      SUM(COALESCE(tokens, 0)) AS tokens, 0 AS micros, NULL AS success, NULL AS backend, NULL AS threadId, 0 AS retries, 0 AS errors
       FROM pairs WHERE prior != name AND prior NOT GLOB '*[^a-zA-Z0-9_.-]*'
         AND name NOT GLOB '*[^a-zA-Z0-9_.-]*' GROUP BY thread_id, turn, prior, name
     UNION ALL SELECT 'procedure', prior || '_then_' || family, MAX(observed_at),
-        SUM(estimated_output_tokens), 0, MIN(prior_status = 'completed' AND status = 'completed')
+        SUM(estimated_output_tokens), 0, MIN(prior_status = 'completed' AND status = 'completed'), backend, thread_id, 0, 0
       FROM procedures WHERE prior != family AND prior_status IN ('completed', 'failed') AND status IN ('completed', 'failed')
       GROUP BY backend, thread_id, turn_id, prior, family
     UNION ALL SELECT 'procedure', json_extract(p.value, '$.slug'), json_extract(p.value, '$.at'),
-        json_extract(p.value, '$.tokens'), 0, json_extract(p.value, '$.success')
+        json_extract(p.value, '$.tokens'), 0, json_extract(p.value, '$.success'), settled.backend, settled.thread_id, 0, 0
       FROM settled CROSS JOIN json_each(settled.procedures) p
       WHERE json_extract(p.value, '$.at') BETWEEN ?1 AND ?2
-    UNION ALL SELECT 'automation', automation_id, completed_at, 0, accounted_cost_micros, 1
+    UNION ALL SELECT 'tool', family, MAX(observed_at), SUM(estimated_output_tokens), 0,
+        MIN(status = 'completed'), backend, thread_id,
+        MAX(CASE WHEN prior_status = 'failed' AND command = prior_command THEN 1 ELSE 0 END), MAX(error_lines > 0)
+      FROM procedures WHERE family IS NOT NULL AND status IN ('completed', 'failed')
+      GROUP BY backend, thread_id, turn_id, family
+    UNION ALL SELECT 'role', role || '.' || failure, at, 0, 0, 0, parent_backend, parent_thread, 0, 0
+      FROM roles WHERE at BETWEEN ?1 AND ?2 AND failure IN ('rateLimit','context','provider','blocked','timeout')
+    UNION ALL SELECT 'automation', automation_id, completed_at, 0, accounted_cost_micros, 1, NULL, NULL, 0, 0
       FROM runs WHERE accounted_cost_micros IS NOT NULL
-    UNION ALL SELECT 'automation', automation_id, completed_at, 0, NULL, 0
+    UNION ALL SELECT 'automation', automation_id, completed_at, 0, NULL, 0, NULL, NULL, 0, 0
       FROM failures WHERE completed_at BETWEEN ?1 AND ?2
-    UNION ALL SELECT 'factory', workflow_id, at, tokens, spend, failed_json IS NULL
+    UNION ALL SELECT 'factory', workflow_id, at, tokens, spend, failed_json IS NULL, backend, thread_id, 0, 0
       FROM executions WHERE spend IS NOT NULL
     UNION ALL SELECT 'workflow', h.slug, MAX(h.at), SUM(h.tokens + COALESCE(l.total_tokens, 0)),
       SUM(h.measured + COALESCE(l.total_cost_micros, h.estimated)),
-      json_extract(g.summary, '$.status') = 'succeeded'
+      json_extract(g.summary, '$.status') = 'succeeded',
+      CASE WHEN MIN(h.backend) = MAX(h.backend) THEN h.backend END,
+      CASE WHEN MIN(h.thread_id) = MAX(h.thread_id) THEN h.thread_id END, 0, 0
       FROM history h LEFT JOIN workflow_graph_runs g ON g.id = h.run_id
       LEFT JOIN thread_usage_lines l ON l.rowid = (
         SELECT u.line_id FROM automation_savings_usage u
@@ -210,7 +228,7 @@ export const savingsSignalsSql = `
   UNION ALL SELECT 'coverage', '', ?2, 0, 0,
     (SELECT COUNT(*) FROM settled) = 2048 OR (SELECT COUNT(*) FROM tools) = 2048 OR (SELECT COUNT(*) FROM objects) = 1024 OR (SELECT COUNT(*) FROM runs) = 512
     OR (SELECT COUNT(*) FROM failures) = 512 OR (SELECT COUNT(*) FROM factory) = 128
-    OR (SELECT COUNT(*) FROM window) = 2048 OR (SELECT COUNT(*) FROM history) = 512
+    OR (SELECT COUNT(*) FROM window) = 2048 OR (SELECT COUNT(*) FROM history) = 512 OR (SELECT COUNT(*) FROM roles) = 512, NULL, NULL, 0, 0
 `;
 
 export class AutomationSavingsStore implements SavingsReader {
@@ -286,6 +304,20 @@ export class AutomationSavingsStore implements SavingsReader {
 
   // The To-do is the lifecycle record. Resolve it in place, including after
   // restart or a change of owner Agent, without a second ledger write.
+  registerBuilder(actor: DreamingActor, card: Record<string, unknown>, evidence: unknown) {
+    new ThreadTodoStore(this.state).registerBuilder(actor, card, evidence);
+  }
+
+  builderOutcomes(keys: string[]) {
+    if (!keys.length) return [];
+    return this.state.raw.prepare(`SELECT todo_key AS key, todo_id AS todoId, status,
+      json_type(result_json, '$.startedThread') = 'object' AS launched FROM thread_todos
+      WHERE todo_key GLOB 'dream-build-*' AND todo_key IN (SELECT value FROM json_each(?))
+      ORDER BY updated_at DESC LIMIT 64`).all(JSON.stringify(keys)) as {
+      key: string; todoId: string; status: "open" | "done" | "dismissed"; launched: number | null;
+    }[];
+  }
+
   correctionOutcomes(keys: string[]): CorrectionOutcome[] {
     if (!keys.length) return [];
     return this.state.raw.prepare(`SELECT todo_key AS key, updated_at AS at,
@@ -366,17 +398,18 @@ export type Adoption = Pick<Study, "id" | "source" | "slug">;
 // One bounded sample covers all tracked proposals, independent of their count.
 export function dreamingSample(db: StateDb["raw"], now: number, studies: Study[], preview: boolean, adoption?: Adoption) {
   const since = Math.min(now - studyWindow, ...studies.filter(item => !item.final).map(item => item.startedAt));
-  const rows = db.prepare(savingsSignalsSql).all({ 1: since, 2: now }) as Observation[];
+  const rows = db.prepare(savingsSignalsSql).all({ 1: since, 2: now }) as import("@pwragent/owner-core/dreaming-proposals").DreamingObservation[];
   const sampled = rows.some(r => r.source === "coverage" && r.success === 1);
   const recent = rows.filter(r => r.source !== "coverage" && r.at >= now - studyWindow);
   // Give an adopted change its comparison window before asking the
   // classifier to recommend a second intervention for that same target.
   const pending = new Set(studies.filter(item => item.startedAt + studyWindow > now)
     .map(item => item.source + ":" + item.slug));
-  const candidates = preview ? recurringSpend(recent.filter(r => !pending.has(r.source + ":" + r.slug))) : [];
+  const evidence = preview ? recent.filter(r => !pending.has(r.source + ":" + r.slug)) : [];
+  const candidates = recurringSpend(evidence.filter(r => r.source !== "tool" && r.source !== "role"));
   const study = adoption && startStudy(recent, adoption.source, adoption.slug, adoption.id, now);
   return {
-    ...(preview ? { preview: { candidates, sampled, estimatedUsd: candidates.length / 1000 } } : {}),
+    ...(preview ? { evidence, preview: { candidates, sampled, estimatedUsd: candidates.length / 1000 } } : {}),
     ...(study ? { study } : {}),
     evaluations: evaluateStudies(study ? [study, ...studies.slice(0, 7)] : studies, rows, now),
   };

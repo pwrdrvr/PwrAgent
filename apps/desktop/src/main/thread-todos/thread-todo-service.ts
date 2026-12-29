@@ -1131,6 +1131,9 @@ export class ThreadTodoService {
       throw new ThreadTodoError("conflict", "This to-do's action is running now.");
     }
     if (params.status === "open") {
+      if (current.key?.startsWith("dream-build-") && current.startedThread) {
+        throw new ThreadTodoError("conflict", "This Dreaming proposal already started a builder.");
+      }
       if (current.action?.type === "merge_pull_request" || extractPullRequestCardIdentity(current)?.isPrOffer) {
         const terminal = this.lookupTerminalForTodo(current);
         if (terminal) {
@@ -1614,6 +1617,9 @@ export class ThreadTodoService {
   ): Promise<{ todo: ThreadTodo; token: string }> {
     const { id } = request;
     const original = this.require(id);
+    if (original.key?.startsWith("dream-build-")) {
+      throw new ThreadTodoError("conflict", "Start a Dreaming builder on its project owner.");
+    }
     const [[shown], projects] = await Promise.all([this.withDispatchDefaults([original]), listProjects()]);
     const todo = this.require(id);
     const action = todo.action;
@@ -1775,7 +1781,8 @@ export class ThreadTodoService {
     const project = threadTodoActionProject(todo);
     // A target project is a different repository: run there, not in the
     // raising thread's workspace.
-    const cwd = todo.targetProject ? todo.targetProject.path : todo.cwd;
+    const builder = todo.key?.startsWith("dream-build-");
+    const cwd = builder ? project?.path : todo.targetProject ? todo.targetProject.path : todo.cwd;
     const crossProject = todo.targetProject !== undefined;
     const placement = startAction
       ? resolveThreadTodoPlacement({
@@ -1792,6 +1799,12 @@ export class ThreadTodoService {
         "invalid_arguments",
         `${THREAD_TODO_PLACEMENT_LOCK_MESSAGES[placement.lock ?? "project"]} It cannot be a sub-thread of this thread.`,
       );
+    }
+    if (builder && (!cwd || dispatchInstanceId || options.messageTarget
+      || options.workMode && options.workMode !== "worktree"
+      || action.type !== "start_thread" || action.workMode !== "worktree" || action.executionMode !== "default"
+      || !this.store.claimDreamingBuilder?.(todo))) {
+      throw new ThreadTodoError("conflict", "This Dreaming proposal changed or already launched. Check the original project and builder.");
     }
     // The card's own title: the action's names the new thread, which shows it.
     const dispatchCard: ThreadTodoDispatchCard = { id: todo.id, title: todo.title };

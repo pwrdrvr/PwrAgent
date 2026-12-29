@@ -61,6 +61,9 @@ const graph = {
   },
 };
 const operations = {
+  dreaming_preview: ["Preview ranked Dreaming repairs without launching a thread or invoking a model. Supply an exact registered directory key to filter the sample.", {
+    projectKey: { type: "string", maxLength: 1024 },
+  }, []],
   automation_savings_summary: ["Read profile automation savings in UTC. Presets model avoided turns. Estimates are separate from measured usage.", {
     days: { type: "integer", enum: [7, 30, 90] },
     baseline: { type: "string", enum: ["smol", "regular", "smart", "ultra"] },
@@ -93,7 +96,7 @@ const operations = {
   workflow_get: ["Read a graph version, default latest.", { slug, version }, ["slug"]],
   workflow_list: ["List available graphs and their latest versions.", {}, []],
   workflow_validate: ["Check a graph without executing or publishing it. The first node is the entry. Wire each port to one node or named exit.", { graph }, ["graph"]],
-  workflow_trigger: ["Start a bounded workflow as this Agent. Use slug dreaming with no input for reviewable optimization proposals, or schedule the dreaming script in Automations. Cost caps apply to reserved costs. Inspect workflow_runs for progress.", { slug, version, input: data,
+  workflow_trigger: ["Start a bounded workflow as this Agent. For dreaming, optionally pass input.projectKey to restrict proposals to a registered directory, or input.targetProjectKey for unattributed signals only. Schedule the dreaming script with the same fields. Cost caps apply to reserved costs. Inspect workflow_runs for progress.", { slug, version, input: data,
     setupRevision: { type: "integer", minimum: 0, description: "Refuse if Agent setup changed after preview." } }, ["slug"]],
   workflow_task_start: ["Delegate once per stepId in this Agent turn. Wait through Continue After by default or set waitForCompletion false for a handle. A redirected_to_todo result has no worker. Use a new stepId for new work.", {
     selection: factorySelectionSchema,
@@ -137,7 +140,7 @@ export function validateWorkflowRequest(name: Operation, args: WorkflowData) {
 
 type Operation = keyof typeof operations;
 const readOnly = new Set<Operation>([
-  "automation_savings_summary", "workflow_list", "workflow_get", "workflow_versions", "workflow_validate", "workflow_runs", "workflow_task_get",
+  "dreaming_preview", "automation_savings_summary", "workflow_list", "workflow_get", "workflow_versions", "workflow_validate", "workflow_runs", "workflow_task_get",
 ]);
 
 export function workflowRequiresFullAccess(name: string) {

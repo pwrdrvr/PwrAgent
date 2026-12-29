@@ -1,3 +1,4 @@
+import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import { clusterCorrections, correctionSignals } from "@pwragent/owner-core/dreaming-corrections";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import type { ThreadReviewItem } from "@pwragent/shared/contracts/thread-reviews";
@@ -7,7 +8,7 @@ import type { automationSavingsStorage } from "../storage/desktop-automation-sav
 
 type Ledger = ReturnType<typeof automationSavingsStorage>;
 
-export async function scanCorrections(host: DesktopBackendRegistry, ledger: Ledger, now: number, signal: AbortSignal) {
+export async function scanCorrections(host: DesktopBackendRegistry, ledger: Ledger, now: number, signal: AbortSignal, projectKey?: string) {
   const { threads, reviews } = ledger.correctionSources(now);
   const sources = new Map<string, DreamingActor & { usage: boolean; items: ThreadReviewItem[] }>();
   function include(backend: string, threadId: string) {
@@ -39,6 +40,7 @@ export async function scanCorrections(host: DesktopBackendRegistry, ledger: Ledg
     if (!items.length && remaining <= 0) continue;
     const summary = host.getCachedThreadSummary({ backend, threadId });
     if (!summary || summary.linkedDirectories.length > 1) continue;
+    if (projectKey && (!summary.linkedDirectories[0] || classifyDirectory(summary.linkedDirectories[0]).key !== projectKey)) continue;
     const root = summary.linkedDirectories[0]?.path;
     if (!root && !summary.projectKey) continue;
     const project = root ? "repo:" + root : "project:" + summary.projectKey;
@@ -71,7 +73,7 @@ export async function scanCorrections(host: DesktopBackendRegistry, ledger: Ledg
 
 // Preview and execution share ranking, suppression and the eight-slot reserve.
 export async function dreamingBatch(host: DesktopBackendRegistry, ledger: Ledger, now: number,
-  signal: AbortSignal, spend: DreamingCandidate[]) {
-  const corrections = await scanCorrections(host, ledger, now, signal);
+  signal: AbortSignal, spend: DreamingCandidate[], projectKey?: string) {
+  const corrections = await scanCorrections(host, ledger, now, signal, projectKey);
   return [...corrections, ...spend].slice(0, 8);
 }

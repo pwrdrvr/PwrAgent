@@ -1,0 +1,115 @@
+import { createHash } from "node:crypto";
+import type { DreamingProposal, DreamingScope } from "@pwragent/shared/automation-savings";
+import type { Observation } from "./dreaming-study";
+
+// Only the owner sees these short-lived references. The worker has already
+// collapsed tool calls to distinct turns, procedures to pairs, and jobs to runs.
+export type DreamingObservation = Observation & {
+  backend?: string | null;
+  threadId?: string | null;
+  retries?: number;
+  errors?: number;
+};
+
+type Group = Pick<DreamingProposal, "source" | "slug" | "projectKey" | "runs" | "tokens" | "micros"
+  | "failures" | "retries" | "errors" | "lastAt"> & { threads: Set<string> };
+
+function instructions(group: Group) {
+  const { slug, source, retries, failures, errors } = group;
+  if (source === "role") {
+    const failure = slug.split(".").at(-1);
+    return {
+      kind: "skill" as const, title: "Improve the " + slug + " handoff",
+      plan: "Draft one repository skill for the assigned role. "
+        + (failure === "context" ? "Replace large handoffs with an artifact reference, a line budget and a short decision log."
+          : failure === "blocked" ? "List required inputs and permissions, and stop with the missing prerequisite before dispatch."
+          : "Define a bounded retry limit, a stop condition and the evidence the lead needs to recover.")
+        + " Check for duplicate guidance before adding a rule.",
+      verification: ["Replay two failing handoffs and one successful control with synthetic inputs.",
+        "Validate skill frontmatter and report the change in instruction bytes and repeated steps."],
+    };
+  }
+  if (source === "procedure" || source === "token_miser") {
+    const [first, second] = slug.split("_then_");
+    return {
+      kind: "tool" as const, title: "Bound the " + first + " → " + second + " procedure",
+      plan: "Implement a read-only adapter from " + first + " to " + second
+        + ". Validate structured results, deduplicate matches and page the first 20 with a continuation cursor. Stop on upstream failure.",
+      verification: ["Compare paged and original results on empty, duplicate and oversized fixtures.",
+        "Inject a first-step failure and assert zero downstream calls. Report output token counts before and after."],
+    };
+  }
+  const failed = failures >= 2 || errors >= 2;
+  return {
+    kind: "script" as const,
+    title: (failed ? "Diagnose " : "Reduce repeated output from ") + slug,
+    plan: failed
+      ? "Build a preflight and failure summary for " + slug
+        + ". Check prerequisites, classify the first failing stage, preserve the exit status and return one actionable next step."
+        + (retries ? " Stop unchanged retries until the failing input changes." : "")
+      : "Build a deterministic input-change guard for " + slug
+        + ". Key it by revision and relevant inputs. Save a checkpoint only after success and emit a bounded summary of changes.",
+    verification: failed
+      ? ["Replay missing input, failed and recovered cases with synthetic data.",
+        "Check that a repeated failure stays visible and a corrected input runs once. Compare retry counts."]
+      : ["Replay identical, changed and failed inputs. Only a repeated success may skip.",
+        "Compare calls and output tokens on the same fixture and verify equivalent results."],
+  };
+}
+
+const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+
+export function rankDreaming(rows: DreamingObservation[], scope: DreamingScope,
+  resolve: (backend: string, threadId: string) => string | undefined) {
+  const groups = new Map<string, Group>();
+  const projects = new Map<string, string | undefined>();
+  let sampled = false;
+  for (const row of rows) {
+    const { source, slug, backend, threadId } = row;
+    if (!/^[\w.-]{1,80}$/.test(slug)) continue;
+    const ref = backend && threadId ? JSON.stringify([backend, threadId]) : undefined;
+    if (ref && !projects.has(ref)) {
+      if (projects.size >= 128) {
+        sampled = true;
+        continue;
+      }
+      projects.set(ref, resolve(backend!, threadId!));
+    }
+    const projectKey = ref ? projects.get(ref) : undefined;
+    // Never reassign a thread to the scanning Agent or an unrelated target.
+    if (ref && !projectKey || scope.projectKey && scope.projectKey !== projectKey
+      || scope.targetProjectKey && projectKey) continue;
+    const key = JSON.stringify([projectKey, source, slug]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { source, slug, projectKey, runs: 0, tokens: 0, micros: 0, lastAt: 0, threads: new Set(),
+        errors: 0, failures: 0, retries: 0 };
+      groups.set(key, group);
+    }
+    if (ref) group.threads.add(ref);
+    group.runs++;
+    group.tokens += row.tokens;
+    group.micros += row.micros ?? 0;
+    group.failures += Number(row.success === 0);
+    group.retries += row.retries ?? 0;
+    group.errors += row.errors ?? 0;
+    group.lastAt = Math.max(row.at, group.lastAt);
+  }
+  const ranked = [...groups.values()].filter(g => g.runs >= 2
+    && (g.failures >= 2 || g.errors >= 2 || g.retries >= 2 || g.micros >= 500_000 || g.tokens >= 20_000));
+  ranked.sort((a, b) => b.failures - a.failures || b.retries - a.retries || b.errors - a.errors
+    || b.micros - a.micros || b.tokens - a.tokens || b.runs - a.runs
+    || a.source.localeCompare(b.source) || a.slug.localeCompare(b.slug)
+    || (a.projectKey ?? "").localeCompare(b.projectKey ?? ""));
+  const proposals = ranked.slice(0, 8).map((group): DreamingProposal => {
+    const { threads, ...counts } = group;
+    const identity = [group.projectKey ?? scope.targetProjectKey, group.source, group.slug];
+    const key = "dream-build-" + digest(JSON.stringify(identity));
+    const detail = (group.projectKey ? "Project" : "Unattributed profile") + " · " + group.source + " · "
+      + group.runs + " sampled runs in 7 days · " + threads.size + " linked threads · " + group.failures
+      + " failed · " + group.errors + " with errors · " + group.retries + " retried · "
+      + group.tokens + " tokens · $" + (group.micros / 1e6).toFixed(2) + " recorded cost";
+    return { ...counts, key, detail, threads: threads.size, status: "new", ...instructions(group) };
+  });
+  return { proposals, sampled: sampled || ranked.length > proposals.length };
+}

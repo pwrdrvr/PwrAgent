@@ -359,7 +359,7 @@ import {
   summarizeProjectHeldWakeup,
   type ProjectForgeAutomationResolution,
 } from "../app-server/project-forge-automation-index";
-import { getThreadTodoService, readProjectMergeMethodPreference, readThreadTodoPlacement, setThreadTodoMergeOfferGate } from "../thread-todos/thread-todo-runtime";
+import { getThreadTodoService, listThreadTodoProjectCandidates, readProjectMergeMethodPreference, readThreadTodoPlacement, setThreadTodoMergeOfferGate } from "../thread-todos/thread-todo-runtime";
 import type { ThreadTodoService } from "../thread-todos/thread-todo-service";
 import {
   buildTerminalPullRequestObservation,
@@ -4612,7 +4612,7 @@ class DesktopAppServerService {
       return Boolean(key && !registry.resolvePausedThreadProject(actor)
         && getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
         && hasFactoryAutomaticWorkflowGrant(key, getExistingDesktopConfigStore()?.read("factory")));
-    }, canonicalize);
+    }, canonicalize, undefined, undefined, listThreadTodoProjectCandidates);
     const automations = getDesktopAutomationService();
     const schedules = this.workflows.schedules;
     this.workflows.start({

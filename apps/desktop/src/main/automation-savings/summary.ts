@@ -32,7 +32,8 @@ async function calculate<T>(workerData: object) {
 
 type Ledger = ReturnType<typeof automationSavingsStorage>;
 type Study = ReturnType<Ledger["studies"]>[number];
-type Sample = Pick<DreamingResult, "preview" | "evaluations"> & { study?: Study };
+type Evidence = import("@pwragent/owner-core/dreaming-proposals").DreamingObservation[];
+type Sample = Pick<DreamingResult, "preview" | "evaluations"> & { study?: Study; evidence?: Evidence };
 type Adoption = Pick<Study, "source" | "slug" | "id">;
 type Scan = { started: boolean; preview: boolean; adoption?: Adoption; result: Promise<Sample> };
 const scans = new WeakMap<object, Scan>();
@@ -40,7 +41,8 @@ const scans = new WeakMap<object, Scan>();
 // One active worker per profile. Readers can join the next scan until it
 // starts. Later readers need a fresh snapshot, including intervening writes.
 // An adoption must read the preceding adoption's committed baseline.
-export async function readDreaming(store: Ledger, preview = false, adoption?: Adoption) {
+export async function readDreaming(store: Ledger, preview = false, adoption?: Adoption,
+  inspect?: (rows: Evidence) => void) {
   const { key, dbPath } = store.scanSource();
   const tail = scans.get(key);
   let scan: Scan;
@@ -69,6 +71,7 @@ export async function readDreaming(store: Ledger, preview = false, adoption?: Ad
     scans.set(key, scan);
   }
   const sample = await scan.result;
+  if (preview && inspect) inspect(sample.evidence ?? []);
   return { ...store.dreamingStatus(), ...structuredClone({
     preview: preview ? sample.preview : undefined, evaluations: sample.evaluations,
   }) };

@@ -8,11 +8,16 @@ import { validateWorkflowGraph, workflowCheck, workflowObject, type WorkflowGrap
 import { compileScript } from "../scripts/script-worker";
 
 export const dreamingWorkflow: WorkflowGraph = {
-  id: "dreaming", slug: "dreaming", version: 1, inputs: {},
-  limits: { maxStepsPerRun: 22, maxIterations: 1, maxCostUsd: 0.008 },
+  id: "dreaming", slug: "dreaming", version: 1, inputs: { scope: "object" },
+  limits: { maxStepsPerRun: 32, maxIterations: 1, maxCostUsd: 0.008 },
   nodes: [
-    { id: "scan", type: "script", slug: "dreaming-scan", timeoutMs: 30_000 },
+    { id: "scan", type: "script", slug: "dreaming-scan", args: { scope: "$input.scope" }, timeoutMs: 30_000 },
     { id: "waste", type: "match", path: "nodes.scan.count", op: "gt", value: 0, timeoutMs: 1000 },
+    { id: "builders", type: "match", path: "nodes.scan.buildCount", op: "gt", value: 0, timeoutMs: 1000 },
+    { id: "offer", type: "foreach", items: "nodes.scan.cards", concurrency: 1, failure: "collect",
+      action: { type: "tool", name: "add_todo", args: { title: "$item.title", key: "$item.key",
+        detail: "$item.detail", action: "$item.action", project: "$item.project", evidence: "$item.evidence" } }, timeoutMs: 60_000 },
+    { id: "remaining", type: "match", path: "nodes.scan.legacyCount", op: "gt", value: 0, timeoutMs: 1000 },
     { id: "classify", type: "decision", args: { name: "dreaming_classify", inputs: "$nodes.scan.inputs" },
       path: "state", ports: ["completed"], timeoutMs: 90_000 },
     { id: "draft", type: "script", slug: "dreaming-select", args: {
@@ -25,7 +30,13 @@ export const dreamingWorkflow: WorkflowGraph = {
   edges: [
     { from: "scan", port: "ok", to: "waste" },
     { from: "waste", port: "false", exit: "no_waste" },
-    { from: "waste", port: "true", to: "classify" },
+    { from: "waste", port: "true", to: "builders" },
+    { from: "builders", port: "false", to: "classify" },
+    { from: "builders", port: "true", to: "offer" },
+    { from: "offer", port: "partial", to: "offer" },
+    { from: "offer", port: "ok", to: "remaining" },
+    { from: "remaining", port: "false", exit: "improvements_ready" },
+    { from: "remaining", port: "true", to: "classify" },
     { from: "classify", port: "completed", to: "draft" },
     { from: "draft", port: "ok", to: "review" },
     // Only retry keyed card upserts. Never repeat inference on delivery failure.

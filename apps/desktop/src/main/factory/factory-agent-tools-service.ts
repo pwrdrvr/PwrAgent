@@ -1413,7 +1413,7 @@ export function createFactoryAgentToolsHandler(
     const backlogTodos = args.includeBacklog === false
       ? undefined
       : openTodos
-          .filter((t) => t.action?.type === "start_thread")
+          .filter((t) => t.action?.type === "start_thread" && !t.key?.startsWith("dream-build-"))
           .slice(0, MAX_LISTED_TODOS)
           .map((t) => ({
             id: t.id,

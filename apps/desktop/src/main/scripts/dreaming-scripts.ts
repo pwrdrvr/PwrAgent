@@ -7,7 +7,11 @@ export const dreamingScripts = [
     description: "Schedule this script in Automations to scan for recurring spend and propose changes for review.",
     capabilities: { tools: ["workflow_trigger"] },
   }, `export default async function(ctx) {
-    return await ctx.tools.workflow_trigger({ slug: "dreaming" });
+    const input = {};
+    for (const key of ["projectKey", "targetProjectKey"]) {
+      if (Object.hasOwn(ctx.input, key)) input[key] = ctx.input[key];
+    }
+    return await ctx.tools.workflow_trigger({ slug: "dreaming", input });
   }`),
   defineScript({
     slug: "dreaming-scan", name: "Find recurring spend",

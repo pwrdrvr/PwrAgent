@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { DIRECTOR_TODO_OWNER_PREFIX } from "@pwragent/shared/contracts/thread-todos";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
@@ -23,6 +25,24 @@ import type {
   ThreadTodoStorage,
 } from "@pwragent/owner-core/thread-todo-storage";
 import type { StateDb } from "./state-db.js";
+
+type BuilderReceipt = {
+  digest: string;
+  source: string;
+  slug: string;
+  projectKey: string | null;
+  claimed?: boolean;
+  tracked?: boolean;
+};
+
+// The to-do owns the displayed text. Keep only an integrity check and
+// measurement identity. Status, result and timestamps change on dispatch.
+function builderDigest(todo: ThreadTodo) {
+  const { id, key, backend, threadId, title, detail, action, items, cwd, sourceProject, targetProject } = todo;
+  return createHash("sha256").update(JSON.stringify([
+    id, key, backend, threadId, title, detail, action, items, cwd, sourceProject, targetProject,
+  ])).digest("hex");
+}
 
 type ThreadTodoRow = {
   todo_id: string;
@@ -62,6 +82,44 @@ export class ThreadTodoStore implements ThreadTodoStorage {
    */
   transaction<T>(work: () => T): T {
     return this.stateDb.raw.transaction(work).immediate();
+  }
+
+  registerBuilder(actor: { backend: AppServerBackendKind; threadId: string }, card: Record<string, unknown>, input: unknown) {
+    return this.transaction(() => {
+      const key = String(card.key);
+      const todo = this.findOpenByKey({ backend: actor.backend, threadId: actor.threadId, key });
+      const { source, slug, projectKey } = input as BuilderReceipt;
+      if (!todo || todo.title !== card.title || todo.detail !== card.detail || todo.items?.length
+        || !isDeepStrictEqual(todo.action, card.action) || (todo.targetProject ?? todo.sourceProject)?.key !== card.project
+        || projectKey !== null && projectKey !== card.project
+        || typeof source !== "string" || typeof slug !== "string" || !key.startsWith("dream-build-")) {
+        throw new Error("Dreaming destination or proposal changed");
+      }
+      const receipt: BuilderReceipt = { digest: builderDigest(todo), source, slug, projectKey };
+      const existing = this.stateDb.getMeta(key);
+      if (!existing) this.stateDb.setMeta(key, JSON.stringify(receipt));
+      else if (existing !== JSON.stringify(receipt)) throw new Error("Dreaming proposal already registered");
+    });
+  }
+
+  builderReceipt(todo: ThreadTodo): BuilderReceipt | undefined {
+    if (!todo.key?.startsWith("dream-build-")) return;
+    const stored = this.stateDb.getMeta(todo.key);
+    if (!stored) return;
+    const receipt = JSON.parse(stored) as BuilderReceipt;
+    return receipt.digest === builderDigest(todo) ? receipt : undefined;
+  }
+
+  claimDreamingBuilder(todo: ThreadTodo) {
+    return this.transaction(() => {
+      const current = this.get(todo.id);
+      const receipt = this.builderReceipt(todo);
+      if (!current || current.status !== "open" || !receipt || receipt.claimed
+        || current.updatedAt !== todo.updatedAt || receipt.digest !== builderDigest(current)) return false;
+      // A lost launch acknowledgement must never permit a second start.
+      this.stateDb.setMeta(todo.key!, JSON.stringify({ ...receipt, claimed: true }));
+      return true;
+    });
   }
 
   insert(record: InsertThreadTodoRecord): ThreadTodo {

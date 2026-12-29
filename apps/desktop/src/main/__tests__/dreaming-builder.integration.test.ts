@@ -1,0 +1,111 @@
+import path from "node:path";
+import { expect, it, vi } from "vitest";
+import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
+import type { WorkflowRun, WorkflowStep } from "@pwragent/owner-core/workflow-graph-engine";
+import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
+import { ThreadTodoStore } from "@pwragent/sqlite-storage/thread-todo-store";
+import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
+import { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { builtinScripts } from "../scripts/builtin-scripts";
+import { ScriptFileStore } from "../scripts/script-file-store";
+import { ScriptService } from "../scripts/script-service";
+import { compileScript } from "../scripts/script-worker";
+import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
+import { StateDb } from "../state/state-db";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { ThreadTodoService } from "../thread-todos/thread-todo-service";
+import { builtinWorkflows } from "../workflows/builtin-workflows";
+import { WorkflowService } from "../workflows/workflow-service";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { savingsWorker } from "./helpers/savings-worker";
+import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
+
+it("turns recurring low-cost failures into one isolated operator start across schedule replay and reopen", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { dbPath, tempDir } = createTempStateDb("corrections-");
+  const db = StateDb.open(dbPath);
+  const actor = { backend: "codex" as const, threadId: "operator", turnId: "one" };
+  class Observed extends WorkflowGraphStore {
+    override save(run: WorkflowRun, ...steps: WorkflowStep[]) {
+      super.save(run, ...steps);
+      if (run.status === "failed" || run.status === "succeeded") terminal.resolve(run);
+    }
+  }
+  const store = new Observed(db, path.join(tempDir, "graphs"), builtinWorkflows);
+  const records = new ThreadTodoStore(db);
+  let terminal = Promise.withResolvers<WorkflowRun>();
+  const project = { key: "directory:" + tempDir, path: tempDir, label: "Fixture", kind: "directory" as const };
+  const projectKey = project.key;
+  const startThread = vi.fn(async () => ({ threadId: "repair", backend: "codex" as const }));
+  const todos = new ThreadTodoService({ store: records, runners: { startThread } as never });
+  const overlay = new SqliteOverlayStore(db);
+  const host = {
+    resolveThreadFileAccessRoots: async () => [tempDir], resolveAgentCallerExecutionMode: async () => "full-access",
+    getThreadAgentMetadata: async () => ({}),
+    getCachedThreadSummary: ({ threadId }: { threadId: string }) =>
+      ({ linkedDirectories: [{ path: threadId === "elsewhere" ? "/elsewhere" : tempDir }] }),
+    callScriptTool: vi.fn(async (_: unknown, name: string, args: Record<string, unknown>) => {
+      if (name === "workflow_trigger") return service.handle(name, args, { ...actor, transport: "mcp" });
+      if (name !== "add_todo" || args.project !== projectKey) throw new Error("Unexpected dispatch");
+      return todos.add({ ...actor, targetProject: project, input: args as { title: string } });
+    }),
+  } as unknown as DesktopBackendRegistry;
+  const scripts = new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), builtinScripts, compileScript);
+  const script = new ScriptService(host, scripts);
+  const service: WorkflowService = new WorkflowService(host, async () => { throw new Error(); }, () => false, String, store,
+    script, async () => [project]);
+  const preview = () => service.dreaming({ action: "preview", projectKey }, () => undefined);
+  try {
+    await savingsWorker(tempDir);
+    const now = Date.now() - 100;
+    for (const threadId of ["one", "two", "elsewhere"]) {
+      await overlay.upsertThreadToolInvocations({ invocations: [0, 1].map(index => ({
+        backend: "codex", threadId, turnId: "turn", itemId: String(index), invocationId: threadId + index,
+        toolName: "exec_command", normalizedCommand: "pnpm test PRIVATE", category: "shell",
+        status: index ? "completed" : "failed", observedAt: now + index, updatedAt: now + index,
+        outputChars: 400, outputLines: 1, estimatedOutputTokens: 100, warningLines: 0, errorLines: 1 - index,
+        infoLines: 0, debugLines: 0, outputTruncated: false, noisy: false,
+      })) });
+    }
+    const router = resolveAgentToolCatalogs({ workflowHandler: service.handle }).find(c => c.id === "automation_inspection")!.router;
+    const before = await preview();
+    const inspected = await router.handleMcpToolCall({ ...actor, tool: "dreaming_preview", args: { projectKey } });
+    expect(inspected.structuredContent).toMatchObject({ proposals: before.preview!.proposals });
+    expect(before.preview?.proposals).toMatchObject([{ projectKey, slug: "pnpm-test", failures: 2, retries: 2,
+      runs: 2, tokens: 400, status: "new" }]);
+    expect(JSON.stringify(before)).not.toContain("PRIVATE");
+    await expect(service.dreaming({ action: "run", actor, projectKey: "directory:/elsewhere" }, () => undefined)).rejects.toThrow();
+    const { writes } = await measureSqliteWrites(async () => {
+      await service.dreaming({ action: "run", actor, projectKey }, () => undefined);
+      expect(await terminal.promise).toMatchObject({ exit: "improvements_ready", micros: 0 });
+    });
+    expectSqliteWriteBudget({ scenario: "dreaming-build", note: "One scoped repair card without inference", writes });
+    const [card] = todos.list();
+    expect(card).toMatchObject({ key: before.preview!.proposals![0]!.key, targetProject: { key: projectKey, path: tempDir },
+      action: { type: "start_thread", workMode: "worktree", executionMode: "default" } });
+    expect(startThread).not.toHaveBeenCalled();
+    expect((await preview()).preview?.proposals).toMatchObject([{ status: "open", todoId: card!.id }]);
+    const { writes: launch } = await measureSqliteWrites(async () => {
+      await Promise.allSettled([todos.runAction(card!.id), todos.runAction(card!.id)]);
+    });
+    expect(startThread).toHaveBeenCalledTimes(1);
+    expectSqliteWriteBudget({ scenario: "dreaming-launch", note: "Claim one builder and record the start", writes: launch });
+    expect((await preview()).preview?.proposals).toMatchObject([{ status: "done", launched: true }]);
+    const reopened = new ThreadTodoService({ store: records, runners: { startThread } as never });
+    await expect(reopened.runAction(card!.id)).rejects.toThrow();
+    terminal = Promise.withResolvers<WorkflowRun>();
+    const binding = await script.bind(actor, { executionMode: "script", scriptSlug: "dreaming", scriptInput: { projectKey } });
+    const scheduled = await script.automate({ backend: actor.backend, threadId: actor.threadId, ...binding } as Parameters<ScriptService["automate"]>[0], new AbortController().signal);
+    expect(scheduled).toMatchObject({ status: "succeeded" });
+    expect(await terminal.promise).toMatchObject({ exit: "no_waste", micros: 0 });
+    expect(todos.list({ status: "all" })).toHaveLength(1);
+    expect(startThread).toHaveBeenCalledTimes(1);
+  } finally {
+    service.stop();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});

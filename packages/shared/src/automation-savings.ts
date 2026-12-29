@@ -30,19 +30,45 @@ export function dreamingScheduleSummary(automation: ScheduleFields & Pick<Automa
 
 export type DreamingActor = Pick<DreamingSchedule, "backend" | "threadId">;
 export type DreamingCandidate = { source: string; slug: string; runs: number; micros: number; tokens: number };
+export type DreamingScope = {
+  /** Filter by this exact local Directories key. */
+  projectKey?: string;
+  /** Explicit destination for profile-only evidence. Never inferred from the scanning Agent. */
+  targetProjectKey?: string;
+};
+
+export type DreamingProposal = DreamingCandidate & {
+  key: string;
+  projectKey?: string;
+  kind: "tool" | "script" | "skill";
+  title: string;
+  detail: string;
+  plan: string;
+  verification: string[];
+  failures: number;
+  retries: number;
+  errors: number;
+  threads: number;
+  lastAt: number;
+  status: "new" | "open" | "done" | "dismissed";
+  todoId?: string;
+  launched?: boolean;
+};
+
 export type DreamingEvaluation = {
   id: string; slug: string; startedAt: number; status: "collecting" | "improved" | "regressed" | "unchanged" | "inconclusive";
   metric: "usd" | "tokens"; before: number; after?: number; beforeRuns: number; afterRuns: number;
   beforeSuccessPct?: number; afterSuccessPct?: number;
 };
 export type DreamingRequest =
-  | { action: "status" | "preview" }
-  | { action: "run"; actor: DreamingActor }
+  | { action: "status" }
+  | ({ action: "preview" } & DreamingScope)
+  | ({ action: "run"; actor: DreamingActor } & DreamingScope)
   | { action: "test" | "track"; actor: DreamingActor; todoId: string };
 export type DreamingResult = {
   last?: { status: string; exit?: string; at: number; actor: DreamingActor };
   nextAllowedAt?: number;
-  preview?: { candidates: DreamingCandidate[]; sampled: boolean; estimatedUsd: number };
+  preview?: { candidates: DreamingCandidate[]; proposals?: DreamingProposal[]; sampled: boolean; estimatedUsd: number };
   test?: { passed: boolean; detail: string };
   evaluations: DreamingEvaluation[];
 };

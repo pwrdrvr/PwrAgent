@@ -57,7 +57,8 @@ export function hydrateLocalTodosAsDeliveryLoopItems(input: {
   const seenTodoIds = new Set<string>();
   const items: HydratedLocalWorkItem[] = [];
   for (const card of input.todos) {
-    if (card.action?.type === "merge_pull_request") continue;
+    // Dreaming repairs are proposals for an explicit operator start only.
+    if (card.action?.type === "merge_pull_request" || card.key?.startsWith("dream-build-")) continue;
     if (!todoMatchesProject(card, input.projectKey, input.repositoryKeys)) continue;
 
     const trackedPersisted = trackedByTodoId.get(card.id);
