@@ -40,7 +40,7 @@ function answer(value: object) {
 
 const machine = (instanceId: string, machineId = instanceId) => ({
   instanceId, label: instanceId, isLocal: instanceId === "home", status: "connected",
-  host: { machineId, platform: "darwin", cpuCount: 8 }, capabilities: ["thread_navigation", "turn_control"],
+  host: { machineId, platform: "darwin", cpuCount: 8 }, capabilities: ["thread_navigation", "turn_control", "launchpad_metadata"],
 });
 const load = (loadAvg1: number) => ({ cpuCount: 8, loadAvg1, sampledAt: Date.now(), availableMemoryBytes: 4096 });
 
@@ -56,6 +56,16 @@ it("ranks only shared connected machines and never counts hidden profiles", asyn
   expect(page.totalCount).toBe(2);
   expect(page.suggestedInstanceIds).toEqual(["home"]);
   expect(page.instances[0].placement).toMatchObject({ cpuLoad: null, connection: null, reservations: null, wifi: null });
+});
+
+it("keeps manageable peers discoverable but suggests only peers with every launch capability", async () => {
+  const f = fixture();
+  const peer = machine("a");
+  for (const missing of peer.capabilities) {
+    const page = await f.list([{ ...peer, capabilities: peer.capabilities.filter(value => value !== missing) }, machine("b")]);
+    expect(page.instances[0]).toMatchObject({ instanceId: "a", placement: { eligible: false } });
+    expect(page.suggestedInstanceIds).toEqual(["b"]);
+  }
 });
 
 it("prefers measured headroom, never treats Windows zero as idle, and spreads equal work across hardware", async () => {
@@ -91,6 +101,39 @@ it("keeps exclusions across profiles, even while an owner check is outstanding",
   expect((await f.set("a", "allow")).ok).toBe(true);
   expect((await f.start("b")).ok).toBe(true);
   expect(f.forward).toHaveBeenLastCalledWith(expect.objectContaining({ instanceId: "b" }));
+});
+
+it.each(["a", "b"])("a late allow cannot undo a newer exclusion on profile %s of the same machine", async id => {
+  const f = fixture();
+  await f.list([machine("a"), machine("b", "a")]);
+  await f.set("a");
+  f.forward.mockClear();
+  const probe = Promise.withResolvers<boolean>();
+  f.shares.mockReturnValueOnce(probe.promise);
+  const pending = f.set("a", "allow");
+  expect((await f.set(id)).ok).toBe(true);
+  probe.resolve(true);
+  expect((await pending).ok).toBe(false);
+  expect((await f.start("a")).ok).toBe(false);
+  expect((await f.start("b")).ok).toBe(false);
+  expect(f.forward).not.toHaveBeenCalled();
+  expect((await f.set("b", "allow")).ok).toBe(true);
+  expect((await f.start("a")).ok).toBe(true);
+});
+
+it("preserves complete search totals across truncation only when all contributing owners are readable", async () => {
+  const f = fixture(false);
+  const args = { query: "plan", limit: 5 };
+  const data = {
+    threads: Array.from({ length: 5 }, (_, i) => ({ instanceId: "a", threadId: String(i), backend: "codex" })),
+    searchedInstances: [{ instanceId: "a", resultCount: 20 }, { instanceId: "b", resultCount: 10 }],
+    totalCount: 30, truncated: true,
+  };
+  expect((await f.invoke("search_threads", args, data)).value.totalCount).toBe(30);
+  f.grants.set("b", 0);
+  const filtered = (await f.invoke("search_threads", args, data)).value;
+  expect(filtered).not.toHaveProperty("totalCount");
+  expect(filtered.searchedInstances).toEqual([data.searchedInstances[0]]);
 });
 
 it("publishes only owner-readable search rows and scopes project queries to the named computer", async () => {

@@ -339,8 +339,14 @@ export class PhoneVoiceCall {
         data.suggestedInstanceIds = previous && !cursor ? page.suggestedInstanceIds : [];
         if (!previous) data.placementIncomplete = true;
       }
-      if (tool === "search_threads" && Array.isArray(data.threads) && owner === undefined && args.instanceId === undefined && args.includeRemote !== false) {
-        data.totalCount = data.threads.length;
+      if (tool === "search_threads" && Array.isArray(data.threads) && owner === undefined && args.instanceId === undefined
+        && args.includeRemote !== false && readable.size < ids.size) {
+        // The merged count precedes pagination. Hidden owners may have matches
+        // beyond this page, even when every row on the page was readable.
+        const original = record(values[0]).threads;
+        if (data.truncated || (typeof data.totalCount === "number" && Array.isArray(original) && data.totalCount > original.length)) {
+          delete data.totalCount;
+        } else data.totalCount = data.threads.length;
       }
       this.keep(tool, data, owner, args);
     }
@@ -433,14 +439,15 @@ export class PhoneVoiceCall {
       // even if the computer has already disconnected. Reveal no owner data.
       if (args.use === "exclude") {
         this.allow(undefined, READ);
-        this.placement.setExcluded(args.instanceId.trim(), true);
+        this.placement.exclude(args.instanceId.trim());
         return { use: "exclude" };
       }
       this.allow(owner, READ);
+      const applyAllow = this.placement.prepareAllow(args.instanceId.trim());
       await this.shared(owner);
       if (this.ended) throw new Refusal("The call ended.");
       this.allow(owner, READ);
-      this.placement.setExcluded(args.instanceId.trim(), false);
+      if (!applyAllow()) throw new Refusal("The computer or its exclusion changed while checking access. This request was cancelled.");
       return { computer: this.label(owner), use: args.use };
     }
     if (typeof args.key !== "string" || !args.key) throw new Refusal("Pass the item’s key from list_waiting.");

@@ -352,7 +352,7 @@ describe("ordinary tools", () => {
     const gateway = await voiceGateway(grant);
     await talk(await gateway.dial());
     const instances = [gatewayId, gateway.remote].map(instanceId => ({
-      instanceId, isLocal: instanceId === gatewayId, status: "connected", capabilities: ["thread_navigation", "turn_control"],
+      instanceId, isLocal: instanceId === gatewayId, status: "connected", capabilities: ["thread_navigation", "turn_control", "launchpad_metadata"],
     }));
     const { ok, value } = await gateway.voice.tool("list_federation_instances", { includeLoad: true },
       async () => result({ instances, totalCount: instances.length }));

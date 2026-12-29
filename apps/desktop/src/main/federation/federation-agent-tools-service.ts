@@ -1388,6 +1388,7 @@ async function localInstanceDescriptor(
     label:
       federation.instanceLabel?.trim() || defaultInstanceLabel(),
     isLocal: true,
+    profileName: health.localProfileName,
     // Reachable by definition; health.status describes the federation
     // listener, not this instance's ability to take work.
     status: "connected",

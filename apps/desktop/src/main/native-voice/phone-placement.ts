@@ -29,7 +29,7 @@ function pathCost(row: Instance) {
 /** Owned by a single call, including short reconnects. No profile or Factory settings change. */
 export class PhonePlacement {
   private readonly hardware = new Map<string, string>();
-  private readonly excluded = new Set<string>();
+  private readonly excluded = new Map<string, symbol>();
   private readonly starts = new Map<string, number>();
   // Continue only the exact listing the owner paged. A cursor is single-use.
   private readonly listings = new Map<string, { expires: number; rows: Instance[] }>();
@@ -53,10 +53,19 @@ export class PhonePlacement {
     return this.hardware.get(id) ?? "instance:" + id;
   }
 
-  setExcluded(id: string, exclude: boolean) {
+  exclude(id: string) {
+    this.excluded.set(this.key(id), Symbol());
+  }
+
+  /** An allow may clear only the exact exclusion it saw before the sharing probe. */
+  prepareAllow(id: string) {
     const key = this.key(id);
-    if (exclude) this.excluded.add(key);
-    else this.excluded.delete(key);
+    const observed = this.excluded.get(key);
+    return () => {
+      if (this.key(id) !== key || this.excluded.get(key) !== observed) return false;
+      this.excluded.delete(key);
+      return true;
+    };
   }
 
   excludes(id: string) {
@@ -76,7 +85,7 @@ export class PhonePlacement {
       const key = "machine:" + row.host.machineId;
       const old = this.key(id);
       if (old === key) continue;
-      if (this.excluded.has(old)) this.excluded.add(key);
+      if (this.excluded.has(old)) this.excluded.set(key, Symbol());
       if (!this.hardware.has(id) && this.starts.has(old)) {
         this.starts.set(key, (this.starts.get(key) ?? 0) + this.starts.get(old)!);
         this.starts.delete(old);
@@ -98,7 +107,8 @@ export class PhonePlacement {
       const excluded = this.excludes(row.instanceId);
       const eligible = canManage(row.instanceId) && !excluded && !row.shutdown
         && row.assignedRoleMismatch !== "refused"
-        && (row.isLocal || (row.capabilities.includes("thread_navigation") && row.capabilities.includes("turn_control")));
+        && (row.isLocal || (row.capabilities.includes("thread_navigation")
+          && row.capabilities.includes("turn_control") && row.capabilities.includes("launchpad_metadata")));
       return {
         ...row,
         placement: {
