@@ -18375,12 +18375,13 @@ export class DesktopBackendRegistry {
     this.assertOrdinaryThread(params.backend, params.threadId);
     // Revoke recovery synchronously, before interruption can yield. Keep this
     // turn's revocation even if the provider's cancellation acknowledgement is lost.
-    this.requestedTurnStops.set(buildThreadIdentityKey(params.backend, params.threadId), params.turnId);
+    this.compactionRecoveryStops.set(buildThreadIdentityKey(params.backend, params.threadId), params.turnId);
     this.onTurnRecoveryOperatorActivity?.({ backend: params.backend, threadId: params.threadId });
     return await this.withGoalGate(params, "stop", () => this.threadInterruption.interruptTurn(params));
   }
 
-  private readonly requestedTurnStops = new Map<string, string>();
+  private readonly compactionRecoveryStops = new Map<string, string>();
+  private readonly pendingCodexStops = new Set<string>();
   private readonly compactionRecoveryAdmissions = new Map<string, { allowed: () => boolean; admit: () => boolean }>();
 
   /** Never queue, start a turn, or steer an assignment that replaced the compacted turn. */
@@ -18390,7 +18391,7 @@ export class DesktopBackendRegistry {
   }> {
     if (params.backend !== "codex") return { status: "discarded" };
     const allowed = () => canSubmit() && !this.isRestartGateClosed()
-      && this.requestedTurnStops.get(buildThreadIdentityKey(params.backend, params.threadId)) !== params.expectedTurnId
+      && this.compactionRecoveryStops.get(buildThreadIdentityKey(params.backend, params.threadId)) !== params.expectedTurnId
       && this.getActiveTurnForThread(params)?.turnId === params.expectedTurnId;
     if (!allowed()) return { status: "discarded" };
     if (await this.isThreadLocked(params)) return { status: "busy" };
@@ -18437,9 +18438,21 @@ export class DesktopBackendRegistry {
         const client = activeMode ? this.getClient("codex", activeMode) : this.codexClient;
         return await client.interruptTurn({ threadId: target.threadId, turnId: target.turnId });
       }
-      return activeMode
-        ? await this.getClient("codex", activeMode).interruptTurn(target)
-        : await this.withCodexThreadClient(target.threadId, async (client) => await client.interruptTurn(target));
+      // The goal gate serializes dispatches, but the terminal can arrive
+      // before the RPC returns or after a second composer has sent Stop.
+      // A rejected retry must not revoke an earlier accepted stop.
+      const key = buildActiveTurnKey("codex", target.threadId, target.turnId);
+      const added = !this.pendingCodexStops.has(key)
+        && (activeMode !== undefined || this.context.turnState.hasRegisteredTurn(target));
+      if (added) this.pendingCodexStops.add(key);
+      try {
+        return activeMode
+          ? await this.getClient("codex", activeMode).interruptTurn(target)
+          : await this.withCodexThreadClient(target.threadId, async (client) => await client.interruptTurn(target));
+      } catch (error) {
+        if (added) this.pendingCodexStops.delete(key);
+        throw error;
+      }
     },
     retireCodexTurn: (requested, result) => {
       this.context.turnState.forgetExecution(result);
@@ -22643,6 +22656,7 @@ export class DesktopBackendRegistry {
       this.threadUsageLedger.waitForLiveThreadUsageEmitWork();
     this.threadSteering.clear();
     this.codexCompactions.clear();
+    this.pendingCodexStops.clear();
     this.pendingClaudeCompactions.clear();
     this.inFlightClaudeCompactionStarts.clear();
     this.activeClaudeCompactionTurns.clear();
@@ -31637,10 +31651,10 @@ export class DesktopBackendRegistry {
       // only after Codex confirms the exact stop. Questionnaires and durable
       // workflow cards retain their own answer and withdrawal rules.
       const stopped = event.backend === "codex"
+        && this.pendingCodexStops.delete(buildActiveTurnKey(event.backend, threadId, completedTurnId))
         && (event.notification.method === "turn/cancelled"
           || (event.notification.method === "turn/completed"
-            && (completedTurnStatus === "interrupted" || completedTurnStatus === "cancelled")))
-        && this.requestedTurnStops.get(buildThreadIdentityKey(event.backend, threadId)) === completedTurnId;
+            && (completedTurnStatus === "interrupted" || completedTurnStatus === "cancelled")));
       for (const key of this.pendingServerRequests.forRaisedTurn(event.backend, threadId, completedTurnId)) {
         const pending = this.pendingServerRequests.get(key);
         if (!pending || withdrawn.has(key)) continue;

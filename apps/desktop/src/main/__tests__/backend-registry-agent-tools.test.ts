@@ -2078,6 +2078,14 @@ describe("DesktopBackendRegistry", () => {
     if (terminal !== "interrupted") {
       // The RPC can return before the provider confirms cancellation.
       expect(registry.listPendingServerRequests()).toHaveLength(2);
+      // A rejected retry or stale composer Stop must not undo a stop already
+      // accepted for this turn. The composer goes directly through IPC.
+      const interrupt = vi.spyOn(codexClient, "interruptTurn").mockRejectedValue(new Error("stale turn"));
+      for (const turnId of [target.turnId, "previous"]) {
+        await expect(registry.interruptTurn({ backend, threadId: target.threadId, turnId })).rejects.toThrow("stale turn");
+        expect(interrupt).toHaveBeenLastCalledWith(expect.objectContaining({ threadId: target.threadId, turnId }));
+      }
+      expect(registry.listPendingServerRequests()).toHaveLength(2);
       await codexClient.emit(terminal === "turn/cancelled" ? {
         method: "turn/cancelled",
         params: { ...target, turn: { id: target.turnId, status: "cancelled" } },
@@ -2174,11 +2182,60 @@ describe("DesktopBackendRegistry", () => {
       method: "turn/completed",
       params: { ...target, turn: { id: target.turnId, status, output: [] } },
     });
+    if (status === "completed") {
+      // The first terminal consumed the stop. A late cancellation must not
+      // turn a completed turn's surviving request into a cancelled one.
+      await codexClient.emit({
+        method: "turn/cancelled",
+        params: { ...target, turn: { id: target.turnId, status: "cancelled" } },
+      });
+    }
     expect(registry.listPendingServerRequests()).toHaveLength(codexApprovals.length);
     for (const { method, response } of codexApprovals) {
       await registry.submitServerRequest({ ...worker, turnId: target.turnId, requestId: method, response });
     }
     expect(await approvals).toEqual(codexApprovals.map(({ response }) => ({ status: "fulfilled", value: response })));
+  });
+
+  it.each([false, true])("reports an inferred Codex stop rejected by the provider and keeps the approval answerable (later interruption: %s)", async (laterInterruption) => {
+    const backend = "codex";
+    const caller = { threadId: "coordinator", turnId: "calling" };
+    const target = { threadId: "worker", turnId: "current" };
+    const codexClient = new MockBackendClient({
+      initializeResult: {},
+      threads: [{ id: target.threadId, title: "Worker", titleSource: "fallback", source: backend, linkedDirectories: [] }],
+    });
+    const message = "Unsupported method turn/interrupt";
+    const interrupt = vi.spyOn(codexClient, "interruptTurn").mockRejectedValueOnce(new Error(message));
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    onTestFinished(() => registry.close());
+    await discoverCodexBackendForTest(registry);
+    for (const { threadId, turnId } of [caller, target]) {
+      await emitStartedTurn(registry, backend, threadId, turnId);
+    }
+    const approval = codexClient.emitRequest({
+      method: "item/commandExecution/requestApproval",
+      params: { ...target, itemId: "command", requestId: "approval", command: "pwd" },
+    });
+    await waitForCondition(() => Boolean(registry.getPendingRequestForThread({ backend, ...target })));
+    await expect(callRegistryMcpTool({
+      registry, backend, ...caller, tool: "stop_thread",
+      args: { backend, threadId: target.threadId, expectedTurnId: target.turnId, requestId: "stop", includeRemote: false },
+    })).resolves.toMatchObject({ isError: true, structuredContent: { code: "unsupported_capability", message } });
+    expect(interrupt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(target));
+    expect(registry.getActiveTurnForThread({ backend, ...target })).toMatchObject(target);
+    if (laterInterruption) {
+      // A rejected RPC must not claim an interruption from another source.
+      await codexClient.emit({
+        method: "turn/completed",
+        params: { ...target, turn: { id: target.turnId, status: "interrupted", output: [] } },
+      });
+    }
+    expect(registry.getPendingRequestForThread({ backend, ...target })?.params.requestId).toBe("approval");
+    await registry.submitServerRequest({ backend, ...target, requestId: "approval", response: { decision: "decline" } });
+    await expect(approval).resolves.toEqual({ decision: "decline" });
+    if (!laterInterruption) await emitCompletedTurn(registry, backend, target.threadId, target.turnId);
+    await emitCompletedTurn(registry, backend, caller.threadId, caller.turnId);
   });
 
   it("reports a local backend turn-control capability denial", async () => {
