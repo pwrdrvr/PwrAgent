@@ -25,7 +25,7 @@ const other = "00000000-0000-4000-8000-000000000032";
 const token = new Uint8Array(16).fill(1);
 const next = new Uint8Array(16).fill(2);
 
-async function phone({ version = 25, wait, access = 15, images = true, picture, queued, linked } = {}) {
+async function phone({ version = 25, wait, access = 15, images = true, ownerVersion = 16, picture, queued, linked, working } = {}) {
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) => Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
   dom = new JSDOM(readFileSync(new URL("../apps/ios/Web/index.html", import.meta.url), "utf8"), { pretendToBeVisual: true });
   const { window } = dom;
@@ -36,15 +36,16 @@ async function phone({ version = 25, wait, access = 15, images = true, picture, 
   window.HTMLDialogElement.prototype.close ??= function() { this.open = false; this.dispatchEvent(new window.Event("close")); };
   vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const host = { id: gateway, hostname: "studio.example.com", label: "Studio", key, team: "team.cloudflareaccess.com", device: key, protocol: 3, provisioned: true };
-  const writes = [];
+  const writes = [], copies = [];
   let held = "";
-  window.webkit = { messageHandlers: { phone: { postMessage: async ({ action, slot, data }) =>
+  window.webkit = { messageHandlers: { phone: { postMessage: async ({ action, slot, data, saved, pairing }) =>
+    saved ? (copies.push({ saved, pairing, data }), "") :
     action === "write" ? (held = data) : action === "read" && slot === gateway ? held :
     action === "writeLocal" ? writes.push(data) :
     action === "public" ? key : action === "open" ? "ready" : action === "read" && slot === "hosts" ? JSON.stringify([host]) : "" } } };
   const local = workflowFleet([{ id: gateway, name: "Studio", threads: linked ? [{ id: "local", title: "Paired", updatedAt: 1, turns: [] }] : [] }], { version });
   const extra = workflowFleet([{ id: other, name: "Studio", threads: [
-    { id: "a", title: "Release", updatedAt: 100, turns: [{ id: "t", items: [{ id: "answer", text: linked
+    { id: "a", title: "Release", updatedAt: 100, working, turns: [{ id: "t", items: [{ id: "answer", text: linked
       ? "[Paired](pwragent://thread/local?backend=codex&instanceId=" + gateway + ")" : "The extra computer" }] }] },
   ] }], { version: 16 });
   const requests = [], routed = [], histories = [];
@@ -71,7 +72,8 @@ async function phone({ version = 25, wait, access = 15, images = true, picture, 
       requests.push(params);
       await wait;
       if (params.get(1) === "scan") return params.has(3)
-        ? tuple(token, [tuple("same-name", "Studio", 3, 16, "BB123456", true), tuple(other, "Studio", access, 16, "AA654321", images)])
+        ? tuple(token, [tuple("same-name", "Studio", 3, 16, "BB123456", true),
+          tuple(other, "Studio", access, ownerVersion, "AA654321", images ?? undefined)])
         : tuple(token, [], next);
       expect(params).toEqual(tuple("threads", requests.at(-2)?.get(1) === "scan" ? token : next, other));
       const row = tuple("a", undefined, undefined, "Release", undefined, 1, undefined, 100).set(17, "codex").set(18, "recent").set(19, false).set(20, "Shop");
@@ -94,7 +96,7 @@ async function phone({ version = 25, wait, access = 15, images = true, picture, 
   $("#status").click();
   await tick();
   expect(requests).toHaveLength(0);
-  return { requests, writes, routed, histories, local, extra, $, press, tick };
+  return { requests, writes, copies, routed, histories, local, extra, $, press, tick };
 }
 
 async function detail(options) {
@@ -102,6 +104,26 @@ async function detail(options) {
   for (const choice of ["Other computers", "Keep looking", "Studio · AA654321", "Release"]) await page.press(choice);
   return page;
 }
+
+it.each([true, false])("shows live working state without saving picker history, images=%s", async images => {
+  const { $, copies, histories, local, tick } = await detail({ images, working: true });
+  expect($("#turn-state strong").textContent).toBe("Working");
+  expect($("#photos").hidden).toBe(!images);
+  expect([...histories[0].keys()]).toEqual(images ? [1, 2, 7, 9, 10] : [1, 2, 7]);
+  expect($("#detail").textContent).toContain("The extra computer");
+  await tick(2000);
+  local.disconnect();
+  await tick();
+  expect($("#detail").textContent).not.toContain("The extra computer");
+  expect(copies.some(copy => copy.pairing?.endsWith("." + other))).toBe(false);
+  expect(JSON.stringify(copies)).not.toContain("The extra computer");
+});
+
+it.each([[null, 16], [true, 8]])("withholds uploads without a verified image route (%s, %i)", async (images, ownerVersion) => {
+  const { $, histories } = await detail({ images, ownerVersion });
+  expect($("#photos").hidden).toBe(true);
+  expect(histories[0].has(9)).toBe(false);
+});
 
 it("hides uploads and never requests named pictures on a text-only sibling route", async () => {
   const { $, histories, routed, tick } = await detail({ images: false });

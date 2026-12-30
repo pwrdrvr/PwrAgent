@@ -262,7 +262,7 @@ export class ConnectCatalog {
       // In particular the gateway's own CONNECT offer says nothing about Git
       // support at the selected owner. Carry the ordinary phone actions only.
       const version = Math.min(owner.version, Pwf3ConnectVersion.factoryFeed);
-      const images = !owner.via && version >= Pwf3ConnectVersion.images;
+      const images = owner.via === undefined && version >= Pwf3ConnectVersion.images;
       entries.push(tuple(id, sanitizeMachineDisplayName(labels.get(id), { instanceId: id }), rights, version, code, images));
     }
     const revision = prior?.revision ?? randomBytes(16);

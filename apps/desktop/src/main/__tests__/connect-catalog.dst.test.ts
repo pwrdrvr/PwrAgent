@@ -61,6 +61,33 @@ function list(value: DetCbor | undefined) {
   return value.map(entry => record(entry));
 }
 
+it.each([true, false])("preserves coalesced voice discovery on page dismissal, picker first=%s", async first => {
+  const bridge = new ConnectBridge();
+  const common = { profiles: new Map([[1, 3], [13, 24]]), features: Pwf3CoreFeature.CORE_NATIVE,
+    localId: "gateway", onConnectNarrowed() {} };
+  const phone = Object.assign(connection("device-" + "a".repeat(43)), common);
+  const hub = Object.assign(connection("hub"), common, { role: Pwf3PeerRole.dual, peerRole: Pwf3PeerRole.dual, peerReceiveScopes: 7n });
+  bridge.phone(phone);
+  const gate = Promise.withResolvers<void>();
+  const probe = vi.fn(async () => {
+    await gate.promise;
+    return { ok: true as const, value: tuple(7) };
+  });
+  bridge.peer(hub, () => 7, async () => failure(E.ERR_PEER_OFFLINE), probe);
+  bridge.setSiblingRoute(() => ({ via: "hub", version: 24, grant: 7, revision: "one" }));
+  const picker = new AbortController();
+  const start = (page: boolean) => bridge.discover(phone, "owner", undefined, page ? picker.signal : undefined);
+  const a = start(first), b = start(!first);
+  picker.abort();
+  gate.resolve();
+  expect(await Promise.all([a, b])).toEqual([!first, first]);
+  expect(probe).toHaveBeenCalledTimes(1);
+  expect(bridge.summaryReader(phone, "owner")).toBeDefined();
+  bridge.setSiblingRoute(() => undefined);
+  bridge.refreshSiblings(new Set(["owner"]));
+  expect(bridge.summaryReader(phone, "owner")).toBeUndefined();
+});
+
 it("bounds real bridge readers by page, preserving an independent voice discovery", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   onTestFinished(() => { vi.useRealTimers(); });
@@ -241,7 +268,7 @@ it("rejects late discoveries, cross-session cursors, replaced directories and ch
 
 it("requires the same live binding before selection, after discovery and at action admission", async () => {
   for (const phase of ["before", "during", "after"]) {
-    for (const change of ["grant", "narrow", "reader", "session", "route", "via", "scopes", "expiry", "drop", "close"]) {
+    for (const change of ["grant", "narrow", "reader", "session", "route", "via", "version", "scopes", "expiry", "drop", "close"]) {
       const { catalog, ids, readers, routes, phone, read, work } = lab(33);
       const id = ids[32]!, owner = routes.get(id)!;
       const page = await read("scan");
@@ -252,6 +279,7 @@ it("requires the same live binding before selection, after discovery and at acti
         if (change === "narrow") owner.currentGrant = () => 3;
         if (change === "session") routes.set(id, { ...owner, session: connection(id) });
         if (change === "route") routes.set(id, { ...owner, routeRevision: "b" });
+        if (change === "version") routes.set(id, { ...owner, version: 8 });
         if (change === "via") routes.set(id, { ...owner, via: "different" });
         if (change === "expiry") work.time += 900_000;
         if (change === "drop") routes.delete(id);

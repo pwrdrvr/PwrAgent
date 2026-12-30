@@ -207,7 +207,7 @@ export class ConnectBridge {
     pending.delete(owner);
     if (!ok && (ok === false || probe.withdrawn || !this.current(phone, owner, candidate))) routes.delete(owner);
     if (ok === undefined) incomplete?.();
-    return ok === true;
+    return ok === true && !picker?.aborted;
   }
 
   summaryReader(phone: Session, id: string) {

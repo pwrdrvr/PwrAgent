@@ -1,5 +1,6 @@
 import { fields, tuple, type openViewer } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
+import { connectImageVersion } from "../../packages/federation/src/pwf3-transport/connect-route";
 import type { ViewerRoute } from "../../packages/federation/src/pwf3-client/session";
 import { FALLBACK_REMOTE_MACHINE_LABEL, sanitizeMachineDisplayName } from "../../packages/shared/src/connect-display-labels";
 import { age, work, type Computer, type Work } from "./dashboard";
@@ -149,8 +150,9 @@ export class ComputerBrowser {
           const name = (sanitizeMachineDisplayName(value.get(2), { instanceId: id }) ?? FALLBACK_REMOTE_MACHINE_LABEL) + " · " + code;
           const rights = value.get(3);
           check(rights === 3 || rights === 7 || rights === 15);
-          const target: Entry = { id, name, access: rights & 7, manage: rights === 15,
-            version: Number(value.get(4)), images: value.get(6) === true, state: "included" };
+          const version = Number(value.get(4));
+          const target: Entry = { id, name, access: rights & 7, manage: rights === 15, version,
+            images: value.get(6) === true && version >= connectImageVersion, state: "included" };
           const hint = target.access === 3 ? "Read only" : visit.reply?.id === id ? "Check reply" : undefined;
           choices.push(action(name, () => void this.page(visit, token, undefined, target), hint, true));
         }

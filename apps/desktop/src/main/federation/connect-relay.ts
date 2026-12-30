@@ -89,7 +89,8 @@ export class ConnectRelay {
     const owner = this.port.threads(phone, route.destination);
     if (owner === "offline") return failure(E.ERR_PEER_OFFLINE);
     // An older owner refuses what its build does not serve to phones.
-    if (owner === "denied" || owner.version < version) return failure(E.ERR_SCOPE_DENIED);
+    if (owner === "denied" || owner.version < version
+      || (method === "connect.image" && owner.via !== undefined)) return failure(E.ERR_SCOPE_DENIED);
     // Only the gateway sees the versions on both legs. Preserve old phones
     // reaching new owners and new phones reaching old owners.
     if (method === "connect.inbox" && record(params).get(1) === "decide" && owner.version >= Pwf3ConnectVersion.viewer) {

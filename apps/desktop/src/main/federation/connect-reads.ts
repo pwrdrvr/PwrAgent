@@ -70,7 +70,7 @@ export class ConnectReads {
       this.catalog = new ConnectCatalog({
         local: () => gateway.local(), candidates: () => gateway.candidates!(),
         dashboard(phone) {
-          const direct = gateway.owners(phone);
+          const direct = gateway.dashboard ? gateway.dashboard(phone)?.owners : gateway.owners(phone);
           if (direct && !direct.has(gateway.local())) return new Set([...direct.keys()].slice(0, dashboardRemoteSlots));
         },
         discover: (phone, id, incomplete, picker) => gateway.discover!(phone, id, incomplete, picker),

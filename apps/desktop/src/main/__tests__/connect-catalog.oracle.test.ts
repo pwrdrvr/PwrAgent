@@ -3,7 +3,9 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import * as protocol from "@pwragent/shared/contracts/pwf3";
 import { Pwf3ConnectVersion, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
-import { createThreadDispatch, fields, projectTargets, readHistory, readPicture, transcriptItems, tuple } from "../../../../../packages/federation/relay/viewer";
+import {
+  createThreadDispatch, fields, lookupTurn, prepareTurn, projectTargets, readHistory, readPicture, transcriptItems, tuple,
+} from "../../../../../packages/federation/relay/viewer";
 import { ConnectReads } from "../federation/connect-reads";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 import { ScriptedComputer } from "./helpers/connect-computer";
@@ -231,6 +233,21 @@ it.each([31, 32, 65, 66])("binds a sibling's project, thread and launch to one s
   sibling.state.text = "New message";
   sibling.state.changed();
   expect(transcriptItems((await history()).get(1))[0]!.get(3)).toBe("New message");
+  const turn = { owner: sibling.id, target: { threadId: thread.id, backend: thread.backend }, requestId: randomUUID() };
+  const send = await prepareTurn({ ...turn, created: Date.now(), text: "Please continue" });
+  expect(await send(viewer, sibling.id)).toMatchObject({ state: "dispatched" });
+  expect(await lookupTurn(turn, send.payloadHash)(viewer, sibling.id)).toMatchObject({ state: "dispatched" });
+  expect([gateway.submitted, hub.submitted, sibling.submitted]).toEqual([[], [], ["Please continue"]]);
+  const original = gateway.connectBridge.ownerThreads.bind(gateway.connectBridge);
+  const forwarded = vi.fn();
+  const calls = vi.spyOn(gateway.connectBridge, "ownerThreads").mockImplementation((active, id) => {
+    const route = original(active, id);
+    return typeof route === "string" ? route : { ...route, call: forwarded };
+  });
+  await expect(readPicture(viewer, { ...thread, remote: sibling.id }, { message: "first", ref: new Uint8Array(16) },
+    "preview", phone.session.signal)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  calls.mockRestore();
+  expect(forwarded).not.toHaveBeenCalled();
   expect(changed).not.toHaveBeenCalled();
   focus.abort();
   await expect(projectTargets(other.viewer, sibling.id)).rejects.toMatchObject(offline);
