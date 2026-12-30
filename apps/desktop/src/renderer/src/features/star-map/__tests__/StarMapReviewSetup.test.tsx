@@ -128,6 +128,7 @@ describe("Star Map review setup Auto-fix", () => {
     const field = screen.getByRole("textbox", { name: "Then, after the review" });
     fireEvent.change(field, { target: { value: "Make a PR" } });
     rerender(setup(false));
+    expect(field.closest("footer")).toContainElement(screen.getByRole("alert"));
     expect(field).toHaveValue("Make a PR");
     expect(screen.getByRole("button", { name: "Start review" })).toBeDisabled();
     fireEvent.keyDown(field, { key: "Enter" });

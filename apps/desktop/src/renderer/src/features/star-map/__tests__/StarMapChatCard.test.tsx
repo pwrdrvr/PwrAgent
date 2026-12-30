@@ -1568,7 +1568,7 @@ describe("StarMapChatCard slash commands", () => {
     const field = within(dialog).getByRole("textbox", { name: "Then, after the review" });
     fireEvent.change(field, { target: { value: "Make a PR" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Start review" }));
-    expect(await within(dialog).findByText("Route changed")).toBeTruthy();
+    expect(field.closest("footer")?.contains(await within(dialog).findByText("Route changed"))).toBe(true);
     expect((field as HTMLTextAreaElement).value).toBe("Make a PR");
     expect(startReview).toHaveBeenCalledWith(expect.objectContaining({
       continuation: "Make a PR", target: { type: "uncommittedChanges" },

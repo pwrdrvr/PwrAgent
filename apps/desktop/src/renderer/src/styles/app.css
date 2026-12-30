@@ -33484,6 +33484,9 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 }
 
 .star-map-review-setup__error {
+  max-height: 4.2em;
+  overflow: auto;
+  overflow-wrap: anywhere;
   color: var(--danger-text);
   -webkit-user-select: text;
   user-select: text;

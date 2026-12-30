@@ -525,18 +525,12 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
             </div>
           </div>
 
-          {stepBlocked ? <p role="alert" className="composer__review-note">{REVIEW_NEXT_STEP_UNAVAILABLE}</p> : null}
           {continuation && !stepBlocked && afterReview !== "auto-fix" ? (
             <p aria-hidden="true" className="composer__review-note">{REVIEW_NEXT_STEP_OPEN_FINDINGS}</p>
           ) : null}
           {props.busy ? (
             <p className="star-map-review-setup__message" role="status">
               This review can start when the current turn finishes.
-            </p>
-          ) : null}
-          {props.error ? (
-            <p className="star-map-review-setup__error" role="alert">
-              {props.error}
             </p>
           ) : null}
         </div>
@@ -583,6 +577,12 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
               {props.submitting ? "Starting…" : "Start review"}
             </button>
           </div>
+          {stepBlocked ? <p role="alert" className="composer__review-note">{REVIEW_NEXT_STEP_UNAVAILABLE}</p> : null}
+          {props.error ? (
+            <p className="star-map-review-setup__error" role="alert">
+              {props.error}
+            </p>
+          ) : null}
         </footer>
       </form>
     </section>
