@@ -270,6 +270,14 @@ the offer, the answer, the words, and what the tools do. The wire contract is in
 See [phone voice recovery](phone-voice-recovery.md) for the blocked UDP fixture,
 session limits and reconnect budget.
 
+**Settings → Voice → Start calls on** pins a new call to one direct
+pairing. The iPhone stores that choice separately from its destination
+for new threads. If the selected pairing is missing, the phone asks the
+operator to choose another in Settings. An explicit selection stays in
+force even if connection fails. A live call and its recovery use the same
+gateway even if the setting changes. The Factory page shows the current
+and next hosts separately.
+
 The phone's worker differs from the desktop Director's:
 
 - It has no shell, files or web. `thread/start` carries `environments: []`, and

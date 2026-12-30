@@ -294,6 +294,19 @@ names appear on the screen to tap. It can open a thread, read where it stands, r
 steer, start a thread, answer an agent’s question and close a to-do. It can do only
 what this iPhone’s pairing allows on each computer.
 
+With multiple Macs paired, open **Settings → Voice → Start calls on**.
+**Automatic** prefers a connected Mac with voice that can reach the most
+other computers. Pick a directly paired Mac to keep calls there. If it
+is offline, the phone tries only that Mac. A computer reached through
+another Mac can own the work without hosting the call.
+
+The Factory board shows where the next call would start. Use **Change**
+to pick a different Mac and return to the same view. Check **Through**
+on the call to see which Mac is hosting it. Changing the setting affects
+the next call you start, including **Talk again**. Reconnecting or
+recovering a call keeps the original Mac. Forgetting the selected Mac
+returns the choice to **Automatic**.
+
 Ask GPT Live “How’s Factory on my Mini?” or “What’s holding up Storefront?”
 The answer covers the computers visible through the computer hosting the
 call. A separate pairing can show more work on screen. Ask to read the
@@ -309,7 +322,7 @@ item again. Check the outcome of a submitted action before repeating it.
 The voice cannot approve anything itself. It reads one request out, and then your own
 “yes” approves exactly that request. A request that cannot be read out whole, that
 could be hard to undo, or that allows more than one action needs a tap. The request is on the
-screen with the same buttons as in Inbox. A tap always works.
+screen with the same buttons as in Inbox. Check that it is still pending before acting.
 
 The page says **Microphone is on** only while it is. Hide the call and a strip keeps
 its state and **End call** above every page. The call goes on while the iPhone is
