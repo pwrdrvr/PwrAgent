@@ -15805,6 +15805,7 @@ function useComposerController(props: ComposerProps) {
             <button
               type="button"
               className="composer__secondary-action"
+              data-review-dismiss
               onClick={exitReviewComposer}
             >
               Cancel

@@ -11282,9 +11282,9 @@ describe("Composer", () => {
     const startReview = vi.fn(async () => ({ backend: "codex" as const, threadId: "thread-1", reviewThreadId: "thread-1", turnId: "review" }));
     const backend = backendSummary("codex");
     backend.capabilities = { ...backend.capabilities, startReview: true, reviewRunMode: true, reviewRunner: true,
-      reviewCodexSubAgent: true, reviewAutoFix: true, reviewContinuationOwner: options.negotiatedOwner };
-    render(<Composer
-      backends={[backend]}
+      reviewCodexSubAgent: true, reviewAutoFix: true };
+    const panel = (reviewContinuationOwner?: string) => <Composer
+      backends={[{ ...backend, capabilities: { ...backend.capabilities, reviewContinuationOwner } }]}
       desktopApi={{ onAgentEvent: () => () => undefined, startReview, cancelScheduledThreadAction: options.cancelScheduledThreadAction }}
       disabled={false} skills={[]}
       draftStore={options.draftStore}
@@ -11296,9 +11296,23 @@ describe("Composer", () => {
           ref: { backend: "codex", threadId: "thread-1", target: { scope: "remote", instanceId: "peer" } },
         } } : {}),
       } as NavigationThreadSummary}
-    />);
-    return startReview;
+    />;
+    const { rerender } = render(panel(options.negotiatedOwner));
+    return Object.assign(startReview, { loseSupport: () => rerender(panel()) });
   };
+
+  it("focuses Cancel after clearing the next step when Start remains disabled", async () => {
+    const review = nextStepFixture({ remote: true, negotiatedOwner: "peer" });
+    await openReviewComposer();
+    fireEvent.click(within(screen.getByRole("group", { name: "Review target" })).getByRole("button", { name: /Commit/ }));
+    const field = screen.getByRole("textbox", { name: "Then, after the review" });
+    fireEvent.change(field, { target: { value: "Make a PR" } });
+    review.loseSupport();
+    field.focus();
+    fireEvent.change(field, { target: { value: "" } });
+    expect(screen.getByRole("button", { name: "Start review" })).toBeDisabled();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus());
+  });
 
   it("sends the next step chosen in the review panel", async () => {
     const startReview = nextStepFixture();
