@@ -1,6 +1,7 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
+import { Pwf3ConnectVersion } from "@pwragent/shared/contracts/pwf3";
 import { connectFactoryBoardRow } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
@@ -73,8 +74,8 @@ it("links a real owner notice to its exact Inbox item, withholds project-only li
   for (const row of records.rows) expect(decodeValue(connectFactoryBoardRow, encodeValue(connectFactoryBoardRow, row))).toEqual(row);
   gateway.grants.set(m2, 3);
   owner.grants.set(gatewayId, 3);
-  await link(gateway, owner, 21);
-  const phone = await connectPhone(gateway, reads, 3n, undefined, true, 21);
+  await link(gateway, owner, Pwf3ConnectVersion.factoryBoard);
+  const phone = await connectPhone(gateway, reads, 3n, undefined, true, Pwf3ConnectVersion.factoryBoard);
   const request = tuple(11, tuple("feed", "connect-factory-board"), undefined, 200);
   const raw = await phone.viewer.read("collection.read", request, m2);
   const rows = (raw.get(6) as unknown[]).map(row => decodeValue(connectFactoryBoardRow, row));
@@ -136,7 +137,7 @@ it("projects live native decisions and async questions ahead of working on the e
     }),
     inbox: port.inbox, factoryBoard: port.factoryBoard,
   }));
-  const phone = await connectPhone(gateway, reads, 3n, undefined, true, 21);
+  const phone = await connectPhone(gateway, reads, 3n, undefined, true, Pwf3ConnectVersion.factoryBoard);
   const read = async () => {
     const raw = await phone.viewer.read("collection.read", tuple(11, tuple("feed", "connect-factory-board"), undefined, 200));
     const rows = (raw.get(6) as unknown[]).map(row => decodeValue(connectFactoryBoardRow, row));

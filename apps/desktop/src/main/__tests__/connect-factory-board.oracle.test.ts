@@ -1,5 +1,6 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { Pwf3ConnectVersion } from "@pwragent/shared/contracts/pwf3";
 import { connectFactoryBoardRow, connectFactoryMetadata, type ConnectFactoryBoardRow } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
@@ -11,6 +12,7 @@ vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: ()
 vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
 
 const request = tuple(11, tuple("feed", "connect-factory-board"), undefined, 200);
+const board: number = Pwf3ConnectVersion.factoryBoard;
 const [m2, m5] = ownerIds;
 const evidence = (id: string) => ({
   kind: "workflow", state: id === m2 ? "working" : "held", title: id === m2 ? "Run checks" : "Ship the fix",
@@ -19,7 +21,7 @@ const evidence = (id: string) => ({
   todoId: "visible", steps: ["Investigate", "Review"], partial: false,
 } satisfies Required<ConnectFactoryBoardRow>);
 
-async function setup(version = 21, phoneVersion = 21, scopes = 3n) {
+async function setup(version = board, phoneVersion = board, scopes = 3n) {
   const reads = vi.fn((id: string) => ({ rows: [evidence(id)], total: 1 }));
   const desks = new Map([gatewayId, ...ownerIds].map(id => [id, desk()]));
   const voice = fakeVoice();
@@ -69,8 +71,8 @@ it("keeps voice useful on M4 and M2 while M5 is away, even with a read-only pair
   expect(line.asks()).toEqual([]);
 });
 
-it("keeps a downlevel owner distinct from a successful empty read", async () => {
-  const { phone, reads, voice } = await setup(20);
+it.each([...new Set([17, 20, board - 1])])("keeps an owner on CONNECT %d distinct from a successful empty read", async version => {
+  const { phone, reads, voice } = await setup(version);
   await talk(phone);
   expect((await voice.tool("factory_status", { instanceId: m2 })).value.computers)
     .toMatchObject([{ status: "update" }]);
@@ -98,7 +100,7 @@ it("follows a real laptop disconnect and return without substituting the gateway
   const laptop = owners[1]!;
   gateway.grants.set(m5, 3);
   laptop.grants.set(gatewayId, 3);
-  const peer = await link(gateway, laptop, 21);
+  const peer = await link(gateway, laptop, board);
   await talk(phone);
   expect((await voice.tool("factory_status")).value).toMatchObject({ complete: false, visibleAnswersComplete: true });
   peer.close();
@@ -109,7 +111,7 @@ it("follows a real laptop disconnect and return without substituting the gateway
   expect(away.value.items).toHaveLength(0);
   expect(reads).not.toHaveBeenCalled();
   expect((await voice.tool("factory_status")).value.items).toHaveLength(2);
-  await link(gateway, laptop, 21);
+  await link(gateway, laptop, board);
   refresh();
   const back = await voice.tool("factory_status", { instanceId: m5 });
   expect(back.value.items).toMatchObject([{ instanceId: m5, state: "held" }]);
@@ -119,7 +121,7 @@ it("follows a real laptop disconnect and return without substituting the gateway
 it("reopens the exact native Factory card, reads the prompt and waits for fresh spoken consent", async () => {
   vi.useFakeTimers({ toFake: ["performance"] });
   onTestFinished(() => { vi.useRealTimers(); });
-  const { gateway, phone, voice, desks, owner } = await setup(21, 21, 15n);
+  const { gateway, phone, voice, desks, owner } = await setup(board, board, 15n);
   for (const id of [gatewayId, m2]) desks.get(id)!.state.todos = [{
     id: "visible", backend: thread.backend, threadId: thread.id, title: "Check the run", kind: "handoff",
     status: "open", createdAt: 1, updatedAt: 1, action: {
@@ -158,8 +160,8 @@ it("reopens the exact native Factory card, reads the prompt and waits for fresh 
   expect(remote).not.toHaveBeenCalled();
 });
 
-it("leaves an older phone on its prior set of voice tools", async () => {
-  const { phone, reads, voice } = await setup(21, 20);
+it.each([...new Set([17, 20, board - 1])])("leaves a phone on CONNECT %d on its prior set of voice tools", async version => {
+  const { phone, reads, voice } = await setup(board, version);
   await talk(phone);
   expect(voice.state.director!.spec.tools.map(tool => tool.name)).not.toContain("factory_status");
   await expect(phone.viewer.read("collection.read", request)).rejects.toThrow();
