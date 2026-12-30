@@ -337,12 +337,16 @@ it.each([false, true])("watches only the selected workspace with a read-only Git
   expect(views).toHaveLength(2);
   expect(other).not.toHaveBeenCalled();
   expect([local, distant].map(host => host.refresh.mock.calls.length)).toEqual([0, 0]);
+  const beforeRevocation = resolve.mock.calls.length;
   phone.pin.scopes = 7n;
   phone.session.refresh();
   selected.changedWorkspace(path);
   await vi.waitFor(() => expect(errors).toHaveLength(1));
-  watch.close();
+  selected.changedWorkspace(path);
   await expect(git.status(thread)).rejects.toThrow();
+  await expect(git.diff(thread, views[1]!)).rejects.toThrow();
+  expect(resolve).toHaveBeenCalledTimes(beforeRevocation);
+  watch.close();
   expect(views).toHaveLength(2);
 });
 
