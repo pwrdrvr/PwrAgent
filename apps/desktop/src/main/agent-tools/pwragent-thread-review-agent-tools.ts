@@ -14,9 +14,12 @@ import { ThreadReviewError } from "../thread-reviews/thread-review-service";
 export type PwrAgentThreadReviewHandler = {
   record: (identity: ThreadReviewIdentity, input: RecordThreadReviewInput) => ThreadReview | Promise<ThreadReview>;
   list: (identity: ThreadReviewIdentity, status: ListThreadReviewsRequest["status"]) => ThreadReview[];
+  /** Owner-only lookups for repair provenance and first-review admission. */
+  contextFor?: (identity: ThreadReviewIdentity, id: string) => ThreadReview["context"];
+  hasMatchingReview?: (identity: ThreadReviewIdentity, matches: (review: ThreadReview) => boolean) => boolean;
   update: (identity: ThreadReviewIdentity, request: UpdateThreadReviewRequest, context?: {
     turnId?: string;
-    beforeAddressingFinding?: () => void;
+    beforeAddressingFinding?: (review: ThreadReview) => void;
   }) => {
     review: ThreadReview;
     addressedFinding: boolean;

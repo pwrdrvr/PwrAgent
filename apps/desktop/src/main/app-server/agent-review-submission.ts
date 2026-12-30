@@ -1,12 +1,17 @@
 import { createHash } from "node:crypto";
 import type { TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import type { StartReviewRequest } from "@pwragent/shared/contracts/agent";
+import { buildPullRequestStatusKey } from "@pwragent/shared/contracts/navigation";
 import type {
+  AppServerReviewContext,
   AppServerReviewPullRequestSnapshot,
+  AppServerReviewTarget,
   AppServerThreadMessageOrigin,
   AppServerTurnInputItem,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import { reviewContextPullRequests, type ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import { reviewPullRequestSnapshots } from "../pr-status/active-pr-review";
+import { EXPLICIT_REVIEW_PULL_REQUEST_URL, normalizePullRequestUrl } from "../../shared/pull-request-review";
 import { isReviewFixPromptText } from "../../shared/review-fix-prompts";
 import { normalizeWorkspacePath } from "./review-workspace-guard";
 
@@ -30,6 +35,32 @@ export function isReviewFixTurnInput(params: {
   return params.input.some(
     (item) => item.type === "text" && typeof item.text === "string" && isReviewFixPromptText(item.text),
   );
+}
+
+/** A combined review can attribute a finding to any of its PRs. Never guess from the current checkout. */
+export function reviewedPullRequestKeys(context?: AppServerReviewContext): string[] {
+  const prs = [
+    ...reviewContextPullRequests(context),
+    ...reviewPullRequestSnapshots(context).map(({ pullRequest }) => pullRequest),
+  ];
+  return [...new Set(prs.map(buildPullRequestStatusKey))];
+}
+
+/** Read only the explicit URL at preflight. Caller-supplied snapshot fields carry no authority. */
+export function requestedPullRequestKeys(target: AppServerReviewTarget): string[] | undefined {
+  const members = target.type === "pullRequest" ? [target]
+    : target.type === "pullRequests" ? target.pullRequests : [];
+  if (!members.length) return undefined;
+  const keys: string[] = [];
+  for (const member of members) {
+    const url = normalizePullRequestUrl(member.url);
+    const match = EXPLICIT_REVIEW_PULL_REQUEST_URL.exec(url);
+    if (!match || !Number.isSafeInteger(Number(match[4]))) return undefined;
+    keys.push(buildPullRequestStatusKey({
+      provider: match[1]!, org: match[2]!, repo: match[3]!, number: Number(match[4]), url,
+    }));
+  }
+  return keys;
 }
 
 function pullRequestDiff(snapshot: AppServerReviewPullRequestSnapshot): string {

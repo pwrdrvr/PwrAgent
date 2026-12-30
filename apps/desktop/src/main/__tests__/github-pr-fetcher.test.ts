@@ -921,6 +921,20 @@ describe("GithubPrFetcher", () => {
   });
 
   describe("fetchPullRequestByUrl", () => {
+    it("batches related PRs only when every URL is a supported GitHub pull request", async () => {
+      const { fetcher, fetchPullRequests } = buildFetcher({ retainedPrs: [mergedPr] });
+      const first = "https://github.com/pwrdrvr/PwrAgent/pull/178";
+      await expect(fetcher.fetchPullRequestsByUrls([first, "https://github.com/example/other/pull/178"]))
+        .resolves.toEqual([mergedPr]);
+      expect(fetchPullRequests).toHaveBeenCalledWith([
+        { owner: "pwrdrvr", repo: "PwrAgent", number: 178 },
+        { owner: "example", repo: "other", number: 178 },
+      ]);
+      await expect(fetcher.fetchPullRequestsByUrls([first, "https://github.com/pwrdrvr/PwrAgent/issues/179"]))
+        .resolves.toEqual([]);
+      expect(fetchPullRequests).toHaveBeenCalledTimes(1);
+    });
+
     it("uses the in-process by-number query for retained PR chips", async () => {
       const { fetcher, fetchPullRequests } = buildFetcher({
         retainedPrs: [mergedPr],

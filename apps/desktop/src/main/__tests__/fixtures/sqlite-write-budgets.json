@@ -1,4 +1,5 @@
 {
+  "agent-review-repair-scope": {"commits": 1, "note": "One additional repaired PR in a locked window. At 100 scope changes/day, about 0.82 MB/day.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "pr-clean-review-moved-head": {"commits": 2, "note": "One clean result and one review offer for a new change. No fixed-through write.", "observedWalBytes": 53560, "rowsChanged": 2, "statements": 2},
   "pr-review-recover-uncovered-merge": {"commits": 1, "note": "Withdraw a proven stale automatic merge once on recovery. Repeat observations write nothing.", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1},
   "correction-recurrence": {"commits": 17, "note": "One model-free review and generation receipt", "observedWalBytes": 333720, "rowsChanged": 32, "statements": 33},

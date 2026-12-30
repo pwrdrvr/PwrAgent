@@ -816,6 +816,8 @@ export function installThreadTodoRuntime(params: {
         });
       },
       list: (identity, status) => reviews.list({ ...identity, status }),
+      contextFor: (identity, id) => reviews.contextFor(identity, id),
+      hasMatchingReview: (identity, matches) => reviews.hasMatchingReview(identity, matches),
       update: (identity, request, context) => {
         // A deferral names a card this thread raised; the lookup refuses any other.
         let todo: { id: string; title: string } | undefined;

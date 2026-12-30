@@ -132,6 +132,19 @@ export class ThreadReviewService {
     return this.storage.get(id);
   }
 
+  contextFor(identity: ThreadReviewIdentity, id: string): ThreadReview["context"] {
+    const review = this.get(id);
+    return review?.backend === identity.backend && review.threadId === identity.threadId ? review.context : undefined;
+  }
+
+  /** Admission must also see older reviews beyond the display limit. */
+  hasMatchingReview(identity: ThreadReviewIdentity, matches: (review: ThreadReview) => boolean): boolean {
+    for (const review of this.storage.iterate({ ...identity, status: "all" })) {
+      if (!this.isUntriagedLegacyImport(review) && !isFailedAutomaticReview(review) && matches(review)) return true;
+    }
+    return false;
+  }
+
   record(identity: ThreadReviewIdentity, input: RecordThreadReviewInput, origin: ThreadReview["origin"] = "explicit", replaySummary?: string): ThreadReview {
     if (!input.sourceKey.trim() || !input.title.trim() || input.items.length > THREAD_REVIEW_MAX_FINDINGS) {
       throw new ThreadReviewError(
@@ -277,7 +290,7 @@ export class ThreadReviewService {
     actor: ThreadReviewResolution["actor"],
     identity?: ThreadReviewIdentity,
     todo?: { id: string; title: string },
-    beforeAddressingFinding?: () => void,
+    beforeAddressingFinding?: (review: ThreadReview) => void,
     seenUpdatedAt?: number,
   ): { review: ThreadReview; addressedFinding: boolean } {
     // A finding takes its older names too; a review keeps its own statuses.
@@ -355,7 +368,7 @@ export class ThreadReviewService {
       };
       if (item) {
         addressedFinding = item.status !== "addressed" && request.status === "addressed";
-        if (addressedFinding) beforeAddressingFinding?.();
+        if (addressedFinding) beforeAddressingFinding?.(review);
         item.status = request.status as typeof item.status;
         item.updatedAt = now;
         item.resolution = resolution;

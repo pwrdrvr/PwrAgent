@@ -8145,10 +8145,20 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     }).immediate();
   }
 
-  recordAgentReviewRepair(thread: OwnerThreadIdentity, turnId?: string): void {
-    if (!recordAgentReviewRepair(this.readAgentReviewBudget(thread), turnId)) return;
+  recordAgentReviewRepair(thread: OwnerThreadIdentity, turnId?: string, pullRequestKeys?: readonly string[]): void {
+    const transition = () => {
+      // Branch provenance can still name a past PR after the branch was
+      // reused. Its merge is no evidence that this later repair has landed.
+      const statuses = pullRequestKeys?.length ? this.readPrStatusRows(pullRequestKeys) : {};
+      const terminal = pullRequestKeys?.some((key) => {
+        const lifecycle = statuses[key]?.pr.lifecycleState;
+        return lifecycle === "closed" || lifecycle === "merged";
+      });
+      return recordAgentReviewRepair(this.readAgentReviewBudget(thread), turnId, terminal ? undefined : pullRequestKeys);
+    };
+    if (!transition()) return;
     this.stateDb.raw.transaction(() => {
-      const next = recordAgentReviewRepair(this.readAgentReviewBudget(thread), turnId);
+      const next = transition();
       if (next) this.stateDb.setMeta(this.agentReviewBudgetKey(thread), JSON.stringify(next));
     }).immediate();
   }
@@ -9619,6 +9629,10 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }
 
   async readPrStatusCache(prKey?: string | readonly string[]): Promise<Record<string, PrStatusCacheEntry>> {
+    return this.readPrStatusRows(prKey);
+  }
+
+  private readPrStatusRows(prKey?: string | readonly string[]): Record<string, PrStatusCacheEntry> {
     if (typeof prKey === "object" && prKey.length === 0) return {};
     const rows = (prKey === undefined
       ? this.stateDb.raw.prepare(

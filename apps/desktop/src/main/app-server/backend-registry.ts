@@ -2065,9 +2065,9 @@ export class DesktopBackendRegistry {
     this.context.turnState.bindStartingOrigin(entry, turn);
     const identity = { ...turn, backend: entry.backend };
     const isPendingCodexTurn = entry.backend === "codex" && isPendingTurnId(turn.threadId, turn.turnId);
-    if (entry.reviewFix || this.isReviewFixTurn(identity)) {
-      this.managedReviewService.observeRepairReviewInput(identity);
-    } else if (!isPendingCodexTurn) {
+    if (entry.reviewFix) {
+      this.managedReviewService.observeRepairReviewInput(identity, entry.origin);
+    } else if (!isPendingCodexTurn && !this.isReviewFixTurn(identity)) {
       this.managedReviewService.observeOperatorReviewInput(identity, entry.turnInputSource);
     }
     if ((entry.turnInputSource !== undefined || entry.reviewFix) && !terminalObserved
@@ -3888,10 +3888,10 @@ export class DesktopBackendRegistry {
         update: (identity, request, context) => {
           const turn = context?.turnId ? { ...identity, turnId: context.turnId } : undefined;
           const outcome = reviews.update(identity, request, turn && {
-            beforeAddressingFinding: () => {
+            beforeAddressingFinding: (review) => {
               // Both writes share the review transaction in the profile database.
               if (this.isLiveDynamicToolCall(turn.backend, turn)) {
-                this.managedReviewService.recordReviewRepairInTransaction(turn);
+                this.managedReviewService.recordReviewRepairInTransaction(turn, review.context);
               }
             },
           });
@@ -31593,9 +31593,10 @@ export class DesktopBackendRegistry {
         const canTransferPending = this.context.turnState.transferPendingCodexTurnInputSource(threadId, turnId, observedTurnSequence);
         if (canTransferPending) {
           const turn = { backend: "codex" as const, threadId, turnId };
-          if (pendingReviewFix || this.isReviewFixTurn(turn)) {
-            this.managedReviewService.observeRepairReviewInput(turn);
-          } else if (pendingSource !== undefined) {
+          // A declared repair was locked with its PR identity when the placeholder
+          // bound. A finding addressed by a live turn also locked in its transaction.
+          // Re-recording either here without its origin would erase that identity.
+          if (!pendingReviewFix && !this.isReviewFixTurn(turn) && pendingSource !== undefined) {
             this.managedReviewService.observeOperatorReviewInput(turn, pendingSource);
           }
           this.bindCodexTurnToolAvailability(threadId, turnId);

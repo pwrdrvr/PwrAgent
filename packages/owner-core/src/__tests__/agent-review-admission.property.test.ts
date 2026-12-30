@@ -26,8 +26,8 @@ import {
  *    agent-requested reviews are admitted — regardless of new commits/diffs,
  *    CI wakes, review-fix turns, restarts, shared-profile peers, or clock jitter.
  * 2. Review-fix turns never reset the allowance, never admit `start_review`,
- *    and lock further non-operator `start_review` calls (`after_repair`) until
- *    the next genuine non-review-fix operator turn.
+ *    and lock further non-operator `start_review` calls (`after_repair`) unless
+ *    the owner proves a first review of a new PR after the repairs merged.
  * 3. Duplicate review in the same turn is always refused (`duplicate_turn`).
  * 4. Duplicate immutable diff across turns since the last genuine operator turn
  *    is always refused (`duplicate_diff`).
@@ -264,6 +264,104 @@ function setup(): { model: Model; real: Real } {
 }
 
 describe("agent review admission model", () => {
+  it("admits a first review after the repair merged without rearming the thread", () => {
+    const repaired = "github.com/example/project#160";
+    const next = "github.com/example/project#161";
+    const original = { turnId: "operator", diff: "initial", pullRequestKeys: [repaired] };
+    const locked = recordAgentReviewRepair({ attempts: [original] }, "fix", [repaired]);
+    const reloaded: AgentReviewBudget = JSON.parse(JSON.stringify(locked));
+    const request = {
+      ...THREAD, turnId: "merged-watch", diff: "new-pr", pullRequestKeys: [next], mergedRepairKeys: [repaired],
+    };
+    expect(canClaimAgentReview(reloaded, request)).toBeUndefined();
+    const claimed = claimAgentReviewBudget(reloaded, request);
+    if (typeof claimed === "string") throw new Error(claimed);
+    expect(claimed.attempts).toEqual([original, { turnId: "merged-watch", diff: "new-pr", pullRequestKeys: [next] }]);
+    expect(claimed.lockedAfterRepair).toBe(true);
+    expect(claimAgentReviewBudget(claimed, { ...request, turnId: "push", diff: "new-head" })).toBe("after_repair");
+    expect(claimAgentReviewBudget(claimed, {
+      ...request, turnId: "old-pr", pullRequestKeys: [repaired], diff: "pushed-fix",
+    })).toBe("after_repair");
+  });
+
+  it("requires evidence for every repair and a distinct, unattempted single PR at both admission checks", () => {
+    const a = "github.com/example/project#160";
+    const b = "github.com/example/project#161";
+    const c = "github.com/another/project#160";
+    const d = "gitlab.com/example/project#160";
+    for (const repairs of [undefined, [a], [a, b]]) {
+      const locked = recordAgentReviewRepair({ attempts: [{ turnId: "old", pullRequestKeys: [b] }] }, "fix", repairs);
+      for (const merged of [undefined, [], [a], [b], [a, b]]) {
+        for (const target of [undefined, [a], [b], [c], [d], [a, c], [c, d]]) {
+          const eligible = repairs && repairs.every((key) => merged?.includes(key))
+            && target?.length === 1 && (target[0] === c || target[0] === d);
+          const request = { ...THREAD, turnId: "later", pullRequestKeys: target, mergedRepairKeys: merged };
+          const expected = eligible ? undefined : "after_repair";
+          expect(canClaimAgentReview(locked, request)).toBe(expected);
+          const claim = claimAgentReviewBudget(locked, request);
+          expect(typeof claim === "string" ? claim : undefined).toBe(expected);
+        }
+      }
+    }
+  });
+
+  it("reads each merged PR at most once per admission check, even in reverse order", () => {
+    const keys = Array.from({ length: 8 }, (_, index) => `github.com/example/project#${index + 1}`);
+    const locked = recordAgentReviewRepair(undefined, "fix", keys);
+    let reads = 0;
+    const proof = new Proxy([...keys].reverse(), {
+      get(target, property, receiver) {
+        if (typeof property === "string" && /^\d+$/.test(property)) reads++;
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    const request = { ...THREAD, turnId: "wake", pullRequestKeys: ["github.com/example/project#9"], mergedRepairKeys: proof };
+    expect(canClaimAgentReview(locked, request)).toBeUndefined();
+    expect(reads).toBeLessThanOrEqual(keys.length);
+    reads = 0;
+    expect(claimAgentReviewBudget(locked, request)).toMatchObject({ lockedAfterRepair: true });
+    expect(reads).toBeLessThanOrEqual(keys.length);
+  });
+
+  it("restores prior repairs on reclassification and never narrows an unknown repair", () => {
+    const first = "github.com/example/project#160";
+    const second = "github.com/example/project#161";
+    const prior = recordAgentReviewRepair({ attempts: [{ turnId: "first" }] }, "fix", [first]);
+    const reset = rearmAgentReviewBudget(prior, { turnId: "operator" });
+    const restored = recordAgentReviewRepair(reset, "operator", [second]);
+    expect(restored).toEqual({
+      ...prior, repairedPullRequestKeys: [first, second],
+    });
+    expect(recordAgentReviewRepair(restored, "repeated", [first])).toBeUndefined();
+    const unknown = recordAgentReviewRepair(restored, "unknown");
+    expect(unknown).toEqual({ attempts: prior!.attempts, lockedAfterRepair: true });
+    expect(recordAgentReviewRepair(unknown, "known", [first])).toBeUndefined();
+    expect(rearmAgentReviewBudget(unknown, { turnId: "next" })?.lockedAfterRepair).toBeUndefined();
+  });
+
+  it("retains prior repair scope when the operator's claim itself has to rearm the window", () => {
+    const first = "github.com/example/project#160";
+    const second = "github.com/example/project#161";
+    const locked = recordAgentReviewRepair(undefined, "fix", [first]);
+    const claim = claimAgentReviewBudget(locked, { ...THREAD, turnId: "operator", isOperatorTurn: true });
+    if (typeof claim === "string") throw new Error(claim);
+    expect(recordAgentReviewRepair(claim, "operator", [second])).toEqual({
+      attempts: [], lockedAfterRepair: true, repairedPullRequestKeys: [first, second],
+    });
+  });
+
+  it("post-merge eligibility never bypasses a spent turn, immutable diff, or the thread cap", () => {
+    const old = "github.com/example/project#160";
+    const request = {
+      ...THREAD, turnId: "wake", diff: "change", pullRequestKeys: ["github.com/example/project#161"], mergedRepairKeys: [old],
+    };
+    const locked = recordAgentReviewRepair(undefined, "fix", [old]);
+    expect(claimAgentReviewBudget({ ...locked, attempts: [{ turnId: "wake" }] }, request)).toBe("duplicate_turn");
+    expect(claimAgentReviewBudget({ ...locked, attempts: [{ turnId: "prior", diff: "change" }] }, request)).toBe("duplicate_diff");
+    const attempts = Array.from({ length: AGENT_REVIEW_LIMIT }, (_, index) => ({ turnId: String(index) }));
+    expect(claimAgentReviewBudget({ ...locked, attempts }, request)).toBe("limit");
+  });
+
   it("enforces review cap, repair lock, dedup, review-fix refusal, and operator rearm across restarts, peers, and clock jitter", () => {
     fc.assert(
       fc.property(commandsArb, (cmds) => {

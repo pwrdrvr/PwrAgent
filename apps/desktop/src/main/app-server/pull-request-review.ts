@@ -2,11 +2,12 @@ import type {
   AppServerReviewPullRequestSnapshot,
   AppServerReviewTarget,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { GithubPrFetcher } from "../pr-status/github-pr-fetcher";
 import { parseGitHubRemote } from "../pr-status/git-remote";
 import {
   EXPLICIT_REVIEW_PULL_REQUEST_URL,
+  normalizePullRequestUrl,
   PULL_REQUEST_SET_CHANGED_PATHS_MAX,
   pullRequestSetProblem,
 } from "../../shared/pull-request-review";
@@ -16,6 +17,42 @@ import type { ReviewGitRunner } from "./review-workspace-guard";
 type PullRequestTarget = Extract<AppServerReviewTarget, { type: "pullRequest" }>;
 type PullRequestSetTarget = Extract<AppServerReviewTarget, { type: "pullRequests" }>;
 const commitPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+function isForgeTimestamp(value: number | undefined): value is number {
+  return value !== undefined && value > 0 && Number.isSafeInteger(value);
+}
+
+/** Verify ordering on one forge clock. Locally observed merges can have a
+ * local timestamp, and an attachment can be just a placeholder. */
+export async function resolvePostRepairPullRequest(
+  target: PullRequestTarget,
+  attachments: readonly PrSummary[],
+  repairKeys: readonly string[],
+  statuses: Readonly<Record<string, { pr: PrSummary }>>,
+): Promise<PrSummary | undefined> {
+  const url = normalizePullRequestUrl(target.url);
+  if (!repairKeys.length || !EXPLICIT_REVIEW_PULL_REQUEST_URL.test(url)) return undefined;
+  const attached = attachments.filter((pr) => normalizePullRequestUrl(pr.url) === url);
+  if (attached.length !== 1) return undefined;
+  const urls = [url];
+  for (const key of repairKeys) {
+    const pr = statuses[key]?.pr;
+    if (pr?.lifecycleState !== "merged" || buildPullRequestStatusKey(pr) !== key) return undefined;
+    const repairedUrl = normalizePullRequestUrl(pr.url);
+    if (!EXPLICIT_REVIEW_PULL_REQUEST_URL.test(repairedUrl)) return undefined;
+    urls.push(repairedUrl);
+  }
+  const fresh = await new GithubPrFetcher().fetchPullRequestsByUrls(urls);
+  const byKey = new Map(fresh.map((pr) => [buildPullRequestStatusKey(pr), pr]));
+  const candidate = byKey.get(buildPullRequestStatusKey(attached[0]!));
+  if (candidate?.url !== url || candidate.lifecycleState !== "open" || !isForgeTimestamp(candidate.createdAt)) return undefined;
+  for (const key of repairKeys) {
+    const repaired = byKey.get(key);
+    if (repaired?.lifecycleState !== "merged" || !isForgeTimestamp(repaired.mergedAt)
+      || repaired.mergedAt >= candidate.createdAt) return undefined;
+  }
+  return candidate;
+}
 
 /** Incoming snapshots are ignored. Only internal scheduler release may reuse one. */
 export async function resolvePullRequestReview(params: {

@@ -968,23 +968,30 @@ export class GithubPrFetcher {
      */
     onProviderFailure?: () => void;
   }): Promise<PrSummary | undefined> {
+    return (await this.fetchPullRequestsByUrls([params.url], params.onProviderFailure))[0];
+  }
+
+  /** One by-number lookup for related PRs. Results can be partial or out of order. */
+  async fetchPullRequestsByUrls(urls: readonly string[], onProviderFailure?: () => void): Promise<PrSummary[]> {
     if (!(await this.isGhAvailable())) {
-      params.onProviderFailure?.();
-      return undefined;
+      onProviderFailure?.();
+      return [];
     }
-    const ref = parsePrRefFromUrl(params.url);
-    if (!ref || !getForgeHostRegistry().isHostEnabled("github", ref.host ?? "github.com")) {
-      return undefined;
+    const refs = [];
+    for (const url of urls) {
+      const ref = parsePrRefFromUrl(url);
+      if (!ref || !getForgeHostRegistry().isHostEnabled("github", ref.host ?? "github.com")) return [];
+      refs.push(ref);
     }
     try {
-      return (await this.graphqlClient.fetchPullRequests([ref]))[0];
+      return await this.graphqlClient.fetchPullRequests(refs);
     } catch (error) {
-      params.onProviderFailure?.();
+      onProviderFailure?.();
       fetcherLog.debug("in-process retained PR lookup failed", {
-        url: params.url,
+        count: urls.length,
         error: error instanceof Error ? error.message : String(error),
       });
-      return undefined;
+      return [];
     }
   }
 
