@@ -25,7 +25,7 @@ import type { ConnectPictures, ConnectPicturesPort, PictureThread } from "./conn
 
 export interface ConnectThreadOwner {
   placement?: {
-    read(signal: AbortSignal): Promise<import("@pwragent/shared/contracts/pwf3-phone-placement").PlacementReport>;
+    read: (signal: AbortSignal) => Promise<import("@pwragent/shared/contracts/pwf3-phone-placement").PlacementReport>;
     consent(): { sharePhoneCapacity?: boolean; sharePhoneConnection?: boolean };
   };
   windows?: import("@pwragent/owner-core/history-tail-index").OwnerTailIndex;

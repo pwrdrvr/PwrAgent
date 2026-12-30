@@ -65,7 +65,7 @@ const local: Sources = {
   connection,
 };
 
-export const localPlacement = { read: readPlacement, consent: local.settings };
+export const localPlacement = { read: readPlacement, consent: () => local.settings() };
 
 export async function readPlacement(signal: AbortSignal, source = local): Promise<PlacementReport> {
   signal.throwIfAborted();
