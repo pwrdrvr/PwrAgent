@@ -189,10 +189,10 @@ export const localThreadTodoOperations = {
     status: readReviewAutoFixStatus(reviewAutoFixThread(request)),
   }),
   /** The operator's Don't auto-fix on one running review. */
-  disarmReviewAutoFix: (request: DisarmReviewAutoFixRequest) => {
+  disarmReviewAutoFix: (request: DisarmReviewAutoFixRequest, beforeDiscard?: (step: string) => void) => {
     const thread = reviewAutoFixThread(request);
     if (typeof request.turnId !== "string" || !request.turnId) throw new Error("A review turn id is required.");
-    return { disarmed: getReviewAutoFixArming().disarm(thread, request.turnId), status: readReviewAutoFixStatus(thread) };
+    return { disarmed: getReviewAutoFixArming().disarm(thread, request.turnId, beforeDiscard), status: readReviewAutoFixStatus(thread) };
   },
   listTodos: async (request: ListThreadTodosRequest = {}): Promise<ListThreadTodosResponse> => {
     const todos = getThreadTodoService();

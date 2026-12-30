@@ -267,6 +267,10 @@ export type ScheduledThreadReviewPayload = {
   afterReview?: ReviewAfterAction;
   /** See `StartReviewRequest.continuation`. */
   continuation?: string;
+  /** Owner history only. The cancelling peer did not see the step. */
+  recoverOnCancel?: true;
+  /** Read projection only. An older local step exceeds the wire limit. */
+  continuationTooLong?: true;
   cwd?: string;
   /**
    * Reviewer override captured when the review was queued, so releasing it
@@ -340,6 +344,8 @@ export type UpdateScheduledThreadActionRequest = {
 };
 
 export type ScheduledThreadActionIdRequest = {
+  /** Owner binding only. Record recovery intent with the terminal transition. */
+  recoverReviewStep?: true;
   /** Viewer-side guard before cancelling to edit. Null means the row showed no step. */
   expectedReviewContinuation?: string | null;
   id: string;

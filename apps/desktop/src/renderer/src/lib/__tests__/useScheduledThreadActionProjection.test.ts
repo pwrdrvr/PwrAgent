@@ -43,6 +43,17 @@ describe("scheduled thread action projections", () => {
     expect(result.current.getQueuedTurns(scope)[0]?.reviewCommand?.runMode).toBe("pwragent-sub-agent");
   });
 
+  it("shows the oversized step warning without adding it to the editable draft", () => {
+    const { result } = renderHook(() => useComposerDraftStore());
+    const scope = buildThreadComposerScopeKey("codex", "thread-1");
+    syncScheduledActionProjections(result.current, [scheduledAction({ kind: "review", turn: undefined,
+      review: { target: { type: "uncommittedChanges" }, continuationTooLong: true },
+    })]);
+    const [row] = result.current.getQueuedTurns(scope);
+    expect(row.reviewCommand?.displayText).toContain("owning computer");
+    expect(row.text).toBe("Follow up");
+  });
+
   it("hydrates durable scheduled actions without replacing local queue state", () => {
     const { result } = renderHook(() => useComposerDraftStore());
     const store = result.current;

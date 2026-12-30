@@ -11332,6 +11332,20 @@ describe("Composer", () => {
     }));
   });
 
+  it("keeps an oversized next step editable and blocks Start", async () => {
+    const start = nextStepFixture();
+    await openReviewComposer();
+    const field = screen.getByRole("textbox", { name: "Then, after the review" });
+    const limit = "😀".repeat(8192);
+    fireEvent.change(field, { target: { value: limit + "a" } });
+    expect(screen.getByRole("button", { name: "Start review" })).toBeDisabled();
+    expect(screen.getByText(/32,768 UTF-8 bytes/)).toBeInTheDocument();
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(start).not.toHaveBeenCalled();
+    fireEvent.change(field, { target: { value: limit } });
+    expect(screen.getByRole("button", { name: "Start review" })).toBeEnabled();
+  });
+
   it("omits a blank next step", async () => {
     const startReview = nextStepFixture();
     await openReviewComposer();
@@ -11345,6 +11359,22 @@ describe("Composer", () => {
     nextStepFixture({ remote: true, negotiatedOwner });
     await openReviewComposer();
     expect(screen.queryByRole("textbox", { name: "Then, after the review" })).not.toBeInTheDocument();
+  });
+
+  it("edits a failed review when an older owner refuses dismissal", async () => {
+    const draftStore = createComposerDraftStore();
+    const key = buildThreadComposerScopeKey("codex", "thread-1", { scope: "remote", instanceId: "peer" });
+    draftStore.setQueuedTurn(key, {
+      id: "scheduled-projection:failed", failedScheduledActionId: "failed", errorMessage: "Failed",
+      text: "/review release", imageAttachments: [], fileAttachments: [],
+      reviewCommand: { displayText: "Review release", target: { type: "baseBranch", branch: "release" } },
+    });
+    const cancel = vi.fn(async () => { throw new Error("owner refused"); });
+    nextStepFixture({ draftStore, remote: true, cancelScheduledThreadAction: cancel });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Edit" })); });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(draftStore.getQueuedTurns(key)).toEqual([]);
+    expect(screen.queryByText("owner refused")).not.toBeInTheDocument();
   });
 
   it.each([false, true])("edits a peer review with the displayed next step (supported=%s)", async supported => {

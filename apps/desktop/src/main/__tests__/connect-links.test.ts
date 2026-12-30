@@ -817,18 +817,18 @@ function relayProfiles(h: Awaited<ReturnType<typeof nativeOwner>>, advertised: R
   return () => [...runtime.directoryRows(new Set([peer.id]))][0]!.profiles;
 }
 
-it.each([[3, 21], [4, 22]] as const)("caps downstream TCP v%s and review steps v%s at the live relay", async (version, threads) => {
+it.each([[3, 21], [4, 22], [4, 23], [4, 24], [4, 25]] as const)("caps downstream TCP v%s and review steps v%s at the live relay", async (version, threads) => {
   const h = await nativeOwner(false, threads, version);
-  const advertised = new Map([[2, 22], [11, 4]]);
+  const advertised = new Map([[2, 25], [11, 4]]);
   const profiles = relayProfiles(h, advertised);
   const expected = new Map([[2, threads], [11, version]]);
   expect(profiles()).toEqual(expected);
   // The next gateway must preserve a lower version from an interior link.
-  const outer = await nativeOwner(false, 22, 4);
+  const outer = await nativeOwner(false, 25, 4);
   expect(relayProfiles(outer, profiles())()).toEqual(expected);
   h.first.disconnect();
   expect(profiles().has(2)).toBe(false);
-  expect(advertised.get(2)).toBe(22);
+  expect(advertised.get(2)).toBe(25);
   expect(profiles().has(11)).toBe(false);
   expect(advertised.get(11)).toBe(4);
 });

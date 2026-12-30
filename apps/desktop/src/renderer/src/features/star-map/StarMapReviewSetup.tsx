@@ -1,5 +1,5 @@
 import { ReviewAutoFixSwitch } from "../composer/ReviewAutoFixSwitch";
-import { REVIEW_NEXT_STEP_OPEN_FINDINGS, REVIEW_NEXT_STEP_UNAVAILABLE, ReviewNextStepField, suggestsPullRequest } from "../composer/ReviewNextStepField";
+import { REVIEW_NEXT_STEP_OPEN_FINDINGS, reviewNextStepError, ReviewNextStepField, suggestsPullRequest } from "../composer/ReviewNextStepField";
 import { resolveReviewRunMode } from "../../lib/review-run-mode";
 import { ReviewLocationDropdown } from "../composer/ReviewLocationDropdown";
 import { reviewThreadForWorkspace } from "../../../../shared/pull-request-review";
@@ -244,7 +244,8 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
     : undefined;
   const [nextStep, setNextStep] = useState("");
   const continuation = nextStep.trim();
-  const stepBlocked = !props.nextStepSupported && Boolean(continuation);
+  const stepError = reviewNextStepError(props.nextStepSupported, continuation);
+  const stepBlocked = Boolean(stepError);
   const reviewRunModeDecision = resolveReviewRunMode({
     ownerSummary: props.backend,
     requestedRunMode: runMode,
@@ -550,7 +551,7 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
               disabled={props.submitting}
               suggestPullRequest={suggestsPullRequest(props.thread.prs)}
               onChange={(value) => {
-                if (stepBlocked && !value.trim()) {
+                if (!props.nextStepSupported && stepBlocked && !value.trim()) {
                   requestAnimationFrame(() => (dialogRef.current?.querySelector<HTMLButtonElement>("button[type=submit]:enabled")
                     ?? targetRefs.current[0])?.focus());
                 }
@@ -577,7 +578,7 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
               {props.submitting ? "Starting…" : "Start review"}
             </button>
           </div>
-          {stepBlocked ? <p role="alert" className="composer__review-note">{REVIEW_NEXT_STEP_UNAVAILABLE}</p> : null}
+          {stepError ? <p role="alert" className="composer__review-note">{stepError}</p> : null}
           {props.error ? (
             <p className="star-map-review-setup__error" role="alert">
               {props.error}

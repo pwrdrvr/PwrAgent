@@ -1,3 +1,4 @@
+import { reviewStepTooLong, REVIEW_STEP_TOO_LONG } from "@pwragent/shared/contracts/review-continuation";
 import { randomUUID } from "node:crypto";
 import { QUOTA_HOLD_REASON } from "@pwragent/owner-core/thread-turn-queue";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
@@ -625,7 +626,7 @@ export class ScheduledThreadActionService {
       }
       // Dismissing a failure only takes its row out of the queue. A thread
       // born from this action keeps its failed scheduled start.
-      const dismissed = this.options.store.dismissFailed(current.id, this.now());
+      const dismissed = this.options.store.dismissFailed(current.id, this.now(), request.recoverReviewStep);
       if (!dismissed) {
         throw new Error("The scheduled action can no longer be cancelled.");
       }
@@ -641,10 +642,10 @@ export class ScheduledThreadActionService {
       // The durable action can outlive the process-local FIFO. A missing
       // queue entry after restart must not make the held action undeletable.
       cancelled = cancelledInRegistry
-        ? this.options.store.markCancelled(current.id, this.now())
-        : this.options.store.cancel(current.id, this.now());
+        ? this.options.store.markCancelled(current.id, this.now(), undefined, request.recoverReviewStep)
+        : this.options.store.cancel(current.id, this.now(), request.recoverReviewStep);
     } else if (current.status === "held" || current.status === "scheduled") {
-      cancelled = this.options.store.cancel(current.id, this.now());
+      cancelled = this.options.store.cancel(current.id, this.now(), request.recoverReviewStep);
     } else if (current.status === "queued" && current.queueEntryId) {
       const cancelledInRegistry = current.kind === "review"
         ? this.options.registry.cancelPendingReview(
@@ -658,7 +659,7 @@ export class ScheduledThreadActionService {
       if (!cancelledInRegistry) {
         throw new Error("The scheduled action is no longer waiting.");
       }
-      cancelled = this.options.store.markCancelled(current.id, this.now());
+      cancelled = this.options.store.markCancelled(current.id, this.now(), undefined, request.recoverReviewStep);
     }
     if (!cancelled) {
       const latest = this.options.store.get(current.id);
@@ -1411,6 +1412,7 @@ function validateScheduledActionRequest(
   if (request.kind === "review" && !request.review) {
     throw new Error("Scheduled reviews require review configuration.");
   }
+  if (reviewStepTooLong(request.review?.continuation)) throw new Error(REVIEW_STEP_TOO_LONG);
   if (request.kind === "review" && !request.displayText.trim()) {
     throw new Error("Scheduled review display text is required.");
   }

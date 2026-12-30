@@ -120,6 +120,19 @@ describe("Star Map review setup Auto-fix", () => {
     expect(Boolean(screen.queryByRole("button", { name: "Use next step: Make a PR" }))).toBe(suggested);
   });
 
+  it("blocks Enter with an oversized next step and keeps the field editable", () => {
+    const onSubmit = vi.fn();
+    render(<StarMapReviewSetup busy={false} backend={backend(true)} directories={[]} nextStepSupported
+      onCancel={vi.fn()} onSubmit={onSubmit} submitting={false} thread={thread} />);
+    const field = screen.getByRole("textbox", { name: "Then, after the review" });
+    fireEvent.change(field, { target: { value: "😀".repeat(8193) } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent("32,768");
+    fireEvent.change(field, { target: { value: "Short" } });
+    expect(screen.getByRole("button", { name: "Start review" })).toBeEnabled();
+  });
+
   it("keeps typed text and blocks Start if the route loses support", async () => {
     const onSubmit = vi.fn();
     const setup = (nextStepSupported: boolean) => <StarMapReviewSetup busy={false} backend={backend(true)} directories={[]}

@@ -176,11 +176,15 @@ function reviewSteps(marked: boolean): Witness[] {
   const read = tuple(10, tuple("project", "x", selection));
   const action = tuple("x", "codex", "thread", "review", "desktop", "scheduled", 2, "Review")
     .set(10, review).set(19, 1).set(20, 1);
-  const page = tuple(3, new Uint8Array(32), tuple(1, 2), new Uint8Array(32), new Uint8Array(16),
-    [tuple("x", "review", "scheduled", "Review", 2, action)]).set(10, tuple());
+  const rows = [tuple("x", "review", "scheduled", "Review", 2, action)];
+  if (marked) {
+    const legacy = new Map(action).set(1, "large").set(10, tuple(tuple("uncommittedChanges")).set(15, true));
+    rows.push(tuple("large", "review", "scheduled", "Review", 2, legacy));
+  }
+  const page = tuple(3, new Uint8Array(32), tuple(1, 2), new Uint8Array(32), new Uint8Array(16), rows).set(10, tuple());
   const status = tuple(["turn"], [], marked ? [["turn", step]] : undefined);
   const autoFix = tuple("readReviewAutoFix", identity, marked ? true : undefined);
-  const disarm = dispatch("todo.change", tuple("disarmReviewAutoFix", tuple("codex", "thread", "other")), 8n, owner);
+  const disarm = dispatch("todo.change", tuple("disarmReviewAutoFix", tuple("codex", "thread", "other", marked ? step : undefined)), 8n, owner);
   disarm.reply = tuple("x", "x", new Uint8Array(32), "completed", 1, 2, 10, undefined,
     tuple("disarmReviewAutoFix", tuple(false, status)), "completed", "todo.change", owner, tuple(1, 2));
   const lookup = tuple("todo.change", "x", "x", owner);
@@ -486,6 +490,9 @@ it("rejects unrequested steps in scheduled and Auto-fix replies and streams", ()
       expect(() => validatePwf3Response(method, request, marked.reply)).toThrow(SchemaError);
     }
   }
+  const unmarked = tuple("todo.change", "x", "x", 0, new Uint8Array(32), tuple("x"),
+    tuple("disarmReviewAutoFix", tuple("codex", "thread", "turn", "Make a PR")));
+  expect(() => getPwf3Operation("command.dispatch")!.resolve(unmarked)).toThrow(SchemaError);
   const invalid = tuple("todo.cards", tuple("readReviewAutoFix", tuple("codex", "thread"), false));
   expect(() => validatePwf3Request("domain.read", invalid)).toThrow(SchemaError);
 });

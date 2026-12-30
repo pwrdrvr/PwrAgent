@@ -133,7 +133,9 @@ export function useReviewAutoFix(identity: ThreadReviewIdentity | undefined) {
     setBusy(true);
     setError(undefined);
     try {
+      const displayedStep = status?.nextSteps?.[turnId];
       const response = await api.disarmReviewAutoFix({ backend, threadId, turnId,
+        ...(displayedStep && { displayedStep }),
         ...(instanceId ? { federationTarget: { scope: "remote", instanceId } } : {}),
       });
       setStatus(response.status);
@@ -142,7 +144,7 @@ export function useReviewAutoFix(identity: ThreadReviewIdentity | undefined) {
     } finally {
       setBusy(false);
     }
-  }, [api, backend, threadId, instanceId]);
+  }, [api, backend, threadId, instanceId, status]);
   return { status, disarm, busy, error };
 }
 

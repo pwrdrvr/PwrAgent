@@ -1,3 +1,4 @@
+import { REVIEW_STEP_BYTES } from "./review-continuation";
 import {
   array, bool, bytes, enumeration as one, literal as lit, optional as opt, pair,
   SchemaError, struct as row, tagged, text, union, type Schema,
@@ -914,7 +915,7 @@ const runThreadTodoActionRequest = row({
   seenNativeAccessMode: opt(valueText),
 });
 const raiseThreadTodoPlanRequest = row({ backend, threadId: valueText, title: valueText, items: array(valueText, 4096) });
-const disarmReviewAutoFixRequest = row({ backend, threadId: valueText, turnId: valueText });
+const disarmReviewAutoFixRequest = row({ backend, threadId: valueText, turnId: valueText, displayedStep: opt(text(REVIEW_STEP_BYTES)) });
 const reviewThreadTodoCiDeploymentRequest = row({
   id: valueText,
   url: valueText,

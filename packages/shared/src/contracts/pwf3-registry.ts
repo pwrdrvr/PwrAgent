@@ -1,3 +1,4 @@
+import { REVIEW_STEP_BYTES } from "./review-continuation";
 import { inboxLimits } from "../action-inbox";
 import { nil } from "./pwf3-history-entry";
 import { placementReport } from "./pwf3-phone-placement";
@@ -368,7 +369,7 @@ const reviewOptions = row({
   target: reviewTarget, delivery: opt(one("inline", "detached")), cwd: opt(text(4096, 1)),
   runMode: opt(one("codex-sub-agent", "pwragent-sub-agent", "claude-code-review")),
   afterReview: opt(one("auto-fix", "wait")), reviewBackend: opt(nativeBackend), model: opt(id),
-  serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool), continuation: opt(body),
+  serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool), continuation: opt(text(REVIEW_STEP_BYTES)),
 });
 const reviewSource = row({ ownerId: id, requestId: id, connectionId: opt(id), surfaceSelector: opt(label), instanceId: opt(peer) });
 const attribution = row({
@@ -394,7 +395,7 @@ const previousScheduledReview = {
   serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool), messagingSource: opt(reviewSource),
   todo: opt(row({ id, allowOpenItems: opt(bool) })), draftText: opt(body),
 };
-const scheduledReview = { ...previousScheduledReview, continuation: opt(body) };
+const scheduledReview = { ...previousScheduledReview, continuation: opt(text(REVIEW_STEP_BYTES)) };
 // Only the owner can capture a review. The write grammar deliberately
 // accepts URL references without a caller-supplied repository snapshot.
 const capturedReview = {
@@ -765,7 +766,7 @@ export const collections = {
     transitionId: id, fromMode: id, toMode: id, status: id, time: u64,
   })),
   [Id.SCHEDULED_ACTIONS]: collection(6, 1n, union(threadScope,
-    row({ kind: lit("project"), projectKey: text(4106, 1), scheduleSelection: opt(scheduleSelection) })), scheduledItem(scheduledReview)),
+    row({ kind: lit("project"), projectKey: text(4106, 1), scheduleSelection: opt(scheduleSelection) })), scheduledItem({ ...scheduledReview, continuationTooLong: opt(lit(true)) })),
   [Id.THREAD_TODOS]: collection(3, 1n, workScope, todo),
   [Id.THREAD_DEPENDENCIES]: collection(4, 1n, union(threadScope, project,
     row({ kind: lit("feed"), feedId: id, dependencySelection: opt(dependencySelection) })), edge),
@@ -3067,8 +3068,8 @@ function buildRegistry() {
 
   for (const tag of Object.keys(commands) as CommandTag[]) {
     const { profileId, mask, phoneVersion } = commands[tag];
-    const { dispatch, lookup, receipt } = commandSchemas(tag);
     if (tag === "todo.change") {
+      const { dispatch, lookup, receipt } = commandSchemas(tag);
       // Bind the offer to the command identity so receipt reads and streams
       // select the same reply even after a reconnect.
       const previous = commandRecords(tag, ownerTarget, ownerWork.todoChangeRequest, ownerWork.previousTodoChangeReply);
@@ -3076,10 +3077,17 @@ function buildRegistry() {
       const select = ({ target }: { target: object }) => "nextSteps" in target
         ? { additionalProfiles: [[2, PWF3_REVIEW_CONTINUATION_VERSION]] as const }
         : { responseSchema: previous.receipt };
-      register("command.dispatch", profileId, mask, dispatch, receipt, options, select);
+      register("command.dispatch", profileId, mask, dispatch, receipt, options, (request) => {
+        if (request.typedInput.kind === "disarmReviewAutoFix" && request.typedInput.value.displayedStep !== undefined
+          && !request.target.nextSteps) {
+          throw new SchemaError("constraint", ["typedInput"], "a displayed step requires the review continuation offer");
+        }
+        return select(request);
+      });
       register("command.receipt", profileId, mask, lookup, receipt, options, select);
       continue;
     }
+    const { dispatch, lookup, receipt } = commandSchemas(tag);
     if (tag === "git.merge") {
       const options = { variant: tag, profileVersion: PWF3_GIT_WORKSPACE_VERSION, phoneRoute: viewerRoute };
       register("command.dispatch", profileId, mask, dispatch, receipt, options, ({ typedInput }) =>

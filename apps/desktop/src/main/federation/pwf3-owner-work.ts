@@ -197,17 +197,16 @@ export function ownerWork(desktop: Pick<DesktopEngineServices, "registry" | "rev
           case "disarmReviewAutoFix": {
             const { backend, threadId, turnId } = input.value;
             const thread = { backend, threadId };
-            const hiddenStep = () => desktop.reviews.readReviewAutoFix(thread).status.nextSteps?.[turnId];
-            const placement = !target.nextSteps && hiddenStep() && await readThreadTodoPlacement(desktop.registry, thread);
-            // Recheck after placement. Nothing may yield between observing
-            // the step, dropping it from memory and saving its card.
+            const seen = input.value.displayedStep;
+            const current = desktop.reviews.readReviewAutoFix(thread).status.nextSteps?.[turnId];
+            const placement = current && current !== seen && await readThreadTodoPlacement(desktop.registry, thread);
             beforeWrite();
-            const step = placement && hiddenStep();
-            const result = desktop.reviews.disarmReviewAutoFix(input.value);
-            if (placement && step && result.disarmed) {
+            const result = desktop.reviews.disarmReviewAutoFix({ ...thread, turnId }, step => {
+              if (step === seen) return;
+              if (!placement) throw new CommandError(E.ERR_CONFLICT);
               addReviewNextStepCard(getThreadTodoService(), thread, placement,
                 "Auto-fix was stopped on a computer that couldn't show the review's next step. The step wasn't sent.", step);
-            }
+            });
             return { ...completed, result: { kind: input.kind, value: clean(wireAutoFix(result, target.nextSteps)) } };
           }
           case "reviewCiDeployment":

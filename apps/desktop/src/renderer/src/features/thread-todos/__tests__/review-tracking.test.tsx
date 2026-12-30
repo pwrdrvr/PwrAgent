@@ -549,7 +549,7 @@ describe("review Auto-fix status", () => {
     await screen.findByText(label);
     expect(screen.getByText(note)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: button }));
-    expect(api.disarmReviewAutoFix).toHaveBeenCalledWith({ backend: "codex", threadId: "owner", turnId: "turn-review" });
+    expect(api.disarmReviewAutoFix).toHaveBeenCalledWith({ backend: "codex", threadId: "owner", turnId: "turn-review", displayedStep: "Make a PR" });
     await waitFor(() => expect(screen.queryByText(label)).not.toBeInTheDocument());
   });
 

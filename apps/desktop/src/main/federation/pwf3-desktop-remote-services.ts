@@ -99,6 +99,7 @@ export async function requestNativeThreadTodoOperation(
 ): Promise<unknown> {
   const value = omitUndefinedFields(request);
   const steps = client.threadsVersion >= PWF3_REVIEW_CONTINUATION_VERSION ? { nextSteps: true as const } : {};
+  if (operation === "disarmReviewAutoFix" && !steps.nextSteps) delete value.displayedStep;
   switch (operation) {
     case "listTodos":
     case "listReviews":

@@ -303,7 +303,7 @@ import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../l
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
 import { prefersClaudeCodeReview, resolveReviewRunMode } from "../../lib/review-run-mode";
 import { ReviewAutoFixSwitch } from "./ReviewAutoFixSwitch";
-import { REVIEW_NEXT_STEP_OPEN_FINDINGS, REVIEW_NEXT_STEP_UNAVAILABLE, ReviewNextStepField, suggestsPullRequest, supportsReviewNextStep } from "./ReviewNextStepField";
+import { REVIEW_NEXT_STEP_OPEN_FINDINGS, reviewNextStepError, ReviewNextStepField, suggestsPullRequest, supportsReviewNextStep } from "./ReviewNextStepField";
 import {
   orderReviewPullRequests,
   ReviewPullRequestPicker,
@@ -6984,7 +6984,8 @@ function useComposerController(props: ComposerProps) {
   const reviewOwnerTarget = reviewThreadFederationTarget ?? rendererFederationTarget;
   const reviewNextStepSupported = Boolean(props.thread)
     && supportsReviewNextStep(reviewOwnerTarget, reviewThreadOwnerSummary?.capabilities.reviewContinuationOwner);
-  const reviewStepBlocked = !reviewNextStepSupported && Boolean(reviewConfig?.nextStep?.trim());
+  const reviewStepError = reviewNextStepError(reviewNextStepSupported, reviewConfig?.nextStep);
+  const reviewStepBlocked = Boolean(reviewStepError);
   const reviewPullRequestsTogether = reviewPullRequestBatch
     && reviewPullRequestSetSupported
     && selectedReviewPullRequests.length <= PULL_REQUEST_SET_MAX
@@ -8711,8 +8712,9 @@ function useComposerController(props: ComposerProps) {
   const submitReviewConfig = async (
     config: ReviewConfigState | undefined,
   ): Promise<void> => {
-    if (!reviewNextStepSupported && config?.nextStep?.trim()) {
-      setSendError(REVIEW_NEXT_STEP_UNAVAILABLE);
+    const stepError = reviewNextStepError(reviewNextStepSupported, config?.nextStep);
+    if (stepError) {
+      setSendError(stepError);
       return;
     }
     // A checked PR this project can no longer review (detached while the
@@ -15008,7 +15010,12 @@ function useComposerController(props: ComposerProps) {
                   const actionId = queued.scheduledActionId ?? queued.failedScheduledActionId;
                   if (actionId && queued.reviewCommand && reviewOwnerTarget?.scope === "remote") {
                     const cancel = props.desktopApi?.cancelScheduledThreadAction;
+                    // An older owner can refuse dismissal of an already
+                    // terminal failure. Still check for a changed step first.
+                    const allowLocalEdit = queued.failedScheduledActionId && !queued.scheduledActionId
+                      && !queued.reviewCommand.continuation && !reviewNextStepSupported;
                     if (!cancel) {
+                      if (allowLocalEdit) return editQueuedTurn();
                       setSendError("Scheduled action cancellation is unavailable.");
                       return;
                     }
@@ -15023,6 +15030,7 @@ function useComposerController(props: ComposerProps) {
                         }
                         editQueuedTurn();
                       } catch (error) {
+                        if (allowLocalEdit) return editQueuedTurn();
                         setSendError(error instanceof Error ? error.message : String(error));
                       }
                     });
@@ -15786,7 +15794,7 @@ function useComposerController(props: ComposerProps) {
               disabled={reviewSeparateBatch && !reviewStepBlocked}
               suggestPullRequest={reviewConfig?.target !== "pullRequest" && suggestsPullRequest(props.thread?.prs)}
               onChange={(nextStep) => {
-                if (reviewStepBlocked && !nextStep.trim()) {
+                if (!reviewNextStepSupported && reviewStepBlocked && !nextStep.trim()) {
                   const panel = reviewConfigRef.current;
                   requestAnimationFrame(() => (panel?.querySelector<HTMLButtonElement>(".composer__primary-action:not(:disabled)")
                     ?? panel?.querySelector<HTMLButtonElement>("[data-review-dismiss]"))?.focus());
@@ -15828,7 +15836,7 @@ function useComposerController(props: ComposerProps) {
             </button>
           </div>
         </div>
-        {reviewStepBlocked ? <p role="alert" className="composer__review-note">{REVIEW_NEXT_STEP_UNAVAILABLE}</p> : null}
+        {reviewStepError ? <p role="alert" className="composer__review-note">{reviewStepError}</p> : null}
         {reviewAutoFixSupported && reviewPullRequestBatch ? (
           <p className="composer__review-note">
             {reviewPullRequestsTogether

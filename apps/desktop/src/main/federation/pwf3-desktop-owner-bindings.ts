@@ -1,4 +1,5 @@
 import { readReviewPage } from "./pwf3-git-review";
+import { reviewStepTooLong } from "@pwragent/shared/contracts/review-continuation";
 import { ownerWork, recoverHiddenReviewStep } from "./pwf3-owner-work";
 import { ownerAccess } from "./pwf3-full-access";
 import { forgeReply } from "@pwragent/shared/contracts/pwf3-forge-reads";
@@ -719,11 +720,14 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
     },
     async cancel(input) {
       const prior = await current(input, input);
-      if (!prior) return false;
-      const { action } = await requireFn(backend.cancelScheduledThreadAction)({ id: input.actionId });
+      if (!prior || reviewStepTooLong(prior.review?.continuation)) return false;
+      const { action } = await requireFn(backend.cancelScheduledThreadAction)({
+        id: input.actionId,
+        ...(!input.nextSteps && prior.review?.continuation && { recoverReviewStep: true as const }),
+      });
       // Older viewers cancel for both Edit and Delete, with no way to say
       // which. Keep the unseen instruction out of the replacement review.
-      if (!input.nextSteps && action.status === "cancelled" && action.review?.continuation) {
+      if (action.status === "cancelled" && action.review?.recoverOnCancel && action.review.continuation) {
         await recoverHiddenReviewStep(registry, local(input), action.review.continuation, action.id, prior.status === "cancelled");
       }
       return true;

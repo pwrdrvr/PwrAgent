@@ -3,6 +3,7 @@
   "usage-checkpoints-long-turn": {"commits": 120, "note": "A turn reporting every 10 seconds for 20 minutes: 120 flushes and 5 checkpoint rows, no added commit. Control inside one step wrote 1483232 WAL bytes. At most 12 rows per line per hour: 10 turns reporting for 8 hours add 960 rows a day.", "observedWalBytes": 1503800, "rowsChanged": 125, "statements": 245},
   "pr-clean-review-moved-head": {"commits": 2, "note": "One clean result and one review offer for a new change. No fixed-through write.", "observedWalBytes": 53560, "rowsChanged": 2, "statements": 2},
   "pr-review-recover-uncovered-merge": {"commits": 1, "note": "Withdraw a proven stale automatic merge once on recovery. Repeat observations write nothing.", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1},
+  "review-hidden-disarm": {"commits": 4, "note": "Disarm an armed review and recover its unseen step.", "observedWalBytes": 45320, "rowsChanged": 4, "statements": 5},
   "review-hidden-step": {"commits": 1, "note": "One unseen review step returned to the operator.", "observedWalBytes": 24752, "rowsChanged": 1, "statements": 1},
   "correction-recurrence": {"commits": 17, "note": "One model-free review and generation receipt", "observedWalBytes": 333720, "rowsChanged": 32, "statements": 33},
   "tool-family-success": {"commits": 0, "note": "One ordinary successful family with settlement", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},

@@ -165,7 +165,11 @@ export type ReviewAutoFixStatus = {
 export type ReadReviewAutoFixRequest = ThreadReviewIdentity;
 
 /** Turns Auto-fix off for one running review, and drops its next step. */
-export type DisarmReviewAutoFixRequest = ThreadReviewIdentity & { turnId: string };
+export type DisarmReviewAutoFixRequest = ThreadReviewIdentity & {
+  turnId: string;
+  /** Only an exact match authorizes discarding the step without recovery. */
+  displayedStep?: string;
+};
 
 /** A finding status by its current name, or undefined when it names none. */
 export function normalizeThreadReviewItemStatus(value: unknown): ThreadReviewItemStatus | undefined {

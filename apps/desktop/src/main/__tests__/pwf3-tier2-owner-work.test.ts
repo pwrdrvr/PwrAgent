@@ -145,7 +145,8 @@ it.each([false, true])("preserves owner action options and partial results, rout
     const perform = vi.fn(() => response);
     Object.assign(desktop.reviews, { [name]: perform });
     expect(await todo(client, name, request), name).toEqual(response);
-    expect(perform.mock.calls, name).toEqual([[request]]);
+    expect(perform.mock.calls, name).toEqual(name === "disarmReviewAutoFix"
+      ? [[request, expect.any(Function)]] : [[request]]);
   }
 });
 

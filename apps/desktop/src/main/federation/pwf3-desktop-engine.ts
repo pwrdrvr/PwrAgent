@@ -1,4 +1,5 @@
 import { SAVED_VISUALIZATION_TYPE } from "./federation-file-pull";
+import { REVIEW_STEP_ON_OWNER } from "@pwragent/shared/contracts/review-continuation";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { OwnerEvent } from "@pwragent/shared/contracts/pwf3-registry";
 import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-contract";
@@ -4873,6 +4874,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     }
     if (!client) return super.cancelScheduledThreadAction({ id: request.id });
     const { target, existing, action } = await readAction(client, request.id);
+    if (action.review?.continuationTooLong) throw new Error(REVIEW_STEP_ON_OWNER);
     if (supportsSteps && request.expectedReviewContinuation !== undefined
       && (!action.review || (action.review.continuation ?? null) !== request.expectedReviewContinuation)) {
       return { action, reviewChanged: true as const };

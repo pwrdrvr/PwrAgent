@@ -1,3 +1,4 @@
+import { reviewStepTooLong, REVIEW_STEP_TOO_LONG } from "@pwragent/shared/contracts/review-continuation";
 import { isDaybreak, reviewCyberProgram, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import {
   PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
@@ -840,6 +841,8 @@ export class ManagedReviewService {
     launch?: FactoryReviewLaunch,
   ): Promise<StartReviewResponse> {
     this.host().assertThreadOwnership();
+    // Previously scheduled reviews can already have a longer instruction.
+    if (!trustedSnapshot && reviewStepTooLong(params.continuation)) throw new Error(REVIEW_STEP_TOO_LONG);
     const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
     const ownsStartGuard = !pinnedBranchReview && !this.guardedDrainReviewRequests.has(params);
     // Pause queued turn drains across async review preparation so a concurrent

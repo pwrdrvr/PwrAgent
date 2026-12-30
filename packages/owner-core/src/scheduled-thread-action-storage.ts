@@ -163,8 +163,8 @@ export interface ScheduledThreadActionStorage {
    * `queued`, or `held`) as `reviewFix: true` on disk.
    */
   markTurnReviewFix(id: string, now: number): ScheduledThreadAction | undefined;
-  cancel(id: string, now: number): ScheduledThreadAction | undefined;
-  dismissFailed(id: string, now: number): ScheduledThreadAction | undefined;
+  cancel(id: string, now: number, recoverReviewStep?: true): ScheduledThreadAction | undefined;
+  dismissFailed(id: string, now: number, recoverReviewStep?: true): ScheduledThreadAction | undefined;
   claim(id: string, params: ScheduledThreadActionClaim): ScheduledThreadAction | undefined;
   claimNextDue(params: ScheduledThreadActionClaim): ScheduledThreadAction | undefined;
   /**
@@ -238,6 +238,7 @@ export interface ScheduledThreadActionStorage {
     id: string,
     now: number,
     ownerId?: string,
+    recoverReviewStep?: true,
   ): ScheduledThreadAction | undefined;
   renewClaims(ownerId: string, now: number, leaseExpiresAt: number): void;
   expiredClaimOwnerIds(now: number): string[];

@@ -150,9 +150,11 @@ provider requires manual dispatch. Stopping or cancelling the review or its
 fix drops the step.
 
 Federation carries **Then** when the viewer, every gateway and the owner
-support THREADS_CORE 22. An older route still supports ordinary reviews.
+support THREADS_CORE 25. An older route still supports ordinary reviews.
 The viewer keeps an already typed step visible if support disappears and
-waits for the operator to clear it or reconnect.
+waits for the operator to clear it or reconnect. The limit is 32,768 UTF-8
+bytes. A longer step saved before this limit stays on the owner. The remote
+queue flags that review for editing on its owning computer.
 
 **Edit** cancels a queued review before opening the panel. The viewer checks
 the step against a fresh read first. A changed step refreshes the row and
@@ -160,8 +162,14 @@ leaves it queued. An older viewer cannot tell the owner whether a cancellation w
 an edit or a deletion. If it cancels a review or turns off Auto-fix without
 seeing a step, the updated owner returns that instruction on a **Send the
 next step after review** card. The operator decides whether to send it.
-One recovery costs one SQLite commit (about 25 KB WAL, or 0.25 MB per day
-at ten recoveries). Reads add no writes.
+The cancelled action records whether the cancelling viewer needed recovery.
+A retry can then repair a missing card without reviving an intentional
+discard. Disarm compares the displayed step with the armed one. If a
+recovery card is needed and cannot be saved, the review stays armed.
+The recovery card alone costs one SQLite commit (about 25 KB of WAL).
+The full federated disarm command, including its receipt and card, costs
+four commits (about 45 KB of WAL, or 0.45 MB per day at ten disarms).
+Reads add no writes.
 
 A repair turn locks further non-operator `start_review` calls in the thread's
 admission record (`lockedAfterRepair`). For Codex, either the start response or
