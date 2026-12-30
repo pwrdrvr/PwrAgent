@@ -96,10 +96,12 @@ export async function syncFactoryHeadlessInventory(
   runtime: Pick<FactoryAutopilotRuntime, "syncInventory" | "engine" | "readPolicy">,
   request: ForgeCiClient["requestGithub"],
   observeCommits: (input: Parameters<FactoryAutopilotPostMerge["observeMainCommits"]>[0]) => Promise<void>,
+  checked?: () => void,
 ): Promise<void> {
   if (!active() || !inventory?.repository.id || inventory.inventory !== "observed") return;
   const repository = `${inventory.repository.owner}/${inventory.repository.name}`;
   const repositoryId = inventory.repository.id;
+  let applied = false;
   const outOfScopePrNumbers = inventory.remotePullRequests?.map((pr) => pr.number);
   await runtime.syncInventory({
     action: "sync_inventory", projectKey,
@@ -107,17 +109,19 @@ export async function syncFactoryHeadlessInventory(
     pullRequests: factoryInventorySyncInputs(inventory.pullRequests),
     ...(inventory.viewerLogin ? { viewerLogin: inventory.viewerLogin } : {}),
     ...(outOfScopePrNumbers && outOfScopePrNumbers.length > 0 ? { outOfScopePrNumbers } : {}),
-  }, active);
+  }, active, () => { applied = true; });
   if (!active()) return;
   const runs = runtime.engine.listRuns(projectKey, 200);
   const { terminal, commits } = await readFactoryHeadlessOutcomes(inventory, runs, request, active);
   if (!active()) return;
   if (terminal.length) {
+    const initialApplied = applied;
+    applied = false;
     await runtime.syncInventory({
       action: "sync_inventory", projectKey,
       repository, repositoryId,
       pullRequests: terminal,
-    }, active);
+    }, active, () => { applied = initialApplied; });
   }
   const hasMergedRuns = terminal.some((pr) => pr.lifecycle === "merged")
     || runs.some((run) =>
@@ -130,4 +134,5 @@ export async function syncFactoryHeadlessInventory(
       await observeCommits({ projectKey, repository: { slug: repository, id: repositoryId }, commits, effectiveMode: mode, active });
     }
   }
+  if (applied && active() && !inventory.truncated && runs.length < 200) checked?.();
 }

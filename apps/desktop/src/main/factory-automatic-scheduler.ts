@@ -71,6 +71,7 @@ export type FactoryLaunchResult =
   };
 
 export interface FactoryLaunchOwner {
+  beginBoardSweep?(): (items?: readonly FactoryLocalItem[], failures?: ReadonlySet<string>) => void;
   advance(input: FactoryLaunchInput): Promise<FactoryLaunchResult>;
   /** Compare receipts without dispatching, repairing, resuming a gate or authorizing publication. */
   reuse?(input: FactoryLaunchInput, source: { headOid: string; baseOid: string }): Promise<boolean>;
@@ -521,14 +522,23 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
   async function sweep() {
     while (requested && !disposed) {
       requested = false;
+      const finish = ports.owner.beginBoardSweep?.();
       try {
+        const failures = new Set<string>();
         const items = await ports.discover();
         for (const item of items) {
           if (disposed) return;
           try { await advance(item); }
-          catch (error) { ports.failed(error); }
+          catch (error) {
+            failures.add(item.projectKey);
+            ports.failed(error);
+          }
         }
-      } catch (error) { ports.failed(error); }
+        if (!disposed) finish?.(items, failures);
+      } catch (error) {
+        finish?.();
+        ports.failed(error);
+      }
     }
   }
 

@@ -219,7 +219,10 @@ async function launch(net, { frame, version, now } = {}) {
   const life = new AbortController();
   const sockets = new Map();
   const drop = () => { for (const socket of sockets.values()) socket.session.close(); };
+  // A retry can fire on the computer's cleanup tick. The terminated phone
+  // must be unable to open another socket, even if this network is reused.
   endPage = () => { life.abort(); drop(); };
+  net.ended = endPage;
   const host = { id: gatewayId, hostname: "studio.example.com", label: "Studio", team: "team.cloudflareaccess.com",
     key: Buffer.from(net.gateway.identity.key).toString("base64url"), device: net.user.key.toString("base64url"), protocol: 3, provisioned: true };
   const { keychain, files, user } = net;
@@ -767,6 +770,19 @@ it("restores the draft when the computer refuses the turn itself", async () => {
   page.$("#send").click();
   await said(page, "Sent");
   expect(net.studio.turns).toEqual([{ thread: "same", text: "Again", images: [1, 2] }]);
+});
+
+it.each([false, true])("redials after losing a socket only if the app still runs (ended %s)", async ended => {
+  const net = await network();
+  const page = await launch(net);
+  await page.thread("same on " + gatewayId);
+  const dials = page.dials();
+  page.drop();
+  await settled();
+  if (ended) net.ended();
+  // Cover the whole first retry window, including a timer already armed at exit.
+  await pass(1000);
+  expect(page.dials() > dials).toBe(!ended);
 });
 
 it("keeps a draft’s images across a restart of the app, for its own thread only", async () => {
@@ -2144,7 +2160,7 @@ it.each(["as they began", "after a restart"])("does the same small work for each
 // The promises of a slow start, whatever the person does meanwhile: one thread,
 // its message sent once or given back, no word lost, and nobody taken away from
 // where they went. `settle` is the step at which the computer is done.
-async function live({ ops, settle, end, photo = false }) {
+async function live({ ops, settle, end, photo = false, reconnect = false }) {
   const net = await network();
   net.saved = savedStore();
   const first = photo ? "" : "Fix the build";
@@ -2196,9 +2212,18 @@ async function live({ ops, settle, end, photo = false }) {
   } else {
     if (over()) page.$("#back").click();
     const [row] = starting(page);
-    if (row) row.click();
-    else await page.thread("new-1 on " + gatewayId);
-    await pass(1000);
+    if (reconnect) {
+      expect(row?.textContent).toContain("Setup failed");
+      page.drop();
+      net.unreachable = true;
+      setTimeout(() => { net.unreachable = false; }, 1400);
+    }
+    if (row) {
+      row.click();
+      // As in page.thread, the hidden composer is empty until this phone
+      // opens its draft. A reconnect can outlast a fixed clock advance.
+      await soon(() => expect(page.$("footer").hidden).toBe(false));
+    } else await page.thread("new-1 on " + gatewayId);
     expect(page.$("#composer textarea").value).toBe(words);
     page.$("#back").click();
   }
@@ -2208,6 +2233,10 @@ const doing = fc.record({
   ops: fc.array(fc.constantFrom("back", "back", "row", "ring", "other", "type", "type", "steps", "drop", "short", "wait", "restart"), { maxLength: 10, size: "max" }),
   settle: fc.nat(10), end: fc.constantFrom("ok", "ok", "setup", "lost"), photo: fc.boolean(),
 });
+it("keeps a failed setup draft through recovery, typing and another reconnect", () => live({
+  ops: ["steps", "drop", "restart", "type", "other", "back", "wait", "steps", "drop", "back"],
+  settle: 0, end: "setup", reconnect: true,
+}));
 it("keeps the words written before a person left and the thread started", () => live({ ops: ["type", "back"], settle: 0, end: "ok" }));
 it.each([["its page", ["type"]], ["the list", ["type", "back"]]])("sends photos alone before the words written on %s after them", (_place, ops) =>
   live({ ops, settle: 9, end: "ok", photo: true }));

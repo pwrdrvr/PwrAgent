@@ -10,6 +10,8 @@ import { SpokenConsent, type ConsentEffect, type PhoneSound } from "./spoken-con
 import { isVoiceApproval, planVoiceRequest } from "./voice-request";
 import { mergeCard, mergeQuestion, sameMergeCard, type MergeTarget, type VoiceMerge } from "./voice-merge";
 import { PhonePlacement } from "./phone-placement";
+import { PhoneFactory, type PhoneBoard } from "./phone-factory";
+import { phoneReadScope, phoneReads } from "./phone-reads";
 
 const log = getMainLogger("pwragent:phone-voice");
 
@@ -53,7 +55,11 @@ export type PhoneReach = {
   access(owner: string | undefined): number | "offline";
   /** Whether another computer itself lets this phone read its threads. Asks it, and fails closed. */
   shares(owner: string, discovered?: boolean): Promise<boolean>;
-  inbox<K extends InboxCall["tag"]>(owner: string | undefined, call: Extract<InboxCall, { tag: K }>): Promise<InboxReply<K>>;
+  /** Same read-only board as Inbox, only on a capable phone link. */
+  factory?(owner: string | undefined, signal: AbortSignal): Promise<PhoneBoard>;
+  /** Pin a read or confirmation to the phone and the original owner route. */
+  inboxCurrent?(owner: string | undefined): () => boolean;
+  inbox<K extends InboxCall["tag"]>(owner: string | undefined, call: Extract<InboxCall, { tag: K }>, signal?: AbortSignal): Promise<InboxReply<K>>;
   /** Runs one action of a to-do card, exactly as its button on the phone does. */
   todo(owner: string | undefined, item: InboxReply<"item">, action: "done" | "run", as: ActionId, phoneStart?: import("../federation/connect-start-admission").PhoneStart): Promise<void>;
   prepareMerge?(owner: string | undefined, target: MergeTarget, signal: AbortSignal,
@@ -133,8 +139,10 @@ export class PhoneVoiceCall {
   private spoken: boolean;
   private visibleConfirmed = false;
   private approvalsConfirmed = true;
+  private reconnected = false;
   private muted = true;
   private mergeLife = new AbortController();
+  private inboxLife = new AbortController();
   // The code distinguishes late transcripts, including across a reconnect.
   // It is not authentication. Never issue the same code twice in a call.
   private readonly firstCode = randomInt(9000);
@@ -143,8 +151,9 @@ export class PhoneVoiceCall {
   private readonly titles = new Map<string, VoiceThread>();
   private readonly placement = new PhonePlacement();
   private placementLine = new AbortController();
+  private readonly factory = new PhoneFactory();
   private shown: { title: string; threads: Map<string, VoiceThread> } | undefined;
-  private readonly read = new Map<string, Detail>();
+  private readonly read = new Map<string, { detail: Detail; current?: () => boolean }>();
 
   constructor(private readonly reach: PhoneReach, private readonly port: {
     emit(event: VoiceEvent): void;
@@ -164,14 +173,18 @@ export class PhoneVoiceCall {
 
   director(): PhoneDirector {
     const { acts, canEnd } = this.port;
-    return { instructions: phoneDirectorInstructions(acts, canEnd), tools: phoneDirectorTools(acts), spec: phoneDirectorSpec(acts, canEnd),
+    const board = !!this.reach.factory;
+    return { instructions: phoneDirectorInstructions(acts, canEnd, board), tools: phoneDirectorTools(acts), spec: phoneDirectorSpec(acts, canEnd, board),
       label: PHONE_VOICE_LABEL, call: (call, forward) => this.tool(call, forward) };
   }
 
   end() {
     if (this.ended) return;
     this.ended = true;
+    this.read.clear();
     this.placementLine.abort();
+    this.factory.cancel();
+    this.inboxLife.abort();
     this.mergeLife.abort();
     this.finish(this.asked?.consent?.withdraw() ?? []);
     this.asked = undefined;
@@ -220,14 +233,19 @@ export class PhoneVoiceCall {
   reconnect() {
     this.startEpoch++;
     this.placementLine.abort();
+    this.factory.cancel();
     this.placementLine = new AbortController();
+    this.inboxLife.abort();
+    this.inboxLife = new AbortController();
+    this.reconnected = true;
     this.visibleConfirmed = false;
     this.approvalsConfirmed = false;
     this.muted = true;
-    for (const [key, detail] of this.read) {
-      if (detail.todo?.todo.action?.type === "merge_pull_request") this.read.delete(key);
-    }
+    this.read.clear();
     this.cancelMerge();
+    // The audio service can finish an old transcript after control recovers.
+    // Leave the Inbox item alone and let any submitted decision settle.
+    if (this.asked) this.withdraw(this.asked, "The phone reconnected. Ask again for a fresh confirmation.");
   }
 
   cancelMerge() {
@@ -280,8 +298,10 @@ export class PhoneVoiceCall {
     // Bind the allow to the exclusion and hardware observed before any discovery.
     const applyAllow = own && tool === "set_computer_use" && args.use === "allow" && typeof args.instanceId === "string"
       ? this.placement.prepareAllow(args.instanceId.trim()) : undefined;
+    // Only the phone's current board read can introduce a computer's name.
+    const board = tool === "factory_status";
     // Excluding an ID must stay synchronous even when it is offline.
-    if (owner && this.reach.discover && !(tool === "set_computer_use" && args.use === "exclude")) {
+    if (owner && !board && this.reach.discover && !(tool === "set_computer_use" && args.use === "exclude")) {
       const epoch = this.startEpoch;
       let found = false;
       try { found = await this.reach.discover(owner); } catch { /* unknown is offline */ }
@@ -290,8 +310,8 @@ export class PhoneVoiceCall {
         return reply(false, "This phone can’t reach that computer now.");
       }
     }
-    const computer = owner === undefined || tool === "set_computer_use" ? undefined : units(this.label(owner), 100);
-    const event = { kind: "tool" as const, use, tool: units(tool, 80), target: this.target(owner, args), computer };
+    const computer = owner === undefined || tool === "set_computer_use" || board ? undefined : units(this.label(owner), 100);
+    const event = { kind: "tool" as const, use, tool: units(tool, 80), target: board ? undefined : this.target(owner, args), computer };
     this.port.emit({ ...event, state: "running" });
     let ok = false;
     try {
@@ -308,7 +328,7 @@ export class PhoneVoiceCall {
     } finally {
       this.running--;
       this.port.emit({ ...event, state: ok ? "done" : "failed" });
-      const changes = own ? tool !== "list_waiting" && tool !== "read_waiting" : NEEDS[tool] !== undefined;
+      const changes = own ? tool !== "list_waiting" && tool !== "read_waiting" && tool !== "factory_status" : NEEDS[tool] !== undefined;
       if (changes) log.info("phone voice action", { source: "phone-voice", device: this.port.device, tool, ok, owner: owner ?? "gateway",
         threadId: typeof args.threadId === "string" ? args.threadId : undefined, key: typeof args.key === "string" ? args.key : undefined });
     }
@@ -338,19 +358,12 @@ export class PhoneVoiceCall {
     const pending = "An approval is still in your inbox.";
     if (this.asked && isVoiceApproval(this.asked.item.kind)) return pending;
     const unknown = "Check your inbox for any pending approvals.";
-    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const result = await Promise.race([
-        this.waitingPages(), new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 2_000); }),
-      ]);
-      const pages = result?.pages;
-      if (pages?.some(({ page }) => page?.items.some(item => isVoiceApproval(item.kind) && !item.answered))) return pending;
-      // A disconnected phone can lose access to every computer at once.
-      return !result?.complete || !pages?.length || pages.some(({ page }) => !page || page.withheld || page.total > page.items.length) ? unknown : "";
+      const { pages, partial } = await this.waitingPages(2_000);
+      if (pages.some(({ page }) => page?.items.some(item => isVoiceApproval(item.kind) && !item.answered))) return pending;
+      return partial ? unknown : "";
     } catch {
       return unknown;
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -371,7 +384,7 @@ export class PhoneVoiceCall {
 
   private allow(owner: string | undefined, mask: number) {
     const access = this.reach.access(owner);
-    if (access === "offline") throw new Refusal(`This phone can’t reach ${this.label(owner)} now.`);
+    if (access === "offline") throw new Refusal("This phone can’t reach that computer now.");
     if ((access & mask) !== mask) {
       throw new Refusal(mask === READ ? `This phone can’t read threads on ${this.label(owner)}.` : `This phone may only read on ${this.label(owner)}. It can’t do that.`);
     }
@@ -662,7 +675,7 @@ export class PhoneVoiceCall {
     const thread: VoiceThread = {
       ...place, computer: units(label(owner), 100), title: units(typeof title === "string" && title.trim() ? title.trim() : known?.title ?? "Untitled thread", 200),
       ...(value.running === true ? { running: true as const } : {}), ...(value.unread === true ? { unread: true as const } : {}),
-      ...(value.needsInput === true || known?.waiting ? { waiting: true as const } : {}),
+      ...(value.needsInput === true || (value.needsInput === undefined && known?.waiting) ? { waiting: true as const } : {}),
     };
     this.titles.delete(placeKey(place));
     this.titles.set(placeKey(place), thread);
@@ -671,8 +684,9 @@ export class PhoneVoiceCall {
   }
 
   /** The list on the phone holds everything this one answer is about. */
-  private show(title: string, threads: VoiceThread[]) {
-    if (!threads.length || this.ended) return;
+  private show(title: string, threads: VoiceThread[], replace = false) {
+    if ((!threads.length && !replace) || this.ended) return;
+    if (replace) this.shown = undefined;
     this.shown ??= { title, threads: new Map() };
     for (const thread of threads) this.shown.threads.set(placeKey(thread), thread);
     const all = [...this.shown.threads.values()].sort((left, right) => Number(!!right.waiting) - Number(!!left.waiting));
@@ -716,6 +730,23 @@ export class PhoneVoiceCall {
   }
 
   private async own(tool: string, args: Record<string, unknown>, owner: string | undefined, applyAllow?: () => boolean): Promise<unknown> {
+    if (tool === "factory_status") {
+      const result = await this.factory.read(this.reach, args);
+      if (this.ended) throw new Refusal("The call ended.");
+      // Keep the most urgent row for each exact owner/thread, and remove
+      // previous answers even when the refreshed board is now empty.
+      const threads = new Map<string, VoiceThread>();
+      for (const item of result.items) {
+        if (!item.backend || !item.threadId) continue;
+        const key = placeKey({ owner: this.owner(item.instanceId), backend: item.backend, threadId: item.threadId });
+        if (threads.has(key)) continue;
+        const [thread] = this.row({ ...item, running: item.state === "working", needsInput: item.state === "needs_you" },
+          () => item.computer);
+        if (thread) threads.set(key, thread);
+      }
+      this.show("Factory", [...threads.values()], true);
+      return result;
+    }
     if (tool === "list_waiting") return await this.waiting();
     if (tool === "set_computer_use") {
       if (!this.port.acts) throw new Refusal("This phone was paired to read only.");
@@ -738,21 +769,33 @@ export class PhoneVoiceCall {
     }
     if (typeof args.key !== "string" || !args.key) throw new Refusal("Pass the item’s key from list_waiting.");
     const { key } = args;
+    const slot = JSON.stringify([owner ?? null, key]);
     if (tool === "read_waiting") {
       this.allow(owner, READ);
-      const detail = await this.reach.inbox(owner, { tag: "item", key });
+      const { signal } = this.inboxLife;
+      const current = this.reach.inboxCurrent?.(owner);
+      const detail = await this.reach.inbox(owner, { tag: "item", key }, signal);
+      if (signal.aborted || current?.() === false) throw new Refusal("The connection changed. Read this item again.");
+      this.allow(owner, READ);
       const description = await this.describe(detail, owner);
-      this.read.set(JSON.stringify([owner ?? null, key]), detail);
+      if (signal.aborted || current?.() === false) throw new Refusal("The connection changed. Read this item again.");
+      this.allow(owner, READ);
+      // Each pin retains its original route. Keep at most one page per call.
+      this.read.delete(slot);
+      this.read.set(slot, { detail, current });
+      if (this.read.size > MAX_WAITING) this.read.delete(this.read.keys().next().value!);
       return description;
     }
     if (!this.port.acts) throw new Refusal("This phone was paired to read only.");
     this.allow(owner, MANAGE);
     if (tool === "ask_for_approval") return await this.askFor(owner, key);
-    const seen = this.read.get(JSON.stringify([owner ?? null, key]));
-    if (!seen) throw new Refusal("Read this item with read_waiting first, and read it to the person.");
+    const cached = this.currentRead(slot);
+    if (!cached) throw new Refusal("Read this item with read_waiting first, and read it to the person.");
+    const { detail: seen, current } = cached;
     if (tool === "mark_todo_done") {
       if (!seen.todo) throw new Refusal("This is not a to-do card.");
-      await this.surely(as => this.reach.todo(owner, seen, "done", as));
+      this.read.delete(slot);
+      await this.surely(as => this.reach.todo(owner, seen, "done", as), current);
       return { done: true, title: seen.item.title };
     }
     if (tool === "answer_question") {
@@ -763,24 +806,32 @@ export class PhoneVoiceCall {
         return { id: String(id ?? ""), values: Array.isArray(values) ? values.map(String) : [], ...(typeof text === "string" && text.trim() ? { text } : {}) };
       });
       if (!answers.length) throw new Refusal("Pass the person’s answer.");
+      this.read.delete(slot);
       const { outcome } = await this.surely(attempt => this.reach.inbox(owner, {
         tag: "decide", attempt, item: seen.item, answer: { key, digest: seen.digest, choice: "submit", answers },
-      }));
-      this.read.delete(JSON.stringify([owner ?? null, key]));
+      }), current);
       return { outcome, thread: seen.item.threadTitle ?? "Untitled thread" };
     }
     throw new Refusal("This tool is unavailable to a phone’s voice call.");
   }
 
-  /** A lost answer is asked for once more. Each computer remembers what it did for an ID. */
-  private async surely<T>(act: (as: ActionId) => Promise<T>, retry = true): Promise<T> {
+  private currentRead(slot: string) {
+    const saved = this.read.get(slot);
+    if (saved?.current?.() !== false) return saved;
+    this.read.delete(slot);
+  }
+
+  /** Reuse the same action ID only while the original connection is intact. */
+  private async surely<T>(act: (as: ActionId) => Promise<T>, current?: () => boolean, retry = true): Promise<T> {
+    const line = this.inboxLife.signal;
+    if (current?.() === false) throw new Refusal("The connection changed. Ask again.");
     const as = { id: randomUUID(), at: Date.now() };
     try { return await act(as); }
     catch (error) {
       if (!retry || !(error instanceof UnansweredError)) throw error;
     }
     try {
-      if (!this.ended) return await act(as);
+      if (!this.ended && !line.aborted && current?.() !== false) return await act(as);
     } catch { /* A refusal now says nothing of the first time. */ }
     throw new UnansweredError(MAYBE);
   }
@@ -789,54 +840,70 @@ export class PhoneVoiceCall {
     return { computer: this.label(owner), title: item.threadTitle ?? "Untitled thread" };
   }
 
-  private async waitingPages() {
-    const computers = this.reach.candidates?.() ?? this.reach.computers();
-    let discarded = false;
-    const incomplete = () => { discarded = true; };
-    const read = async ({ owner, label }: PhoneComputer) => {
-      if (owner && this.reach.discover && !await this.reach.discover(owner, incomplete).catch(incomplete)) return;
+  private async waitingPages(budgetMs?: number) {
+    const { signal } = this.inboxLife;
+    this.allow(undefined, READ);
+    const computers = this.reach.candidates?.() ?? this.reach.computers().filter(({ owner }) => {
+      const access = this.reach.access(owner);
+      return access === "offline" || (access & READ) === READ;
+    });
+    const visited = new Map<PhoneComputer, (() => boolean) | undefined>();
+    const hidden = new Set<PhoneComputer>();
+    const answers = await phoneReads(computers, signal, async (computer, abort) => {
+      const { owner } = computer;
+      if (owner && this.reach.discover) {
+        let incomplete = false;
+        const unknown = () => { incomplete = true; };
+        const granted = await this.reach.discover(owner, unknown).catch(unknown);
+        if (abort.aborted) return;
+        if (!granted) {
+          // A refused candidate is outside this phone's scope. An unfinished
+          // check still rules out a total, without naming the candidate.
+          if (!incomplete) hidden.add(computer);
+          return;
+        }
+      }
       const access = this.reach.access(owner);
       if (access === "offline" || (access & READ) !== READ) return;
-      const current = owner && this.reach.pin?.(owner);
-      try {
-        const page = await this.reach.inbox(owner, { tag: "list" });
-        return { owner, label, page, current };
-      } catch (error) {
-        if (!current || current()) return { owner, label, error: reason(error), current };
-        incomplete();
-      }
-    };
-    const pages = new Map<PhoneComputer, Awaited<ReturnType<typeof read>>>();
-    const complete = await visitOwners(computers, () => !this.ended, async computer => {
-      pages.set(computer, await read(computer));
+      visited.set(computer, owner ? this.reach.pin?.(owner) : undefined);
+      const current = this.reach.inboxCurrent?.(owner);
+      return { current, page: await this.reach.inbox(owner, { tag: "list" }, abort) };
+    }, budgetMs);
+    if (signal.aborted) throw new Refusal("The phone connection changed. Ask again.");
+    this.allow(undefined, READ);
+    const pages = answers.flatMap((answer, i) => {
+      const computer = computers[i]!;
+      if (!visited.has(computer) || visited.get(computer)?.() === false) return [];
+      const access = this.reach.access(computer.owner);
+      if (access !== "offline" && (access & READ) !== READ) return [];
+      const page = access === "offline" || answer?.current?.() === false ? undefined : answer?.page;
+      return [{ ...computer, page }];
     });
-    const visible = computers.flatMap(computer => {
-      const result = pages.get(computer);
-      if (!result) return [];
-      if (result.current && !result.current()) {
-        incomplete();
-        return [];
-      }
-      return [result];
-    });
-    return { pages: visible, complete: complete && !discarded && visible.every(result => !!result.page) };
+    const complete = pages.length > 0 && pages.length + hidden.size === computers.length && pages.every(({ page }) => !!page && !page.hidden);
+    const partial = !complete || pages.some(({ page }) => !page || page.withheld || page.total > page.items.length);
+    return { pages, complete, partial };
   }
 
   private async waiting() {
-    const { pages, complete } = await this.waitingPages();
+    const { pages, complete, partial } = await this.waitingPages();
     const items = pages.flatMap(({ owner, label, page }) => (page?.items ?? []).map(item => ({ owner, label, item })))
       .sort((left, right) => Number(!!right.item.blocking) - Number(!!left.item.blocking) || right.item.openedAtMs - left.item.openedAtMs);
     const name = this.labels();
-    this.show("Waiting on you", items.flatMap(({ owner, item }) => this.row({ backend: item.backend, threadId: item.threadId, title: item.threadTitle, instanceId: owner, needsInput: true }, name)));
+    this.show("Waiting on you", items.flatMap(({ owner, item }) => this.row({ backend: item.backend, threadId: item.threadId, title: item.threadTitle, instanceId: owner, needsInput: true }, name)),
+      this.shown?.title === "Waiting on you");
     return {
+      scope: phoneReadScope, partial: partial || items.length > MAX_WAITING,
       ...(complete ? { total: pages.reduce((sum, { page }) => sum + (page?.total ?? 0), 0) } : { incomplete: true }),
       items: items.slice(0, MAX_WAITING).map(({ owner, label, item }) => ({
         key: item.key, ...(owner ? { instanceId: owner } : {}), computer: label, kind: item.kind, label: item.label, title: item.title, detail: item.detail,
         thread: item.threadTitle, threadId: item.threadId, backend: item.backend, minutesWaiting: Math.max(0, Math.round((Date.now() - item.openedAtMs) / 60_000)),
         pausesItsThread: item.blocking, alreadyAnswered: item.answered,
       })),
-      computers: pages.map(({ label, page, error }) => ({ computer: label, waiting: page?.total ?? 0, ...(error ? { error } : {}),
-        ...(page?.withheld ? { note: "This link may not show its approvals." } : {}) })),
+      computers: pages.map(({ label, page }) => {
+        if (!page) return { computer: label, error: "No current Inbox answer." };
+        if (page.hidden) return { computer: label, note: "Some waiting items are unavailable on this phone." };
+        return { computer: label, waiting: page.total, ...(page.withheld ? { note: "This link may not show its approvals." } : {}) };
+      }),
     };
   }
 
@@ -904,16 +971,22 @@ export class PhoneVoiceCall {
 
   private async askFor(owner: string | undefined, key: string) {
     const { signal } = this.mergeLife;
-    const before = this.read.get(JSON.stringify([owner ?? null, key]));
+    const line = this.inboxLife.signal;
+    const sameRoute = this.reach.inboxCurrent?.(owner);
+    const before = this.currentRead(JSON.stringify([owner ?? null, key]))?.detail;
     // Revalidation cannot stand in for an explicit read of the current card.
-    const detail = await this.reach.inbox(owner, { tag: "item", key });
+    const detail = await this.reach.inbox(owner, { tag: "item", key }, line);
     if (this.ended) throw new Refusal("The call ended.");
+    if (line.aborted || sameRoute?.() === false) throw new Refusal("The connection changed. Ask again.");
+    this.allow(owner, MANAGE);
     // A card's title says little about its prompt, which an agent wrote.
     if (detail.todo && !(before && Buffer.from(before.digest).equals(detail.digest))) {
       throw new Refusal("Read this card with read_waiting first, and tell the person what it will do. Then ask.");
     }
     let plan = await this.plan(detail, owner);
     if (this.ended) throw new Refusal("The call ended.");
+    if (line.aborted || sameRoute?.() === false) throw new Refusal("The connection changed. Ask again.");
+    this.allow(owner, MANAGE);
     const startId = "destination" in plan ? plan.destination : undefined;
     const startLabel = "destinationLabel" in plan ? plan.destinationLabel : undefined;
     const epoch = this.startEpoch;
@@ -922,7 +995,8 @@ export class PhoneVoiceCall {
     if (card && before && sameMergeCard(before, detail) && this.spoken && this.approvalsConfirmed && this.visibleConfirmed && !this.muted
       && !signal.aborted && this.asked?.consent?.state !== "deciding") {
       const offer = await this.reach.prepareMerge?.(owner, card.target, signal, { key, digest: detail.digest }).catch(() => undefined);
-      if (signal.aborted) throw new Refusal("Ask again for a fresh merge confirmation.");
+      if (signal.aborted || line.aborted || sameRoute?.() === false) throw new Refusal("Ask again for a fresh merge confirmation.");
+      this.allow(owner, MANAGE);
       const code = 1000 + (this.firstCode + this.mergeCount) % 9000;
       const spoken = offer && this.mergeCount < 9000 && mergeQuestion(card, offer, code);
       if (spoken) {
@@ -933,7 +1007,8 @@ export class PhoneVoiceCall {
     }
     if (plan.by === "answer") throw new Refusal("This is a question. Read it with read_waiting, then send the person’s answer with answer_question.");
     const { item, digest } = detail;
-    const voice = plan.by === "voice" && this.spoken && this.sound.visible;
+    const voice = plan.by === "voice" && this.spoken && this.sound.visible
+      && (!this.reconnected || this.approvalsConfirmed && this.visibleConfirmed && !this.muted);
     const why = !this.spoken ? "Approving by voice is off. " + PARKED : PARKED;
     if (this.asked?.consent?.state === "deciding") throw new Refusal("The app is still sending the last answer. Ask again when it said what happened.");
     if (this.asked) this.close(this.asked, "closed", "Another request took its place.");
@@ -987,7 +1062,7 @@ export class PhoneVoiceCall {
         const id = plan.by !== "voice" ? undefined : choice === "allow" ? plan.allow : plan.decline;
         if (!id) throw new Refusal(PARKED);
         await this.reach.inbox(owner, { tag: "decide", attempt: as, item, answer: { key, digest, choice: id } });
-      }, !startId),
+      }, sameRoute, !startId),
     };
     this.asked = asked;
     this.row({ backend: item.backend, threadId: item.threadId, title: item.threadTitle, instanceId: owner, needsInput: true });

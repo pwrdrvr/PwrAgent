@@ -86,9 +86,14 @@ it.each([31, 32, 65])("reaches permitted extras without replacing the dashboard 
   const earlier = await old.viewer.read("collection.read", dashboard);
   expect(rows(fields(earlier.get(10)).get(1))).toHaveLength(32);
   old.close();
+  const picker = await dial(Pwf3ConnectVersion.computers);
+  expect(picker.viewer.connect).toBe(25);
+  const pickerHead = await picker.viewer.read("collection.read", dashboard);
+  expect(rows(fields(pickerHead.get(10)).get(1))).toHaveLength(32);
+  picker.close();
   const { viewer, session } = await dial();
   expect(session.localId).toBe(pairing);
-  expect(viewer.connect).toBe(Pwf3ConnectVersion.computers);
+  expect(viewer.connect).toBe(26);
   const head = await viewer.read("collection.read", dashboard);
   expect(computers.slice(31).every(peer => peer.reads === 0)).toBe(true);
   const seen = [];

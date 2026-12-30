@@ -61,7 +61,8 @@ import { firstRows, gapPages, moreRows, mostRows, newest, sameMessage, storable,
 import { TodoReads } from "./todo-reads";
 import { InboxScreen, type InboxReturn } from "./inbox";
 import { FactoryScreen } from "./factory";
-import { factoryPage } from "./factory-reads";
+import { FactoryBoard } from "./factory-board";
+import { boardPage, factoryPage } from "./factory-reads";
 import { InboxReads, type InboxRoute } from "./inbox-reads";
 import { ThreadStrip } from "./thread-strip";
 import { hideToast, toast } from "./toast";
@@ -72,7 +73,7 @@ import { ModelPicker } from "./model-picker";
 import { recentRows, rememberRecent, storedRecents, type Recent } from "./recents";
 import { appFacts, type PhoneApp } from "./build";
 import { failure, type ConnectAccount, type ConnectionState, type Problem, type SavedSignIn } from "./connection-facts";
-import { applyTextSize, openingPicks, PreferenceStore, voiceApprovals } from "./preferences";
+import { applyTextSize, callComputer, openingPicks, PreferenceStore, voiceApprovals } from "./preferences";
 import { SettingsScreen, type SettingsPage, type SettingsPort } from "./settings";
 import { decodeLaunchTargets, decodeTodos, refusalText, type ConnectLaunchOptions, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
 import { from64, PhoneSocket, to64, ways } from "./phone-socket";
@@ -237,7 +238,7 @@ type ActiveDashboard = {
   signal: AbortSignal;
   catalog: ComputerBrowser;
   receiptsChanged(host: Computer): void;
-  flushReceipts(): void;
+  detailVisibilityChanged(visible: boolean): void;
   /** The list is current, so ask about the replies that this iPhone still holds. */
   settleReplies(owner: Owner): void;
   purge(host: Computer, threadKey?: string): void;
@@ -255,6 +256,7 @@ type ActiveDashboard = {
   startsChanged(): void;
   reopenReview(target: ReviewReturn): void;
   openSettings(page?: SettingsPage): void;
+  voiceHostChanged(): void;
   openInbox(from: InboxReturn): void;
   /** A to-do is open again. Read it wherever it is listed. */
   todoReopened(todo: ConnectTodo): void;
@@ -1241,6 +1243,7 @@ function pushView(name: string, previous: () => void, backLabel = "Back") {
   back.hidden = false;
   back.onclick = previous;
   detailPane.hidden = false;
+  if (freshPush) activeDashboard?.detailVisibilityChanged(true);
   document.body.classList.add("has-detail");
   setBaseInert(true);
   if (freshPush && typeof detailPane.animate === "function") {
@@ -1277,7 +1280,7 @@ function popView(afterPop?: () => void) {
   setBaseInert(false);
   const finish = (restoreFocus: boolean, runAfterPop: boolean) => {
     detailPane.hidden = true;
-    activeDashboard?.flushReceipts();
+    activeDashboard?.detailVisibilityChanged(false);
     for (const start of starts.working) tickRow(start);
     detailPane.style.pointerEvents = "";
     detailContent.replaceChildren();
@@ -1470,7 +1473,7 @@ type ReviewReturn = {
   scroll: number;
 };
 /** Where Back goes from a thread that another screen opened. */
-type ReturnTo = ReviewReturn | { label: string; dreaming(): void } | { label: string; inbox: InboxReturn };
+type ReturnTo = ReviewReturn | { label: string; returnToFeed(): void } | { label: string; inbox: InboxReturn };
 
 /** Where a transcript opens. Without one it opens at the newest message. */
 type Place = {
@@ -1629,7 +1632,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     reads: inboxReads, only: inboxFilter, query: () => controls.viewFilter("Inbox").query,
     viewer: host => byHost.get(host)?.viewer, undo: undoPort,
     openThread: (host, thread, back, problem) => connect(host, thread, undefined,
-      back ? { label: back.item.label, inbox: back } : factory.active ? { label: "Dreaming", dreaming: () => factory.returned() } : undefined,
+      back ? { label: back.item.label, inbox: back } : board.active ? boardReturn()
+        : factory.active ? { label: "Dreaming", returnToFeed: () => factory.returned() } : undefined,
       undefined, problem),
     push(name, previous, again, label) {
       const view = pushView(name, previous, "‹ " + label);
@@ -1652,9 +1656,38 @@ function openDashboard(returnTo?: ReviewReturn) {
   });
   const factory = new FactoryScreen(() => { render(); }, from => inbox.open(from), (route, child, title) => {
     connect(route.host, { id: child.threadId, backend: child.backend, remote: route.remote, machine: route.name, title },
-      undefined, { label: "Dreaming", dreaming: () => factory.returned() });
+      undefined, { label: "Dreaming", returnToFeed: () => factory.returned() });
   });
-  signal.addEventListener("abort", () => factory.follow([], () => undefined), { once: true });
+  const boardReturn = (): ReturnTo => ({ label: "Factory", returnToFeed: () => board.returned() });
+  const board: FactoryBoard = new FactoryBoard(() => render(), (from, todoId, link, thread) => inbox.open({
+    ...from, board: { todoId, link, thread, run: () => popView(() => board.returned()) },
+  }), (route, thread, title) => {
+    connect(route.host, { id: thread.threadId, backend: thread.backend, remote: route.remote, machine: route.name, title },
+      undefined, boardReturn());
+  }, arrange, (source, thread) => activeDashboard?.currentRow(source.host, route(source.host, {
+    id: thread.threadId, backend: thread.backend, remote: source.remote, title: "",
+  }))?.title, () => openSettings(undefined, true));
+
+  function voiceHostChanged() {
+    if (tab !== "Inbox" || !board.active) return;
+    const next = voiceComputer(), current = voice.currentHost;
+    const chosen = preferences.current.voiceComputer;
+    const viewer = typeof next === "string" ? undefined : activeDashboard?.viewer(next);
+    const name = typeof next === "string" ? "" : displayName(next);
+    const nextLabel = current ? "Next call · " : "";
+    const message = typeof next === "string" ? nextLabel + next
+      : !viewer ? nextLabel + name + " isn’t connected." + (chosen ? " Calls won’t switch." : "")
+      : chosen ? (current ? "Next call starts on " : "Calls start on ") + name + "."
+      : (current ? "Next call would start on " : "Calls would start on ") + name + " now.";
+    const prefix = current ? "Through " + displayName(current) + ". " : "";
+    const via = current ? activeDashboard?.viewer(current) : viewer;
+    board.calls(computers.length > 1 || chosen ? prefix + message : "",
+      !!via?.voice && via.connect >= Pwf3ConnectVersion.factoryBoard);
+  }
+  signal.addEventListener("abort", () => {
+    factory.follow([], () => undefined);
+    board.follow([], () => undefined);
+  }, { once: true });
   let inboxes: InboxRoute[] = [];
   let selectionId = 0;
   let reviewView: { reads: AbortController; owner: Owner; viewer?: Viewer; item: Work; key: string; baseline: string; shown: string; back: string; verifying: boolean;
@@ -1782,6 +1815,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   }, { once: true });
   // Tick only the timestamp text. Keep focus and the current page intact.
   function refreshAges() {
+    if (board.active) board.refreshAges();
     for (const stamp of content.querySelectorAll<HTMLElement>("[data-loaded]")) {
       const label = loadedLabel(Number(stamp.dataset.loaded));
       if (stamp.textContent !== label) stamp.textContent = label;
@@ -2496,6 +2530,8 @@ function openDashboard(returnTo?: ReviewReturn) {
 
   const settingsScreen = new SettingsScreen({
     ...settingsPort,
+    behind: () => tab === "Inbox" && board.active ? "Factory" : tab,
+    voiceHostChanged,
     computers: () => owners.map(owner => {
       const { host, viewer } = owner, { since, until, problem, way = "cloudflare" } = connectionOf(host);
       return {
@@ -2538,11 +2574,11 @@ function openDashboard(returnTo?: ReviewReturn) {
     reconnect: id => owners.find(owner => owner.host.id === id)?.redial?.(),
   });
 
-  function openSettings(page?: SettingsPage) {
+  function openSettings(page?: SettingsPage, focusVoice = false) {
     if (settingsScreen.open) return;
     rememberView();
     if (reviewView) leaveReview(false);
-    settingsScreen.show(page);
+    settingsScreen.show(page, focusVoice);
   }
 
   function show(next: Exclude<Tab, "Settings">, choice = dashboard.choice(next), top = false, saveCurrent = true) {
@@ -2590,7 +2626,8 @@ function openDashboard(returnTo?: ReviewReturn) {
   for (const node of dock.querySelectorAll<HTMLButtonElement>("[data-tab]")) {
     node.onclick = () => {
       const next = node.dataset.tab as Exclude<Tab, "Settings">;
-      if (next === "Inbox" && factory.active) {
+      if (next === "Inbox" && (factory.active || board.active)) {
+        board.close();
         factory.close();
         show(next);
       } else if (tab !== next || reviewView || settingsScreen.open) show(next);
@@ -2603,7 +2640,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   }
 
   function loadMore() {
-    if (tab === "Inbox") return factory.active ? undefined : inbox.more();
+    if (tab === "Inbox") return factory.active || board.active ? undefined : inbox.more();
     let available = 4 - owners.filter(o => o.busy || o.reading?.()).length;
     for (const owner of owners) {
       if (available <= 0) break;
@@ -2920,7 +2957,14 @@ function openDashboard(returnTo?: ReviewReturn) {
       // What one computer has says nothing about the replies of the others.
       settleReplies(owner, true);
     },
-    flushReceipts,
+    detailVisibilityChanged(visible) {
+      if (visible) {
+        if (board.active) board.pause();
+      } else {
+        if (board.active && !receiptsDirty) render();
+        flushReceipts();
+      }
+    },
     settleReplies,
     forgotten(host) {
       if (!byHost.has(host)) return;
@@ -2988,6 +3032,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       if (item && link) void checkReview(owner, item, link, target.scroll, tab);
     },
     openSettings,
+    voiceHostChanged,
     dismissControls: () => controls.dismiss(),
     refreshAges,
     retry() { for (const owner of owners) owner.retry?.(); },
@@ -3172,8 +3217,10 @@ function openDashboard(returnTo?: ReviewReturn) {
     remoteLabels = resolveRemoteLabels(owners, routes, filter || undefined);
     for (const owner of owners) if (owner.window) owner.todoReads?.follow(owner.window);
     inboxes = inboxRoutes(owners, routes, id => remoteLabels.get(id));
-    inboxReads.follow(inboxes, tab === "Inbox" && !factory.active);
-    factory.follow(tab === "Inbox" ? inboxes.filter(inboxFilter) : [], id => inboxReads.link(id), !!detailPane.hidden);
+    inboxReads.follow(inboxes, tab === "Inbox" && !factory.active && !board.active);
+    const visibleInboxes = tab === "Inbox" ? inboxes.filter(inboxFilter) : [];
+    factory.follow(visibleInboxes, id => inboxReads.link(id), !!detailPane.hidden);
+    board.follow(visibleInboxes, id => inboxReads.link(id), !!detailPane.hidden);
     inboxChanged?.();
     catalog.refresh();
     followLaunch?.();
@@ -3193,7 +3240,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       drawReviewTodo();
     }
     settingsScreen.update();
-    title.textContent = tab === "Inbox" && factory.active ? "Dreaming" : tab;
+    title.textContent = tab === "Inbox" && board.active ? "Factory" : tab === "Inbox" && factory.active ? "Dreaming" : tab;
     for (const node of dock.querySelectorAll<HTMLButtonElement>("[data-tab]")) {
       if (node.dataset.tab === tab) node.setAttribute("aria-current", "page");
       else node.removeAttribute("aria-current");
@@ -3376,8 +3423,16 @@ function openDashboard(returnTo?: ReviewReturn) {
       for (const group of groups) if (group !== "Needs you") threads(group);
     } else if (tab === "Inbox") {
       todoCards.clear();
-      nodes.push(...factory.render(inboxes.filter(inboxFilter), controls.viewFilter("Inbox").query));
-      if (factory.active) inbox.changed();
+      const query = controls.viewFilter("Inbox").query;
+      if (board.active) {
+        voiceHostChanged();
+        nodes.push(...board.render(visibleInboxes, query, !!filter));
+      } else {
+        const dreaming = factory.render(visibleInboxes, query);
+        if (factory.active) nodes.push(...dreaming);
+        else nodes.push(board.entries(dreaming[0]!));
+      }
+      if (factory.active || board.active) inbox.changed();
       else nodes.push(...inbox.render());
     } else if (tab === "Threads") {
       todoCards.clear();
@@ -3624,6 +3679,12 @@ function inboxRoutes(owners: Owner[], routes: ReturnType<typeof through<Owner>>,
     const { host, viewer } = owner, { remote } = route;
     found.set(route.id, { host, session: viewer, state,
       ...(viewer && {
+        ...(viewer.connect < Pwf3ConnectVersion.factoryBoard || (viewer.navigation ?? 0) < 5 || !viewer.todos
+          ? { boardUpdate: displayName(host) }
+          : (remote ? version ?? 0 : viewer.connect) < Pwf3ConnectVersion.factoryBoard ? { boardUpdate: route.name }
+            : (viewer.scopes & 3) === 3 && route.todos && {
+              board: async cancel => boardPage(await viewer.read("collection.read", tuple(11, tuple("feed", "connect-factory-board"), undefined, 200), remote, cancel)),
+            }),
         ...(viewer.connect < Pwf3ConnectVersion.factoryFeed && { factoryGateway: displayName(host) }),
         ...(viewer.connect >= Pwf3ConnectVersion.factoryFeed && (version ?? viewer.connect) >= Pwf3ConnectVersion.factoryFeed
           && (viewer.scopes & 3) === 3 && route.todos && {
@@ -3647,7 +3708,8 @@ function inboxRoutes(owners: Owner[], routes: ReturnType<typeof through<Owner>>,
     // A gateway can still reach a computer whose own pairing is down.
     if (up !== "live" && found.get(id)?.state === "live") continue;
     add(owner, up === "live" && !owner.viewer?.inbox ? "update" : up, { id, name: displayName(owner.host), writable: manages(owner),
-      count: owner.window?.inbox?.count, revision: owner.window?.inbox?.revision, todos: (owner.viewer?.todos ?? 0) >= 1 });
+      lastSeen: owner.lastSeen ?? owner.updated, count: owner.window?.inbox?.count, revision: owner.window?.inbox?.revision,
+      todos: (owner.viewer?.todos ?? 0) >= 1 });
   }
   return [...found.values()];
 }
@@ -4249,6 +4311,8 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
 /** Delete everything this iPhone keeps for a computer. The computer still lists the phone. */
 async function forgetComputer(host: Computer) {
   await remember(computers.filter(item => item.id !== host.id));
+  // Only explicit Forget resets this choice. A missing pairing must still block calls.
+  if (preferences.current.voiceComputer?.id === host.id) void preferences.set({ voiceComputer: undefined }).catch(storageFailure);
   forgotten.add(host);
   clearTimeout(dirtyLocal.get(host));
   dirtyLocal.delete(host);
@@ -4554,8 +4618,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       skipNextPopAnim = false;
       return opens.back();
     }
-    if (returnTo && "dreaming" in returnTo && activeDashboard && !activeDashboard.signal.aborted) {
-      return popView(returnTo.dreaming);
+    if (returnTo && "returnToFeed" in returnTo && activeDashboard && !activeDashboard.signal.aborted) {
+      return popView(returnTo.returnToFeed);
     }
     const review = returnTo && "reviewKey" in returnTo ? returnTo : undefined;
     if (!activeDashboard || activeDashboard.signal.aborted) openDashboard(review);
@@ -6857,15 +6921,21 @@ let away: { at: number; timer: ReturnType<typeof setTimeout> } | undefined;
 function outside() { return !!away; }
 // A call has a line of its own, because the list and an open thread drop theirs
 // when the app leaves the screen.
+function voiceComputer() {
+  const chosen = preferences.current.voiceComputer;
+  const best = callComputer(computers.map(host => {
+    const viewer = activeDashboard?.viewer(host);
+    return { host, id: host.id, connected: !!viewer, voice: !!viewer?.voice, carries: activeDashboard?.gateway(host).carries ?? 0 };
+  }), chosen?.id);
+  if (!best) return chosen ? (chosen.name || "That computer") + " is not paired. Choose a computer in Settings → Voice."
+    : "Pair a computer first.";
+  if (best.connected && !best.voice) return "Update PwrAgent on " + displayName(best.host) + " to use voice.";
+  return best.host;
+}
+
 const voice = new VoiceScreen({
-  computer() {
-    const live = computers.filter(host => activeDashboard?.viewer(host));
-    const able = live.filter(host => activeDashboard!.viewer(host)!.voice);
-    const [best] = (able.length ? able : live.length ? live : computers).toSorted((left, right) =>
-      (activeDashboard?.gateway(right).carries ?? 0) - (activeDashboard?.gateway(left).carries ?? 0));
-    if (best && live.length && !able.length) return "Update PwrAgent on " + displayName(best) + " to use voice.";
-    return best ?? "Pair a computer first.";
-  },
+  computer: voiceComputer,
+  hostChanged: () => activeDashboard?.voiceHostChanged(),
   name: displayName,
   instance: host => activeDashboard?.gateway(host).id ?? host.id,
   async dial(host, signal, lost) {

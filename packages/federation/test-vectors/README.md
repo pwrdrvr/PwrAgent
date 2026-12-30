@@ -42,6 +42,8 @@ CONNECT v20 selects separate read-only THREAD_TODOS feeds by ID. Both `connect-f
 
 CONNECT v18 adds no operation. It adds the optional `stages` field to the `command.receipt` lookup for `thread.create` and to its receipt, which the compatibility test removes there and where `events.subscribe` and `queue.lookup` nest them. [The page test](../../../scripts/connect-ios-images.test.mjs) runs it on the gateway and behind it, and against v17 behind it.
 
+CONNECT v26 adds the read-only `connect-factory-board` selector. The paired phone, gateway and selected owner must support it. The owner checks verified phone ingress, NAVIGATION v5 and mask 3. Neither the project summary nor a workflow reference substitutes for Inbox consent or authorizes an action.
+
 ## Executable examples
 
 The [application JSON](../../shared/src/contracts/pwf3-golden-vectors.json) holds 39 valid and 13 invalid or denied examples. Vitest checks the production TypeScript encoder, the shared schema codec, the desktop history projection and two Python producers. The application Python script constructs integer maps and expected errors from fixed inputs, including dispatch hash inputs, independently of JSON field order and the live registry. Swift decodes the same bytes, maps the expected names to explicit positions and checks the negative rules against their positive controls. Run Swift separately on a Swift host. The iOS application uses a TypeScript client behind a Swift shell. The standalone reader does not exercise that app.
