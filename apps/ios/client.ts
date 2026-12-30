@@ -238,7 +238,7 @@ type ActiveDashboard = {
   signal: AbortSignal;
   catalog: ComputerBrowser;
   receiptsChanged(host: Computer): void;
-  flushReceipts(): void;
+  detailVisibilityChanged(visible: boolean): void;
   /** The list is current, so ask about the replies that this iPhone still holds. */
   settleReplies(owner: Owner): void;
   purge(host: Computer, threadKey?: string): void;
@@ -1242,6 +1242,7 @@ function pushView(name: string, previous: () => void, backLabel = "Back") {
   back.hidden = false;
   back.onclick = previous;
   detailPane.hidden = false;
+  if (freshPush) activeDashboard?.detailVisibilityChanged(true);
   document.body.classList.add("has-detail");
   setBaseInert(true);
   if (freshPush && typeof detailPane.animate === "function") {
@@ -1278,7 +1279,7 @@ function popView(afterPop?: () => void) {
   setBaseInert(false);
   const finish = (restoreFocus: boolean, runAfterPop: boolean) => {
     detailPane.hidden = true;
-    activeDashboard?.flushReceipts();
+    activeDashboard?.detailVisibilityChanged(false);
     for (const start of starts.working) tickRow(start);
     detailPane.style.pointerEvents = "";
     detailContent.replaceChildren();
@@ -1630,7 +1631,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     reads: inboxReads, only: inboxFilter, query: () => controls.viewFilter("Inbox").query,
     viewer: host => byHost.get(host)?.viewer, undo: undoPort,
     openThread: (host, thread, back, problem) => connect(host, thread, undefined,
-      back ? { label: back.item.label, inbox: back } : board.active ? boardReturn() : factory.active ? { label: "Dreaming", returnToFeed: () => factory.returned() } : undefined,
+      back ? { label: back.item.label, inbox: back } : board.active ? boardReturn()
+        : factory.active ? { label: "Dreaming", returnToFeed: () => factory.returned() } : undefined,
       undefined, problem),
     push(name, previous, again, label) {
       const view = pushView(name, previous, "‹ " + label);
@@ -1655,13 +1657,13 @@ function openDashboard(returnTo?: ReviewReturn) {
     connect(route.host, { id: child.threadId, backend: child.backend, remote: route.remote, machine: route.name, title },
       undefined, { label: "Dreaming", returnToFeed: () => factory.returned() });
   });
-  const boardReturn = () => ({ label: "Factory", returnToFeed: () => board.returned() });
-  const board: FactoryBoard = new FactoryBoard(() => render(), from => inbox.open({
-    ...from, back: { label: "Factory", run: () => popView(() => board.returned()) },
+  const boardReturn = (): ReturnTo => ({ label: "Factory", returnToFeed: () => board.returned() });
+  const board: FactoryBoard = new FactoryBoard(() => render(), (from, todoId, link) => inbox.open({
+    ...from, board: { todoId, link, run: () => popView(() => board.returned()) },
   }), (route, thread, title) => {
     connect(route.host, { id: thread.threadId, backend: thread.backend, remote: route.remote, machine: route.name, title },
       undefined, boardReturn());
-  });
+  }, arrange);
   signal.addEventListener("abort", () => {
     factory.follow([], () => undefined);
     board.follow([], () => undefined);
@@ -1793,6 +1795,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   }, { once: true });
   // Tick only the timestamp text. Keep focus and the current page intact.
   function refreshAges() {
+    if (board.active) board.refreshAges();
     for (const stamp of content.querySelectorAll<HTMLElement>("[data-loaded]")) {
       const label = loadedLabel(Number(stamp.dataset.loaded));
       if (stamp.textContent !== label) stamp.textContent = label;
@@ -2932,7 +2935,14 @@ function openDashboard(returnTo?: ReviewReturn) {
       // What one computer has says nothing about the replies of the others.
       settleReplies(owner, true);
     },
-    flushReceipts,
+    detailVisibilityChanged(visible) {
+      if (visible) {
+        if (board.active) board.pause();
+      } else {
+        if (board.active && !receiptsDirty) render();
+        flushReceipts();
+      }
+    },
     settleReplies,
     forgotten(host) {
       if (!byHost.has(host)) return;
@@ -3187,7 +3197,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     inboxReads.follow(inboxes, tab === "Inbox" && !factory.active && !board.active);
     const visibleInboxes = tab === "Inbox" ? inboxes.filter(inboxFilter) : [];
     factory.follow(visibleInboxes, id => inboxReads.link(id), !!detailPane.hidden);
-    board.follow(detailPane.hidden ? visibleInboxes : [], id => inboxReads.link(id));
+    board.follow(visibleInboxes, id => inboxReads.link(id), !!detailPane.hidden);
     inboxChanged?.();
     catalog.refresh();
     followLaunch?.();
@@ -3391,8 +3401,11 @@ function openDashboard(returnTo?: ReviewReturn) {
     } else if (tab === "Inbox") {
       todoCards.clear();
       const query = controls.viewFilter("Inbox").query;
-      if (board.active) nodes.push(...board.render(visibleInboxes, query));
-      else {
+      if (board.active) {
+        const host = voiceComputer();
+        const viewer = typeof host === "string" ? undefined : activeDashboard?.viewer(host);
+        nodes.push(...board.render(visibleInboxes, query, (viewer?.connect ?? 0) >= Pwf3ConnectVersion.factoryBoard));
+      } else {
         const dreaming = factory.render(visibleInboxes, query);
         if (factory.active) nodes.push(...dreaming);
         else nodes.push(board.entries(dreaming[0]!));
@@ -3648,7 +3661,7 @@ function inboxRoutes(owners: Owner[], routes: ReturnType<typeof through<Owner>>,
           ? { boardUpdate: displayName(host) }
           : (remote ? version ?? 0 : viewer.connect) < Pwf3ConnectVersion.factoryBoard ? { boardUpdate: route.name }
             : (viewer.scopes & 3) === 3 && route.todos && {
-              board: async () => boardPage(await viewer.read("collection.read", tuple(11, tuple("feed", "connect-factory-board"), undefined, 200), remote)),
+              board: async cancel => boardPage(await viewer.read("collection.read", tuple(11, tuple("feed", "connect-factory-board"), undefined, 200), remote, cancel)),
             }),
         ...(viewer.connect < Pwf3ConnectVersion.factoryFeed && { factoryGateway: displayName(host) }),
         ...(viewer.connect >= Pwf3ConnectVersion.factoryFeed && (version ?? viewer.connect) >= Pwf3ConnectVersion.factoryFeed
@@ -6883,15 +6896,17 @@ let away: { at: number; timer: ReturnType<typeof setTimeout> } | undefined;
 function outside() { return !!away; }
 // A call has a line of its own, because the list and an open thread drop theirs
 // when the app leaves the screen.
+function voiceComputer() {
+  const live = computers.filter(host => activeDashboard?.viewer(host));
+  const able = live.filter(host => activeDashboard!.viewer(host)!.voice);
+  const [best] = (able.length ? able : live.length ? live : computers).toSorted((left, right) =>
+    (activeDashboard?.gateway(right).carries ?? 0) - (activeDashboard?.gateway(left).carries ?? 0));
+  if (best && live.length && !able.length) return "Update PwrAgent on " + displayName(best) + " to use voice.";
+  return best ?? "Pair a computer first.";
+}
+
 const voice = new VoiceScreen({
-  computer() {
-    const live = computers.filter(host => activeDashboard?.viewer(host));
-    const able = live.filter(host => activeDashboard!.viewer(host)!.voice);
-    const [best] = (able.length ? able : live.length ? live : computers).toSorted((left, right) =>
-      (activeDashboard?.gateway(right).carries ?? 0) - (activeDashboard?.gateway(left).carries ?? 0));
-    if (best && live.length && !able.length) return "Update PwrAgent on " + displayName(best) + " to use voice.";
-    return best ?? "Pair a computer first.";
-  },
+  computer: voiceComputer,
   name: displayName,
   instance: host => activeDashboard?.gateway(host).id ?? host.id,
   async dial(host, signal, lost) {

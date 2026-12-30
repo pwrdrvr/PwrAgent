@@ -976,6 +976,7 @@ it("Factory never promotes missing, partial, contradictory or malformed evidence
   for (const [index, [reply, reason]] of [
     [boardPage([]), /No Factory/],
     [boardPage([quiet], 9), /Partial/],
+    [boardPage([quiet]).set(7, new Uint8Array(16)), /Partial/],
     [boardPage([quiet, tuple("notice", "unknown", "Incomplete").set(13, true)]), /Partial/],
     [boardPage([tuple("project", "quiet", "Store", "app")]), /Unknown/],
     [boardPage([quiet, tuple("workflow", "held", "Blocked", "app", "Store")]), /Held/],
@@ -1072,9 +1073,159 @@ it("Factory opens only the owner's matching to-do and returns to the board", asy
   await page.press("Factory", page.main);
   await page.press("Review to-do", page.main);
   expect(page.detail.textContent).toContain(card.title);
+  page.detail.querySelector(".todo-thread-link").click();
+  await page.tick();
+  expect(document.getElementById("detail-title").textContent).toBe("Release checklist");
+  document.getElementById("back").click();
+  await page.tick(400);
   expect(document.getElementById("back").textContent).toContain("Factory");
   document.getElementById("back").click();
   await page.tick(400);
   expect(page.main.textContent).toContain("Waiting for input");
   expect(fleet.calls.filter(c => c.tag === "command" || c.tag === "decide")).toEqual([]);
 });
+
+it("Factory reuses a settled owner's cards and advances check ages without polling", async () => {
+  const late = Promise.withResolvers();
+  let calls = 0;
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }], {
+    version: 21, answer(owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get?.(2) !== board) return;
+      calls++;
+      return owner.id === mini ? late.promise : boardPage([projectStatus("quiet")]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  const card = page.main.querySelector(".board-project");
+  expect(card.textContent).toContain("Quiet");
+  late.resolve(boardPage([projectStatus("working")]));
+  await page.tick();
+  expect(card.isConnected).toBe(true);
+  await page.tick(120000);
+  expect(card.textContent).toContain("Checked 4m ago");
+  expect(card.textContent).not.toContain("Quiet");
+  expect(calls).toBe(2);
+});
+
+it.each(["kind", "key", "card"])("rejects mismatched Factory %s before displaying the returned item's actions", async mismatch => {
+  const { encodeInboxReply } = await import("../packages/shared/src/contracts/pwf3-registry");
+  const card = { id: mismatch === "card" ? "other" : "wanted", backend: "codex", threadId: "thread-build",
+    title: "Not the requested card", kind: "note", updatedAtMs: 5n };
+  const result = mismatch === "kind" ? waiting("todo:wanted", "approval", "Different approval", minutes(1), command())
+    : waiting(mismatch === "key" ? "todo:other" : "todo:wanted", "todo", card.title, minutes(1), { todo: { todo: card, sections: [] } });
+  const raw = encodeInboxReply("item", { ...result, digest: new Uint8Array(32) });
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }], {
+    version: 21, answer(_owner, method, params) {
+      if (method === "collection.read" && params.get(2)?.get?.(2) === board) {
+        return boardPage([tuple("backlog", "needs_you", "Check progress").set(11, "wanted")]);
+      }
+      if (method === "connect.inbox" && params.get(1) === "item") return raw;
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  await page.press("Review to-do", page.main);
+  expect(page.detail.textContent).toContain("Return to Factory");
+  expect(page.detail.querySelector(".todo-thread-link, .todo-act")).toBeNull();
+  expect([...page.detail.querySelectorAll("button")].map(b => b.textContent)).toEqual(["Back to Factory"]);
+  expect(page.detail.textContent).not.toContain(card.title);
+});
+
+it("resumes a newly reachable owner once on leaving Settings and keeps the other snapshot", async () => {
+  const seen = [];
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", state: "not-responding" }], {
+    version: 21, answer(owner, method, params) {
+      if (method === "collection.read" && params.get(2)?.get?.(2) === board) {
+        seen.push(owner.id);
+        return boardPage([projectStatus(owner.id === mini ? "failed" : "working")]);
+      }
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  document.getElementById("settings").click();
+  await page.tick();
+  expect(document.getElementById("detail").hidden).toBe(false);
+  fleet.machines[1].state = "included";
+  fleet.change(fleet.machines[1]);
+  await page.tick();
+  expect(seen).toEqual([studio]);
+  document.getElementById("back").click();
+  await page.tick(400);
+  expect(seen).toEqual([studio, mini]);
+  expect(page.main.textContent).toContain("Failed");
+  expect(page.main.textContent).toContain("Working");
+});
+
+it("keeps the focused owner action through another response and Back, then moves focus on revocation", async () => {
+  const late = Promise.withResolvers();
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }], {
+    version: 21, answer(owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get?.(2) !== board) return;
+      return owner.id === studio ? late.promise : boardPage([tuple("workflow", "needs_you", "Build").set(11, "one")]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  const button = page.button("Review to-do", page.main);
+  button.focus();
+  late.resolve(boardPage([projectStatus("working")]));
+  await page.tick();
+  expect(document.activeElement).toBe(button);
+  button.click();
+  await page.tick();
+  document.getElementById("back").click();
+  await page.tick(400);
+  expect(document.activeElement).toBe(page.button("Review to-do", page.main));
+  fleet.machines[1].access = 0;
+  fleet.change(fleet.machines[1]);
+  await page.tick();
+  expect(document.activeElement).toBe(page.button("Inbox", page.main));
+});
+
+it("drops Factory item detail on a lost grant, even if the same owner comes back", async () => {
+  const card = { id: "check", backend: "codex", threadId: "work", title: "Private check", kind: "note", updatedAtMs: 2n };
+  const item = waiting("todo:check", "todo", card.title, minutes(1), { todo: { todo: card, sections: [] } });
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", items: [item] }], {
+    version: 21, answer(owner, method, params) {
+      if (method === "collection.read" && params.get(2)?.get?.(2) === board) return boardPage(owner.id === mini
+        ? [tuple("backlog", "needs_you", "Waiting").set(11, "check")] : []);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  await page.press("Review to-do", page.main);
+  expect(page.detail.textContent).toContain(card.title);
+  for (const access of [0, 7]) {
+    fleet.machines[1].access = access;
+    fleet.change(fleet.machines[1]);
+    await page.tick();
+    expect(page.detail.textContent).not.toContain(card.title);
+    expect(page.detail.querySelector(".todo-thread-link")).toBeNull();
+  }
+  expect(fleet.calls.filter(call => call.tag === "item")).toHaveLength(1);
+});
+
+it.each([{ connect: 20 }, { navigation: 4 }, { todos: 0 }, { scopes: 1 }])(
+  "does not send a Factory read over an unsupported gateway (%j)", async override => {
+    const seen = [];
+    const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }], {
+      version: 21, answer(owner, method, params) {
+        if (method === "collection.read" && params.get(2)?.get?.(2) === board) seen.push(owner.id);
+      },
+    });
+    const open = fleet.openViewer;
+    fleet.openViewer = async (...args) => ({ ...await open(...args), ...override });
+    const page = await phone(fleet);
+    await page.show();
+    await page.press("Factory", page.main);
+    expect(seen).toEqual([]);
+    expect(page.main.textContent).toMatch(/Update PwrAgent|can’t read|No access/);
+    if (override.connect === 20) expect(page.main.querySelector(".board-hint").hidden).toBe(true);
+  });
