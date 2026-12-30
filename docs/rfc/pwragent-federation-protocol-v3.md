@@ -1441,7 +1441,8 @@ with integer keys in the following order.
   (3, 7 or 15), shared CONNECT version capped at 20, and a display code.
   The code is the first eight uppercase hexadecimal digits of SHA-256 over
   the exact UTF-8 federation ID. For `00000000-0000-4000-8000-000000000001`
-  it is `11E594F4`. Codes may collide. Never route or authorize by code or name.
+  it is `11E594F4`. For `pwr_00000000-0000-4000-8000-000000000001` it is
+  `CF6930EE`. Codes may collide. Never route or authorize by code or name.
 - `threads`, revision, selected federation ID and optional cursor. Select only
   from the last scan page or refresh the same live selection. Recheck discovery,
   binding and read permission for each page of at most 25 summary rows.

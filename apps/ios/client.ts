@@ -1346,6 +1346,7 @@ function begin(name: string) {
   title.textContent = name;
   status.textContent = "";
   status.onclick = null;
+  status.classList.remove("has-catalog");
   computersSheetSignature = "";
   byId("page-update").textContent = "";
   return lifetime.signal;
@@ -1533,10 +1534,14 @@ function computerStatusDetail(owner: Owner) {
     + (seenAt ? " · last seen " + age(seenAt) : "");
 }
 
+function offersCatalog(owner: Owner) {
+  return owner.state === "Live" && owner.viewer?.dashboard
+    && owner.viewer.connect >= Pwf3ConnectVersion.computers && (owner.viewer.scopes & 3) === 3;
+}
+
 function renderComputersSheet(owners: Owner[], catalog: ComputerBrowser) {
   if (catalog.showing()) return;
-  const gateways = owners.filter(owner => owner.state === "Live" && owner.viewer?.dashboard
-    && owner.viewer.connect >= Pwf3ConnectVersion.computers && (owner.viewer.scopes & 3) === 3);
+  const gateways = owners.filter(offersCatalog);
   const routes = through(owners);
   const remoteLabels = resolveRemoteLabels(owners, routes);
   const entries = owners.flatMap(owner => [{
@@ -3192,6 +3197,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     }
     const problems = owners.filter(owner => owner.state !== "Live");
     const message = coverageSummary(owners);
+    status.classList.toggle("has-catalog", owners.some(offersCatalog));
     if (status.textContent !== message) status.textContent = message;
     if (computersSheet.open) renderComputersSheet(owners, catalog);
     const items = all();
@@ -3260,6 +3266,10 @@ function openDashboard(returnTo?: ReviewReturn) {
           if (!choose()) return connect(owner.host, thread);
           catalog.clear();
           status.click();
+          if (thread.remote && offersCatalog(owner)) catalog.begin(owner, {
+            id: thread.remote,
+            check: target => connect(owner.host, { ...thread, machine: target.name }),
+          });
         }, "notice unconfirmed");
         const about = element("span", !count ? queued > 1 ? queued + " replies queued" : "Reply queued"
           : count > 1 ? count + (ended ? " replies need attention" : " replies not confirmed")
@@ -5182,7 +5192,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     try {
       const call = submit ? await prepareReply(host, item) : await recoverReply(host, item);
       if (signal.aborted) {
-        if (submit) void carry(host, item);
+        if (submit && !chosen) void carry(host, item);
         return;
       }
       // Saving the receipt takes time. What let this reply go can have ended.
@@ -6467,7 +6477,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     if (chosen) {
       activeDashboard?.catalog.clear(chosen);
       threadOnly = true;
-      update = "This computer is unavailable. Check Other computers again.";
+      update ??= "This computer is unavailable. Check Other computers again.";
     }
     dropWindows(host, threadOnly ? remote : undefined);
     strip?.clear();
@@ -6816,7 +6826,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   else say("Connecting…");
   if (chosen) {
     chosen.signal.addEventListener("abort", () => {
-      if (!signal.aborted) denyRead(true, "This computer is unavailable. Check Other computers again.");
+      if (!signal.aborted) denyRead(true, "Connection changed. Check Other computers again.");
     }, { signal });
   }
   if (shared) {

@@ -21,11 +21,11 @@ const rows = (value: DetCbor | undefined) => {
   return value.map(row => fields(row));
 };
 
-function fleet(size: number) {
+function fleet(size: number, computerId = identity) {
   const pem = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   const bridge = new ConnectBridge();
   const gateway = { id: pairing, identity: Pwf3IdentityKeyStore.fromPem(pairing, pem), connectBridge: bridge };
-  const computers = Array.from({ length: size }, (_, i) => new ScriptedComputer(identity(i + 1), 1));
+  const computers = Array.from({ length: size }, (_, i) => new ScriptedComputer(computerId(i + 1), 1));
   const user = phoneIdentity();
   const reads = new ConnectReads({
     canonicalReview: async () => undefined, read: async () => ({}),
@@ -111,6 +111,16 @@ it.each([31, 32, 65])("reaches permitted extras without replacing the dashboard 
   expect(after.get(2)).toEqual(head.get(2));
 });
 
+it.each([
+  ["00000000-0000-4000-8000-000000000001", "11E594F4"],
+  ["pwr_00000000-0000-4000-8000-000000000001", "CF6930EE"],
+])("matches the Federation settings code for the literal instance ID %s", async (id, code) => {
+  const { dial } = fleet(32, i => i === 32 ? id : identity(i).replace("-4000-", "-3000-"));
+  const { viewer } = await dial();
+  const page = await viewer.read("connect.computers", tuple("scan"));
+  expect(rows(page.get(2))).toEqual([tuple(id, "Office", 7, 5, code)]);
+});
+
 it.each([31, 32, 65])("binds a sibling's project, thread and launch to one session, then honors revocation at T=%i", async count => {
   const { gateway, owners, reads, candidates } = await topology(gatewayId, ownerIds, undefined, {}, ["Studio", "Studio"]);
   const hub = owners[0]!, sibling = owners[1]!;
@@ -141,18 +151,15 @@ it.each([31, 32, 65])("binds a sibling's project, thread and launch to one sessi
   });
   const scan = () => viewer.read("connect.computers", tuple("scan"));
   const ids = (page: Awaited<ReturnType<typeof scan>>) => rows(page.get(2)).map(entry => entry.get(1));
-  const expected = (allowed: boolean) => [
-    ...direct.length >= 31 ? [hub.id] : [],
-    sibling.id,
-    ...direct.slice(31).map(peer => peer.id),
-  ].slice(0, 16).filter(id => allowed || id !== sibling.id);
+  // The hub sorts before the scripted peers and occupies one dashboard slot.
+  const expected = (allowed: boolean) => [sibling.id, ...direct.slice(30).map(peer => peer.id)]
+    .slice(0, 16).filter(id => allowed || id !== sibling.id);
   sibling.phoneGrants.set(pairing + "/" + phone.user.id, 15);
   expect(ids(await scan())).toEqual(expected(false));
   const grant = gateway.id + "/" + phone.user.id;
   sibling.phoneGrants.set(grant, 15);
   const page = await scan();
   expect(ids(page)).toEqual(expected(true));
-  if (direct.length >= 31) expect(rows(page.get(2))[0]!.get(5)).toBe("11E594F4");
   const request = tuple("threads", page.get(1), sibling.id);
   const offline = { code: E.ERR_PEER_OFFLINE };
   await expect(projectTargets(viewer, sibling.id)).rejects.toMatchObject(offline);
@@ -176,6 +183,8 @@ it.each([31, 32, 65])("binds a sibling's project, thread and launch to one sessi
   const launch = () => createThreadDispatch(sibling.id, randomUUID(), Date.now(), "codex", String(project.get(1)), undefined, "Only here");
   await viewer.read("command.dispatch", await launch(), sibling.id);
   sibling.phoneGrants.delete(grant);
-  await expect(viewer.read("command.dispatch", await launch(), sibling.id)).rejects.toMatchObject(offline);
+  // A grant lost during a routed mutation cannot promise non-delivery.
+  await expect(viewer.read("command.dispatch", await launch(), sibling.id)).rejects.toMatchObject({ code: E.ERR_PEER_DISCONNECTED });
+  await expect(projectTargets(viewer, sibling.id)).rejects.toMatchObject(offline);
   expect([gateway.created, hub.created, sibling.created]).toEqual([[], [], ["Only here"]]);
 });

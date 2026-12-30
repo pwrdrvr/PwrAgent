@@ -15,6 +15,7 @@ type Visit = {
   expires: number;
   selected?: Entry;
   revision?: Uint8Array;
+  reply?: { id: string; check: (target: ChosenComputer) => void };
 };
 export type ChosenComputer = Entry & { host: Computer; viewer: Viewer; signal: AbortSignal };
 
@@ -95,10 +96,10 @@ export class ComputerBrowser {
     return action("Other computers…", () => this.begin(gateway), "Through " + this.port.label(gateway.host));
   }
 
-  private begin(gateway: Desktop) {
+  begin(gateway: Desktop, reply?: Visit["reply"]) {
     if (!this.sheet.open || this.visit || !gateway.viewer || gateway.state !== "Live") return;
     const viewer = gateway.viewer;
-    const visit: Visit = { gateway, viewer, scopes: viewer.scopes, lifetime: new AbortController(), expires: Date.now() + 110_000 };
+    const visit: Visit = { gateway, viewer, scopes: viewer.scopes, lifetime: new AbortController(), expires: Date.now() + 110_000, reply };
     this.visit = visit;
     this.timer = setTimeout(() => this.clear(), 110_000);
     gateway.route.observe(visit.lifetime.signal, state => {
@@ -147,11 +148,13 @@ export class ComputerBrowser {
           const rights = value.get(3);
           check(rights === 3 || rights === 7 || rights === 15);
           const target: Entry = { id, name, access: rights & 7, manage: rights === 15, version: Number(value.get(4)), state: "included" };
-          choices.push(action(name, () => void this.page(visit, token, undefined, target), target.access === 3 ? "Read only" : undefined, true));
+          const hint = target.access === 3 ? "Read only" : visit.reply?.id === id ? "Check reply" : undefined;
+          choices.push(action(name, () => void this.page(visit, token, undefined, target), hint, true));
         }
-        choices.sort((a, b) => (a.textContent ?? "").localeCompare(b.textContent ?? ""));
+        choices.sort((a, b) => (a.textContent ?? "").localeCompare(b.textContent ?? "", undefined, { numeric: true }));
         if (next) choices.push(action("Keep looking", () => void this.page(visit, token, next)));
-        this.show(visit, rows.length ? through : next ? "None in this batch." : "No more computers to check.", choices);
+        const lead = visit.reply ? "Look for “Check reply” · " + through : through;
+        this.show(visit, rows.length ? lead : next ? "None in this batch." : "No more computers to check.", choices);
         return;
       }
       visit.selected = entry;
@@ -166,6 +169,11 @@ export class ComputerBrowser {
         this.sheet.close();
         run(target);
       };
+      // A receipt may point to an old thread outside the first page. Only
+      // open it after the user selects its freshly verified owner by ID.
+      const pending = visit.reply;
+      visit.reply = undefined;
+      if (pending?.id === entry.id && entry.access === 7) return use(pending.check);
       if (entry.manage && (viewer.scopes & 15) === 15 && viewer.actions && entry.version >= 7) {
         choices.push(action("New thread", () => use(this.port.start), "Choose a project on " + entry.name));
       }
@@ -182,7 +190,7 @@ export class ComputerBrowser {
       this.show(visit, "Unavailable right now. Check again to refresh the list.", [
         action("Check again", () => {
           this.clear();
-          this.begin(gateway);
+          this.begin(gateway, visit.reply);
         }),
       ]);
     }

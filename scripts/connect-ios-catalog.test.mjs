@@ -36,7 +36,9 @@ async function phone({ version = 25, wait, access = 15 } = {}) {
   vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const host = { id: gateway, hostname: "studio.example.com", label: "Studio", key, team: "team.cloudflareaccess.com", device: key, protocol: 3, provisioned: true };
   const writes = [];
+  let held = "";
   window.webkit = { messageHandlers: { phone: { postMessage: async ({ action, slot, data }) =>
+    action === "write" ? (held = data) : action === "read" && slot === gateway ? held :
     action === "writeLocal" ? writes.push(data) :
     action === "public" ? key : action === "open" ? "ready" : action === "read" && slot === "hosts" ? JSON.stringify([host]) : "" } } };
   const local = workflowFleet([{ id: gateway, name: "Studio", threads: [] }], { version });
@@ -58,7 +60,7 @@ async function phone({ version = 25, wait, access = 15 } = {}) {
       if (params.get(1) === "scan") return params.has(3)
         ? tuple(token, [tuple("same-name", "Studio", 3, 16, "BB123456"), tuple(other, "Studio", access, 16, "AA654321")])
         : tuple(token, [], next);
-      expect(params).toEqual(tuple("threads", requests.length === 3 ? token : next, other));
+      expect(params).toEqual(tuple("threads", requests.at(-2)?.get(1) === "scan" ? token : next, other));
       const row = tuple("a", undefined, undefined, "Release", undefined, 1, undefined, 100).set(17, "codex").set(18, "recent").set(19, false).set(20, "Shop");
       return tuple(next, [row]);
     } };
@@ -73,6 +75,9 @@ async function phone({ version = 25, wait, access = 15 } = {}) {
     await tick();
   };
   await tick();
+  // A compact, fully live dashboard normally clips its status to one pixel.
+  // DOM click() alone would still reach that invisible button.
+  expect($("#status").classList.contains("has-catalog")).toBe(version >= 25);
   $("#status").click();
   await tick();
   expect(requests).toHaveLength(0);
@@ -145,6 +150,39 @@ it("refreshes after a reply and reopens the same computer with one fresh check",
   await tick();
   expect(requests.map(params => params.get(1))).toEqual(["scan", "scan", "threads", "threads"]);
   expect($("#computers-list").textContent).toContain("Release");
+});
+
+it("finds an interrupted reply on the exact computer and checks its receipt without resending", async () => {
+  const { $, press, extra, routed, tick } = await phone();
+  await press("Other computers");
+  await press("Keep looking");
+  await press("Studio · AA654321");
+  await press("Release");
+  extra.machines[0].fail = { "turn.start": { after: refused("ERR_PEER_DISCONNECTED") } };
+  const prompt = $("footer textarea");
+  prompt.value = "Send once";
+  prompt.dispatchEvent(new window.Event("input"));
+  $("#send").click();
+  await tick(500);
+  expect(extra.machines[0].sent).toHaveLength(1);
+  $("#back").click();
+  await tick(4000);
+  expect($(".unconfirmed")?.textContent).toContain("Find computer");
+  const before = routed.length;
+  await tick(65_000);
+  expect(routed).toHaveLength(before);
+  $(".unconfirmed").click();
+  await tick();
+  await press("Keep looking");
+  const matched = [...document.querySelectorAll(".computer-destination")].filter(button => button.textContent.includes("Check reply"));
+  expect(matched.map(button => button.textContent)).toEqual(["Studio · AA654321Check reply"]);
+  await press("Studio · AA654321");
+  await tick(500);
+  expect(routed.slice(before)).toContain("command.receipt");
+  expect(extra.machines[0].sent).toHaveLength(1);
+  $("#back").click();
+  await tick();
+  expect($(".unconfirmed")).toBeNull();
 });
 
 it("discards late results after the sheet closes", async () => {

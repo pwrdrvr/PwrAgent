@@ -76,17 +76,19 @@ h2:first-child { margin-top: 6px; }
 .notice.unconfirmed { display: flex; align-items: center; gap: 12px; }
 .notice.unconfirmed > span:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .notice.unconfirmed .go { flex: none; font-size: .84rem; color: var(--secondary); }
-.compact #base nav, .compact #status.live, .compact .group-label {
+.compact #base nav, .compact #status.live:not(.has-catalog), .compact .group-label {
   position: absolute; width: 1px; height: 1px; min-height: 0; overflow: hidden;
   clip-path: inset(50%); white-space: nowrap; margin: 0; padding: 0; border: 0;
 }
-.compact #status:not(.live) {
+.compact #status:is(:not(.live), .has-catalog) {
   flex: none; min-height: 44px; margin: 0; border: 0; border-bottom: 1px solid var(--line);
   border-radius: 0; padding: 0 14px; line-height: max(44px, 1.3em); color: var(--bright);
   background: var(--panel); font-weight: 550;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.compact #status:not(.live):active { background: #14110d; }
+.compact #status.live.has-catalog { color: var(--accent); }
+.compact #status.live.has-catalog::after { content: " ›"; }
+.compact #status:is(:not(.live), .has-catalog):active { background: #14110d; }
 .compact main { padding: 4px 0 16px; overscroll-behavior-y: contain; }
 .compact main > :is(p, h2:not(.group-label), small, button:not(.thread, .review, .inbox-row)) { padding-inline: 14px; }
 .compact .group-label:not(:first-child) + .thread { margin-top: 6px; }
