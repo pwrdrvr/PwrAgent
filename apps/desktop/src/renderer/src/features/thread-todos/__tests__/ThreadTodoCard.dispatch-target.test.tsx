@@ -87,6 +87,7 @@ function setup(options: {
   backendsTarget?: FederationTarget;
   /** Mounted copies of the card, as the stack and the To-dos panel both show it. */
   copies?: number;
+  offerProjects?: boolean;
   onDoHere?: (todo: ThreadTodo) => void;
   /** What this machine's owner search answers; filtered by title. */
   ownerRows?: NavigationThreadSummary[];
@@ -131,6 +132,7 @@ function setup(options: {
       {visible ? Array.from({ length: options.copies ?? 1 }, (_, index) => (
         <ThreadTodoCard key={index} todo={value} running={false} now={0} onRun={onRun} onResolve={vi.fn()}
           onStartReview={vi.fn()} onSetItemChecked={vi.fn()}
+          projectMenu={options.offerProjects ? { list: vi.fn(), set: vi.fn() } : undefined}
           {...(options.onDoHere ? { onDoHere: options.onDoHere } : {})}
           instances={options.instances ?? [WIN]} localMachine={MAC} />
       )) : null}
@@ -746,6 +748,49 @@ describe("to-do card access", () => {
     const panel = openAccess();
     await act(async () => { chooseAccessPanelStop(panel, value); });
   };
+
+  it("never lets a builder inherit an Agent’s Full Access implicitly", async () => {
+    setup({ todo: { ...card, key: "dream-build-" + "a".repeat(64),
+      dispatchDefaults: { thread, threadExecutionMode: "full-access" } } });
+    await settle();
+    expect(startButton().disabled).toBe(true);
+    expect(screen.getByRole("alert").textContent).toContain("Access not set");
+  });
+
+  it("discards a previous peer selection when a handoff becomes owner-only", async () => {
+    const { onRun, tree, rerender } = setup();
+    await settle();
+    await choose("Machine for the new thread", "win-lab / dev");
+    await settle();
+    const builder: ThreadTodo = {
+      ...card, key: "dream-build-" + "e".repeat(64),
+      action: { type: "start_thread", prompt: "Verify", workMode: "worktree", executionMode: "default" },
+    };
+    rerender(tree(builder));
+    await settle();
+    expect(screen.queryByRole("button", { name: /^Machine for the new thread/ })).toBeNull();
+    fireEvent.click(startButton());
+    expect(onRun).toHaveBeenCalledTimes(1);
+    expect(onRun.mock.calls[0]?.[1]).not.toHaveProperty("startOnInstanceId");
+  });
+
+  it.each([false, true])("only ordinary handoffs allow redirecting a fix or editing its access (builder %s)", async builder => {
+    const { onRun } = setup({
+      todo: { ...card, dispatchDefaults: { thread, threadExecutionMode: "auto" }, key: builder ? "dream-build-" + "a".repeat(64) : "handoff",
+        action: { type: "start_thread", prompt: "Verify a change", workMode: "worktree", executionMode: "default" } },
+      local: [{ ...claude, executionModes: modes("default", "auto") }],
+      onDoHere: vi.fn(), offerProjects: true,
+    });
+    await settle();
+    const editable = !builder;
+    expect(Boolean(screen.queryByRole("button", { name: /Change project/ }))).toBe(editable);
+    expect(accessChip().getAttribute("aria-haspopup") === "dialog").toBe(editable);
+    expect(Boolean(screen.queryByTestId("todo-dispatch-where"))).toBe(editable);
+    fireEvent.click(screen.getByRole("button", { name: "Handoff options" }));
+    expect(Boolean(screen.queryByRole("menuitem", { name: "Do it here" }))).toBe(editable);
+    expect(Boolean(screen.queryByRole("menuitemradio", { name: "Send to thread…" }))).toBe(editable);
+    expect(onRun).not.toHaveBeenCalled();
+  });
 
   it("shows the inherited access and offers only the provider's available modes", async () => {
     setup({

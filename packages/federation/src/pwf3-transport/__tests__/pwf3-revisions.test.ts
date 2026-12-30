@@ -135,6 +135,19 @@ const witnesses: Witness[] = [
       thread, tuple("hello", [attachment], "queue").set(25, true)),
     reply: receipt("turn.start", thread),
   },
+  {
+    ...phone, change: "factoryFeed", floor: 20, method: "collection.read",
+    request: tuple(11, tuple("feed", "connect-factory"), undefined, 200),
+    reply: tuple(3, new Uint8Array(32), tuple(1, 0), new Uint8Array(32), new Uint8Array(16),
+      [tuple("repair", "Reuse checks", "proj:a", "App", 42, "12 runs", "card", "open")]).set(10, tuple(1)),
+  },
+  {
+    ...phone, change: "factoryFeed", floor: 20, method: "collection.read",
+    request: tuple(11, tuple("feed", "connect-dreaming"), undefined, 200),
+    reply: tuple(3, new Uint8Array(32), tuple(1, 0), new Uint8Array(32), new Uint8Array(16),
+      [tuple("scan", "Completed", undefined, undefined, 42, undefined, undefined, "recent")
+        .set(11, "profile").set(14, "partial")]).set(10, tuple(1)),
+  },
   { ...startup, method: "command.receipt", request: staged, reply: starting },
   {
     ...startup, method: "events.subscribe", request: tuple(0, "command", staged, tuple(0, 0)),
@@ -169,8 +182,9 @@ function probe(w: Witness) {
   const request = decode(wire(w.request));
   const reply = decode(wire(w.reply));
   const ingress = profile === 13 && method !== "events.subscribe";
-  const gate = (v: number, scopes = grant, verified = ingress, threads = 5, features = w.features ?? 0n) => {
-    const profiles = new Map([[1, 2], [2, threads], [profile, v]]);
+  const gate = (v: number, scopes = grant, verified = ingress, threads = 5, features = w.features ?? 0n,
+    navigation = w.change === "factoryFeed" ? 5 : 2) => {
+    const profiles = new Map([[1, navigation], [2, threads], [3, 1], [profile, v]]);
     return authorizePwf3Operation(PeerRole.client, {
       profiles, coreFeatureBits: CORE_NATIVE | features, authenticatedConnectIngress: verified,
     }, scopes, method, request);
@@ -180,6 +194,7 @@ function probe(w: Witness) {
   expect(gate(floor)).toBeUndefined();
   expect(gate(floor, grant >> 1n)).toBe(514);
   if (w.features) expect(gate(floor, grant, true, 5, 0n)).toBe(771);
+  if (w.change === "factoryFeed") expect(gate(floor, grant, true, 5, 0n, 4)).toBe(771);
   if (profile === 5) expect(connectCallVersion(method, request)).toBe(17);
   if (profile === 11) expect(gate(floor, grant, false, 4)).toBe(771);
   if (ingress) {

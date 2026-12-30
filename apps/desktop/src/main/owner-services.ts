@@ -1,4 +1,5 @@
 import { ownerCapabilities, subscribeLocalTranscript } from "./app-server/owner-capabilities";
+import { KnowledgeService } from "./knowledge/knowledge-service";
 import { embeddingAgentTool } from "./agent-tools/pwragent-embeddings-tool";
 import { createOwnerEmbeddingRuntime } from "./embeddings/embedding-runtime";
 import { installManagedEmbeddingArtifacts, readManagedEmbeddingArtifacts } from "./embeddings/managed-embedding-artifacts";
@@ -674,6 +675,11 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   const { embeddings, mcp: mcpEmbeddings } = createOwnerEmbeddingRuntime(
     settings, isRunning, undefined, managedEmbeddings?.connection,
   );
+  const knowledge = new KnowledgeService(undefined, mcpEmbeddings, () => {
+    if (!isRunning() || bootMode !== "active-profile") throw Error("Knowledge requires an active owner.");
+    registry.assertOwnerAdmission();
+  });
+  if (bootMode === "active-profile") registry.setKnowledgeService(knowledge);
   registry.setEmbeddingAgentTool(() => embeddingAgentTool(
     mcpEmbeddings,
     async (caller) => Boolean(caller.turnId) && await registry.resolveAgentCallerExecutionMode(caller) === "full-access",
@@ -1896,6 +1902,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   }).conditionalMerge;
   const launch = createFactoryLaunchOwner({
     registry,
+    react: request => service.mutateThreadReactions(request),
     evidenceDir: path.join(resolveActiveProfileDir(), "state", "factory-launch"),
     authority: launchAuthority,
     readSetup: readLaunchSetup,
@@ -1913,6 +1920,8 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     verify: launch.verifyRecovery,
     push: input => pushFactoryLaunchHead(input),
   }));
+  registry.factoryUxAccepted = launch.uxAccepted;
+  ownerSubscriptions.add(() => { registry.factoryUxAccepted = undefined; });
   service.installFactoryLaunchOwner(launch.scheduler);
   const researchEnabled = () => getDesktopSettingsService().resolveResearchEnabled?.() === true;
   const readReadyDecisionProviders = async () =>
@@ -2872,7 +2881,7 @@ wireOwnerRendererEvents();
   if (bootMode === "active-profile") void getManagedConnect().run({ action: "restore" });
   const outpost: OutpostOwner = federationRuntime;
   return {
-    isRunning, registry, service, config, settings, embeddings, managedEmbeddings, federationRuntime: outpost, messagingRuntime,
+    isRunning, registry, service, config, settings, embeddings, knowledge, managedEmbeddings, federationRuntime: outpost, messagingRuntime,
     mcpGateway, scheduledActions, automations, leaseManager, federationLease, messagingLease,
     queues, resourceCheckouts, factoryAdmission, factoryBranchReview, factoryScaling,
     factoryPublication: factoryCommands?.factoryPublication,
@@ -3336,6 +3345,7 @@ export function wireAppServerOwnerServices(): void {
   findHeldFactoryThread = async (repositoryKey, workItemKey) => await dispatchHost().heldThread(repositoryKey, workItemKey);
   ownerSubscriptions.add(() => { findHeldFactoryThread = undefined; });
   federationRuntime.setFactoryPeerHandler({
+    syncPeer: async (instanceId) => { await activeFactoryFleet?.syncPeer(instanceId); },
     readPeerStatus: async (request, callerId) => await requireFactoryFleet().status(request, callerId),
     configurePeer: async (request, callerId) => await requireFactoryFleet().configure(request, callerId),
     dispatchPeerThread: async (request, callerId) => await dispatchHost().handle(callerId, request),

@@ -84,13 +84,9 @@ for (const theme of ["dark", "light"] as const) {
       const slider = page.getByRole("slider", { name: "Modeled savings per day" });
       await expect(slider).toBeVisible();
       await expect(page.locator(".savings-tables tbody tr")).toHaveCount(10);
-      const dreaming = page.getByRole("region", { name: "Dreaming", exact: true });
-      await expect(dreaming.getByText("Scheduled daily", { exact: true })).toBeVisible();
-      await expect(dreaming.getByRole("list", { name: "Open Dreaming proposals" }).getByRole("listitem"))
-        .toHaveCount(dreamingCards.length);
-      // Zero-inference scan, so the narrow widths also measure its table.
-      await dreaming.getByRole("button", { name: "Preview scan", exact: true }).click();
-      await expect(dreaming.getByRole("region", { name: "Preview scan" })).toBeVisible();
+      const open = page.getByRole("button", { name: "Open Dreaming in Factory" });
+      await expect(open).toBeVisible();
+      await expect(page.getByRole("button", { name: "Preview scan" })).toHaveCount(0);
       for (const width of [1440, 1100, 820, 650]) {
         await browser.evaluate((win, w) => win.setContentSize(w, 860), width);
         await expect.poll(() => page.evaluate(() => window.innerWidth)).toBe(width);
@@ -101,8 +97,7 @@ for (const theme of ["dark", "light"] as const) {
         const geometry = await page.locator(".savings-view").evaluate((root) => {
           const controls = [...root.querySelectorAll("button, [role=slider]")];
           const tables = [...root.querySelectorAll(".savings-tables table")].map((node) => node.getBoundingClientRect());
-          // Six or more proposal rows run past the 860px window, so each control is
-          // hit-tested from the middle of the viewport, then every scroller is put back.
+          // Hit-test each control and restore scroll positions.
           const scrollers: Element[] = [];
           for (let node: Element | null = root; node; node = node.parentElement) scrollers.push(node);
           const scrolled = scrollers.map((node) => [node.scrollTop, node.scrollLeft] as const);
@@ -125,16 +120,27 @@ for (const theme of ["dark", "light"] as const) {
         expect(geometry.clipped).toEqual([]);
         expect(geometry.stacked).toBe(width <= 1040);
       }
-      for (const [, slug, evidence] of dreamingCards) {
-        const toggle = dreaming.getByRole("button", { name: "View draft for " + slug, exact: true });
-        await toggle.click();
-        // React ids carry characters a bare #id selector would need CSS.escape for.
-        const draft = page.locator(`[id="${await toggle.getAttribute("aria-controls")}"]`);
-        await expect(draft).toBeVisible();
-        await expect(draft).toHaveText(/^\w+ \{"slug":/);
-        await expect(dreaming.getByText(evidence, { exact: true })).toBeVisible();
-        await toggle.click();
+      const factoryPromise = app.electronApp.waitForEvent("window");
+      await open.click();
+      const factory = await factoryPromise;
+      const dreaming = factory.getByRole("tabpanel", { name: "Dreaming" });
+      await expect(dreaming).toBeVisible();
+      await expect(dreaming).toContainText("Scheduled · Daily");
+      await expect(dreaming.getByText("Review to-do")).toHaveCount(dreamingCards.length);
+      for (const [tool, slug, evidence] of dreamingCards) {
+        await dreaming.locator(".factory-dream__row").filter({ hasText: "Review " + tool + " for " + slug })
+          .getByText("Review to-do").click();
+        const review = factory.getByRole("dialog");
+        await expect(review.locator("pre")).toHaveText(/^\w+ \{"slug":/);
+        await expect(review).toContainText(evidence);
+        await factory.keyboard.press("Escape");
       }
+      await dreaming.getByRole("button", { name: "Preview scan" }).click();
+      await expect(dreaming).toContainText("Scan evidence");
+      await factory.getByRole("button", { name: "Back to projects" }).click();
+      await expect(dreaming).toHaveCount(0);
+      await open.click();
+      await expect(dreaming).toBeVisible();
       await slider.focus();
       await slider.press("Home");
       await expect(slider).toHaveAttribute("aria-valuenow", "1");

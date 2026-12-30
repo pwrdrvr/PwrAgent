@@ -1166,9 +1166,12 @@ vi.mock("electron", () => ({
 }));
 
 vi.mock("../shell/window-channels", () => ({
+  isFactoryWindowWebContents: (sender: { id?: number }) => sender?.id === 47,
   isLocalAutomationsWindowWebContents: (sender: { id?: number }) => sender?.id === 46,
   isLocalMainWindowWebContents: (sender: { id?: number } | undefined) => sender?.id === 44,
-  federationTargetForChannelSubscriber: () => undefined,
+  federationTargetForChannelSubscriber: (sender?: { id?: number }) => sender?.id === 999
+    ? { scope: "remote", instanceId: "window_owner" }
+    : undefined,
   subscribersForChannel: vi.fn(() => [
     {
       isDestroyed: () => false,
@@ -1577,6 +1580,45 @@ describe("app server ipc", () => {
     const after = await read(before.collection_rev);
     expect(after.metadata).toEqual(tuple("auto", "plan"));
     expect(after.collection_rev).not.toEqual(before.collection_rev);
+  });
+
+  it("keeps every Dreaming operation in the local operator frame, including unscoped requests", async () => {
+    const { DREAMING_CHANNEL, DREAMING_SCHEDULE_CHANNEL } = await import("../../shared/ipc");
+    const { appServerService } = await import("../shell/ipc/app-server");
+    registerAppServerIpcHandlers();
+    const dreaming = handlers.get(DREAMING_CHANNEL)!;
+    const schedules = handlers.get(DREAMING_SCHEDULE_CHANNEL)!;
+    const read = vi.spyOn(appServerService, "dreaming").mockResolvedValue({ evaluations: [] });
+    const sender = { id: 44, mainFrame: {} };
+    const frame = { sender, senderFrame: sender.mainFrame };
+    const actor = { backend: "codex", threadId: "local" };
+    try {
+      for (const event of [
+        { ...frame, sender: { ...sender, id: 999 } },
+        { ...frame, senderFrame: {} },
+      ]) {
+        for (const request of [
+          { action: "status" }, { action: "preview" }, { action: "preview", projectKey: "directory:/repo" },
+          { action: "run", actor }, { action: "run", actor, targetProjectKey: "directory:/repo" },
+          { action: "track", actor, todoId: "one" }, { action: "test", actor, todoId: "two" },
+        ]) {
+          await expect(async () => await dreaming(event, request)).rejects.toThrow("local operator");
+        }
+        for (const action of [undefined, "list"]) {
+          await expect(async () => await schedules(event, action)).rejects.toThrow("local operator");
+        }
+      }
+      expect(read).not.toHaveBeenCalled();
+      await expect(dreaming(frame, { action: "status" })).resolves.toEqual({ evaluations: [] });
+      expect(read).toHaveBeenCalledExactlyOnceWith({ action: "status" }, "operator");
+      await expect(dreaming({ ...frame, sender: { ...sender, id: 47 } }, { action: "preview" }))
+        .resolves.toEqual({ evaluations: [] });
+      const pending = dreaming(frame, { action: "preview" });
+      sender.mainFrame = {};
+      await expect(pending).rejects.toThrow("window changed");
+    } finally {
+      read.mockRestore();
+    }
   });
 
   it("allows Factory commands only from the local main frame", async () => {

@@ -1,3 +1,8 @@
+import { repeatKey } from "@pwragent/owner-core/dreaming-corrections";
+import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { dreamingScopeFields, isDreamingBuilderKey, type DreamingActor } from "@pwragent/shared/automation-savings";
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { DIRECTOR_TODO_OWNER_PREFIX } from "@pwragent/shared/contracts/thread-todos";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
@@ -23,6 +28,26 @@ import type {
   ThreadTodoStorage,
 } from "@pwragent/owner-core/thread-todo-storage";
 import type { StateDb } from "./state-db.js";
+
+type BuilderReceipt = {
+  digest: string;
+  source: string;
+  slug: string;
+  projectKey: string | null;
+  baseline?: Pick<import("@pwragent/shared/automation-savings").DreamingEvaluation,
+    "metric" | "before" | "beforeRuns" | "beforeSuccessPct">;
+  claimed?: boolean;
+  tracked?: boolean;
+};
+
+// The to-do owns the displayed text. Keep only an integrity check and
+// measurement identity. Status, result and timestamps change on dispatch.
+function builderDigest(todo: ThreadTodo) {
+  const { id, key, backend, threadId, title, detail, action, items, cwd, sourceProject, targetProject } = todo;
+  return createHash("sha256").update(JSON.stringify([
+    id, key, backend, threadId, title, detail, action, items, cwd, sourceProject, targetProject,
+  ])).digest("hex");
+}
 
 type ThreadTodoRow = {
   todo_id: string;
@@ -64,14 +89,115 @@ export class ThreadTodoStore implements ThreadTodoStorage {
     return this.stateDb.raw.transaction(work).immediate();
   }
 
+  registerBuilder(actor: { backend: AppServerBackendKind; threadId: string }, card: Record<string, unknown>, input: unknown) {
+    return this.transaction(() => {
+      const key = String(card.key);
+      const todo = this.findOpenByKey({ backend: actor.backend, threadId: actor.threadId, key });
+      const { source, slug, projectKey, baseline } = input as BuilderReceipt;
+      if (!todo || todo.title !== card.title || todo.detail !== card.detail || todo.items?.length
+        || !isDeepStrictEqual(todo.action, card.action) || (todo.targetProject ?? todo.sourceProject)?.key !== card.project
+        || projectKey !== null && projectKey !== card.project
+        || typeof source !== "string" || typeof slug !== "string" || !isDreamingBuilderKey(key)) {
+        throw new Error("Dreaming destination or proposal changed");
+      }
+      const receipt: BuilderReceipt = { digest: builderDigest(todo), source, slug, projectKey, baseline };
+      const existing = this.stateDb.getMeta(key);
+      if (!existing) this.stateDb.setMeta(key, JSON.stringify(receipt));
+      else if (existing !== JSON.stringify(receipt)) throw new Error("Dreaming proposal already registered");
+    });
+  }
+
+  builderReceipt(todo: ThreadTodo): BuilderReceipt | undefined {
+    if (!isDreamingBuilderKey(todo.key)) return;
+    const stored = this.stateDb.getMeta(todo.key);
+    if (!stored) return;
+    return verifiedReceipt(todo, stored);
+  }
+
+  // Read the card and its receipt in one snapshot. Project only the verified
+  // public fields in the caller, without a lookup per proposal or start.
+  verifiedBuilders(keys?: string[]) {
+    if (keys && !keys.length) return [];
+    const rows = (keys
+      ? this.stateDb.raw.prepare(`SELECT t.todo_id, t.backend, t.thread_id, t.todo_key, t.kind, t.status, t.title, t.detail,
+          t.action_json, t.cwd, t.result_json, NULL AS error, t.created_at, t.updated_at, t.resolved_at,
+          t.source_project_json, t.target_project_json, t.items_json, t.dependency_id, m.value AS receipt
+          FROM thread_todos t JOIN meta m ON m.key = t.todo_key
+          WHERE t.todo_key GLOB 'dream-build-*' AND t.todo_key IN (SELECT value FROM json_each(?))
+          ORDER BY t.updated_at ASC`).all(JSON.stringify(keys))
+      : this.stateDb.raw.prepare(`SELECT t.todo_id, t.backend, t.thread_id, t.todo_key, t.kind, t.status, t.title, t.detail,
+          t.action_json, t.cwd, t.result_json, NULL AS error, t.created_at, t.updated_at, t.resolved_at,
+          t.source_project_json, t.target_project_json, t.items_json, t.dependency_id, m.value AS receipt
+          FROM thread_todos t JOIN meta m ON m.key = t.todo_key
+          WHERE t.todo_key GLOB 'dream-build-*' AND t.status = 'done'
+          AND json_valid(t.result_json) AND json_valid(m.value)
+          AND json_type(t.result_json, '$.startedThread') = 'object'
+          AND json_extract(t.result_json, '$.startedThread.setupFailure') IS NULL
+          AND json_extract(m.value, '$.claimed') = 1 AND json_extract(m.value, '$.tracked') IS NULL
+          ORDER BY t.updated_at DESC LIMIT 32`).all()) as (ThreadTodoRow & { receipt: string })[];
+    return rows.flatMap(row => {
+      const todo = rowToThreadTodo(row);
+      const receipt = verifiedReceipt(todo, row.receipt);
+      if (!receipt) return [];
+      return [{ todo, receipt }];
+    });
+  }
+
+  claimDreamingBuilder(todo: ThreadTodo) {
+    return this.transaction(() => {
+      const current = this.get(todo.id);
+      const receipt = this.builderReceipt(todo);
+      if (!current || current.status !== "open" || !receipt || receipt.claimed
+        || current.updatedAt !== todo.updatedAt || receipt.digest !== builderDigest(current)) return false;
+      // A lost launch acknowledgement must never permit a second start.
+      this.stateDb.setMeta(todo.key!, JSON.stringify({ ...receipt, claimed: true }));
+      return true;
+    });
+  }
+
+  // Each generation points at the same root. Never let an older decision
+  // change out from under its successor, even after a second adoption.
+  hasDreamingSuccessor(todo: ThreadTodo) {
+    if (!todo.key || todo.resolvedAt === undefined) return false;
+    const row = this.stateDb.raw.prepare(`SELECT json_extract(dreaming_review_json, '$.root') AS root
+      FROM thread_todos WHERE todo_id = ?`).get(todo.id) as { root?: string };
+    const root = row.root ?? todo.key;
+    const key = repeatKey(root, todo.id, todo.resolvedAt);
+    // A matching user-supplied key alone cannot lock an adoption. Older
+    // deliveries without a receipt still have the generation pointer.
+    return !!this.stateDb.raw.prepare(`SELECT 1 FROM thread_todos
+      WHERE todo_key GLOB 'correction-*' AND todo_key = ? AND action_json IS NULL
+        AND (json_extract(dreaming_review_json, '$.root') = ?
+          OR todo_id = (SELECT json_extract(value, '$.id') FROM meta WHERE key = ?))
+      LIMIT 1`).get(key, root, "dreaming.repeat." + root);
+  }
+
+  private reviewReceipt(record: InsertThreadTodoRecord) {
+    const delivery = record.dreamingReview;
+    if (!delivery) return null;
+    const latest = JSON.parse(this.stateDb.getMeta("dreaming.latest") ?? "null") as {
+      id: string; actor: DreamingActor; scope?: unknown;
+    } | null;
+    const scope = dreamingScopeFields(latest?.scope);
+    if (!latest || latest.id !== delivery.runId || !scope || scope.targetProjectKey || record.action
+      || latest.actor.backend !== record.backend || latest.actor.threadId !== record.threadId) {
+      throw new Error("Dreaming review owner or scope changed.");
+    }
+    return JSON.stringify({
+      scope: scope.projectKey ?? "", projectKey: delivery.projectKey ?? scope.projectKey,
+      backend: record.backend, threadId: record.threadId, key: record.key,
+      root: delivery.root, citations: delivery.citations,
+    });
+  }
+
   insert(record: InsertThreadTodoRecord): ThreadTodo {
     this.stateDb.raw
       .prepare(
         `INSERT INTO thread_todos (
           todo_id, backend, thread_id, todo_key, kind, status, title, detail,
           action_json, cwd, result_json, error, created_at, updated_at, resolved_at,
-          source_project_json, target_project_json, items_json, dependency_id
-        ) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?)`,
+          source_project_json, target_project_json, items_json, dependency_id, dreaming_review_json
+        ) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.id,
@@ -89,6 +215,7 @@ export class ThreadTodoStore implements ThreadTodoStorage {
         projectJson(record.targetProject),
         itemsJson(record.items),
         record.dependencyId ?? null,
+        this.reviewReceipt(record),
       );
     return this.require(record.id);
   }
@@ -312,7 +439,9 @@ export class ThreadTodoStore implements ThreadTodoStorage {
     return this.stateDb.raw
       .prepare(
         `UPDATE thread_todos
-            SET status = 'dismissed', resolved_at = ?, updated_at = MAX(?, updated_at + 1)
+            SET status = 'dismissed', resolved_at = ?, updated_at = MAX(?, updated_at + 1),
+                result_json = CASE WHEN todo_key GLOB 'correction-*' AND action_json IS NULL
+                  THEN '{"dreamingArchived":true}' ELSE result_json END
           WHERE status = 'open' AND backend = ? AND thread_id = ?`,
       )
       .run(params.now, params.now, params.backend, params.threadId).changes;
@@ -402,6 +531,15 @@ export class ThreadTodoStore implements ThreadTodoStorage {
     }
     return todo;
   }
+}
+
+function verifiedReceipt(todo: ThreadTodo, stored: string) {
+  const receipt = parseJson<BuilderReceipt>(stored);
+  if (!isDreamingBuilderKey(todo.key) || receipt?.digest !== builderDigest(todo)) return;
+  const child = todo.startedThread;
+  if (child && (!receipt.claimed || !isAppServerBackendKind(child.backend)
+    || typeof child.threadId !== "string" || !child.threadId.trim())) return;
+  return receipt;
 }
 
 function rowToThreadTodo(row: ThreadTodoRow): ThreadTodo {

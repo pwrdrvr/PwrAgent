@@ -742,6 +742,7 @@ describe("AgentToolMcpServer", () => {
         "decisions_list",
         "decisions_batch_results",
         "read_factory_state",
+        "read_factory_portfolio",
         "read_factory_pr_evidence",
         "read_factory_project_setup",
         "assess_factory_pr",

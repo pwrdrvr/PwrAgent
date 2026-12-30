@@ -13,7 +13,9 @@ import {
   IncompleteFactoryPeerInventory,
 } from "../factory/factory-setup-inventory";
 import { desktopGatewayGrants, DesktopRemoteBackend } from "../federation/pwf3-desktop-engine";
-import { gatewayOffer } from "../federation/pwf3-production-policy";
+import type { FederationCapability } from "@pwragent/shared/contracts/federation";
+import { factoryPeerCapabilities } from "../federation/pwf3-directory";
+import { gatewayOffer, nativeScopes } from "../federation/pwf3-production-policy";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { network } from "./helpers/pwf3-desktop-network";
 
@@ -598,4 +600,27 @@ describe("PWF3 Factory gateway grants and two-peer ownership reads", () => {
       expect(memberReads).toBe(memberCount);
     }
   });
+});
+
+it("only learns fleet support from the direct peer and never adds a grant", () => {
+  const flags = [false, true];
+  for (const full of flags) for (const same of flags) for (const connected of flags) for (const revoked of flags) {
+    for (const v2 of flags) for (const v3 of flags) for (const navigation of flags) for (const control of flags) {
+      const saved: FederationCapability[] = [];
+      if (navigation) saved.push("thread_navigation");
+      if (control) saved.push("turn_control");
+      if (v2) saved.push("factory_federation_v2");
+      const before = nativeScopes("peer", "local", saved);
+      const announced = ["thread_navigation", "turn_control", "thread_git_actions_v1", "factory_federation_v2"];
+      if (v3) announced.push("factory_federation_v3");
+      const effective = factoryPeerCapabilities("peer", saved, {
+        peerId: same ? "peer" : "other", statusFlags: connected ? 1 : 0,
+        desktop: { role: "gateway", status: connected ? "connected" : "disconnected",
+          permissionRole: full ? "full" : "contained", capabilities: announced, ...(revoked && { revokedAt: 1 }) },
+      });
+      const eligible = full && same && connected && !revoked && v2 && v3;
+      expect(effective).toEqual(eligible ? [...saved, "factory_federation_v3"] : saved);
+      expect(nativeScopes("peer", "local", effective)).toBe(before);
+    }
+  }
 });

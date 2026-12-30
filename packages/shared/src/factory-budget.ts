@@ -35,7 +35,7 @@ export function explicitHigherLevelDailyLimit(
 
 export type FactorySubscriptionEligibility =
   | { eligible: true; plan: string; disclosure?: string }
-  | { eligible: false; reason: string };
+  | { eligible: false; reason: string; quotaOnly?: true };
 
 /** Paid extra-usage (overage) state observed from Claude's usage control probe. */
 export interface FactoryClaudeExtraUsage {
@@ -49,17 +49,12 @@ const CODEX_SUBSCRIPTION_PLAN = /^(plus|pro|team|business|edu|enterprise|go)$/i;
 const CLAUDE_SUBSCRIPTION_PLAN = /^(pro|max(?:[_ -]?\d+x)?|team|enterprise)$/i;
 const ACP_SUBSCRIPTION_PLAN = /^(pro|max(?:[_ -]?\d+x)?|ultra|plus|team|business|enterprise|supergrok|heavy|ai[_ -]?pro|ai[_ -]?ultra|google[_ -]?ai[_ -]?pro|google[_ -]?ai[_ -]?ultra|workspace[_ -]?team|gemini[_ -]?enterprise|standard|subscription|coding[_ -]?plan)$/i;
 
-/**
- * Fail-closed check for whether a coding backend is currently backed by a verified, fixed-tier
- * coding subscription eligible for `codingBudgetMode: "unlimited"`. Never treats unverified
- * accounts, API-key billing, third-party gateways, or active paid overages as subscription-covered.
- */
-export function classifyFactoryCodingSubscription(
-  backend: Pick<BackendSummary, "kind" | "available" | "discoveryPending" | "account" | "rateLimits" | "claude"> & {
-    codexOpenAiProviderEnabled?: boolean;
-    claudeExtraUsage?: FactoryClaudeExtraUsage;
-  },
-): FactorySubscriptionEligibility {
+type SubscriptionBackend = Pick<BackendSummary, "kind" | "available" | "discoveryPending" | "account" | "rateLimits" | "claude"> & {
+  codexOpenAiProviderEnabled?: boolean;
+  claudeExtraUsage?: FactoryClaudeExtraUsage;
+};
+
+function subscriptionPlan(backend: SubscriptionBackend): FactorySubscriptionEligibility {
   if (!backend.available || backend.discoveryPending || backend.codexOpenAiProviderEnabled === false) {
     return { eligible: false, reason: "Provider is unavailable or still discovering models." };
   }
@@ -72,7 +67,10 @@ export function classifyFactoryCodingSubscription(
   if (!account || !accountId || !planType) {
     return { eligible: false, reason: "Account identity and subscription plan are unverified." };
   }
-  if (account.type === "apiKey" || account.requiresOpenaiAuth === true) {
+  // Codex reports the provider's auth requirement even after ChatGPT sign-in.
+  // Only a typed ChatGPT account with a workspace and recognized plan qualifies.
+  if (account.type === "apiKey" || (account.requiresOpenaiAuth === true
+    && !(backend.kind === "codex" && account.type === "chatgpt"))) {
     return { eligible: false, reason: "API-key accounts are metered and cannot disable the coding dollar limit." };
   }
   if (backend.kind === "codex" && account.type !== "chatgpt") {
@@ -91,59 +89,82 @@ export function classifyFactoryCodingSubscription(
   if (!recognized) {
     return { eligible: false, reason: `Plan “${planType}” is not a verified fixed-tier coding subscription.` };
   }
-  const limits = backend.rateLimits ?? [];
-  const isOverage = (limit: NonNullable<BackendSummary["rateLimits"]>[number]) => {
-    const id = limit.limitId?.trim().toLowerCase();
-    const wk = limit.windowKey?.trim().toLowerCase();
-    const nm = limit.name.trim().toLowerCase();
-    return id === "overage" || id === "extra_usage" || wk === "overage" || wk === "extra_usage" || nm === "extra usage";
-  };
-  const isCredits = (limit: NonNullable<BackendSummary["rateLimits"]>[number]) => {
-    const id = limit.limitId?.trim().toLowerCase();
-    const wk = limit.windowKey?.trim().toLowerCase();
-    const nm = limit.name.trim().toLowerCase();
-    return wk === "credits" || id === "credits" || nm === "credits";
-  };
-  const overageRows = limits.filter(isOverage);
-  const paidCreditsRows = limits.filter((limit) => isCredits(limit) && limit.hasCredits === true && limit.unlimited !== true);
-  const subscriptionWindows = limits.filter((limit) => !isOverage(limit) && !isCredits(limit) && !limit.expires && limit.usedPercent !== undefined);
-  const quotaExhausted = subscriptionWindows.some((limit) => !Number.isFinite(limit.usedPercent) || (limit.usedPercent as number) >= 100);
-  if (overageRows.length > 0) {
-    const overageActiveOrUnverified = overageRows.some((row) => !Number.isFinite(row.usedPercent) || (row.usedPercent as number) > 0);
-    if (overageActiveOrUnverified || subscriptionWindows.length === 0 || quotaExhausted) {
-      return { eligible: false, reason: "Paid extra usage or overage may be billed; unlimited coding covers only included subscription quota." };
-    }
-    return {
-      eligible: true, plan: planType,
-      disclosure: "Extra usage is present on this account; unlimited coding stops if included subscription quota is exhausted and never authorizes paid overages.",
-    };
-  }
-  if (backend.kind === "claude" && backend.claudeExtraUsage?.enabled === true) {
-    const { usedCredits, usedPercent } = backend.claudeExtraUsage;
-    const creditsDefined = usedCredits !== undefined && usedCredits !== null;
-    const percentDefined = usedPercent !== undefined && usedPercent !== null;
-    const creditsActiveOrInvalid = creditsDefined && (!Number.isFinite(usedCredits) || usedCredits > 0);
-    const percentActiveOrInvalid = percentDefined && (!Number.isFinite(usedPercent) || usedPercent > 0);
-    const verifiedZero = (creditsDefined && Number.isFinite(usedCredits) && usedCredits === 0)
-      || (percentDefined && Number.isFinite(usedPercent) && usedPercent === 0);
-    if (creditsActiveOrInvalid || percentActiveOrInvalid || !verifiedZero || subscriptionWindows.length === 0 || quotaExhausted) {
-      return { eligible: false, reason: "Paid extra usage or overage may be billed; unlimited coding covers only included subscription quota." };
-    }
-    return {
-      eligible: true, plan: planType,
-      disclosure: "Extra usage is present on this account; unlimited coding stops if included subscription quota is exhausted and never authorizes paid overages.",
-    };
-  }
-  if (paidCreditsRows.length > 0) {
-    if (subscriptionWindows.length === 0 || quotaExhausted) {
-      return { eligible: false, reason: "Included subscription quota is exhausted or unverified while paid credits are available; unlimited coding never authorizes paid overages." };
-    }
-    return {
-      eligible: true, plan: planType,
-      disclosure: "Paid credits are present on this account; unlimited coding stops if included subscription quota is exhausted and never authorizes paid overages.",
-    };
-  }
   return { eligible: true, plan: planType };
+}
+
+function quotaScope(kind: BackendSummary["kind"], id: string, label?: string): string | undefined {
+  // Claude normalizes both the streamed and named Fable allowance to this ID.
+  if (kind === "claude" && id === "seven_day_overage_included") return "fable";
+  if (id.startsWith("model_scoped:")) return id.slice("model_scoped:".length).trim() || undefined;
+  if (kind === "claude") return /^seven_day_(opus|sonnet|haiku|fable)$/.exec(id)?.[1];
+  if (kind === "codex") {
+    // The protocol can pair an opaque bucket ID with a public model slug.
+    const slug = id.startsWith("codex_") ? label?.trim().toLowerCase() : id;
+    if (slug && /^(?:gpt-|o[134](?:-|$))/.test(slug)) return slug;
+  }
+  // Unknown limits, including shared app limits, must not be ignored.
+  return undefined;
+}
+
+/** Index a single owner observation once, even when checking every alternative. */
+export function factorySubscriptionClassifier(backend: SubscriptionBackend): (model?: string) => FactorySubscriptionEligibility {
+  const plan = subscriptionPlan(backend);
+  if (!plan.eligible) return () => plan;
+  const extra = backend.kind === "claude" ? backend.claudeExtraUsage : undefined;
+  if (backend.kind === "claude" && !extra) {
+    return () => ({ eligible: false, reason: "Claude extra usage is unverified. Wait for an updated usage reading or use capped coding." });
+  }
+  const readings = extra?.enabled ? [extra.usedCredits, extra.usedPercent].filter(value => value != null) : [];
+  let overage = extra?.enabled === true;
+  let paidOrUnknown = overage && (!readings.length || readings.some(value => value !== 0));
+  let credits = false;
+  // Each scope must have remaining quota in every reported window.
+  const remaining = new Map<string, boolean>();
+  for (const row of backend.rateLimits ?? []) {
+    const id = row.limitId?.trim().toLowerCase() ?? "";
+    const key = row.windowKey?.trim().toLowerCase();
+    const name = row.name.trim().toLowerCase();
+    if (name === "overage" || name === "extra usage" || id === "overage" || id === "extra_usage"
+      || key === "overage" || key === "extra_usage") {
+      overage = true;
+      paidOrUnknown ||= row.usedPercent !== 0;
+    } else if (key === "credits" || id === "credits" || name === "credits") {
+      credits ||= row.hasCredits === true && row.unlimited !== true;
+    } else if (!row.expires) {
+      const scope = quotaScope(backend.kind, id, row.limitName) ?? "";
+      const used = row.usedPercent;
+      remaining.set(scope, remaining.get(scope) !== false && used !== undefined && used >= 0 && used < 100 && Number.isFinite(used));
+    }
+  }
+  return model => {
+    const selected = model?.trim().toLowerCase().replace(/\[[^\]]+\]$/, "");
+    let available = remaining.get("");
+    if (selected) {
+      // Consult the exact model and its family without scanning all buckets
+      // for every candidate in a large catalog.
+      const family = backend.kind === "claude" ? /^(?:claude-)?(opus|sonnet|haiku|fable)(?:-|$)/.exec(selected)?.[1] : undefined;
+      for (const scope of [selected, family]) {
+        if (scope && remaining.has(scope)) available = available !== false && remaining.get(scope);
+      }
+    } else {
+      // Without a selection only shared windows can establish coverage.
+      for (const hasQuota of remaining.values()) if (!hasQuota) available = false;
+    }
+    if (paidOrUnknown) {
+      return { eligible: false, reason: "Paid extra usage or overage may be billed; unlimited coding covers only included subscription quota." };
+    }
+    if (!available && (overage || credits || backend.kind === "codex" || backend.kind === "claude")) {
+      return { eligible: false, quotaOnly: true,
+        reason: "Included subscription quota is exhausted or unverified. Wait for an updated usage reading or use capped coding." };
+    }
+    if (!overage && !credits) return plan;
+    const source = overage ? "Extra usage is" : "Paid credits are";
+    return { ...plan, disclosure: source + " available. Factory holds new turns when included quota runs out. A running turn can still use paid credits." };
+  };
+}
+
+export function classifyFactoryCodingSubscription(backend: SubscriptionBackend, model?: string): FactorySubscriptionEligibility {
+  return factorySubscriptionClassifier(backend)(model);
 }
 
 /**

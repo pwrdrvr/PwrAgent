@@ -38,6 +38,8 @@ CONNECT v15 adds the `connect.voice` family: `status`, `start`, `pull`, `push` a
 
 CONNECT v16 adds no operation. It adds the optional `reopen` field to `todo.resolve`, which the compatibility test removes. [The reopen test](../../../apps/desktop/src/main/__tests__/connect-reopen.property.test.ts) runs it against the owner's to-do service, on the gateway and behind it, and against v15 on either.
 
+CONNECT v20 selects separate read-only THREAD_TODOS feeds by ID. Both `connect-factory` and `connect-dreaming` require NAVIGATION v5 and mask 3. Only the latter adds scoped scan and adoption data. The [gateway test](../../../apps/desktop/src/main/__tests__/connect-dreaming.oracle.test.ts) covers local and routed reads, v18 and v19 peers and replay of a reviewed repair. The ordinary to-do feed and commands retain their previous shapes.
+
 CONNECT v18 adds no operation. It adds the optional `stages` field to the `command.receipt` lookup for `thread.create` and to its receipt, which the compatibility test removes there and where `events.subscribe` and `queue.lookup` nest them. [The page test](../../../scripts/connect-ios-images.test.mjs) runs it on the gateway and behind it, and against v17 behind it.
 
 ## Executable examples

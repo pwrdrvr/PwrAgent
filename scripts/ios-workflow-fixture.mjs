@@ -43,6 +43,10 @@ export function workflowFleet(machines, options = {}) {
       if (method === "thread.history") return history(machine, params);
       if (method !== "collection.read") return;
       const id = params.get(1), scope = params.get(2);
+      if (id === 11 && scope.get(2) === "connect-dreaming") {
+        const rows = typeof machine.factory === "function" ? machine.factory() : machine.factory ?? [];
+        return page(rows).set(10, tuple(rows.length));
+      }
       if (id === 11) {
         const only = scope.get(1) === "thread" && scope.get(2).get(1);
         return page((machine.todos ?? []).filter(todo => !only || todo.thread === only).map(todoRow));
@@ -144,7 +148,7 @@ export function workflowFleet(machines, options = {}) {
     return receipt(tuple(todoRevision(todo.updatedAt ?? 1000), started, tag === "todo.action" ? todo.result : undefined));
   }
 
-  const fleet = inboxFleet(machines, { version: 16, ...options, answer });
+  const fleet = inboxFleet(machines, { version: machines[0].version ?? 16, ...options, answer });
   if (machines[0].tools) {
     const open = fleet.openViewer;
     fleet.openViewer = async (...args) => Object.assign(await open(...args), machines[0].tools);

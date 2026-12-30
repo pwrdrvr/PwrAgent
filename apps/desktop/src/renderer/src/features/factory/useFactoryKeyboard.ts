@@ -57,7 +57,7 @@ export function useFactoryKeyboard(handlers: FactoryKeyboardHandlers): void {
       if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
       if (isFactoryKeyboardTypingTarget(event.target)) return;
       // Modals (sheets & slide-overs) own keyboard handling while open.
-      if (h.overlayOpen) return;
+      if (h.overlayOpen || document.querySelector('[role="dialog"][aria-modal="true"]')) return;
 
       const key = event.key;
       if (key === "Escape") {
@@ -76,6 +76,7 @@ export function useFactoryKeyboard(handlers: FactoryKeyboardHandlers): void {
 
       if (h.scopeOpen) return;
 
+      if (h.homeView === "dreaming" && !["1", "2", "3", "4", "p", "?"].includes(key)) return;
       switch (key) {
         case "j":
         case "ArrowDown":
@@ -102,6 +103,10 @@ export function useFactoryKeyboard(handlers: FactoryKeyboardHandlers): void {
         case "3":
           event.preventDefault();
           h.onSetHomeView("backlog");
+          return;
+        case "4":
+          event.preventDefault();
+          h.onSetHomeView("dreaming");
           return;
         case "t":
           if (h.homeView === "board") {

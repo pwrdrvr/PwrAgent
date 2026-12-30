@@ -101,8 +101,12 @@ async function replay(scenario: Scenario, scheduler: fc.Scheduler) {
       .filter((turn) => turn.threadId !== thread.threadId);
     const settled = { scenario, outcome, native, sent: turns.map((turn) => turn.cyberAccessProgram) };
     // What the start may request, for each thread state it could have read.
+    // A catalog with no program data cannot revoke a saved selection. Only
+    // the original model can inherit that unconfirmed selection, and Codex
+    // still has to authorize it. A different model must advertise support.
     const wanted = held.map((program) => chosen
-      ?? (program && offers[reviewModel]!.includes(program) ? program : undefined));
+      ?? (program && (offers[reviewModel]!.includes(program)
+        || (reviewModel === before.model && reviewModel === "bare" && isDaybreak(program))) ? program : undefined));
     if (outcome === "started") {
       expect({ ...settled, engines: Number(native) + turns.length }).toMatchObject({ engines: 1 });
       if (native) expect(wanted.some((program) => !isDaybreak(program)), JSON.stringify(settled)).toBe(true);
@@ -112,9 +116,9 @@ async function replay(scenario: Scenario, scheduler: fc.Scheduler) {
       const contradictory = chosen !== undefined && (!offers[reviewModel]!.includes(chosen)
         || (isDaybreak(chosen) && runMode === "codex-sub-agent"));
       // ...except that the thread's own model cannot run the Daybreak it holds.
-      const unconfirmed = held.some((program) => !chosen && isDaybreak(program)
-        && (!model || model === before.model) && !offers[reviewModel]!.includes(program));
-      expect({ ...settled, allowed: contradictory || unconfirmed }).toMatchObject({ allowed: true });
+      const refused = held.some((program) => !chosen && isDaybreak(program)
+        && reviewModel === before.model && reviewModel !== "bare" && !offers[reviewModel]!.includes(program));
+      expect({ ...settled, allowed: contradictory || refused }).toMatchObject({ allowed: true });
       expect({ native, turns: turns.length }).toEqual({ native: false, turns: 0 });
     }
     expect(listModels.mock.calls.length, JSON.stringify(settled)).toBeLessThanOrEqual(1);
@@ -137,6 +141,12 @@ const scenario: fc.Arbitrary<Scenario> = fc.record({
 
 // Shrunk from local sweeps of the property below.
 const counterexamples: Array<[string, Scenario]> = [
+  ["with an unconfirmed saved selection on its original model",
+    { before: { model: "bare", program: "daybreakBlue" }, changes: [], queued: false }],
+  ["without carrying an unconfirmed selection to a different model",
+    { before: { model: "blue", program: "daybreakBlue" }, model: "bare", changes: [], queued: false }],
+  ["with a model that explicitly refuses the saved selection",
+    { before: { model: "plain", program: "daybreakBlue" }, changes: [], queued: false }],
   ["queued on Codex Sub Agent, then switched to Blue",
     { before: { model: "blue" }, changes: ["daybreakBlue"], queued: true, runMode: "codex-sub-agent" }],
   ["Standard on a model whose catalog names no programs",

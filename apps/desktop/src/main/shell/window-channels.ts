@@ -216,6 +216,13 @@ export function isLocalResourceCheckoutWebContents(webContents: WebContents): bo
     && (entry?.kind === WINDOW_KIND_MAIN || entry?.kind === WINDOW_KIND_RESOURCES);
 }
 
+export function isLocalUsageWindowWebContents(webContents: WebContents): boolean {
+  const entry = entries.get(webContents);
+  return entry?.kind === WINDOW_KIND_USAGE_ACTIVITY
+    && entry.federationTarget === undefined
+    && !isFederationWindowWebContents(webContents);
+}
+
 export function isLocalAutomationsWindowWebContents(webContents: WebContents): boolean {
   const entry = entries.get(webContents);
   return entry?.kind === WINDOW_KIND_AUTOMATIONS

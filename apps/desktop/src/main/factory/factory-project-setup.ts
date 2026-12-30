@@ -5,7 +5,7 @@ import { capableCodingModel, factoryCodingAccountRef } from "./factory-selection
 import { factoryPolicyDailyLimits } from "@pwragent/owner-core/factory-day-cost";
 import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
 import {
-  classifyFactoryCodingSubscription,
+  factorySubscriptionClassifier,
   explicitHigherLevelDailyLimit,
   factoryDailyLimitSources,
   resolveFactoryCodingBudgetMode,
@@ -90,19 +90,20 @@ export function factoryModelChoices(backends: Catalog, decisions: readonly (Deci
     if (!available || discoveryPending || backend.codexOpenAiProviderEnabled === false) continue;
     const verified = accountRef && account?.planType;
     if (!verified && kind !== "claude") continue;
-    const subscription = verified ? classifyFactoryCodingSubscription(backend) : undefined;
+    const classify = verified ? factorySubscriptionClassifier(backend) : undefined;
     for (const model of launchpadOptions?.models ?? []) {
       const { id } = model;
       if (model.providerId || counts.get(id) !== 1 || !capableCodingModel(id) || id.length > 128 || codexProviderIdOfModel(id)) continue;
-      if (!verified || !subscription) {
+      if (!verified || !classify) {
         awaitingSession.push(id);
         continue;
       }
+      const subscription = classify(id);
       coding.push({
         model: id, backend: kind, plan: account.planType, accountRef,
         ...(subscription.eligible
           ? { subscriptionEligible: true as const, subscriptionPlan: subscription.plan, ...(subscription.disclosure ? { subscriptionDisclosure: subscription.disclosure } : {}) }
-          : { subscriptionEligible: false as const, subscriptionIneligibleReason: subscription.reason }),
+          : { subscriptionEligible: false as const, subscriptionIneligibleReason: subscription.reason, quotaOnly: subscription.quotaOnly }),
         ...(kind === "claude" ? { sessionRequirement: claudeSessionRequirement } : {}),
         roles: ["investigation", "repair", "fallback",
           ...(kind === "codex" && capabilities?.reviewRunner !== false) || (kind.startsWith("acp:") && capabilities?.reviewRunner) ? ["review"] : []],
@@ -154,6 +155,7 @@ function evaluateModelPlan(
   const coveredPlans: string[] = [];
   const subscriptionDisclosures: string[] = [];
   const subscriptionIneligible: string[] = [];
+  let quotaHolds = 0;
   let awaitingSession = false;
   function invalid(reason: string) {
     holds.push(reason);
@@ -201,6 +203,7 @@ function evaluateModelPlan(
         subscriptionDisclosures.push(route.subscriptionDisclosure);
       }
     } else {
+      if (route.quotaOnly) quotaHolds++;
       subscriptionIneligible.push(`${role} (${id}): ${route.subscriptionIneligibleReason ?? "Not on a verified coding subscription."}`);
     }
     const details = [reasoningEffort, contextWindow && `${contextWindow} tokens`].filter(Boolean).join(" · ");
@@ -210,7 +213,11 @@ function evaluateModelPlan(
   const subscriptionEligible = !holds.length && !subscriptionIneligible.length && coveredPlans.length > 0;
   const subscriptionCoding = subscriptionEligible
     ? { eligible: true, coveredPlans, ...(subscriptionDisclosures.length ? { disclosures: subscriptionDisclosures } : {}) }
-    : { eligible: false, reason: subscriptionIneligible[0] ?? holds[0] ?? "Select verified subscription coding models before disabling the coding dollar limit." };
+    : {
+      eligible: false,
+      ...(!holds.length && quotaHolds > 0 && quotaHolds === subscriptionIneligible.length ? { quotaOnly: true as const } : {}),
+      reason: subscriptionIneligible[0] ?? holds[0] ?? "Select verified subscription coding models before disabling the coding dollar limit.",
+    };
   return { digest: setupDigest(bindings), summaries, holds, subscriptionCoding, ...invalidChoices.length ? { invalidChoices } : {},
     ...awaitingSession ? { awaitingSession } : {} };
 }
@@ -356,8 +363,8 @@ export function projectSetupSnapshot(
   if (requestedCodingMode === "unlimited") {
     if (explicitLimit) {
       codingBudgetHold = `${factoryDailyLimitSources[explicitLimit.source]} sets an explicit daily limit ($${explicitLimit.usd.toFixed(2)}). Remove it or switch coding turns back to capped mode.`;
-    } else if (plan.subscriptionCoding && !plan.subscriptionCoding.eligible) {
-      codingBudgetHold = plan.subscriptionCoding.reason ?? "All coding roles must use verified subscription plans to disable the coding dollar limit.";
+    } else if (!plan.subscriptionCoding?.eligible) {
+      codingBudgetHold = plan.subscriptionCoding?.reason ?? "All coding roles must use verified subscription plans to disable the coding dollar limit.";
     } else if (plan.holds.length) {
       codingBudgetHold = plan.holds[0];
     } else if (assignment.attestedPlanDigest !== plan.digest || resolveFactoryCodingBudgetMode(automation) !== "unlimited") {

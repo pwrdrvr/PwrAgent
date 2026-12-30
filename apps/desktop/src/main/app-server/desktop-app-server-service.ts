@@ -7,6 +7,7 @@ import { observeWorkflowCondition } from "../workflows/workflow-evidence";
 import type { WorkflowForgeEvent } from "@pwragent/shared/workflow-setup";
 import type { ForgeDelivery } from "../workflows/forge-delivery";
 import { WorkflowService } from "../workflows/workflow-service";
+import { portfolioStorage, readDreamingPortfolios } from "../factory/factory-portfolio";
 import { createFactoryStoppedTurns, type FactoryLaunchSelection } from "../factory/factory-stopped-turns";
 import { createFactoryLaunchRecovery, type FactoryRecoveryOwnerPorts } from "../factory-launch-recovery";
 import { createFactoryRecoveryAdmission, type FactoryThreadHold } from "../factory/factory-recovery-admission";
@@ -359,7 +360,7 @@ import {
   summarizeProjectHeldWakeup,
   type ProjectForgeAutomationResolution,
 } from "../app-server/project-forge-automation-index";
-import { getThreadTodoService, readProjectMergeMethodPreference, readThreadTodoPlacement, setThreadTodoMergeOfferGate } from "../thread-todos/thread-todo-runtime";
+import { getThreadTodoService, listThreadTodoProjectCandidates, readProjectMergeMethodPreference, readThreadTodoPlacement, setThreadTodoMergeOfferGate } from "../thread-todos/thread-todo-runtime";
 import type { ThreadTodoService } from "../thread-todos/thread-todo-service";
 import {
   buildTerminalPullRequestObservation,
@@ -4588,9 +4589,9 @@ class DesktopAppServerService {
     return this.workflows.runConflict(input, settings, event);
   }
 
-  async dreaming(request: import("@pwragent/shared/automation-savings").DreamingRequest) {
+  async dreaming(request: import("@pwragent/shared/automation-savings").DreamingRequest, viewer?: "operator") {
     if (!this.workflows) throw new Error("Dreaming requires an active profile.");
-    return this.workflows.dreaming(request, id => createThreadTodoStorage().get(id));
+    return this.workflows.dreaming(request, id => createThreadTodoStorage().get(id), viewer);
   }
 
   private startWorkflows() {
@@ -4598,6 +4599,9 @@ class DesktopAppServerService {
     const canonicalize = (url: string) => this.prRepositoryAliases.canonicalizeUrl(url);
     const registry = getDesktopBackendRegistry();
     registry.assignedAgents = new DesktopAssignedAgents(registry);
+    void registry.reconcileRoleKnowledge().catch(() => {
+      appServerLog.warn("Could not finish retired role knowledge cleanup. Will retry on owner restart.");
+    });
     void registry.assignedAgents.recoverPendingDeliveries().catch(() => undefined);
     this.workflows = new WorkflowService(getDesktopBackendRegistry(), (actor, node) =>
       observeWorkflowCondition(actor, node,
@@ -4612,7 +4616,7 @@ class DesktopAppServerService {
       return Boolean(key && !registry.resolvePausedThreadProject(actor)
         && getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
         && hasFactoryAutomaticWorkflowGrant(key, getExistingDesktopConfigStore()?.read("factory")));
-    }, canonicalize);
+    }, canonicalize, undefined, undefined, listThreadTodoProjectCandidates);
     const automations = getDesktopAutomationService();
     const schedules = this.workflows.schedules;
     this.workflows.start({
@@ -5215,6 +5219,11 @@ class DesktopAppServerService {
     }, request);
   }
 
+  async readFactoryPortfolios() {
+    if (getAppStateMode() !== "active-profile") throw new Error("Open Factory on the active profile owner.");
+    return readDreamingPortfolios(portfolioStorage(), listThreadTodoProjectCandidates);
+  }
+
   async readFactoryWorkflowLibrary(): Promise<FactoryWorkflowLibrarySnapshot> {
     const stored = getExistingDesktopConfigStore()?.read("factory").workflowLibrary;
     return stored ?? { workflows: [], snippets: [], assignments: {} };
@@ -5246,7 +5255,8 @@ class DesktopAppServerService {
         listBackendSkills: async (backend, cwd) => {
           if (!registry) return [];
           const response = await registry.listSkills({ backend, cwd, cwds: [cwd], catalog: "skills" });
-          return response.data.flatMap((entry) => entry.skills ?? []);
+          const rows = response.data.filter(entry => !entry.cwd || entry.cwd === cwd);
+          return rows.some(entry => entry.errors?.length) ? [] : rows.flatMap(entry => entry.skills ?? []);
         },
       },
       projectKey,
@@ -5291,6 +5301,7 @@ class DesktopAppServerService {
       return {
         ...thread,
         ...(includeFactoryTurnCwd ? { factoryTurnCwd, gitBranch: expected } : {}),
+        ...(overlay?.handoffOrigin ? { handoffOrigin: overlay.handoffOrigin } : {}),
         ...(overlay?.settledAt !== undefined ? { settledAt: overlay.settledAt } : {}),
         ...(overlay?.snoozedUntil !== undefined ? { snoozedUntil: overlay.snoozedUntil } : {}),
         ...(overlay?.lock !== undefined ? { lock: overlay.lock } : {}),
@@ -6392,7 +6403,10 @@ class DesktopAppServerService {
     // A reservation proves that its owner holds the thread, so it needs no turn history.
     const turn = reservation ? undefined
       : this.factoryStoppedTurns.decide(buildThreadIdentityKey(backend, threadId), item.run, selected, activity);
+    const uxChild = this.factoryLaunchOwner?.uxChildRef?.(item);
     const otherPublisher = threads.some((thread) => thread.threadRef !== item.threadRef
+      && !(thread.threadRef === uxChild && thread.status === "idle" && !thread.pullRequests.length
+        && thread.worktreePath === item.worktreePath && thread.branches.includes(item.branch!))
       && (thread.pullRequests.some((pr) => pr.headBranch === item.branch
           || owner?.pullRequests.some((mine) => mine.number === pr.number))
         || (thread.branches.includes(item.branch!)

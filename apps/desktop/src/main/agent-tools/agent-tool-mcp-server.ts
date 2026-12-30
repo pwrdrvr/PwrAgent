@@ -248,6 +248,8 @@ export type AgentToolMcpCatalog = {
 export type AgentToolMcpAuthorization = {
   backend: AppServerBackendKind;
   catalogId?: AgentToolMcpCatalogId;
+  /** Set only by the ACP transport, never taken from a caller's tool arguments. */
+  discovery?: { targetName: string } | { restrictSearch: (names: readonly string[]) => void };
   threadId: string;
   tool: string;
   turnId: string;
@@ -1057,17 +1059,22 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     }
     let { name, arguments: args } = request.params;
     if (usesAcpCatalogDiscovery(clientContext) && (name === PWRAGENT_TOOL_SEARCH || name === CALL_PWRAGENT_TOOL)) {
-      const denial = await this.toolPermissionDenial(callContext, name, args);
+      const target = name === CALL_PWRAGENT_TOOL ? readPwrAgentCallTarget(args) : undefined;
+      let visible: ReadonlySet<string> | undefined;
+      const discovery = name === PWRAGENT_TOOL_SEARCH
+        ? { restrictSearch: (names: readonly string[]) => { visible = new Set(names); } }
+        : target && { targetName: target.name };
+      const denial = await this.toolPermissionDenial(callContext, name, args, undefined, discovery);
       if (denial) return denial;
       if (!(await this.resolveAcpDiscoveryTools(clientContext)).some((tool) => tool.name === name)) {
         return forbiddenMcpResponse("This client may not call the requested PwrAgent discovery tool.");
       }
       if (name === PWRAGENT_TOOL_SEARCH) {
         const catalog = await this.resolveMcpTools(clientContext);
-        return toMcpToolResponse(searchPwrAgentMcpTools(catalog, args ?? {}));
+        const scoped = visible ? catalog.filter(tool => visible?.has(tool.name)) : catalog;
+        return toMcpToolResponse(searchPwrAgentMcpTools(scoped, args ?? {}));
       }
       if (name === CALL_PWRAGENT_TOOL) {
-        const target = readPwrAgentCallTarget(args);
         if (!target) {
           return invalidMcpArguments("Provide a toolName and an arguments object.");
         }
@@ -1279,8 +1286,9 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     name: string,
     args: unknown,
     catalogId?: AgentToolMcpAuthorization["catalogId"],
+    discovery?: AgentToolMcpAuthorization["discovery"],
   ): Promise<AgentMcpToolCallResponse | undefined> {
-    const denied = await this.options.authorizeToolCall?.({ ...context, catalogId, tool: name, arguments: args });
+    const denied = await this.options.authorizeToolCall?.({ ...context, catalogId, tool: name, arguments: args, discovery });
     return denied ? forbiddenMcpResponse(agentToolPermissionDeniedMessage(name, denied)) : undefined;
   }
 

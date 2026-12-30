@@ -1,4 +1,16 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import type { BackendSummary } from "@pwragent/shared/contracts/backend";
+import { SqliteFactoryLaunchSpendStore } from "@pwragent/sqlite-storage/factory-launch-spend-store";
+import { SqliteFactoryWorkflowRunStore } from "@pwragent/sqlite-storage/factory-workflow-run-store";
+import { factoryLaunchAuthority } from "../factory/factory-launch-authority";
+import { factoryModelPlan } from "../factory/factory-project-setup";
+import { selectFactoryCoding } from "../factory-selection";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { StateDb } from "../state/state-db";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { equivalentLaunchChange, launchFork, uxPath } from "../factory/factory-launch-change";
+import { factoryLaunchUx } from "../factory/factory-launch-ux";
+import { runIsolatedGitSync } from "./helpers/isolated-git";
+import { mkdirSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -9,7 +21,7 @@ import { idleCodexThreadActivity, transition } from "../app-server/codex-thread-
 import { assertFactoryTurnPin, FactoryDispatchRefused, factoryReservation } from "../app-server/factory-turn-pin";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
 import { createSimulatedClock } from "./helpers/dst-kit";
-import { createFactoryAutomaticScheduler, type FactoryLaunchInput } from "../factory-automatic-scheduler";
+import { createFactoryAutomaticScheduler, FactoryLaunchHeld, type FactoryLaunchInput } from "../factory-automatic-scheduler";
 import { createFactoryLaunchReview } from "../factory/factory-launch-review";
 import type { LaunchReviewPorts } from "../factory/factory-launch-review-ports";
 
@@ -405,5 +417,465 @@ it.each(["skills", "spend", "reservation", "uncertain"])("recovers only a provab
     if (phase === "spend") expect(budget.mock.calls).toEqual([[0]]);
   } finally {
     clock.restore();
+  }
+});
+
+it("prefers the three repository audit paths and marks only an accepted investigation", async () => {
+  const { input, ports, owner } = fixture("prompt");
+  const names = ["model-based-bug-hunt", "dst-state-machine-audit", "pwragent-scaling-audit"];
+  const paths = names.map(name => "/work/.agents/skills/" + name + "/SKILL.md");
+  ports.listSkills = async () => [
+    ...FACTORY_PR_LATE_SKILLS.map(name => ({ name })),
+    ...names.map((name, i) => ({ name, path: paths[i] })),
+  ];
+  const mark = ports.mark = vi.fn(async () => {});
+  expect(await owner().advance(input)).toMatchObject({ status: "running" });
+  const prompt = vi.mocked(ports.startTurn).mock.calls[0]![1].prompt;
+  for (const path of paths) expect(prompt).toContain(path);
+  expect(mark).toHaveBeenCalledWith(input, "👀", "work-1");
+});
+
+it("marks a validated auto-fix verdict even with open findings, never submission", async () => {
+  const { input, ports, owner, resume } = fixture();
+  const mark = ports.mark = vi.fn(async () => {});
+  await owner().advance(input);
+  expect(mark).not.toHaveBeenCalled();
+  await resume();
+  expect(mark).toHaveBeenCalledWith({ ...input, resume: true }, "🚀", "r");
+});
+
+it("holds before spend when workflow edits lack upfront design", async () => {
+  const { input, ports, owner } = fixture("prompt");
+  ports.ux = async () => { throw new Error("Missing upfront design"); };
+  expect(await owner().advance(input)).toMatchObject({ status: "blocked", reason: "Missing upfront design" });
+  expect(ports.reserveSpend).not.toHaveBeenCalled();
+});
+
+function branchFixture() {
+  const context = fixture("prompt");
+  const { input, ports } = context;
+  const cwd = input.worktreePath = join(ports.evidenceDir, "repo");
+  mkdirSync(join(cwd, "src"), { recursive: true });
+  const git = (...args: string[]) => runIsolatedGitSync(cwd, args).trim();
+  git("init", "-b", "topic");
+  git("config", "user.name", "Launch test");
+  git("config", "user.email", "launch@example.invalid");
+  function commit(path: string, text: string) {
+    mkdirSync(join(cwd, "src"), { recursive: true });
+    writeFileSync(join(cwd, path), text);
+    git("add", path);
+    git("commit", "-m", "change");
+    return input.headOid = git("rev-parse", "HEAD");
+  }
+  input.baseOid = commit(".gitlab-ci.yml", "before");
+  input.item.plan = [];
+  ports.equivalent = equivalentLaunchChange;
+  ports.mergeBase = target => launchFork(cwd, target);
+  ports.inspect = ports.mergeBase;
+  return { ...context, cwd, git, commit };
+}
+
+it("checks paid owner receipts against Git through split audit and review ranges, rejecting new CI jobs", async () => {
+  const { input, ports, owner, resume, commit, git, entry, review } = branchFixture();
+  const original = { baseOid: input.baseOid, headOid: commit("src/index.ts", "feature") };
+  ports.readTurn = async () => ({ status: "completed", text: report(input.headOid) });
+  await owner().advance(input);
+  const audit = await resume();
+  if (audit.status !== "completed") throw new Error("Audit failed");
+  const run = input.item.run = { ...identity, workflowId: "pr-late", done: [audit.evidence], updatedAt: 1, resumedGates: [] };
+  const move = () => git("commit-tree", original.baseOid + "^{tree}", "-p", input.baseOid, "-m", "base");
+  input.baseOid = move();
+  expect(await owner().reuse(input, original)).toBe(true);
+  run.done[0] = { ...audit.evidence, baseOid: input.baseOid, sourceRange: original };
+  input.step = { kind: "review", id: "review", label: "Review", gate: "auto" };
+  input.claimId = "second";
+  Object.assign(entry.context!, { workspacePath: input.worktreePath, baseBranch: input.baseOid, headCommit: input.headOid, baseCommit: original.baseOid });
+  Object.assign(entry.output!, { findings: [], overall_correctness: "patch is correct" });
+  review.items = [];
+  review.status = "handled";
+  await owner().advance(input);
+  const verdict = await resume();
+  if (verdict.status !== "completed") throw new Error("Review failed");
+  run.done.push(verdict.evidence);
+  input.step = { kind: "prompt", id: "investigate", label: "Investigate", gate: "auto" };
+  input.baseOid = move();
+  expect(await owner().reuse(input, original)).toBe(true);
+  review.status = "dismissed";
+  await expect(owner().reuse(input, original)).rejects.toThrow();
+  review.status = "handled";
+  commit(".gitlab-ci.yml", "replace every job");
+  expect(await owner().reuse(input, original)).toBe(false);
+  expect(ports.reserveSpend).toHaveBeenCalledTimes(2);
+});
+
+it("recognizes an unchanged patch rebased over another edit in the same file", async () => {
+  const { commit, git, input } = branchFixture();
+  const body = Array.from({ length: 16 }, (_, n) => String(n)).join("\n");
+  const baseOid = commit("src/index.ts", body);
+  const headOid = commit("src/index.ts", body + "\nbranch");
+  git("switch", "-c", "main", baseOid);
+  input.baseOid = commit("src/index.ts", "upstream\n" + body);
+  git("switch", "topic");
+  git("rebase", "main");
+  input.headOid = git("rev-parse", "HEAD");
+  expect(await equivalentLaunchChange(input, { headOid, baseOid })).toBe(true);
+  commit("src/index.ts", "upstream\n" + body + "\n branch");
+  expect(await equivalentLaunchChange(input, { headOid, baseOid })).toBe(false);
+});
+
+it("requires a planning child for nested workflow filenames", () => {
+  expect(uxPath("src/workflow.ts")).toBe(true);
+});
+
+function uxFixture() {
+  const context = branchFixture();
+  const { cwd, input, ports } = context;
+  const child = (turnId: string, threadId = "designer") => ({
+    turnId, threadId, model: "opus[1m]", reasoningEffort: "high",
+    origin: { sourceBackend: identity.backend, sourceThreadId: identity.threadId, taskTitle: "Factory UX design",
+      groupingMode: "subthread" as const, seedMode: "clean" as const, createdAt: 10,
+      workspace: { mode: "same_workspace" as const, cwd, branch: input.branch,
+        git: { kind: "git_worktree" as const, worktreeCreationAvailable: true as const } } },
+  });
+  const event = (turnId: string, threadId = "designer") => ({
+    backend: "claude" as const, threadId, turnId, status: "completed",
+  });
+  const replies = new Map<string, string>();
+  const ux = () => factoryLaunchUx(ports.evidenceDir, async turn => replies.get(turn.turnId));
+  ports.ux = target => ux().ux(target);
+  async function finish(id: string, design = false, threadId = "designer") {
+    const observer = ux();
+    observer.accepted(child(id, threadId));
+    replies.set(id, (design ? "Design\nFACTORY_UX_DESIGN " : "FACTORY_UX_CLEAR ") + input.headOid);
+    await observer.ended(event(id, threadId));
+  }
+  return { ...context, ux, replies, child, event, finish };
+}
+
+it("reconciles a planning receipt after restart and accepts a standalone clearance only from its child", async () => {
+  const { ux, input, child, event, replies, commit, finish, owner, ports } = uxFixture();
+  ux().accepted(child("design"));
+  replies.set("design", "Plan\nFACTORY_UX_DESIGN " + input.headOid);
+  await ux().ended(event("design"));
+  commit("src/view.tsx", "ui");
+  await finish("wrong", false, "unrelated");
+  expect(await owner().advance(input)).toMatchObject({ status: "blocked" });
+  expect(ports.reserveSpend).not.toHaveBeenCalled();
+  await finish("check");
+  expect(await ports.ux!(input)).toMatchObject({ designTurnId: "design", reviewTurnId: "check" });
+  expect(await owner().advance(input)).toMatchObject({ status: "running" });
+  expect(ports.reserveSpend).toHaveBeenCalledOnce();
+});
+
+it("accepts automatic UX planning after multiple backend-only commits", async () => {
+  const { input, commit, finish, ports } = uxFixture();
+  commit("src/server.ts", "server");
+  const baseline = commit("src/data.ts", "data");
+  await finish("plan", true);
+  commit("src/view.tsx", "ui");
+  await finish("review");
+  expect(await ports.ux!(input)).toMatchObject({ designHeadOid: baseline, reviewTurnId: "review" });
+});
+
+it("requires fresh clearance after the same child withdraws its approval on an unchanged HEAD", async () => {
+  const { input, commit, finish, ux, child, event, replies, ports } = uxFixture();
+  await finish("plan", true);
+  commit("src/view.tsx", "ui");
+  await finish("first");
+  expect(await ports.ux!(input)).toMatchObject({ reviewTurnId: "first" });
+  await ux().accepted(child("followup"));
+  replies.set("followup", "Unresolved issues");
+  await ux().ended(event("followup"));
+  await expect(ports.ux!(input)).rejects.toThrow(/Resume Claude child/);
+  await finish("confirmed");
+  expect(await ports.ux!(input)).toMatchObject({ reviewTurnId: "confirmed" });
+});
+
+it("rejects rollback design credit and accepts a new design on a clean baseline", async () => {
+  const { input, git, commit, finish, ports, ux, child, replies, event } = uxFixture();
+  const built = commit("src/view.tsx", "already implemented");
+  git("reset", "--hard", input.baseOid);
+  input.headOid = input.baseOid;
+  await finish("late", true);
+  git("reset", "--hard", built);
+  input.headOid = built;
+  const old = ux();
+  old.accepted(child("retroactive"));
+  replies.set("retroactive", "No remaining issues\nFACTORY_UX_CLEAR " + built);
+  await old.ended(event("retroactive"));
+  await expect(ports.ux!(input)).rejects.toThrow();
+  git("reset", "--hard", input.baseOid);
+  input.headOid = input.baseOid;
+  await finish("fresh", true, "replacement");
+  commit("src/view.tsx", "new implementation");
+  await finish("verified", false, "replacement");
+  expect(await ports.ux!(input)).toMatchObject({ childThreadId: "replacement", designTurnId: "fresh" });
+});
+
+it("retains the signed audit while awaiting clearance of a UI fix, then settles it without another charge", async () => {
+  const { input, owner, ports, commit, finish, resume } = uxFixture();
+  await finish("plan", true);
+  commit("src/view.tsx", "ui");
+  await finish("review");
+  const clear = ports.clear = vi.fn(async () => {});
+  expect(await owner().advance(input)).toMatchObject({ status: "running" });
+  const tip = commit("src/view.tsx", "fix");
+  ports.readTurn = async () => ({ status: "completed", text: report(tip, {
+    commits: [tip], regressions: [{ name: "render", red: "hidden", green: "visible" }],
+  }) });
+  expect(await resume()).toMatchObject({ status: "running", turnId: "work-1" });
+  expect(clear).toHaveBeenCalledWith(expect.anything(), ["🔭"]);
+  await finish("confirmed");
+  expect(await resume()).toMatchObject({ status: "completed", evidence: { ux: { reviewTurnId: "confirmed" } } });
+  expect(ports.reserveSpend).toHaveBeenCalledOnce();
+});
+
+it("never treats arbitrary modifications to existing CI jobs as previously reviewed work", async () => {
+  const { input, commit } = branchFixture();
+  const original = { baseOid: input.baseOid, headOid: commit("src/index.ts", "feature") };
+  commit(".gitlab-ci.yml", "replace jobs");
+  expect(await equivalentLaunchChange(input, original)).toBe(false);
+});
+
+it("recovers an early completion and retries a temporarily unreadable clearance", async () => {
+  const { input, commit, ux, child, event, replies } = uxFixture();
+  const observer = ux();
+  replies.set("design", "Plan\nFACTORY_UX_DESIGN " + input.baseOid);
+  await observer.ended(event("design"));
+  await observer.accepted(child("design"));
+  commit("src/workflow.ts", "feature");
+  await observer.accepted(child("review"));
+  await observer.ended(event("review"));
+  replies.set("review", "FACTORY_UX_CLEAR " + input.headOid);
+  expect(await ux().ux(input)).toMatchObject({ designTurnId: "design", reviewTurnId: "review" });
+});
+
+it("keeps a verified review repair waiting for UX without another review or another repair", async () => {
+  const { input, entry, review, owner, resume, ports } = fixture();
+  const clear = ports.clear = vi.fn(async () => {});
+  let ready = true;
+  ports.ux = async () => {
+    if (!ready) throw new Error("Resume the same UX child");
+    return { childThreadId: "ux", designTurnId: "d", reviewTurnId: "u", designHeadOid: baseOid, reviewHeadOid: input.headOid };
+  };
+  await owner().advance(input);
+  await resume();
+  review.status = "handled";
+  review.items[0]!.status = "addressed";
+  review.items[0]!.resolution = { actor: "agent", at: 1, note: "Fixed" };
+  input.headOid = review.fixedThroughCommit = fixed;
+  ports.readTurn = async () => ({ status: "completed", text: report(fixed, {
+    commits: [fixed], regressions: [{ name: "sort", red: "unstable", green: "stable" }], verified: ["finding"],
+  }) });
+  ready = false;
+  expect(await resume()).toMatchObject({ status: "running", turnId: "work-1", uxHold: "Resume the same UX child" });
+  expect(clear).toHaveBeenLastCalledWith(expect.anything(), ["🔭"]);
+  ready = true;
+  const result = await resume();
+  if (result.status !== "completed") throw new Error("Missing review settlement");
+  expect(result.evidence.turnId).toBe(entry.turn?.id);
+  expect(ports.reserveSpend).toHaveBeenCalledTimes(2);
+  input.item.run = { done: [result.evidence] } as FactoryWorkflowRun;
+  ready = false;
+  clear.mockClear();
+  await expect(owner().validate(input)).rejects.toThrow("Resume the same UX child");
+  expect(clear).toHaveBeenCalledWith(input, ["🔭"]);
+});
+
+it("pins the planning baseline at completion even if Claude replay becomes readable after implementation", async () => {
+  const { input, commit, ux, child, event, replies, finish } = uxFixture();
+  const observer = ux();
+  await observer.accepted(child("design"));
+  await observer.ended(event("design"));
+  commit("src/workflow.ts", "feature");
+  replies.set("design", "Design\nFACTORY_UX_DESIGN " + input.baseOid);
+  await expect(ux().ux(input)).rejects.toThrow(/Resume Claude child/);
+  await finish("clear");
+  expect(await ux().ux(input)).toMatchObject({ designHeadOid: input.baseOid, reviewHeadOid: input.headOid });
+});
+
+// Drive the real policy, dispatch journal and spend ledger across a restart.
+// Only the evidence that disappears between claim and repair varies.
+it.each([
+  "observe", "authorize", "select", "reserve", "pin", "missing", "identity", "overage", "grant", "cap",
+  "overage-select", "overage-reserve", "grant-reserve", "identity-reserve",
+] as const)(
+  "keeps paid review receipts only for a quota-only hold at %s", async boundary => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const { ports: reviewPorts, review, entry } = fixture();
+    const { setup, item, ports, checkout, git, errors, projectKey } = automaticFixture();
+    const db = StateDb.open(join(reviewPorts.evidenceDir, "owner.db"));
+    try {
+      const spend = new SqliteFactoryLaunchSpendStore(db);
+      ports.store = new SqliteFactoryWorkflowRunStore(db);
+      checkout.headOid = headOid;
+      git.baseTipCommit = baseOid;
+      review.threadId = item().threadId;
+      entry.context!.workspacePath = checkout.worktreePath;
+      reviewPorts.startReview = vi.fn(async input => ({
+        backend: input.backend, threadId: input.threadId, turnId: "r", reviewThreadId: "child",
+      }));
+      const backend = (lost: boolean) => ({
+        kind: "codex", available: true, capabilities: { startTurn: true, reviewRunner: true },
+        account: { type: "chatgpt", planType: "pro", accountId: lost && boundary.startsWith("identity") ? "other" : "one" },
+        launchpadOptions: { models: [{ id: "gpt-6" }] },
+        rateLimits: [
+          ...(lost && boundary === "missing" ? [] : [{ name: "5-hour", usedPercent: lost ? 100 : 40 }]),
+          { name: "Extra usage", limitId: "extra_usage", usedPercent: lost && boundary.startsWith("overage") ? 5 : 0 },
+        ],
+      } as BackendSummary);
+      setup.automation.models = { investigation: "gpt-6", review: "gpt-6", repair: "gpt-6", decision: "jev-latest" };
+      setup.automation.codingBudgetMode = "unlimited";
+      delete setup.automation.turnMaxUsd;
+      const snapshot = (lost: boolean) => {
+        const live = structuredClone(setup);
+        live.plan = factoryModelPlan(live.automation.models, [backend(lost)], { model: "jev-latest", accountRevision: "decision" });
+        const sub = live.plan.subscriptionCoding!;
+        live.codingBudget = { mode: "unlimited", effectiveUnlimited: sub.eligible, holdReason: sub.reason };
+        if (lost && boundary.startsWith("grant")) live.eligibleThreadRefs = [];
+        return live;
+      };
+      setup.assignment.attestedPlanDigest = snapshot(false).plan.digest;
+      let interrupted = false;
+      const authority = factoryLaunchAuthority({
+        store: spend, leaseHeld: () => true, primaryRepository: async () => undefined,
+        readSetup: async () => snapshot(interrupted && (boundary.endsWith("reserve") || boundary === "cap")),
+        currentExplicitLimitUsd: () => interrupted && boundary === "cap" ? 1 : undefined,
+      });
+      let repairReserved = false;
+      reviewPorts.reserveSpend = async request => {
+        const settle = await authority.reserveSpend(request);
+        repairReserved = request.kind === "repair";
+        return settle;
+      };
+      reviewPorts.select = (input, role, authorize) => selectFactoryCoding({
+        ...input, role, stepKind: "review", threadRef: input.item.threadRef, unlimitedCoding: true,
+      }, {
+        listBackends: async () => ({ backends: [backend(interrupted && (boundary.endsWith("select")
+          || (boundary === "pin" && repairReserved)))], fetchedAt: 0 }),
+        factoryClaudeAccount: () => undefined, factoryReviewerSupported: () => true,
+        codexThreadProvider: () => undefined, factoryUsageWindows: () => [],
+      }, () => [], Date.now, authorize);
+      const complete = ports.owner.advance;
+      let claimed = false;
+      ports.owner.readSetup = async () => snapshot(interrupted && (boundary === "observe"
+        || (claimed && ["authorize", "identity", "overage", "grant", "missing"].includes(boundary))));
+      ports.owner.advance = async input => {
+        if (input.step.kind !== "review") return complete(input);
+        claimed = true;
+        try { return await createFactoryLaunchReview(reviewPorts).advance(input); }
+        finally { claimed = false; }
+      };
+      const observe = async () => {
+        const scheduler = createFactoryAutomaticScheduler(ports);
+        scheduler.request();
+        await scheduler.drain();
+        scheduler.dispose();
+        expect(errors).toEqual([]);
+      };
+      const charges = () => {
+        const day = Math.floor(Date.now() / 86_400_000);
+        return spend.charges(projectKey, day, day).turns.length;
+      };
+      await observe();
+      const paid = item().run?.running;
+      expect(paid?.turnId).toBe("r");
+      interrupted = true;
+      const { writes } = await measureSqliteWrites(observe);
+      expect(reviewPorts.startTurn).not.toHaveBeenCalled();
+      expect(charges()).toBe(1);
+      if (["identity", "overage", "grant", "cap"].some(cause => boundary.startsWith(cause))) {
+        expect(item().run?.failed?.stepId).toBe("review");
+        return;
+      }
+      expect(item().run?.failed).toBeUndefined();
+      expect(item().run?.running).toMatchObject(paid!);
+      expect(item().disposition.pill).toBe("Plan quota");
+      expect(item().run?.log?.at(-1)?.detail).toMatch(/quota/i);
+      if (boundary === "pin" || boundary === "authorize") expectSqliteWriteBudget({
+        scenario: "factory-launch-quota-" + boundary,
+        note: boundary === "pin" ? "Reserve, return one provably unsent subscription slot and record the quota hold."
+          : "Record one quota wait on a paid claim.",
+        writes,
+      });
+      if (boundary !== "pin") {
+        const repeated = await measureSqliteWrites(observe);
+        expect(repeated.writes.commits).toBe(0);
+      }
+      interrupted = false;
+      await observe();
+      expect(item().run?.running).toMatchObject({ claim: paid!.claim, turnId: "work-1" });
+      expect(item().run?.running?.quotaHold).toBeUndefined();
+      expect(reviewPorts.startReview).toHaveBeenCalledOnce();
+      expect(reviewPorts.startTurn).toHaveBeenCalledOnce();
+      expect(charges()).toBe(2);
+    } finally {
+      db.close();
+      vi.unstubAllEnvs();
+    }
+  },
+);
+
+it("retains verified investigation proof across a quota wait beyond transcript retention", async () => {
+  const { ports, input, owner, resume } = fixture("prompt");
+  await owner().advance(input);
+  input.authorize = async () => { throw FactoryLaunchHeld.quota(); };
+  expect(await resume()).toMatchObject({ status: "deferred", quotaOnly: true });
+  input.item.run = {
+    ...identity, workflowId: "pr-late", done: [], resumedGates: [], updatedAt: 1,
+    running: { stepId: input.step.id, startedAt: 1, turnId: "work-1", quotaHold: "Waiting" },
+  };
+  ports.readTurn = async () => { throw new Error("Expired transcript"); };
+  input.authorize = async () => {};
+  expect(await resume()).toMatchObject({ status: "completed", evidence: { turnId: "work-1" } });
+  expect(ports.reserveSpend).toHaveBeenCalledOnce();
+  expect(ports.startTurn).toHaveBeenCalledOnce();
+});
+
+it.each([false, true])("resumes an unsent quota claim only on its approved range (moved=%s)", async moved => {
+  const { ports, item, checkout, errors } = automaticFixture();
+  let held = true;
+  const starts: FactoryLaunchInput[] = [];
+  ports.owner.advance = async input => {
+    if (input.reconcileOnly) return { status: "blocked", reason: "Unsent" };
+    if (held) return { status: "deferred", reason: "Quota", quotaOnly: true };
+    await input.authorize();
+    starts.push(input);
+    return { status: "running", turnId: "new" };
+  };
+  const scheduler = createFactoryAutomaticScheduler(ports);
+  scheduler.request();
+  await scheduler.drain();
+  const claim = item().run?.running?.claim;
+  expect(claim).toBeDefined();
+  expect(item().disposition.pill).toBe("Plan quota");
+  held = false;
+  if (moved) checkout.headOid = fixed;
+  scheduler.request();
+  await scheduler.drain();
+  scheduler.dispose();
+  expect(errors).toEqual([]);
+  expect(starts).toHaveLength(1);
+  expect(starts[0]!.claimId === claim!.claimId).toBe(!moved);
+  expect(starts[0]!.headOid).toBe(checkout.headOid);
+});
+
+it("never treats conflicting overage evidence as a quota-only wait", () => {
+  for (const usedPercent of [100, 25]) {
+    const plan = factoryModelPlan({
+      investigation: "opus", repair: "opus", review: "gpt-6", decision: "jev-latest",
+    }, [{
+      kind: "claude", available: true, account: { accountId: "account", planType: "max" },
+      launchpadOptions: { models: [{ id: "opus" }] },
+      rateLimits: [{ name: "5-hour", usedPercent }, { name: "Extra usage", usedPercent: 0 }],
+      claudeExtraUsage: { enabled: true, usedCredits: 2 },
+    }, {
+      kind: "codex", available: true, account: { type: "chatgpt", accountId: "one", planType: "pro" },
+      launchpadOptions: { models: [{ id: "gpt-6" }] },
+      rateLimits: [{ name: "5-hour", usedPercent: 100 }, { name: "Extra usage", usedPercent: 0 }],
+    }] as Parameters<typeof factoryModelPlan>[1], { model: "jev-latest", accountRevision: "decision" });
+    expect(plan.holds).toEqual([]);
+    expect(plan.subscriptionCoding?.eligible).toBe(false);
+    expect(plan.subscriptionCoding?.quotaOnly).toBeUndefined();
   }
 });

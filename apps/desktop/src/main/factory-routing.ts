@@ -163,10 +163,24 @@ export async function factoryRuleOperation(
   }
   if (stepKind !== "recovery" && (setup.workflow.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID || setup.workflow.prMode !== "late"
     || !setup.workflow.steps.some(step => step.kind === stepKind))) return held("Step unavailable in this workflow.");
+  if (setup.codingBudget?.mode === "unlimited" && !setup.codingBudget.effectiveUnlimited) {
+    return { ...held(setup.codingBudget.holdReason ?? "Subscription unlimited coding is unavailable."), ...await explain() };
+  }
   const decision = await selectFactoryCoding({
     projectKey, backend, role, stepKind, threadRef, threadId: thread.threadId,
-    automation: setup.automation, planDigest: setup.plan.digest,
+    automation: setup.automation, planDigest: setup.plan.digest, unlimitedCoding: setup.codingBudget?.effectiveUnlimited === true,
   }, registry, () => rule ? [...list().filter(item => item.id !== id), { ...rule, version: 0 }] : list(), now);
-  if (decision.effective) delete decision.effective.factoryAccountId;
+  if (decision.effective) {
+    // A role may have no explicit accountRef. Its actual workspace still
+    // contributes to the approved digest. Recheck after the async catalog read.
+    const live = await readSetup(projectKey);
+    if (live.projectKey !== projectKey || live.owner.instanceId !== setup.owner.instanceId || factoryOwnershipHold(live)
+      || live.revision !== setup.revision || live.plan.digest !== setup.plan.digest || live.plan.holds.length
+      || live.assignment.attestedPlanDigest !== setup.plan.digest || !live.eligibleThreadRefs.includes(threadRef)
+      || live.codingBudget?.effectiveUnlimited !== setup.codingBudget?.effectiveUnlimited) {
+      return held(live.codingBudget?.holdReason ?? "Factory ownership, model plan or account changed. Refresh the project.");
+    }
+    delete decision.effective.factoryAccountId;
+  }
   return decision.effective ? decision : { ...decision, ...await explain() };
 }

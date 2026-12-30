@@ -34,7 +34,6 @@ const tryOnce = fc.record({ plan, kind: fc.constantFrom("usual", "usual", "usual
 
 it("opens the first way that answers, waits for no dead one, and leaves nothing else open", async () => {
   vi.useFakeTimers();
-  let raced = 0;
   await fc.assert(fc.asyncProperty(fc.array(tryOnce, { minLength: 1, maxLength: 10, size: "max" }), async tries => {
     const ways = new Ways();
     // A refusal is asked again after 15 seconds, then a minute, then every five.
@@ -77,7 +76,6 @@ it("opens the first way that answers, waits for no dead one, and leaves nothing 
       if (best) {
         expect(took).toBe(best.at);
         expect(ends.filter(({ ready, at }) => ready && at === took).map(({ carrier }) => carrier)).toContain(got);
-        if (order.length > 1) raced++;
         // A dead first way costs no more than its head start.
         expect(asked.at(1)?.at ?? from).toBeLessThanOrEqual(from + headstartMs);
       } else if (usual) {
@@ -89,7 +87,28 @@ it("opens the first way that answers, waits for no dead one, and leaves nothing 
       } else expect(got).toBe(plan.cloudflare.answer);
     }
   }), { numRuns: 100 });
-  expect(raced).toBeGreaterThan(20);
+});
+
+// A valid sample of 100 histories exercised just 20 races. Guarantee 24
+// races independently of sign-in, pairing, refusals and random stops above.
+const carriers = ["cloudflare", "connect"];
+const races = carriers.flatMap(first => carriers.flatMap(winner =>
+  [1, 40, 900, headstartMs - 1, headstartMs + 1, 9000].map(delay => ({ first, winner, delay }))));
+it.each(races)("keeps only $winner when $first leads and both answer after a $delay ms race", async ({ first, winner, delay }) => {
+  vi.useFakeTimers();
+  const ways = new Ways(), from = Date.now();
+  if (first === "connect") ways.failed(computer, "cloudflare");
+  const second = first === "connect" ? "cloudflare" : "connect";
+  const { asked, up, open, close } = phone({
+    [first]: { answer: "ready", after: headstartMs + delay + Number(first !== winner) },
+    [second]: { answer: "ready", after: delay + Number(second !== winner) },
+  });
+  const result = openCarrier(open, close, { interactive: false, computer, ways, stopped: () => false })
+    .then(carrier => ({ carrier, at: Date.now() }));
+  await vi.advanceTimersByTimeAsync(headstartMs + delay + 1);
+  expect(asked).toEqual([{ carrier: first, at: from }, { carrier: second, at: from + headstartMs }]);
+  expect(await result).toEqual({ carrier: winner, at: from + headstartMs + delay });
+  expect([...up]).toEqual([winner]);
 });
 
 it("goes first to the way that worked while Cloudflare is out, and back when the network is another one", async () => {

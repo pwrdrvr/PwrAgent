@@ -1156,7 +1156,7 @@ export function createThreadTodoRunners(params: {
       });
     },
     startThread: async ({
-      sourceBackend, sourceThreadId, cwd: requestedCwd, project, crossProject, placement, action, todo, modelSettings, workMode: chosenWorkMode, environment, speed, cyberAccessProgram, plan,
+      sourceBackend, sourceThreadId, cwd: requestedCwd, project, crossProject, placement, action, todo, modelSettings, workMode: chosenWorkMode, environment, speed, cyberAccessProgram, plan, claimBuilder,
     }) => {
       if (action.directorDestination && (!action.directorDestination.isLocal
         || !isLocalInstance?.(action.directorDestination.instanceId))) {
@@ -1251,10 +1251,17 @@ export function createThreadTodoRunners(params: {
         requestedWorkMode: chosenWorkMode ?? null,
         proposedWorkMode: action.workMode ?? null,
       });
+      if (claimBuilder) {
+        const registered = project && findExactThreadTodoProject(await listLocalProjects(project.key), project.key);
+        claimBuilder(registered);
+      }
       const started = await registry.startThread({
         backend: chosen.backend,
         ...(cwd ? { cwd } : {}),
         ...settings,
+        // A Dreaming repair must keep Default Access even if the provider's
+        // session opens with different permissions than its catalog advertised.
+        ...(claimBuilder ? { rejectExecutionModePromotion: true as const } : {}),
         ...(access.acpRuntime ? { acpRuntime: { ...access.acpRuntime, updatedAt: Date.now() } } : {}),
         // The lists draw the card's thread as starting while its worktree
         // and setup run; the thread's own row takes the slot when it lands.

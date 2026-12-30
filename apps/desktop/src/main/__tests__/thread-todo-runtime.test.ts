@@ -570,6 +570,29 @@ describe("chosen dispatch backend", () => {
 });
 
 describe("dispatch access mode compatibility", () => {
+  it.each([true, false])("requires the provider to honor Default Access only for a claimed Dreaming repair (claimed=%s)", async (claimed) => {
+    const { registry } = fakeRegistry({ executionMode: "full-access" });
+    const project = { key: "directory:/repo", label: "App", path: "/repo", kind: "directory" as const, hasLaunchpad: true };
+    const runners = createThreadTodoRunners({
+      registry: registry as unknown as ThreadTodoRunnerRegistry,
+      listProjects: async () => [project],
+    });
+    const claimBuilder = vi.fn();
+    await runners.startThread({
+      sourceBackend: "acp:kimi", sourceThreadId: "source", cwd: project.path, project, crossProject: false,
+      todo: CARD, action: { type: "start_thread", prompt: "Fix it", workMode: "worktree", executionMode: "default" },
+      ...(claimed ? { claimBuilder } : {}),
+    });
+    const start = registry.startThread.mock.calls[0]![0];
+    expect(start).toMatchObject({ backend: "acp:kimi", executionMode: "default", requiredWorkMode: "worktree" });
+    if (claimed) {
+      expect(claimBuilder).toHaveBeenCalledWith(project);
+      expect(start).toHaveProperty("rejectExecutionModePromotion", true);
+    } else {
+      expect(start).not.toHaveProperty("rejectExecutionModePromotion");
+    }
+  });
+
   it.each(["codex", "claude"] as const)("starts on ACP Default Access when inheriting %s Auto", async (sourceBackend) => {
     const { registry, runners } = fakeRegistry({ ...FULL_ACCESS_SOL, executionMode: "auto" });
     await runners.startThread({ sourceBackend, sourceThreadId: "source", crossProject: false,
@@ -1563,4 +1586,31 @@ it("uses one lookup regardless of where the requested Director project sits in t
       });
     },
   ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
+
+it("rechecks the registered builder project after preflight and claims immediately before isolated dispatch", async () => {
+  const { registry } = fakeRegistry(FULL_ACCESS_SOL);
+  const project = { key: "directory:/project", label: "Project", path: "/project", kind: "directory" as const };
+  const listProjects = vi.fn(async () => [project]);
+  const runners = createThreadTodoRunners({ registry: registry as unknown as ThreadTodoRunnerRegistry, listProjects });
+  const claimBuilder = vi.fn((row?: ThreadTodoProjectCandidate) => {
+    if (!row) throw new Error("Project disappeared");
+  });
+  const run = () => runners.startThread({
+    sourceBackend: "codex", sourceThreadId: "source", cwd: project.path, project, crossProject: false,
+    todo: CARD, action: { type: "start_thread", workMode: "worktree", executionMode: "default", prompt: "Fix" },
+    claimBuilder,
+  });
+  registry.readBackendModelOptions.mockRejectedValueOnce(new Error("Model unavailable"));
+  await expect(run()).rejects.toThrow(/Model unavailable/);
+  expect(claimBuilder).not.toHaveBeenCalled();
+  listProjects.mockResolvedValueOnce([]);
+  await expect(run()).rejects.toThrow(/Project disappeared/);
+  expect(registry.startThread).not.toHaveBeenCalled();
+  await run();
+  expect(claimBuilder).toHaveBeenLastCalledWith(project);
+  expect(claimBuilder.mock.invocationCallOrder[1]).toBeLessThan(registry.startThread.mock.invocationCallOrder[0]!);
+  expect(registry.startThread).toHaveBeenCalledWith(expect.objectContaining({
+    cwd: project.path, workMode: "worktree", requiredWorkMode: "worktree", executionMode: "default",
+  }));
 });

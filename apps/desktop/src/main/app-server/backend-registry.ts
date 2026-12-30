@@ -8,6 +8,8 @@ import { scriptGatewayAvailable, scriptRequestAllowed, type ScriptPolicy } from 
 import { ScriptToolError } from "@pwragent/shared/script-tools";
 import type { ScriptSdkHandler } from "../agent-tools/pwragent-script-sdk-tool";
 import { EMBEDDINGS_EMBED_TOOL } from "@pwragent/shared/embeddings";
+import { knowledgeTools } from "../knowledge/knowledge-tools";
+import type { KnowledgeService } from "../knowledge/knowledge-service";
 import type { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { factoryWorkerGrants } from "../factory/factory-worker-grants";
 import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
@@ -63,7 +65,7 @@ import type { ThreadMcpConnections } from "./thread-mcp-connections";
 import type { ManagedReviewService } from "./managed-review-service";
 import { managedReviewEscalationDecline } from "./managed-review-approvals";
 import { resolveLocalReviewWorktreeRoot } from "./review-workspace-guard";
-import type { AgentToolMcpCatalogId } from "../agent-tools/agent-tool-mcp-server";
+import type { AgentToolMcpAuthorization, AgentToolMcpCatalogId } from "../agent-tools/agent-tool-mcp-server";
 import { buildManagedReviewLedgerToolRouter } from "../agent-tools/pwragent-managed-review-ledger-tools";
 import { isOnlyTaskMonitorWake, type SubAgentMonitorService } from "./subagent-monitor-service";
 import type { ThreadUsageLedger } from "./thread-usage-ledger";
@@ -1331,6 +1333,11 @@ type QueuedExecutionMode = {
 export class ThreadInspectionUnavailable extends Error {}
 
 export class DesktopBackendRegistry {
+  /** Receipt observer only. The explicit Claude handoff retains its normal admission and routing. */
+  factoryUxAccepted?: (child: {
+    threadId: string; turnId: string; model?: string; reasoningEffort?: string;
+    origin: import("@pwragent/shared/contracts/thread-orchestration-tools").ThreadHandoffOrigin;
+  }) => void | Promise<void>;
   private readonly factoryTurnPins = new Map<string, FactoryTurnPin>();
   /** Immediate admissions only. This authority is never restored from a receipt. */
   private readonly factoryBuilderStarts = new Map<string, {
@@ -3217,6 +3224,7 @@ export class DesktopBackendRegistry {
       get workflowHandler() { return registry.workflowHandler; },
       get scriptHandler() { return registry.scriptHandler; },
       get scriptSdk() { return registry.scriptSdk; },
+      get knowledgeTools() { return registry.knowledgeTools; },
       get embeddingAgentTool() { return registry.readEmbeddingAgentTool?.(); },
       get openAIDecisionsHandler() { return registry.openAIDecisionsHandler; },
       get factoryHandler() { return registry.factoryHandler; },
@@ -3987,6 +3995,43 @@ export class DesktopBackendRegistry {
       const role = this.assignedAgents?.store.tools(context, { liveAssignment: true });
       if (name === "call_mcp_tool" && role && !role.includes("script_run")) return false;
       return scriptRequestAllowed(mode, name, args, policy.profile, servers, policy.capabilities, role);
+    });
+  }
+
+  private knowledgeTools?: ReturnType<typeof knowledgeTools>;
+
+  private knowledgeService?: KnowledgeService;
+
+  get dreamingKnowledge(): Pick<KnowledgeService, "recall"> | undefined {
+    return this.knowledgeService;
+  }
+
+  async reconcileRoleKnowledge(): Promise<void> {
+    const store = this.assignedAgents?.store;
+    if (store) await this.knowledgeService?.reconcileRoles(() => store.roleIds());
+  }
+
+  async purgeRoleKnowledge(id: string): Promise<void> {
+    await this.knowledgeService?.purgeRole(id);
+  }
+
+  setKnowledgeService(service: KnowledgeService): void {
+    this.knowledgeService = service;
+    this.knowledgeTools = knowledgeTools(service, {
+      permitted: async caller => {
+        if (!this.isLiveDynamicToolCall(caller.backend, caller)
+          || await this.resolveAgentCallerExecutionMode(caller) !== "full-access") return false;
+        const origin = await this.readCausalMessagingContext(caller);
+        return !origin.causalMessagingSource && !origin.causalMessagingAmbiguous;
+      },
+      current: caller => {
+        this.assertThreadOwnership();
+        if (!this.assignedAgents || !this.isLiveDynamicToolCall(caller.backend, caller)) return;
+        return {
+          thread: this.getCachedNavigationThread(caller),
+          ...this.assignedAgents.store.liveAccess(caller),
+        };
+      },
     });
   }
 
@@ -12750,6 +12795,7 @@ export class DesktopBackendRegistry {
       fileOutlineTool: this.fileOutlineTool,
       terminalOutputHandler: this.terminalOutputHandler,
       routingTools: this.routingTools,
+      knowledgeTools: this.knowledgeTools,
       embeddingAgentTool: this.readEmbeddingAgentTool?.(),
       openAIDecisionsHandler: this.openAIDecisionsHandler,
       factoryHandler: this.factoryHandler,
@@ -16668,6 +16714,16 @@ export class DesktopBackendRegistry {
               });
             });
             startedTurnId = started.turnId;
+            if (overlay?.handoffOrigin && !endedTurnIds) {
+              try {
+                void Promise.resolve(this.factoryUxAccepted?.({
+                  threadId: params.threadId, turnId: started.turnId, origin: overlay.handoffOrigin,
+                  model: prepared.model, reasoningEffort: prepared.reasoningEffort,
+                })).catch(error => backendRegistryLog.warn("factory_ux_receipt_failed", { error: String(error) }));
+              } catch (error) {
+                backendRegistryLog.warn("factory_ux_receipt_failed", { error: String(error) });
+              }
+            }
             if (endedTurnIds) {
               if (!endedTurnIds.has(started.turnId)) {
                 this.activeClaudeCompactionTurns.set(params.threadId, started.turnId);
@@ -23367,6 +23423,7 @@ export class DesktopBackendRegistry {
         fileOutlineTool: this.fileOutlineTool,
         terminalOutputHandler: this.terminalOutputHandler,
         routingTools: this.routingTools,
+        knowledgeTools: this.knowledgeTools,
         embeddingAgentTool: this.readEmbeddingAgentTool?.(),
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         factoryHandler: this.factoryHandler,
@@ -27732,6 +27789,7 @@ export class DesktopBackendRegistry {
         fileOutlineTool: this.fileOutlineTool,
         terminalOutputHandler: this.terminalOutputHandler,
         routingTools: this.routingTools,
+        knowledgeTools: this.knowledgeTools,
         embeddingAgentTool: this.readEmbeddingAgentTool?.(),
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         factoryHandler: this.factoryHandler,
@@ -28545,17 +28603,20 @@ export class DesktopBackendRegistry {
     return { visible, executionMode };
   }
 
-  private async authorizeAgentToolMcpCall(params: {
-    backend: AppServerBackendKind;
-    catalogId?: AgentToolMcpCatalogId;
-    threadId: string;
-    tool: string;
-    turnId: string;
-    arguments?: unknown;
-  }): Promise<string | null> {
+  private async authorizeAgentToolMcpCall(params: AgentToolMcpAuthorization): Promise<string | null> {
     if (this.isFactoryBuilderCall(params.backend, params)) return "Factory builders cannot call owner tools";
     const allowed = this.assignedAgents?.store.tools(params, { liveAssignment: true });
-    if (allowed && !allowed.includes(params.tool)) return "Tool outside assigned role";
+    if (allowed) {
+      // Assigned roles grant catalog tools. ACP discovers and calls those tools
+      // through wrappers. Recheck the actual tool again at catalog admission.
+      const envelope = params.discovery;
+      if (envelope && "restrictSearch" in envelope) {
+        if (!allowed.length) return "Tool outside assigned role";
+        envelope.restrictSearch(allowed);
+      } else if (!allowed.includes(envelope?.targetName ?? params.tool)) {
+        return "Tool outside assigned role";
+      }
+    }
     const refusal = localAgentToolRefusal(params.tool);
     if (refusal) return refusal;
     if (params.tool === GET_CURRENT_TURN_INPUT_SOURCE) return null;

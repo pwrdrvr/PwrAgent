@@ -1,3 +1,4 @@
+import type { FactoryPortfolioRead, FactoryPortfolioWrite } from "../factory-portfolio";
 import type { FactoryExecutionTarget } from "../factory-placement";
 import type { FactoryWorkflowStep } from "../factory-workflow";
 import type {
@@ -12,6 +13,8 @@ import type {
 import { OPERATOR_FOCUS_FACTORY_MODES } from "./star-map-tools";
 
 export const PWRAGENT_FACTORY_OPERATION_NAMES = [
+  "read_factory_portfolio",
+  "manage_factory_portfolio",
   "read_factory_project_setup",
   "configure_factory_project_workflow",
   "read_factory_state",
@@ -164,6 +167,8 @@ export type ConfigureFactoryProjectWorkflowArgs =
   };
 
 export type PwrAgentFactoryToolArgsByOperation = {
+  read_factory_portfolio: FactoryPortfolioRead;
+  manage_factory_portfolio: FactoryPortfolioWrite;
   read_factory_project_setup: { projectKey: string };
   configure_factory_project_workflow: ConfigureFactoryProjectWorkflowArgs;
   read_factory_state: ReadFactoryStateToolArgs;

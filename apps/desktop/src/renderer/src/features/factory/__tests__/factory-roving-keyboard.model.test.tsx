@@ -97,7 +97,7 @@ function replay(widget: Widget, commands: readonly Command[]) {
 }
 
 function ViewBarHarness() {
-  const [homeView, setHomeView] = useState<"queue" | "board" | "backlog">("queue");
+  const [homeView, setHomeView] = useState<"queue" | "board" | "backlog" | "dreaming">("queue");
   return (
     <FactoryViewBar
       scope="all"
@@ -202,7 +202,7 @@ const WIDGETS: readonly Widget[] = [
   {
     name: "Factory view tabs",
     orientation: "horizontal",
-    count: 3,
+    count: 4,
     initial: 0,
     render: () => <ViewBarHarness />,
     members: tabsOf("View"),

@@ -1,3 +1,4 @@
+import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
 import { WorkflowEventWaits } from "./workflow-event-waits";
 import { withModelProviderSlot as withConflictWorkerSlot } from "../model-provider-slot";
 import { WorkflowTasks, WorkflowTurnFailed } from "./workflow-tasks";
@@ -22,7 +23,7 @@ import { withConflictWorktree } from "./merge-conflict-git";
 import { findDatabaseMigrationChecker } from "./database-migration-check";
 import { conflictControls } from "./merge-conflict-graph";
 import { resolveConflict } from "./merge-conflict-runner";
-import { draftRule } from "@pwragent/owner-core/dreaming-corrections";
+import { correctionProjects, draftRule } from "@pwragent/owner-core/dreaming-corrections";
 import { readAutomationSavings, readDreaming } from "../automation-savings/summary";
 import { catalogMatches, mappedInput } from "./workflow-event-match";
 import { deliveries } from "./workflow-event-adapters";
@@ -47,11 +48,18 @@ import { getMainLogger } from "../log";
 import { isProcessAlive } from "../profile";
 import { forgeReads, ScriptService } from "../scripts/script-service";
 import { workflowGraphStorage } from "../storage/desktop-workflow-graph-storage";
-import type { DreamingRequest, DreamingResult } from "@pwragent/shared/automation-savings";
+import { recurringSpend } from "@pwragent/owner-core/dreaming-study";
+import type { DreamingCandidate, DreamingRequest, DreamingResult } from "@pwragent/shared/automation-savings";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { isAppServerBackendKind, type ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
 import { verifiedDraft, testDraft } from "./dreaming-controls";
+import { correctionOffer, dreamingOffer } from "../thread-todos/dreaming-offer";
+import {
+  builderCards, citeDreamingKnowledge, dreamingProject, dreamingProposals, dreamingScope,
+  registeredDreamingProjects, savedDreamingSources, type DreamingDirectories,
+} from "./dreaming-builders";
 import { dreamingBatch } from "./dreaming-corrections";
+import { dreamingReflection, guidanceOffer, validateDreamingReflection } from "./dreaming-reflection";
 import { correctionCards } from "./dreaming-targets";
 import { dreamingCards, dreamingDecision } from "./dreaming-workflow";
 import { builtinWorkflows } from "./builtin-workflows";
@@ -86,7 +94,7 @@ export class WorkflowService {
 
   private readonly feedback = new ForgeFeedback();
   private stopped = false;
-  private previewTail?: { started: boolean; result: Promise<DreamingResult> };
+  private previewTail?: { key: unknown; started: boolean; result: Promise<DreamingResult> };
   private readonly active = new Map<string, WorkflowEngine>();
   private readonly terminals = new Map<string, Set<TerminalListener>>();
   private unsubscribeTerminals?: () => void;
@@ -104,6 +112,7 @@ export class WorkflowService {
     private readonly canonicalize: (url: string) => string,
     private readonly store = workflowGraphStorage(builtinWorkflows),
     private readonly scripts = new ScriptService(host),
+    private readonly directories: DreamingDirectories = async () => [],
   ) {
     this.tasks = new WorkflowTasks(store, host, async (actor, args) => { await this.authorize(actor, args); },
       (turn, signal) => this.wait(turn, { type: "wait", when: "turn_completed", turnId: turn.turnId }, signal),
@@ -166,38 +175,96 @@ export class WorkflowService {
     };
   }
 
-  private async previewDreaming(): Promise<DreamingResult> {
-    const savings = this.store.savings();
-    const result = await readDreaming(savings, true);
-    const batch = await dreamingBatch(this.host, savings, Date.now(), AbortSignal.timeout(30_000), result.preview!.candidates);
-    const candidates = batch.map(item => "rule" in item ? {
-      slug: draftRule(item.rule)!.replaceAll("**", ""), source: item.source, runs: item.runs, tokens: 0, micros: 0,
-    } : item);
-    return { ...result, preview: { candidates, estimatedUsd: batch.length / 1000,
-      sampled: result.preview!.sampled || batch.some(item => "rule" in item) } };
+  private readonly projectFor = (backend: string, threadId: string) => dreamingProject(this.host, backend, threadId);
+
+  private reflectionOptions(projects: ReadonlySet<string>, signal: AbortSignal) {
+    const store = this.host.assignedAgents?.store;
+    if (!store) return;
+    return {
+      store, signal,
+      isRegistered: (key: string) => !this.stopped && this.host.assignedAgents?.store === store && projects.has(key),
+      suppressed: (keys: string[]) => this.store.savings().guidanceOutcomes(keys),
+    };
   }
 
-  async dreaming(request: DreamingRequest, readTodo: (id: string) => ThreadTodo | undefined): Promise<DreamingResult> {
+  private async scanDreaming(input: unknown, signal: AbortSignal) {
+    const savings = this.store.savings();
+    const selection = await dreamingScope(input, this.directories);
+    const { scope } = selection;
+    let profileSpend: DreamingCandidate[] = [];
+    let ranked: ReturnType<typeof dreamingProposals> = { proposals: [], sampled: false };
+    const result = await readDreaming(savings, true, undefined, rows => {
+      profileSpend = recurringSpend(rows.filter(row => !row.backend && !row.threadId
+        && row.source !== "tool" && row.source !== "role"));
+      ranked = dreamingProposals(this.host, savings, rows, selection);
+    }, this.projectFor);
+    signal.throwIfAborted();
+    const options = scope.projectKey && this.reflectionOptions(selection.projects, signal);
+    const guidance = scope.projectKey && options ? await dreamingReflection(scope.projectKey, options) : [];
+    if (guidance.length) await dreamingScope(scope, this.directories);
+    signal.throwIfAborted();
+    // Do not send project evidence to a classifier. Preserve the legacy
+    // profile spend lane when it has no actionable local destination.
+    const spend = selection.key ? [] : profileSpend;
+    const report = scope.targetProjectKey ? undefined
+      : await dreamingBatch(this.host, savings, Date.now(), signal, spend, scope.projectKey, selection.projects);
+    const cards = [...report?.repeats ?? [], ...builderCards(ranked.proposals, scope), ...guidance.map(guidanceOffer)];
+    return { result, batch: report?.inputs ?? [], cards, ranked, scope, report, guidance };
+  }
+
+  private async previewDreaming(input: unknown): Promise<DreamingResult> {
+    const { result, batch, ranked, scope, report, guidance } = await this.scanDreaming(input, AbortSignal.timeout(30_000));
+    const candidates = batch.map(item => "rule" in item ? {
+      slug: [correctionProjects(item), draftRule(item.rule)!.replaceAll("**", "")].filter(Boolean).join(" · "),
+      source: item.source, runs: item.runs, tokens: 0, micros: 0,
+    } : item);
+    return { ...result, preview: { ...scope, guidance, candidates: [...candidates, ...report?.recurrences ?? []],
+      estimatedUsd: batch.length / 1000, coverage: report?.coverage, omittedFindings: report?.omittedFindings,
+      proposals: ranked.proposals, sampled: ranked.sampled || result.preview!.sampled || !!report?.sampled } };
+  }
+
+  async dreaming(request: DreamingRequest, readTodo: (id: string) => ThreadTodo | undefined,
+    viewer?: "operator"): Promise<DreamingResult> {
+    const result = await this.dreamingResult(request, readTodo, viewer);
+    if (viewer !== "operator") return result;
+    workflowCheck(!this.stopped, "owner stopped");
+    const ledger = this.store.savings();
+    const reviewSources = request.action === "status" || request.action === "preview"
+      ? savedDreamingSources(this.host, ledger, result.scans) : [];
+    return { ...result, ...(reviewSources.length ? { reviewSources } : {}),
+      evaluations: result.evaluations.length ? ledger.linkTrackedRepairs(result.evaluations) : result.evaluations };
+  }
+
+  private async dreamingResult(request: DreamingRequest, readTodo: (id: string) => ThreadTodo | undefined,
+    viewer?: "operator"): Promise<DreamingResult> {
     workflowCheck(!this.stopped, "owner stopped");
     if (request.action === "preview") {
       // Serialize the entire preview, including provider reads after the
       // savings worker exits. Late callers share the next fresh snapshot.
+      const { projectKey, targetProjectKey } = request;
+      workflowCheck((projectKey === undefined || typeof projectKey === "string" && projectKey.length > 0)
+        && (targetProjectKey === undefined || typeof targetProjectKey === "string" && targetProjectKey.length > 0),
+      "Dreaming scope");
+      const key = JSON.stringify([projectKey, targetProjectKey]);
       const tail = this.previewTail;
-      if (tail && !tail.started) return structuredClone(await tail.result);
+      const present = (result: DreamingResult) => viewer === "operator" && projectKey
+        ? citeDreamingKnowledge(result, this.host.dreamingKnowledge, this.directories, () => !this.stopped)
+        : result;
+      if (tail && !tail.started && tail.key === key) return present(structuredClone(await tail.result));
       const start = () => {
         scan.started = true;
         workflowCheck(!this.stopped, "owner stopped");
-        return this.previewDreaming();
+        return this.previewDreaming({ projectKey, targetProjectKey });
       };
       const result = (tail?.result ?? Promise.resolve()).then(start, start).finally(() => {
         if (this.previewTail === scan) this.previewTail = undefined;
       });
-      const scan = { started: false, result };
+      const scan = { key, started: false, result };
       this.previewTail = scan;
-      return result;
+      return present(await result);
     }
     const savings = this.store.savings();
-    if (request.action === "status") return readDreaming(savings);
+    if (request.action === "status") return readDreaming(savings, false, undefined, undefined, this.projectFor);
     workflowCheck(request.action === "run" || request.action === "test" || request.action === "track", "action");
     const { backend, threadId } = request.actor;
     workflowCheck(isAppServerBackendKind(backend) && typeof threadId === "string" && threadId.length > 0, "agent");
@@ -205,18 +272,39 @@ export class WorkflowService {
     await this.authorize(actor);
     workflowCheck(!this.stopped, "owner stopped");
     if (request.action === "run") {
-      this.trigger(actor, "dreaming", undefined, {});
-      return readDreaming(savings);
+      await this.trigger(actor, "dreaming", undefined, { projectKey: request.projectKey, targetProjectKey: request.targetProjectKey });
+      return readDreaming(savings, false, undefined, undefined, this.projectFor);
     }
     const { todoId } = request;
     workflowCheck(typeof todoId === "string" && todoId.length > 0, "proposal");
-    const { draft, source, slug } = await verifiedDraft(readTodo(todoId), actor, this.draftEnvironment());
+    const todo = readTodo(todoId);
+    if (request.action === "track" && todo && isDreamingBuilderKey(todo.key)) {
+      workflowCheck(todo.id === todoId, "proposal identity");
+      const adoption = savings.builderAdoption(todo, actor);
+      const projectKey = (todo.targetProject ?? todo.sourceProject)?.key;
+      workflowCheck(projectKey, "Dreaming destination");
+      await dreamingScope({ projectKey }, this.directories);
+      workflowCheck(!this.stopped, "owner stopped");
+      return readDreaming(savings, false, adoption, undefined, this.projectFor);
+    }
+    const { draft, source, slug } = await verifiedDraft(todo, actor, this.draftEnvironment());
     const test = await testDraft(draft, this.host.turnRouting);
     if (request.action === "track") {
       workflowCheck(test.passed && !this.stopped, "Test this draft before tracking.");
-      return { ...await readDreaming(savings, false, { id: todoId, source, slug }), test };
+      return { ...await readDreaming(savings, false, { id: todoId, source, slug }, undefined, this.projectFor), test };
     }
-    return { ...await readDreaming(savings), test };
+    return { ...await readDreaming(savings, false, undefined, undefined, this.projectFor), test };
+  }
+
+  private checkDreamingAccess(actor: WorkflowActor, projectKey: unknown, tool: "dreaming_preview" | "workflow_trigger") {
+    const access = this.host.assignedAgents?.store.liveAccess(actor);
+    workflowCheck(!access?.tools || access.tools.includes(tool), "Dreaming is outside this role");
+    const role = access?.role;
+    if (role?.scope === "project") {
+      // A target is the destination for profile evidence, never a scope filter.
+      workflowCheck(role.projectKey && role.projectKey === projectKey, "Choose the assigned Dreaming project");
+    }
+    return role?.id;
   }
 
   private async authorize(
@@ -425,13 +513,26 @@ export class WorkflowService {
   readonly handle: WorkflowHandler = async (operation, args, caller) => {
     workflowCheck(!this.stopped, "owner stopped");
     // Retry a failed terminal write on demand if SQLite was also unavailable.
-    if (operation !== "workflow_setup" || !["read", "catalog", "validate", "preview"].includes(String(args.action))) {
+    if (operation !== "dreaming_preview"
+      && (operation !== "workflow_setup" || !["read", "catalog", "validate", "preview"].includes(String(args.action)))) {
       for (const id of this.pending.keys()) this.reconcile(id);
     }
     const actor = { backend: caller.backend, threadId: caller.threadId, turnId: caller.turnId ?? randomUUID() };
     const version = args.version === undefined ? undefined : workflowNumber(args.version);
     const id = args.runId as string;
     switch (operation) {
+      case "dreaming_preview": {
+        await this.authorize(actor);
+        const role = this.checkDreamingAccess(actor, args.projectKey, operation);
+        const result = await this.dreaming({ action: "preview", projectKey: args.projectKey as string | undefined,
+          targetProjectKey: args.targetProjectKey as string | undefined }, () => undefined);
+        await this.authorize(actor);
+        workflowCheck(!this.stopped && !caller.signal?.aborted
+          && role === this.checkDreamingAccess(actor, args.projectKey, operation), "Dreaming access changed");
+        const { projectKey, targetProjectKey, proposals, guidance, sampled, coverage, omittedFindings,
+          estimatedUsd, candidates } = result.preview!;
+        return { projectKey, targetProjectKey, proposals, guidance, sampled, coverage, omittedFindings, estimatedUsd, candidates };
+      }
       case "automation_savings_summary": return readAutomationSavings(args, this.store.savings());
       case "workflow_list": return this.store.list();
       case "workflow_versions": return this.store.versions(workflowKey(args.slug));
@@ -719,8 +820,16 @@ export class WorkflowService {
     } : undefined));
   }
 
-  private trigger(actor: WorkflowActor, slug: string, version: number | undefined, input: WorkflowData,
+  private async trigger(actor: WorkflowActor, slug: string, version: number | undefined, input: WorkflowData,
     expectedRevision?: unknown) {
+    if (slug === "dreaming") {
+      const role = this.checkDreamingAccess(actor, input.projectKey, "workflow_trigger");
+      const { scope } = await dreamingScope(input, this.directories);
+      workflowCheck(!this.stopped, "owner stopped");
+      workflowCheck(this.checkDreamingAccess(actor, scope.projectKey, "workflow_trigger") === role, "Dreaming access changed");
+      if (version !== 1) input = { scope };
+      else workflowCheck(!Object.keys(scope).length, "Version 1 does not support project selection");
+    }
     const engine = this.engine(actor);
     const graph = this.store.get(slug, version);
     workflowCheck(!graph.nodes.some(n => n.type === "tool" && n.name.startsWith("merge_conflict_")),
@@ -802,15 +911,26 @@ export class WorkflowService {
             }
             workflowCheck(!node.pin || this.pinsAvailable, "script revision pinning unavailable");
             let input = args;
-            if (node.slug === "dreaming-scan") {
-              const savings = this.store.savings();
+            let offer: { cards: Awaited<ReturnType<WorkflowService["scanDreaming"]>>["cards"];
+              openKeys: string[]; sampled: boolean } | undefined;
+            if (node.slug === "dreaming-scan" && step.slug === "dreaming") {
               const started = Date.now();
-              const { preview, evaluations } = await readDreaming(savings, true);
+              const scan = await this.scanDreaming(step.version === 1 ? {} : args.scope, signal);
               signal.throwIfAborted();
-              if (step.slug === "dreaming") savings.finishStudies(evaluations, started);
-              const signals = step.slug === "dreaming"
-                ? await dreamingBatch(this.host, savings, started, signal, preview!.candidates) : preview!.candidates;
-              input = { signals };
+              this.store.savings().finishStudies(scan.result.evaluations, started);
+              if (step.version !== 1) {
+                offer = {
+                  cards: scan.cards,
+                  openKeys: scan.ranked.proposals.filter(p => p.status === "open").map(p => p.key),
+                  sampled: scan.ranked.sampled || scan.result.preview!.sampled || !!scan.report?.sampled,
+                };
+              }
+              input = { signals: scan.batch };
+            } else if (node.slug === "dreaming-scan") {
+              const savings = this.store.savings();
+              const { preview } = await readDreaming(savings, true, undefined, undefined, this.projectFor);
+              signal.throwIfAborted();
+              input = { signals: preview!.candidates };
             }
             if (node.slug === "workflow-preflight") {
               workflowCheck(typeof args.prUrl === "string" && args.prUrl, "PR URL");
@@ -823,6 +943,11 @@ export class WorkflowService {
             const output = await this.scripts.workflow(actor, node.slug, input, signal, node.pin,
               node.inference === "bounded" ? reportSpend : undefined, forge, record, reportRoute, false, journal);
             if (latest?.skipped) return suppressedScript;
+            if (offer) {
+              const { inputs, count } = workflowObject(output);
+              const buildCount = offer.cards.length;
+              return { inputs, ...offer, buildCount, legacyCount: count, count: Number(count) + buildCount };
+            }
             if (node.slug !== "dreaming-select") return output;
             const drafts = await dreamingCards(output, actor, this.draftEnvironment());
             if (step.slug !== "dreaming") return drafts;
@@ -836,10 +961,80 @@ export class WorkflowService {
           }
           case "tool":
             workflowCheck(!node.name.startsWith("merge_conflict_"), "owner-only merge stage");
-            if (step.slug === "dreaming" && node.name === "add_todo" && typeof args.key === "string"
-              && args.key.startsWith("correction-")) {
-              if (this.store.savings().correctionOutcomes([args.key]).length) return { duplicate: true };
-              delete args.action;
+            if (step.slug === "dreaming" && step.node === "offer" && node.name === "add_todo") {
+              const { evidence, ...card } = args;
+              const savings = this.store.savings();
+              const key = String(card.key);
+              if (/^correction-[a-f0-9]{64}$/.test(key)) {
+                const { root, todoId, at } = workflowObject(evidence, ["root", "todoId", "at"]);
+                workflowCheck(typeof root === "string" && typeof todoId === "string" && typeof at === "number"
+                  && card.action === null && (card.project === null || typeof card.project === "string"), "Repeat review");
+                const project = card.project;
+                const deliverable = async () => {
+                  const registered = project === null || (await registeredDreamingProjects(this.directories, project)).has(project);
+                  signal.throwIfAborted();
+                  return registered && savings.canOfferRepeat(actor);
+                };
+                if (!await deliverable()) return { skipped: true, omitted: true };
+                if (!savings.repeatAvailable(key, root, todoId, at)) return { duplicate: true };
+                try {
+                  const citations = this.store.dreamingReviewCitations(actor, origin.runId, key);
+                  await correctionOffer.run({
+                    actor, key, claim: id => savings.claimRepeat(key, root, todoId, at, id),
+                    delivery: { runId: origin.runId, root, projectKey: project ?? undefined, citations },
+                  }, () => this.host.callScriptTool(actor, node.name, {
+                    key, title: card.title, detail: card.detail, ...(project ? { project } : {}),
+                  }, signal));
+                } catch (error) {
+                  signal.throwIfAborted();
+                  if (!await deliverable()) return { skipped: true, omitted: true };
+                  if (!savings.repeatAvailable(key, root, todoId, at)) return { duplicate: true };
+                  throw error;
+                }
+                return { offered: true };
+              }
+              if (/^reflection-[a-f0-9]{16}$/.test(key)) {
+                const projectKey = card.project;
+                workflowCheck(typeof projectKey === "string", "Guidance requires a registered project");
+                const { projects } = await dreamingScope({ projectKey }, this.directories);
+                const options = this.reflectionOptions(projects, signal);
+                const { digest } = workflowObject(evidence, ["digest"]);
+                workflowCheck(options && typeof digest === "string", "Guidance unavailable");
+                const fresh = await validateDreamingReflection(projectKey, { key, digest }, options);
+                if (!fresh) return { skipped: true };
+                await dreamingScope({ projectKey }, this.directories);
+                signal.throwIfAborted();
+                if (!options.isRegistered(projectKey) || savings.guidanceOutcomes([key]).size) return { skipped: true };
+                const { title, detail } = guidanceOffer(fresh);
+                await correctionOffer.run({ actor, key, delivery: { runId: origin.runId, projectKey } },
+                  () => this.host.callScriptTool(actor, node.name, { key, project: projectKey, title, detail }, signal));
+                return { offered: true };
+              }
+              if (savings.builderOutcomes([key]).length) return { duplicate: true };
+              await dreamingScope({ projectKey: card.project }, this.directories);
+              signal.throwIfAborted();
+              await dreamingOffer.run({ actor, card, evidence }, () => this.host.callScriptTool(actor, node.name, card, signal));
+              return { offered: true };
+            }
+            if (step.slug === "dreaming" && step.node === "review" && node.name === "add_todo") {
+              // Scope comes from the admitted scan, never the classifier or the delivering Agent.
+              const { scope, ...card } = args;
+              args = card;
+              if (typeof card.key === "string" && card.key.startsWith("correction-")) {
+                if (this.store.savings().correctionOutcomes([card.key]).length) return { duplicate: true };
+                delete card.action;
+                if (step.version !== 1) {
+                  const { projectKey } = workflowObject(scope);
+                  if (projectKey !== undefined) {
+                    await dreamingScope({ projectKey }, this.directories);
+                    signal.throwIfAborted();
+                    card.project = projectKey;
+                  }
+                  const citations = this.store.dreamingReviewCitations(actor, origin.runId, card.key);
+                  return correctionOffer.run({ actor, key: card.key, delivery: { runId: origin.runId, citations } },
+                    () => this.host.callScriptTool(actor, node.name, card, signal));
+                }
+              }
             }
             if (node.name === "start_review") return this.review(actor, args, signal, accepted);
             if (forge && forgeReads.has(node.name)) args = { ...args, repository: forge.repository };

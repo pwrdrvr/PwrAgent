@@ -120,7 +120,8 @@ export function claudeRateLimits(usage: SDKControlGetUsageResponse): BackendRate
 export function claudeExtraUsage(usage: SDKControlGetUsageResponse): FactoryClaudeExtraUsage | undefined {
   if (!usage.rate_limits_available || !usage.rate_limits) return undefined;
   const raw = usage.rate_limits.extra_usage;
-  if (!raw || typeof raw !== "object") return undefined;
+  if (raw == null) return { enabled: false };
+  if (typeof raw !== "object" || typeof raw.is_enabled !== "boolean") return undefined;
   return {
     enabled: raw.is_enabled === true,
     ...(typeof raw.used_credits === "number" && Number.isFinite(raw.used_credits)

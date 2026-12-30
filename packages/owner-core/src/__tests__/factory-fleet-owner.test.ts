@@ -580,3 +580,37 @@ describe("which machine holds an item", () => {
     }), { numRuns: 100 });
   });
 });
+
+it.each([[2, 8], [2, 16], [2, 32], [4, 16], [8, 32]])(
+  "indexes each peer's projects once per phase (%i peers, %i repositories)", async (count, size) => {
+    const keys = Array.from({ length: size }, (_, i) => `github.com/a/repo-${i}`);
+    let visits = 0;
+    const owner = createFactoryFleetOwner({
+      local: () => undefined,
+      readState: () => ({}),
+      now: () => 0,
+      readAuthority: async () => ({ authorized: false, epoch: 0, detail: "standby" }),
+      peers: () => Array.from({ length: count }, (_, i) => ({
+        instanceId: String(i), label: String(i), isContainedOutpost: false,
+      })),
+      readPeer: async (instanceId: string) => ({
+        reach: "ready",
+        status: {
+          instanceId, instanceLabel: instanceId, sampledAt: 0, availability: { plan: defaultFactoryAvailabilityPlan() },
+          projects: [...keys].reverse().map((key, index) => ({
+            get repositoryKey() {
+              visits++;
+              return key;
+            },
+            share: { repositoryKey: key, usd: size - index, ceilingUsd: size, refineryEpoch: 1,
+              sequence: 1, coordinatorId: "0" },
+            spend: { day: "1970-01-01", usedUsd: 1, limitUsd: 2 },
+          })),
+        },
+      }),
+    } as unknown as Parameters<typeof createFactoryFleetOwner>[0]);
+    const result = await owner.snapshot(keys);
+    expect(result.projects.map(project => project.budget.sharedUsd)).toEqual(keys.map((_, index) => count * (index + 1)));
+    expect(visits).toBeLessThanOrEqual(2 * count * size);
+  },
+);

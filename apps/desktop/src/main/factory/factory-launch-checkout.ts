@@ -2,7 +2,7 @@ import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { isBranchDrifted } from "@pwragent/shared/contracts/branch-drift";
 import { isNavigationThreadRunning, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadGitWorkingState } from "@pwragent/shared/contracts/normalized-app-server";
-import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
+import { FACTORY_UX_TITLE, type FactoryLocalItem } from "@pwragent/shared/factory-workflow";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { normalizeWorktreePathForComparison as normalize } from "../app-server/linked-directory-identity";
 import type { ThreadGitRunner } from "../app-server/thread-git-actions";
@@ -45,6 +45,8 @@ export async function discoverFactoryLaunchThreads(
     while (index < threads.length) {
       const thread = threads[index++]!;
       const cwd = thread.factoryTurnCwd;
+      if (thread.source === "claude" && thread.handoffOrigin?.taskTitle === FACTORY_UX_TITLE
+        && thread.handoffOrigin.workspace.mode === "same_workspace") continue;
       if (!cwd || thread.archivedAt !== undefined || thread.settledAt !== undefined || thread.lock
         || thread.federation || thread.codexNativeSubAgent || thread.codexInternalSubAgent
         || thread.threadStatus === "systemError" || isNavigationThreadRunning(thread)) continue;

@@ -8,7 +8,7 @@ import type { LaunchRole } from "./factory-launch-review-ports";
 import { codingResolver, type CodingOwner } from "./factory-selection-policy";
 
 export type DispatchReadinessOwner = CodingOwner & Pick<DesktopBackendRegistry, "stackThreadActivity">;
-type Setup = Pick<FactoryProjectSetupSnapshot, "automation" | "plan" | "assignment" | "eligibleThreadRefs">;
+type Setup = Pick<FactoryProjectSetupSnapshot, "automation" | "plan" | "assignment" | "eligibleThreadRefs" | "codingBudget">;
 type Thread = { backend: BackendSummary["kind"]; threadId: string };
 
 export const FACTORY_THREAD_ACTIVE = "This thread has an active or queued turn, a pending request or background work.";
@@ -23,7 +23,8 @@ function dispatchInspector(setup: Setup, owner: CodingOwner, backends: readonly 
   return (thread: Thread, role: LaunchRole): FactoryDispatchHold | undefined => {
     const model = automation.models[role];
     if (!model) return;
-    const request = { ...thread, role, automation, planDigest: plan.digest };
+    // Alternatives for a held subscription must also qualify before they can be offered.
+    const request = { ...thread, role, automation, planDigest: plan.digest, unlimitedCoding: setup.codingBudget?.mode === "unlimited" };
     const selected = resolve(request, role);
     if (typeof selected !== "string") return;
     const eligible: FactoryDispatchAlternative[] = [];

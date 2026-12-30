@@ -1,3 +1,4 @@
+import { portfolioSchema } from "./factory-portfolio-schema";
 import { FACTORY_EXECUTION_TARGETS } from "@pwragent/shared/factory-placement";
 import {
   FACTORY_WORKFLOW_STEP_KINDS, FACTORY_WORKFLOW_GATES, FACTORY_OPEN_PR_AUTHORITIES,
@@ -113,6 +114,11 @@ const configureInputSchema = {
           when: { type: "string", enum: ["always", "logic"] },
           text: { type: "string", maxLength: MAX_FACTORY_PROMPT_TEXT_LENGTH },
           snippetId: stepId,
+          uxReview: { type: "string", enum: ["auto", "required", "off"] },
+          auditSkills: {
+            type: "array", minItems: 3, maxItems: 3,
+            items: { type: "string", pattern: "^[\\w.-]+$", maxLength: 128 },
+          },
           autoCommitIdleMin: { anyOf: [{ type: "integer", minimum: 5, maximum: 60 }, { type: "null" }] },
           resolveFindings: { type: "boolean" },
           fixRounds: { type: "integer", minimum: 1, maximum: 3 },
@@ -144,6 +150,7 @@ const configureInputSchema = {
 };
 
 const READ_ONLY_OPERATIONS = new Set<PwrAgentFactoryOperationName>([
+  "read_factory_portfolio",
   "read_factory_project_setup",
   "read_factory_state",
   "read_factory_pr_evidence",
@@ -157,6 +164,7 @@ export function buildPwrAgentFactoryToolDefinitions(
   return PWRAGENT_FACTORY_OPERATION_NAMES.map((operation) => ({
     namespace: options.namespace ?? PWRAGENT_TOOL_NAMESPACE,
     name: operation,
+    ...(operation === "manage_factory_portfolio" ? { scriptAvailable: false } : {}),
     annotations: { readOnlyHint: READ_ONLY_OPERATIONS.has(operation) },
     description: descriptionForOperation(operation),
     inputSchema: inputSchemaForOperation(operation),
@@ -191,6 +199,10 @@ export function buildPwrAgentFactoryToolDefinitions(
 
 function descriptionForOperation(operation: PwrAgentFactoryOperationName): string {
   switch (operation) {
+    case "read_factory_portfolio":
+      return "Find registered projectKeys with read_factory_state. List named Factory groups or read status by name and optional effortId. Preview with name, new effortId and steps (one title and optional description per projectKey, after lists prerequisite keys). Only Done unlocks dependents. Show holds, partial results, next and planDigest before asking to launch.";
+    case "manage_factory_portfolio":
+      return "Full access profile role with Configure Factory workflow and Coordinate Factory projects only. Save a complete group with profile-local coordinate and dreaming defaults and member overrides. Dreaming opts into rollups only. Use expectedRevision 0 to create, or remove by revision. No enrollment or grants. After operator confirmation start with preview steps, name, effortId, expectedPlanDigest and exact next as projectKeys. Advance explicitly from fresh status when prerequisites finish. Queues up to four local briefs for Factory’s next check. Pausing coordination or removing the group leaves released work under the delivery loop.";
     case "read_factory_project_setup":
       return "Inspect a project's local Factory setup and workflow policy. Includes the owner, tracking, eligible threads, approval gates, effective model plan, skills and tracker readiness. Check modelChoices for account references, effort and context. For partial status, check ownership.warnings and deliveryLoop.worktreePoolWarning. Ordinary threads can inspect and direct the operator to Factory setup.";
     case "configure_factory_project_workflow":
@@ -216,6 +228,9 @@ function descriptionForOperation(operation: PwrAgentFactoryOperationName): strin
 
 function inputSchemaForOperation(operation: PwrAgentFactoryOperationName): Record<string, unknown> {
   switch (operation) {
+    case "read_factory_portfolio":
+    case "manage_factory_portfolio":
+      return portfolioSchema(operation === "manage_factory_portfolio");
     case "read_factory_project_setup":
       return setupInputSchema;
     case "configure_factory_project_workflow":
@@ -398,6 +413,12 @@ async function parseArgs(
   if (!obj) return { error: "Tool arguments must be an object." };
 
   switch (operation) {
+    case "read_factory_portfolio":
+    case "manage_factory_portfolio": {
+      const { readPortfolio, managePortfolio } = await import("./factory-portfolio-validation");
+      const result = (operation === "read_factory_portfolio" ? readPortfolio : managePortfolio).safeParse(obj);
+      return result.success ? { args: result.data } : { error: result.error.message };
+    }
     case "read_factory_project_setup":
     case "configure_factory_project_workflow": {
       const { setupRead, configureFactoryProjectWorkflowSchema } = await import("./factory-project-setup-validation");

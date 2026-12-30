@@ -1,6 +1,6 @@
 import { workflowSpend } from "@pwragent/owner-core/automation-savings-ledger";
 import type { ScriptRunRecord } from "@pwragent/shared/scripts";
-import type { SavingsRequest } from "@pwragent/shared/automation-savings";
+import { dreamingScopeFields, type SavingsRequest } from "@pwragent/shared/automation-savings";
 import { WorkflowSetupStore, workflowScope as scope } from "./workflow-setup-store";
 import fs from "node:fs";
 import path from "node:path";
@@ -10,6 +10,7 @@ import {
 } from "@pwragent/owner-core/workflow-graph-engine";
 import { validateWorkflowGraph, type WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import { AutomationSavingsStore } from "./automation-savings-store";
+import { completedDreamingScan, deliveryCitations, saveDreamingScan } from "./dreaming-scans";
 import type { WorkflowTaskDetail, WorkflowTaskStatus } from "@pwragent/shared/workflow-setup";
 import type { WorkflowAccounting } from "@pwragent/owner-core/workflow-graph-engine";
 import type { StateDb } from "./state-db";
@@ -265,8 +266,8 @@ export class WorkflowGraphStore implements WorkflowStore {
   }
 
   versions(slug: string) {
-    const builtin = this.builtins.find(g => g.slug === slug);
-    if (builtin) return [builtin.version];
+    const versions = this.builtins.filter(g => g.slug === slug).map(g => g.version);
+    if (versions.length) return versions;
     return (this.state.raw.prepare("SELECT version FROM workflow_graph_versions WHERE slug = ? ORDER BY version DESC")
       .all(slug) as { version: number }[]).map(row => row.version);
   }
@@ -313,7 +314,10 @@ export class WorkflowGraphStore implements WorkflowStore {
   list() {
     const rows = this.state.raw.prepare("SELECT slug, id, MAX(version) AS version FROM workflow_graph_versions GROUP BY slug ORDER BY slug")
       .all() as Pick<WorkflowGraph, "slug" | "id" | "version">[];
-    return [...this.builtins.map(({ id, slug, version }) => ({ id, slug, version, builtin: true })), ...rows];
+    // Built-in versions are registered newest first, matching get().
+    const seen = new Set<string>();
+    const latest = this.builtins.filter(g => !seen.has(g.slug) && seen.add(g.slug));
+    return [...latest.map(({ id, slug, version }) => ({ id, slug, version, builtin: true })), ...rows];
   }
 
   get(slug: string, version?: number) {
@@ -326,6 +330,12 @@ export class WorkflowGraphStore implements WorkflowStore {
     ) as { file: string } | undefined;
     if (!row) throw new Error("Unknown workflow version");
     return validateWorkflowGraph(this.read(row.file));
+  }
+
+  dreamingReviewCitations(actor: WorkflowActor, runId: string, key: string) {
+    const frame = this.load(actor, runId).frames[0];
+    if (frame?.slug !== "dreaming" || !frame.outputs.scan) throw new Error("Missing Dreaming scan");
+    return deliveryCitations(this.read(frame.outputs.scan), key);
   }
 
   readonly savings = () => new AutomationSavingsStore(this.state);
@@ -416,6 +426,11 @@ export class WorkflowGraphStore implements WorkflowStore {
     let previous: string | undefined;
     let checkpoint: string | undefined;
     try {
+      const first = run.frames[0];
+      const dreaming = revision === 1 && first?.slug === "dreaming";
+      const runScope = dreaming ? dreamingScopeFields((this.read(first.input) as { scope?: unknown }).scope) : undefined;
+      if (dreaming && !runScope) throw new Error("Invalid Dreaming run scope.");
+      const scan = completedDreamingScan(run, key => this.read(key));
       checkpoint = this.write({ ...run, revision });
       db.transaction(() => {
         if (revision === 1) {
@@ -441,7 +456,7 @@ export class WorkflowGraphStore implements WorkflowStore {
                 WHERE scope = ? AND slug = ? AND source = 'wait'`).run(run.id, owner, run.retryOf);
             }
           }
-          if (run.frames[0]?.slug === "dreaming") this.savings().claimDreaming(run.id, run.actor);
+          if (runScope) this.savings().claimDreaming(run.id, run.actor, Date.now(), runScope);
           db.prepare(`INSERT INTO workflow_graph_runs (id, scope, owner, revision, active, summary, checkpoint)
             VALUES (?, ?, ?, ?, ?, ?, ?)`).run(run.id, scope(run.actor), process.pid, revision, active, summary, checkpoint);
         } else {
@@ -452,6 +467,7 @@ export class WorkflowGraphStore implements WorkflowStore {
           db.prepare("UPDATE workflow_graph_runs SET owner = ?, revision = ?, active = ?, summary = ?, checkpoint = ? WHERE id = ?")
             .run(process.pid, revision, active, summary, checkpoint, run.id);
         }
+        if (scan) saveDreamingScan(this.state, run.id, scan);
         const completed = active || steps.length ? steps : run.frames.flatMap((f) => f.step ?? []);
         for (const step of completed) {
           // The checkpoint CAS and dedup claim must commit or roll back together.

@@ -48,8 +48,8 @@ const reader = {
 if (workerData.dreaming) {
   const db = new Database(dbPath, { readonly: true, timeout: 250 });
   try {
-    const { studies, preview, adoption } = workerData.dreaming;
-    parentPort!.postMessage(dreamingSample(db, now, studies, preview, adoption));
+    const { studies, preview, adoption, controls } = workerData.dreaming;
+    parentPort!.postMessage(dreamingSample(db, now, studies, preview, adoption, controls));
   } finally {
     db.close();
   }

@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { ThreadToolInvocationStatus } from "@pwragent/shared/contracts/normalized-app-server";
+import fc from "fast-check";
+import type { ThreadToolInvocationRecord, ThreadToolInvocationStatus } from "@pwragent/shared/contracts/normalized-app-server";
 import { AutomationSavingsStore, dreamingSample } from "@pwragent/sqlite-storage/automation-savings-store";
+import { rankDreaming } from "@pwragent/owner-core/dreaming-proposals";
 import { readDreaming } from "../automation-savings/summary";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
@@ -82,6 +84,15 @@ it("shares a burst of Dreaming previews per profile and sees newly committed evi
   expect(launches).toHaveBeenCalledTimes(2);
 });
 
+it("does not share a queued scan across incompatible project resolvers", async () => {
+  const launches = await savingsWorker(tempDir);
+  await Promise.all([
+    readDreaming(ledger, true),
+    readDreaming(ledger, true, undefined, undefined, () => "directory:/project"),
+  ]);
+  expect(launches).toHaveBeenCalledTimes(2);
+});
+
 it("batches readers arriving after dispatch behind a fresh snapshot", async () => {
   const launches = await savingsWorker(tempDir);
   const started = Promise.withResolvers<void>();
@@ -123,4 +134,154 @@ it("returns both tracked baselines when two adoptions finish, even with a duplic
   expect(ledger.studies()).toHaveLength(2);
   expect(results.at(-1)?.evaluations.map(e => e.id)).toEqual(["two", "one"]);
   expect(launches).toHaveBeenCalledTimes(2);
+});
+
+it("never seals a still-collecting sample when an unrelated await crosses the deadline", async () => {
+  await baseline();
+  ledger.track(dreamingSample(db.raw, now, [], false, { ...target, id: "one" }).study!);
+  const result = dreamingSample(db.raw, now + 1, ledger.studies(), false);
+  ledger.finishStudies(result.evaluations, now + 8 * 86_400_000);
+  expect(ledger.studies()[0]!.final).toBeUndefined();
+});
+
+it("keeps both versions of the built-in graph for saved inputs and checkpoints", async () => {
+  const { builtinWorkflows } = await import("../workflows/builtin-workflows");
+  const { WorkflowGraphStore } = await import("@pwragent/sqlite-storage/workflow-graph-store");
+  const store = new WorkflowGraphStore(db, tempDir, builtinWorkflows);
+  const { WorkflowEngine } = await import("@pwragent/owner-core/workflow-graph-engine");
+  const actor = { backend: "codex" as const, threadId: "original", turnId: "1" };
+  const engine = new WorkflowEngine(store, {
+    now: () => now, sleep: (_, signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))),
+    gate: async () => "ok",
+    action: async () => ({ inputs: [], count: 0 }),
+  });
+  const old = engine.create(store.get("dreaming", 1), {}, actor);
+  old.status = "cancelled";
+  store.save(old);
+  const replay = engine.retry(store.load(actor, old.id), actor, "entry");
+  expect(await engine.drive(replay)).toMatchObject({ exit: "no_waste" });
+  expect(store.get("dreaming", 1).inputs).toEqual({});
+  expect(store.get("dreaming").version).toBe(2);
+  expect(store.list().filter(g => g.slug === "dreaming")).toHaveLength(1);
+});
+
+it("ranks and measures dispatched roles by the admitted project even without a conversation", async () => {
+  await savingsWorker(tempDir);
+  const projectKey = "directory:/dispatch";
+  const parent = "directory:/origin";
+  const resolve = (_: string, id: string) => id === "lead" ? parent : undefined;
+  const insert = db.raw.prepare("INSERT INTO task_edges(id,parent_backend,parent_thread,backend,thread,metadata) VALUES (?, ?, ?, ?, ?, ?)");
+  for (const [i, origin] of ["lead", "operator:2", "lead", "operator:4", "lead"].entries()) {
+    insert.run(String(i), "codex", origin, "codex", "child-" + i, JSON.stringify({
+      projectKey: i === 4 ? parent : projectKey, roleSlug: "review", finishedAt: now - 10 + i,
+      ...([2, 3].includes(i) ? { status: "completed" } : { status: "failed", failure: "timeout" }),
+    }));
+  }
+  const rows = dreamingSample(db.raw, now, [], true).evidence!;
+  const ranked = rankDreaming(rows, {}, resolve);
+  expect.soft(ranked.proposals).toMatchObject([{ projectKey, slug: "review.timeout", runs: 4, failures: 2 }]);
+  expect(rankDreaming(rows, {}, resolve, undefined, new Set([parent])).proposals).toEqual([]);
+  expect.soft(rankDreaming(rows, { projectKey: parent }, resolve).proposals).toEqual([]);
+  db.setMeta("dreaming.studies", JSON.stringify([{
+    id: "study", builderKey: "dream-build-" + "a".repeat(64), projectKey, source: "role", slug: "review.timeout",
+    startedAt: now - 9, beforeRuns: 2, metric: "failurePct", before: 100,
+  }]));
+  expect((await readDreaming(ledger, false, undefined, undefined, resolve)).evaluations)
+    .toMatchObject([{ projectKey, afterRuns: 2, after: 0, status: "improved" }]);
+});
+
+it("includes successful role controls without spend and keeps retry evidence separate from the classifier", () => {
+  for (const [i, status] of ["failed", "failed", "completed"].entries()) {
+    db.raw.prepare("INSERT INTO task_edges(id,parent_backend,parent_thread,backend,thread,metadata) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(String(i), "codex", "lead", "codex", "role", JSON.stringify({
+        status, roleSlug: "review", finishedAt: now - i, failure: status === "failed" ? "timeout" : undefined,
+      }));
+  }
+  const sample = dreamingSample(db.raw, now, [], true);
+  expect(sample.preview!.candidates).toEqual([]);
+  expect(sample.evidence!.filter(r => r.slug === "review.timeout").map(r => r.success).sort()).toEqual([0, 0, 1]);
+});
+
+function call(turnId: string, n: number, command: string, status: "failed" | "completed" = "completed"): ThreadToolInvocationRecord {
+  return {
+    backend: "codex", threadId: "scoped", turnId, itemId: String(n), invocationId: turnId + "-" + n,
+    toolName: "exec_command", normalizedCommand: command, category: "shell", status, observedAt: now - 50 + n,
+    updatedAt: now, outputChars: 4, outputLines: 1, estimatedOutputTokens: 1, warningLines: 0,
+    errorLines: 0, infoLines: 0, debugLines: 0, outputTruncated: false, noisy: false,
+  };
+}
+
+it("uses a settled family once across raw overlap, replay and no-match searches", async () => {
+  const store = new SqliteOverlayStore(db);
+  const rows = [
+    call("mixed", 0, "pnpm test PRIVATE", "failed"), call("mixed", 1, "pnpm test other"),
+    call("mixed", 2, "rg secret", "failed"), call("mixed", 3, "rg secret"),
+    call("mixed", 4, "sed PRIVATE"),
+  ];
+  rows[2]!.exitCode = 1;
+  await store.upsertThreadToolInvocations({ invocations: rows });
+  for (let pass = 0; pass < 2; pass++) {
+    for (const row of rows) store.observeToolCompletion(row, false);
+    store.finishToolTurn("codex", "scoped", "mixed");
+  }
+  const controls = [call("mixed", 4, "sed PRIVATE"), call("clean", 0, "sed PRIVATE")];
+  await store.upsertThreadToolInvocations({ invocations: [controls[1]!] });
+  for (const row of controls) {
+    store.observeToolCompletion(row, false);
+    store.finishToolTurn("codex", "scoped", row.turnId!);
+  }
+  const { evidence } = dreamingSample(db.raw, now, [], true);
+  expect(evidence?.filter(r => r.source === "tool")).toHaveLength(4);
+  expect(evidence).toEqual(expect.arrayContaining([
+    expect.objectContaining({ slug: "pnpm-test", tokens: 2, success: 0, retries: 0 }),
+    expect.objectContaining({ slug: "rg", tokens: 2, success: 1, retries: 0 }),
+    expect.objectContaining({ slug: "rg_then_sed", success: 1 }),
+  ]));
+  expect(JSON.stringify(ledger.toolControls())).not.toMatch(/secret|PRIVATE/);
+});
+
+it("keeps incident-only gaps as boundaries for mixed raw turns", async () => {
+  const store = new SqliteOverlayStore(db);
+  await store.upsertThreadToolInvocations({ invocations: [
+    call("gap", 0, "rg hidden"), call("gap", 2, "sed hidden"),
+  ] });
+  await store.persistThreadToolInvocationBoundary({ invocation: call("gap", 1, "cat hidden"), alerts: [] });
+  expect(dreamingSample(db.raw, now, [], true).evidence?.map(row => row.slug).sort()).toEqual(["rg", "sed"]);
+});
+
+it("matches dense history under duplicate deliveries, unknown calls and sparse incidents", async () => {
+  const store = new SqliteOverlayStore(db);
+  let run = 0;
+  await fc.assert(fc.asyncProperty(fc.array(fc.tuple(
+    fc.constantFrom("pnpm test A", "pnpm test B", "rg hidden", "cat hidden", "pwd"),
+    fc.boolean(), fc.boolean(), fc.boolean(),
+  ), { minLength: 1, maxLength: 12 }), async steps => {
+    const turnId = "round-" + run++;
+    const rows = steps.map(([command, failed, error], i) => ({
+      ...call(turnId, i, command, failed ? "failed" : "completed"), threadId: turnId, errorLines: Number(error),
+    }));
+    await store.upsertThreadToolInvocations({ invocations: rows });
+    const read = () => dreamingSample(db.raw, now, [], true).evidence!.filter(row => row.threadId === turnId)
+      .sort((a, b) => a.slug.localeCompare(b.slug));
+    const expected = read();
+    for (const [i, row] of rows.entries()) {
+      store.observeToolCompletion(row, steps[i]![3]);
+      store.observeToolCompletion(row, false);
+    }
+    store.finishToolTurn("codex", turnId, turnId);
+    store.finishToolTurn("codex", turnId, turnId);
+    expect(read()).toEqual(expected);
+  }), { numRuns: 5 });
+});
+
+it("bounds the owner-local control sample, including repeated settlement, without writing history", () => {
+  const store = new SqliteOverlayStore(db);
+  for (let n = 0; n < 2300; n++) {
+    const row = call("clean-" + n, 0, "pnpm test /private");
+    store.observeToolCompletion(row, false);
+    store.finishToolTurn("codex", "scoped", row.turnId!);
+  }
+  expect(ledger.toolControls()).toHaveLength(2048);
+  expect(db.raw.prepare("SELECT count(*) FROM thread_tool_turn_summaries").pluck().get()).toBe(0);
+  expect(dreamingSample(db.raw, now, [], true).evidence).toHaveLength(2048);
 });

@@ -753,6 +753,58 @@ it("selects the canonical checkout on each successful pick of a pinned subfolder
   await waitFor(() => expect(screen.getByTestId("factory-scope")).toHaveTextContent("Aster"));
 });
 
+it("marks a saved scan old on a missed same-scope schedule before opening Dreaming", async () => {
+  const actor = { backend: "codex", threadId: "one" };
+  const at = Date.now() - 5000;
+  const dreaming = vi.fn(async () => ({
+    evaluations: [],
+    scans: [{ actor, at, open: [], sampled: false }],
+  }));
+  const readDreamingSchedules = vi.fn(async () => ({
+    truncated: false, schedules: [{ ...actor, threadId: "two", id: "s", status: "enabled",
+      schedule: { kind: "interval", every: 24, unit: "hours" }, nextRunAt: at + 1000 }],
+  }));
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster], readFactoryProject: async () => list(2),
+    openFactoryThread: vi.fn(), dreaming, readDreamingSchedules,
+  });
+  render(<FactoryWindow />);
+  expect(await screen.findByRole("tab", { name: /Dreaming, scan out of date/ })).toBeVisible();
+  expect(readDreamingSchedules).toHaveBeenCalledTimes(1);
+  expect(dreaming.mock.calls).toEqual([[{ action: "status" }]]);
+});
+
+it("checks the legacy owner schedule for a saved profile scan before the first visit", async () => {
+  const actor = { backend: "codex", threadId: "dreamer" };
+  const at = Date.now() - 5000;
+  const dreaming = vi.fn(async () => ({ evaluations: [], scans: [{ at, actor, open: [], sampled: false }] }));
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster], readFactoryProject: async () => list(2), openFactoryThread: vi.fn(),
+    dreaming, readDreamingSchedule: async () => ({
+      ...actor, id: "nightly", status: "enabled", nextRunAt: at + 1,
+    }),
+  });
+  render(<FactoryWindow />);
+  expect(await screen.findByLabelText(/^Dreaming, scan out of date/)).toHaveTextContent("Old");
+  expect(dreaming).toHaveBeenCalledWith({ action: "status" });
+  expect(dreaming).toHaveBeenCalledTimes(1);
+});
+
+it("moves focus into first-run Dreaming and returns it to the project screen", async () => {
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [], readFactoryProject: vi.fn(), openFactoryThread: vi.fn(),
+    dreaming: async () => ({ evaluations: [] }),
+  });
+  render(<FactoryWindow />);
+  const launch = await screen.findByRole("button", { name: "Dreaming" });
+  launch.focus();
+  await click(launch);
+  const back = await screen.findByRole("button", { name: "Back to projects" });
+  expect(screen.getByRole("tab", { name: "Dreaming" })).toHaveFocus();
+  await click(back);
+  expect(screen.getByRole("button", { name: "Dreaming" })).toHaveFocus();
+});
+
 it("adds a project from the first run and opens the board on it", async () => {
   window.localStorage.setItem("pwragent.factory.viewPreferences", JSON.stringify({ homeView: "board", viewMode: "kanban", scope: "all" }));
   const read = vi.fn(async () => list(2));

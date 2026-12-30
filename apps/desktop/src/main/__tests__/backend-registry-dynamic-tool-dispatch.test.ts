@@ -9,6 +9,10 @@ import type { AppServerPendingRequestNotification } from "@pwragent/shared/contr
 import type { MessagingDynamicToolCategory } from "@pwragent/shared/contracts/rbac";
 import type { TaskMonitorResponse } from "@pwragent/shared/contracts/task-monitor-tools";
 import type { DynamicToolCallResponse, DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
+import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
+import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
+import { KnowledgeService } from "../knowledge/knowledge-service";
+import { KnowledgeStore } from "../knowledge/knowledge-store";
 import { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { buildTurnCausalMessagingContextId, buildTurnUserMessageOriginId } from "../app-server/thread-transcript-helpers";
 import { mergeCausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
@@ -79,6 +83,37 @@ describe("Codex catalog dynamic tool dispatch", () => {
     await registry.close();
     db.close();
     rmSync(directory, { recursive: true, force: true });
+  });
+
+  it("gates shared knowledge on the live owner turn and dispatches without SQLite writes", async () => {
+    registry.assignedAgents = new DesktopAssignedAgents(registry, new AssignedAgentStore(db, () => true));
+    registry.setKnowledgeService(new KnowledgeService(new KnowledgeStore(directory)));
+    vi.spyOn(registry, "getCachedNavigationThread").mockReturnValue({
+      source: "codex", id: "thread-1", title: "Build", titleSource: "explicit",
+      linkedDirectories: [{ kind: "local", id: "repo", label: "Repo", path: directory }],
+    });
+    const mode = vi.spyOn(registry, "resolveAgentCallerExecutionMode").mockResolvedValue("full-access");
+    const specs = await internals.buildCodexParentDynamicTools(false, false);
+    const names = specs.flatMap(spec => spec.type === "namespace" ? spec.tools.map(tool => tool.name) : []);
+    expect(names).toEqual(expect.arrayContaining(["knowledge_recall", "knowledge_note"]));
+    const recall = () => internals.performServerRequest("codex", request("pwragent", "knowledge_recall", { query: "signing" }));
+    const { writes } = await measureSqliteWrites(async () => {
+      const saved = await internals.performServerRequest("codex", request("pwragent", "knowledge_note", {
+        action: "save", scope: "project", text: "Stage the runtime before signing",
+      }));
+      expect(saved.success, JSON.stringify(saved.contentItems)).toBe(true);
+      const result = await recall();
+      expect(result.success, JSON.stringify(result.contentItems)).toBe(true);
+      expect(JSON.stringify(result.contentItems)).toContain("Stage the runtime");
+    });
+    expect(writes.commits).toBe(0);
+    vi.spyOn(registry, "readCausalMessagingContext").mockResolvedValueOnce({ causalMessagingAmbiguous: true });
+    expect((await recall()).success).toBe(false);
+    mode.mockResolvedValue("default");
+    expect((await recall()).success).toBe(false);
+    mode.mockResolvedValue("full-access");
+    registryModules(registry).turnState.unregisterTurn("codex:thread-1:turn-1");
+    expect((await recall()).success).toBe(false);
   });
 
   it.each([
