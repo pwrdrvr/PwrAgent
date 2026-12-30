@@ -15,13 +15,18 @@ it("negotiates computer browsing independently on verified phone links", () => {
     const available = new Set(pwf3Implementations[leg]);
     const version = () => pwf3ProfileOffers(leg, available).get(Pwf3ProfileId.CONNECT);
     if (leg === "gateway" || leg === "services") {
+      expect(version()).toBe(26);
+      available.delete("factoryBoard");
       expect(version()).toBe(25);
+      available.add("factoryBoard");
       available.delete("computerCatalog");
       expect(version()).toBe(21);
       available.add("computerCatalog");
       available.delete("phoneReview");
       expect(version()).toBe(20);
     } else {
+      expect(version()).toBe(leg === "desktop" ? 26 : undefined);
+      available.delete("factoryBoard");
       expect(version()).toBe(leg === "desktop" ? 24 : undefined);
     }
   }
@@ -31,11 +36,11 @@ it("never routes catalog requests and requires a verified client with both read 
   for (const request of [scan, tuple("scan", token, token), threads, tuple("threads", token, "office", token)]) {
     expect(connectCallVersion(method, request)).toBeUndefined();
     for (const role of Object.values(PeerRole)) for (const authenticatedConnectIngress of [false, true]) {
-      for (const version of [19, 21, 24, 25]) for (const scopes of [1n, 2n, 3n, 15n]) {
+      for (const version of [19, 21, 24, 25, 26]) for (const scopes of [1n, 2n, 3n, 15n]) {
         const error = authorizePwf3Operation(role, {
           coreFeatureBits: CORE_NATIVE, authenticatedConnectIngress, profiles: new Map([[13, version], [1, 5]]),
         }, scopes, method, request);
-        expect(error === undefined).toBe(role === PeerRole.client && authenticatedConnectIngress && version === 25 && scopes >= 3n);
+        expect(error === undefined).toBe(role === PeerRole.client && authenticatedConnectIngress && version >= 25 && scopes >= 3n);
       }
     }
   }
@@ -56,7 +61,7 @@ it("rejects partial continuations, oversized batches, duplicate identities and i
   }
 });
 
-it.each([19, 20, 21, 22, 23, 24, 25])("does not grant desktop revisions on a phone offering CONNECT %i", version => {
+it.each([19, 20, 21, 22, 23, 24, 25, 26])("does not grant desktop revisions on a phone offering CONNECT %i", version => {
   const call = (method: string, params: ReturnType<typeof tuple>) => authorizePwf3Operation(PeerRole.client, {
     profiles: pwf3ProfileOffers("services").set(Pwf3ProfileId.CONNECT, version), coreFeatureBits: CORE_NATIVE, authenticatedConnectIngress: true,
   }, 15n, method, params);
@@ -74,7 +79,7 @@ it.each([19, 20, 21, 22, 23, 24, 25])("does not grant desktop revisions on a pho
 });
 
 it.each([PeerRole.gateway, PeerRole.dual])("preserves desktop grant and placement reads on role %i", role => {
-  for (const version of [21, 22, 23, 24]) {
+  for (const version of [21, 22, 23, 24, 26]) {
     const call = (method: string, params = tuple()) => authorizePwf3Operation(role, {
       profiles: pwf3ProfileOffers("desktop").set(Pwf3ProfileId.CONNECT, version), coreFeatureBits: CORE_NATIVE | Pwf3CoreFeature.CORE_PHONE_OPERATIONS,
     }, 15n, method, params);
