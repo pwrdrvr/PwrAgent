@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.6.48 - 2026-12-30
+- iPhone and GPT Live - Browse more permitted computers through a paired gateway, choose a Mac to host a voice call, and check Factory progress from the phone or during a call.
+- iPhone Code Review - Review pull and merge requests from the phone. Open a new thread immediately while its computer finishes setting it up.
+- Factory - Track Dreaming repairs across projects, see which step is blocked by a budget limit, and opt into unlimited coding work on eligible subscription models.
+- Desktop Updates - Find available updates in a dedicated sidebar tray.
+- Usage Activity - Attribute costs to when the usage happened.
+- MCP - Connect to servers using the 2026-07-28 protocol over Streamable HTTP and opt into event polling for local commands.
+- Thread Replies - Read inline HTML visualizations and charts, with confirmation before opening external links.
+
 ## v1.6.47 - 2026-12-28
 - Federation History - Load remote threads during active turns and keep their transcripts live. Desktop and iPhone can fetch smaller history pages and load older messages as needed.
 - Thread Navigation - Sort the # picker like Cmd+K, show each thread's age, and surface scheduled check-ins on thread rows.
