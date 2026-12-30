@@ -805,10 +805,10 @@ it.each([
   expect(h.legacy).not.toHaveBeenCalled();
 });
 
-it.each([3, 4])("caps downstream TCP support at the live v%s relay session", async version => {
-  const h = await nativeOwner(false, undefined, version);
+it.each([[3, 21], [4, 22]] as const)("caps downstream TCP v%s and review steps v%s at the live relay", async (version, threads) => {
+  const h = await nativeOwner(false, threads, version);
   const peer = { id: "downstream", status: "connected" };
-  const advertised = new Map([[2, 17], [11, 4]]);
+  const advertised = new Map([[2, 22], [11, 4]]);
   const runtime = Object.assign(h.runtime, {
     visiblePeers: () => [peer],
     remotePeerSources: new Map([[peer.id, "owner"]]),
@@ -817,8 +817,10 @@ it.each([3, 4])("caps downstream TCP support at the live v%s relay session", asy
     advertisedSupport: new WeakMap([[peer, { domainProfiles: advertised }]]),
   }) as unknown as { directoryRows(only: Set<string>): Iterable<{ profiles: ReadonlyMap<number, number> }> };
   const profiles = () => [...runtime.directoryRows(new Set([peer.id]))][0]!.profiles;
-  expect(profiles()).toEqual(new Map([[2, 17], [11, version]]));
+  expect(profiles()).toEqual(new Map([[2, threads], [11, version]]));
   h.first.disconnect();
+  expect(profiles().has(2)).toBe(false);
+  expect(advertised.get(2)).toBe(22);
   expect(profiles().has(11)).toBe(false);
   expect(advertised.get(11)).toBe(4);
 });

@@ -115,7 +115,7 @@ type DesktopHost = Omit<Host, "domain" | "nativeScopes" | "historySearch" | "res
   permissions(): FederationReceiverPermissions & ReturnType<Host["permissions"]>;
   exited?(peer: string, event: FederationPtyExitParams): void;
   queueOutcome?(event: AgentEvent): void;
-  routedThreadsVersion?(peer: string): number | undefined;
+  routedThreadsVersion?(peer: string, via: string): number | undefined;
   routedHistory?(peer: string, via: string): { features: bigint; revision: string } | undefined;
   routedTcpVersion?(peer: string, via: string): number | undefined;
   routedGitVersion?(peer: string, via: string): number | undefined;
@@ -1751,7 +1751,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       if (!app.navigation(peer) && !app.reader(peer)) return;
       const session = ingress(peer);
       const threadsVersion = Math.min(session?.profiles?.get(2) ?? 0,
-        session?.peer === peer ? Infinity : host.routedThreadsVersion?.(peer) ?? 0);
+        session?.peer === peer ? Infinity : session?.peer ? host.routedThreadsVersion?.(peer, session.peer) ?? 0 : 0);
       const tcpVersion = () => {
         const current = ingress(peer);
         if (!current?.peer || current.signal.aborted) return 0;

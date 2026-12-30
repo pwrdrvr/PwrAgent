@@ -74,7 +74,7 @@ interface Host extends NativeHost, PhoneRouting {
   publishedDirectory?(principal: string): DirectoryRow[];
   // Threads and actions this owner serves to phones that a trusted gateway attests.
   connectThreads?: { threads: ConnectThreadOwner & ConnectActionsPort; onChanged(listener: (backend?: string, threadId?: string) => void): () => void };
-  routedThreadsVersion?(peer: string): number | undefined;
+  routedThreadsVersion?(peer: string, via: string): number | undefined;
   supportsHostBuild?(peer: string): boolean;
   installDirectory?(peer: string, entries: readonly PeerDirectoryEntry[], removes?: readonly string[]): void;
   directory(peer: string): FederationPeerSummary[];
@@ -534,7 +534,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         },
       },
       attentionOrder: localAttentionOrder, gitAllowed, queueMode: readPwf3QueueMode, queueGeneration: readPwf3QueueGeneration,
-      threadsVersion: () => Math.min(session.profiles?.get(2) ?? 0, peer === hop ? Infinity : host.routedThreadsVersion?.(peer) ?? 0),
+      threadsVersion: () => Math.min(session.profiles?.get(2) ?? 0, peer === hop ? Infinity : host.routedThreadsVersion?.(peer, hop) ?? 0),
       scopeKey: `federation:${peer}`, selected: readPwf3Selection,
       index: async (signal, backend, settledOnly) => {
         signal.throwIfAborted();
