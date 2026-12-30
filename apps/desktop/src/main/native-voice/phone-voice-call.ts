@@ -23,12 +23,16 @@ const MAX_WAITING = 40;
 const MAX_TEXT = 6_000;
 const PARKED = "I’ll leave this in your inbox until you’re parked. Let’s move on.";
 
+export type PlacementReading = (() => PlacementReport | "refused" | undefined) & {
+  /** A transit must ask the destination again once all readings are in. */
+  confirm?(remainingMs: number): Promise<void>;
+};
 export type PhoneComputer = { owner?: string; label: string };
 /** What this phone may reach right now. Each call checks again. */
 export type PhoneReach = {
   /** The gateway's own instance ID. */
   local(): string | undefined;
-  placement?(owner: string | undefined, signal: AbortSignal): Promise<(() => PlacementReport | undefined) | undefined>;
+  placement?(owner: string | undefined, signal: AbortSignal): Promise<PlacementReading | undefined>;
   startDestination?(owner: string | undefined, card: NonNullable<Detail["todo"]>): string | undefined;
   supportsStart?(destination: string): boolean;
   canStart?(destination: string): Promise<boolean>;
@@ -379,6 +383,7 @@ export class PhoneVoiceCall {
   }
 
   private async ordinary(tool: string, args: Record<string, unknown>, owner: string | undefined, forward: Parameters<PhoneDirector["call"]>[1], operation?: string) {
+    const line = this.placementLine.signal;
     const known = ARGUMENTS[tool];
     if (!known || !phoneDirectorTools(this.port.acts).includes(tool)) throw new Refusal("This tool is unavailable to a phone’s voice call.");
     if (args.executionMode !== undefined && args.executionMode !== "default") {
@@ -431,7 +436,7 @@ export class PhoneVoiceCall {
     }
     try {
       this.allow(owner, need);
-      const answer = await this.present(tool, result, owner, args);
+      const answer = await this.present(tool, result, owner, args, line);
       if (current && !current()) throw new Refusal("This phone can’t reach that computer now.");
       return answer;
     } catch (error) {
@@ -481,30 +486,40 @@ export class PhoneVoiceCall {
   /** Ask only once on the final page, with one deadline for the whole
    * listing. A slow owner cannot block a choice or grow the probe fan-out. */
   private async placementReports(ids: Set<string>, line: AbortSignal) {
-    const reports = new Map<string, () => PlacementReport | undefined>();
+    const reports = new Map<string, PlacementReading>();
     if (!this.port.acts || !this.reach.placement || !ids.size || line.aborted) return reports;
+    const deadline = performance.now() + 2_500;
     const signal = AbortSignal.any([line, AbortSignal.timeout(2_500)]);
-    const pending = ids.values();
-    const worker = async () => {
-      for (const id of pending) {
-        if (signal.aborted || this.ended) return;
-        const owner = this.owner(id);
-        const access = this.reach.access(owner);
-        if (access === "offline" || (access & MANAGE) !== MANAGE || this.placement.excludes(id)) continue;
-        try {
-          const report = await this.reach.placement!(owner, signal);
-          if (report && !signal.aborted) reports.set(id, report);
-        } catch { /* Optional read. No retry or fallback to a different owner. */ }
-      }
-    };
     const expired = new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
-    await Promise.race([expired, Promise.all(Array.from({ length: Math.min(6, ids.size) }, worker))]);
+    const visit = async <T>(pending: IterableIterator<T>, inspect: (item: T) => Promise<void>) => {
+      const worker = async () => {
+        for (const item of pending) {
+          if (signal.aborted || this.ended) return;
+          try { await inspect(item); }
+          catch { /* Optional read. No retry or fallback to another owner. */ }
+        }
+      };
+      await Promise.race([expired, Promise.all(Array.from({ length: Math.min(6, ids.size) }, worker))]);
+    };
+    await visit(ids.values(), async id => {
+      const owner = this.owner(id);
+      const access = this.reach.access(owner);
+      if (access === "offline" || (access & MANAGE) !== MANAGE || this.placement.excludes(id)) return;
+      const report = await this.reach.placement!(owner, signal);
+      if (report && !signal.aborted) reports.set(id, report);
+    });
+    // A fast transit may have lost its destination grant during the first
+    // pass. Confirm on the same route, sharing the original time and fan-out.
+    await visit(reports.values(), async report => {
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining > 0) await report.confirm?.(remaining);
+    });
     if (line.aborted) reports.clear();
     return reports;
   }
 
   /** Leave out the computers this phone may not read, and keep the threads that are named. */
-  private async present(tool: string, result: Record<string, unknown>, owner: string | undefined, args: Record<string, unknown>) {
+  private async present(tool: string, result: Record<string, unknown>, owner: string | undefined, args: Record<string, unknown>, line: AbortSignal) {
     const items = Array.isArray(result.contentItems) ? result.contentItems : [];
     const texts = items.map(item => record(item)).filter(({ type, text }) => type === "inputText" && typeof text === "string");
     const values: unknown[] = [];
@@ -528,9 +543,8 @@ export class PhoneVoiceCall {
     collect(values);
     if (owner && this.reach.pin?.(owner)) ids.add(owner);
     const listing = tool === "list_federation_instances" && result.success === true;
-    let previous = listing ? this.placement.resume(args.cursor, Date.now(), args.includeLoad === true) : undefined;
+    let previous = listing && !line.aborted ? this.placement.resume(args.cursor, Date.now(), args.includeLoad === true) : undefined;
     const cursor = record(values[0]).nextCursor;
-    const line = this.placementLine.signal;
     // Earlier pages may have lost access. Recheck them once at the end,
     // before any of their identities or readings affect the recommendation.
     if (previous && !cursor) for (const row of previous.rows) ids.add(row.instanceId);
@@ -549,7 +563,7 @@ export class PhoneVoiceCall {
         if (access !== "offline" && (access & READ) === READ && await this.reach.shares(from, !!this.reach.discover)) shared.add(id);
       }
     });
-    if (!complete) previous = undefined;
+    if (!complete || line.aborted) previous = undefined;
     const instances = record(values[0]).instances;
     let observations;
     if (listing && previous?.includeLoad && !cursor && Array.isArray(instances)) {
@@ -558,6 +572,10 @@ export class PhoneVoiceCall {
         if (row?.status === "connected" && Array.isArray(row.capabilities) && shared.has(row.instanceId)) candidates.add(row.instanceId);
       }
       observations = await this.placementReports(candidates, line);
+      if (line.aborted) {
+        previous = undefined;
+        observations = undefined;
+      }
     }
     // Nothing below waits, so one look at each computer holds for all of its rows.
     const readable = new Set([...shared].filter(id => {
@@ -583,15 +601,17 @@ export class PhoneVoiceCall {
           typeof row?.instanceId === "string" && readable.has(row.instanceId) && row.status === "connected"
           && Array.isArray(row.capabilities));
         const candidates = previous && !cursor ? previous.rows.filter(row => readable.has(row.instanceId)).concat(connected) : connected;
+        const refused = new Set<string>();
         const reports = new Map<string, PlacementReport>();
         for (const [id, read] of observations ?? []) {
           if (!readable.has(id)) continue;
           const report = read();
-          if (report) reports.set(id, report);
+          if (report === "refused") refused.add(id);
+          else if (report) reports.set(id, report);
         }
         const page = this.placement.page(candidates, id => {
           const access = this.reach.access(this.owner(id));
-          return this.port.acts && access !== "offline" && (access & MANAGE) === MANAGE
+          return this.port.acts && !refused.has(id) && access !== "offline" && (access & MANAGE) === MANAGE
             && this.reach.supportsStart?.(id) !== false;
         }, Date.now(), reports);
         if (observations && this.port.acts) data.placements = page.placements;

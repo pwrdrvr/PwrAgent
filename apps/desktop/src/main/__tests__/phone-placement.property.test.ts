@@ -424,3 +424,24 @@ it("explains an earlier draining owner when the final request contains only the 
   expect(value.suggestedInstanceIds).toEqual(["b"]);
   expect(value.placements).toContainEqual(expect.objectContaining({ representativeInstanceId: "a", machine: expect.objectContaining({ availability: "draining" }), eligible: false }));
 });
+
+it("does not probe a replacement line for a listing forwarded before reconnect", async () => {
+  const f = fixture();
+  const probe = vi.fn(async () => () => ({ sampledAt: Date.now(), connection: "wifi" as const }));
+  f.reach.placement = probe;
+  const forwarded = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  f.forward.mockImplementation(async () => {
+    forwarded.resolve();
+    await release.promise;
+    return answer({});
+  });
+  const listing = f.list([machine("a")]);
+  await forwarded.promise;
+  f.call.reconnect();
+  release.resolve();
+  const page = await listing;
+  expect(probe).not.toHaveBeenCalled();
+  expect(page.instances[0].placement.connectionClass).toBeNull();
+  expect(page.placements).toBeUndefined();
+});

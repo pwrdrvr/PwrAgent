@@ -28,7 +28,7 @@ import { readPhoneDreaming } from "../storage/desktop-automation-savings";
 import { createFactoryWorkflowRunStorage } from "../storage/factory-admission-storage";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
-import { readPlacement } from "./connect-placement-owner";
+import { localPlacement } from "./connect-placement-owner";
 import type { ConnectActionsPort } from "./connect-actions";
 import { boundedText } from "./connect-inventory";
 import {
@@ -70,7 +70,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
   };
   const pictureThread = ({ backend, threadId }: PictureThread) => ({ backend: backend as AppServerBackendKind, threadId });
   return {
-    placement: readPlacement,
+    placement: localPlacement,
     live: new ConnectLive(listener => registry.onEvent(listener), Date.now,
       thread => registry.getActiveTurnForThread?.(thread)?.turnId),
     windows: ownerHistory(registry).windows,

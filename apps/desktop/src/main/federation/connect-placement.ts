@@ -5,6 +5,7 @@ import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { placementReport, type PlacementReport } from "@pwragent/shared/contracts/pwf3-phone-placement";
 import { connectCallVersion } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import type { PlacementReading } from "../native-voice/phone-voice-call";
 import type { DashboardGateway } from "./connect-dashboard";
 import { refusal, type ConnectCaller, type ConnectThreadOwner } from "./connect-threads";
 import { deviceCallerNamespace } from "./pwf3-thread-authority";
@@ -13,8 +14,9 @@ const manage = 15n;
 
 /** Both paths answer for the same live phone principal. Never return the raw
  * source object even on the local path. */
-export async function placementReply(read: ConnectThreadOwner["placement"], caller: ConnectCaller, signal: AbortSignal) {
-  if (!read || !caller.allows(manage)) throw refusal(E.ERR_SCOPE_DENIED);
+export async function placementReply(read: ((signal: AbortSignal) => Promise<PlacementReport>) | undefined, caller: ConnectCaller, signal: AbortSignal) {
+  if (!caller.allows(manage)) throw refusal(E.ERR_SCOPE_DENIED);
+  if (!read) throw refusal(E.ERR_PROFILE_UNSUPPORTED);
   const report = await read(signal);
   if (signal.aborted || !caller.allows(manage)) throw refusal(E.ERR_SCOPE_DENIED);
   return encodeValue(placementReport, report);
@@ -31,16 +33,29 @@ function supports(link: OwnerThreads, floor: number) {
 }
 
 export async function phonePlacement(session: () => Session, gateway: DashboardGateway,
-  caller: (phone: Session) => ConnectCaller, read: ConnectThreadOwner["placement"],
-  owner: string | undefined, signal: AbortSignal): Promise<(() => PlacementReport | undefined) | undefined> {
+  caller: (phone: Session) => ConnectCaller, source: ConnectThreadOwner["placement"],
+  owner: string | undefined, signal: AbortSignal): Promise<PlacementReading | undefined> {
   const phone = session();
   const active = caller(phone);
   const current = () => session() === phone && !phone.signal.aborted && phone.authenticatedConnectIngress && active.allows(manage);
   if (signal.aborted || !current()) return;
   if (owner === undefined) {
-    if (!read) return;
-    const reply = await placementReply(read, active, signal);
-    return () => current() ? decodeValue(placementReport, reply) : undefined;
+    if (!source) return;
+    const reply = await placementReply(source.read, active, signal);
+    const report = decodeValue(placementReport, reply);
+    if (signal.aborted || report.sampledAt > Date.now()) return;
+    return () => {
+      if (!current()) return;
+      try {
+        const { sharePhoneCapacity, sharePhoneConnection } = source.consent();
+        if (sharePhoneCapacity !== true) {
+          delete report.cpu;
+          delete report.availability;
+        }
+        if (sharePhoneConnection !== true) delete report.connection;
+        return report;
+      } catch { return; }
+    };
   }
   // This is a read by the gateway on behalf of its own voice session.
   // There is no new operation for an older phone to encode or negotiate.
@@ -65,15 +80,37 @@ export async function phonePlacement(session: () => Session, gateway: DashboardG
       && live.via === via && live.routeRevision === routeRevision && live.grant === grant
       && supports(live, floor) && supports(link, floor);
   };
-  const answer = await link.call(method, params, 2_500, AbortSignal.any([signal, phone.signal]), {
-    destination: owner, path: [device, local], effectiveScopeMask: manage, delegatedCaller,
-  });
-  if (!answer.ok || signal.aborted || !stillAllowed()) return;
-  // The transit can keep the same session while the owner revokes the
-  // phone. Rediscover that owner only, then recheck the original handle.
-  if (via && (!await gateway.discover?.(phone, owner) || signal.aborted || !stillAllowed())) return;
+  const bound = AbortSignal.any([signal, phone.signal]);
+  const target = { destination: owner, path: [device, local], effectiveScopeMask: manage, delegatedCaller };
+  const answer = await link.call(method, params, 2_500, bound, target);
+  if (bound.aborted || !stillAllowed()) return;
+  if (!answer.ok) {
+    if (answer.error.code === E.ERR_SCOPE_DENIED) return () => "refused";
+    return;
+  }
   const report = decodeValue(placementReport, answer.value);
-  // The last owner might answer long after the first. Check the binding
-  // once more at the synchronous join, just before ranking and disclosure.
-  return () => stillAllowed() ? report : undefined;
+  // A slow sibling must never make a future-dated sample valid.
+  if (report.sampledAt > Date.now()) return;
+  if (!via) return () => stillAllowed() ? report : undefined;
+
+  // The saved relay grant is a display ceiling. After the other samples
+  // arrive, ask this exact destination again without joining or occupying
+  // a shared discovery slot. Never disclose an unconfirmed response.
+  let status: "allowed" | "refused" | undefined;
+  const read: PlacementReading = () => {
+    if (status === "refused") return "refused";
+    if (status === "allowed" && stillAllowed()) return report;
+  };
+  read.confirm = async remainingMs => {
+    if (bound.aborted || !stillAllowed()) return;
+    const grant = await link.call("connect.phoneGrant", new Map(), remainingMs, bound, target);
+    if (bound.aborted) return;
+    if (!grant.ok) {
+      if (grant.error.code === E.ERR_SCOPE_DENIED || grant.error.code === E.ERR_PEER_OFFLINE) status = "refused";
+      return;
+    }
+    if (!(grant.value instanceof Map)) return;
+    status = grant.value.get(1) === 15 ? "allowed" : "refused";
+  };
+  return read;
 }

@@ -218,7 +218,7 @@ export class ConnectDelegation {
         return true;
       }
       if (method === "connect.placement") {
-        reply(2, fields(await placementReply(this.port.threads.placement, caller, signal)));
+        reply(2, fields(await placementReply(this.port.threads.placement?.read, caller, signal)));
         return true;
       }
       if (method === "connect.image") {
