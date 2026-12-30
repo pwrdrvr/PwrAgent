@@ -2294,11 +2294,14 @@ const inboxRequest = row({
   title: inboxText, sections: array(inboxSection, inboxLimits.sections), fields: array(inboxField, inboxLimits.fields), choices: array(inboxChoice, 128),
   note: opt(units(400)),
 });
-const inboxTodo = row({
+const inboxTodoFields = {
   todo: connectTodoRow, sections: array(inboxSection, 64),
   // The whole prompt, and the hash that the v7 start command repeats.
-  prompt: opt(inboxText), promptHash: opt(digest), startDestination: opt(digest),
-});
+  prompt: opt(inboxText), promptHash: opt(digest),
+};
+const inboxTodo = row({ ...inboxTodoFields, startDestination: opt(digest) });
+const legacyInboxItem = refine(row({ item: inboxItem, digest, request: opt(inboxRequest), todo: opt(row(inboxTodoFields)) }),
+  "one kind of item", v => (v.item.kind === "todo") === !!v.todo && !v.request === !!v.todo);
 const inboxCalls = {
   list: [
     row({
@@ -2495,6 +2498,7 @@ interface PhoneRoute {
     version: number;
     equals?: readonly (readonly [number, string | boolean])[];
     has?: number;
+    nestedHas?: readonly [number, number];
     after?: number;
   }[];
 }
@@ -3209,14 +3213,14 @@ function buildRegistry() {
       { has: turnKeys.connectImages, version: Connect.images },
     ] : tag === "thread.create" ? [
       { after: lastPlainLaunchField, version: Connect.launch },
-    ] : tag === "todo.action" ? [
-      { has: 5, version: Connect.admission },
     ] : tag === "todo.resolve" ? [
       { has: todoReopenField, version: Connect.reopen },
     ] : [];
     register("command.dispatch", profileId, mask, dispatch, receipt, {
       ...shared,
-      phoneRoute: phoneVersion && inputFloors.length ? {
+      phoneRoute: tag === "todo.action" ? {
+        cases: [{ nestedHas: [dispatchKeys.typedInput, 5], version: Connect.admission }, { version: Connect.actions }],
+      } : phoneVersion && inputFloors.length ? {
         within: dispatchKeys.typedInput,
         cases: [...inputFloors, { version: phoneVersion }],
       } : commandRoute(dispatchKeys.target),
@@ -3367,7 +3371,8 @@ function buildRegistry() {
       register("connect.inbox", ProfileId.CONNECT, 3n, inboxCalls.item[0], response, {
         variant: tag, profileVersion: Connect.inbox, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
         phoneRoute: { cases: [{ has: 3, version: Connect.admission }, { version: Connect.inbox }] },
-      }, item => item.identifyStart ? { profileVersion: Connect.admission, requiredGrantScopes: 15n } : {});
+      }, item => item.identifyStart ? { profileVersion: Connect.admission, requiredGrantScopes: 15n }
+        : { responseSchema: legacyInboxItem });
       continue;
     }
     register<unknown>("connect.inbox", ProfileId.CONNECT, tag === "decide" ? 15n : 3n, request, response, {
@@ -3533,6 +3538,10 @@ export function connectCallVersion(method: unknown, params: DetCbor | undefined)
   for (const rule of route.cases) {
     if (rule.equals?.some(([key, expected]) => value.get(key) !== expected)) continue;
     if (rule.has !== undefined && !value.has(rule.has)) continue;
+    if (rule.nestedHas) {
+      const nested = value.get(rule.nestedHas[0]);
+      if (!(nested instanceof Map) || !nested.has(rule.nestedHas[1])) continue;
+    }
     if (rule.after !== undefined) {
       for (const key of value.keys()) if (key > rule.after) return rule.version;
       continue;

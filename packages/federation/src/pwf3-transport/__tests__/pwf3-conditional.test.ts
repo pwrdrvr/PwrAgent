@@ -38,8 +38,8 @@ function fingerprint(key: string, requests: string[]) {
 }
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
-  expect(Object.keys(baseline)).toHaveLength(195);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(669);
+  expect(Object.keys(baseline)).toHaveLength(197);
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(674);
   // Saved charts append one decision. The six published requests
   // must retain their exact admission and response schemas.
   expect(fingerprint("resource.prepare", baseline["resource.prepare"].slice(1, -1)))
@@ -143,6 +143,11 @@ function* candidates(op: (typeof pwf3Operations)[number]) {
     yield stagedTurn("queue", false);
     yield stagedTurn("queue", true);
   }
+  if (op.method === "command.dispatch" && op.variant === "todo.action") {
+    yield tuple("todo.action", "owner", "request", 1, new Uint8Array(32), tuple("thread", tuple("thread", "codex")),
+      tuple("card", new Uint8Array(16), "start_thread", tuple("default", "daybreakBlue", new Uint8Array(32), "default"),
+        tuple("gateway", "device-" + "a".repeat(43), "owner", "work", "token", "request")));
+  }
   if (op.method === "command.dispatch" && op.variant === "operator.respond") {
     yield tuple("operator.respond", "owner", "req", 1, new Uint8Array(32),
       tuple("owner", "markSeen"), tuple("markSeen", tuple([])));
@@ -190,7 +195,8 @@ function discover() {
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
   // THREADS_CORE 22 adds one saved chart selector and Git 4 / CONNECT 21 add six review selectors.
-  expect(nonMinimal).toBe(4381);
+  // A marked materialization, a voice start action and an identified card.
+  expect(nonMinimal).toBe(4384);
   expect(result).toEqual(baseline);
 });
 

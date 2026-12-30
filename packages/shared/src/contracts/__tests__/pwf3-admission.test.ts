@@ -24,7 +24,7 @@ it("pins every registered variant's declared and minimum-request admission at ap
   expect(revision(pwf3Operations)).toEqual({
     "collection.read": "NzSaaFnItVsHoyVv0mO8gantOC8XEIxa8ey86YuUU1c=",
     // git.merge now selects WORKSPACE_GIT 3 only for a voice card.
-    "command.dispatch": "qF+Y2vKkQObwFF1T8AweaO/9bAHMXWCZOPBFvPNs/Uo=",
+    "command.dispatch": "HhMMjE0LAz2QDIaltNcvFZK84q1jXeVeao4IPsarvg8=",
     "command.receipt": "BpLV7jy6H27Yyz90IVwFhOrB6WNJeNnQ9BSmSQBnSA8=",
     "connect.admitStart": "uaBStxcv6bN9q3mjyqx5F0Qw/rNoqziw+ErarGr44Yg=",
     "connect.checkStart": "7mCxypW9tusq7AlGcAx9+92TiAbbtWqVHSuc+eqwCVk=",
