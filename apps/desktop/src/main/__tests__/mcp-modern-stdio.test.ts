@@ -3,7 +3,7 @@ import Ajv2020 from "ajv/dist/2020.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage, JSONRPCRequest, ServerCapabilities } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it, vi } from "vitest";
-import { McpModernStdioTransport } from "../mcp-connections/mcp-modern-stdio";
+import { McpModernTransport } from "../mcp-connections/mcp-modern-transport";
 import { mcpContextMethods } from "../mcp-connections/mcp-gateway-context";
 
 const events = "io.modelcontextprotocol/events";
@@ -25,7 +25,7 @@ async function probe() {
     async close() { this.onclose?.(); },
   };
   let expire!: () => void;
-  const host = new McpModernStdioTransport(inner, (timeout) => {
+  const host = new McpModernTransport(inner, (timeout) => {
     expire = timeout;
     return () => {};
   });

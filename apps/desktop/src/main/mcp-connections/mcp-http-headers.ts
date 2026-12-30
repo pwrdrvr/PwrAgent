@@ -6,6 +6,7 @@ import {
   type McpHttpHeaderInput,
 } from "@pwragent/shared/contracts/mcp-connections";
 import { resolveHostSpawnEnv } from "../host-spawn-env";
+import { isMcpRoutingHeader } from "./mcp-http-routing";
 
 const ENV_REF_PATTERN = /\$\{(?:env:)?([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}/g;
 const HEADER_VALUE_CONTROL_PATTERN = /[\r\n\0]/;
@@ -159,7 +160,9 @@ export function createRemoteHeadersFetch(
       return await fetchFn(input, init);
     }
     const headers = new Headers(init?.headers);
+    const routed = headers.has("Mcp-Method") && headers.has("MCP-Protocol-Version");
     for (const [name, value] of entries) {
+      if (routed && isMcpRoutingHeader(name)) continue;
       // Preserve an explicit Authorization already placed by OAuth fetch.
       if (name.toLowerCase() === "authorization" && headers.has("authorization")) {
         continue;

@@ -6,6 +6,8 @@ import { GITHUB_MCP_PUBLIC_HOST, githubMcpServerUrlHost } from "@pwragent/shared
 import { isMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import { usableRemoteMcpDisplayName } from "@pwragent/shared/mcp-paste-parser";
 import { createMcpIpcTransport } from "./mcp-ipc-http";
+import { discoverMcpHttp } from "./mcp-modern-http";
+import { modernServer } from "./mcp-modern-protocol";
 import { isStreamableHttpError, mcpClient, mcpClientAuth } from "./mcp-sdk";
 
 type ServerInfo = { title?: unknown; name?: unknown };
@@ -127,7 +129,8 @@ type InitializeProbe =
   | { kind: "unreachable"; detail: string };
 
 /**
- * Ask the endpoint to initialize an MCP session.
+ * Use the same discovery request as the gateway. An older server still
+ * gets its initialize probe within the original deadline.
  *
  * This is the one question that separates "wrong URL" from "right URL, auth
  * PwrAgent cannot hold". A 401 means it is an MCP server behind auth; a
@@ -145,6 +148,18 @@ async function probeInitialize(
     MCP_CONNECTION_PROBE_TIMEOUT_MS,
   );
   try {
+    const clientInfo = { name: "PwrAgent", version: "probe" };
+    const discovery = await discoverMcpHttp(url, fetchFn, clientInfo, controller.signal, extraHeaders);
+    if (discovery.kind === "modern") {
+      return { kind: "mcp", serverName: mcpServerInfoDisplayName(modernServer(discovery.result)?.info) };
+    }
+    if (discovery.kind === "invalid") return { kind: "not_mcp", status: discovery.status };
+    if (discovery.kind === "rejected") {
+      const { status, challenge } = discovery;
+      if (status !== 401 && status !== 403) return { kind: "not_mcp", status };
+      return { kind: "oauth_challenge", status, scheme: challenge?.split(/[\s,]/, 1)[0]?.toLowerCase() };
+    }
+    controller.signal.throwIfAborted();
     const response = await fetchFn(url, {
       method: "POST",
       headers: {
@@ -159,7 +174,7 @@ async function probeInitialize(
         params: {
           protocolVersion: "2025-06-18",
           capabilities: {},
-          clientInfo: { name: "PwrAgent", version: "probe" },
+          clientInfo,
         },
       }),
       signal: controller.signal,

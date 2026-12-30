@@ -43,6 +43,7 @@ function fixture() {
     if (init?.method === "GET") return new Response(null, { status: 405 });
     const request = JSON.parse(String(init?.body)) as { id?: number; method: string; params?: { cursor?: string } };
     posts.push({ method: request.method, signal: init?.signal, at: Date.now() });
+    if (request.method === "server/discover") return new Response("Initialize first", { status: 400 });
     if (request.method.startsWith("notifications/")) return new Response(null, { status: 202 });
     const delayMs = request.method === "initialize" ? initializeMs : request.method === "tools/call" ? callMs ?? listMs : listMs;
     if (delayMs) await new Promise<void>((resolve, reject) => {

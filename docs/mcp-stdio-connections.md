@@ -20,7 +20,7 @@ Design review: [Claude Design, PwrAgent project](https://claude.ai/design/p/019d
 |---|---|
 | Contract, splitter, display line, setup state | `packages/shared/src/contracts/mcp-connections.ts` |
 | Validation, executable lookup, environment, owned transport | `apps/desktop/src/main/mcp-connections/mcp-stdio-launch.ts` |
-| Optional discovery and Events adapter | `apps/desktop/src/main/mcp-connections/mcp-modern-stdio.ts` |
+| Optional discovery and Events adapter | `apps/desktop/src/main/mcp-connections/mcp-modern-transport.ts` |
 | Bounded stdout framing, oversized-message envelope | `apps/desktop/src/main/mcp-connections/mcp-stdio-frames.ts` |
 | Encrypted secret values | `apps/desktop/src/main/mcp-connections/mcp-stdio-secret-vault.ts` |
 | Rows in `config.toml` | `apps/desktop/src/main/mcp-connections/mcp-connection-registry.ts` |
@@ -82,6 +82,8 @@ This is a new row shape, not a change to an existing key, so the
   operator clears them.
 
 ## Opt-in discovery and Events
+
+Remote URLs use [Streamable HTTP discovery](mcp-streamable-http.md) independently of this switch.
 
 The **MCP Events** switch on a local command sets `mcp_events = true`.
 It defaults off. With the switch on, **Test** reports whether the server

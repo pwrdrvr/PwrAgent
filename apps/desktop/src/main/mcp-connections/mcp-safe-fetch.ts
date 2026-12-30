@@ -70,6 +70,12 @@ export function createMcpSafeFetch(options: McpSafeFetchOptions = {}): FetchLike
       const switchToGet = response.status === 303
         || ((response.status === 301 || response.status === 302)
           && method === "POST");
+      if (switchToGet && headers.has("Mcp-Method") && headers.has("MCP-Protocol-Version")) {
+        // Routing headers mirror the body. A GET loses that body and could
+        // carry tool arguments through a subsequent cross-origin redirect.
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error("The MCP redirect would change a routed POST into a GET.");
+      }
       requestInit = {
         ...requestInit,
         ...(switchToGet
