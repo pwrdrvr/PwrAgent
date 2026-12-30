@@ -194,9 +194,11 @@ class ManagedConnect {
     const state: Status = observedAt === undefined ? this.state
       : { ...this.state, compatibility: { observedAt, detail: connectCompatibilityDetail } };
     if (!record) return state;
-    const omitted = record.devices.length && this.active?.() ? getConnectOwner().phoneOmissions() : [];
+    const runtime = record.devices.length && this.active?.() ? getConnectOwner() : undefined;
+    const omitted = runtime?.phoneOmissions() ?? [];
+    const relayGateway = runtime?.localFederationInstanceId?.();
     const status = { ...state, hostname: record.hostname, devices: record.devices,
-      ...(omitted.length && { omitted }) };
+      ...(relayGateway && { relayGateway }), ...(omitted.length && { omitted }) };
     const pending = this.pairing.current;
     if (!pending || !this.publicKey || !record.gateway || !this.active?.()) return status;
     const params = new URLSearchParams({ id: record.host, host: record.hostname, key: this.publicKey,
@@ -594,8 +596,12 @@ class ManagedConnect {
       gateway: {
         local: () => runtime.localFederationInstanceId(),
         owners: phone => runtime.connectBridge.summaryOwners(phone),
-        access: phone => runtime.connectBridge.threadAccess(phone),
+        dashboard: phone => runtime.connectBridge.dashboard(phone),
+        access: (phone, siblings) => runtime.connectBridge.threadAccess(phone, siblings),
         version: (phone, owner) => runtime.connectBridge.ownerVersion(phone, owner),
+        discover: (phone, owner, incomplete) => runtime.connectBridge.discover(phone, owner, incomplete),
+        summaryReader: (phone, owner) => runtime.connectBridge.summaryReader(phone, owner),
+        listed: (phone, owner) => runtime.connectBridge.listed(phone, owner),
         threads: (phone, owner) => runtime.connectBridge.ownerThreads(phone, owner),
         labels: () => connectPeerDisplayLabels(runtime.connectedPeerTargets()),
         retained: (device, grants, owners) => open()
@@ -606,6 +612,7 @@ class ManagedConnect {
       links: {
         allows: (session, owner) => {
           if (owner === undefined) return (session.scopes & 7n) === 7n;
+          if (!runtime.connectBridge.listed(session, owner)) return false;
           const threads = runtime.connectBridge.ownerThreads(session, owner);
           return typeof threads !== "string" && (threads.grant & 7) === 7;
         },

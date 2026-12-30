@@ -11,7 +11,7 @@ it("cannot advertise scheduled returns through a missing mounted-page implementa
 
 it("stops at every missing requirement, without extending another leg or profile", () => {
   const published = {
-    desktop: [2, 22, 1, 1, 4, 1, 3, 1, 1, 1, 4, 1, 22],
+    desktop: [2, 22, 1, 1, 4, 1, 3, 1, 1, 1, 4, 1, 23],
     gateway: [5, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 21],
     services: [5, 2, 1, 0, 4, 0, 0, 0, 0, 1, 0, 0, 21],
     local: [5, 1, 1],

@@ -232,6 +232,8 @@ export type CloudflareSetupStatus = {
     compatibility?: { observedAt: number; detail: string };
     hostname?: string;
     devices?: import("./pwf3-phone").ConnectDevice[];
+    /** Public Federation identity. Independent of the phone pairing host. */
+    relayGateway?: string;
     /**
      * Connected computers whose threads a phone paired here cannot list, or
      * can list but not open. For this computer's settings only: a phone never

@@ -3,7 +3,7 @@ import { Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId } from "@pwragent/shared/c
 import { ConnectBridge } from "../connect-bridge";
 import type { Session } from "../session";
 
-it("counts only native summary readers against the dashboard peer limit", () => {
+it("keeps every unique native reader beyond the phone dashboard page", () => {
   const bridge = new ConnectBridge();
   const session = (peer: string, overrides: Partial<Session> = {}) => ({
     peer, signal: new AbortController().signal, receiveScopes: 3n, peerReceiveScopes: 3n,
@@ -27,6 +27,7 @@ it("counts only native summary readers against the dashboard peer limit", () => 
     bridge.peer(session(id), () => 3, reader);
     ids.push(id);
   }
+  ids.sort();
   const eligible = bridge.summaryOwners(phone)!;
   expect([...eligible.keys()]).toEqual(ids);
   expect(eligible.get("current-1")?.supportsKnownRev).toBe(false);
@@ -42,8 +43,8 @@ it("counts only native summary readers against the dashboard peer limit", () => 
   second.abort();
   expect(bridge.summaryOwners(phone)).toEqual(eligible);
   bridge.peer(session("over-limit"), () => 3, reader);
-  expect(bridge.remainingSummaryOwners(eligible)).toBeUndefined();
-  expect(bridge.summaryOwners(phone)).toBeUndefined();
+  expect(bridge.remainingSummaryOwners(eligible)).toEqual(eligible);
+  expect([...bridge.summaryOwners(phone)!.keys()]).toEqual([...ids, "over-limit"]);
 });
 
 it.each([[2, 2], [4, 2], [8, 2], [2, 4], [2, 8], [4, 4], [8, 8]])(
@@ -79,6 +80,11 @@ it.each([[2, 2], [4, 2], [8, 2], [2, 4], [2, 8], [4, 4], [8, 8]])(
     replacement.abort();
     expect(bridge.ownerThreads(phone, "selected")).toMatchObject({ grant: 7 });
     for (let i = count; i < 32; i++) bridge.peer(link("other-" + i), () => 7, unused, unused);
-    expect(bridge.ownerThreads(phone, "selected")).toBe("offline");
+    // The per-owner oracle is the link itself. Other owners never vote on access.
+    unrelated = 0;
+    expect(bridge.ownerThreads(phone, "selected")).toMatchObject({ grant: 7, session: selected });
+    expect(unrelated).toBe(0);
+    expect(bridge.threadAccess(phone).size).toBe(32);
+    expect(bridge.ownerThreads(phone, "other-31")).toMatchObject({ grant: 7 });
   },
 );

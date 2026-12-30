@@ -41,7 +41,7 @@ async function shown(locator: Locator) {
 
 for (const theme of ["dark", "light"] as const) {
   for (const state of ["published", "candidate", "failing", "dns", "partial", "client"]) {
-    test(`the ${state} Connect card keeps its blocks apart and text clear of controls (${theme})`, async ({ page }) => {
+    test(`the ${state} Connect card keeps its blocks apart and text clear of controls (${theme})`, async ({ page }, testInfo) => {
       await page.goto(`/settings-nav.html?pane=federation&sheet=1&connect=${state}&theme=${theme}`);
       const section = card(page);
       await expect(section).toBeVisible();
@@ -55,6 +55,20 @@ for (const theme of ["dark", "light"] as const) {
       for (const width of [1440, 650]) {
         await page.setViewportSize({ width, height: 2600 });
         await settle(page);
+        if (state === "published") {
+          const copy = section.getByRole("button", { name: /Copy relay grant for iPhone/ });
+          await expect(copy).toHaveCount(2);
+          for (const button of await copy.all()) {
+            await button.focus();
+            await expect(button).toBeFocused();
+            expect(await shown(button)).toBe(true);
+          }
+          if (process.env.PWRAGENT_SCREENSHOT_CAPTURE === "1") {
+            await section.locator(".cloudflare-setup:has(.connect-devices)").last().screenshot({
+              path: testInfo.outputPath(`relay-grants-${theme}-${width}.png`),
+            });
+          }
+        }
         const layout = await page.evaluate(() => window.checkConnectLayout("[data-connect-card]"));
         expect(layout.violations, `${width}px`).toEqual([]);
         expect(layout.checkedGapPairs).toBeGreaterThan(4);

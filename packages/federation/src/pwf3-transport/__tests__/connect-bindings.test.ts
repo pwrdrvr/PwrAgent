@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import {
-  PWF3_CONNECT_DESKTOP_VERSION, PWF3_CONNECT_PHONE_VERSION, PWF3_CORE_FEATURE_MASK, WireErrorCode,
+  PWF3_CONNECT_DESKTOP_VERSION, PWF3_CONNECT_PHONE_VERSION, PWF3_CORE_FEATURE_MASK, pwf3ProfileHistory, WireErrorCode,
 } from "@pwragent/shared/contracts/pwf3";
 import { sample } from "@pwragent/shared/contracts/__tests__/pwf3-minimal-request";
 import {
@@ -61,11 +61,12 @@ it("rejects an older history reply when the phone requested running state", () =
 
 it("advertises the implemented CONNECT floors separately for desktop and verified phone links", () => {
   const floors = pwf3Operations.flatMap(op => op.phoneRoute?.cases.map(rule => rule.version) ?? []);
-  expect(PWF3_CONNECT_DESKTOP_VERSION).toBe(22);
+  expect(PWF3_CONNECT_DESKTOP_VERSION).toBe(23);
   expect(Math.max(...floors)).toBe(PWF3_CONNECT_DESKTOP_VERSION);
   const direct = pwf3Operations.filter(op => op.profileId === ProfileId.CONNECT && op.requiresConnectIngress);
   expect(PWF3_CONNECT_PHONE_VERSION).toBe(21);
-  const phone = [...floors, ...direct.map(op => op.profileVersion)].filter(version => version !== PWF3_CONNECT_DESKTOP_VERSION);
+  const desktop = new Set<number>(pwf3ProfileHistory.CONNECT.filter(([, leg]) => leg === "desktop").map(([v]) => v));
+  const phone = [...floors, ...direct.map(op => op.profileVersion)].filter(version => !desktop.has(version));
   expect(Math.max(...phone)).toBe(PWF3_CONNECT_PHONE_VERSION);
 });
 

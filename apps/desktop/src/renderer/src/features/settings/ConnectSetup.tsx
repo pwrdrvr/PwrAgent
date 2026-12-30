@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import type { CloudflareSetupRequest, CloudflareSetupStatus, ConnectOmission } from "@pwragent/shared/contracts/federation-cloudflare";
-import { phonePermissions, type PhonePermission } from "@pwragent/shared/contracts/pwf3-phone";
+import { phonePermissions, phoneRelayEntry, type PhonePermission } from "@pwragent/shared/contracts/pwf3-phone";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { SettingsCopyButton } from "./SettingsCopyValue";
@@ -84,10 +84,19 @@ const badges: Partial<Record<Tone, ReactNode>> = {
 const omissions: [ConnectOmission, string][] = [
   ["protocol", "Uses the legacy Federation protocol. Turn on “Use Federation protocol v3” in Settings → Federation on both computers."],
   ["update", "Update PwrAgent on it."],
-  ["relayed", "Connected through another gateway. Connect it directly to this computer, or pair the iPhone with that gateway."],
+  ["relayed", "Connected through another gateway. For dashboard access, connect it directly to this computer or pair the iPhone with that gateway."],
   ["access", "Peer access does not cover threads. Set Peer access to Full in Settings → Federation on both computers."],
   ["read-only", "Listed, but its threads do not open. Update PwrAgent on it."],
 ];
+
+function RelayGrant({ gateway, deviceKey, api }: { gateway?: string; deviceKey: string; api?: DesktopApi }) {
+  const entry = phoneRelayEntry(gateway, deviceKey);
+  if (!entry) return null;
+  return <small className="connect-relay-grant">
+    <span>Relay grant · Read only</span>
+    <SettingsCopyButton iconOnly label={"relay grant for iPhone " + deviceKey.slice(0, 8)} desktopApi={api} value={entry} />
+  </small>;
+}
 
 function Omitted({ computers }: { computers: NonNullable<NonNullable<CloudflareSetupStatus["connect"]>["omitted"]> }) {
   const listed = computers.every(({ reason }) => reason === "read-only");
@@ -384,11 +393,19 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
                   {" "}{permissionNames[permission]}
                 </label></small>;
               })}
+              <RelayGrant gateway={status.relayGateway} deviceKey={key} api={api} />
             </div>
             {removal("Revoke " + key.slice(0, 8), { action: "connect-revoke", key })}
           </div>)}
         </div> : null}
-        {status.devices?.length ? <p>A paired iPhone also opens threads on your other connected computers, with the same access it has here. Reconnect the iPhone to use new permissions. Removing a permission takes effect immediately.</p> : null}
+        {status.devices?.length ? <p>A paired iPhone also opens threads on your directly connected computers, with the same access it has here. Reconnect the iPhone to use new permissions. Removing a permission takes effect immediately.</p> : null}
+        {status.devices?.some(device => phoneRelayEntry(status.relayGateway, device.key)) && <p>
+          For voice access through another gateway, copy the grant. On the computer with the threads, paste it inside
+          {" "}<code>phone_relay_grants = [ … ]</code> under <code>[federation]</code> in <code>config.toml</code>.
+          The gateway in between can read relayed content. Read only prevents sending and starting work.
+          Change <code>read</code> to <code>send</code> or <code>manage</code> to allow more.
+          Duplicates block access. Remove the entry to end it.
+        </p>}
         {status.omitted?.length ? <Omitted computers={status.omitted} /> : null}
         {!enabled && status.invite && !checkingQr && <p role="status">Pairing is paused until gateway checks pass.</p>}
         {(checkingQr || (invite && !candidate)) && <>

@@ -1,13 +1,15 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import { prepareCommand } from "@pwragent/federation/pwf3-client/commands";
+import { messageCommand, messageDecision } from "@pwragent/federation/pwf3-client/messages";
 import { bindDecision, decideOperator, type ViewerInboxCall } from "@pwragent/federation/pwf3-client/operator";
 import { Pwf3ConnectVersion, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { phoneMerge, phoneRouteVersion } from "@pwragent/shared/contracts/pwf3-phone";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
-import { commandSchemas, voiceStart, decodeInboxReply, encodeInboxCall, validatePwf3Response, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
+import { commandSchemas, turnCommand, voiceStart, decodeInboxReply, encodeInboxCall, validatePwf3Response, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
 import { UnansweredError, type PhoneReach } from "../native-voice/phone-voice-call";
 import { prepareVoiceMerge, supportsVoiceMerge, VoiceMergeNotSent } from "./connect-voice-merge";
 import { denyStart, destinationRef, startRoute, supportsStart, type ConnectStartAdmissions } from "./connect-start-admission";
@@ -109,7 +111,7 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
       if (!startDestination) return;
       const phone = session();
       // Never send the gateway a list of candidate IDs, or reveal an unlisted destination to the phone.
-      const ids = [gateway.local(), ...gateway.access?.(phone).keys() ?? []];
+      const ids = [gateway.local(), ...gateway.access?.(phone, true).keys() ?? []];
       const matches = ids.filter(id => destinationRef(card.id, card.updatedAtMs, id).equals(startDestination));
       return matches.length === 1 ? matches[0] : undefined;
     },
@@ -136,7 +138,51 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
         live();
       });
     },
-    computers: () => [{ label: name() }, ...[...gateway.labels?.() ?? []].map(([owner, label]) => ({ owner, label }))],
+    candidates: () => [{ label: name() }, ...[...gateway.labels?.() ?? []].map(([owner, label]) => ({ owner, label }))],
+    sendSibling: async (owner, target, prompt, join, key, current) => {
+      const phone = session(), gatewayId = gateway.local(), device = phone.peer;
+      const link = gateway.threads?.(phone, owner);
+      if (!gatewayId || !device || !link || typeof link === "string" || !link.via || (link.grant & 7) !== 7
+        || join && link.version < Pwf3ConnectVersion.steer) throw new Error(refused(E.ERR_PEER_OFFLINE));
+      // Preserve a steering request's identity in the owner's durable phone
+      // receipt namespace, which requires a UUID even for opaque tool IDs.
+      let requestId: string = randomUUID();
+      if (key) {
+        const digest = createHash("sha256").update(JSON.stringify(["voice-steer", owner, target, key])).digest("hex");
+        requestId = [digest.slice(0, 8), digest.slice(8, 12), "4" + digest.slice(13, 16),
+          "8" + digest.slice(17, 20), digest.slice(20, 32)].join("-");
+      }
+      const command = await prepareCommand(messageCommand({ owner, target, requestId, createdAtMs: BigInt(Date.now()) },
+        { input: prompt }, join ? { kind: "join" } : { kind: "submit", busy: "queue" }));
+      const params = encodeValue(turnCommand.dispatch, command);
+      if (!current() || phone !== session() || ((link.currentGrant?.() ?? 0) & 7) !== 7) throw new Error(refused(E.ERR_PEER_OFFLINE));
+      // Exactly one submission. The owner rechecks this pairing through
+      // replyConnect's current callback at durable admission.
+      const unknown = "Delivery is unconfirmed. Check the thread when parked. Do not send another copy.";
+      const result = await link.call("command.dispatch", params, BUDGET_MS,
+        AbortSignal.any([phone.signal, AbortSignal.timeout(BUDGET_MS)]), {
+          destination: owner, path: [device, gatewayId], effectiveScopeMask: 7n, delegatedCaller: "phone:" + device,
+        }).catch(() => undefined);
+      if (!result?.ok || !current()) throw new UnansweredError(unknown);
+      const receipt = validatePwf3Response("command.dispatch", params, result.value);
+      if (receipt.tag !== "turn.start" || !Buffer.from(receipt.payloadHash).equals(command.payloadHash)) throw new UnansweredError(unknown);
+      const { kind } = messageDecision(receipt);
+      if (kind === "unknown") throw new UnansweredError(unknown);
+      if (kind === "cancelled" || kind === "failed") throw new Error("The computer reported that delivery " + kind + ".");
+      return kind;
+    },
+    computers: () => [{ label: name() }, ...[...gateway.labels?.() ?? []].flatMap(([owner, label]) =>
+      typeof gateway.threads?.(session(), owner) === "object" ? [{ owner, label }] : [])],
+    discover: gateway.discover && (async (owner, incomplete) => {
+      const phone = session();
+      return await gateway.discover!(phone, owner, incomplete) && session() === phone;
+    }),
+    pin: owner => {
+      const phone = session();
+      const route = gateway.threads?.(phone, owner);
+      if (!route || typeof route === "string" || !route.via) return;
+      return () => session() === phone && !!route.currentGrant?.();
+    },
     access: owner => {
       const phone = session();
       // Nobody holds the phone's rights while its connection is gone.
@@ -146,13 +192,20 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
       const threads = gateway.threads?.(phone, owner) ?? "offline";
       return threads === "offline" ? "offline" : threads === "denied" ? 0 : threads.grant;
     },
-    shares: owner => {
+    shares: (owner, discovered) => {
+      const active = session();
+      const route = gateway.threads?.(active, owner);
+      // A grant from a sibling belongs to one authenticated path. Never
+      // reuse the direct-link summary cache across a path change.
+      if (typeof route === "object" && route.via) {
+        return discovered ? Promise.resolve(true) : gateway.discover?.(active, owner) ?? Promise.resolve(false);
+      }
       const known = shares.get(owner);
       if (known && known.until > performance.now()) return known.answer;
       // The phone's own list asks the same question. Each computer answers for itself.
       const answer = (async () => {
         const phone = session();
-        const read = gateway.owners(phone)?.get(owner);
+        const read = gateway.summaryReader ? gateway.summaryReader(phone, owner) : gateway.owners(phone)?.get(owner);
         return !!read && (await read(phone, 1, undefined, AbortSignal.timeout(SHARES_WAIT_MS))).ok;
       })().catch(() => false);
       const entry = { until: performance.now() + SHARES_MS, answer };
@@ -171,7 +224,7 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
         // The end-to-end version is the minimum of both legs. Only the
         // desktop session tells us what the owner itself negotiated.
         const link = gateway.threads?.(phone, owner);
-        return !!link && typeof link !== "string" && supportsVoiceMerge(link.session.profiles);
+        return !!link && typeof link !== "string" && !link.via && supportsVoiceMerge(link.session.profiles);
       };
       if (!ownerCompatible()) return;
       return prepareVoiceMerge(peer, target, card, async (method, params) => {

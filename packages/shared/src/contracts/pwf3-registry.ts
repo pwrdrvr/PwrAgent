@@ -3380,6 +3380,12 @@ function buildRegistry() {
       requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
     });
   }
+  // Desktop only. The attested route identifies the pairing and the
+  // destination. The request cannot claim either of them.
+  register("connect.phoneGrant", ProfileId.CONNECT, 3n, empty, row({ access: one(3, 7, 15) }), {
+    profileVersion: Connect.phoneRelay, requiresConnectOwner: true, allowedCallerRoles: gateways,
+    phoneRoute: { cases: [{ version: Connect.phoneRelay }] },
+  });
   // Direct only, like connect.link. A phone that can only read may still talk.
   // The gateway checks this phone's grant again for everything the voice does.
   for (const [tag, [request, response]] of Object.entries(voiceCalls)) {

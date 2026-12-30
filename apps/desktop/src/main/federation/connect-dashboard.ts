@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import type { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
+import { dashboardRemoteSlots, type ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { connectActionsVersion, connectInboxVersion } from "@pwragent/federation/pwf3-transport/connect-route";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { encodeCollectionPage } from "@pwragent/federation/pwf3/budget-encoder";
@@ -14,16 +14,22 @@ import {
   type CollectionRead, type CollectionResponse, type DetCbor, type Pwf3IpcResult,
 } from "@pwragent/shared/contracts/pwf3";
 
+// Signed viewers retain the first coverage map across every page. Reserve
+// one entry for this gateway. Voice resolves the full catalog separately.
 export interface DashboardGateway {
   local(): string;
   owners: ConnectBridge["summaryOwners"];
+  dashboard?: ConnectBridge["dashboard"];
   // Live per-owner thread rights for this phone, and this computer's own
   // display names for owners it already lists.
-  access?(phone: Session): ReadonlyMap<string, number>;
+  access?(phone: Session, includeSiblings?: boolean): ReadonlyMap<string, number>;
   labels?(): ReadonlyMap<string, string>;
   /** The CONNECT version this phone's calls to an owner can use, end to end. */
   version?(phone: Session, owner: string): number;
   threads?: ConnectBridge["ownerThreads"];
+  listed?: ConnectBridge["listed"];
+  discover?: ConnectBridge["discover"];
+  summaryReader?: ConnectBridge["summaryReader"];
   // The links a detached phone had that are still there, or nothing once
   // its own pairing is gone.
   retained?(device: string, grants: bigint, owners: Readers): Readers | undefined;
@@ -48,7 +54,7 @@ type Checkpoint = {
   rev: Buffer;
   silent: ReadonlySet<string>;
 };
-export type Binding = { owners: Readers; local: string; grants: bigint; profile: number | undefined;
+export type Binding = { partial?: boolean; owners: Readers; local: string; grants: bigint; profile: number | undefined;
   access: ReadonlyMap<string, number> | undefined; historyWindow?: boolean; services?: boolean };
 
 function compare(a: Candidate, b: Candidate) {
@@ -154,10 +160,14 @@ export class ConnectDashboard {
 
   binding(phone: Session): Binding | undefined {
     if (!allowed(phone)) return;
-    const owners = this.gateway.owners(phone);
+    const projection = this.gateway.dashboard?.(phone);
+    const available = this.gateway.dashboard ? projection?.owners : this.gateway.owners(phone);
+    if (!available) return;
+    const partial = projection?.partial ?? available.size > dashboardRemoteSlots;
+    const owners = partial && !projection ? new Map([...available].slice(0, dashboardRemoteSlots)) : available;
     const local = this.gateway.local();
-    if (owners && local && !owners.has(local)) return { owners, local, grants: phone.receiveScopes,
-      profile: phone.profiles?.get(Profile.CONNECT), access: this.gateway.access?.(phone),
+    if (local && !available.has(local)) return { owners, partial, local, grants: phone.receiveScopes,
+      profile: phone.profiles?.get(Profile.CONNECT), access: projection?.access ?? this.gateway.access?.(phone),
       services: !!((phone.features ?? 0n) & Pwf3CoreFeature.CORE_PHONE_OPERATIONS),
       historyWindow: !!((phone.features ?? 0n) & Pwf3CoreFeature.CORE_HISTORY_WINDOW) };
   }
@@ -297,7 +307,7 @@ export class ConnectDashboard {
   }
 
   // Coverage, revision and metadata always describe the same contributors.
-  private describe(phone: Session, { access, owners, local, profile = 0, historyWindow, services }: Binding,
+  private describe(phone: Session, { partial, access, owners, local, profile = 0, historyWindow, services }: Binding,
     contributors: Head["contributors"], silent: ReadonlySet<string>) {
     const coverage: DetCbor[] = [];
     const detailed = profile >= 5;
@@ -309,7 +319,7 @@ export class ConnectDashboard {
     };
     const digest = createHash("sha256");
     for (const [id, { state, revision, inbox }] of [...contributors].sort(([a], [b]) => a < b ? -1 : 1)) {
-      const shown = silent.size && id === local ? "catching-up" : state;
+      const shown = (partial || silent.size) && id === local ? "catching-up" : state;
       const safeLabel = detailed && id !== local
         ? sanitizeMachineDisplayName(labels?.get(id), { instanceId: id })
         : undefined;

@@ -38,6 +38,7 @@ import type { TelemetryExportStatusRequest } from "@pwragent/shared/otlp-export"
 import { formatPwf3CoreFeatures, Pwf3LiveSessions, sessionPath } from "./pwf3-live-sessions";
 import { Pwf3ObservabilityHub, pwf3WireErrorName } from "./pwf3-observability";
 import { countHistory } from "./pwf3-telemetry";
+import { phoneRelayGrant } from "./connect-phone-grants";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import { bindDesktopEngine, desktopGatewayGrants, DesktopRemoteBackend, DesktopThreadServices, type DesktopNativeClient } from "./pwf3-desktop-engine";
@@ -7334,6 +7335,20 @@ export class DesktopFederationRuntime {
           };
           this.application = bindDesktopEngine(this.pwf3Policy, carrier, {
             connectBridge: this.connectBridge,
+            phoneGrant: (gateway, device) => phoneRelayGrant(getDesktopSettingsService().readFederationConfig().phoneRelayGrants, gateway, device),
+            phoneRoute: peer => {
+              const via = this.remotePeerRoutes.get(peer);
+              if (!via || this.remotePeerSources.get(peer) !== via) return;
+              const row = this.remotePeerDirectoriesBySource.get(via)?.get(peer);
+              if (!row || row.status !== "connected") return;
+              // A preferred desktop path cannot break a tie for a phone.
+              for (const [other, entries] of this.remotePeerDirectoriesBySource) {
+                if (other !== via && entries.get(peer)?.status === "connected" && router.getConnection(other)) return;
+              }
+              const version = this.routedProfileVersion(peer, Pwf3ProfileId.CONNECT, via);
+              const revision = this.advertisedRevision.get(row);
+              if (version && revision) return { via, version, revision };
+            },
             connectThreads: {
               threads: connectOwnerPort(getDesktopBackendRegistry(), this),
               onChanged: listener => {
@@ -10542,6 +10557,8 @@ export class DesktopFederationRuntime {
     if (nativeGrantsChanged) {
       this.application?.refreshNative();
       this.connectBridge.refresh();
+    } else {
+      this.connectBridge.refreshSiblings(changedIds);
     }
 
     // Disconnect or retire relayed peers only after the complete directory

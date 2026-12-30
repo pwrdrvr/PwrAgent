@@ -128,7 +128,8 @@ export class DashboardStreams {
     const departed = [...prior.owners].filter(([id, link]) => now.owners.get(id) !== link).map(([id]) => id);
     for (const id of departed) view.changed.delete(id);
     for (const [id, link] of now.owners) if (prior.owners.get(id) !== link) view.changed.add(id);
-    if (departed.length ? !this.evict(view, departed) : !sameAccess(prior.access, now.access) && !this.amend(view)) return false;
+    const amended = prior.partial !== now.partial || !sameAccess(prior.access, now.access);
+    if (departed.length ? !this.evict(view, departed) : amended && !this.amend(view)) return false;
     this.schedule(view);
     return true;
   }

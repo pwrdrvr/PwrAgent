@@ -56,8 +56,9 @@ function consumers({ method, variant, phoneRoute, requiresConnectIngress }: Oper
   const command = method === "command.dispatch" || method === "command.receipt";
   if (command && !Object.hasOwn(commands, String(variant))) throw Error("unbound command");
   if (method === "domain.read" && !Object.hasOwn(queries, String(variant))) throw Error("unbound query");
+  const grant = method === "connect.phoneGrant" && variant === undefined;
   const callback = method === "connect.admitStart" && variant === undefined;
-  const native = callback || supportsApplicationMethod(method) || resourceMethods.includes(method)
+  const native = grant || callback || supportsApplicationMethod(method) || resourceMethods.includes(method)
     || method === "thread.describe" || method === "collection.read" || method === "directory"
     || method === "relay.pty" || method === "relay.tcp";
   const key = method + "/" + variant;
@@ -70,7 +71,7 @@ function consumers({ method, variant, phoneRoute, requiresConnectIngress }: Oper
     : method === "events.subscribe" ? variant === "git" || variant === "terminal"
     : method === "collection.read" ? variant === Id.PROJECT_DIRS || variant === Id.THREAD_LIST || variant === Id.THREAD_TODOS
     : ["resource.prepare", "resource.open", "resource.status", "resource.commit", "resource.abort"].includes(method)
-      || method === "relay.pty" || phone === "direct and delegated" || phone === "delegated" || method === "thread.history" || method === "thread.window";
+      || grant || method === "relay.pty" || phone === "direct and delegated" || phone === "delegated" || method === "thread.history" || method === "thread.window";
   if (delegated !== !!phoneRoute) throw Error("wrong delegated RPC consumer for " + method + "/" + variant);
   return {
     localOwner: ingress ? "verified Connect ingress" : "native owner or transport service",
@@ -86,6 +87,14 @@ it("requires a consumer decision for every registered variant", () => {
   expect(ingress.map(op => op.method + "/" + op.variant).sort()).toEqual([...phoneConsumers.keys()].sort());
   for (const op of pwf3Operations) consumers(op);
   expect(() => consumers({ ...pwf3Operations[0]!, method: "future.read" })).toThrow("no consumer");
+});
+
+it("accepts only the delegated grant probe and denies direct phone ingress", () => {
+  const grant = pwf3Operations.find(op => op.method === "connect.phoneGrant" && op.variant === undefined)!;
+  expect(consumers(grant).delegatedPhone).toBe("ConnectDelegation");
+  expect(() => consumers({ ...grant, requiresConnectIngress: true })).toThrow("wrong phone ingress");
+  expect(() => consumers({ ...grant, phoneRoute: undefined })).toThrow("wrong delegated RPC consumer");
+  expect(() => consumers({ ...grant, variant: "future" })).toThrow("no consumer");
 });
 
 it("detects both a lost viewer command and an accidental new phone route", () => {

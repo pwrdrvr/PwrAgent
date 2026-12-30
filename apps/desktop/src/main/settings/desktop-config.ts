@@ -447,6 +447,7 @@ export type DesktopSettingsConfig = {
     filePushDirectory?: string;
     remoteProjectRoots?: string[];
     nativeThreadManagePeers?: string[];
+    phoneRelayGrants?: string[];
     nativePeerAdmins?: string[];
     remoteProjectManagerIds?: string[];
     publicUrl?: string;
@@ -3435,6 +3436,7 @@ function normalizeDesktopConfig(
       filePushDirectory: readString(federation?.file_push_directory),
       remoteProjectRoots: readStringArray(federation?.remote_project_roots),
       nativeThreadManagePeers: readStringArray(federation?.native_thread_manage_peers),
+      phoneRelayGrants: readStringArray(federation?.phone_relay_grants),
       nativePeerAdmins: readStringArray(federation?.native_peer_admins),
       remoteProjectManagerIds: readStringArray(federation?.remote_project_manager_ids),
       publicUrl: readString(federation?.public_url),
