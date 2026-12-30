@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import type { OwnerThreads } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { prepareCommand } from "@pwragent/federation/pwf3-client/commands";
 import { messageCommand, messageDecision } from "@pwragent/federation/pwf3-client/messages";
@@ -107,6 +108,14 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
       },
     }, attempt, item, answer, code => code === E.ERR_DEADLINE_EXCEEDED ? new UnansweredError(refused(code)) : new Error(refused(code)));
   }
+  function sameOwner(phone: Session, owner: string, route: OwnerThreads | "denied" | "offline" | undefined) {
+    if (typeof route !== "object" || route.session.signal.aborted) return false;
+    const live = gateway.threads?.(phone, owner);
+    if (typeof live !== "object" || live.session !== route.session || live.via !== route.via || (live.grant & 3) !== 3) return false;
+    // A sibling can reconnect behind the same first hop. Only the original
+    // verified path can vouch for an answer that has already arrived.
+    return !route.via || ((route.currentGrant?.() ?? 0) & 3) === 3;
+  }
   function supportsBoard(phone: Session) {
     return phone.authenticatedConnectIngress
       && phoneRouteVersion(phone.features, phone.profiles) >= Pwf3ConnectVersion.factoryBoard
@@ -118,7 +127,7 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
     const actor = caller(phone);
     if (!actor.allows(3n)) return { status: "denied" };
     if (!supportsBoard(phone)) return { status: "update" };
-    const current = () => session() === phone && actor.allows(3n) && !!supportsBoard(phone);
+    const current = () => !phone.signal.aborted && session() === phone && actor.allows(3n) && !!supportsBoard(phone);
     const abort = AbortSignal.any([phone.signal, signal]);
     if (owner === undefined) {
       const { rows, total } = await actions.board(actor, abort);
@@ -143,11 +152,7 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
     const { total } = decodeValue(connectFactoryMetadata, raw.get(10));
     if (total < entries.length) return { status: "unavailable" };
     return { status: "ok", rows: entries.map(row => decodeValue(connectFactoryBoardRow, row)), total,
-      current() {
-        if (!current()) return false;
-        const live = gateway.threads?.(phone, owner);
-        return !!live && typeof live !== "string" && live.session === route.session && (live.grant & 3) === 3;
-      } };
+      current: () => current() && sameOwner(phone, owner, route) };
   }
   const shares = new Map<string, { until: number; answer: Promise<boolean> }>();
   return {
@@ -268,9 +273,7 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
       const route = owner === undefined ? undefined : gateway.threads?.(phone, owner);
       return () => {
         if (session() !== phone || phone.signal.aborted) return false;
-        if (owner === undefined) return true;
-        const live = gateway.threads?.(phone, owner);
-        return !!live && typeof live !== "string" && !!route && typeof route !== "string" && live.session === route.session;
+        return owner === undefined || sameOwner(phone, owner, route);
       };
     },
     inbox: async <K extends ViewerInboxCall["tag"]>(owner: string | undefined, call: Extract<ViewerInboxCall, { tag: K }>, signal?: AbortSignal) =>

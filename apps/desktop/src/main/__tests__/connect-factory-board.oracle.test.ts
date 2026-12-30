@@ -4,6 +4,7 @@ import { Pwf3ConnectVersion } from "@pwragent/shared/contracts/pwf3";
 import { connectFactoryBoardRow, connectFactoryMetadata, type ConnectFactoryBoardRow } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import { ConnectRelay } from "../federation/connect-relay";
 import { connectPhone } from "./helpers/connect-phone";
 import { gatewayId, link, ownerIds, thread, topology } from "./helpers/connect-topology";
 import { desk, fakeVoice, talk } from "./helpers/phone-voice";
@@ -138,6 +139,50 @@ it("follows a real laptop disconnect and return without substituting the gateway
   const back = await voice.tool("factory_status", { instanceId: m5 });
   expect(back.value.items).toMatchObject([{ instanceId: m5, state: "held" }]);
   expect(reads.mock.calls.map(([id]) => id).sort()).toEqual([gatewayId, m2, m5]);
+});
+
+it("retires a relayed board answer if that owner's route is replaced before the other Macs finish", async () => {
+  const { gateway, phone, voice, owners } = await setup();
+  const hub = owners[0]!, laptop = owners[1]!;
+  const computers = [gateway, hub, laptop];
+  for (const node of computers) {
+    for (const other of computers) if (node !== other) node.grants.set(other.id, 7);
+  }
+  const far = await link(hub, laptop, board);
+  laptop.routes.set(gatewayId, { via: m2, version: board, revision: "return" });
+  laptop.phoneGrants.set(gatewayId + "/" + phone.user.id, 3);
+  const discover = async (revision: string) => {
+    gateway.routes.set(m5, { via: m2, version: board, revision });
+    expect(await gateway.connectBridge.discover(phone.session, m5)).toBe(true);
+  };
+  await discover("outbound");
+  await talk(phone);
+  const latest = async () => (await voice.tool("factory_status", { instanceId: m5 })).value;
+  expect((await latest()).items).toMatchObject([{ instanceId: m5, state: "held" }]);
+
+  // Hold one answer until M5 has replied over its original route. The new
+  // route uses the very same connection to M2, but has its own permission.
+  const hold = Promise.withResolvers<void>();
+  gateway.state.indexed = () => hold.promise;
+  const relay = vi.spyOn(ConnectRelay.prototype, "request");
+  onTestFinished(() => { relay.mockRestore(); });
+  const pending = voice.tool("factory_status");
+  try {
+    const index = () => relay.mock.calls.findIndex(([, owner, method]) => owner === m5 && method === "collection.read");
+    await vi.waitFor(() => expect(index()).toBeGreaterThanOrEqual(0));
+    expect(await relay.mock.results[index()]!.value).toMatchObject({ ok: true });
+    await discover("replacement");
+  } finally {
+    hold.resolve();
+  }
+  const { value } = await pending;
+  expect(value.items.map((item: { instanceId: string }) => item.instanceId).sort()).toEqual([gatewayId, m2]);
+  expect(value.visibleAnswersComplete).toBe(false);
+  expect((await latest()).items).toMatchObject([{ instanceId: m5, state: "held" }]);
+  far.close();
+  gateway.routes.delete(m5);
+  expect((await latest()).items).toEqual([]);
+  expect((await voice.tool("factory_status", { instanceId: m2 })).value.items).toMatchObject([{ instanceId: m2 }]);
 });
 
 it("reopens the exact native Factory card, reads the prompt and waits for fresh spoken consent", async () => {
