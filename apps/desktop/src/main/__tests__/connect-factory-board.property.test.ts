@@ -5,7 +5,10 @@ import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigat
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
-import { defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopConfig, type FactoryDeliveryLoopSnapshot, type FactoryDeliveryLoopTickResult } from "@pwragent/shared/factory-delivery-loop";
+import {
+  createEmptyDeliveryLoopAttempts, defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopConfig,
+  type FactoryDeliveryLoopIssueInput, type FactoryDeliveryLoopSnapshot, type FactoryDeliveryLoopTickResult,
+} from "@pwragent/shared/factory-delivery-loop";
 import { FactoryBoardChecks, installFactoryBoardSource, type FactoryBoardSource } from "../factory/factory-board-checks";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
 import { factoryBoard } from "../federation/connect-factory-board";
@@ -171,7 +174,9 @@ function deliveryFixture() {
   const runtime = createFactoryDeliveryLoopRuntime({
     store: {
       readConfig: () => cfg, listEnrolledConfigs: () => [cfg], listIssues: () => [],
-      saveIssuesBatch: () => 0, saveConfig: next => { Object.assign(cfg, next); return true; }, updateConfig: () => { throw new Error("unexpected write"); },
+      saveIssuesBatch: () => 0,
+      saveConfig: next => { Object.assign(cfg, next); return true; },
+      updateConfig: () => { throw new Error("unexpected write"); },
     },
     boardChecks: checks, now: clock.now, leaseHeld: () => true,
     evaluateRefineryAuthority: async () => ({ authorized: true, repositoryKey: "test", role: "primary",
@@ -223,12 +228,15 @@ function checkedBacklog(waits: number) {
   onTestFinished(close);
   const config: FactoryDeliveryLoopConfig = { ...defaultFactoryDeliveryLoopConfig(key), mode: "live", enrolled: true };
   source.delivery = () => config;
-  const issues = Array.from({ length: waits + 1 }, (_, i) => ({
-    id: String(i), state: i === waits ? "input_required" : "todo", blockedBy: [], updatedAt: i,
+  const issues = Array.from({ length: waits + 1 }, (_, i): FactoryDeliveryLoopIssueInput => ({
+    id: String(i), key: "ENG-" + i, title: "Private", state: i === waits ? "input_required" : "todo",
+    blockedBy: [], updatedAt: i, labels: [], attempts: createEmptyDeliveryLoopAttempts(), preflightStatus: "none",
   }));
-  const snapshot = { issues, config } as FactoryDeliveryLoopSnapshot;
-  const tick = { dryRun: false, evaluatedAt: clock.now(), controls: { ok: true, errors: [], issuesRead: issues.length },
-    actions: [] } as unknown as FactoryDeliveryLoopTickResult;
+  const snapshot: FactoryDeliveryLoopSnapshot = { issues, config, projectKey: key, linearConnected: true, liveExecutionAvailable: true };
+  const tick: FactoryDeliveryLoopTickResult = {
+    dryRun: false, evaluatedAt: clock.now(), controls: { ok: true, errors: [], issuesRead: issues.length },
+    actions: [], cycleGroups: [], tickBudgetUsed: { implement: 0, fix: 0, reviewer: 0, preflight: 0, notifications: 0 },
+  };
   checks.beginDelivery(config)({ snapshot, tick }, true);
   return fixture;
 }
@@ -271,4 +279,37 @@ it("a running thread only proves work on the matching turn", () => {
     const row = read([], [run]).rows.find(item => item.kind === "workflow");
     expect(row?.state).toBe(active === "active" ? "working" : "unknown");
   }
+});
+
+it.each([200, 400, 800])("bounds projection for %i projects and notices while retaining newest actionable work", count => {
+  const { index, read, source, close } = setup(inventory(count));
+  onTestFinished(close);
+  const last = index.directories.at(-1)!;
+  const cards = Array.from({ length: count }, (_, i) => ({ ...notice, id: "card-" + i, updatedAt: i }));
+  cards.push({ ...notice, threadId: last.key, sourceProject: { key: last.key, label: last.label, path: last.path! }, updatedAt: count });
+  let labels = 0;
+  let queries = 0;
+  source.runs = () => { queries++; return []; };
+  for (const dir of index.directories) {
+    Object.defineProperty(dir, "label", { get() { labels++; return "Example"; } });
+  }
+  const { rows, total } = read(cards);
+  expect(queries).toBe(32);
+  expect(labels).toBeLessThanOrEqual(102);
+  expect(rows.length).toBe(200);
+  expect(rows[0]).toMatchObject({ kind: "notice", state: "needs_you", updatedAt: count });
+  expect(rows[1]?.todoId).toBe("card-" + (count - 1));
+  expect(rows.some(row => row.kind === "project" && row.partial)).toBe(true);
+  expect(total).toBeGreaterThan(rows.length);
+});
+
+it("a duplicate below the notice cutoff still withholds the Inbox link", () => {
+  const { read, close } = setup();
+  onTestFinished(close);
+  const cards = Array.from({ length: 100 }, (_, i) => ({ ...notice, id: "card-" + i, updatedAt: 100 - i }));
+  cards.push({ ...notice, id: "card-0", updatedAt: 0 });
+  const { rows } = read(cards);
+  expect(rows[0]).toMatchObject({ kind: "notice", updatedAt: 100 });
+  expect(rows[0]?.todoId).toBeUndefined();
+  expect(rows[1]?.todoId).toBe("card-1");
 });

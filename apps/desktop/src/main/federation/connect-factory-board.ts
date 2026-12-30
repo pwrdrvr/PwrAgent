@@ -14,35 +14,33 @@ import { isFactoryProjectTracked } from "../factory/factory-local-authority";
 import { opaqueConnectProjectKey } from "./connect-inventory";
 
 type Project = { key: string; label: string; rows: Row[]; partial?: boolean };
-type Visible = { thread: NavigationThreadSummary; project: Project };
+type Visible = { thread: NavigationThreadSummary; key: string };
+const PROJECT_LIMIT = 100;
+const NOTICE_LIMIT = 100;
+const ROW_LIMIT = 200;
+const READ_LIMIT = 32;
 const priority = { needs_you: 0, failed: 1, held: 2, paused: 3, not_checking: 4, unknown: 5, working: 6, quiet: 7, recent: 8 };
 const number = (n?: number) => n !== undefined && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
 const safeId = (id: string) => isThreadLinkId(id) && !/[\p{Cc}\p{Cf}\uD800-\uDFFF]/u.test(id);
 const ref = (thread: NavigationThreadSummary) => ({ backend: thread.source, threadId: thread.id });
 
-// Only the local Directories row proves visibility. Do not expand aliases,
-// match titles or infer a new project from a run's path, a card or a peer.
-function visibility(index: NavigationQueryIndex) {
-  const projects = new Map<string, Project>();
-  const seen = new Set<string>();
+// Walk the authorized index, but retain identity proofs only for bounded
+// candidates. Check collisions through the end, including outside the page.
+function visibleThreads(index: NavigationQueryIndex, wanted: ReadonlySet<string>) {
+  const threads = new Map<string, Visible>();
+  if (!wanted.size) return threads;
   const homes = new Map<string, string | undefined>();
   for (const dir of index.directories ?? []) {
-    if (dir.kind !== "directory") continue;
-    if (seen.has(dir.key)) {
-      projects.delete(dir.key);
-      continue;
+    if (dir.kind !== "directory" || dir.localAvailability || dir.peerProject || !dir.path) continue;
+    for (const id of dir.threadKeys ?? []) {
+      if (wanted.has(id)) homes.set(id, homes.has(id) ? undefined : dir.key);
     }
-    seen.add(dir.key);
-    if (dir.localAvailability || dir.peerProject || !dir.path || dir.key !== "directory:" + canonicalizeNavigationPath(dir.path)) continue;
-    const label = sanitizeProjectDisplayName(dir.label, { projectKey: dir.key }) ?? "Factory project";
-    projects.set(dir.key, { key: dir.key, label, rows: [] });
-    for (const id of dir.threadKeys ?? []) homes.set(id, homes.has(id) ? undefined : dir.key);
   }
-  const threads = new Map<string, Visible>();
-  seen.clear();
+  const seen = new Set<string>();
   for (const thread of index.threads) {
     if (thread.federation || !safeId(thread.id)) continue;
     const id = buildThreadIdentityKey(thread.source, thread.id);
+    if (!wanted.has(id)) continue;
     if (seen.has(id)) {
       threads.delete(id);
       continue;
@@ -50,12 +48,46 @@ function visibility(index: NavigationQueryIndex) {
     seen.add(id);
     if (thread.archivedAt !== undefined || thread.settledAt !== undefined) continue;
     const home = thread.homeProject?.directoryKey ?? thread.checkoutProject?.key ?? homes.get(id);
-    const project = home && projects.get(home);
-    if (!project || (thread.checkoutProject && thread.checkoutProject.key !== home)
+    if (!home || (thread.checkoutProject && thread.checkoutProject.key !== home)
       || (homes.has(id) && homes.get(id) !== home)) continue;
-    threads.set(id, { thread, project });
+    threads.set(id, { thread, key: home });
   }
-  return { projects, threads };
+  return threads;
+}
+
+// Reserve space for at most one project per selected workflow and notice
+// in addition to the ordinary project window. Never infer a project from
+// a run's path, a label, an alias or a mounted peer.
+function visibleProjects(index: NavigationQueryIndex, named: ReadonlySet<string>, source: FactoryBoardSource | undefined,
+  config: ReturnType<FactoryBoardSource["config"]> | undefined, lease: string | undefined) {
+  const projects = new Map<string, Project>();
+  let ordinary = 0;
+  let overflow = false;
+  for (const dir of index.directories ?? []) {
+    if (dir.kind !== "directory" || dir.localAvailability || dir.peerProject || !dir.path
+      || dir.key !== "directory:" + canonicalizeNavigationPath(dir.path)) continue;
+    if (!named.has(dir.key) && !source?.checks.hasDelivery(dir.key)) {
+      if (!isFactoryProjectTracked(dir.key, config)) continue;
+      if (ordinary++ >= PROJECT_LIMIT) {
+        overflow = true;
+        continue;
+      }
+    }
+    const label = sanitizeProjectDisplayName(dir.label, { projectKey: dir.key }) ?? "Factory project";
+    projects.set(dir.key, { key: dir.key, label, rows: [] });
+  }
+  const seen = new Set<string>();
+  for (const dir of index.directories ?? []) {
+    if (dir.kind !== "directory" || !projects.has(dir.key)) continue;
+    if (seen.has(dir.key)) projects.delete(dir.key);
+    seen.add(dir.key);
+  }
+  // Delivery enrollment is itself bounded. Spend the indexed-read budget
+  // first on confirmed operator requests, even for a late directory.
+  const rank = (project: Project) => source?.checks.read(project.key, "delivery", lease)?.backlog
+    ?.some(item => item.state === "needs_you") ? 0 : named.has(project.key) ? 1 : 2;
+  const ordered = [...projects.values()].sort((a, b) => rank(a) - rank(b));
+  return { projects, ordered, overflow };
 }
 
 const steps: Record<string, string> = {
@@ -96,16 +128,22 @@ const blockers: Record<FactoryRunBlockerKind, string> = {
   reverted: "Change reverted.",
 };
 
+function localIdentity(link: string | undefined) {
+  const parsed = link && parseThreadUrl(link);
+  return parsed && parsed.backend && !parsed.instanceId && !parsed.profile && !parsed.messageId
+    && buildThreadUrl(parsed) === link ? buildThreadIdentityKey(parsed.backend, parsed.threadId) : undefined;
+}
+
 function autopilot(run: FactoryRun, project: Project, threads: Map<string, Visible>, now: number): Row | undefined {
   if (run.projectKey !== project.key || run.status === "cancelled" || run.status === "taken_over") return;
   const role = run.activeRole?.toLowerCase();
   const current = role && Object.hasOwn(run.threads, role) ? run.threads[role as keyof FactoryRun["threads"]] : undefined;
   const refs = new Set([run.linkedThread?.threadRef, ...Object.values(run.threads)].filter(Boolean));
-  const link = role ? current : refs.size === 1 ? [...refs][0] : undefined;
-  const parsed = link && parseThreadUrl(link);
-  const local = parsed && parsed.backend && !parsed.instanceId && !parsed.profile && !parsed.messageId
-    && buildThreadUrl(parsed) === link ? threads.get(buildThreadIdentityKey(parsed.backend, parsed.threadId)) : undefined;
-  if (refs.size && (!role || current) && local?.project !== project) {
+  const identity = localIdentity(role ? current : refs.size === 1 ? [...refs][0] : undefined);
+  const local = identity ? threads.get(identity) : undefined;
+  // A previous role may prove only that the project has a local run.
+  const unassigned = role && !current && [...refs].some(link => threads.get(localIdentity(link) ?? "")?.key === project.key);
+  if (refs.size && !unassigned && local?.key !== project.key) {
     if (run.status !== "completed") project.partial = true;
     return;
   }
@@ -123,26 +161,41 @@ function autopilot(run: FactoryRun, project: Project, threads: Map<string, Visib
     : { ...row, state: "unknown", partial: true, detail: "Autopilot activity is unconfirmed." };
 }
 
-function addNotices(cards: readonly ThreadTodo[], { projects, threads }: ReturnType<typeof visibility>) {
+function selectNotices(cards: readonly ThreadTodo[]) {
+  const selected: ThreadTodo[] = [];
+  const newest = (a: ThreadTodo, b: ThreadTodo) => (number(b.updatedAt) ?? 0) - (number(a.updatedAt) ?? 0);
+  let count = 0;
+  for (const card of cards) {
+    if (card.status !== "open" || card.kind !== "reminder" || card.action || card.targetProject || card.federationTarget
+      || card.id.startsWith("remote-todo:") || !card.dependencyId?.startsWith("factory-notice:") || !card.sourceProject) continue;
+    count++;
+    selected.push(card);
+    if (selected.length === 2 * NOTICE_LIMIT) selected.sort(newest).length = NOTICE_LIMIT;
+  }
+  selected.sort(newest).length = Math.min(selected.length, NOTICE_LIMIT);
+  // A duplicate outside the selected page still makes the Inbox id ambiguous.
+  const ids = new Set(selected.map(card => card.id));
   const seen = new Set<string>();
   const duplicate = new Set<string>();
   for (const card of cards) {
+    if (!ids.has(card.id)) continue;
     if (seen.has(card.id)) duplicate.add(card.id);
     seen.add(card.id);
   }
-  for (const card of cards) {
-    if (card.status !== "open" || card.kind !== "reminder" || card.action || card.targetProject || card.federationTarget
-      || card.id.startsWith("remote-todo:")
-      || !card.dependencyId?.startsWith("factory-notice:") || !card.sourceProject) continue;
-    const project = projects.get(card.sourceProject.key);
+  return { selected, duplicate, overflow: count > NOTICE_LIMIT };
+}
+
+function addNotices(notices: ReturnType<typeof selectNotices>, projects: Map<string, Project>, threads: Map<string, Visible>) {
+  for (const card of notices.selected) {
+    const project = projects.get(card.sourceProject!.key);
     if (!project) continue;
     const summary = card.backend === "codex" && card.threadId === project.key;
     const owner = threads.get(buildThreadIdentityKey(card.backend, card.threadId));
-    if (!summary && owner?.project !== project) continue;
-    const target = !summary && owner && safeId(card.id) && !duplicate.has(card.id) ? ref(owner.thread) : undefined;
+    if (!summary && owner?.key !== project.key) continue;
+    const target = !summary && owner && safeId(card.id) && !notices.duplicate.has(card.id) ? ref(owner.thread) : undefined;
     project.rows.push({ kind: "notice", state: "needs_you", updatedAt: number(card.updatedAt),
-      title: card.dependencyId.startsWith("factory-notice:factory-revert-") ? "Reverted change"
-        : card.dependencyId.startsWith("factory-notice:factory-merged-") ? "Merged pull request" : "Factory notice",
+      title: card.dependencyId!.startsWith("factory-notice:factory-revert-") ? "Reverted change"
+        : card.dependencyId!.startsWith("factory-notice:factory-merged-") ? "Merged pull request" : "Factory notice",
       detail: target ? "Review the open Inbox item." : "Review this notice on the owner.",
       ...(target && { thread: target, todoId: card.id }) });
   }
@@ -174,9 +227,10 @@ function summarize(project: Project, source: FactoryBoardSource, lease: string |
   if (ages.length && ages.every(age => age !== undefined)) result.checkedAgoMs = Math.max(...ages);
   // An unavailable inventory or launch check affects the summary, not the
   // independently confirmed requests from a live delivery sweep.
-  const i = channels.indexOf("delivery");
-  const backlog = checks[i];
-  if (delivery?.mode === "live" && backlog && ages[i] !== undefined && ages[i] < 3 * backlog.interval) {
+  const deliveryIndex = channels.indexOf("delivery");
+  const backlog = checks[deliveryIndex];
+  const age = ages[deliveryIndex];
+  if (delivery?.mode === "live" && backlog && age !== undefined && age < 3 * backlog.interval) {
     for (const item of backlog.backlog ?? []) {
       rows.push({ kind: "backlog", title: "Backlog", state: item.state, detail: backlogDetail[item.category],
         updatedAt: number(item.updatedAt), partial: item.state === "unknown" || undefined });
@@ -211,38 +265,64 @@ function compare(a: Row, b: Row) {
  * Only bounded indexed reads for matching projects. No discovery or refresh. */
 export function factoryBoard(index: NavigationQueryIndex, cards: readonly ThreadTodo[], runs: readonly FactoryWorkflowRun[], now: number) {
   const source = currentFactoryBoardSource();
-  const { projects, threads } = visibility(index);
-  addNotices(cards, { projects, threads });
-  for (const run of runs.slice(0, 100)) {
+  const config = source?.config();
+  const lease = source?.lease();
+  const notices = selectNotices(cards);
+  const workflows = runs.slice(0, 100);
+  const wanted = new Set([...notices.selected, ...workflows].map(item => buildThreadIdentityKey(item.backend, item.threadId)));
+  const threads = visibleThreads(index, wanted);
+  const named = new Set(notices.selected.map(card => card.sourceProject!.key));
+  for (const owner of threads.values()) named.add(owner.key);
+  const { projects, ordered, overflow } = visibleProjects(index, named, source, config, lease);
+  addNotices(notices, projects, threads);
+  for (const run of workflows) {
     const owner = threads.get(buildThreadIdentityKey(run.backend, run.threadId));
-    if (!owner || run.running?.claim && run.running.claim.projectKey !== owner.project.key) continue;
-    owner.project.rows.push(workflow(run, owner.thread, now, source));
+    if (!owner || run.running?.claim && run.running.claim.projectKey !== owner.key) continue;
+    projects.get(owner.key)?.rows.push(workflow(run, owner.thread, now, source));
   }
 
   const rows: Row[] = [];
-  const config = source?.config();
-  const lease = source?.lease();
-  let capped = runs.length > 100 || index.coverage?.state !== "complete" || !source || source.checks.enrollmentPartial;
-  let remaining = 100;
-  let reads = 0;
-  for (const project of projects.values()) {
+  let capped = overflow || notices.overflow || runs.length > 100 || index.coverage?.state !== "complete"
+    || !source || source.checks.enrollmentPartial;
+  const selected = ordered.filter(project => project.rows.length || isFactoryProjectTracked(project.key, config)
+    || source?.checks.hasDelivery(project.key));
+  const current: { project: Project; run: FactoryRun }[] = [];
+  const identities = new Set<string>();
+  if (source && config && lease) {
+    for (const project of selected.slice(0, READ_LIMIT)) {
+      if (!isFactoryProjectTracked(project.key, config)) continue;
+      const remaining = 100 - current.length;
+      if (!remaining) {
+        capped = true;
+        break;
+      }
+      try {
+        const recent = source.runs(project.key, remaining + 1);
+        if (recent.length > remaining) capped = true;
+        for (const run of recent.slice(0, remaining)) {
+          current.push({ project, run });
+          for (const link of [run.linkedThread?.threadRef, ...Object.values(run.threads)]) {
+            const identity = localIdentity(link);
+            if (identity) identities.add(identity);
+          }
+        }
+      } catch {
+        project.partial = true;
+      }
+    }
+  }
+  const owners = visibleThreads(index, identities);
+  for (const { project, run } of current) {
+    const row = autopilot(run, project, owners, now);
+    if (row) project.rows.push(row);
+  }
+  for (const [position, project] of selected.entries()) {
     const { key, label } = project;
-    const tracked = isFactoryProjectTracked(key, config);
-    if (!tracked && !project.rows.length && !source?.checks.hasDelivery(key)) continue;
     const place = { projectKey: opaqueConnectProjectKey(key), project: label };
     let summary: Row = { kind: "project", title: label, state: "unknown", partial: true, detail: "Factory status is unavailable." };
-    if (source && config && reads++ < 32) {
+    if (source && config && position < READ_LIMIT) {
       try {
-        if (lease && tracked && remaining > 0) {
-          const current = source.runs(key, remaining + 1);
-          if (current.length > remaining) capped = true;
-          for (const run of current.slice(0, remaining)) {
-            const row = autopilot(run, project, threads, now);
-            if (row) project.rows.push(row);
-          }
-          remaining -= Math.min(current.length, remaining);
-        } else if (lease && tracked) capped = true;
-        summary = summarize(project, source, lease, config, now, tracked);
+        summary = summarize(project, source, lease, config, now, isFactoryProjectTracked(key, config));
       } catch {
         project.partial = true;
       }
@@ -250,7 +330,7 @@ export function factoryBoard(index: NavigationQueryIndex, cards: readonly Thread
     for (const row of project.rows) rows.push({ ...row, ...place });
     rows.push({ ...summary, ...place });
   }
-  if (capped) {
+  if (capped || rows.length > ROW_LIMIT) {
     for (const row of rows) {
       if (row.kind !== "project") continue;
       row.partial = true;
@@ -260,10 +340,11 @@ export function factoryBoard(index: NavigationQueryIndex, cards: readonly Thread
       }
     }
   }
+  const page = rows.sort(compare).slice(0, ROW_LIMIT);
   // PWF3 treats a missing key and a present invalid value differently.
   // These are newly projected records. Never mutate the inventory or a run.
-  for (const row of rows) {
+  for (const row of page) {
     for (const key of Object.keys(row) as (keyof Row)[]) if (row[key] === undefined) delete row[key];
   }
-  return { rows: rows.sort(compare), total: rows.length + Number(capped) };
+  return { rows: page, total: rows.length + Number(capped) };
 }
