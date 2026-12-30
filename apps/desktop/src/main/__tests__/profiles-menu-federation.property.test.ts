@@ -50,6 +50,7 @@ type RuntimeInternals = {
   router?: FederationRouter;
   server?: { stop: () => Promise<void> };
   client?: { close: () => void };
+  lastConnectionError?: string;
   stopping: boolean;
   configuredEndpoints: string[];
   store: () => {
@@ -278,24 +279,30 @@ function createMenuFederationFixture(options?: { appStateInitialized?: boolean }
   const connectGateway = () => {
     internals.stopping = false;
     internals.router = router;
+    // stopTransport clears the live gateway ID and client. Mirror
+    // connectToGateway so a lost session can't look like a failed redial.
+    internals.gatewayInstanceId = GATEWAY_ID;
+    const client = {
+      sessionId: `session-${randomUUID()}`,
+      capabilities: CAPABILITIES,
+      sendEnvelope: () => undefined,
+      close: () => undefined,
+    };
+    internals.client = client;
     router.registerConnection({
       peerId: GATEWAY_ID,
-      capabilities: CAPABILITIES,
+      capabilities: client.capabilities,
       peerDirectoryPaging: true,
-      sendEnvelope: () => undefined,
+      sendEnvelope: client.sendEnvelope,
     });
     internals.recordClientConnection({
       gatewayInstanceId: GATEWAY_ID,
       gatewayUrl: "ws://127.0.0.1:47830",
-      client: {
-        sessionId: `session-${randomUUID()}`,
-        capabilities: CAPABILITIES,
-        sendEnvelope: () => undefined,
-        close: () => undefined,
-      },
+      client,
       connectionMode: "reconnect",
       connectedAt: NOW_MS,
     });
+    internals.lastConnectionError = undefined;
     internals.publishPeerStatus(GATEWAY_ID, "connected");
   };
 
@@ -377,6 +384,34 @@ describe("Profiles menu federation connectivity & scaling invariants", () => {
       f.router.unregisterConnection(GATEWAY_ID);
       f.internals.handleClientConnectionFailure(new Error("connect ECONNREFUSED"));
 
+      expect(f.runtime.connectedPeerTargets()).toEqual([]);
+      expect(f.menuPeerIds()).toEqual([]);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  it("clears both gateway sessions after restart even when a directory arrives after the second socket failure", async () => {
+    const f = createMenuFederationFixture({ appStateInitialized: true });
+    try {
+      await f.runtime.stop();
+      for (let session = 0; session < 2; session++) {
+        f.connectGateway();
+        expect(f.menuPeerIds()).toEqual([GATEWAY_ID]);
+        f.router.unregisterConnection(GATEWAY_ID);
+        f.internals.handleClientConnectionFailure(new Error("socket error"));
+        expect(f.runtime.connectedPeerTargets()).toEqual([]);
+        expect(f.menuPeerIds()).toEqual([]);
+      }
+      f.internals.applyPeerDirectory(
+        directoryEnvelope(GATEWAY_ID, DUAL_HUB_ID, [
+          { id: GATEWAY_ID, label: "Gateway", role: "gateway", status: "connected", capabilities: CAPABILITIES },
+          ...UPSTREAM_PEER_IDS.map(id => ({
+            id, label: `Peer ${id}`, role: "client" as const, status: "connected" as const, capabilities: CAPABILITIES,
+          })),
+        ]),
+        GATEWAY_ID,
+      );
       expect(f.runtime.connectedPeerTargets()).toEqual([]);
       expect(f.menuPeerIds()).toEqual([]);
     } finally {

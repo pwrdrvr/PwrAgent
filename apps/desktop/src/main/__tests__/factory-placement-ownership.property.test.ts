@@ -185,6 +185,20 @@ const GiB = 1024 ** 3;
 describe("Factory placement machine states", () => {
   const connected: PeerState = { instanceId: M2, status: "connected", hasCheckout: true };
 
+  it("never treats cached enrollment as permission for legacy dispatch after a directory loss", async () => {
+    const fleet = makeFleet([connected], {
+      projectMembers: () => [M2],
+      readPeerAvailability: async () => ({ plan: defaultFactoryAvailabilityPlan(), enrolled: true }),
+      settleRemoteDispatch: async () => { throw new Error("No outstanding dispatch"); },
+    });
+    await fleet.service.listPlacementHosts(PROJECT);
+    const result = await fleet.service.dispatchThread(dispatchInput(makeIssue({
+      placementOverride: { executionTarget: "peer", pinnedInstanceId: M2 },
+    })));
+    expect(result.placed).toBe(false);
+    expect(fleet.starts).toEqual([]);
+  });
+
   it.each([
     ["disconnected", { ...connected, status: "disconnected" as const }, undefined],
     ["unsupported", connected, new FactoryPeerUnsupportedError()],

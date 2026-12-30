@@ -286,13 +286,13 @@ describe("thread orchestration tool contracts", () => {
       "target",
       "runMode",
       "afterReview",
+      "continuation",
       "cwd",
       "reviewBackend",
       "model",
       "reasoningEffort",
       "serviceTier",
       "fastMode",
-      "continuation",
     ]);
     expect(START_REVIEW_TARGET_TYPES).toEqual([
       "uncommittedChanges",

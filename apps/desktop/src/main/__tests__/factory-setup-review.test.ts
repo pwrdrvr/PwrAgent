@@ -145,3 +145,16 @@ it("rejects blank thread exclusions before preview and persistence", () => {
     assignment: { ...assignment, automation: { ...assignment.automation, excludedThreadRefs: ["   "] } },
   }).success).toBe(false);
 });
+
+it("holds previously attested unlimited coding when the owner cannot supply subscription evidence", async () => {
+  const env = await fixture().environment();
+  const saved = { ...assignment, automation: { ...assignment.automation!, codingBudgetMode: "unlimited" as const } };
+  delete saved.automation.turnMaxUsd;
+  const snapshot = projectSetupSnapshot(projectKey, {
+    ...env, config: { tracking: env.config.tracking, workflowLibrary: { ...env.config.workflowLibrary, assignments: { [projectKey]: saved } } },
+  }, parseFactoryPolicy(undefined, { ref: "origin/main", commitOid: "a".repeat(40), found: false }));
+  expect(snapshot.plan.digest).toBe(saved.attestedPlanDigest);
+  expect(snapshot.codingBudget).toMatchObject({
+    mode: "unlimited", effectiveUnlimited: false, holdReason: expect.stringMatching(/subscription/i),
+  });
+});

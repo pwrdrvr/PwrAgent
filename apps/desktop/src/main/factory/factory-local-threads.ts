@@ -217,6 +217,9 @@ export async function collectFactoryProjectSkills(
     projectKey,
     configuredHarnesses,
     skills: dedupeProjectSkills(entries, configuredHarnesses),
+    auditCatalog: Object.fromEntries(backendResults.map(({ harness, list }) => [
+      harness, list.filter(skill => skill.enabled !== false && (!skill.mentionOnly || skill.path)).map(skill => skill.name),
+    ])),
   };
 }
 
@@ -806,7 +809,7 @@ export function resolveFactoryLaunchPlan(
   // and branch names. The scheduler also checks live plan attestation on use.
   // The daily limit and coding budget mode bound later turns, and the ledger reads them live.
   // They say nothing about finished work, so changing them must not discard paid reviews.
-  const { spendUsd: _spendUsd, turnMaxUsd: _turnMaxUsd, codingBudgetMode: _codingBudgetMode, ...automation } =
+  const { excludedThreadRefs: _excluded, spendUsd: _spendUsd, turnMaxUsd: _turnMaxUsd, codingBudgetMode: _codingBudgetMode, ...automation } =
     library.assignments[projectKey]?.automation ?? {};
   const policyKey = late ? createHash("sha256").update(JSON.stringify([
     "pr-late-v2", projectKey, worktreePath, branch, baseBranch,

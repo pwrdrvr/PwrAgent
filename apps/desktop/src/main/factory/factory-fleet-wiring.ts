@@ -92,14 +92,7 @@ export function createDesktopFactoryFleet(deps: DesktopFactoryFleetDeps): Factor
   async function readPeer(
     instanceId: string, request: Parameters<FactoryFleetOwnerPorts["readPeer"]>[1],
   ): Promise<FactoryFleetPeerRead> {
-    const peer = federation.listFactoryPlacementPeers().find((entry) => entry.instanceId === instanceId);
-    if (peer?.status !== "connected") {
-      return { reach: "disconnected", detail: "This machine is not connected." };
-    }
     try {
-      if (peer.capabilities.length && !peer.capabilities.includes(FACTORY_FEDERATION_V3_CAPABILITY)) {
-        throw new FactoryPeerUnsupportedError();
-      }
       const backend = federation.remoteBackend({ scope: "remote", instanceId });
       if (!backend.readFactoryPeerStatus) throw new FactoryPeerUnsupportedError();
       const answer = await backend.readFactoryPeerStatus(request);
@@ -148,6 +141,11 @@ export function createDesktopFactoryFleet(deps: DesktopFactoryFleetDeps): Factor
       label: peer.label,
       ...(peer.machineId ? { machineId: peer.machineId } : {}),
       isContainedOutpost: peer.effectiveRole === "contained",
+      unavailable: peer.status !== "connected"
+        ? { reach: "disconnected", detail: "This machine is not connected." }
+        : peer.capabilities.length && !peer.capabilities.includes(FACTORY_FEDERATION_V3_CAPABILITY)
+          ? classifyFactoryPeerFailure(new FactoryPeerUnsupportedError())
+          : undefined,
     })),
     repositoryHosts: (repositoryKey) => service.factoryRepositoryHosts(repositoryKey),
     readPeer,

@@ -1,4 +1,4 @@
-import type { DreamingSchedule } from "@pwragent/shared/automation-savings";
+import type { DreamingSchedule, DreamingSchedules } from "@pwragent/shared/automation-savings";
 import type {
   AppServerBackendKind,
   ThreadIdentifier,
@@ -213,6 +213,7 @@ export interface AutomationStorage {
     includeDeleted?: boolean;
   }): AutomationRecord | undefined;
   dreamingSchedule(): DreamingSchedule | undefined;
+  dreamingSchedules(): DreamingSchedules;
   listAutomations(options?: {
     includeDeleted?: boolean;
   }): AutomationRecord[];

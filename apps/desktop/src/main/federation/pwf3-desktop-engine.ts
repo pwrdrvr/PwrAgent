@@ -93,6 +93,7 @@ import {
   desktopTransfers, desktopTurnInput,
 } from "./pwf3-desktop-resource-adapter";
 import { createContactQueueTracker, type ContactQueueWatchClient } from "./pwf3-contact-queue-outcomes";
+import { factoryPeerCapabilities } from "./pwf3-directory";
 import { gatewayOffer, nativeScopes } from "./pwf3-production-policy";
 import { START_TURN_TIMEOUT_MS } from "./start-turn-timeout";
 
@@ -824,12 +825,19 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           const action = request.typedInput.factoryAction;
           if ("threadId" in action && !context.threadAuthority?.allows(() => [app.origins.get(action.backend, action.threadId)])) return false;
         }
-        if (request.tag === "factory.policies" && request.selector.fleet) {
-          if (context.callerNamespace || !caps.includes("factory_federation_v3") || !caps.includes("thread_navigation")) return false;
-        }
-        if ("typedInput" in request && ((request.tag === "factory.step" && "dispatch" in request.typedInput && request.typedInput.dispatch)
-          || (request.tag === "factory.autopilot" && "configure" in request.typedInput && request.typedInput.configure))) {
-          if (context.callerNamespace || !caps.includes("factory_federation_v3") || !caps.includes("turn_control")) return false;
+        const fleetRead = request.tag === "factory.policies" && request.selector.fleet;
+        const fleetWrite = "typedInput" in request && (
+          (request.tag === "factory.step" && "dispatch" in request.typedInput && request.typedInput.dispatch)
+          || (request.tag === "factory.autopilot" && "configure" in request.typedInput && request.typedInput.configure)
+        );
+        if (fleetRead || fleetWrite) {
+          if (context.callerNamespace || !caps.includes(fleetRead ? "thread_navigation" : "turn_control")) return false;
+          // A relay cannot attest fleet support for its caller. Use the live
+          // session only at this gate, including the pre-execution recheck.
+          const origin = context.authenticatedOrigin;
+          const self = context.route?.length === 1 && context.route[0] === origin
+            ? app.navigation(origin)?.directory?.peers.get(origin) : undefined;
+          if (!factoryPeerCapabilities(origin, caps, self).includes("factory_federation_v3")) return false;
         }
         if (request.tag.startsWith("checkout.")) {
           if (context.callerNamespace) return false;
@@ -1146,7 +1154,25 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       });
     },
     domain: {
-      read: (...args) => get().read(...args),
+      async read(request, context, signal) {
+        // The gateway can start its sync as soon as it connects, before this
+        // end has installed its self row. Join the in-flight snapshot, then
+        // let the ordinary dispatcher check all live grants and capabilities.
+        const origin = context.authenticatedOrigin;
+        if (request.tag === "factory.policies" && request.selector.fleet && !context.callerNamespace
+          && context.route?.length === 1 && context.route[0] === origin) {
+          const saved = capabilities(origin);
+          if (saved.includes("factory_federation_v2") && saved.includes("thread_navigation")
+            && !saved.includes("factory_federation_v3")) {
+            const pending = app.navigation(origin)?.pendingInitialDirectory;
+            if (pending) {
+              await pending.catch(() => undefined);
+              signal?.throwIfAborted();
+            }
+          }
+        }
+        return get().read(request, context, signal);
+      },
       async dispatch(request, context) {
         if (host.draining?.() && request.tag !== "outpost.shutdown" && request.tag !== "tcp.release"
           && request.tag !== "tcp.close" && request.tag !== "pty.close" && request.tag !== "turn.interrupt") {
@@ -2725,15 +2751,20 @@ function nativeDurable({ request }: Durable, steer: boolean) {
 
 // No released schema carries the field. An owner that never saw it would run
 // the review without the operator's choice.
-function refuseRemoteReviewAccess(program: Input<"startReview">["cyberAccessProgram"]): void {
-  if (program) {
+function refuseOwnerOnlyReviewOptions(
+  { cyberAccessProgram, continuation }: Pick<Input<"startReview">, "cyberAccessProgram" | "continuation">,
+): void {
+  if (cyberAccessProgram) {
     throw new Error("Cyber access for one review can only be chosen on the machine that owns the thread. Change it on the thread instead.");
+  }
+  if (continuation) {
+    throw new Error("A next step after review can only be set on the machine that owns the thread. Start the review there, or leave the next step out.");
   }
 }
 
 function scheduledReviewInput(review: Input<"createScheduledThreadAction">["review"]) {
   if (!review) return;
-  refuseRemoteReviewAccess(review.cyberAccessProgram);
+  refuseOwnerOnlyReviewOptions(review);
   const { target } = review;
   if (target.type === "commit") return { ...review, target: { ...target, title: target.title ?? undefined } };
   if (target.type === "pullRequest") return { ...review, target: { type: target.type, url: target.url } };
@@ -4839,7 +4870,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   }
 
   override async startReview(request: Input<"startReview">) {
-    refuseRemoteReviewAccess(request.cyberAccessProgram);
+    refuseOwnerOnlyReviewOptions(request);
     const client = this.native();
     if (!client) return super.startReview(request);
     const thread = identity(request);

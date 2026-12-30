@@ -199,6 +199,12 @@ thread moves nothing. Tap **Newest first** to turn the order around, or choose o
 project. A project is its repository, so its clones and worktrees on every
 computer count as one, and another repository with the same name does not.
 
+Open **Inbox → Dreaming** to compare computers or select a single computer and project. **Refresh** reads saved results. The phone refresh time is separate from each computer’s last scan. Only reviews still open from that exact scan count toward its total. A partial result can omit work the phone cannot see. A profile scan can span projects even when the repair targets a single project.
+
+**To review** lists proposed repairs before corrections and guidance. A missing price means cost was unmeasured. **Review repair** opens the whole to-do. Check the project, computer, prompt, provider and access before confirming **Start repair** in a new worktree. Use Back to return to Dreaming. Read-only phones can inspect the card. Both links require CONNECT v20, NAVIGATION v5 and THREAD_TODOS. Older computers keep their existing Inbox and Attention actions.
+
+**In progress** shows started fixes awaiting adoption. Choose **Open fix thread** to inspect the work or a recent setup failure on that computer. After adopting a fix, choose **Mark live** on its owner's desktop. **Measured change** compares recorded samples. For failure rates, a lower percentage of turns with failures, errors or retries is better. Run scans and manage **Schedules** on the owner’s desktop. **Factory** shows holds and recent steps on visible workflows.
+
 Tap an item to read all of it: the command, the changes, the questions, or the whole
 prompt a to-do starts. Then answer it there. The phone sends what you read along
 with your answer, so a computer refuses an answer to a request that changed. The

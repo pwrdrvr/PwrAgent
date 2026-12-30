@@ -689,6 +689,28 @@ const connectTodoAction = row({
   executionMode: opt(one("inherit", "default", "auto", "full-access")), nativeAccessMode: opt(id),
   ciApprovals: opt(array(connectTodoCiApproval, 8, 1)),
 });
+// A separate, read-only projection. Review still requires the complete Inbox item.
+export const connectFactoryRow = row({
+  kind: one("repair", "draft", "notice", "workflow"), title: units(200), projectKey: opt(text(64, 1)),
+  project: opt(units(100)), updatedAt: u53, detail: opt(units(1000)), todoId: opt(id),
+  state: one("open", "running", "failed", "held", "recent", "desktop"),
+  steps: opt(array(units(120), 8)), until: opt(u53),
+});
+// A distinct selector means a development peer that only speaks the
+// original Factory projection cannot silently answer a scan-status read.
+export const connectDreamingRow = row({
+  kind: one("repair", "draft", "notice", "workflow", "scan", "correction", "reflection", "started", "measurement", "schedule"),
+  title: units(200), projectKey: opt(text(64, 1)), project: opt(units(100)), updatedAt: u53,
+  detail: opt(units(1000)), todoId: opt(id), state: one("open", "running", "failed", "held", "recent", "desktop"),
+  steps: opt(array(units(120), 8)), until: opt(u53),
+  scope: opt(one("profile", "project", "target")), source: opt(units(160)),
+  count: opt(u32), coverage: opt(one("partial", "unknown", "old")),
+  child: opt(threadKey), scanScopes: opt(array(text(80, 1), 16)),
+});
+export type ConnectDreamingRow = Infer<typeof connectDreamingRow>;
+export type ConnectFactoryRow = Infer<typeof connectFactoryRow>;
+export const connectFactoryMetadata = row({ total: u32 });
+
 const connectTodoRow = row({
   id, backend: id, threadId: id, threadTitle: opt(units(160)), project: opt(units(100)),
   title: units(200), detail: opt(units(1000)), kind: id, updatedAtMs: u64,
@@ -2504,6 +2526,8 @@ function collectionPhoneRoute(key: Id, request: ReturnType<typeof collectionRequ
     return { within, cases: [
       { equals: [[recordKeys(threadScope, "kind").kind, "thread"]], version },
       { equals: [[feed.kind, "feed"], [feed.feedId, "connect"]], version },
+      { equals: [[feed.kind, "feed"], [feed.feedId, "connect-factory"]], version: Connect.factoryFeed },
+      { equals: [[feed.kind, "feed"], [feed.feedId, "connect-dreaming"]], version: Connect.factoryFeed },
     ] };
   }
   const { kind, projection, verify } = recordKeys(reviewScope, "kind", "projection", "verify");
@@ -2571,6 +2595,18 @@ function buildRegistry() {
       let metadata: Schema | undefined;
       let profileVersion = 1;
       let requiredGrantScopes = mask;
+      if (key === Id.THREAD_TODOS) {
+        const selected = workScope.parse(value.scope, "encode", []).value;
+        if (selected.kind === "feed" && (selected.feedId === "connect-factory" || selected.feedId === "connect-dreaming")) {
+          return {
+            requiredGrantScopes: 3n, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+            additionalProfiles: [[ProfileId.NAVIGATION, PWF3_CONNECT_NAVIGATION_VERSION], [ProfileId.CONNECT, Connect.factoryFeed]] as const,
+            responseSchema: selected.feedId === "connect-dreaming"
+              ? collectionResponse(connectDreamingRow, connectFactoryMetadata)
+              : collectionResponse(connectFactoryRow, connectFactoryMetadata),
+          };
+        }
+      }
       if (key === Id.THREAD_LIST) {
         const selected = listScope.parse(value.scope, "encode", []).value;
         if (value.knownRange) {

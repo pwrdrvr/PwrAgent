@@ -4,6 +4,7 @@ import {
   isFederationCapability,
   sanitizeFederationBuildInfo,
   sanitizeFederationHostInfo,
+  type FederationCapability,
   type FederationPeerSummary,
 } from "@pwragent/shared/contracts/federation";
 import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
@@ -64,4 +65,19 @@ export function directorySummary(row: PeerDirectoryEntry): FederationPeerSummary
       outpost: host.outpost && { ...host.outpost, retainUntil: host.outpost.retainUntil ?? null },
     }),
   };
+}
+
+// A PWF3 migration freezes the original capability list. The direct peer's
+// current self row can establish fleet wire support under an existing Factory
+// grant. Never import permissions (including Factory v2) from the directory.
+export function factoryPeerCapabilities(
+  peer: string,
+  saved: readonly FederationCapability[],
+  self: Pick<PeerDirectoryEntry, "peerId" | "desktop" | "statusFlags"> | undefined,
+): readonly FederationCapability[] {
+  if (!saved.includes("factory_federation_v2") || saved.includes("factory_federation_v3")
+    || self?.peerId !== peer || !(self.statusFlags & 1) || self.desktop?.status !== "connected"
+    || self.desktop.permissionRole === "contained" || self.desktop.revokedAt !== undefined
+    || !self.desktop.capabilities.includes("factory_federation_v3")) return saved;
+  return [...saved, "factory_federation_v3"];
 }

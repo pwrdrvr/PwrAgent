@@ -58,7 +58,10 @@ afterEach(async () => {
 let journeys = 0;
 
 /** The M4 dispatches one item to the M2 over a network that loses messages. */
-function makeJourney(options: { capabilities?: string[] } = {}) {
+function makeJourney(options: {
+  capabilities?: string[];
+  factoryCpu?: Parameters<typeof createFactoryFederationPlacementService>[0]["factoryCpu"];
+} = {}) {
   const capabilities = options.capabilities ?? V3;
   const issue: FactoryDeliveryLoopIssueInput = {
     id: `item-${++journeys}`,
@@ -116,6 +119,7 @@ function makeJourney(options: { capabilities?: string[] } = {}) {
       instanceId: M2, label: "M2", status: "connected", machineId: "hw-m2", capabilities, isOutpost: false,
       effectiveRole: "full", isContainedOutpost: false, isAlwaysOn: true, isInteractive: false,
     }] as never,
+    factoryCpu: options.factoryCpu,
     discoverPeerProject: async () => ({ ownerProjectKey: "directory:/srv/pwragent" }),
     dispatchLocal: async () => { throw new Error("The item is pinned to the M2."); },
     dispatchRemote: createFactoryRemoteDispatch({
@@ -164,6 +168,31 @@ function makeJourney(options: { capabilities?: string[] } = {}) {
 }
 
 describe("Factory dispatch delivery", () => {
+  it("never downgrades a keyed candidate when its live directory retires during placement", async () => {
+    const capabilities = [...V3];
+    const held = new Set<string>();
+    const journey = makeJourney({
+      capabilities,
+      factoryCpu: {
+        resource: machine => machine === "hw-m2" ? "cpu-m2" : undefined,
+        async perform({ action, resourceId, requestId }) {
+          if (action === "reserve") {
+            held.add(requestId);
+            capabilities.splice(capabilities.indexOf("factory_federation_v3"), 1);
+            return { state: "granted", resourceId, requestId, allocationId: "slot", generation: 1, deadlineAt: Date.now() + 60000 };
+          }
+          if (action === "release") held.delete(requestId);
+          return null;
+        },
+      },
+    });
+    expect(await journey.tick()).toMatchObject({ placed: false, blockReason: "hosts_not_accepting_work" });
+    expect(capabilities).not.toContain("factory_federation_v3");
+    expect(held.size).toBe(0);
+    expect(journey.threads).toEqual([]);
+    expect(journey.turns).toEqual([]);
+  });
+
   it("starts an item once however many requests and replies are lost", async () => {
     await fc.assert(fc.asyncProperty(
       fc.array(fc.constantFrom<Delivery>("ok", "lost_request", "lost_reply", "late"), { maxLength: 8 }),

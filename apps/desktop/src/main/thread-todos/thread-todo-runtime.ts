@@ -113,7 +113,9 @@ import {
   ReviewAutoFixDispatcher,
   reviewAutoFixMessage,
   setReviewAutoFixListener,
+  setReviewFixNextSteps,
   type ReviewAutoFixDispatcherDeps,
+  type ReviewAutoFixThread,
 } from "../thread-reviews/review-auto-fix";
 
 const threadTodoLog = getMainLogger("pwragent:thread-todos");
@@ -474,10 +476,23 @@ export function installThreadTodoRuntime(params: {
       return undefined;
     }
   };
+  // A card keeps the instruction for an operator who is elsewhere, and sends
+  // it with one click. It has no key, so one step never replaces another.
+  const raiseNextStepCard = (thread: ReviewAutoFixThread, reason: string, step: string) => {
+    void readThreadTodoPlacement(registry, thread).then((placement) => todos.add({
+      ...thread, ...placement,
+      input: {
+        title: "Send the next step after review", detail: reason,
+        action: { type: "send_message", prompt: step, target: { ...thread } },
+      },
+    })).catch((error) => threadTodoLog.warn("could not raise a review's next step", { threadId: thread.threadId, error: String(error) }));
+  };
   // A review started with auto-fix hands its open findings to the thread's
   // own agent as soon as it lands. Its own queue turn takes precedence over
   // pending messages at the review-to-fix boundary.
   const reviewAutoFix = getReviewAutoFixArming();
+  reviewAutoFix.onStepUnsent = (thread, step) =>
+    raiseNextStepCard(thread, "The review ended without reporting a result, so its next step was not sent.", step);
   const reviewAutoFixRuns = getReviewAutoFixRuns();
   // Viewers read the armed reviews and each run from the owner; a change
   // reaches them on the to-do change event they already reload on.
@@ -504,13 +519,10 @@ export function installThreadTodoRuntime(params: {
     submitTurnIfIdle: (request) => registry.submitTurnIfIdle(request),
     recordRun: (thread, reviewId, event) => reviewAutoFixRuns.record(thread, reviewId, event),
     onHeld: (thread, reason) => threadTodoLog.debug("review Auto-fix held", { threadId: thread.threadId, reason }),
-    onContinuationBlocked: ({ backend, threadId }, message) => {
-      void registry.publishLocalEvent({
-        backend, notification: { method: "warning", params: { threadId, message } },
-      }).catch((error) => threadTodoLog.warn("could not publish review continuation warning", { threadId, error }));
-    },
+    onContinuationBlocked: raiseNextStepCard,
     onSendFailed: (thread, error) => threadTodoLog.warn("could not send a review's auto-fix", { error, threadId: thread.threadId }),
   });
+  setReviewFixNextSteps((thread) => reviewAutoFixDispatcher.nextSteps(thread));
   readDefaultMergeMethod = params.readDefaultMergeMethod;
   todos.setOnChanged(changed);
   todos.setRunners(createThreadTodoRunners({
@@ -1156,7 +1168,7 @@ export function createThreadTodoRunners(params: {
       });
     },
     startThread: async ({
-      sourceBackend, sourceThreadId, cwd: requestedCwd, project, crossProject, placement, action, todo, modelSettings, workMode: chosenWorkMode, environment, speed, cyberAccessProgram, plan,
+      sourceBackend, sourceThreadId, cwd: requestedCwd, project, crossProject, placement, action, todo, modelSettings, workMode: chosenWorkMode, environment, speed, cyberAccessProgram, plan, claimBuilder,
     }) => {
       if (action.directorDestination && (!action.directorDestination.isLocal
         || !isLocalInstance?.(action.directorDestination.instanceId))) {
@@ -1251,10 +1263,17 @@ export function createThreadTodoRunners(params: {
         requestedWorkMode: chosenWorkMode ?? null,
         proposedWorkMode: action.workMode ?? null,
       });
+      if (claimBuilder) {
+        const registered = project && findExactThreadTodoProject(await listLocalProjects(project.key), project.key);
+        claimBuilder(registered);
+      }
       const started = await registry.startThread({
         backend: chosen.backend,
         ...(cwd ? { cwd } : {}),
         ...settings,
+        // A Dreaming repair must keep Default Access even if the provider's
+        // session opens with different permissions than its catalog advertised.
+        ...(claimBuilder ? { rejectExecutionModePromotion: true as const } : {}),
         ...(access.acpRuntime ? { acpRuntime: { ...access.acpRuntime, updatedAt: Date.now() } } : {}),
         // The lists draw the card's thread as starting while its worktree
         // and setup run; the thread's own row takes the slot when it lands.

@@ -1,3 +1,4 @@
+import { SqliteFactoryPortfolioStore } from "@pwragent/sqlite-storage/factory-portfolio-store";
 import { SqliteFactoryWorktreePoolStore } from "@pwragent/sqlite-storage/factory-worktree-pool-store";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
 import { SqliteFactoryDeliveryLoopStore } from "@pwragent/sqlite-storage/factory-delivery-loop-store";
@@ -105,4 +106,11 @@ export function createFactoryThreadContinuationStorage(): SqliteFactoryThreadCon
 
 export function createFactoryWorktreePoolStorage(): SqliteFactoryWorktreePoolStore {
   return new SqliteFactoryWorktreePoolStore(getAppStateDb());
+}
+
+export function createFactoryPortfolioStorage(
+  addDagNode: ConstructorParameters<typeof SqliteFactoryPortfolioStore>[1],
+  db = getAppStateDb(),
+) {
+  return new SqliteFactoryPortfolioStore(db, addDagNode);
 }

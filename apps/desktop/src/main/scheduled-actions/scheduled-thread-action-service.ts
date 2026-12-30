@@ -560,6 +560,9 @@ export class ScheduledThreadActionService {
         ?? (request.review.reviewBackend === current.review?.reviewBackend && request.review.model === current.review?.model
           ? current.review?.cyberAccessProgram
           : undefined),
+      // Another machine never sees the next step either. It belongs to the
+      // thread, so it stays whichever reviewer the edit picks.
+      continuation: request.review.continuation ?? current.review?.continuation,
     } };
     const candidate = {
       ...current,
@@ -803,6 +806,7 @@ export class ScheduledThreadActionService {
           delivery: action.review.delivery ?? "inline",
           runMode: action.review.runMode,
           afterReview: action.review.afterReview,
+          continuation: action.review.continuation,
           cwd: action.review.cwd,
           reviewBackend: action.review.reviewBackend,
           model: action.review.model,

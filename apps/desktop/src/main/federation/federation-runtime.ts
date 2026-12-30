@@ -2,7 +2,7 @@ import { PWF3_VISUALIZATION_SNAPSHOT_VERSION } from "@pwragent/shared/contracts/
 import { OWNER_INTEREST_VERSIONS, type OwnerEvent } from "@pwragent/shared/contracts/pwf3-registry";
 import { isDeepStrictEqual } from "node:util";
 import { OwnerDirectory, type DirectoryRow, type DirectorySink } from "@pwragent/owner-core/owner-directory";
-import { directorySummary } from "./pwf3-directory";
+import { directorySummary, factoryPeerCapabilities } from "./pwf3-directory";
 import { LegacyDirectoryReceivers, type LegacyPeer, directoryDelta, directoryPage as FEDERATION_PEER_DIRECTORY_PAGE_METHOD } from "./legacy-directory";
 import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
 import type { LinkOpen } from "@pwragent/shared/contracts/pwf3-registry";
@@ -1475,6 +1475,7 @@ function eventClassAllowedByCapabilities(
 }
 
 type FactoryPeerHandler = {
+  syncPeer?: (instanceId: string) => Promise<void>;
   readPeerLocalItems: (request: FactoryPeerLocalItemsRequest) => Promise<FactoryPeerLocalItemsResponse>;
   readPeerPrStates: (request: FactoryPeerPrStatesRequest) => Promise<FactoryPeerPrStatesResponse>;
   advanceLocalStep: (
@@ -2989,7 +2990,9 @@ export class DesktopFederationRuntime {
           instanceId: peer.id,
           label: formatted.shortLabel ?? formatted.label,
           status: peer.status,
-          capabilities: [...peer.capabilities],
+          capabilities: effectiveRole === "full" && peer.status === "connected"
+            ? [...factoryPeerCapabilities(peer.id, peer.capabilities, this.application?.navigation(peer.id)?.directory?.peers.get(peer.id))]
+            : [...peer.capabilities],
           ...(host?.machineId ? { machineId: host.machineId } : {}),
           isOutpost,
           effectiveRole,
@@ -10044,9 +10047,29 @@ export class DesktopFederationRuntime {
   }
 
   private installNativeDirectory(source: string, rows: readonly PeerDirectoryEntry[], removes?: readonly string[]) {
-    if (this.router?.getConnection(source)?.wireVersion !== 3 || !this.isAuthorizedPeerDirectorySource(source)) return;
+    const connection = this.router?.getConnection(source);
+    if (connection?.wireVersion !== 3 || !this.isAuthorizedPeerDirectorySource(source)) return;
     const peers = rows.map(directorySummary);
     this.installDirectory(source, peers, removes, source, undefined, rows);
+
+    // A migrated connection can publish "connected" before its first self row.
+    // Retry just Factory on the unsupported -> supported edge. The bridge commits
+    // its replica synchronously after this callback, so read it on the next turn.
+    const saved = connection.capabilities;
+    if (!this.factoryPeerHandler?.syncPeer || saved.includes("factory_federation_v3")) return;
+    const navigation = this.application?.navigation(source);
+    const supportsFleet = (row?: PeerDirectoryEntry) =>
+      factoryPeerCapabilities(source, saved, row).includes("factory_federation_v3");
+    if (!navigation || supportsFleet(navigation.directory?.peers.get(source))
+      || !supportsFleet(rows.find(row => row.peerId === source))) return;
+    queueMicrotask(() => {
+      if (this.stopping || this.router?.getConnection(source) !== connection
+        || this.application?.navigation(source) !== navigation
+        || !supportsFleet(navigation.directory?.peers.get(source))) return;
+      void this.factoryPeerHandler?.syncPeer?.(source).catch(error => {
+        log.warn("Factory project sync failed after fleet discovery", { source, error: String(error) });
+      });
+    });
   }
 
   private isAuthorizedPeerDirectorySource(

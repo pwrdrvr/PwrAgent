@@ -1,3 +1,4 @@
+import { factoryPeerDenialGuidance } from "./factory-peer-access";
 import { randomUUID } from "node:crypto";
 import type { FactoryLeaseRealityCheck } from "@pwragent/owner-core/factory-leases";
 import {
@@ -359,17 +360,8 @@ export function classifyFactoryPeerFailure(
         detail: `Its PwrAgent version does not support Factory federation (${wireName}). Update PwrAgent on that machine.`,
       };
     }
-    if (
-      wireCode === WireErrorCode.ERR_SCOPE_DENIED
-      || wireCode === WireErrorCode.ERR_PEER_REVOKED
-      || wireCode === WireErrorCode.ERR_AUTH_FAILED
-      || wireCode === WireErrorCode.ERR_LINK_ORIGIN_FENCED
-    ) {
-      return {
-        reach: "denied",
-        detail: `Its owner has not granted this machine Factory access (${wireName}). Update PwrAgent and reconnect the peer.`,
-      };
-    }
+    const guidance = factoryPeerDenialGuidance(wireCode);
+    if (guidance) return { reach: "denied", detail: `The peer refused Factory access (${wireName}). ${guidance}` };
     if (wireCode === WireErrorCode.ERR_DEADLINE_EXCEEDED) {
       return {
         reach: "stale",
@@ -407,7 +399,7 @@ export function classifyFactoryPeerFailure(
   if (hasFederationErrorCode(error, "capability_denied") || hasFederationErrorCode(error, "forbidden")) {
     return {
       reach: "denied",
-      detail: "Its owner has not granted this machine Factory access.",
+      detail: `The peer refused Factory access. ${factoryPeerDenialGuidance("capability_denied")}`,
     };
   }
   return {
@@ -767,6 +759,7 @@ export function createFactoryFederationPlacementService(
         const canDispatch = connected
           && peer.capabilities.includes("turn_control")
           && peer.capabilities.includes("thread_navigation");
+        const requiresKeyedDispatch = peer.capabilities.includes(FACTORY_FEDERATION_V3_CAPABILITY);
         const lookup = await lookUpPeerProject(peer, normalizedRepoKey, canDispatch);
         const peerProject = lookup.reach === "ready" ? lookup.project : undefined;
         const [availability, load] = await Promise.all([
@@ -797,6 +790,7 @@ export function createFactoryFederationPlacementService(
           ownerProjectKey: peerProject?.ownerProjectKey ?? "",
           hasCheckout: Boolean(peerProject?.ownerProjectKey),
           canDispatchThreads: canDispatch,
+          requiresKeyedDispatch,
           ...(peerProject?.availableBackends ? { availableBackends: peerProject.availableBackends } : {}),
           isOutpost: peer.isOutpost,
           effectiveRole: peer.effectiveRole,
@@ -891,7 +885,7 @@ export function createFactoryFederationPlacementService(
     }
   }
 
-  async function releaseCpuCheckout(lease: FactoryExecutionLease): Promise<void> {
+  async function releaseCpuCheckout(lease: Pick<FactoryExecutionLease, "machineId" | "cpuCheckoutRequestId">): Promise<void> {
     if (!lease.cpuCheckoutRequestId || !lease.machineId || !deps.factoryCpu) return;
     const resourceId = deps.factoryCpu.resource(lease.machineId);
     if (!resourceId) return;
@@ -1170,11 +1164,11 @@ export function createFactoryFederationPlacementService(
       );
     };
 
+    const releaseReservation = () => releaseCpuCheckout({
+      machineId: chosen.machineId,
+      cpuCheckoutRequestId: cpuReservation.requestId,
+    });
     const dispatchKey = deps.createDispatchKey?.() ?? randomUUID();
-    const keyed = !chosen.isLocal && Boolean(deps.settleRemoteDispatch)
-      && deps.listPlacementPeers().some((peer) => (
-        peer.instanceId === chosen.instanceId && peer.capabilities.includes(FACTORY_FEDERATION_V3_CAPABILITY)
-      ));
     let intentSaved = false;
     const claimItem = (): void => {
       if (!ownsWorkspace) return;
@@ -1190,6 +1184,21 @@ export function createFactoryFederationPlacementService(
       if (ownsWorkspace) deps.workHolders?.confirm(repositoryKey, workItemKey, chosen.instanceId, refineryEpoch);
     };
     try {
+      const keyed = !chosen.isLocal && Boolean(deps.settleRemoteDispatch)
+        && deps.listPlacementPeers().some((peer) => (
+          peer.instanceId === chosen.instanceId && peer.status === "connected"
+          && peer.capabilities.includes(FACTORY_FEDERATION_V3_CAPABILITY)
+        ));
+      // A cached enrollment can outlive the directory that proved v3 support.
+      if (!chosen.isLocal && (chosen.requiresKeyedDispatch || chosen.enrolled) && !keyed) {
+        await releaseReservation();
+        return {
+          placed: false,
+          blockReason: "hosts_not_accepting_work" as const,
+          blockDetail: `${chosen.instanceLabel} lost Factory support during placement. Rediscover the host before dispatch.`,
+          explanations: selection.explanations,
+        };
+      }
       input.reserveDispatch?.();
       if (chosen.isLocal) {
         claimItem();
@@ -1290,16 +1299,7 @@ export function createFactoryFederationPlacementService(
           : {}),
       };
     } catch (error) {
-      if (cpuReservation.requestId && chosen.machineId && deps.factoryCpu) {
-        const resourceId = deps.factoryCpu.resource(chosen.machineId);
-        if (resourceId) {
-          await deps.factoryCpu.perform({
-            action: "release",
-            resourceId,
-            requestId: cpuReservation.requestId,
-          }).catch(() => undefined);
-        }
-      }
+      await releaseReservation();
       if (intentSaved && !factoryDispatchNeverRan(error)) {
         return {
           placed: false,

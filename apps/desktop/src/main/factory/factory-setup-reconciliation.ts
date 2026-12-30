@@ -6,7 +6,7 @@ import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigatio
 import { explicitHigherLevelDailyLimit, factoryDailyLimitSources, resolveFactoryCodingBudgetMode } from "@pwragent/shared/factory-budget";
 import { OPENAI_FACTORY_DECISION_MAX_USD, selectFactoryDecisionRoute } from "@pwragent/shared/factory-landing-risk";
 import {
-  resolveFactoryProjectAutomation, BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_LAUNCH_REQUEST_CEILINGS, FACTORY_PR_LATE_SKILLS, factoryOpenPrAuthority,
+  resolveFactoryProjectAutomation, BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_LAUNCH_REQUEST_CEILINGS, factoryAuditSkills, FACTORY_UX_PLANNING, factoryOpenPrAuthority,
   type FactoryProjectSetupSnapshot,
 } from "@pwragent/shared/factory-workflow";
 import {
@@ -52,7 +52,7 @@ export interface FactoryReconciliationPorts {
   readRegisteredPolicy(projectKey: string): Promise<Project>;
   environment(projectKey: string, origin?: FactorySetupOrigin): Promise<FactorySetupEnvironment>;
   head(directory: string): Promise<string>;
-  skills(projectKey: string): Promise<string[]>;
+  skills(projectKey: string): Promise<string[] | Record<string, string[]>>;
   save(input: FactoryReconciliationWrite): Promise<void>;
 }
 
@@ -167,7 +167,7 @@ function describeSpending(
 }
 
 function describe(
-  snapshot: Snapshot, project: Project, env: FactorySetupEnvironment, skills: string[], head: string,
+  snapshot: Snapshot, project: Project, env: FactorySetupEnvironment, catalog: string[] | Record<string, string[]>, head: string,
   preferences?: FactorySetupPlan["preferences"],
 ) {
   const { owner, projectKey, assignment, automation, localPolicy } = snapshot;
@@ -188,7 +188,7 @@ function describe(
   const grouped = preferences && (preferences.semiAuto || preferences.turnMaxUsd !== undefined
     || preferences.codingBudgetMode !== undefined || preferences.autoMergeLow);
   if (preferences && selection.models.decision && selection.models.decision !== env.jevModel) {
-    throw new Error("Grouped PR Late setup requires the named Jev route. Use set_models for other decisions.");
+    throw new Error("Grouped PR Late setup requires the named Jev route. For OpenAI Decisions, open Factory → Project setup on the owner.");
   }
   const changes: FactorySetupPlan["changes"] = [];
   const prerequisites: FactorySetupBlocker[] = [];
@@ -278,8 +278,18 @@ function describe(
       hold("semi_auto", "The default branch restricts automatic execution.", "policy");
     }
   }
-  for (const name of FACTORY_PR_LATE_SKILLS) {
-    if (!skills.includes(name)) hold("semi_auto", "Enable " + name + " on the implementing harness.", "configuration", "skills");
+  const override = snapshot.workflow.steps.find(step => step.id === "investigate")?.auditSkills;
+  const candidates = Array.isArray(catalog) ? { implementing: catalog } : catalog;
+  const alternatives = Object.entries(candidates).map(([backend, names]) => {
+    const audits = factoryAuditSkills(names, override);
+    return { backend, audits, missing: audits.filter(name => !names.includes(name)) };
+  });
+  const harness = env.modelChoices?.().coding.find(choice => choice.model === selection.models.investigation)?.backend;
+  const eligible = harness && !Array.isArray(catalog) ? alternatives.filter(row => row.backend === harness) : alternatives;
+  const skills = eligible.find(row => !row.missing.length)?.audits ?? [];
+  if (!skills.length) {
+    const missing = eligible.flatMap(row => row.missing).join(", ") || "the three investigation skills";
+    hold("semi_auto", "Enable " + missing + " on the implementing harness" + (harness ? " (" + harness + ")" : "") + ".", "configuration", "skills");
   }
   if (automation.paused) hold("semi_auto", "Automation is paused. Resume separately in Factory.", "authority", "factory");
   if (!canConfirm) for (const reason of selected.plan.holds) hold("semi_auto", reason, "configuration", "project_setup");
@@ -327,7 +337,12 @@ function describe(
       { setting: "Branch intake", value: "PR Late checks idle local threads for a linked, clean branch ahead of its base. Unlinked branches are excluded." },
       { setting: "Signed commits", value: "Already enforced by the pr-late launch" },
       { setting: "Included in pr-late", value: "CI repair and conflict recovery" },
-      { setting: "Before publication", value: "Run " + FACTORY_PR_LATE_SKILLS.join(", ") + ". Fix findings, review independently with auto-fix, rebase if needed and verify signed commits." },
+      { setting: "Planning", value: FACTORY_UX_PLANNING },
+      ...alternatives.map(row => ({
+        setting: "Project audit catalog",
+        value: row.backend + " · " + row.audits.join(", ") + (row.missing.length ? " · missing " + row.missing.join(", ") : ""),
+      })),
+      { setting: "Before publication", value: "Recheck the implementing harness in its worktree before spending. Fix findings, review independently with auto-fix, rebase if needed and verify signed commits." },
       { setting: "Publication", value: "One ready PR requires the effective auto_ready gate and repository and thread forge permission." },
       { setting: "Attached PR recovery", value: "PR Late handles CI flakes, regressions and conflicts with repair permission. Requires Auto-fix on the winning thread and applicable project rules." },
       { setting: "Separate workflow", value: "Does not enroll ci-red-triage-and-fix." },
@@ -342,7 +357,7 @@ function describe(
     ...(env.repositoryKey ? { repositoryKey: env.repositoryKey } : {}),
     revision: setupDigest([
       snapshot.revision, head, project.origin, project.policy, project.warnings, env.githubEnabled, decisionRevision,
-      snapshot.plan.digest, selected.plan.digest, preferences, skills, changes, prerequisites, calls.model, calls.revision, spending, optIns,
+      snapshot.plan.digest, selected.plan.digest, preferences, skills, alternatives, changes, prerequisites, calls.model, calls.revision, spending, optIns,
     ]),
   };
   const observed = {
@@ -448,7 +463,7 @@ export function createFactorySetupReconciler(ports: FactoryReconciliationPorts) 
     // The proposal snapshot and the guarded write revision must observe the
     // same settings, even if an operator edits them while Git resolves HEAD.
     const snapshot = projectSetupSnapshot(key, env, project);
-    return describe(snapshot, project, env, FACTORY_PR_LATE_SKILLS.filter((name) => skills.includes(name)), head, preferences);
+    return describe(snapshot, project, env, skills, head, preferences);
   }
 
   async function apply(
@@ -597,7 +612,7 @@ export function createDesktopFactorySetupReconciler(service: SetupService) {
     readRegisteredPolicy: (key) => service.readFactorySetupProject(key),
     environment: (key, origin) => service.readFactoryReconciliationEnvironment(key, origin),
     head: readFactoryProjectHead,
-    skills: async (projectKey) => (await service.listFactoryProjectSkills({ projectKey })).skills.map((skill) => skill.name),
+    skills: async (projectKey) => (await service.listFactoryProjectSkills({ projectKey })).auditCatalog ?? {},
     async save({ projectKey, assignment, revision, decisionRevision, grants, preserveTracking, fleetScope }) {
       await service.saveFactorySetupAssignment(projectKey, assignment, revision, preserveTracking, decisionRevision, grants, fleetScope);
     },

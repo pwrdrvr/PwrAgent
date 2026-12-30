@@ -35,6 +35,7 @@ import {
   FACTORY_READ_SETTINGS_RETURN_CHANNEL,
   FACTORY_PROJECT_SETUP_CHANNEL,
   FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL,
+  FACTORY_READ_PORTFOLIOS_CHANNEL,
   FACTORY_READY_PR_CHANNEL,
   FACTORY_REMOTE_PR_SEARCH_CHANNEL,
   FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
@@ -599,6 +600,7 @@ describe("Factory IPC 30-channel x 9-sender authorization matrix", () => {
     controlFactoryThreadContinuation: vi.fn(async () => ({ ok: "continuation" })),
     listFactoryProjectSkills: vi.fn(async () => ({ skills: [] })),
     readFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
+    readFactoryPortfolios: vi.fn(async () => ({ groups: [] })),
     factoryProjectSetup: vi.fn(),
     saveFactoryWorkflowLibrary: vi.fn(async () => ({ workflows: [], snippets: [], assignments: {} })),
     readFactoryFederationPolicies: vi.fn(async () => ({ repositories: {} })),
@@ -671,6 +673,7 @@ describe("Factory IPC 30-channel x 9-sender authorization matrix", () => {
     { channel: FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.setFactoryPeerAutopilotMode },
     { channel: FACTORY_SET_REFINERY_HOST_CHANNEL, policy: "local_main_or_factory", payload: {}, spy: () => ownerMocks.setFactoryRefineryHost },
     { channel: FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL, policy: "local_main_or_factory", spy: () => ownerMocks.readFactoryWorkflowLibrary },
+    { channel: FACTORY_READ_PORTFOLIOS_CHANNEL, policy: "local_main_or_factory", spy: () => ownerMocks.readFactoryPortfolios },
     { channel: FACTORY_LIST_SNOOZES_CHANNEL, policy: "local_main_or_factory", spy: () => ownerMocks.listFactoryQueueSnoozes },
     { channel: FACTORY_PROJECT_READ_CHANNEL, policy: "local_main_or_factory", payload: { repository: "Aster" }, spy: () => ownerMocks.readFactoryProject },
   ];

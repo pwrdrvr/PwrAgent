@@ -6,6 +6,7 @@ import {
   buildInboxRequestDetail, INBOX_DISMISS_CHOICE, inboxNeedsTranscript, InboxDecisionError, resolveInboxDecision,
   type InboxRequestOptions,
 } from "@pwragent/shared/action-inbox-request";
+import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
 import { codexAsyncQuestionReplyMessageId, parseCodexAsyncQuestionReply } from "@pwragent/shared/codex-async-questions";
 import type { SubmitServerRequestRequest } from "@pwragent/shared/contracts/agent";
 import { buildThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
@@ -19,6 +20,7 @@ import type { ThreadDependencyOperatorRequest } from "@pwragent/shared/contracts
 import { resolveThreadTodoModelSettings, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { dependencyRequestKeys, dependencyRequestWaits } from "@pwragent/shared/dependency-request-waits";
 import { buildOperatorWaits, isBlockingWait, operatorWaitLabel, type OperatorWait } from "@pwragent/shared/operator-waits";
+import { phoneRepeat } from "./connect-dreaming";
 import { boundedText, inventoryThreads, threadProject } from "./connect-inventory";
 import { connectTodoRow, opaqueConnectProjectKey, type ConnectTodoPort } from "./connect-actions";
 
@@ -178,11 +180,14 @@ export class ConnectInbox {
       const key = operatorTodoItemKey(todo.id);
       if (only !== undefined && only !== key) continue;
       add(key, todo.backend, todo.threadId, thread => {
+        const repeat = phoneRepeat(todo);
+        const title = repeat?.title ?? todo.title;
+        const detail = repeat ? repeat.detail.replaceAll("\n", " · ") : todo.detail;
         const named = todo.targetProject ?? todo.sourceProject;
         const project = threadProject(thread, index, named);
         return { todo, project: project ? { ...project, key: opaqueConnectProjectKey(project.key) } : noProject, item: {
-          key, kind: "todo", label: "To-do", title: boundedText(todo.title, 200),
-          detail: todo.detail && boundedText(firstLine(todo.detail), 200), openedAtMs: todo.createdAt,
+          key, kind: "todo", label: "To-do", title: boundedText(title, 200),
+          detail: detail && boundedText(firstLine(detail), 200), openedAtMs: todo.createdAt,
           ...place(thread), project: undefined, blocking: undefined, answered: undefined,
         } };
       });
@@ -442,7 +447,14 @@ function todoDetail(card: ThreadTodo, row: DetCbor): NonNullable<InboxReply<"ite
     if (card.dispatchDefaults?.startThroughViewer) {
       sections.push({ kind: "warning", text: "This computer can’t start the thread itself. Start it from a desktop." });
     }
-    fact("Provider", settings.backend);
+    if (isDreamingBuilderKey(card.key)) {
+      fact("Workspace", action.workMode === "worktree" ? "New worktree" : action.workMode === "local" ? "Local" : "Project default");
+      fact("Access", action.executionMode === "default" ? "Default access" : action.executionMode === "full-access"
+        ? "Full access" : action.executionMode === "auto" ? "Automatic" : "Inherit from the source thread");
+      fact("Provider", settings.backend === "codex" ? "Codex" : settings.backend === "claude" ? "Claude" : settings.backend);
+    } else {
+      fact("Provider", settings.backend);
+    }
     fact("Model", settings.model ?? "Provider default");
     fact("Effort", settings.reasoningEffort);
     fact("Computer", action.directorDestination?.instanceLabel);

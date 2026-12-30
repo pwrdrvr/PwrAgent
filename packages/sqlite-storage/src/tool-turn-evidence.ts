@@ -1,12 +1,25 @@
+import { createHash } from "node:crypto";
 import type { ThreadToolInvocationRecord } from "@pwragent/shared/contracts/normalized-app-server";
 import type { StateDb } from "./state-db";
 
 type Procedure = { slug: string; at: number; tokens: number; success: number };
+type Family = Procedure & { source: "tool"; retries: number; errors: number };
+type Control = Pick<Family, "slug" | "at" | "tokens"> & { backend: string; threadId: string; turnId: string };
+// Ordinary completions must not wake the SQLite writer. Keep a bounded
+// owner-local sample of controls and send it only to the Dreaming worker.
+const controls = new WeakMap<StateDb["raw"], Map<string, Control>>();
+const controlLimit = 2048;
+
+export function toolControls(db: StateDb["raw"]) {
+  return Array.from(controls.get(db)?.values() ?? []);
+}
+
 type Turn = {
   positions: Map<string, number>;
   incidents: Set<string>;
-  previous?: { family: string; completed: boolean };
+  previous?: { family: string; completed: boolean; failedDigest?: string };
   procedures: Map<string, Procedure>;
+  families: Map<string, Family>;
 };
 
 // Keep the same closed vocabulary as the legacy savingsSignalsSql projection.
@@ -41,7 +54,7 @@ export class ToolTurnEvidence {
     if (!turn) {
       // Bound abandoned turns when a backend disconnects without a terminal.
       if (this.active.size >= 1024) this.active.delete(this.active.keys().next().value!);
-      turn = { positions: new Map(), incidents: new Set(), procedures: new Map() };
+      turn = { positions: new Map(), incidents: new Set(), procedures: new Map(), families: new Map() };
       this.active.set(key, turn);
     }
     if (incident) turn.incidents.add(row.itemId);
@@ -50,9 +63,28 @@ export class ToolTurnEvidence {
 
     const previous = turn.previous;
     const family = familyOf(row);
-    const completed = row.status === "completed";
-    turn.previous = family && (completed || row.status === "failed") ? { family, completed } : undefined;
-    if (!previous || !turn.previous || previous.family === family) return;
+    const completed = row.status === "completed" || (row.status === "failed"
+      && row.normalizedCommand?.startsWith("rg ") === true && row.exitCode === 1 && row.errorLines === 0);
+    if (!family || (!completed && row.status !== "failed")) {
+      turn.previous = undefined;
+      return;
+    }
+    // Only the immediately preceding failed call is eligible for a retry.
+    // The ephemeral equality check never enters a summary or control.
+    const command = row.normalizedCommand;
+    const digest = (!completed || previous?.failedDigest) && command && command.length <= 512
+      ? createHash("sha256").update(command).digest("hex") : undefined;
+    turn.previous = { family, completed, failedDigest: completed ? undefined : digest };
+    const stats = turn.families.get(family) ?? {
+      source: "tool", slug: family, at: 0, tokens: 0, success: 1, retries: 0, errors: 0,
+    };
+    stats.at = Math.max(stats.at, row.observedAt);
+    stats.tokens += row.estimatedOutputTokens;
+    if (!completed) stats.success = 0;
+    if (row.errorLines > 0) stats.errors = 1;
+    if (digest && previous?.failedDigest === digest) stats.retries = 1;
+    turn.families.set(family, stats);
+    if (!previous || previous.family === family) return;
     const slug = previous.family + "_then_" + family;
     const pair = turn.procedures.get(slug) ?? { slug, at: 0, tokens: 0, success: 1 };
     pair.at = Math.max(pair.at, row.observedAt);
@@ -73,12 +105,22 @@ export class ToolTurnEvidence {
     const key = scope(backend, threadId, turnId);
     const turn = this.active.get(key);
     if (!turn) return;
-    if (turn.incidents.size || turn.procedures.size) {
+    const families = [...turn.families.values()];
+    if (turn.incidents.size || turn.procedures.size || families.some(f => !f.success || f.errors)) {
       // Only incident IDs and per-family aggregates survive the turn.
       const replays = Array.from(turn.incidents, id => [id, laterTrips(turn, id)]);
       db.prepare(`INSERT INTO thread_tool_turn_summaries (backend, thread_id, turn_id, replays, procedures)
         VALUES (?, ?, ?, ?, ?) ON CONFLICT(backend, thread_id, turn_id) DO NOTHING`)
-        .run(backend, threadId, turnId, JSON.stringify(replays), JSON.stringify([...turn.procedures.values()]));
+        .run(backend, threadId, turnId, JSON.stringify(replays), JSON.stringify([...turn.procedures.values(), ...families]));
+    } else if (families.length) {
+      const recent = controls.get(db) ?? new Map<string, Control>();
+      controls.set(db, recent);
+      for (const { slug, at, tokens } of families) {
+        const id = JSON.stringify([backend, threadId, turnId, slug]);
+        if (recent.has(id)) continue;
+        if (recent.size >= controlLimit) recent.delete(recent.keys().next().value!);
+        recent.set(id, { backend, threadId, turnId, slug, at, tokens });
+      }
     }
     this.active.delete(key);
   }

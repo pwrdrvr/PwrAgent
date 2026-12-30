@@ -1,3 +1,4 @@
+import { handleFactoryPortfolio, portfolioAuthorized, portfolioStorage, portfolioReadiness } from "./factory-portfolio";
 import { factoryWorkerGrants } from "./factory-worker-grants";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
@@ -698,6 +699,24 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
 
   const { getDeliveryLoop, mcpGateway } = options;
   const factoryHandler = createFactoryAgentToolsHandler({
+    portfolio: request => handleFactoryPortfolio({
+      store: portfolioStorage(),
+      refinery: key => service.evaluateLocalFactoryRefineryAuthority(key, {
+        leaseHeld: options.factoryLeaseHeld?.() === true,
+      }),
+      readCost: key => readOwnerFactoryCost(key),
+      readiness: async key => {
+        const parsed = await service.readFactorySetupProject(key);
+        const env = await service.readFactorySetupEnvironment(key, parsed.origin);
+        return portfolioReadiness(key, env, parsed);
+      },
+      listProjects: () => service.listFactoryProjects(),
+      owner: () => options.factoryLeaseHeld?.() && getDeliveryLoop?.()
+        ? federationRuntime.factoryLocalIdentity().instanceId : undefined,
+      config: () => getDesktopConfigStore().read("factory"),
+      now: Date.now,
+      authorized: caller => portfolioAuthorized(registry, caller),
+    }, request),
     projectSetup: factoryAutopilot && getDeliveryLoop && mcpGateway ? {
       readRegisteredPolicy: (projectKey) => service.readFactorySetupProject(projectKey),
       // Setup readback divides today's budget into coding turns, from the reading the cap compares.
