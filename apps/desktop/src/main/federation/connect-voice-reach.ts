@@ -6,10 +6,11 @@ import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { prepareCommand } from "@pwragent/federation/pwf3-client/commands";
 import { messageCommand, messageDecision } from "@pwragent/federation/pwf3-client/messages";
 import { bindDecision, decideOperator, type ViewerInboxCall } from "@pwragent/federation/pwf3-client/operator";
-import { Pwf3ConnectVersion, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId, Pwf3ConnectVersion, Pwf3ProfileId, PWF3_CONNECT_NAVIGATION_VERSION, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { phoneMerge, phoneRouteVersion } from "@pwragent/shared/contracts/pwf3-phone";
-import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
-import { commandSchemas, turnCommand, voiceStart, decodeInboxReply, encodeInboxCall, validatePwf3Response, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
+import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { commandSchemas, turnCommand, voiceStart, connectFactoryBoardRow, connectFactoryMetadata, decodeInboxReply, encodeInboxCall, validatePwf3Response, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
+import type { PhoneBoard } from "../native-voice/phone-factory";
 import { UnansweredError, type PhoneReach } from "../native-voice/phone-voice-call";
 import { prepareVoiceMerge, supportsVoiceMerge, VoiceMergeNotSent } from "./connect-voice-merge";
 import { denyStart, destinationRef, startRoute, supportsStart, type ConnectStartAdmissions } from "./connect-start-admission";
@@ -104,10 +105,53 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
       },
     }, attempt, item, answer, code => code === E.ERR_DEADLINE_EXCEEDED ? new UnansweredError(refused(code)) : new Error(refused(code)));
   }
+  function supportsBoard(phone: Session) {
+    return phone.authenticatedConnectIngress
+      && phoneRouteVersion(phone.features, phone.profiles) >= Pwf3ConnectVersion.factoryBoard
+      && (phone.profiles?.get(Pwf3ProfileId.NAVIGATION) ?? 0) >= PWF3_CONNECT_NAVIGATION_VERSION
+      && (phone.profiles?.get(Pwf3ProfileId.THREAD_TODOS) ?? 0) >= 1;
+  }
+  async function factory(owner: string | undefined, signal: AbortSignal): Promise<PhoneBoard> {
+    const phone = session();
+    const actor = caller(phone);
+    if (!actor.allows(3n)) return { status: "denied" };
+    if (!supportsBoard(phone)) return { status: "update" };
+    const current = () => session() === phone && actor.allows(3n) && !!supportsBoard(phone);
+    const abort = AbortSignal.any([phone.signal, signal]);
+    if (owner === undefined) {
+      const { rows, total } = await actions.board(actor, abort);
+      return { status: "ok", rows: rows.map(row => decodeValue(connectFactoryBoardRow, row)), total, current };
+    }
+    const route = gateway.threads?.(phone, owner);
+    if (!route || route === "offline") return { status: "offline" };
+    if (route === "denied" || (route.grant & 3) !== 3) return { status: "denied" };
+    if (route.version < Pwf3ConnectVersion.factoryBoard) return { status: "update" };
+    const request = tuple(Pwf3CollectionId.THREAD_TODOS, tuple("feed", "connect-factory-board"), undefined, 200);
+    const result = await relay.request(phone, owner, "collection.read", request, abort, 4_000);
+    if (!result.ok) {
+      const code = result.error.code;
+      if (code === E.ERR_PEER_DISCONNECTED || code === E.ERR_PEER_OFFLINE) return { status: "offline" };
+      if (code === E.ERR_PROFILE_UNSUPPORTED) return { status: "update" };
+      return { status: code === E.ERR_SCOPE_DENIED ? "denied" : "unavailable" };
+    }
+    const raw = result.value;
+    if (!(raw instanceof Map)) return { status: "unavailable" };
+    const entries = raw.get(6);
+    if (!Array.isArray(entries) || entries.length > 100) return { status: "unavailable" };
+    const { total } = decodeValue(connectFactoryMetadata, raw.get(10));
+    if (total < entries.length) return { status: "unavailable" };
+    return { status: "ok", rows: entries.map(row => decodeValue(connectFactoryBoardRow, row)), total,
+      current() {
+        if (!current()) return false;
+        const live = gateway.threads?.(phone, owner);
+        return !!live && typeof live !== "string" && live.session === route.session && (live.grant & 3) === 3;
+      } };
+  }
   const shares = new Map<string, { until: number; answer: Promise<boolean> }>();
   return {
     placement: (owner, signal) => phonePlacement(session, gateway, caller, placement, owner, signal),
     local: () => gateway.local(),
+    factory: supportsBoard(session()) ? factory : undefined,
     startDestination: (owner, detail) => {
       const { todo: card, startDestination } = detail;
       if (!owner) return inbox.startDestination(card, gateway.local());

@@ -167,7 +167,7 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
       expect((await gateway.voice.tool(tool, { key, ...where, choice: "accept", answers: [{ id: "0", values: ["yes"] }] })).ok).toBe(false);
     }
     expect(target.respond).not.toHaveBeenCalled();
-    expect(gateway.voice.state.director!.spec.tools.map(({ name }) => name)).toEqual(["list_waiting", "read_waiting", "end_call", "set_computer_use", "ask_for_approval", "answer_question", "mark_todo_done"]);
+    expect(gateway.voice.state.director!.spec.tools.map(({ name }) => name)).toEqual(["list_waiting", "read_waiting", "factory_status", "end_call", "set_computer_use", "ask_for_approval", "answer_question", "mark_todo_done"]);
   });
 
   it("asks again when the request changed under the same name", async () => {
@@ -246,7 +246,7 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
   it("does nothing for a phone that may only read", async () => {
     const { gateway, target, line, key, where } = await setup(undefined, 3n);
     expect(gateway.voice.state.director!.tools).not.toContain("send_message_to_thread");
-    expect(gateway.voice.state.director!.spec.tools.map(({ name }) => name)).toEqual(["list_waiting", "read_waiting", "end_call"]);
+    expect(gateway.voice.state.director!.spec.tools.map(({ name }) => name)).toEqual(["list_waiting", "read_waiting", "factory_status", "end_call"]);
     // A worker can still name a tool it was never given.
     for (const tool of ["ask_for_approval", "answer_question", "mark_todo_done"]) {
       expect((await gateway.voice.state.director!.call({ own: true, tool, arguments: { key, ...where, answers: [{ id: "0" }] } }, async () => ({ success: true })) as { success: boolean }).success).toBe(false);

@@ -10,7 +10,8 @@ import { actionIdentity, connectActionTags, connectLifetimeMs, type ConnectActio
 import { CommandError, type CommandWork, type ConnectRefusal } from "@pwragent/owner-core/pwf3-command-receipts";
 import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
 import {
-  commandSchemas, commands, dispatchHashInput, dispatchKeys, lookupKeys, validatePwf3Request, type Dispatch, type Receipt,
+  commandSchemas, commands, connectFactoryBoardRow, dispatchHashInput, dispatchKeys, lookupKeys, validatePwf3Request,
+  type ConnectFactoryBoardRow, type Dispatch, type Receipt,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { commandHandlers } from "../app-server/pwf3-domain-dispatch";
@@ -164,6 +165,7 @@ export interface ConnectActionsPort {
   startsThroughViewer?(): boolean;
   dreaming?(cards: readonly ThreadTodo[]): PhoneDreaming;
   factoryRuns?(): readonly import("@pwragent/shared/factory-workflow").FactoryWorkflowRun[];
+  factoryBoard?(index: Inventory, cards: readonly ThreadTodo[], signal: AbortSignal): FactoryBoard | Promise<FactoryBoard>;
   todos?: ConnectTodoPort;
   /** Requests, questions and cards that wait on the operator (CONNECT v11). */
   inbox?: ConnectInboxPort;
@@ -488,6 +490,7 @@ function startingSnapshot(params: {
 }
 
 type Collection = Parameters<Read>[0];
+type FactoryBoard = { rows: readonly ConnectFactoryBoardRow[]; total: number };
 
 /**
  * What an owner lets a phone do beyond reading and replying to threads. The
@@ -604,11 +607,48 @@ export class ConnectActions {
     }, page, true);
   }
 
+  private todoFeed(caller: ConnectCaller, request: Collection, page: Parameters<Read>[2],
+    scope: DetCbor, rows: DetCbor[], total: number) {
+    const snapshot = projectCollection(rows, 1n, undefined, { scope, metadata: tuple(total) });
+    return this.collections.read("connect:" + caller.receipts, request, {
+      ...deniedSources,
+      [Id.THREAD_TODOS]: () => ({
+        ...snapshot, epoch: Buffer.from(snapshot.revision).readBigUInt64BE(), seq: 0n,
+      }),
+    }, page, true);
+  }
+
+  // The same bounded, schema-checked projection serves the phone and its
+  // gateway-local voice call. No broader Agent tool is involved.
+  async board(caller: ConnectCaller, signal: AbortSignal) {
+    if (!caller.allows(3n) || !this.port.factoryBoard || !this.port.inbox) throw refusal(E.ERR_SCOPE_DENIED);
+    const index = await this.inventory(signal);
+    if (!caller.allows(3n)) throw refusal(E.ERR_SCOPE_DENIED);
+    const page = await this.port.factoryBoard(index, this.port.inbox.todos(), signal);
+    signal.throwIfAborted();
+    if (!caller.allows(3n)) throw refusal(E.ERR_SCOPE_DENIED);
+    let budget = 180 * 1024;
+    const rows: DetCbor[] = [];
+    for (const entry of page.rows) {
+      if (rows.length === 100) break;
+      const row = encodeValue(connectFactoryBoardRow, entry);
+      budget -= encodeCbor(row).length;
+      if (budget < 0) break;
+      rows.push(row);
+    }
+    return { rows, total: Math.max(page.rows.length, page.total) };
+  }
+
   // Open to-do cards, for one thread or for every thread on this computer.
   // CollectionRpc unwraps `tuple("thread", threadKey)` to `threadKey`.
   async todos(caller: ConnectCaller, request: Collection, abort: AbortSignal, page: Parameters<Read>[2]) {
     const scope = request.scope_params;
     if (!(scope instanceof Map) || !this.port.todos) return failure(E.ERR_SCOPE_DENIED);
+    if (scope.get(1) === "feed" && scope.get(2) === "connect-factory-board") {
+      const { rows, total } = await this.board(caller, abort);
+      if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
+      return this.todoFeed(caller, request, page, scope, rows, total);
+    }
     const index = await this.inventory(abort);
     let list: readonly ThreadTodo[];
     const dreaming = scope.get(1) === "feed" && scope.get(2) === "connect-dreaming";
@@ -640,14 +680,8 @@ export class ConnectActions {
         if (budget < 0 || rows.length === 100) break;
         rows.push(row);
       }
-      const snapshot = projectCollection(rows, 1n, undefined, { scope, metadata: tuple(feed.length) });
       if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
-      return this.collections.read("connect:" + caller.receipts, request, {
-        ...deniedSources,
-        [Id.THREAD_TODOS]: () => ({
-          ...snapshot, epoch: Buffer.from(snapshot.revision).readBigUInt64BE(), seq: 0n,
-        }),
-      }, page, true);
+      return this.todoFeed(caller, request, page, scope, rows, feed.length);
     }
     if (scope.get(1) === "feed" && scope.get(2) === "connect") {
       list = await this.port.todos.list();

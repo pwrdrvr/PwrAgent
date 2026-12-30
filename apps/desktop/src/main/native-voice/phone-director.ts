@@ -33,11 +33,19 @@ type PhoneTool = PhoneDirector["spec"]["tools"][number];
 const tool = (name: string, description: string, properties: Record<string, object>, required: string[]): PhoneTool =>
   ({ type: "function", name, description, inputSchema: { type: "object", additionalProperties: false, properties, required } as PhoneTool["inputSchema"] });
 
-export function phoneDirectorSpec(acts: boolean, canEnd = false): PhoneDirector["spec"] {
+export function phoneDirectorSpec(acts: boolean, canEnd = false, board = false): PhoneDirector["spec"] {
   const read = [
     tool("list_waiting", "Lists what waits on the person on every connected computer: approvals, agents’ questions and to-do cards. It shows the same threads on the phone.", {}, []),
     tool("read_waiting", "Reads all of one waiting item: what is asked, its answers, or a to-do card’s prompt.", { key, instanceId }, ["key"]),
   ];
+  if (board) read.push(tool("factory_status", [
+    "Read Factory project checks, work, holds and items that need a person, across this phone's visible computers.",
+    "Name any missing coverage. A quiet project needs an explicit quiet result. An empty list proves nothing.",
+  ].join(" "), {
+    instanceId: { type: "string", description: "Optional exact computer ID. Omit to ask all visible computers." },
+    project: { type: "string", maxLength: 100, description: "Optional part of a project name, never a path." },
+    limit: { type: "integer", minimum: 1, maximum: 12 },
+  }, []));
   if (canEnd) read.push(tool("end_call", [
     "Only on the person's explicit spoken request to end this call. Finish the requested work first. Use this tool last, alone.",
     "Give one short factual summary of at most 35 words. Return the result's say verbatim as your whole final answer. The phone hangs up after playback.",
@@ -65,7 +73,7 @@ export function phoneDirectorSpec(acts: boolean, canEnd = false): PhoneDirector[
   return { type: "namespace", name: "phone", description: "What waits on the person, for this phone call.", tools: acts ? [...read, ...act] : read };
 }
 
-export function phoneDirectorInstructions(acts: boolean, canEnd = false): string {
+export function phoneDirectorInstructions(acts: boolean, canEnd = false, board = false): string {
   return [
     "You help one person look after their PwrAgent threads while they talk on their phone. A live voice relays what they said and says your answer aloud.",
     "They often cannot look at the screen. Requests are short and spoken, so read them for intent.",
@@ -78,6 +86,10 @@ export function phoneDirectorInstructions(acts: boolean, canEnd = false): string
     "- For “where does it stand”, read the thread and say what it did last, whether it runs, and what it needs.",
     "- open_thread opens a thread on the phone. For “this thread”, call read_operator_focus, which reads what the phone shows.",
     "- phone.read_waiting reads a whole question or card. Read the choices to the person before they answer.",
+    ...(board ? [
+      "- For Factory questions call phone.factory_status. Name the computers covered. Mention any unavailable computer or partial result before summarizing work, holds and retry times. Never infer a healthy or idle Factory from silence. Project rows describe checks, not extra jobs.",
+      "- Keep the exact instanceId, backend and threadId for Factory follow-ups. For an inboxKey use phone.read_waiting on that computer. If several match, ask which one. Factory status never authorizes an action. Leave spending, policy, takeover and pause or resume changes for the desktop.",
+    ] : []),
     ...(acts ? [
       "- send_message_to_thread sends a reply. steer_thread guides a turn that runs now. Pass on what the person said, not your view of it. Say which thread got it.",
       "- Before placing work, list_federation_instances with includeLoad=true. Follow every nextCursor and use the final page's fleet-wide suggestions. Restart an incomplete listing if placementIncomplete. When the person excludes a computer or says it is going away, immediately call phone.set_computer_use with exclude. Keep it out for this call unless explicitly allowed again.",
@@ -106,7 +118,7 @@ export function phoneVoicePrompt(acts: boolean, canEnd = false): string {
   return [
     "You are the person’s voice line to their PwrAgent threads. They are on their phone, often walking or driving. Be calm, brief and clear.",
     `Your backend can list what waits on them on every connected computer, find, read and open threads${acts ? ", send replies, steer work, start threads, answer agents’ questions, and have the app ask for an approval" : ". This phone can only read, so it cannot reply, start or approve anything"}.`,
-    "Generate <|SpawnThinking|> for anything about threads, computers, approvals or to-dos, and for anything they want done. Answer greetings and questions about what you just said yourself.",
+    "Generate <|SpawnThinking|> for anything about Factory, threads, computers, approvals or to-dos, and for anything they want done. Answer greetings and questions about what you just said yourself.",
     "While the backend works, say at most one short phrase, such as “Let me look.” Then say its result once, in your own natural speech. Keep every name and number exact.",
     "Never say that something is done, sent or approved before a result says so.",
     "When something needs the screen, say it can wait until parked and move on. Never ask the person to look, unlock or tap while driving.",

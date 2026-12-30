@@ -296,9 +296,11 @@ export class ConnectReads {
         // Connect v5 open To-do cards (global feed or single thread).
         // CollectionRpc unwraps `tuple("thread", threadKey)` to `threadKey`.
         if (request.collection_id === Id.THREAD_TODOS) {
-          const factory = scope.get(1) === "feed" && (scope.get(2) === "connect-factory" || scope.get(2) === "connect-dreaming");
+          const feed = scope.get(1) === "feed" ? scope.get(2) : undefined;
+          const required = feed === "connect-factory-board" ? Pwf3ConnectVersion.factoryBoard
+            : feed === "connect-factory" || feed === "connect-dreaming" ? Pwf3ConnectVersion.factoryFeed : 0;
           if ((session.scopes & 3n) !== 3n || (session.profiles?.get(1) ?? 0) < 5
-            || (factory && (session.profiles?.get(13) ?? 0) < Pwf3ConnectVersion.factoryFeed)
+            || (required && (!session.authenticatedConnectIngress || (session.profiles?.get(13) ?? 0) < required))
             || (session.profiles?.get(3) ?? 0) < 1) {
             return failure(E.ERR_SCOPE_DENIED);
           }

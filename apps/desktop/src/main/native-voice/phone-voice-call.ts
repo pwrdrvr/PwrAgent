@@ -10,6 +10,7 @@ import { SpokenConsent, type ConsentEffect, type PhoneSound } from "./spoken-con
 import { isVoiceApproval, planVoiceRequest } from "./voice-request";
 import { mergeCard, mergeQuestion, sameMergeCard, type MergeTarget, type VoiceMerge } from "./voice-merge";
 import { PhonePlacement } from "./phone-placement";
+import { PhoneFactory, type PhoneBoard } from "./phone-factory";
 
 const log = getMainLogger("pwragent:phone-voice");
 
@@ -53,6 +54,8 @@ export type PhoneReach = {
   access(owner: string | undefined): number | "offline";
   /** Whether another computer itself lets this phone read its threads. Asks it, and fails closed. */
   shares(owner: string, discovered?: boolean): Promise<boolean>;
+  /** Same read-only board as Inbox, only on a capable phone link. */
+  factory?(owner: string | undefined, signal: AbortSignal): Promise<PhoneBoard>;
   inbox<K extends InboxCall["tag"]>(owner: string | undefined, call: Extract<InboxCall, { tag: K }>): Promise<InboxReply<K>>;
   /** Runs one action of a to-do card, exactly as its button on the phone does. */
   todo(owner: string | undefined, item: InboxReply<"item">, action: "done" | "run", as: ActionId, phoneStart?: import("../federation/connect-start-admission").PhoneStart): Promise<void>;
@@ -143,6 +146,7 @@ export class PhoneVoiceCall {
   private readonly titles = new Map<string, VoiceThread>();
   private readonly placement = new PhonePlacement();
   private placementLine = new AbortController();
+  private readonly factory = new PhoneFactory();
   private shown: { title: string; threads: Map<string, VoiceThread> } | undefined;
   private readonly read = new Map<string, Detail>();
 
@@ -164,7 +168,8 @@ export class PhoneVoiceCall {
 
   director(): PhoneDirector {
     const { acts, canEnd } = this.port;
-    return { instructions: phoneDirectorInstructions(acts, canEnd), tools: phoneDirectorTools(acts), spec: phoneDirectorSpec(acts, canEnd),
+    const board = !!this.reach.factory;
+    return { instructions: phoneDirectorInstructions(acts, canEnd, board), tools: phoneDirectorTools(acts), spec: phoneDirectorSpec(acts, canEnd, board),
       label: PHONE_VOICE_LABEL, call: (call, forward) => this.tool(call, forward) };
   }
 
@@ -172,6 +177,7 @@ export class PhoneVoiceCall {
     if (this.ended) return;
     this.ended = true;
     this.placementLine.abort();
+    this.factory.cancel();
     this.mergeLife.abort();
     this.finish(this.asked?.consent?.withdraw() ?? []);
     this.asked = undefined;
@@ -220,6 +226,7 @@ export class PhoneVoiceCall {
   reconnect() {
     this.startEpoch++;
     this.placementLine.abort();
+    this.factory.cancel();
     this.placementLine = new AbortController();
     this.visibleConfirmed = false;
     this.approvalsConfirmed = false;
@@ -308,7 +315,7 @@ export class PhoneVoiceCall {
     } finally {
       this.running--;
       this.port.emit({ ...event, state: ok ? "done" : "failed" });
-      const changes = own ? tool !== "list_waiting" && tool !== "read_waiting" : NEEDS[tool] !== undefined;
+      const changes = own ? tool !== "list_waiting" && tool !== "read_waiting" && tool !== "factory_status" : NEEDS[tool] !== undefined;
       if (changes) log.info("phone voice action", { source: "phone-voice", device: this.port.device, tool, ok, owner: owner ?? "gateway",
         threadId: typeof args.threadId === "string" ? args.threadId : undefined, key: typeof args.key === "string" ? args.key : undefined });
     }
@@ -716,6 +723,15 @@ export class PhoneVoiceCall {
   }
 
   private async own(tool: string, args: Record<string, unknown>, owner: string | undefined, applyAllow?: () => boolean): Promise<unknown> {
+    if (tool === "factory_status") {
+      const result = await this.factory.read(this.reach, args);
+      if (this.ended) throw new Refusal("The call ended.");
+      const labels = this.labels();
+      this.show("Factory", result.items.flatMap(item => this.row({
+        ...item, running: item.state === "working", needsInput: item.state === "needs_you",
+      }, labels)));
+      return result;
+    }
     if (tool === "list_waiting") return await this.waiting();
     if (tool === "set_computer_use") {
       if (!this.port.acts) throw new Refusal("This phone was paired to read only.");
