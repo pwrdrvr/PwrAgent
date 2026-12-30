@@ -139,6 +139,7 @@ export class PhoneVoiceCall {
   private spoken: boolean;
   private visibleConfirmed = false;
   private approvalsConfirmed = true;
+  private reconnected = false;
   private muted = true;
   private mergeLife = new AbortController();
   private inboxLife = new AbortController();
@@ -235,13 +236,15 @@ export class PhoneVoiceCall {
     this.placementLine = new AbortController();
     this.inboxLife.abort();
     this.inboxLife = new AbortController();
+    this.reconnected = true;
     this.visibleConfirmed = false;
     this.approvalsConfirmed = false;
     this.muted = true;
-    for (const [key, detail] of this.read) {
-      if (detail.todo?.todo.action?.type === "merge_pull_request") this.read.delete(key);
-    }
+    this.read.clear();
     this.cancelMerge();
+    // The audio service can finish an old transcript after control recovers.
+    // Leave the Inbox item alone and let any submitted decision settle.
+    if (this.asked) this.withdraw(this.asked, "The phone reconnected. Ask again for a fresh confirmation.");
   }
 
   cancelMerge() {
@@ -767,8 +770,14 @@ export class PhoneVoiceCall {
     const { key } = args;
     if (tool === "read_waiting") {
       this.allow(owner, READ);
-      const detail = await this.reach.inbox(owner, { tag: "item", key });
+      const { signal } = this.inboxLife;
+      const current = this.reach.inboxCurrent?.(owner);
+      const detail = await this.reach.inbox(owner, { tag: "item", key }, signal);
+      if (signal.aborted || current?.() === false) throw new Refusal("The connection changed. Read this item again.");
+      this.allow(owner, READ);
       const description = await this.describe(detail, owner);
+      if (signal.aborted || current?.() === false) throw new Refusal("The connection changed. Read this item again.");
+      this.allow(owner, READ);
       this.read.set(JSON.stringify([owner ?? null, key]), detail);
       return description;
     }
@@ -944,16 +953,22 @@ export class PhoneVoiceCall {
 
   private async askFor(owner: string | undefined, key: string) {
     const { signal } = this.mergeLife;
+    const line = this.inboxLife.signal;
+    const sameRoute = this.reach.inboxCurrent?.(owner);
     const before = this.read.get(JSON.stringify([owner ?? null, key]));
     // Revalidation cannot stand in for an explicit read of the current card.
-    const detail = await this.reach.inbox(owner, { tag: "item", key });
+    const detail = await this.reach.inbox(owner, { tag: "item", key }, line);
     if (this.ended) throw new Refusal("The call ended.");
+    if (line.aborted || sameRoute?.() === false) throw new Refusal("The connection changed. Ask again.");
+    this.allow(owner, MANAGE);
     // A card's title says little about its prompt, which an agent wrote.
     if (detail.todo && !(before && Buffer.from(before.digest).equals(detail.digest))) {
       throw new Refusal("Read this card with read_waiting first, and tell the person what it will do. Then ask.");
     }
     let plan = await this.plan(detail, owner);
     if (this.ended) throw new Refusal("The call ended.");
+    if (line.aborted || sameRoute?.() === false) throw new Refusal("The connection changed. Ask again.");
+    this.allow(owner, MANAGE);
     const startId = "destination" in plan ? plan.destination : undefined;
     const startLabel = "destinationLabel" in plan ? plan.destinationLabel : undefined;
     const epoch = this.startEpoch;
@@ -962,7 +977,8 @@ export class PhoneVoiceCall {
     if (card && before && sameMergeCard(before, detail) && this.spoken && this.approvalsConfirmed && this.visibleConfirmed && !this.muted
       && !signal.aborted && this.asked?.consent?.state !== "deciding") {
       const offer = await this.reach.prepareMerge?.(owner, card.target, signal, { key, digest: detail.digest }).catch(() => undefined);
-      if (signal.aborted) throw new Refusal("Ask again for a fresh merge confirmation.");
+      if (signal.aborted || line.aborted || sameRoute?.() === false) throw new Refusal("Ask again for a fresh merge confirmation.");
+      this.allow(owner, MANAGE);
       const code = 1000 + (this.firstCode + this.mergeCount) % 9000;
       const spoken = offer && this.mergeCount < 9000 && mergeQuestion(card, offer, code);
       if (spoken) {
@@ -973,7 +989,8 @@ export class PhoneVoiceCall {
     }
     if (plan.by === "answer") throw new Refusal("This is a question. Read it with read_waiting, then send the person’s answer with answer_question.");
     const { item, digest } = detail;
-    const voice = plan.by === "voice" && this.spoken && this.sound.visible;
+    const voice = plan.by === "voice" && this.spoken && this.sound.visible
+      && (!this.reconnected || this.approvalsConfirmed && this.visibleConfirmed && !this.muted);
     const why = !this.spoken ? "Approving by voice is off. " + PARKED : PARKED;
     if (this.asked?.consent?.state === "deciding") throw new Refusal("The app is still sending the last answer. Ask again when it said what happened.");
     if (this.asked) this.close(this.asked, "closed", "Another request took its place.");

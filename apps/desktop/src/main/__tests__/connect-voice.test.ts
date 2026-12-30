@@ -81,6 +81,24 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
     return { gateway, target, line, phone, key, where: at(gateway, id) };
   };
 
+  it("leaves an unsubmitted approval open in Inbox when a yes from the old line arrives after reconnection", async () => {
+    const { gateway, target, line, key, where } = await setup(undefined, 15n, true);
+    const { value } = await gateway.voice.tool("ask_for_approval", { key, ...where });
+    await readOut(gateway, line, value.say);
+    await vi.waitFor(() => expect(line.state()).toBe("listening"));
+    await line.say({ hearing: true });
+    pass(400);
+    await line.say({ hearing: false });
+    // The audio service completes a transcript after the control line rolls.
+    line.dials++;
+    await line.say({ visible: true });
+    gateway.voice.said("user", "Yes.");
+    await vi.waitFor(() => expect(["allowed", "closed"]).toContain(line.state()));
+    expect(target.respond).not.toHaveBeenCalled();
+    expect(line.state()).toBe("closed");
+    expect(await waitingKey(gateway, "approval")).toBe(key);
+  });
+
   it("records one native decision on the selected owner for a spoken approval", async () => {
     const { gateway, target, line, key, where } = await setup(undefined, 15n, true);
     const { value } = await gateway.voice.tool("ask_for_approval", { key, ...where });
@@ -129,6 +147,11 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
     await vi.waitFor(() => expect(line.state()).toBe("listening"));
     await person(gateway, line, "Yes.");
     await vi.waitFor(() => expect(target.respond).toHaveBeenCalledOnce());
+    // A reconnect cannot cancel the decision already accepted by the owner.
+    line.dials++;
+    await line.say({ visible: true });
+    await line.say({ approvals: true });
+    await line.say({ muted: false });
     const { items } = (await gateway.voice.tool("list_waiting")).value as { items: { key: string }[] };
     const next = items.find(item => item.key !== key)!;
     expect(await gateway.voice.tool("ask_for_approval", { key: next.key, ...where })).toMatchObject({ ok: false, value: { message: expect.stringContaining("still sending") } });
@@ -136,6 +159,7 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
     expect(line.state()).toBe("deciding");
     slow.resolve();
     await vi.waitFor(() => expect(line.state()).toBe("allowed"));
+    expect(target.respond).toHaveBeenCalledOnce();
     expect(gateway.voice.speak).toHaveBeenLastCalledWith("Approved.");
     expect((await gateway.voice.tool("ask_for_approval", { key: next.key, ...where })).ok).toBe(true);
   });

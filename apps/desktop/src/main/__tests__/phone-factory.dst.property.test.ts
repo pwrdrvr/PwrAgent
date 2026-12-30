@@ -144,9 +144,71 @@ it("only speaks evidence covered by the same session and grant when the last ans
     const snapshot = await result;
     const trusted = change === "healthy";
     expect(snapshot.items.map(row => row.title)).toEqual(trusted ? ["home", "mini", "laptop"] : ["home", "mini"]);
-    expect(snapshot.complete).toBe(trusted);
+    expect(snapshot.visibleAnswersComplete).toBe(trusted);
+    expect(snapshot.complete).toBe(false);
     if (!granted) expect(JSON.stringify(snapshot)).not.toContain("M5");
   }), { numRuns: dstRunCount(8) });
+});
+
+it("cannot claim full fleet coverage from a cold start while a laptop is gone", async () => {
+  const query = new PhoneFactory();
+  const reach = world({ computers: () => peers.slice(0, 2), factory: async owner => ok(owner) });
+  const summary = await query.read(reach, {});
+  expect(summary.complete).toBe(false);
+  expect(summary.visibleAnswersComplete).toBe(true);
+  expect(summary.scope).toMatch(/offline/);
+  expect(summary.items.map(item => item.computer)).toEqual(["M4", "M2"]);
+  expect(JSON.stringify(summary)).not.toContain("M5");
+  const exact = await query.read(reach, { instanceId: "mini" });
+  expect(exact.complete).toBe(true);
+  expect(exact.items.map(item => item.computer)).toEqual(["M2"]);
+  const absent = await query.read(reach, { instanceId: "laptop" });
+  expect(absent.complete).toBe(false);
+  expect(absent.items).toEqual([]);
+  expect(JSON.stringify(absent)).not.toContain("M5");
+});
+
+it.each(["page", "same project", "another project", "partial card"] as const)("limits Quiet to complete evidence but keeps verified Inbox links for %s", async gap => {
+  const reach = world({ factory: async () => ({ status: "ok", current: () => true, total: gap === "page" ? 4 : 3, rows: [
+    { kind: "project", state: "quiet", projectKey: "one", project: "App", title: "App", checkedAgoMs: 1 },
+    { kind: "notice", state: "needs_you", title: "Check", projectKey: "one", project: "App", partial: gap === "partial card",
+      thread: { backend: "codex", threadId: "same" }, todoId: "card" },
+    { kind: "project", state: "unknown", projectKey: gap === "same project" ? "one" : "two", title: "Missing", partial: true },
+  ] }) });
+  const result = await new PhoneFactory().read(reach, { instanceId: "home", project: "App" });
+  const covered = gap === "another project";
+  expect(result.visibleAnswersComplete).toBe(false);
+  expect(result.items.find(row => row.kind === "project")?.state).toBe(covered ? "quiet" : "unknown");
+  expect(Boolean(result.items.find(row => row.title === "Check")?.inboxKey)).toBe(gap !== "partial card");
+});
+
+it.each(["read_waiting", "ask_for_approval"])("discards late %s results when the line or owner changes", async tool => {
+  for (const change of ["reconnect", "replace", "revoke"] as const) {
+    const gate = Promise.withResolvers<void>();
+    const began = Promise.withResolvers<void>();
+    let active = true;
+    const { line, events, read } = call(world({
+      access: () => active || change !== "revoke" ? 15 : 0,
+      inboxCurrent: () => () => active || change !== "replace",
+      inbox: (async () => {
+        began.resolve();
+        await gate.promise;
+        return { item: waiting("mini").items[0], digest: new Uint8Array([1]),
+          todo: { todo: { action: { type: "start_thread", executionMode: "default" } }, prompt: "Stale", sections: [] } };
+      }) as unknown as PhoneReach["inbox"],
+    }), tool);
+    const pending = read({ key: "same", instanceId: "mini" });
+    await began.promise;
+    active = false;
+    if (change === "reconnect") line.reconnect();
+    gate.resolve();
+    const result = await pending;
+    expect(result.success).toBe(false);
+    expect(result.value.message).toMatch(/changed|may only read|can’t read/);
+    expect(JSON.stringify(result)).not.toContain("Stale");
+    expect(events.some(event => event.kind === "ask")).toBe(false);
+    line.end();
+  }
 });
 
 it("does not look up a guessed owner or act on a remembered owner that disappeared", async () => {
@@ -259,7 +321,8 @@ it("bounds directory passes, concurrent reads and speech at 8, 16 and 32 compute
     expect(value.items[0].state).toBe("held");
     expect(value.more).toBe(Math.min(32, count) * 100 - 4);
     expect(value.omitted).toBe(count > 32);
-    expect(value.complete).toBe(count <= 32);
+    expect(value.complete).toBe(false);
+    expect(value.visibleAnswersComplete).toBe(count <= 32);
     line.end();
   }
 });

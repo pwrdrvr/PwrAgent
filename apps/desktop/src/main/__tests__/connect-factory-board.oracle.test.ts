@@ -100,7 +100,7 @@ it("follows a real laptop disconnect and return without substituting the gateway
   laptop.grants.set(gatewayId, 3);
   const peer = await link(gateway, laptop, 21);
   await talk(phone);
-  expect((await voice.tool("factory_status")).value.complete).toBe(true);
+  expect((await voice.tool("factory_status")).value).toMatchObject({ complete: false, visibleAnswersComplete: true });
   peer.close();
   refresh();
   reads.mockClear();
@@ -132,6 +132,12 @@ it("reopens the exact native Factory card, reads the prompt and waits for fresh 
   const { value } = await voice.tool("factory_status", { instanceId: gatewayId });
   const args = { key: value.items[0].inboxKey, instanceId: value.items[0].instanceId };
   expect(args).toMatchObject({ key: expect.any(String), instanceId: gatewayId });
+  expect((await voice.tool("ask_for_approval", args)).value.message).toContain("Read this card");
+  expect((await voice.tool("read_waiting", args)).value.prompt).toBe("Check the failing test.");
+  line.dials++;
+  await line.say({ visible: true });
+  await line.say({ approvals: true });
+  await line.say({ muted: false });
   expect((await voice.tool("ask_for_approval", args)).value.message).toContain("Read this card");
   expect((await voice.tool("read_waiting", args)).value.prompt).toBe("Check the failing test.");
   const question = await voice.tool("ask_for_approval", args);

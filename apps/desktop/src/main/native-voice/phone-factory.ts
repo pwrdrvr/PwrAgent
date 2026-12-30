@@ -38,7 +38,7 @@ function item(row: Row, instanceId: string | undefined, computer: string) {
     kind: row.kind, state: row.state, title: row.title, detail: row.detail,
     checkedAgoMs: row.checkedAgoMs, retryAtMs: row.until, updatedAtMs: row.updatedAt,
     partial: row.partial, backend: row.thread?.backend, threadId: row.thread?.threadId,
-    ...(row.todoId && row.thread ? { inboxKey: operatorTodoItemKey(row.todoId) } : {}),
+    ...(row.todoId && row.thread && !row.partial ? { inboxKey: operatorTodoItemKey(row.todoId) } : {}),
     latestStep: row.steps?.at(-1),
   };
 }
@@ -104,19 +104,28 @@ export class PhoneFactory {
           this.seen.set(owner, label);
           if (this.seen.size > maxPhoneComputers) this.seen.delete(this.seen.keys().next().value!);
         }
-        const partial = result.total > result.rows.length || result.rows.some(row => row.partial);
+        // A filter cannot recover the missing part of a page. Incomplete
+        // coverage rules out Quiet, but a verified Inbox link still opens.
+        const truncated = result.total > result.rows.length;
+        const gaps = new Set(result.rows.filter(row => row.partial).map(row => row.projectKey));
+        const partial = truncated || gaps.size > 0;
         const counts: Partial<Record<Row["state"], number>> = {};
-        for (const row of result.rows) {
-          if (project && !row.project?.toLowerCase().includes(project)) continue;
+        for (const evidence of result.rows) {
+          if (project && !evidence.project?.toLowerCase().includes(project)) continue;
+          const row: Row = evidence.state === "quiet" && (truncated || gaps.has(evidence.projectKey)) ? {
+            ...evidence, partial: true, state: "unknown", detail: "Factory coverage is incomplete.",
+          } : evidence;
           if (row.kind !== "project") counts[row.state] = (counts[row.state] ?? 0) + 1;
           matches.push(item(row, instanceId, computer));
         }
         return { instanceId, computer, status, partial, counts };
       });
       matches.sort((a, b) => priority[a.state] - priority[b.state] || (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0));
+      // Reachable peers alone give us no evidence of the full fleet on a cold call.
+      const visibleAnswersComplete = computers.length > 0 && !omitted && computers.every(row => row.status === "ok" && !row.partial);
       return {
         scope: id ? "Only the requested computer." : "Only computers visible to this phone. Other computers may be offline or not shared.",
-        complete: computers.length > 0 && !omitted && computers.every(row => row.status === "ok" && !row.partial),
+        complete: !!id && visibleAnswersComplete, visibleAnswersComplete,
         computers, omitted, items: matches.slice(0, limit), more: Math.max(0, matches.length - limit),
       };
     } finally {
