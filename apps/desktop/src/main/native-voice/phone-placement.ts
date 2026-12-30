@@ -72,6 +72,12 @@ export class PhonePlacement {
     return this.excluded.has(this.key(id));
   }
 
+  /** An unlisted profile may share hardware with any exclusion. */
+  needsMachineIdentity(id: string) {
+    return this.excluded.size > 0 && (!this.hardware.has(id)
+      || [...this.excluded.keys()].some(key => key.startsWith("instance:")));
+  }
+
   started(id: string) {
     const key = this.key(id);
     this.starts.set(key, (this.starts.get(key) ?? 0) + 1);
@@ -85,7 +91,10 @@ export class PhonePlacement {
       const key = "machine:" + row.host.machineId;
       const old = this.key(id);
       if (old === key) continue;
-      if (this.excluded.has(old)) this.excluded.set(key, Symbol());
+      if (this.excluded.has(old)) {
+        this.excluded.set(key, Symbol());
+        if (!this.hardware.has(id)) this.excluded.delete(old);
+      }
       if (!this.hardware.has(id) && this.starts.has(old)) {
         this.starts.set(key, (this.starts.get(key) ?? 0) + this.starts.get(old)!);
         this.starts.delete(old);

@@ -391,7 +391,6 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const removeRpc = policy.setPwf3RpcDelegate(async (frame, signal, session) => {
     const started = performance.now();
     const { navigation } = get(session);
-    if (starts?.handle(frame, session)) return;
     if (await delegation?.handle(frame, signal, session) || await native.handle(frame, signal, session)) return;
     if (await resources.handle(session, frame, signal) || await realtime.handle(session, frame, signal)) return;
     if (await navigation.handle(frame, signal, relay(session, started), relayDescribe(session, started))) return;
@@ -841,7 +840,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   carrier.supportsNative = method => method === "thread.describe" || method === "collection.read"
     || supportsApplicationMethod(method) || resourceMethods.includes(method) || !!supportsNative?.(method)
     || (method === "connect.image" && !!(host.connectThreads?.threads.images || host.connectThreads?.threads.pictures))
-    || (method === "connect.admitStart" && !!starts) || (method === "connect.checkStart" && !!delegation)
+    || (method === "connect.admitStart" && !!starts && !!delegation) || (method === "connect.checkStart" && !!delegation)
     || (method === "connect.inbox" && !!host.connectThreads?.threads.inbox);
   carrier.routedNavigation = true;
   carrier.adaptClient = (session, callbacks) => {
@@ -1325,6 +1324,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       for (const session of sessions.keys()) session.close();
       stopRefresh?.();
       stopThreadChanges?.();
+      if (starts?.owner?.ask === native.admitStart) starts.owner = undefined;
       delegation?.dispose();
       resources.dispose();
       streams.dispose();

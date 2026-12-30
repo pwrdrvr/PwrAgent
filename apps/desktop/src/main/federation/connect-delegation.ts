@@ -8,7 +8,7 @@ import { fields, type Session } from "@pwragent/federation/pwf3-transport/sessio
 import { eventFields, subscriptionReset } from "@pwragent/federation/pwf3-transport/subscriptions";
 import { Pwf3CollectionId as Id, Pwf3FrameType, Pwf3PeerRole, Pwf3ProfileId, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { phoneGit, phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
-import { isResourceMethod, route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
+import { isResourceMethod, route as routeSchema, voiceStart } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { ConnectActions, type ConnectActionsPort } from "./connect-actions";
 import { viewerService, type ConnectOperations } from "./connect-operations";
@@ -126,10 +126,17 @@ export class ConnectDelegation {
     if (frame.lane === 3) return this.subscribe(frame, signal, session);
     if (frame.lane !== 2 || frame.frameType !== 1) return false;
     const envelope = body(frame.payload);
-    if (!originates(envelope.get(5))) return false;
     const reply = (frameType: 2 | 3, payload: Uint8Array) => {
       if (!signal.aborted) session.send({ lane: 2, streamId: frame.streamId, flags: 0, frameType, payload: Buffer.from(payload) });
     };
+    if (envelope.get(1) === "connect.admitStart") {
+      // Only a directly authenticated desktop can redeem the exact live request.
+      const allowed = !signal.aborted && !envelope.has(5)
+        && this.port.starts?.accept(session, decodeValue(voiceStart, envelope.get(3)!));
+      reply(2, fields(allowed === true));
+      return true;
+    }
+    if (!originates(envelope.get(5))) return false;
     if (this.active >= maxActive) {
       reply(3, encodeWireError({ code: E.ERR_OVERLOADED_BUSY, retryable: true }));
       return true;

@@ -1,13 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { connectDevice } from "@pwragent/federation/pwf3-transport/connect-route";
-import { body, tuple } from "@pwragent/federation/pwf3-navigation/wire";
-import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
-import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
+import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import { Pwf3ConnectVersion, Pwf3ProfileId, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { voiceStart, type VoiceStart } from "@pwragent/shared/contracts/pwf3-registry";
-import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DashboardGateway } from "./connect-dashboard";
 
 export function launchOperation(caller: import("@pwragent/shared/contracts/federation-tools").PwrAgentFederationContext) {
@@ -89,15 +88,6 @@ export class ConnectStartAdmissions {
       && this.consume(request, session);
   }
 
-  handle(frame: Pwf3Frame, session: Session) {
-    if (frame.lane !== 2 || frame.frameType !== 1) return false;
-    const envelope = body(frame.payload);
-    if (envelope.get(1) !== "connect.admitStart") return false;
-    const allowed = !envelope.has(5) && this.accept(session, decodeValue(voiceStart, envelope.get(3)!));
-    session.send({ lane: 2, flags: 0, streamId: frame.streamId, frameType: 2, payload: fields(allowed) });
-    return true;
-  }
-
   /** The desktop principal must still pass its ordinary placement and origin checks. */
   bind(ref: VoiceStart, source: string, check: () => void): PhoneStart {
     if (ref.source !== source || !connectDevice.test(ref.device)) denyStart();
@@ -148,10 +138,10 @@ export function startRoute(gateway: DashboardGateway, phone: Session, destinatio
   const check = () => {
     if (resolve()?.session !== link?.session) denyStart();
   };
-  const request = async (method: string, params: DetCbor) => {
+  const request = async (method: string, params: DetCbor, budget = 20_000) => {
     check();
     if (!link) denyStart();
-    const result = await link.call(method, params, 20_000, AbortSignal.any([phone.signal, AbortSignal.timeout(20_000)]), {
+    const result = await link.call(method, params, budget, AbortSignal.any([phone.signal, AbortSignal.timeout(budget)]), {
       destination, path: [device, local], delegatedCaller: "phone:" + device, effectiveScopeMask: 15n,
     });
     check();

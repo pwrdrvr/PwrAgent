@@ -357,8 +357,8 @@ describe("ordinary tools", () => {
     expect(forward).not.toHaveBeenCalled();
   });
 
-  it.each([0, 3, 7] as const)("lists only owner-shared profiles and recommends only manageable ones (grant %i)", async grant => {
-    const gateway = await voiceGateway(grant);
+  it.each([[0, 22], [3, 22], [7, 20], [7, 22]] as const)("lists only owner-shared profiles and recommends manageable destinations (grant %i, version %i)", async (grant, version) => {
+    const gateway = await voiceGateway(grant, version);
     await talk(await gateway.dial());
     const instances = [gatewayId, gateway.remote].map(instanceId => ({
       instanceId, isLocal: instanceId === gatewayId, status: "connected", capabilities: ["thread_navigation", "turn_control", "launchpad_metadata"],
@@ -368,7 +368,7 @@ describe("ordinary tools", () => {
     expect(ok).toBe(true);
     expect(value.instances.map((item: { instanceId: string }) => item.instanceId)).toEqual(grant ? [gatewayId, gateway.remote] : [gatewayId]);
     // An operating owner link supplies manage only when the phone itself has it.
-    expect(new Set(value.suggestedInstanceIds)).toEqual(new Set(grant === 7 ? [gatewayId, gateway.remote] : [gatewayId]));
+    expect(new Set(value.suggestedInstanceIds)).toEqual(new Set(grant === 7 && version === 22 ? [gatewayId, gateway.remote] : [gatewayId]));
   });
 
   it("acts only where this phone may act, on the thread that was named, and passes on no file or access", async () => {
@@ -593,21 +593,43 @@ it("requires a playback offer even if another development build advertises the s
 });
 
 // #5992. The owner of the proposal and the owner of the work need not match.
-it.each(["admit", "revoke", "exclude", "change", "lost"] as const)("uses the authenticated pin despite a stale duplicate label (%s)", async change => {
-  const gateway = await voiceGateway(7, 22);
+it.each(["admit", "revoke", "exclude", "change", "lost", "duplicate", "unknown", "sibling", "earlier", "reader", "denied", "claimed"] as const)(
+  "uses the authenticated pin despite a stale duplicate label (%s)", async change => {
+  const gateway = await voiceGateway(7, 22, change === "duplicate" ? ["Studio", "Studio"] : undefined);
   const target = gateway.owners[1]!;
   gateway.gateway.grants.set(target.id, 7);
   target.grants.set(gatewayId, 7);
-  await link(gateway.gateway, target, 22);
+  await link(gateway.gateway, target, change === "earlier" ? 20 : 22);
+  if (change === "reader") gateway.owners[0]!.grants.set(gatewayId, 3);
+  if (change === "denied") target.grants.set(gatewayId, 3);
   gateway.desks.get(gateway.remote)!.state.todos = [{
     id: "card", backend: "codex", threadId: "same", title: "Audit", kind: "handoff", status: "open", createdAt: 1, updatedAt: 1,
     action: { type: "start_thread", prompt: "Audit it.", executionMode: "default",
       directorDestination: { instanceId: target.id, instanceLabel: "Studio 1", isLocal: false } },
   } as ThreadTodo];
-  const line = await talk(await gateway.dial());
+  const line = await talk(await gateway.dial(15n, undefined, undefined, "00000000-0000-4000-8000-000000000300"));
   const args = { key: await waitingKey(gateway, "todo"), instanceId: gateway.remote };
-  await gateway.voice.tool("read_waiting", args);
+  if (change === "sibling" || change === "unknown") {
+    if (change === "sibling") {
+      const instances = [gatewayId, target.id].map(instanceId => ({
+        instanceId, isLocal: instanceId === gatewayId, status: "connected", capabilities: [], host: { machineId: "one" },
+      }));
+      const list = await gateway.voice.tool("list_federation_instances", {}, async () => ({
+        success: true, contentItems: [{ type: "inputText", text: JSON.stringify({ instances }) }],
+      }));
+      expect(list.value.instances).toHaveLength(2);
+    }
+    expect((await gateway.voice.tool("set_computer_use", { instanceId: gatewayId, use: "exclude" })).ok).toBe(true);
+  }
+  const read = await gateway.voice.tool("read_waiting", args);
+  expect(read.ok).toBe(true);
+  expect(JSON.stringify(read.value)).not.toContain(target.id);
   const { value } = await gateway.voice.tool("ask_for_approval", args);
+  if (["duplicate", "unknown", "sibling", "earlier", "reader", "denied"].includes(change)) {
+    expect(value.needsTap).toBe(true);
+    expect(line.asks()).toEqual([]);
+    return;
+  }
   expect(value.needsTap).toBeUndefined();
   expect(value.say).toContain("Studio 2");
   await readOut(gateway, line, value.say);
@@ -617,7 +639,8 @@ it.each(["admit", "revoke", "exclude", "change", "lost"] as const)("uses the aut
     phoneStart!.check();
     await startsFor(target.connectBridge).bind(phoneStart!.ref, gateway.remote, () => {}).admit();
     launches.push(phoneStart!.ref.destination);
-    if (change === "lost") throw new Error("lost answer");
+    if (change === "claimed") gateway.owners[0]!.grants.set(gatewayId, 3);
+    if (change === "lost" || change === "claimed") throw new Error("lost answer");
     return { updatedAt: 2 };
   });
   if (change === "revoke") target.grants.set(gatewayId, 3);
@@ -628,9 +651,9 @@ it.each(["admit", "revoke", "exclude", "change", "lost"] as const)("uses the aut
   }
   await person(gateway, line, "Go ahead and approve it.");
   await vi.waitFor(() => expect(["allowed", "closed"]).toContain(line.state()));
-  const admitted = change === "admit" || change === "lost";
+  const admitted = change === "admit" || change === "lost" || change === "claimed";
   expect(run).toHaveBeenCalledTimes(admitted ? 1 : 0);
   expect(launches).toEqual(admitted ? [target.id] : []);
   expect(line.state()).toBe(change === "admit" ? "allowed" : "closed");
-  if (change === "lost") expect(gateway.voice.speak).toHaveBeenCalledWith(expect.stringContaining("don’t know"));
+  if (change === "lost" || change === "claimed") expect(gateway.voice.speak).toHaveBeenCalledWith(expect.stringContaining("don’t know"));
 });

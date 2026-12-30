@@ -28,6 +28,7 @@ export type PhoneReach = {
   /** The gateway's own instance ID. */
   local(): string | undefined;
   startDestination?(owner: string | undefined, card: NonNullable<Detail["todo"]>): string | undefined;
+  supportsStart?(destination: string): boolean;
   canStart?(destination: string): Promise<boolean>;
   prepareStart?(id: string, owner: string | undefined, operation: string, live: () => void): {
     start: import("../federation/connect-start-admission").PhoneStart;
@@ -350,7 +351,7 @@ export class PhoneVoiceCall {
     const need = NEEDS[tool] ?? READ;
     this.allow(owner, need);
     const epoch = this.startEpoch;
-    if (tool === "create_instance_thread" && this.uncertainStart) throw new UnansweredError(MAYBE);
+    if (tool === "create_instance_thread" && this.uncertainStart) throw new Refusal("I didn’t start this one. An earlier start is still unconfirmed.");
     const guard = tool === "create_instance_thread" && instanceId
       ? this.reach.prepareStart?.(instanceId, undefined, operation ?? randomUUID(), () => this.checkStart(instanceId, epoch)) : undefined;
     let result: Record<string, unknown>;
@@ -384,10 +385,11 @@ export class PhoneVoiceCall {
   }
 
   private checkStart(id: string, epoch: number) {
-    if (this.uncertainStart) throw new UnansweredError(MAYBE);
+    if (this.uncertainStart) throw new Refusal("I didn’t start this one. An earlier start is still unconfirmed.");
     if (this.ended || !this.sound.visible || this.startEpoch !== epoch) throw new Refusal("The phone is locked or the call changed.");
     this.allow(this.owner(id), MANAGE);
     if (this.placement.excludes(id)) throw new Refusal("That computer is excluded from new work for this call.");
+    if (this.placement.needsMachineIdentity(id)) throw new Refusal("List the computers again first so I can check exclusions.");
   }
 
   private async forwardOrdinary(tool: string, args: Record<string, unknown>, owner: string | undefined,
@@ -480,7 +482,8 @@ export class PhoneVoiceCall {
         const candidates = previous && !cursor ? previous.filter(row => readable.has(row.instanceId)).concat(connected) : connected;
         const page = this.placement.page(candidates, id => {
           const access = this.reach.access(this.owner(id));
-          return this.port.acts && access !== "offline" && (access & MANAGE) === MANAGE;
+          return this.port.acts && access !== "offline" && (access & MANAGE) === MANAGE
+            && this.reach.supportsStart?.(id) !== false;
         }, Date.now());
         if (previous && typeof cursor === "string") {
           previous.push(...connected);

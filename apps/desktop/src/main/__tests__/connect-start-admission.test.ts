@@ -16,7 +16,10 @@ vi.mock("../app-server/navigation-query-source", () => ({ loadLocalNavigationQue
 for (const local of [true, false]) {
   it.each(["lock", "exclude", "disconnect", "changed", "revoke", "lost", "accepted"])("checks the phone after project preparation (" + (local ? "local" : "peer") + ", %s)", async change => {
     const gateway = await voiceGateway(7, 22);
-    const line = await talk(await gateway.dial());
+    const pairing = "00000000-0000-4000-8000-000000000400";
+    const line = await talk(await gateway.dial(15n, undefined, undefined, pairing));
+    expect(line.phone.session.localId).toBe(pairing);
+    expect(line.phone.session.localId).not.toBe(gatewayId);
     const instanceId = local ? gatewayId : gateway.remote;
     const directory = { key: "dir:/repo", kind: "directory", label: "Repo", path: "/repo", threadKeys: [] };
     const waiting = Promise.withResolvers<void>(), ready = Promise.withResolvers<void>();
@@ -37,6 +40,7 @@ for (const local of [true, false]) {
         launches.push(instanceId);
         if (change === "lost") {
           gateway.gateway.grants.set(gateway.remote, 3);
+          if (local) throw new Error("provider reply lost");
           throw Object.assign(new Error("reply lost"), { uncertain: true });
         }
         return { backend: "codex", threadId: "new", executionMode: "default", workMode: "local" };
@@ -60,11 +64,17 @@ for (const local of [true, false]) {
     if (change === "lock") await line.say({ visible: false });
     if (change === "exclude") await gateway.voice.tool("set_computer_use", { instanceId, use: "exclude" });
     if (change === "disconnect") line.phone.close();
-    if (change === "changed") gateway.peer.close();
-    if (change === "revoke") gateway.owners[0]!.grants.set(gatewayId, 3);
+    if (change === "changed") {
+      if (local) gateway.gateway.id = "00000000-0000-4000-8000-000000000777";
+      else gateway.peer.close();
+    }
+    if (change === "revoke") {
+      if (local) line.phone.pin.scopes = 3n;
+      else gateway.owners[0]!.grants.set(gatewayId, 3);
+    }
     ready.resolve();
     const result = await action;
-    const permitted = change === "accepted" || (local && (change === "changed" || change === "revoke"));
+    const permitted = change === "accepted";
     if (change === "lost") {
       expect(result.value.code).toBe("outcome_unknown");
       const retry = vi.fn();

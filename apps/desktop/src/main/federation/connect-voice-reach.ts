@@ -65,8 +65,9 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
         if (link && typeof link !== "string" && supportsStart(link.session) && (link.grant & 15) === 15) {
           const route = startRoute(gateway, phone, owner);
           const response = await route.request("connect.inbox", encodeInboxCall({ ...command, identifyStart: true }));
-          if (!response.ok) throw new Error(refused(response.error.code));
-          return decodeInboxReply("item", response.value);
+          if (response.ok) return decodeInboxReply("item", response.value);
+          // A reader can still inspect the plain card without permission to run it.
+          if (response.error.code !== E.ERR_SCOPE_DENIED) throw new Error(refused(response.error.code));
         }
       }
       const params = encodeInboxCall(command.tag === "item" && !owner && caller(phone).allows(15n)
@@ -111,6 +112,11 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
       const ids = [gateway.local(), ...gateway.access?.(phone).keys() ?? []];
       const matches = ids.filter(id => destinationRef(card.id, card.updatedAtMs, id).equals(startDestination));
       return matches.length === 1 ? matches[0] : undefined;
+    },
+    supportsStart: id => {
+      if (id === gateway.local()) return true;
+      const link = gateway.threads?.(session(), id);
+      return !!link && typeof link !== "string" && supportsStart(link.session);
     },
     canStart: async id => {
       const phone = session();
@@ -225,11 +231,15 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
         return;
       }
       const route = startRoute(gateway, phone, owner);
-      const response = await route.request("command.dispatch", args).catch(() => undefined);
+      const response = await route.request("command.dispatch", args, 120_000).catch(() => undefined);
       if (response?.ok) return;
       if (response && new Set<E>([E.ERR_SCOPE_DENIED, E.ERR_CONFLICT, E.ERR_INVALID_REQUEST, E.ERR_RESOURCE_NOT_FOUND]).has(response.error.code)) {
-        throw new Error(refused(response.error.code));
+        throw new Error(("message" in response.error && response.error.message) || refused(response.error.code));
       }
+      // Only a receipt can turn an unanswered dispatch into success. A missing
+      // receipt, a disconnect or lost permission cannot establish non-execution.
+      const receipt = await route.request("command.receipt", tuple(tag, id, as.id, target)).catch(() => undefined);
+      if (receipt?.ok) return;
       throw new UnansweredError("Check the start on that computer when parked.");
     },
   };

@@ -965,6 +965,7 @@ async function createInstanceThread(
   // The owner can return the same creation if the provider redelivers the
   // tool call or the connection drops after the owner accepted it.
   let response: Awaited<ReturnType<typeof backend.materializeDirectoryLaunchpad>>;
+  let admittedLocally = false;
   try {
     if (phoneStart) {
       if (draft.executionMode !== "default") return failure("forbidden", "The phone cannot raise access.");
@@ -998,6 +999,7 @@ async function createInstanceThread(
             const refusal = await validatePlacement(effectiveArgs, messageOrigin);
             if (refusal && !refusal.ok) throw Object.assign(new Error(refusal.error.message), { code: E.ERR_SCOPE_DENIED });
             await phoneStart.admit();
+            admittedLocally = true;
           },
         } : { voiceStart: phoneStart.ref })),
         ...(!instance.isLocal && {
@@ -1012,7 +1014,7 @@ async function createInstanceThread(
       },
     );
   } catch (error) {
-    if (!isOutcomeUnknown(error)) {
+    if (!admittedLocally && !isOutcomeUnknown(error)) {
       if (error instanceof Error && "code" in error && error.code === E.ERR_RESOURCE_NOT_FOUND) {
         return failure("not_found", `${instance.label} could not start ${directory.label}. ${error.message}`);
       }

@@ -1976,7 +1976,7 @@ export class ThreadTodoService {
       }
       return this.finish(id, startResult(started));
     } catch (error) {
-      if ((builder || options.phoneStart) && error instanceof ThreadTodoError && error.code === "conflict") throw error;
+      if (error instanceof ThreadTodoError && (options.phoneStart || builder && error.code === "conflict")) throw error;
       if (action.type === "merge_pull_request") {
         const terminal = this.lookupTerminalForTodo(todo);
         if (terminal) {
