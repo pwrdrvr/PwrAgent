@@ -1095,7 +1095,7 @@ BlueOak-1.0.0
 - minipass-flush@1.0.7 | https://github.com/isaacs/minipass-flush
 - path-scurry@3.0.0 | https://github.com/isaacs/path-scurry
 - sax@1.6.1 | https://github.com/isaacs/sax-js
-- tar@8.1.12 | https://github.com/isaacs/node-tar
+- tar@8.2.2 | https://github.com/isaacs/node-tar
 
 BSD-2-Clause
 ~~~~~~~~~~~~
@@ -4135,7 +4135,7 @@ Applies to:
 - minipass-flush@1.0.7 (BlueOak-1.0.0)
 - path-scurry@3.0.0 (BlueOak-1.0.0)
 - sax@1.6.1 (BlueOak-1.0.0)
-- tar@8.1.12 (BlueOak-1.0.0)
+- tar@8.2.2 (BlueOak-1.0.0)
 
 Representative file: @isaacs/nonrecursive-glob-match@1.1.0/LICENSE.md
 

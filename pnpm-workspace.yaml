@@ -24,6 +24,8 @@ minimumReleaseAgeExclude:
   # and GHSA-25mm-r35j-6hgm, published 2026-11-29 and 2026-11-30.
   - 'cross-spawn@7.1.2'
   - 'tar@8.0.4'
+  # Security release published 2026-12-27 for GHSA-q375-c72j-q2hj and GHSA-h4px-73qx-fmc4.
+  - 'tar@8.2.2'
   # Explicit Codex protocol upgrade; the published type changes were inspected.
   - '@pwrdrvr/codex-app-server-protocol@0.174.0'
   # Operator approved the exact SDK and platform package exceptions on
@@ -224,7 +226,7 @@ overrides:
   "semver@>=6 <6.3.2": "6.3.2"
   "semver@>=7 <7.8.6": "7.8.6"
   "source-map-js": "1.2.2"
-  "tar@<8.1.12": "8.1.12"
+  "tar@<8.2.2": "8.2.2"
   "tmp": "0.2.7"
   "undici@6": "6.29.1"
   "undici@7": "7.30.1"
