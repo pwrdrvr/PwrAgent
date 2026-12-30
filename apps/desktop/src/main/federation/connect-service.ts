@@ -604,6 +604,11 @@ class ManagedConnect {
         listed: (phone, owner) => runtime.connectBridge.listed(phone, owner),
         threads: (phone, owner) => runtime.connectBridge.ownerThreads(phone, owner),
         labels: () => connectPeerDisplayLabels(runtime.connectedPeerTargets()),
+        candidates: () => {
+          const peers = runtime.connectedPeerTargets();
+          const names = connectPeerDisplayLabels(peers);
+          return new Map(peers.map(({ target: { instanceId } }) => [instanceId, names.get(instanceId)]));
+        },
         retained: (device, grants, owners) => open()
           && this.pins.some(pin => !pin.revoked && pin.id === device && (pin.scopes & grants) === grants)
           ? runtime.connectBridge.remainingSummaryOwners(owners) : undefined,

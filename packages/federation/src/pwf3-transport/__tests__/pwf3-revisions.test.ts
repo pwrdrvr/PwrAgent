@@ -139,7 +139,13 @@ function startCases(marked: boolean): Witness[] {
       reply: tuple(detail, new Uint8Array(32), undefined, tuple(cardRow, [], "Audit", new Uint8Array(32), marked ? new Uint8Array(32) : undefined)) },
   ];
 }
+const catalog = { ...phone, floor: 25, change: "computerCatalog", method: "connect.computers" };
+const scan = new Uint8Array(16).fill(1), selected = new Uint8Array(16).fill(2), next = new Uint8Array(16).fill(3);
 const witnesses: Witness[] = [
+  { ...catalog, request: tuple("scan"), reply: tuple(scan, [], next) },
+  { ...catalog, request: tuple("scan", scan, next), reply: tuple(scan, [tuple("owner", "Office", 7, 16, "ABCDEF12")]) },
+  { ...catalog, request: tuple("threads", scan, "owner"), reply: tuple(selected, [], next) },
+  { ...catalog, request: tuple("threads", selected, "owner", next), reply: tuple(selected, []) },
   { change: "phoneRelay", profile: 13, floor: 23, grant: 3n, method: "connect.phoneGrant", request: tuple(), reply: tuple(15) },
   ...startCases(false), ...startCases(true),
   { ...admission, method: "connect.admitStart", request: minimalReference, reply: false, grant: 7n },
@@ -247,7 +253,8 @@ function probe(w: Witness) {
   if (profile === 11) expect(gate(floor, grant, false, 4)).toBe(771);
   if (ingress) {
     if (method !== "thread.history") expect(gate(floor, grant, false)).toBe(514);
-    expect(connectCallVersion(method, request)).toBe(method === "connect.voice" ? undefined : w.plain && method === "connect.inbox" ? 11 : floor);
+    expect(connectCallVersion(method, request)).toBe(method === "connect.voice" || method === "connect.computers" ? undefined
+      : w.plain && method === "connect.inbox" ? 11 : floor);
   }
   validatePwf3Response(method, request, reply, CORE_NATIVE | (w.features ?? 0n));
   if (w.stream) validatePwf3StreamItem(method, request, decode(wire(w.stream)), CORE_NATIVE);

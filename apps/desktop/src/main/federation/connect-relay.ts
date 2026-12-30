@@ -28,6 +28,7 @@ export class ConnectRelay {
 
   constructor(private readonly port: {
     local(): string; threads: ConnectBridge["ownerThreads"]; listed?: ConnectBridge["listed"];
+    admit?(phone: Session, owner: string): (() => boolean) | undefined;
     resources?(): import("./pwf3-resource-rpc").ResourceRpc | undefined;
     operations?(): ConnectOperations | undefined;
   }) {}
@@ -80,7 +81,12 @@ export class ConnectRelay {
     }
     const call = decodeNativeRequest(phone, "incoming", method, params, envelope.get(5));
     if (!call.ok) return call;
-    const owner = this.live(phone, route.destination, voice);
+    phone.refresh();
+    const listed = voice || !this.port.listed || this.port.listed(phone, route.destination);
+    const selected = !listed && version <= Pwf3ConnectVersion.factoryFeed && !(call.value.operation.requiredGrantScopes & ~15n)
+      ? this.port.admit?.(phone, route.destination) : undefined;
+    if (!listed && !selected) return failure(E.ERR_PEER_OFFLINE);
+    const owner = this.port.threads(phone, route.destination);
     if (owner === "offline") return failure(E.ERR_PEER_OFFLINE);
     // An older owner refuses what its build does not serve to phones.
     if (owner === "denied" || owner.version < version) return failure(E.ERR_SCOPE_DENIED);
@@ -102,12 +108,13 @@ export class ConnectRelay {
       let currentGrant = owner.currentGrant;
       const currentOwner = () => {
         phone.refresh();
+        if (selected && !selected()) return E.ERR_PEER_OFFLINE;
         const grant = currentGrant?.();
         if (grant !== undefined) {
           if ((grant & 3) !== 3 || (BigInt(grant) & phone.receiveScopes & required) !== required) return E.ERR_SCOPE_DENIED;
           return;
         }
-        const live = this.live(phone, destination, voice);
+        const live = selected ? this.port.threads(phone, destination) : this.live(phone, destination, voice);
         if (live === "offline" || (typeof live !== "string" && live.session !== owner.session)) return E.ERR_PEER_DISCONNECTED;
         if (live === "denied" || (BigInt(live.grant) & phone.receiveScopes & required) !== required) return E.ERR_SCOPE_DENIED;
         currentGrant = live.currentGrant;

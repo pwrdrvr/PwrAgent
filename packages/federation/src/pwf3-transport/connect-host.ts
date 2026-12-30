@@ -94,7 +94,8 @@ export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"],
       || method === "events.subscribe" || method === "thread.subscribe"
       || (!!options.local && (method === "command.dispatch" || method === "command.receipt"))
       || (!!services && (isResourceMethod(method) || method === "domain.read" || method === "relay.pty"))
-      || (dashboard && (method === "connect.link" || method === "connect.image" || method === "connect.inbox" || method === "connect.voice")),
+      || (dashboard && (method === "connect.link" || method === "connect.image" || method === "connect.inbox"
+        || method === "connect.voice" || method === "connect.computers")),
     pins, verifiedConnectIngress, directionalStreams: !!services,
     ready: !dashboard ? options.connected : session => {
       enableSubscriptionRouting(session);

@@ -124,6 +124,33 @@ summaries. A partial response is marked as catching up. Remote rows include
 the federation instance ID, so they never open the gateway’s similarly named
 threads, reviews, drafts or reply routes.
 
+The dashboard can list 31 other computers through a gateway. With CONNECT
+v25 on the phone and gateway, tap the computer status above the list and
+choose **Other computers…** under the connection you want to use. Each tap
+checks up to 16 more candidates. **Keep looking** checks the next batch.
+A batch can be empty even when there are more batches to check. A short
+code beside each name helps distinguish computers with the same name.
+
+Choose a computer to see up to 25 of its threads at a time, including their
+project names. Tap a thread to open it, or **New thread** to choose a project
+and confirm a start on that computer if permitted. The picker leaves the
+combined dashboard unchanged. It does not refresh in the background or add
+these threads to saved lists. Use **Refresh** in a thread to see new messages.
+The picker supports reading, replies and new
+threads within the computer's permissions. It does not offer terminal, file
+transfer or attached review tools. Check again if the connection changes, a scan
+takes longer than two minutes or the selected view expires after about 15
+minutes. Keep **New thread** open until Start finishes. If the connection
+drops, the computer may have started the thread. Check its list again
+before sending the first message. Older phones and gateways keep the
+existing dashboard.
+
+The gateway verifies each candidate before returning its name. It checks
+the selected route and access again on use. An unavailable computer cannot
+be distinguished in the list from one that is not shared with this phone.
+The continuation can reveal roughly how many candidates remain to check.
+It gives neither their identities nor a count of accessible computers.
+
 On CONNECT v5 a remote row opens its own thread through the gateway. Pairing
 the phone is the only approval: Read only or Read and send applies to every
 connected computer, within the access that computer already gives the

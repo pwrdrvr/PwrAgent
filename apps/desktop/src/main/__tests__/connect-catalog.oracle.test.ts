@@ -1,0 +1,171 @@
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
+import * as protocol from "@pwragent/shared/contracts/pwf3";
+import { Pwf3ConnectVersion, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { createThreadDispatch, fields, projectTargets, readHistory, transcriptItems, tuple } from "../../../../../packages/federation/relay/viewer";
+import { ConnectReads } from "../federation/connect-reads";
+import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
+import { ScriptedComputer } from "./helpers/connect-computer";
+import { connectPhone, phoneIdentity } from "./helpers/connect-phone";
+import { gatewayId, link, ownerIds, thread, topology } from "./helpers/connect-topology";
+
+vi.mock("../app-server/navigation-query-source", () => ({ loadLocalNavigationQueryIndex: async () => ({ threads: [], directories: [] }) }));
+vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({}) }));
+vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
+
+const identity = (i: number) => "00000000-0000-4000-8000-" + String(i).padStart(12, "0");
+const pairing = identity(999);
+const rows = (value: DetCbor | undefined) => {
+  if (!Array.isArray(value)) throw new Error("Expected a page");
+  return value.map(row => fields(row));
+};
+
+function fleet(size: number) {
+  const pem = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const bridge = new ConnectBridge();
+  const gateway = { id: pairing, identity: Pwf3IdentityKeyStore.fromPem(pairing, pem), connectBridge: bridge };
+  const computers = Array.from({ length: size }, (_, i) => new ScriptedComputer(identity(i + 1), 1));
+  const user = phoneIdentity();
+  const reads = new ConnectReads({
+    canonicalReview: async () => undefined, read: async () => ({}),
+    index: async () => ({ directories: [], threads: [] }),
+    gateway: {
+      local: () => gatewayId, owners: phone => bridge.summaryOwners(phone),
+      candidates: () => new Map(computers.map(peer => [peer.id, "Office"])),
+      threads: (phone, owner) => bridge.ownerThreads(phone, owner),
+      listed: (phone, owner) => bridge.listed(phone, owner),
+      summaryReader: (phone, owner) => bridge.summaryReader(phone, owner),
+      discover: (phone, owner) => bridge.discover(phone, owner),
+    },
+  });
+  for (const peer of computers) peer.connect(bridge);
+  onTestFinished(() => {
+    reads.dispose();
+    for (const peer of computers) peer.link?.abort();
+  });
+  const traffic = { bytes: 0, frames: 0 };
+  const dial = async (version?: number) => {
+    const phone = await connectPhone(gateway, reads, 15n, user, true, version, {
+      deliver(_direction, bytes, receive) {
+        traffic.bytes += bytes.length;
+        traffic.frames++;
+        queueMicrotask(() => receive(bytes));
+      },
+    });
+    onTestFinished(phone.close);
+    return phone;
+  };
+  return { dial, traffic, computers };
+}
+
+it.each([31, 32, 65])("reaches permitted extras without replacing the dashboard on the same device at T=%i", async count => {
+  const { dial, traffic, computers } = fleet(count);
+  const dashboard = tuple(1, tuple("gateway", "summary"), undefined, 50);
+  // The signed phone (8cbb433a19) offers CONNECT 19 and Git 3. Limit
+  // only its offer. This fixture's gateway uses the separate gateway leg.
+  const offers = protocol.pwf3ProfileOffers;
+  const limit = vi.spyOn(protocol, "pwf3ProfileOffers").mockImplementation((leg, supported) => {
+    const profiles = offers(leg, supported);
+    return leg === "services" ? profiles.set(13, 19).set(5, 3) : profiles;
+  });
+  const signed = await dial().finally(() => limit.mockRestore());
+  expect(signed.viewer.connect).toBe(19);
+  const signedHead = await signed.viewer.read("collection.read", dashboard);
+  expect(rows(fields(signedHead.get(10)).get(1))).toHaveLength(32);
+  signed.close();
+  const old = await dial(20);
+  expect(old.viewer.connect).toBe(20);
+  const earlier = await old.viewer.read("collection.read", dashboard);
+  expect(rows(fields(earlier.get(10)).get(1))).toHaveLength(32);
+  old.close();
+  const { viewer, session } = await dial();
+  expect(session.localId).toBe(pairing);
+  expect(viewer.connect).toBe(Pwf3ConnectVersion.computers);
+  const head = await viewer.read("collection.read", dashboard);
+  expect(computers.slice(31).every(peer => peer.reads === 0)).toBe(true);
+  const seen = [];
+  let request = tuple("scan");
+  for (let i = 0; i < 3; i++) {
+    const before = { ...traffic };
+    const page = await viewer.read("connect.computers", request);
+    expect(traffic.frames - before.frames).toBe(4);
+    expect(traffic.bytes - before.bytes).toBeLessThan(2048);
+    const entries = rows(page.get(2));
+    seen.push(...entries.map(row => row.get(1)));
+    if (!page.has(3)) {
+      if (entries.length) {
+        const target = entries.at(-1)!.get(1);
+        const selected = await viewer.read("connect.computers", tuple("threads", page.get(1), target));
+        expect(rows(selected.get(2))[0]!.get(1)).toBe("000");
+      }
+      break;
+    }
+    request = tuple("scan", page.get(1), page.get(3));
+  }
+  expect(seen).toEqual(computers.slice(31).map(peer => peer.id));
+  expect(computers.slice(31).reduce((n, peer) => n + peer.reads, 0)).toBe(count - 31 + Number(count > 31));
+  const after = await viewer.read("collection.read", dashboard);
+  expect(after.get(10)).toEqual(head.get(10));
+  expect(after.get(2)).toEqual(head.get(2));
+});
+
+it("binds a same-name sibling's project, thread and launch to one phone session, then honors revocation", async () => {
+  const { gateway, owners, reads } = await topology(gatewayId, ownerIds, undefined, {}, ["Studio", "Studio"]);
+  const hub = owners[0]!, sibling = owners[1]!;
+  const version = Pwf3ConnectVersion.phoneRelay;
+  for (const a of [gateway, hub, sibling]) {
+    for (const b of [gateway, hub, sibling]) if (a !== b) a.grants.set(b.id, 7);
+    a.carrier.profiles = new Map(a.carrier.profiles).set(13, version);
+  }
+  const direct = Array.from({ length: 31 }, (_, i) => new ScriptedComputer(identity(100 + i), 1));
+  for (const peer of direct) peer.connect(gateway.connectBridge);
+  const first = await link(gateway, hub, version);
+  const last = await link(hub, sibling, version);
+  gateway.routes.set(sibling.id, { via: hub.id, version, revision: "a" });
+  sibling.routes.set(gateway.id, { via: hub.id, version, revision: "b" });
+  const pin = { ...gateway, id: pairing, identity: { ...gateway.identity, id: pairing } };
+  const phone = await connectPhone(pin, reads, 15n);
+  const { viewer } = phone;
+  const other = await connectPhone(pin, reads, 15n, phone.user);
+  onTestFinished(() => {
+    phone.close();
+    other.close();
+    first.close();
+    last.close();
+    for (const peer of direct) peer.link?.abort();
+  });
+  const scan = () => viewer.read("connect.computers", tuple("scan"));
+  const ids = (page: Awaited<ReturnType<typeof scan>>) => rows(page.get(2)).map(entry => entry.get(1));
+  sibling.phoneGrants.set(pairing + "/" + phone.user.id, 15);
+  expect(ids(await scan())).toEqual([hub.id]);
+  const grant = gateway.id + "/" + phone.user.id;
+  sibling.phoneGrants.set(grant, 15);
+  const page = await scan();
+  expect(ids(page)).toEqual([hub.id, sibling.id]);
+  const request = tuple("threads", page.get(1), sibling.id);
+  const offline = { code: E.ERR_PEER_OFFLINE };
+  await expect(projectTargets(viewer, sibling.id)).rejects.toMatchObject(offline);
+  await expect(other.viewer.read("connect.computers", request)).rejects.toMatchObject(offline);
+  const selected = await viewer.read("connect.computers", request);
+  expect(rows(selected.get(2))[0]!.get(4)).toContain(sibling.id);
+  const changed = vi.fn();
+  const focus = new AbortController();
+  viewer.focusThread(focus.signal, changed, () => {}, true);
+  const history = () => readHistory(viewer, { ...thread, remote: sibling.id });
+  expect(transcriptItems((await history()).get(1))[0]!.get(3)).toBe(sibling.state.text);
+  sibling.state.text = "New message";
+  sibling.state.changed();
+  expect(transcriptItems((await history()).get(1))[0]!.get(3)).toBe("New message");
+  expect(changed).not.toHaveBeenCalled();
+  focus.abort();
+  await expect(projectTargets(other.viewer, sibling.id)).rejects.toMatchObject(offline);
+  const projects = await projectTargets(viewer, sibling.id);
+  const project = rows(projects.get(6))[1]!;
+  expect(project.get(2)).toContain(sibling.id);
+  const launch = () => createThreadDispatch(sibling.id, randomUUID(), Date.now(), "codex", String(project.get(1)), undefined, "Only here");
+  await viewer.read("command.dispatch", await launch(), sibling.id);
+  sibling.phoneGrants.delete(grant);
+  await expect(viewer.read("command.dispatch", await launch(), sibling.id)).rejects.toMatchObject(offline);
+  expect([gateway.created, hub.created, sibling.created]).toEqual([[], [], ["Only here"]]);
+});

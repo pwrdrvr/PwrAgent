@@ -749,7 +749,7 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
   const ws: ViewerSocket = "sign" in pair ? pair.socket : browserSocket(host.hostname);
   let lastSubscription = 0;
   let feed: { abort: AbortController; thread: boolean } | undefined;
-  let focus: { abort: AbortController; changed(): void; reduced(scopes: number): void } | undefined;
+  let focus: { abort: AbortController; changed(): void; reduced(scopes: number): void; snapshotOnly: boolean } | undefined;
   let generation = 0;
   let currentPage: Fields | VerifiedWindow | undefined;
   let appendText: ((batch: Fields) => boolean) | undefined;
@@ -1111,11 +1111,11 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
     close,
     // The dashboard owns the socket. The foreground view owns its calls
     // and live projection, even across A–B–A on the same physical link.
-    focusThread(signal: AbortSignal, changed: () => void, reduced: (scopes: number) => void) {
+    focusThread(signal: AbortSignal, changed: () => void, reduced: (scopes: number) => void, snapshotOnly = false) {
       signal.throwIfAborted();
       check(!stopped && this.dashboard);
       deselect();
-      const active = focus = { abort: new AbortController(), changed, reduced };
+      const active = focus = { abort: new AbortController(), changed, reduced, snapshotOnly };
       const leave = () => { if (focus === active) deselect(); };
       signal.addEventListener("abort", leave, { once: true });
       active.abort.signal.addEventListener("abort", () => signal.removeEventListener("abort", leave), { once: true });
@@ -1430,7 +1430,8 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
         const deadline = method === "thread.window" ? Math.min(10000, windowBudget ?? 10000)
           : (dispatch && "sign" in pair) || link || image || inbox || voice || resource ? 30000 : 10000;
         // Another owner can stall on any call. That never ends this session.
-        const phoneRpc = "sign" in pair && (method === "collection.read" || history || method === "thread.window" || command || link || image || inbox || voice || resource || !!service || !!owner);
+        const phoneRpc = "sign" in pair && (method === "collection.read" || history || method === "thread.window" || method === "connect.computers"
+          || command || link || image || inbox || voice || resource || !!service || !!owner);
         // Session can abort a read or command silently at its deadline. Allow an error
         // to cross the wire, then cancel just this RPC and probe liveness
         // separately. Concurrent timeouts share one outstanding PING.
@@ -1468,7 +1469,9 @@ export async function openViewer(host: Machine, pair: CryptoKeyPair | PhoneIdent
           }
           try {
             validatePwf3Response(method, params, reply, keys?.features ?? Pwf3CoreFeature.CORE_NATIVE, keys?.navigation);
-            if (revision === generation) {
+            // Catalog routes serve explicit reads, not a standing subscription.
+            // A refused subscription would otherwise trigger another head read.
+            if (revision === generation && !(history && focus?.snapshotOnly)) {
               // Subscribe from exactly the cut on the installed page.
               const resume = decodeValue(replayCursor, reply.get(history ? 4 : 3)!);
               if (history) watchPage({ topic: "thread", scope: decodeValue(windowThread, params.get(1)) }, resume, owner, reply);

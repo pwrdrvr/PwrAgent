@@ -3393,6 +3393,21 @@ function buildRegistry() {
     profileVersion: Connect.placement, phoneRoute: { cases: [{ version: Connect.placement }] },
     requiresConnectOwner: true, allowedCallerRoles: gateways, coreFeatureBits: Feature.CORE_PHONE_OPERATIONS,
   });
+  const catalog = { profileVersion: Connect.computers, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
+  const computer = row({
+    owner: peer, name: opt(units(64)), access: one(3, 7, 15), version: integer(Connect.threads, Connect.factoryFeed),
+    code: refine(text(8, 8), "computer display code", value => /^[0-9A-F]{8}$/.test(value)),
+  });
+  register("connect.computers", ProfileId.CONNECT, 3n,
+    refine(row({ tag: lit("scan"), revision: opt(revision), cursor: opt(revision) }), "paired catalog continuation",
+      request => !!request.revision === !!request.cursor),
+    refine(row({ revision, computers: array(computer, 16), next: opt(revision) }), "distinct computers",
+      page => new Set(page.computers.map(entry => entry.owner)).size === page.computers.length),
+    { ...catalog, variant: "scan" });
+  register("connect.computers", ProfileId.CONNECT, 3n,
+    row({ tag: lit("threads"), revision, owner: peer, cursor: opt(revision) }),
+    row({ revision, threads: array(inventoryLinkRow, 25), next: opt(revision) }),
+    { ...catalog, variant: "threads" });
   // Direct only, like connect.link. A phone that can only read may still talk.
   // The gateway checks this phone's grant again for everything the voice does.
   for (const [tag, [request, response]] of Object.entries(voiceCalls)) {
