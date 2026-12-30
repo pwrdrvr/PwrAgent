@@ -32,7 +32,7 @@ const request = tuple(11, tuple("feed", "connect-factory"), undefined, 200);
 
 it("requires both links to understand the Factory projection without changing ordinary to-dos", () => {
   expect(connectCallVersion("collection.read", tuple(11, tuple("feed", "connect")))).toBe(7);
-  expect(connectCallVersion("collection.read", request)).toBe(19);
+  expect(connectCallVersion("collection.read", request)).toBe(20);
 });
 
 it("reads only visible open proposals and thread steps on the selected computer, even with colliding IDs", async () => {
@@ -47,7 +47,7 @@ it("reads only visible open proposals and thread steps on the selected computer,
     if (computer === gateway) continue;
     gateway.grants.set(computer.id, 3);
     computer.grants.set(gateway.id, 3);
-    await link(gateway, computer, computer === owners[0] ? 19 : 18);
+    await link(gateway, computer, computer === owners[0] ? 20 : 18);
   }
   const { viewer } = await connectPhone(gateway, reads, 3n);
   for (const remote of [undefined, owners[0]!.id]) {
@@ -99,7 +99,7 @@ it.each([false, true])("replays a repair once on its owner and keeps the visible
     threads: [current, { ...current, id: "new", title: "Started builder" }] });
   gateway.grants.set(owner.id, 7);
   owner.grants.set(gateway.id, 7);
-  await link(gateway, owner, 19);
+  await link(gateway, owner, 20);
   const { viewer } = await connectPhone(gateway, reads, 15n);
   running.contained = true;
   onTestFinished(() => { running.contained = false; });
@@ -223,6 +223,22 @@ it("keeps generated script arguments and private failure diagnostics on the owne
 
 const dreaming = tuple(11, tuple("feed", "connect-dreaming"), undefined, 200);
 
+it("CONNECT 19 supports voice ending but refuses both Factory feeds on either link", async () => {
+  const { gateway, owners, reads } = await topology();
+  const owner = owners[0]!;
+  gateway.grants.set(owner.id, 3);
+  owner.grants.set(gateway.id, 3);
+  await link(gateway, owner, 19);
+  const older = await connectPhone(gateway, reads, 3n, undefined, true, 19);
+  const current = await connectPhone(gateway, reads, 3n);
+  for (const input of [request, dreaming]) {
+    await expect(older.viewer.read("collection.read", input)).rejects.toThrow();
+    await expect(current.viewer.read("collection.read", input, owner.id)).rejects.toThrow();
+  }
+  const rows = (await threadTodos(current.viewer, undefined, owner.id)).get(6) as Map<number, unknown>[];
+  expect(rows.map(row => row.get(1))).toEqual(["card"]);
+});
+
 it("gates persisted Dreaming on both legs and never counts withheld cards as a clean zero", async () => {
   const actor = { backend: "codex" as const, threadId: thread.id };
   const hidden = { ...actor, threadId: "private" };
@@ -239,7 +255,7 @@ it("gates persisted Dreaming on both legs and never counts withheld cards as a c
   for (const owner of owners) {
     gateway.grants.set(owner.id, 3);
     owner.grants.set(gateway.id, 3);
-    await link(gateway, owner, owner === owners[0] ? 19 : 18);
+    await link(gateway, owner, owner === owners[0] ? 20 : 18);
   }
   const { viewer } = await connectPhone(gateway, reads, 3n);
   const older = await connectPhone(gateway, reads, 3n, undefined, true, 18);
@@ -264,7 +280,7 @@ it("refuses a phone without thread detail and a revoked owner before projecting 
   const owner = owners[0]!;
   gateway.grants.set(owner.id, 3);
   owner.grants.set(gateway.id, 3);
-  await link(gateway, owner, 19);
+  await link(gateway, owner, 20);
   const limited = await connectPhone(gateway, reads, 1n);
   await expect(limited.viewer.read("collection.read", dreaming)).rejects.toThrow();
   await expect(limited.viewer.read("collection.read", dreaming, owner.id)).rejects.toThrow();
@@ -453,7 +469,7 @@ it("carries dreamingBatch recurrence rates through Dreaming and Inbox without th
   const owner = owners[0]!;
   gateway.grants.set(owner.id, 7);
   owner.grants.set(gateway.id, 7);
-  await link(gateway, owner, 19);
+  await link(gateway, owner, 20);
   const inventory = await owner.owner.index(new AbortController().signal);
   owner.owner.index = async () => ({ ...inventory, directories: [{ ...inventory.directories![0]!, ...sourceProject }],
     threads: [{ ...inventory.threads[0]!, title: "Build Agent" }] });

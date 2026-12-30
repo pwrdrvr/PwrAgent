@@ -51,7 +51,7 @@ it("pins conditional admission and selected reply and stream schemas at applicat
     tuple("thread.create", "x", "x", tuple("x")).set(6, true), tuple(0, 0)))).toString("base64");
   expect(fingerprint(commands, baseline[commands].slice(1).filter(request => request !== staged)))
     .toBe("m7MkfrdFN7o8o5kMhu1jSKHs9+e2+qrqvW89Fs2zYXU=");
-  // CONNECT 19 appends a phone route. Replay the two published requests
+  // CONNECT 20 adds phone feeds. Replay the two published requests
   // with the original descriptor, including their negotiated decisions.
   const todos = "collection.read/11";
   const publishedTodos = baseline[todos].slice(1, 3).map(request => {
@@ -188,7 +188,7 @@ function discover() {
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
   // The two CONNECT 20 selectors coexist with voice ending in 19 and THREADS_CORE 21 charts.
-  expect(nonMinimal).toBe(4372);
+  expect(nonMinimal).toBe(4374);
   expect(result).toEqual(baseline);
 });
 
@@ -310,7 +310,7 @@ it("pins negotiated navigation replies and the stream selected by collection sub
     inventory: ["C3duEHfcYg7ueJLk/5/S9AX95sgBkaYtwcj2GgMD3TY=", "TRBCbWkLLXEkR6HHWLJ9fyb/NOGAHSQZWVIOrINOpI4="],
     projects: ["uD02PKpLRmm3onKPCziYeNKvxJu2G0H27mtS0fcHdzE=", "xa4TcNGDQd061cdG7EMgnj/BmYgYJYYJr3OE8Ktod7k="],
     launch: ["8zdWLYU+k+F1+Rpb9xhMYgZJth9YPT0Swfu8Er7X+bE=", "8XrhSHzm95HVGyvYzzfCjg+FPzIGObzzHjRNEMVwy1M="],
-    todos: ["PrB265x20ZBbISVAivaKvJvbvR3fodlVD/jgTCNi1mI=", "DVwolP7UBFBXrfXzv2kb4udQcNjQxg/vYXtgUw2CCNc="],
+    todos: ["0PK5WQe6W4btHr1u1ZVL1xkdYZR5uwQouQSkVXDHplE=", "b2dowD6GdeytqpZWsrV8O7p0TS9Qr/N7Klg+0WesDT8="],
     inventoryStream: ["lBJ6rUY7u+XrQQbWnomOuGERv6vd+QlJMCPRF8OJ2VM=", "DLqLqmkfjvgJzgCHJ7CW0ADvoO6rhz0/f8cHBaU+spk="],
     projectStream: ["vmMuhZOCZDFN4DpIjSNF/p0o/FyMpvqucltFFJd8t4k=", "nn8jft8rvBGr5iPgRRtSE/EHFdxwHHyeYDMAlfD3SoU="],
   });

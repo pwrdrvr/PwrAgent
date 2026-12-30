@@ -94,7 +94,7 @@ it.each([
       } while (queue.length);
       const common = new Map(Array.from({ length: 13 }, (_, i) => [
         i + 1, i === 1 ? (current ? 21 : 2) : i === 0 && current ? 2
-          : i === 10 && current ? 4 : (i === 4 || i === 6) && current ? 3 : i === 12 ? (current ? 19 : scenario.startsWith("v1.6.33") ? 3 : 1) : 1,
+          : i === 10 && current ? 4 : (i === 4 || i === 6) && current ? 3 : i === 12 ? (current ? 20 : scenario.startsWith("v1.6.33") ? 3 : 1) : 1,
       ] as const));
       for (const session of [client, server]) {
         expect(session.features).toBe(!current ? 0x1e8n : bare ? 0x1adn : uncompressed ? 0x2decn : 0x2dedn);
@@ -183,7 +183,7 @@ it("makes the desktop and verified phone offers listed in RFC 6.1", async () => 
     expect(offer(ingress(true))).toEqual(listed["Verified phone"]);
     // A verified dashboard can negotiate history without the services opt-in.
     expect(offer(ingress(true, false))).toEqual({
-      profiles: new Map([[1, 5], [2, 1], [3, 1], [13, 19]]), features: 0x1120n, scopes: 15n,
+      profiles: new Map([[1, 5], [2, 1], [3, 1], [13, 20]]), features: 0x1120n, scopes: 15n,
     });
     // Verified ingress is required for delegated reads and negotiated windows.
     const unverified = new Map(listed["Verified phone"].profiles);

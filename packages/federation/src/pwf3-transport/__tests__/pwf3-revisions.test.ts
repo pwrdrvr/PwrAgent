@@ -136,13 +136,13 @@ const witnesses: Witness[] = [
     reply: receipt("turn.start", thread),
   },
   {
-    ...phone, change: "factoryFeed", floor: 19, method: "collection.read",
+    ...phone, change: "factoryFeed", floor: 20, method: "collection.read",
     request: tuple(11, tuple("feed", "connect-factory"), undefined, 200),
     reply: tuple(3, new Uint8Array(32), tuple(1, 0), new Uint8Array(32), new Uint8Array(16),
       [tuple("repair", "Reuse checks", "proj:a", "App", 42, "12 runs", "card", "open")]).set(10, tuple(1)),
   },
   {
-    ...phone, change: "factoryFeed", floor: 19, method: "collection.read",
+    ...phone, change: "factoryFeed", floor: 20, method: "collection.read",
     request: tuple(11, tuple("feed", "connect-dreaming"), undefined, 200),
     reply: tuple(3, new Uint8Array(32), tuple(1, 0), new Uint8Array(32), new Uint8Array(16),
       [tuple("scan", "Completed", undefined, undefined, 42, undefined, undefined, "recent")

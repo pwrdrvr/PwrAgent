@@ -177,7 +177,7 @@ export function dreamingFeed(index: NavigationQueryIndex, cards: readonly Thread
     const old = oldDreamingScan(scan.at, now, event?.schedule, failed);
     const withheld = matchedRefs < scan.open.length;
     // A complete sample can still have limited visibility on this phone.
-    // Keep the existing CONNECT 19 coverage flag for old or lower-bound counts.
+    // Use the CONNECT 20 coverage flag for old or lower-bound counts.
     const complete = scan.sampled === false;
     const title = complete ? "Complete scan" : scan.sampled ? "Partial scan" : "Coverage unavailable";
     const coverage = old ? "old" : scan.sampled || withheld ? "partial" : complete ? undefined : "unknown";

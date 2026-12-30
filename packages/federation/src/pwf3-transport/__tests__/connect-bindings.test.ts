@@ -61,10 +61,10 @@ it("rejects an older history reply when the phone requested running state", () =
 
 it("advertises the implemented CONNECT floors separately for desktop and verified phone links", () => {
   const floors = pwf3Operations.flatMap(op => op.phoneRoute?.cases.map(rule => rule.version) ?? []);
-  expect(PWF3_CONNECT_DESKTOP_VERSION).toBe(19);
+  expect(PWF3_CONNECT_DESKTOP_VERSION).toBe(20);
   expect(Math.max(...floors)).toBe(PWF3_CONNECT_DESKTOP_VERSION);
   const direct = pwf3Operations.filter(op => op.profileId === ProfileId.CONNECT && op.requiresConnectIngress);
-  expect(PWF3_CONNECT_PHONE_VERSION).toBe(19);
+  expect(PWF3_CONNECT_PHONE_VERSION).toBe(20);
   expect(Math.max(...floors, ...direct.map(op => op.profileVersion))).toBe(PWF3_CONNECT_PHONE_VERSION);
 });
 

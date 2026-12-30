@@ -624,7 +624,7 @@ it("reviews one full repair and confirms its project and owner before dispatch, 
   const entry = waiting("todo:card", "todo", card.title, minutes(9), { todo: { todo: card, sections: [], prompt, promptHash } });
   const seen = [];
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", items: [entry] }], {
-    version: 19, answer(owner, method, params) {
+    version: 20, answer(owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
       seen.push(owner.id);
       return new Map([[10, tuple(1)], [6, [tuple("repair", card.title, "app", "App", 5, "19 runs · 4 retries", "card", "open")]]]);
@@ -653,8 +653,8 @@ it("reviews one full repair and confirms its project and owner before dispatch, 
 
 it("shows read-only, older, held and revoked owners without promoting a failed read to an empty list", async () => {
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", access: 3 },
-    { id: travel, name: "Travel", version: 18 }], {
-    version: 19, answer(owner, method, params) {
+    { id: travel, name: "Travel", version: 19 }], {
+    version: 20, answer(owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
       if (owner.id !== mini) throw Error("unreachable");
       return new Map([[10, tuple(1)], [6, [tuple("workflow", "Release checks", "app", "App", 5, "Review paused", undefined, "held",
@@ -681,7 +681,7 @@ it("keeps an older draft informational and refuses a repair replaced between lis
   const fleet = inboxFleet([{ id: studio, name: "Studio", items: [waiting("todo:repair", "todo", "Changed", minutes(1), {
     todo: { todo: replacement, sections: [], prompt: "Changed", promptHash: new Uint8Array(32) },
   })] }], {
-    version: 19, answer(_owner, method, params) {
+    version: 20, answer(_owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
       return new Map([[10, tuple(2)], [6, [
         tuple("draft", "Original", undefined, undefined, 4, "script · 3 sampled runs in 7 days · 0.00 USD · 120 tokens.", "draft", "open"),
@@ -707,7 +707,7 @@ it("keeps a refreshed project selected, permits a reviewed revision and confirms
     kind: "action", updatedAtMs: 5n, action: { type: "start_thread", label: "Start thread", executionMode: "inherit" } };
   const entry = waiting("todo:fix", "todo", card.title, minutes(9), { todo: { todo: card, sections: [], prompt, promptHash } });
   const fleet = inboxFleet([{ id: studio, name: "Studio", items: [entry] }], {
-    version: 19, answer(_owner, method, params) {
+    version: 20, answer(_owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
       return new Map([[10, tuple(1)], [6, [tuple("repair", card.title, "kit", "Kit", 5, "7 runs", "fix", "open")]]]);
     },
@@ -737,7 +737,7 @@ it("keeps a refreshed project selected, permits a reviewed revision and confirms
 it("keeps a missing Factory selection through a failure, empty result and reconnect", async () => {
   let mode = "here";
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }], {
-    version: 19, answer(owner, method, params) {
+    version: 20, answer(owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
       if (owner.id === mini && mode === "failed") throw Error("Unavailable");
       const rows = owner.id === mini && mode === "empty" ? []
@@ -767,7 +767,7 @@ it("keeps a missing Factory selection through a failure, empty result and reconn
 
 it("separates last scan from refresh, withholds partial counts and orders review before adoption", async () => {
   const fleet = inboxFleet([{ id: studio, name: "Studio" }], {
-    version: 19, answer(_owner, method, params) {
+    version: 20, answer(_owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
       const row = (kind, title) => tuple(kind, title, "a", "A", start, undefined, undefined, "open", undefined, undefined, "project", "Build Agent");
       const rows = [row("scan", "Completed").set(8, "recent").set(14, "partial"), row("reflection", "Check guidance"),
@@ -814,7 +814,7 @@ it("does not let a refresh from before a start undo the receipt on Back", async 
 
 it("shows the project repair counted by its profile scan and limits child navigation to its owner", async () => {
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }], {
-    version: 19, answer(owner, method, params) {
+    version: 20, answer(owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
       const rows = [tuple("scan", "Completed", undefined, undefined, start, undefined, undefined, "recent")
         .set(11, "profile").set(13, 1).set(14, "unknown"),
@@ -840,7 +840,7 @@ it("shows the project repair counted by its profile scan and limits child naviga
 
 it("uses owner freshness despite phone clock skew and distinguishes a last scan zero from withheld results", async () => {
   const fleet = inboxFleet([{ id: studio, name: "Studio" }], {
-    version: 19, answer(_owner, method, params) {
+    version: 20, answer(_owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
       const scan = (project, title, count, coverage) => tuple("scan", title, project, project, start - 12 * 86400000,
         undefined, undefined, "recent", undefined, undefined, "project", "Agent", count, coverage);
@@ -867,7 +867,7 @@ it("keeps correction reviews inert even when the full card offers an unexpected 
   const fleet = inboxFleet([{ id: studio, name: "Studio", items: [waiting("todo:repeat", "todo", todo.title, minutes(1), {
     todo: { todo, sections: [], prompt: "private draft", promptHash: new Uint8Array(32) },
   })] }], {
-    version: 19, answer(_owner, method, params) {
+    version: 20, answer(_owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
       return new Map([[10, tuple(1)], [6, [tuple("correction", todo.title, "a", "App", 5, "3 corrections in 7 days", todo.id, "open")]]]);
     },
@@ -883,7 +883,7 @@ it("keeps correction reviews inert even when the full card offers an unexpected 
 
 it("keeps a complete scan ahead of a separate legacy run and separates access from coverage", async () => {
   const fleet = inboxFleet([{ id: studio, name: "Studio" }], {
-    version: 19, answer(_owner, method, params) {
+    version: 20, answer(_owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
       const rows = [
         tuple("scan", "Failed", "a", "Shop", start, undefined, undefined, "failed", undefined, undefined, "project", "Other"),
@@ -905,7 +905,7 @@ it("keeps a complete scan ahead of a separate legacy run and separates access fr
 
 it("distinguishes the visible agent whose run failed from the agent who completed the scan", async () => {
   const fleet = inboxFleet([{ id: studio, name: "Studio" }], {
-    version: 19, answer(_owner, method, params) {
+    version: 20, answer(_owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get(2) !== "connect-dreaming") return;
       const row = tuple("scan", "Complete scan", "a", "Shop", start - 1000, "Newer run failed · Release checks",
         undefined, "recent", undefined, start, "project", "Build Agent", 0, "old");
