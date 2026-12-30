@@ -107,7 +107,7 @@ function setup() {
       clearPwrGitMcpCredential: async () => undefined, savePwrSnapMcpCredential: async () => undefined,
     },
   });
-  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
   onTestFinished(async () => {
     vi.useRealTimers();
     await service.close();
@@ -130,9 +130,9 @@ it("renews a proven delay across Test, Add and the first use without sharing a c
   const { fixture, service, stdio, save, bridge } = setup();
   const test = () => service.testStdioConnection({ stdio });
   expect(await fixture.slow(test)).toMatchObject({ ok: true, eventDiscovery: "legacy", eventDiscoveryDelay: "late", toolCount: 1 });
-  vi.setSystemTime(Date.now() + 50 * 60_000);
+  await vi.advanceTimersByTimeAsync(50 * 60_000);
   expect(await fixture.slow(test, 10_000)).toMatchObject({ ok: true, eventDiscovery: "available", toolCount: 3 });
-  vi.setSystemTime(Date.now() + 15 * 60_000);
+  await vi.advanceTimersByTimeAsync(15 * 60_000);
   await save();
   const native = await bridge();
   expect(fixture.wire).toHaveLength(2);
@@ -140,6 +140,15 @@ it("renews a proven delay across Test, Add and the first use without sharing a c
     tools: expect.arrayContaining([expect.objectContaining({ name: "pwragent_events_list" })]),
   });
   expect(fixture.wire[2]).toEqual(["server/discover", "tools/list"]);
+});
+
+it("expires a longer probe by elapsed time even when the wall clock moves back", async () => {
+  const { fixture, service, stdio } = setup();
+  const test = () => service.testStdioConnection({ stdio });
+  expect(await test()).toMatchObject({ eventDiscovery: "available" });
+  await vi.advanceTimersByTimeAsync(60 * 60_000);
+  vi.setSystemTime(Date.now() - 2 * 60 * 60_000);
+  expect(await fixture.slow(test)).toMatchObject({ eventDiscovery: "legacy", eventDiscoveryDelay: "late" });
 });
 
 it("keeps the full skills index alongside a late Events notice", async () => {

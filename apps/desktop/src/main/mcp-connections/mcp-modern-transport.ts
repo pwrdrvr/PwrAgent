@@ -193,10 +193,10 @@ export class McpStdioEventProbes {
       launch.command, launch.args, launch.cwd,
       launch.env.map((entry) => [entry.name, entry.secret, entry.secret ? undefined : entry.value]),
     ])).digest("hex");
-    const extended = (this.offers.get(key) ?? 0) > Date.now();
+    const extended = (this.offers.get(key) ?? 0) > performance.now();
     return new McpModernTransport(transport, (expire) => probeDeadline(expire, extended ? 10_000 : undefined), () => {
       this.offers.delete(key);
-      this.offers.set(key, Date.now() + 60 * 60_000);
+      this.offers.set(key, performance.now() + 60 * 60_000);
       if (this.offers.size > 64) this.offers.delete(this.offers.keys().next().value!);
     });
   }

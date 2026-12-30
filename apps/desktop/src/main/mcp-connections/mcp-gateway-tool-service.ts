@@ -137,24 +137,31 @@ function schemaBudgetNotice(tool: McpGatewaySource, gatewayOnly: boolean, includ
  * only that the connection is unavailable.
  */
 function fitConnectionErrors(entries: McpGatewayUnavailable[], room: number): McpGatewayUnavailable[] {
-  const short = entries.map(({ connectionId }) => ({ connectionId, message: CONNECTION_ERROR_OMITTED }));
+  const short = entries.map(({ connectionId, toolName }) => toolName
+    ? { connectionId, toolName, message: "Unavailable." }
+    : { connectionId, message: CONNECTION_ERROR_OMITTED });
   // Full retry names can leave less room than the ordinary short errors need.
   const omitted = Buffer.byteLength(JSON.stringify(short)) <= room
     ? short
-    : short.map(({ connectionId }) => ({ connectionId, message: "Unavailable." }));
+    : short.map((entry) => ({ ...entry, message: "Unavailable." }));
   const omittedBytes = omitted.map((entry) => Buffer.byteLength(JSON.stringify(entry)));
   // Every later entry in its short form, with the comma before it.
   let laterBytes = omittedBytes.reduce((sum, bytes) => sum + bytes + 1, 0);
   // "[]" is the empty list's own two bytes.
   let bytes = 2;
-  return entries.map((entry, index) => {
+  const result: McpGatewayUnavailable[] = [];
+  for (const [index, entry] of entries.entries()) {
     laterBytes -= omittedBytes[index] + 1;
-    const comma = index > 0 ? 1 : 0;
+    const comma = result.length > 0 ? 1 : 0;
+    // An optional Events hint must never become a connection failure.
+    // Preserve actual failures and exact schema retry names first.
+    if (entry.toolName && bytes + comma + omittedBytes[index] + laterBytes > room) continue;
     const full = Buffer.byteLength(JSON.stringify(entry));
     const fitted = bytes + comma + full + laterBytes <= room ? entry : omitted[index];
     bytes += comma + (fitted === entry ? full : omittedBytes[index]);
-    return fitted;
-  });
+    result.push(fitted);
+  }
+  return result;
 }
 
 type McpGatewaySearchServer = NonNullable<McpGatewaySearchResult["servers"]>[number];
