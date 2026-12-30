@@ -179,6 +179,7 @@ export function reviewSummary(data: DreamingSnapshot, now: number) {
 // query the entire to-do inventory, or treat a viewer copy as a local card.
 export async function readFactoryDreaming(
   api: DreamingApi, scan: boolean, projectKey?: string, targetProjectKey?: string, focusOwner?: DreamingActor, previous?: DreamingSnapshot,
+  isCurrent: () => boolean = () => true,
 ): Promise<DreamingSnapshot> {
   const errors: string[] = [];
   async function read<T>(name: string, load: () => Promise<T>) {
@@ -209,9 +210,14 @@ export async function readFactoryDreaming(
   const truncated = inventory?.truncated ?? false;
   const schedule = schedules.find(row => sameDreamingScope(row, { projectKey, targetProjectKey }));
   const scheduleKnown = Boolean(inventory && (!truncated || schedule));
-  const saved = latestDreamingScan(result as (DreamingResult & { scans?: DreamingScan[] }) | undefined,
-    projectKey, targetProjectKey) ?? (!result ? previous?.scan : undefined);
-  const newerRun = saved && saved.at > (previous?.scannedAt ?? 0);
+  const saved = latestDreamingScan(result, projectKey, targetProjectKey) ?? (!result ? previous?.scan : undefined);
+  // Receipts use the run's start time, even if it finished after Preview.
+  // Compare completed runs in this scope. Only legacy responses without
+  // a receipt inventory need the viewer's preview time as a fallback.
+  const observedAt = previous?.result?.scans
+    ? latestDreamingScan(previous.result, projectKey, targetProjectKey)?.at
+    : previous?.scannedAt;
+  const newerRun = saved && (observedAt === undefined || saved.at > observedAt);
   let preview: DreamingPreview | undefined = result?.preview ?? (newerRun ? undefined : previous?.preview);
   if (preview && (preview.projectKey !== projectKey || preview.targetProjectKey !== targetProjectKey)) {
     errors.push("The owner returned a different scan scope. Update the owner and preview again.");
@@ -235,8 +241,10 @@ export async function readFactoryDreaming(
     }
     if (actor) owners.set(dreamingActorKey(actor), { backend: actor.backend, threadId: actor.threadId });
   }
-  const pages = await Promise.all([...owners.values()].map(owner =>
-    read("Proposals", () => readAgentCards(api, owner))));
+  // A refresh can supersede a slow status read or the tab can unmount.
+  // Don't start another round of IPC for a discarded snapshot.
+  const pages = isCurrent() ? await Promise.all([...owners.values()].map(owner =>
+    read("Proposals", () => readAgentCards(api, owner)))) : [];
   const cards = pages.flatMap(page => page ?? []);
   const byId = carry?.length ? new Map(cards.map(card => [card.id, card])) : undefined;
   const reviewOnly = carry?.filter(row => {
@@ -326,7 +334,7 @@ export class DreamingReader {
     const ticket = ++this.revision;
     const scope = JSON.stringify([projectKey, targetProjectKey]);
     const data = await readFactoryDreaming(api, scan, projectKey, targetProjectKey, focusOwner,
-      scope === this.scope ? this.previous : undefined);
+      scope === this.scope ? this.previous : undefined, () => ticket === this.revision);
     if (ticket === this.revision) {
       this.scope = scope;
       this.previous = data;
