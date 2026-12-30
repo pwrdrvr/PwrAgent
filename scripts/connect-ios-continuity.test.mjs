@@ -78,7 +78,8 @@ it.each(["absent", "lost mid-answer"])("keeps the M4 call and fresh M2 work when
   const members = [machine(4), m2];
   if (phase !== "absent") members.push(machine(5));
   const home = voiceFleet(members);
-  const away = voiceFleet([machine(5), machine(2)]);
+  // The two gateways read the same owner's work, even after a route change.
+  const away = voiceFleet([machine(5), m2]);
   away.down = phase === "absent";
   // M5 is paired first. M4 is either the only live host or carries more peers.
   const page = await phone(away, home);
@@ -104,7 +105,9 @@ it.each(["absent", "lost mid-answer"])("keeps the M4 call and fresh M2 work when
   away.down = false;
   window.dispatchEvent(new window.Event("online"));
   await tick(2_000);
-  expect(document.getElementById("main").textContent).toContain("M5 is back");
+  expect(away.calls).toContainEqual(expect.objectContaining({ machine: m2.id, tag: "list" }));
+  expect([...document.querySelectorAll(".inbox-row .row-title")].map(node => node.textContent).sort())
+    .toEqual(["M2 needs you", "M5 is back"]);
   home.line.tell({ kind: "said", role: "assistant", text: "here." });
   await tick();
   expect(document.getElementById("voice").textContent).toContain("Still here.");
@@ -114,8 +117,9 @@ it.each(["absent", "lost mid-answer"])("keeps the M4 call and fresh M2 work when
 });
 
 it("never moves a lost M5 call to live M4, even when M4 can reach the same threads", async () => {
-  const away = voiceFleet([machine(5), machine(2)]);
-  const home = voiceFleet([machine(4), machine(2)]);
+  const m2 = machine(2);
+  const away = voiceFleet([machine(5), m2]);
+  const home = voiceFleet([machine(4), m2]);
   const page = await phone(away, home);
   await page.start(away);
   away.links[0]();
@@ -161,10 +165,11 @@ it("shows M4 and M2 while the only pairing still waits for a stale M5 inbox repl
 });
 
 it("replaces failed audio on M4 alone even after the first pairing comes back", async () => {
-  const away = voiceFleet([machine(5), machine(2)]);
+  const m2 = machine(2);
+  const away = voiceFleet([machine(5), m2]);
   away.machines[0].items.push(waiting("back", "approval", "M5 returned", now));
   away.down = true;
-  const home = voiceFleet([machine(4), machine(2)]);
+  const home = voiceFleet([machine(4), m2]);
   const page = await phone(away, home);
   const call = await page.start(home);
   away.down = false;
@@ -181,6 +186,9 @@ it("replaces failed audio on M4 alone even after the first pairing comes back", 
   home.line.tell({ kind: "answer", sdp: "v=0\r\n" }, { kind: "live" });
   await tick();
   expect(page.sound).toMatchObject({ live: 1, opened: 2 });
+  expect(page.sound.peers.map(peer => peer.connectionState)).toEqual(["closed", "connected"]);
+  expect(page.sound.track).toMatchObject({ readyState: "live", enabled: true, muted: false });
+  expect(page.sound.peers[1].sent).toBe(page.sound.track);
   expect(home.line.opened).toBe(2);
   expect(away.line.tags).toEqual([]);
 });

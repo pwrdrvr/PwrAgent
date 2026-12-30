@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { operatorServerRequestItemKey } from "@pwragent/shared/contracts/operator-requests";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { readHistory, transcriptItems, tuple, turnDispatch } from "../../../../../packages/federation/relay/viewer";
 import { link, thread } from "./helpers/connect-topology";
@@ -34,15 +35,21 @@ async function fleet() {
   const inbox = async () => {
     const { ok, value } = await t.voice.tool("list_waiting");
     expect(ok).toBe(true);
-    return (value.items as { instanceId?: string }[]).map(item => item.instanceId ?? home.id).sort();
+    return (value.items as { instanceId?: string; key: string }[]).map(item => {
+      const owner = item.instanceId ?? home.id;
+      // Each desk received its own ID as the approval request ID.
+      expect(item.key).toBe(operatorServerRequestItemKey("codex", thread.id, owner));
+      return owner;
+    }).sort();
   };
   return { ...t, home, m2, m5, phone, line, connect, post, inbox };
 }
 
-async function refused(t: VoiceGateway, instanceId: string) {
+async function refused(t: VoiceGateway, instanceId: string, reason: string) {
   const forward = vi.fn();
   const result = await t.voice.tool("send_message_to_thread", { instanceId, threadId: thread.id, backend: thread.backend, prompt: "stay there" }, forward);
   expect(result.ok).toBe(false);
+  expect(result.value.message).toBe(reason);
   expect(forward).not.toHaveBeenCalled();
 }
 
@@ -52,7 +59,7 @@ it("keeps one M4 call and the M2 route across M5 absence, a stalled read, loss a
   const available = [home.id, m2.id].sort();
   expect(await t.inbox()).toEqual(available);
   await expect(t.post(m5.id, "offline")).rejects.toMatchObject({ code: E.ERR_PEER_OFFLINE });
-  await refused(t, m5.id);
+  await refused(t, m5.id, "This phone can’t reach Studio 2 now.");
 
   const peer = await t.connect();
   expect(await t.inbox()).toEqual([...available, m5.id].sort());
@@ -81,7 +88,7 @@ it("keeps one M4 call and the M2 route across M5 absence, a stalled read, loss a
   }
   expect(await pending).toMatchObject({ code: E.ERR_PEER_DISCONNECTED });
   expect(await t.inbox()).toEqual(available);
-  await refused(t, m5.id);
+  await refused(t, m5.id, "This phone can’t reach Studio 2 now.");
   m2.state.text = "Fresh from M2";
   const page = await readHistory(phone.viewer, { ...thread, remote: m2.id });
   expect(transcriptItems(page.get(1))[0]!.get(3)).toBe(m2.state.text);
@@ -103,7 +110,7 @@ it("withholds an owner that denies phone access without losing either authorized
   m5.grants.set(home.id, 0);
   t.refresh();
   await expect(t.post(m5.id, "denied")).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
-  await refused(t, m5.id);
+  await refused(t, m5.id, "Studio 2 doesn’t share its threads with this phone.");
   expect(await t.inbox()).toEqual([home.id, m2.id].sort());
   await t.post(m2.id, "allowed");
   expect([home.submitted, m2.submitted, m5.submitted]).toEqual([[], ["allowed"], []]);
