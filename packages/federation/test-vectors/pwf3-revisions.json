@@ -67,7 +67,8 @@
     "13@20": {"profile":"CONNECT","legs":["desktop","gateway","services"],"requires":["factoryFeed"]},
     "13@21": {"profile":"CONNECT","legs":["desktop","gateway","services"],"requires":["phoneReview"]},
     "13@22": {"profile":"CONNECT","legs":["desktop"],"requires":["voiceStart"]},
-    "13@23": {"profile":"CONNECT","legs":["desktop"],"requires":["phoneRelay"]}
+    "13@23": {"profile":"CONNECT","legs":["desktop"],"requires":["phoneRelay"]},
+    "13@24": {"profile":"CONNECT","legs":["desktop"],"requires":["placement"]}
   },
   "witnesses": {
     "13@23 phoneRelay connect.phoneGrant 1B": {"operation":"connect.phoneGrant","below":771,"grant":"3","request":"oA==","reply":"oQEP"},
@@ -84,6 +85,7 @@
     "2@22 visualizationSnapshot resource.prepare 77B": {"operation":"resource.prepare","below":771,"grant":"259","request":"pAFoZG93bmxvYWQCZ3ByZXZpZXcDogFmdGhyZWFkAqIBZnRocmVhZAJlY29kZXgEowhrL2NoYXJ0Lmh0bWwJZ21lc3NhZ2UKZHR1cm4=","reply":"ogGoAWJpZAJYIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwEEamNoYXJ0Lmh0bWwFeCthcHBsaWNhdGlvbi92bmQucHdyYWdlbnQudmlzdWFsaXphdGlvbitodG1sBmVvd25lcgcZdTAIZ3ByZXZpZXcCogFocHJlcGFyZWQCAA=="},
     "5@3 voiceMergeCard command.dispatch/git.merge 94B": {"operation":"command.dispatch/git.merge","below":0,"grant":"55","request":"pwFpZ2l0Lm1lcmdlAmF4A2F4BAAFWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaiAaIBYXgCYXgCYXgHogGlAWF4AmF4A2F4BGF4BfQCZnNxdWFzaA==","reply":"qgFheAJheANYIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABGtkaXNwYXRjaGluZwUBBgIHCgtpZ2l0Lm1lcmdlDKIBogFheAJheAJheA2iAQECAg=="},
     "5@3 voiceMergeCard command.dispatch/git.merge 134B": {"operation":"command.dispatch/git.merge","below":771,"grant":"55","request":"pwFpZ2l0Lm1lcmdlAmF4A2F4BAAFWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaiAaIBYXgCYXgCYXgHowGlAWF4AmF4A2F4BGF4BfQCZnNxdWFzaASiAWF4AlggAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","reply":"qgFheAJheANYIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABGtkaXNwYXRjaGluZwUBBgIHCgtpZ2l0Lm1lcmdlDKIBogFheAJheAJheA2iAQECAg=="},
+    "13@24 placement connect.placement 1B": {"operation":"connect.placement","below":771,"grant":"15","request":"oA==","reply":"pAEBAqMBCAIDAwEDaGRyYWluaW5nBGR3aWZp"},
     "2@21 visualizationPreview resource.prepare 70B": {"operation":"resource.prepare","below":0,"grant":"259","request":"pAFoZG93bmxvYWQCZ3ByZXZpZXcDogFmdGhyZWFkAqIBZnRocmVhZAJlY29kZXgEoQFzL3JlcG9ydHMvY2hhcnQuaHRtbA==","reply":"ogGoAWJpZAJYIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwEEamNoYXJ0Lmh0bWwFanRleHQvcGxhaW4GZW93bmVyBxl1MAhncHJldmlldwKiAWhwcmVwYXJlZAIA"},
     "2@21 visualizationPreview resource.prepare 62B": {"operation":"resource.prepare","below":771,"grant":"259","request":"pAFoZG93bmxvYWQCZ3ByZXZpZXcDogFmdGhyZWFkAqIBZnRocmVhZAJlY29kZXgEoQhrL2NoYXJ0Lmh0bWw=","reply":"ogGoAWJpZAJYIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwEEamNoYXJ0Lmh0bWwFanRleHQvcGxhaW4GZW93bmVyBxl1MAhncHJldmlldwKiAWhwcmVwYXJlZAIA"},
     "5@4 attachedReview domain.read/git.review 88B": {"operation":"domain.read/git.review","below":771,"grant":"19","request":"ogFqZ2l0LnJldmlldwKiAaYBYXgCogFheAJheANheAR4KHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHgFYXgGYXgCZmNoZWNrcw==","reply":"pQGmAWF4AqIBYXgCYXgDYXgEeCh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4BWF4BmF4AmZjaGVja3MDAASABfQ="},
@@ -1310,6 +1312,8 @@
     "connect.inbox/decide 53B CMU7BsNMxVydAxSAnCUeTRxPDQa4B9T5cKG48EYO8IU=": "13@11 roles=1->2,4 features=256 grants=15 verified response=U6qduRqfA5Do0LghM6ws7tQtfXjd/kIljfI4xfSnCzY= phone=11",
     "connect.phoneGrant": "13@23 roles=3,4->2,4 features=256 grants=3 owner",
     "connect.phoneGrant 1B wZp5f6H9WQzS5bQtHPXyRuKbkWhOL4dAS4HcNFx6VqA=": "13@23 roles=3,4->2,4 features=256 grants=3 owner response=EY21xPfQ1T993168tsuXH5wlYyLHzyPKnVu8VhKI2ao= phone=23",
+    "connect.placement": "13@24 roles=3,4->2,4 features=16640 grants=15 owner",
+    "connect.placement 1B wZp5f6H9WQzS5bQtHPXyRuKbkWhOL4dAS4HcNFx6VqA=": "13@24 roles=3,4->2,4 features=16640 grants=15 owner response=U8IHscUviA5xA38NJWHbE8XJAkqOtOAdKKMspTGo7qw= phone=24",
     "connect.voice/status": "13@15 roles=1->2,4 features=256 grants=3 verified",
     "connect.voice/status 9B kGkhloDKvc2b0sc38X7gOxHgi4xkLWDMotPuOtwfON4=": "13@15 roles=1->2,4 features=256 grants=3 verified response=mE5mdqF3l5ak0OnMrfLKZZhN693J7n0PNNLOf8rR4kQ=",
     "connect.voice/start": "13@15 roles=1->2,4 features=256 grants=3 verified",
@@ -1969,6 +1973,7 @@
     "connect.link/pull": "FQpeAR1tIivRpw83PRudZ8TN8F5ofEEnfjkKOsOgSk8=",
     "connect.link/push": "MF+TBrpgu8M89reOJFqpvZRFVcYShEL4w3xs0tSLFb8=",
     "connect.phoneGrant": "5QCDpwneVGzHeB+WdgJ5KkDO5kmb1hjJqtxCVhj6jEA=",
+    "connect.placement": "n7LpH7PAFXRVuWVRu4izDMEJt2cv4QYPa9aIoO9dJpg=",
     "connect.voice/end": "qjSaTu1iEMnXoXrik5ouSjZ3A8ObPjng+c0P86MMlKM=",
     "connect.voice/listen": "/mhagA4FGhG3tFTkkez4/lStbH3Rh96BiJ+PDsgqyPE=",
     "connect.voice/pull": "VwCj4zVUhuSpLxH/s1a2HatLcB42D0ZQ8uXgbjrdOtY=",
@@ -2144,6 +2149,7 @@
     "connect.inbox/item": {"cases":[{"has":3,"version":22},{"version":11}]},
     "connect.inbox/decide": {"cases":[{"version":11}]},
     "connect.phoneGrant": {"cases":[{"version":23}]},
+    "connect.placement": {"cases":[{"version":24}]},
     "events.subscribe/git": {"within":3,"cases":[{"version":17,"equals":[[2,true]]}]},
     "events.subscribe/terminal": {"cases":[{"version":17}]}
   }
