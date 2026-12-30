@@ -61,7 +61,9 @@ it("preserves v1.6.32 with the three published v1.6.33 Connect changes after rem
   const grants = pwf3Operations.filter(op => op.method === "connect.phoneGrant");
   expect(grants.map(op => [op.profileId, op.profileVersion, op.requiredGrantScopes, op.requiresConnectOwner]))
     .toEqual([[13, 23, 3n, true]]);
-  const earlier = pwf3Operations.filter(op => !grants.includes(op) && !starts.includes(op) && !added.includes(op) && !serverOps.includes(op) && !unbindOps.includes(op)
+  const placement = pwf3Operations.filter(op => op.method === "connect.placement");
+  expect(placement.map(op => [op.profileId, op.profileVersion, op.requiredGrantScopes])).toEqual([[13, 24, 15n]]);
+  const earlier = pwf3Operations.filter(op => !placement.includes(op) && !grants.includes(op) && !starts.includes(op) && !added.includes(op) && !serverOps.includes(op) && !unbindOps.includes(op)
     && !windows.includes(op) && !work.includes(op) && !merges.includes(op) && !reviews.includes(op));
   expect(earlier).toHaveLength(Object.keys(published).length);
   expect(fingerprints(earlier, true)).toEqual(published);

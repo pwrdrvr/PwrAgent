@@ -1,6 +1,7 @@
 import { randomInt, randomUUID } from "node:crypto";
 import { requestsCallEnd } from "@pwragent/shared/voice-end-request";
 import type { ViewerInboxCall as InboxCall } from "@pwragent/federation/pwf3-client/operator";
+import type { PlacementReport } from "@pwragent/shared/contracts/pwf3-phone-placement";
 import type { FederationInstanceDescriptor } from "@pwragent/shared/contracts/federation-tools";
 import type { InboxReply, InboxWireItem, VoiceAsk, VoiceEvent, VoiceThread } from "@pwragent/shared/contracts/pwf3-registry";
 import { getMainLogger } from "../log";
@@ -27,6 +28,7 @@ export type PhoneComputer = { owner?: string; label: string };
 export type PhoneReach = {
   /** The gateway's own instance ID. */
   local(): string | undefined;
+  placement?(owner: string | undefined, signal: AbortSignal): Promise<(() => PlacementReport | undefined) | undefined>;
   startDestination?(owner: string | undefined, card: NonNullable<Detail["todo"]>): string | undefined;
   supportsStart?(destination: string): boolean;
   canStart?(destination: string): Promise<boolean>;
@@ -136,6 +138,7 @@ export class PhoneVoiceCall {
   private readonly watchers = new Set<() => void>();
   private readonly titles = new Map<string, VoiceThread>();
   private readonly placement = new PhonePlacement();
+  private placementLine = new AbortController();
   private shown: { title: string; threads: Map<string, VoiceThread> } | undefined;
   private readonly read = new Map<string, Detail>();
 
@@ -164,6 +167,7 @@ export class PhoneVoiceCall {
   end() {
     if (this.ended) return;
     this.ended = true;
+    this.placementLine.abort();
     this.mergeLife.abort();
     this.finish(this.asked?.consent?.withdraw() ?? []);
     this.asked = undefined;
@@ -211,6 +215,8 @@ export class PhoneVoiceCall {
   /** New lines must report their own visibility and mic. No pending read or answer transfers. */
   reconnect() {
     this.startEpoch++;
+    this.placementLine.abort();
+    this.placementLine = new AbortController();
     this.visibleConfirmed = false;
     this.approvalsConfirmed = false;
     this.muted = true;
@@ -472,6 +478,31 @@ export class PhoneVoiceCall {
     return record(await (start ? forward(passed, start) : forward(passed)));
   }
 
+  /** Ask only once on the final page, with one deadline for the whole
+   * listing. A slow owner cannot block a choice or grow the probe fan-out. */
+  private async placementReports(ids: Set<string>, line: AbortSignal) {
+    const reports = new Map<string, () => PlacementReport | undefined>();
+    if (!this.port.acts || !this.reach.placement || !ids.size || line.aborted) return reports;
+    const signal = AbortSignal.any([line, AbortSignal.timeout(2_500)]);
+    const pending = ids.values();
+    const worker = async () => {
+      for (const id of pending) {
+        if (signal.aborted || this.ended) return;
+        const owner = this.owner(id);
+        const access = this.reach.access(owner);
+        if (access === "offline" || (access & MANAGE) !== MANAGE || this.placement.excludes(id)) continue;
+        try {
+          const report = await this.reach.placement!(owner, signal);
+          if (report && !signal.aborted) reports.set(id, report);
+        } catch { /* Optional read. No retry or fallback to a different owner. */ }
+      }
+    };
+    const expired = new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+    await Promise.race([expired, Promise.all(Array.from({ length: Math.min(6, ids.size) }, worker))]);
+    if (line.aborted) reports.clear();
+    return reports;
+  }
+
   /** Leave out the computers this phone may not read, and keep the threads that are named. */
   private async present(tool: string, result: Record<string, unknown>, owner: string | undefined, args: Record<string, unknown>) {
     const items = Array.isArray(result.contentItems) ? result.contentItems : [];
@@ -497,11 +528,12 @@ export class PhoneVoiceCall {
     collect(values);
     if (owner && this.reach.pin?.(owner)) ids.add(owner);
     const listing = tool === "list_federation_instances" && result.success === true;
-    let previous = listing ? this.placement.resume(args.cursor, Date.now()) : undefined;
+    let previous = listing ? this.placement.resume(args.cursor, Date.now(), args.includeLoad === true) : undefined;
     const cursor = record(values[0]).nextCursor;
+    const line = this.placementLine.signal;
     // Earlier pages may have lost access. Recheck them once at the end,
     // before any of their identities or readings affect the recommendation.
-    if (previous && !cursor) for (const row of previous) ids.add(row.instanceId);
+    if (previous && !cursor) for (const row of previous.rows) ids.add(row.instanceId);
     const shared = new Set<string>();
     const pins = new Map<string, () => boolean>();
     const incomplete = () => { previous = undefined; };
@@ -518,6 +550,15 @@ export class PhoneVoiceCall {
       }
     });
     if (!complete) previous = undefined;
+    const instances = record(values[0]).instances;
+    let observations;
+    if (listing && previous?.includeLoad && !cursor && Array.isArray(instances)) {
+      const candidates = new Set<string>();
+      for (const row of [...previous.rows, ...instances]) {
+        if (row?.status === "connected" && Array.isArray(row.capabilities) && shared.has(row.instanceId)) candidates.add(row.instanceId);
+      }
+      observations = await this.placementReports(candidates, line);
+    }
     // Nothing below waits, so one look at each computer holds for all of its rows.
     const readable = new Set([...shared].filter(id => {
       if (pins.get(id)?.() === false) return false;
@@ -527,7 +568,9 @@ export class PhoneVoiceCall {
     const clean = (value: unknown): unknown => {
       if (Array.isArray(value)) return value.filter(row => typeof record(row).instanceId !== "string" || readable.has(record(row).instanceId as string)).map(clean);
       if (!value || typeof value !== "object") return value;
-      return Object.fromEntries(Object.entries(value).filter(([name]) => !HIDDEN_FIELDS.has(name)).map(([name, entry]) => [name, clean(entry)]));
+      return Object.fromEntries(Object.entries(value)
+        .filter(([name]) => !HIDDEN_FIELDS.has(name) && !(listing && name === "notes"))
+        .map(([name, entry]) => [name, clean(entry)]));
     };
     if (this.ended) throw new Refusal("The call ended.");
     this.allow(owner, NEEDS[tool] ?? READ);
@@ -539,14 +582,22 @@ export class PhoneVoiceCall {
         const connected = data.instances.filter((row): row is FederationInstanceDescriptor =>
           typeof row?.instanceId === "string" && readable.has(row.instanceId) && row.status === "connected"
           && Array.isArray(row.capabilities));
-        const candidates = previous && !cursor ? previous.filter(row => readable.has(row.instanceId)).concat(connected) : connected;
+        const candidates = previous && !cursor ? previous.rows.filter(row => readable.has(row.instanceId)).concat(connected) : connected;
+        const reports = new Map<string, PlacementReport>();
+        for (const [id, read] of observations ?? []) {
+          if (!readable.has(id)) continue;
+          const report = read();
+          if (report) reports.set(id, report);
+        }
         const page = this.placement.page(candidates, id => {
           const access = this.reach.access(this.owner(id));
           return this.port.acts && access !== "offline" && (access & MANAGE) === MANAGE
             && this.reach.supportsStart?.(id) !== false;
-        }, Date.now());
+        }, Date.now(), reports);
+        if (observations && this.port.acts) data.placements = page.placements;
+        else delete data.placements;
         if (previous && typeof cursor === "string") {
-          previous.push(...connected);
+          previous.rows.push(...connected);
           this.placement.remember(cursor, previous, Date.now());
         }
         data.instances = page.instances.slice(candidates.length - connected.length);

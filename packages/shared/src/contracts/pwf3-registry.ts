@@ -1,5 +1,6 @@
 import { inboxLimits } from "../action-inbox";
 import { nil } from "./pwf3-history-entry";
+import { placementReport } from "./pwf3-phone-placement";
 import { phoneExtras } from "./pwf3-phone";
 import {
   summaryWindowReply, validWindowReply, windowCursor, windowReply, windowRequest, windowThread,
@@ -3385,6 +3386,12 @@ function buildRegistry() {
   register("connect.phoneGrant", ProfileId.CONNECT, 3n, empty, row({ access: one(3, 7, 15) }), {
     profileVersion: Connect.phoneRelay, requiresConnectOwner: true, allowedCallerRoles: gateways,
     phoneRoute: { cases: [{ version: Connect.phoneRelay }] },
+  });
+  // Only an attested phone route on a desktop link can serve this read.
+  // Only ConnectDelegation handles the operation after verifying the route.
+  register("connect.placement", ProfileId.CONNECT, 15n, row({}), placementReport, {
+    profileVersion: Connect.placement, phoneRoute: { cases: [{ version: Connect.placement }] },
+    requiresConnectOwner: true, allowedCallerRoles: gateways, coreFeatureBits: Feature.CORE_PHONE_OPERATIONS,
   });
   // Direct only, like connect.link. A phone that can only read may still talk.
   // The gateway checks this phone's grant again for everything the voice does.

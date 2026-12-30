@@ -42,7 +42,7 @@ function loadBindings(root: string, domains: unknown[]) {
   return readExternalCheckoutBindings(root);
 }
 
-function rig(allowedInstances = consent().allowedInstances) {
+function rig(allowedInstances = consent().allowedInstances, primaryMachinePool = true, enabled = true) {
   const { tempDir } = createTempStateDb("factory-physical-cpu-");
   let online = true;
   let now = 1_800_000_000_000;
@@ -54,7 +54,7 @@ function rig(allowedInstances = consent().allowedInstances) {
     viewer: { ...worker, instanceId, profile: instanceId, instanceLabel: "Worker" },
     machineStore: openMachineCheckoutStorage(tempDir, worker.machineId),
     externalStore: instanceId === worker.instanceId ? openFederationCheckoutStorage(tempDir, worker.machineId) : undefined,
-    ...workerConfig, machineCpuCount: 2, warn: () => {}, requestPeer: noPeer,
+    ...workerConfig, machineCpuCount: 2, primaryMachinePool, agentToolsEnabled: () => enabled, warn: () => {}, requestPeer: noPeer,
     peerConnected: () => online,
     now: () => now,
   });
@@ -330,5 +330,42 @@ it.each([16, 32, 64])("keeps CPU RPCs constant with %s unrelated bindings", asyn
   } finally {
     await service.close();
     removeTempStateDbDir(tempDir);
+  }
+});
+
+
+it("#5988 reads the shared physical pool without checkout writes or Factory authority", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const h = rig();
+  try {
+    expect(await h.sender.factoryCpu(reservation())).toMatchObject({ state: "granted" });
+    expect((await h.alias.perform({
+      kind: "request", resourceId, idempotencyKey: "waiting", purpose: "private", expectedDurationMs: 60_000, units: 2,
+    })).outcome).toBe("queued");
+    const calls = h.rpc.mock.calls.length;
+    const observation = await measureSqliteWrites(async () => {
+      const expected = { capacity: 2, granted: 1, queued: 1 };
+      expect(h.receiver.placementCpu()).toEqual(expected);
+      expect(h.alias.placementCpu()).toEqual(expected);
+      expect(h.sender.placementCpu()).toBeUndefined();
+      h.advance(1_800_001);
+      // An expired grant needs reconciliation by the authority. A suggestion
+      // cannot perform it and promote the pending request.
+      expect(h.alias.placementCpu()).toBeUndefined();
+    });
+    expect(observation.writes.commits).toBe(0);
+    expect(h.rpc).toHaveBeenCalledTimes(calls);
+  } finally {
+    await h.close();
+    vi.unstubAllEnvs();
+  }
+});
+
+it.each([[false, true], [true, false]])("#5988 requires the primary pool and enabled checkouts (%s, %s)", async (primary, enabled) => {
+  const h = rig([], primary, enabled);
+  try {
+    expect(h.receiver.placementCpu()).toBeUndefined();
+  } finally {
+    await h.close();
   }
 });

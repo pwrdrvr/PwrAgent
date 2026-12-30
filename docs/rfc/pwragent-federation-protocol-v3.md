@@ -1427,6 +1427,19 @@ Pair once at the trusted gateway. The phone connects through verified Cloudflare
 
 Derive the caller from the authenticated device and its live gateway binding. Resolve exactly one authorized federation principal under existing policy. Neither an ordinary desktop identity nor the gateway’s privileges can stand in for that principal. Missing, revoked, conflicting or ambiguous bindings fail closed. Never infer additional rights from profile negotiation. Local-only grants stay local. Preserve existing pairing identities, local drafts and pending receipts.
 
+**Phone placement (CONNECT v24, desktop legs only).** The voice gateway sends
+`connect.placement` with an empty map on behalf of an authenticated phone with
+start access (15). The destination checks the delegated caller and live grant
+before and after reading. Each desktop leg must support the operation. The
+phone uses its existing voice contract. The reply has key 1 sample time in
+Unix milliseconds, optional key 2 CPU pool (1 capacity, 2 granted CPU units,
+3 queued request count), optional key 3 availability (`available`, `draining`,
+`unavailable`) and optional key 4 connection class (`wired`, `wifi`, `metered`).
+The owner opts into keys 2 and 3 together and key 4 independently. Never send
+a holder, plan, note, network identifier or probe output. Discard future
+samples and samples older than 60 seconds. Unknown facts do not exclude a
+computer. This read grants no checkout or Factory access.
+
 Use §11.3 routing and ordinary typed operations for remote data. Authenticate the origin and reverse path on each hop, intersect the device grant with ingress policy, the live route, capabilities, both directional link grants and current owner policy. Each owner must authorize the caller and target independently before reading, on changes and before delivery. Only authorized owners may contribute metadata or rows. Do not serve remote rows from a desktop’s cached copies. A conflicting identity fails closed. Deduplicate equivalent routes by owner identity. Invalidate and purge on authority loss, replacement or revocation, including late results and retained replay. Do not log payloads.
 
 **Direct owner leg.** Between desktops, CONNECT v2 plus NAVIGATION ≥1 negotiates a native, one-shot THREAD_LIST collection.read with scope {kind: "connect-owner", projection: "summary", owner: peer, device: bstr32}. The gateway attests the public device key from verified phone ingress. The principal is the authenticated gateway and that device together. The device field alone grants nothing. The only operation delegated is list summary read (mask 3). Require a gateway or dual caller, the pinned direct owner as target, both directional masks, active full federation membership, gateway_relay, thread_navigation and thread_detail. Revalidate on delivery. No route envelope, subscription or legacy read can use this scope. The phone-facing projection still requires NAVIGATION ≥3. A desktop advertising this owner leg does not enable phone ingress.

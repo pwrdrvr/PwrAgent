@@ -11,6 +11,7 @@ import { Pwf3CollectionId as Id, Pwf3ConnectVersion, Pwf3FrameType, Pwf3PeerRole
 import { phoneGit, phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
 import { isResourceMethod, route as routeSchema, voiceStart } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
+import { placementReply } from "./connect-placement";
 import { ownerSummaries } from "./connect-inventory";
 import { createCollectionService } from "../app-server/pwf3-collection-service";
 import { ConnectActions, deniedSources, type ConnectActionsPort } from "./connect-actions";
@@ -214,6 +215,10 @@ export class ConnectDelegation {
         if (!resources) throw refusal(E.ERR_PROFILE_UNSUPPORTED);
         reply(2, fields(await resources.phoneRequest(session, caller, method, envelope.get(3)!, envelope.get(5), signal,
           imageDestination(this.port.threads, signal))));
+        return true;
+      }
+      if (method === "connect.placement") {
+        reply(2, fields(await placementReply(this.port.threads.placement, caller, signal)));
         return true;
       }
       if (method === "connect.image") {

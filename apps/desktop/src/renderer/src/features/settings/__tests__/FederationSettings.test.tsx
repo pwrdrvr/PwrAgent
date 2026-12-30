@@ -432,6 +432,8 @@ describe("FederationSettings", () => {
     });
   });
   it.each([
+    ["Share capacity and availability", "sharePhoneCapacity", true],
+    ["Share connection type", "sharePhoneConnection", true],
     ["Allow incoming files", "allowFilePush", true],
     ["Allow port forwarding", "allowPortForwarding", true],
     ["Allow remote shells", "allowRemoteShells", false],
@@ -3225,6 +3227,8 @@ function settingsSnapshot(): DesktopSettingsSnapshot {
       compressionEnabled: { value: true, source: "default" },
       resourceCheckoutsEnabled: { value: true, source: "default" },
       allowRemoteShells: { value: true, source: "default" },
+      sharePhoneCapacity: { value: false, source: "default" },
+      sharePhoneConnection: { value: false, source: "default" },
       allowPortForwarding: { value: false, source: "default" },
       allowFilePush: { value: false, source: "default" },
       allowFilePull: { value: false, source: "default" },

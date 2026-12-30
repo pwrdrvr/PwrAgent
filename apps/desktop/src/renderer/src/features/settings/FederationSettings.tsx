@@ -1693,6 +1693,34 @@ export function FederationSettings(props: FederationSettingsProps) {
       </SettingsSection>
 
       <SettingsSection
+        sectionId="phone-placement"
+        title="Phone placement"
+        description="Share details with the gateway and its voice assistant when a paired phone can start threads on this profile."
+      >
+        <div className="settings-fields">
+          <ToggleField
+            checked={federation.sharePhoneCapacity.value}
+            disabled={props.saving}
+            label="Share capacity and availability"
+            sub={federation.resourceCheckoutsEnabled.value
+              ? "Share CPU checkout totals, queue size and current availability from your saved Factory plan."
+              : "Share current Factory availability. Turn on resource checkout tools to include CPU totals."}
+            help="Draining or unavailable computers are skipped for automatic placement. Suggestions reserve nothing. Checkout holders, purposes, schedules and notes stay private."
+            source={sourceBadge(federation.sharePhoneCapacity)}
+            onChange={(sharePhoneCapacity) => props.onWriteConfig({ federation: { sharePhoneCapacity } })}
+          />
+          <ToggleField
+            checked={federation.sharePhoneConnection.value}
+            disabled={props.saving}
+            label="Share connection type"
+            sub="Report wired or Wi-Fi on macOS, or metered on Linux when known. Network names and addresses stay private."
+            source={sourceBadge(federation.sharePhoneConnection)}
+            onChange={(sharePhoneConnection) => props.onWriteConfig({ federation: { sharePhoneConnection } })}
+          />
+        </div>
+      </SettingsSection>
+
+      <SettingsSection
         sectionId="encryption"
         eyebrow="End-to-end security"
         title="PwrAgent Encrypted Transport"

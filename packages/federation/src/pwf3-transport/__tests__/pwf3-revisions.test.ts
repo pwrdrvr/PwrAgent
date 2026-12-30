@@ -150,6 +150,8 @@ const witnesses: Witness[] = [
     reply: tuple(tuple("id", new Uint8Array(32), 1, "chart.html", "application/vnd.pwragent.visualization+html", "owner", 30000, "preview"),
       tuple("prepared", 0)) },
   voiceMerge(false), voiceMerge(true),
+  { change: "placement", profile: 13, floor: 24, grant: 15n, method: "connect.placement",
+    features: Pwf3CoreFeature.CORE_PHONE_OPERATIONS, request: tuple(), reply: tuple(1, tuple(8, 3, 1), "draining", "wifi") },
   { ...preview, request: tuple("download", "preview", previewTarget, tuple("/reports/chart.html")), reply: previewReply, plain: true },
   { ...preview, request: tuple("download", "preview", previewTarget, tuple().set(8, "/chart.html")), reply: previewReply },
   { change: "attachedReview", profile: 5, floor: 4, grant: 19n, method: "domain.read",
@@ -223,7 +225,7 @@ function probe(w: Witness) {
   const reply = decode(wire(w.reply));
   const review = w.change === "attachedReview" || w.change === "phoneReview";
   const reverse = method === "connect.admitStart";
-  const relay = method === "connect.phoneGrant";
+  const relay = method === "connect.phoneGrant" || method === "connect.placement";
   const ingress = !relay && !review && profile === 13 && method !== "events.subscribe" && !reverse && !(w.change === "voiceStart" && method === "command.dispatch");
   const gate = (v: number, scopes = grant, verified = ingress, threads = 5, features = w.features ?? 0n,
     navigation = w.change === "factoryFeed" ? 5 : 2) => {
@@ -239,6 +241,7 @@ function probe(w: Witness) {
   expect(gate(floor, grant >> 1n)).toBe(514);
   if (w.features) expect(gate(floor, grant, true, 5, 0n)).toBe(771);
   if (w.change === "factoryFeed") expect(gate(floor, grant, true, 5, 0n, 4)).toBe(771);
+  if (relay) expect(connectCallVersion(method, request)).toBe(floor);
   if (review) expect(connectCallVersion(method, request)).toBe(21);
   else if (profile === 5) expect(connectCallVersion(method, request)).toBe(17);
   if (profile === 11) expect(gate(floor, grant, false, 4)).toBe(771);

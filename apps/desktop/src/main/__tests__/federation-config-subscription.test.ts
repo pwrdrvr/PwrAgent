@@ -41,6 +41,19 @@ describe("federation config subscription", () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
+  it("saves independent phone placement choices without restarting live links", async () => {
+    const { store, runtime } = fixture();
+    expect(store.read("federation").sharePhoneCapacity).toBeUndefined();
+    expect(store.read("federation").sharePhoneConnection).toBeUndefined();
+    for (const patch of [{ sharePhoneConnection: true }, { sharePhoneCapacity: true }, { sharePhoneConnection: false }]) {
+      await store.write({ federation: patch }, ["federation"]);
+      await applyFederationConfigPatch(runtime, patch);
+      expect(store.read("federation")).toMatchObject(patch);
+    }
+    expect(store.read("federation").sharePhoneCapacity).toBe(true);
+    expect(runtime.restart).not.toHaveBeenCalled();
+  });
+
   it("keeps Federation sessions open when resource checkout availability changes", async () => {
     const { configPath, store, runtime } = fixture();
     await store.write({ federation: { resourceCheckoutsEnabled: false } }, ["federation"]);

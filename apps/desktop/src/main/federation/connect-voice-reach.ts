@@ -16,8 +16,9 @@ import { denyStart, destinationRef, startRoute, supportsStart, type ConnectStart
 import { actionRefusal, type ConnectActions } from "./connect-actions";
 import type { DashboardGateway } from "./connect-dashboard";
 import type { ConnectInbox } from "./connect-inbox";
+import { phonePlacement } from "./connect-placement";
 import type { ConnectRelay } from "./connect-relay";
-import type { ConnectCaller } from "./connect-threads";
+import type { ConnectCaller, ConnectThreadOwner } from "./connect-threads";
 
 const BUDGET_MS = 20_000;
 // Allow the same time for owner checks and the write as a desktop merge.
@@ -39,10 +40,11 @@ function refused(code: E): string {
  * screens make, with the phone's own grants, so voice can do nothing that a
  * tap could not.
  */
-export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, starts, actions, caller, name, localCommand }: {
+export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, starts, actions, caller, name, placement, localCommand }: {
   session: () => Session;
   mergeCompatible: () => boolean;
   starts?: ConnectStartAdmissions;
+  placement?: ConnectThreadOwner["placement"];
   gateway: DashboardGateway;
   inbox: ConnectInbox;
   relay: ConnectRelay;
@@ -104,6 +106,7 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
   }
   const shares = new Map<string, { until: number; answer: Promise<boolean> }>();
   return {
+    placement: (owner, signal) => phonePlacement(session, gateway, caller, placement, owner, signal),
     local: () => gateway.local(),
     startDestination: (owner, detail) => {
       const { todo: card, startDestination } = detail;

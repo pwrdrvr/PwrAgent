@@ -39,7 +39,7 @@ type Command =
   | { kind: "externalEdit"; protocolMode: DesktopFederationProtocolMode }
   | { kind: "finishPass" };
 
-const IN_PLACE_KEYS = new Set(["cloudflareGatewayEnabled", "outpostModelProxies", "resourceCheckoutsEnabled"]);
+const IN_PLACE_KEYS = new Set(["cloudflareGatewayEnabled", "outpostModelProxies", "resourceCheckoutsEnabled", "sharePhoneCapacity", "sharePhoneConnection"]);
 const BASE_TOML = '[federation]\nmode = "dual"\nlisten_port = 47830\n';
 
 function restartRelevant(federation: object): Record<string, unknown> {
@@ -53,6 +53,8 @@ const federationPatch: fc.Arbitrary<FederationPatch> = fc.record(
     listenPort: fc.constantFrom(47830, 49000),
     cloudflareGatewayEnabled: fc.boolean(),
     resourceCheckoutsEnabled: fc.boolean(),
+    sharePhoneCapacity: fc.boolean(),
+    sharePhoneConnection: fc.boolean(),
   },
   { requiredKeys: [] },
 ).filter((patch) => Object.keys(patch).length > 0);
