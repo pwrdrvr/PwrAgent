@@ -16,6 +16,7 @@ import {
   type McpApprovalPersistence,
 } from "./mcp-elicitation";
 import type { OperatorWait } from "./operator-waits";
+import { MCP_CANCEL_REQUEST_LABEL } from "./mcp-elicitation-purpose";
 
 /**
  * Shown when an answer was taken but a fresh read of the owner queue still
@@ -142,7 +143,7 @@ function mcpApprovalChoices(wait: OperatorWait): ApprovalChoices | undefined {
       method,
     ));
   }
-  alternatives.push(choice("cancel", "Cancel turn", "Cancelling…", "cancel"));
+  alternatives.push(choice("cancel", MCP_CANCEL_REQUEST_LABEL, "Cancelling…", "cancel"));
   return {
     accept: readMcpMergeQueue(mcp)
       ? choice("accept", "Add to queue", "Adding…", "accept")
