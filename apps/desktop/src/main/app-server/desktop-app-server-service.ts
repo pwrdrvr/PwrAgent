@@ -91,6 +91,7 @@ import { classifyFactoryPeerFailure } from "../factory/factory-federation-placem
 import {
   checkedPeerInventory,
   describeFactoryPeerInventoryError,
+  factoryOwnershipPeers,
   holdAbsentMemberBranches,
   isNonOwnedFactoryBranch,
 } from "../factory/factory-setup-inventory";
@@ -5354,10 +5355,9 @@ class DesktopAppServerService {
     const federation = existingThreadOwner();
     const connectedBefore = federation?.connectedPeerTargets() ?? [];
     const connectedBeforeIds = new Set(connectedBefore.map((peer) => peer.target.instanceId));
-    const peers = connectedBefore.filter((peer) =>
-      peer.capabilities.includes(FACTORY_FEDERATION_CAPABILITY) && peer.capabilities.includes("thread_navigation"));
+    // Reconnection alone cannot clear cached branch or PR holds without a fresh inventory.
+    const { eligible: peers, skippedIds: unavailablePeerIds, notice } = factoryOwnershipPeers(repositoryKey ? connectedBefore : []);
     const answeredPeerIds = new Set<string>();
-    const failedPeerIds = new Set<string>();
     const peerRows = federation && repositoryKey
       ? await Promise.all(peers.map(async (peer) => {
         const backend = federation.remoteBackend(peer.target);
@@ -5376,7 +5376,7 @@ class DesktopAppServerService {
           };
         });
       }).map((pending, index) => pending.catch((error: unknown) => {
-        failedPeerIds.add(peers[index]!.target.instanceId);
+        unavailablePeerIds.add(peers[index]!.target.instanceId);
         if (!warnings) throw error;
         warnings.push(describeFactoryPeerInventoryError(peers[index]!.label, error));
         return [];
@@ -5391,7 +5391,7 @@ class DesktopAppServerService {
       const stillConnected = Boolean(
         connectedAfterIds && connectedBeforeIds.has(target.instanceId) && connectedAfterIds.has(target.instanceId),
       );
-      if (!stillConnected || failedPeerIds.has(target.instanceId)) {
+      if (!stillConnected || unavailablePeerIds.has(target.instanceId)) {
         return [{
           ...thread,
           ...(thread.threadStatus === "active" ? { threadStatus: undefined } : {}),
@@ -5413,7 +5413,7 @@ class DesktopAppServerService {
     });
     const rows = [...visible, ...peerRows.flat()];
     const held = holdAbsentMemberBranches(rows, setup?.members ?? [], {
-      suppressNoticeInstanceIds: failedPeerIds,
+      suppressNoticeInstanceIds: unavailablePeerIds,
       preserveAdoptionAllowed: !setup,
     });
     if (!setup) {
@@ -5424,6 +5424,7 @@ class DesktopAppServerService {
     }
     if (held.unverified) setup.warnings.push(...held.unverifiedReasons);
     setup.notices.push(...held.notices);
+    if (notice) setup.notices.push(notice);
     if (setup.heldThreads) Object.assign(setup.heldThreads, held.heldThreads);
     return held.rows;
   }

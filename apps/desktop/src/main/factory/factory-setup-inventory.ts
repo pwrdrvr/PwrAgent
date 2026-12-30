@@ -2,7 +2,7 @@ import { factoryPeerDenialGuidance } from "./factory-peer-access";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryRepoThread } from "@pwragent/shared/factory-delivery-loop";
-import { FACTORY_PEER_LOCAL_ITEMS_LIMIT, type FactoryPeerLocalItemsResponse } from "@pwragent/shared/factory-workflow";
+import { FACTORY_FEDERATION_CAPABILITY, FACTORY_PEER_LOCAL_ITEMS_LIMIT, type FactoryPeerLocalItemsResponse } from "@pwragent/shared/factory-workflow";
 
 const WIRE_ERROR_NAME_BY_CODE = new Map<number, string>(
   Object.entries(WireErrorCode).map(([name, code]) => [code, name]),
@@ -112,6 +112,7 @@ export function checkedPeerInventory(response: FactoryPeerLocalItemsResponse | u
 
 const NAMED_BRANCH_LIMIT = 5;
 const MAX_OFFLINE_HOST_NOTICES = 5;
+const MAX_NAMED_SKIPPED_PEERS = 5;
 const MAX_HELD_THREADS = 16;
 const MAX_TOKEN_LENGTH = 80;
 const MAX_HOLD_REASON_LENGTH = 256;
@@ -127,6 +128,37 @@ export function isNonOwnedFactoryBranch(branch: string | undefined): boolean {
 function compactToken(value: string, maxLength = MAX_TOKEN_LENGTH): string {
   const singleLine = value.replace(/\s+/g, " ").trim();
   return singleLine.length > maxLength ? singleLine.slice(0, maxLength - 1) + "…" : singleLine;
+}
+
+/** Classify the same connected snapshot used for RPCs. Only name missing requirements. */
+export function factoryOwnershipPeers<T extends {
+  target: { instanceId: string };
+  label: string;
+  capabilities: readonly string[];
+}>(connected: readonly T[]) {
+  const eligible: T[] = [];
+  const skippedIds = new Set<string>();
+  const shown: string[] = [];
+  for (const peer of connected) {
+    const missing = [FACTORY_FEDERATION_CAPABILITY, "thread_navigation"]
+      .filter((capability) => !peer.capabilities.includes(capability));
+    if (!missing.length) {
+      eligible.push(peer);
+      continue;
+    }
+    skippedIds.add(peer.target.instanceId);
+    const label = compactToken(peer.label) || compactToken(peer.target.instanceId);
+    // Keep the first five in stable order without sorting the whole fleet.
+    shown.push(`${label} (missing ${missing.join(" and ")})`);
+    shown.sort();
+    if (shown.length > MAX_NAMED_SKIPPED_PEERS) shown.pop();
+  }
+  const more = connected.length - eligible.length - shown.length;
+  const notice = shown.length
+    ? `${eligible.length} of ${connected.length} connected ${connected.length === 1 ? "peer" : "peers"} advertised both capabilities for Factory ownership checks. `
+      + `Skipped ${shown.join(", ")}${more ? ` and ${more} more` : ""}.`
+    : undefined;
+  return { eligible, skippedIds, notice };
 }
 
 interface OfflineHostHoldState {
