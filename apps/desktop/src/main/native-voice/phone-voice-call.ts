@@ -383,7 +383,7 @@ export class PhoneVoiceCall {
 
   private allow(owner: string | undefined, mask: number) {
     const access = this.reach.access(owner);
-    if (access === "offline") throw new Refusal(`This phone can’t reach ${this.label(owner)} now.`);
+    if (access === "offline") throw new Refusal("This phone can’t reach that computer now.");
     if ((access & mask) !== mask) {
       throw new Refusal(mask === READ ? `This phone can’t read threads on ${this.label(owner)}.` : `This phone may only read on ${this.label(owner)}. It can’t do that.`);
     }

@@ -55,11 +55,17 @@ it("keeps voice useful on M4 and M2 while M5 is away, even with a read-only pair
   const { ok, value } = await voice.tool("factory_status", { project: "App" });
   expect(ok).toBe(true);
   expect(value.complete).toBe(false);
+  // The gateway has a name for M5, but it didn't contribute to the phone's
+  // dashboard. A cold call must not confirm an unlisted computer exists.
+  expect(value.visibleAnswersComplete).toBe(true);
+  expect(value.scope).toContain("offline");
   expect(value.computers).toEqual([
     expect.objectContaining({ computer: "M4", status: "ok" }),
     expect.objectContaining({ computer: "M2", status: "ok" }),
-    expect.objectContaining({ computer: "M5", status: "offline" }),
   ]);
+  expect(JSON.stringify((await voice.tool("list_waiting")).value)).not.toContain("M5");
+  const unknown = (await voice.tool("factory_status", { instanceId: m5 })).value;
+  expect(unknown.computers).toMatchObject([{ computer: "Requested computer", status: "unavailable" }]);
   expect(value.items).toEqual(expect.arrayContaining([
     expect.objectContaining({ computer: "M4", state: "held", detail: "Waiting for budget" }),
     expect.objectContaining({ instanceId: m2, state: "working", threadId: thread.id }),
@@ -93,6 +99,20 @@ it("does not disclose a denied peer or confuse loss of permission with a version
   expect(reads).not.toHaveBeenCalled();
   await vi.waitFor(() => expect(line.events.some(event => event.kind === "tool" && event.state === "done")).toBe(true));
   expect(line.events.filter(event => event.kind === "tool").map(event => event.computer)).not.toContain("M2");
+});
+
+it("omits links without a dashboard grant even if the gateway still has a name and connection", async () => {
+  const { phone, gateway, reads, voice, refresh } = await setup();
+  gateway.grants.set(m2, 0);
+  refresh();
+  const line = await talk(phone);
+  for (const tool of ["factory_status", "list_waiting"]) {
+    const { value } = await voice.tool(tool);
+    expect(value.computers).toEqual([expect.objectContaining({ computer: "M4" })]);
+    expect(JSON.stringify(value)).not.toMatch(/M2|M5/);
+  }
+  expect(reads.mock.calls).toEqual([[gatewayId]]);
+  expect(JSON.stringify(line.events)).not.toContain("M2");
 });
 
 it("follows a real laptop disconnect and return without substituting the gateway in one call", async () => {
