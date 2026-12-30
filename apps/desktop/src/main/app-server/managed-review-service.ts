@@ -63,6 +63,7 @@ import {
   AGENT_REVIEW_LIMIT,
   canClaimAgentReview,
   requiredReviewMerges,
+  reviewRepairStatusKeys,
   type AgentReviewRefusal,
 } from "@pwragent/owner-core/agent-review-admission";
 import type {
@@ -88,7 +89,7 @@ import {
 import type { CodexPwrdrvrTokenMiserActivation } from "../codex-app-server/desktop-client";
 import { getMainLogger } from "../log";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
-import { hasActivePrReview } from "../pr-status/active-pr-review";
+import { hasActivePrReview, reviewedPullRequestKeys } from "../pr-status/active-pr-review";
 import { getReviewAutoFixArming } from "../thread-reviews/review-auto-fix";
 import type { TokenMiserService } from "../token-miser/token-miser-service";
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
@@ -127,14 +128,20 @@ import {
 import { buildManagedReviewLedgerToolRouter } from "../agent-tools/pwragent-managed-review-ledger-tools";
 import { localMemberRole } from "../member-containment";
 import { prepareClaudeCodeReview, validateClaudeCodeReview } from "./claude-code-review-start";
-import { resolvePostRepairPullRequest, resolvePullRequestReview, resolvePullRequestSetReview } from "./pull-request-review";
+import {
+  attachedReviewPullRequest,
+  resolvePostRepairPullRequest,
+  resolvePullRequestReview,
+  resolvePullRequestSetReview,
+  type ReviewPullRequestLookup,
+} from "./pull-request-review";
 import type { RegistryContext, RegistryHost } from "./registry-context";
 import {
   immutableReviewDiffHash,
   isOperatorReviewInput,
   isTargetCoveredByRecordedReviews,
   requestedPullRequestKeys,
-  reviewedPullRequestKeys,
+  reviewCoversCommit,
 } from "./agent-review-submission";
 import { refreshReviewBaseBranch } from "./review-base-branch";
 import { resolveReviewProvenance } from "./review-provenance";
@@ -313,6 +320,9 @@ export class ManagedReviewService {
   private readonly host: RegistryHost<ManagedReviewServiceHost>;
   readonly candidateLedger: ManagedReviewCandidateLedger;
   private readonly observedOperatorTurns = new Map<string, string>();
+  private reviewPullRequestLookup?: ReviewPullRequestLookup;
+  private readonly canonicalizePrKey = (key: string): string =>
+    this.reviewPullRequestLookup?.aliases.canonicalizeKey(key) ?? key;
   private readonly drainingReviewTerminals = new Set<string>();
   private readonly pendingPrReviewStarts = new Map<string, object>();
   private readonly publishingReviewResults = new Set<ReviewSubAgentRecord>();
@@ -328,6 +338,10 @@ export class ManagedReviewService {
     this.context = context;
     this.host = host;
     this.candidateLedger = candidateLedger;
+  }
+
+  setReviewPullRequestLookup(lookup: ReviewPullRequestLookup | undefined): void {
+    this.reviewPullRequestLookup = lookup;
   }
 
   hasPendingReviewStart(): boolean {
@@ -424,7 +438,7 @@ export class ManagedReviewService {
   observeRepairReviewInput(
     turn: { backend: AppServerBackendKind; threadId: string; turnId?: string },
     origin?: AppServerThreadMessageOrigin,
-  ): void {
+  ): boolean {
     let keys: string[] | undefined;
     try {
       const automation = origin?.prAutomation;
@@ -439,11 +453,13 @@ export class ManagedReviewService {
       backendRegistryLog.warn("could not identify the repaired pull request", { threadId: turn.threadId, error: String(error) });
     }
     try {
-      this.context.stores.reviews.recordAgentReviewRepair(turn, turn.turnId, keys);
+      this.context.stores.reviews.recordAgentReviewRepair(turn, turn.turnId, keys, this.canonicalizePrKey);
+      return true;
     } catch (error) {
       backendRegistryLog.warn("could not persist review repair lock", {
         backend: turn.backend, threadId: turn.threadId, error: String(error),
       });
+      return false;
     }
   }
 
@@ -451,7 +467,7 @@ export class ManagedReviewService {
     turn: { backend: AppServerBackendKind; threadId: string; turnId: string },
     context?: AppServerReviewContext,
   ): void {
-    this.context.stores.reviews.recordAgentReviewRepair(turn, turn.turnId, reviewedPullRequestKeys(context));
+    this.context.stores.reviews.recordAgentReviewRepair(turn, turn.turnId, reviewedPullRequestKeys(context), this.canonicalizePrKey);
   }
 
   turnEventObservers(): Record<"forwarding" | "output" | "terminal" | "boundary" | "metadata", TurnEventObserver> {
@@ -3478,13 +3494,15 @@ export class ManagedReviewService {
         ...turn, isOperatorTurn: isOperatorTurn(),
       });
       const pullRequestKeys = requestedPullRequestKeys(target);
+      const lookup = this.reviewPullRequestLookup;
+      const canonicalizePrKey = this.canonicalizePrKey;
       const scopedRepair = refusal === "after_repair" && budget?.repairedPullRequestKeys?.length
         && this.host().currentTurnInputSource(turn) === "automation";
       if (scopedRepair && target.type !== "pullRequest") {
         return threadOrchestrationFailure("forbidden",
           `${AFTER_REPAIR_REVIEW_REFUSAL} An operator-requested first review of a different PR requires an explicit pullRequest target created after all repaired PRs merged.`);
       }
-      const repairs = scopedRepair ? requiredReviewMerges(budget, pullRequestKeys) : undefined;
+      const repairs = scopedRepair && lookup ? requiredReviewMerges(budget, pullRequestKeys, canonicalizePrKey) : undefined;
       if (refusal && !repairs) return this.agentReviewRefused(refusal);
 
       const combined = target.type === "pullRequests";
@@ -3638,7 +3656,10 @@ export class ManagedReviewService {
       if (!validatedModel.ok) {
         return threadOrchestrationFailure(validatedModel.code, validatedModel.message);
       }
-      const checkReviewHistory = (candidateTarget: AppServerReviewTarget): PwrAgentThreadOrchestrationResponse | undefined => {
+      const checkReviewHistory = (
+        candidateTarget: AppServerReviewTarget,
+        verifiedPr?: PrSummary,
+      ): PwrAgentThreadOrchestrationResponse | undefined => {
         if (isOperatorTurn()) return undefined;
         const reviews = this.host().threadTodoHandler?.reviews;
         if (repairs) {
@@ -3646,9 +3667,10 @@ export class ManagedReviewService {
           // the list limit, and still check the authoritative head once resolved.
           const key = pullRequestKeys?.[0];
           if (!key || !reviews?.hasMatchingReview) return this.agentReviewRefused("after_repair");
+          const current = canonicalizePrKey(key);
           const covered = reviews.hasMatchingReview({ backend, threadId }, (review) =>
-            reviewedPullRequestKeys(review.context).includes(key)
-            || isTargetCoveredByRecordedReviews({ target: candidateTarget }, [review]));
+            reviewedPullRequestKeys(review.context).some((recorded) => canonicalizePrKey(recorded) === current)
+            || Boolean(verifiedPr?.headSha && reviewCoversCommit(review, verifiedPr.headSha, false, verifiedPr)));
           return covered ? this.agentReviewRefused("already_reviewed") : undefined;
         }
         if (
@@ -3676,18 +3698,24 @@ export class ManagedReviewService {
       if (postValidationAdmission) return postValidationAdmission;
       // Establish eligibility before even a manual-dispatch redirect. Repeat
       // the checks after the forge read and again in the atomic claim below.
+      const stillAttached = async (pr: PrSummary): Promise<boolean> => {
+        const overlay = await this.context.stores.threads.getThreadOverlayState({ backend, threadId });
+        return Boolean(lookup && this.reviewPullRequestLookup === lookup
+          && attachedReviewPullRequest(pr.url, overlay?.prs ?? [], lookup.aliases));
+      };
       let verifiedPr: PrSummary | undefined;
-      if (repairs && target.type === "pullRequest") {
+      if (repairs && lookup && target.type === "pullRequest") {
+        const statusKeys = reviewRepairStatusKeys(repairs, canonicalizePrKey);
         const [overlay, statuses] = await Promise.all([
           this.context.stores.threads.getThreadOverlayState({ backend, threadId }),
-          this.context.stores.pullRequests.readPrStatusCache(repairs),
+          this.context.stores.pullRequests.readPrStatusCache(statusKeys),
         ]);
-        verifiedPr = await resolvePostRepairPullRequest(target, overlay?.prs ?? [], repairs, statuses);
-        if (!verifiedPr) return this.agentReviewRefused("after_repair");
+        verifiedPr = await resolvePostRepairPullRequest(target, overlay?.prs ?? [], repairs, statuses, lookup);
+        if (!verifiedPr || !await stillAttached(verifiedPr)) return this.agentReviewRefused("after_repair");
         const stopped = checkAdmission();
         if (stopped) return stopped;
         const changed = canClaimAgentReview(this.context.stores.reviews.readAgentReviewBudget(turn), {
-          ...turn, pullRequestKeys, mergedRepairKeys: repairs,
+          ...turn, pullRequestKeys, mergedRepairKeys: repairs, canonicalizePrKey,
         });
         if (changed) return this.agentReviewRefused(changed);
       }
@@ -3696,8 +3724,8 @@ export class ManagedReviewService {
         callerOrigin: "review_agent",
       });
       if (reviewPolicy.decision === "require_human_dispatch") {
-        if (repairs) {
-          const covered = checkReviewHistory(target);
+        if (verifiedPr) {
+          const covered = checkReviewHistory(target, verifiedPr);
           if (covered) return covered;
         }
         const reason =
@@ -3812,9 +3840,10 @@ export class ManagedReviewService {
         return this.agentReviewRefused("after_repair");
       }
       const diff = await this.resolveAgentReviewDiff(prepared);
+      if (verifiedPr && !await stillAttached(verifiedPr)) return this.agentReviewRefused("after_repair");
       // Resolution yields to other calls and terminal events. Check and claim
       // together synchronously, before any new request can consume the same admission.
-      const concurrent = checkAdmission() ?? checkReviewHistory(prepared.target);
+      const concurrent = checkAdmission() ?? checkReviewHistory(prepared.target, verifiedPr);
       if (concurrent) return concurrent;
       if (continuation && evaluateDesktopProviderAutomationPolicy({
         provider: backend, callerOrigin: "automation",
@@ -3827,7 +3856,7 @@ export class ManagedReviewService {
       const operatorTurn = isOperatorTurn();
       this.host().assertThreadOwnership();
       const claimRefusal = this.context.stores.reviews.claimAgentReview({
-        ...turn, isOperatorTurn: operatorTurn, diff, pullRequestKeys, mergedRepairKeys: repairs,
+        ...turn, isOperatorTurn: operatorTurn, diff, pullRequestKeys, mergedRepairKeys: repairs, canonicalizePrKey,
       });
       if (claimRefusal) return this.agentReviewRefused(claimRefusal);
       const pending = this.scheduleReviewStart({

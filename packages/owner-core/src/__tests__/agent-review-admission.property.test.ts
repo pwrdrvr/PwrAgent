@@ -305,6 +305,30 @@ describe("agent review admission model", () => {
     }
   });
 
+  it("compares stored attempts, repairs and merge evidence under the current repository name", () => {
+    const old = "github.com/former/project";
+    const current = "github.com/example/project";
+    const canonicalizePrKey = (key: string) => key.replace(old + "#", current + "#");
+    const budget = recordAgentReviewRepair({
+      attempts: [{ turnId: "initial", pullRequestKeys: [old + "#2"] }],
+    }, "fix", [old + "#1"]);
+    for (const repaired of [old, current]) {
+      for (const [target, eligible] of [
+        [current + "#1", false], [current + "#2", false], [old + "#2", false],
+        [current + "#3", true], ["github.com/other/project#2", true], ["gitlab.com/former/project#2", true],
+      ] as const) {
+        const request = {
+          ...THREAD, turnId: "wake", diff: "pushed", pullRequestKeys: [target],
+          mergedRepairKeys: [repaired + "#1"], canonicalizePrKey,
+        };
+        const expected = eligible ? undefined : "after_repair";
+        expect(canClaimAgentReview(budget, request)).toBe(expected);
+        const claim = claimAgentReviewBudget(budget, request);
+        expect(typeof claim === "string" ? claim : undefined).toBe(expected);
+      }
+    }
+  });
+
   it("reads each merged PR at most once per admission check, even in reverse order", () => {
     const keys = Array.from({ length: 8 }, (_, index) => `github.com/example/project#${index + 1}`);
     const locked = recordAgentReviewRepair(undefined, "fix", keys);

@@ -15,6 +15,8 @@ export type AgentReviewAdmission = OwnerThreadIdentity & ReviewAttempt & {
   isOperatorTurn?: boolean;
   /** Owner-verified repairs that merged before this new PR opened. Never persisted as authority. */
   mergedRepairKeys?: readonly string[];
+  /** Resolve historical keys at claim time, including renames learned during the forge read. */
+  canonicalizePrKey?: (key: string) => string;
 };
 type ReviewClaim = Omit<AgentReviewAdmission, keyof OwnerThreadIdentity>;
 type AgentReviewBudgetWindow = {
@@ -48,7 +50,17 @@ export interface AgentReviewAdmissionStore {
   readAgentReviewBudget(thread: OwnerThreadIdentity): AgentReviewBudget | undefined;
   claimAgentReview(request: AgentReviewAdmission): AgentReviewRefusal | undefined;
   rearmAgentReviews(thread: OwnerThreadIdentity, operatorInput: OperatorReviewInput): void;
-  recordAgentReviewRepair(thread: OwnerThreadIdentity, turnId?: string, pullRequestKeys?: readonly string[]): void;
+  recordAgentReviewRepair(
+    thread: OwnerThreadIdentity,
+    turnId?: string,
+    pullRequestKeys?: readonly string[],
+    canonicalizePrKey?: (key: string) => string,
+  ): void;
+}
+
+/** The budget and the status cache can have observed different repository names. */
+export function reviewRepairStatusKeys(keys: readonly string[], canonicalizePrKey?: (key: string) => string): readonly string[] {
+  return canonicalizePrKey ? [...new Set([...keys, ...keys.map(canonicalizePrKey)])] : keys;
 }
 
 function budgetOperatorTurnId(current: AgentReviewBudget | undefined): string | undefined {
@@ -105,13 +117,13 @@ export function recordAgentReviewRepair(
 export function requiredReviewMerges(
   window: AgentReviewBudgetWindow,
   pullRequestKeys: readonly string[] | undefined,
+  canonicalizePrKey: (key: string) => string = (key) => key,
 ): readonly string[] | undefined {
   const repaired = window.repairedPullRequestKeys;
   if (!window.lockedAfterRepair || !repaired?.length || pullRequestKeys?.length !== 1) return undefined;
-  const [key] = pullRequestKeys;
-  if (!key || repaired.includes(key) || window.attempts.some((attempt) => attempt.pullRequestKeys?.includes(key))) {
-    return undefined;
-  }
+  const key = pullRequestKeys[0] && canonicalizePrKey(pullRequestKeys[0]);
+  const samePr = (previous: string) => canonicalizePrKey(previous) === key;
+  if (!key || repaired.some(samePr) || window.attempts.some((attempt) => attempt.pullRequestKeys?.some(samePr))) return undefined;
   return repaired;
 }
 
@@ -141,10 +153,11 @@ function reviewRefusal(
   if (window.attempts.some(({ turnId }) => turnId === request.turnId)) return "duplicate_turn";
   if (window.attempts.length >= AGENT_REVIEW_LIMIT) return "limit";
   if (window.lockedAfterRepair) {
-    const required = requiredReviewMerges(window, request.pullRequestKeys);
+    const { canonicalizePrKey } = request;
+    const required = requiredReviewMerges(window, request.pullRequestKeys, canonicalizePrKey);
     if (!required || !request.mergedRepairKeys) return "after_repair";
-    const merged = new Set(request.mergedRepairKeys);
-    if (!required.every((key) => merged.has(key))) return "after_repair";
+    const merged = new Set(canonicalizePrKey ? request.mergedRepairKeys.map(canonicalizePrKey) : request.mergedRepairKeys);
+    if (!required.every((key) => merged.has(canonicalizePrKey?.(key) ?? key))) return "after_repair";
   }
   if (request.diff && window.attempts.some(({ diff }) => diff === request.diff)) return "duplicate_diff";
   return undefined;

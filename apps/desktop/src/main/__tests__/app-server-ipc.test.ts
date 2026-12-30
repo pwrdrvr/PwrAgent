@@ -812,6 +812,7 @@ const setForgeToolRuleWriter = vi.fn();
 const setForgeProjectLabelResolver = vi.fn();
 const setThreadPullRequestStatusToolHandler = vi.fn();
 const setThreadPullRequestCanonicalizer = vi.fn();
+const setReviewPullRequestLookup = vi.fn();
 const setStackThreadActivityReader = vi.fn<(reader?: (key: string) => Promise<import("../stacks/stack-reader").StackThreadActivity>) => void>();
 const canonicalizeNavigationThreadPullRequests = vi.fn(async (threads: NavigationThreadSummary[],
   _demand?: import("../pr-status/pr-metadata-process").PrMetadataDemand, _verify?: boolean) => threads);
@@ -1342,6 +1343,7 @@ vi.mock("../app-server/backend-registry", () => {
     getLocalFilePrivateStorageRoots: () => [],
     setThreadPullRequestStatusToolHandler,
     setThreadPullRequestCanonicalizer,
+    setReviewPullRequestLookup,
     setStackThreadActivityReader,
     readStackThreadActivity: (key: string) => setStackThreadActivityReader.mock.lastCall?.[0]?.(key) ?? Promise.resolve({}),
     setPullRequestReferenceResolver: vi.fn(),
@@ -1724,6 +1726,53 @@ describe("app server ipc", () => {
     await (await import("../shell/ipc/app-server")).startAppServerOwnerNavigation();
   };
 
+  it("charges each review verification batch through the enabled owner's normal forge client", async () => {
+    registerAppServerIpcHandlers();
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const { GITHUB_PR_BATCH_SIZE } = await import("../pr-status/github-graphql-client");
+    const service = appServerService as unknown as {
+      getPrFetcher: () => unknown;
+      takePrPollingToken: (source: string, keys: string[], threads: string[], reserve: number, bucket: string) => boolean;
+    };
+    const lookup = appServerService.reviewPullRequestLookup;
+    expect(setReviewPullRequestLookup).toHaveBeenCalledWith(lookup);
+    const prs = Array.from({ length: GITHUB_PR_BATCH_SIZE + 1 }, (_, index) => githubPr({
+      org: "example", repo: "project", number: index + 1, state: "passing",
+      url: `https://github.com/example/project/pull/${index + 1}`,
+    }));
+    const urls = prs.map((pr) => pr.url);
+    const fetchPullRequests = vi.fn(async (refs: Array<{ number: number }>) => refs.map((ref) => prs[ref.number - 1]!));
+    const fetcher = vi.spyOn(service, "getPrFetcher").mockReturnValue({ isProviderEnabled, fetchPullRequests });
+    const token = vi.spyOn(service, "takePrPollingToken").mockReturnValue(true);
+    try {
+      isProviderEnabled.mockReturnValue(false);
+      expect(await lookup.fetch(urls)).toEqual([]);
+      isProviderEnabled.mockReturnValue(true);
+      expect(await lookup.fetch([urls[0]!, "https://github.com/example/project/issues/3"])).toEqual([]);
+      expect(token).not.toHaveBeenCalled();
+      token.mockReturnValueOnce(false);
+      expect(await lookup.fetch(urls)).toEqual([]);
+      expect(fetchPullRequests).not.toHaveBeenCalled();
+      expect(token).toHaveBeenCalledWith("Agent review verification", expect.any(Array), [], 0, "github:github.com");
+
+      token.mockClear();
+      expect(await lookup.fetch(urls)).toEqual(prs);
+      expect(token).toHaveBeenCalledTimes(2);
+      expect(fetchPullRequests).toHaveBeenCalledTimes(2);
+      expect(fetchPullRequests.mock.calls.map(([refs]) => refs.length)).toEqual([GITHUB_PR_BATCH_SIZE, 1]);
+      // A partial response, provider cooldown or denied second batch cannot provide merge evidence.
+      fetchPullRequests.mockResolvedValueOnce([]);
+      expect(await lookup.fetch(urls)).toEqual([]);
+      token.mockReturnValueOnce(true).mockReturnValueOnce(false);
+      expect(await lookup.fetch(urls)).toEqual([]);
+      expect(fetchPullRequests).toHaveBeenCalledTimes(4);
+    } finally {
+      fetcher.mockRestore();
+      token.mockRestore();
+      isProviderEnabled.mockReturnValue(true);
+    }
+  });
+
   it("does not prime GitHub discovery while that forge is disabled", async () => {
     const { appServerService } = await import("../shell/ipc/app-server");
     const service = appServerService as unknown as {
@@ -1922,6 +1971,7 @@ describe("app server ipc", () => {
     withThreadWorkspaceMutation.mockClear();
     setThreadPullRequestStatusToolHandler.mockClear();
     setThreadPullRequestCanonicalizer.mockClear();
+    setReviewPullRequestLookup.mockClear();
     setStackThreadActivityReader.mockClear();
     setLocalPullRequestAuthorityResolver.mockClear();
     setThreadPullRequestWatchToolHandler.mockClear();

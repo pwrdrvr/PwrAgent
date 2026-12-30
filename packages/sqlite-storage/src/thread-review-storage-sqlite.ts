@@ -3,6 +3,7 @@ import type { ThreadReviewPullRequest, ThreadReviewStorage } from "@pwragent/own
 import type { ListThreadReviewsRequest, ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import { normalizeThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { StateDb } from "./state-db";
+import { recordSqliteReviewRepair } from "./agent-review-admission-sqlite.js";
 
 const TRACKING_STARTED_KEY = "thread_review_tracking_started_at";
 
@@ -61,6 +62,10 @@ export class SqliteThreadReviewStorage implements ThreadReviewStorage {
   update(review: ThreadReview): void {
     this.db.raw.prepare("UPDATE thread_reviews SET status = ?, updated_at = ?, payload = ? WHERE review_id = ?")
       .run(review.status, review.updatedAt, JSON.stringify(review), review.id);
+  }
+
+  recordAgentReviewRepair(...args: Parameters<ThreadReviewStorage["recordAgentReviewRepair"]>): void {
+    recordSqliteReviewRepair(this.db, ...args);
   }
 
   runExclusive<T>(work: () => T): T {

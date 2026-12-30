@@ -1,4 +1,5 @@
 import type { ListThreadReviewsRequest, ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import type { AgentReviewAdmissionStore } from "./agent-review-admission.js";
 
 export type ThreadReviewPullRequest = {
   provider: string;
@@ -8,7 +9,7 @@ export type ThreadReviewPullRequest = {
 };
 
 /** Durable review records; finding resolution and broadcasts belong to the service. */
-export interface ThreadReviewStorage {
+export interface ThreadReviewStorage extends Pick<AgentReviewAdmissionStore, "recordAgentReviewRepair"> {
   trackingStartedAt(now: () => number): number;
   iterate(request: ListThreadReviewsRequest): Iterable<ThreadReview>;
   getAttachedPullRequests(threadIdentityKey: string): ThreadReviewPullRequest[];

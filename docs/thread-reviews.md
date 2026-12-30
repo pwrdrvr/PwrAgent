@@ -152,8 +152,10 @@ not carry it, and strips it from the scheduled reviews and Auto-fix state it
 sends to other machines.
 
 A repair turn locks further non-operator `start_review` calls in the thread's
-admission record (`lockedAfterRepair`). Pushes, scheduled follow-ups, dependency
-notices, watch notifications and owner restarts leave that lock in place.
+admission record (`lockedAfterRepair`). For Codex, either the start response or
+an earlier `turn/started` event can establish the lock. Pushes, scheduled
+follow-ups, dependency notices, watch notifications and owner restarts leave
+that lock in place.
 Follow-ups scheduled with `schedule_follow_up` during a review-fix turn also
 inherit `reviewFix: true` on their persisted turn payload.
 
@@ -162,8 +164,12 @@ operator's instruction to request the first review of a new PR. Target one
 attached GitHub.com PR explicitly with `pullRequest`. The owner checks the
 forge host, destination repository and PR number against every repair and
 previous attempt, and checks the thread's review history across all heads.
-The owner must have observed each repaired PR merge. It verifies with GitHub
-that the target is open and was created strictly after all those merges.
+Known repository renames apply to all three checks. The owner must have
+observed each repaired PR merge. It uses the enabled GitHub integration and
+the shared PR request budget to verify that the target is open and was
+created strictly after all those merges. Before scheduling a review or creating
+a manual-dispatch card, it checks that the PR is still attached and that
+no earlier review or fix covers the head returned by GitHub.
 This admission consumes the usual allowance and keeps the repair lock.
 Provider approvals still apply. A merge notification never starts a review
 by itself.
@@ -290,9 +296,10 @@ review reported it `fixed`."), so an agent reading `list_reviews` can tell an
 automatic outcome from one it recorded. A reported outcome never overrides an
 outcome already recorded for that finding. An
 outcome report that matches no earlier review is recorded as a new review with
-those outcomes. The checked-in `thread-review-reported-outcomes` budget
-measures one commit per settling report (~8 KB WAL, about 0.8 MB/day at 100
-reports per day). Repeats make no commits.
+those outcomes. A newly reported `fixed` outcome records the repaired PR in the
+same transaction as the finding. The `thread-review-reported-outcomes` budget
+measures one commit for a report with a repair (~21 KB WAL, about 2.06 MB/day
+at 100 reports per day). Repeats make no commits.
 
 A `skipped` finding is real, and the report gives no reason for it. A
 `PostToolUse` hook on `ReportFindings` (`claudeReportFindingsHooks`) therefore

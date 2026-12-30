@@ -3,14 +3,12 @@ import type { TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import type { StartReviewRequest } from "@pwragent/shared/contracts/agent";
 import { buildPullRequestStatusKey } from "@pwragent/shared/contracts/navigation";
 import type {
-  AppServerReviewContext,
   AppServerReviewPullRequestSnapshot,
   AppServerReviewTarget,
   AppServerThreadMessageOrigin,
   AppServerTurnInputItem,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import { reviewContextPullRequests, type ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
-import { reviewPullRequestSnapshots } from "../pr-status/active-pr-review";
+import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import { EXPLICIT_REVIEW_PULL_REQUEST_URL, normalizePullRequestUrl } from "../../shared/pull-request-review";
 import { isReviewFixPromptText } from "../../shared/review-fix-prompts";
 import { normalizeWorkspacePath } from "./review-workspace-guard";
@@ -35,15 +33,6 @@ export function isReviewFixTurnInput(params: {
   return params.input.some(
     (item) => item.type === "text" && typeof item.text === "string" && isReviewFixPromptText(item.text),
   );
-}
-
-/** A combined review can attribute a finding to any of its PRs. Never guess from the current checkout. */
-export function reviewedPullRequestKeys(context?: AppServerReviewContext): string[] {
-  const prs = [
-    ...reviewContextPullRequests(context),
-    ...reviewPullRequestSnapshots(context).map(({ pullRequest }) => pullRequest),
-  ];
-  return [...new Set(prs.map(buildPullRequestStatusKey))];
 }
 
 /** Read only the explicit URL at preflight. Caller-supplied snapshot fields carry no authority. */
@@ -110,7 +99,7 @@ function pullRequestMatches(
     && candidate.number === target.number;
 }
 
-function reviewCoversCommit(
+export function reviewCoversCommit(
   review: Pick<ThreadReview, "status" | "couldNotRun" | "context" | "fixedThroughCommit">,
   sha: string,
   allowPrefix: boolean,

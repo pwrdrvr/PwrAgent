@@ -395,6 +395,7 @@ export function installThreadTodoRuntime(params: {
   /** The local Directories lens rows, for naming and filing projects. */
   listProjects: (key?: string) => Promise<ThreadTodoProjectCandidate[]>;
   readReviewStackHold?: ReviewAutoFixDispatcherDeps["readStackHold"];
+  canonicalizePrKey?: (key: string) => string;
   /** `[git] default_merge_method`. */
   readDefaultMergeMethod: () => ThreadTodoMergeMethod;
   /** The federation agent tools, which start threads on peers. */
@@ -630,7 +631,7 @@ export function installThreadTodoRuntime(params: {
     const reported = reportedThreadReviewOutcomes(event);
     if (reported) {
       try {
-        reviews.applyReportedOutcomes(reported.identity, reported.sourceKey, reported.outcomes);
+        reviews.applyReportedOutcomes(reported.identity, reported.sourceKey, reported.outcomes, params.canonicalizePrKey);
       } catch (error) {
         threadTodoLog.warn("could not record reported review outcomes", {
           error: error instanceof Error ? error.message : String(error),

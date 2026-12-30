@@ -30,7 +30,8 @@ export type {
 } from "@pwragent/owner-core/pr-status-storage";
 import { canonicalizeDetachedPrKeys, normalizeDetachedPrKeys } from "@pwragent/owner-core/detached-pr-keys";
 import { patchOwnerThreadMetadata, type OwnerThreadIdentity, type OwnerThreadMetadataPatch, type OwnerThreadRecord, type OwnerThreadRegistry } from "@pwragent/owner-core/thread-storage";
-import { claimAgentReviewBudget, rearmAgentReviewBudget, recordAgentReviewRepair, type AgentReviewAdmission, type AgentReviewBudget, type AgentReviewRefusal, type OperatorReviewInput } from "@pwragent/owner-core/agent-review-admission";
+import { claimAgentReviewBudget, rearmAgentReviewBudget, type AgentReviewAdmission, type AgentReviewBudget, type AgentReviewRefusal, type OperatorReviewInput } from "@pwragent/owner-core/agent-review-admission";
+import { agentReviewBudgetKey, readAgentReviewBudget, recordSqliteReviewRepair } from "./agent-review-admission-sqlite.js";
 import { buildLegacyEncodedThreadIdentityKey, pullRequestAttachmentIntent } from "@pwragent/shared/contracts/navigation";
 import { mergeCausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
 import { threadContextWindowReading } from "@pwragent/shared/thread-context-window";
@@ -8115,13 +8116,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return nextState;
   }
 
-  private agentReviewBudgetKey(thread: OwnerThreadIdentity): string {
-    return `agent_review_admission:${encodeThreadIdentityKeyForStorage(buildThreadIdentityKey(thread.backend, thread.threadId))}`;
-  }
-
   readAgentReviewBudget(thread: OwnerThreadIdentity): AgentReviewBudget | undefined {
-    const value = this.stateDb.getMeta(this.agentReviewBudgetKey(thread));
-    return value === undefined ? undefined : JSON.parse(value) as AgentReviewBudget;
+    return readAgentReviewBudget(this.stateDb, thread);
   }
 
   claimAgentReview(request: AgentReviewAdmission): AgentReviewRefusal | undefined {
@@ -8130,7 +8126,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return this.stateDb.raw.transaction(() => {
       const next = claimAgentReviewBudget(this.readAgentReviewBudget(request), request);
       if (typeof next === "string") return next;
-      this.stateDb.setMeta(this.agentReviewBudgetKey(request), JSON.stringify(next));
+      this.stateDb.setMeta(agentReviewBudgetKey(request), JSON.stringify(next));
       return undefined;
     }).immediate();
   }
@@ -8141,26 +8137,14 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     if (!rearmAgentReviewBudget(this.readAgentReviewBudget(thread), operatorInput)) return;
     this.stateDb.raw.transaction(() => {
       const next = rearmAgentReviewBudget(this.readAgentReviewBudget(thread), operatorInput);
-      if (next) this.stateDb.setMeta(this.agentReviewBudgetKey(thread), JSON.stringify(next));
+      if (next) this.stateDb.setMeta(agentReviewBudgetKey(thread), JSON.stringify(next));
     }).immediate();
   }
 
-  recordAgentReviewRepair(thread: OwnerThreadIdentity, turnId?: string, pullRequestKeys?: readonly string[]): void {
-    const transition = () => {
-      // Branch provenance can still name a past PR after the branch was
-      // reused. Its merge is no evidence that this later repair has landed.
-      const statuses = pullRequestKeys?.length ? this.readPrStatusRows(pullRequestKeys) : {};
-      const terminal = pullRequestKeys?.some((key) => {
-        const lifecycle = statuses[key]?.pr.lifecycleState;
-        return lifecycle === "closed" || lifecycle === "merged";
-      });
-      return recordAgentReviewRepair(this.readAgentReviewBudget(thread), turnId, terminal ? undefined : pullRequestKeys);
-    };
-    if (!transition()) return;
-    this.stateDb.raw.transaction(() => {
-      const next = transition();
-      if (next) this.stateDb.setMeta(this.agentReviewBudgetKey(thread), JSON.stringify(next));
-    }).immediate();
+  recordAgentReviewRepair(
+    thread: OwnerThreadIdentity, turnId?: string, pullRequestKeys?: readonly string[], canonicalizePrKey?: (key: string) => string,
+  ): void {
+    recordSqliteReviewRepair(this.stateDb, thread, turnId, pullRequestKeys, canonicalizePrKey);
   }
 
   claimMonitorJobSuggestion(params: {
@@ -9629,10 +9613,6 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }
 
   async readPrStatusCache(prKey?: string | readonly string[]): Promise<Record<string, PrStatusCacheEntry>> {
-    return this.readPrStatusRows(prKey);
-  }
-
-  private readPrStatusRows(prKey?: string | readonly string[]): Record<string, PrStatusCacheEntry> {
     if (typeof prKey === "object" && prKey.length === 0) return {};
     const rows = (prKey === undefined
       ? this.stateDb.raw.prepare(

@@ -44,7 +44,8 @@ function isLocalTodoInstance(runtime: QueueOwner, instanceId: string): boolean {
 }
 
 type TodoRuntimeOptions = Pick<Parameters<typeof installThreadTodoRuntime>[0],
-  "registry" | "readDefaultMergeMethod" | "federation" | "federationWithOrigin" | "readReviewStackHold" | "registerContinueAfter">;
+  "registry" | "readDefaultMergeMethod" | "federation" | "federationWithOrigin"
+  | "readReviewStackHold" | "canonicalizePrKey" | "registerContinueAfter">;
 
 /** Federation and the desktop windows serve the same owner-local queues. */
 export function startOwnerQueues(runtime: QueueOwner, options: TodoRuntimeOptions) {

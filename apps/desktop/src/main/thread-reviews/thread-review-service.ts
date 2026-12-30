@@ -21,6 +21,7 @@ import {
 } from "@pwragent/shared/contracts/thread-reviews";
 import { buildLegacyEncodedThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { ThreadReviewStorage } from "@pwragent/owner-core/thread-review-storage";
+import { reviewedPullRequestKeys } from "../pr-status/active-pr-review";
 import { INVALID_REVIEW_JSON_MESSAGE, isReviewResultEntry, looksLikeReviewJson, normalizeReviewCategory, readReviewContent, reviewEntryFailure } from "../../shared/review-output";
 
 export { THREAD_REVIEW_TEXT_LIMITS };
@@ -409,6 +410,7 @@ export class ThreadReviewService {
     identity: ThreadReviewIdentity,
     sourceKey: string,
     outcomes: AppServerReviewFindingOutcome[],
+    canonicalizePrKey?: (key: string) => string,
   ): ThreadReview | undefined {
     const id = reviewId(identity, sourceKey);
     // Only complete imports preserve array positions. An older partial import
@@ -431,9 +433,11 @@ export class ThreadReviewService {
       if (!settles(itemAt)) return review;
       previousStatus = review.status;
       const now = this.now();
+      let repaired = false;
       for (const { index, outcome } of outcomes) {
         const item = itemAt(index);
         if (item?.status !== "open") continue;
+        if (outcome === "fixed") repaired = true;
         item.status = outcome === "fixed" ? "addressed" : "declined";
         item.updatedAt = now;
         item.resolution = {
@@ -441,6 +445,11 @@ export class ThreadReviewService {
             : outcome === "skipped" ? REPORTED_SKIPPED_NOTE : REPORTED_NO_CHANGE_NOTE,
           actor: "agent", at: now,
         };
+      }
+      // Claude Code --fix has no separate repair turn. Include the lock in
+      // the finding transaction only when a new fix actually settled.
+      if (repaired) {
+        this.storage.recordAgentReviewRepair(review, undefined, reviewedPullRequestKeys(review.context), canonicalizePrKey);
       }
       if (review.status === "open" && review.items.every((entry) => entry.status !== "open")) {
         review.status = "handled";

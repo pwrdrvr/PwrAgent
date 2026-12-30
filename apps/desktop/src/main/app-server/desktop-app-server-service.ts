@@ -26,6 +26,7 @@ import { IterableMapper } from "@shutterstock/p-map-iterable";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import { DesktopDirectoryGitStatus } from "./desktop-directory-git-status";
 import { ThreadPullRequestLookup } from "./thread-pull-request-lookup";
+import type { ReviewPullRequestLookup } from "./pull-request-review";
 import {
   normalizePrLookupDirectoryPaths,
   normalizePullRequestProvider,
@@ -783,6 +784,7 @@ import {
   type PrAttachmentDemand,
 } from "../pr-status/pr-detection";
 import {
+  GITHUB_PR_BATCH_SIZE,
   GithubGraphqlPrClient,
   branchRefKey,
 } from "../pr-status/github-graphql-client";
@@ -1806,6 +1808,10 @@ class DesktopAppServerService {
   private readonly prActivity = new PrActivityJournal();
   /** Repository renames the forge has answered with. See its class. */
   private readonly prRepositoryAliases = new PullRequestRepositoryAliases();
+  readonly reviewPullRequestLookup: ReviewPullRequestLookup = {
+    aliases: this.prRepositoryAliases,
+    fetch: (urls) => this.fetchReviewPullRequests(urls),
+  };
   readonly threadPullRequestLookup = new ThreadPullRequestLookup({
     getOverlayStore: (...args) => this.getOverlayStore(...args),
     loadPrStatusRegistry: (...args) => this.loadPrStatusRegistry(...args),
@@ -14077,6 +14083,35 @@ class DesktopAppServerService {
       );
     }
     return new Set(refreshed.map((pr) => getPrStatusKey(pr)));
+  }
+
+  /** Explicit PR reviews currently support github.com only. Charge the shared
+   * polling bucket once per GraphQL batch, including unsuccessful requests. */
+  private async fetchReviewPullRequests(urls: readonly string[]): Promise<PrSummary[]> {
+    const refs: ForgePrRef[] = [];
+    for (const url of urls) {
+      const ref = parsePrRefFromUrl(url);
+      if (ref?.kind !== "github" || ref.host !== "github.com") return [];
+      refs.push(ref);
+    }
+    const results: PrSummary[] = [];
+    const bucket = forgeHostBucketKey("github", "github.com");
+    for (let index = 0; index < refs.length; index += GITHUB_PR_BATCH_SIZE) {
+      if (!this.getPrFetcher().isProviderEnabled("github")
+        || !getForgeHostRegistry().isHostEnabled("github", "github.com")) return [];
+      const batch = refs.slice(index, index + GITHUB_PR_BATCH_SIZE);
+      const keys = batch.map((ref) => getPrStatusKey({ provider: ref.host, org: ref.owner, repo: ref.repo, number: ref.number }));
+      if (!this.takePrPollingToken("Agent review verification", keys, [], 0, bucket)) return [];
+      try {
+        const fresh = await this.fetchForgePullRequests(batch);
+        if (fresh.length !== batch.length) return [];
+        results.push(...fresh);
+      } catch (error) {
+        logDebug("fetchReviewPullRequests:failed", { count: batch.length, error: String(error) });
+        return [];
+      }
+    }
+    return results;
   }
 
   private async fetchForgePullRequests(refs: ForgePrRef[], options?: Parameters<ForgePrFetcher["fetchPullRequests"]>[1]): Promise<PrSummary[]> {
