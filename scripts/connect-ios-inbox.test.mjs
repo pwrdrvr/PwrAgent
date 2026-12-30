@@ -922,7 +922,7 @@ it("distinguishes the visible agent whose run failed from the agent who complete
     .toMatch(/Old · Complete scan.*0 still open.*Newer run failed · Release checks.*Scan by Build Agent/);
 });
 
-const board = "connect-factory-board";
+const board = "connect-factory-board", boardVersion = 26;
 const boardPage = (rows, total = rows.length) => new Map([[6, rows], [10, tuple(total)]]);
 const projectStatus = (state, key = "app", ago = 120000) =>
   tuple("project", state, "Store", key, "Store", undefined, minutes(900), undefined, ago);
@@ -931,7 +931,7 @@ it("Factory reads exactly one bounded page per live capable owner and keeps coll
   const seen = [];
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "M2", access: 3 },
     { id: travel, name: "M5", state: "not-responding" }], {
-    version: 21, answer(owner, method, params) {
+    version: boardVersion, answer(owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get?.(2) !== board) return;
       seen.push([owner.id, params]);
       return boardPage(owner.id === mini ? [projectStatus("quiet")] : [projectStatus("failed"),
@@ -967,7 +967,7 @@ it("Factory reads exactly one bounded page per live capable owner and keeps coll
 it("Factory never promotes missing, partial, contradictory or malformed evidence to Quiet or an action", async () => {
   let response;
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: travel, name: "Legacy", version: 20 }], {
-    version: 21, answer(owner, method, params) {
+    version: boardVersion, answer(owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get?.(2) !== board) return;
       return owner.id === studio ? response : boardPage([projectStatus("quiet")]);
     },
@@ -998,7 +998,7 @@ it("Factory drops a revoked link’s late page and invalidates detached controls
   const late = Promise.withResolvers();
   let calls = 0;
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "M2" }], {
-    version: 21, answer(owner, method, params) {
+    version: boardVersion, answer(owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get?.(2) !== board) return;
       if (owner.id === studio) return boardPage([projectStatus("paused")]);
       return ++calls === 1 ? late.promise : boardPage([tuple("workflow", "working", "Current").set(10, tuple("work", "codex"))]);
@@ -1033,7 +1033,7 @@ it("Factory drops a revoked link’s late page and invalidates detached controls
 it("Factory hands the actual work thread to its own computer and leaves the approval there until confirmed", async () => {
   const { workflowFleet } = await import("./ios-workflow-fixture.mjs");
   const machine = (id, name) => ({
-    id, name, version: 21,
+    id, name, version: boardVersion,
     threads: [{ id: "thread-build", title: "Run checks", updatedAt: start, attention: "approval" }],
     items: [waiting("build", "approval", "Review " + name, minutes(1), command())],
     board: [tuple("workflow", "needs_you", "Run checks", "app", "Store").set(10, tuple("thread-build", "codex"))],
@@ -1066,7 +1066,7 @@ it("Factory opens only the owner's matching to-do and returns to the board", asy
     kind: "note", updatedAtMs: 5n };
   const item = waiting("todo:build", "todo", card.title, minutes(2), { todo: { todo: card, sections: [] } });
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", items: [item] }], {
-    version: 21, answer(owner, method, params) {
+    version: boardVersion, answer(owner, method, params) {
       if (method === "collection.read" && params.get(2)?.get?.(2) === board) return boardPage(owner.id === mini
         ? [tuple("backlog", "needs_you", "Waiting for input").set(11, "build")] : []);
     },
@@ -1092,7 +1092,7 @@ it("Factory reuses a settled owner's cards and advances check ages without polli
   const late = Promise.withResolvers();
   let calls = 0;
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }], {
-    version: 21, answer(owner, method, params) {
+    version: boardVersion, answer(owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get?.(2) !== board) return;
       calls++;
       return owner.id === mini ? late.promise : boardPage([projectStatus("quiet")]);
@@ -1122,7 +1122,7 @@ it.each(["kind", "key", "card", "thread", "backend"])("rejects mismatched Factor
   if (mismatch === "backend") card.backend = "claude";
   const raw = encodeInboxReply("item", { ...result, digest: new Uint8Array(32) });
   const fleet = inboxFleet([{ id: studio, name: "Studio" }], {
-    version: 21, answer(_owner, method, params) {
+    version: boardVersion, answer(_owner, method, params) {
       if (method === "collection.read" && params.get(2)?.get?.(2) === board) {
         return boardPage([tuple("notice", "needs_you", "Check progress").set(10, tuple("thread-build", "codex")).set(11, "wanted")]);
       }
@@ -1142,7 +1142,7 @@ it.each(["kind", "key", "card", "thread", "backend"])("rejects mismatched Factor
 it("resumes a newly reachable owner once on leaving Settings and keeps the other snapshot", async () => {
   const seen = [];
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", state: "not-responding" }], {
-    version: 21, answer(owner, method, params) {
+    version: boardVersion, answer(owner, method, params) {
       if (method === "collection.read" && params.get(2)?.get?.(2) === board) {
         seen.push(owner.id);
         return boardPage([projectStatus(owner.id === mini ? "failed" : "working")]);
@@ -1169,7 +1169,7 @@ it("resumes a newly reachable owner once on leaving Settings and keeps the other
 it("keeps the focused owner action through another response and Back, then moves focus on revocation", async () => {
   const late = Promise.withResolvers();
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }], {
-    version: 21, answer(owner, method, params) {
+    version: boardVersion, answer(owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get?.(2) !== board) return;
       return owner.id === studio ? late.promise : boardPage([tuple("workflow", "needs_you", "Build").set(11, "one")]);
     },
@@ -1197,7 +1197,7 @@ it("drops Factory item detail on a lost grant, even if the same owner comes back
   const card = { id: "check", backend: "codex", threadId: "work", title: "Private check", kind: "note", updatedAtMs: 2n };
   const item = waiting("todo:check", "todo", card.title, minutes(1), { todo: { todo: card, sections: [] } });
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", items: [item] }], {
-    version: 21, answer(owner, method, params) {
+    version: boardVersion, answer(owner, method, params) {
       if (method === "collection.read" && params.get(2)?.get?.(2) === board) return boardPage(owner.id === mini
         ? [tuple("backlog", "needs_you", "Waiting").set(11, "check")] : []);
     },
@@ -1217,11 +1217,11 @@ it("drops Factory item detail on a lost grant, even if the same owner comes back
   expect(fleet.calls.filter(call => call.tag === "item")).toHaveLength(1);
 });
 
-it.each([{ connect: 20 }, { navigation: 4 }, { todos: 0 }, { scopes: 1 }])(
+it.each([{ connect: 20 }, { connect: 25 }, { navigation: 4 }, { todos: 0 }, { scopes: 1 }])(
   "does not send a Factory read over an unsupported gateway (%j)", async override => {
     const seen = [];
     const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }], {
-      version: 21, answer(owner, method, params) {
+      version: boardVersion, answer(owner, method, params) {
         if (method === "collection.read" && params.get(2)?.get?.(2) === board) seen.push(owner.id);
       },
     });
@@ -1232,7 +1232,7 @@ it.each([{ connect: 20 }, { navigation: 4 }, { todos: 0 }, { scopes: 1 }])(
     await page.press("Factory", page.main);
     expect(seen).toEqual([]);
     expect(page.main.textContent).toMatch(/Update PwrAgent|can’t read|No access/);
-    if (override.connect === 20) expect(page.main.querySelector(".board-hint").hidden).toBe(true);
+    if (override.connect !== undefined) expect(page.main.querySelector(".board-hint").hidden).toBe(true);
   });
 
 it("keeps exact handoffs separate from uncertain rows, project checks and owner truncation", async () => {
@@ -1244,7 +1244,7 @@ it("keeps exact handoffs separate from uncertain rows, project checks and owner 
   const todo = { id: "card", threadId: "work", backend: "codex", title: "Full checkout request", kind: "note", updatedAtMs: 5n };
   const item = waiting("todo:card", "todo", todo.title, minutes(2), { todo: { todo, sections: [] } });
   item.item.threadId = todo.threadId;
-  const fleet = workflowFleet([{ id: studio, name: "Studio", version: 21, board: rows, items: [item],
+  const fleet = workflowFleet([{ id: studio, name: "Studio", version: boardVersion, board: rows, items: [item],
     threads: [{ id: "work", title: "Checkout", updatedAt: start, turns: [] }] }]);
   const page = await phone(fleet);
   await page.show();
@@ -1269,7 +1269,7 @@ it("reports cold-start coverage, names the exact owner's queued work and ages li
   let calls = 0;
   const owner = (id, name) => ({ id, name, threads: [{ id: "same", title: name + " build", updatedAt: start }] });
   const fleet = inboxFleet([owner(studio, "Studio"), owner(mini, "Mini")], {
-    version: 21, answer(machine, method, params) {
+    version: boardVersion, answer(machine, method, params) {
       if (method !== "collection.read" || params.get(2)?.get?.(2) !== board) return;
       calls++;
       return boardPage(machine.id === mini ? [projectStatus("failed"), projectStatus("paused", "b"),
@@ -1300,7 +1300,7 @@ it("reports cold-start coverage, names the exact owner's queued work and ages li
 
 it("Dreaming keeps legacy Factory workflows only on computers lacking the board", async () => {
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", version: 20 }], {
-    version: 21, answer(owner, method, params) {
+    version: boardVersion, answer(owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get?.(2) !== "connect-dreaming") return;
       return boardPage([tuple("workflow", owner.name + " workflow", "a", "Store", start, undefined, undefined, "held"),
         tuple("notice", owner.name + " notice", "a", "Store", start, undefined, undefined, "open"),
@@ -1321,7 +1321,7 @@ it("Dreaming keeps legacy Factory workflows only on computers lacking the board"
 it("follows visible work titles even when the inventory arrives later, without another board read", async () => {
   let reads = 0;
   const fleet = inboxFleet([{ id: studio, name: "Studio", threads: [] }], {
-    version: 21, answer(owner, method, params) {
+    version: boardVersion, answer(owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get?.(2) !== board) return;
       reads++;
       return boardPage([tuple("workflow", "working", "PR Late").set(10, tuple("work", "codex"))]);
@@ -1345,7 +1345,7 @@ it("expires each owner's live claims from delivery, including a filtered card an
   const delayed = Promise.withResolvers();
   const seen = [];
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }], {
-    version: 21, answer(owner, method, params) {
+    version: boardVersion, answer(owner, method, params) {
       if (method !== "collection.read" || params.get(2)?.get?.(2) !== board) return;
       seen.push(owner.id);
       return owner.id === mini && seen.length <= 2 ? delayed.promise : boardPage([projectStatus("working")]);
@@ -1380,7 +1380,7 @@ it("isolates reused to-do ids and contradictory project ownership even with a co
     tuple("notice", "needs_you", "F", "c", "Store").set(10, tuple("conflict", "claude")).set(11, "valid"),
   ];
   const fleet = inboxFleet([{ id: studio, name: "Studio" }], {
-    version: 21, answer(owner, method, params) {
+    version: boardVersion, answer(owner, method, params) {
       if (method === "collection.read" && params.get(2)?.get?.(2) === board) {
         return boardPage(rows).set(7, new Uint8Array(16));
       }
