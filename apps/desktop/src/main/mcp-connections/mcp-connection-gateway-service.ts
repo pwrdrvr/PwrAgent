@@ -272,11 +272,8 @@ const MAX_RPC_CONNECTIONS = 32;
  * sockets rather than allowed to use up their 32 slots.
  */
 const MAX_BRIDGE_ATTACHMENTS = 1_024;
-/**
- * A server that keeps answering with a cursor is paging forever or paging
- * something far larger than a Settings row can show. Either way the row gets
- * what arrived rather than a spinner that never ends.
- */
+// Cursors are opaque. Servers can reuse even an empty string across pages.
+// Bound each read by its deadline and page count, and only publish complete lists.
 const MAX_TOOL_LIST_PAGES = 20;
 const MAX_SERVER_INSTRUCTIONS_CHARS = 2_000;
 /**
@@ -3242,7 +3239,6 @@ export class McpConnectionGatewayService {
       }));
       const tools: string[] = [];
       const definitions: Tool[] = [];
-      const cursors = new Set<string>();
       let cursor: string | undefined;
       const listsTools = serverListsTools(session.client.getServerCapabilities?.());
       for (let page = 0; listsTools && page < MAX_TOOL_LIST_PAGES; page += 1) {
@@ -3254,10 +3250,9 @@ export class McpConnectionGatewayService {
         definitions.push(...result.tools);
         cursor = result.nextCursor;
         if (cursor === undefined) break;
-        if (cursors.has(cursor) || page === MAX_TOOL_LIST_PAGES - 1) {
+        if (page === MAX_TOOL_LIST_PAGES - 1) {
           throw new Error("The MCP catalog could not be completely paged.");
         }
-        cursors.add(cursor);
       }
       const scriptIdentity = scriptConnectionIdentity(connection);
       const scriptPins = definitions.map(tool => ({
@@ -6463,7 +6458,6 @@ export class McpConnectionGatewayService {
       return await mcpRequestSignalContext.run(signal, async () => {
         const tools: McpGatewayTool[] = [];
         const names = new Set<string>();
-        const cursors = new Set<string>();
         let expiresAt: number | undefined;
         let cursor: string | undefined;
         let bytes = 0;
@@ -6495,10 +6489,9 @@ export class McpConnectionGatewayService {
           }
           cursor = result.nextCursor;
           if (cursor === undefined) break;
-          if (cursors.has(cursor) || page === MAX_TOOL_LIST_PAGES - 1) {
+          if (page === MAX_TOOL_LIST_PAGES - 1) {
             throw new Error("The MCP catalog could not be completely paged.");
           }
-          cursors.add(cursor);
         }
         return { tools, names: [...names], expiresAt };
       });
@@ -7274,27 +7267,25 @@ function classifyGithubSessionFailure(
   };
 }
 
-/**
- * Every tool a Settings test session lists, across pages. A repeated cursor
- * ends the count rather than failing the test: the session answered.
- */
+/** A successful Settings test reports the full tool count. */
 async function countSettingsTestTools(
   client: Client,
   options: () => { timeout: number; signal: AbortSignal },
 ): Promise<number> {
   let toolCount = 0;
   let cursor: string | undefined;
-  const cursors = new Set<string>();
   // A server that serves only skills or resources is not asked for tools.
-  const listsTools = serverListsTools(client.getServerCapabilities?.());
-  for (let page = 0; listsTools && page < MAX_TOOL_LIST_PAGES; page += 1) {
+  if (!serverListsTools(client.getServerCapabilities?.())) return 0;
+  for (let page = 0; page < MAX_TOOL_LIST_PAGES; page += 1) {
     const result = await listUpstreamTools(client, cursor !== undefined ? { cursor } : undefined, options());
     toolCount += result.tools.length;
     cursor = result.nextCursor;
-    if (cursor === undefined || cursors.has(cursor)) break;
-    cursors.add(cursor);
+    if (cursor === undefined) return toolCount;
   }
-  return toolCount;
+  throw new McpStdioLaunchError(
+    "no_handshake",
+    `The server connected, but its tool list was still incomplete after ${MAX_TOOL_LIST_PAGES} pages.`,
+  );
 }
 
 function grantThreadId(grant: BridgeGrant): string | undefined {

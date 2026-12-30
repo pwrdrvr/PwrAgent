@@ -523,14 +523,14 @@ describe("McpConnectionGatewayService", () => {
     }
   });
 
-  it("rejects repeated pagination cursors instead of approving an incomplete catalog", async () => {
+  it("rejects a gateway listing that still has a cursor after 20 pages", async () => {
     const service = new McpConnectionGatewayService({ readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
     services.push(service);
     const listTools = vi.fn(async () => ({ tools: [], nextCursor: "same" }));
     Object.assign(service, { connectUpstreamClient: async () => ({ client: { listTools, close: vi.fn(async () => undefined) }, transport: { close: vi.fn(async () => undefined) } }) });
     await expect(service.requestGatewayToolOperation({ connectionId: "pwrsnap", scopeKey: JSON.stringify(["gateway", "codex", "fixture"]), operation: "gateway/tools/list", signal: new AbortController().signal }))
       .rejects.toThrow("completely paged");
-    expect(listTools).toHaveBeenCalledTimes(2);
+    expect(listTools).toHaveBeenCalledTimes(20);
   });
 
   it("propagates cancellation without closing the shared session", async () => {
@@ -1233,6 +1233,26 @@ describe("McpConnectionGatewayService", () => {
         refresh: true,
       });
       expect(upstream.connect).toHaveBeenCalledTimes(2);
+    });
+
+    it("accepts the last allowed page but never caches an unfinished inventory", async () => {
+      let page = 0;
+      let endless = true;
+      const upstream = fakeUpstream(async ({ cursor } = {}) => {
+        expect(cursor).toBe(page === 0 ? undefined : "opaque");
+        page += 1;
+        return { tools: [{ name: "tool_" + page }], ...(endless || page < 20 ? { nextCursor: "opaque" } : {}) };
+      });
+      const { connection, service } = serviceWith({ upstream });
+      const read = () => service.listConnectionTools({ connectionId: connection.id });
+      await expect(read()).rejects.toThrow("completely paged");
+      expect(page).toBe(20);
+      endless = false;
+      page = 0;
+      const expected = Array.from({ length: 20 }, (_, index) => "tool_" + (index + 1));
+      expect((await read()).tools).toEqual(expected);
+      expect((await read()).tools).toEqual(expected);
+      expect(upstream.close).toHaveBeenCalledTimes(2);
     });
 
     it("gives the whole read one time budget, not one per page", async () => {
