@@ -10,7 +10,6 @@ import { mcpTypes } from "./mcp-sdk";
 type Discovery =
   | { kind: "modern"; result: Result }
   | { kind: "legacy" }
-  | { kind: "invalid"; status: number }
   | { kind: "rejected"; status: number; challenge?: string };
 
 function post(
@@ -56,11 +55,9 @@ export async function discoverMcpHttp(
   const reply = await readMcpHttpResponse(response, request, signal).catch((error: unknown) => {
     signal.throwIfAborted();
     if (legacyStatus) return undefined;
-    if (error instanceof McpHttpResponseError) return null;
     throw error;
   });
-  if (reply === undefined) return { kind: "legacy" };
-  if (!reply) return { kind: "invalid", status };
+  if (!reply) return { kind: "legacy" };
   if ("error" in reply) {
     const { code, data } = reply.error;
     if (code === -32022 && data && typeof data === "object" && "supported" in data
@@ -74,7 +71,7 @@ export async function discoverMcpHttp(
     return { kind: "legacy" };
   }
   if (!response.ok || !modernServer(reply.result)) {
-    return { kind: "invalid", status };
+    throw new McpHttpResponseError("Invalid or incompatible MCP discovery result.");
   }
   return { kind: "modern", result: reply.result };
 }

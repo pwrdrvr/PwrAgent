@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { getMainLogger } from "../log";
+import { McpHttpResponseError } from "./mcp-http-response";
 import { MCP_SLOW_DIAGNOSTIC_MS, discoveryFailure, mcpDiscoveryContext, mcpDiscoveryPhaseContext } from "./mcp-discovery";
 
 const MAX_REDIRECTS = 5;
@@ -132,7 +133,7 @@ async function sanitizeHtmlResponse(response: Response, url: URL): Promise<Respo
   const detail = challenged
     ? `The server at ${url.origin} blocked the MCP request with a browser verification page (HTTP ${response.status}). Check the provider's MCP URL or contact the provider; this request must work without browser verification.`
     : `The server at ${url.origin} returned an HTML page instead of an MCP or OAuth response (HTTP ${response.status}). Check the provider's MCP URL and try again.`;
-  if (response.ok) throw new Error(detail);
+  if (response.ok) throw new McpHttpResponseError(detail);
   // Keep HTTP status and authentication headers: discovery uses 404 to try
   // another endpoint, and transports use 401 / WWW-Authenticate to start OAuth.
   const headers = new Headers(response.headers);

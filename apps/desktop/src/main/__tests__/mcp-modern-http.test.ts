@@ -372,8 +372,45 @@ it("aborts a stalled discovery body on the caller's deadline without falling bac
 });
 
 it("keeps a reachable non-MCP page distinct from a connection failure", async () => {
-  const fetchFn = vi.fn(async () => new Response("<html>Not MCP</html>", { headers: { "content-type": "text/html" } }));
-  const result = await probeMcpConnectionUrl(endpoint, fetchFn, { headers: { "X-Project": "project" } });
+  const f = fixture(() => new Response("<html>Not MCP</html>", { headers: { "content-type": "text/html" } }));
+  const result = await f.service.probeConnection({
+    serverUrl: endpoint, headers: [{ name: "X-Project", value: "project", secret: false }],
+  });
   expect(result).toMatchObject({ ok: false, problem: "not_mcp" });
+  expect(f.posts).toHaveLength(1);
+});
+
+it("recognizes a legacy SSE initialize result framed by keepalives in the same probe budget", async () => {
+  const f = fixture(({ message: { id, method } }) => {
+    if (method === "server/discover") return new Response("Session required", { status: 400 });
+    const message = { jsonrpc: "2.0", id, result: { serverInfo: { name: "Legacy" } } };
+    return new Response(": ready\n\ndata: " + JSON.stringify(message) + "\n\n: keepalive\n\n", {
+      headers: { "content-type": "text/event-stream" },
+    });
+  });
+  const result = await f.service.probeConnection({
+    serverUrl: endpoint, headers: [{ name: "X-Project", value: "project", secret: false }],
+  });
+  expect(result).toMatchObject({ ok: true, serverName: "Legacy" });
+  expect(f.posts.map(({ message }) => message.method)).toEqual(["server/discover", "initialize"]);
+  expect(f.posts[1].signal).toBe(f.posts[0].signal);
+});
+
+it("bounds the entire SSE response even if a server sends only keepalives", async () => {
+  const cancel = vi.fn();
+  const comment = Buffer.alloc(256 * 1024, "a");
+  comment[0] = 58; // ":"
+  comment[comment.length - 1] = 10; // LF
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let i = 0; i < 41; i++) controller.enqueue(comment);
+      controller.enqueue(Buffer.from('data: {"jsonrpc":"2.0","id":"pwragent-discover","result":{}}\n\n'));
+    },
+    cancel,
+  });
+  const fetchFn = vi.fn(async () => new Response(body, { headers: { "content-type": "text/event-stream" } }));
+  await expect(discoverMcpHttp(new URL(endpoint), fetchFn, { name: "Test", version: "1" }, new AbortController().signal))
+    .rejects.toThrow("size limit");
+  expect(cancel).toHaveBeenCalledOnce();
   expect(fetchFn).toHaveBeenCalledOnce();
 });

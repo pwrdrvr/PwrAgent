@@ -183,7 +183,6 @@ export async function createRemoteMcpTransport(
   if (discovery.kind === "modern") {
     return new McpModernTransport(new McpModernHttpTransport(url, fetchFn, discovery.result));
   }
-  if (discovery.kind === "invalid") throw new Error("Invalid or incompatible MCP discovery result.");
   const { StreamableHTTPClientTransport, StreamableHTTPError } = await mcpClientStreamableHttp.load();
   if (discovery.kind === "rejected") {
     throw new StreamableHTTPError(discovery.status, "The MCP endpoint rejected discovery.");
@@ -354,7 +353,9 @@ export class McpModernTransport implements Transport {
         if (this.events && (name === LIST || name === POLL)) continue;
         const bindings = http && record(tool) ? mcpHeaderBindings(tool.inputSchema) : undefined;
         if (bindings === null) {
-          log.warn("MCP tool omitted due to invalid x-mcp-header annotations", { toolName: name });
+          log.warn("MCP tool omitted due to invalid x-mcp-header annotations", {
+            toolName: typeof name === "string" ? name.slice(0, 128) : undefined,
+          });
           continue;
         }
         if (current && typeof name === "string" && record(tool) && (http || record(tool.outputSchema))) {

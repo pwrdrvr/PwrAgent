@@ -6,6 +6,7 @@ import { GITHUB_MCP_PUBLIC_HOST, githubMcpServerUrlHost } from "@pwragent/shared
 import { isMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import { usableRemoteMcpDisplayName } from "@pwragent/shared/mcp-paste-parser";
 import { createMcpIpcTransport } from "./mcp-ipc-http";
+import { McpHttpResponseError, readMcpHttpResponse } from "./mcp-http-response";
 import { discoverMcpHttp } from "./mcp-modern-http";
 import { modernServer } from "./mcp-modern-protocol";
 import { isStreamableHttpError, mcpClient, mcpClientAuth } from "./mcp-sdk";
@@ -125,7 +126,7 @@ function isStorableProbeUrl(url: URL): boolean {
 type InitializeProbe =
   | { kind: "mcp"; serverName?: string }
   | { kind: "oauth_challenge"; scheme?: string; status: number }
-  | { kind: "not_mcp"; status: number }
+  | { kind: "not_mcp" }
   | { kind: "unreachable"; detail: string };
 
 /**
@@ -153,13 +154,16 @@ async function probeInitialize(
     if (discovery.kind === "modern") {
       return { kind: "mcp", serverName: mcpServerInfoDisplayName(modernServer(discovery.result)?.info) };
     }
-    if (discovery.kind === "invalid") return { kind: "not_mcp", status: discovery.status };
     if (discovery.kind === "rejected") {
       const { status, challenge } = discovery;
-      if (status !== 401 && status !== 403) return { kind: "not_mcp", status };
+      if (status !== 401 && status !== 403) return { kind: "not_mcp" };
       return { kind: "oauth_challenge", status, scheme: challenge?.split(/[\s,]/, 1)[0]?.toLowerCase() };
     }
     controller.signal.throwIfAborted();
+    const initialize = {
+      jsonrpc: "2.0" as const, id: 1, method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo },
+    };
     const response = await fetchFn(url, {
       method: "POST",
       headers: {
@@ -167,18 +171,10 @@ async function probeInitialize(
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
       },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-06-18",
-          capabilities: {},
-          clientInfo,
-        },
-      }),
+      body: JSON.stringify(initialize),
       signal: controller.signal,
     });
+    if (!response.ok) void response.body?.cancel().catch(() => undefined);
     if (response.status === 401 || response.status === 403) {
       const challenge = response.headers.get("www-authenticate") ?? undefined;
       return {
@@ -187,31 +183,12 @@ async function probeInitialize(
         status: response.status,
       };
     }
-    if (!response.ok) {
-      return { kind: "not_mcp", status: response.status };
-    }
-    const text = await response.text();
-    // A streamable-HTTP server answers as SSE, so the JSON-RPC envelope can
-    // arrive inside a `data:` frame rather than as the whole body.
-    const payload = text.includes('"jsonrpc"')
-      ? text.slice(text.indexOf("{", text.indexOf('"jsonrpc"') - 64))
-      : text;
-    try {
-      const parsed = JSON.parse(payload) as {
-        jsonrpc?: unknown;
-        result?: { serverInfo?: ServerInfo };
-      };
-      if (parsed.jsonrpc !== "2.0") {
-        return { kind: "not_mcp", status: response.status };
-      }
-      return {
-        kind: "mcp",
-        serverName: mcpServerInfoDisplayName(parsed.result?.serverInfo),
-      };
-    } catch {
-      return { kind: "not_mcp", status: response.status };
-    }
+    if (!response.ok) return { kind: "not_mcp" };
+    const reply = await readMcpHttpResponse(response, initialize, controller.signal);
+    if ("error" in reply) return { kind: "not_mcp" };
+    return { kind: "mcp", serverName: mcpServerInfoDisplayName(reply.result.serverInfo as ServerInfo | undefined) };
   } catch (error) {
+    if (error instanceof McpHttpResponseError) return { kind: "not_mcp" };
     return {
       kind: "unreachable",
       detail: error instanceof Error ? error.message : String(error),
