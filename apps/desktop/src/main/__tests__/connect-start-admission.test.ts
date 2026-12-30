@@ -1,6 +1,10 @@
 import { expect, it, vi } from "vitest";
 import type { MaterializeDirectoryLaunchpadOptions } from "@pwragent/shared/contracts/agent";
-import { startsFor } from "../federation/connect-start-admission";
+import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
+import { durableFederationCallerScope } from "@pwragent/shared/contracts/durable-turn-requests";
+import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
+import { launchOperation } from "../federation/connect-start-admission";
+import { DesktopRemoteBackend } from "../federation/pwf3-desktop-engine";
 import { createFederationAgentToolsHandler } from "../federation/federation-agent-tools-service";
 import { gatewayId } from "./helpers/connect-topology";
 import { talk, voiceGateway } from "./helpers/phone-voice";
@@ -15,7 +19,7 @@ vi.mock("../app-server/navigation-query-source", () => ({ loadLocalNavigationQue
 // #5990. The desktop can still launch after a phone loses permission.
 for (const local of [true, false]) {
   it.each(["lock", "exclude", "disconnect", "changed", "revoke", "lost", "accepted"])("checks the phone after project preparation (" + (local ? "local" : "peer") + ", %s)", async change => {
-    const gateway = await voiceGateway(7, 22);
+    const gateway = await voiceGateway(7, 22, undefined, true);
     const pairing = "00000000-0000-4000-8000-000000000400";
     const line = await talk(await gateway.dial(15n, undefined, undefined, pairing));
     expect(line.phone.session.localId).toBe(pairing);
@@ -27,35 +31,45 @@ for (const local of [true, false]) {
     const backend = {
       getNavigationQueryPage: async () => ({ protocol: 2, complete: true, directories: [directory] }),
       getNavigationLaunchpadConfig: async () => {
-        waiting.resolve();
-        await ready.promise;
+        if (local) {
+          waiting.resolve();
+          await ready.promise;
+        }
         return { protocol: 2, directoryKey: directory.key, defaults: { backend: "codex", executionMode: "full-access", workMode: "local" } };
       },
       materializeDirectoryLaunchpad: async (_request: unknown, options: MaterializeDirectoryLaunchpadOptions) => {
-        await options.beforeDispatch?.();
-        if (options.voiceStart) {
-          const destination = startsFor(gateway.owners[0]!.connectBridge);
-          await destination.bind(options.voiceStart, gatewayId, () => {}).admit();
-        } else await options.admitPhoneStart?.();
+        if (!local) {
+          waiting.resolve();
+          await ready.promise;
+        }
+        if (!options.admitPhoneStart) throw new Error("Missing admission at destination");
+        await options.admitPhoneStart();
         launches.push(instanceId);
         if (change === "lost") {
           gateway.gateway.grants.set(gateway.remote, 3);
-          if (local) throw new Error("provider reply lost");
-          throw Object.assign(new Error("reply lost"), { uncertain: true });
+          throw new Error("provider reply lost");
         }
         return { backend: "codex", threadId: "new", executionMode: "default", workMode: "local" };
       },
     };
+    Object.assign(gateway.owners[0]!.backend, backend);
+    const app = gateway.gateway.app;
+    if (!("client" in app)) throw new Error("Expected a desktop gateway");
+    const legacy = vi.fn();
+    const remote = new DesktopRemoteBackend(() => app.client(gateway.remote), () => [], new FederationRpcEndpoint({
+      localInstanceId: gatewayId, remoteInstanceId: gateway.remote, sendEnvelope: legacy,
+    }), async response => response);
     const runtime = {
       health: async () => ({ instanceId: gatewayId, peers: [{ id: gateway.remote, status: "connected", label: "Owner", capabilities: ["thread_navigation"] }] }),
-      localBackend: () => backend, remoteBackend: () => backend,
+      localBackend: () => backend, remoteBackend: () => remote,
       remoteNavigationLaunchpadConfig: backend.getNavigationLaunchpadConfig, remoteNavigationQueryPage: backend.getNavigationQueryPage,
       mountCreatedThreadOnTurnViewers: async () => [],
     };
     const handler = createFederationAgentToolsHandler({ runtime: () => runtime as never, collectHostInfo: async () => ({}) as never });
+    const context = { backend: "codex" as const, threadId: "worker", turnId: "turn", callId: "call" };
     const action = gateway.voice.tool("create_instance_thread", { instanceId, projectKey: directory.key, input: "go" }, async (args, phoneStart) => {
       const response = await handler({
-        context: { backend: "codex", threadId: "worker", turnId: "turn", callId: "call" }, operation: "create_instance_thread",
+        context, operation: "create_instance_thread",
         args: args as never,
       }, { phoneStart });
       return { success: response.ok, contentItems: [{ type: "inputText", text: JSON.stringify(response.ok ? response.data : response.error) }] };
@@ -83,5 +97,15 @@ for (const local of [true, false]) {
     }
     expect(launches).toEqual(permitted || change === "lost" ? [instanceId] : []);
     expect(result.ok).toBe(permitted);
+    expect(legacy).not.toHaveBeenCalled();
+    if (!local) {
+      const store = new SqliteCommandReceiptStore(gateway.owners[0]!.db!);
+      const key = JSON.stringify([instanceId, durableFederationCallerScope(gatewayId, undefined), launchOperation(context)]);
+      const receipt = () => store.read(key)?.receipt;
+      // The caller may lose its link before the owner records the result.
+      await vi.waitFor(() => expect(receipt()?.state).not.toBe("dispatching"));
+      if (change === "lost") expect(receipt()?.state).toBe("uncertain");
+      else expect(receipt()?.outcome).toBe(permitted ? "completed" : "failed");
+    }
   });
 }

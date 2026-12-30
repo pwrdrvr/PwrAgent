@@ -105,7 +105,7 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
     local: () => gateway.local(),
     startDestination: (owner, detail) => {
       const { todo: card, startDestination } = detail;
-      if (!owner) return inbox.startDestination(card) ?? gateway.local();
+      if (!owner) return inbox.startDestination(card, gateway.local());
       if (!startDestination) return;
       const phone = session();
       // Never send the gateway a list of candidate IDs, or reveal an unlisted destination to the phone.

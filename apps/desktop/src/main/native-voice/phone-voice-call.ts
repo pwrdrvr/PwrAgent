@@ -711,6 +711,15 @@ export class PhoneVoiceCall {
     };
   }
 
+  private spokenDestination(id: string) {
+    const label = this.label(this.owner(id));
+    const key = label.trim().toLowerCase();
+    if (!key || this.reach.computers().filter(computer => computer.label.trim().toLowerCase() === key).length !== 1) {
+      throw new Refusal(PARKED);
+    }
+    return label;
+  }
+
   /** The card's own action, in the same terms as a request. */
   private async plan(detail: Detail, owner: string | undefined) {
     const place = this.placeOf(detail.item, owner);
@@ -722,13 +731,11 @@ export class PhoneVoiceCall {
       const epoch = this.startEpoch;
       this.allow(owner, MANAGE);
       this.checkStart(id, epoch);
-      const destination = this.owner(id);
-      const label = this.label(destination);
-      if (this.reach.computers().filter(computer => computer.label === label).length !== 1
-        || !await this.reach.canStart(id)) throw new Refusal(PARKED);
+      const label = this.spokenDestination(id);
+      if (!await this.reach.canStart(id)) throw new Refusal(PARKED);
       this.allow(owner, MANAGE);
       this.checkStart(id, epoch);
-      return { ...planTodo(detail, place, label), destination: id };
+      return { ...planTodo(detail, place, label), destination: id, destinationLabel: label };
     } catch {
       return { by: "tap" as const, question: detail.item.title, why: PARKED };
     }
@@ -748,6 +755,7 @@ export class PhoneVoiceCall {
     }
     let plan = await this.plan(detail, owner);
     const startId = "destination" in plan ? plan.destination : undefined;
+    const startLabel = "destinationLabel" in plan ? plan.destinationLabel : undefined;
     const epoch = this.startEpoch;
     const card = mergeCard(detail);
     let merge: VoiceMerge | undefined;
@@ -793,6 +801,7 @@ export class PhoneVoiceCall {
           if (card.action?.type === "start_thread") {
             if (!startId || !this.reach.prepareStart) throw new Refusal(PARKED);
             const guard = this.reach.prepareStart(startId, owner, as.id, () => {
+              if (!this.spoken || signal.aborted || this.spokenDestination(startId) !== startLabel) throw new Refusal(PARKED);
               this.checkStart(startId, epoch);
               this.allow(owner, MANAGE);
             });

@@ -369,11 +369,12 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     },
   });
   const starts = host.connectBridge && startsFor(host.connectBridge);
+  const ask = (session: Session, params: Parameters<typeof native.admitStart>[1]) => native.admitStart(session, params);
   if (starts) starts.owner = {
     session: gateway => byPeer.get(gateway),
     grant: (session, gateway) => session.peer === gateway && ((connectGrants.get(session)?.() ?? 0) & 15) === 15
       && (session.receiveScopes & session.peerReceiveScopes & 7n) === 7n,
-    ask: native.admitStart,
+    ask,
   };
   const delegation = host.connectThreads && new ConnectDelegation({
     operations: () => operations,
@@ -1324,7 +1325,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       for (const session of sessions.keys()) session.close();
       stopRefresh?.();
       stopThreadChanges?.();
-      if (starts?.owner?.ask === native.admitStart) starts.owner = undefined;
+      if (starts?.owner?.ask === ask) starts.owner = undefined;
       delegation?.dispose();
       resources.dispose();
       streams.dispose();

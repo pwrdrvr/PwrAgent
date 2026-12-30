@@ -116,11 +116,13 @@ export class ConnectInbox {
 
   /** The phone wire carries a display label only. Resolve a local card's
    * exact start destination from the same owner revision that was read. */
-  startDestination(card: NonNullable<InboxReply<"item">["todo"]>["todo"]) {
+  startDestination(card: NonNullable<InboxReply<"item">["todo"]>["todo"], local: string | undefined) {
     const current = this.port.todos().find(todo => todo.id === card.id && todo.backend === card.backend
       && todo.threadId === card.threadId && BigInt(todo.updatedAt) === card.updatedAtMs);
     if (current?.action?.type !== "start_thread") throw new Error("This card changed. Read it again.");
-    return current.action.directorDestination?.instanceId;
+    const pin = current.action.directorDestination;
+    if (pin && pin.isLocal !== (pin.instanceId === local)) return;
+    return pin ? pin.instanceId : local;
   }
 
   /** A reply that never reached its thread leaves the question to be answered. */

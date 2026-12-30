@@ -60,7 +60,7 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
   const created: string[] = [], dismissed: string[] = [];
   // Answering another computer's requests is a permission of its own on a link.
   const state = { terminals: undefined as FederationPtyService | undefined, text: "Hello from " + id, listed: true, decides: true,
-    files: false, git: false, changed: () => {}, indexed: async () => {} };
+    launch: false, files: false, git: false, changed: () => {}, indexed: async () => {} };
   const owner: ConnectThreadOwner & ConnectActionsPort = {
     async index() {
       await state.indexed();
@@ -128,6 +128,7 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
     capabilities: (peer: string) => {
       const grant = grants.get(peer) ?? 0;
       return [...(grant === 7 && state.decides ? [...capabilities[7], "pending_request_control"] : capabilities[grant]),
+        ...(grant === 7 && state.launch ? ["launchpad_metadata", "remote_project_management_v1"] : []),
         ...(grant === 7 && state.files ? ["turn_input_blobs"] : []),
         ...(grant === 7 && state.git ? ["thread_git_actions_v1", "thread_pull_request_merge_v1"] : []),
         ...(grant === 7 && permissions.remoteShells ? ["remote_pty"] : []),
@@ -139,7 +140,7 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
     connectThreads: { threads: owner, onChanged(listener: () => void) { state.changed = listener; return () => {}; } },
     routing: { local: id, next: (peer: string) => peer, source: () => [], revoked: () => false },
   } as unknown as Parameters<typeof bindApplication>[2];
-  const backend = {};
+  const backend = { applicationWorkspaceExists: async () => state.launch };
   const events = new Set<(event: AgentEvent) => void>();
   const registry = {
     onEvent(fn: (event: AgentEvent) => void) {
@@ -186,6 +187,7 @@ function port(remote: () => Session, traffic: ReturnType<typeof historyTraffic>,
 
 export async function link(gateway: Computer, owner: Computer, version: number) {
   const scopes = (gateway.preview && owner.preview ? 135n : 7n) | (gateway.state.files && owner.state.files ? 512n : 0n)
+    | (gateway.state.launch && owner.state.launch ? 8n : 0n)
     | (gateway.state.git && owner.state.git ? 48n : 0n)
     | (gateway.permissions.remoteShells && owner.permissions.remoteShells ? 64n : 0n);
   const pin = ({ identity }: Computer) => ({ ...identity, name: identity.id, scopes });
@@ -216,10 +218,10 @@ export const ownerIds = ["00000000-0000-4000-8000-000000000001", "00000000-0000-
 
 export async function topology(id = gatewayId, ids: readonly string[] = ownerIds,
   extend?: (id: string) => Partial<ConnectThreadOwner & ConnectActionsPort>,
-  extra?: Partial<ConstructorParameters<typeof ConnectReads>[0]>, names?: readonly string[], preview = false,
+  extra?: Partial<ConstructorParameters<typeof ConnectReads>[0]>, names?: readonly string[], preview: boolean | "launch" = false,
   saved?: ReadonlyMap<string, ReturnType<typeof profile>>) {
-  const gateway = await computer(id, extend?.(id), preview, saved?.get(id));
-  const owners = await Promise.all(ids.map((owner, index) => computer(owner, extend?.(owner), preview && index === 0, saved?.get(owner))));
+  const gateway = await computer(id, extend?.(id), !!preview, saved?.get(id));
+  const owners = await Promise.all(ids.map((owner, index) => computer(owner, extend?.(owner), preview === "launch" || preview && index === 0, saved?.get(owner))));
   const { connectBridge: bridge } = gateway;
   const reads = new ConnectReads({
     ...gateway.owner, starts: startsFor(bridge),

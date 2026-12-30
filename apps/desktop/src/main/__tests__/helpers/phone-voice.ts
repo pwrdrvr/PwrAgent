@@ -90,13 +90,14 @@ export function desk() {
   return { state, inbox, respond, answer };
 }
 
-export async function voiceGateway(grant: 0 | 3 | 7 = 7, native: boolean | number = false, names = ["Studio 1", "Studio 2"]) {
+export async function voiceGateway(grant: 0 | 3 | 7 = 7, native: boolean | number = false, names = ["Studio 1", "Studio 2"], launch = false) {
   const voice = fakeVoice();
   const desks = new Map([gatewayId, ...ownerIds].map(id => [id, desk()]));
-  const t = await topology(gatewayId, ownerIds, id => ({ inbox: desks.get(id)!.inbox }), { voice: voice.port, ownerName: () => "Laptop" }, names, true);
+  const t = await topology(gatewayId, ownerIds, id => ({ inbox: desks.get(id)!.inbox }), { voice: voice.port, ownerName: () => "Laptop" }, names, launch ? "launch" : true);
   const [owner] = t.owners;
   t.gateway.grants.set(owner!.id, grant || 7);
   owner!.grants.set(t.gateway.id, grant);
+  t.gateway.state.launch = owner!.state.launch = launch;
   const peer = await link(t.gateway, owner!, typeof native === "number" ? native : native ? 17 : 14);
   const dial = (scopes = 15n, user = phoneIdentity(), version?: number, host = t.gateway.id) =>
     connectPhone({ ...t.gateway, id: host, identity: { ...t.gateway.identity, id: host } }, t.reads, scopes, user, true, version);

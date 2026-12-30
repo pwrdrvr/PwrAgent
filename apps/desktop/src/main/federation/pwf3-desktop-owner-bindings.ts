@@ -531,7 +531,7 @@ function bindWorkspacePorts(desktop: DesktopEngineServices, owner: string): Desk
           },
         }, {
           ...desktop.launchpadAuthority.launchpad(caller.threadAuthority),
-          ...(phone && { admitPhoneStart: phone.admit }),
+          ...(phone && { admitPhoneStart: () => phone.admit() }),
           sourceInstanceId, messageOrigin, resolveInput: resolveInput ?? (text && (async () => text)),
           turnInputSource: federationTurnInputSource(sourceInstanceId, messageOrigin, true),
         }).catch(error => {

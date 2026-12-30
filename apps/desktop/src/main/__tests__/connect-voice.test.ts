@@ -593,7 +593,7 @@ it("requires a playback offer even if another development build advertises the s
 });
 
 // #5992. The owner of the proposal and the owner of the work need not match.
-it.each(["admit", "revoke", "exclude", "change", "lost", "duplicate", "unknown", "sibling", "earlier", "reader", "denied", "claimed"] as const)(
+it.each(["admit", "revoke", "exclude", "change", "lost", "duplicate", "unknown", "sibling", "earlier", "reader", "denied", "claimed", "receipt"] as const)(
   "uses the authenticated pin despite a stale duplicate label (%s)", async change => {
   const gateway = await voiceGateway(7, 22, change === "duplicate" ? ["Studio", "Studio"] : undefined);
   const target = gateway.owners[1]!;
@@ -635,6 +635,21 @@ it.each(["admit", "revoke", "exclude", "change", "lost", "duplicate", "unknown",
   await readOut(gateway, line, value.say);
   await vi.waitFor(() => expect(line.state()).toBe("listening"));
   const launches: string[] = [];
+  const commands: string[] = [];
+  if (change === "receipt") {
+    const bridge = gateway.gateway.connectBridge;
+    const resolve = bridge.ownerThreads.bind(bridge);
+    vi.spyOn(bridge, "ownerThreads").mockImplementation((phone, id) => {
+      const route = resolve(phone, id);
+      if (id !== gateway.remote || typeof route === "string") return route;
+      return { ...route, call: async (...args) => {
+        const reply = await route.call(...args);
+        if (args[0].startsWith("command.")) commands.push(args[0]);
+        if (args[0] === "command.dispatch") throw new Error("Lost a completed action reply");
+        return reply;
+      } };
+    });
+  }
   const run = vi.spyOn(gateway.owners[0]!.owner.todos!, "runAction").mockImplementation(async ({ phoneStart }) => {
     phoneStart!.check();
     await startsFor(target.connectBridge).bind(phoneStart!.ref, gateway.remote, () => {}).admit();
@@ -651,9 +666,11 @@ it.each(["admit", "revoke", "exclude", "change", "lost", "duplicate", "unknown",
   }
   await person(gateway, line, "Go ahead and approve it.");
   await vi.waitFor(() => expect(["allowed", "closed"]).toContain(line.state()));
-  const admitted = change === "admit" || change === "lost" || change === "claimed";
+  const confirmed = change === "admit" || change === "receipt";
+  const admitted = confirmed || change === "lost" || change === "claimed";
+  if (change === "receipt") expect(commands).toEqual(["command.dispatch", "command.receipt"]);
   expect(run).toHaveBeenCalledTimes(admitted ? 1 : 0);
   expect(launches).toEqual(admitted ? [target.id] : []);
-  expect(line.state()).toBe(change === "admit" ? "allowed" : "closed");
+  expect(line.state()).toBe(confirmed ? "allowed" : "closed");
   if (change === "lost" || change === "claimed") expect(gateway.voice.speak).toHaveBeenCalledWith(expect.stringContaining("don’t know"));
 });

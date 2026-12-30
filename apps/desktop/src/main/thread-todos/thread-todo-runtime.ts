@@ -1547,7 +1547,7 @@ export function createThreadTodoRunners(params: {
                 ...(scratch ? { environment: "none" } : environment ? { environment } : {}),
                 groupingMode: crossProject ? "none" : "subthread",
               },
-            }, phoneStart ? { phoneStart } : undefined);
+            }, ...(phoneStart ? [{ phoneStart }] as const : []));
             if (!created.ok) {
               if (phoneStart && created.error.code !== "outcome_unknown") throw new ThreadTodoError("conflict", created.error.message);
               throw new Error(created.error.message);
