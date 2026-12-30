@@ -30,6 +30,8 @@ class World {
   /** Access ended at some point, so asking again may have been refused here. */
   revoked = false;
   lost = 0;
+  decisions = 0;
+  ownerRevision = 1;
   ended = false;
   afterEnd = 0;
   readonly call: PhoneVoiceCall;
@@ -41,10 +43,17 @@ class World {
     const reach: PhoneReach = {
       local: () => "gateway", computers: () => [{ label: "Studio" }, { owner: mini, label: "Mini" }],
       access: () => this.access, shares: async () => true, todo: async () => {},
+      inboxCurrent: owner => {
+        const version = this.ownerRevision;
+        return () => !owner || this.ownerRevision === version;
+      },
       inbox: (async (owner: string | undefined, request: Parameters<PhoneReach["inbox"]>[1]) => {
         if (request.tag === "list") throw new Error("Unexpected listing");
         const call = request.tag === "item" ? request : { tag: request.tag, ...request.answer, requestId: request.attempt.id };
-        if (call.tag === "decide" && this.ended) this.afterEnd++;
+        if (call.tag === "decide") {
+          this.decisions++;
+          if (this.ended) this.afterEnd++;
+        }
         await hop();
         const item = this.items.get(owner)!.find(({ key }) => key === call.key)!;
         if (call.tag === "item") {
@@ -94,7 +103,7 @@ class World {
 type Step =
   | { kind: "ask"; owner: 0 | 1; key: 0 | 1 } | { kind: "net"; pick: number; lose: boolean }
   | { kind: "read" } | { kind: "answer"; text: string } | { kind: "changes" | "elsewhere"; owner: 0 | 1; key: 0 | 1 }
-  | { kind: "dismiss" | "end" | "lock" | "unlock" | "read-only" | "granted" } | { kind: "wait"; ms: number };
+  | { kind: "dismiss" | "end" | "reconnect" | "replace" | "lock" | "unlock" | "read-only" | "granted" } | { kind: "wait"; ms: number };
 const which = { owner: fc.constantFrom(0 as const, 0 as const, 1 as const), key: fc.constantFrom(0 as const, 1 as const) };
 const step = fc.oneof(
   { weight: 4, arbitrary: fc.record({ kind: fc.constant("ask" as const), ...which }) },
@@ -154,6 +163,8 @@ async function replay(steps: Step[]) {
     } else if (value.kind === "elsewhere") world.items.get(owners[value.owner])![value.key]!.open = false;
     else if (value.kind === "dismiss") call.dismiss(world.asks().at(-1)?.ask ?? 0);
     else if (value.kind === "end") { call.end(); world.ended = true; }
+    else if (value.kind === "reconnect") call.reconnect();
+    else if (value.kind === "replace") world.ownerRevision++;
     else if (value.kind === "lock" || value.kind === "unlock") call.phone({ visible: value.kind === "unlock" });
     else if (value.kind === "read-only" || value.kind === "granted") { world.access = value.kind === "granted" ? 15 : 3; world.revoked ||= value.kind === "read-only"; }
     else if (value.kind === "wait") await vi.advanceTimersByTimeAsync(value.ms);
@@ -203,6 +214,25 @@ it("asks once more when the answer to a yes got lost, and approves once", async 
   const world = await replay([...asksYes, arrives, lost, arrives, arrives]);
   truthful(world);
   expect([world.asks().at(-1)!.state, world.ran.length, world.spoken.at(-1)]).toEqual(["allowed", 1, "Approved."]);
+});
+
+it("requires fresh consent if a different route now reaches the same computer", async () => {
+  const world = await replay([...asksYes.slice(0, -1), { kind: "replace" }, asksYes.at(-1)!]);
+  truthful(world);
+  expect(world.decisions).toBe(0);
+  expect(world.asks().at(-1)!.state).toBe("closed");
+});
+
+it.each([
+  ["reconnect", false], ["reconnect", true], ["replace", false], ["replace", true],
+] as const)("keeps an in-flight decision on its original line through %s, lost reply %s", async (kind, lose) => {
+  const world = await replay([...asksYes, arrives, { kind }, lose ? lost : arrives]);
+  check(world);
+  expect(world.ran).toHaveLength(1);
+  expect(world.decisions).toBe(1);
+  expect(world.asks().at(-1)!.state).toBe(lose ? "closed" : "allowed");
+  expect(world.spoken.at(-1)).toMatch(lose ? /^I don’t know whether/u : /^Approved\./u);
+  if (lose) expect(world.asks().at(-1)!.note).toMatch(/may have gone through/u);
 });
 
 it("does not claim to know when the second answer got lost too", async () => {

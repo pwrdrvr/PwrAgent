@@ -45,6 +45,7 @@ import {
   FACTORY_DELIVERY_LOOP_ISSUE_SOURCES,
   FACTORY_DELIVERY_LOOP_STATES,
   FACTORY_TRACKER_KINDS,
+  factoryPlacementBlockCheck,
   isFactoryExecutionTarget,
   isFactoryPlacementBlockReason,
   MAX_FACTORY_STAGE_WIP_CAP,
@@ -160,6 +161,13 @@ const MAX_TICK_ISSUES = 500;
 const DEFAULT_SCHEDULER_POLL_INTERVAL_MS = 15_000;
 
 export interface FactoryDeliveryLoopSyncResult {
+  trackerCoverage?: {
+    selected: FactoryTrackerKind[];
+    explicit: boolean;
+    complete: Record<FactoryTrackerKind, boolean>;
+    linearScoped: boolean;
+    jiraScoped: boolean;
+  };
   issues: FactoryDeliveryLoopIssueInput[];
   linearIssueCounts?: FactoryLinearIssueCounts;
   linearReadFailed?: boolean;
@@ -416,6 +424,7 @@ export interface FactoryDeliveryLoopLivePorts {
 }
 
 export interface FactoryDeliveryLoopRuntimeOptions {
+  boardChecks?: Pick<import("./factory-board-checks").FactoryBoardChecks, "observeEnrollment" | "beginDelivery" | "invalidate">;
   store?: FactoryDeliveryLoopStore;
   dagStore?: FactoryWorkItemDagStore;
   leaseHeld(): boolean;
@@ -2609,7 +2618,12 @@ export function createFactoryDeliveryLoopRuntime(
     before: FactoryDeliveryLoopConfig | undefined,
     after: FactoryDeliveryLoopConfig,
   ): void {
-    if (linearScopeKey(before) === linearScopeKey(after)) return;
+    const scopeChanged = linearScopeKey(before) !== linearScopeKey(after);
+    if (scopeChanged || before?.redMainEnabled !== after.redMainEnabled
+      || !isDeepStrictEqual(before?.enabledTrackers, after.enabledTrackers)) {
+      options.boardChecks?.invalidate("delivery", projectKey);
+    }
+    if (!scopeChanged) return;
     linearScopeRevisionByProject.set(projectKey, (linearScopeRevisionByProject.get(projectKey) ?? 0) + 1);
     lastLinearObservationByProject.delete(projectKey);
     lastSyncedIssuesByProject.delete(projectKey);
@@ -2629,7 +2643,8 @@ export function createFactoryDeliveryLoopRuntime(
     return observation;
   }
 
-  async function evaluateTickInternal(input: Parameters<FactoryDeliveryLoopRuntime["evaluateTick"]>[0])
+  async function evaluateTickInternal(input: Parameters<FactoryDeliveryLoopRuntime["evaluateTick"]>[0],
+    coverage?: { complete: boolean })
     : Promise<{ snapshot: FactoryDeliveryLoopSnapshot; tick: FactoryDeliveryLoopTickResult }> {
     const runSignal = abortController.signal;
     const scopeRevision = linearScopeRevisionByProject.get(input.projectKey);
@@ -2725,6 +2740,13 @@ export function createFactoryDeliveryLoopRuntime(
       fetchedAtlassianIssueIds = new Set();
     } else if (syncResult) {
       observation = observeLinearScope(input.projectKey, config, syncResult);
+    }
+    const proof = syncResult?.trackerCoverage;
+    if (coverage && proof && availableTrackers && !syncWarnings.length && !unhydratedAtlassianIssueIds?.size
+      && isDeepStrictEqual(initialResolved.config, config) && initialResolved.policy?.source.commitOid === policy?.source.commitOid) {
+      const required = proof.selected.filter(kind => proof.explicit || (kind === "linear" ? proof.linearScoped
+        : kind === "atlassian" ? proof.jiraScoped : availableTrackers[kind]));
+      coverage.complete = required.length > 0 && required.every(kind => availableTrackers[kind] && proof.complete[kind]);
     }
     const trackerMeta = {
       githubConnected, availableTrackers, configSources,
@@ -3621,13 +3643,12 @@ export function createFactoryDeliveryLoopRuntime(
       const placementItem = placement ? appliedByIssueId.get(placement.issueId) : undefined;
       const waitingItem = tick.actions.find((action) => action.state === "todo" && action.action === "hold");
       const hadDispatchPlan = tick.actions.some((action) => action.action.startsWith("dispatch_"));
-      const waitsForCapacity = placement?.placementBlockedReason === "no_eligible_host_with_capacity"
-        || placement?.placementBlockedReason === "hosts_not_accepting_work";
-      const blockedBy: FactoryDeliveryLoopBlocker | undefined = placement
+      const placementCheck = placement?.placementBlockedReason && factoryPlacementBlockCheck(placement.placementBlockedReason);
+      const blockedBy: FactoryDeliveryLoopBlocker | undefined = placementCheck
         ? {
-          check: waitsForCapacity ? "capacity" : "harness",
+          check: placementCheck,
           detail: placementItem?.placementBlockedDetail ?? "No eligible Factory host can start this item.",
-          fix: waitsForCapacity ? "retry_sync" : "reconnect",
+          fix: placementCheck === "capacity" ? "retry_sync" : "reconnect",
         }
         : deferred ? {
           check: "capacity",
@@ -3667,6 +3688,7 @@ export function createFactoryDeliveryLoopRuntime(
       options.onSchedulerError?.("*", error);
       return 0;
     }
+    options.boardChecks?.observeEnrollment(enrolledConfigs);
     if (enrolledConfigs.length === 0) return 0;
 
     let evaluatedCount = 0;
@@ -3688,10 +3710,14 @@ export function createFactoryDeliveryLoopRuntime(
 
       inFlightByProject.add(cfg.projectKey);
       lastScheduledAtByProject.set(cfg.projectKey, currentNow);
+      const finish = options.boardChecks?.beginDelivery(cfg);
+      const coverage = { complete: false };
       try {
-        await evaluateTickInternal({ projectKey: cfg.projectKey });
+        const result = await evaluateTickInternal({ projectKey: cfg.projectKey }, coverage);
         evaluatedCount += 1;
+        if (!stopped) finish?.(result, coverage.complete);
       } catch (error) {
+        finish?.();
         if (!(error instanceof Error && error.name === "AbortError")) {
           options.onSchedulerError?.(cfg.projectKey, error);
         }
@@ -3727,6 +3753,7 @@ export function createFactoryDeliveryLoopRuntime(
   }
 
   function enrollmentChanged(projectKey: string, enrolled: boolean): void {
+    options.boardChecks?.invalidate("delivery", projectKey);
     lastScheduledAtByProject.delete(projectKey);
     if (schedulerTimer && enrolled) {
       void runScheduledSweep().catch((error) => options.onSchedulerError?.(projectKey, error));
@@ -3766,6 +3793,8 @@ export function createFactoryDeliveryLoopRuntime(
     }
     inFlightByProject.add(input.projectKey);
     try {
+      // Manual selections can dispatch work but cannot establish full coverage.
+      if (!input.dryRunOverride) options.boardChecks?.invalidate("delivery", input.projectKey);
       return await evaluateTickInternal(input);
     } finally {
       inFlightByProject.delete(input.projectKey);
@@ -3844,7 +3873,7 @@ export function createFactoryDeliveryLoopRuntime(
           adoptedThread: true,
         });
       }
-      if (adoptedById.size) store.saveIssuesBatch(projectKey, [...adoptedById.values()]);
+      if (adoptedById.size) saveCommandIssues(projectKey, [...adoptedById.values()]);
       if (synced?.openPullRequests) lastOpenPullRequestsByProject.set(projectKey, synced.openPullRequests);
       const observation = synced ? observeLinearScope(projectKey, current.config, synced) : undefined;
       const updated = issues.map((issue) => adoptedById.get(issue.id) ?? issue);
@@ -3863,6 +3892,12 @@ export function createFactoryDeliveryLoopRuntime(
     } finally {
       inFlightByProject.delete(projectKey);
     }
+  }
+
+  // Operator writes can race a scheduled sweep. Retire both its pending
+  // observation and any prior all-clear as soon as the change commits.
+  function saveCommandIssues(projectKey: string, issues: readonly FactoryDeliveryLoopIssueInput[]) {
+    if (store.saveIssuesBatch(projectKey, issues) > 0) options.boardChecks?.invalidate("delivery", projectKey);
   }
 
   async function command(rawRequest: unknown): Promise<FactoryDeliveryLoopSnapshot> {
@@ -4027,7 +4062,7 @@ export function createFactoryDeliveryLoopRuntime(
           ...(options.releaseCpuCheckout ? { releaseCpuCheckout: options.releaseCpuCheckout } : {}),
         });
         if (!dryRun && reclaimed.mutatedIssues.length > 0) {
-          store.saveIssuesBatch(cmd.projectKey, reclaimed.mutatedIssues);
+          saveCommandIssues(cmd.projectKey, reclaimed.mutatedIssues);
           if (dagStore) {
             syncMutatedDeliveryLoopIssuesToDag({
               projectKey: cmd.projectKey,
@@ -4241,7 +4276,7 @@ export function createFactoryDeliveryLoopRuntime(
           ...(cmd.replyText ? { operatorReplyText: cmd.replyText } : {}),
           updatedAt: replyAt,
         };
-        store.saveIssuesBatch(cmd.projectKey, [updated]);
+        saveCommandIssues(cmd.projectKey, [updated]);
         lastSyncedIssuesByProject.delete(cmd.projectKey);
         break;
       }
@@ -4324,7 +4359,7 @@ export function createFactoryDeliveryLoopRuntime(
         };
         if (JSON.stringify(updated) !== JSON.stringify(existing)) {
           const persisted = { ...updated, updatedAt };
-          store.saveIssuesBatch(cmd.projectKey, [persisted]);
+          saveCommandIssues(cmd.projectKey, [persisted]);
           const cached = lastSyncedIssuesByProject.get(cmd.projectKey);
           if (cached) {
             lastSyncedIssuesByProject.set(
@@ -4421,7 +4456,7 @@ export function createFactoryDeliveryLoopRuntime(
         };
         if (!existing || JSON.stringify(upserted) !== JSON.stringify(existing)) {
           const persisted = { ...upserted, updatedAt };
-          store.saveIssuesBatch(cmd.projectKey, [persisted]);
+          saveCommandIssues(cmd.projectKey, [persisted]);
           if (dagStore) {
             syncMutatedDeliveryLoopIssuesToDag({
               projectKey: cmd.projectKey,
@@ -4480,7 +4515,7 @@ export function createFactoryDeliveryLoopRuntime(
         };
         if (JSON.stringify(updated) !== JSON.stringify(existing)) {
           const persisted = { ...updated, updatedAt };
-          store.saveIssuesBatch(cmd.projectKey, [persisted]);
+          saveCommandIssues(cmd.projectKey, [persisted]);
           if (dagStore) {
             syncMutatedDeliveryLoopIssuesToDag({
               projectKey: cmd.projectKey,

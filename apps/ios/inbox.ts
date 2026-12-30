@@ -22,6 +22,8 @@ const unsentKey = ({ owner, item }: InboxReturn) => JSON.stringify([owner, item.
 export type InboxReturn = { owner: string; item: InboxItem["item"]; answers: Answers;
   /** The questions as they were asked. An answer stays only with the same question. */
   asked?: Map<string, string>;
+  /** Return to the Factory snapshot after reviewing a to-do. */
+  board?: { todoId: string; link: object; thread?: { threadId: string; backend: string }; run(): void };
   factory?: import("../../packages/shared/src/contracts/pwf3-registry").ConnectDreamingRow;
   /** The request that was read. */
   digest?: string;
@@ -137,8 +139,9 @@ export class InboxScreen {
       const checking = coverage.some(({ state }) => state === "loading");
       const complete = coverage.length > 0 && coverage.every(source => !inboxGap(source));
       const place = this.port.reads.project ? " in " + this.port.reads.project.label : "";
-      // Only every computer together can say that nothing waits.
-      const text = term ? "No loaded item matches." : checking ? "" : complete ? "Nothing waits on you" + place + "."
+      // A computer that was offline at launch may never have appeared.
+      const text = term ? "No loaded item matches." : checking ? "" : complete
+        ? "Nothing waiting" + place + " on the computers checked. Other computers may be offline or not shared."
         : "Nothing else to show" + place + ".";
       if (this.tail.textContent !== text) this.tail.textContent = text;
       if (text) nodes.push(this.tail);
@@ -246,8 +249,9 @@ export class InboxScreen {
     const { port } = this, key = unsentKey(from), kept = unsent.get(key);
     if (kept && !from.answers.size) from = { ...from, answers: kept.answers, asked: kept.asked, digest: kept.digest };
     let view: InboxDetail | undefined;
-    const lifetime = port.push(from.item.label, () => (from.back?.run ?? port.pop)(), () => view?.left() ?? from, from.back?.label ?? (from.factory ? "Dreaming" : "Inbox"));
-    if (from.factory) document.getElementById("back")?.focus({ preventScroll: true });
+    const parent = from.back?.label ?? (from.board ? "Factory" : from.factory ? "Dreaming" : "Inbox");
+    const lifetime = port.push(from.item.label, () => (from.back?.run ?? from.board?.run ?? port.pop)(), () => view?.left() ?? from, parent);
+    if (from.factory || from.board) document.getElementById("back")?.focus({ preventScroll: true });
     view = new InboxDetail(port, from, lifetime);
     this.opened = view;
     lifetime.addEventListener("abort", () => {
@@ -311,7 +315,7 @@ class InboxDetail {
     if (!this.shown) return this.from;
     const secret = new Set(this.shown.reply.request?.fields.filter(field => field.secret).map(({ id }) => id));
     return { owner: this.owner, item: this.item, answers: new Map([...this.answers].filter(([id]) => !secret.has(id))),
-      factory: this.from.factory, asked: this.asked, digest: hex(this.shown.reply.digest), ...(this.from.back && { back: this.from.back }) };
+      factory: this.from.factory, board: this.from.board, asked: this.asked, digest: hex(this.shown.reply.digest), ...(this.from.back && { back: this.from.back }) };
   }
 
   get answered() { return this.done; }
@@ -325,15 +329,25 @@ class InboxDetail {
     void this.read();
   }
 
-  private leave() { (this.from.back?.run ?? this.port.pop)(); }
+  private leave() { (this.from.back?.run ?? this.from.board?.run ?? this.port.pop)(); }
 
   private inspected = false;
   private get route() { return this.port.reads.route(this.owner); }
 
+  // Board details belong to the precise read grant that offered the handoff.
+  private lostBoardLink() {
+    if (!this.from.board || this.from.board.link === this.port.reads.link(this.owner)) return false;
+    if (this.done && !this.shown) return true;
+    this.shown = undefined;
+    this.port.status.textContent = "";
+    this.finish("The connection changed. Return to Factory to check again.");
+    return true;
+  }
+
   /** Its computer's inbox moved, or the link to it did. */
   changed() {
     const { route } = this;
-    if (this.lifetime.aborted) return;
+    if (this.lifetime.aborted || this.lostBoardLink()) return;
     if (!route || route.state === "denied") {
       this.forget();
       this.answers.clear();
@@ -361,7 +375,7 @@ class InboxDetail {
 
   private async read() {
     // The pane belongs to another screen once this one is left.
-    if (this.lifetime.aborted || this.done) return;
+    if (this.lifetime.aborted || this.done || this.lostBoardLink()) return;
     const { route } = this;
     if (this.reading) { this.again = true; return; }
     // Its computer can come back on the same session, with the inbox it had.
@@ -385,6 +399,15 @@ class InboxDetail {
       if (!current()) return;
       if (this.busy) { this.revision = undefined; return; }
       const reply = decodeInboxReply("item", raw);
+      const { board } = this.from;
+      const expected = board?.thread;
+      if (board && (reply.item.key !== this.key || reply.item.kind !== "todo" || reply.todo?.todo.id !== board.todoId
+        || expected && (reply.item.threadId !== expected.threadId || reply.item.backend !== expected.backend
+          || reply.todo.todo.threadId !== expected.threadId || reply.todo.todo.backend !== expected.backend))) {
+        this.shown = undefined;
+        this.port.status.textContent = "";
+        return this.finish("This to-do changed. Return to Factory to review it again.");
+      }
       const same = this.shown && hex(this.shown.reply.digest) === hex(reply.digest) && this.item.answered === reply.item.answered;
       if (same) {
         if (failed && this.feedback.textContent === failed.text) this.say("");
@@ -438,7 +461,8 @@ class InboxDetail {
   /** Nothing more can be done here. Leave what was read on screen. */
   private finish(text: string) {
     this.done = true;
-    this.actions.replaceChildren(el("p", text, "todo-feedback"), press(this.from.back ? "Back to the thread" : "Back to Inbox", () => this.leave(), "primary"));
+    const back = this.from.board ? "Back to Factory" : this.from.back ? "Back to the thread" : "Back to Inbox";
+    this.actions.replaceChildren(el("p", text, "todo-feedback"), press(back, () => this.leave(), "primary"));
     this.feedback.hidden = true;
     const { detail } = this.port;
     for (const input of detail.querySelectorAll<HTMLInputElement>("input, textarea, button.todo-act, button.todo-step")) input.disabled = true;
@@ -461,6 +485,7 @@ class InboxDetail {
     const nodes: HTMLElement[] = [];
     const place = press((item.threadTitle ?? "Open its thread") + " ›", () => {
       const now = this.route;
+      if (this.from.board && (this.lifetime.aborted || this.done || this.lostBoardLink())) return;
       if (this.from.back) this.leave();
       else if (now) port.openThread(now.host, { id: item.threadId, backend: item.backend, title: item.threadTitle ?? "Thread",
         ...(now.remote && { remote: now.remote, machine: now.name }) }, this.left());
@@ -502,7 +527,7 @@ class InboxDetail {
     const reviewedLink = port.reads.link(this.owner);
     const node = renderTodoCard(card, {
       confirmRepair: proposal?.kind === "repair",
-      current: () => !this.lifetime.aborted && this.route?.state === "live" && this.route.session === route.session
+      current: () => !this.lifetime.aborted && !this.done && this.route?.state === "live" && this.route.session === route.session
         && this.route.writable && this.port.reads.link(this.owner) === reviewedLink,
       onRefreshDetail: () => void this.read(),
       hostLabel: route.name, viewer: port.viewer(route.host), writable: route.writable && route.state === "live", showThreadLink: false,

@@ -875,3 +875,42 @@ it("still offers the Cloudflare sign-in where the computer lets no iPhone in thr
   // It asked once for this sign-in, and not again and again.
   expect(page.truth.calls.filter(({ connect, action }) => connect === "relay" && action === "open").length).toBeLessThanOrEqual(3);
 });
+
+it("keeps Start calls on separate from Start on through a reload, sign-out and Forget", async () => {
+  const hosts = [studio, { ...studio, id: id(2), hostname: "mini.example.com" }];
+  let page = await phone({ hosts });
+  await page.settings();
+  const select = page.row("Start calls on").querySelector("select");
+  expect(select.value).toBe("");
+  expect([...select.options].map(option => option.text)).toEqual(["Automatic", ...hosts.map(host =>
+    page.$$(".set-link .set-label")[hosts.indexOf(host)].textContent)]);
+  expect(select.options[1].text).not.toBe(select.options[2].text);
+  expect(document.getElementById(select.getAttribute("aria-describedby")).textContent).toBeTruthy();
+  await page.set("Start calls on", studio.id);
+  const saved = page.truth.saved, name = select.options[1].text;
+  expect(JSON.parse(saved).computer).toBeUndefined();
+  expect(JSON.parse(saved).voiceComputer).toEqual({ id: studio.id, name });
+  teardown();
+  page = await phone({ hosts, preferences: saved });
+  await page.settings();
+  expect(page.value("Start calls on")).toBe(name);
+  await page.tap(name);
+  await page.tap("Sign out");
+  await page.tick(700);
+  expect(JSON.parse(page.truth.saved).voiceComputer.id).toBe(studio.id);
+  await page.tap("Forget this computer…");
+  expect(page.detail.textContent).toMatch(/calls.*Automatic/i);
+  await page.tap("Forget " + name);
+  await page.tick(500);
+  expect(JSON.parse(page.truth.saved).voiceComputer).toBeUndefined();
+  expect(page.row("Start calls on")).toBeUndefined();
+});
+
+it("hides the voice choice for a single pairing and ignores malformed call preferences", async () => {
+  for (const voiceComputer of [{ id: "", name: "Bad" }, { id: 1 }, { id: studio.id }, { id: "x".repeat(129), name: "Bad" }]) {
+    expect(readPreferences(JSON.stringify({ voiceComputer })).voiceComputer).toBeUndefined();
+  }
+  const page = await phone({ dashboard: true });
+  await page.settings();
+  expect(page.row("Start calls on")).toBeUndefined();
+});

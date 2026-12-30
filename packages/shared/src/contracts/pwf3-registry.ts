@@ -716,6 +716,17 @@ export type ConnectDreamingRow = Infer<typeof connectDreamingRow>;
 export type ConnectFactoryRow = Infer<typeof connectFactoryRow>;
 export const connectFactoryMetadata = row({ total: u32 });
 
+// This status snapshot never authorizes an action. An Inbox item or thread
+// must be read again on its own computer using the phone's current grant.
+export const connectFactoryBoardRow = row({
+  kind: one("project", "workflow", "autopilot", "backlog", "notice"),
+  state: one("working", "quiet", "held", "paused", "failed", "unknown", "needs_you", "recent", "not_checking", "queued"),
+  title: units(200), projectKey: opt(text(64, 1)), project: opt(units(100)), detail: opt(units(300)),
+  updatedAt: opt(u53), until: opt(u53), checkedAgoMs: opt(u53), thread: opt(threadKey),
+  todoId: opt(id), steps: opt(array(units(120), 8)), partial: opt(bool),
+});
+export type ConnectFactoryBoardRow = Infer<typeof connectFactoryBoardRow>;
+
 const connectTodoRow = row({
   id, backend: id, threadId: id, threadTitle: opt(units(160)), project: opt(units(100)),
   title: units(200), detail: opt(units(1000)), kind: id, updatedAtMs: u64,
@@ -2561,6 +2572,7 @@ function collectionPhoneRoute(key: Id, request: ReturnType<typeof collectionRequ
       { equals: [[feed.kind, "feed"], [feed.feedId, "connect"]], version },
       { equals: [[feed.kind, "feed"], [feed.feedId, "connect-factory"]], version: Connect.factoryFeed },
       { equals: [[feed.kind, "feed"], [feed.feedId, "connect-dreaming"]], version: Connect.factoryFeed },
+      { equals: [[feed.kind, "feed"], [feed.feedId, "connect-factory-board"]], version: Connect.factoryBoard },
     ] };
   }
   const { kind, projection, verify } = recordKeys(reviewScope, "kind", "projection", "verify");
@@ -2630,13 +2642,16 @@ function buildRegistry() {
       let requiredGrantScopes = mask;
       if (key === Id.THREAD_TODOS) {
         const selected = workScope.parse(value.scope, "encode", []).value;
-        if (selected.kind === "feed" && (selected.feedId === "connect-factory" || selected.feedId === "connect-dreaming")) {
+        if (selected.kind === "feed" && (selected.feedId === "connect-factory" || selected.feedId === "connect-dreaming"
+          || selected.feedId === "connect-factory-board")) {
+          const board = selected.feedId === "connect-factory-board";
           return {
             requiredGrantScopes: 3n, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
-            additionalProfiles: [[ProfileId.NAVIGATION, PWF3_CONNECT_NAVIGATION_VERSION], [ProfileId.CONNECT, Connect.factoryFeed]] as const,
-            responseSchema: selected.feedId === "connect-dreaming"
-              ? collectionResponse(connectDreamingRow, connectFactoryMetadata)
-              : collectionResponse(connectFactoryRow, connectFactoryMetadata),
+            additionalProfiles: [[ProfileId.NAVIGATION, PWF3_CONNECT_NAVIGATION_VERSION],
+              [ProfileId.CONNECT, board ? Connect.factoryBoard : Connect.factoryFeed]] as const,
+            responseSchema: board ? collectionResponse(connectFactoryBoardRow, connectFactoryMetadata)
+              : selected.feedId === "connect-dreaming" ? collectionResponse(connectDreamingRow, connectFactoryMetadata)
+                : collectionResponse(connectFactoryRow, connectFactoryMetadata),
           };
         }
       }

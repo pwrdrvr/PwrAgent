@@ -17,6 +17,10 @@ import type { NavigationQueryIndex as Inventory } from "@pwragent/owner-core/nav
 import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
 import { projectCollection, MAX_PWF3_PROJECTION_BYTES } from "../app-server/pwf3-collection-service";
 
+export function opaqueConnectProjectKey(dirKey: string): string {
+  return "proj:" + createHash("sha256").update(dirKey, "utf8").digest("base64url").slice(0, 22);
+}
+
 // Keep the same membership rules as the owner. Only emit presentation
 // fields, never pending request contents, checkout paths or forge URLs.
 function attention(thread: NavigationThreadSummary, index: Inventory, now: number) {

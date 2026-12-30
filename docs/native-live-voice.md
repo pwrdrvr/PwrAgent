@@ -270,6 +270,14 @@ the offer, the answer, the words, and what the tools do. The wire contract is in
 See [phone voice recovery](phone-voice-recovery.md) for the blocked UDP fixture,
 session limits and reconnect budget.
 
+**Settings → Voice → Start calls on** pins a new call to one direct
+pairing. The iPhone stores that choice separately from its destination
+for new threads. If the selected pairing is missing, the phone asks the
+operator to choose another in Settings. An explicit selection stays in
+force even if connection fails. A live call and its recovery use the same
+gateway even if the setting changes. The Factory page shows the current
+and next hosts separately.
+
 The phone's worker differs from the desktop Director's:
 
 - It has no shell, files or web. `thread/start` carries `environments: []`, and
@@ -277,9 +285,9 @@ The phone's worker differs from the desktop Director's:
   ignores the field, so the person is told to update it.
 - It gets a short list of ordinary tools and a `phone` namespace: `list_waiting`,
   `read_waiting`, `ask_for_approval`, `answer_question`, `mark_todo_done` and
-  `set_computer_use`. It
-  has no tool to stop a thread, merge, or run Factory. A phone that is paired to
-  read only gets no tool that acts.
+  `set_computer_use`. Compatible phones also get `factory_status` for reads.
+  It cannot stop a thread, change Factory settings or start an automation.
+  A phone paired to read only gets no tool that acts.
 - Every call passes [`PhoneVoiceCall`](../apps/desktop/src/main/native-voice/phone-voice-call.ts).
   It checks the phone's live grant on the named computer, passes only listed
   arguments, starts threads with default access, and leaves out computers that
@@ -324,6 +332,30 @@ The phone's worker differs from the desktop Director's:
   checkout says nothing about unreserved work on that computer.
 - Each action is logged with `source: "phone-voice"` and a short hash of the
   phone's key. Messages it sends show “Phone voice” as their origin.
+
+### Factory during a call
+
+The gateway reads the same owner projection as **Inbox → Factory**. It checks
+the phone's current read permission, route and session at each owner. It
+never borrows the desktop Agent's permissions. A first question can arrive
+before the Inbox opens. The call checks established links first, then asks
+about other registered routes using this phone's grant. Unverified names
+stay private. Every snapshot has at most 32 slots, four concurrent reads
+and one four-second deadline, including route checks. A sleeping laptop
+can leave a gap while the others still answer.
+
+`visibleAnswersComplete` describes only the owners the call can see. A
+fresh call cannot enumerate offline computers. Only an exact computer
+query can report `complete`. A project filter matches names within that
+scope. Count workflow and backlog items separately from project summaries.
+Use the instance, backend and thread together for follow-ups. A to-do key
+opens a fresh Inbox read on that exact owner. Spending, lease and approval
+policy still belong to that computer.
+
+After a control reconnect, drop cached Inbox reads, late read results and
+unsubmitted spoken confirmations. The item stays in the Inbox. Retain a
+decision already in flight until its result is known or reported uncertain.
+Do not send the action again on the replacement line.
 
 ### Approving by voice
 

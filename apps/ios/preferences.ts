@@ -10,6 +10,8 @@ export type Preferences = {
   opens: "last" | Exclude<Tab, "Settings">;
   /** Where a new thread starts. The name is kept to show while it is away. */
   computer?: { id: string; name: string };
+  /** Direct pairing for the next call. Automatic when absent. */
+  voiceComputer?: { id: string; name: string };
   /** What a new thread's model, level and speed open on. */
   model: "computer" | "recent";
   /** What a new thread's access opens on. Full Access is chosen in the sheet, never by default here. */
@@ -34,7 +36,7 @@ const choices = {
   text: ["system", "small", "large", "largest"],
   links: ["browser", "app"],
   voiceApproval: ["voice", "tap"],
-} as const satisfies { [Key in Exclude<keyof Preferences, "computer">]: readonly Preferences[Key][] };
+} as const satisfies { [Key in Exclude<keyof Preferences, "computer" | "voiceComputer">]: readonly Preferences[Key][] };
 
 /** What the app did before it had Settings, so an update changes nothing. */
 export const defaultPreferences: Preferences = {
@@ -54,7 +56,28 @@ export function readPreferences(saved: unknown): Preferences {
   const computer = given.computer as Preferences["computer"] | null | undefined;
   if (computer && typeof computer === "object" && typeof computer.id === "string" && computer.id.length <= 128
     && typeof computer.name === "string") result.computer = { id: computer.id, name: computer.name.slice(0, 128) };
+  const voice = given.voiceComputer as Preferences["voiceComputer"];
+  if (voice && typeof voice.id === "string" && voice.id.trim() && voice.id.length <= 128 && typeof voice.name === "string") {
+    result.voiceComputer = { id: voice.id, name: voice.name.slice(0, 128) };
+  }
   return result as Preferences;
+}
+
+/** An explicit choice is binding even when offline. Automatic prefers live
+ * voice, then other live pairings, then offline. Equal reach keeps order. */
+export function callComputer<T extends { id: string; connected: boolean; voice: boolean; carries: number }>(
+  paired: readonly T[], chosen?: string,
+): T | undefined {
+  if (chosen !== undefined) return paired.find(item => item.id === chosen);
+  let best: T | undefined, rank = -1;
+  for (const item of paired) {
+    const priority = !item.connected ? 0 : item.voice ? 2 : 1;
+    if (!best || priority > rank || priority === rank && item.carries > best.carries) {
+      best = item;
+      rank = priority;
+    }
+  }
+  return best;
 }
 
 const textScale: Record<Preferences["text"], number> = { system: 1, small: .88, large: 1.15, largest: 1.32 };

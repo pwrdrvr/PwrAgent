@@ -39,7 +39,7 @@ function fingerprint(key: string, requests: string[]) {
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
   expect(Object.keys(baseline)).toHaveLength(197);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(675);
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(676);
   // The usage timeline appends one decision. A plain usage window keeps its admission and reply.
   expect(fingerprint("domain.read/usage.activity", baseline["domain.read/usage.activity"].slice(1, -1)))
     .toBe("A8VXdkT9Aolpy1e5ugqQbB5/J+Gk5w8oTKNanbOmjbs=");
@@ -57,13 +57,15 @@ it("pins conditional admission and selected reply and stream schemas at applicat
   // CONNECT 20 adds phone feeds. Replay the two published requests
   // with the original descriptor, including their negotiated decisions.
   const todos = "collection.read/11";
-  const publishedTodos = baseline[todos].slice(1, 3).map(request => {
+  const publishedTodos = (count: number) => baseline[todos].slice(1, count + 1).map(request => {
     const previous = resolve(todos, Buffer.from(request, "base64"));
     const { phone } = previous.admission;
     return [request, { ...previous, admission: { ...previous.admission,
-      phone: { ...phone, cases: phone!.cases.slice(0, 2) } } }];
+      phone: { ...phone, cases: phone!.cases.slice(0, count) } } }];
   });
-  expect(hash(publishedTodos)).toBe("5lMXaRaek7VTErENlliORda/WDq6qtkUbmr3ACxSWxI=");
+  expect(hash(publishedTodos(2))).toBe("5lMXaRaek7VTErENlliORda/WDq6qtkUbmr3ACxSWxI=");
+  // Keep both Factory and Dreaming at their published CONNECT 20 meanings.
+  expect(hash(publishedTodos(4))).toBe("JdZjhRJ876yrTcJNdHpy6v7a4Q+U86IBuMwQePC5rRo=");
   // Only the route descriptor is new for these published selectors.
   const legacyRoutes = new Map<string, [number, string]>([
     ["domain.read/git.preflight", [3, "ghKpGXWiCqL+L1eOvZSUDbxO6rCrkKahWsVbTXUbNdU="]],
@@ -123,6 +125,7 @@ function* candidates(op: (typeof pwf3Operations)[number]) {
   if (op.method === "collection.read" && op.variant === 11) {
     yield tuple(11, tuple("feed", "connect-factory"), undefined, 200);
     yield tuple(11, tuple("feed", "connect-dreaming"), undefined, 200);
+    yield tuple(11, tuple("feed", "connect-factory-board"), undefined, 200);
   }
   if (op.method === "domain.read" && op.variant === "git.preflight") {
     yield tuple("git.preflight", tuple(tuple("thread", "codex"), "https://github.com/example/repo/pull/7").set(5, true));
@@ -199,7 +202,8 @@ it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional w
   const { result, nonMinimal } = discover();
   // THREADS_CORE 23 adds one usage window selector, 22 one saved chart selector, and Git 4 / CONNECT 21 add six review selectors.
   // A marked materialization, a voice start action, an identified card and a thread-page cursor.
-  expect(nonMinimal).toBe(4386);
+  // CONNECT 26 adds a read-only Factory board request.
+  expect(nonMinimal).toBe(4387);
   expect(result).toEqual(baseline);
 });
 
@@ -321,7 +325,7 @@ it("pins negotiated navigation replies and the stream selected by collection sub
     inventory: ["C3duEHfcYg7ueJLk/5/S9AX95sgBkaYtwcj2GgMD3TY=", "TRBCbWkLLXEkR6HHWLJ9fyb/NOGAHSQZWVIOrINOpI4="],
     projects: ["uD02PKpLRmm3onKPCziYeNKvxJu2G0H27mtS0fcHdzE=", "xa4TcNGDQd061cdG7EMgnj/BmYgYJYYJr3OE8Ktod7k="],
     launch: ["8zdWLYU+k+F1+Rpb9xhMYgZJth9YPT0Swfu8Er7X+bE=", "8XrhSHzm95HVGyvYzzfCjg+FPzIGObzzHjRNEMVwy1M="],
-    todos: ["0PK5WQe6W4btHr1u1ZVL1xkdYZR5uwQouQSkVXDHplE=", "b2dowD6GdeytqpZWsrV8O7p0TS9Qr/N7Klg+0WesDT8="],
+    todos: ["4KeETXCHfikkKnjpJrBgYMzmv8zPNwABsCYOye7S7kA=", "4EE7sSzqP/OCArgcVREcITC5yStlOWxPHIUu2ttneIk="],
     inventoryStream: ["lBJ6rUY7u+XrQQbWnomOuGERv6vd+QlJMCPRF8OJ2VM=", "DLqLqmkfjvgJzgCHJ7CW0ADvoO6rhz0/f8cHBaU+spk="],
     projectStream: ["vmMuhZOCZDFN4DpIjSNF/p0o/FyMpvqucltFFJd8t4k=", "nn8jft8rvBGr5iPgRRtSE/EHFdxwHHyeYDMAlfD3SoU="],
   });

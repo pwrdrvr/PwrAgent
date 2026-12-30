@@ -44,7 +44,7 @@ it("offers voice on the paired gateway without forwarding it to the desktop owne
   const gateway = await voiceGateway();
   const phone = await gateway.dial(3n);
   expect(phone.viewer.voice).toBe(true);
-  expect(phone.session.profiles?.get(13)).toBe(25);
+  expect(phone.session.profiles?.get(13)).toBe(26);
   expect(gateway.peer.client.profiles?.get(13)).toBe(14);
   await expect(phone.viewer.read("connect.voice", new Map([[1, "status"]]), gateway.remote)).rejects.toThrow("Invalid PWF3 value");
   expect(await send(phone, { tag: "status" })).toMatchObject({ state: "ready" });
@@ -80,6 +80,24 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
     const key = await waitingKey(gateway, "approval");
     return { gateway, target, line, phone, key, where: at(gateway, id) };
   };
+
+  it("leaves an unsubmitted approval open in Inbox when a yes from the old line arrives after reconnection", async () => {
+    const { gateway, target, line, key, where } = await setup(undefined, 15n, true);
+    const { value } = await gateway.voice.tool("ask_for_approval", { key, ...where });
+    await readOut(gateway, line, value.say);
+    await vi.waitFor(() => expect(line.state()).toBe("listening"));
+    await line.say({ hearing: true });
+    pass(400);
+    await line.say({ hearing: false });
+    // The audio service completes a transcript after the control line rolls.
+    line.dials++;
+    await line.say({ visible: true });
+    gateway.voice.said("user", "Yes.");
+    await vi.waitFor(() => expect(["allowed", "closed"]).toContain(line.state()));
+    expect(target.respond).not.toHaveBeenCalled();
+    expect(line.state()).toBe("closed");
+    expect(await waitingKey(gateway, "approval")).toBe(key);
+  });
 
   it("records one native decision on the selected owner for a spoken approval", async () => {
     const { gateway, target, line, key, where } = await setup(undefined, 15n, true);
@@ -129,6 +147,11 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
     await vi.waitFor(() => expect(line.state()).toBe("listening"));
     await person(gateway, line, "Yes.");
     await vi.waitFor(() => expect(target.respond).toHaveBeenCalledOnce());
+    // A reconnect cannot cancel the decision already accepted by the owner.
+    line.dials++;
+    await line.say({ visible: true });
+    await line.say({ approvals: true });
+    await line.say({ muted: false });
     const { items } = (await gateway.voice.tool("list_waiting")).value as { items: { key: string }[] };
     const next = items.find(item => item.key !== key)!;
     expect(await gateway.voice.tool("ask_for_approval", { key: next.key, ...where })).toMatchObject({ ok: false, value: { message: expect.stringContaining("still sending") } });
@@ -136,6 +159,7 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
     expect(line.state()).toBe("deciding");
     slow.resolve();
     await vi.waitFor(() => expect(line.state()).toBe("allowed"));
+    expect(target.respond).toHaveBeenCalledOnce();
     expect(gateway.voice.speak).toHaveBeenLastCalledWith("Approved.");
     expect((await gateway.voice.tool("ask_for_approval", { key: next.key, ...where })).ok).toBe(true);
   });
@@ -167,7 +191,7 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
       expect((await gateway.voice.tool(tool, { key, ...where, choice: "accept", answers: [{ id: "0", values: ["yes"] }] })).ok).toBe(false);
     }
     expect(target.respond).not.toHaveBeenCalled();
-    expect(gateway.voice.state.director!.spec.tools.map(({ name }) => name)).toEqual(["list_waiting", "read_waiting", "end_call", "set_computer_use", "ask_for_approval", "answer_question", "mark_todo_done"]);
+    expect(gateway.voice.state.director!.spec.tools.map(({ name }) => name)).toEqual(["list_waiting", "read_waiting", "factory_status", "end_call", "set_computer_use", "ask_for_approval", "answer_question", "mark_todo_done"]);
   });
 
   it("asks again when the request changed under the same name", async () => {
@@ -246,7 +270,7 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
   it("does nothing for a phone that may only read", async () => {
     const { gateway, target, line, key, where } = await setup(undefined, 3n);
     expect(gateway.voice.state.director!.tools).not.toContain("send_message_to_thread");
-    expect(gateway.voice.state.director!.spec.tools.map(({ name }) => name)).toEqual(["list_waiting", "read_waiting", "end_call"]);
+    expect(gateway.voice.state.director!.spec.tools.map(({ name }) => name)).toEqual(["list_waiting", "read_waiting", "factory_status", "end_call"]);
     // A worker can still name a tool it was never given.
     for (const tool of ["ask_for_approval", "answer_question", "mark_todo_done"]) {
       expect((await gateway.voice.state.director!.call({ own: true, tool, arguments: { key, ...where, answers: [{ id: "0" }] } }, async () => ({ success: true })) as { success: boolean }).success).toBe(false);
@@ -320,6 +344,33 @@ it("reads a card before its action can be asked for, and runs exactly that actio
   state.todos = [card("full-access")];
   await gateway.voice.tool("read_waiting", { key });
   expect((await gateway.voice.tool("ask_for_approval", { key })).value).toMatchObject({ needsTap: true });
+});
+
+it.each([false, true])("keeps a spoken answer local to the connection that read the request, owner changed %s", async replaced => {
+  const rig = await voiceGateway(7, 26);
+  const { state, answer } = rig.desks.get(rig.remote)!;
+  state.questions.push({ backend: "codex", threadId: "same", messageId: "ask", createdAt: 1,
+    questions: [{ title: "Which release?", options: ["Beta", "Stable"] }] });
+  const laptop = rig.owners[1]!;
+  rig.gateway.grants.set(laptop.id, 7);
+  laptop.grants.set(gatewayId, 7);
+  const other = await link(rig.gateway, laptop, 26);
+  await talk(await rig.dial());
+  const key = await waitingKey(rig, "question");
+  const args = { key, instanceId: rig.remote, answers: [{ id: "0", values: ["Beta"] }] };
+  expect((await rig.voice.tool("read_waiting", args)).ok).toBe(true);
+  other.close();
+  if (replaced) {
+    rig.peer.close();
+    await link(rig.gateway, rig.owners[0]!, 26);
+    const stale = await rig.voice.tool("answer_question", args);
+    expect(stale.ok).toBe(false);
+    expect(stale.value.message).toContain("read_waiting");
+    expect(answer).not.toHaveBeenCalled();
+    expect((await rig.voice.tool("read_waiting", args)).ok).toBe(true);
+  }
+  expect((await rig.voice.tool("answer_question", args)).value).toMatchObject({ outcome: "replied" });
+  expect(answer).toHaveBeenCalledOnce();
 });
 
 it("sends the person’s own answer to an agent’s question", async () => {

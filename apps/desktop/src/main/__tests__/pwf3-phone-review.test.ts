@@ -233,12 +233,12 @@ it.each([
   expect(reply).not.toHaveBeenCalled();
 });
 
-it.each([[17, 2], [19, 3], [20, 3], [21, 2], [21, 3]])(
+it.each([[17, 2], [19, 3], [20, 3], [21, 2], [21, 3], [25, 3]])(
   "keeps ordinary merge and recovery on a CONNECT %i Git %i owner without attached review", async (version, gitVersion) => {
     const { git, target, reply, phone, hop, writes, advertised } = await fixture(true, false, {
       version, ownerGitVersion: gitVersion, scopes: phoneMerge,
     });
-    expect([phone.viewer.connect, phone.viewer.gitVersion]).toEqual([25, 4]);
+    expect([phone.viewer.connect, phone.viewer.gitVersion]).toEqual([26, 4]);
     expect(hop.client.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(version);
     expect(hop.client.profiles?.get(Pwf3ProfileId.WORKSPACE_GIT)).toBe(gitVersion);
     await expect(git.review({ target, section: "checks" })).rejects.toThrow();

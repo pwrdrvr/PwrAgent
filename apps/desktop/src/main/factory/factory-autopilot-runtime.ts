@@ -510,7 +510,7 @@ export interface FactoryAutopilotRuntimeOptions {
 
 export interface FactoryAutopilotRuntime {
   command(rawRequest: unknown): Promise<unknown>;
-  syncInventory(input: Extract<FactoryAutopilotCommand, { action: "sync_inventory" }>, active?: () => boolean): Promise<void>;
+  syncInventory(input: Extract<FactoryAutopilotCommand, { action: "sync_inventory" }>, active?: () => boolean, applied?: () => void): Promise<void>;
   observePrStatusTransition(event: PrStatusTransition): void;
   readPolicy(projectKey: string): Promise<ParsedFactoryPolicy>;
   /** Today's cost against the limit in force, as the title bar and every cap read it. It changes nothing. */
@@ -1456,7 +1456,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     return parseThreadUrl(ref)?.threadId;
   }
 
-  async function syncInventory(parsed: Extract<FactoryAutopilotCommand, { action: "sync_inventory" }>, active?: () => boolean) {
+  async function syncInventory(parsed: Extract<FactoryAutopilotCommand, { action: "sync_inventory" }>, active?: () => boolean, applied?: () => void) {
     requireLease();
     rememberProject(parsed.projectKey, parsed.repository, parsed.repository);
     const prunePrNumbers = new Set<number>(parsed.outOfScopePrNumbers ?? []);
@@ -1562,6 +1562,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
       if (!evaluateClientAutoMergeReadiness(run, pr, pr.guards ?? {}).ready) continue;
       await options.onClientMergeCandidate(run, pr);
     }
+    applied?.();
   }
 
   async function command(rawRequest: unknown): Promise<unknown> {

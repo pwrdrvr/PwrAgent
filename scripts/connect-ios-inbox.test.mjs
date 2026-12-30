@@ -174,7 +174,7 @@ it.each([
   expect(main.textContent).toContain("Nothing else to show.");
 });
 
-it("says nothing waits only when every computer said so", async () => {
+it("limits an empty Inbox to the computers checked, even when an offline laptop was never listed", async () => {
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }]);
   const { show, main, tick } = await phone(fleet);
   const release = fleet.hold();
@@ -183,7 +183,9 @@ it("says nothing waits only when every computer said so", async () => {
   expect(main.textContent).toContain("Checking Mini…");
   release();
   await tick();
-  expect(main.textContent).toContain("Nothing waits on you.");
+  expect(main.textContent).toContain("Nothing waiting on the computers checked.");
+  expect(main.textContent).toContain("Other computers may be offline or not shared.");
+  expect(main.textContent).not.toContain("Nothing waits on you.");
   expect(main.querySelector(".inbox-gaps")).toBeNull();
 });
 
@@ -918,4 +920,477 @@ it("distinguishes the visible agent whose run failed from the agent who complete
   expect(page.main.querySelectorAll(".dream-scan")).toHaveLength(1);
   expect(page.main.querySelector(".dream-scan").textContent)
     .toMatch(/Old · Complete scan.*0 still open.*Newer run failed · Release checks.*Scan by Build Agent/);
+});
+
+const board = "connect-factory-board", boardVersion = 26;
+const boardPage = (rows, total = rows.length) => new Map([[6, rows], [10, tuple(total)]]);
+const projectStatus = (state, key = "app", ago = 120000) =>
+  tuple("project", state, "Store", key, "Store", undefined, minutes(900), undefined, ago);
+
+it("Factory reads exactly one bounded page per live capable owner and keeps colliding project keys separate", async () => {
+  const seen = [];
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "M2", access: 3 },
+    { id: travel, name: "M5", state: "not-responding" }], {
+    version: boardVersion, answer(owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get?.(2) !== board) return;
+      seen.push([owner.id, params]);
+      return boardPage(owner.id === mini ? [projectStatus("quiet")] : [projectStatus("failed"),
+        tuple("workflow", "held", "Build", "app", "Store", "Quota", minutes(8), start + 120000),
+        tuple("workflow", "working", "Deploy", "app", "Store").set(12, ["Testing"])]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  expect(seen).toHaveLength(0);
+  expect(page.button("Factory", page.main)).toBeDefined();
+  await page.press("Factory", page.main);
+  fleet.change();
+  await page.tick();
+  expect(seen).toEqual([mini, studio].map(id => [id, tuple(11, tuple("feed", board), undefined, 200)]));
+  const text = page.main.textContent;
+  expect(text).toMatch(/M5.*offline/i);
+  expect(text).toMatch(/Failed/);
+  expect(text).toMatch(/Quiet/);
+  expect(text).toMatch(/Checked 2m ago/);
+  expect(text).toMatch(/Quota.*Retry/);
+  expect(text).toContain("Testing");
+  expect(text).toContain("How’s Factory?");
+  expect(text).not.toMatch(/all clear|nothing needs/i);
+  await page.pick("Store · M2");
+  expect(page.main.textContent).toContain("Quiet");
+  expect(page.main.textContent).not.toContain("Deploy");
+  await page.press("Inbox", page.main);
+  expect(page.button("Dreaming", page.main)).toBeDefined();
+  expect(seen).toHaveLength(2);
+});
+
+it("Factory never promotes missing, partial, contradictory or malformed evidence to Quiet or an action", async () => {
+  let response;
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: travel, name: "Legacy", version: 20 }], {
+    version: boardVersion, answer(owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get?.(2) !== board) return;
+      return owner.id === studio ? response : boardPage([projectStatus("quiet")]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  const quiet = projectStatus("quiet").set(10, tuple("work", "codex"));
+  for (const [index, [reply, reason]] of [
+    [boardPage([]), /No Factory/],
+    [boardPage([quiet], 9), /Partial/],
+    [boardPage([quiet]).set(7, new Uint8Array(16)), /Partial/],
+    [boardPage([quiet, tuple("notice", "unknown", "Incomplete").set(13, true)]), /Partial/],
+    [boardPage([tuple("project", "quiet", "Store", "app")]), /Unknown/],
+    [boardPage([quiet, tuple("workflow", "held", "Blocked", "app", "Store")]), /Held/],
+    [boardPage([quiet, tuple("bad")]), /Couldn’t/],
+    [boardPage([quiet], 0), /Couldn’t/],
+  ].entries()) {
+    response = reply;
+    await page.press(index ? "Refresh" : "Factory", page.main);
+    expect(page.main.textContent).toMatch(reason);
+    expect(page.main.textContent).toMatch(/Legacy/);
+    expect(page.main.textContent).not.toMatch(/\d+ of \d+/);
+    expect(page.main.textContent).not.toMatch(/Quiet|all clear|nothing needs/i);
+    expect(page.button("Open work thread", page.main)).toBeUndefined();
+  }
+});
+
+it("Factory drops a revoked link’s late page and invalidates detached controls when the route disappears", async () => {
+  const late = Promise.withResolvers();
+  let calls = 0;
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "M2" }], {
+    version: boardVersion, answer(owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get?.(2) !== board) return;
+      if (owner.id === studio) return boardPage([projectStatus("paused")]);
+      return ++calls === 1 ? late.promise : boardPage([tuple("workflow", "working", "Current").set(10, tuple("work", "codex"))]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  expect(page.main.textContent).toContain("Paused");
+  const change = async access => {
+    fleet.machines[1].access = access;
+    fleet.change(fleet.machines[1]);
+    await page.tick();
+  };
+  await change(0);
+  await change(7);
+  late.resolve(boardPage([tuple("workflow", "working", "Obsolete")]));
+  await page.tick();
+  expect(page.main.textContent).not.toContain("Obsolete");
+  const open = page.button("Open work thread", page.main);
+  expect(open).toBeDefined();
+  await change(0);
+  open.click();
+  expect(page.main.textContent).not.toContain("Current");
+  expect(document.getElementById("detail").hidden).toBe(true);
+  fleet.disconnect();
+  await page.tick();
+  expect(page.main.textContent).not.toContain("Paused");
+  expect(page.main.textContent).toMatch(/Studio is offline\. Last seen/);
+});
+
+it("Factory hands the actual work thread to its own computer and leaves the approval there until confirmed", async () => {
+  const { workflowFleet } = await import("./ios-workflow-fixture.mjs");
+  const machine = (id, name) => ({
+    id, name, version: boardVersion,
+    threads: [{ id: "thread-build", title: "Run checks", updatedAt: start, attention: "approval" }],
+    items: [waiting("build", "approval", "Review " + name, minutes(1), command())],
+    board: [tuple("workflow", "needs_you", "Run checks", "app", "Store").set(10, tuple("thread-build", "codex"))],
+  });
+  const fleet = workflowFleet([machine(studio, "Studio"), machine(mini, "Mini")]);
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  await page.pick("Store · Mini");
+  await page.press("Open work thread", page.main);
+  expect(document.getElementById("back").textContent).toContain("Factory");
+  const approval = document.querySelector(".thread-ask");
+  expect(approval.textContent).toContain("Review Mini");
+  approval.click();
+  await page.tick();
+  expect(page.button("Approve once")).toBeDefined();
+  expect(fleet.calls.filter(c => c.tag === "item").map(c => c.machine)).toEqual([mini]);
+  for (const label of ["Run checks", "Factory"]) {
+    const back = document.getElementById("back");
+    expect(back.textContent).toContain(label);
+    back.click();
+    await page.tick(400);
+  }
+  expect(page.main.querySelector(".factory-bar select").selectedOptions[0].textContent).toBe("Store · Mini");
+  expect(fleet.calls.filter(c => c.tag === "command" || c.tag === "decide")).toEqual([]);
+});
+
+it("Factory opens only the owner's matching to-do and returns to the board", async () => {
+  const card = { id: "build", backend: "codex", threadId: "thread-build", title: "Inspect the queue", project: "Store",
+    kind: "note", updatedAtMs: 5n };
+  const item = waiting("todo:build", "todo", card.title, minutes(2), { todo: { todo: card, sections: [] } });
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", items: [item] }], {
+    version: boardVersion, answer(owner, method, params) {
+      if (method === "collection.read" && params.get(2)?.get?.(2) === board) return boardPage(owner.id === mini
+        ? [tuple("backlog", "needs_you", "Waiting for input").set(11, "build")] : []);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  await page.press("Review to-do", page.main);
+  expect(page.detail.textContent).toContain(card.title);
+  page.detail.querySelector(".todo-thread-link").click();
+  await page.tick();
+  expect(document.getElementById("detail-title").textContent).toBe("Release checklist");
+  document.getElementById("back").click();
+  await page.tick(400);
+  expect(document.getElementById("back").textContent).toContain("Factory");
+  document.getElementById("back").click();
+  await page.tick(400);
+  expect(page.main.textContent).toContain("Waiting for input");
+  expect(fleet.calls.filter(c => c.tag === "command" || c.tag === "decide")).toEqual([]);
+});
+
+it("Factory reuses a settled owner's cards and advances check ages without polling", async () => {
+  const late = Promise.withResolvers();
+  let calls = 0;
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }], {
+    version: boardVersion, answer(owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get?.(2) !== board) return;
+      calls++;
+      return owner.id === mini ? late.promise : boardPage([projectStatus("quiet")]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  const card = page.main.querySelector(".board-project");
+  expect(card.textContent).toContain("Quiet");
+  late.resolve(boardPage([projectStatus("working")]));
+  await page.tick();
+  expect(card.isConnected).toBe(true);
+  await page.tick(120000);
+  expect(card.textContent).toContain("Last good check 4m ago");
+  expect(card.textContent).not.toContain("Quiet");
+  expect(calls).toBe(2);
+});
+
+it.each(["kind", "key", "card", "thread", "backend"])("rejects mismatched Factory %s before displaying the returned item's actions", async mismatch => {
+  const { encodeInboxReply } = await import("../packages/shared/src/contracts/pwf3-registry");
+  const card = { id: mismatch === "card" ? "other" : "wanted", backend: "codex", threadId: "thread-build",
+    title: "Not the requested card", kind: "note", updatedAtMs: 5n };
+  const result = mismatch === "kind" ? waiting("todo:wanted", "approval", "Different approval", minutes(1), command())
+    : waiting(mismatch === "key" ? "todo:other" : "todo:wanted", "todo", card.title, minutes(1), { todo: { todo: card, sections: [] } });
+  result.item.threadId = mismatch === "thread" ? "other" : card.threadId;
+  if (mismatch === "backend") card.backend = "claude";
+  const raw = encodeInboxReply("item", { ...result, digest: new Uint8Array(32) });
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }], {
+    version: boardVersion, answer(_owner, method, params) {
+      if (method === "collection.read" && params.get(2)?.get?.(2) === board) {
+        return boardPage([tuple("notice", "needs_you", "Check progress").set(10, tuple("thread-build", "codex")).set(11, "wanted")]);
+      }
+      if (method === "connect.inbox" && params.get(1) === "item") return raw;
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  await page.press("Review to-do", page.main);
+  expect(page.detail.textContent).toContain("Return to Factory");
+  expect(page.detail.querySelector(".todo-thread-link, .todo-act")).toBeNull();
+  expect([...page.detail.querySelectorAll("button")].map(b => b.textContent)).toEqual(["Back to Factory"]);
+  expect(page.detail.textContent).not.toContain(card.title);
+});
+
+it("resumes a newly reachable owner once on leaving Settings and keeps the other snapshot", async () => {
+  const seen = [];
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", state: "not-responding" }], {
+    version: boardVersion, answer(owner, method, params) {
+      if (method === "collection.read" && params.get(2)?.get?.(2) === board) {
+        seen.push(owner.id);
+        return boardPage([projectStatus(owner.id === mini ? "failed" : "working")]);
+      }
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  document.getElementById("settings").click();
+  await page.tick();
+  expect(document.getElementById("detail").hidden).toBe(false);
+  fleet.machines[1].state = "included";
+  fleet.change(fleet.machines[1]);
+  await page.tick();
+  expect(seen).toEqual([studio]);
+  document.getElementById("back").click();
+  await page.tick(400);
+  expect(seen).toEqual([studio, mini]);
+  expect(page.main.textContent).toContain("Failed");
+  expect(page.main.textContent).toContain("Working");
+});
+
+it("keeps the focused owner action through another response and Back, then moves focus on revocation", async () => {
+  const late = Promise.withResolvers();
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }], {
+    version: boardVersion, answer(owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get?.(2) !== board) return;
+      return owner.id === studio ? late.promise : boardPage([tuple("workflow", "needs_you", "Build").set(11, "one")]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  const button = page.button("Review to-do", page.main);
+  button.focus();
+  late.resolve(boardPage([projectStatus("working")]));
+  await page.tick();
+  expect(document.activeElement).toBe(button);
+  button.click();
+  await page.tick();
+  document.getElementById("back").click();
+  await page.tick(400);
+  expect(document.activeElement).toBe(page.button("Review to-do", page.main));
+  fleet.machines[1].access = 0;
+  fleet.change(fleet.machines[1]);
+  await page.tick();
+  expect(document.activeElement).toBe(page.button("Inbox", page.main));
+});
+
+it("drops Factory item detail on a lost grant, even if the same owner comes back", async () => {
+  const card = { id: "check", backend: "codex", threadId: "work", title: "Private check", kind: "note", updatedAtMs: 2n };
+  const item = waiting("todo:check", "todo", card.title, minutes(1), { todo: { todo: card, sections: [] } });
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", items: [item] }], {
+    version: boardVersion, answer(owner, method, params) {
+      if (method === "collection.read" && params.get(2)?.get?.(2) === board) return boardPage(owner.id === mini
+        ? [tuple("backlog", "needs_you", "Waiting").set(11, "check")] : []);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  await page.press("Review to-do", page.main);
+  expect(page.detail.textContent).toContain(card.title);
+  for (const access of [0, 7]) {
+    fleet.machines[1].access = access;
+    fleet.change(fleet.machines[1]);
+    await page.tick();
+    expect(page.detail.textContent).not.toContain(card.title);
+    expect(page.detail.querySelector(".todo-thread-link")).toBeNull();
+  }
+  expect(fleet.calls.filter(call => call.tag === "item")).toHaveLength(1);
+});
+
+it.each([{ connect: 20 }, { connect: 25 }, { navigation: 4 }, { todos: 0 }, { scopes: 1 }])(
+  "does not send a Factory read over an unsupported gateway (%j)", async override => {
+    const seen = [];
+    const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }], {
+      version: boardVersion, answer(owner, method, params) {
+        if (method === "collection.read" && params.get(2)?.get?.(2) === board) seen.push(owner.id);
+      },
+    });
+    const open = fleet.openViewer;
+    fleet.openViewer = async (...args) => ({ ...await open(...args), ...override });
+    const page = await phone(fleet);
+    await page.show();
+    await page.press("Factory", page.main);
+    expect(seen).toEqual([]);
+    expect(page.main.textContent).toMatch(/Update PwrAgent|can’t read|No access/);
+    if (override.connect !== undefined) expect(page.main.querySelector(".board-hint").hidden).toBe(true);
+  });
+
+it("keeps exact handoffs separate from uncertain rows, project checks and owner truncation", async () => {
+  const { workflowFleet } = await import("./ios-workflow-fixture.mjs");
+  const notice = tuple("notice", "needs_you", "Review checkout", "a", "Store").set(10, tuple("work", "codex")).set(11, "card");
+  const rows = [projectStatus("quiet", "b"), projectStatus("quiet", "z"), notice,
+    tuple("workflow", "unknown", "Unconfirmed", "b", "Store").set(10, tuple("uncertain", "codex")).set(13, true),
+    tuple("workflow", "working", "Incomplete", "a", "Store").set(10, tuple("bad", "codex")).set(13, true)];
+  const todo = { id: "card", threadId: "work", backend: "codex", title: "Full checkout request", kind: "note", updatedAtMs: 5n };
+  const item = waiting("todo:card", "todo", todo.title, minutes(2), { todo: { todo, sections: [] } });
+  item.item.threadId = todo.threadId;
+  const fleet = workflowFleet([{ id: studio, name: "Studio", version: boardVersion, board: rows, items: [item],
+    threads: [{ id: "work", title: "Checkout", updatedAt: start, turns: [] }] }]);
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  expect(page.main.querySelectorAll('[data-state="quiet"]')).toHaveLength(1);
+  expect(page.main.querySelectorAll(".board-feed button")).toHaveLength(2);
+  fleet.machines[0].boardTotal = 201;
+  await page.press("Refresh", page.main);
+  expect(page.main.textContent).toContain("Partial");
+  expect(page.main.textContent).not.toContain("Quiet");
+  expect(page.main.querySelectorAll(".board-feed button")).toHaveLength(2);
+  await page.press("Review to-do", page.main);
+  expect(page.detail.textContent).toContain(todo.title);
+  document.getElementById("back").click();
+  await page.tick(400);
+  await page.press("Open work thread", page.main);
+  expect(document.getElementById("back").textContent).toContain("Factory");
+  expect(fleet.calls.some(call => call.tag === "decide" || call.tag === "command")).toBe(false);
+});
+
+it("reports cold-start coverage, names the exact owner's queued work and ages live claims locally", async () => {
+  let calls = 0;
+  const owner = (id, name) => ({ id, name, threads: [{ id: "same", title: name + " build", updatedAt: start }] });
+  const fleet = inboxFleet([owner(studio, "Studio"), owner(mini, "Mini")], {
+    version: boardVersion, answer(machine, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get?.(2) !== board) return;
+      calls++;
+      return boardPage(machine.id === mini ? [projectStatus("failed"), projectStatus("paused", "b"),
+        tuple("workflow", "queued", "PR Late", "app", "Store").set(10, tuple("same", "codex"))]
+        : [projectStatus("working"), projectStatus("quiet", "z"),
+          tuple("workflow", "working", "PR Late", "app", "Store").set(10, tuple("same", "codex"))]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.tick(1500);
+  await page.press("Factory", page.main);
+  const status = page.main.querySelector(".board-status").textContent;
+  expect(status).toContain("Studio");
+  expect(status).toContain("Mini");
+  expect(status).toMatch(/other computers may be offline or not shared/i);
+  expect(page.main.textContent).toMatch(/Queued · 1.*Mini build/);
+  expect(page.main.textContent).toMatch(/Working · 1.*Studio build/);
+  expect(page.main.textContent.match(/Last good check 2m ago/g)).toHaveLength(2);
+  await page.tick(59999);
+  expect(page.main.querySelectorAll('[data-state="working"], [data-state="quiet"]')).toHaveLength(3);
+  await page.tick(1);
+  expect(page.main.querySelectorAll('[data-state="working"], [data-state="quiet"]')).toHaveLength(0);
+  expect(page.main.textContent).toContain("Refresh to check");
+  expect(page.main.textContent).not.toMatch(/Working · 1/);
+  expect(calls).toBe(2);
+});
+
+it("Dreaming keeps legacy Factory workflows only on computers lacking the board", async () => {
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", version: 20 }], {
+    version: boardVersion, answer(owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get?.(2) !== "connect-dreaming") return;
+      return boardPage([tuple("workflow", owner.name + " workflow", "a", "Store", start, undefined, undefined, "held"),
+        tuple("notice", owner.name + " notice", "a", "Store", start, undefined, undefined, "open"),
+        tuple("scan", owner.name + " scan", "a", "Store", start, undefined, undefined, "recent")]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Dreaming", page.main);
+  expect(page.main.textContent).not.toContain("Studio workflow");
+  expect(page.main.textContent).toContain("Studio notice");
+  expect(page.main.textContent).toContain("Mini workflow");
+  expect(page.main.textContent).toContain("Mini notice");
+  expect(Array.from(page.main.querySelectorAll(".dream-scan strong"), node => node.textContent))
+    .toEqual(expect.arrayContaining(["Store · Studio", "Store · Mini"]));
+});
+
+it("follows visible work titles even when the inventory arrives later, without another board read", async () => {
+  let reads = 0;
+  const fleet = inboxFleet([{ id: studio, name: "Studio", threads: [] }], {
+    version: boardVersion, answer(owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get?.(2) !== board) return;
+      reads++;
+      return boardPage([tuple("workflow", "working", "PR Late").set(10, tuple("work", "codex"))]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  const title = () => page.main.querySelector(".board-feed h3").textContent;
+  expect(title()).toBe("PR Late");
+  for (const name of ["Checkout tests", "Verify discounts", undefined]) {
+    fleet.machines[0].threads = name ? [{ id: "work", title: name, updatedAt: start }] : [];
+    fleet.change();
+    await page.tick();
+    expect(title()).toBe(name ?? "PR Late");
+  }
+  expect(reads).toBe(1);
+});
+
+it("expires each owner's live claims from delivery, including a filtered card and a replacement read", async () => {
+  const delayed = Promise.withResolvers();
+  const seen = [];
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }], {
+    version: boardVersion, answer(owner, method, params) {
+      if (method !== "collection.read" || params.get(2)?.get?.(2) !== board) return;
+      seen.push(owner.id);
+      return owner.id === mini && seen.length <= 2 ? delayed.promise : boardPage([projectStatus("working")]);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  await page.tick(17000);
+  delayed.resolve(boardPage([projectStatus("quiet")]));
+  await page.tick();
+  await page.pick("Store · Mini");
+  await page.tick(43000);
+  expect(page.main.textContent).toContain("Quiet");
+  await page.pick("All projects");
+  expect(page.main.textContent).toMatch(/Studio.*Refresh to check/);
+  await page.press("Refresh", page.main);
+  await page.tick(17000);
+  expect(page.main.querySelectorAll('[data-state="working"]')).toHaveLength(2);
+  await page.tick(43000);
+  expect(page.main.querySelectorAll('[data-state="working"]')).toHaveLength(0);
+  expect(seen).toHaveLength(4);
+});
+
+it("isolates reused to-do ids and contradictory project ownership even with a continuation", async () => {
+  const rows = [
+    tuple("notice", "needs_you", "A", "a", "Store").set(11, "reused"),
+    tuple("notice", "needs_you", "B", "b", "Store").set(11, "reused"),
+    tuple("workflow", "working", "C", "a", "Store").set(10, tuple("conflict", "codex")),
+    tuple("workflow", "working", "D", "b", "Store").set(10, tuple("conflict", "codex")),
+    tuple("workflow", "working", "E", "c", "Store").set(10, tuple("bad/id", "codex")),
+    tuple("notice", "needs_you", "F", "c", "Store").set(10, tuple("conflict", "claude")).set(11, "valid"),
+  ];
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }], {
+    version: boardVersion, answer(owner, method, params) {
+      if (method === "collection.read" && params.get(2)?.get?.(2) === board) {
+        return boardPage(rows).set(7, new Uint8Array(16));
+      }
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  const controls = Array.from(page.main.querySelectorAll(".board-feed article"),
+    node => [node.querySelector("h3").textContent, node.querySelectorAll("button").length]);
+  expect(Object.fromEntries(controls)).toEqual({ A: 0, B: 0, C: 0, D: 0, E: 0, F: 2 });
 });

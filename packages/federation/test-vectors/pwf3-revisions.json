@@ -70,7 +70,8 @@
     "13@22": {"profile":"CONNECT","legs":["desktop"],"requires":["voiceStart"]},
     "13@23": {"profile":"CONNECT","legs":["desktop"],"requires":["phoneRelay"]},
     "13@24": {"profile":"CONNECT","legs":["desktop"],"requires":["placement"]},
-    "13@25": {"profile":"CONNECT","legs":["gateway","services"],"requires":["computerCatalog"]}
+    "13@25": {"profile":"CONNECT","legs":["gateway","services"],"requires":["computerCatalog"]},
+    "13@26": {"profile":"CONNECT","legs":["desktop","gateway","services"],"requires":["factoryBoard"]}
   },
   "witnesses": {
     "13@25 computerCatalog connect.computers/scan 7B": {"operation":"connect.computers/scan","below":771,"grant":"3","request":"oQFkc2Nhbg==","reply":"owFQAQEBAQEBAQEBAQEBAQEBAQKAA1ADAwMDAwMDAwMDAwMDAwMD"},
@@ -119,6 +120,7 @@
     "13@17 phoneOperations command.dispatch/turn.start 187B": {"operation":"command.dispatch/turn.start","below":771,"grant":"519","request":"pwFqdHVybi5zdGFydAJlb3duZXIDZ3JlcXVlc3QEGHsFWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaiAWZ0aHJlYWQCZWNvZGV4B6QBZWhlbGxvAoGoAWJpZAJYIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwEEZG5vdGUFanRleHQvcGxhaW4GZW93bmVyBxl1MAhpdHVybklucHV0A2VxdWV1ZRgZ9Q==","reply":"qgFncmVxdWVzdAJlb3duZXIDWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAARrZGlzcGF0Y2hpbmcFAQYCBwoLanR1cm4uc3RhcnQMogFmdGhyZWFkAmVjb2RleA2iAQECAg=="},
     "13@20 factoryFeed collection.read/11 31B": {"operation":"collection.read/11","below":771,"grant":"3","request":"owELAqIBZGZlZWQCb2Nvbm5lY3QtZmFjdG9yeQQYyA==","reply":"pwEDAlggAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADogEBAgAEWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVQAAAAAAAAAAAAAAAAAAAAAAaBqAFmcmVwYWlyAmxSZXVzZSBjaGVja3MDZnByb2o6YQRjQXBwBRgqBmcxMiBydW5zB2RjYXJkCGRvcGVuCqEBAQ=="},
     "13@20 factoryFeed collection.read/11 32B": {"operation":"collection.read/11","below":771,"grant":"3","request":"owELAqIBZGZlZWQCcGNvbm5lY3QtZHJlYW1pbmcEGMg=","reply":"pwEDAlggAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADogEBAgAEWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVQAAAAAAAAAAAAAAAAAAAAAAaBpgFkc2NhbgJpQ29tcGxldGVkBRgqCGZyZWNlbnQLZ3Byb2ZpbGUOZ3BhcnRpYWwKoQEB"},
+    "13@26 factoryBoard collection.read/11 37B": {"operation":"collection.read/11","below":771,"grant":"3","request":"owELAqIBZGZlZWQCdWNvbm5lY3QtZmFjdG9yeS1ib2FyZAQYyA==","reply":"pwEDAlggAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADogEBAgAEWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVQAAAAAAAAAAAAAAAAAAAAAAaBqgFod29ya2Zsb3cCZGhlbGQDZUJ1aWxkBGZwcm9qOmEFY0FwcAZxV2FpdGluZyBmb3IgcXVvdGEHGCoIGHgJCgqiAWZ0aHJlYWQCZWNvZGV4CqEBAQ=="},
     "13@18 stagedStarts command.receipt/thread.create 43B": {"operation":"command.receipt/thread.create","below":771,"grant":"8","request":"pQFtdGhyZWFkLmNyZWF0ZQJlb3duZXIDZ3JlcXVlc3QEoQFlb3duZXIG9Q==","reply":"qwFncmVxdWVzdAJlb3duZXIDWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAARrZGlzcGF0Y2hpbmcFAQYCBwoLbXRocmVhZC5jcmVhdGUMoQFlb3duZXINogEBAgIOgaIBZXNldHVwAgE="},
     "13@18 stagedStarts events.subscribe/command 62B": {"operation":"events.subscribe/command","below":771,"grant":"8","request":"pAEAAmdjb21tYW5kA6UBbXRocmVhZC5jcmVhdGUCZW93bmVyA2dyZXF1ZXN0BKEBZW93bmVyBvUEogEAAgA=","reply":"ogEAAqIBAQIC","stream":"pQEAAgEDAgSBqwFncmVxdWVzdAJlb3duZXIDWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAARrZGlzcGF0Y2hpbmcFAQYCBwoLbXRocmVhZC5jcmVhdGUMoQFlb3duZXINogEBAgIOgaIBZXNldHVwAgEGAQ=="},
     "5@2 selectedWorkspace events.subscribe/git 42B": {"operation":"events.subscribe/git","below":771,"grant":"19","request":"pAEAAmNnaXQDowGiAWZ0aHJlYWQCZWNvZGV4AvUDZW93bmVyBKIBAAIA","reply":"ogEAAqIBAQIC","stream":"pQEAAgEDAgSBowFlb3duZXICZ3VwZGF0ZWQDogFmdGhyZWFkAmVjb2RleAYB"},
@@ -164,6 +166,7 @@
     "collection.read/11 17B gUdIZdkO4Pl751RnzJ5Umr+2zkdgUQS8Is0bf+sLrcQ=": "3@1+1@1 roles=1,2,4->2,4 features=256 grants=1 response=o41Sto/O+KQKsX3s2DU2P4RuBY+p7M9DSOQl/DiqWc4=",
     "collection.read/11 31B KkB1jgl3zzYUPXC2frbAgb8/VCJR6W6RZ36DQCjHWoo=": "3@1+1@5+13@20 roles=1->2,4 features=256 grants=3 verified response=1os53vsWXM0nIJGJthyIDoxsrwI03GREnZ3sPH9UHDs= phone=20",
     "collection.read/11 32B fdryYSVeQIPWFp8coYQk3l0eKcozGFgRhPEo8flrqbE=": "3@1+1@5+13@20 roles=1->2,4 features=256 grants=3 verified response=ib3cp5lBUZusWQEAKlFf5VzubP3sO4WwYXZtrFFAR9I= phone=20",
+    "collection.read/11 37B ZftTWuWYv9LW0OJWPBSG5PVy8VftLhcpf+BLFCLP+zU=": "3@1+1@5+13@26 roles=1->2,4 features=256 grants=3 verified response=EDR9YBPejGTrlYRweEaO2Te8lGFyt1bnznfZ4tGk/ew= phone=26",
     "collection.read/12": "4@1+1@1 roles=1,2,4->2,4 features=256 grants=1",
     "collection.read/12 21B BafeCOnTtTDs6beJgFRuZ9VLQ8ggUzer2x40F1nwhn8=": "4@1+1@1 roles=1,2,4->2,4 features=256 grants=1 response=AniAQloOFwE0zJzfHbpkDBvGTE9VvT0/NAAUq+J0NJw=",
     "collection.read/12 22B a6LyGYTlVZCjQDhfLFGetIM5yW6Yt5uyvLJ8VzN71Kw=": "4@1+1@1+2@5 roles=1,2,4->2,4 features=256 grants=3 response=OvB5y0h+IONPOzBktEthDHYGP6MY/b/BW9+FapxJpxM=",
@@ -1628,7 +1631,7 @@
   "shapes": {
     "collection.read/1": "PWEQ0SoYwCKC/Nu4vqXLsTJekayfRzXH5Tuda1a83mY= 8faIEmpaEu7qNQvEfA1TgiTHqTZ65+3uQY2aTag+dLI=",
     "collection.read/10": "dqV17bxn9vH4xJonxo+gENQMgHJNmjg71PW+KXOsKa0= K7k7pqAIfISk7okF0ouwD79IIism/Q5NeNQIbyjO6xU=",
-    "collection.read/11": "xhr0fJW2ZfQSRaAXFwJwT1WJa6P2SLCTQX7B+/V7X8o= JdZjhRJ876yrTcJNdHpy6v7a4Q+U86IBuMwQePC5rRo=",
+    "collection.read/11": "xhr0fJW2ZfQSRaAXFwJwT1WJa6P2SLCTQX7B+/V7X8o= BKZmKQ7UygjERwnIGo6CHJ9Xa3+Qke4eMJNjkgLh90o=",
     "collection.read/12": "a3CrNrZtjF/EOoAXJ6+Y7BujdUcGi+f5Sx3NGJ/WIyw= HU1v/g17OnS8Je2n9Pa30Bs2Kbaq9EJ8L0B4Yy+WIHw=",
     "collection.read/13": "gP9NZIKfBKvCjg7GXtZc7UqIgS/60jnWMllImdrMoYg=",
     "collection.read/2": "LwoU2iPvUndsin7y0Xwu54gQevrbe8uFWkO4mKkcNyY= YEgyE77dSMTbTW3RFYuO+aGzgzazQH/Qe8dpkhFuRqo=",
@@ -2118,7 +2121,7 @@
   "routes": {
     "collection.read/1": {"within":2,"cases":[{"equals":[[1,"exact"],[2,"summary"]],"has":4,"version":7}]},
     "collection.read/2": {"within":2,"cases":[{"equals":[[1,"roots"]],"has":2,"version":10},{"equals":[[1,"roots"]],"version":7}]},
-    "collection.read/11": {"within":2,"cases":[{"equals":[[1,"thread"]],"version":7},{"equals":[[1,"feed"],[2,"connect"]],"version":7},{"equals":[[1,"feed"],[2,"connect-factory"]],"version":20},{"equals":[[1,"feed"],[2,"connect-dreaming"]],"version":20}]},
+    "collection.read/11": {"within":2,"cases":[{"equals":[[1,"thread"]],"version":7},{"equals":[[1,"feed"],[2,"connect"]],"version":7},{"equals":[[1,"feed"],[2,"connect-factory"]],"version":20},{"equals":[[1,"feed"],[2,"connect-dreaming"]],"version":20},{"equals":[[1,"feed"],[2,"connect-factory-board"]],"version":26}]},
     "thread.window": {"cases":[{"version":5}]},
     "thread.history": {"cases":[{"has":11,"version":14},{"has":10,"version":14},{"has":9,"version":13},{"has":7,"version":12},{"has":6,"version":9},{"version":5}]},
     "domain.read/git.review": {"cases":[{"version":21}]},
