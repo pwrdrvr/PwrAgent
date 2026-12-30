@@ -2645,13 +2645,13 @@ function buildRegistry() {
         if (selected.kind === "feed" && (selected.feedId === "connect-factory" || selected.feedId === "connect-dreaming"
           || selected.feedId === "connect-factory-board")) {
           const board = selected.feedId === "connect-factory-board";
-          const entry = board ? connectFactoryBoardRow
-            : selected.feedId === "connect-dreaming" ? connectDreamingRow : connectFactoryRow;
           return {
             requiredGrantScopes: 3n, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
             additionalProfiles: [[ProfileId.NAVIGATION, PWF3_CONNECT_NAVIGATION_VERSION],
               [ProfileId.CONNECT, board ? Connect.factoryBoard : Connect.factoryFeed]] as const,
-            responseSchema: collectionResponse(entry, connectFactoryMetadata),
+            responseSchema: board ? collectionResponse(connectFactoryBoardRow, connectFactoryMetadata)
+              : selected.feedId === "connect-dreaming" ? collectionResponse(connectDreamingRow, connectFactoryMetadata)
+                : collectionResponse(connectFactoryRow, connectFactoryMetadata),
           };
         }
       }
