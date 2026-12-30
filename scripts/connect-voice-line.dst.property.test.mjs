@@ -84,10 +84,11 @@ const op = fc.oneof(
   { weight: 4, arbitrary: fc.record({ kind: fc.constant("wait"), ms: fc.constantFrom(30, 150, 700, 2_500, 9_000) }) },
 );
 
-async function replay(list) {
+const tick = ms => vi.advanceTimersByTimeAsync(ms);
+
+async function drive(list, restore = true) {
   vi.clearAllTimers();
   const it = rig(), { voice, sound, net, call } = it;
-  const tick = ms => vi.advanceTimersByTimeAsync(ms);
   void call.start();
   await tick(1_000);
   expect(call.view.state).toBe("listening");
@@ -116,11 +117,21 @@ async function replay(list) {
     if (call.over) break;
     for (const [who, words] of Object.entries(heard())) expect(words).toEqual(told[who].slice(0, words.length));
   }
-  // Restore the active line as well as future dials. Its arrival and return
-  // times still keep new traffic behind messages already in flight.
-  net.delay = 20;
-  net.lines.at(-1).delay = net.delay;
+
+  if (restore) {
+    // Restore the active line as well as future dials. Its arrival and return
+    // times still keep new traffic behind messages already in flight.
+    net.delay = 20;
+    net.lines.at(-1).delay = net.delay;
+  }
   sound.mic = sound.voice = 0;
+  return { ...it, muted, hidden, heard, told, open };
+}
+
+async function replay(list) {
+  const it = await drive(list);
+  const { voice, call, muted, hidden, heard, told, open } = it;
+  // The network is good again, and both sides have time to agree.
   await tick(26_000);
   if (!call.over) {
     expect(call.view.state).toBe(muted ? "muted" : "listening");
@@ -207,6 +218,28 @@ it("delivers the quiet edge after a slow reconnection recovers without another d
   ])).toBe(false);
 });
 
+it.each(["restored", "slow"])("delivers the last sound edge on the existing %s line", async mode => {
+  const { sound, host, net, call } = await drive([
+    { kind: "mute" }, { kind: "cut", lag: 0 }, { kind: "voice" }, { kind: "mute" },
+    { kind: "delay", ms: 3_000 }, { kind: "wait", ms: 30 }, { kind: "mic" }, { kind: "wait", ms: 700 },
+  ], mode === "restored");
+  const line = net.lines.at(-1);
+  // At 730 ms from the cut, the first two pushes are already in flight.
+  // Two slots carry six current facts, hearing on/off and speaking off.
+  // First arrival at 50 + 3,000 ms, then four round trips to the ninth push.
+  const oneWay = mode === "restored" ? 20 : 3_000;
+  const remaining = 50 + 3_000 + 4 * 2 * oneWay - 730;
+  const { brain } = [...host.calls.values()].at(-1);
+  await tick(remaining - 1);
+  expect(brain.sound).toMatchObject({ hearing: false, speaking: true });
+  await tick(1);
+  expect(brain.sound).toMatchObject({ hearing: false, speaking: false });
+  expect(call.view.state).toBe("listening");
+  expect(net.lines.at(-1)).toBe(line);
+  call.end();
+  host.dispose();
+});
+
 it("keeps the phone and its computer agreed over a slow line that breaks", async () => {
   let kept = 0;
   await fc.assert(fc.asyncProperty(fc.array(op, { minLength: 2, maxLength: 25, size: "max" }), async list => { if (!await replay(list)) kept++; }),
@@ -217,7 +250,6 @@ it("keeps the phone and its computer agreed over a slow line that breaks", async
 
 it("drains the single requested live response before stopping the session on both ends", async () => {
   const { voice, sound, host, call, net } = rig(true);
-  const tick = ms => vi.advanceTimersByTimeAsync(ms);
   void call.start();
   await tick(500);
   voice.said("user", "End this call.");
@@ -244,7 +276,6 @@ it("drains the single requested live response before stopping the session on bot
 
 it("plays only the completion chime when a replay ends with a requested summary", async () => {
   const { voice, net, host, call } = rig(true);
-  const tick = ms => vi.advanceTimersByTimeAsync(ms);
   void call.start();
   await tick(500);
   voice.said("user", "End this call.");

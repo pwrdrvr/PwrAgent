@@ -267,6 +267,9 @@ gateway runs the worker and its tools, and the encrypted phone session carries
 the offer, the answer, the words, and what the tools do. The wire contract is in
 [the federation RFC](rfc/pwragent-federation-protocol-v3.md), §11.3.2.
 
+See [phone voice recovery](phone-voice-recovery.md) for the blocked UDP fixture,
+session limits and reconnect budget.
+
 The phone's worker differs from the desktop Director's:
 
 - It has no shell, files or web. `thread/start` carries `environments: []`, and
@@ -350,7 +353,7 @@ it can wait until parked.
 
 ## Protocol and trust boundary
 
-The desktop pins `@pwrdrvr/codex-app-server-protocol` 0.159.2. The capability
+The desktop pins `@pwrdrvr/codex-app-server-protocol` 0.174.0. The capability
 check requires Codex 0.159 or newer. It reads the version the way the protocol
 gate does: the App Server's user agent leads with the client's name and then
 Codex's version (`pwragent-desktop/0.159.0-pwragent.1 ...`), so the check must
