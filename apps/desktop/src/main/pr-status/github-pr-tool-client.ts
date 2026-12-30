@@ -152,7 +152,7 @@ async function defaultGhRunner(args: string[], options: Parameters<GhRunner>[1])
   try {
     // A configured relative path was probed from the app's cwd, not the staging directory.
     const selected = discovery.selectedCommand;
-    const command = creating && selected.includes(path.sep) ? path.resolve(selected) : selected;
+    const command = creating && path.basename(selected) !== selected ? path.resolve(selected) : selected;
     const { stdout, stderr } = await execFileAsync(command, args, {
       ...(options.cwd ? { cwd: options.cwd } : {}),
       env: { ...buildPwrAgentChildProcessEnv(process.env), GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", NO_COLOR: "1" },
@@ -595,11 +595,13 @@ export class GithubPrToolClient {
         throw error;
       } finally {
         if (dir) {
-          try {
-            await fs.rm(dir, { recursive: true, force: true });
-          } catch (error) {
-            if (!createHead) throw error;
-            followUps.push("Could not remove temporary PR attachment files. Check temporary folder permissions.");
+          const cleanup = fs.rm(dir, { recursive: true, force: true });
+          if (createHead) {
+            await cleanup.catch(() => {
+              followUps.push("Could not remove temporary PR attachment files. Check temporary folder permissions.");
+            });
+          } else {
+            await cleanup;
           }
         }
       }
