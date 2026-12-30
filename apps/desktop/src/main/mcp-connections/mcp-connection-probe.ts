@@ -8,8 +8,8 @@ import { usableRemoteMcpDisplayName } from "@pwragent/shared/mcp-paste-parser";
 import { createMcpIpcTransport } from "./mcp-ipc-http";
 import { McpHttpResponseError, readMcpHttpResponse } from "./mcp-http-response";
 import { discoverMcpHttp } from "./mcp-modern-http";
-import { modernServer } from "./mcp-modern-protocol";
-import { isStreamableHttpError, mcpClient, mcpClientAuth } from "./mcp-sdk";
+import { MCP_MODERN_VERSION, modernMcpError, modernServer } from "./mcp-modern-protocol";
+import { isMcpError, isStreamableHttpError, mcpClient, mcpClientAuth } from "./mcp-sdk";
 
 type ServerInfo = { title?: unknown; name?: unknown };
 
@@ -127,6 +127,7 @@ type InitializeProbe =
   | { kind: "mcp"; serverName?: string }
   | { kind: "oauth_challenge"; scheme?: string; status: number }
   | { kind: "not_mcp" }
+  | { kind: "incompatible_protocol"; message: string }
   | { kind: "unreachable"; detail: string };
 
 /**
@@ -188,6 +189,14 @@ async function probeInitialize(
     if ("error" in reply) return { kind: "not_mcp" };
     return { kind: "mcp", serverName: mcpServerInfoDisplayName(reply.result.serverInfo as ServerInfo | undefined) };
   } catch (error) {
+    if (isMcpError(error) && (modernMcpError(error.code) || error.code === -32601)) {
+      const message = error.code === -32022
+        ? `The server rejected MCP ${MCP_MODERN_VERSION} and offered no compatible version.`
+        : error.code === -32021 ? "The server requires an MCP capability this client does not offer."
+        : error.code === -32020 ? "The server rejected the MCP discovery headers."
+        : "The server did not recognize the MCP discovery request.";
+      return { kind: "incompatible_protocol", message };
+    }
     if (error instanceof McpHttpResponseError) return { kind: "not_mcp" };
     return {
       kind: "unreachable",
@@ -252,6 +261,7 @@ export async function probeMcpConnectionUrl(
   const hasHeaders = Boolean(options.headers && Object.keys(options.headers).length > 0);
   if (hasHeaders) {
     const initialize = await probeInitialize(url, fetchFn, options.headers);
+    if (initialize.kind === "incompatible_protocol") return { ok: false, problem: initialize.kind, message: initialize.message };
     if (initialize.kind === "mcp") {
       return {
         ok: true,
@@ -312,6 +322,7 @@ export async function probeMcpConnectionUrl(
   }
 
   const initialize = await probeInitialize(url, fetchFn);
+  if (initialize.kind === "incompatible_protocol") return { ok: false, problem: initialize.kind, message: initialize.message };
   if (initialize.kind === "unreachable") {
     return {
       ok: false,

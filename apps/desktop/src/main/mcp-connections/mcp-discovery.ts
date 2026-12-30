@@ -16,6 +16,12 @@ export const mcpDiscoveryContext = new AsyncLocalStorage<McpDiscovery>();
 export const mcpDiscoveryPhaseContext = new AsyncLocalStorage<{ phase: McpDiscoveryPhase; page?: number }>();
 export const mcpRequestSignalContext = new AsyncLocalStorage<AbortSignal>();
 
+// The SDK carries error.data through the in-process response handler.
+// Require the local class so server-supplied data cannot claim an HTTP 401.
+export class McpTransportFailure {
+  constructor(readonly status?: number, readonly networkCode?: string) {}
+}
+
 // Never retain upstream text: HTTP errors may embed response bodies, URLs,
 // headers, or credentials. These allowlisted fields still identify the failure.
 export function discoveryFailure(error: unknown, signal?: AbortSignal) {
@@ -27,10 +33,11 @@ export function discoveryFailure(error: unknown, signal?: AbortSignal) {
     causes.push(cause as Record<string, unknown>);
   }
   const code = isMcpError(error) || isStreamableHttpError(error) ? error.code : undefined;
-  const networkCode = causes.map((entry) => entry.code).find((entry) =>
+  const transport = isMcpError(error) && error.data instanceof McpTransportFailure ? error.data : undefined;
+  const networkCode = transport?.networkCode ?? causes.map((entry) => entry.code).find((entry) =>
     typeof entry === "string" && /^(?:E[A-Z_]+|UND_ERR_[A-Z_]+)$/.test(entry));
-  const status = typeof value.status === "number" ? value.status
-    : isStreamableHttpError(error) && code && code >= 400 && code <= 599 ? code : undefined;
+  const status = transport?.status ?? (typeof value.status === "number" ? value.status
+    : isStreamableHttpError(error) && code && code >= 400 && code <= 599 ? code : undefined);
   const kind = signal?.aborted
     ? signal.reason?.name === "TimeoutError" ? "deadline" : "cancelled"
     : code === -32001 ? "sdk_timeout"
@@ -62,6 +69,8 @@ export function isMcpDiscoveryError(error: unknown): error is McpError {
 
 export class McpDiscovery {
   readonly id = randomUUID();
+  /** Set when any page of this catalog requires the same OAuth context. */
+  catalogCredentialGeneration?: number;
   readonly startedAt = Date.now();
   readonly signal: AbortSignal;
   private readonly controller = new AbortController();

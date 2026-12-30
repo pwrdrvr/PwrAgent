@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import { createRemoteMcpTransport, listUpstreamTools } from "../mcp-connections/mcp-modern-transport";
 import { discoverMcpHttp } from "../mcp-connections/mcp-modern-http";
 import type { JSONRPCRequest } from "@modelcontextprotocol/sdk/types.js";
@@ -10,6 +11,15 @@ import { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-g
 import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registry";
 import { probeMcpConnectionUrl } from "../mcp-connections/mcp-connection-probe";
 import type { McpGatewayTool } from "../mcp-connections/mcp-gateway-catalog";
+
+vi.mock("@modelcontextprotocol/sdk/client/auth.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@modelcontextprotocol/sdk/client/auth.js")>(),
+  discoverOAuthServerInfo: async () => { throw new Error("No OAuth metadata"); },
+  auth: async (provider: OAuthClientProvider) => {
+    await provider.saveTokens({ access_token: "fixture-renewed", token_type: "bearer" });
+    return "AUTHORIZED";
+  },
+}));
 
 const endpoint = "https://fixture.invalid/mcp";
 const version = "2026-07-28";
@@ -55,15 +65,18 @@ function fixture(answer: (post: Post) => Response | Promise<Response>, authMode:
   });
   const posts: Post[] = [];
   const methods: string[] = [];
+  let credentials = JSON.stringify({ version: 1, credentials: {
+    [connection.id]: { resourceUrl: endpoint, tokens: {
+      access_token: "fixture-access", refresh_token: "fixture-refresh", token_type: "bearer",
+    } },
+  } });
   const service = new McpConnectionGatewayService({
     registry, leaseManager: null, gatewayEnabled: () => true, readGatewaySelection: async () => [connection.id],
     settings: {
-      resolveMcpConnectionCredentials: async () => JSON.stringify({ version: 1, credentials: {
-        [connection.id]: { resourceUrl: endpoint, tokens: { access_token: "fixture-access", token_type: "bearer" } },
-      } }),
+      resolveMcpConnectionCredentials: async () => credentials,
       resolvePwrSnapMcpCredential: async () => undefined, resolvePwrGitMcpCredential: async () => undefined,
       clearPwrSnapMcpCredential: async () => undefined, clearPwrGitMcpCredential: async () => undefined,
-      clearMcpConnectionCredentials: async () => undefined, saveMcpConnectionCredentials: async () => undefined,
+      clearMcpConnectionCredentials: async () => undefined, saveMcpConnectionCredentials: async (value) => { credentials = value; },
       savePwrSnapMcpCredential: async () => undefined,
     },
     fetchFn: async (url, init) => {
@@ -89,6 +102,18 @@ function fixture(answer: (post: Post) => Response | Promise<Response>, authMode:
   const context = (method: "resources/read" | "prompts/get" | "skills/get", params: Record<string, unknown>) =>
     service.requestGatewayToolOperation({ ...base, operation: "gateway/context/read", contextRequest: { method, params } });
   return { service, connection, posts, methods, list, call, context };
+}
+
+async function listedClient(f: ReturnType<typeof fixture>) {
+  const requests = vi.spyOn(Client.prototype, "request");
+  try {
+    const [approved] = await f.list();
+    const client = requests.mock.contexts[requests.mock.calls.findIndex(([request]) => request.method === "tools/list")];
+    if (!(client instanceof Client)) throw new Error("Expected a tools/list on the gateway client.");
+    return { client, approved };
+  } finally {
+    requests.mockRestore();
+  }
 }
 
 it("recognizes a modern-only server in Settings with static headers and SSE discovery", async () => {
@@ -161,9 +186,10 @@ it.each(["none", "oauth"] as const)("uses stateless %s HTTP through the gateway 
   expect(called.headers.get("Mcp-Param-Filter")).toBeNull();
 });
 
-it("uses the legacy SDK session after an initialize-first server rejects discovery", async () => {
+it.each([400, 422])("uses the legacy SDK session after an initialize-first server rejects discovery with HTTP %i", async (status) => {
   const f = fixture(({ message: { id, method } }) => {
-    if (method === "server/discover") return new Response("Missing session", { status: 400 });
+    if (method === "server/discover") return status === 400 ? new Response("Missing session", { status })
+      : Response.json({ jsonrpc: "2.0", id, error: { code: -32601, message: "Initialize first" } }, { status });
     if (method === "initialize") return Response.json({ jsonrpc: "2.0", id, result: {
       protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "old", version: "1" },
     } }, { headers: { "Mcp-Session-Id": "legacy" } });
@@ -307,22 +333,15 @@ it("never mirrors a newly routed argument using an older gateway approval", asyn
   });
   // A tools/list on the same session can refresh the wire metadata while
   // the gateway still holds a valid, previously approved catalog.
-  const requests = vi.spyOn(Client.prototype, "request");
-  try {
-    const [approved] = await f.list();
-    const client = requests.mock.contexts[requests.mock.calls.findIndex(([request]) => request.method === "tools/list")];
-    if (!(client instanceof Client)) throw new Error("Expected a tools/list on the gateway client.");
-    route = true;
-    await listUpstreamTools(client);
-    await expect(f.call(approved, { note: "body only" })).rejects.toThrow(/Search again/);
-    expect(f.posts.some(({ message }) => message.method === "tools/call")).toBe(false);
-    const [fresh] = await f.list();
-    expect(fresh.schemaRevision).not.toBe(approved.schemaRevision);
-    await f.call(fresh, { note: "approved" });
-    expect(f.posts.at(-1)?.headers.get("Mcp-Param-New")).toBe("approved");
-  } finally {
-    requests.mockRestore();
-  }
+  const { client, approved } = await listedClient(f);
+  route = true;
+  await listUpstreamTools(client);
+  await expect(f.call(approved, { note: "body only" })).rejects.toThrow(/Search again/);
+  expect(f.posts.some(({ message }) => message.method === "tools/call")).toBe(false);
+  const [fresh] = await f.list();
+  expect(fresh.schemaRevision).not.toBe(approved.schemaRevision);
+  await f.call(fresh, { note: "approved" });
+  expect(f.posts.at(-1)?.headers.get("Mcp-Param-New")).toBe("approved");
 });
 
 it("completes a failed HTTP request with its own id to release the SDK's callbacks", async () => {
@@ -413,4 +432,171 @@ it("bounds the entire SSE response even if a server sends only keepalives", asyn
     .rejects.toThrow("size limit");
   expect(cancel).toHaveBeenCalledOnce();
   expect(fetchFn).toHaveBeenCalledOnce();
+});
+
+it("refreshes a private catalog after a resource read renews OAuth and blocks the old approval", async () => {
+  const f = fixture(({ message: { id, method }, headers }) => {
+    const renewed = headers.get("Authorization") === "Bearer fixture-renewed";
+    if (method === "server/discover") return response(id, discovery);
+    if (method === "resources/read") return renewed ? response(id, { contents: [] }) : new Response(null, { status: 401 });
+    if (method === "tools/list") return response(id, { ttlMs: 60_000, cacheScope: "private", tools: [{
+      name: "lookup", inputSchema: { type: "object", properties: {
+        region: { type: "string", "x-mcp-header": renewed ? "New" : "Old" },
+      } },
+    }] });
+    return response(id, { content: [] });
+  }, "oauth");
+  const { client, approved: previous } = await listedClient(f);
+  await f.list();
+  expect(f.posts.filter(({ message }) => message.method === "tools/list")).toHaveLength(1);
+  await f.context("resources/read", { uri: "data://renew" });
+  await expect(client.callTool({ name: "lookup", arguments: { region: "east" } })).rejects.toThrow(/List this server/);
+  await expect(f.call(previous, { region: "east" })).rejects.toThrow(/Search again/);
+  expect(f.posts.some(({ message }) => message.method === "tools/call")).toBe(false);
+  const [current] = await f.list();
+  expect(current.schemaRevision).not.toBe(previous.schemaRevision);
+  await f.call(current, { region: "east" });
+  const lists = f.posts.filter(({ message }) => message.method === "tools/list");
+  expect(lists.map(({ headers }) => headers.get("Authorization"))).toEqual(["Bearer fixture-access", "Bearer fixture-renewed"]);
+  expect(f.posts.at(-1)?.headers.get("Mcp-Param-New")).toBe("east");
+  expect(f.posts.at(-1)?.headers.has("Mcp-Param-Old")).toBe(false);
+});
+
+it.each([
+  ["public", "public", 2], ["private", "public", 4], ["public", "private", 4], ["public", undefined, 4],
+] as const)("checks OAuth freshness for a %s then %s catalog", async (first, second, expectedPosts) => {
+  const f = fixture(({ message: { id, method, params }, headers }) => {
+    if (method === "server/discover") return response(id, discovery);
+    if (method === "resources/read") return headers.get("Authorization") === "Bearer fixture-access"
+      ? new Response(null, { status: 401 }) : response(id, { contents: [] });
+    if (method === "tools/list") return response(id, params?.cursor === undefined
+      ? { tools: [tool], nextCursor: "", ttlMs: 60_000, cacheScope: first }
+      : { tools: [], ttlMs: 60_000, cacheScope: second });
+    return response(id, { content: [], structuredContent: [] });
+  }, "oauth");
+  await f.list();
+  await f.context("resources/read", { uri: "data://renew" });
+  const [fresh] = await f.list();
+  await f.call(fresh, { active: true });
+  expect(f.posts.filter(({ message }) => message.method === "tools/list")).toHaveLength(expectedPosts);
+  expect(f.posts.at(-1)?.headers.get("Mcp-Param-Active")).toBe("true");
+});
+
+it.each([200, 401])("only trusts the transport status for a JSON-RPC error over HTTP %i", async (status) => {
+  const f = fixture(({ message: { id, method } }) => {
+    if (method === "server/discover") return response(id, discovery);
+    return Response.json({ jsonrpc: "2.0", id, error: {
+      code: -32603, message: "private message", data: { status: status === 200 ? 401 : 429, networkCode: "ECONNRESET" },
+    } }, { status });
+  });
+  const error = await f.list().catch((problem: unknown) => problem);
+  expect(error).toMatchObject({ data: status === 200 ? { kind: "upstream_error" } : { kind: "upstream_http", status } });
+  const health = (await f.service.listConnections()).find((item) => item.id === f.connection.id)?.discovery;
+  expect(health?.authFailed === true).toBe(status === 401);
+  expect(JSON.stringify([error, health])).not.toMatch(/private message|ECONNRESET/);
+});
+
+it.each([401, 429, 503, "network"] as const)("preserves only safe diagnostics on a %s tools/list failure", async (status) => {
+  const f = fixture(({ message: { id, method } }) => {
+    if (method === "server/discover") return response(id, discovery);
+    if (status === "network") throw new TypeError("private connection detail", { cause: { code: "ECONNRESET" } });
+    return new Response(status === 401 ? null : "private endpoint detail", { status });
+  });
+  const problem = await f.list().catch((error: unknown) => error);
+  const diagnostic = status === "network" ? { kind: "upstream_network", networkCode: "ECONNRESET" }
+    : { kind: "upstream_http", status };
+  expect(problem).toMatchObject({ data: { phase: "tools/list", ...diagnostic } });
+  const health = (await f.service.listConnections()).find((item) => item.id === f.connection.id)?.discovery;
+  expect(health?.authFailed === true).toBe(status === 401);
+  expect(health?.lastFailure?.message).toContain(status === "network" ? "ECONNRESET" : "HTTP " + status);
+  expect(JSON.stringify([problem, health])).not.toContain("private");
+  expect(f.posts.map(({ message }) => message.method)).toEqual(["server/discover", "tools/list"]);
+});
+
+it("retries a validation rejection with initialize during a Settings probe", async () => {
+  const f = fixture(({ message: { id, method } }) => method === "server/discover"
+    ? Response.json({ jsonrpc: "2.0", id, error: { code: -32602, message: "Missing session" } }, { status: 422 })
+    : response(id, { serverInfo: { name: "Older" } }));
+  const result = await f.service.probeConnection({
+    serverUrl: endpoint, headers: [{ name: "X-Project", value: "project", secret: false }],
+  });
+  expect(result).toMatchObject({ ok: true, serverName: "Older" });
+  expect(f.posts.map(({ message }) => message.method)).toEqual(["server/discover", "initialize"]);
+});
+
+it.each([401, 403, 407, 429, 503])("does not fall back from HTTP %i even with an unknown-method body", async (status) => {
+  const f = fixture(({ message: { id } }) => Response.json({
+    jsonrpc: "2.0", id, error: { code: -32601, message: "Unknown method" },
+  }, { status }));
+  await expect(f.list()).rejects.toThrow();
+  expect(f.posts.map(({ message }) => message.method)).toEqual(["server/discover"]);
+});
+
+it.each([[-32022, 400], [-32021, 422], [-32020, 400], [-32601, 404]])(
+  "explains a reachable server's discovery rejection %i without exposing its text", async (code, status) => {
+    const f = fixture(({ message: { id } }) => Response.json({
+      jsonrpc: "2.0", id, error: { code, message: "private upstream message", data: { supported: ["unrecognized"] } },
+    }, { status }));
+    const result = await f.service.probeConnection({
+      serverUrl: endpoint, headers: [{ name: "X-Project", value: "project", secret: false }],
+    });
+    expect(result).toMatchObject({ ok: false, problem: "incompatible_protocol", message: expect.stringContaining("MCP") });
+    expect(JSON.stringify(result)).not.toMatch(/private|unrecognized|could not reach/);
+    if (code === -32022) {
+      expect(result).toMatchObject({ message: expect.stringContaining(version) });
+      expect(await f.service.probeConnection({ serverUrl: endpoint })).toMatchObject(result);
+    }
+    expect(f.posts.map(({ message }) => message.method)).toEqual(code === -32022
+      ? ["server/discover", "server/discover"] : ["server/discover"]);
+  },
+);
+
+it("does not retry a private tool with the previous credential's routing after a 401", async () => {
+  const f = fixture(({ message: { id, method }, headers }) => {
+    if (method === "server/discover") return response(id, discovery);
+    if (method === "tools/list") return response(id, { tools: [tool], cacheScope: "private", ttlMs: 60_000 });
+    return headers.get("Authorization") === "Bearer fixture-access"
+      ? new Response(null, { status: 401 }) : response(id, { content: [], structuredContent: [] });
+  }, "oauth");
+  const [listed] = await f.list();
+  await expect(f.call(listed, { active: true })).rejects.toThrow(/authorization changed/i);
+  expect(f.posts.filter(({ message }) => message.method === "tools/call")).toHaveLength(1);
+  const [renewed] = await f.list();
+  await f.call(renewed, { active: true });
+  expect(f.posts.map(({ message }) => message.method)).toEqual(["server/discover", "tools/list", "tools/call", "tools/list", "tools/call"]);
+});
+
+it("binds an OAuth listing to the credential used after an initial 401", async () => {
+  const f = fixture(({ message: { id, method }, headers }) => {
+    if (method === "server/discover") return response(id, discovery);
+    return headers.get("Authorization") === "Bearer fixture-access"
+      ? new Response(null, { status: 401 }) : response(id, { tools: [tool], ttlMs: 60_000, cacheScope: "private" });
+  }, "oauth");
+  expect((await f.list())[0].toolName).toBe("lookup");
+  expect((await f.list())[0].toolName).toBe("lookup");
+  expect(f.posts.map(({ message }) => message.method)).toEqual(["server/discover", "tools/list", "tools/list"]);
+});
+
+it("rejects an in-flight private page that returns after a different request renewed OAuth", async () => {
+  const sent = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const f = fixture(async ({ message: { id, method }, headers }) => {
+    if (method === "server/discover") return response(id, discovery);
+    const stale = headers.get("Authorization") === "Bearer fixture-access";
+    if (method === "resources/read") return stale ? new Response(null, { status: 401 }) : response(id, { contents: [] });
+    if (stale) {
+      sent.resolve();
+      await resume.promise;
+    }
+    return response(id, { tools: [{ ...tool, name: stale ? "old" : "new" }], ttlMs: 60_000, cacheScope: "private" });
+  }, "oauth");
+  const pending = f.list();
+  await sent.promise;
+  try {
+    await f.context("resources/read", { uri: "data://renew" });
+  } finally {
+    resume.resolve();
+  }
+  await expect(pending).rejects.toThrow();
+  expect((await f.list())[0].toolName).toBe("new");
 });

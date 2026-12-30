@@ -13,14 +13,16 @@ transport selection.
 - A compatible discovery result selects one POST per operation. There is
   no session ID, background GET, event resumption or session DELETE.
 - A response from an older endpoint, such as a missing-session HTTP 400
-  or a JSON-RPC unknown-method reply to discovery over HTTP 200, selects
+  or a JSON-RPC unknown-method reply over HTTP 200 or 422, selects
   the SDK's `initialize` handshake. This uses the original discovery
   deadline, endpoint and credential resolver. Legacy session management,
   server requests and notifications stay with the SDK.
 - An unsupported-version error can select an explicitly advertised common
   older version. A modern protocol error with no common version, a header
   mismatch, a missing capability or a modern HTTP 404 with `-32601` stops
-  discovery. A credential challenge stays in the existing auth path.
+  discovery. Settings distinguishes these rejections from a network
+  failure. An authentication challenge stays in the existing auth path.
+  Throttling and server errors never trigger a legacy retry.
 - Discovery is the only operation that can select another transport. A
   failed tool call, an interrupted stream or an invalid result cannot
   cause the transport to replay a call.
@@ -50,16 +52,24 @@ The gateway checks them against the approved definition before dispatch.
 Changed routes or a server's `HeaderMismatch` evict the cached selection.
 The caller must search again to see the current definition before retrying.
 
+When HTTP listings overlap, only the latest read can return new pages
+and publish their routes. A partial refresh keeps earlier routes for tools
+on pages it has yet to reach. The final page retires removed tools.
+OAuth renewal invalidates private routes and any cached catalog containing
+a private page, even before its TTL expires. Omitted cache scope defaults
+to private. A fully public listing can survive renewal within the same
+connection and grant.
+
 `mcp-http-response.ts` reads JSON or server-sent events incrementally. A
-POST owns its reply and only progress matching its token can reach the
-caller. Each response, including intermediate frames, has a 10 MiB budget.
+POST owns its reply. Only the tool call's own progress token can reach
+its handler. Each response, including intermediate frames, has a 10 MiB budget.
 Receipt of a final reply closes the reader even if the server keeps the
 connection open. Cancellation aborts only the matching POST. Closing the
 client cancels all outstanding requests.
 
 ## Verification
 
-The `mcp-modern-http` and `mcp-http-routing` desktop-main suites exercise
+The `mcp-modern-http`, `mcp-modern-http-native` and `mcp-http-routing` desktop-main suites exercise
 the gateway, protocol selection, authentication, redirects, catalog
 changes, result and progress isolation, and cancellation. The
 `mcp-modern-stdio` suite covers the shared SDK adaptation and local

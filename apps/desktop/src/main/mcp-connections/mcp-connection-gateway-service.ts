@@ -5031,7 +5031,7 @@ export class McpConnectionGatewayService {
         throw new Error(`${connection.displayName} needs to be reauthorized in Settings → Plugins & MCPs.`);
       }
       transport = await createRemoteMcpTransport(
-        new URL(connection.serverUrl), coordinator.authorizedFetch(), options.clientName, options.discovery.signal,
+        new URL(connection.serverUrl), coordinator, options.clientName, options.discovery.signal,
       );
     }
     const onClose = options.onClose;
@@ -6490,7 +6490,7 @@ export class McpConnectionGatewayService {
             throw new Error("The MCP catalog could not be completely paged.");
           }
         }
-        return { tools, names: [...names], expiresAt };
+        return { tools, names: [...names], expiresAt, credentialGeneration: readDiscovery.catalogCredentialGeneration };
       });
     } catch (error) {
       if (isGatewayCatalogInvalidatedError(signal.reason)) {
@@ -6520,9 +6520,13 @@ export class McpConnectionGatewayService {
     // are checked live and don't change which tool the author reviewed.
     const scriptIdentity = scriptConnectionIdentity(connection);
     const sessionKey = JSON.stringify([token, this.sessionRevisionKey(token, connection.id, client)]);
-    const matchesCurrentState = (): boolean => {
+    const upstream = client.transport instanceof McpInitializationTransport ? client.transport.inner : client.transport;
+    const modern = upstream instanceof McpModernTransport ? upstream : undefined;
+    let listed: GatewayCatalogPayload | undefined;
+    const matchesCurrentState = (catalog = listed): boolean => {
       const current = this.registry.get(connection.id);
       return Boolean(current?.enabled)
+        && (catalog?.credentialGeneration === undefined || catalog.credentialGeneration === modern?.credentialGeneration)
         && this.gatewayEnabled()
         && this.grants.get(token) === grant
         && generation === (this.toolInventoryGenerations.get(connection.id) ?? 0)
@@ -6550,6 +6554,7 @@ export class McpConnectionGatewayService {
           token,
           {
             generation,
+            credentialGeneration: modern?.credentialGeneration,
             sessionKey,
             consentEpoch,
             displayName: connection.displayName,
@@ -6587,6 +6592,7 @@ export class McpConnectionGatewayService {
           },
         );
         fromCache = result.cached;
+        listed = result.entry;
         tools.push(...result.entry.tools);
         toolNames = result.entry.names;
       }

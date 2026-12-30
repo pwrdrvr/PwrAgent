@@ -14,6 +14,7 @@ export function isGatewayCatalogInvalidatedError(error: unknown): error is Gatew
 
 export type GatewayCatalogCacheKey = {
   generation: number;
+  credentialGeneration?: number;
   sessionKey: string;
   consentEpoch: string | undefined;
   displayName: string;
@@ -25,6 +26,8 @@ export type GatewayCatalogPayload = {
   tools: readonly McpGatewayTool[];
   names: readonly string[];
   expiresAt?: number;
+  /** Credential actually used by any private page, including a 401 retry. */
+  credentialGeneration?: number;
 };
 
 export type CachedGatewayToolList = GatewayCatalogPayload & {
@@ -66,6 +69,7 @@ export class McpGatewayCatalogCache {
 
   private isFresh(entry: CachedGatewayToolList, key: GatewayCatalogCacheKey, ttlMs: number): boolean {
     if (!sameCacheKey(entry.key, key)) return false;
+    if (entry.credentialGeneration !== undefined && entry.credentialGeneration !== key.credentialGeneration) return false;
     if (key.listChanged && entry.expiresAt === undefined) return true;
     const now = this.now();
     if (entry.expiresAt !== undefined && now >= entry.expiresAt) return false;
@@ -85,7 +89,7 @@ export class McpGatewayCatalogCache {
     options: {
       ttlMs: number;
       fetch: (signal: AbortSignal, setPage: (page: number) => void) => Promise<GatewayCatalogPayload>;
-      canStore: () => boolean;
+      canStore: (payload: GatewayCatalogPayload) => boolean;
       wait: (promise: Promise<CachedGatewayToolList>, getPage: () => number) => Promise<CachedGatewayToolList>;
     },
   ): Promise<{ entry: CachedGatewayToolList; cached: boolean }> {
@@ -107,7 +111,10 @@ export class McpGatewayCatalogCache {
       this.pendingReads.set(client, clientReads);
     }
     let pending = clientReads.get(token);
-    if (!pending || pending.evicted || !sameCacheKey(pending.key, key)) {
+    // A completed public catalog can survive a refresh. An in-flight read
+    // has no known scope yet, so only share it within one authorization.
+    if (!pending || pending.evicted || !sameCacheKey(pending.key, key)
+      || pending.key.credentialGeneration !== key.credentialGeneration) {
       if (pending && !pending.evicted) {
         pending.evicted = true;
         pending.controller.abort(new GatewayCatalogInvalidatedError());
@@ -133,7 +140,7 @@ export class McpGatewayCatalogCache {
           !created.evicted
           && !controller.signal.aborted
           && this.pendingReads.get(client)?.get(token) === created
-          && options.canStore()
+          && options.canStore(payload)
         ) {
           let map = this.entries.get(client);
           if (!map) {

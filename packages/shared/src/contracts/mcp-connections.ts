@@ -1954,6 +1954,8 @@ export type McpConnectionProbeProblem =
   | "github_server"
   /** Reachable, but it is not an MCP endpoint. */
   | "not_mcp"
+  /** An MCP endpoint that rejected protocol or capability negotiation. */
+  | "incompatible_protocol"
   /** An MCP endpoint that does not offer OAuth, which is all the gateway holds. */
   | "unsupported_auth"
   /** The host did not answer. */
