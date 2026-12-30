@@ -11,7 +11,7 @@ import type { FactoryRun, FactoryRunBlockerKind } from "@pwragent/shared/factory
 import { BUILTIN_PR_LATE_WORKFLOW_ID, factoryLocalHold, type FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
 import { currentFactoryBoardSource, type FactoryBoardSource } from "../factory/factory-board-checks";
 import { isFactoryProjectTracked } from "../factory/factory-local-authority";
-import { opaqueConnectProjectKey } from "./connect-inventory";
+import { boundedText, opaqueConnectProjectKey } from "./connect-inventory";
 
 type Project = { key: string; label: string; rows: Row[]; partial?: boolean };
 type Visible = { thread: NavigationThreadSummary; key: string };
@@ -23,6 +23,20 @@ const priority = { needs_you: 0, failed: 1, held: 2, paused: 3, not_checking: 4,
 const number = (n?: number) => n !== undefined && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
 const safeId = (id: string) => isThreadLinkId(id) && !/[\p{Cc}\p{Cf}\uD800-\uDFFF]/u.test(id);
 const ref = (thread: NavigationThreadSummary) => ({ backend: thread.source, threadId: thread.id });
+type LiveInputs = {
+  input(thread: ReturnType<typeof ref>): boolean;
+  questions: ReadonlySet<string>;
+};
+
+function operatorWait(index: NavigationQueryIndex, thread: NavigationThreadSummary, live?: LiveInputs) {
+  const id = buildThreadIdentityKey(thread.source, thread.id);
+  const input = live ? live.input(ref(thread)) : index.inputRequestThreadKeys?.has(id)
+    || index.approvalRequestThreadKeys?.has(id) || index.userInputRequestThreadKeys?.has(id);
+  if (input) return "Open the work thread to review the pending decision.";
+  if (thread.hasOpenQuestion || (live?.questions ?? index.openQuestionThreadKeys)?.has(id)) {
+    return "Open the work thread to answer the question.";
+  }
+}
 
 // Walk the authorized index, but retain identity proofs only for bounded
 // candidates. Check collisions through the end, including outside the page.
@@ -95,13 +109,18 @@ const steps: Record<string, string> = {
   commit: "Commit", push: "Push", implement: "Implement", audit: "Audit", ux: "UX review",
 };
 
-function workflow(run: FactoryWorkflowRun, thread: NavigationThreadSummary, now: number, source?: FactoryBoardSource): Row {
+function workflow(run: FactoryWorkflowRun, thread: NavigationThreadSummary, now: number,
+  source: FactoryBoardSource | undefined, wait: string | undefined): Row {
   const hold = factoryLocalHold(run, now);
+  const title = thread.title.trim();
+  const fallback = run.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID ? "PR Late" : "Factory workflow";
   const row: Row = {
     kind: "workflow", state: "recent", thread: ref(thread), updatedAt: number(run.updatedAt),
-    title: run.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID ? "PR Late" : "Factory workflow",
+    title: title && !/(?:^|\s)(?:[~/]|[A-Za-z]:[\\/]|directory:)|[\p{Cc}\p{Cf}]/u.test(title)
+      ? boundedText(title, 200) : fallback,
     steps: run.log?.slice(-8).map(entry => Object.hasOwn(steps, entry.stepId) ? steps[entry.stepId]! : "Workflow step"),
   };
+  if (wait && run.running) return { ...row, state: "needs_you", detail: wait };
   if (hold) return { ...row, state: hold.stepId ? "held" : "paused", until: number(hold.until),
     detail: !hold.stepId ? "Autopilot paused." : /budget|daily limit|spending limit/iu.test(hold.reason ?? "")
       ? "Waiting for budget." : "Workflow step on hold." };
@@ -263,7 +282,8 @@ function compare(a: Row, b: Row) {
 
 /** The caller supplies the already authorized local inventory and open Inbox.
  * Only bounded indexed reads for matching projects. No discovery or refresh. */
-export function factoryBoard(index: NavigationQueryIndex, cards: readonly ThreadTodo[], runs: readonly FactoryWorkflowRun[], now: number) {
+export function factoryBoard(index: NavigationQueryIndex, cards: readonly ThreadTodo[], runs: readonly FactoryWorkflowRun[], now: number,
+  live?: LiveInputs) {
   const source = currentFactoryBoardSource();
   const config = source?.config();
   const lease = source?.lease();
@@ -278,7 +298,8 @@ export function factoryBoard(index: NavigationQueryIndex, cards: readonly Thread
   for (const run of workflows) {
     const owner = threads.get(buildThreadIdentityKey(run.backend, run.threadId));
     if (!owner || run.running?.claim && run.running.claim.projectKey !== owner.key) continue;
-    projects.get(owner.key)?.rows.push(workflow(run, owner.thread, now, source));
+    projects.get(owner.key)?.rows.push(workflow(run, owner.thread, now, source,
+      run.running && operatorWait(index, owner.thread, live)));
   }
 
   const rows: Row[] = [];

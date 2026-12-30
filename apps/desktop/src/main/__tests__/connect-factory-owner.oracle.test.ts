@@ -6,6 +6,7 @@ import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { FactoryBoardChecks, installFactoryBoardSource } from "../factory/factory-board-checks";
 import { raiseFactoryRunNotice } from "../factory/factory-run-notice";
+import { setOpenQuestionSource } from "../operator-requests/open-question-thread-keys";
 import { connectOwnerPort } from "../federation/connect-owner";
 import { createFactoryWorkflowRunStorage } from "../storage/factory-admission-storage";
 import { ThreadTodoStore } from "../storage/thread-todo-store";
@@ -48,7 +49,7 @@ it("links a real owner notice to its exact Inbox item, withholds project-only li
   checks.begin(projectKey, "inventory", 120_000)("clear");
   onTestFinished(installFactoryBoardSource({
     checks, lease, config: () => ({ tracking: { [projectKey]: true } }), polling: () => true,
-    delivery: () => undefined, runs: () => [],
+    delivery: () => undefined, runs: () => [], activeTurnId: () => undefined,
   }));
   const port = connectOwnerPort({ onEvent: () => () => {} } as unknown as Parameters<typeof connectOwnerPort>[0],
     {} as Parameters<typeof connectOwnerPort>[1]);
@@ -93,4 +94,66 @@ it("links a real owner notice to its exact Inbox item, withholds project-only li
   expect(detail.ok).toBe(true);
   expect(JSON.stringify(detail.value)).toContain("Merged linked");
   expect(host.todos.list({ status: "open" })).toHaveLength(2);
+});
+
+it("projects live native decisions and async questions ahead of working on the exact read-only owner thread", async () => {
+  host.db = openInMemoryStateDb();
+  onTestFinished(() => host.db.close());
+  host.todos = new ThreadTodoService({ store: new ThreadTodoStore(host.db) });
+  const key = "directory:/private/app";
+  const work = { backend: "codex" as const, threadId: "builder" };
+  const lease = () => "lease";
+  const checks = new FactoryBoardChecks(lease);
+  checks.observeEnrollment([]);
+  checks.begin(key, "inventory", 120_000)("clear");
+  onTestFinished(installFactoryBoardSource({
+    checks, lease, config: () => ({ tracking: { [key]: true } }), polling: () => true,
+    delivery: () => undefined, runs: () => [], activeTurnId: () => "turn",
+  }));
+  const ids = ["builder", "other"];
+  for (const id of ids) {
+    createFactoryWorkflowRunStorage(host.db).upsert({
+      ...work, threadId: id, workflowId: "pr-late", updatedAt: id === "other" ? 21 : 20, done: [], resumedGates: [],
+      running: { startedAt: 10, stepId: "review", turnId: "turn" },
+    });
+  }
+  const questions = new Set<string>();
+  const pending = new Map<string, object>();
+  setOpenQuestionSource({ getOpenQuestionThreadKeys: () => questions });
+  onTestFinished(() => setOpenQuestionSource(undefined));
+  const registry = {
+    onEvent: () => () => {},
+    hasNavigationInputRequest: ({ backend, threadId }: typeof work) => pending.has(backend + ":" + threadId),
+    listPendingServerRequests: () => { throw new Error("must not list request bodies"); },
+  };
+  const port = connectOwnerPort(registry as unknown as Parameters<typeof connectOwnerPort>[0], {} as Parameters<typeof connectOwnerPort>[1]);
+  const { gateway, reads } = await topology(gatewayId, [], () => ({
+    index: async () => ({ coverage: { state: "complete" },
+      threads: ids.map(id => ({ id, source: work.backend, title: "Fix " + id, titleSource: "explicit" as const,
+        threadStatus: "active" as const, linkedDirectories: [], inbox: { inInbox: false } })),
+      directories: [{ key, label: "App", path: "/private/app", kind: "directory",
+        needsAttentionCount: 0, threadKeys: ids.map(id => "codex:" + id) }],
+    }),
+    inbox: port.inbox, factoryBoard: port.factoryBoard,
+  }));
+  const phone = await connectPhone(gateway, reads, 3n, undefined, true, 21);
+  const read = async () => {
+    const raw = await phone.viewer.read("collection.read", tuple(11, tuple("feed", "connect-factory-board"), undefined, 200));
+    const rows = (raw.get(6) as unknown[]).map(row => decodeValue(connectFactoryBoardRow, row));
+    expect(JSON.stringify(rows)).not.toMatch(/private|secret|command|token|credential/i);
+    return rows.filter(row => row.kind === "workflow");
+  };
+  pending.set("claude:builder", { reason: "private" });
+  expect((await read()).map(row => row.state)).toEqual(["working", "working"]);
+  for (const kind of ["decision", "approval", "question"]) {
+    if (kind === "question") questions.add("codex:builder");
+    else pending.set("codex:builder", { kind, prompt: "private command", reason: "token", tool: "secret credential" });
+    const rows = await read();
+    expect(rows[0]).toMatchObject({ state: "needs_you", thread: work, title: "Fix builder" });
+    expect(rows[1]).toMatchObject({ state: "working", thread: { threadId: "other" } });
+    pending.delete("codex:builder");
+    questions.clear();
+    expect((await read()).every(row => row.state === "working")).toBe(true);
+  }
+  expect(gateway.submitted).toEqual([]);
 });

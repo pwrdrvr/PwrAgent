@@ -20,6 +20,7 @@ import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-so
 import { ownOperatorRequests } from "../app-server/thread-dependency-operator-requests";
 import { stageTurnInputAttachment } from "../app-server/turn-input-attachment-files";
 import { localOperatorQuestionOperations, readLocalOperatorQueue } from "../operator-requests/operator-request-runtime";
+import { getLocalOpenQuestionThreadKeys } from "../operator-requests/open-question-thread-keys";
 import type { ForgeObservation } from "../pr-status/forge-read-service";
 import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
 import { getOptionalOwnerHostServices } from "../owner-host";
@@ -280,7 +281,12 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
     dreaming: readPhoneDreaming,
     factoryRuns: () => createFactoryWorkflowRunStorage().list(100),
     // The extra row signals incomplete coverage without counting the table.
-    factoryBoard: (index, cards) => factoryBoard(index, cards, createFactoryWorkflowRunStorage().list(101), Date.now()),
+    factoryBoard: (index, cards) => factoryBoard(index, cards, createFactoryWorkflowRunStorage().list(101), Date.now(), {
+      // The live registry also includes setup decisions. Never materialize the
+      // operator queue, request payloads or question history for a board read.
+      input: thread => registry.hasNavigationInputRequest(thread),
+      questions: getLocalOpenQuestionThreadKeys(),
+    }),
     todos: {
       list: async thread => {
         const todos = getThreadTodoService();

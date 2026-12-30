@@ -15,7 +15,7 @@ import { factoryBoard } from "../federation/connect-factory-board";
 import { createSimulatedClock, dstRunCount } from "./helpers/dst-kit";
 
 const key = "directory:/private/a";
-const thread = { id: "local", source: "codex", title: "private", titleSource: "derived", linkedDirectories: [],
+const thread = { id: "local", source: "codex", title: "Rebuild cards", titleSource: "derived", linkedDirectories: [],
   inbox: { inInbox: false }, threadStatus: "active" } satisfies NavigationThreadSummary;
 const run: FactoryWorkflowRun = { threadId: thread.id, backend: thread.source, workflowId: "pr-late",
   updatedAt: 100, done: [], resumedGates: [], running: { stepId: "review", turnId: "active", startedAt: 80 } };
@@ -313,3 +313,18 @@ it("a duplicate below the notice cutoff still withholds the Inbox link", () => {
   expect(rows[0]?.todoId).toBeUndefined();
   expect(rows[1]?.todoId).toBe("card-1");
 });
+
+it.each(["approvalRequestThreadKeys", "inputRequestThreadKeys", "userInputRequestThreadKeys", "openQuestionThreadKeys"] as const)(
+  "owner signal %s outranks a matching live turn only for the exact thread", signal => {
+    const { index, source, read, close } = setup();
+    onTestFinished(close);
+    source.activeTurnId = () => "active";
+    index[signal] = new Set(["claude:local"]);
+    const state = () => read([], [run]).rows.find(row => row.kind === "workflow")?.state;
+    expect(state()).toBe("working");
+    index[signal] = new Set(["codex:local"]);
+    expect(state()).toBe("needs_you");
+    index.threads = [{ ...thread, settledAt: 1 }];
+    expect(state()).toBeUndefined();
+  },
+);
