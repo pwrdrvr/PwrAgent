@@ -73,7 +73,7 @@ export class ConnectReads {
           const direct = gateway.owners(phone);
           if (direct && !direct.has(gateway.local())) return new Set([...direct.keys()].slice(0, dashboardRemoteSlots));
         },
-        discover: (phone, id) => gateway.discover!(phone, id),
+        discover: (phone, id, incomplete, picker) => gateway.discover!(phone, id, incomplete, picker),
         summaryReader: (phone, id) => gateway.summaryReader!(phone, id),
         threads: (phone, id) => gateway.threads!(phone, id),
       });

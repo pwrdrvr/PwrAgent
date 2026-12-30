@@ -6,7 +6,7 @@ import { age, work, type Computer, type Work } from "./dashboard";
 
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
 type Desktop = { host: Computer; state: string; viewer?: Viewer; route: ViewerRoute<Viewer> };
-type Entry = { id: string; name: string; access: number; manage: boolean; version: number; state: "included" };
+type Entry = { id: string; name: string; access: number; manage: boolean; version: number; images: boolean; state: "included" };
 type Visit = {
   gateway: Desktop;
   viewer: Viewer;
@@ -46,6 +46,7 @@ export class ComputerBrowser {
       start(target: ChosenComputer): void;
       open(item: Work): void;
       back(): void;
+      ended(): void;
     }) {
     const closed = () => {
       if (!sheet.open && this.panel.childElementCount) this.clear();
@@ -79,6 +80,7 @@ export class ComputerBrowser {
     clearTimeout(this.timer);
     this.panel.replaceChildren();
     visit.lifetime.abort();
+    if (visit.selected) this.port.ended();
     if (this.sheet.open) this.port.back();
   }
 
@@ -147,7 +149,8 @@ export class ComputerBrowser {
           const name = (sanitizeMachineDisplayName(value.get(2), { instanceId: id }) ?? FALLBACK_REMOTE_MACHINE_LABEL) + " · " + code;
           const rights = value.get(3);
           check(rights === 3 || rights === 7 || rights === 15);
-          const target: Entry = { id, name, access: rights & 7, manage: rights === 15, version: Number(value.get(4)), state: "included" };
+          const target: Entry = { id, name, access: rights & 7, manage: rights === 15,
+            version: Number(value.get(4)), images: value.get(6) === true, state: "included" };
           const hint = target.access === 3 ? "Read only" : visit.reply?.id === id ? "Check reply" : undefined;
           choices.push(action(name, () => void this.page(visit, token, undefined, target), hint, true));
         }

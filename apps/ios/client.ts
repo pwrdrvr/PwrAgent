@@ -816,6 +816,7 @@ function setDraft(key: string, value: string) {
 /** Which computer needs a newer build before images can reach a thread there. */
 function imagesNeedUpdate(host: Computer, viewer: Viewer | undefined, remote: string | undefined,
   owner: RemoteOwner | undefined, name: string) {
+  if (owner && "images" in owner && owner.images === false) return "Images aren’t available through this connection.";
   const update = (computer: string) => "Update PwrAgent on " + computer + " to send images.";
   if (viewer && !viewer.images) return update(displayName(host));
   // An owner that is not listed yet answers for itself.
@@ -1610,6 +1611,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   const byHost = new Map(owners.map(owner => [owner.host, owner]));
   const catalog = new ComputerBrowser(computersSheet, computersList, signal, {
     label: displayName,
+    ended: () => queueMicrotask(() => render()),
     back: () => {
       computersSheetSignature = "";
       renderComputersSheet(owners, catalog);
@@ -1983,6 +1985,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     const note = document.createElement("p");
     note.setAttribute("role", "status");
     const photos = photosButton();
+    photos.hidden = chosen?.images === false;
     const files = filePicker();
     const strip: Strip = { list, note, field: promptInput, photos };
     const setting = (picks: LaunchPicks) => {
@@ -2212,7 +2215,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       // The computer has moved on from the list on show. Say why, and read it again.
       if (stale) void loadTargets(selected, true);
     };
-    promptInput.onpaste = event => void pasteImages(event, promptInput, draft.images, () => !draft.starting);
+    promptInput.onpaste = chosen?.images === false ? null : event => void pasteImages(event, promptInput, draft.images, () => !draft.starting);
     photos.onclick = () => void pickPhotos(draft.images, outdated());
     files.bind(draft.images, () => !signal.aborted && !draft.starting && fileAccess());
 
@@ -3254,14 +3257,21 @@ function openDashboard(returnTo?: ReviewReturn) {
       for (const { id, thread, catalog: extra } of owner.pending!.values()) {
         // A full store refuses the next reply, so say what is in it.
         const named = !!unconfirmed?.has(id) && !onWay.has(id) && !accepted.has(id);
-        if (!named && !full) continue;
+        if (!named && !full && !(extra && accepted.has(id) && !onWay.has(id))) continue;
         const key = route(owner.host, thread), known = threads.get(key);
         threads.set(key, { thread, count: (known?.count ?? 0) + Number(named), queued: (known?.queued ?? 0) + Number(!named),
           ended: known?.ended ?? unconfirmed?.get(id), pick: !!known?.pick || !!extra });
       }
       for (const { thread, count, queued, ended, pick } of threads.values()) {
         const machine = thread.remote ? nameOf(owner.host, thread.remote) : displayName(owner.host);
-        const choose = () => pick && thread.remote && !catalog.selected(owner.host, thread.remote);
+        const choose = () => {
+          if (!pick || !thread.remote || catalog.selected(owner.host, thread.remote)) return false;
+          // An overflow computer may now occupy a dashboard slot. Only
+          // this pairing's live send-capable binding can recover the reply.
+          const current = owner.window?.owners.get(thread.remote);
+          return owner.state !== "Live" || !owner.viewer || (owner.viewer.scopes & 7) !== 7
+            || current?.state !== "included" || current.access !== 7;
+        };
         const notice = button("", () => {
           if (!choose()) return connect(owner.host, thread);
           catalog.clear();
@@ -4652,6 +4662,13 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let since: number | undefined, recent: { node: HTMLElement; before?: string } | undefined;
   const draftKey = (thread: Thread) => route(host, thread);
   const chosen = remote ? activeDashboard?.catalog.selected(host, remote) : undefined;
+  const returnHere = (place?: Place) => {
+    if (chosen && activeDashboard?.catalog.selected(host, chosen.id)?.signal !== chosen.signal) {
+      if (activeDashboard && !activeDashboard.signal.aborted) return popView();
+      return openDashboard();
+    }
+    connect(host, selected, undefined, returnTo, undefined, undefined, place);
+  };
   const store = selected && !chosen ? saved.thread(host, draftKey(selected), remote) : undefined;
   const shots = selected && imagesOf(host, draftKey(selected));
   const files = selected && shots && draftFiles(shots, host, selected);
@@ -4891,6 +4908,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     footer.classList.toggle("read-only", !replyScope);
     readOnlyLabel.textContent = "Read only · " + named();
     drawImages(replyImages, shots, submitting, blockedImages());
+    replyImages.photos.hidden = chosen?.images === false;
     replyFiles.draw(!!shots && replyable() && fileAccess(), submitting || !!shots?.converting);
     drawDelivery();
     editor.readOnly = submitting && !!shots?.count;
@@ -4956,7 +4974,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     route: () => activeDashboard?.inboxRoute(host, remote),
     waiting: () => activeDashboard?.row(host, draftKey(selected))?.group === "Needs you",
     open: (owner, item) => activeDashboard?.openInbox({ owner, item, answers: new Map(),
-      back: { label: selected.title, run: () => connect(host, selected, undefined, returnTo) } }),
+      back: { label: selected.title, run: () => returnHere() } }),
   });
   const carried = (thread: Thread) => {
     if (!same(thread)) return;
@@ -5010,7 +5028,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
           const inboxOf = activeDashboard?.inboxRoute(host, remote);
           if (!inboxOf?.read) return toast("Open this to-do on " + named() + " to read all of it.", { warn: true });
           activeDashboard?.openInbox({ owner: inboxOf.id, answers: new Map(), item: wholeTodo(card),
-            back: { label: selected.title, run: () => connect(host, selected, undefined, returnTo) } });
+            back: { label: selected.title, run: () => returnHere() } });
         },
         here: () => !signal.aborted,
         onOpenThread: (targetHost, thread, why) => connect(targetHost, remote ? { ...thread, machine: named() } : thread, undefined, undefined, undefined, why),
@@ -5770,7 +5788,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     const at = message?.dataset.key === undefined ? undefined
       : { key: message.dataset.key, offset: message.getBoundingClientRect().top - top };
     connect(found.host, thread, undefined, undefined, undefined, undefined, {
-      back: () => connect(host, selected, undefined, returnTo, undefined, undefined, { back: opens.back, at }),
+      back: () => returnHere({ back: opens.back, at }),
       at: messageId === undefined ? undefined : { key: messageId, offset: 0 },
     });
   }
@@ -5849,7 +5867,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   const gallery = new Pictures(async (picture, size, stop, progress) => {
     if (!viewer || !selected) throw new Error("Disconnected");
     return readPicture(viewer, selected, picture, size, stop, progress);
-  }, detailContent, signal);
+  }, detailContent, chosen ? AbortSignal.any([signal, chosen.signal]) : signal);
 
   // Times and steps belong to a message but depend on its neighbors, so one
   // pass draws them after the messages themselves are in place.
@@ -6201,7 +6219,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       else updateSend();
       if (pinned) detailContent.scrollTop = detailContent.scrollHeight;
     };
-    editor.onpaste = event => void pasteImages(event, editor, shots, () => !signal.aborted && !editor.readOnly);
+    editor.onpaste = chosen?.images === false ? null : event => void pasteImages(event, editor, shots, () => !signal.aborted && !editor.readOnly);
     replyImages.photos.onclick = () => void pickPhotos(shots, imagesNeedUpdate(host, viewer, remote, behind(), named()));
     replyFiles.bind(shots, () => !signal.aborted && !editor.readOnly && replyable() && fileAccess());
     const removed = shots.removed = id => files?.remove(viewer, id);
@@ -6286,7 +6304,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // Render and bind the page as soon as it arrives. Its feed batches can
       // follow the reply before a slower title read finishes.
       const carries = remote ? behind()?.version ?? 0 : connectActivityVersion;
-      const images = session.pictures && carries >= connectPictureVersion ? "name"
+      const images = chosen?.images === false ? undefined : session.pictures && carries >= connectPictureVersion ? "name"
         : session.images && carries >= connectImageVersion ? "count" : undefined;
       if (compact && cursor instanceof Uint8Array) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
       // Rehash only a screen of displayed messages, never the composer,
@@ -6299,7 +6317,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       const page = await (compact
         ? session.readWindow(historyWindows, thread, typeof cursor === "string" ? cursor : undefined, access, savedRows)
         : readHistory(session, thread, cursor, images, takesSteer(session),
-          session.activity && carries >= connectActivityVersion)).catch(handleRefusal);
+          session.activity && carries >= connectActivityVersion && images === "name")).catch(handleRefusal);
       if (signal.aborted || revision !== version) return;
       if (!cursor) {
         working = page instanceof Map ? page.get(workingField) === true : page.working === true;

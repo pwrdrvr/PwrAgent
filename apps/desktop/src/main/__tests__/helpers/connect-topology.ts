@@ -243,7 +243,7 @@ export async function topology(id = gatewayId, ids: readonly string[] = ownerIds
       candidates: () => new Map(candidates),
       summaryReader: (active, owner) => bridge.summaryReader(active, owner),
       listed: (active, owner) => bridge.listed(active, owner),
-      discover: (active, owner, incomplete) => bridge.discover(active, owner, incomplete),
+      discover: (active, owner, incomplete, picker) => bridge.discover(active, owner, incomplete, picker),
       local: () => gateway.id, owners: active => bridge.summaryOwners(active),
       access: (active, siblings) => bridge.threadAccess(active, siblings), threads: (active, owner) => bridge.ownerThreads(active, owner),
       version: (active, owner) => bridge.ownerVersion(active, owner),

@@ -3396,7 +3396,7 @@ function buildRegistry() {
   const catalog = { profileVersion: Connect.computers, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
   const computer = row({
     owner: peer, name: opt(units(64)), access: one(3, 7, 15), version: integer(Connect.threads, Connect.factoryFeed),
-    code: refine(text(8, 8), "computer display code", value => /^[0-9A-F]{8}$/.test(value)),
+    code: refine(text(8, 8), "computer display code", value => /^[0-9A-F]{8}$/.test(value)), images: bool,
   });
   register("connect.computers", ProfileId.CONNECT, 3n,
     refine(row({ tag: lit("scan"), revision: opt(revision), cursor: opt(revision) }), "paired catalog continuation",
@@ -3703,7 +3703,6 @@ export function resolvePwf3Stream(method: string, request: DetCbor, features: bi
 // A gateway-only offer can be numerically higher than desktop-only work
 // skipped on this leg. Check the resolved variant, including command tails.
 const desktopConnect = new Set<number>(pwf3ProfileHistory.CONNECT.filter(([, leg]) => leg === "desktop").map(([v]) => v));
-const phoneConnect = new Set<number>(pwf3ProfileHistory.CONNECT.filter(([, leg]) => leg === "gateway").map(([v]) => v));
 
 export function authorizePwf3Operation(
   role: PeerRole, support: OperationSupport & { authenticatedConnectIngress?: boolean },
@@ -3722,7 +3721,7 @@ export function authorizePwf3Operation(
   }
   if (!op.allowedCallerRoles.includes(role) || !op.allowedResponderRoles.includes(responder)) return E.ERR_SCOPE_DENIED;
   if (op.requiresConnectIngress && !support.authenticatedConnectIngress) return E.ERR_SCOPE_DENIED;
-  if (phoneConnect.has(support.profiles.get(ProfileId.CONNECT) ?? 0)
+  if (support.authenticatedConnectIngress
     && ((op.profileId === ProfileId.CONNECT && desktopConnect.has(op.profileVersion))
       || op.additionalProfiles.some(([key, v]) => key === ProfileId.CONNECT && desktopConnect.has(v)))) return E.ERR_PROFILE_UNSUPPORTED;
   if ((op.coreFeatureBits & ~support.coreFeatureBits)

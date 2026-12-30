@@ -1438,7 +1438,9 @@ with integer keys in the following order.
   One gateway directory snapshot supplies identity order. Only a live direct
   summary read or successful sibling grant probe can expose an entry. Each
   entry carries the federation ID, optional display name, ordinary rights
-  (3, 7 or 15), shared CONNECT version capped at 20, and a display code.
+  (3, 7 or 15), shared CONNECT version capped at 20, a display code and
+  a boolean for image calls. A sibling route never advertises images.
+  Without image support, omit named pictures and their activity extension.
   The code is the first eight uppercase hexadecimal digits of SHA-256 over
   the exact UTF-8 federation ID. For `00000000-0000-4000-8000-000000000001`
   it is `11E594F4`. For `pwr_00000000-0000-4000-8000-000000000001` it is

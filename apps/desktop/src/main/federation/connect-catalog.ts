@@ -9,7 +9,7 @@ interface Directory {
   local(): string;
   candidates(): ReadonlyMap<string, string | undefined>;
   dashboard(phone: Session): ReadonlySet<string> | undefined;
-  discover(phone: Session, id: string): Promise<boolean>;
+  discover(phone: Session, id: string, incomplete?: () => void, picker?: AbortSignal): Promise<boolean>;
   threads(phone: Session, id: string): OwnerThreads | "offline" | "denied";
   summaryReader(phone: Session, id: string): SummaryReader | undefined;
 }
@@ -35,6 +35,8 @@ type Visit = {
   local: string;
   scopes: bigint;
   expires: number;
+  timer?: NodeJS.Timeout;
+  probes: Map<string, AbortController>;
   scan?: Scan;
   selection?: Selection;
 };
@@ -54,7 +56,7 @@ function same(prior: Binding, current: Binding | undefined) {
  * that batch with a single binding and one upstream continuation. Neither
  * is a grant, a dashboard contributor or part of detached phone history. */
 export class ConnectCatalog {
-  private visits = new WeakMap<Session, Visit>();
+  private readonly visits = new Map<Session, Visit>();
   private readonly reading = new WeakSet<Session>();
   // One untrusted directory per gateway, never one copy per phone or page.
   private directory?: { key: symbol; ids: string[]; labels: ReadonlyMap<string, string | undefined> };
@@ -62,9 +64,28 @@ export class ConnectCatalog {
 
   constructor(private readonly gateway: Directory, private readonly now = () => performance.now()) {}
 
-  close(phone: Session) { this.visits.delete(phone); }
+  private release(visit: Visit, keep?: string) {
+    for (const [id, controller] of visit.probes) if (id !== keep) {
+      controller.abort();
+      visit.probes.delete(id);
+    }
+  }
+
+  private expire(phone: Session, visit: Visit, duration: number) {
+    clearTimeout(visit.timer);
+    visit.expires = this.now() + duration;
+    visit.timer = setTimeout(() => this.close(phone), duration).unref();
+  }
+
+  close(phone: Session) {
+    const visit = this.visits.get(phone);
+    if (!visit) return;
+    this.visits.delete(phone);
+    clearTimeout(visit.timer);
+    this.release(visit);
+  }
   invalidate() {
-    this.visits = new WeakMap();
+    for (const phone of this.visits.keys()) this.close(phone);
     this.refresh([]);
   }
 
@@ -125,9 +146,12 @@ export class ConnectCatalog {
       const head = tag === "scan" && !request.has(2);
       if (head) {
         if (!phone.peer) return;
-        this.visits.set(phone, {
-          device: phone.peer, local: this.gateway.local(), scopes: phone.receiveScopes, expires: this.now() + 120_000,
-        });
+        this.close(phone);
+        const fresh: Visit = {
+          device: phone.peer, local: this.gateway.local(), scopes: phone.receiveScopes, expires: 0, probes: new Map(),
+        };
+        this.visits.set(phone, fresh);
+        this.expire(phone, fresh, 120_000);
       }
       const visit = this.visits.get(phone);
       if (!visit || !this.current(phone, visit)) return;
@@ -137,6 +161,7 @@ export class ConnectCatalog {
         const prior = visit.scan;
         if (!head && (!prior || !matches(prior.revision, request.get(2)) || !matches(prior.next, request.get(3)))) return;
         visit.scan = undefined;
+        this.release(visit);
         return await this.scan(phone, visit, prior, abort, active);
       }
       const id = request.get(3);
@@ -148,7 +173,9 @@ export class ConnectCatalog {
       if (!owner || (prior ? prior.id !== id || !matches(prior.revision, request.get(2)) || continuing && !matches(prior.next, request.get(4))
         : !matches(visit.scan?.revision, request.get(2)) || continuing)) return;
       visit.scan = visit.selection = undefined;
-      if (!await this.gateway.discover(phone, id) || !active() || !same(owner, this.owner(phone, id))) return;
+      this.release(visit, id);
+      if (!await this.gateway.discover(phone, id, undefined, visit.probes.get(id)?.signal)
+        || !active() || !same(owner, this.owner(phone, id))) return;
       const result = await owner.reader(phone, threads, continuing ? prior?.cursor : undefined, abort);
       if (!result?.ok || result.value.kind !== "Page" || result.value.items.length > threads
         || !active() || !same(owner, this.owner(phone, id))) return;
@@ -157,9 +184,11 @@ export class ConnectCatalog {
       const next = cursor && randomBytes(16);
       const revision = prior && continuing ? prior.revision : randomBytes(16);
       visit.selection = { id, owner, revision, collection, cursor, next };
-      visit.expires = this.now() + 900_000;
+      this.expire(phone, visit, 900_000);
       return tuple(revision, items, next);
     } finally {
+      const visit = this.visits.get(phone);
+      if (visit && !visit.scan && !visit.selection) this.close(phone);
       this.reading.delete(phone);
     }
   }
@@ -196,7 +225,9 @@ export class ConnectCatalog {
       while (index < candidates.length && active() && this.now() < startBefore) {
         const id = candidates[index++]!;
         try {
-          if (!await this.gateway.discover(phone, id) || !active()) continue;
+          const probe = new AbortController();
+          visit.probes.set(id, probe);
+          if (!await this.gateway.discover(phone, id, undefined, probe.signal) || !active()) continue;
           const owner = this.owner(phone, id);
           if (!owner) continue;
           // Discovery probes a relayed owner. A direct link also needs a
@@ -217,7 +248,11 @@ export class ConnectCatalog {
     const entries: DetCbor[] = [];
     for (const id of candidates) {
       const owner = found.get(id);
-      if (!owner || !same(owner, this.owner(phone, id))) continue;
+      if (!owner || !same(owner, this.owner(phone, id))) {
+        visit.probes.get(id)?.abort();
+        visit.probes.delete(id);
+        continue;
+      }
       rows.set(id, owner);
       // A stable, non-routing hint even when duplicates are on different pages.
       const code = createHash("sha256").update(id).digest("hex").slice(0, 8).toUpperCase();
@@ -227,7 +262,8 @@ export class ConnectCatalog {
       // In particular the gateway's own CONNECT offer says nothing about Git
       // support at the selected owner. Carry the ordinary phone actions only.
       const version = Math.min(owner.version, Pwf3ConnectVersion.factoryFeed);
-      entries.push(tuple(id, sanitizeMachineDisplayName(labels.get(id), { instanceId: id }), rights, version, code));
+      const images = !owner.via && version >= Pwf3ConnectVersion.images;
+      entries.push(tuple(id, sanitizeMachineDisplayName(labels.get(id), { instanceId: id }), rights, version, code, images));
     }
     const revision = prior?.revision ?? randomBytes(16);
     const next = offset + index < ids.length ? randomBytes(16) : undefined;

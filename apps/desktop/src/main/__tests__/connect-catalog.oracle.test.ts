@@ -3,7 +3,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import * as protocol from "@pwragent/shared/contracts/pwf3";
 import { Pwf3ConnectVersion, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
-import { createThreadDispatch, fields, projectTargets, readHistory, transcriptItems, tuple } from "../../../../../packages/federation/relay/viewer";
+import { createThreadDispatch, fields, projectTargets, readHistory, readPicture, transcriptItems, tuple } from "../../../../../packages/federation/relay/viewer";
 import { ConnectReads } from "../federation/connect-reads";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 import { ScriptedComputer } from "./helpers/connect-computer";
@@ -97,7 +97,7 @@ it.each([31, 32, 65])("reaches permitted extras without replacing the dashboard 
     expect(traffic.frames - before.frames).toBe(4);
     expect(traffic.bytes - before.bytes).toBeLessThan(2048);
     const entries = rows(page.get(2));
-    if (i === 0 && count > 31) expect(entries[0]).toEqual(tuple(identity(32), "Office", 7, 5, "B0C5AD35"));
+    if (i === 0 && count > 31) expect(entries[0]).toEqual(tuple(identity(32), "Office", 7, 5, "B0C5AD35", false));
     seen.push(...entries.map(row => row.get(1)));
     if (!page.has(3)) {
       if (entries.length) {
@@ -117,7 +117,13 @@ it.each([31, 32, 65])("reaches permitted extras without replacing the dashboard 
 });
 
 it.each([21, 24])("reads activity on the 32nd direct owner at CONNECT %i", async version => {
-  const { gateway, owners, reads, candidates } = await topology(gatewayId, [identity(32)]);
+  const bytes = Buffer.from([1, 2, 3]);
+  const { gateway, owners, reads, candidates } = await topology(gatewayId, [identity(32)], id => id === gatewayId ? {} : {
+    pictures: {
+      describe: async (_, messages) => messages.map(message => ({ ...message, parts: [{ type: "image", url: "fixture" }] })),
+      read: async () => ({ mediaType: "image/png", bytes }),
+    },
+  });
   const remote = owners[0]!;
   gateway.grants.set(remote.id, 7);
   remote.grants.set(gateway.id, 7);
@@ -139,7 +145,13 @@ it.each([21, 24])("reads activity on the 32nd direct owner at CONNECT %i", async
   const selected = await viewer.read("connect.computers", tuple("threads", page.get(1), remote.id));
   expect(rows(selected.get(2))[0]!.get(1)).toBe(thread.id);
   const result = await readHistory(viewer, { ...thread, remote: remote.id }, undefined, "name", true, true);
-  expect(transcriptItems(result.get(1))[0]!.get(3)).toBe(remote.state.text);
+  const message = transcriptItems(result.get(1))[0]!;
+  expect(message.get(3)).toBe(remote.state.text);
+  const ref = rows(message.get(6))[0]!.get(1) as Uint8Array;
+  const picture = await readPicture(viewer, { ...thread, remote: remote.id }, { message: String(message.get(1)), ref },
+    "preview", new AbortController().signal);
+  expect([...picture.bytes]).toEqual([...bytes]);
+  expect(rows(page.get(2))[0]!.get(6)).toBe(true);
 });
 
 it.each([
@@ -149,11 +161,21 @@ it.each([
   const { dial } = fleet(32, i => i === 32 ? id : identity(i).replace("-4000-", "-3000-"));
   const { viewer } = await dial();
   const page = await viewer.read("connect.computers", tuple("scan"));
-  expect(rows(page.get(2))).toEqual([tuple(id, "Office", 7, 5, code)]);
+  expect(rows(page.get(2))).toEqual([tuple(id, "Office", 7, 5, code, false)]);
 });
 
-it.each([31, 32, 65])("binds a sibling's project, thread and launch to one session, then honors revocation at T=%i", async count => {
-  const { gateway, owners, reads, candidates } = await topology(gatewayId, ownerIds, undefined, {}, ["Studio", "Studio"]);
+it.each([31, 32, 65, 66])("binds a sibling's project, thread and launch to one session, then honors revocation at T=%i", async count => {
+  const admitted = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const launched: string[] = [];
+  const { gateway, owners, reads, candidates } = await topology(gatewayId, ownerIds, id =>
+    count === 66 && id === ownerIds[1] ? {
+      prepareThread: async ({ title }) => async () => {
+        launched.push(title!);
+        admitted.resolve();
+        await release.promise;
+        return { backend: "codex", threadId: "held", executionMode: "default" };
+      },
+    } : {}, {}, ["Studio", "Studio"]);
   const hub = owners[0]!, sibling = owners[1]!;
   const version = count === 31 ? Pwf3ConnectVersion.phoneRelay : Pwf3ConnectVersion.placement;
   for (const a of [gateway, hub, sibling]) {
@@ -189,6 +211,8 @@ it.each([31, 32, 65])("binds a sibling's project, thread and launch to one sessi
   expect(ids(await scan())).toEqual(expected(false));
   const grant = gateway.id + "/" + phone.user.id;
   sibling.phoneGrants.set(grant, 15);
+  // Independent voice use keeps this same reader live across the rescan.
+  if (count === 66) expect(await gateway.connectBridge.discover(phone.session, sibling.id)).toBe(true);
   const page = await scan();
   expect(ids(page)).toEqual(expected(true));
   const request = tuple("threads", page.get(1), sibling.id);
@@ -202,6 +226,8 @@ it.each([31, 32, 65])("binds a sibling's project, thread and launch to one sessi
   viewer.focusThread(focus.signal, changed, () => {}, true);
   const history = () => readHistory(viewer, { ...thread, remote: sibling.id }, undefined, "name", true, true);
   expect(transcriptItems((await history()).get(1))[0]!.get(3)).toBe(sibling.state.text);
+  const textOnly = await readHistory(viewer, { ...thread, remote: sibling.id }, undefined, undefined, true, false);
+  expect(transcriptItems(textOnly.get(1))[0]!.get(3)).toBe(sibling.state.text);
   sibling.state.text = "New message";
   sibling.state.changed();
   expect(transcriptItems((await history()).get(1))[0]!.get(3)).toBe("New message");
@@ -212,10 +238,24 @@ it.each([31, 32, 65])("binds a sibling's project, thread and launch to one sessi
   const project = rows(projects.get(6))[1]!;
   expect(project.get(2)).toContain(sibling.id);
   const launch = () => createThreadDispatch(sibling.id, randomUUID(), Date.now(), "codex", String(project.get(1)), undefined, "Only here");
+  if (count === 66) {
+    const running = viewer.read("command.dispatch", await launch(), sibling.id);
+    await admitted.promise;
+    // Only the picker's selection changes. The same device grant, route
+    // and live desktop sessions continue to authorize this same owner.
+    const replacement = await scan();
+    expect(ids(replacement)).toContain(sibling.id);
+    await viewer.read("connect.computers", tuple("threads", replacement.get(1), sibling.id));
+    release.resolve();
+    await expect(running).rejects.toMatchObject({ code: E.ERR_PEER_DISCONNECTED });
+    expect(launched).toEqual(["Only here"]);
+    return;
+  }
   await viewer.read("command.dispatch", await launch(), sibling.id);
   sibling.phoneGrants.delete(grant);
   // A grant lost during a routed mutation cannot promise non-delivery.
   await expect(viewer.read("command.dispatch", await launch(), sibling.id)).rejects.toMatchObject({ code: E.ERR_PEER_DISCONNECTED });
   await expect(projectTargets(viewer, sibling.id)).rejects.toMatchObject(offline);
   expect([gateway.created, hub.created, sibling.created]).toEqual([[], [], ["Only here"]]);
+  expect(rows(page.get(2))[0]!.get(6)).toBe(false);
 });

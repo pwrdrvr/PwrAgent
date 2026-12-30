@@ -1,11 +1,11 @@
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import fc from "fast-check";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import { record, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
-import type { SummaryReader } from "@pwragent/federation/pwf3-transport/connect-bridge";
-import { Pwf3PeerRole, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { ConnectBridge, type SummaryReader } from "@pwragent/federation/pwf3-transport/connect-bridge";
+import { Pwf3CoreFeature, Pwf3PeerRole, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { ConnectCatalog } from "../federation/connect-catalog";
 
 function connection(peer: string) {
@@ -60,6 +60,40 @@ function list(value: DetCbor | undefined) {
   if (!Array.isArray(value)) throw new Error("Expected a page");
   return value.map(entry => record(entry));
 }
+
+it("bounds real bridge readers by page, preserving an independent voice discovery", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  const bridge = new ConnectBridge();
+  const common = { profiles: new Map([[1, 3], [13, 24]]), features: Pwf3CoreFeature.CORE_NATIVE,
+    localId: "gateway", onConnectNarrowed() {} };
+  const phone = Object.assign(connection("device-" + "a".repeat(43)), common);
+  const hub = Object.assign(connection("hub"), common, { role: Pwf3PeerRole.dual, peerRole: Pwf3PeerRole.dual, peerReceiveScopes: 7n });
+  bridge.phone(phone);
+  bridge.peer(hub, () => 7, async () => failure(E.ERR_PEER_OFFLINE), async () => ({ ok: true, value: tuple(7) }));
+  const ids = Array.from({ length: 50 }, (_, i) => "owner-" + String(i).padStart(2, "0"));
+  let checks = 0;
+  bridge.setSiblingRoute(() => { checks++; return { via: "hub", version: 24, grant: 7, revision: "one" }; });
+  const catalog = new ConnectCatalog({
+    local: () => "gateway", candidates: () => new Map(ids.map(id => [id, id])), dashboard: () => new Set(["hub"]),
+    discover: bridge.discover.bind(bridge), threads: bridge.ownerThreads.bind(bridge), summaryReader: bridge.summaryReader.bind(bridge),
+  });
+  let page = await catalog.read(phone, tuple("scan"), phone.signal);
+  expect(list(page!.get(2))).toHaveLength(16);
+  expect(await bridge.discover(phone, ids[0]!)).toBe(true);
+  while (page!.has(3)) {
+    page = await catalog.read(phone, tuple("scan", page!.get(1), page!.get(3)), phone.signal);
+    checks = 0;
+    bridge.refresh();
+    expect(checks).toBe(list(page!.get(2)).length + 1);
+  }
+  await vi.advanceTimersByTimeAsync(120_001);
+  expect(ids.filter(id => bridge.summaryReader(phone, id))).toEqual([ids[0]]);
+  await catalog.read(phone, tuple("scan"), phone.signal);
+  catalog.close(phone);
+  expect(ids.filter(id => bridge.summaryReader(phone, id))).toEqual([ids[0]]);
+  catalog.invalidate();
+});
 
 it("publishes only live identities in directory order and retires every replaced selection", async () => {
   await fc.assert(fc.asyncProperty(fc.scheduler(), fc.array(fc.boolean(), { minLength: 2, maxLength: 16 }),

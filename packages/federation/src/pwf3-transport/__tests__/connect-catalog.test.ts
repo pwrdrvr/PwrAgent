@@ -42,7 +42,7 @@ it("never routes catalog requests and requires a verified client with both read 
 });
 
 it("rejects partial continuations, oversized batches, duplicate identities and invented rights", () => {
-  const row = tuple("office", "Office", 7, 16, "ABC12345");
+  const row = tuple("office", "Office", 7, 16, "ABC12345", true);
   const page = tuple(token, [row]);
   expect(() => validatePwf3Response(method, scan, page)).not.toThrow();
   for (const bad of [tuple("scan", token), tuple("scan", undefined, token), tuple("scan", token, new Uint8Array(17)),
@@ -56,7 +56,7 @@ it("rejects partial continuations, oversized batches, duplicate identities and i
   }
 });
 
-it.each([19, 20, 21, 25])("does not grant desktop revisions on a phone offering CONNECT %i", version => {
+it.each([19, 20, 21, 22, 23, 24, 25])("does not grant desktop revisions on a phone offering CONNECT %i", version => {
   const call = (method: string, params: ReturnType<typeof tuple>) => authorizePwf3Operation(PeerRole.client, {
     profiles: pwf3ProfileOffers("services").set(Pwf3ProfileId.CONNECT, version), coreFeatureBits: CORE_NATIVE, authenticatedConnectIngress: true,
   }, 15n, method, params);

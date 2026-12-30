@@ -489,7 +489,7 @@ it("keeps MCP details on THREADS_CORE v5 and requires v13 for authorization fail
   }
 });
 
-it("admits every registered variant, then denies missing profiles, grants and client responders", () => {
+it("checks direct admission for every registered variant, missing profile, grant and client responder", () => {
   expect(new Set(Object.values(ProfileId)).size).toBe(13);
   const keys = new Set<string>();
   for (const op of pwf3Operations) {
@@ -512,9 +512,22 @@ it("admits every registered variant, then denies missing profiles, grants and cl
       expect(authorizePwf3Operation(client, { ...support, profiles: offered, authenticatedConnectIngress: true },
         grant, op.method, wire, responder)).toBe(E.ERR_SCOPE_DENIED);
     }
-    if (desktopOnly) expect(authorize(support.profiles, grant, responder), key).toBe(E.ERR_PROFILE_UNSUPPORTED);
-    expect(authorize(offered, grant, responder), key).toBeUndefined();
-    expect(authorize(offered, 0n, responder), key).toBe(E.ERR_SCOPE_DENIED);
+    if (desktopOnly) {
+      const below = new Map(offered).set(ProfileId.CONNECT, resolved.profileVersion - 1);
+      expect(authorize(below, grant, responder), key).toBe(E.ERR_PROFILE_UNSUPPORTED);
+      expect(authorizePwf3Operation(client, { ...support, authenticatedConnectIngress: true }, grant, op.method, wire, responder),
+        key).toBe(resolved.allowedCallerRoles.includes(client) ? E.ERR_PROFILE_UNSUPPORTED : E.ERR_SCOPE_DENIED);
+    }
+    if (op.method === "connect.checkStart") {
+      // Only a gateway's routed owner leg can carry this operation. The
+      // transport revision witnesses check its positive and grant cases.
+      expect(authorize(offered, grant, responder), key).toBe(E.ERR_PROFILE_UNSUPPORTED);
+      expect(authorizePwf3Operation(client, { ...support, profiles: offered }, grant, op.method, wire, responder))
+        .toBe(E.ERR_SCOPE_DENIED);
+    } else {
+      expect(authorize(offered, grant, responder), key).toBeUndefined();
+      expect(authorize(offered, 0n, responder), key).toBe(E.ERR_SCOPE_DENIED);
+    }
     expect(authorize(offered, grant, client), key).toBe(E.ERR_SCOPE_DENIED);
     const missing = new Map(support.profiles);
     missing.delete(resolved.profileId);

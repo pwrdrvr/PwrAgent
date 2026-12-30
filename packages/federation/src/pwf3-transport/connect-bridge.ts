@@ -41,8 +41,8 @@ export type OwnerThreads = {
 
 type Sibling = { via: string; version: number; revision: string; grant: number };
 type Candidate = { link: Link; route: Sibling; grant: number };
-type Verified = Candidate & { read: SummaryReader };
-type Probe = Candidate & { result: Promise<boolean | undefined>; withdrawn: boolean };
+type Verified = Candidate & { read: SummaryReader; picker?: AbortSignal };
+type Probe = Candidate & { result: Promise<boolean | undefined>; withdrawn: boolean; picker?: AbortSignal };
 
 type Link = {
   summaries?: SummaryReader;
@@ -127,8 +127,9 @@ export class ConnectBridge {
 
   /** Probe one directory candidate, never a fan-out. A positive answer is
    * only a display ceiling. Every forwarded operation checks the owner again. */
-  async discover(phone: Session, owner: string, incomplete?: () => void) {
+  async discover(phone: Session, owner: string, incomplete?: () => void, picker?: AbortSignal) {
     phone.refresh();
+    if (picker?.aborted) return false;
     if (this.byOwner.has(owner)) {
       this.verified.get(phone)?.delete(owner);
       return typeof this.ownerThreads(phone, owner) !== "string";
@@ -136,9 +137,16 @@ export class ConnectBridge {
     const pending = this.probing.get(phone) ?? new Map<string, Probe>();
     const prior = pending.get(owner);
     if (prior) {
+      // Voice and the picker may share an in-flight probe. A successful
+      // voice discovery must survive dismissal of the picker page.
+      if (!picker) prior.picker = undefined;
       const result = await prior.result;
       if (result === undefined) incomplete?.();
-      return result === true;
+      if (result && !picker) {
+        const saved = this.verified.get(phone)?.get(owner);
+        if (saved) saved.picker = undefined;
+      }
+      return result === true && !picker?.aborted;
     }
     const routes = this.verified.get(phone) ?? new Map<string, Verified>();
     const candidate = this.candidate(phone, owner);
@@ -160,6 +168,7 @@ export class ConnectBridge {
       });
       phone.refresh();
       if (probe.withdrawn) return false;
+      if (probe.picker?.aborted) return;
       if (!result.ok) {
         if (result.error.code === E.ERR_OVERLOADED_BUSY || result.error.code === E.ERR_DEADLINE_EXCEEDED) return;
         return false;
@@ -170,7 +179,10 @@ export class ConnectBridge {
       const live = access & grant & this.current(phone, owner, candidate);
       if ((live & 3) !== 3) return false;
       const saved = routes.get(owner);
-      if (saved && this.current(phone, owner, saved) && saved.grant === live) return true;
+      if (saved && this.current(phone, owner, saved) && saved.grant === live) {
+        if (!probe.picker) saved.picker = undefined;
+        return true;
+      }
       const read: SummaryReader = async (active, limit, cursor, signal, known_rev) => {
         if (active !== phone || routes.get(owner)?.read !== read) return failure(E.ERR_PEER_OFFLINE);
         const target = this.ownerThreads(active, owner);
@@ -182,10 +194,14 @@ export class ConnectBridge {
         });
         return reply.ok ? decodeCollectionResponse(encodeCbor(reply.value)) : reply;
       };
-      routes.set(owner, { link, route, grant: live, read });
+      const entry: Verified = { link, route, grant: live, read, picker: probe.picker };
+      routes.set(owner, entry);
+      entry.picker?.addEventListener("abort", () => {
+        if (entry.picker && routes.get(owner) === entry) routes.delete(owner);
+      }, { once: true });
       return true;
     };
-    const probe: Probe = { ...candidate, withdrawn: false, result: check().catch(() => undefined) };
+    const probe: Probe = { ...candidate, picker, withdrawn: false, result: check().catch(() => undefined) };
     pending.set(owner, probe);
     const ok = await probe.result;
     pending.delete(owner);

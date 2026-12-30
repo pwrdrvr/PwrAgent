@@ -140,10 +140,13 @@ combined dashboard unchanged. It does not refresh in the background or add
 these threads to saved lists. Use **Refresh** in a thread to see new messages.
 To select a second thread, go back and tap the status again. The picker
 rechecks the same computer. Use **Other computers** to start a new scan.
-The picker supports reading, replies and new
-threads within the computer's permissions. It does not offer terminal, file
-transfer or attached review tools. Check again if the connection changes, a scan
-takes longer than two minutes or the selected view expires after about 15
+The picker supports reading, replies and new threads within the computer's
+permissions. It does not offer terminal, file
+transfer or attached review tools. If the connection passes through another
+computer beyond the gateway, messages are text only. Pictures, uploads and
+the activity details that travel with pictures are unavailable on that route.
+Check again if the connection changes, a scan takes longer than two
+minutes or the selected view expires after about 15
 minutes. Keep **New thread** open until Start finishes. If the connection
 drops, the computer may have started the thread. Check its list again
 before sending the first message. Older phones and gateways keep the
@@ -528,7 +531,15 @@ and says nothing about those the computer queued, also when that computer is slo
 or away later. It lists the rest as **Reply
 not confirmed**, or says that the turn failed, by machine and thread, and a tap
 opens that thread. It asks about those again by itself, at most a minute apart.
-**Resolve** stays available there while a check runs or the computer is away.
+
+For replies sent through **Other computers**, the dashboard also shows
+**Reply queued**. Once the selection ends, automatic checks stop. Tap
+**Find computer** and choose the same computer through the original gateway
+to check the receipt. If the computer has moved onto that gateway's dashboard
+and still allows replies, tap **Open thread** instead. Neither action resends
+the reply.
+
+**Resolve** stays available in the thread while a check runs or the computer is away.
 A thread opened again while its reply is still being sent says **Sending…** and
 offers it once that ends.
 Only the matching composer waits for resolution. **Resolve** lets

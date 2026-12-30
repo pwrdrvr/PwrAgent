@@ -4,6 +4,7 @@ import { JSDOM } from "jsdom";
 import { afterEach, expect, it, vi } from "vitest";
 import { tuple } from "../packages/federation/relay/viewer";
 import { refused, workflowFleet } from "./ios-workflow-fixture.mjs";
+import { turnReceipt } from "./ios-turn-fixture.mjs";
 
 const { openViewer } = vi.hoisted(() => ({ openViewer: vi.fn() }));
 vi.mock("../packages/federation/relay/viewer", async load => ({ ...await load(), openViewer }));
@@ -24,7 +25,7 @@ const other = "00000000-0000-4000-8000-000000000032";
 const token = new Uint8Array(16).fill(1);
 const next = new Uint8Array(16).fill(2);
 
-async function phone({ version = 25, wait, access = 15 } = {}) {
+async function phone({ version = 25, wait, access = 15, images = true, picture, queued, linked } = {}) {
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) => Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
   dom = new JSDOM(readFileSync(new URL("../apps/ios/Web/index.html", import.meta.url), "utf8"), { pretendToBeVisual: true });
   const { window } = dom;
@@ -41,24 +42,36 @@ async function phone({ version = 25, wait, access = 15 } = {}) {
     action === "write" ? (held = data) : action === "read" && slot === gateway ? held :
     action === "writeLocal" ? writes.push(data) :
     action === "public" ? key : action === "open" ? "ready" : action === "read" && slot === "hosts" ? JSON.stringify([host]) : "" } } };
-  const local = workflowFleet([{ id: gateway, name: "Studio", threads: [] }], { version });
+  const local = workflowFleet([{ id: gateway, name: "Studio", threads: linked ? [{ id: "local", title: "Paired", updatedAt: 1, turns: [] }] : [] }], { version });
   const extra = workflowFleet([{ id: other, name: "Studio", threads: [
-    { id: "a", title: "Release", updatedAt: 100, turns: [{ id: "t", items: [{ id: "answer", text: "The extra computer" }] }] },
+    { id: "a", title: "Release", updatedAt: 100, turns: [{ id: "t", items: [{ id: "answer", text: linked
+      ? "[Paired](pwragent://thread/local?backend=codex&instanceId=" + gateway + ")" : "The extra computer" }] }] },
   ] }], { version: 16 });
-  const requests = [], routed = [];
+  const requests = [], routed = [], histories = [];
   openViewer.mockImplementation(async (...args) => {
     const viewer = await local.openViewer(...args), target = await extra.openViewer(...args);
-    return { ...viewer, async read(method, params, remote) {
+    return { ...viewer, pictures: true, activity: true, async read(method, params, remote) {
       if (remote) {
         routed.push(method);
         expect(remote).toBe(other);
-        return target.read(method, params, remote);
+        if (picture && method === "connect.image") return tuple(new Uint8Array(32), "image/png", 3, new Uint8Array([1, 2, 3]));
+        const result = await target.read(method, params, remote);
+        if (method === "thread.history") {
+          histories.push(params);
+          if (picture) result.get(1)[0].get(2)[0].set(6, [tuple(new Uint8Array(32), 16, 16)]);
+        }
+        if (queued && method === "command.dispatch") {
+          const receipt = turnReceipt(params, remote, "queued");
+          extra.machines[0].receipts.set(params.get(3), receipt);
+          return receipt;
+        }
+        return result;
       }
       if (method !== "connect.computers") return viewer.read(method, params);
       requests.push(params);
       await wait;
       if (params.get(1) === "scan") return params.has(3)
-        ? tuple(token, [tuple("same-name", "Studio", 3, 16, "BB123456"), tuple(other, "Studio", access, 16, "AA654321")])
+        ? tuple(token, [tuple("same-name", "Studio", 3, 16, "BB123456", true), tuple(other, "Studio", access, 16, "AA654321", images)])
         : tuple(token, [], next);
       expect(params).toEqual(tuple("threads", requests.at(-2)?.get(1) === "scan" ? token : next, other));
       const row = tuple("a", undefined, undefined, "Release", undefined, 1, undefined, 100).set(17, "codex").set(18, "recent").set(19, false).set(20, "Shop");
@@ -81,8 +94,88 @@ async function phone({ version = 25, wait, access = 15 } = {}) {
   $("#status").click();
   await tick();
   expect(requests).toHaveLength(0);
-  return { requests, writes, routed, local, extra, $, press, tick };
+  return { requests, writes, routed, histories, local, extra, $, press, tick };
 }
+
+async function detail(options) {
+  const page = await phone(options);
+  for (const choice of ["Other computers", "Keep looking", "Studio · AA654321", "Release"]) await page.press(choice);
+  return page;
+}
+
+it("hides uploads and never requests named pictures on a text-only sibling route", async () => {
+  const { $, histories, routed, tick } = await detail({ images: false });
+  expect($("#photos").hidden).toBe(true);
+  expect([...histories[0].keys()]).toEqual([1, 2, 7]);
+  expect(routed).not.toContain("connect.image");
+  $("#back").click();
+  await tick();
+  $("#status").click();
+  await tick();
+  [...document.querySelectorAll(".computer-choice")].find(row => row.textContent.startsWith("New thread")).click();
+  await tick();
+  expect($("#new-thread-sheet .add-photos").hidden).toBe(true);
+});
+
+it("closes a direct computer's full-screen picture and retires its URL on withdrawal", async () => {
+  const revoke = vi.spyOn(URL, "revokeObjectURL");
+  const { $, local, tick } = await detail({ picture: true });
+  $(".picture").click();
+  const url = $(".picture-viewer img").src;
+  local.disconnect();
+  await tick();
+  expect($(".picture-viewer")?.open).not.toBe(true);
+  expect(revoke).toHaveBeenCalledWith(url);
+});
+
+it("does not restore an expired picker thread through a paired thread's Back link", async () => {
+  const { $, routed, tick } = await detail({ linked: true });
+  $("#detail-main [data-thread]").click();
+  await tick();
+  $("dialog[open] .primary").click();
+  await tick();
+  expect($("#detail-title").textContent).toContain("Paired");
+  await tick(900_000);
+  const before = routed.length;
+  $("#back").click();
+  await tick();
+  expect($("#detail").hidden).toBe(true);
+  expect(routed).toHaveLength(before);
+});
+
+it.each([true, false])("keeps held replies reachable after selection loss, queued=%s", async queued => {
+  const { $, extra, local, tick, routed, requests, press } = await detail({ queued });
+  if (!queued) extra.machines[0].fail = { "turn.start": { after: refused("ERR_PEER_DISCONNECTED") } };
+  const prompt = $("footer textarea");
+  prompt.value = "Once";
+  prompt.dispatchEvent(new window.Event("input"));
+  $("#send").click();
+  await tick(500);
+  $("#back").click();
+  await tick(900_000);
+  if (queued) {
+    expect($(".unconfirmed")?.textContent).toContain("Reply queued");
+    expect($(".unconfirmed")?.textContent).toContain("Find computer");
+    const before = routed.filter(method => method === "command.receipt").length;
+    $(".unconfirmed").click();
+    await tick();
+    await press("Keep looking");
+    await press("Studio · AA654321");
+    expect(routed.filter(method => method === "command.receipt").length).toBeGreaterThan(before);
+    expect($("#detail").hidden).toBe(false);
+  } else {
+    local.machines.push({ ...extra.machines[0], threads: [], revision: 1, items: [], state: "included", version: 16, access: 7 });
+    local.change();
+    await tick();
+    const prior = requests.length;
+    $(".unconfirmed").click();
+    await tick(500);
+    expect(requests).toHaveLength(prior);
+    expect(routed).toContain("command.receipt");
+    expect($("#detail").hidden).toBe(false);
+  }
+  expect(extra.machines[0].sent).toHaveLength(1);
+});
 
 it("makes no extra reads and hides the picker when the gateway has no catalog", async () => {
   const { $, requests, tick } = await phone({ version: 21 });
