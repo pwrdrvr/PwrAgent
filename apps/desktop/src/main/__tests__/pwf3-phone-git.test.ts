@@ -54,7 +54,9 @@ it.each([false, true])("binds merge dispatch and recovery to the original wire o
   expect([...local.writes, ...distant.writes]).toEqual([]);
   const receipt = await git.dispatch(command);
   expect(receipt).toMatchObject({ state: "completed", owner: command.owner, payloadHash: command.payloadHash });
-  await expect(phone.viewer.read("command.receipt", fields(encodeValue(schemas.lookup, commandIdentity(wrong))), remote))
+  const lookup = commandIdentity(wrong);
+  if (lookup.tag !== "git.merge") throw new Error("Expected a Git merge lookup");
+  await expect(phone.viewer.read("command.receipt", fields(encodeValue(schemas.lookup, lookup)), remote))
     .rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   expect(await git.recover(command)).toEqual(receipt);
   expect([...local.writes, ...distant.writes]).toHaveLength(1);
