@@ -116,7 +116,8 @@ it("projects only visible local work, without disclosing private payloads or usi
   expect(summary.todoId).toBeUndefined();
   expect(summary.thread).toBeUndefined();
   for (const threads of [[thread, thread], [{ ...thread, settledAt: 2 }], [{ ...thread, archivedAt: 3 }],
-    [{ ...thread, federation: {} } as NavigationThreadSummary], [{ ...thread, homeProject: { directoryKey: key + "-alias" } }]]) {
+    [{ ...thread, federation: { instanceLabel: "Peer", ref: { backend: thread.source, threadId: thread.id,
+      target: { scope: "remote" as const, instanceId: "peer" } } } }], [{ ...thread, homeProject: { directoryKey: key + "-alias" } }]]) {
     index.threads = threads;
     expect(read([notice], [run]).rows.map(row => row.kind)).toEqual(["project"]);
   }

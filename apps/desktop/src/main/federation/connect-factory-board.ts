@@ -146,7 +146,8 @@ function addNotices(cards: readonly ThreadTodo[], { projects, threads }: ReturnT
     seen.add(card.id);
   }
   for (const card of cards) {
-    if (card.status !== "open" || card.kind !== "reminder" || card.action || card.targetProject
+    if (card.status !== "open" || card.kind !== "reminder" || card.action || card.targetProject || card.federationTarget
+      || card.id.startsWith("remote-todo:")
       || !card.dependencyId?.startsWith("factory-notice:") || !card.sourceProject) continue;
     const project = projects.get(card.sourceProject.key);
     if (!project) continue;

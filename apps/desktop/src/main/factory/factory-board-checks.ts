@@ -114,7 +114,10 @@ export class FactoryBoardChecks {
       if (snapshot.config.mode === "dry_run" || block === "paused") return finish("paused");
       if (block === "owner" || block === "refinery") return finish("not_checking");
       if (block === "sync" || snapshot.linearReadFailed || snapshot.atlassianReadFailed) return finish("failed");
-      if (!complete || tick.dryRun || !snapshot.config.enrolled || !tick.controls.ok || tick.controls.errors.length
+      // The delivery engine sets ok=false for an empty candidate list.
+      // Only independently complete tracker reads can prove an empty project.
+      if (!complete || tick.dryRun || !snapshot.config.enrolled || tick.controls.errors.length
+        || (!tick.controls.ok && tick.controls.issuesRead !== 0)
         || snapshot.linearIssueCounts?.truncated || snapshot.atlassianIssueCounts?.truncated) return finish("unknown");
       const data = backlog(snapshot, tick);
       const pending = tick.actions.some(action => action.action.startsWith("dispatch_") || action.action === "hold");
