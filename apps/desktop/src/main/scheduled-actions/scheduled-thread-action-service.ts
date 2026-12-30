@@ -560,8 +560,8 @@ export class ScheduledThreadActionService {
         ?? (request.review.reviewBackend === current.review?.reviewBackend && request.review.model === current.review?.model
           ? current.review?.cyberAccessProgram
           : undefined),
-      // Another machine never sees the next step either. It belongs to the
-      // thread, so it stays whichever reviewer the edit picks.
+      // Older routes omit the step. Keep it across partial updates even
+      // when the reviewer changes.
       continuation: request.review.continuation ?? current.review?.continuation,
     } };
     const candidate = {

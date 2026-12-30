@@ -805,10 +805,8 @@ it.each([
   expect(h.legacy).not.toHaveBeenCalled();
 });
 
-it.each([[3, 21], [4, 22]] as const)("caps downstream TCP v%s and review steps v%s at the live relay", async (version, threads) => {
-  const h = await nativeOwner(false, threads, version);
+function relayProfiles(h: Awaited<ReturnType<typeof nativeOwner>>, advertised: ReadonlyMap<number, number>) {
   const peer = { id: "downstream", status: "connected" };
-  const advertised = new Map([[2, 22], [11, 4]]);
   const runtime = Object.assign(h.runtime, {
     visiblePeers: () => [peer],
     remotePeerSources: new Map([[peer.id, "owner"]]),
@@ -816,8 +814,18 @@ it.each([[3, 21], [4, 22]] as const)("caps downstream TCP v%s and review steps v
     remotePeerDirectoriesBySource: new Map([["owner", new Map([[peer.id, peer]])]]),
     advertisedSupport: new WeakMap([[peer, { domainProfiles: advertised }]]),
   }) as unknown as { directoryRows(only: Set<string>): Iterable<{ profiles: ReadonlyMap<number, number> }> };
-  const profiles = () => [...runtime.directoryRows(new Set([peer.id]))][0]!.profiles;
-  expect(profiles()).toEqual(new Map([[2, threads], [11, version]]));
+  return () => [...runtime.directoryRows(new Set([peer.id]))][0]!.profiles;
+}
+
+it.each([[3, 21], [4, 22]] as const)("caps downstream TCP v%s and review steps v%s at the live relay", async (version, threads) => {
+  const h = await nativeOwner(false, threads, version);
+  const advertised = new Map([[2, 22], [11, 4]]);
+  const profiles = relayProfiles(h, advertised);
+  const expected = new Map([[2, threads], [11, version]]);
+  expect(profiles()).toEqual(expected);
+  // The next gateway must preserve a lower version from an interior link.
+  const outer = await nativeOwner(false, 22, 4);
+  expect(relayProfiles(outer, profiles())()).toEqual(expected);
   h.first.disconnect();
   expect(profiles().has(2)).toBe(false);
   expect(advertised.get(2)).toBe(22);

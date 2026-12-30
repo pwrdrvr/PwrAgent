@@ -629,7 +629,12 @@ function scheduledPayload(thread: ThreadKey, write: NonNullable<Infer<typeof com
 
 // An edit can fit in its RPC and still make the combined action impossible
 // to read. Reserve space for the collection header and owner status changes.
-function checkScheduleSize(action: Parameters<typeof scheduledRow>[0]) {
+function checkScheduleSize(action: Parameters<typeof scheduledRow>[0], retainedStep?: string) {
+  // The scheduler preserves an omitted step on update, including when the
+  // viewer was too old to read it. Budget for the resulting row.
+  if (action.review && retainedStep && action.review.continuation === undefined) {
+    action = { ...action, review: { ...action.review, continuation: retainedStep } };
+  }
   if (encodeCbor(scheduledRow(action, true, true)).length > 240 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
 }
 
@@ -690,7 +695,7 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
         if (!existing || !prior || (turn && prior.kind !== "turn") || (review && prior.kind !== "review")) return;
         const { operation: _, review: _review, turn: _turn, reschedule, ...fields } = scheduleWrite;
         const update = { id: existing.actionId, ...fields, ...payload, ...(reschedule && { scheduledFor: Number(scheduledAt) }) };
-        checkScheduleSize({ ...prior, ...update });
+        checkScheduleSize({ ...prior, ...update }, prior.review?.continuation);
         const result = await requireFn(backend.updateScheduledThreadAction)(update);
         return result.action.id;
       }
@@ -703,7 +708,7 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       if (existing) {
         if (!prior || base.kind !== prior.kind) return;
         const { kind: _, ...payload } = base;
-        checkScheduleSize({ ...prior, scheduledFor, ...payload });
+        checkScheduleSize({ ...prior, scheduledFor, ...payload }, prior.review?.continuation);
         const updated = await requireFn(backend.updateScheduledThreadAction)({ id: existing.actionId, scheduledFor, ...payload });
         return updated.action?.id ?? existing.actionId;
       }
