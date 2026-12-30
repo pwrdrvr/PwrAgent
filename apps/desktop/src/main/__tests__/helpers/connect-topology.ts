@@ -92,7 +92,7 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
       runAction: async () => ({ updatedAt: 2 }),
     },
     read: async () => ({ replay: {
-      messages: [{ id: "m", role: "assistant", text: state.text }], pagination: { hasPreviousPage: false },
+      entries: [], messages: [{ id: "m", role: "assistant", text: state.text }], pagination: { hasPreviousPage: false },
     } }) as unknown as Awaited<ReturnType<ConnectThreadOwner["read"]>>,
     replies: {
       ownerId: () => id,

@@ -124,7 +124,7 @@ it.each([
 it.each([31, 32, 65])("binds a sibling's project, thread and launch to one session, then honors revocation at T=%i", async count => {
   const { gateway, owners, reads, candidates } = await topology(gatewayId, ownerIds, undefined, {}, ["Studio", "Studio"]);
   const hub = owners[0]!, sibling = owners[1]!;
-  const version = Pwf3ConnectVersion.phoneRelay;
+  const version = count === 31 ? Pwf3ConnectVersion.phoneRelay : Pwf3ConnectVersion.placement;
   for (const a of [gateway, hub, sibling]) {
     for (const b of [gateway, hub, sibling]) if (a !== b) a.grants.set(b.id, 7);
     a.carrier.profiles = new Map(a.carrier.profiles).set(13, version);
@@ -169,7 +169,7 @@ it.each([31, 32, 65])("binds a sibling's project, thread and launch to one sessi
   const changed = vi.fn();
   const focus = new AbortController();
   viewer.focusThread(focus.signal, changed, () => {}, true);
-  const history = () => readHistory(viewer, { ...thread, remote: sibling.id });
+  const history = () => readHistory(viewer, { ...thread, remote: sibling.id }, undefined, "name", true, true);
   expect(transcriptItems((await history()).get(1))[0]!.get(3)).toBe(sibling.state.text);
   sibling.state.text = "New message";
   sibling.state.changed();
