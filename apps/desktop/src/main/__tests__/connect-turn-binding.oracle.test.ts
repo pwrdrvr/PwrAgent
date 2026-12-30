@@ -44,7 +44,7 @@ const phoneConsumers = new Map<string, "direct" | "direct and delegated">([
 // ConnectOperations validates the selector, admission and paired principal
 // before forwarding these to the shared owner services. A tag identifies
 // the consumer. Only the supported request shapes may reach it.
-const serviceQueries = new Set(["git.workingState", "git.diff", "git.preflight", "pty.list", "pty.state", "pty.snapshot"]);
+const serviceQueries = new Set(["git.workingState", "git.diff", "git.preflight", "git.review", "pty.list", "pty.state", "pty.snapshot"]);
 const serviceCommands = new Set(["git.merge", "operator.respond", "pty.open", "pty.reattach", "pty.detach", "pty.close"]);
 
 // Classify the consumer boundary, not the permissions or services installed on
@@ -90,6 +90,15 @@ it("detects both a lost viewer command and an accidental new phone route", () =>
   const desktop = getPwf3Operation("command.receipt", "git.squashMerge")!;
   expect(() => consumers({ ...known, phoneRoute: undefined })).toThrow("wrong delegated RPC consumer");
   expect(() => consumers({ ...desktop, phoneRoute: known.phoneRoute })).toThrow("wrong delegated RPC consumer");
+});
+
+it("delegates attached review reads and keeps general forge reads on desktop", () => {
+  const review = getPwf3Operation("domain.read", "git.review")!;
+  const forge = getPwf3Operation("domain.read", "git.forge")!;
+  expect(consumers(review).delegatedPhone).toBe("ConnectDelegation");
+  expect(consumers(forge).delegatedPhone).toBe("outside delegated unary RPCs");
+  expect(() => consumers({ ...review, phoneRoute: undefined })).toThrow("wrong delegated RPC consumer for domain.read/git.review");
+  expect(() => consumers({ ...forge, phoneRoute: review.phoneRoute })).toThrow("wrong delegated RPC consumer for domain.read/git.forge");
 });
 
 it.each([
