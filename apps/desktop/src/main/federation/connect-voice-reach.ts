@@ -54,15 +54,15 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
   name: () => string;
   localCommand: (phone: Session, method: string, params: DetCbor, signal: AbortSignal, budget: number) => Promise<DetCbor>;
 }): PhoneReach {
-  const remote = async (owner: string, method: string, params: DetCbor) => {
-    const result = await relay.request(session(), owner, method, params, AbortSignal.timeout(BUDGET_MS), BUDGET_MS);
+  const remote = async (owner: string, method: string, params: DetCbor, signal = AbortSignal.timeout(BUDGET_MS)) => {
+    const result = await relay.request(session(), owner, method, params, signal, BUDGET_MS);
     if (!result.ok) {
       const { code } = result.error, text = ("message" in result.error && result.error.message) || refused(code);
       throw code === E.ERR_DEADLINE_EXCEEDED || code === E.ERR_PEER_DISCONNECTED ? new UnansweredError(text) : new Error(text);
     }
     return result.value;
   };
-  async function request(owner: string | undefined, call: ViewerInboxCall) {
+  async function request(owner: string | undefined, call: ViewerInboxCall, readSignal?: AbortSignal) {
     const phone = session();
     const send = async (command: InboxCall) => {
       if (command.tag === "item" && owner && starts) {
@@ -77,9 +77,11 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
       }
       const params = encodeInboxCall(command.tag === "item" && !owner && caller(phone).allows(15n)
         ? { ...command, identifyStart: true } : command);
+      const signal = command.tag === "list" && readSignal
+        ? AbortSignal.any([phone.signal, readSignal]) : AbortSignal.timeout(BUDGET_MS);
       const reply = owner === undefined
-        ? await inbox.call(params, { ...caller(phone), decides: () => true }, AbortSignal.timeout(BUDGET_MS))
-        : await remote(owner, "connect.inbox", params);
+        ? await inbox.call(params, { ...caller(phone), decides: () => true }, signal)
+        : await remote(owner, "connect.inbox", params, signal);
       return decodeInboxReply(command.tag, reply);
     };
     if (call.tag !== "decide") return send(call);
@@ -261,8 +263,18 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
       void answer.then(yes => { if (!yes && shares.get(owner) === entry) shares.delete(owner); });
       return answer;
     },
-    inbox: async <K extends ViewerInboxCall["tag"]>(owner: string | undefined, call: Extract<ViewerInboxCall, { tag: K }>) =>
-      await request(owner, call) as InboxReply<K>,
+    inboxCurrent: owner => {
+      const phone = session();
+      const route = owner === undefined ? undefined : gateway.threads?.(phone, owner);
+      return () => {
+        if (session() !== phone || phone.signal.aborted) return false;
+        if (owner === undefined) return true;
+        const live = gateway.threads?.(phone, owner);
+        return !!live && typeof live !== "string" && !!route && typeof route !== "string" && live.session === route.session;
+      };
+    },
+    inbox: async <K extends ViewerInboxCall["tag"]>(owner: string | undefined, call: Extract<ViewerInboxCall, { tag: K }>, signal?: AbortSignal) =>
+      await request(owner, call, signal) as InboxReply<K>,
     prepareMerge: async (owner, target, signal, card) => {
       const phone = session(), peer = owner ?? phone.localId;
       if (!peer || !phone.authenticatedConnectIngress || !mergeCompatible()) return;

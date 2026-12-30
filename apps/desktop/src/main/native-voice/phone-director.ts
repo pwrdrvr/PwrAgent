@@ -35,7 +35,7 @@ const tool = (name: string, description: string, properties: Record<string, obje
 
 export function phoneDirectorSpec(acts: boolean, canEnd = false, board = false): PhoneDirector["spec"] {
   const read = [
-    tool("list_waiting", "Lists what waits on the person on every connected computer: approvals, agents’ questions and to-do cards. It shows the same threads on the phone.", {}, []),
+    tool("list_waiting", "Lists approvals, agents’ questions and to-do cards on reachable computers. If partial, mention the gap. An unanswered computer has an unknown count.", {}, []),
     tool("read_waiting", "Reads all of one waiting item: what is asked, its answers, or a to-do card’s prompt.", { key, instanceId }, ["key"]),
   ];
   if (board) read.push(tool("factory_status", [

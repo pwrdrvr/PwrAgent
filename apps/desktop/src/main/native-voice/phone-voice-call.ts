@@ -11,6 +11,7 @@ import { isVoiceApproval, planVoiceRequest } from "./voice-request";
 import { mergeCard, mergeQuestion, sameMergeCard, type MergeTarget, type VoiceMerge } from "./voice-merge";
 import { PhonePlacement } from "./phone-placement";
 import { PhoneFactory, type PhoneBoard } from "./phone-factory";
+import { phoneReads } from "./phone-reads";
 
 const log = getMainLogger("pwragent:phone-voice");
 
@@ -56,7 +57,9 @@ export type PhoneReach = {
   shares(owner: string, discovered?: boolean): Promise<boolean>;
   /** Same read-only board as Inbox, only on a capable phone link. */
   factory?(owner: string | undefined, signal: AbortSignal): Promise<PhoneBoard>;
-  inbox<K extends InboxCall["tag"]>(owner: string | undefined, call: Extract<InboxCall, { tag: K }>): Promise<InboxReply<K>>;
+  /** Pin the route for a list read while other owners are still answering. */
+  inboxCurrent?(owner: string | undefined): () => boolean;
+  inbox<K extends InboxCall["tag"]>(owner: string | undefined, call: Extract<InboxCall, { tag: K }>, signal?: AbortSignal): Promise<InboxReply<K>>;
   /** Runs one action of a to-do card, exactly as its button on the phone does. */
   todo(owner: string | undefined, item: InboxReply<"item">, action: "done" | "run", as: ActionId, phoneStart?: import("../federation/connect-start-admission").PhoneStart): Promise<void>;
   prepareMerge?(owner: string | undefined, target: MergeTarget, signal: AbortSignal,
@@ -138,6 +141,7 @@ export class PhoneVoiceCall {
   private approvalsConfirmed = true;
   private muted = true;
   private mergeLife = new AbortController();
+  private inboxLife = new AbortController();
   // The code distinguishes late transcripts, including across a reconnect.
   // It is not authentication. Never issue the same code twice in a call.
   private readonly firstCode = randomInt(9000);
@@ -178,6 +182,7 @@ export class PhoneVoiceCall {
     this.ended = true;
     this.placementLine.abort();
     this.factory.cancel();
+    this.inboxLife.abort();
     this.mergeLife.abort();
     this.finish(this.asked?.consent?.withdraw() ?? []);
     this.asked = undefined;
@@ -228,6 +233,8 @@ export class PhoneVoiceCall {
     this.placementLine.abort();
     this.factory.cancel();
     this.placementLine = new AbortController();
+    this.inboxLife.abort();
+    this.inboxLife = new AbortController();
     this.visibleConfirmed = false;
     this.approvalsConfirmed = false;
     this.muted = true;
@@ -347,19 +354,12 @@ export class PhoneVoiceCall {
     const pending = "An approval is still in your inbox.";
     if (this.asked && isVoiceApproval(this.asked.item.kind)) return pending;
     const unknown = "Check your inbox for any pending approvals.";
-    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const result = await Promise.race([
-        this.waitingPages(), new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 2_000); }),
-      ]);
-      const pages = result?.pages;
-      if (pages?.some(({ page }) => page?.items.some(item => isVoiceApproval(item.kind) && !item.answered))) return pending;
-      // A disconnected phone can lose access to every computer at once.
-      return !result?.complete || !pages?.length || pages.some(({ page }) => !page || page.withheld || page.total > page.items.length) ? unknown : "";
+      const { pages, partial } = await this.waitingPages(2_000);
+      if (pages.some(({ page }) => page?.items.some(item => isVoiceApproval(item.kind) && !item.answered))) return pending;
+      return partial ? unknown : "";
     } catch {
       return unknown;
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -816,53 +816,66 @@ export class PhoneVoiceCall {
     return { computer: this.label(owner), title: item.threadTitle ?? "Untitled thread" };
   }
 
-  private async waitingPages() {
-    const computers = this.reach.candidates?.() ?? this.reach.computers();
-    let discarded = false;
-    const incomplete = () => { discarded = true; };
-    const read = async ({ owner, label }: PhoneComputer) => {
-      if (owner && this.reach.discover && !await this.reach.discover(owner, incomplete).catch(incomplete)) return;
+  private async waitingPages(budgetMs?: number) {
+    const { signal } = this.inboxLife;
+    this.allow(undefined, READ);
+    const computers = this.reach.candidates?.() ?? this.reach.computers().filter(({ owner }) => {
+      const access = this.reach.access(owner);
+      return access === "offline" || (access & READ) === READ;
+    });
+    const visited = new Map<PhoneComputer, (() => boolean) | undefined>();
+    const hidden = new Set<PhoneComputer>();
+    const answers = await phoneReads(computers, signal, async (computer, abort) => {
+      const { owner } = computer;
+      if (owner && this.reach.discover) {
+        let incomplete = false;
+        const unknown = () => { incomplete = true; };
+        const granted = await this.reach.discover(owner, unknown).catch(unknown);
+        if (abort.aborted) return;
+        if (!granted) {
+          // A refused candidate is outside this phone's scope. An unfinished
+          // check still rules out a total, without naming the candidate.
+          if (!incomplete) hidden.add(computer);
+          return;
+        }
+      }
       const access = this.reach.access(owner);
       if (access === "offline" || (access & READ) !== READ) return;
-      const current = owner && this.reach.pin?.(owner);
-      try {
-        const page = await this.reach.inbox(owner, { tag: "list" });
-        return { owner, label, page, current };
-      } catch (error) {
-        if (!current || current()) return { owner, label, error: reason(error), current };
-        incomplete();
-      }
-    };
-    const pages = new Map<PhoneComputer, Awaited<ReturnType<typeof read>>>();
-    const complete = await visitOwners(computers, () => !this.ended, async computer => {
-      pages.set(computer, await read(computer));
+      visited.set(computer, owner ? this.reach.pin?.(owner) : undefined);
+      const current = this.reach.inboxCurrent?.(owner);
+      return { current, page: await this.reach.inbox(owner, { tag: "list" }, abort) };
+    }, budgetMs);
+    if (signal.aborted) throw new Refusal("The phone connection changed. Ask again.");
+    this.allow(undefined, READ);
+    const pages = answers.flatMap((answer, i) => {
+      const computer = computers[i]!;
+      if (!visited.has(computer) || visited.get(computer)?.() === false) return [];
+      const access = this.reach.access(computer.owner);
+      if (access !== "offline" && (access & READ) !== READ) return [];
+      const page = access === "offline" || answer?.current?.() === false ? undefined : answer?.page;
+      return [{ ...computer, page }];
     });
-    const visible = computers.flatMap(computer => {
-      const result = pages.get(computer);
-      if (!result) return [];
-      if (result.current && !result.current()) {
-        incomplete();
-        return [];
-      }
-      return [result];
-    });
-    return { pages: visible, complete: complete && !discarded && visible.every(result => !!result.page) };
+    const complete = pages.length > 0 && pages.length + hidden.size === computers.length && pages.every(({ page }) => !!page);
+    const partial = !complete || pages.some(({ page }) => !page || page.withheld || page.total > page.items.length);
+    return { pages, complete, partial };
   }
 
   private async waiting() {
-    const { pages, complete } = await this.waitingPages();
+    const { pages, complete, partial } = await this.waitingPages();
     const items = pages.flatMap(({ owner, label, page }) => (page?.items ?? []).map(item => ({ owner, label, item })))
       .sort((left, right) => Number(!!right.item.blocking) - Number(!!left.item.blocking) || right.item.openedAtMs - left.item.openedAtMs);
     const name = this.labels();
-    this.show("Waiting on you", items.flatMap(({ owner, item }) => this.row({ backend: item.backend, threadId: item.threadId, title: item.threadTitle, instanceId: owner, needsInput: true }, name)));
+    this.show("Waiting on you", items.flatMap(({ owner, item }) => this.row({ backend: item.backend, threadId: item.threadId, title: item.threadTitle, instanceId: owner, needsInput: true }, name)),
+      this.shown?.title === "Waiting on you");
     return {
+      partial: partial || items.length > MAX_WAITING,
       ...(complete ? { total: pages.reduce((sum, { page }) => sum + (page?.total ?? 0), 0) } : { incomplete: true }),
       items: items.slice(0, MAX_WAITING).map(({ owner, label, item }) => ({
         key: item.key, ...(owner ? { instanceId: owner } : {}), computer: label, kind: item.kind, label: item.label, title: item.title, detail: item.detail,
         thread: item.threadTitle, threadId: item.threadId, backend: item.backend, minutesWaiting: Math.max(0, Math.round((Date.now() - item.openedAtMs) / 60_000)),
         pausesItsThread: item.blocking, alreadyAnswered: item.answered,
       })),
-      computers: pages.map(({ label, page, error }) => ({ computer: label, waiting: page?.total ?? 0, ...(error ? { error } : {}),
+      computers: pages.map(({ label, page }) => ({ computer: label, ...(page ? { waiting: page.total } : { error: "No current Inbox answer." }),
         ...(page?.withheld ? { note: "This link may not show its approvals." } : {}) })),
     };
   }

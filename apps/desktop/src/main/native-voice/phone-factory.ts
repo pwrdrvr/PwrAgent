@@ -1,6 +1,7 @@
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
 import type { ConnectFactoryBoardRow as Row } from "@pwragent/shared/contracts/pwf3-registry";
 import type { PhoneComputer, PhoneReach } from "./phone-voice-call";
+import { maxPhoneComputers, phoneReads } from "./phone-reads";
 
 type Missing = "offline" | "denied" | "update" | "unavailable";
 export type PhoneBoard = { status: Missing } | {
@@ -11,8 +12,6 @@ export type PhoneBoard = { status: Missing } | {
   current(): boolean;
 };
 
-type Source = PhoneComputer & { result?: PhoneBoard };
-const maxComputers = 32; // One gateway plus the dashboard owner limit.
 const readMask = 3;
 const priority: Record<Row["state"], number> = {
   needs_you: 0, failed: 1, not_checking: 2, held: 3, paused: 4, unknown: 5, working: 6, quiet: 7, recent: 8,
@@ -69,43 +68,26 @@ export class PhoneFactory {
       // No guessing or substitution if a specific owner isn't reachable.
       known.set(id, this.seen.get(id) ?? "Requested computer");
     }
-    const selected: Source[] = [];
+    const selected: PhoneComputer[] = [];
     let omitted = false;
     for (const [owner, label] of known) {
       if (id && id !== (owner ?? local)) continue;
-      if (selected.length === maxComputers) { omitted = true; break; }
+      if (selected.length === maxPhoneComputers) { omitted = true; break; }
       selected.push({ owner, label });
     }
-    // One request per owner with one shared deadline. A slow or unreachable
-    // peer may cost this read its own results, never the other owners' rows.
-    const deadline = new AbortController();
-    const timer = setTimeout(() => deadline.abort(), 4_000);
-    const signal = AbortSignal.any([deadline.signal, active.signal]);
-    let next = 0;
-    const worker = async () => {
-      while (next < selected.length && !signal.aborted) {
-        const source = selected[next++]!;
+    try {
+      const answers = await phoneReads(selected, active.signal, async ({ owner }, signal): Promise<PhoneBoard> => {
         // Previously seen names explain gaps, never authorize a new read.
         // A caller-supplied ID cannot discover an unlisted computer either.
-        if (!visible.has(source.owner)) continue;
-        const access = reach.access(source.owner);
-        if (!available(access)) {
-          source.result = { status: access === "offline" ? "offline" : "denied" };
-          continue;
-        }
-        try { source.result = await reach.factory!(source.owner, signal); }
-        catch { source.result = { status: "unavailable" }; }
-      }
-    };
-    try {
-      const interrupted = new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
-      await Promise.race([
-        Promise.all(Array.from({ length: Math.min(4, selected.length) }, worker)),
-        interrupted,
-      ]);
+        if (!visible.has(owner)) return { status: "unavailable" };
+        const access = reach.access(owner);
+        if (!available(access)) return { status: access === "offline" ? "offline" : "denied" };
+        return reach.factory!(owner, signal);
+      });
       if (active.signal.aborted || !available(reach.access(undefined))) throw new Error("The phone connection changed. Ask again.");
       const matches: ReturnType<typeof item>[] = [];
-      const computers = selected.map(({ owner, label, result }) => {
+      const computers = selected.map(({ owner, label }, index) => {
+        const result = answers[index];
         if (!visible.has(owner)) return { instanceId: owner, computer: label,
           status: owner && this.seen.has(owner) ? "offline" as const : "unavailable" as const };
         const access = reach.access(owner);
@@ -120,7 +102,7 @@ export class PhoneFactory {
         if (!result.current()) return { instanceId, computer, status: "unavailable" as const };
         if (owner) {
           this.seen.set(owner, label);
-          if (this.seen.size > maxComputers) this.seen.delete(this.seen.keys().next().value!);
+          if (this.seen.size > maxPhoneComputers) this.seen.delete(this.seen.keys().next().value!);
         }
         const partial = result.total > result.rows.length || result.rows.some(row => row.partial);
         const counts: Partial<Record<Row["state"], number>> = {};
@@ -138,7 +120,6 @@ export class PhoneFactory {
         computers, omitted, items: matches.slice(0, limit), more: Math.max(0, matches.length - limit),
       };
     } finally {
-      clearTimeout(timer);
       if (this.active === active) this.active = undefined;
     }
   }

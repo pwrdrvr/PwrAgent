@@ -21,18 +21,96 @@ function ok(owner: Owner, current = () => true): PhoneBoard {
     { kind: "workflow", state: "working", title: owner ?? "home", thread: { backend: "codex", threadId: "same" } },
   ] };
 }
-function call(reach: PhoneReach) {
+function call(reach: PhoneReach, tool = "factory_status") {
   const events: VoiceEvent[] = [];
   const line = new PhoneVoiceCall(reach, {
     emit: event => events.push(event), device: "phone", approvals: true, acts: true, speak: async () => {},
   });
   const read = async (args: object = {}) => {
-    const reply = await line.director().call({ own: true, tool: "factory_status", arguments: args },
+    const reply = await line.director().call({ own: true, tool, arguments: args },
       async () => { throw new Error("Unexpected forwarding"); }) as { success: boolean; contentItems: { text: string }[] };
     return { success: reply.success, value: JSON.parse(reply.contentItems[0]!.text) };
   };
   return { line, read, events };
 }
+
+const waiting = (owner: Owner) => ({
+  total: 1, withheld: false, items: [{ key: "same", kind: "approval", label: "Approval",
+    title: owner ?? "home", openedAtMs: 1, backend: "codex", threadId: "same", threadTitle: owner ?? "home" }],
+});
+
+it.each(["timeout", "revoke", "replace", "reconnect", "end"] as const)(
+  "keeps responsive Inbox answers and rejects stale evidence across %s", async change => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const gate = Promise.withResolvers<void>();
+    let stalled: AbortSignal | undefined;
+    let valid = true;
+    const reach = world({
+      access: owner => owner === "mini" && !valid && change === "revoke" ? 0 : 3,
+      inbox: (async (owner: Owner, _call: unknown, signal?: AbortSignal) => {
+        if (owner === "laptop") { stalled = signal; await gate.promise; }
+        return waiting(owner);
+      }) as unknown as PhoneReach["inbox"],
+    });
+    const { line, events, read } = call({
+      ...reach, inboxCurrent: (owner: Owner) => () => owner !== "mini" || valid || change !== "replace",
+    }, "list_waiting");
+    try {
+      const pending = read();
+      await vi.advanceTimersByTimeAsync(0);
+      valid = false;
+      if (change === "end" || change === "reconnect") line[change]();
+      await vi.advanceTimersByTimeAsync(4_000);
+      // The blocked peer ignores cancellation. Its late answer can neither
+      // change a result nor appear in the next phone session.
+      const beforePeer = await Promise.race([pending, Promise.resolve(undefined)]);
+      gate.resolve();
+      const result = await pending;
+      expect(beforePeer).toBe(result);
+      expect(stalled?.aborted).toBe(true);
+      const shown = events.filter(e => e.kind === "threads");
+      if (change === "end" || change === "reconnect") {
+        expect(result.success).toBe(false);
+        expect(shown).toHaveLength(0);
+      } else {
+        const labels = change === "timeout" ? ["M4", "M2"] : ["M4"];
+        expect(result.success).toBe(true);
+        expect(result.value.partial).toBe(true);
+        expect(result.value.total).toBe(labels.length);
+        expect(result.value.items.map((item: { computer: string }) => item.computer)).toEqual(labels);
+        expect(shown.at(-1)?.threads.map(t => t.computer)).toEqual(labels);
+        expect(result.value.computers.find((c: { computer: string }) => c.computer === "M5")).not.toHaveProperty("waiting");
+        if (change === "revoke") expect(JSON.stringify(result.value)).not.toContain("M2");
+      }
+    } finally {
+      gate.resolve();
+      line.end();
+      vi.useRealTimers();
+    }
+  });
+
+it("bounds concurrent Inbox reads and reports a truncated owner list", async () => {
+  for (const size of [8, 16, 32, 48]) {
+    let peak = 0, active = 0, seen = 0;
+    const computers = vi.fn(() => [home, ...Array.from({ length: size - 1 }, (_, i) => ({ owner: String(i), label: "Mac " + i }))]);
+    const { read, line } = call(world({
+      computers,
+      inbox: (async (owner: Owner) => {
+        seen++;
+        peak = Math.max(peak, ++active);
+        await Promise.resolve();
+        active--;
+        return waiting(owner);
+      }) as unknown as PhoneReach["inbox"],
+    }), "list_waiting");
+    const result = await read();
+    line.end();
+    expect(peak).toBeLessThanOrEqual(4);
+    expect(seen).toBe(Math.min(size, 32));
+    expect(result.value.partial).toBe(size > 32);
+    expect(computers.mock.calls.length).toBeLessThanOrEqual(2);
+  }
+});
 
 it("only speaks evidence covered by the same session and grant when the last answer arrives", async () => {
   // Hold the gateway until the network has delivered both the policy edit and
