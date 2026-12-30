@@ -11,6 +11,8 @@ import type { DurableRequestReceipt } from "./durable-turn-request-storage";
 export interface CommandCaller {
   authenticatedOrigin: string;
   callerNamespace?: string;
+  /** Verified local Connect host, never a value from a command or a route. */
+  readonly pairedMergeHost?: string;
   grants: bigint;
   /** On the performance.now() clock, so a wall-clock change cannot expire live work. */
   readonly monotonicDeadline?: number;
@@ -102,6 +104,14 @@ export function hasTransientResult(tag: Receipt["tag"]) {
 }
 
 type Command = Dispatch | Lookup;
+
+/** A direct phone addresses its pairing host. Keep that owner in the hashed
+ * payload and receipt, but keep the native journal keyed by the desktop. */
+export function commandWireOwner(owner: string, caller: CommandCaller, request: Command) {
+  return request.tag === "git.merge" && caller.callerNamespace === undefined
+    ? caller.pairedMergeHost ?? owner : owner;
+}
+
 export function matchCommand(encode: Encode, request: Command, prior: Receipt, hash?: Uint8Array) {
   const target = commandSchemas(request.tag).lookup;
   const bytes = (value: Command | Receipt) => encode(encodeValue(target, {
@@ -157,7 +167,7 @@ export class CommandReceipts {
 
   private identity(caller: CommandCaller, request: Command) {
     const { authenticatedOrigin, callerNamespace } = caller;
-    if (!authenticatedOrigin || request.owner !== this.owner || request.callerScope !== callerNamespace
+    if (!authenticatedOrigin || request.owner !== commandWireOwner(this.owner, caller, request) || request.callerScope !== callerNamespace
       || ("owner" in request.target && request.target.owner !== this.owner)) {
       throw new CommandError(E.ERR_SCOPE_DENIED);
     }

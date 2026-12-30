@@ -10,7 +10,7 @@ import { resolveTurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import { revision as wireRevision } from "@pwragent/federation/pwf3/cbor";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { projectWorkspaceGitSummary } from "@pwragent/owner-core/pwf3-domain-projections";
-import { CommandError, type CommandProgress, type CommandReceiptStore, type CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
+import { CommandError, commandWireOwner, type CommandProgress, type CommandReceiptStore, type CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { FederationCapability, FederationLoadStatus } from "@pwragent/shared/contracts/federation";
 import { navigationWorkingStatePath } from "@pwragent/shared/navigation-query-events";
 import { resolveLandedPullRequest } from "@pwragent/shared/landed-pull-request";
@@ -1175,7 +1175,7 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   if (context.currentAccess && !live) deny();
   if (live) context = { ...context, grants: context.grants & live.grants, threadAuthority: live.threadAuthority };
   const caps = live?.caps ?? options.capabilities(viewer);
-  if (("owner" in request && request.owner !== options.owner)
+  if (("owner" in request && request.owner !== commandWireOwner(options.owner, context, request))
     || !viewer || viewer === options.owner || (mask & ~context.grants)
     || ("owner" in target && target.owner !== options.owner)
     || !caps.includes(capability) || !options.authorize(context, request, caps)) deny();
