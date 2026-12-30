@@ -476,15 +476,18 @@ it("accounts for each backend name once, including four retired handlers", () =>
   }
 });
 
-it("keeps MCP details on THREADS_CORE v5 and requires v13 for authorization failures", () => {
+it("negotiates each MCP report extension without moving the earlier request floors", () => {
   const operation = getPwf3Operation("domain.read", "mcp.describe")!;
   const thread = { backend: "codex", threadId: "worker" };
-  for (const diagnostics of [false, true]) {
+  for (const version of [5, 13, 23]) {
     const wire = encodeValue(operation.requestSchema, {
-      tag: "mcp.describe", selector: { thread, mcpDetails: true, ...(diagnostics && { mcpAuthorizationFailures: true }) },
+      tag: "mcp.describe", selector: {
+        thread, mcpDetails: true, ...(version >= 13 && { mcpAuthorizationFailures: true }),
+        ...(version >= 23 && { mcpEventDiscovery: true }),
+      },
     });
     expect(operation.resolve(wire)).toMatchObject({
-      profileId: ProfileId.THREADS_CORE, profileVersion: diagnostics ? 13 : 5,
+      profileId: ProfileId.THREADS_CORE, profileVersion: version,
     });
   }
 });

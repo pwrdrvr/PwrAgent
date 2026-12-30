@@ -14,6 +14,7 @@ import {
   PWF3_EARLIER_TURNS_VERSION,
   PWF3_LAUNCH_ORIGIN_VERSION,
   PWF3_MCP_AUTHORIZATION_FAILURES_VERSION,
+  PWF3_MCP_EVENT_DISCOVERY_VERSION,
   PWF3_PIN_PAGE_VERSION,
   PWF3_WINDOW_SUMMARY_VERSION,
   Pwf3CollectionId as Id,
@@ -5041,6 +5042,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const result = await client.read({ tag: "mcp.describe", selector: {
       thread: identity(request), mcpDetails: true,
       ...(client.threadsVersion >= PWF3_MCP_AUTHORIZATION_FAILURES_VERSION && { mcpAuthorizationFailures: true as const }),
+      ...(client.threadsVersion >= PWF3_MCP_EVENT_DISCOVERY_VERSION && { mcpEventDiscovery: true as const }),
     } });
     if (!result.mcpReport) unsupported();
     return { backend: request.backend, threadId: request.threadId, ...result.mcpReport };

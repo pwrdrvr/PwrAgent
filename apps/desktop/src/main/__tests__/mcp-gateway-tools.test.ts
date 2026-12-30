@@ -113,6 +113,41 @@ describe("fixed MCP gateway tools", () => {
     expect(await search(false)).toEqual({ tools: [], unavailable: [] });
   });
 
+  it("offers Events recovery only for proven delays on visible, still selected routes", async () => {
+    let selected = true;
+    let allow = true;
+    let deselect = false;
+    let tools = [tool()];
+    let eventDiscovery: "late" | "timed_out" | "unavailable" = "late";
+    const service = new McpGatewayToolService({
+      selectedConnections: async () => selected ? ["one"] : [],
+      connections: { requestGatewayToolOperation: async (request) => {
+        expect(request.skills).toBeUndefined();
+        if (deselect) selected = false;
+        return { tools, serverName: "one", ...(request.eventDiscovery ? { eventDiscovery } : {}) };
+      } },
+      approve: async () => false,
+      toolAllowed: () => allow,
+    });
+    const search = async (query = "events") => (await service.search({ query }, { ...context, backend: "acp:fixture" })).unavailable;
+    expect(await search("look")).toEqual([]);
+    expect(await search()).toEqual([{
+      connectionId: "one", toolName: "pwragent_events_list", message: expect.stringMatching(/Reconnect.*PwrAgent MCPs/),
+    }]);
+    allow = false;
+    expect(await search()).toEqual([]);
+    allow = true;
+    tools = [tool("one", "pwragent_events_list")];
+    expect(await search("pwragent_events_list")).toEqual([]);
+    tools = [];
+    eventDiscovery = "timed_out";
+    expect(await search()).toMatchObject([{ message: expect.stringMatching(/did not answer/) }]);
+    eventDiscovery = "unavailable";
+    expect(await search()).toMatchObject([{ message: expect.stringMatching(/did not offer/) }]);
+    deselect = true;
+    expect(await search()).toEqual([{ connectionId: "one", message: expect.stringContaining("no longer selected") }]);
+  });
+
   it("drops resource routes when selection changes during discovery", async () => {
     const f = fixture();
     const serverNameInAgent = vi.fn(() => "pwragent_one_native");

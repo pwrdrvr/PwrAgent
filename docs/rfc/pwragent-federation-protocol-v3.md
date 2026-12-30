@@ -554,7 +554,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x7ded` | `{1:2,2:22,3:1,4:1,5:4,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:24}` | 8191 |
+| Current desktop | `0x7ded` | `{1:2,2:23,3:1,4:1,5:4,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:24}` | 8191 |
 | Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:4,10:1,13:25}` | 639 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x7dec`). Set bit 9 only while a native QUIC link is available (`0x7fed` with compression).
@@ -1005,6 +1005,8 @@ For this variant alone, Dispatch and Receipt carry the V1 canonical SHA-256 dige
 **PR merge methods, admin bypass, and viewer desktop operations (THREADS_CORE v11).** Append optional `method` (`squash`, `merge`, `rebase`) and optional boolean `bypassChecks` to `git.preflight` (selector keys 3 and 4) and `git.squashMerge` (typedInput keys 5 and 6), preserving `strategy: "squash"` at key 3 for v1.6.32 compatibility; require v11 at every hop whenever `method !== "squash"` or `bypassChecks` is true, and require `viewerCanMergeAsAdmin` on a non-stacked GitHub PR before applying `--admin`. Append optional `mergeProtectionBlocked` (key 36) and `viewerCanMergeAsAdmin` (key 37) to `pullRequest`, omitting both keys whenever encoding for a link or viewer below `THREADS_CORE` v11 so closed `<= v10` decoders never see unregistered keys. Append optional true `viewer` to `admin.applications` (selector key 4), `admin.workspace` (selector key 2), and the owner targets of `admin.launch`, `admin.reloadMcp`, `admin.icon`, `admin.name`, and `admin.intake` (target key 2, both dispatch and receipt lookup). Viewer-scoped desktop UI reads require mask 3 (`remote_window`), and viewer-scoped desktop UI commands require mask 4 (plus 512 when `admin.intake` attaches `resources`) and their operation capability with no delegated caller namespace, leaving privileged peer-admin operations behind `SCOPE_PEER_ADMIN` and `native_peer_admins`. Full-peer gateway pins carry migrated `SCOPE_GIT_WRITE` bidirectionally alongside `SCOPE_FACTORY_OPERATE`.
 
 **MCP authorization failures (THREADS_CORE v13).** When every hop supports v13, a viewer may request `mcpAuthorizationFailures: true` (selector key 5) alongside `mcpDetails: true` (key 4) on `mcp.describe`. The owner omits `authorizationFailures` (`mcpReport` key 7) unless the viewer opts in. The existing details request still requires only v5.
+
+**MCP Events discovery (THREADS_CORE v23).** When every hop supports v23, a viewer can request `mcpEventDiscovery: true` (selector key 6) with `mcpDetails` on `mcp.describe`. Only then may a connection in `mcpReport` carry `eventDiscovery` (key 9). Optional keys 1 and 2 report the native and gateway sessions separately. Each is one of `legacy`, `unavailable`, `available`, `timed_out` or `late`. The owner reports only ready local sessions with Events enabled. No command runs to answer this request.
 
 **Star Map intake (THREADS_CORE v15).** A viewer sends `pwragentOrigin: true` on `launchpad.materialize` for a plain PwrAgent intake launch. It requires v15 at every hop. Reject the launch if the route cannot preserve its origin or if the request also carries `messageOrigin`.
 

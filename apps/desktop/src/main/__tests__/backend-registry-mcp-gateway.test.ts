@@ -153,6 +153,24 @@ describe("backend MCP gateway dispatch", () => {
     );
   });
 
+  it.each([false, true])("projects only active Events routes into the thread report (gateway only %s)", async (only) => {
+    await registry.close();
+    const eventDiscovery = { native: "late", gateway: "available" } as const;
+    const readThreadSessionStates = vi.fn(async () => ({
+      one: { native: "ready", gateway: "ready", eventDiscovery },
+      removed: { native: "ready", gateway: "not_started", eventDiscovery: { native: "late" } },
+    }));
+    createRegistry({ registerBridge, requestGatewayToolOperation: operation, readThreadSessionStates } as unknown as McpConnectionGatewayService);
+    vi.spyOn(registryModules(registry).threadMcpConnections, "readThreadMcpConnections")
+      .mockResolvedValue({ connectionIds: ["one"], providerServersEnabled: true });
+    vi.spyOn(internals.acpBackend, "usesManagedMcpGateway").mockReturnValue(only);
+    const report = await registry.describeThreadMcpConnections({ backend: "acp:fixture", threadId: "thread-1" });
+    expect(report.connections.map((entry) => [entry.connectionId, entry.eventDiscovery]))
+      .toEqual([["one", only ? { gateway: "available" } : eventDiscovery]]);
+    expect(registerBridge).not.toHaveBeenCalled();
+    expect(operation).not.toHaveBeenCalled();
+  });
+
   it("bounds bridge registration, retains selected order and starts cwd inventory while bridges wait", async () => {
     const ids = Array.from({ length: 7 }, (_, index) => `selected-${index}`);
     await store.setThreadMcpConnectionIds({ backend: "codex", threadId: "thread-2", connectionIds: ids });

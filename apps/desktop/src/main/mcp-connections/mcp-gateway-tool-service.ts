@@ -4,7 +4,7 @@ import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import type { CallToolResult, ElicitRequestParams, Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
 import type { McpConnectionGatewayService } from "./mcp-connection-gateway-service";
-import { gatewayCatalogRevision, validateGatewayArguments, type McpGatewayCatalog, type McpGatewayInvocation, type McpGatewayTool, type McpGatewaySource, type McpGatewayIdentity } from "./mcp-gateway-catalog";
+import { eventDiscoveryDelayNotice, gatewayCatalogRevision, validateGatewayArguments, type McpGatewayCatalog, type McpGatewayInvocation, type McpGatewayTool, type McpGatewaySource, type McpGatewayIdentity } from "./mcp-gateway-catalog";
 import {
   MCP_CONNECTION_TOOL_MAX_TOTAL_TIMEOUT_MS,
   MCP_CONNECTION_TOOL_TIMEOUT_MS,
@@ -219,6 +219,10 @@ export class McpGatewayToolService {
       const permittedToolConnections = new Set<string>();
       let candidateBytes = 0;
       const unavailable: McpGatewaySearchResult["unavailable"] = [];
+      const terms = args.query.toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter(Boolean);
+      const eventTool = terms.find((term) => term === "pwragent_events_list" || term === "pwragent_events_poll");
+      const asksForEvents = Boolean(eventTool) || terms.includes("events") || terms.includes("event");
+      const eventOutcomes = new Map<string, NonNullable<McpGatewayCatalog["eventDiscovery"]>>();
       const resourceTools = context.backend === "codex"
         ? { listTool: "list_mcp_resources" as const, readTool: "read_mcp_resource" as const }
         : context.backend === "claude"
@@ -262,7 +266,7 @@ export class McpGatewayToolService {
               signal: connectionSignal, deadlineAt: connectionDeadlineAt,
               onSignInRequired: this.signInElicitation(connectionId, context, connectionSignal),
               // A skill is a resource, so only a backend with a resource reader asks.
-              ...(resourceTools || readsContext ? { skills: true } : {}),
+              ...(resourceTools || readsContext ? { skills: true } : asksForEvents ? { eventDiscovery: true } : {}),
               ...(readsContext ? { contextOnToolListError: true } : {}),
             }) as McpGatewayTool[] | McpGatewayCatalog;
             await this.requireSelected(connectionId, context, signal);
@@ -277,6 +281,13 @@ export class McpGatewayToolService {
               if (listed.serverSkills) skills.set(connectionId, listed.serverSkills);
               if (readsContext && listed.contextMethods?.length) contextMethods.set(connectionId, listed.contextMethods);
               if (listed.toolListError) unavailable.push({ connectionId, message: listed.toolListError.slice(0, 180) });
+              // A server can have ordinary tools with these names. Never
+              // contradict its catalog or report a policy-filtered tool.
+              if (asksForEvents && listed.eventDiscovery && !listed.toolListError
+                && !tools.some(({ toolName }) => eventTool ? toolName === eventTool
+                  : toolName === "pwragent_events_list" || toolName === "pwragent_events_poll")) {
+                eventOutcomes.set(connectionId, listed.eventDiscovery);
+              }
             }
             if (tools.length > 0) listsTools.add(connectionId);
             for (const { serverInstructions, serverIdentity, ...tool } of tools) {
@@ -299,7 +310,14 @@ export class McpGatewayToolService {
       }));
       const current = new Set(await this.readSelection(args.connectionId, context, signal));
       signal.throwIfAborted();
-      const terms = args.query.toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter(Boolean);
+      for (const [connectionId, outcome] of eventOutcomes) {
+        if (!current.has(connectionId) || (listsTools.has(connectionId) && !permittedToolConnections.has(connectionId))) continue;
+        const message = outcome === "late" ? eventDiscoveryDelayNotice(outcome)
+          : outcome === "timed_out" ? "This server did not answer the MCP Events check. Its own tools still work."
+          : outcome === "unavailable" ? "This server did not offer MCP Events."
+          : outcome === "legacy" ? "This session uses an earlier MCP version without MCP Events." : undefined;
+        if (message) unavailable.push({ connectionId, message, toolName: eventTool ?? "pwragent_events_list" });
+      }
       const scoreText = (text: string): number => {
         const lower = text.toLowerCase();
         return terms.reduce((sum, term) => sum + (lower.includes(term) ? 1 : 0), 0);

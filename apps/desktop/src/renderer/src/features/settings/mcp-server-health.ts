@@ -103,6 +103,7 @@ const READY_NO_TOOLS = "ready — no tools published";
  * have failed on its own while the connection itself looks healthy.
  */
 export type ManagedMcpToolInventory =
+  | { status: "unchecked" }
   | { status: "loading" }
   | {
     status: "loaded";
@@ -179,6 +180,7 @@ export function describeManagedMcpConnectionTools(
       break;
   }
   if (!inventory || inventory.status === "loading") return "reading tools…";
+  if (inventory.status === "unchecked") return "test to list tools";
   if (inventory.status === "unavailable") return "no tools reported";
   if (inventory.status === "failed") return "no tools — could not list them";
   const skills = inventory.skillCount

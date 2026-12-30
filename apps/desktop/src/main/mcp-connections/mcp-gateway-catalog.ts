@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { Tool, Implementation, InitializeResult } from "@modelcontextprotocol/sdk/types.js";
 import { lazyModule } from "../lazy-module";
 import { mcpTypes } from "./mcp-sdk";
-import type { McpConnectionToolApproval } from "@pwragent/shared/contracts/mcp-connections";
+import type { McpConnectionToolApproval, McpStdioEventDiscovery } from "@pwragent/shared/contracts/mcp-connections";
 import type { McpSkillSummary } from "./mcp-skills-relay";
 import type { McpContextMethod } from "./mcp-gateway-context";
 
@@ -32,7 +32,7 @@ export type McpGatewayTool = McpGatewaySource & {
 };
 
 /**
- * What `gateway/tools/list` returns to a search that asks for skills. The
+ * What `gateway/tools/list` returns to a search asking for skills or Events. The
  * server's own facts sit beside its tools rather than on the first one, so
  * a server that publishes skills and no tools still has somewhere to put
  * them. Without the request, and from an owner that predates it, the list is
@@ -40,6 +40,8 @@ export type McpGatewayTool = McpGatewaySource & {
  */
 export type McpGatewayCatalog = {
   tools: McpGatewayTool[];
+  /** Observed on the live session, never taken from a cached tool definition. */
+  eventDiscovery?: McpStdioEventDiscovery;
   serverName: string;
   serverIdentity?: McpGatewayIdentity;
   contextMethods?: McpContextMethod[];
@@ -51,6 +53,13 @@ export type McpGatewayCatalog = {
    */
   serverSkills?: { skills: McpSkillSummary[]; complete: boolean };
 };
+
+/** Host-owned guidance. No server instructions or tool arguments are relayed here. */
+export function eventDiscoveryDelayNotice(outcome: McpStdioEventDiscovery | undefined): string | undefined {
+  return outcome === "late"
+    ? "The server offered MCP Events too late for this session. To retry, the user can choose Reconnect in the thread’s PwrAgent MCPs panel, then search for tools again."
+    : undefined;
+}
 
 export type McpGatewayInvocation = McpGatewaySource & {
   arguments: Record<string, unknown>;

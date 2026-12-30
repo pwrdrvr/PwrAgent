@@ -25,7 +25,8 @@ import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fl
 import {
   Pwf3ConnectVersion as Connect, Pwf3PeerRole, Pwf3ProfileId, pwf3ProfileHistory, PWF3_CONNECT_NAVIGATION_VERSION,
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
-  PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
+  PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION,
+  PWF3_MCP_EVENT_DISCOVERY_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
   PWF3_VISUALIZATION_PREVIEW_VERSION,
   PWF3_VISUALIZATION_SNAPSHOT_VERSION,
   PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, PWF3_LINK_REFUSAL_VERSION, PWF3_GIT_WORKSPACE_VERSION,
@@ -1337,7 +1338,8 @@ function buildQueries() {
       row({ items: array(state, 200), nextCursor: opt(cursor), connectionPage: opt(array(mcp.connections, 200)) })),
     "mcp.threadConnections": sensitive(row({ thread: threadKey, ...page, mcpDetails: opt(lit(true)) }),
       row({ items: array(state, 200), nextCursor: opt(cursor), mcpSelection: opt(mcp.selection) })),
-    "mcp.describe": sensitive(row({ thread: threadKey, ...page, mcpDetails: opt(lit(true)), mcpAuthorizationFailures: opt(lit(true)) }),
+    "mcp.describe": sensitive(row({ thread: threadKey, ...page, mcpDetails: opt(lit(true)),
+      mcpAuthorizationFailures: opt(lit(true)), mcpEventDiscovery: opt(lit(true)) }),
       row({ items: array(named, 200), nextCursor: opt(cursor), mcpReport: opt(mcp.report) })),
     "mcp.app": sensitive(row({ appId: id, invocation: opt(mcp.invocation) }),
       row({ id, name: label, mcpDocument: opt(mcp.document) })),
@@ -2931,10 +2933,19 @@ function buildRegistry() {
         "skillRequest" in selector || "recentScope" in selector || "references" in selector ? { profileVersion: 5 } : {});
       continue;
     }
+    if (tag === "mcp.describe") {
+      const previous = row({ items: array(named, 200), nextCursor: opt(cursor), mcpReport: opt(mcp.previousReport) });
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "mcpEventDiscovery" in selector ? { profileVersion: PWF3_MCP_EVENT_DISCOVERY_VERSION } : {
+          responseSchema: previous,
+          profileVersion: "mcpAuthorizationFailures" in selector ? PWF3_MCP_AUTHORIZATION_FAILURES_VERSION
+            : "mcpDetails" in selector ? 5 : 1,
+        });
+      continue;
+    }
     if (tag.startsWith("mcp.")) {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
-        "mcpAuthorizationFailures" in selector ? { profileVersion: PWF3_MCP_AUTHORIZATION_FAILURES_VERSION }
-          : "mcpDetails" in selector || "invocation" in selector ? { profileVersion: 5 } : {});
+        "mcpDetails" in selector || "invocation" in selector ? { profileVersion: 5 } : {});
       continue;
     }
     if (tag === "agent.memory" || tag === "rewind.preview") {
