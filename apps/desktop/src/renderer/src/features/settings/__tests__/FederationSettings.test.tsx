@@ -1,4 +1,5 @@
 import "@testing-library/jest-dom/vitest";
+import { webcrypto } from "node:crypto";
 import {
   act,
   cleanup,
@@ -432,6 +433,8 @@ describe("FederationSettings", () => {
     });
   });
   it.each([
+    ["Share capacity and availability", "sharePhoneCapacity", true],
+    ["Share connection type", "sharePhoneConnection", true],
     ["Allow incoming files", "allowFilePush", true],
     ["Allow port forwarding", "allowPortForwarding", true],
     ["Allow remote shells", "allowRemoteShells", false],
@@ -592,6 +595,35 @@ describe("FederationSettings", () => {
       expect(
         `${control.tagName.toLowerCase()}[${control.getAttribute("aria-label")}]: ${control.className}`,
       ).toMatch(/\bsettings-(input|select)\b/);
+    }
+  });
+
+  it.each([
+    ["00000000-0000-4000-8000-000000000001", "11E594F4"],
+    ["00000000-0000-4000-8000-000000000032", "B0C5AD35"],
+    ["pwr_00000000-0000-4000-8000-000000000001", "CF6930EE"],
+    ["pwr_é", "6420D939"],
+    [undefined, ""],
+  ] as const)("shows the read-only computer code for this profile (%s)", async (instanceId, expected) => {
+    vi.stubGlobal("crypto", webcrypto);
+    try {
+      const health: FederationHealthStatus = {
+        instanceId, enabled: true, role: "gateway", status: "listening", peers: [], listenUrl: "ws://127.0.0.1:8721",
+      };
+      const write = vi.fn(async () => true);
+      render(<FederationSettings desktopApi={{ readFederationHealth: async () => ({ health }) }}
+        snapshot={settingsSnapshot()} saving={false} onSettingsChanged={vi.fn()}
+        onClearSecret={vi.fn(async () => true)} onReplaceSecret={vi.fn(async () => true)} onWriteConfig={write} />);
+      await screen.findByText(health.listenUrl!);
+      const findCode = () => screen.getByRole("textbox", { name: "Computer code" });
+      await waitFor(() => expect(findCode()).toHaveValue(expected));
+      const code = findCode();
+      expect(code).toHaveAttribute("readonly");
+      expect(code).toHaveAttribute("placeholder", "Not available");
+      if (instanceId) expect(code.outerHTML).not.toContain(instanceId);
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 
@@ -3225,6 +3257,8 @@ function settingsSnapshot(): DesktopSettingsSnapshot {
       compressionEnabled: { value: true, source: "default" },
       resourceCheckoutsEnabled: { value: true, source: "default" },
       allowRemoteShells: { value: true, source: "default" },
+      sharePhoneCapacity: { value: false, source: "default" },
+      sharePhoneConnection: { value: false, source: "default" },
       allowPortForwarding: { value: false, source: "default" },
       allowFilePush: { value: false, source: "default" },
       allowFilePull: { value: false, source: "default" },

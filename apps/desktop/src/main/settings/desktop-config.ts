@@ -440,6 +440,8 @@ export type DesktopSettingsConfig = {
     compressionEnabled?: boolean;
     resourceCheckoutsEnabled?: boolean;
     allowRemoteShells?: boolean;
+    sharePhoneCapacity?: boolean;
+    sharePhoneConnection?: boolean;
     allowPortForwarding?: boolean;
     allowFilePush?: boolean;
     allowFilePull?: boolean;
@@ -2040,6 +2042,12 @@ export function desktopSettingsPatchToEdits(
       set(["federation", "listen_host"], patch.federation.listenHost);
     }
   }
+  if (patch.federation?.sharePhoneCapacity !== undefined) {
+    set(["federation", "share_phone_capacity"], patch.federation.sharePhoneCapacity);
+  }
+  if (patch.federation?.sharePhoneConnection !== undefined) {
+    set(["federation", "share_phone_connection"], patch.federation.sharePhoneConnection);
+  }
   if (patch.federation?.allowPortForwarding !== undefined) {
     set(["federation", "allow_port_forwarding"], patch.federation.allowPortForwarding);
   }
@@ -3429,6 +3437,8 @@ function normalizeDesktopConfig(
       resourceCheckoutsEnabled: readBoolean(federation?.[FEDERATION_RESOURCE_CHECKOUTS[1]])
         ?? readBoolean(experimental?.[LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS[1]]),
       allowRemoteShells: readBoolean(federation?.allow_remote_shells),
+      sharePhoneCapacity: readBoolean(federation?.share_phone_capacity),
+      sharePhoneConnection: readBoolean(federation?.share_phone_connection),
       allowPortForwarding: readBoolean(federation?.allow_port_forwarding),
       allowFilePush: readBoolean(federation?.allow_file_push),
       allowFilePull: readBoolean(federation?.allow_file_pull),

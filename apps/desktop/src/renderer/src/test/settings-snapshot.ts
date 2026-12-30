@@ -207,6 +207,8 @@ export function createSettingsSnapshot(
       allowRemoteShells: { value: true, source: "default" },
       allowPortForwarding: { value: false, source: "default" },
       allowFilePush: { value: false, source: "default" },
+      sharePhoneCapacity: { value: false, source: "default" },
+      sharePhoneConnection: { value: false, source: "default" },
       allowFilePull: { value: false, source: "default" },
       allowFilePullOutsideThreadDirectories: { value: false, source: "default" },
       filePushDirectory: { value: "", source: "default" },

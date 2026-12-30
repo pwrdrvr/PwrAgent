@@ -43,6 +43,8 @@ type Options = {
    */
   adoptMachineStore?: () => { store: Store; adopted: boolean };
   machineCpuCount?: number;
+  /** An isolated development root cannot speak for the machine pool. */
+  primaryMachinePool?: boolean;
   externalStore?: Store;
   readBindings?: () => ExternalBinding[];
   openExternalStore?: () => Store;
@@ -236,6 +238,27 @@ export class DesktopResourceCheckoutService {
 
   localMachineResourceId(): string {
     return this.machineDefinition.resourceId;
+  }
+
+  /** Read one physical ledger. Unlike records(), this never reconciles a
+   * deadline, promotes a queued request or writes a receipt. Factory holds
+   * already consume units here. Neither authority's access is delegated. */
+  placementCpu() {
+    if (this.closing || this.closed || this.machineConflict || !this.options.viewer.machineId
+      || !this.options.primaryMachinePool || !this.options.agentToolsEnabled?.()) return;
+    const key = this.localMachineResourceId();
+    const record = this.machineStore?.read(key);
+    if (!record) return;
+    const { definition, grants, queue } = record;
+    if (definition.authorityId !== key || definition.canonicalKey !== key || definition.epoch !== this.machineDefinition.epoch
+      || definition.scope !== "machine" || !definition.counted || definition.publication !== "published") return;
+    const now = this.now();
+    if (grants.some(grant => grant.state === "recovery_required" || grant.deadlineAt <= now)) return;
+    return {
+      capacity: definition.capacity,
+      granted: grants.reduce((sum, grant) => sum + grant.units, 0),
+      queued: queue.length,
+    };
   }
 
   factoryCpuResource(machineId: string): string | undefined {

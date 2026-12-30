@@ -231,6 +231,7 @@ jobs:
               "packages/shared/src/contracts/pwf3-messaging.ts",
               "packages/shared/src/contracts/pwf3-navigation-fields.ts",
               "packages/shared/src/contracts/pwf3-owner-work.ts",
+              "packages/shared/src/contracts/pwf3-phone-placement.ts",
               "packages/shared/src/contracts/pwf3-phone.ts",
               "packages/shared/src/contracts/pwf3-placement.ts",
               "packages/shared/src/contracts/pwf3-pricing.ts",

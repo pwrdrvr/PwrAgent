@@ -2459,6 +2459,10 @@ export class DesktopSettingsService {
     return this.configStore.read("experimental");
   }
 
+  readSavedFactoryAvailability() {
+    return this.configStore.read("factory").availability;
+  }
+
   readFederationConfig(): ConfigDomainMap["federation"] {
     return this.configStore.read("federation");
   }
@@ -6539,6 +6543,8 @@ export class DesktopSettingsService {
       ),
       resourceCheckoutsEnabled: this.resolveResourceCheckoutSetting(federation),
       allowRemoteShells: this.resolveConfigBoolean(federation?.allowRemoteShells, true),
+      sharePhoneCapacity: this.resolveConfigBoolean(federation?.sharePhoneCapacity, false),
+      sharePhoneConnection: this.resolveConfigBoolean(federation?.sharePhoneConnection, false),
       allowPortForwarding: this.resolveConfigBoolean(federation?.allowPortForwarding, false),
       allowFilePush: this.resolveConfigBoolean(federation?.allowFilePush, false),
       allowFilePull: this.resolveConfigBoolean(federation?.allowFilePull, false),

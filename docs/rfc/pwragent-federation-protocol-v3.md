@@ -554,7 +554,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x7ded` | `{1:2,2:22,3:1,4:1,5:4,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:23}` | 8191 |
+| Current desktop | `0x7ded` | `{1:2,2:22,3:1,4:1,5:4,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:24}` | 8191 |
 | Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:4,10:1,13:21}` | 639 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x7dec`). Set bit 9 only while a native QUIC link is available (`0x7fed` with compression).
@@ -1426,6 +1426,19 @@ Lane 4 type 7 on stream 1 stays reserved and must not be reused. Those builds ca
 Pair once at the trusted gateway. The phone connects through verified Cloudflare Access and pins the gateway on an encrypted PWF3 session. That session negotiates the verified phone offer in §6.1, a subset of this same protocol. The gateway can read requested content. The phone requests the dashboard without a second switch, an owner list or per-owner phone enrollment. Negotiate CONNECT v2 only where this contract is implemented. The unshipped v2 proposal for Lane 4 kinds 7–12 is retired.
 
 Derive the caller from the authenticated device and its live gateway binding. Resolve exactly one authorized federation principal under existing policy. Neither an ordinary desktop identity nor the gateway’s privileges can stand in for that principal. Missing, revoked, conflicting or ambiguous bindings fail closed. Never infer additional rights from profile negotiation. Local-only grants stay local. Preserve existing pairing identities, local drafts and pending receipts.
+
+**Phone placement (CONNECT v24, desktop legs only).** The voice gateway sends
+`connect.placement` with an empty map on behalf of an authenticated phone with
+start access (15). The destination checks the delegated caller and live grant
+before and after reading. Each desktop leg must support the operation. The
+phone uses its existing voice contract. The reply has key 1 sample time in
+Unix milliseconds, optional key 2 CPU pool (1 capacity, 2 granted CPU units,
+3 queued request count), optional key 3 availability (`available`, `draining`,
+`unavailable`) and optional key 4 connection class (`wired`, `wifi`, `metered`).
+The owner opts into keys 2 and 3 together and key 4 independently. Never send
+a holder, plan, note, network identifier or probe output. Discard future
+samples and samples older than 60 seconds. Unknown facts do not exclude a
+computer. This read grants no checkout or Factory access.
 
 Use §11.3 routing and ordinary typed operations for remote data. Authenticate the origin and reverse path on each hop, intersect the device grant with ingress policy, the live route, capabilities, both directional link grants and current owner policy. Each owner must authorize the caller and target independently before reading, on changes and before delivery. Only authorized owners may contribute metadata or rows. Do not serve remote rows from a desktop’s cached copies. A conflicting identity fails closed. Deduplicate equivalent routes by owner identity. Invalidate and purge on authority loss, replacement or revocation, including late results and retained replay. Do not log payloads.
 

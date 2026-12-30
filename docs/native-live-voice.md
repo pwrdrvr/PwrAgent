@@ -288,6 +288,40 @@ The phone's worker differs from the desktop Director's:
   for the call, including a brief reconnect. The final page of a machine
   listing recommends one eligible profile per host. A missing measurement
   stays unknown. A reported LAN path says nothing about Wi-Fi.
+- Settings → Federation → Configuration shows a read-only computer code for
+  distinguishing profiles with the same name. It is the first eight uppercase
+  hexadecimal digits of SHA-256 over the exact UTF-8 Federation instance ID.
+  A code can collide. Never use one to authenticate, grant access or route work.
+- Settings → Federation → Phone placement has two independent switches per
+  profile, both off by default. The gateway and voice assistant receive these
+  observations only for a phone allowed to start threads. The final page of
+  an authenticated voice listing with
+  `includeLoad` asks each permitted computer once, with up to six reads at a
+  time and a 2.5 second deadline for the whole group. Within that same
+  budget the gateway rechecks relayed grants after collecting the reports.
+  It checks its own sharing switches again before disclosing local readings.
+  A refused grant removes the destination from suggestions. An absent
+  observation alone does not. The listing omits machine-purpose notes.
+- Capacity sharing reports the machine pool's total and granted CPU units and
+  the number of waiting requests. Factory reservations already use this pool.
+  An isolated development pool, a disabled checkout service or an unresolved
+  hold yields no capacity. Suggestions make no reservation. A saved Factory
+  schedule or manual choice can mark a computer available, draining or
+  unavailable. The latter two remove it from automatic suggestions. Naming a
+  computer still pins that destination, and an exclusion still blocks it.
+- Connection sharing reports Wi-Fi or wired for a recognized default hardware
+  port on macOS and metered for an explicit NetworkManager reading on Linux.
+  Other readings stay unknown. No network name or address goes to the caller.
+- Reports from the future or more than 60 seconds old count as unknown. For
+  shared hardware, the strictest fresh availability and most constrained pool
+  apply. A profile row shows only its own approved observations. The final
+  `placements` list explains each machine once, even if the representative
+  profile did not supply the observations. The gateway never adds capacity
+  across profiles.
+- Unqueued room ranks ahead of unknown capacity. Full or queued pools and a
+  load of at least one per core rank last. Load, starts this call and the
+  observed connection class help order peers in the same group. A free CPU
+  checkout says nothing about unreserved work on that computer.
 - Each action is logged with `source: "phone-voice"` and a short hash of the
   phone's key. Messages it sends show “Phone voice” as their origin.
 

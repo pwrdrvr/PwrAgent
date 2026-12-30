@@ -326,3 +326,127 @@ it.each(["sharing", "grant"] as const)("withholds accepted launch details on los
   expect(JSON.stringify(result)).not.toContain("secret");
   expect(f.forward).toHaveBeenCalledTimes(1);
 });
+
+it.each([16, 32, 64])("bounds placement reads by distinct owners and six concurrent probes (%i)", async n => {
+  const f = fixture();
+  let active = 0, peak = 0;
+  const observe = async () => {
+    active++;
+    peak = Math.max(peak, active);
+    await Promise.resolve();
+    active--;
+  };
+  const confirm = vi.fn(observe);
+  const probe = vi.fn(async () => {
+    await observe();
+    return Object.assign(() => ({ sampledAt: Date.now(), connection: "wired" as const }), { confirm });
+  });
+  f.reach.placement = probe;
+  const instances = Array.from({ length: n }, (_, i) => machine("owner-" + i));
+  await f.invoke("list_federation_instances", { includeLoad: true }, { instances, nextCursor: "more" });
+  expect(probe).not.toHaveBeenCalled();
+  await f.invoke("list_federation_instances", { includeLoad: true, cursor: "more" }, { instances: [machine("owner-0")] });
+  expect(probe).toHaveBeenCalledTimes(n);
+  expect(confirm).toHaveBeenCalledTimes(n);
+  expect(peak).toBe(6);
+});
+
+it("rechecks the live start grant after the last concurrent observation", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.constantFrom(0, 3, 7, 15), async (scheduler, grant) => {
+    const f = fixture();
+    const offered = { sampledAt: Date.now(), cpu: { capacity: 4, granted: 2, queued: 0 }, connection: "wifi" as const };
+    f.reach.placement = owner => scheduler.schedule(Promise.resolve(() => owner === "a" ? offered : undefined), "report " + owner);
+    f.shares.mockImplementation(id => scheduler.schedule(Promise.resolve(true), "share " + id));
+    const revoke = scheduler.schedule(Promise.resolve(), "narrow").then(() => f.grants.set("a", grant));
+    const check = f.list([machine("a"), machine("b")]).then(page => {
+      if (f.grants.get("a") !== undefined && grant !== 15) {
+        expect(JSON.stringify(page)).not.toContain('"capacity"');
+        expect(JSON.stringify(page)).not.toContain('"connectionClass":"wifi"');
+        expect(page.suggestedInstanceIds).toEqual(["b"]);
+      }
+    });
+    let done = false;
+    const settled = Promise.all([revoke, check]).finally(() => { done = true; });
+    await drainSchedulerUntil(scheduler, () => done);
+    await settled;
+  }), { numRuns: dstRunCount(12) });
+});
+
+it("discards reports across a reconnect while the last owner is still answering", async () => {
+  const f = fixture();
+  const begin = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  f.reach.placement = async owner => {
+    if (owner === "b") {
+      begin.resolve();
+      await release.promise;
+    }
+    return () => ({ sampledAt: Date.now(), connection: "wired" });
+  };
+  const result = f.list([machine("a"), machine("b")]);
+  await begin.promise;
+  f.call.reconnect();
+  release.resolve();
+  expect(JSON.stringify(await result)).not.toContain('"wired"');
+});
+
+it("drops a late owner without losing the other measurements or waiting for another wave", async () => {
+  const f = fixture();
+  const deadline = new AbortController();
+  const completed = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<void>();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  try {
+    f.reach.placement = async owner => {
+      if (owner === "b") {
+        await pending.promise;
+        return () => ({ sampledAt: Date.now(), connection: "metered" });
+      }
+      if (owner === "f") queueMicrotask(() => completed.resolve());
+      return () => ({ sampledAt: Date.now(), connection: "wifi" });
+    };
+    const result = f.list(["a", "b", "c", "d", "e", "f"].map(id => machine(id)));
+    await completed.promise;
+    deadline.abort();
+    const page = await result;
+    pending.resolve();
+    expect(timeout).toHaveBeenCalledWith(2_500);
+    expect(page.instances[0].placement.connectionClass).toBe("wifi");
+    expect(page.instances[1].placement.connectionClass).toBeNull();
+    expect(page.suggestedInstanceIds).toContain("b");
+    expect(JSON.stringify(page)).not.toContain("metered");
+  } finally {
+    pending.resolve();
+    timeout.mockRestore();
+  }
+});
+
+it("explains an earlier draining owner when the final request contains only the cursor", async () => {
+  const f = fixture();
+  f.reach.placement = async id => () => ({ sampledAt: Date.now(), availability: id === "a" ? "draining" : "available" });
+  await f.invoke("list_federation_instances", { includeLoad: true }, { instances: [machine("a")], nextCursor: "next" });
+  const { value } = await f.invoke("list_federation_instances", { cursor: "next" }, { instances: [machine("b")] });
+  expect(value.suggestedInstanceIds).toEqual(["b"]);
+  expect(value.placements).toContainEqual(expect.objectContaining({ representativeInstanceId: "a", machine: expect.objectContaining({ availability: "draining" }), eligible: false }));
+});
+
+it("does not probe a replacement line for a listing forwarded before reconnect", async () => {
+  const f = fixture();
+  const probe = vi.fn(async () => () => ({ sampledAt: Date.now(), connection: "wifi" as const }));
+  f.reach.placement = probe;
+  const forwarded = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  f.forward.mockImplementation(async () => {
+    forwarded.resolve();
+    await release.promise;
+    return answer({});
+  });
+  const listing = f.list([machine("a")]);
+  await forwarded.promise;
+  f.call.reconnect();
+  release.resolve();
+  const page = await listing;
+  expect(probe).not.toHaveBeenCalled();
+  expect(page.instances[0].placement.connectionClass).toBeNull();
+  expect(page.placements).toBeUndefined();
+});

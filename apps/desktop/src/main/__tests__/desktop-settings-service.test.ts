@@ -6566,6 +6566,31 @@ describe("DesktopSettingsService", () => {
     await check();
   });
 
+  it("defaults both phone placement reports off and changes each without creating a Factory plan", async () => {
+    const configPath = path.join(createTempRoot(), "config.toml");
+    const open = () => new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    const service = open();
+    expect((await service.readSettingsProjection()).federation).toMatchObject({
+      sharePhoneCapacity: { value: false, source: "default" },
+      sharePhoneConnection: { value: false, source: "default" },
+    });
+    for (const [key, value, capacity, network] of [
+      ["sharePhoneCapacity", true, true, false],
+      ["sharePhoneConnection", true, true, true],
+      ["sharePhoneCapacity", false, false, true],
+      ["sharePhoneConnection", false, false, false],
+    ] as const) {
+      await service.writeConfigPatchTargeted({ federation: { [key]: value } });
+      const reopened = open();
+      expect(reopened.readSavedFactoryAvailability()).toBeUndefined();
+      for (const profile of [service, reopened]) {
+        const current = profile.readFederationConfig();
+        expect(current.sharePhoneCapacity === true).toBe(capacity);
+        expect(current.sharePhoneConnection === true).toBe(network);
+      }
+    }
+  });
+
   it("persists the Federation resource checkout preference", async () => {
     const root = createTempRoot();
     const configPath = path.join(root, "config.toml");

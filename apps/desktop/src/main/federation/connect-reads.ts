@@ -76,6 +76,7 @@ export class ConnectReads {
     if (owner.voice && gateway && inbox && relay) {
       this.voice = new ConnectVoice(owner.voice, (session, mergeCompatible) => phoneReach({
         session, mergeCompatible, gateway, inbox, relay, starts: owner.starts, actions: this.actions, caller: this.caller, name: () => owner.ownerName?.() ?? "This computer",
+        placement: owner.placement,
         localCommand: async (phone, method, params, signal, budget) => {
           const operations = this.owner.operations?.();
           if (!operations) throw new Error("Owner unavailable");

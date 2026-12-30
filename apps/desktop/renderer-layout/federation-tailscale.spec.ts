@@ -81,6 +81,7 @@ test.describe("Federation Tailscale & Pairing geometric & accessibility invarian
           expect(pageErrors, "no uncaught page errors").toEqual([]);
           await expect(page.getByText(entry.readyText).first()).toBeVisible();
           if (entry.scenario === "ready") {
+            await expect(page.getByRole("textbox", { name: "Computer code" })).toHaveValue("11E594F4");
             await expect(
               page.getByRole("button", { name: "Show a pairing code" }).first(),
             ).toBeVisible();

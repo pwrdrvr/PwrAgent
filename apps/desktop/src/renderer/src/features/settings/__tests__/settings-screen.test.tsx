@@ -10654,6 +10654,7 @@ describe("SettingsScreen", () => {
       "Configuration",
       "Capabilities",
       "Resource checkouts",
+      "Phone placement",
       "Encryption",
       "Connection",
       "Instances",
@@ -10667,6 +10668,13 @@ describe("SettingsScreen", () => {
     );
     expect(
       within(nav).getByRole("button", { name: "PwrAgent Connect" }),
+    ).toHaveAttribute("aria-current", "page");
+    fireEvent.click(within(nav).getByRole("button", { name: "Phone placement" }));
+    expect(document.activeElement).toBe(
+      document.querySelector('[aria-controls="settings-section-federation-phone-placement-body"]'),
+    );
+    expect(
+      within(nav).getByRole("button", { name: "Phone placement" }),
     ).toHaveAttribute("aria-current", "page");
     for (const sub of ["pairing", "configuration", "encryption", "connection", "instances", "activity", "tailscale"]) {
       expect(

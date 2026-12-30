@@ -1852,6 +1852,8 @@ export type DesktopFederationSettingsSnapshot = {
   /** Federation and local resource checkout tools for agents. Defaults to on. */
   resourceCheckoutsEnabled: DesktopSettingsValue<boolean>;
   allowRemoteShells: DesktopSettingsValue<boolean>;
+  sharePhoneCapacity: DesktopSettingsValue<boolean>;
+  sharePhoneConnection: DesktopSettingsValue<boolean>;
   allowPortForwarding: DesktopSettingsValue<boolean>;
   allowFilePush: DesktopSettingsValue<boolean>;
   allowFilePull: DesktopSettingsValue<boolean>;
@@ -2642,6 +2644,8 @@ export type DesktopSettingsConfigPatch = {
     compressionEnabled?: boolean;
     resourceCheckoutsEnabled?: boolean;
     allowRemoteShells?: boolean;
+    sharePhoneCapacity?: boolean;
+    sharePhoneConnection?: boolean;
     allowPortForwarding?: boolean;
     allowFilePush?: boolean;
     allowFilePull?: boolean;
