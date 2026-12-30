@@ -68,6 +68,8 @@ type Inventory = {
   generation: number;
   bytes: number;
   pieces: Map<string, Piece>;
+  head: Set<string>;
+  extend?: { before: string; prior: readonly string[] };
   recent: string[];
   pages: Map<string, Location>;
   positions: Map<string, string>;
@@ -79,6 +81,7 @@ const encoder = new TextEncoder();
 // Each view keeps its own limits. Together the views share what four full
 // ones could hold, so the store never grows past its earlier ceiling.
 const viewSlots = 4, viewPieces = 2048, viewPages = 256, viewPositions = 128;
+const emptyTotals = () => ({ reserved: 0, pieces: 0, pages: 0, positions: 0 });
 
 export async function historyDigest(text: string) {
   const hash = await crypto.subtle.digest("SHA-256", encoder.encode(text));
@@ -91,16 +94,23 @@ function retain<T>(map: Map<string, T>, key: string, value: T, max: number) {
   if (map.size > max) map.delete(map.keys().next().value!);
 }
 
-function remember(inventory: Inventory, item: Piece, max: number) {
+function remember(inventory: Inventory, item: Piece) {
   const { pieces } = inventory;
   inventory.bytes -= pieces.get(item.key)?.bytes ?? 0;
   pieces.delete(item.key);
   pieces.set(item.key, item);
   inventory.bytes += item.bytes;
-  while (inventory.bytes > max || pieces.size > viewPieces) {
-    const oldest = pieces.keys().next().value!;
-    inventory.bytes -= pieces.get(oldest)!.bytes;
-    pieces.delete(oldest);
+}
+
+// Prefer an older page to the last verified first screen. Missing pieces
+// simply stop producing claims. Their old membership alone proves nothing.
+function trim(view: Inventory, bytes: number, pieces: number, keepHead: boolean) {
+  if (view.bytes <= bytes && view.pieces.size <= pieces) return;
+  for (const [key, piece] of view.pieces) {
+    if (keepHead && view.head.has(key)) continue;
+    view.bytes -= piece.bytes;
+    view.pieces.delete(key);
+    if (view.bytes <= bytes && view.pieces.size <= pieces) break;
   }
 }
 
@@ -119,7 +129,7 @@ async function savedPiece(row: SavedText): Promise<Piece | undefined> {
   return { key, digest, bytes, text, ...(!earlier && { display: true as const }) };
 }
 
-function coverage(inventory: Inventory, location: string, focus?: HistoryFocus) {
+function coverage(inventory: Inventory, location: string, firstScreen: boolean, focus?: HistoryFocus) {
   const previous = inventory.pages.get(location);
   const claims = new Map<string, Piece>();
   const offer = (key: string) => {
@@ -130,6 +140,12 @@ function coverage(inventory: Inventory, location: string, focus?: HistoryFocus) 
   // the inventory. Guesses about overlap do not establish membership.
   if (focus?.key) offer(focus.key);
   previous?.keys.forEach(offer);
+  // Page hints can expire long before the first screen's text does.
+  // Only offer surviving pieces, never infer membership from the keys.
+  if (firstScreen) {
+    inventory.head.forEach(offer);
+    inventory.extend?.prior.forEach(offer);
+  }
   // A growing last item can displace the former head into the very
   // first gap. Keep a bounded set of neighbours even across a rewind.
   if (!focus) inventory.recent.forEach(offer);
@@ -146,10 +162,16 @@ function edge(item: WindowPiece) {
 // path and grant predicate, checked again after WebCrypto and before commit.
 export class ViewerHistory {
   private readonly inventories = new Map<string, Inventory>();
+  private totals = emptyTotals();
 
-  constructor(private readonly perViewBytes = 2 * 1024 * 1024) {}
+  constructor(private readonly perViewBytes = 2 * 1024 * 1024) {
+    if (!Number.isSafeInteger(perViewBytes) || perViewBytes < 1) throw new RangeError("Invalid history budget");
+  }
 
-  clear() { this.inventories.clear(); }
+  clear() {
+    this.inventories.clear();
+    this.totals = emptyTotals();
+  }
 
   // A stream replacement retires work in progress. A fresh authorized
   // read can still revalidate the bytes we already received.
@@ -158,39 +180,85 @@ export class ViewerHistory {
   }
 
   retire(revoked: (scope: Readonly<HistoryIdentity>) => boolean) {
-    for (const [key, view] of this.inventories) if (revoked(view.scope)) this.inventories.delete(key);
+    for (const [key, view] of this.inventories) if (revoked(view.scope)) {
+      this.account(view, -1);
+      this.inventories.delete(key);
+    }
   }
 
+  // A diagnostic recount independent of admission's running totals.
   pressure() {
     let bytes = 0, pieces = 0, pages = 0, positions = 0;
-    for (const entry of this.inventories.values()) {
-      bytes += entry.bytes;
-      pieces += entry.pieces.size;
-      pages += entry.pages.size;
-      positions += entry.positions.size;
+    for (const view of this.inventories.values()) {
+      bytes += view.bytes;
+      pieces += view.pieces.size;
+      pages += view.pages.size;
+      positions += view.positions.size;
     }
     return { bytes, pieces, pages, positions, views: this.inventories.size };
   }
 
-  // Reuse depends on the bytes held, not on how many threads are open or
-  // subscribed. A view is charged its text or one piece, whichever is
-  // larger, which also bounds the number of views. The view being read
-  // never leaves, and it always fits beside the three opened most recently
-  // before it. The least recently opened leave first, and a read still in
-  // flight on one of them expires as it did before.
-  private admit(reading: Inventory) {
+  // Reads within the shared limits account only the changed view. Charge
+  // even an unanswered open one piece to bound the number of inventories.
+  private account(view: Inventory, delta: 1 | -1) {
     const floor = Math.min(historyPieceSize, this.perViewBytes);
-    let { bytes, pieces, pages, positions } = this.pressure();
-    for (const view of this.inventories.values()) bytes += Math.max(floor - view.bytes, 0);
+    this.totals.reserved += delta * Math.max(floor, view.bytes);
+    this.totals.pieces += delta * view.pieces.size;
+    this.totals.pages += delta * view.pages.size;
+    this.totals.positions += delta * view.positions.size;
+  }
+
+  // Always leave room for the current reader and its three most recent
+  // neighbours. Share a byte deficit among deep histories outside those
+  // four. Evicting the entire oldest view turns one extra thread in a
+  // sequential scan into a cold download of every thread on each pass.
+  private admit(reading: Inventory) {
+    const total = this.totals;
+    const bytes = viewSlots * this.perViewBytes, pieces = viewSlots * viewPieces;
+    const positions = viewSlots * viewPositions, pages = viewSlots * viewPages;
+    // Retire hints independently of the text. A fresh owner cursor can
+    // replace a prior one on every reopen even when no text changed.
+    if (total.positions > positions || total.pages > pages) {
+      for (const view of this.inventories.values()) {
+        if (view === reading) continue;
+        while (total.positions > positions && view.positions.size) {
+          view.positions.delete(view.positions.keys().next().value!);
+          total.positions--;
+        }
+        if (total.pages > pages) {
+          for (const key of view.pages.keys()) {
+            if (key === "live") continue;
+            view.pages.delete(key);
+            if (--total.pages <= pages) break;
+          }
+        }
+        if (total.positions <= positions && total.pages <= pages) break;
+      }
+    }
+    if (total.reserved <= bytes && total.pieces <= pieces) return;
+    const floor = Math.min(historyPieceSize, this.perViewBytes);
+    if (this.inventories.size * floor <= bytes) {
+      const cold: Inventory[] = [];
+      for (const view of this.inventories.values()) {
+        if (cold.length >= this.inventories.size - viewSlots) break;
+        if (view !== reading) cold.push(view);
+      }
+      cold.sort(total.reserved > bytes ? (a, b) => b.bytes - a.bytes : (a, b) => b.pieces.size - a.pieces.size);
+      for (const view of cold) {
+        if (total.reserved <= bytes && total.pieces <= pieces) break;
+        const target = Math.max(floor, view.bytes - (total.reserved - bytes));
+        const count = view.pieces.size - (total.pieces - pieces);
+        this.account(view, -1);
+        trim(view, target, count, true);
+        this.account(view, 1);
+      }
+    }
+    if (total.reserved <= bytes && total.pieces <= pieces) return;
     for (const [key, view] of this.inventories) {
-      if (bytes <= viewSlots * this.perViewBytes && pieces <= viewSlots * viewPieces
-        && pages <= viewSlots * viewPages && positions <= viewSlots * viewPositions) return;
       if (view === reading) continue;
+      this.account(view, -1);
       this.inventories.delete(key);
-      bytes -= Math.max(view.bytes, floor);
-      pieces -= view.pieces.size;
-      pages -= view.pages.size;
-      positions -= view.positions.size;
+      if (total.reserved <= bytes && total.pieces <= pieces) break;
     }
   }
 
@@ -229,9 +297,10 @@ export class ViewerHistory {
     const summaries = Boolean(options?.summaries && screen === "wide");
     const key = this.scope(identity, thread, screen, summaries);
     const inventory: Inventory = this.inventories.get(key) ?? {
-      scope: { ...identity }, generation: 0, pieces: new Map(), pages: new Map(), positions: new Map(), bytes: 0, recent: [],
+      scope: { ...identity }, generation: 0, pieces: new Map(), head: new Set(),
+      pages: new Map(), positions: new Map(), bytes: 0, recent: [],
     };
-    this.inventories.delete(key);
+    if (!this.inventories.delete(key)) this.account(inventory, 1);
     this.inventories.set(key, inventory);
     this.admit(inventory);
     const generation = before || focus ? inventory.generation : ++inventory.generation;
@@ -240,7 +309,8 @@ export class ViewerHistory {
     // Project only the logical address, even when given an entire UI row.
     const at = focus && { turnId: focus.turnId, id: focus.id, ...(focus.rootTurnId && { rootTurnId: focus.rootTurnId }) };
     const location = at ? "point:" + JSON.stringify(at) : before ? inventory.positions.get(before) : "live";
-    const { previous, claims } = coverage(inventory, location ?? "", focus);
+    const firstScreen = location === "live" || (!!before && before === inventory.extend?.before);
+    const { previous, claims } = coverage(inventory, location ?? "", firstScreen, focus);
     const request: WindowRequest = {
       thread, screen, ...(at && { at }), ...(before && { before }), ...(previous && { known: previous.membership }),
       ...(claims.size && { coverage: Array.from(claims.values(), ({ key, digest, bytes }) => ({ key, digest, bytes })) }),
@@ -281,20 +351,42 @@ export class ViewerHistory {
         return { page, commit: () => {
           if (committed || !current()) return false;
           committed = true;
+          this.account(inventory, -1);
           const keys: string[] = [];
           for (const item of entries) {
             if (item.type !== "message" || !item.bytes) continue;
             const { key, text, bytes, digest } = item;
             const { id, turnId, rootTurnId } = item;
             const address = item.trailingBytes ? undefined : { id, turnId, ...(rootTurnId && { rootTurnId }) };
-            remember(inventory, { key, text, bytes, digest, address }, this.perViewBytes);
+            remember(inventory, { key, text, bytes, digest, address });
             keys.push(key);
           }
+          if (location === "live" || (before && before === inventory.extend?.before)) {
+            // A short live tail replaces head before its continuation is
+            // read. Carry the old screen's keys across just those seams.
+            const prior = inventory.head;
+            if (location === "live") inventory.head = new Set();
+            for (const key of keys) inventory.head.add(key);
+            const first = entries[0];
+            let size = 0;
+            for (const key of inventory.head) size += inventory.pieces.get(key)?.bytes ?? 0;
+            const { items } = windowBounds(screen);
+            inventory.extend = reply.before && first?.type === "message" && first.partial && size < historyPieceSize
+              && inventory.head.size < items ? {
+                before: reply.before,
+                prior: location === "live"
+                  ? Array.from(new Set([...prior, ...(inventory.extend?.prior ?? [])])).slice(0, historyClaimLimit)
+                  : inventory.extend?.prior ?? [],
+              } : undefined;
+          }
+          trim(inventory, this.perViewBytes, viewPieces, true);
+          trim(inventory, this.perViewBytes, viewPieces, false);
           inventory.recent = Array.from(new Set([...keys, ...inventory.recent])).slice(0, historyClaimLimit);
           if (location) retain(inventory.pages, location, { membership: reply.membership, keys }, viewPages);
           // Handles live only on this connection. They select claim hints,
           // never permission to serve a page or to advance the live cursor.
           if (reply.before) retain(inventory.positions, reply.before, edge(entries[0]!), viewPositions);
+          this.account(inventory, 1);
           this.admit(inventory);
           return true;
         } };

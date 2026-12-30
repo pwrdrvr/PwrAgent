@@ -1,3 +1,4 @@
+import { historyTraffic } from "./pwf3-history-cost";
 import { bindOwnerTurnInbox } from "../../federation/owner-turn-inbox";
 import { SqliteDurableTurnRequestStore } from "../../storage/durable-turn-request-store";
 import { FEDERATION_BACKEND_METHOD_CAPABILITIES } from "@pwragent/federation/federation-backend-methods";
@@ -253,7 +254,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
   type Node = ReturnType<typeof node>;
   async function link(a: Node, b: Node) {
     let revoked = false;
-    let returnBytes = 0, returnWrites = 0;
+    const traffic = historyTraffic();
     let capture: ((deliver: () => void) => void) | undefined;
     let dispatch: number | undefined;
     const receive = vi.fn((envelope: FederationProtocolEnvelope): void => legacy(envelope));
@@ -266,10 +267,7 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       return new Session({
         pause() {}, resume() {}, close() {},
         write(data, done) {
-          if (!dial) {
-            returnBytes += data.length;
-            returnWrites++;
-          }
+          traffic.count(dial ? "up" : "down", data);
           const deliver = () => { remote().receive(data); done(); };
           if (!dial && capture) {
             const hold = capture;
@@ -341,7 +339,8 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
       server.refresh();
     }
     return { server, client, receive, holdReply, disconnect, revoke, transport: transport!, pin: a.identity,
-      returnBytes: () => returnBytes, returnWrites: () => returnWrites, send: vi.spyOn(client, "sendStream") };
+      traffic, returnBytes: () => traffic.counts.downBytes, returnWrites: () => traffic.counts.downWrites,
+      send: vi.spyOn(client, "sendStream") };
   }
   const viewer = node("viewer");
   const owner = node("owner");

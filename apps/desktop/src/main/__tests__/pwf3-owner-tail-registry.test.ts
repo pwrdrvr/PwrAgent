@@ -1,10 +1,12 @@
-import { rmSync } from "node:fs";
+import fs, { rmSync } from "node:fs";
+import path from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { replayTail, type TailRequest } from "@pwragent/owner-core/history-tail";
 import { claudeSubAgentTranscriptThreadId } from "@pwragent/shared/subagent-kind";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import { attachSqliteWriteMetrics, measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
 import { AcpRolloutStore } from "../acp/acp-rollout-store";
+import { AcpSessionReplayNormalizer } from "../acp/acp-session-normalizer";
 import { ownerHistory } from "../app-server/owner-capabilities";
 import { codexRequestCountsAsActivity } from "../codex-app-server/request-activity";
 import { SqliteOverlayStore } from "../storage/overlay-store-sqlite";
@@ -26,6 +28,166 @@ function profile() {
   attachSqliteWriteMetrics({ db: db.raw, dbPath });
   return { overlayStore: new SqliteOverlayStore(db), tempDir };
 }
+
+function passiveAcp() {
+  const { tempDir } = profile();
+  const store = new AcpRolloutStore(tempDir);
+  const session = { backendId: "acp:kimi", sessionId: "visible" } as const;
+  const { registry, acpClient, sessions } = createKimiAcpRegistry({
+    sessions: [{ ...session, status: "idle", executionMode: "default",
+      title: "test", titleSource: "explicit", createdAt: 1, updatedAt: 1 }],
+    acpRolloutStore: store,
+  });
+  onTestFinished(() => registry.close());
+  const input = { ...params, backend: session.backendId, items: 2 };
+  const file = path.join(tempDir, "acp_kimi", session.sessionId, "rollout.jsonl");
+  return { registry, acpClient, sessions, store, session, input, file };
+}
+
+it("shows buffered ACP text without flushing it or waking the agent", async () => {
+  const { registry, acpClient, store, session, input, file } = passiveAcp();
+  store.appendUpdate({ ...session, receivedAt: 1,
+    update: { kind: "pwragent_user_prompt", turnId: "t", prompt: "hello" } });
+  const before = fs.readFileSync(file, "utf8");
+  for (const [chunk, expected] of [["part", "part"], [" two", "part two"]]) {
+    store.appendUpdate({ ...session, receivedAt: 2,
+      update: { session_update: "agent_message_chunk", content: { type: "text", text: chunk } } });
+    const { writes } = await measureSqliteWrites(async () => {
+      expect(await registry.readHistoryTail(input)).toMatchObject({
+        kind: "page", entries: [{ text: "hello" }, { text: expected }],
+      });
+    });
+    expect(writes.commits).toBe(0);
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+  }
+  expect(acpClient.initialize).not.toHaveBeenCalled();
+  store.flushAll();
+  expect(store.readUpdates(session)).toHaveLength(2);
+});
+
+it("does only new ACP normalization work on append and no work on reopen, even across pages", async () => {
+  const { registry, store, session, input, file } = passiveAcp();
+  const apply = vi.spyOn(AcpSessionReplayNormalizer.prototype, "apply");
+  try {
+    for (let i = 0; i < 16; i++) {
+      store.appendUpdate({ ...session, receivedAt: i + 1,
+        update: { kind: "pwragent_user_prompt", turnId: "turn-" + i, prompt: "prompt-" + i } });
+      const page = await registry.readHistoryTail(input);
+      expect(page.kind === "page" && page.entries.at(-1)).toMatchObject({ text: "prompt-" + i, turnId: "turn-" + i });
+      expect(await registry.readHistoryTail(input)).toEqual(page);
+      if (page.kind === "page" && page.before) {
+        const older = await registry.readHistoryTail({ ...input, before: page.before });
+        expect(older.kind === "page" && older.entries.at(-1)).toMatchObject({ text: "prompt-" + (i - 2) });
+      }
+    }
+    expect(apply).toHaveBeenCalledTimes(16);
+    const replacement = fs.readFileSync(file, "utf8").replace("prompt-15", "edited-15");
+    fs.writeFileSync(file + ".new", replacement);
+    fs.renameSync(file + ".new", file);
+    expect(await registry.readHistoryTail(input)).toMatchObject({ entries: [{ text: "prompt-14" }, { text: "edited-15" }] });
+    store.deleteSession(session.backendId, session.sessionId);
+    expect(await registry.readHistoryTail(input)).toMatchObject({ kind: "page", entries: [] });
+  } finally {
+    apply.mockRestore();
+  }
+});
+
+it("keeps a cold ACP cut on append but refuses an in-flight replacement and observes cancellation", async () => {
+  const { registry, store, session, input, file } = passiveAcp();
+  const append = (turnId: string) => store.appendUpdate({ ...session, receivedAt: 1,
+    update: { kind: "pwragent_user_prompt", turnId, prompt: turnId } });
+  append("one");
+  const open = fs.promises.open.bind(fs.promises);
+  const afterOpen = vi.spyOn(fs.promises, "open");
+  const during = (action: () => void) => afterOpen.mockImplementationOnce(async (...args) => {
+    const handle = await open(...args);
+    action();
+    return handle;
+  });
+  try {
+    const controller = new AbortController();
+    during(() => controller.abort());
+    await expect(registry.readHistoryTail({ ...input, signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+    during(() => append("two"));
+    expect(await registry.readHistoryTail(input)).toMatchObject({ entries: [{ text: "one" }] });
+    const replacement = fs.readFileSync(file, "utf8").replaceAll("two", "new");
+    fs.writeFileSync(file + ".new", replacement);
+    during(() => fs.renameSync(file + ".new", file));
+    expect(await registry.readHistoryTail(input)).toEqual({ kind: "unavailable", reason: "changed" });
+    expect(await registry.readHistoryTail(input)).toMatchObject({ entries: [{ text: "one" }, { text: "new" }] });
+  } finally {
+    afterOpen.mockRestore();
+  }
+});
+
+it("reads a legacy ACP session in place and leaves migration to its writer", async () => {
+  const { registry, store, session, input, file } = passiveAcp();
+  store.appendUpdate({ ...session, receivedAt: 1, update: { kind: "pwragent_user_prompt", turnId: "t", prompt: "hello" } });
+  const legacy = file.replace("acp_kimi", "acp_3Akimi");
+  fs.mkdirSync(path.dirname(path.dirname(legacy)), { recursive: true });
+  fs.renameSync(path.dirname(file), path.dirname(legacy));
+  expect(await registry.readHistoryTail(input)).toMatchObject({ entries: [{ text: "hello" }] });
+  expect(fs.existsSync(file)).toBe(false);
+  expect(fs.existsSync(legacy)).toBe(true);
+});
+
+it("shares a cold ACP file cut across different windows without sharing a reader's cancellation", async () => {
+  const { store, session, input, file } = passiveAcp();
+  for (let i = 0; i < 8; i++) {
+    store.appendUpdate({ ...session, receivedAt: i + 1,
+      update: { kind: "pwragent_user_prompt", turnId: "t" + i, prompt: "q" + i } });
+  }
+  const open = vi.spyOn(fs.promises, "open");
+  const apply = vi.spyOn(AcpSessionReplayNormalizer.prototype, "apply");
+  try {
+    const stop = new AbortController();
+    const leaving = store.passiveSource(session, stop.signal);
+    const staying = [1, 3, 5].map(async items => {
+      const source = await store.passiveSource(session, input.signal);
+      const result = replayTail({ ...input, items }, source!.replay().entries);
+      expect(result.kind === "page" && result.entries).toHaveLength(items);
+    });
+    stop.abort();
+    await Promise.all([expect(leaving).rejects.toMatchObject({ name: "AbortError" }), ...staying]);
+    expect(open.mock.calls.filter(([name]) => name === file)).toHaveLength(1);
+    expect(apply).toHaveBeenCalledTimes(8);
+    store.appendUpdate({ ...session, receivedAt: 9,
+      update: { session_update: "agent_message_chunk", content: { type: "text", text: "partial" } } });
+    for (const flush of [false, false, true]) {
+      if (flush) store.flushAll();
+      const source = await store.passiveSource(session, input.signal);
+      expect(source?.replay().entries.at(-1)).toMatchObject({ text: "partial" });
+    }
+    expect(apply).toHaveBeenCalledTimes(9);
+  } finally {
+    apply.mockRestore();
+    open.mockRestore();
+  }
+});
+
+it("does not traverse the unselected warm ACP prefix but still infers turns and clamps timestamps", async () => {
+  const { registry, acpClient, input } = passiveAcp();
+  await registry["acpBackend"].getClient(input.backend);
+  const rows = Array.from({ length: 128 }, (_, index) => ({
+    type: "message" as const, id: "row-" + index, text: "item " + index, role: "user" as const,
+    createdAt: index, turn: { id: "turn-" + index, status: "completed" as const },
+  }));
+  const entries = new Proxy(rows, {
+    get(target, key, receiver) {
+      if (key === "0") throw new Error("warm read scanned the prefix");
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const replay = { entries, messages: [], pagination: { supportsPagination: false, hasPreviousPage: false }, threadStatus: "idle" as const };
+  acpClient.readReplay.mockReturnValue(replay);
+  expect(await registry.readHistoryTail(input)).toMatchObject({ entries: [{ text: "item 126" }, { text: "item 127" }] });
+  acpClient.readReplay.mockReturnValue({ ...replay, entries: [
+    { ...rows[0], createdAt: 100, turn: undefined }, { ...rows[1], role: "assistant", createdAt: 50, turn: undefined },
+  ] });
+  expect(await registry.readHistoryTail(input)).toMatchObject({ entries: [
+    { turnId: "inferred:row-0", createdAt: 50 }, { turnId: "inferred:row-0", createdAt: 50 },
+  ] });
+});
 
 it("keeps the desktop passive port off the ownership, read mark and action paths", async () => {
   const { overlayStore } = profile();
@@ -74,10 +236,17 @@ it("uses only a visible passive ACP replay and rechecks visibility after the rea
   });
   const input = { ...params, backend: acpBackendId };
   let loseVisibility = false;
-  const read = vi.spyOn(store, "readReplay").mockImplementation(() => {
-    if (loseVisibility) sessions[0]!.hidden = true;
-    return { entries: [{ type: "message", id: "row", text: "visible", role: "user" }], messages: [],
-      pagination: { supportsPagination: false, hasPreviousPage: false }, threadStatus: "idle" };
+  store.appendUpdate({ backendId: acpBackendId, sessionId: "visible", receivedAt: 1,
+    update: { kind: "pwragent_user_prompt", prompt: "visible", turnId: "t" } });
+  const load = store.passiveSource.bind(store);
+  const read = vi.spyOn(store, "passiveSource").mockImplementation(async (...args) => {
+    const source = await load(...args);
+    if (!source) return undefined;
+    const replay = source.replay;
+    return { ...source, replay: () => {
+      if (loseVisibility) sessions[0]!.hidden = true;
+      return replay();
+    } };
   });
   try {
     expect(await registry.readHistoryTail(input)).toMatchObject({ source: "replay", entries: [{ text: "visible" }] });

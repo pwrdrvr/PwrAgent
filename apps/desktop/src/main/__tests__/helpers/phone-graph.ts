@@ -48,7 +48,7 @@ class PhoneWire implements PhoneTransport {
 /** Real viewer, phoneOptions, encrypted Sessions, gateway handlers and owner
  * adapters. Provider effects/receipt storage, the outer Access result and the
  * preview handoff port are controlled. No UI or physical device is exercised. */
-export async function phoneGraph(scheduler: fc.Scheduler, owners = 2, preview = false, ownerVersion = 12) {
+export async function phoneGraph(scheduler: fc.Scheduler, owners = 2, preview = false, ownerVersion = 12, phoneVersion?: number) {
   const clock = createSimulatedClock();
   const t = await topology(gatewayId, Array.from({ length: owners }, (_, n) => ownerId(n)), undefined, undefined, undefined, preview);
   t.reads.dispose();
@@ -153,7 +153,7 @@ export async function phoneGraph(scheduler: fc.Scheduler, owners = 2, preview = 
   }
   async function dial(scopes = 7n, verified = true): Promise<Phone> {
     const wire = new PhoneWire(() => scheduler, clock.monotonic);
-    const phone = await settle(connectPhone(t.gateway, gatewayReads, scopes, user, verified, undefined, wire));
+    const phone = await settle(connectPhone(t.gateway, gatewayReads, scopes, user, verified, phoneVersion, wire));
     const active = { ...phone, wire };
     phones.push(active);
     // createConnectRoute does this on WebSocket close, outside phoneOptions.

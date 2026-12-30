@@ -1,5 +1,6 @@
 import {
-  Pwf3ConnectVersion, Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId, type DetCbor, type Pwf3IpcResult, type CollectionResponse,
+  PWF3_GIT_REVIEW_VERSION, Pwf3ConnectVersion, Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId,
+  type DetCbor, type Pwf3IpcResult, type CollectionResponse,
 } from "@pwragent/shared/contracts/pwf3";
 import { phoneOperations, phoneRouteVersion } from "@pwragent/shared/contracts/pwf3-phone";
 import type { NativeRoute } from "./native-rpc";
@@ -128,7 +129,16 @@ export class ConnectBridge {
   /** The CONNECT version a phone's calls to this owner can use, end to end. */
   ownerVersion(phone: Session, owner: string) {
     const link = this.byOwner.get(owner)?.values().next().value;
-    return link ? this.version(phone, link) : 0;
+    if (!link) return 0;
+    const version = this.version(phone, link);
+    // The dashboard exposes one CONNECT revision and a Git service bit.
+    // Keep ordinary Git available without advertising review on an older
+    // owner link. The phone checks its own negotiated Git revision.
+    if (version >= Pwf3ConnectVersion.review
+      && (link.session.profiles?.get(Pwf3ProfileId.WORKSPACE_GIT) ?? 0) < PWF3_GIT_REVIEW_VERSION) {
+      return Pwf3ConnectVersion.factoryFeed;
+    }
+    return version;
   }
 
   private version(phone: Session, { session }: Link) {

@@ -1,9 +1,10 @@
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import type { Dispatch, Receipt, ReplayCursor, ThreadKey, ViewerWorkspace } from "@pwragent/shared/contracts/pwf3-registry";
+import type { Dispatch, Receipt, ReplayCursor, ReviewPage, ThreadKey, ViewerWorkspace } from "@pwragent/shared/contracts/pwf3-registry";
 import { admission, type QueryResult, type ReceiptClient } from "./operations";
 import { commandIdentity, prepareCommand } from "./commands";
 
 export type MergeRequest = Extract<Dispatch, { tag: "git.merge" }>;
+export type MergeLookup = Pick<MergeRequest, "tag" | "owner" | "requestId" | "target" | "payloadHash">;
 export type MergeChoice = MergeRequest["typedInput"]["method"];
 export type MergeProposal = Extract<QueryResult<"git.preflight">, { proposal: object }>
   & { owner: string; target: MergeRequest["target"] };
@@ -21,7 +22,7 @@ export function gitOperations(client: GitClient, error: (code: E) => Error, watc
     if (!("workspace" in result)) throw error(E.ERR_PROTOCOL_VIOLATION);
     return result;
   }
-  function check(request: MergeRequest, receipt: Receipt) {
+  function check(request: MergeLookup, receipt: Receipt) {
     if (receipt.tag !== "git.merge" || receipt.owner !== request.owner || receipt.requestId !== request.requestId
       || receipt.target.url !== request.target.url || receipt.target.gitThread.backend !== request.target.gitThread.backend
       || receipt.target.gitThread.threadId !== request.target.gitThread.threadId
@@ -32,6 +33,23 @@ export function gitOperations(client: GitClient, error: (code: E) => Error, watc
 
   return {
     status,
+    async review(input: ReviewPage, signal?: AbortSignal) {
+      const selector = structuredClone(input);
+      const { target, section, cursor } = selector;
+      if (target.owner !== client.peer) throw error(E.ERR_SCOPE_DENIED);
+      const result = await client.read({ tag: "git.review", selector }, signal);
+      const { target: actual, next } = result;
+      if (actual.owner !== target.owner || actual.url !== target.url || actual.thread.backend !== target.thread.backend
+        || actual.thread.threadId !== target.thread.threadId || actual.head !== target.head || !actual.base || target.base && actual.base !== target.base
+        || actual.sourceBranch !== target.sourceBranch || actual.targetBranch !== target.targetBranch || result.section !== section
+        || section === "diff" && (result.rows.length !== 1
+          || next && next.start !== (cursor?.start ?? 0) + result.rows[0]!.text.length)
+        || next && (next.page !== (cursor?.page ?? 1) + 1 || (section === "discussion") !== !!next.after
+          || next.after && cursor?.after === next.after || (section === "diff") !== !!next.start
+          || (section === "diff") !== !!next.snapshot || next.start && next.start <= (cursor?.start ?? 0)
+          || cursor?.snapshot && cursor.snapshot !== next.snapshot)) throw error(E.ERR_PROTOCOL_VIOLATION);
+      return result;
+    },
     async diff(thread: ThreadKey, workspace: ViewerWorkspace, signal?: AbortSignal) {
       const revision = workspace.revision.slice();
       const result = await client.read({ tag: "git.diff", selector: { thread, selected: true, revision } }, signal);
@@ -68,6 +86,17 @@ export function gitOperations(client: GitClient, error: (code: E) => Error, watc
       if (input.owner !== client.peer) throw error(E.ERR_SCOPE_DENIED);
       const request = await prepareCommand(input);
       return check(request, await client.command(request, signal));
+    },
+    async identity(input: MergeRequest): Promise<MergeLookup> {
+      if (input.owner !== client.peer || input.callerScope !== undefined) throw error(E.ERR_SCOPE_DENIED);
+      const { tag, owner, requestId, target, payloadHash } = await prepareCommand(input);
+      return { tag, owner, requestId, target, payloadHash };
+    },
+    async lookup(input: MergeLookup, signal?: AbortSignal) {
+      const key = structuredClone(input);
+      if (key.owner !== client.peer || key.tag !== "git.merge") throw error(E.ERR_SCOPE_DENIED);
+      const { tag, owner, requestId, target } = key;
+      return check(key, await client.receipt({ tag, owner, requestId, target }, signal));
     },
     async recover(input: MergeRequest, signal?: AbortSignal) {
       if (input.owner !== client.peer) throw error(E.ERR_SCOPE_DENIED);

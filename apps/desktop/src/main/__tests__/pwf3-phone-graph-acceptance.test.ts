@@ -88,16 +88,20 @@ describe("shipping phone graph (separate from full graph contract client)", () =
     expect(unverified.wire.bytes.up).toBe(before);
   });
 
-  it.each([12, 14])("recovers a withheld delegated reply with CONNECT 20 to owner %i and ignores the old answer", async ownerVersion => {
+  it.each([
+    [18, 12], [18, 14], [19, 12], [19, 14], [20, 12], [20, 14], [21, 12], [21, 14],
+  ])("recovers a withheld delegated reply with CONNECT %i to owner %i and ignores the old answer", async (phoneVersion, ownerVersion) => {
     // Only this named dashboard debounce example uses fake timers. Generated
     // ordering cases do not advance time with frozen production deadlines.
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     onTestFinished(() => { vi.useRealTimers(); });
-    const g = await phoneGraph(fc.schedulerFor(Array.from({ length: 1000 }, (_, n) => n + 1)), 2, false, ownerVersion);
+    // Cap older phones explicitly. The current phone must use the shipping offer.
+    const g = await phoneGraph(fc.schedulerFor(Array.from({ length: 1000 }, (_, n) => n + 1)), 2, false,
+      ownerVersion, phoneVersion === 21 ? undefined : phoneVersion);
     const [owner, unrelated] = g.owners;
     const active = g.phone;
     const versions = (phone: typeof active) => {
-      expect(phone.session.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(20);
+      expect(phone.session.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(phoneVersion);
       expect(g.links[0]!.client.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(ownerVersion);
       expect(g.links[0]!.server.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(ownerVersion);
       expect(phone.pin.scopes).toBe(7n);

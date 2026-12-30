@@ -107,8 +107,32 @@ type RolloutStat = {
   ctimeNs: bigint;
 };
 
+type RolloutReplayParams = {
+  backendId: AcpBackendId;
+  sessionId: string;
+  /** The session's workspace, which edit diffs name files relative to. */
+  cwd?: string;
+  workspaceAgentSessionId?: string;
+  replayKit?: AcpReplayKit;
+};
+
+function isOverlay(record: AcpRolloutRecord): boolean {
+  return record.update.kind === ACP_WORKSPACE_HANDOFF_RECORD || isPwrAgentSyntheticAcpUpdate(record.update);
+}
+
 type CachedRolloutRecords = RolloutStat & {
   records: AcpRolloutRecord[];
+  overlays?: AcpRolloutRecord[];
+  tail?: RolloutReplayParams & {
+    through: number; bytes: bigint; normalizer: AcpSessionReplayNormalizer; provisional?: string;
+  };
+};
+
+type PassiveLoad = {
+  stat: RolloutStat;
+  controller: AbortController;
+  readers: number;
+  work: Promise<CachedRolloutRecords | undefined>;
 };
 
 type CachedArchiveReplay = RolloutStat & {
@@ -118,6 +142,11 @@ type CachedArchiveReplay = RolloutStat & {
 const MAX_CACHED_ROLLOUT_SESSIONS = 32;
 const MAX_CACHED_ARCHIVE_REPLAYS = 4;
 const ARCHIVE_REPLAY_CACHE_BYTES = 32n * 1024n * 1024n;
+// Incremental replay is disposable. Bound both the input represented by
+// normalizers and their number, independently of the parsed record cache.
+const MAX_TAIL_REPLAYS = 4;
+const MAX_TAIL_RECORDS = 8_192;
+const MAX_TAIL_BYTES = 8n * 1024n * 1024n;
 
 /**
  * Bytes `readUpdatesAsync` reads per step. The event loop runs between steps,
@@ -130,6 +159,7 @@ export class AcpRolloutStore {
   private readonly lastFingerprintsBySession = new Map<string, Map<string, string>>();
   private readonly knownRolloutPaths = new Set<string>();
   private readonly recordCache = new Map<string, CachedRolloutRecords>();
+  private readonly passiveLoads = new Map<string, PassiveLoad>();
   private readonly archiveReplayCache = new Map<string, CachedArchiveReplay>();
 
   constructor(private readonly rootDir: string) {}
@@ -152,8 +182,8 @@ export class AcpRolloutStore {
     }
   }
 
-  async readArchiveReplay(params: { backendId: AcpBackendId; sessionId: string; archivedAt: number }): Promise<AppServerThreadReplay | undefined> {
-    const file = this.archiveReplayPath(params);
+  async readArchiveReplay(params: { backendId: AcpBackendId; sessionId: string; archivedAt: number }, passive = false): Promise<AppServerThreadReplay | undefined> {
+    const file = this.archiveReplayPath(params, passive);
     const stat = await fs.promises.stat(file, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return undefined;
       throw error;
@@ -198,8 +228,8 @@ export class AcpRolloutStore {
     this.archiveReplayCache.delete(file);
   }
 
-  private archiveReplayPath(params: { backendId: AcpBackendId; sessionId: string; archivedAt: number }): string {
-    return path.join(path.dirname(this.rolloutPath(params.backendId, params.sessionId)), "archive-" + params.archivedAt + ".json");
+  private archiveReplayPath(params: { backendId: AcpBackendId; sessionId: string; archivedAt: number }, passive = false): string {
+    return path.join(path.dirname(this.rolloutPath(params.backendId, params.sessionId, passive)), "archive-" + params.archivedAt + ".json");
   }
 
   private trimArchiveReplayCache(): void {
@@ -317,22 +347,116 @@ export class AcpRolloutStore {
     return cached && sameRolloutStat(cached, stat) ? cached.records : undefined;
   }
 
-  readReplay(params: {
-    backendId: AcpBackendId;
-    sessionId: string;
-    /** The session's workspace, which edit diffs name files relative to. */
-    cwd?: string;
-    workspaceAgentSessionId?: string;
-    replayKit?: AcpReplayKit;
-  }): AppServerThreadReplay {
+  readReplay(params: RolloutReplayParams): AppServerThreadReplay {
+    return this.normalizeReplay(params, this.readUpdates(params));
+  }
+
+  // A viewer must not flush a live chunk, migrate a directory or initialize
+  // the agent. A warm client needs only local overlays. Defer normalization
+  // until the adapter selects the rollout instead of that client.
+  async passiveSource(params: RolloutReplayParams, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const { backendId, sessionId } = params;
+    const file = this.rolloutPath(backendId, sessionId, true);
+    const stat = statRolloutFile(file);
+    const buffers = this.chunkBuffersBySession.get(rolloutSessionKey(backendId, sessionId));
+    const pending: AcpRolloutRecord[] = [];
+    for (const buffer of buffers?.values() ?? []) {
+      pending.push({
+        type: "update", receivedAt: buffer.receivedAt,
+        update: compactAcpRolloutUpdate(backendId, sanitizePersistedUpdate(updateWithText(buffer.update, buffer.text))),
+      });
+    }
+    let cached = this.recordCache.get(file);
+    if (!stat || (cached && !sameRolloutStat(cached, stat))) {
+      this.recordCache.delete(file);
+      cached = undefined;
+    }
+    if (stat && !cached) {
+      cached = await this.loadPassiveRecords(file, stat, backendId, signal);
+      if (!cached) return undefined;
+    }
+    const records = cached?.records ?? [];
+    const length = records.length;
+    const overlays = cached?.overlays ?? records.filter(isOverlay);
+    if (cached) cached.overlays = overlays;
+    return {
+      overlays: overlays.concat(pending.filter(isOverlay)),
+      replay: () => {
+        signal.throwIfAborted();
+        if (records.length !== length || pending.length > 1) {
+          return this.normalizeReplay(params, [...records.slice(0, length), ...pending]);
+        }
+        return this.normalizeReplay(params, records, cached, pending[0]);
+      },
+    };
+  }
+
+  // The history layer joins identical requests. Different byte limits,
+  // page positions or projections can still depend on one cold file cut.
+  private async loadPassiveRecords(file: string, stat: RolloutStat, backend: AcpBackendId, signal: AbortSignal) {
+    let load = this.passiveLoads.get(file);
+    if (!load || load.controller.signal.aborted || !sameRolloutStat(load.stat, stat)) {
+      const controller = new AbortController();
+      const work = readRolloutRecordsAsync(file, stat.size, backend, controller.signal).then(records => {
+        controller.signal.throwIfAborted();
+        const current = statRolloutFile(file);
+        if (!current || current.ino !== stat.ino || current.size < stat.size) return undefined;
+        const entry = { ...stat, records };
+        // A growing file still contains the requested prefix. Share that
+        // cut with its readers, but never displace a newer cache entry.
+        if (current.size > stat.size) return entry;
+        if (!sameRolloutStat(stat, current)) return undefined;
+        this.setCachedRecords(file, entry);
+        return entry;
+      }).finally(() => {
+        if (this.passiveLoads.get(file)?.controller === controller) this.passiveLoads.delete(file);
+      });
+      load = { controller, stat, readers: 0, work };
+      this.passiveLoads.set(file, load);
+    }
+    const joined = load;
+    joined.readers++;
+    const leave = () => {
+      if (--joined.readers === 0) joined.controller.abort();
+    };
+    signal.addEventListener("abort", leave, { once: true });
+    try {
+      const result = await joined.work;
+      signal.throwIfAborted();
+      return result;
+    } finally {
+      signal.removeEventListener("abort", leave);
+      if (!signal.aborted) leave();
+    }
+  }
+
+  private normalizeReplay(
+    params: RolloutReplayParams,
+    records: AcpRolloutRecord[],
+    cached?: CachedRolloutRecords,
+    pending?: AcpRolloutRecord,
+  ): AppServerThreadReplay {
     const options = {
       ...acpSessionReplayNormalizerOptions(params.backendId, params.cwd),
       replayKit: params.replayKit,
     };
-    const normalizer = new AcpSessionReplayNormalizer({ ...options, workspaceSessionId: params.workspaceAgentSessionId });
-    const records = this.readUpdates(params);
     const { current, previous } = acpWorkspaceHistory(records, params.workspaceAgentSessionId);
-    for (const record of current) {
+    const prior = cached?.tail;
+    // A chunk switch flushes the preceding buffer. Until the writer commits
+    // that exact line, a changed chunk must replace the provisional record.
+    const provisional = pending && JSON.stringify(pending) + "\n";
+    const through = current.length + (pending ? 1 : 0);
+    // Only a validated same-process append can extend a cached record array.
+    // A workspace handoff changes the meaning of the whole prefix.
+    const reuse = !previous && prior && prior.cwd === params.cwd && prior.replayKit === params.replayKit
+      && (!prior.provisional || prior.provisional === provisional)
+      && prior.workspaceAgentSessionId === params.workspaceAgentSessionId ? prior : undefined;
+    const normalizer = reuse?.normalizer ?? new AcpSessionReplayNormalizer({ ...options, workspaceSessionId: params.workspaceAgentSessionId });
+    // Never publish a partially applied update after a thrown provider error.
+    if (cached) cached.tail = undefined;
+    for (let index = reuse?.through ?? 0; index < through; index++) {
+      const record = current[index] ?? pending!;
       if (previous && isPwrAgentSyntheticAcpUpdate(record.update)) continue;
       // A client snapshot supplements a tool row in this rollout segment.
       // Alone it cannot stand in for missing provider history.
@@ -346,7 +470,14 @@ export class AcpRolloutStore {
         update: record.update,
       });
     }
-    if (!previous) return normalizer.replay();
+    if (!previous) {
+      const bytes = (cached?.size ?? 0n) + (provisional ? BigInt(Buffer.byteLength(provisional)) : 0n);
+      if (cached && bytes <= MAX_TAIL_BYTES && through <= MAX_TAIL_RECORDS) {
+        cached.tail = { ...params, through, bytes, normalizer, provisional };
+        if (!reuse || reuse.through !== through) this.trimTailReplays(cached);
+      }
+      return normalizer.replay();
+    }
     const synthetic = new AcpSessionReplayNormalizer(options);
     for (const record of records) {
       if (!isPwrAgentSyntheticAcpUpdate(record.update)) continue;
@@ -357,6 +488,22 @@ export class AcpRolloutStore {
       });
     }
     return mergeAcpSyntheticHistory(prependAcpWorkspaceHistory(previous, normalizer.replay()), synthetic.replay());
+  }
+
+  private trimTailReplays(selected: CachedRolloutRecords): void {
+    let bytes = selected.tail!.bytes;
+    let records = selected.tail!.through;
+    let count = 1;
+    for (const other of [...this.recordCache.values()].reverse()) {
+      if (other === selected || !other.tail) continue;
+      if (count >= MAX_TAIL_REPLAYS || bytes + other.tail.bytes > MAX_TAIL_BYTES || records + other.tail.through > MAX_TAIL_RECORDS) {
+        other.tail = undefined;
+        continue;
+      }
+      count++;
+      bytes += other.tail.bytes;
+      records += other.tail.through;
+    }
   }
 
   flushAll(): void {
@@ -493,6 +640,11 @@ export class AcpRolloutStore {
         && postStat.size === cached.size + lineBytes
       ) {
         cached.records.push(record);
+        if (cached.overlays && isOverlay(record)) cached.overlays.push(record);
+        if (cached.tail?.provisional) {
+          if (cached.tail.provisional === line) cached.tail.provisional = undefined;
+          else cached.tail = undefined;
+        }
         cached.size = postStat.size;
         cached.mtimeNs = postStat.mtimeNs;
         cached.ctimeNs = postStat.ctimeNs;
@@ -530,13 +682,17 @@ export class AcpRolloutStore {
     }
   }
 
-  private rolloutPath(backendId: AcpBackendId, sessionId: string): string {
+  private rolloutPath(backendId: AcpBackendId, sessionId: string, passive = false): string {
     const rolloutPath = path.join(
       this.rootDir,
       encodeBackendPathSegment(backendId),
       encodePathSegment(sessionId),
       "rollout.jsonl",
     );
+    if (passive) {
+      if (fs.existsSync(path.dirname(rolloutPath))) return rolloutPath;
+      return path.join(this.rootDir, encodePathSegment(backendId), encodePathSegment(sessionId), "rollout.jsonl");
+    }
     if (!this.knownRolloutPaths.has(rolloutPath)) {
       this.recoverLegacySession(backendId, sessionId, rolloutPath);
     }
@@ -813,6 +969,7 @@ async function readRolloutRecordsAsync(
   rolloutPath: string,
   byteLength: bigint,
   backendId: AcpBackendId,
+  signal?: AbortSignal,
 ): Promise<AcpRolloutRecord[]> {
   let handle: fs.promises.FileHandle;
   try {
@@ -832,12 +989,14 @@ async function readRolloutRecordsAsync(
     // The start of a line the chunks so far have not finished.
     let partial = "";
     while (position < length) {
+      signal?.throwIfAborted();
       const { bytesRead } = await handle.read(
         buffer,
         0,
         Math.min(buffer.length, length - position),
         position,
       );
+      signal?.throwIfAborted();
       if (bytesRead === 0) {
         break;
       }

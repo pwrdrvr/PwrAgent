@@ -109,8 +109,9 @@ function world(perView?: number) {
     return { read, page };
   }
   // Follow every earlier page, as an operator scrolling to the start would.
-  async function drain(v: View) {
+  async function drain(v: View, head?: (bytes: number) => void) {
     let page = await open(v), bytes = page.bytes;
+    head?.(bytes);
     while (page.reply.before) bytes += (page = await open(v, page.reply.before)).bytes;
     return bytes;
   }
@@ -155,6 +156,19 @@ it.each([1, 4, 5, 8, 16, 32])("reopens %i unchanged views without a body", async
   expect(await cycle(views)).toEqual([views * piece, 0]);
 });
 
+it("opens and reopens unrelated threads without recounting the store", async () => {
+  const w = world();
+  let recounts = 0;
+  const count = w.cache.pressure.bind(w.cache);
+  w.cache.pressure = () => { recounts++; return count(); };
+  for (let i = 0; i < 16; i++) w.add(view(i), 32);
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = 0; i < 16; i++) expect((await w.open(view(i))).bytes).toBe(pass ? 0 : 32);
+  }
+  expect(recounts).toBe(0);
+  expect(count()).toMatchObject({ views: 16, bytes: 512 });
+});
+
 it("holds as many views as the bytes allow and no more", async () => {
   // 64 KiB a view gives 256 KiB in all, or sixteen one-piece views.
   const w = world(4 * piece);
@@ -186,7 +200,7 @@ it("makes room when a page lands, not only when a view opens", async () => {
   expect(w.bounded().bytes).toBe(15 * piece);
 });
 
-it("counts saved positions against the same four-view ceiling", async () => {
+it("reclaims old handle hints without losing first screens", async () => {
   // Bytes alone never fill here. Each read that leaves text above its
   // screen saves one position, up to 128 for a view and 512 in all. A
   // message one byte past a piece does that with a single entry.
@@ -194,11 +208,26 @@ it("counts saved positions against the same four-view ceiling", async () => {
   for (let i = 0; i < 5; i++) {
     w.add(view(i, "a", "compact"), piece + 1);
     for (let n = 0; n < 128; n++) await w.open(view(i, "a", "compact"));
-    expect(w.bounded()).toMatchObject({ positions: Math.min(i + 1, 4) * 128, views: Math.min(i + 1, 4) });
+    expect(w.bounded()).toMatchObject({ positions: Math.min(i + 1, 4) * 128, views: i + 1 });
   }
+  for (let i = 0; i < 5; i++) expect((await w.open(view(i, "a", "compact"))).bytes).toBe(0);
 });
 
-it("drops whole views oldest first once the shared bytes run out", async () => {
+it("revalidates a short last piece and its preceding text under gap pressure", async () => {
+  const w = world(8 * piece);
+  for (let i = 0; i < 9; i++) {
+    const v = view(i);
+    w.add(v, 4 * piece + 1);
+    await w.drain(v);
+  }
+  for (let i = 0; i < 9; i++) {
+    const screen = await w.screen(view(i));
+    expect(screen.page.entries.map(row => row.type === "message" && row.kept)).toEqual([piece, 1]);
+  }
+  w.bounded();
+});
+
+it("keeps all nine first screens when earlier pages exceed the shared budget", async () => {
   const w = world(16 * piece);
   const full = async (i: number, messages: number) => {
     for (let n = 0; n < messages; n++) w.add(view(i), piece);
@@ -208,12 +237,21 @@ it("drops whole views oldest first once the shared bytes run out", async () => {
   for (let i = 0; i < 8; i++) expect(await full(i, 8)).toBe(8 * piece);
   expect(w.bounded().bytes).toBe(64 * piece);
   for (let i = 0; i < 8; i++) expect(await w.drain(view(i))).toBe(0);
-  // A ninth displaces only the least recently opened one.
+  // A ninth puts us one view over the byte allowance. Walking the same
+  // views again must not turn that deficit into nine complete downloads.
   expect(await full(8, 8)).toBe(8 * piece);
-  expect(w.bounded()).toMatchObject({ bytes: 64 * piece, views: 8 });
-  for (let i = 1; i <= 8; i++) expect(await w.drain(view(i))).toBe(0);
-  expect(await w.drain(view(0))).toBe(8 * piece);
-  // Four full views are the most that fit, exactly as with four slots.
+  expect(w.bounded()).toMatchObject({ bytes: 64 * piece, views: 9 });
+  for (let pass = 0; pass < 2; pass++) {
+    let resent = 0;
+    for (let i = 0; i < 9; i++) {
+      resent += await w.drain(view(i), bytes => expect(bytes).toBe(0));
+      w.bounded();
+    }
+    expect(resent).toBeLessThanOrEqual(18 * piece);
+  }
+});
+
+it("bounds five oversized views to the same four full views", async () => {
   const large = world(16 * piece);
   for (let i = 0; i < 5; i++) {
     for (let n = 0; n < 20; n++) large.add(view(i), piece);
@@ -549,7 +587,7 @@ measure("reports reuse under the shipped 8 MiB allowance", async () => {
     }
   }
   console.log(JSON.stringify(report));
-  // The ninth megabyte displaces one view. Cycling in order through one
-  // view more than fits then misses every time, as five did with four slots.
-  expect(report.map(row => row.sent)).toEqual([8 << 20, 0, 1 << 20, 9 << 20]);
+  expect(report.slice(0, 3).map(row => row.sent)).toEqual([8 << 20, 0, 1 << 20]);
+  // Budget three times the 1 MiB deficit for a full sequential scan.
+  expect(report[3]!.sent).toBeLessThanOrEqual(3 << 20);
 });

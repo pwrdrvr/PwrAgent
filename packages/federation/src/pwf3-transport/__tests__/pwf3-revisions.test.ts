@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import {
-  type DetCbor, Pwf3CoreFeature, Pwf3ProfileId, pwf3ProfileHistory, pwf3ProfileLegs,
+  type DetCbor, Pwf3CoreFeature, Pwf3ProfileId, pwf3ProfileHistory, pwf3ProfileLegs, WireErrorCode,
 } from "@pwragent/shared/contracts/pwf3";
 import {
   authorizePwf3Operation, connectCallVersion, CORE_NATIVE, describePwf3Operation, getPwf3Operation, type Operation, PeerRole,
@@ -16,6 +16,8 @@ import { decodeCbor, encodeBytes } from "../../pwf3/cbor-values";
 import { fingerprints } from "@pwragent/shared/contracts/__tests__/pwf3-fingerprints";
 import { navigationCases } from "./pwf3-admission-corpus";
 import { checkIntegration, type Contract, requestGate } from "./pwf3-profile-check";
+import { decodeNativeRequest } from "../native-rpc";
+import type { Session } from "../session";
 
 const conditional: Record<string, string[]> = JSON.parse(
   readFileSync(new URL("../../../test-vectors/pwf3-conditional-v1.json", import.meta.url), "utf8"),
@@ -101,6 +103,10 @@ const staged = new Map(create).set(6, true);
 const starting = receipt("thread.create", tuple("owner")).set(14, [tuple("setup", 1)]);
 const startup = { change: "stagedStarts", profile: 13, floor: 18, grant: 8n };
 const workspace = { change: "selectedWorkspace", profile: 5, floor: 2, grant: 19n };
+const selectedReview = tuple("owner", thread, "https://github.com/example/repo/pull/7", "a".repeat(40), "work", "main", "b".repeat(40));
+const reviewRequest = tuple("git.review", tuple(selectedReview, "diff", tuple(2, undefined, 20, "d".repeat(64))));
+const reviewReply = tuple(selectedReview, "diff", 123, [tuple("Changes", "+new")], false);
+const minimalReview = tuple("x", tuple("x", "x"), "x", "x".repeat(40), "x", "x");
 const windowPlain = tuple(thread, "wide");
 const windowWithSummary = new Map(windowPlain).set(8, true);
 const windowDigest = "A".repeat(43);
@@ -121,6 +127,10 @@ const witnesses: Witness[] = [
   voiceMerge(false), voiceMerge(true),
   { ...preview, request: tuple("download", "preview", previewTarget, tuple("/reports/chart.html")), reply: previewReply, plain: true },
   { ...preview, request: tuple("download", "preview", previewTarget, tuple().set(8, "/chart.html")), reply: previewReply },
+  { change: "attachedReview", profile: 5, floor: 4, grant: 19n, method: "domain.read",
+    request: tuple("git.review", tuple(minimalReview, "checks")), reply: tuple(minimalReview, "checks", 0, [], false) },
+  { change: "attachedReview", profile: 5, floor: 4, grant: 19n, method: "domain.read", request: reviewRequest, reply: reviewReply },
+  { change: "phoneReview", profile: 13, floor: 21, grant: 19n, method: "domain.read", request: reviewRequest, reply: reviewReply },
   { ...pin, request: pins(), reply: page, plain: true },
   { ...pin, request: pins(""), reply: first },
   { ...pin, request: pins("held"), reply: delta },
@@ -186,10 +196,12 @@ function probe(w: Witness) {
   const { method, profile, floor, grant } = w;
   const request = decode(wire(w.request));
   const reply = decode(wire(w.reply));
-  const ingress = profile === 13 && method !== "events.subscribe";
+  const review = w.change === "attachedReview" || w.change === "phoneReview";
+  const ingress = !review && profile === 13 && method !== "events.subscribe";
   const gate = (v: number, scopes = grant, verified = ingress, threads = 5, features = w.features ?? 0n,
     navigation = w.change === "factoryFeed" ? 5 : 2) => {
     const profiles = new Map([[1, navigation], [2, threads], [3, 1], [profile, v]]);
+    if (review) profiles.set(profile === 5 ? 13 : 5, profile === 5 ? 21 : 4);
     return authorizePwf3Operation(PeerRole.client, {
       profiles, coreFeatureBits: CORE_NATIVE | features, authenticatedConnectIngress: verified,
     }, scopes, method, request);
@@ -200,7 +212,8 @@ function probe(w: Witness) {
   expect(gate(floor, grant >> 1n)).toBe(514);
   if (w.features) expect(gate(floor, grant, true, 5, 0n)).toBe(771);
   if (w.change === "factoryFeed") expect(gate(floor, grant, true, 5, 0n, 4)).toBe(771);
-  if (profile === 5) expect(connectCallVersion(method, request)).toBe(17);
+  if (review) expect(connectCallVersion(method, request)).toBe(21);
+  else if (profile === 5) expect(connectCallVersion(method, request)).toBe(17);
   if (profile === 11) expect(gate(floor, grant, false, 4)).toBe(771);
   if (ingress) {
     if (method !== "thread.history") expect(gate(floor, grant, false)).toBe(514);
@@ -211,6 +224,49 @@ function probe(w: Witness) {
 }
 
 it.each(witnesses)("replays $change $method (plain=$plain) on both sides of v$floor", probe);
+
+it("keeps ordinary Git, the merge card, playback, feeds and attached review independent on mixed legs", () => {
+  const device = "device-" + "v".repeat(43);
+  const features = CORE_NATIVE | Pwf3CoreFeature.CORE_PHONE_OPERATIONS;
+  const route = tuple("host", [device, "hub"], 55n, "phone:" + device);
+  const gitCalls = [
+    ["domain.read", tuple("git.preflight", tuple(thread, "https://github.com/example/repo/pull/7").set(5, true)), 2, 17],
+    ["command.dispatch", voiceMerge(false).request, 2, 17],
+    ["command.receipt", tuple("git.merge", "x", "x", tuple(tuple("x", "x"), "x")), 2, 17],
+    ["command.dispatch", voiceMerge(true).request, 3, 17],
+    ["domain.read", reviewRequest, 4, 21],
+  ] as const;
+  for (const git of [2, 3, 4]) for (const connect of [17, 18, 19, 20, 21]) {
+    const profiles = new Map([[1, 5], [2, 21], [3, 1], [5, git], [13, connect]]);
+    const label = `Git ${git}, CONNECT ${connect}`;
+    const ingress = (method: string, request: DetCbor) => authorizePwf3Operation(PeerRole.client, {
+      profiles, authenticatedConnectIngress: true, coreFeatureBits: features,
+    }, 55n, method, request);
+    expect(ingress("connect.voice", tuple("startPlayback", "xxxxxxxx", "x")), label)
+      .toBe(connect >= 19 ? undefined : WireErrorCode.ERR_PROFILE_UNSUPPORTED);
+    expect(ingress("collection.read", tuple(11, tuple("feed", "connect-factory"), undefined, 200)), label)
+      .toBe(connect >= 20 ? undefined : WireErrorCode.ERR_PROFILE_UNSUPPORTED);
+    for (const [method, params, minimumGit, minimumConnect] of gitCalls) {
+      const request = decode(wire(params));
+      const supported = git >= minimumGit && connect >= minimumConnect;
+      const call = `${label}, ${method} requires ${minimumGit}/${minimumConnect}`;
+      expect(ingress(method, request), call).toBe(supported ? undefined : WireErrorCode.ERR_PROFILE_UNSUPPORTED);
+      for (const direction of ["outgoing", "incoming"] as const) {
+        const outgoing = direction === "outgoing";
+        const session: Partial<Session> = {
+          localId: outgoing ? "hub" : "host", peer: outgoing ? "host" : "hub",
+          role: outgoing ? PeerRole.gateway : PeerRole.owner, peerRole: outgoing ? PeerRole.owner : PeerRole.gateway,
+          receiveScopes: 55n, peerReceiveScopes: 55n, features, profiles,
+        };
+        const result = decodeNativeRequest(session as Session, direction, method, request, route);
+        expect(result.ok ? result.value.connect : false, call + " " + direction).toBe(supported ? "owner" : false);
+        if (!result.ok && connect >= minimumConnect && git < minimumGit) {
+          expect(result.error.code, call + " " + direction).toBe(WireErrorCode.ERR_PROFILE_UNSUPPORTED);
+        }
+      }
+    }
+  }
+});
 
 it("restricts the visualization selector to thread previews", () => {
   const selector = tuple().set(8, "/chart.html");

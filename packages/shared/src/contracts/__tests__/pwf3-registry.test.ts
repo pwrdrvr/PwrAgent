@@ -102,7 +102,7 @@ const fromHex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const support = {
   coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map(Object.values(ProfileId).map(k =>
     [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? PWF3_CONNECT_PHONE_VERSION
-      : k === ProfileId.THREADS_CORE ? 11 : k === ProfileId.REALTIME_TCP || k === ProfileId.MESSAGING ? 3 : 2])),
+      : k === ProfileId.WORKSPACE_GIT ? 4 : k === ProfileId.THREADS_CORE ? 11 : k === ProfileId.REALTIME_TCP || k === ProfileId.MESSAGING ? 3 : 2])),
 };
 const client = PeerRole.client;
 

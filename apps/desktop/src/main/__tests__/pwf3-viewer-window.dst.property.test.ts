@@ -50,6 +50,21 @@ function setup(source: AppServerThreadEntry[], capacity?: number, pageSize = 16)
   return { index, cache, answer, load };
 }
 
+it("reuses both parts of the first screen after their page hints expire", async () => {
+  const rows = Array.from({ length: 256 }, (_, i) => message(String(i), "older"));
+  rows.push(message("newest", "x".repeat(size) + "!"));
+  // One row per owner page keeps text below budget while evicting both
+  // the live page and the continuation before its one-byte tail.
+  const { cache, load } = setup(rows, undefined, 1);
+  let page = await load("compact");
+  while (page.reply.before) page = await load("compact", page.reply.before);
+  expect(cache.pressure()).toMatchObject({ pages: 256, pieces: 258 });
+  const live = await load("compact");
+  const earlier = await load("compact", live.reply.before!);
+  expect([live.bytes, earlier.bytes]).toEqual([0, 0]);
+  expect(earlier.text + live.text).toBe("x".repeat(size) + "!");
+});
+
 it.each(["compact", "wide"] as const)("revalidates edited membership, partial text and disjoint holes on %s", async screen => {
   const rows = [message("27", "saved"), message("103", "a".repeat(4 * size))];
   const { load } = setup(rows);

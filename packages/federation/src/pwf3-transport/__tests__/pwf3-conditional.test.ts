@@ -189,8 +189,8 @@ function discover() {
 
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
-  // The two CONNECT 20 selectors coexist with voice ending in 19 and THREADS_CORE 22 saved charts.
-  expect(nonMinimal).toBe(4375);
+  // THREADS_CORE 22 adds one saved chart selector and Git 4 / CONNECT 21 add six review selectors.
+  expect(nonMinimal).toBe(4381);
   expect(result).toEqual(baseline);
 });
 

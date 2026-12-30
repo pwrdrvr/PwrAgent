@@ -55,13 +55,13 @@ async function handshake(grantReduced, navigation = 4, git) {
   const init = decodeClientInit(await take());
   expect(init.features).toBe(0x51a0n);
   expect(init.profiles.get(2)).toBe(2);
-  expect(init.profiles.get(5)).toBe(3);
+  expect(init.profiles.get(5)).toBe(4);
   expect(init.profiles.get(10)).toBe(1);
   expect(init.profiles.get(1)).toBe(5);
   expect(init.profiles.get(3)).toBe(1);
   // Every view of a paired computer offers CONNECT. A thread view that did not
   // told the reader to update a current computer to open its localhost links.
-  expect(init.profiles.get(13)).toBe(20);
+  expect(init.profiles.get(13)).toBe(21);
   expect(init.pq).toBeUndefined();
   // Default to the original navigation and thread dialect. A Git owner can
   // select an earlier Git revision independently of the viewer's offer.
@@ -438,12 +438,13 @@ it.each([
   }
 });
 
-it.each([1, 2, 3])("uses the owner's selected WORKSPACE_GIT v%i for ordinary Git operations", async git => {
+it.each([1, 2, 3, 4])("uses the owner's selected WORKSPACE_GIT v%i for ordinary Git operations", async git => {
   const { send, opening } = await handshake(undefined, 5, git);
   send(message(1, 11, 2, 55));
   const viewer = await opening;
   try {
     expect(viewer.scopes).toBe(55);
+    expect([viewer.gitVersion, viewer.connect]).toEqual([git, 17]);
     // Git read (16) and merge (32) remain available from v2 onward.
     expect(viewer.services).toBe(git >= 2 ? 48 : 0);
   } finally {

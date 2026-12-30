@@ -1,3 +1,4 @@
+import { readReviewPage } from "./pwf3-git-review";
 import { ownerWork } from "./pwf3-owner-work";
 import { ownerAccess } from "./pwf3-full-access";
 import { forgeReply } from "@pwragent/shared/contracts/pwf3-forge-reads";
@@ -24,6 +25,7 @@ import { rankedThreadFilter, type Dispatch, type ThreadKey } from "@pwragent/sha
 import type { Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import type { commands, queries } from "@pwragent/shared/contracts/pwf3-registry";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import type { OwnerContext } from "../app-server/pwf3-domain-dispatch";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { projectWorkspaceGitSummary } from "@pwragent/owner-core/pwf3-domain-projections";
 import { encodeCbor, revision as wireRevision } from "@pwragent/federation/pwf3/cbor";
@@ -255,7 +257,7 @@ export function bindDesktopFiles(desktop: DesktopEngineServices): DesktopPlatfor
   };
 }
 
-function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["git"] {
+function bindGitPorts(desktop: DesktopEngineServices, reviewOwner: (caller: OwnerContext) => string): DesktopPlatformServices["git"] {
   const { registry, backend } = desktop;
   async function observe(thread: ReturnType<typeof local>, url: string) {
     const ref = parsePullRequestReferenceUrl(url);
@@ -313,6 +315,7 @@ function bindGitPorts(desktop: DesktopEngineServices): DesktopPlatformServices["
     };
   }
   return {
+    review: (request, caller) => readReviewPage(registry, reviewOwner(caller), local(request.target.thread), request, caller),
     async readForge({ backend: source, threadId, operation, args }, { signal }) {
       try {
         validateForgeReadArgs(operation, args);
@@ -1131,6 +1134,7 @@ function bindHostPorts(desktop: DesktopEngineServices, owner: string): DesktopPl
 
 export function buildDesktopPlatformServices(params: {
   owner: string;
+  reviewOwner?: (caller: OwnerContext) => string;
   workspaceSession?: (viewer: string) => AbortSignal | undefined;
   desktop: DesktopEngineServices;
   services: FederationServices;
@@ -1142,7 +1146,7 @@ export function buildDesktopPlatformServices(params: {
 }): DesktopPlatformServices {
   const { owner, desktop, services, isThreadServices, pty, leaseTarget, input, upload } = params;
   const { registry, backend } = desktop;
-  const git = bindGitPorts(desktop);
+  const git = bindGitPorts(desktop, params.reviewOwner ?? (() => owner));
   const pinPages = new FederationNavigationPageDeltas({ shiftedPinContinuations: true });
   const handoff = (automated?: boolean) => {
     if (automated) assertDesktopProviderAutomationAllowed({ provider: "codex", callerOrigin: "federated_agent" });

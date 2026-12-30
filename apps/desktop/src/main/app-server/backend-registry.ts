@@ -1,6 +1,6 @@
 import { prepareSteerFallback, prepareThreadFiles, stageThreadFiles, sweepThreadInbox, turnControlInputIdentity, verifiedThreadAttachments, verifiedThreadFilePrompt, type StagedThreadFiles } from "./thread-file-delivery";
 import type { ThreadFileSource } from "@pwragent/shared/contracts/thread-orchestration-tools";
-import { checkTailBounds, replayTail, type TailRequest, type TailResult } from "@pwragent/owner-core/history-tail";
+import { checkTailBounds, type TailRequest, type TailResult } from "@pwragent/owner-core/history-tail";
 import {
   latestRecordedFailure, latestReplayError, providerReplayCursor, recordedTurnError, terminalTurnError, withTurnFailures, type ThreadTurnError,
 } from "@pwragent/shared/turn-error";
@@ -138,6 +138,7 @@ import type { ThreadPrAutoDispatchPreferenceChange } from "../pr-status/pr-auto-
 import type { PrMetadataDemand } from "../pr-status/pr-metadata-process";
 import type { PrAttachmentDemand } from "../pr-status/pr-detection";
 import type { ForgePrToolArgs } from "../pr-status/forge-pr-tool-contract";
+import type { AttachedReviewHandler, AttachedReviewRead } from "../pr-status/forge-pr-tool-service";
 import type { MaintenanceDiscoveryProgress } from "./unreferenced-worktrees";
 import { PlanLimitStore, planLimitKey } from "./plan-limit-store";
 import { buildPendingTurnId, isPendingTurnId } from "@pwragent/shared/turn-placeholder";
@@ -2109,8 +2110,8 @@ export class DesktopBackendRegistry {
     this.forgeToolBridge.setForgeReadHandlers(local, routed);
   }
 
-  setForgePrToolHandler(handler: ForgePrToolHandler, preflight?: ForgePrToolPreflight): void {
-    this.forgeToolBridge.setForgePrToolHandler(handler, preflight);
+  setForgePrToolHandler(handler: ForgePrToolHandler, preflight?: ForgePrToolPreflight, attachedReview?: AttachedReviewHandler): void {
+    this.forgeToolBridge.setForgePrToolHandler(handler, preflight, attachedReview);
   }
 
   publishStackLayer(args: ForgePrToolArgs, context: AgentToolCallContext, onApprovalDelivered: () => void): Promise<unknown> {
@@ -2142,6 +2143,13 @@ export class DesktopBackendRegistry {
 
   setForgeProjectLabelResolver(resolve: (repository: string) => Promise<string | undefined>): void {
     this.forgeToolBridge.setForgeProjectLabelResolver(resolve);
+  }
+
+  readAttachedReview(request: AttachedReviewRead, signal: AbortSignal) {
+    // Agent tools can redirect a monitor read to its source thread. An
+    // operator review can only inspect the exact thread the viewer selected.
+    if (this.subAgentMonitorService.isTaskMonitorThread(request)) throw new Error("Review unavailable");
+    return this.forgeToolBridge.readAttachedReview(request, signal);
   }
 
   readForgeForPeer(request: ForgeReadRequest, signal?: AbortSignal): Promise<unknown> {
@@ -10636,25 +10644,14 @@ export class DesktopBackendRegistry {
   // import reviews, reconcile status and attach account or usage records.
   async readHistoryTail(request: TailRequest): Promise<TailResult> {
     this.assertNotBootstrap("readHistoryTail");
-    const { backend, threadId, signal } = request;
+    const { backend, threadId } = request;
     this.assertOrdinaryThread(backend, threadId);
     checkTailBounds(request);
     if (backend === "codex") {
       if (!this.codexClient.readHistoryTail) return { kind: "unavailable", reason: "unsupported" };
       return withCodexRequestActivity({ countsAsActivity: false }, () => this.codexClient.readHistoryTail!(request));
     }
-    // ACP owns normalized replay. Selection is bounded, but a cold ACP
-    // provider may still materialize its replay first.
-    if (isAcpBackendId(backend)) {
-      const session = this.acpBackend.getSession(backend, threadId);
-      if (!session || session.hidden) return { kind: "unavailable", reason: "denied" };
-      const replay = await this.acpBackend.readReplay(backend, threadId, { allowProviderWake: false, includeTurns: true });
-      signal.throwIfAborted();
-      const current = this.acpBackend.getSession(backend, threadId);
-      if (!current || current.hidden) return { kind: "unavailable", reason: "denied" };
-      if (replay.pagination.hasPreviousPage) return { kind: "unavailable", reason: "unsupported" };
-      return replayTail(request, replay.entries);
-    }
+    if (isAcpBackendId(backend)) return this.acpBackend.readHistoryTail(backend, request);
     // A subagent transcript may need a separate SDK reader process. It
     // remains on its existing explicit read path.
     if (backend !== "claude" || parseClaudeSubAgentTranscriptThreadId(threadId)) {

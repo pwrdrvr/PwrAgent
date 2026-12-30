@@ -14,7 +14,8 @@ import { FederationShutdown } from "../federation/federation-shutdown";
 import { network } from "./helpers/pwf3-desktop-network";
 
 it("checks registry size and production Outpost and to-do bindings", () => {
-  expect(Object.keys(queries)).toHaveLength(87);
+  expect(Object.keys(queries)).toHaveLength(88);
+  expect(queries["git.review"]).toBeDefined();
   expect(Object.keys(commands)).toHaveLength(168);
   const noop = vi.fn(async () => ({})) as unknown as never;
   const ports = buildDesktopPlatformServices({
