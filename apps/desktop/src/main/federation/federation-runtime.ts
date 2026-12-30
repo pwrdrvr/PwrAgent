@@ -1,3 +1,4 @@
+import { PWF3_VISUALIZATION_SNAPSHOT_VERSION } from "@pwragent/shared/contracts/pwf3";
 import { OWNER_INTEREST_VERSIONS, type OwnerEvent } from "@pwragent/shared/contracts/pwf3-registry";
 import { isDeepStrictEqual } from "node:util";
 import { OwnerDirectory, type DirectoryRow, type DirectorySink } from "@pwragent/owner-core/owner-directory";
@@ -5694,7 +5695,12 @@ export class DesktopFederationRuntime {
     if (!peer?.capabilities.includes("file_pull")) throw new Error("The owning machine does not support file pull. Update PwrAgent on that machine.");
     if (peer.receiverPermissions?.filePull !== true) throw new Error("File pull is disabled on the owning machine. Enable Allow file pull in its Federation settings.");
     const native = this.application?.client(target.instanceId);
-    if (native) return await pullDesktopMarkdown(native.transfers, request);
+    if (native) {
+      const compatible = native.threadsVersion < PWF3_VISUALIZATION_SNAPSHOT_VERSION
+        ? { ...request, visualizationMessageId: undefined, visualizationTurnId: undefined }
+        : request;
+      return await pullDesktopMarkdown(native.transfers, compatible);
+    }
     return await this.rpcFor(target).request<ReadMarkdownFileResponse>({
       method: FILE_PULL_MARKDOWN_METHOD,
       params: { ...previewSelector(request), thread: request.thread },

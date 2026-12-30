@@ -21,12 +21,42 @@ shape as backwards-compatible API surfaces.
 - Envelope metadata such as `threadId`, `turnId`, and `callId` may be forwarded
   through `AgentToolCallContext`, but must not become required tool input.
 
-The desktop MCP server requires a negotiated `Mcp-Session-Id` for mutations
-that use the call ID for admission or receipts: `create_instance_thread`, `handoff_task`,
-`move_thread_workspace`, `research_assign`, `research_start`, `research_update`,
-and `start_review`. Within the same turn, retransmit with the original session
-and JSON-RPC ID to preserve the call identity. Codex dynamic tools supply their
-own call IDs.
+## Thread-bound MCP
+
+The existing loopback HTTP and stdio endpoints support both `initialize` and
+[MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning).
+Clients using 2026-07-28 can start with `server/discover` or call a method
+directly. Include `io.modelcontextprotocol/protocolVersion` and
+`io.modelcontextprotocol/clientCapabilities` in `params._meta` on every request.
+Keep the existing registration and Codex `threadId` checks. A tool call still
+requires a single active turn and the caller's normal permissions.
+
+For [Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http),
+POST one request with matching `MCP-Protocol-Version` and `Mcp-Method` headers.
+Mirror the tool name or resource URI in `Mcp-Name` for `tools/call` or
+`resources/read`. The stdio relay supplies these headers itself. The server
+returns private, zero-TTL catalogs because the authorized tools and bundled
+Skills can change between requests. When discovery offers the Skills extension,
+use `skills/list` or `skills/get` for the manifest and `resources/read` for bytes.
+
+Seven mutations require a stable call ID for admission or receipts. They are
+`create_instance_thread`, `handoff_task`, `move_thread_workspace`, `research_assign`,
+`research_start`, `research_update` and `start_review`.
+
+- **2026-07-28** allows JSON-RPC IDs to be reused after a reply. For these
+  mutations, give each operation a unique nonblank string of up to 256
+  characters in `params._meta["com.pwrdrvr.pwragent/idempotencyKey"]`.
+  This PwrAgent convention also applies to calls through `call_pwragent_tool`.
+  Reuse the key only for a retry of the same operation on the same registration,
+  thread and turn. A new request ID is fine. There is no MCP session header.
+  This field is optional for `send_message_to_thread`. If operator policy
+  redirects the message to a To-do card, a keyed retry updates the same open card.
+  Each unkeyed send is independent. Direct delivery has no deduplication
+  guarantee.
+- **Earlier MCP versions** use the negotiated `Mcp-Session-Id` on HTTP or the
+  existing stdio session. Reuse that session and the original JSON-RPC ID
+  within the same turn to preserve the call identity.
+- **Codex dynamic tools** supply their own call IDs.
 
 ## Frozen Legacy Dynamic Namespaces
 

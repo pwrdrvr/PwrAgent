@@ -15,7 +15,7 @@ import fc from "fast-check";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import * as navigation from "../app-server/navigation-query-source";
-import { PWF3_VISUALIZATION_PREVIEW_VERSION, Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_VISUALIZATION_SNAPSHOT_VERSION, Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
 import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
@@ -30,6 +30,7 @@ import { snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 import { ThreadOrigins } from "../federation/pwf3-thread-origins";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { revision } from "../federation/pwf3-desktop-domain-adapter";
+import { captureVisualizations } from "../visualization-snapshots";
 import { network, legacyClient } from "./helpers/pwf3-desktop-network";
 import * as factoryStorage from "../storage/factory-admission-storage";
 import * as events from "../federation/pwf3-desktop-event-publisher";
@@ -868,6 +869,28 @@ it("retries by attachment content across windows and rejects changed bytes", asy
   await expect(openBackend().startTurn(request)).rejects.toThrow();
   expect(submitTurn).toHaveBeenCalledOnce();
   expect(methods).not.toContain("resource.prepare");
+});
+
+it.each([false, true])("retains only the assistant's saved HTML over native preview (gateway %s)", async (routed) => {
+  const { root, client } = await network(routed);
+  vi.stubEnv("PWRAGENT_HOME", join(root, "profile"));
+  try {
+    const path = join(root, "chart.html");
+    writeFileSync(path, "saved");
+    const request = { path, thread, inlineVisualization: true, visualizationMessageId: "message", visualizationTurnId: "turn" };
+    const { writes } = await measureSqliteWrites(() => captureVisualizations({
+      owner: thread, messageId: "message", turnId: "turn", text: "::visualize" + JSON.stringify({ path }),
+    }, async () => ({ source: thread.backend, id: thread.threadId, projectKey: root, linkedDirectories: [] } as never), {}));
+    expect(writes.commits).toBe(0);
+    writeFileSync(path, "live");
+    await expect(pullDesktopMarkdown(client.transfers, request)).resolves.toMatchObject({
+      content: "saved", visualizationSource: "saved",
+    });
+    await expect(pullDesktopMarkdown(client.transfers, { ...request, visualizationMessageId: "other" }))
+      .resolves.toMatchObject({ content: "live", visualizationSource: "current" });
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 it("uses the owner's project-only preview resolver and enforces 2 MiB before streaming", async () => {
@@ -1805,7 +1828,7 @@ it.each([
   { routed: false, version: undefined }, { routed: true, version: undefined }, { routed: false, version: 15 }, { routed: true, version: 15 },
 ])("rereads one turn mid-turn and still shows a late edit to a settled one (gateway $routed, owner version $version)", async ({ routed, version }) => {
   const { openBackend, owner, client } = await network(routed, false, undefined, undefined, version);
-  expect(client.threadsVersion).toBe(version ?? PWF3_VISUALIZATION_PREVIEW_VERSION);
+  expect(client.threadsVersion).toBe(version ?? PWF3_VISUALIZATION_SNAPSHOT_VERSION);
   const row = (turnId: string, id: string, label: string, status: "completed" | "in_progress") => ({
     type: "activity", id, summary: "work", status: "completed", turn: { id: turnId, status },
     details: [{ kind: "command", id, label, status: "completed" }],

@@ -20,7 +20,11 @@ const size = 3, host = { id: "phone" }, rtt = 60;
 const byTime = (a, b) => b.time - a.time || (a.id < b.id ? -1 : 1);
 
 class Gateway {
-  threads = Array.from({ length: size * 4 + 1 }, (_, i) => ({ id: "t" + String(i).padStart(3, "0"), time: 1000 - i, owner: i % 4 === 3 ? "mini" : "studio" }));
+  constructor(pages = 4) {
+    this.threads = Array.from({ length: size * pages + 1 }, (_, i) => ({
+      id: "t" + String(i).padStart(3, "0"), time: 1000 - i, owner: i % 4 === 3 ? "mini" : "studio",
+    }));
+  }
   shares = true; clock = 2000; seq = 0; log = []; reads = []; published = 0; failed = 0; link = 0;
   requests = 0; bytes = 0;
   charge(body) { this.bytes += encodeBytes(body).byteLength; }
@@ -28,7 +32,7 @@ class Gateway {
   row({ id, time, owner }) { return tuple(owner, new Map([[1, id], [4, id + "@" + time], [8, BigInt(time)], [17, "codex"]])); }
   coverage() { return tuple([tuple("studio", "included", 7), tuple("mini", this.shares ? "included" : "unavailable", 7)], undefined, "studio"); }
   revision() { return Uint8Array.of(this.seq >> 8, this.seq & 255); }
-  // One live 32-byte checkpoint per history. Encode the offset only so
+  // Encode the offset in each opaque fixture token only so
   // the request log can identify an expired handle without accepting it.
   epoch = 0; serial = 0;
   cursor(from) {
@@ -45,7 +49,7 @@ class Gateway {
     if (!this.leaving) return;
     this.leaving = undefined;
     this.seq++;
-    this.checkpoint = undefined;
+    this.checkpoint = this.lastInput = undefined;
     const head = this.sorted().slice(0, size);
     this.log.push(new Map([[2, BigInt(this.seq - 1)], [3, BigInt(this.seq)], [6, BigInt(this.epoch)], [4, [new Map([
       [1, this.revision()], [2, head.map(({ id, owner }) => tuple(owner, "codex", id))], [3, head.map(row => this.row(row))], [4, this.coverage()],
@@ -92,7 +96,9 @@ class Gateway {
           // A rejected or missing request never advances the checkpoint.
           const rejection = this.rejectRequest?.(from);
           if (rejection) throw rejection;
-          if (cursor && (this.leaving || !this.checkpoint || !cursor.every((byte, i) => byte === this.checkpoint[i]))) {
+          const matches = token => token && cursor?.length === token.length && cursor.every((byte, i) => byte === token[i]);
+          const replay = matches(this.lastInput);
+          if (cursor && (this.leaving || !replay && !matches(this.checkpoint))) {
             throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
           }
           this.publish();
@@ -101,11 +107,13 @@ class Gateway {
             this.seq = 0;
             this.log = [];
           }
-          // A lost reply, on the other hand, has already spent the token.
-          this.checkpoint = undefined;
           const all = this.sorted(), rows = all.slice(from, from + size);
+          if (!replay) {
+            this.lastInput = this.singleUse ? undefined : cursor;
+            this.checkpoint = from + size < all.length ? this.cursor(from + size) : undefined;
+          }
           return new Map([[2, this.revision()], [3, tuple(this.epoch, this.seq)], [6, rows.map(row => this.row(row))],
-            ...(from + size < all.length ? [[7, this.cursor(from + size)]] : []), [10, this.coverage()]]);
+            ...(this.checkpoint ? [[7, this.checkpoint]] : []), [10, this.coverage()]]);
         };
         let answer, error;
         try { answer = reply(); } catch (cause) { error = cause; }
@@ -165,7 +173,7 @@ class Gateway {
   }
 }
 async function scrolled(pages) {
-  const gateway = new Gateway();
+  const gateway = new Gateway(Math.max(4, pages));
   gateway.connect();
   await gateway.quiet();
   for (let page = 1; page < pages; page++) { gateway.more(); await gateway.quiet(); }
@@ -176,37 +184,37 @@ async function scrolled(pages) {
 
 // Count application payloads at the viewer boundary (CBOR parameters, returned
 // pages and resume cursor). A timeout delivers no page. No frame or TLS costs.
-it("resumes only the missing page after a drop and spends one cursor on a clean reconnect", async () => {
-  const gateway = await scrolled(4);
+async function interruption(pages, replyLost, singleUse = false) {
+  const gateway = await scrolled(pages);
+  gateway.singleUse = singleUse;
   gateway.restart();
-  // A head, the feed handshake and two pages completed before the link died.
-  await vi.advanceTimersByTimeAsync(4 * rtt + 1);
-  expect(gateway.reads.at(-1).from).toBe(9);
+  // Head, subscription and all but the last page completed. Cut either
+  // before the request arrives or after the reply leaves the gateway.
+  await vi.advanceTimersByTimeAsync(pages * rtt + (replyLost ? rtt / 2 : 0) + 1);
+  const from = (pages - 1) * size;
+  expect(gateway.reads.at(-1).from).toBe(from);
   const reconnect = async () => {
     gateway.requests = gateway.bytes = 0;
     gateway.reads = [];
     gateway.connect();
     await gateway.quiet();
     gateway.whole();
+    expect(gateway.shown.items.size).toBe(size * pages);
     return [gateway.requests, gateway.bytes, gateway.reads.map(read => read.from)];
   };
-  const interrupted = await reconnect(), unchanged = await reconnect();
-  expect({ interrupted, unchanged }).toEqual({ interrupted: [2, 278, [9]], unchanged: [1, 5, []] });
+  return { interrupted: await reconnect(), unchanged: await reconnect() };
+}
+
+it.each([4, 8, 16])("resumes only the missing page at depth %i after either leg is lost", async pages => {
+  for (const replyLost of [false, true]) {
+    const work = await interruption(pages, replyLost);
+    expect(work).toEqual({ interrupted: [2, 278, [(pages - 1) * size]], unchanged: [1, 5, []] });
+  }
 });
 
-it("rebuilds when the reply was lost after the gateway consumed its checkpoint", async () => {
-  const gateway = await scrolled(4);
-  gateway.restart();
-  await vi.advanceTimersByTimeAsync(4 * rtt + rtt / 2 + 1);
-  gateway.requests = gateway.bytes = 0;
-  gateway.reads = [];
-  gateway.connect();
-  await gateway.quiet();
-  gateway.whole();
-  expect(gateway.shown.items.size).toBe(4 * size);
-  // The first refusal could race a feed update. A second forces a new head.
-  expect(gateway.reads.map(read => read.from)).toEqual([9, 9, 0, 3, 6, 9]);
-  expect([gateway.requests, gateway.bytes]).toEqual([8, 1192]);
+it("still rebuilds on an older gateway that has spent the input cursor", async () => {
+  const work = await interruption(4, true, true);
+  expect(work.interrupted).toEqual([8, 1192, [9, 9, 0, 3, 6, 9]]);
 });
 
 it.each([1, 3])("resumes a replacement prefix in its new replay epoch after %i pages", async pages => {

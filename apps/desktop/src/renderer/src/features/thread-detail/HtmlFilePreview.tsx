@@ -1,28 +1,20 @@
+import { classifyLink, PendingLinkBar, type PendingLink } from "./PendingLinkBar";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import { isFilePreviewPath } from "@pwragent/shared/file-preview";
 import { isRemoteFederationTarget, type FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { ReadHtmlPreviewAssetsRequest } from "@pwragent/shared/contracts/settings";
 import { HTML_PREVIEW_FRAME_NAME } from "../../../../shared/html-preview";
-import { splitFilePath } from "./FileViewerHeader";
 import { BanIcon, FileCodeIcon, ShieldIcon } from "../../icons";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useHtmlPreviewRunScripts } from "../../lib/html-preview-preferences";
-import { isLoopbackHost } from "../../lib/loopback-host";
 import { useOpenThreadLink } from "../federation/thread-links";
 import {
   fileUrlForPath,
-  htmlPreviewLocalLinkPath,
   prepareHtmlPreviewDocument,
   resolveHtmlPreviewResources,
   type HtmlPreviewAssetReader,
   type HtmlPreviewResources,
 } from "./html-preview-document";
-
-type PendingLink =
-  | { kind: "web"; url: string }
-  | { kind: "file"; path: string }
-  | { kind: "unsupported"; target: string };
 
 type ResourceState =
   | { status: "loading" }
@@ -70,6 +62,7 @@ export function HtmlFilePreview(props: {
   const scripts = chosenScripts ?? (runScriptsByDefault || (Boolean(props.threadWorkspace) && !remote));
   const [scriptsNoticeDismissed, setScriptsNoticeDismissed] = useState(false);
   const [resourceState, setResourceState] = useState<ResourceState>({ status: "loading" });
+  const [frameName] = useState(() => HTML_PREVIEW_FRAME_NAME + ":" + crypto.randomUUID());
   const [pendingLink, setPendingLink] = useState<PendingLink>();
   const readHtmlPreviewAssets = props.desktopApi?.readHtmlPreviewAssets;
   const onHtmlPreviewNavigation = props.desktopApi?.onHtmlPreviewNavigation;
@@ -119,10 +112,11 @@ export function HtmlFilePreview(props: {
 
   useEffect(() => {
     if (!onHtmlPreviewNavigation) return undefined;
-    return onHtmlPreviewNavigation(({ url }) => {
+    return onHtmlPreviewNavigation(({ url, frameName: source }) => {
+      if (source !== frameName) return;
       setPendingLink(classifyLink(url, Boolean(onOpenLocalFile)));
     });
-  }, [onHtmlPreviewNavigation, onOpenLocalFile]);
+  }, [frameName, onHtmlPreviewNavigation, onOpenLocalFile]);
 
   const unavailable = resourceState.status === "ready"
     ? resourceState.resources.unavailable
@@ -229,7 +223,7 @@ export function HtmlFilePreview(props: {
           // next document a frame loads.
           key={scripts ? "scripts" : "static"}
           className="html-preview__frame"
-          name={HTML_PREVIEW_FRAME_NAME}
+          name={frameName}
           title={`HTML preview: ${props.label}`}
           sandbox={scripts ? "allow-scripts" : ""}
           referrerPolicy="no-referrer"
@@ -240,70 +234,6 @@ export function HtmlFilePreview(props: {
       )}
     </div>
   );
-}
-
-function PendingLinkBar(props: {
-  link: PendingLink;
-  onDismiss: () => void;
-  onOpen: () => void;
-}) {
-  const { link } = props;
-  const question = link.kind === "web"
-    ? "Open this link in your browser?"
-    : link.kind === "file"
-      ? `Open ${splitFilePath(link.path).name} here?`
-      : "This link cannot be opened from a preview.";
-  const target = link.kind === "web" ? link.url : link.kind === "file" ? link.path : link.target;
-  return (
-    <div className="html-preview__link" role="group" aria-label="Link from the page">
-      <div className="html-preview__link-text">
-        <p className="html-preview__link-question">{question}</p>
-        <p className="html-preview__link-target" title={target}>{target}</p>
-      </div>
-      <div className="html-preview__link-actions">
-        <button
-          type="button"
-          className="button button--secondary html-preview__button"
-          autoFocus
-          onClick={props.onDismiss}
-        >
-          {link.kind === "unsupported" ? "Dismiss" : "Cancel"}
-        </button>
-        {link.kind === "unsupported" ? null : (
-          <button
-            type="button"
-            className="button button--primary html-preview__button"
-            onClick={props.onOpen}
-          >
-            Open
-          </button>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function classifyLink(url: string, canOpenFiles: boolean): PendingLink {
-  const localPath = htmlPreviewLocalLinkPath(url);
-  if (localPath !== undefined) {
-    return canOpenFiles && isFilePreviewPath(localPath)
-      ? { kind: "file", path: localPath }
-      : { kind: "unsupported", target: localPath };
-  }
-  try {
-    const parsed = new URL(url);
-    // The app opens plain http only on this machine (main's external-url-policy.ts).
-    if (
-      parsed.protocol === "https:"
-      || parsed.protocol === "mailto:"
-      || (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname))
-    ) {
-      return { kind: "web", url: parsed.href };
-    }
-  } catch {
-    // Not a URL at all: show it as written.
-  }
-  return { kind: "unsupported", target: url };
 }
 
 function countLabel(count: number, noun: string): string {

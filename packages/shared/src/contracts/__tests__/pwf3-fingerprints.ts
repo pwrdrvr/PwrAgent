@@ -31,7 +31,8 @@ export function fingerprints(operations: readonly Operation[], portable = false)
         return { ...value, variants: value.variants.slice(0, -tail.length) };
       }
       if (key === "resource.prepare" && value?.kind === "union" && value.variants.length === 4
-        && value.variants[3].fields?.length === 1 && value.variants[3].fields[0].name === "visualizationPath"
+        && value.variants[3].fields?.length === 3 && value.variants[3].fields[0].name === "visualizationPath"
+        && value.variants[3].fields[1].key === 9 && value.variants[3].fields[2].key === 10
         && value.variants[3].fields[0].key === 8) {
         return { ...value, variants: value.variants.slice(0, -1) };
       }

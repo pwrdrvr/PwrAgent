@@ -26,6 +26,7 @@ import {
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
   PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
   PWF3_VISUALIZATION_PREVIEW_VERSION,
+  PWF3_VISUALIZATION_SNAPSHOT_VERSION,
   PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, PWF3_LINK_REFUSAL_VERSION, PWF3_GIT_WORKSPACE_VERSION,
   PWF3_WINDOW_SUMMARY_VERSION, PWF3_VOICE_MERGE_VERSION, PWF3_GIT_REVIEW_VERSION,
   WireErrorCode as E, wireRetryable,
@@ -260,7 +261,8 @@ const prepare = tagged("direction", 1, [
         offset: opt(u53), maxBytes: opt(integer(1, Number.MAX_SAFE_INTEGER)),
       }, { url: 3, kind: 4, preview: 5, offset: 6, maxBytes: 7 }),
       // An older owner must never treat a chart as an ordinary preview.
-      row({ visualizationPath: id }, { visualizationPath: 8 })),
+      row({ visualizationPath: id, visualizationMessageId: opt(id), visualizationTurnId: opt(id) },
+        { visualizationPath: 8, visualizationMessageId: 9, visualizationTurnId: 10 })),
   })],
 ]);
 
@@ -3284,6 +3286,12 @@ function buildRegistry() {
     if (v.direction === "download" && "visualizationPath" in v.selector) {
       if (v.purpose !== "preview" || v.target.kind !== "thread") {
         throw new SchemaError("constraint", ["selector"], "visualization requires a thread preview");
+      }
+      if (v.selector.visualizationMessageId !== undefined) {
+        return { ...gate, profileVersion: PWF3_VISUALIZATION_SNAPSHOT_VERSION };
+      }
+      if (v.selector.visualizationTurnId !== undefined) {
+        throw new SchemaError("constraint", ["selector"], "a visualization turn requires a message");
       }
       return { ...gate, profileVersion: PWF3_VISUALIZATION_PREVIEW_VERSION };
     }

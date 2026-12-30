@@ -39,11 +39,11 @@ function fingerprint(key: string, requests: string[]) {
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
   expect(Object.keys(baseline)).toHaveLength(195);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(668);
-  // A chart preview appends one decision. The five published requests
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(669);
+  // Saved charts append one decision. The six published requests
   // must retain their exact admission and response schemas.
   expect(fingerprint("resource.prepare", baseline["resource.prepare"].slice(1, -1)))
-    .toBe("dktVS/bIBUXVvNrx+6p9RLneptIjKdz6OD2JF4EDz9Y=");
+    .toBe("A+S8lNoIqTpbsCPWfi6UlIeCvdJPbbo5bIzmHy/vmK0=");
   // Preserve the published command subscription decisions before adding the
   // staged thread.create lookup discovered by the CONNECT 18 sweep.
   const commands = "events.subscribe/command";
@@ -114,6 +114,8 @@ function* candidates(op: (typeof pwf3Operations)[number]) {
   if (op.method === "resource.prepare") {
     // The selector must travel with a preview purpose and a thread target.
     yield tuple("download", "preview", tuple("thread", tuple("thread", "codex")), tuple().set(8, "/chart.html"));
+    yield tuple("download", "preview", tuple("thread", tuple("thread", "codex")),
+      tuple().set(8, "/chart.html").set(9, "message").set(10, "turn"));
   }
   if (op.method === "collection.read" && op.variant === 11) {
     yield tuple(11, tuple("feed", "connect-factory"), undefined, 200);
@@ -187,8 +189,8 @@ function discover() {
 
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
-  // Six additional non-minimal selectors for attached review pages at Git 4 and CONNECT 21.
-  expect(nonMinimal).toBe(4380);
+  // THREADS_CORE 22 adds one saved chart selector and Git 4 / CONNECT 21 add six review selectors.
+  expect(nonMinimal).toBe(4381);
   expect(result).toEqual(baseline);
 });
 

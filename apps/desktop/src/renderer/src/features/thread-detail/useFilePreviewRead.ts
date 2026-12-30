@@ -10,6 +10,7 @@ export type FilePreviewLoadState =
     /** Revision of the displayed content, never a pending or failed reload. */
     loadedRevision?: string;
     threadWorkspace?: boolean;
+    visualizationSource?: "saved" | "current";
     /** The newest re-read failed, so this content may be out of date. */
     refreshError?: string;
   }
@@ -134,6 +135,7 @@ export function nextShownState(shown: LoadState, next: LoadState): LoadState {
   if (next.status === "loaded") {
     return shown.content === next.content
       && shown.loadedRevision === next.loadedRevision
+      && shown.visualizationSource === next.visualizationSource
       && shown.threadWorkspace === next.threadWorkspace
       && shown.refreshError === undefined
       ? shown
@@ -154,6 +156,7 @@ async function readFile(
       : {
         status: "loaded",
         content: response.content,
+        visualizationSource: response.visualizationSource,
         ...(revision !== undefined ? { loadedRevision: revision } : {}),
         ...(response.threadWorkspace ? { threadWorkspace: true } : {}),
       };

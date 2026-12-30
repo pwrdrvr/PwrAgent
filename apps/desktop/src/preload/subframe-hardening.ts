@@ -24,6 +24,25 @@ import { contextBridge } from "electron";
  * The window's own document keeps WebRTC; native voice uses it.
  */
 export function hardenSubframe(): void {
+  // A modified link click can otherwise request a new window instead of
+  // hitting will-frame-navigate. Cancel in the isolated world, even for
+  // nested frames. Charts handle these clicks in their own bridge.
+  function guard(event: MouseEvent) {
+    if (!(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button === 1)) return;
+    const xlink = "http://www.w3.org/1999/xlink";
+    const link = event.composedPath().find((node) => node instanceof Element
+      && /^(?:a|area)$/.test(node.localName) && (node.hasAttribute("href") || node.hasAttributeNS(xlink, "href")));
+    // Closed shadow roots can hide their anchor from composedPath.
+    if (!link && event.target instanceof Element && event.target.matches("input, select, textarea, button, label, summary")) return;
+    event.preventDefault();
+    if (!(link instanceof Element)) return;
+    const href = link.getAttribute("href") ?? link.getAttributeNS(xlink, "href");
+    if (event.isTrusted && window.name.startsWith("pwragent-html-preview:") && href && /^(?:https?:|mailto:)/i.test(href)) {
+      location.assign(href);
+    }
+  }
+  window.addEventListener("click", guard, true);
+  window.addEventListener("auxclick", guard, true);
   try {
     contextBridge.executeInMainWorld({ func: hardenMainWorld });
   } catch {
