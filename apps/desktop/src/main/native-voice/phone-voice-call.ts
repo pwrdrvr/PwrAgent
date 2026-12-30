@@ -57,7 +57,7 @@ export type PhoneReach = {
   shares(owner: string, discovered?: boolean): Promise<boolean>;
   /** Same read-only board as Inbox, only on a capable phone link. */
   factory?(owner: string | undefined, signal: AbortSignal): Promise<PhoneBoard>;
-  /** Pin the route for a list read while other owners are still answering. */
+  /** Pin a read or confirmation to the phone and the original owner route. */
   inboxCurrent?(owner: string | undefined): () => boolean;
   inbox<K extends InboxCall["tag"]>(owner: string | undefined, call: Extract<InboxCall, { tag: K }>, signal?: AbortSignal): Promise<InboxReply<K>>;
   /** Runs one action of a to-do card, exactly as its button on the phone does. */
@@ -788,7 +788,7 @@ export class PhoneVoiceCall {
     if (!seen) throw new Refusal("Read this item with read_waiting first, and read it to the person.");
     if (tool === "mark_todo_done") {
       if (!seen.todo) throw new Refusal("This is not a to-do card.");
-      await this.surely(as => this.reach.todo(owner, seen, "done", as));
+      await this.surely(as => this.reach.todo(owner, seen, "done", as), this.reach.inboxCurrent?.(owner));
       return { done: true, title: seen.item.title };
     }
     if (tool === "answer_question") {
@@ -801,22 +801,24 @@ export class PhoneVoiceCall {
       if (!answers.length) throw new Refusal("Pass the person’s answer.");
       const { outcome } = await this.surely(attempt => this.reach.inbox(owner, {
         tag: "decide", attempt, item: seen.item, answer: { key, digest: seen.digest, choice: "submit", answers },
-      }));
+      }), this.reach.inboxCurrent?.(owner));
       this.read.delete(JSON.stringify([owner ?? null, key]));
       return { outcome, thread: seen.item.threadTitle ?? "Untitled thread" };
     }
     throw new Refusal("This tool is unavailable to a phone’s voice call.");
   }
 
-  /** A lost answer is asked for once more. Each computer remembers what it did for an ID. */
-  private async surely<T>(act: (as: ActionId) => Promise<T>, retry = true): Promise<T> {
+  /** Reuse the same action ID only while the original connection is intact. */
+  private async surely<T>(act: (as: ActionId) => Promise<T>, current?: () => boolean, retry = true): Promise<T> {
+    const line = this.inboxLife.signal;
+    if (current?.() === false) throw new Refusal("The connection changed. Ask again.");
     const as = { id: randomUUID(), at: Date.now() };
     try { return await act(as); }
     catch (error) {
       if (!retry || !(error instanceof UnansweredError)) throw error;
     }
     try {
-      if (!this.ended) return await act(as);
+      if (!this.ended && !line.aborted && current?.() !== false) return await act(as);
     } catch { /* A refusal now says nothing of the first time. */ }
     throw new UnansweredError(MAYBE);
   }
@@ -1044,7 +1046,7 @@ export class PhoneVoiceCall {
         const id = plan.by !== "voice" ? undefined : choice === "allow" ? plan.allow : plan.decline;
         if (!id) throw new Refusal(PARKED);
         await this.reach.inbox(owner, { tag: "decide", attempt: as, item, answer: { key, digest, choice: id } });
-      }, !startId),
+      }, sameRoute, !startId),
     };
     this.asked = asked;
     this.row({ backend: item.backend, threadId: item.threadId, title: item.threadTitle, instanceId: owner, needsInput: true });
