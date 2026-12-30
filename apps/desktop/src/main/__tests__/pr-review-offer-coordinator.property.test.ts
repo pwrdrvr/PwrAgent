@@ -192,7 +192,7 @@ function createHarness(
   ownerThread: (world: World) => Promise<PrReviewOfferThread | undefined> = async () => THREAD,
   neverMerge: () => boolean = () => false,
   ineligibleThreads?: () => PrReviewOfferThread[],
-  substantialCoverage?: (review: ThreadReview, listener?: { onSettledKey: string; onSettled: () => void }) => Promise<boolean | "pending" | "unavailable">,
+  substantialCoverage?: (review: ThreadReview, listener: { onSettledKey: string; onSettled: () => void }) => Promise<boolean | "pending" | "unavailable">,
 ): Harness {
   const world = new World();
   let ids = 0;
@@ -1302,7 +1302,7 @@ describe("PR review and merge offers", () => {
     let answer: boolean | "pending" | "unavailable" = true;
     let settled: (() => void) | undefined;
     const harness = createHarness(undefined, undefined, undefined, undefined, async (_review, listener) => {
-      if (answer === "pending") settled = listener?.onSettled;
+      if (answer === "pending") settled = listener.onSettled;
       return answer;
     });
     const { world, todos } = harness;
@@ -1323,6 +1323,34 @@ describe("PR review and merge offers", () => {
       settled!();
       await harness.coordinator.idle();
       expect(openOfferCards(todos)).toEqual(result === false ? [] : [merge]);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it.each([true, false])("reconciles a delayed status judgment of %s without creating a new review", async (covered) => {
+    let answer: boolean | "pending" | "unavailable" = covered ? "unavailable" : true;
+    let settled: (() => void) | undefined;
+    const harness = createHarness(undefined, undefined, undefined, undefined, async (_review, listener) => {
+      if (answer === "pending") settled = listener.onSettled;
+      return answer;
+    });
+    const { world, todos, coordinator } = harness;
+    try {
+      const reviewed = world.head;
+      world.head = world.commit(world.newChange());
+      world.ci = "passing";
+      recordReview(world, 0, reviewed);
+      await coordinator.evaluate(THREAD, PR_KEY);
+      const [original] = openOfferCards(todos);
+      expect(original?.action?.type).toBe(covered ? "start_review" : "merge_pull_request");
+      answer = "pending";
+      expect(await coordinator.assess(THREAD, PR_KEY)).toMatchObject({ readiness: "coverage_pending" });
+      expect(openOfferCards(todos)).toEqual([original]);
+      answer = covered;
+      settled?.();
+      await coordinator.idle();
+      expect(openOfferCards(todos).map((card) => card.action?.type)).toEqual(covered ? ["merge_pull_request"] : []);
     } finally {
       harness.close();
     }

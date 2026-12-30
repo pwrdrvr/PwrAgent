@@ -68,7 +68,7 @@ it("keeps a clean result pinned to A during a concurrent offer identity read of 
     });
     const status = await coordinator.assess(thread, key, { coverage: true });
     const refusal = await coordinator.mergeOfferRefusal(thread, key);
-    const covers = (sha: string) => isTargetCoveredByRecordedReviews({ target: { type: "commit", sha } }, [result]);
+    const covers = (sha: string) => isTargetCoveredByRecordedReviews({ target: { type: "commit", sha, title: null } }, [result]);
     expect({
       checkoutReads: readHead.mock.calls.length,
       fixedThrough: result.fixedThroughCommit,

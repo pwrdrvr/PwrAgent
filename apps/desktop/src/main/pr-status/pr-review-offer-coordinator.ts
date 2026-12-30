@@ -90,14 +90,14 @@ export type PrReviewOfferPorts = {
    * the Factory board agree. Absent, only the reviewed change counts.
    * "pending" means a Decision Model answer is still running: the PR's offer
    * cards stay as they are. Offer evaluations supply a wakeup in their
-   * original mode. A read-only assessment never requests a card change.
+   * original mode. A judgment started by a status read wakes recovery only.
    */
   substantialCoverage?(
     thread: PrReviewOfferThread,
     pr: PrSummary,
     review: ThreadReview,
     reviewedTreeMatches: boolean,
-    listener?: { onSettledKey: string; onSettled: () => void },
+    listener: { onSettledKey: string; onSettled: () => void },
   ): Promise<boolean | "pending" | "unavailable">;
   cards: PrOfferCardPort;
   identity: PrChangeIdentitySource;
@@ -606,7 +606,7 @@ export class PrReviewOfferCoordinator {
     pr: PrSummary,
     coverageWhileWaiting: boolean,
     forOffer: boolean,
-    recoveryOnly?: boolean,
+    recoveryOnly = true,
   ): Promise<PrReviewAssessment & { lowerKeys?: string[]; retryOnObservation?: boolean; stackHold?: string; confirmedUncovered?: boolean }> {
     const gate = prGateReadiness(pr);
     const head = pr.headSha;
@@ -650,7 +650,7 @@ export class PrReviewOfferCoordinator {
     thread: PrReviewOfferThread,
     pr: PrSummary,
     keyUncoveredHead: boolean,
-    recoveryOnly?: boolean,
+    recoveryOnly: boolean,
   ): Promise<{ reviews: PrReviewCoverage[]; headContentId?: string; pending?: boolean; confirmedUncovered?: boolean }> {
     const head = pr.headSha!.toLowerCase();
     const reviews = this.ports.listReviews(thread, pr)
@@ -739,7 +739,7 @@ export class PrReviewOfferCoordinator {
         && this.ports.substantialCoverage
       ) {
         const prKey = buildPullRequestStatusKey(pr);
-        const listener = recoveryOnly === undefined ? undefined : {
+        const listener = {
           onSettledKey: recoveryOnly ? "pr-review-recovery" : "pr-review-offer",
           onSettled: () => {
             if (!this.closed) this.track(this.reconcile([prKey], recoveryOnly));
