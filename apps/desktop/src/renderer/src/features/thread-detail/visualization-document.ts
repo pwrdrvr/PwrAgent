@@ -59,6 +59,24 @@ const bridge = `<script>
 (() => {
   const host = parent;
   const send = value => host.postMessage({ visualization: value }, "*");
+  function link(event) {
+    // Plot links its marks with xlink:href, which an [href] selector misses.
+    const xlink = "http://www.w3.org/1999/xlink";
+    const anchor = event.composedPath().find(node => node instanceof Element && /^(?:a|area)$/.test(node.localName)
+      && (node.hasAttribute("href") || node.hasAttributeNS(xlink, "href")));
+    const url = (anchor?.getAttribute("href") ?? anchor?.getAttributeNS(xlink, "href"))?.trim();
+    if (!url || url.startsWith("#") || url.startsWith("about:srcdoc#")) return;
+    event.preventDefault();
+    if (event.isTrusted && event.button <= 1 && url.length <= 8192) send({ link: url });
+  }
+  addEventListener("click", link, true);
+  addEventListener("auxclick", link, true);
+  // The sandbox drops window.open without a trace. Offer its address instead.
+  // The parent still requires a recent click in this frame.
+  window.open = url => {
+    if (url) send({ link: String(url) });
+    return null;
+  };
   addEventListener("error", event => {
     // Chromium reports a deferred resize as an error. Nothing failed to draw.
     if (!/^ResizeObserver loop/.test(event.message || "")) send("error");
@@ -66,7 +84,14 @@ const bridge = `<script>
   addEventListener("unhandledrejection", () => send("error"));
   addEventListener("securitypolicyviolation", () => send("error"));
   addEventListener("keydown", event => {
-    if (event.key === "Escape" && !event.defaultPrevented) send("escape");
+    // The browser closes an open popup after this event. That Escape must
+    // not also close the expanded view around the chart. Escape never closes
+    // a manual popover, and Plot leaves its readout open as one.
+    if (event.key !== "Escape"
+      || document.querySelector(":popover-open:not([popover=manual i]), dialog:modal")) return;
+    queueMicrotask(() => {
+      if (!event.defaultPrevented) send("escape");
+    });
   });
   addEventListener("message", event => {
     const theme = event.source === host && event.data?.visualizationTheme;
@@ -137,5 +162,22 @@ export function visualizationDocument(content: string) {
     { assets: new Map(), stylesheets: new Map() },
     {},
   );
-  return { srcDoc: page.srcdoc(true), incomplete: Boolean(page.blockedRemote || page.missingLocal) };
+  return {
+    srcDoc: page.srcdoc(true),
+    incomplete: Boolean(page.blockedRemote || page.missingLocal),
+    controls: markup.includes("/controls.js"),
+    unsupported: hasUnmappedModule(content, markup),
+  };
+}
+
+// Only URLs in the injected import map can load. Check that map instead
+// of maintaining a second version table in the renderer.
+function hasUnmappedModule(content: string, markup: string) {
+  const prefix = content.slice(0, content.length - markup.length);
+  const mapped = new Set(Array.from(prefix.matchAll(/"(https:\/\/persistent\.oaistatic\.com\/plugins\/visualize\/[\w./-]+\.js)":"data:/g),
+    (match) => match[1]));
+  for (const match of markup.matchAll(/["'`](https:\/\/persistent\.oaistatic\.com\/plugins\/visualize\/[\w./-]+\.js(?:[?#][^"'\s`]*)?)["'`]/g)) {
+    if (!mapped.has(match[1])) return true;
+  }
+  return false;
 }

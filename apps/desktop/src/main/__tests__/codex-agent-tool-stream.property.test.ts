@@ -19,7 +19,7 @@ function ping(id: number, bytes: number): Buffer {
 async function openSession(owner: AgentToolMcpServer) {
   owner["contextsByToken"].set("fixture", { backend: "codex", threadId: "thread" });
   owner["codexStdioTokens"].add("fixture");
-  const replies: number[] = [];
+  const replies: (string | number)[] = [];
   const socket = new Duplex({
     read() {},
     write(chunk, _encoding, done) {
@@ -79,11 +79,14 @@ it("closes on an oversized partial request without waiting for a newline", async
   expect(await replay([Buffer.alloc(limit + 1, 32)])).toMatchObject({ replies: [1], closed: true });
 });
 
-function frame(method: string, params: object, id?: number) {
+function frame(method: string, params: object, id?: string | number) {
   return Buffer.from(JSON.stringify({ jsonrpc: "2.0", method, params, id }) + "\n");
 }
 
-it.each(["same read", "awaiting policy"])("cancels without dispatch or a pending flush (%s)", async (timing) => {
+const cancelCases = [2, 0, ""].flatMap((id) =>
+  ["same read", "awaiting policy"].map((timing) => ({ id, timing })));
+
+it.each(cancelCases)("cancels ID $id without dispatch or a pending flush ($timing)", async ({ id, timing }) => {
   const dispatch = vi.fn(() => "desktop" as const);
   const router = new AgentToolRouter([buildCurrentTurnInputSourceTool(dispatch)]);
   const policy = Promise.withResolvers<undefined>();
@@ -95,8 +98,8 @@ it.each(["same read", "awaiting policy"])("cancels without dispatch or a pending
   const { socket, replies } = await openSession(owner);
   using created = vi.spyOn(flushes, "createResponseFlush");
   try {
-    const call = frame("tools/call", { name: "get_current_turn_input_source", arguments: {} }, 2);
-    const cancel = frame("notifications/cancelled", { requestId: 2 });
+    const call = frame("tools/call", { name: "get_current_turn_input_source", arguments: {} }, id);
+    const cancel = frame("notifications/cancelled", { requestId: id });
     if (timing === "same read") {
       socket.emit("data", Buffer.concat([call, cancel]));
     } else {
@@ -111,6 +114,36 @@ it.each(["same read", "awaiting policy"])("cancels without dispatch or a pending
     expect(replies).toEqual([1]);
     if (timing === "same read") expect(created).not.toHaveBeenCalled();
     else await expect(created.mock.results[0]!.value.promise).rejects.toThrow("cancelled");
+  } finally {
+    socket.destroy();
+    await owner.close();
+  }
+});
+
+it("keeps legacy receipts tied to the typed wire ID across calls on the same session", async () => {
+  const calls: (string | undefined)[] = [];
+  const router = new AgentToolRouter([{
+    ...buildCurrentTurnInputSourceTool(() => "desktop"),
+    dispatch: (_args, context) => {
+      calls.push(context.callId);
+      return { ok: true as const, data: {} };
+    },
+  }]);
+  const owner = new AgentToolMcpServer({
+    resolveCatalogs: () => [{ id: "app_management", router }],
+    resolveCallContext: () => ({ backend: "codex", threadId: "thread", turnId: "turn" }),
+  });
+  const { socket, replies } = await openSession(owner);
+  try {
+    const ids = [0, "0", "", 0];
+    for (const id of ids) {
+      socket.emit("data", frame("tools/call", { name: "get_current_turn_input_source" }, id));
+      await setImmediate();
+    }
+    expect(replies).toEqual([1, ...ids]);
+    expect(calls[0]).toEqual(expect.any(String));
+    expect(calls[3]).toBe(calls[0]);
+    expect(new Set(calls).size).toBe(3);
   } finally {
     socket.destroy();
     await owner.close();

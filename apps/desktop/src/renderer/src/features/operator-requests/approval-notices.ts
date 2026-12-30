@@ -139,7 +139,7 @@ export function buildApprovalNotices(input: ApprovalNoticeInput): AppNoticeToast
   return notices;
 }
 
-/** Allow answers first, then Decline and Cancel turn below a rule. */
+/** Allow answers first, then decline and cancellation choices below a rule. */
 function approvalMenuEntries(
   wait: OperatorWait,
   onAnswer: (wait: OperatorWait, choice: ApprovalChoice) => void,

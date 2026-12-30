@@ -3,6 +3,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ReadMarkdownFileRequest } from "@pwragent/shared/contracts/settings";
+import { InlineVisualization } from "../InlineVisualization";
+import { TranscriptDisclosures } from "../transcript-disclosure-state";
 import { TranscriptMessage } from "../TranscriptMessage";
 
 afterEach(cleanup);
@@ -67,7 +69,7 @@ describe("inline visualizations", () => {
     expect(frame.getAttribute("srcdoc")).toContain("Throughput");
     expect(screen.getByText("Before").compareDocumentPosition(frame) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.getByText("After").compareDocumentPosition(frame) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
-    expect(readMarkdownFile.mock.calls).toEqual([[{ path, thread, inlineVisualization: true }]]);
+    expect(readMarkdownFile.mock.calls).toEqual([[{ path, thread, inlineVisualization: true, visualizationMessageId: "test", visualizationTurnId: undefined }]]);
   });
 
   it("requires an explicit Run before reading from another machine", async () => {
@@ -76,7 +78,31 @@ describe("inline visualizations", () => {
     expect(readMarkdownFile).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Run" }));
     expect(await screen.findByTitle("BBR comparison")).toHaveAttribute("sandbox", "allow-scripts");
-    expect(readMarkdownFile.mock.calls).toEqual([[{ path, thread, federationTarget, inlineVisualization: true }]]);
+    expect(readMarkdownFile.mock.calls).toEqual([[{ path, thread, federationTarget, inlineVisualization: true, visualizationMessageId: "test", visualizationTurnId: undefined }]]);
+  });
+
+  it("keeps an approved virtual row alive when the turn arrives, but asks again for another message", async () => {
+    const remembered = new Set<string>();
+    const { thread, federationTarget, readMarkdownFile } = message(portable, "codex", "assistant", true);
+    const card = (messageId: string, turnId?: string) => (
+      <TranscriptDisclosures.Provider value={remembered}>
+        <InlineVisualization
+          messageId={messageId}
+          turnId={turnId}
+          context={{ key: "chart", title: "Files", thread, federationTarget }}
+          reader={readMarkdownFile}
+          reference={{ kind: "file", path, title: "BBR", wide: false }}
+        />
+      </TranscriptDisclosures.Provider>
+    );
+    const view = render(card("first"));
+    fireEvent.click(screen.getByRole("button", { name: "Run" }));
+    const frame = await screen.findByTitle("BBR");
+    view.rerender(card("first", "turn"));
+    expect(screen.queryByTitle("BBR")).toBe(frame);
+    view.rerender(card("second", "turn"));
+    expect(screen.getByRole("button", { name: "Run" })).toBeVisible();
+    expect(readMarkdownFile).toHaveBeenCalledOnce();
   });
 
   it("keeps user-supplied references literal", () => {

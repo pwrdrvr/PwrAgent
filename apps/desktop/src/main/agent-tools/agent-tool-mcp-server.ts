@@ -18,20 +18,23 @@ import {
 } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import type {
   CallToolRequest,
+  JSONRPCMessage,
   Progress,
   RequestId,
-  ServerNotification,
-  ServerRequest,
 } from "@modelcontextprotocol/sdk/types.js";
 import { PWRAGENT_MCP_HTTP_MAX_REQUEST_BYTES, PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { FEDERATION_THREAD_PLACEMENT_TOOLS } from "@pwragent/shared/contracts/federation-tools";
 import { type AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { getMainLogger } from "../log.js";
 import { lazyModule } from "../lazy-module.js";
-import { loadedMcpTypes, mcpServer as mcpServerSdk, mcpServerStreamableHttp, mcpSharedStdio, mcpTypes } from "../mcp-connections/mcp-sdk.js";
+import { prepareJsonSchemaValidator } from "../mcp-connections/mcp-gateway-catalog.js";
+import { loadedMcpTypes, mcpServer as mcpServerSdk, mcpServerStreamableHttp, mcpTypes } from "../mcp-connections/mcp-sdk.js";
+import {
+  AGENT_MCP_SERVER_INFO, MCP_IDEMPOTENCY_KEY, MODERN_MCP_VERSION,
+  agentMcpResult, checkAgentMcpRequest, missingMetadata, usesModernMcp, type AgentMcpRequest,
+} from "./agent-tool-mcp-modern.js";
 import { McpStdioFrameReader } from "../mcp-connections/mcp-stdio-frames.js";
 import { CodexAgentToolIpc, type CodexAgentToolStdioConfig, type OwnedCodexProcess } from "./codex-agent-tool-ipc.js";
 import type { ResolvedAgentToolCatalog } from "./agent-tool-catalog-registry.js";
@@ -79,11 +82,12 @@ import {
   searchPwrAgentMcpTools,
 } from "./pwragent-tool-search.js";
 
-// The SDK's built-in request union does not yet include the skills extension.
+// The SDK's built-in request union lacks discovery and the skills extension.
 // The SDK loads with the first request, not with the owner.
-const skillRequestSchemas = lazyModule(async () => {
+const agentRequestSchemas = lazyModule(async () => {
   const [{ RequestSchema }, { z }] = await Promise.all([mcpTypes.load(), import("zod")]);
   return {
+    DiscoverRequestSchema: RequestSchema.extend({ method: z.literal("server/discover") }),
     ListSkillsRequestSchema: RequestSchema.extend({
       method: z.literal("skills/list"),
     }),
@@ -122,7 +126,7 @@ export function buildPwrAgentMcpInstructions(toolNames: readonly string[], orien
       : "");
 }
 
-type CallToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
+type CallToolExtra = { requestId: RequestId; signal: AbortSignal; responseFlushed?: Promise<void> };
 
 const LOOPBACK_HOST = "127.0.0.1";
 const MCP_PATH = "/mcp";
@@ -130,7 +134,7 @@ const SCOPED_MCP_PATH = "/mcp/session";
 const MCP_SESSION_HEADER = "Mcp-Session-Id";
 const JOB_MONITOR_CATALOG_SCOPE = "jobMonitorCatalog";
 // These tools key mutation admission or receipts by the internal call ID.
-const MCP_TOOLS_REQUIRING_SESSION = new Set([
+const MCP_TOOLS_REQUIRING_RECEIPT = new Set([
   "create_instance_thread",
   "handoff_task",
   "move_thread_workspace",
@@ -632,7 +636,17 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     const sessionKey = scope ? `${params.token}:${scope}` : params.token;
     const listing = this.jobMonitorListings.get(params.token);
     const observedListing = listing?.scope === scope ? listing : undefined;
-    const sessionId = params.request.headers.get(MCP_SESSION_HEADER);
+    if (params.request.method !== "POST" && params.request.headers.get("Mcp-Protocol-Version") === MODERN_MCP_VERSION) {
+      return new Response(null, { status: 405, headers: { Allow: "POST" } });
+    }
+    const body = await readMcpRequestBody(params.request);
+    const { isInitializeRequest, SUPPORTED_PROTOCOL_VERSIONS } = await mcpTypes.load();
+    const check = params.request.method === "POST"
+      ? checkAgentMcpRequest(body, SUPPORTED_PROTOCOL_VERSIONS, params.request.headers)
+      : undefined;
+    if (check?.kind === "error") return Response.json(check.response, { status: check.status });
+    const modern = check?.kind === "modern";
+    const sessionId = modern ? null : params.request.headers.get(MCP_SESSION_HEADER);
     const sessionNonce = sessionId === null ? undefined : this.verifySession(sessionId, sessionKey);
     if (sessionId !== null && !sessionNonce) {
       return Response.json({ jsonrpc: "2.0", error: { code: -32001, message: "Session not found" }, id: null }, { status: 404 });
@@ -644,11 +658,9 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     // A tool call can wait for the operator, a renderer or long work, so it
     // is answered as a stream whose headers go out at once. Every other
     // request answers at once and stays a single JSON response.
-    const [{ WebStandardStreamableHTTPServerTransport }, { isInitializeRequest }] =
-      await Promise.all([mcpServerStreamableHttp.load(), mcpTypes.load()]);
-    const body = await readMcpRequestBody(params.request);
+    const { WebStandardStreamableHTTPServerTransport } = await mcpServerStreamableHttp.load();
     const messages = Array.isArray(body) ? body : [body];
-    const streamed = params.clientContext.stdioFallback !== true && messages.some((message) =>
+    const streamed = (modern || params.clientContext.stdioFallback !== true) && messages.some((message) =>
       !!message && typeof message === "object" && (message as { method?: unknown }).method === "tools/call");
     const initializing = messages.some(isInitializeRequest);
     if (initializing && sessionNonce) {
@@ -670,14 +682,15 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       return method === "skills/list" || method === "skills/get" || method === "resources/list" || method === "resources/read";
     });
     const mcpServer = await this.createProtocolServer({
-      metadata: initializing ? "full" : needsWorkflow ? "workflow" : "none",
+      metadata: initializing ? "full" : needsWorkflow && !modern ? "workflow" : "none",
       readContext: () => params.clientContext,
       sessionNonce,
       token: params.token,
       disconnectSignal,
-      responseFlushed: () => params.responseFlushed,
+      beginToolCall: (requestId, signal) => ({ requestId, signal, responseFlushed: params.responseFlushed }),
       onToolCall: (call) => toolCalls.push(call.catch(() => undefined)),
       ...(observedListing ? { observedListing } : {}),
+      ...(modern ? { isAuthorized: () => this.contextsByToken.get(params.token) === params.clientContext } : {}),
     });
     await mcpServer.connect(transport);
     const close = async () => {
@@ -688,7 +701,15 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     };
     let response: Response;
     try {
+      // We have already verified the 2026 routing headers against the body.
+      // SDK 1.x only understands initialization-era headers. Retain its
+      // framing, content negotiation, cancellation and response streaming.
+      if (modern) {
+        params.request.headers.delete("mcp-protocol-version");
+        params.request.headers.delete("mcp-session-id");
+      }
       response = await transport.handleRequest(params.request, {
+        ...(modern ? { parsedBody: body } : {}),
         authInfo: {
           token: params.token,
           clientId: `${PWRAGENT_TOOL_NAMESPACE}:${params.clientContext.backend}`,
@@ -698,6 +719,10 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     } catch (error) {
       await close();
       throw error;
+    }
+    if (modern) {
+      response.headers.set("Cache-Control", "private, no-store");
+      if (streamed) response.headers.set("X-Accel-Buffering", "no");
     }
     if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) {
       await close();
@@ -716,7 +741,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     sessionNonce?: string;
     token: string;
     disconnectSignal: AbortSignal;
-    responseFlushed: (id: RequestId) => Promise<void> | undefined;
+    beginToolCall: (id: RequestId, signal: AbortSignal) => CallToolExtra;
     onToolCall?: (call: Promise<unknown>) => void;
     observedListing?: JobMonitorCatalogListing;
     isAuthorized?: () => boolean;
@@ -725,42 +750,71 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       { Server: McpProtocolServer },
       {
         CallToolRequestSchema, ErrorCode, ListResourcesRequestSchema, ListResourceTemplatesRequestSchema,
-        ListToolsRequestSchema, McpError, ReadResourceRequestSchema,
+        ListToolsRequestSchema, McpError, PingRequestSchema, ReadResourceRequestSchema, SUPPORTED_PROTOCOL_VERSIONS,
       },
-      { ListSkillsRequestSchema, GetSkillRequestSchema },
-    ] = await Promise.all([mcpServerSdk.load(), mcpTypes.load(), skillRequestSchemas.load()]);
+      { DiscoverRequestSchema, ListSkillsRequestSchema, GetSkillRequestSchema },
+    ] = await Promise.all([mcpServerSdk.load(), mcpTypes.load(), agentRequestSchemas.load()]);
     const context = params.readContext();
-    const catalog = params.metadata === "none" ? [] : await this.resolveMcpTools(context);
-    const toolNames = catalog.map((tool) => tool.name);
-    const discoveryTools = params.metadata === "full" ? await this.resolveAcpDiscoveryTools(context, catalog) : [];
-    const deferTools = canDeferAcpTools(discoveryTools);
-    const oriented = Boolean(this.capabilityOrientation(context, catalog, discoveryTools));
-    const hasToolGuide = toolNames.includes("read_tool_guide");
-    // The PDF-only MCP surface shares this server but has no workflow tools.
-    const skills = hasToolGuide ? PWRAGENT_WORKFLOW_SKILLS : [];
-    const mcpServer = new McpProtocolServer(
-      {
-        name: PWRAGENT_TOOL_NAMESPACE,
-        version: "1.0.0",
+    const describe = async (current: AgentToolMcpClientContext, metadata: typeof params.metadata) => {
+      const catalog = metadata === "none" ? [] : await this.resolveMcpTools(current);
+      const toolNames = catalog.map((tool) => tool.name);
+      const discoveryTools = metadata === "full" ? await this.resolveAcpDiscoveryTools(current, catalog) : [];
+      const deferTools = canDeferAcpTools(discoveryTools);
+      const oriented = Boolean(this.capabilityOrientation(current, catalog, discoveryTools));
+      const instructions = current.managedReview
+        ? "PwrAgent in-memory review candidate ledger for this review turn."
+        : buildPwrAgentMcpInstructions(toolNames, oriented)
+          + (deferTools && !oriented ? ` ${ACP_MCP_TOOL_DISCOVERY_INSTRUCTIONS}` : "")
+          + (usesManagedAcpConnectionGateway(current.backend) && toolNames.includes("search_mcp_tools") && toolNames.includes("call_mcp_tool")
+            ? ` ${ACP_MCP_CONNECTION_INSTRUCTIONS}` : "");
+      return { instructions, toolNames };
+    };
+    const initial = await describe(context, params.metadata);
+    const mcpServer = new McpProtocolServer(AGENT_MCP_SERVER_INFO, {
+      capabilities: {
+        tools: {},
+        resources: {},
+        extensions: { [PWRAGENT_SKILLS_EXTENSION]: {} },
       },
-      {
+      instructions: initial.instructions,
+    });
+    // Registration can be revoked or rebound while policy is being resolved.
+    const checkRegistration = (current: AgentToolMcpClientContext) => {
+      params.disconnectSignal.throwIfAborted();
+      if (params.isAuthorized?.() === false || this.contextsByToken.get(params.token) !== current) {
+        throw new McpError(ErrorCode.InvalidRequest, "The MCP registration has ended.");
+      }
+    };
+    // Modern requests can be the first on a channel or arrive after a
+    // policy change. Never borrow the previous request's capabilities.
+    mcpServer.setRequestHandler(DiscoverRequestSchema, async (request) => {
+      const current = params.readContext();
+      const { instructions, toolNames } = await describe(current, "full");
+      checkRegistration(current);
+      const receiptTools = toolNames.filter((name) => MCP_TOOLS_REQUIRING_RECEIPT.has(name));
+      return agentMcpResult(request, {
+        supportedVersions: [MODERN_MCP_VERSION, ...SUPPORTED_PROTOCOL_VERSIONS],
         capabilities: {
           tools: {},
           resources: {},
-          extensions: { [PWRAGENT_SKILLS_EXTENSION]: {} },
+          ...(toolNames.includes(READ_TOOL_GUIDE) ? { extensions: { [PWRAGENT_SKILLS_EXTENSION]: {} } } : {}),
         },
-        instructions: context.managedReview
-          ? "PwrAgent in-memory review candidate ledger for this review turn."
-          : buildPwrAgentMcpInstructions(toolNames, oriented)
-            + (deferTools && !oriented
-              ? ` ${ACP_MCP_TOOL_DISCOVERY_INSTRUCTIONS}` : "")
-            + (usesManagedAcpConnectionGateway(context.backend) && toolNames.includes("search_mcp_tools") && toolNames.includes("call_mcp_tool")
-              ? ` ${ACP_MCP_CONNECTION_INSTRUCTIONS}` : ""),
-      },
-    );
+        instructions: instructions + (receiptTools.length
+          ? ` For ${receiptTools.join(", ")}, set params._meta["${MCP_IDEMPOTENCY_KEY}"] to a unique string of up to 256 characters. Reuse it only for retries of that operation in this turn.`
+          : ""),
+      });
+    });
+    mcpServer.setRequestHandler(PingRequestSchema, (request) => agentMcpResult(request, {}, false));
+    const skillsFor = async (request: AgentMcpRequest) => {
+      if (!usesModernMcp(request)) return initial.toolNames.includes(READ_TOOL_GUIDE) ? PWRAGENT_WORKFLOW_SKILLS : [];
+      const current = params.readContext();
+      const allowed = await this.resolveMcpTool(current, READ_TOOL_GUIDE);
+      checkRegistration(current);
+      return allowed ? PWRAGENT_WORKFLOW_SKILLS : [];
+    };
     mcpServer.setRequestHandler(ListSkillsRequestSchema, async (request) => {
       rejectSkillCursor(request.params?.cursor);
-      return { skills: skills.map((skill) => skill.entry) };
+      return agentMcpResult(request, { skills: (await skillsFor(request)).map((skill) => skill.entry) });
     });
     mcpServer.setRequestHandler(GetSkillRequestSchema, async (request) => {
       // The SDK maps thrown schema errors to InternalError. Validate extension
@@ -769,33 +823,37 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       if (typeof uri !== "string") {
         throw new McpError(ErrorCode.InvalidParams, "skills/get requires a skill URI.");
       }
-      const skill = skills.find((candidate) => candidate.entry.uri === uri);
+      const skill = (await skillsFor(request)).find((candidate) => candidate.entry.uri === uri);
       if (!skill) {
         throw new McpError(ErrorCode.InvalidParams, "Unknown skill URI.");
       }
-      return { skill: skill.entry };
+      return agentMcpResult(request, { skill: skill.entry });
     });
     mcpServer.setRequestHandler(ListResourcesRequestSchema, async (request) => {
       rejectSkillCursor(request.params?.cursor);
-      return { resources: skills.flatMap((skill) => skill.resources) };
+      return agentMcpResult(request, { resources: (await skillsFor(request)).flatMap((skill) => skill.resources) });
     });
     mcpServer.setRequestHandler(ListResourceTemplatesRequestSchema, async (request) => {
       rejectSkillCursor(request.params?.cursor);
-      return { resourceTemplates: [] };
+      return agentMcpResult(request, { resourceTemplates: [] });
     });
     mcpServer.setRequestHandler(ReadResourceRequestSchema, async (request) => {
-      const content = skills
+      const content = (await skillsFor(request))
         .flatMap((skill) => skill.contents)
         .find((candidate) => candidate.uri === request.params.uri);
       if (!content) {
-        throw new McpError(-32002, "Unknown resource URI.");
+        throw new McpError(usesModernMcp(request) ? ErrorCode.InvalidParams : -32002, "Unknown resource URI.");
       }
-      return { contents: [content] };
+      return agentMcpResult(request, { contents: [content] });
     });
-    mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
+    mcpServer.setRequestHandler(ListToolsRequestSchema, async (request, extra) => {
       const current = params.readContext();
       const catalog = await this.resolveMcpTools(current);
       const discoveryTools = await this.resolveAcpDiscoveryTools(current, catalog);
+      // A cancelled request or retired stream cannot acknowledge a listing.
+      extra.signal.throwIfAborted();
+      if (usesModernMcp(request)) checkRegistration(current);
+      else if (params.isAuthorized?.() === false) return { tools: [] };
       const deferTools = canDeferAcpTools(discoveryTools);
       // Only defer tools if the agent may invoke them through the dispatcher.
       const tools = [
@@ -828,15 +886,13 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
           }),
         ...discoveryTools,
       ];
-      // A replacement stream can reuse the token while discovery is pending.
-      if (params.isAuthorized && !params.isAuthorized()) return { tools: [] };
       if (current.backend === "codex" && this.contextsByToken.has(params.token)) {
         this.codexCheckoutListings.set(params.token, tools.filter(tool => tool.name.startsWith("resource_checkout_")).map(tool => tool.name));
       }
-      if (params.observedListing && params.sessionNonce) {
+      if (params.observedListing && (params.sessionNonce || usesModernMcp(request))) {
         params.observedListing.enabled = (deferTools ? catalog : tools).some(({ name }) => name === CREATE_JOB_MONITOR);
       }
-      return { tools };
+      return agentMcpResult(request, { tools });
     });
     mcpServer.setRequestHandler(
       CallToolRequestSchema,
@@ -844,6 +900,9 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         // Cancellation can arrive in the same read, before this SDK callback
         // runs. An aborted request will never send a reply to settle a flush.
         extra.signal.throwIfAborted();
+        if (usesModernMcp(request)) params.disconnectSignal.throwIfAborted();
+        const invocation = params.beginToolCall(extra.requestId, extra.signal);
+        const stopped = AbortSignal.any([params.disconnectSignal, invocation.signal]);
         const progressToken = request.params._meta?.progressToken;
         // One counter for heartbeats and reported lines: MCP requires the
         // progress value to increase with every notification.
@@ -878,20 +937,20 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
           settled = true;
           clearInterval(heartbeat);
         };
-        params.disconnectSignal.addEventListener("abort", stopHeartbeat, { once: true });
+        stopped.addEventListener("abort", stopHeartbeat, { once: true });
         const reportProgress = progressToken === undefined || relayUpstream
           ? undefined
           : (line: string) => {
               message = line;
               if (Date.now() - lastSentAt >= AGENT_TOOL_MCP_REPORTED_PROGRESS_MIN_GAP_MS) sendProgress();
             };
-        const call = this.callTool(request, extra, params.token, params.disconnectSignal, params.sessionNonce,
-          params.responseFlushed(extra.requestId), reportProgress, reportMcpProgress, params.isAuthorized);
+        const call = this.callTool(request, invocation, params.token, stopped, params.sessionNonce,
+          reportProgress, reportMcpProgress, params.isAuthorized);
         params.onToolCall?.(call);
         try {
-          return await call;
+          return agentMcpResult(request, await call, false);
         } finally {
-          params.disconnectSignal.removeEventListener("abort", stopHeartbeat);
+          stopped.removeEventListener("abort", stopHeartbeat);
           stopHeartbeat();
         }
       },
@@ -905,10 +964,25 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       socket.destroy();
       return;
     }
-    const [{ deserializeMessage }, types] = await Promise.all([mcpSharedStdio.load(), mcpTypes.load()]);
+    const types = await mcpTypes.load();
     const disconnected = new AbortController();
-    const responses = new Map<RequestId, ReturnType<typeof createResponseFlush>>();
-    const inFlight = new Set<RequestId>();
+    // The SDK ignores falsy cancellation IDs and processes notifications
+    // asynchronously. A fresh positive ID per request keeps a late cancellation
+    // from reaching a replacement that reused the same wire ID.
+    let lastSdkId = 0;
+    const sdkIds = new Map<RequestId, number>();
+    const pending = new Map<RequestId, {
+      wireId: RequestId;
+      call?: { cancel: AbortController; flush: ReturnType<typeof createResponseFlush> };
+    }>();
+    const retire = (sdkId: RequestId) => {
+      const entry = pending.get(sdkId);
+      if (entry) {
+        pending.delete(sdkId);
+        sdkIds.delete(entry.wireId);
+      }
+      return entry;
+    };
     const server = await this.createProtocolServer({
       metadata: "full",
       readContext: () => this.contextsByToken.get(token) ?? context,
@@ -917,10 +991,16 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       disconnectSignal: disconnected.signal,
       observedListing: this.jobMonitorListings.get(token),
       isAuthorized,
-      responseFlushed: (id) => {
-        const flush = createResponseFlush();
-        responses.set(id, flush);
-        return flush.promise;
+      beginToolCall: (id, signal) => {
+        const entry = pending.get(id);
+        if (!entry) throw new Error("The Codex MCP request has ended.");
+        const call = { cancel: new AbortController(), flush: createResponseFlush() };
+        entry.call = call;
+        return {
+          requestId: entry.wireId,
+          signal: AbortSignal.any([signal, call.cancel.signal]),
+          responseFlushed: call.flush.promise,
+        };
       },
     });
     if (!isAuthorized()) {
@@ -928,36 +1008,41 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       return;
     }
     socket.setTimeout(10_000, () => socket.destroy());
-    let initializeId: RequestId | undefined;
+    let initializeId: number | undefined;
     let initializeAnswered = false;
+    const write = async (message: JSONRPCMessage, flush?: ReturnType<typeof createResponseFlush>) => {
+      if (!isAuthorized() || socket.writableLength > 4 * PWRAGENT_MCP_HTTP_MAX_REQUEST_BYTES) {
+        const error = new Error("Codex MCP connection is unavailable.");
+        flush?.finish(error);
+        socket.destroy();
+        throw error;
+      }
+      await new Promise<void>((resolve, reject) => {
+        socket.write(JSON.stringify(message) + "\n", (error) => {
+          flush?.finish(error ?? undefined);
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+    };
     const transport: Transport = {
       async start() {},
       async close() { socket.destroy(); },
       async send(message) {
-        if (!isAuthorized() || socket.writableLength > 4 * PWRAGENT_MCP_HTTP_MAX_REQUEST_BYTES) {
-          socket.destroy();
-          throw new Error("Codex MCP connection is unavailable.");
-        }
-        let flush: ReturnType<typeof createResponseFlush> | undefined;
         if ((types.isJSONRPCResultResponse(message) || types.isJSONRPCErrorResponse(message)) && message.id !== undefined) {
-          flush = responses.get(message.id);
-          responses.delete(message.id);
-          inFlight.delete(message.id);
+          const entry = retire(message.id);
+          if (!entry) return;
           if (message.id === initializeId) initializeAnswered = types.isJSONRPCResultResponse(message);
+          return write({ ...message, id: entry.wireId }, entry.call?.flush);
         }
-        await new Promise<void>((resolve, reject) => {
-          socket.write(JSON.stringify(message) + "\n", (error) => {
-            flush?.finish(error ?? undefined);
-            if (error) reject(error);
-            else resolve();
-          });
-        });
+        return write(message);
       },
     };
     socket.once("close", () => {
       disconnected.abort();
-      for (const flush of responses.values()) flush.finish(new Error("Codex MCP connection closed."));
-      responses.clear();
+      for (const entry of pending.values()) entry.call?.flush.finish(new Error("Codex MCP connection closed."));
+      pending.clear();
+      sdkIds.clear();
       transport.onclose?.();
     });
     await server.connect(transport);
@@ -966,28 +1051,55 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     // Reserve one byte of the existing wire limit for the newline.
     const frames = new McpStdioFrameReader(PWRAGENT_MCP_HTTP_MAX_REQUEST_BYTES - 1);
     let initialized = false;
-    const receive = (message: ReturnType<typeof deserializeMessage>) => {
+    const receive = (line: string) => {
       if (!isAuthorized()) return void socket.destroy();
-      if (!initialized) {
-        if (initializeId === undefined && types.isJSONRPCRequest(message) && types.isInitializeRequest(message)) {
-          initializeId = message.id;
-        } else if (initializeAnswered && types.isInitializedNotification(message)) {
+      // Check modern metadata before the SDK can reject the whole frame.
+      // Write protocol errors directly using the caller's original ID.
+      const raw: unknown = JSON.parse(line);
+      let modern = false;
+      if (raw && typeof raw === "object" && "method" in raw && "id" in raw
+        && (typeof raw.id === "string" || typeof raw.id === "number")) {
+        if (sdkIds.has(raw.id) || pending.size >= 64) return void socket.destroy();
+        let check = checkAgentMcpRequest(raw, types.SUPPORTED_PROTOCOL_VERSIONS);
+        if (!initialized && check.kind === "legacy" && raw.method !== "initialize") {
+          check = missingMetadata(raw.id);
+        }
+        if (check.kind === "error") {
+          void write(check.response).catch(() => socket.destroy());
+          return;
+        }
+        modern = check.kind === "modern";
+      }
+      const message = types.JSONRPCMessageSchema.parse(raw);
+      const request = types.isJSONRPCRequest(message);
+      if (modern) {
+        socket.setTimeout(0);
+      } else if (!initialized && !(types.isJSONRPCNotification(message) && message.method === "notifications/cancelled")) {
+        if (initializeAnswered && types.isInitializedNotification(message)) {
           initialized = true;
           socket.setTimeout(0);
+        } else if (initializeId !== undefined || !request || !types.isInitializeRequest(message)) {
+          return void socket.destroy();
         }
-        else return void socket.destroy();
       }
-      if (types.isJSONRPCRequest(message)) {
-        if (inFlight.has(message.id) || inFlight.size >= 64) return void socket.destroy();
-        inFlight.add(message.id);
-      } else if (types.isJSONRPCNotification(message) && message.method === "notifications/cancelled") {
+      if (request) {
+        const sdkId = ++lastSdkId;
+        if (!initialized && !modern) initializeId = sdkId;
+        sdkIds.set(message.id, sdkId);
+        pending.set(sdkId, { wireId: message.id });
+        transport.onmessage?.({ ...message, id: sdkId });
+        return;
+      }
+      if (types.isJSONRPCNotification(message) && message.method === "notifications/cancelled") {
         const cancelled = types.CancelledNotificationSchema.safeParse(message);
-        const id = cancelled.data?.params.requestId;
-        if (id !== undefined) {
-          inFlight.delete(id);
-          responses.get(id)?.finish(new Error("The Codex MCP request was cancelled."));
-          responses.delete(id);
-        }
+        if (!cancelled.success || cancelled.data.params.requestId === undefined) return;
+        const sdkId = sdkIds.get(cancelled.data.params.requestId);
+        if (sdkId === undefined) return;
+        const call = retire(sdkId)?.call;
+        call?.cancel.abort();
+        call?.flush.finish(new Error("The Codex MCP request was cancelled."));
+        transport.onmessage?.({ ...message, params: { ...cancelled.data.params, requestId: sdkId } });
+        return;
       }
       transport.onmessage?.(message);
     };
@@ -995,7 +1107,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       try {
         for (const frame of frames.push(chunk)) {
           if (frame.kind === "oversized") return void socket.destroy();
-          receive(deserializeMessage(frame.text));
+          receive(frame.text);
           if (socket.destroyed) return;
         }
         if (frames.skippingOversizedLine) socket.destroy();
@@ -1011,15 +1123,14 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     request: CallToolRequest,
     extra: CallToolExtra,
     token: string,
-    disconnectSignal: AbortSignal,
+    stopped: AbortSignal,
     sessionNonce: string | undefined,
-    responseFlushed?: Promise<void>,
     reportProgress?: (message: string) => void,
     reportMcpProgress?: (update: Progress) => void,
     isAuthorized?: () => boolean,
   ): Promise<AgentMcpToolCallResponse> {
     const clientContext = this.contextsByToken.get(token);
-    if (!clientContext) {
+    if (!clientContext || isAuthorized?.() === false) {
       return forbiddenMcpResponse("Unknown PwrAgent MCP client.");
     }
     if (!clientContext.threadId) {
@@ -1033,6 +1144,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       && request.params._meta?.threadId !== clientContext.threadId) {
       return forbiddenMcpResponse("The Codex tool call must identify the registered thread.");
     }
+    const modern = usesModernMcp(request);
     const callContext = await this.options.resolveCallContext(clientContext);
     if (!callContext) {
       agentToolMcpLog.warn("MCP tool rejected: no unique active turn", {
@@ -1071,6 +1183,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       }
       if (name === PWRAGENT_TOOL_SEARCH) {
         const catalog = await this.resolveMcpTools(clientContext);
+        if (isAuthorized?.() === false) return forbiddenMcpResponse("The MCP registration has ended.");
         const scoped = visible ? catalog.filter(tool => visible?.has(tool.name)) : catalog;
         return toMcpToolResponse(searchPwrAgentMcpTools(scoped, args ?? {}));
       }
@@ -1098,33 +1211,73 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       }),
     );
     if (!catalog) {
+      if (modern) {
+        const { McpError, ErrorCode } = loadedMcpTypes();
+        throw new McpError(ErrorCode.InvalidParams, "Unknown PwrAgent tool.");
+      }
       return unsupportedMcpTool();
     }
     const denial = await this.toolPermissionDenial(callContext, name, args, catalog.id);
     if (denial) return denial;
-    if (!sessionNonce && MCP_TOOLS_REQUIRING_SESSION.has(name)) {
+    const needsReceipt = MCP_TOOLS_REQUIRING_RECEIPT.has(name);
+    const key = request.params._meta?.[MCP_IDEMPOTENCY_KEY];
+    // A message redirected by operator policy uses the call ID to identify
+    // its To-do card. Unkeyed messages remain independent sends.
+    const useRetryKey = needsReceipt || (name === "send_message_to_thread" && key !== undefined);
+    if (modern && useRetryKey && (typeof key !== "string" || !key.trim() || key.length > 256)) {
+      // A deferred call can have both invalid arguments and no retry key.
+      // Report the authorized target's input error without dispatching it.
+      const [tool] = catalog.router.buildMcpTools(new Set([name]));
+      if (tool) {
+        const validate = await prepareJsonSchemaValidator(tool.inputSchema);
+        const problem = validate(args ?? {});
+        if (problem) return invalidMcpArguments(`Invalid arguments for ${name}: ${problem}`);
+      }
+      return forbiddenMcpResponse(
+        "This tool needs a unique params._meta[" + JSON.stringify(MCP_IDEMPOTENCY_KEY)
+          + "] string of up to 256 characters. Reuse it only to retry the same operation.",
+      );
+    }
+    if (!modern && !sessionNonce && needsReceipt) {
       return forbiddenMcpResponse(
         "This tool requires an MCP session to prevent duplicate mutations. Initialize the connection and send the returned Mcp-Session-Id header.",
       );
     }
-    if (isAuthorized && !isAuthorized()) return forbiddenMcpResponse("The Codex MCP registration has ended.");
-    extra.signal.throwIfAborted();
+    // Authorization can outlive its turn. Never attach an admitted action
+    // or its receipt to a later turn on the same long-lived connection.
+    if (modern) {
+      const active = await this.options.resolveCallContext(clientContext);
+      if (active?.turnId !== callContext.turnId || active.threadId !== callContext.threadId || active.backend !== callContext.backend) {
+        return forbiddenMcpResponse("The active turn changed during this MCP request.");
+      }
+    }
+    if (isAuthorized?.() === false || (modern && this.contextsByToken.get(token) !== clientContext)) {
+      return forbiddenMcpResponse("The MCP registration has ended.");
+    }
+    const cancelOnDisconnect = modern || name === EMBEDDINGS_EMBED_TOOL || name === "resource_checkout_acquire"
+      || isManagedStdioGatewayTool(clientContext, name) || (clientContext.stdioFallback && name === HANDOFF_TASK);
+    const signal = cancelOnDisconnect ? stopped : extra.signal;
+    signal.throwIfAborted();
+    // Modern request IDs are reusable after a reply. Only an explicit
+    // application key can identify a retry within this registration and turn.
+    let callId: string;
+    if (modern && useRetryKey) {
+      callId = createHmac("sha256", this.sessionSigningKey)
+        .update(JSON.stringify([token, callContext.threadId, callContext.turnId, name, key])).digest("base64url");
+    } else if (!modern && sessionNonce) {
+      callId = createHash("sha256").update(JSON.stringify([sessionNonce, callContext.turnId, extra.requestId])).digest("base64url");
+    } else {
+      callId = randomUUID();
+    }
     const result = await catalog.router.handleMcpToolCall({
       backend: callContext.backend,
       threadId: callContext.threadId,
       turnId: callContext.turnId,
-      // A retry carries the original session and typed wire ID. A sessionless
-      // request has no way to establish that it is retrying an earlier call.
-      callId: sessionNonce
-        ? createHash("sha256").update(JSON.stringify([sessionNonce, callContext.turnId, extra.requestId])).digest("base64url")
-        : randomUUID(),
+      callId,
       tool: name,
       args,
-      signal: name === EMBEDDINGS_EMBED_TOOL || name === "resource_checkout_acquire" || isManagedStdioGatewayTool(clientContext, name)
-        || (clientContext.stdioFallback && name === HANDOFF_TASK)
-        ? AbortSignal.any([extra.signal, disconnectSignal])
-        : extra.signal,
-      responseFlushed,
+      signal,
+      responseFlushed: extra.responseFlushed,
       ...(reportMcpProgress ? { reportMcpProgress } : {}),
       ...(reportProgress ? { reportProgress } : {}),
     });
@@ -1349,7 +1502,8 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
   /** One tool in the full allowed catalog, without checking the others. */
   private async resolveMcpTool(context: AgentToolMcpClientContext, name: string): Promise<AgentMcpTool | undefined> {
     if (!allowsClientTool(context, name)) return undefined;
-    const catalogs = await this.options.resolveCatalogs(context, name === FILE_OUTLINE ? FILE_OUTLINE : undefined);
+    const scope = name === FILE_OUTLINE ? FILE_OUTLINE : name === READ_TOOL_GUIDE ? "orientation" : undefined;
+    const catalogs = await this.options.resolveCatalogs(context, scope);
     const only = new Set([name]);
     const matches = catalogs
       .flatMap((catalog) => catalog.router.buildMcpTools(only));
@@ -1419,17 +1573,17 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       return;
     }
     const flush = createResponseFlush();
-    // Capture stdio cancellation even during catalog resolution, before the
+    // Capture client cancellation even during catalog resolution, before the
     // response stream exists and its reader can observe the disconnect.
-    const stdioDisconnect = clientContext.stdioFallback ? new AbortController() : undefined;
+    const disconnect = new AbortController();
     response.once("finish", () => flush.finish());
     response.once("close", () => {
       if (response.writableFinished) return;
-      stdioDisconnect?.abort();
+      disconnect.abort();
       flush.finish(new Error("MCP client disconnected before acknowledgement."));
     });
     const webResponse = await this.handleMcpProtocolRequest({
-      request: await toWebRequest(request, requestUrl, stdioDisconnect?.signal),
+      request: await toWebRequest(request, requestUrl, disconnect.signal),
       token,
       clientContext,
       responseFlushed: flush.promise,

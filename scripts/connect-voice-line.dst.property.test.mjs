@@ -118,11 +118,11 @@ async function drive(list, restore = true) {
     for (const [who, words] of Object.entries(heard())) expect(words).toEqual(told[who].slice(0, words.length));
   }
 
-  // A dial copies the default delay. Restore the current line too, leaving
-  // already scheduled deliveries, FIFO barriers and delayed cuts intact.
   if (restore) {
+    // Restore the active line as well as future dials. Its arrival and return
+    // times still keep new traffic behind messages already in flight.
     net.delay = 20;
-    for (const line of net.lines) if (line.open) line.delay = net.delay;
+    net.lines.at(-1).delay = net.delay;
   }
   sound.mic = sound.voice = 0;
   return { ...it, muted, hidden, heard, told, open };
@@ -208,6 +208,14 @@ it("tells the computer at once that the phone was locked, however often the pers
   expect([...host.calls.values()].at(-1).brain.sound.visible).toBe(false);
   call.end();
   host.dispose();
+});
+
+it("delivers the quiet edge after a slow reconnection recovers without another dial", async () => {
+  expect(await replay([
+    { kind: "voice" }, { kind: "delay", ms: 3_000 }, { kind: "down", ms: 12_000 },
+    { kind: "wait", ms: 2_500 }, { kind: "hide" }, { kind: "hide" },
+    { kind: "words", who: "user" }, { kind: "words", who: "user" },
+  ])).toBe(false);
 });
 
 it.each(["restored", "slow"])("delivers the last sound edge on the existing %s line", async mode => {

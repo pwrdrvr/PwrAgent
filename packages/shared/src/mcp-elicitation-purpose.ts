@@ -1,5 +1,8 @@
 import type { AppServerMcpElicitationRequestNotification } from "./contracts/normalized-app-server";
 
+// MCP action "cancel" answers the elicitation. The provider can keep running.
+export const MCP_CANCEL_REQUEST_LABEL = "Cancel request";
+
 /**
  * What an `mcpServer/elicitation/request` is for. The method carries four
  * different things, and each surface must name them the same way:

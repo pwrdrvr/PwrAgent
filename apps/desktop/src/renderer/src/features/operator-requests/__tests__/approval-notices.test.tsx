@@ -518,7 +518,7 @@ describe("answering from an approval notice", () => {
       "Allow this tool for this conversation",
       "Always allow",
       "Decline",
-      "Cancel turn",
+      "Cancel request",
     ]);
 
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Allow this tool for this conversation" }));

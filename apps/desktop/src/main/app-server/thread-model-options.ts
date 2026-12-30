@@ -447,7 +447,8 @@ export function buildCapabilities(
     reviewPullRequestSet: true,
     reviewCodexSubAgent,
     reviewRunner,
-    interruptTurn: supported.has("turn/interrupt"),
+    // Stock Codex supports turn/interrupt even when initialize omits methods.
+    interruptTurn: supported.has("turn/interrupt") || assumeCodexAppServerSurface,
     steerTurn: backend === "codex" || supported.has("turn/steer"),
     transcriptPagination: false,
     toolUse: false,

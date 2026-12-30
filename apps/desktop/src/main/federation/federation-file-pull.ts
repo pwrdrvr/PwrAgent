@@ -17,15 +17,24 @@ import {
   resolveCanonicalPwragentRoots,
   SAFE_READ_OPEN_FLAGS,
 } from "../host-path-safety";
+import { readVisualizationSnapshot } from "../visualization-snapshots";
 import { MAX_VISUALIZATION_BYTES } from "../visualization-outputs";
 import { resolveTranscriptFiles, transcriptThreadDirectories } from "../transcript-files";
 
 export const FILE_PULL_MARKDOWN_METHOD = "file.pull.markdown";
 export const FILE_RESOLVE_TRANSCRIPT_METHOD = "file.resolve.transcript";
+export const SAVED_VISUALIZATION_TYPE = "application/vnd.pwragent.visualization+html";
 export const FILE_PULL_MAX_BYTES = 2 * 1024 * 1024;
 
 export function previewSelector(request: ReadMarkdownFileRequest) {
-  return request.inlineVisualization ? { visualizationPath: request.path } : { path: request.path };
+  if (!request.inlineVisualization) return { path: request.path };
+  return {
+    visualizationPath: request.path,
+    ...(request.visualizationMessageId && {
+      visualizationMessageId: request.visualizationMessageId,
+      ...(request.visualizationTurnId && { visualizationTurnId: request.visualizationTurnId }),
+    }),
+  };
 }
 
 type Options = {
@@ -204,8 +213,11 @@ export class FederationFilePullReader {
   }
 
   async readMarkdown(input: unknown): Promise<ReadMarkdownFileResponse> {
-    const { path, bytes } = await this.readPreview(input);
-    return { path, content: bytes.toString("utf8") };
+    const result = await this.readPreview(input);
+    return {
+      path: result.path, content: result.bytes.toString("utf8"),
+      ...("saved" in result && result.saved && { visualizationSource: "saved" as const }),
+    };
   }
 
   async readPreview(input: unknown) {
@@ -221,7 +233,7 @@ export class FederationFilePullReader {
   private async read(input: unknown) {
     const permissions = { ...this.options.permissions() };
     if (!permissions.filePull) throw new Error("File pull is disabled on the owning machine. Enable Allow file pull in its Federation settings.");
-    const request = input as { path?: unknown; visualizationPath?: unknown; thread?: { backend?: unknown; threadId?: unknown } } | null;
+    const request = input as { path?: unknown; visualizationPath?: unknown; visualizationMessageId?: unknown; visualizationTurnId?: unknown; thread?: { backend?: unknown; threadId?: unknown } } | null;
     const visualization = request?.visualizationPath !== undefined;
     const requestedPath = visualization ? request?.visualizationPath : request?.path;
     if (!request || typeof requestedPath !== "string" || !path.isAbsolute(requestedPath)
@@ -251,6 +263,19 @@ export class FederationFilePullReader {
       throw new Error("Select an absolute path to a file type that can be previewed.");
     }
 
+    if (visualization && typeof request.visualizationMessageId === "string" && /\.html$/i.test(requestedPath)) {
+      const bytes = await readVisualizationSnapshot({ backend: identity.backend, threadId: identity.threadId }, {
+        path: requestedPath, visualizationMessageId: request.visualizationMessageId,
+        visualizationTurnId: typeof request.visualizationTurnId === "string" ? request.visualizationTurnId : undefined,
+      }, permissions).catch(() => undefined);
+      if (bytes) {
+        const current = this.options.permissions();
+        if (!current.filePull || (permissions.filePullOutsideThreadDirectories && !current.filePullOutsideThreadDirectories)) {
+          throw new Error("File pull permissions changed. Try again.");
+        }
+        return { path: requestedPath, bytes, saved: true };
+      }
+    }
     const target = await realpath(requestedPath);
     // A previewable name can be a symlink to a file that must stay out.
     if (!isFilePreviewPath(target)) {
@@ -328,10 +353,15 @@ export async function pullDesktopMarkdown(
 ): Promise<ReadMarkdownFileResponse> {
   if (!request.thread || !isFilePreviewPath(request.path)) throw new Error("File preview requires a thread and a supported file.");
   const { backend, threadId } = request.thread;
-  const { bytes } = await client.download({
+  const { bytes, ref } = await client.download({
     purpose: "preview", target: { kind: "thread", thread: { backend, threadId } }, selector: previewSelector(request),
   });
   if (request.inlineVisualization && bytes.length > MAX_VISUALIZATION_BYTES) throw new Error("Visualization exceeds 1 MiB.");
   if (bytes.length > FILE_PULL_MAX_BYTES) throw new Error("File is too large to preview (maximum 2 MiB).");
-  return { path: request.path, content: Buffer.from(bytes).toString("utf8") };
+  return {
+    path: request.path, content: Buffer.from(bytes).toString("utf8"),
+    ...(request.inlineVisualization && request.visualizationMessageId && {
+      visualizationSource: ref.mediaType === SAVED_VISUALIZATION_TYPE ? "saved" as const : "current" as const,
+    }),
+  };
 }

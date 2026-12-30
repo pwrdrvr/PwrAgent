@@ -174,14 +174,15 @@ async function network({ box = 14, attachments = false, shells = false, git = fa
 }
 
 /** The page, on one launch of the app. Swift's storage outlives it. */
-async function launch(net, { frame, version } = {}) {
+async function launch(net, { frame, version, now } = {}) {
   // iOS closes the connection of an app it ends. The computer clears up on this clock.
   if (net.ended) {
     net.ended();
     await pass(100);
   }
   quit();
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  const timers = ["setTimeout", "clearTimeout", "setInterval", "clearInterval"];
+  vi.useFakeTimers({ now, toFake: now === undefined ? timers : [...timers, "Date"] });
   const source = path => readFileSync(new URL("../apps/ios/" + path, import.meta.url), "utf8");
   dom = new JSDOM(source("Web/index.html"), { pretendToBeVisual: true });
   const { window } = dom;
@@ -2246,14 +2247,23 @@ it("repeats an unanswered Start exactly, though the computer has dropped its mod
   await page.pick("Workspace", "worktree");
   page.type(page.$(form + " textarea"), "Again");
   start(page).click();
-  await vi.waitFor(() => expect(net.studio.created).toHaveLength(1), 3000);
-  await soon(() => expect(start(page).getAttribute("aria-label")).toBe("Start thread"));
-  net.unreachable = false;
+  await soon(() => expect(net.studio.created).toHaveLength(1), 3000);
+  const live = () => page.$("#status").classList.contains("live");
+  await soon(() => {
+    expect(live()).toBe(false);
+    expect(start(page).getAttribute("aria-label")).toBe("Start thread");
+  });
   net.studio.backends = [{ ...catalog[0], defaultModel: "plain", models: [{ id: "other" }] }, catalog[1]];
   net.studio.git = { worktreeCreationAvailable: false };
   page.$("#close-new-thread").click();
-  // The longer it was away, the longer it waits before it connects again.
-  await soon(() => expect(page.$("#status").classList.contains("live")).toBe(true));
+  // Tell the phone the network returned. Require a fresh dial before advancing
+  // the retry clock so a random backoff cannot decide when Start is replayed.
+  const before = page.dials();
+  net.unreachable = false;
+  page.window.dispatchEvent(new page.window.Event("pwragent-network-change"));
+  await settled();
+  expect(page.dials()).toBeGreaterThan(before);
+  await soon(() => expect(live()).toBe(true));
   await page.newThread();
   await page.picker();
   page.tab("Codex");
@@ -2515,8 +2525,8 @@ it.each([["an older computer behind the gateway", { box: 12 }, {}, boxId], ["an 
   }, 20_000);
 
 /** A turn that has thought, run two tools and answered, and now goes on. */
-function atWork(desk) {
-  const at = Date.now() - 90_000;
+function atWork(desk, now = Date.now()) {
+  const at = now - 90_000;
   desk.running = true;
   desk.messages.set("same", [
     { id: "old", role: "user", text: "Morning", createdAt: at - 26 * 3600_000 },
@@ -2532,14 +2542,18 @@ function atWork(desk) {
   ]);
 }
 
-it.each([["the paired computer", gatewayId], ["a computer behind it", boxId]])("shows when a thread on %s was written to, what its turn did, and its text as it is written", async (_name, id) => {
+// The answer arrives a minute after the question. Exercise both sides of local midnight.
+it.each([
+  ["the paired computer", gatewayId, new Date(2026, 11, 30, 12).getTime(), ["Yesterday", "Today", undefined]],
+  ["a computer behind it", boxId, new Date(2026, 11, 30, 0, 1).getTime(), ["Monday", "Yesterday", "Today"]],
+])("shows when a thread on %s was written to, what its turn did, and its text as it is written", async (_name, id, now, days) => {
   const net = await network(), desk = id === boxId ? net.box : net.studio;
-  atWork(desk);
-  const page = await launch(net);
+  atWork(desk, now);
+  const page = await launch(net, { now });
   await page.thread("same on " + id);
   await vi.waitFor(() => expect(page.$("#detail-main .worked button")).toBeTruthy(), 5000);
   const articles = () => page.$$("#detail-main article");
-  expect(articles().map(node => node.querySelector(".day")?.textContent.split(" ")[0])).toEqual([expect.stringMatching(/^(Yesterday|\w+day)$/), "Today", undefined]);
+  expect(articles().map(node => node.querySelector(".day")?.textContent.split(" ")[0])).toEqual(days);
   expect(articles().every(node => node.querySelector("time"))).toBe(true);
   // One line until a person asks, and then what each step was.
   const worked = page.$("#detail-main .worked button");
