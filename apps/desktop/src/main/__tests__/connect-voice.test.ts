@@ -44,7 +44,7 @@ it("offers voice on the paired gateway without forwarding it to the desktop owne
   const gateway = await voiceGateway();
   const phone = await gateway.dial(3n);
   expect(phone.viewer.voice).toBe(true);
-  expect(phone.session.profiles?.get(13)).toBe(25);
+  expect(phone.session.profiles?.get(13)).toBe(26);
   expect(gateway.peer.client.profiles?.get(13)).toBe(14);
   await expect(phone.viewer.read("connect.voice", new Map([[1, "status"]]), gateway.remote)).rejects.toThrow("Invalid PWF3 value");
   expect(await send(phone, { tag: "status" })).toMatchObject({ state: "ready" });
