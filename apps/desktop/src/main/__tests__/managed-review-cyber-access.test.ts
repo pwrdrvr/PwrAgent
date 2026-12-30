@@ -107,13 +107,13 @@ describe("review Cyber access", () => {
     await registry.close();
   });
 
-  it("projects a scheduled review to viewers without the local-only field", () => {
+  it("projects a scheduled review to viewers without the local-only fields", () => {
     const action: ScheduledThreadAction = {
       id: "scheduled-action:1", backend: "codex", threadId: "thread-parent", kind: "review", origin: "desktop",
       status: "scheduled", scheduledFor: 1, displayText: "Review", createdAt: 1, updatedAt: 1,
       review: { target: { type: "commit", sha: "abc", title: null }, reviewBackend: "codex", model: "blue" },
     };
-    expect(scheduledRow({ ...action, review: { ...action.review!, cyberAccessProgram: "daybreakBlue" } }))
+    expect(scheduledRow({ ...action, review: { ...action.review!, cyberAccessProgram: "daybreakBlue", continuation: "Make a PR" } }))
       .toEqual(scheduledRow(action));
   });
 });

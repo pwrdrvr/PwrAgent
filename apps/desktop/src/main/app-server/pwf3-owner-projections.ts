@@ -575,7 +575,7 @@ export function scheduledRow(action: ScheduledThreadAction, contacts = false) {
   const { id, kind, status, scheduledFor, displayText, review, turn } = action;
   const { messageOrigin, ...settings } = turn ?? {};
   // Released viewers reject a review with a field they do not know.
-  const { cyberAccessProgram: _access, ...sharedReview } = review ?? {};
+  const { cyberAccessProgram: _access, continuation: _continuation, ...sharedReview } = review ?? {};
   const target = review?.target;
   const projected = review
     ? { ...action, review: { ...sharedReview, target: target?.type === "commit" ? { ...target, title: target.title ?? undefined } : target } }

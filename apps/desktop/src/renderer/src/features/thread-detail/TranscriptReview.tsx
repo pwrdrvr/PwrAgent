@@ -269,6 +269,7 @@ export function TranscriptReview(props: TranscriptReviewProps) {
   const runningTurnId = !failure && props.entry.turn?.status === "in_progress" ? props.entry.turn.id : undefined;
   const autoFix = useReviewAutoFix(runningTurnId ? reviewThread : undefined);
   const armed = runningTurnId !== undefined && autoFix.status?.armedTurnIds.includes(runningTurnId) === true;
+  const nextStep = runningTurnId !== undefined ? autoFix.status?.nextSteps?.[runningTurnId] : undefined;
   const editorApplication = useMemo(
     () =>
       props.applications?.editors.find(
@@ -689,8 +690,10 @@ export function TranscriptReview(props: TranscriptReviewProps) {
           {...(runReviewAgain ? { onRunAgain: () => runReviewAgain(trackedReview) } : {})}
         />
       ) : null}
-      {armed ? (
+      {runningTurnId !== undefined && (armed || nextStep) ? (
         <ReviewAutoFixArmedRow
+          autoFix={armed}
+          nextStep={nextStep}
           busy={autoFix.busy}
           error={autoFix.error}
           onDisarm={() => void autoFix.disarm(runningTurnId)}

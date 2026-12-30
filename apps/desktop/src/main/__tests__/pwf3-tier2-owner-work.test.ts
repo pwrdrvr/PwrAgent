@@ -142,7 +142,9 @@ it.each([false, true])("preserves owner action options and partial results, rout
       headSha: "a".repeat(40), environments: ["Prod", "Dev"], environmentIds: [1, 2] }, { todo: card }],
   ] as const;
   for (const [name, request, response] of cases) {
-    const perform = vi.fn(() => response);
+    // The owner's own window also sees next steps, which no released viewer can decode.
+    const perform = vi.fn(() => "status" in response
+      ? { ...response, status: { ...response.status, nextSteps: { turn: "Make a PR" } } } : response);
     Object.assign(desktop.reviews, { [name]: perform });
     expect(await todo(client, name, request), name).toEqual(response);
     expect(perform.mock.calls, name).toEqual([[request]]);

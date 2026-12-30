@@ -794,7 +794,6 @@ export class ManagedReviewService {
     turnAttribution?: ReturnType<typeof delegatedTurnAttribution>,
     agentAntigravityAccess?: AgentAntigravityReviewAccess,
     pinnedBranchReview?: PinnedManagedBranchReview,
-    continuation?: string,
     launch?: FactoryReviewLaunch,
   ): Promise<StartReviewResponse> {
     this.host().assertThreadOwnership();
@@ -827,7 +826,7 @@ export class ManagedReviewService {
       // PR Late owns its bounded Auto-fix across restarts. Never arm a second
       // repair loop in the generic in-memory dispatcher for the same review.
       launch || params.messagingSource || params.runMode === "claude-code-review" ? "wait" : params.afterReview,
-      continuation,
+      params.continuation?.trim() || undefined,
     );
     try {
       const response = params.runMode === "claude-code-review"
@@ -2029,7 +2028,6 @@ export class ManagedReviewService {
   }
 
   private scheduleReviewStart(params: {
-    continuation?: string;
     agentRequestKey?: string;
     agentAntigravityAccess?: AgentAntigravityReviewAccess;
     turnAttribution?: ReturnType<typeof delegatedTurnAttribution>;
@@ -2049,7 +2047,6 @@ export class ManagedReviewService {
 
     const now = Date.now();
     const pending: PendingReviewStartRecord = {
-      ...(params.continuation ? { continuation: params.continuation } : {}),
       ...(params.agentRequestKey ? { agentRequestKey: params.agentRequestKey } : {}),
       ...(params.agentAntigravityAccess ? { agentAntigravityAccess: params.agentAntigravityAccess } : {}),
       ...(params.turnAttribution ? { turnAttribution: params.turnAttribution } : {}),
@@ -2262,8 +2259,6 @@ export class ManagedReviewService {
               true,
               starting.turnAttribution,
               starting.agentAntigravityAccess,
-              undefined,
-              starting.continuation,
             );
           } catch (error) {
             if (error instanceof ThreadAlreadyActiveError) {
@@ -3418,6 +3413,7 @@ export class ManagedReviewService {
         cwd,
         runMode: requestedRunMode,
         afterReview,
+        continuation,
         reviewBackend: requestedReviewBackend,
         model: requestedModel,
         reasoningEffort: requestedReasoningEffort,
@@ -3724,6 +3720,7 @@ export class ManagedReviewService {
           target,
           runMode,
           ...(afterReview ? { afterReview } : {}),
+          ...(continuation ? { continuation } : {}),
           delivery: "inline",
           ...(origin?.causalMessagingSource ? { messagingSource: origin.causalMessagingSource } : {}),
           ...(includeReviewBackend ? { reviewBackend } : {}),
@@ -3753,7 +3750,7 @@ export class ManagedReviewService {
       if (isAlreadyReviewed(prepared.target)) {
         return this.agentReviewRefused("already_reviewed");
       }
-      if (request.args.continuation && evaluateDesktopProviderAutomationPolicy({
+      if (continuation && evaluateDesktopProviderAutomationPolicy({
         provider: backend, callerOrigin: "automation",
       }).decision === "require_human_dispatch") {
         return threadOrchestrationFailure(
@@ -3769,7 +3766,6 @@ export class ManagedReviewService {
       if (claimRefusal) return this.agentReviewRefused(claimRefusal);
       const pending = this.scheduleReviewStart({
         agentRequestKey: requestKey,
-        continuation: request.args.continuation,
         agentAntigravityAccess,
         invokingTurnId,
         turnAttribution: ancestry,
@@ -3813,6 +3809,7 @@ export class ManagedReviewService {
       reviewBackend,
       runMode,
       afterReview,
+      continuation,
       model,
       reasoningEffort,
       serviceTier,
@@ -3830,7 +3827,7 @@ export class ManagedReviewService {
         backend: pending.backend,
         threadId: pending.threadId,
         pendingReviewId: pending.pendingReviewId,
-        ...(pending.continuation ? { continuation: pending.continuation } : {}),
+        ...(continuation ? { continuation } : {}),
         status: "scheduled",
         target,
         ...(runMode ? { runMode } : {}),
@@ -3843,7 +3840,7 @@ export class ManagedReviewService {
         ...(cwd ? { cwd } : {}),
         invokingTurnId: pending.invokingTurnId,
         createdAt: pending.createdAt,
-        message: pending.continuation
+        message: continuation
           ? `Review scheduled${providerDiffers && providerName ? ` on ${providerName}` : ""}. End this turn. PwrAgent will resume this thread after the review and any requested Auto-fix succeed. Do not schedule a follow-up.`
           : providerDiffers && providerName
             ? `Review scheduled to run on ${providerName}. Stop work and let this turn complete; PwrAgent will start the review automatically.`

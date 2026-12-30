@@ -481,6 +481,7 @@ function TrackedReviewCard(props: ThreadTodoCardProps) {
           <ReviewAutoFixLine
             run={autoFixRun?.phase === "failed" && autoFixRun.at === answeredFailureAt ? undefined : autoFixRun}
             openCount={review.status === "open" ? openItems.length : 0}
+            nextStep={todo.reviewId ? autoFix.status?.nextSteps?.[todo.reviewId] : undefined}
           />
         ) : null}
         {review?.couldNotRun ? (

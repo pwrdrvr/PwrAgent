@@ -2549,6 +2549,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
             busy={session.threadBusy}
             directories={navigationSources.directories}
             error={reviewError}
+            nextStepSupported={federationTarget?.scope !== "remote"}
             onCancel={closeReviewSetup}
             onSubmit={submitReviewSetup}
             reviewAutoFixDefault={props.reviewAutoFixDefault}

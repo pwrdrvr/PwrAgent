@@ -539,6 +539,20 @@ describe("review Auto-fix status", () => {
     await waitFor(() => expect(screen.queryByText("Auto-fix armed")).not.toBeInTheDocument());
   });
 
+  it.each([
+    { armedTurnIds: ["turn-review"], label: "Auto-fix armed", button: "Don't fix or continue",
+      note: "This thread's agent settles the findings, then: Make a PR" },
+    { armedTurnIds: [], label: "Next step armed", button: "Cancel next step", note: "When the review ends: Make a PR" },
+  ])("shows a running review's next step and stops it ($label)", async ({ armedTurnIds, label, button, note }) => {
+    const api = installAutoFix(installApi(review), { armedTurnIds, runs: {}, nextSteps: { "turn-review": "Make a PR" } });
+    render(<TranscriptReview entry={runningEntry} parentThreadId="owner" />);
+    await screen.findByText(label);
+    expect(screen.getByText(note)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: button }));
+    expect(api.disarmReviewAutoFix).toHaveBeenCalledWith({ backend: "codex", threadId: "owner", turnId: "turn-review" });
+    await waitFor(() => expect(screen.queryByText(label)).not.toBeInTheDocument());
+  });
+
   it("says nothing for a review that is not armed or has ended", async () => {
     const api = installAutoFix(installApi(review), { armedTurnIds: ["another-turn"], runs: {} });
     const { rerender } = render(<TranscriptReview entry={runningEntry} parentThreadId="owner" />);
