@@ -2247,14 +2247,23 @@ it("repeats an unanswered Start exactly, though the computer has dropped its mod
   await page.pick("Workspace", "worktree");
   page.type(page.$(form + " textarea"), "Again");
   start(page).click();
-  await vi.waitFor(() => expect(net.studio.created).toHaveLength(1), 3000);
-  await soon(() => expect(start(page).getAttribute("aria-label")).toBe("Start thread"));
-  net.unreachable = false;
+  await soon(() => expect(net.studio.created).toHaveLength(1), 3000);
+  const live = () => page.$("#status").classList.contains("live");
+  await soon(() => {
+    expect(live()).toBe(false);
+    expect(start(page).getAttribute("aria-label")).toBe("Start thread");
+  });
   net.studio.backends = [{ ...catalog[0], defaultModel: "plain", models: [{ id: "other" }] }, catalog[1]];
   net.studio.git = { worktreeCreationAvailable: false };
   page.$("#close-new-thread").click();
-  // The longer it was away, the longer it waits before it connects again.
-  await soon(() => expect(page.$("#status").classList.contains("live")).toBe(true));
+  // Tell the phone the network returned. Require a fresh dial before advancing
+  // the retry clock so a random backoff cannot decide when Start is replayed.
+  const before = page.dials();
+  net.unreachable = false;
+  page.window.dispatchEvent(new page.window.Event("pwragent-network-change"));
+  await settled();
+  expect(page.dials()).toBeGreaterThan(before);
+  await soon(() => expect(live()).toBe(true));
   await page.newThread();
   await page.picker();
   page.tab("Codex");
