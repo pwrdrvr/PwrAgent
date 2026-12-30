@@ -18,6 +18,7 @@ import type { AsyncLocalStorage } from "node:async_hooks";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { lstat, opendir, realpath } from "node:fs/promises";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
+import { PhoneStartRefused } from "./connect-start-admission";
 import { CommandError, wallDeadline } from "@pwragent/owner-core/pwf3-command-receipts";
 import { isAppServerBackendKind, projectFederatedLaunchpad, redactLaunchpadAgentDraft, type NavigationLaunchpadAgent } from "@pwragent/shared/contracts/navigation";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
@@ -97,6 +98,7 @@ export interface DesktopEngineServices extends Pick<DesktopServices,
   "admin" | "recents" | "navigation" | "factoryProjects" | "messagingPlatforms" | "projects"
 > {
   registry: DesktopBackendRegistry;
+  starts?: import("./connect-start-admission").ConnectStartAdmissions;
   launchpadAuthority: Pick<import("./pwf3-thread-origins").ThreadOrigins, "launchpad">;
   decisions?: Pick<import("./connect-inbox").ConnectInbox, "answer" | "voiceMergeGuard">;
   overlay: DesktopPlatformServices["overlay"] & Pick<import("../storage/desktop-overlay-store").DesktopOwnerStorage, "readThreadPricing"> & {
@@ -471,7 +473,7 @@ function launchpadSettings<T extends import("@pwragent/shared/contracts/navigati
   return { ...settings, ...(providers && { providerSettings: providers }) };
 }
 
-function bindWorkspacePorts(desktop: DesktopEngineServices): DesktopPlatformServices["workspace"] {
+function bindWorkspacePorts(desktop: DesktopEngineServices, owner: string): DesktopPlatformServices["workspace"] {
   const { backend } = desktop;
   return {
     manage: (request, source) => requireFn(backend.manageLaunchpadCreation)(request, source),
@@ -504,12 +506,16 @@ function bindWorkspacePorts(desktop: DesktopEngineServices): DesktopPlatformServ
     },
     attach: request => requireFn(backend.attachDirectoryToThread)(request),
     detach: request => requireFn(backend.detachDirectoryFromThread)(request),
-      async materialize({ dirId, launchpad, input, messageOrigin, resolveInput, clearDeveloperInstructions, collaborationMode, ...settings }, caller) {
+      async materialize({ dirId, voiceStart, launchpad, input, messageOrigin, resolveInput, clearDeveloperInstructions, collaborationMode, ...settings }, caller) {
         if (!caller.threadAuthority) throw new CommandError(E.ERR_SCOPE_DENIED);
         const { clearSkillProfile, fullAccess: _fullAccess, ...draft } = launchpad ?? {};
         const sourceInstanceId = caller.authenticatedOrigin;
+        if (voiceStart && (!desktop.starts || voiceStart.source !== sourceInstanceId || voiceStart.destination !== owner
+          || settings.operationId !== voiceStart.operation
+          || launchpad?.executionMode !== "default" || _fullAccess || settings.scheduledFor !== undefined)) return false;
+        const phone = voiceStart && desktop.starts!.bind(voiceStart, sourceInstanceId, () => caller.recheck?.());
         const text = input === undefined ? undefined : [{ type: "text" as const, text: input }];
-        const { scheduledAction, ...local } = await requireFn(backend.materializeDirectoryLaunchpad)({
+        const result = await requireFn(backend.materializeDirectoryLaunchpad)({
           ...settings, directoryKey: dirId, input: text,
           reviewTarget: settings.reviewTarget?.type === "commit"
             ? { ...settings.reviewTarget, title: settings.reviewTarget.title ?? null } : settings.reviewTarget,
@@ -525,9 +531,15 @@ function bindWorkspacePorts(desktop: DesktopEngineServices): DesktopPlatformServ
           },
         }, {
           ...desktop.launchpadAuthority.launchpad(caller.threadAuthority),
+          ...(phone && { admitPhoneStart: () => phone.admit() }),
           sourceInstanceId, messageOrigin, resolveInput: resolveInput ?? (text && (async () => text)),
           turnInputSource: federationTurnInputSource(sourceInstanceId, messageOrigin, true),
+        }).catch(error => {
+          if (phone && error instanceof PhoneStartRefused) return;
+          throw error;
         });
+        if (!result) return false;
+        const { scheduledAction, ...local } = result;
         const created = projectCreatedThread("launchpad.materialize", local);
         if (!scheduledAction) return omitUndefinedFields(created);
         const { id, kind, origin, status, scheduledFor, createdAt, updatedAt } = scheduledAction;
@@ -1388,7 +1400,7 @@ export function buildDesktopPlatformServices(params: {
         return result.queued && result.backend === thread.backend && result.threadId === thread.threadId;
       },
     },
-    workspace: bindWorkspacePorts(desktop),
+    workspace: bindWorkspacePorts(desktop, owner),
     placement: bindPlacementPorts(desktop),
     turns: bindTurnPorts(desktop),
     git,

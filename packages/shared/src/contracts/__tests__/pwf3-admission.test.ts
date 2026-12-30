@@ -24,10 +24,12 @@ it("pins every registered variant's declared and minimum-request admission at ap
   expect(revision(pwf3Operations)).toEqual({
     "collection.read": "NzSaaFnItVsHoyVv0mO8gantOC8XEIxa8ey86YuUU1c=",
     // git.merge now selects WORKSPACE_GIT 3 only for a voice card.
-    "command.dispatch": "D8pkcYXgTKi0fy9jPrvmf27zfkikNkrxyO2WGClwYoA=",
+    "command.dispatch": "HhMMjE0LAz2QDIaltNcvFZK84q1jXeVeao4IPsarvg8=",
     "command.receipt": "BpLV7jy6H27Yyz90IVwFhOrB6WNJeNnQ9BSmSQBnSA8=",
+    "connect.admitStart": "uaBStxcv6bN9q3mjyqx5F0Qw/rNoqziw+ErarGr44Yg=",
+    "connect.checkStart": "7mCxypW9tusq7AlGcAx9+92TiAbbtWqVHSuc+eqwCVk=",
     "connect.image": "RxtZexCOJ4kjpqRpbtAVBdbOEJlSor7FUTEzeOkIb6w=",
-    "connect.inbox": "uvEiJ/y0NO/okts5rKEZqMqw9Qj3HIszfUwaRfyeRgo=",
+    "connect.inbox": "iVUakM+NLhh+FEMpUto4PemsMGGG4bpvOaxkgSfiyVc=",
     "connect.link": "VcPlIIwV7tzEmcjKH1s4CzOChRlAU5nUS3XZ7qUTH10=",
     "connect.voice": "xI9D+2bNPQlOwOtOsWTcOCeKMAfkcAwSdjMlGCkHVn4=",
     "directory": "ICikzB7Vr9DpGCs/Gu5ST3o4PEqeCrU3J1g3xig6tcs=",

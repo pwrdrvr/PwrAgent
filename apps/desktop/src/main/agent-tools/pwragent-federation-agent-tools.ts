@@ -55,7 +55,7 @@ const LAUNCHPAD_WORKTREE_BASES = ["current_branch", "default_branch"] as const;
 export type PwrAgentFederationHandler = (
   request: PwrAgentFederationRequest,
   /** An internal page consumer may already have this instance's catalog. */
-  options?: { skipBackendCatalog?: boolean },
+  options?: { skipBackendCatalog?: boolean; phoneStart?: import("../federation/connect-start-admission").PhoneStart },
 ) => PwrAgentFederationResponse | Promise<PwrAgentFederationResponse>;
 
 /** Internal UI callers must obey the same argument contract as agent tools. */

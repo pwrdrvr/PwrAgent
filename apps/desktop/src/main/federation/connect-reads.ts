@@ -30,6 +30,7 @@ import { createCollectionService, MAX_PWF3_PROJECTION_BYTES, projectCollection }
 interface Owner extends ConnectThreadOwner, ConnectActionsPort {
   ownerName?(): string;
   gateway?: DashboardGateway;
+  starts?: import("./connect-start-admission").ConnectStartAdmissions;
   operations?(): ConnectOperations | undefined;
   links?: ConnectLinksPort;
   resources?(): import("./pwf3-resource-rpc").ResourceRpc | undefined;
@@ -74,7 +75,7 @@ export class ConnectReads {
     const { inbox, relay } = this;
     if (owner.voice && gateway && inbox && relay) {
       this.voice = new ConnectVoice(owner.voice, (session, mergeCompatible) => phoneReach({
-        session, mergeCompatible, gateway, inbox, relay, actions: this.actions, caller: this.caller, name: () => owner.ownerName?.() ?? "This computer",
+        session, mergeCompatible, gateway, inbox, relay, starts: owner.starts, actions: this.actions, caller: this.caller, name: () => owner.ownerName?.() ?? "This computer",
         localCommand: async (phone, method, params, signal, budget) => {
           const operations = this.owner.operations?.();
           if (!operations) throw new Error("Owner unavailable");

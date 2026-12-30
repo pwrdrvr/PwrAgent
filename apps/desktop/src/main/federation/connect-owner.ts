@@ -335,7 +335,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
         if (updated.error) throw new Error("To-do outcome unconfirmed");
         return { updatedAt: updated.updatedAt, result: updated.result };
       },
-      runAction: async ({ id, backend, threadId, revision, actionId, start }) => {
+      runAction: async ({ id, backend, threadId, revision, actionId, start, phoneStart }) => {
         const todos = getThreadTodoService();
         const current = todos.findForThread({ backend, threadId, id });
         if (current.status !== "open" || current.updatedAt !== revision) {
@@ -393,6 +393,15 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
           }
           // The hash covers the whole prompt. A phone has it only when it read
           // all of that prompt, however long.
+          if (phoneStart) {
+            const pin = current.action.directorDestination;
+            const { source, destination } = phoneStart.ref;
+            if ((pin ? pin.instanceId !== destination || pin.isLocal !== (source === destination) : source !== destination)
+              || current.action.executionMode !== "default" || (current.action.nativeAccessMode ?? "none") !== "none") {
+              throw new ThreadTodoError("conflict", "The destination or access changed. Review the card again.");
+            }
+            phoneStart.check();
+          }
           const expectedHash = createHash("sha256").update(current.action.prompt, "utf8").digest();
           if (!expectedHash.equals(start.promptHash)) {
             throw new ThreadTodoError("conflict", "The proposal changed. Refresh and review it before starting.");
@@ -400,6 +409,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
           const updated = await todos.runAction(current.id, {
             seenUpdatedAt: revision,
             seenPrompt: current.action.prompt,
+            ...(phoneStart && { phoneStart }),
             seenExecutionMode: start.executionMode,
             seenNativeAccessMode: start.nativeAccessMode ?? "none",
           });

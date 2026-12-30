@@ -1454,6 +1454,12 @@ describe("DesktopBackendRegistry", () => {
         await expect(tool(namespace, name, turn)).resolves.toMatchObject({ success: false });
       }
       expect(call).toHaveBeenCalledOnce();
+      await expect(tool("pwragent", "list_federation_instances")).resolves.toMatchObject({ success: true });
+      expect(call).toHaveBeenLastCalledWith({ own: false, tool: "list_federation_instances", arguments: {} }, expect.any(Function));
+      await expect(tool("pwragent", "create_instance_thread")).resolves.toMatchObject({ success: true });
+      expect(call).toHaveBeenLastCalledWith({
+        own: false, tool: "create_instance_thread", arguments: {}, operation: expect.stringMatching(/^create-instance-thread:[a-f0-9]{64}$/),
+      }, expect.any(Function));
       emit.mockClear();
       await expect(receive.request({ method: "item/commandExecution/requestApproval", params: { threadId, turnId, requestId: "approval", command: "pwd" } }))
         .resolves.toMatchObject({ decision: "cancel" });

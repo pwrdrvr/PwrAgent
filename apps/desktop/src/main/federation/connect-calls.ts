@@ -19,7 +19,7 @@ export class ConnectCalls {
     for (const finish of this.pending.values()) finish(failure(this.session.closeCode ?? E.ERR_PEER_DISCONNECTED));
   }
 
-  call: ThreadCall = (method, params, budget, signal, route) => {
+  call = (method: string, params: DetCbor, budget: number, signal: AbortSignal, route?: Parameters<ThreadCall>[4]): ReturnType<ThreadCall> => {
     const { session } = this;
     if (session.signal.aborted) return Promise.resolve(failure(session.closeCode ?? E.ERR_PEER_DISCONNECTED));
     if (signal.aborted) return Promise.resolve(failure(E.ERR_CANCELLED));

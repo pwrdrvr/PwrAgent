@@ -4,6 +4,7 @@ import { PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE } from "@pwragent/shared/prov
 import { isProviderAutomationRestrictedError } from "../settings/provider-automation-policy-service";
 import { hasFederationErrorCode } from "./federation-rpc";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { launchOperation } from "./connect-start-admission";
 import { isOutcomeUnknown } from "./pwf3-command-outcome";
 import { threadTodoStartUnconfirmedMessage } from "@pwragent/shared/contracts/thread-todos";
 import type {
@@ -299,12 +300,11 @@ export function createFederationAgentToolsHandler(
         // The owner deduplicates by operation id. Share concurrent deliveries
         // here too, before project reads and file staging. A changed request
         // or attribution must still pass through admission independently.
-        const operationId = caller.turnId && caller.callId
-          ? `create-instance-thread:${createHash("sha256").update(JSON.stringify([
-              caller.backend, caller.threadId, caller.turnId, caller.callId,
-            ])).digest("hex")}`
-          : undefined;
-        const key = operationId && createHash("sha256").update(JSON.stringify([operationId, args, messageOrigin])).digest("hex");
+        const operationId = launchOperation(caller) ?? pageOptions?.phoneStart?.ref.operation;
+        if (pageOptions?.phoneStart && operationId !== pageOptions.phoneStart.ref.operation) {
+          return failure("forbidden", "The phone launch request changed.");
+        }
+        const key = operationId && createHash("sha256").update(JSON.stringify([operationId, args, messageOrigin, pageOptions?.phoneStart?.ref])).digest("hex");
         const pending = key && pendingLaunches.get(key);
         if (pending) return await pending;
         const launch = createInstanceThread(
@@ -322,6 +322,7 @@ export function createFederationAgentToolsHandler(
           messageOrigin,
           options.operatorApproved === true,
           publications,
+          pageOptions?.phoneStart,
           async (effectiveArgs, origin) => {
             const usesOperatorDefaults = options.operatorProjectDefaults && args.executionMode === undefined;
             const denial = options.operatorApproved ? undefined : await options.placementDenial?.(caller, effectiveArgs, origin);
@@ -789,6 +790,7 @@ async function createInstanceThread(
   messageOrigin: AppServerThreadMessageOrigin,
   operatorApproved: boolean,
   publications: Map<string, LaunchPublication>,
+  phoneStart: import("./connect-start-admission").PhoneStart | undefined,
   validatePlacement: (args: CreateInstanceThreadToolArgs, origin: AppServerThreadMessageOrigin) => Promise<PwrAgentFederationResponse | undefined>,
 ): Promise<PwrAgentFederationResponse> {
   const resolved = await resolveInstance(runtime, args.instanceId, collectHostInfo);
@@ -796,6 +798,9 @@ async function createInstanceThread(
     return resolved.response;
   }
   const instance = resolved.instance;
+  if (phoneStart && (instance.instanceId !== phoneStart.ref.destination || args.executionMode !== "default" || args.attachments)) {
+    return failure("forbidden", "The phone’s selected destination or access changed.");
+  }
   if (args.attachments && !instance.isLocal) {
     try {
       runtime.requireThreadFileRoute(instance.instanceId);
@@ -960,7 +965,12 @@ async function createInstanceThread(
   // The owner can return the same creation if the provider redelivers the
   // tool call or the connection drops after the owner accepted it.
   let response: Awaited<ReturnType<typeof backend.materializeDirectoryLaunchpad>>;
+  let admittedLocally = false;
   try {
+    if (phoneStart) {
+      if (draft.executionMode !== "default") return failure("forbidden", "The phone cannot raise access.");
+      phoneStart.check();
+    }
     response = await backend.materializeDirectoryLaunchpad(
       {
         ...(operationId ? { operationId } : {}),
@@ -984,9 +994,18 @@ async function createInstanceThread(
       },
       {
         messageOrigin,
+        ...(phoneStart && (instance.isLocal ? {
+          admitPhoneStart: async () => {
+            const refusal = await validatePlacement(effectiveArgs, messageOrigin);
+            if (refusal && !refusal.ok) throw Object.assign(new Error(refusal.error.message), { code: E.ERR_SCOPE_DENIED });
+            await phoneStart.admit();
+            admittedLocally = true;
+          },
+        } : { voiceStart: phoneStart.ref })),
         ...(!instance.isLocal && {
           beforeDispatch: async () => {
             const refusal = await validatePlacement(effectiveArgs, messageOrigin);
+            phoneStart?.check();
             if (refusal && !refusal.ok) {
               throw Object.assign(new Error(refusal.error.message), { code: E.ERR_SCOPE_DENIED });
             }
@@ -995,7 +1014,7 @@ async function createInstanceThread(
       },
     );
   } catch (error) {
-    if (!isOutcomeUnknown(error)) {
+    if (!admittedLocally && !isOutcomeUnknown(error)) {
       if (error instanceof Error && "code" in error && error.code === E.ERR_RESOURCE_NOT_FOUND) {
         return failure("not_found", `${instance.label} could not start ${directory.label}. ${error.message}`);
       }

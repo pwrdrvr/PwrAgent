@@ -27,6 +27,7 @@ import {
 import { connectOwnerPort } from "./connect-owner";
 import { PhonePairing } from "./connect-pairing";
 import { connectCompatibilityDetail, connectGatewayReadiness, connectReadinessDetail } from "./connect-readiness";
+import { startsFor } from "./connect-start-admission";
 import { ConnectReads } from "./connect-reads";
 import { getConnectOwner } from "./owner-access";
 import { Pwf3IdentityKeyStore } from "./pwf3-identity-key-store";
@@ -589,6 +590,7 @@ class ManagedConnect {
     const reads = new ConnectReads({
       resources: () => runtime.phoneResources?.(), operations: () => runtime.phoneOperations?.(),
       ownerName,
+      starts: startsFor(runtime.connectBridge),
       gateway: {
         local: () => runtime.localFederationInstanceId(),
         owners: phone => runtime.connectBridge.summaryOwners(phone),

@@ -10,9 +10,9 @@ export type PhoneDirector = {
   /** Names the sender of the messages this call sends to threads. */
   label: string;
   /** Every tool call passes here. `forward` runs the ordinary tool with these arguments. */
-  call: (call: PhoneToolCall, forward: (args: unknown) => Promise<unknown>) => Promise<unknown>;
+  call: (call: PhoneToolCall, forward: (args: unknown, phoneStart?: import("../federation/connect-start-admission").PhoneStart) => Promise<unknown>) => Promise<unknown>;
 };
-export type PhoneToolCall = { own: boolean; tool: string; arguments: unknown };
+export type PhoneToolCall = { operation?: string; own: boolean; tool: string; arguments: unknown };
 
 export const PHONE_VOICE_LABEL = "Phone voice";
 

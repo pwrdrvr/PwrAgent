@@ -8,7 +8,7 @@ import { fields, type Session } from "@pwragent/federation/pwf3-transport/sessio
 import { eventFields, subscriptionReset } from "@pwragent/federation/pwf3-transport/subscriptions";
 import { Pwf3CollectionId as Id, Pwf3FrameType, Pwf3PeerRole, Pwf3ProfileId, WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { phoneGit, phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
-import { isResourceMethod, route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
+import { isResourceMethod, route as routeSchema, voiceStart } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema";
 import { ConnectActions, type ConnectActionsPort } from "./connect-actions";
 import { viewerService, type ConnectOperations } from "./connect-operations";
@@ -59,6 +59,7 @@ export class ConnectDelegation {
   private readonly rpc = new CollectionRpc(() => { throw new Error("Owner cannot initiate phone requests"); });
 
   constructor(private readonly port: {
+    starts?: import("./connect-start-admission").ConnectStartAdmissions;
     threads: ConnectThreadOwner & ConnectActionsPort;
     resources?(): import("./pwf3-resource-rpc").ResourceRpc;
     operations?(): ConnectOperations;
@@ -125,10 +126,17 @@ export class ConnectDelegation {
     if (frame.lane === 3) return this.subscribe(frame, signal, session);
     if (frame.lane !== 2 || frame.frameType !== 1) return false;
     const envelope = body(frame.payload);
-    if (!originates(envelope.get(5))) return false;
     const reply = (frameType: 2 | 3, payload: Uint8Array) => {
       if (!signal.aborted) session.send({ lane: 2, streamId: frame.streamId, flags: 0, frameType, payload: Buffer.from(payload) });
     };
+    if (envelope.get(1) === "connect.admitStart") {
+      // Only a directly authenticated desktop can redeem the exact live request.
+      const allowed = !signal.aborted && !envelope.has(5)
+        && this.port.starts?.accept(session, decodeValue(voiceStart, envelope.get(3)!));
+      reply(2, fields(allowed === true));
+      return true;
+    }
+    if (!originates(envelope.get(5))) return false;
     if (this.active >= maxActive) {
       reply(3, encodeWireError({ code: E.ERR_OVERLOADED_BUSY, retryable: true }));
       return true;
@@ -142,6 +150,12 @@ export class ConnectDelegation {
       if (!principal || !version || connectVersion(session) < version) throw refusal(E.ERR_SCOPE_DENIED);
       const caller: ConnectCaller = {
         owner: session.localId, origin: session.peer,
+        bindStart: ref => {
+          if (!this.port.starts || ref.gateway !== session.peer || "phone:" + ref.device !== principal.caller) throw refusal(E.ERR_SCOPE_DENIED);
+          return this.port.starts.bind(ref, session.localId, () => {
+            if (signal.aborted || !caller.allows(15n)) throw refusal(E.ERR_SCOPE_DENIED);
+          });
+        },
         // Another gateway cannot read or occupy this one's receipts, even
         // when it attests the same phone.
         receipts: principal.caller + "@" + session.peer,
@@ -149,6 +163,10 @@ export class ConnectDelegation {
         // grant itself is read again here, on each step that uses it.
         allows: mask => (principal.grants() & mask) === mask,
       };
+      if (method === "connect.checkStart") {
+        reply(2, fields(record(envelope.get(3)).get(1) === session.localId && caller.allows(15n)));
+        return true;
+      }
       if (method === "collection.read") return await this.read(frame, envelope, signal, session, caller);
       if (viewerService(method, envelope.get(3)) && typeof method === "string") {
         const operations = this.port.operations?.();

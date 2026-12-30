@@ -98,6 +98,7 @@ export interface ConnectTodoPort {
     threadId: string;
     revision: number;
     actionId: string;
+    phoneStart?: import("./connect-start-admission").PhoneStart;
     start?: {
       model: string;
       promptHash: Uint8Array;
@@ -781,7 +782,8 @@ export class ConnectActions {
 
     // Decouple accepted in-flight mutation from the first stream's abort signal
     // so an idempotent retry coalesced onto `inFlight` still settles cleanly.
-    const deadline = this.monotonic() + preparationMs;
+    const budget = command.tag === "todo.action" && command.typedInput.voiceStart ? 120_000 : preparationMs;
+    const deadline = this.monotonic() + budget;
     const controller = new AbortController();
     const opSignal = controller.signal;
     const timeout = Promise.withResolvers<never>();
@@ -789,7 +791,7 @@ export class ConnectActions {
       const error = refusal(E.ERR_DEADLINE_EXCEEDED);
       timeout.reject(error);
       controller.abort(error);
-    }, preparationMs);
+    }, budget);
     const acceptedAt = Date.now();
     let following = false;
     let attemptedClaim = false;
@@ -973,9 +975,14 @@ export class ConnectActions {
             nativeAccessMode: startRec.has(5) ? string(startRec.get(5)) : "none",
           };
         }
+        const ref = command.tag === "todo.action" && command.typedInput.voiceStart;
+        const phoneStart = ref && caller.bindStart?.(ref);
+        if (ref && (!phoneStart || ref.operation !== requestId || !start || start.executionMode !== "default"
+          || start.nativeAccessMode !== "none")) throw refusal(E.ERR_SCOPE_DENIED);
         const prior = claim();
         if (prior) return prior;
-        const res = await run(() => todos.runAction({ id: itemId, backend: backendRaw, threadId, revision, actionId, start }));
+        const res = await run(() => todos.runAction({ id: itemId, backend: backendRaw, threadId, revision, actionId, start,
+          ...(phoneStart && { phoneStart }) }));
         const started = res.startedThread ? tuple(
           res.startedThread.backend,
           res.startedThread.threadId,
@@ -1024,7 +1031,8 @@ export class ConnectActions {
   /** The result, or for a new thread that takes a while, that it is still starting. */
   private async answer(job: RunningCommand, caller: ConnectCaller, lookup: () => Receipt | undefined) {
     const result = await job.wait().catch((error: unknown) => {
-      if (!caller.allows(15n)) throw refusal(E.ERR_SCOPE_DENIED);
+      // Once claimed, loss of the caller's grant cannot prove there was no effect.
+      if (!caller.allows(15n)) throw job.claimed ? unconfirmed() : refusal(E.ERR_SCOPE_DENIED);
       // A replacement session can still read the winner when the session
       // that began preparation has disconnected. Never inherit its grant.
       if (!job.claimed && refusalCode(error) === E.ERR_SCOPE_DENIED) {

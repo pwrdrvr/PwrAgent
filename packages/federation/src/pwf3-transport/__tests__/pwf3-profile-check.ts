@@ -29,9 +29,10 @@ function selectedRule(route: Route, request: string) {
   if (!wire.ok || !(wire.value instanceof Map)) return;
   const value = route.within === undefined ? wire.value : wire.value.get(route.within);
   if (!(value instanceof Map)) return;
-  return route.cases.find(({ equals, has, after }) =>
+  return route.cases.find(({ equals, has, nestedHas, after }) =>
     (!equals || equals.every(([key, expected]) => value.get(key) === expected))
     && (has === undefined || value.has(has))
+    && (!nestedHas || (value.get(nestedHas[0]) instanceof Map && (value.get(nestedHas[0]) as Map<number, unknown>).has(nestedHas[1])))
     && (after === undefined || [...value.keys()].some(key => key > after)));
 }
 

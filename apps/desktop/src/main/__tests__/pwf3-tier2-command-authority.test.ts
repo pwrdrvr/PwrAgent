@@ -148,6 +148,22 @@ it("runs a reviewed start for a viewer that holds only the manage grants", async
   expect(start).toHaveBeenCalledTimes(1);
 });
 
+it("never treats a marked Connect start as an ordinary desktop card approval", async () => {
+  const { client, cards } = await narrowed();
+  const start = vi.fn(async () => ({ summary: "Started." }));
+  cards.setRunners({ startThread: start } as unknown as Parameters<typeof cards.setRunners>[0]);
+  const { id, updatedAt } = cards.add({ ...foreign, input: { title: "Start", action } }).todo;
+  const promptHash = createHash("sha256").update(action.prompt).digest();
+  const { receipt } = await send(client, { tag: "todo.action", target: { kind: "thread", thread: foreign }, typedInput: {
+    itemId: id, revision: at(updatedAt), actionId: "start_thread",
+    start: { model: "gpt", program: "daybreakBlue", promptHash, executionMode: "inherit" },
+    voiceStart: { gateway: "gateway", device: "device-" + "a".repeat(43), source: "viewer",
+      destination: "owner", token: "unused", operation: "other" },
+  } });
+  expect(start).not.toHaveBeenCalled();
+  expect(receipt?.outcome).not.toBe("completed");
+});
+
 it("creates no schedule, wait or card change on another origin's thread", async () => {
   const { client, families, actions, waits, cards, card } = await narrowed();
   for (const name of ["schedule", "dependency"]) {

@@ -61,11 +61,12 @@ it("rejects an older history reply when the phone requested running state", () =
 
 it("advertises the implemented CONNECT floors separately for desktop and verified phone links", () => {
   const floors = pwf3Operations.flatMap(op => op.phoneRoute?.cases.map(rule => rule.version) ?? []);
-  expect(PWF3_CONNECT_DESKTOP_VERSION).toBe(21);
+  expect(PWF3_CONNECT_DESKTOP_VERSION).toBe(22);
   expect(Math.max(...floors)).toBe(PWF3_CONNECT_DESKTOP_VERSION);
   const direct = pwf3Operations.filter(op => op.profileId === ProfileId.CONNECT && op.requiresConnectIngress);
   expect(PWF3_CONNECT_PHONE_VERSION).toBe(21);
-  expect(Math.max(...floors, ...direct.map(op => op.profileVersion))).toBe(PWF3_CONNECT_PHONE_VERSION);
+  const phone = [...floors, ...direct.map(op => op.profileVersion)].filter(version => version !== PWF3_CONNECT_DESKTOP_VERSION);
+  expect(Math.max(...phone)).toBe(PWF3_CONNECT_PHONE_VERSION);
 });
 
 it("only admits Undo from verified clients at CONNECT 16 and keeps dismissal at 7", () => {

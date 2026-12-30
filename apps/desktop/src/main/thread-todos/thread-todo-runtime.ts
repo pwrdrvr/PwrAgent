@@ -1168,7 +1168,7 @@ export function createThreadTodoRunners(params: {
       });
     },
     startThread: async ({
-      sourceBackend, sourceThreadId, cwd: requestedCwd, project, crossProject, placement, action, todo, modelSettings, workMode: chosenWorkMode, environment, speed, cyberAccessProgram, plan, claimBuilder,
+      sourceBackend, sourceThreadId, cwd: requestedCwd, project, crossProject, placement, action, todo, modelSettings, workMode: chosenWorkMode, environment, speed, cyberAccessProgram, plan, claimBuilder, phoneStart,
     }) => {
       if (action.directorDestination && (!action.directorDestination.isLocal
         || !isLocalInstance?.(action.directorDestination.instanceId))) {
@@ -1263,17 +1263,22 @@ export function createThreadTodoRunners(params: {
         requestedWorkMode: chosenWorkMode ?? null,
         proposedWorkMode: action.workMode ?? null,
       });
-      if (claimBuilder) {
-        const registered = project && findExactThreadTodoProject(await listLocalProjects(project.key), project.key);
-        claimBuilder(registered);
+      const registered = claimBuilder && project
+        ? findExactThreadTodoProject(await listLocalProjects(project.key), project.key) : undefined;
+      if (phoneStart) {
+        if (access.executionMode !== "default") throw new ThreadTodoError("conflict", "The phone cannot raise access.");
+        try { await phoneStart.admit(); }
+        catch { throw new ThreadTodoError("conflict", "The phone can no longer start this card."); }
       }
+      // The one-use builder claim is the first irreversible effect of dispatch.
+      claimBuilder?.(registered);
       const started = await registry.startThread({
         backend: chosen.backend,
         ...(cwd ? { cwd } : {}),
         ...settings,
         // A Dreaming repair must keep Default Access even if the provider's
         // session opens with different permissions than its catalog advertised.
-        ...(claimBuilder ? { rejectExecutionModePromotion: true as const } : {}),
+        ...(claimBuilder || phoneStart ? { rejectExecutionModePromotion: true as const } : {}),
         ...(access.acpRuntime ? { acpRuntime: { ...access.acpRuntime, updatedAt: Date.now() } } : {}),
         // The lists draw the card's thread as starting while its worktree
         // and setup run; the thread's own row takes the slot when it lands.
@@ -1369,7 +1374,7 @@ export function createThreadTodoRunners(params: {
     ...(federation
       ? {
           startThreadOnInstance: async ({
-            remoteSource,
+            phoneStart, remoteSource,
             sourceExecutionMode,
             instanceId,
             sourceBackend,
@@ -1542,8 +1547,11 @@ export function createThreadTodoRunners(params: {
                 ...(scratch ? { environment: "none" } : environment ? { environment } : {}),
                 groupingMode: crossProject ? "none" : "subthread",
               },
-            });
-            if (!created.ok) throw new Error(created.error.message);
+            }, ...(phoneStart ? [{ phoneStart }] as const : []));
+            if (!created.ok) {
+              if (phoneStart && created.error.code !== "outcome_unknown") throw new ThreadTodoError("conflict", created.error.message);
+              throw new Error(created.error.message);
+            }
             const thread = created.data as CreateInstanceThreadResult;
             if (plannable && plan && plans && peerPlans) {
               // The instance picked can be this one, which raises its own.

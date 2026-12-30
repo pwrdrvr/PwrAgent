@@ -1596,13 +1596,18 @@ it("rechecks the registered builder project after preflight and claims immediate
   const claimBuilder = vi.fn((row?: ThreadTodoProjectCandidate) => {
     if (!row) throw new Error("Project disappeared");
   });
-  const run = () => runners.startThread({
+  const run = (admit?: () => Promise<void>) => runners.startThread({
     sourceBackend: "codex", sourceThreadId: "source", cwd: project.path, project, crossProject: false,
     todo: CARD, action: { type: "start_thread", workMode: "worktree", executionMode: "default", prompt: "Fix" },
     claimBuilder,
+    ...(admit && { phoneStart: { admit, check() {}, ref: {
+      gateway: "gateway", device: "phone", source: "owner", destination: "owner", token: "nonce", operation: "start",
+    } } }),
   });
   registry.readBackendModelOptions.mockRejectedValueOnce(new Error("Model unavailable"));
   await expect(run()).rejects.toThrow(/Model unavailable/);
+  // Losing phone admission after project preparation must leave the desktop claim available.
+  await expect(run(async () => { throw new Error("Locked"); })).rejects.toThrow("phone can no longer start");
   expect(claimBuilder).not.toHaveBeenCalled();
   listProjects.mockResolvedValueOnce([]);
   await expect(run()).rejects.toThrow(/Project disappeared/);

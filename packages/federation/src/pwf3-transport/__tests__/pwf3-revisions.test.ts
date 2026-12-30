@@ -119,7 +119,30 @@ const snapshot = { ...preview, change: "visualizationSnapshot", floor: 22 };
 const previewTarget = tuple("thread", thread);
 const previewReply = tuple(tuple("id", new Uint8Array(32), 1, "chart.html", "text/plain", "owner", 30000, "preview"),
   tuple("prepared", 0));
+const admission = { change: "voiceStart", profile: 13, floor: 22 };
+const reference = tuple("gateway", "device-" + "a".repeat(43), "owner", "work", "token", "request");
+const minimalReference = tuple("x", "x", "x", "x", "x", "x");
+const startTarget = tuple("thread", thread);
+const proposal = tuple("card", new Uint8Array(16), "start_thread", tuple("default", "daybreakBlue", new Uint8Array(32), "default"));
+const cardRow = tuple("card", "codex", "thread", undefined, undefined, "Audit", undefined, "handoff", 1);
+const detail = tuple("x", "todo", "Card", "Audit", undefined, 1, "codex", "thread");
+function startCases(marked: boolean): Witness[] {
+  const dispatch = { ...admission, method: "command.dispatch", grant: 8n, plain: !marked };
+  return [
+    { ...dispatch, request: tuple("launchpad.materialize", "x", "x", 0, new Uint8Array(32), tuple("x"),
+      marked ? tuple().set(21, minimalReference) : tuple()), reply: receipt("launchpad.materialize", tuple("x")).set(1, "x").set(2, "x") },
+    { ...dispatch, request: tuple("todo.action", "owner", "request", 1, new Uint8Array(32), startTarget,
+      marked ? new Map(proposal).set(5, reference) : proposal), reply: receipt("todo.action", startTarget) },
+    { ...admission, grant: marked ? 15n : 3n, plain: !marked, method: "connect.inbox",
+      request: tuple("item", "x", marked ? true : undefined),
+      reply: tuple(detail, new Uint8Array(32), undefined, tuple(cardRow, [], "Audit", new Uint8Array(32), marked ? new Uint8Array(32) : undefined)) },
+  ];
+}
 const witnesses: Witness[] = [
+  ...startCases(false), ...startCases(true),
+  { ...admission, method: "connect.admitStart", request: minimalReference, reply: false, grant: 7n },
+  { ...admission, method: "connect.admitStart", request: reference, reply: true, grant: 7n },
+  { ...admission, method: "connect.checkStart", request: tuple("x"), reply: true, grant: 15n },
   { ...snapshot, request: tuple("download", "preview", previewTarget, tuple().set(8, "/other.html")), reply: previewReply, plain: true },
   { ...snapshot, request: tuple("download", "preview", previewTarget, tuple().set(8, "/chart.html").set(9, "message").set(10, "turn")),
     reply: tuple(tuple("id", new Uint8Array(32), 1, "chart.html", "application/vnd.pwragent.visualization+html", "owner", 30000, "preview"),
@@ -197,14 +220,15 @@ function probe(w: Witness) {
   const request = decode(wire(w.request));
   const reply = decode(wire(w.reply));
   const review = w.change === "attachedReview" || w.change === "phoneReview";
-  const ingress = !review && profile === 13 && method !== "events.subscribe";
+  const reverse = method === "connect.admitStart";
+  const ingress = !review && profile === 13 && method !== "events.subscribe" && !reverse && !(w.change === "voiceStart" && method === "command.dispatch");
   const gate = (v: number, scopes = grant, verified = ingress, threads = 5, features = w.features ?? 0n,
     navigation = w.change === "factoryFeed" ? 5 : 2) => {
     const profiles = new Map([[1, navigation], [2, threads], [3, 1], [profile, v]]);
     if (review) profiles.set(profile === 5 ? 13 : 5, profile === 5 ? 21 : 4);
-    return authorizePwf3Operation(PeerRole.client, {
+    return authorizePwf3Operation(reverse ? PeerRole.owner : PeerRole.client, {
       profiles, coreFeatureBits: CORE_NATIVE | features, authenticatedConnectIngress: verified,
-    }, scopes, method, request);
+    }, scopes, method, request, reverse ? PeerRole.gateway : PeerRole.owner);
   };
   validatePwf3Request(method, request);
   expect(gate(floor - 1)).toBe(w.plain ? undefined : 771);
@@ -217,7 +241,7 @@ function probe(w: Witness) {
   if (profile === 11) expect(gate(floor, grant, false, 4)).toBe(771);
   if (ingress) {
     if (method !== "thread.history") expect(gate(floor, grant, false)).toBe(514);
-    expect(connectCallVersion(method, request)).toBe(method === "connect.voice" ? undefined : floor);
+    expect(connectCallVersion(method, request)).toBe(method === "connect.voice" ? undefined : w.plain && method === "connect.inbox" ? 11 : floor);
   }
   validatePwf3Response(method, request, reply, CORE_NATIVE | (w.features ?? 0n));
   if (w.stream) validatePwf3StreamItem(method, request, decode(wire(w.stream)), CORE_NATIVE);
@@ -293,6 +317,9 @@ it("binds retained slots, activity and refusal events to the exact offer", () =>
     tuple(0, 1, 2, [starting], undefined, 1), CORE_NATIVE)).toThrow(SchemaError);
   expect(() => validatePwf3StreamItem("events.subscribe", tuple(0, "git", tuple(thread, true, "owner"), tuple(0, 0)),
     tuple(0, 1, 2, [tuple("other", "updated", thread)], undefined, 1), CORE_NATIVE)).toThrow(SchemaError);
+  expect(() => validatePwf3Response("connect.inbox", tuple("item", "x"), startCases(true)[2]!.reply)).toThrow(SchemaError);
+  expect(connectCallVersion("command.dispatch", startCases(true)[1]!.request)).toBe(22);
+  expect(connectCallVersion("command.dispatch", startCases(false)[1]!.request)).toBe(7);
   const old = links(false);
   for (const [i, marked] of links(true).entries()) {
     const { method, request } = old[i]!;

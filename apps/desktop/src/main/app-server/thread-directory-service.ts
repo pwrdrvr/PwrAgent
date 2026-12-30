@@ -1836,10 +1836,16 @@ export class ThreadDirectoryService {
       operation?.stage(id, change);
       pending?.stage(id, change);
     };
-    const restrictAccess = options?.messageOrigin?.kind === "agent" && !options.messageOrigin.operatorApproved;
+    const restrictAccess = !!options?.admitPhoneStart || (options?.messageOrigin?.kind === "agent" && !options.messageOrigin.operatorApproved);
     if (restrictAccess && isAcpBackendId(launchpad.backend)
       && exceedsRestrictedAcpLaunchAccess(launchpad, this.context.providers.acp.getInstalledAgent(launchpad.backend)?.runtimeCapabilities)) {
       throw new Error(NATIVE_ACCESS_REFUSAL);
+    }
+    // Admission precedes the first effect, including worktree creation and environment setup.
+    if (options?.admitPhoneStart) {
+      if (launchpad.executionMode !== "default") throw new Error("The phone cannot raise access.");
+      await options.admitPhoneStart();
+      operation?.check();
     }
     if (launchpad.workMode === "worktree") stage("worktree");
     const preparedWorkspace =

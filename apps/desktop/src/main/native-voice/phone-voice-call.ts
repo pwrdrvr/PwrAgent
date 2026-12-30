@@ -27,7 +27,13 @@ export type PhoneComputer = { owner?: string; label: string };
 export type PhoneReach = {
   /** The gateway's own instance ID. */
   local(): string | undefined;
-  localStartDestination?(card: NonNullable<Detail["todo"]>["todo"]): string | undefined;
+  startDestination?(owner: string | undefined, card: NonNullable<Detail["todo"]>): string | undefined;
+  supportsStart?(destination: string): boolean;
+  canStart?(destination: string): Promise<boolean>;
+  prepareStart?(id: string, owner: string | undefined, operation: string, live: () => void): {
+    start: import("../federation/connect-start-admission").PhoneStart;
+    close(): void;
+  };
   /** This computer first, then each connected one, whether or not the phone may read it. */
   computers(): PhoneComputer[];
   /** The phone's live grant on a computer. */
@@ -36,7 +42,7 @@ export type PhoneReach = {
   shares(owner: string): Promise<boolean>;
   inbox<K extends InboxCall["tag"]>(owner: string | undefined, call: Extract<InboxCall, { tag: K }>): Promise<InboxReply<K>>;
   /** Runs one action of a to-do card, exactly as its button on the phone does. */
-  todo(owner: string | undefined, item: InboxReply<"item">, action: "done" | "run", as: ActionId): Promise<void>;
+  todo(owner: string | undefined, item: InboxReply<"item">, action: "done" | "run", as: ActionId, phoneStart?: import("../federation/connect-start-admission").PhoneStart): Promise<void>;
   prepareMerge?(owner: string | undefined, target: MergeTarget, signal: AbortSignal,
     card: { key: string; digest: Uint8Array }): Promise<VoiceMerge | undefined>;
 };
@@ -90,6 +96,8 @@ export class PhoneVoiceCall {
   private uses = 0;
   private timer?: ReturnType<typeof setInterval>;
   private ended = false;
+  private startEpoch = 0;
+  private uncertainStart = false;
   private endRequest?: { seq: number; openDecision: boolean };
   private closing = false;
   private running = 0;
@@ -170,7 +178,7 @@ export class PhoneVoiceCall {
     Object.assign(this.sound, change);
     if (change.visible !== undefined) this.visibleConfirmed = change.visible;
     this.finish(this.asked?.consent?.changed(before, performance.now()) ?? []);
-    if (change.visible === false) this.cancelMerge();
+    if (change.visible === false) { this.startEpoch++; this.cancelMerge(); }
   }
 
   mute(muted: boolean) {
@@ -180,6 +188,7 @@ export class PhoneVoiceCall {
 
   /** New lines must report their own visibility and mic. No pending read or answer transfers. */
   reconnect() {
+    this.startEpoch++;
     this.visibleConfirmed = false;
     this.approvalsConfirmed = false;
     this.muted = true;
@@ -227,7 +236,7 @@ export class PhoneVoiceCall {
 
   // Tools
 
-  private async tool({ own, tool, arguments: raw }: PhoneToolCall, forward: (args: unknown) => Promise<unknown>): Promise<unknown> {
+  private async tool({ own, tool, operation, arguments: raw }: PhoneToolCall, forward: Parameters<PhoneDirector["call"]>[1]): Promise<unknown> {
     let args: Record<string, unknown>;
     try { args = record(typeof raw === "string" ? JSON.parse(raw) : raw); }
     catch { return reply(false, "The arguments are not valid JSON."); }
@@ -245,7 +254,7 @@ export class PhoneVoiceCall {
       if (own) return { ...reply(true, await this.own(tool, args, owner)), ...(ok = true, {}) };
       if (tool === "open_thread") return { ...reply(true, await this.open(args, owner)), ...(ok = true, {}) };
       if (tool === "read_operator_focus") return { ...reply(true, this.focus()), ...(ok = true, {}) };
-      const result = await this.ordinary(tool, args, owner, forward);
+      const result = await this.ordinary(tool, args, owner, forward, operation);
       ok = record(result).success === true;
       return result;
     } catch (error) {
@@ -327,7 +336,7 @@ export class PhoneVoiceCall {
     if (owner !== undefined && !await this.reach.shares(owner)) throw new Refusal(`${this.label(owner)} doesn’t share its threads with this phone.`);
   }
 
-  private async ordinary(tool: string, args: Record<string, unknown>, owner: string | undefined, forward: (args: unknown) => Promise<unknown>) {
+  private async ordinary(tool: string, args: Record<string, unknown>, owner: string | undefined, forward: Parameters<PhoneDirector["call"]>[1], operation?: string) {
     const known = ARGUMENTS[tool];
     if (!known || !phoneDirectorTools(this.port.acts).includes(tool)) throw new Refusal("This tool is unavailable to a phone’s voice call.");
     if (args.executionMode !== undefined && args.executionMode !== "default") {
@@ -341,7 +350,51 @@ export class PhoneVoiceCall {
     if (owner && args.includeRemote === false) throw new Refusal("A local-only request cannot name another computer.");
     const need = NEEDS[tool] ?? READ;
     this.allow(owner, need);
-    await this.shared(owner);
+    const epoch = this.startEpoch;
+    if (tool === "create_instance_thread" && this.uncertainStart) throw new Refusal("I didn’t start this one. An earlier start is still unconfirmed.");
+    const guard = tool === "create_instance_thread" && instanceId
+      ? this.reach.prepareStart?.(instanceId, undefined, operation ?? randomUUID(), () => this.checkStart(instanceId, epoch)) : undefined;
+    let result: Record<string, unknown>;
+    try {
+      await this.shared(owner);
+      result = await this.forwardOrdinary(tool, args, owner, forward, known, instanceId, need, guard?.start);
+    } finally {
+      guard?.close();
+    }
+    if (tool === "create_instance_thread" && instanceId && result.success === true) this.placement.started(instanceId);
+    if (tool === "create_instance_thread" && !result.success && Array.isArray(result.contentItems)) {
+      const text = record(result.contentItems[0]).text;
+      let code: unknown;
+      try { if (typeof text === "string") code = record(JSON.parse(text)).code; } catch { /* ordinary refusal */ }
+      if (code === "outcome_unknown") {
+        this.uncertainStart = true;
+        return { success: false, contentItems: [{ type: "inputText", text: JSON.stringify({
+          code, message: "I don’t know whether that started. Check when parked. I won’t start it again.",
+        }) }] };
+      }
+    }
+    try {
+      this.allow(owner, need);
+      return await this.present(tool, result, owner, args);
+    } catch (error) {
+      if (result.success === true && NEEDS[tool] && error instanceof Refusal) {
+        return reply(true, { detailsWithheld: true, note: "The action was accepted. Do not repeat it." });
+      }
+      throw error;
+    }
+  }
+
+  private checkStart(id: string, epoch: number) {
+    if (this.uncertainStart) throw new Refusal("I didn’t start this one. An earlier start is still unconfirmed.");
+    if (this.ended || !this.sound.visible || this.startEpoch !== epoch) throw new Refusal("The phone is locked or the call changed.");
+    this.allow(this.owner(id), MANAGE);
+    if (this.placement.excludes(id)) throw new Refusal("That computer is excluded from new work for this call.");
+    if (this.placement.needsMachineIdentity(id)) throw new Refusal("List the computers again first so I can check exclusions.");
+  }
+
+  private async forwardOrdinary(tool: string, args: Record<string, unknown>, owner: string | undefined,
+    forward: Parameters<PhoneDirector["call"]>[1], known: readonly string[], instanceId: string | undefined, need: number,
+    start?: import("../federation/connect-start-admission").PhoneStart) {
     const passed: Record<string, unknown> = Object.fromEntries(known.filter(name => args[name] !== undefined).map(name => [name, args[name]]));
     // An omitted mode inherits the project's preset, which may be Full Access.
     // Phone launches always request Default Access, even if the model left it out.
@@ -363,19 +416,8 @@ export class PhoneVoiceCall {
       if (this.placement.excludes(instanceId)) throw new Refusal("That computer is excluded from new work for this call.");
       passed.instanceId = instanceId;
     }
-    const result = record(await forward(passed));
-    if (tool === "create_instance_thread" && instanceId && result.success === true) this.placement.started(instanceId);
-    try {
-      // Access can end while a computer works. Withhold its details without
-      // inviting another dispatch of an already accepted action.
-      this.allow(owner, need);
-      return await this.present(tool, result, owner, args);
-    } catch (error) {
-      if (result.success === true && NEEDS[tool] && error instanceof Refusal) {
-        return reply(true, { detailsWithheld: true, note: "The action was accepted. Do not repeat it." });
-      }
-      throw error;
-    }
+    start?.check();
+    return record(await (start ? forward(passed, start) : forward(passed)));
   }
 
   /** Leave out the computers this phone may not read, and keep the threads that are named. */
@@ -440,7 +482,8 @@ export class PhoneVoiceCall {
         const candidates = previous && !cursor ? previous.filter(row => readable.has(row.instanceId)).concat(connected) : connected;
         const page = this.placement.page(candidates, id => {
           const access = this.reach.access(this.owner(id));
-          return this.port.acts && access !== "offline" && (access & MANAGE) === MANAGE;
+          return this.port.acts && access !== "offline" && (access & MANAGE) === MANAGE
+            && this.reach.supportsStart?.(id) !== false;
         }, Date.now());
         if (previous && typeof cursor === "string") {
           previous.push(...connected);
@@ -568,7 +611,7 @@ export class PhoneVoiceCall {
     if (tool === "read_waiting") {
       this.allow(owner, READ);
       const detail = await this.reach.inbox(owner, { tag: "item", key });
-      const description = this.describe(detail, owner);
+      const description = await this.describe(detail, owner);
       this.read.set(JSON.stringify([owner ?? null, key]), detail);
       return description;
     }
@@ -599,11 +642,11 @@ export class PhoneVoiceCall {
   }
 
   /** A lost answer is asked for once more. Each computer remembers what it did for an ID. */
-  private async surely<T>(act: (as: ActionId) => Promise<T>): Promise<T> {
+  private async surely<T>(act: (as: ActionId) => Promise<T>, retry = true): Promise<T> {
     const as = { id: randomUUID(), at: Date.now() };
     try { return await act(as); }
     catch (error) {
-      if (!(error instanceof UnansweredError)) throw error;
+      if (!retry || !(error instanceof UnansweredError)) throw error;
     }
     try {
       if (!this.ended) return await act(as);
@@ -645,7 +688,7 @@ export class PhoneVoiceCall {
     };
   }
 
-  private describe(detail: Detail, owner: string | undefined) {
+  private async describe(detail: Detail, owner: string | undefined) {
     const { item, request, todo } = detail;
     let left = MAX_TEXT;
     const cut = (text: string) => {
@@ -653,12 +696,15 @@ export class PhoneVoiceCall {
       left -= part.length;
       return part;
     };
-    const plan = this.plan(detail, owner);
+    const plan = await this.plan(detail, owner);
+    const destination = "destinationLabel" in plan ? plan.destinationLabel : undefined;
     const merge = mergeCard(detail);
     return {
       key: item.key, kind: item.kind, title: item.title, thread: item.threadTitle, computer: this.label(owner),
       ...(merge ? { merge: { url: merge.target.url, method: "squash" } } : {}),
-      parts: [...(request?.sections ?? []), ...(todo?.sections ?? [])].filter(() => left > 0).map(({ kind, label, text }) => ({ kind, label, text: cut(text) })),
+      parts: [...(request?.sections ?? []), ...(todo?.sections ?? [])].filter(() => left > 0).map(({ kind, label, text }) => ({
+        kind, label, text: cut(kind === "fact" && label === "Computer" && destination ? destination : text),
+      })),
       ...(todo?.prompt ? { prompt: cut(todo.prompt) } : {}),
       ...(request ? { questions: request.fields.map(({ id, label, description, kind, options, other }) => ({ id, label, description, kind, other,
         options: options?.map(({ value, label: name, description: about }) => ({ value, label: name, description: about })) })) } : {}),
@@ -668,16 +714,34 @@ export class PhoneVoiceCall {
     };
   }
 
-  /** The card's own action, in the same terms as a request. */
-  private plan(detail: Detail, owner: string | undefined) {
-    // Remote cards with an explicit destination carry only its display label.
-    // Never infer a routing identity from a label or the card's owner.
-    if (owner && detail.todo?.todo.action?.type === "start_thread"
-      && detail.todo.sections.some(section => section.kind === "fact" && section.label === "Computer")) {
-      return { by: "tap" as const, question: detail.item.title, why: "Check the destination on the card before starting it." };
+  private spokenDestination(id: string) {
+    const label = this.label(this.owner(id));
+    const key = label.trim().toLowerCase();
+    if (!key || this.reach.computers().filter(computer => computer.label.trim().toLowerCase() === key).length !== 1) {
+      throw new Refusal(PARKED);
     }
-    if (detail.todo) return planTodo(detail, this.placeOf(detail.item, owner));
-    return planVoiceRequest(detail, this.placeOf(detail.item, owner));
+    return label;
+  }
+
+  /** The card's own action, in the same terms as a request. */
+  private async plan(detail: Detail, owner: string | undefined) {
+    const place = this.placeOf(detail.item, owner);
+    if (!detail.todo) return planVoiceRequest(detail, place);
+    if (detail.todo.todo.action?.type !== "start_thread") return planTodo(detail, place);
+    try {
+      const id = this.reach.startDestination?.(owner, detail.todo);
+      if (!id || !this.reach.canStart || !this.reach.prepareStart) throw new Refusal(PARKED);
+      const epoch = this.startEpoch;
+      this.allow(owner, MANAGE);
+      this.checkStart(id, epoch);
+      const label = this.spokenDestination(id);
+      if (!await this.reach.canStart(id)) throw new Refusal(PARKED);
+      this.allow(owner, MANAGE);
+      this.checkStart(id, epoch);
+      return { ...planTodo(detail, place, label), destination: id, destinationLabel: label };
+    } catch {
+      return { by: "tap" as const, question: detail.item.title, why: PARKED };
+    }
   }
 
   // Approvals
@@ -692,7 +756,11 @@ export class PhoneVoiceCall {
     if (detail.todo && !(before && Buffer.from(before.digest).equals(detail.digest))) {
       throw new Refusal("Read this card with read_waiting first, and tell the person what it will do. Then ask.");
     }
-    let plan = this.plan(detail, owner);
+    let plan = await this.plan(detail, owner);
+    if (this.ended) throw new Refusal("The call ended.");
+    const startId = "destination" in plan ? plan.destination : undefined;
+    const startLabel = "destinationLabel" in plan ? plan.destinationLabel : undefined;
+    const epoch = this.startEpoch;
     const card = mergeCard(detail);
     let merge: VoiceMerge | undefined;
     if (card && before && sameMergeCard(before, detail) && this.spoken && this.approvalsConfirmed && this.visibleConfirmed && !this.muted
@@ -735,24 +803,35 @@ export class PhoneVoiceCall {
           const card = detail.todo.todo;
           if (card.action?.type === "merge_pull_request") throw new Refusal(PARKED);
           if (card.action?.type === "start_thread") {
-            const id = owner ?? this.reach.localStartDestination?.(card);
-            if (!id) throw new Refusal("Check the destination on the card before starting it.");
-            const destination = this.owner(id);
-            this.allow(destination, MANAGE);
-            if (destination !== owner) await this.shared(destination);
-            if (this.ended) throw new Refusal("The call ended.");
-            this.allow(owner, MANAGE);
-            this.allow(destination, MANAGE);
-            if (this.placement.excludes(id)) throw new Refusal("That computer is excluded from new work for this call.");
-            await this.reach.todo(owner, detail, "run", as);
-            this.placement.started(id);
+            if (!startId || !this.reach.prepareStart) throw new Refusal(PARKED);
+            const guard = this.reach.prepareStart(startId, owner, as.id, () => {
+              if (!this.spoken || signal.aborted || this.spokenDestination(startId) !== startLabel) throw new Refusal(PARKED);
+              this.checkStart(startId, epoch);
+              this.allow(owner, MANAGE);
+            });
+            try {
+              guard.start.check();
+              const current = await this.reach.inbox(owner, { tag: "item", key });
+              if (!current.todo || !Buffer.from(digest).equals(current.digest)
+                || this.reach.startDestination?.(owner, current.todo) !== startId || !await this.reach.canStart?.(startId)) {
+                throw new Refusal("This card or its destination changed.");
+              }
+              guard.start.check();
+              await this.reach.todo(owner, detail, "run", as, guard.start);
+              this.placement.started(startId);
+            } catch (error) {
+              if (error instanceof UnansweredError) this.uncertainStart = true;
+              throw error;
+            } finally {
+              guard.close();
+            }
           } else await this.reach.todo(owner, detail, "run", as);
           return;
         }
         const id = plan.by !== "voice" ? undefined : choice === "allow" ? plan.allow : plan.decline;
         if (!id) throw new Refusal(PARKED);
         await this.reach.inbox(owner, { tag: "decide", attempt: as, item, answer: { key, digest, choice: id } });
-      }),
+      }, !startId),
     };
     this.asked = asked;
     this.row({ backend: item.backend, threadId: item.threadId, title: item.threadTitle, instanceId: owner, needsInput: true });
@@ -840,13 +919,13 @@ export class PhoneVoiceCall {
   }
 }
 
-function planTodo({ item, todo }: Detail, place: { computer: string; title: string }): ReturnType<typeof planVoiceRequest> {
+function planTodo({ item, todo }: Detail, place: { computer: string; title: string }, destination?: string): ReturnType<typeof planVoiceRequest> {
   const { computer, title } = place;
   const question = `On ${computer}, the to-do ${item.title}`;
   const tap = (why: string) => ({ by: "tap" as const, question, why });
   const { action } = todo!.todo;
   const kind = action?.type;
-  const what = kind === "start_thread" ? "start its new thread" : kind === "send_message" ? "send its message" : kind === "start_review" ? "start its code review" : undefined;
+  const what = kind === "start_thread" ? "start its new thread" + (destination ? " on " + destination : "") : kind === "send_message" ? "send its message" : kind === "start_review" ? "start its code review" : undefined;
   if (!what) return tap(PARKED);
   if (todo!.sections.some(({ kind: section }) => section === "warning")) return tap("This card has a warning to read, so it needs a tap.");
   // `inherit` can mean the Full Access of the thread that raised the card.

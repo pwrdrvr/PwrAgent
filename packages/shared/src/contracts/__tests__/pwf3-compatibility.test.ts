@@ -54,7 +54,11 @@ it("preserves v1.6.32 with the three published v1.6.33 Connect changes after rem
   const reviews = pwf3Operations.filter(op => op.variant === "git.review");
   expect(reviews.map(op => [op.method, op.profileId, op.profileVersion, op.additionalProfiles, op.requiredGrantScopes, op.phoneRoute]))
     .toEqual([["domain.read", 5, 4, [[13, 21]], 19n, { cases: [{ version: 21 }] }]]);
-  const earlier = pwf3Operations.filter(op => !added.includes(op) && !serverOps.includes(op) && !unbindOps.includes(op)
+  const starts = pwf3Operations.filter(op => op.method === "connect.admitStart" || op.method === "connect.checkStart");
+  expect(starts.map(op => [op.method, op.profileId, op.profileVersion, op.requiredGrantScopes])).toEqual([
+    ["connect.admitStart", 13, 22, 7n], ["connect.checkStart", 13, 22, 15n],
+  ]);
+  const earlier = pwf3Operations.filter(op => !starts.includes(op) && !added.includes(op) && !serverOps.includes(op) && !unbindOps.includes(op)
     && !windows.includes(op) && !work.includes(op) && !merges.includes(op) && !reviews.includes(op));
   expect(earlier).toHaveLength(Object.keys(published).length);
   expect(fingerprints(earlier, true)).toEqual(published);

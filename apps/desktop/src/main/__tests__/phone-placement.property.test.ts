@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import type { VoiceEvent } from "@pwragent/shared/contracts/pwf3-registry";
+import { ConnectStartAdmissions } from "../federation/connect-start-admission";
 import { PhoneVoiceCall, type PhoneReach } from "../native-voice/phone-voice-call";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
@@ -31,7 +32,7 @@ function fixture(acts = true) {
     { totalCount: instances.length, instances })).value;
   const start = (instanceId: unknown) => invoke("create_instance_thread", { instanceId, projectKey: "p", input: "work" });
   const set = (instanceId: string, use = "exclude") => invoke("set_computer_use", { instanceId, use });
-  return { grants, shares, events, director, forward, list, start, set, invoke, call };
+  return { reach, grants, shares, events, director, forward, list, start, set, invoke, call };
 }
 
 function answer(value: object) {
@@ -82,6 +83,21 @@ it("prefers measured headroom, never treats Windows zero as idle, and spreads eq
     expect((await f.start(pick)).ok).toBe(true);
   }
   expect(picks).toEqual(["a", "b", "a", "b", "a", "b"]);
+});
+
+it("suggests only profiles that can rule out sharing a computer with an exclusion", async () => {
+  const f = fixture();
+  const starts = new ConnectStartAdmissions();
+  f.reach.prepareStart = (destination, source, operation, live) => starts.issue({
+    gateway: "home", device: "device-" + "a".repeat(43), source: source ?? "home", destination, operation,
+  }, undefined, live);
+  await f.set("a");
+  expect((await f.list([machine("b")])).suggestedInstanceIds).toEqual([]);
+  expect((await f.start("b")).ok).toBe(false);
+  const page = await f.list([machine("b"), { ...machine("c"), host: {} }, machine("a")]);
+  expect(page.suggestedInstanceIds).toEqual(["b"]);
+  expect((await f.start("c")).ok).toBe(false);
+  expect((await f.start("b")).ok).toBe(true);
 });
 
 it("keeps exclusions across profiles, even while an owner check is outstanding", async () => {

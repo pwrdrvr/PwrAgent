@@ -8,6 +8,7 @@ import { NativeVoiceSessionManager, type DirectorVoiceBackend } from "../../code
 import type { NativeVoiceNotification } from "../../codex-app-server/native-voice-protocol";
 import type { ConnectInboxPort } from "../../federation/connect-inbox";
 import type { ConnectVoicePort } from "../../federation/connect-voice";
+import { launchOperation } from "../../federation/connect-start-admission";
 import type { PhoneDirector } from "../../native-voice/phone-director";
 import { connectPhone, phoneIdentity } from "./connect-phone";
 import { gatewayId, link, ownerIds, topology } from "./connect-topology";
@@ -60,9 +61,12 @@ export function fakeVoice() {
     state, port, sessions, speak, text, notify,
     said: (role: "user" | "assistant", words: string) => notify("transcript/done", { role, text: words }),
     /** The worker calls one of its tools. */
-    async tool(name: string, args: Record<string, unknown> = {}, forward: (args: unknown) => Promise<unknown> = async () => { throw new Error("Not forwarded."); }) {
+    async tool(name: string, args: Record<string, unknown> = {}, forward: Parameters<PhoneDirector["call"]>[1] = async () => { throw new Error("Not forwarded."); }) {
       const own = state.director!.spec.tools.some(tool => tool.name === name);
-      const result = await state.director!.call({ own, tool: name, arguments: args }, forward) as { success: boolean; contentItems: { text: string }[] };
+      const result = await state.director!.call({ own, tool: name, arguments: args,
+        ...(!own && name === "create_instance_thread" && {
+          operation: launchOperation({ backend: "codex", threadId: "worker", turnId: "turn", callId: "call" }),
+        }) }, forward) as { success: boolean; contentItems: { text: string }[] };
       return { ok: result.success, value: JSON.parse(result.contentItems[0]!.text) };
     },
   };
@@ -88,15 +92,17 @@ export function desk() {
   return { state, inbox, respond, answer };
 }
 
-export async function voiceGateway(grant: 0 | 3 | 7 = 7, native = false) {
+export async function voiceGateway(grant: 0 | 3 | 7 = 7, native: boolean | number = false, names = ["Studio 1", "Studio 2"], launch = false) {
   const voice = fakeVoice();
   const desks = new Map([gatewayId, ...ownerIds].map(id => [id, desk()]));
-  const t = await topology(gatewayId, ownerIds, id => ({ inbox: desks.get(id)!.inbox }), { voice: voice.port, ownerName: () => "Laptop" }, ["Studio 1", "Studio 2"], true);
+  const t = await topology(gatewayId, ownerIds, id => ({ inbox: desks.get(id)!.inbox }), { voice: voice.port, ownerName: () => "Laptop" }, names, launch ? "launch" : true);
   const [owner] = t.owners;
   t.gateway.grants.set(owner!.id, grant || 7);
   owner!.grants.set(t.gateway.id, grant);
-  const peer = await link(t.gateway, owner!, native ? 17 : 14);
-  const dial = (scopes = 15n, user = phoneIdentity(), version?: number) => connectPhone(t.gateway, t.reads, scopes, user, true, version);
+  t.gateway.state.launch = owner!.state.launch = launch;
+  const peer = await link(t.gateway, owner!, typeof native === "number" ? native : native ? 17 : 14);
+  const dial = (scopes = 15n, user = phoneIdentity(), version?: number, host = t.gateway.id) =>
+    connectPhone({ ...t.gateway, id: host, identity: { ...t.gateway.identity, id: host } }, t.reads, scopes, user, true, version);
   return { ...t, voice, desks, dial, peer, remote: owner!.id };
 }
 export type VoiceGateway = Awaited<ReturnType<typeof voiceGateway>>;

@@ -495,6 +495,10 @@ export function nativeApplication(host: NativeHost, peers: ReadonlyMap<string, S
 
   return {
     attach, refresh, handle, threads, events: server.handle,
+    async admitStart(session: Session, params: import("@pwragent/shared/contracts/pwf3").DetCbor) {
+      const reply = await sessions.get(session)?.connect.call("connect.admitStart", params, 5000, AbortSignal.timeout(5000));
+      return reply?.ok === true && reply.value === true;
+    },
     history: (peer: string) => client(peer)?.history,
     domain: (peer: string) => client(peer)?.domain,
     subscriptions: { register: server.register.bind(server), create },

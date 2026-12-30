@@ -22,6 +22,7 @@ import { dependencyRequestKeys, dependencyRequestWaits } from "@pwragent/shared/
 import { buildOperatorWaits, isBlockingWait, operatorWaitLabel, type OperatorWait } from "@pwragent/shared/operator-waits";
 import { phoneRepeat } from "./connect-dreaming";
 import { boundedText, inventoryThreads, threadProject } from "./connect-inventory";
+import { destinationRef } from "./connect-start-admission";
 import { connectTodoRow, opaqueConnectProjectKey, type ConnectTodoPort } from "./connect-actions";
 
 /** What waits on the operator at this computer, and how to answer it. */
@@ -53,6 +54,7 @@ export interface ConnectInboxPort {
 }
 
 export interface InboxCaller {
+  owner?: string;
   receipts: string;
   allows(mask: bigint): boolean;
   /** Whether this caller may see and answer requests, beyond to-dos and questions. */
@@ -114,11 +116,13 @@ export class ConnectInbox {
 
   /** The phone wire carries a display label only. Resolve a local card's
    * exact start destination from the same owner revision that was read. */
-  startDestination(card: NonNullable<InboxReply<"item">["todo"]>["todo"]) {
+  startDestination(card: NonNullable<InboxReply<"item">["todo"]>["todo"], local: string | undefined) {
     const current = this.port.todos().find(todo => todo.id === card.id && todo.backend === card.backend
       && todo.threadId === card.threadId && BigInt(todo.updatedAt) === card.updatedAtMs);
     if (current?.action?.type !== "start_thread") throw new Error("This card changed. Read it again.");
-    return current.action.directorDestination?.instanceId;
+    const pin = current.action.directorDestination;
+    if (pin && pin.isLocal !== (pin.instanceId === local)) return;
+    return pin ? pin.instanceId : local;
   }
 
   /** A reply that never reached its thread leaves the question to be answered. */
@@ -205,14 +209,16 @@ export class ConnectInbox {
   async call(params: DetCbor, caller: InboxCaller, signal: AbortSignal): Promise<Map<number, DetCbor>> {
     // The session validated this against the registered variant.
     const request = validatePwf3Request("connect.inbox", params) as InboxCall;
-    this.authorize(caller, request.tag === "decide" ? 15n : 3n);
+    const identify = request.tag === "item" && request.identifyStart;
+    const mask = request.tag === "decide" || identify ? 15n : 3n;
+    this.authorize(caller, mask);
     if (request.tag === "decide") return encoded("decide", await this.decide(request, caller));
     const index = await this.index(signal);
     signal.throwIfAborted();
     const reply = request.tag === "list" ? encoded("list", this.list(request, index, caller.decides()))
-      : encoded("item", await this.item(request.key, index, caller.decides()));
+      : encoded("item", await this.item(request.key, index, caller.decides(), identify ? caller.owner : undefined));
     signal.throwIfAborted();
-    this.authorize(caller, 3n);
+    this.authorize(caller, mask);
     return reply;
   }
 
@@ -283,11 +289,18 @@ export class ConnectInbox {
     };
   }
 
-  private async item(key: string, index: Inventory, decides: boolean): Promise<InboxReply<"item">> {
+  private async item(key: string, index: Inventory, decides: boolean, owner?: string): Promise<InboxReply<"item">> {
     const { item, wait, todo, thread } = this.find(key, index, decides);
     if (todo) {
       const card = await this.port.todo(todo);
       const detail = todoDetail(card, connectTodoRow(card, thread, this.todos));
+      if (owner && card.action?.type === "start_thread") {
+        const pin = card.action.directorDestination;
+        const destination = pin ? pin.instanceId : owner;
+        if (destination && (!pin || pin.isLocal === (owner === destination))) {
+          detail.startDestination = destinationRef(card.id, BigInt(card.updatedAt), destination);
+        }
+      }
       let voice = false;
       if (voiceCandidate(card, detail) && this.port.prepareVoiceMergePolicy) {
         try {
@@ -432,7 +445,8 @@ function voiceCandidate(card: ThreadTodo, detail: ReturnType<typeof todoDetail>)
 
 function cardDigest(card: ThreadTodo, detail: ReturnType<typeof todoDetail>, voice: boolean) {
   if (voice) detail.sections.push({ kind: "fact", label: "Voice confirmation", text: "Squash merge" });
-  return sha256(card.id, String(card.updatedAt), JSON.stringify(detail.sections));
+  return sha256(card.id, String(card.updatedAt), JSON.stringify(detail.sections),
+    ...detail.startDestination ? [detail.startDestination, detail.promptHash!] : []);
 }
 
 /** A card with nothing cut: its whole prompt, and what its action will use. */

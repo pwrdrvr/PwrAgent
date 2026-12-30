@@ -3,7 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { VoiceThread } from "@pwragent/shared/contracts/pwf3-registry";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import { gatewayId } from "./helpers/connect-topology";
+import { ThreadTodoError } from "../thread-todos/thread-todo-service";
+import { startsFor } from "../federation/connect-start-admission";
+import { gatewayId, link } from "./helpers/connect-topology";
 import { phoneIdentity } from "./helpers/connect-phone";
 import { approval, offer, send, talk, voiceGateway, type VoiceGateway } from "./helpers/phone-voice";
 
@@ -258,7 +260,7 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
 });
 
 it.each(["owner", "pinned"] as const)("applies exclusions set while the person is answering a start card (%s)", async route => {
-  const gateway = await voiceGateway();
+  const gateway = await voiceGateway(7, 22);
   const destination = route === "pinned" ? gateway.remote : gatewayId;
   gateway.desks.get(gatewayId)!.state.todos = [{
     id: "card", backend: "codex", threadId: "same", title: "Audit", kind: "handoff", status: "open", createdAt: 1, updatedAt: 1,
@@ -356,8 +358,8 @@ describe("ordinary tools", () => {
     expect(forward).not.toHaveBeenCalled();
   });
 
-  it.each([0, 3, 7] as const)("lists only owner-shared profiles and recommends only manageable ones (grant %i)", async grant => {
-    const gateway = await voiceGateway(grant);
+  it.each([[0, 22], [3, 22], [7, 20], [7, 22]] as const)("lists only owner-shared profiles and recommends manageable destinations (grant %i, version %i)", async (grant, version) => {
+    const gateway = await voiceGateway(grant, version);
     await talk(await gateway.dial());
     const instances = [gatewayId, gateway.remote].map(instanceId => ({
       instanceId, isLocal: instanceId === gatewayId, status: "connected", capabilities: ["thread_navigation", "turn_control", "launchpad_metadata"],
@@ -367,7 +369,7 @@ describe("ordinary tools", () => {
     expect(ok).toBe(true);
     expect(value.instances.map((item: { instanceId: string }) => item.instanceId)).toEqual(grant ? [gatewayId, gateway.remote] : [gatewayId]);
     // An operating owner link supplies manage only when the phone itself has it.
-    expect(new Set(value.suggestedInstanceIds)).toEqual(new Set(grant === 7 ? [gatewayId, gateway.remote] : [gatewayId]));
+    expect(new Set(value.suggestedInstanceIds)).toEqual(new Set(grant === 7 && version === 22 ? [gatewayId, gateway.remote] : [gatewayId]));
   });
 
   it("acts only where this phone may act, on the thread that was named, and passes on no file or access", async () => {
@@ -589,4 +591,135 @@ it("requires a playback offer even if another development build advertises the s
   await vi.waitFor(() => expect(gateway.voice.state.director).toBeDefined());
   expect(gateway.voice.state.director!.spec.tools.map(tool => tool.name)).not.toContain("end_call");
   await send(phone, { tag: "end", call });
+});
+
+// #5992. The owner of the proposal and the owner of the work need not match.
+it.each([
+  "admit", "revoke", "exclude", "change", "lost", "duplicate", "unknown", "sibling", "earlier", "reader", "denied",
+  "claimed", "end", "receipt", "receiptConflict", "receiptInvalid", "receiptMissing", "receiptDenied",
+] as const)(
+  "uses the authenticated pin despite a stale duplicate label (%s)", async change => {
+  const gateway = await voiceGateway(7, 22, change === "duplicate" ? ["Studio", "Studio"] : undefined);
+  const target = gateway.owners[1]!;
+  gateway.gateway.grants.set(target.id, 7);
+  target.grants.set(gatewayId, 7);
+  await link(gateway.gateway, target, change === "earlier" ? 20 : 22);
+  if (change === "reader") gateway.owners[0]!.grants.set(gatewayId, 3);
+  if (change === "denied") target.grants.set(gatewayId, 3);
+  gateway.desks.get(gateway.remote)!.state.todos = [{
+    id: "card", backend: "codex", threadId: "same", title: "Audit", kind: "handoff", status: "open", createdAt: 1, updatedAt: 1,
+    action: { type: "start_thread", prompt: "Audit it.", executionMode: "default",
+      directorDestination: { instanceId: target.id, instanceLabel: "Studio 1", isLocal: false } },
+  } as ThreadTodo];
+  const line = await talk(await gateway.dial(15n, undefined, undefined, "00000000-0000-4000-8000-000000000300"));
+  const args = { key: await waitingKey(gateway, "todo"), instanceId: gateway.remote };
+  if (change === "sibling" || change === "unknown") {
+    if (change === "sibling") {
+      const instances = [gatewayId, target.id].map(instanceId => ({
+        instanceId, isLocal: instanceId === gatewayId, status: "connected", capabilities: [], host: { machineId: "one" },
+      }));
+      const list = await gateway.voice.tool("list_federation_instances", {}, async () => ({
+        success: true, contentItems: [{ type: "inputText", text: JSON.stringify({ instances }) }],
+      }));
+      expect(list.value.instances).toHaveLength(2);
+    }
+    expect((await gateway.voice.tool("set_computer_use", { instanceId: gatewayId, use: "exclude" })).ok).toBe(true);
+  }
+  const read = await gateway.voice.tool("read_waiting", args);
+  expect(read.ok).toBe(true);
+  expect(JSON.stringify(read.value)).not.toContain(target.id);
+  if (change === "end") {
+    const bridge = gateway.gateway.connectBridge;
+    const resolve = bridge.ownerThreads.bind(bridge);
+    const pending = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    vi.spyOn(bridge, "ownerThreads").mockImplementation((phone, id) => {
+      const route = resolve(phone, id);
+      if (id !== target.id || typeof route === "string") return route;
+      return { ...route, call: async (...args) => {
+        const reply = await route.call(...args);
+        if (args[0] === "connect.checkStart") {
+          pending.resolve();
+          await resume.promise;
+        }
+        return reply;
+      } };
+    });
+    const ask = gateway.voice.tool("ask_for_approval", args);
+    await pending.promise;
+    await line.end();
+    const intervals = vi.spyOn(globalThis, "setInterval");
+    try {
+      resume.resolve();
+      expect((await ask).ok).toBe(false);
+      expect(intervals).not.toHaveBeenCalled();
+    } finally {
+      for (const timer of intervals.mock.results) if (timer.type === "return") clearInterval(timer.value);
+      intervals.mockRestore();
+    }
+    return;
+  }
+  if (change === "admit") expect(read.value.parts).toContainEqual(expect.objectContaining({ label: "Computer", text: "Studio 2" }));
+  const { value } = await gateway.voice.tool("ask_for_approval", args);
+  if (["duplicate", "unknown", "sibling", "earlier", "reader", "denied"].includes(change)) {
+    expect(value.needsTap).toBe(true);
+    expect(line.asks()).toEqual([]);
+    return;
+  }
+  expect(value.needsTap).toBeUndefined();
+  expect(value.say).toContain("Studio 2");
+  await readOut(gateway, line, value.say);
+  await vi.waitFor(() => expect(line.state()).toBe("listening"));
+  const launches: string[] = [];
+  const commands: string[] = [];
+  const refused = change === "receiptConflict" || change === "receiptInvalid";
+  if (change.startsWith("receipt")) {
+    const bridge = gateway.gateway.connectBridge;
+    const resolve = bridge.ownerThreads.bind(bridge);
+    vi.spyOn(bridge, "ownerThreads").mockImplementation((phone, id) => {
+      const route = resolve(phone, id);
+      if (id !== gateway.remote || typeof route === "string") return route;
+      return { ...route, call: async (...args) => {
+        const reply = await route.call(...args);
+        if (args[0].startsWith("command.")) commands.push(args[0]);
+        if (args[0] === "command.dispatch") throw new Error("Lost a completed action reply");
+        if (args[0] === "command.receipt" && (change === "receiptMissing" || change === "receiptDenied")) {
+          const code = change === "receiptMissing" ? E.ERR_RESOURCE_NOT_FOUND : E.ERR_SCOPE_DENIED;
+          return { ok: false as const, error: { code, retryable: false } };
+        }
+        return reply;
+      } };
+    });
+  }
+  const run = vi.spyOn(gateway.owners[0]!.owner.todos!, "runAction").mockImplementation(async ({ phoneStart }) => {
+    phoneStart!.check();
+    if (refused) throw new ThreadTodoError(change === "receiptConflict" ? "conflict" : "invalid_arguments", "Card refused");
+    await startsFor(target.connectBridge).bind(phoneStart!.ref, gateway.remote, () => {}).admit();
+    launches.push(phoneStart!.ref.destination);
+    if (change === "claimed") gateway.owners[0]!.grants.set(gatewayId, 3);
+    if (change === "lost" || change === "claimed") throw new Error("lost answer");
+    return { updatedAt: 2 };
+  });
+  if (change === "revoke") target.grants.set(gatewayId, 3);
+  if (change === "exclude") await gateway.voice.tool("set_computer_use", { instanceId: target.id, use: "exclude" });
+  if (change === "change") {
+    const action = gateway.desks.get(gateway.remote)!.state.todos[0]!.action;
+    if (action?.type === "start_thread") action.directorDestination!.instanceId = gatewayId;
+  }
+  await person(gateway, line, "Go ahead and approve it.");
+  await vi.waitFor(() => expect(["allowed", "closed"]).toContain(line.state()));
+  const confirmed = change === "admit" || change === "receipt";
+  const unknown = change === "lost" || change === "claimed" || change === "receiptMissing" || change === "receiptDenied";
+  const admitted = confirmed || unknown;
+  if (change.startsWith("receipt")) expect(commands).toEqual(["command.dispatch", "command.receipt"]);
+  expect(run).toHaveBeenCalledTimes(admitted || refused ? 1 : 0);
+  expect(launches).toEqual(admitted ? [target.id] : []);
+  expect(line.state()).toBe(confirmed ? "allowed" : "closed");
+  if (refused) expect(gateway.voice.speak).toHaveBeenCalledWith(expect.stringContaining("That did not go through"));
+  if (unknown) expect(gateway.voice.speak).toHaveBeenCalledWith(expect.stringContaining("don’t know"));
+  if (refused || change === "receiptMissing" || change === "receiptDenied") {
+    const next = await gateway.voice.tool("ask_for_approval", args);
+    expect(next.value.needsTap).toBe(refused ? undefined : true);
+    expect(commands).toEqual(["command.dispatch", "command.receipt"]);
+  }
 });
