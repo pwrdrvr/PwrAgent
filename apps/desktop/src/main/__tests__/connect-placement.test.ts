@@ -47,6 +47,7 @@ async function fleet(scopes = 15n, grant: 3 | 7 = 7, routed?: { first: number; l
   const list = async (ids: readonly string[] = [gatewayId, ...ownerIds], cursor?: string, nextCursor?: string) => {
     const instances = ids.map(instanceId => ({
       instanceId, isLocal: instanceId === gatewayId, notes: "private", status: "connected",
+      host: { machineId: "mach_" + instanceId, platform: "darwin", cpuCount: 8 },
       capabilities: ["thread_navigation", "turn_control", "launchpad_metadata"],
     }));
     const { value, ok } = await voice.tool("list_federation_instances", { includeLoad: true, cursor }, async () => ({
