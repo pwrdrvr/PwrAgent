@@ -36,7 +36,7 @@ import { basename, isAbsolute, join, posix, win32 } from "node:path";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { checkHostFilePathSafety } from "../host-path-safety";
 import type { FederationPtyExitParams, FederationRemotePtyOperations } from "./federation-pty-service";
-import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
+import type { OwnerContext, QueryResult } from "../app-server/pwf3-domain-dispatch";
 import { FederationServices } from "./federation-services";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
@@ -561,12 +561,20 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
   // across asynchronous receipt handling, including concurrent leases.
   const leaseTarget = new AsyncLocalStorage<string>();
   let acknowledge: ReturnType<typeof createDesktopPlatformHandlers>["acknowledgePty"];
+  // A direct phone knows the paired host ID. A routed phone, like a
+  // desktop, addresses the selected computer by its federation ID.
+  function reviewOwner(context: OwnerContext) {
+    const session = app.operations.source(context.authenticatedOrigin)?.session;
+    if (!session?.authenticatedConnectIngress) return owner;
+    if (!app.operations.authorized(context)) throw new CommandError(E.ERR_SCOPE_DENIED);
+    return session.localId;
+  }
   function dispatcher() {
     const source = host.connectThreads?.threads;
     const decisions = source?.inbox && source.todos ? new ConnectInbox(source.inbox, source.todos, signal => source.index(signal)) : undefined;
     const ports = buildDesktopPlatformServices({
       owner, desktop: { ...desktop, decisions, launchpadAuthority: app.origins }, services: host.services(),
-      workspaceSession: viewer => ingress(viewer)?.signal,
+      reviewOwner, workspaceSession: viewer => ingress(viewer)?.signal,
       isThreadServices: (service): service is DesktopThreadServices => service instanceof DesktopThreadServices,
       pty: terminals.ports, leaseTarget,
       input: (caller, thread, text, refs) => refs.every(ref => ref.purpose === "threadFile")
@@ -803,7 +811,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         }
         if (request.tag === "git.review") {
           const target = request.selector.target;
-          if (context.callerNamespace || target.owner !== owner || !caps.includes("thread_detail")
+          if (context.callerNamespace || target.owner !== reviewOwner(context) || !caps.includes("thread_detail")
             || !canWatchGit(context.authenticatedOrigin, target.thread)) return false;
         }
         if ((request.tag === "git.workingState" || request.tag === "git.diff") && "selected" in request.selector) {

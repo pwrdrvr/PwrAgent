@@ -1,8 +1,10 @@
+import { generateKeyPairSync } from "node:crypto";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { Pwf3ProfileId, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { phoneGit, phoneMerge } from "@pwragent/shared/contracts/pwf3-phone";
 import type { ReviewPage } from "@pwragent/shared/contracts/pwf3-registry";
 import { pageUnifiedDiff } from "../pr-status/forge-pr-tool-shared";
+import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 import { connectPhone } from "./helpers/connect-phone";
 import { gatewayId, link, ownerIds, topology } from "./helpers/connect-topology";
 import { gitThread, mergeTarget, ownerGit } from "./helpers/phone-git";
@@ -10,7 +12,10 @@ import { gitThread, mergeTarget, ownerGit } from "./helpers/phone-git";
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({}) }));
 vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
 
-async function fixture(routed: boolean, lab: boolean, version = 21, ownerGitVersion?: number, scopes = phoneGit) {
+async function fixture(routed: boolean, lab: boolean, options: {
+  version?: number; ownerGitVersion?: number; scopes?: bigint; pairingId?: string;
+} = {}) {
+  const { version = 21, ownerGitVersion, scopes = phoneGit, pairingId } = options;
   const { gateway, owners: [owner], reads } = await topology(gatewayId, [ownerIds[0]], undefined, undefined, undefined, true);
   gateway.grants.set(owner!.id, 7);
   owner!.grants.set(gateway.id, 7);
@@ -19,7 +24,12 @@ async function fixture(routed: boolean, lab: boolean, version = 21, ownerGitVers
     owner!.carrier.profiles = new Map(owner!.carrier.profiles).set(Pwf3ProfileId.WORKSPACE_GIT, ownerGitVersion);
   }
   const hop = await link(gateway, owner!, version);
-  const phone = await connectPhone(gateway, reads, scopes, undefined, true, routed ? undefined : version);
+  const paired = pairingId ? {
+    id: pairingId, connectBridge: gateway.connectBridge,
+    identity: Pwf3IdentityKeyStore.fromPem(pairingId,
+      generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }).toString()),
+  } : gateway;
+  const phone = await connectPhone(paired, reads, scopes, undefined, true, routed ? undefined : version);
   onTestFinished(() => { phone.close(); hop.close(); });
   const node = routed ? owner! : gateway;
   const git = phone.viewer.git(routed ? node.id : undefined);
@@ -27,7 +37,7 @@ async function fixture(routed: boolean, lab: boolean, version = 21, ownerGitVers
   const repository = { provider: lab ? "gitlab" : "github", host: lab ? "gitlab.com" : "github.com", owner: "fixture", repo: "git" };
   const url = lab ? "https://gitlab.com/fixture/git/-/merge_requests/7" : mergeTarget.url;
   state.pr = { ...state.pr, url, provider: repository.host, baseSha: lab ? undefined : state.pr.baseSha };
-  const target = { owner: node.id, thread: gitThread, url, head: state.pr.headSha!, sourceBranch: "work", targetBranch: "main",
+  const target = { owner: routed ? node.id : paired.id, thread: gitThread, url, head: state.pr.headSha!, sourceBranch: "work", targetBranch: "main",
     ...(!lab && { base: state.pr.baseSha! }) };
   const source = { ...gitThread, repository, source: "provider", fetchedAt: 123, number: 7 };
   const message = { author: "Pat", body: { text: "<b>plain</b>", truncated: false } };
@@ -55,6 +65,28 @@ async function fixture(routed: boolean, lab: boolean, version = 21, ownerGitVers
   const advertised = () => gateway.connectBridge.ownerVersion(phone.session, owner!.id);
   return { target, git, state, live, reply, phone, writes, source, hop, advertised };
 }
+
+it.each([false, true])("binds review pages to the paired host locally and to the selected owner remotely (routed %s)", async routed => {
+  const pairingId = "00000000-0000-4000-8000-000000000099";
+  const { git, target, phone, reply, writes } = await fixture(routed, false, { pairingId });
+  const remote = routed ? ownerIds[0] : undefined;
+  expect(phone.session.localId).toBe(pairingId);
+  // Exercise owner admission independently of git.review's client-side identity check.
+  for (const owner of [gatewayId, routed ? pairingId : ownerIds[0]]) {
+    await expect(phone.viewer.operations(remote).read({
+      tag: "git.review", selector: { target: { ...target, owner }, section: "checks" },
+    })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  }
+  expect(reply).not.toHaveBeenCalled();
+  const first = await git.review({ target, section: "checks" });
+  expect(first.target.owner).toBe(remote ?? pairingId);
+  expect(first.next?.page).toBe(2);
+  const next = await git.review({ target: first.target, section: "checks", cursor: first.next });
+  expect(next.target).toEqual(first.target);
+  expect(next.next).toBeUndefined();
+  expect(reply).toHaveBeenCalledTimes(6);
+  expect(writes).toHaveLength(0);
+});
 
 it.each([false, true])("pages the selected review with no cross-owner fallback or writes (GitLab routed %s)", async routed => {
   const { git, target, reply, state, writes, advertised } = await fixture(routed, routed);
@@ -196,14 +228,16 @@ it("rejects a changed cursor and a denied read without exposing diagnostics", as
 it.each([
   [false, 18], [true, 18], [false, 19], [true, 19], [false, 20], [true, 20],
 ] as const)("never substitutes a general forge read on an older leg (routed %s, CONNECT %i)", async (routed, version) => {
-  const { git, target, reply } = await fixture(routed, false, version);
+  const { git, target, reply } = await fixture(routed, false, { version });
   await expect(git.review({ target, section: "checks" })).rejects.toThrow();
   expect(reply).not.toHaveBeenCalled();
 });
 
 it.each([[17, 2], [19, 3], [20, 3], [21, 2], [21, 3]])(
   "keeps ordinary merge and recovery on a CONNECT %i Git %i owner without attached review", async (version, gitVersion) => {
-    const { git, target, reply, phone, hop, writes, advertised } = await fixture(true, false, version, gitVersion, phoneMerge);
+    const { git, target, reply, phone, hop, writes, advertised } = await fixture(true, false, {
+      version, ownerGitVersion: gitVersion, scopes: phoneMerge,
+    });
     expect([phone.viewer.connect, phone.viewer.gitVersion]).toEqual([21, 4]);
     expect(hop.client.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(version);
     expect(hop.client.profiles?.get(Pwf3ProfileId.WORKSPACE_GIT)).toBe(gitVersion);
