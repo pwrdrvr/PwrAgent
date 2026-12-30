@@ -37,6 +37,7 @@ export interface SettingsPort {
   /** Leave Settings, with the label of what is behind it. */
   leave(): void;
   behind(): string;
+  voiceHostChanged?(): void;
   target: HTMLElement;
   preferences: PreferenceStore;
   app: AppFacts;
@@ -529,12 +530,15 @@ export class SettingsScreen {
       rows: [
         (computers.length > 1 || !!voice) && ["host", { kind: "choice", label: "Start calls on", value: voice?.id ?? "",
           note: missing ? "No longer paired. Choose a computer before calling."
-            : voice ? "Calls won’t switch to another computer." : "Prefers a connected computer that reaches the most others.",
+            : voice ? "Applies to the next call. Calls won’t switch to another computer."
+              : "Prefers a connected computer that reaches the most others.",
           options: [["", "Automatic"], ...computers.map(({ id, name }) => [id, name] as const),
             ...(missing ? [[voice.id, (voice.name || "Computer") + " (not paired)"] as const] : [])],
           set: id => {
             const picked = computers.find(item => item.id === id);
-            if (!id || picked) this.choose({ voiceComputer: picked && { id, name: picked.name } });
+            if (id && !picked) return;
+            this.choose({ voiceComputer: picked && { id, name: picked.name } });
+            port.voiceHostChanged?.();
           } }],
         ["approve", { kind: "switch", label: "Approve by voice", on: current.voiceApproval === "voice",
           note: "Off: approvals always need a tap.", set: on => this.choose({ voiceApproval: on ? "voice" : "tap" }) }],

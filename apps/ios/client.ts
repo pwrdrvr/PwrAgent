@@ -1669,12 +1669,12 @@ function openDashboard(returnTo?: ReviewReturn) {
   }))?.title, () => openSettings(undefined, true));
 
   function voiceHostChanged() {
-    if (!board.active) return;
+    if (tab !== "Inbox" || !board.active) return;
     const next = voiceComputer(), current = voice.currentHost;
     const chosen = preferences.current.voiceComputer;
     const viewer = typeof next === "string" ? undefined : activeDashboard?.viewer(next);
     const name = typeof next === "string" ? "" : displayName(next);
-    const nextLabel = current ? "Next call: " : "";
+    const nextLabel = current ? "Next call · " : "";
     const message = typeof next === "string" ? nextLabel + next
       : !viewer ? nextLabel + name + " isn’t connected." + (chosen ? " Calls won’t switch." : "")
       : chosen ? (current ? "Next call starts on " : "Calls start on ") + name + "."
@@ -2530,7 +2530,8 @@ function openDashboard(returnTo?: ReviewReturn) {
 
   const settingsScreen = new SettingsScreen({
     ...settingsPort,
-    behind: () => board.active ? "Factory" : tab,
+    behind: () => tab === "Inbox" && board.active ? "Factory" : tab,
+    voiceHostChanged,
     computers: () => owners.map(owner => {
       const { host, viewer } = owner, { since, until, problem, way = "cloudflare" } = connectionOf(host);
       return {

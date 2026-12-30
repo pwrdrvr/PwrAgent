@@ -761,3 +761,17 @@ it("returns to the filtered Factory page after changing the automatic gateway wi
   expect(document.activeElement).toBe(change);
   expect(reads).toBe(before);
 });
+
+it("labels the actual Settings destination after leaving Factory for Threads", async () => {
+  const page = await phone({ paired: {} });
+  page.at("inbox").click();
+  await page.tick();
+  await page.press("Factory", page.at("main"));
+  page.document.querySelector('[data-tab="Threads"]').click();
+  await page.tick();
+  await page.settings();
+  expect(page.at("back").textContent).toContain("Threads");
+  page.at("back").click();
+  await page.tick(400);
+  expect(page.at("title").textContent).toBe("Threads");
+});
