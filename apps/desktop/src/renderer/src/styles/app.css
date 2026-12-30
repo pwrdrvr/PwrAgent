@@ -75899,12 +75899,21 @@ button.usage-overview__table-row:is(.is-dimmed, .is-excluded) :is(.usage-overvie
 .usage-account-tokens__readout { min-height: 15px; margin: 6px 0 0; color: var(--text-secondary); font: 10px var(--font-mono); }
 .usage-account-tokens__note { margin: 2px 0 0; color: var(--text-muted); font-size: 10px; }
 
+/* Completed totals beside what was used in the period */
+.usage-attribution { display: flex; flex: none; flex-direction: column; align-items: flex-start; gap: 8px; padding: 12px 18px; border-bottom: 1px solid var(--border-subtle); }
+.usage-attribution__items { display: flex; flex-wrap: wrap; gap: 10px 28px; margin: 0; }
+.usage-attribution__item { display: flex; flex-direction: column; gap: 2px; min-width: 0; max-width: 300px; }
+.usage-attribution__item dt { color: var(--text-muted); font-size: 10px; }
+.usage-attribution__item dd { margin: 0; color: var(--text-secondary); font-size: 10px; }
+.usage-attribution__item dd strong { display: block; color: var(--text-primary); font: 600 13px var(--font-mono); }
+
 /* Timeline */
 .usage-timeline { flex: none; min-width: 0; margin: 0; padding: 14px 18px 8px; border-bottom: 1px solid var(--border-subtle); }
 .usage-timeline__head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; color: var(--text-muted); font-size: 10px; }
 .usage-timeline__spacer { flex: 1; }
-.usage-timeline__key { display: inline-flex; align-items: center; gap: 6px; }
+.usage-timeline__key { display: inline-flex; align-items: center; align-self: center; gap: 6px; }
 .usage-timeline__key-line { width: 14px; height: 0; border-top: 2px solid var(--text-primary); }
+.usage-timeline__key-hatch { width: 14px; height: 8px; border-radius: 2px; background: repeating-linear-gradient(135deg, var(--text-secondary) 0 2px, transparent 2px 5px); }
 .usage-timeline__key-line.is-forecast { border-top-style: dashed; border-top-color: var(--text-secondary); }
 .usage-timeline__key-line.is-short { border-top-color: var(--status-warning); }
 .usage-timeline__frame { display: grid; grid-template-columns: 44px minmax(0, 1fr) 36px; gap: 8px; margin-top: 10px; }
@@ -75921,8 +75930,10 @@ button.usage-overview__table-row:is(.is-dimmed, .is-excluded) :is(.usage-overvie
 .usage-timeline__bar.is-selected { position: relative; border-bottom-color: var(--accent); background: var(--bg-row-active); }
 .usage-timeline__bar.is-selected::after { content: ""; position: absolute; inset: 0; border: 1px solid var(--accent-border); border-bottom: 0; border-radius: 2px 2px 0 0; pointer-events: none; }
 .usage-timeline__stack { display: flex; flex-direction: column-reverse; width: 100%; min-height: 0; opacity: 0.85; }
-.usage-timeline__stack i { display: block; flex-basis: 0; min-height: 1px; }
+.usage-timeline__stack i { position: relative; display: block; flex-basis: 0; min-height: 1px; }
 .usage-timeline__bar:hover .usage-timeline__stack, .usage-timeline__bar:focus-visible .usage-timeline__stack, .usage-timeline__bar.is-selected .usage-timeline__stack { opacity: 1; }
+/* Stripes over part of a segment: cost used before the bar, or placed by estimate. */
+.usage-timeline__hatch { position: absolute; right: 0; bottom: 0; left: 0; background: repeating-linear-gradient(135deg, var(--bg-app) 0 2px, transparent 2px 5px); opacity: 0.7; pointer-events: none; }
 /* While a slice is read on hover, the rest of the chart steps back. */
 .usage-timeline__bars.is-dimmed .usage-timeline__bar:not(.is-shown) .usage-timeline__stack { opacity: 0.4; }
 .usage-timeline__stack i.is-hot { box-shadow: inset 0 0 0 1.5px var(--text-primary); }
@@ -76050,6 +76061,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .usage-icon-button:hover { color: var(--text-primary); }
 .usage-inspector h2 { margin: 6px 0; font-size: 15px; line-height: 1.4; overflow-wrap: anywhere; }
 .usage-inspector__owner { margin: 0; color: var(--text-muted); font-size: 11px; }
+.usage-workspace .usage-inspector__resets { margin: 8px 0 0; color: var(--text-secondary); font-size: 11px; line-height: 1.4; }
 .usage-inspector__open { display: inline-block; margin: 0 0 6px; font-size: 11px; }
 .usage-inspector__cost { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; margin: 12px 0; }
 .usage-inspector__cost strong { font: 600 22px var(--font-mono); }

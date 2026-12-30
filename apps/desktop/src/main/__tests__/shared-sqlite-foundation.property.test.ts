@@ -76,12 +76,13 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
   // workflow setup, bindings, event rules and action journal, cache-read
   // reporting, automation savings, Dreaming correction indexes, tool turn
   // summaries and the incident-only marker,
-  // the callback handle lookup index, the PWF3 command log, and the
-  // Dreaming review receipt and its open-card lookup.
+  // the callback handle lookup index, the PWF3 command log, the
+  // Dreaming review receipt and its open-card lookup, and usage checkpoints.
   // Restore the v80 SQL for the indexes replaced by v83 and v84.
   const compared = rows.filter(row =>
     row.tbl_name !== "owner_jobs"
     && row.tbl_name !== "pwf3_command_events"
+    && row.tbl_name !== "thread_usage_checkpoints"
     && row.name !== "idx_callback_handles_handle_expiry"
     && row.tbl_name !== "automation_savings"
     && row.tbl_name !== "automation_savings_usage"

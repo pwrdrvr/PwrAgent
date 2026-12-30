@@ -13,6 +13,11 @@ export type ReadUsageActivityRequest = {
    * refresh stays scoped to the Usage Activity surface. Older peers ignore it.
    */
   includeAccountTokenUsage?: boolean;
+  /**
+   * Return each row's `checkpoints` and `running` mark. Usage Activity asks;
+   * pace probes do not. An owner that predates them returns neither.
+   */
+  includeTimeline?: boolean;
 };
 
 /** One UTC day reported by a provider's account-wide token history endpoint. */
@@ -128,6 +133,29 @@ export type UsageActivityRow = {
    */
   accountKey?: string;
   rollup?: UsageActivityRollup;
+  /**
+   * The line's earlier running totals, oldest first. Absent for a line
+   * reported within one step, recorded before checkpoints existed, or read
+   * from an older owner: its cost can only be placed by its start and end.
+   */
+  checkpoints?: UsageCheckpoint[];
+  /** The owner has this turn running now. Absent proves nothing either way. */
+  running?: true;
+};
+
+/**
+ * A usage line's totals as last reported at `previousAt`, before the next
+ * report arrived at `at`. See `usage-timeline.ts`.
+ */
+export type UsageCheckpoint = {
+  previousAt: number;
+  at: number;
+  uncachedInputTokens: number;
+  cachedInputTokens: number;
+  /** A subset of `uncachedInputTokens`, as on the line. */
+  cacheWriteInputTokens: number;
+  outputTokens: number;
+  totalCostMicros: number;
 };
 
 export type ReadUsageActivityResponse = {

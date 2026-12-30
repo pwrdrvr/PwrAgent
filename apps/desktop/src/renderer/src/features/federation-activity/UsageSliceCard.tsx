@@ -1,5 +1,5 @@
 import type { CSSProperties, Ref } from "react";
-import { usageMoney, type UsageBucket, type UsageBucketMember } from "./usage-activity-presentation";
+import { usageCarryInText, usageMoney, usageMoneyEstimate, type UsageBucket, type UsageBucketMember, type UsagePlacement } from "./usage-activity-presentation";
 
 /** A thread, model, provider or instance as the chart names it, with what clicking its name does. */
 export type UsageChartMember = {
@@ -17,13 +17,14 @@ const count = (value: number, noun: string) => `${value} ${noun}${value === 1 ? 
  * stack order, top to bottom. Hovered, Other is one counted row; pinned, it
  * lists its members and each name opens its thread or toggles its filter.
  */
-export function UsageSliceCard({ ref, id, bucket, label, noun, pinned, hot, onHot, member, onUnpin, style }: {
+export function UsageSliceCard({ ref, id, bucket, label, noun, placement, pinned, hot, onHot, member, onUnpin, style }: {
   ref?: Ref<HTMLDivElement>;
   id: string;
   bucket: UsageBucket;
   label: string;
   /** The dimension in the singular: "thread", "model", … */
   noun: string;
+  placement: UsagePlacement;
   pinned: boolean;
   hot?: UsageSliceSegment;
   onHot: (segment: UsageSliceSegment | undefined) => void;
@@ -35,9 +36,16 @@ export function UsageSliceCard({ ref, id, bucket, label, noun, pinned, hot, onHo
   // highest series is the top segment.
   const charted = bucket.members.filter((item) => item.series !== undefined).sort((a, b) => b.series! - a.series!);
   const others = bucket.members.filter((item) => item.series === undefined);
-  const detail = (item: UsageBucketMember, title: string) => item.threads > 1
-    ? `${count(item.threads, "thread")} · ${count(item.rows, "turn")}`
-    : [count(item.rows, "turn"), ...item.owners.filter((owner) => owner !== title)].join(" · ");
+  const used = placement === "used";
+  const carryIn = usageCarryInText(bucket);
+  // Carry-in comes before the instance, which is what a long line cuts off.
+  const detail = (item: UsageBucketMember, title: string) => [
+    ...item.threads > 1 ? [count(item.threads, "thread")] : [],
+    count(item.rows, "turn"),
+    usageCarryInText(item),
+    ...item.threads > 1 ? [] : item.owners.filter((owner) => owner !== title),
+  ].filter(Boolean).join(" · ");
+  const amount = (item: { cost: number; estimated: number }) => used ? usageMoneyEstimate(item.cost, item.estimated) : usageMoney(item.cost);
   const row = (item: UsageBucketMember) => {
     const segment = item.series ?? "other";
     const named = member(item.key);
@@ -52,15 +60,16 @@ export function UsageSliceCard({ ref, id, bucket, label, noun, pinned, hot, onHo
             aria-pressed={named.onOpen ? undefined : named.filtered ?? false}>{named.title}{named.onOpen ? " ↗" : null}</button>
           : <span className="usage-slice-card__title">{named.title}</span>}
         <small>{detail(item, named.title)}</small></span>
-      <b>{usageMoney(item.cost)}</b>
+      <b>{amount(item)}</b>
     </li>;
   };
   return <div ref={ref} id={id} className={`usage-slice-card${pinned ? " is-pinned" : ""}`} style={style}
     role={pinned ? "group" : undefined} aria-label={pinned ? `${label} slice` : undefined}>
-    <div className="usage-slice-card__head"><span>{label}</span><strong>{usageMoney(bucket.cost)}</strong></div>
+    <div className="usage-slice-card__head"><span>{label}</span><strong>{amount(bucket)}</strong></div>
     <p className="usage-slice-card__sub">{bucket.rows
-      ? `${count(bucket.rows, "completed turn")} · ${count(bucket.members.length, noun)}`
-      : "No completed turns"}</p>
+      ? `${count(bucket.rows, used ? "turn" : "completed turn")} · ${count(bucket.members.length, noun)}`
+      : used ? "No usage reported" : "No completed turns"}</p>
+    {carryIn ? <p className="usage-slice-card__sub">{carryIn}, by turns that began before this bar</p> : null}
     {bucket.members.length ? <ul className="usage-slice-card__rows">
       {charted.map(row)}
       {pinned ? others.map(row) : others.length ? <li className={`usage-slice-card__row is-other${hot === "other" ? " is-hot" : ""}`}
@@ -68,7 +77,7 @@ export function UsageSliceCard({ ref, id, bucket, label, noun, pinned, hot, onHo
         <i className="usage-series--other" aria-hidden="true" />
         <span className="usage-slice-card__name"><span className="usage-slice-card__title">{count(others.length, `other ${noun}`)}</span>
           <small>{count(others.reduce((total, item) => total + item.rows, 0), "turn")}</small></span>
-        <b>{usageMoney(bucket.other)}</b>
+        <b>{amount({ cost: bucket.other, estimated: others.reduce((total, item) => total + item.estimated, 0) })}</b>
       </li> : null}
     </ul> : null}
     <div className="usage-slice-card__foot">{pinned

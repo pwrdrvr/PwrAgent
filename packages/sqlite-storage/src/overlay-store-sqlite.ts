@@ -85,6 +85,8 @@ import { ToolTurnEvidence } from "./tool-turn-evidence";
 import { readTokenMiserLegacyReplayCounts } from "./token-miser-legacy-replays";
 import { prepareSubthreadGroup } from "./subthread-group-sqlite";
 import { ThreadUsageActivityTable } from "./thread-usage-activities";
+import { INSERT_USAGE_CHECKPOINT_SQL, readUsageCheckpoints } from "./thread-usage-checkpoints";
+import { startsUsageCheckpoint, thinUsageCheckpoints } from "@pwragent/shared/usage-timeline";
 import { forgetWorkflowForgeBindings } from "./workflow-setup-store";
 import { sqliteUsageActivityChangeVersion } from "./sqlite-usage-activity-change-version";
 import { CodexEnvironmentLiveOutput } from "./codex-environment-live-output";
@@ -2882,6 +2884,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     let usageLineUpsert: BetterSqlite3.Statement | undefined;
     let liveUsageLineUpdate: BetterSqlite3.Statement | undefined;
     let liveUsageLineTouch: BetterSqlite3.Statement | undefined;
+    let usageCheckpointInsert: BetterSqlite3.Statement | undefined;
     let anyMutation = false;
     const singleTurnMemoCandidates = new Map<string, { threadId: string; turnId: string } | null>();
     const stagedBoundaryMemos = new Map<string, {
@@ -3220,6 +3223,20 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       } else {
         (usageLineUpsert ??= this.stateDb.raw.prepare(THREAD_USAGE_LINE_UPSERT_SQL)).run(rowParams);
         wroteLine = true;
+      }
+      // Rides this transaction, once per line per 5-minute step at most.
+      if (
+        wroteLine && existing && existingRow && !params.fromReplay
+        && (line.scope === "turn" || line.scope === "monitor")
+        && line.status !== "superseded"
+        && line.totalTokens > existing.totalTokens
+        && startsUsageCheckpoint(existingRow.updated_at, rowParams.updatedAt as number)
+      ) {
+        (usageCheckpointInsert ??= this.stateDb.raw.prepare(INSERT_USAGE_CHECKPOINT_SQL)).run(
+          line.usageLineId, rowParams.updatedAt, existingRow.updated_at,
+          existing.uncachedInputTokens, existing.cachedInputTokens, existing.cacheWriteInputTokens ?? 0,
+          existing.outputTokens, existing.totalCostMicros,
+        );
       }
       if (wroteLine) {
         anyMutation = true;
@@ -3859,7 +3876,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     // Never cache a transaction's snapshot or expose a cached object to callers.
     const dataVersion = db.pragma("data_version", { simple: true }) as number;
     const activityVersion = sqliteUsageActivityChangeVersion(db);
-    const windowKey = `${request.from}:${request.to}`;
+    const windowKey = `${request.from}:${request.to}:${request.includeTimeline === true}`;
     const cached = this.usageActivityCache;
     if (
       !db.inTransaction
@@ -4182,13 +4199,30 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       const reading = parseUsageLimitObservation(stored);
       if (reading) readings.set(stored, reading);
     }
+    const step = usageRollupStep(request.from, request.to);
+    const startOf = (row: ActivityRow) => row.activity_started_at ?? row.created_at;
+    // A line inside one step and one side of each window edge needs no split.
+    const checkpoints = readUsageCheckpoints(this.stateDb.raw, request.includeTimeline
+      ? visibleRows.filter((row) => {
+        const start = startOf(row);
+        return Math.floor(start / step) !== Math.floor(row.updated_at / step)
+          || (start < request.from && row.updated_at >= request.from)
+          || (start < request.to && row.updated_at >= request.to);
+      }).map((row) => row.usage_line_id)
+      : []);
+    const timelineOf = (row: ActivityRow) => {
+      const all = checkpoints.get(row.usage_line_id);
+      const kept = all && thinUsageCheckpoints(all, startOf(row), { from: request.from, to: request.to, step });
+      return kept?.length ? { checkpoints: kept } : {};
+    };
     return {
       limitHistory: [...readings.values()].sort((a, b) => a.observedAt - b.observedAt),
       truncated: rows.length > 5000,
       rows: [
         ...visibleRows.map((row) => ({
+          ...timelineOf(row),
           line: { ...threadUsageLineFromRow(row),
-            startedAt: row.activity_started_at ?? row.created_at,
+            startedAt: startOf(row),
             completedAt: row.activity_completed_at ?? undefined },
           title: titles.get(identityFor(row)) || row.thread_id,
           updatedAt: row.updated_at,

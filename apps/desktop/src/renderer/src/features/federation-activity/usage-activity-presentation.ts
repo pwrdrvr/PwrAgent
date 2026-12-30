@@ -3,6 +3,7 @@ import {
   usageChartStep,
   type UsageActivityRollup,
 } from "@pwragent/shared/contracts/usage-activity";
+import { usageIncurredIn, usageSegmentIn, usageSegments } from "@pwragent/shared/usage-timeline";
 import type { OwnedUsageRow } from "./usage-activity-summary";
 import { formatUsedPercent as usagePercent } from "../../lib/backend-status-format";
 import { projectLimit, type LimitPoint, type LimitProjection, type LimitSeries } from "./usage-limits";
@@ -22,6 +23,9 @@ export const usageMoney = (micros: number) =>
   micros > 0 && micros < 100
     ? "<$0.0001"
     : (micros > 0 && micros < 10_000 ? USD_SUBCENT_FORMAT : USD_STANDARD_FORMAT).format(micros / 1_000_000);
+/** An amount that is partly a time-proportional guess says so. */
+export const usageMoneyEstimate = (micros: number, estimatedMicros: number) =>
+  estimatedMicros > 0 ? `${usageMoney(micros)} est.` : usageMoney(micros);
 export const usageCount = (value: number) => COMPACT_COUNT_FORMAT.format(value);
 export const usageClock = (at: number) => new Date(at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 
@@ -99,6 +103,7 @@ export function limitPaceOutcomePhrases(projection: LimitProjection, latest: Lim
 export function usageNotCountedReason(row: OwnedUsageRow, from: number, to: number): string {
   if (usageActivityCoverage(row, from, to) === "unattributed") return "Not attributed to a turn";
   const start = row.line.startedAt ?? row.line.createdAt;
+  if (row.running) return "Still running; cost so far";
   if (row.line.completedAt === undefined) return "Still running, or its end was never recorded";
   if (start < from) return "Started before this period";
   return "Finished after this period";
@@ -137,9 +142,17 @@ export function usageDimensionValue(row: OwnedUsageRow, dimension: Exclude<Usage
  * completed turns, the threads those turns belong to, and their instances.
  * `series` is its chart color; a member without one stacks as Other.
  */
-export type UsageBucketMember = { key: string; series?: number; cost: number; rows: number; threads: number; owners: string[] };
+export type UsageBucketMember = {
+  key: string; series?: number; cost: number; rows: number; threads: number; owners: string[];
+  /** As on the bucket, for this member alone. */
+  carryIn: number; estimated: number;
+};
 export type UsageBucket = {
   from: number; to: number; cost: number; rows: number; series: number[]; other: number;
+  /** Cost in the bar that was used before it began. Always 0 when placed by use. */
+  carryIn: number;
+  /** How much of `carryIn`, or of a bar placed by use, was spread evenly over time. */
+  estimated: number;
   /** Everything stacked in the bucket, the most expensive first. */
   members: UsageBucketMember[];
 };
@@ -208,42 +221,86 @@ export function usageBucketLabel(bucket: { from: number; to: number }, today: nu
 }
 const pricedCost = ({ line }: OwnedUsageRow) => line.priceStatus === "priced" && line.currency === "USD" ? line.totalCostMicros : 0;
 
+/** Carry-in, or an estimate, this large a share of a bar is drawn on it. */
+export const USAGE_MATERIAL_SHARE = 0.1;
+
+/** "$253.10 est. used earlier", when enough of the cost was to be worth saying. */
+export function usageCarryInText(item: { cost: number; carryIn: number; estimated: number }): string | undefined {
+  return item.carryIn > 0 && item.carryIn >= item.cost * USAGE_MATERIAL_SHARE
+    ? `${usageMoneyEstimate(item.carryIn, item.estimated)} used earlier` : undefined;
+}
+
+/** What a chart puts in its bars: whole turns where they ended, or usage where it was reported. */
+export type UsagePlacement = "completion" | "used";
+
+type UsageBarPart = { index: number; cost: number; carryIn: number; estimated: number };
+
+function completionParts(row: OwnedUsageRow, bounds: ReadonlyArray<{ from: number; to: number }>): UsageBarPart[] {
+  const index = bucketIndex(row.line.completedAt, bounds);
+  if (index === undefined) return [];
+  const before = usageIncurredIn(row, -Infinity, bounds[index].from);
+  return [{ index, cost: pricedCost(row), carryIn: before.costMicros, estimated: before.estimatedMicros }];
+}
+
+function usedParts(row: OwnedUsageRow, bounds: ReadonlyArray<{ from: number; to: number }>): UsageBarPart[] {
+  if (bounds.length === 0) return [];
+  const parts = new Map<number, UsageBarPart>();
+  for (const segment of usageSegments(row)) {
+    let index = segment.from < bounds[0].from ? 0 : bucketIndex(segment.from, bounds) ?? bounds.length;
+    for (; index < bounds.length && bounds[index].from <= segment.to; index += 1) {
+      const { costMicros, estimatedMicros } = usageSegmentIn(segment, bounds[index].from, bounds[index].to);
+      if (costMicros <= 0) continue;
+      const part = parts.get(index);
+      if (part) { part.cost += costMicros; part.estimated += estimatedMicros; }
+      else parts.set(index, { index, cost: costMicros, carryIn: 0, estimated: estimatedMicros });
+    }
+  }
+  return [...parts.values()];
+}
+
 /**
- * Whole contained turns are placed at completion; these are not spend-rate
- * buckets. `seriesOf` names a row's chart series (0 to USAGE_SERIES - 1);
+ * Placed by `"completion"`, whole contained turns sit where they ended; these
+ * are not spend-rate buckets. Placed by `"used"`, each row's cost is split
+ * among the bars its usage was reported in, whether or not its turn ended. `seriesOf` names a row's chart series (0 to USAGE_SERIES - 1);
  * rows it leaves out stack as Other. `memberOf` names the thread, model,
  * provider or instance a row stacks under, and the thread it belongs to.
  */
-export function usageCompletionBuckets(rows: OwnedUsageRow[], from: number, to: number,
+export function usageBuckets(rows: OwnedUsageRow[], from: number, to: number,
   seriesOf: (row: OwnedUsageRow) => number | undefined = () => undefined,
   memberOf: (row: OwnedUsageRow) => { key: string; thread: string } = (row) => {
     const thread = JSON.stringify([row.owner, row.line.backend, row.line.threadId]);
     return { key: thread, thread };
   },
-  bounds: ReadonlyArray<{ from: number; to: number }> = usageBucketBounds(from, to)): UsageBucket[] {
-  const buckets = bounds.map((bound) => ({ ...bound, cost: 0, rows: 0, series: Array<number>(USAGE_SERIES).fill(0), other: 0,
+  bounds: ReadonlyArray<{ from: number; to: number }> = usageBucketBounds(from, to),
+  placement: UsagePlacement = "completion"): UsageBucket[] {
+  const buckets = bounds.map((bound) => ({ ...bound, cost: 0, rows: 0, carryIn: 0, estimated: 0, series: Array<number>(USAGE_SERIES).fill(0), other: 0,
     members: [] as UsageBucketMember[] }));
   const members = bounds.map(() => new Map<string, UsageBucketMember & { threadKeys: Set<string>; ownerNames: Set<string> }>());
   for (const row of rows) {
-    const index = bucketIndex(row.line.completedAt, bounds);
-    if (index === undefined) continue;
-    const bucket = buckets[index];
-    const cost = pricedCost(row);
-    bucket.rows += 1;
-    bucket.cost += cost;
+    const parts = placement === "used" ? usedParts(row, bounds) : completionParts(row, bounds);
+    if (!parts.length) continue;
     const series = seriesOf(row);
-    if (series === undefined) bucket.other += cost;
-    else bucket.series[series] += cost;
     const { key, thread } = memberOf(row);
-    let member = members[index].get(key);
-    if (!member) {
-      member = { key, series, cost: 0, rows: 0, threads: 0, owners: [], threadKeys: new Set(), ownerNames: new Set() };
-      members[index].set(key, member);
+    for (const { index, cost, carryIn, estimated } of parts) {
+      const bucket = buckets[index];
+      bucket.rows += 1;
+      bucket.cost += cost;
+      bucket.carryIn += carryIn;
+      bucket.estimated += estimated;
+      if (series === undefined) bucket.other += cost;
+      else bucket.series[series] += cost;
+      let member = members[index].get(key);
+      if (!member) {
+        member = { key, series, cost: 0, rows: 0, threads: 0, owners: [], carryIn: 0, estimated: 0, threadKeys: new Set(), ownerNames: new Set() };
+        members[index].set(key, member);
+      }
+      member.cost += cost;
+      member.carryIn += carryIn;
+      member.estimated += estimated;
+      member.rows += 1;
+      member.threadKeys.add(thread);
+      member.ownerNames.add(row.owner);
     }
-    member.cost += cost;
-    member.rows += 1;
-    member.threadKeys.add(thread);
-    member.ownerNames.add(row.owner);
   }
   buckets.forEach((bucket, index) => {
     bucket.members = [...members[index].values()]

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { UsageLimitObservation } from "@pwragent/shared/contracts/usage-activity";
 import {
-  buildLimitAccounts, fiveHourSeries, limitLabel, limitSeriesFor, projectLimit, seriesStart, sinceResetSeries, type LimitAccount,
+  buildLimitAccounts, fiveHourSeries, limitLabel, limitSeriesFor, projectLimit, seriesResetTimes, seriesStart, sinceResetSeries, type LimitAccount,
 } from "./usage-limits";
 
 const HOUR = 3_600_000;
@@ -506,3 +506,11 @@ describe("series lookup work", () => {
   });
 });
 
+it("counts the current window's start as a reset once, whether or not a reading caught it", () => {
+  const reset = (at: number, after: number, before: number) => ({ at, kind: "scheduled" as const, after, before });
+  // One reading: only the schedule knows.
+  expect(seriesResetTimes({ resets: [], windowStart: 500 })).toEqual([500]);
+  // Seen between two readings, and dated by the later one: the date the chart marks.
+  expect(seriesResetTimes({ resets: [reset(100, 90, 110), reset(520, 480, 520)], windowStart: 500 })).toEqual([100, 520]);
+  expect(seriesResetTimes({ resets: [reset(100, 90, 110)], windowStart: undefined })).toEqual([100]);
+});

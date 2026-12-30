@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import {
   parseUsageLimitProvider,
+  usageActivityCoverage,
   type ReadUsageActivityResponse,
   type UsageAnalysisModelBackend,
 } from "@pwragent/shared/contracts/usage-activity";
+import { usageIncurredIn } from "@pwragent/shared/usage-timeline";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { type AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { type DesktopHelperModelSettings } from "@pwragent/shared/helper-models";
@@ -25,13 +27,15 @@ import {
 import { UsageInspector, analysisModelKey, defaultAnalysisModel, parseAnalysisModelKey,
   type AnalysisModelChoice, type AnalysisScope, type UsageAnalysis } from "./UsageInspector";
 import { UsageSignals, groupSignals } from "./UsageSignals";
-import { USAGE_CUSTOM_RANGE_DEBOUNCE_MS, USAGE_SERIES, usageBucketBounds, usageBucketLabel, usageCompletionBuckets, usageDimensionValue, type UsageDimension, usageNotCountedReason, usageSpendStrip, usageMoney as money, usageCount as compact, usageClock } from "./usage-activity-presentation";
-import { buildLimitAccounts, fiveHourSeries, limitLabel, projectLimit, seriesStart, sinceResetSeries, type LimitAccount, type LimitSeries } from "./usage-limits";
+import { USAGE_CUSTOM_RANGE_DEBOUNCE_MS, USAGE_SERIES, usageBucketBounds, usageBucketLabel, usageBuckets, type UsagePlacement, usageDimensionValue, type UsageDimension, usageNotCountedReason, usageSpendStrip, usageMoney as money, usageMoneyEstimate, usageCount as compact, usageClock } from "./usage-activity-presentation";
+import { buildLimitAccounts, fiveHourSeries, limitLabel, projectLimit, seriesResetTimes, seriesStart, sinceResetSeries, unseenWindowStart, type LimitAccount, type LimitSeries } from "./usage-limits";
 import { accountTokenUsageAccountKey, buildAccountTokenAccounts, type AccountTokenAccount } from "./usage-account-tokens";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { summarizeUsageActivity, type OwnedUsageRow, type UsageGroup } from "./usage-activity-summary";
+import { summarizeUsageActivity, usageThreadKey, type OwnedUsageRow, type UsageGroup } from "./usage-activity-summary";
+import { attributeUsage } from "./usage-attribution";
+import { UsageAttributionBand } from "./UsageAttributionBand";
 import { readUsageActivityInPieces } from "./usage-activity-pieces";
 import { buildUsageAccounts, limitUsageAccountKey, usageAccountKey, usageAccountProvider, type UsageAccount } from "./usage-activity-accounts";
 import { USAGE_RESULTS_MAX_HEIGHT, USAGE_RESULTS_MIN_HEIGHT, clampUsageResultsHeight, readStoredUsageResultsHeight,
@@ -153,6 +157,7 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
   const [sort, setSort] = useState("cost");
   const [bucket, setBucket] = useState<number>();
   const [dimension, setDimension] = useState<UsageDimension>("thread");
+  const [placement, setPlacement] = useState<UsagePlacement>("completion");
   // One model, provider or instance the thread list is narrowed to from Spend by.
   const [facet, setFacet] = useState<string>();
   // Tri-state multi-select filters from the Overview band (unfiltered → include → exclude → unfiltered).
@@ -341,7 +346,7 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
           return {
             ...source,
             data: await readUsageActivityInPieces((window, includeTokens) => desktopApi!.readUsageActivity!({
-              from: window.from, to: window.to, federationTarget: source.target,
+              from: window.from, to: window.to, federationTarget: source.target, includeTimeline: true,
               ...(includeTokens ? { includeAccountTokenUsage: true } : {}),
             }), { from: start, to: end }, { includeAccountTokenUsage: includeAccountTokenUsage(source), shouldContinue }),
           };
@@ -477,45 +482,64 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
 
   const accountRows = useMemo(() => summary?.groups.flatMap((group) => group.rows) ?? [], [summary]);
   const included = useMemo(() => scopedSummary?.groups.flatMap((group) => group.rows) ?? [], [scopedSummary]);
+  // Everything reported by a turn the period touches: the total's turns, those
+  // that cross an edge, and those still running.
+  const placeable = useMemo(() => (summary?.rows ?? []).filter((row) => snapshot
+    && usageActivityCoverage(row, snapshot.from, snapshot.to) !== "unattributed"
+    && matchesTriStateFilter(providerFilters, overviewRowProviderLabel(row.line))
+    && matchesTriStateFilter(modelFilters, overviewRowModelKey(row.line))), [summary, snapshot, providerFilters, modelFilters]);
+  const attribution = useMemo(() => snapshot ? attributeUsage(placeable, snapshot.from, snapshot.to) : undefined, [placeable, snapshot]);
   const bucketBounds = useMemo(() => snapshot ? usageBucketBounds(snapshot.from, snapshot.to) : [], [snapshot]);
   const instances = (snapshot?.sources ?? []).filter((source) => source.data).length;
   const shownDimension: UsageDimension = (dimension === "instance" && instances < 2) || (dimension === "account" && !multipleAccounts)
     ? "thread" : dimension;
   // The five most expensive threads (or models, providers, instances) get
-  // chart colors; a thread keeps its color in every row, strip, and legend entry.
-  const { seriesIndex, rowSeries, facets, rowThread } = useMemo(() => {
-    const seriesIndex = new Map(shownDimension === "thread"
-      ? (scopedSummary?.groups ?? []).slice(0, USAGE_SERIES).map((group, index) => [group.key, index]) : []);
-    const nextRowSeries = new Map<OwnedUsageRow, number>();
-    let nextFacets: Array<{ value: string; cost: number }> = [];
-    if (shownDimension === "thread") {
-      for (const group of scopedSummary?.groups ?? []) {
-        const index = seriesIndex.get(group.key);
-        if (index !== undefined) for (const row of group.rows) nextRowSeries.set(row, index);
-      }
-    } else {
-      const costs = new Map<string, number>();
-      for (const row of included) {
-        const value = usageDimensionValue(row, shownDimension);
-        costs.set(value, (costs.get(value) ?? 0) + (row.line.priceStatus === "priced" && row.line.currency === "USD" ? row.line.totalCostMicros : 0));
-      }
-      nextFacets = [...costs].map(([value, cost]) => ({ value, cost })).sort((a, b) => b.cost - a.cost);
-      const index = new Map(nextFacets.slice(0, USAGE_SERIES).map((item, position) => [item.value, position]));
-      for (const row of included) {
-        const position = index.get(usageDimensionValue(row, shownDimension));
-        if (position !== undefined) nextRowSeries.set(row, position);
-      }
-    }
+  // chart colors; a thread keeps its color in every row, strip, and legend
+  // entry. "Most expensive" is by what the chart shows: whole completed turns,
+  // or what was used in the period, whichever turns used it.
+  const { seriesIndex, ranking, memberOf, threadRows } = useMemo(() => {
+    const completedGroups = scopedSummary?.groups ?? [];
     // A bucket member is the row's thread, model, provider or instance; its
     // thread is the group it rolls up to, so a helper counts as its parent.
-    const nextRowThread = new Map((scopedSummary?.groups ?? []).flatMap((group) => group.rows.map((row) => [row, group.key] as const)));
-    return { seriesIndex, rowSeries: nextRowSeries, facets: nextFacets, rowThread: nextRowThread };
-  }, [scopedSummary, included, shownDimension]);
-  const activeFacet = shownDimension !== "thread" && facet !== undefined && facets.some((item) => item.value === facet) ? facet : undefined;
-  const buckets = useMemo(() => snapshot ? usageCompletionBuckets(included, snapshot.from, snapshot.to, (row) => rowSeries.get(row), (row) => {
-    const thread = rowThread.get(row) ?? "";
-    return { key: shownDimension === "thread" ? thread : usageDimensionValue(row, shownDimension), thread };
-  }, bucketBounds) : undefined, [snapshot, included, rowSeries, rowThread, shownDimension, bucketBounds]);
+    const rowThread = new Map(completedGroups.flatMap((group) => group.rows.map((row) => [row, group.key] as const)));
+    // A turn outside the total stacks under its own thread, or its parent's
+    // when only the parent finished a turn here.
+    const groupKeys = new Set(completedGroups.map((group) => group.key));
+    const threadOf = (row: OwnedUsageRow) => {
+      const { backend, threadId, parentThreadId } = row.line;
+      const own = usageThreadKey(backend, threadId);
+      const parent = parentThreadId ? usageThreadKey(backend, parentThreadId) : own;
+      return rowThread.get(row) ?? (!groupKeys.has(own) && groupKeys.has(parent) ? parent : own);
+    };
+    const memberOf = (row: OwnedUsageRow) => {
+      const thread = threadOf(row);
+      return { key: shownDimension === "thread" ? thread : usageDimensionValue(row, shownDimension), thread };
+    };
+    // Over the whole period, so a turn that lies inside it is exact even where
+    // its split between bars is not.
+    let ranking: Array<{ value: string; cost: number; estimated: number }>;
+    if (placement === "completion" && shownDimension === "thread") {
+      ranking = completedGroups.map((group) => ({ value: group.key, cost: group.cost, estimated: 0 }));
+    } else {
+      const costs = new Map<string, { cost: number; estimated: number }>();
+      for (const row of placement === "used" ? placeable : included) {
+        const { costMicros, estimatedMicros } = placement === "used" && snapshot ? usageIncurredIn(row, snapshot.from, snapshot.to)
+          : { costMicros: row.line.priceStatus === "priced" && row.line.currency === "USD" ? row.line.totalCostMicros : 0, estimatedMicros: 0 };
+        const { key } = memberOf(row);
+        const known = costs.get(key);
+        costs.set(key, { cost: (known?.cost ?? 0) + costMicros, estimated: (known?.estimated ?? 0) + estimatedMicros });
+      }
+      ranking = [...costs].map(([value, used]) => ({ value, ...used })).filter(({ cost }) => cost > 0 || shownDimension !== "thread")
+        .sort((a, b) => b.cost - a.cost);
+    }
+    const seriesIndex = new Map(ranking.slice(0, USAGE_SERIES).map((item, index) => [item.value, index]));
+    const threadRows = new Map(placeable.map((row) => [usageThreadKey(row.line.backend, row.line.threadId), row] as const));
+    return { seriesIndex, ranking, memberOf, threadRows };
+  }, [snapshot, scopedSummary, included, placeable, shownDimension, placement]);
+  const activeFacet = shownDimension !== "thread" && facet !== undefined && ranking.some((item) => item.value === facet) ? facet : undefined;
+  const buckets = useMemo(() => snapshot ? usageBuckets(placement === "used" ? placeable : included, snapshot.from, snapshot.to,
+    (row) => seriesIndex.get(memberOf(row).key), memberOf, bucketBounds, placement) : undefined,
+  [snapshot, included, placeable, placement, seriesIndex, memberOf, bucketBounds]);
   const selectedInterval = bucket === undefined ? undefined : buckets?.[bucket];
   const clearOverviewFilters = () => {
     setProviderFilters({});
@@ -527,10 +551,11 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
   ].join(", ");
   const filteredSummary = useMemo(() => snapshot && (selectedInterval || activeFacet !== undefined)
     ? summarizeUsageActivity(included.filter((row) => (!selectedInterval
-      || (row.line.completedAt! >= selectedInterval.from && row.line.completedAt! < selectedInterval.to))
+      || (placement === "used" ? usageIncurredIn(row, selectedInterval.from, selectedInterval.to).costMicros > 0
+        : row.line.completedAt! >= selectedInterval.from && row.line.completedAt! < selectedInterval.to))
       && (activeFacet === undefined || usageDimensionValue(row, shownDimension as Exclude<UsageDimension, "thread">) === activeFacet)),
     snapshot.from, snapshot.to)
-    : scopedSummary, [snapshot, scopedSummary, included, selectedInterval, activeFacet, shownDimension]);
+    : scopedSummary, [snapshot, scopedSummary, included, selectedInterval, activeFacet, shownDimension, placement]);
   const normalizedSearch = search.toLocaleLowerCase();
   const groups = useMemo(() => {
     const base = filteredSummary?.groups ?? [];
@@ -540,12 +565,24 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
     return matched.sort((a, b) => sort === "tokens" ? (b.uncached + b.cached + b.output) - (a.uncached + a.cached + a.output)
       : sort === "recent" ? b.latestCompletedAt - a.latestCompletedAt : b.cost - a.cost);
   }, [filteredSummary, normalizedSearch, sort]);
+  // A chart placed by use holds turns the total, and so the thread list, leaves
+  // out: what each used in the selected bar, or in the whole period.
+  const usedOutside = useMemo(() => {
+    if (!snapshot || placement !== "used") return undefined;
+    const { from, to } = selectedInterval ?? snapshot;
+    const outside = new Set(summary?.excluded ?? []);
+    return new Map(placeable.filter((row) => outside.has(row))
+      .map((row) => [row, usageIncurredIn(row, from, to)] as const)
+      .filter(([, used]) => used.costMicros > 0));
+  }, [snapshot, summary, placeable, selectedInterval, placement]);
+  const usedInBar = selectedInterval ? usedOutside : undefined;
+  const onlyOutside = lens === "threads" && Boolean(usedInBar?.size);
   const excluded = useMemo(() => {
-    const base = summary?.excluded ?? [];
+    const base = usedInBar ? [...usedInBar.keys()] : summary?.excluded ?? [];
     return normalizedSearch
       ? base.filter((row) => `${row.title} ${row.owner}`.toLocaleLowerCase().includes(normalizedSearch))
       : base;
-  }, [summary, normalizedSearch]);
+  }, [summary, usedInBar, normalizedSearch]);
   const groupPresentation = useMemo(() => {
     const map = new Map<string, {
       strip: number[];
@@ -607,6 +644,10 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
   // Only a window anchored on the limit ends now and belongs beside its reset.
   const forecast = snapshot?.preset === "reset" || (snapshot?.preset === "five" && fiveHour) ? limitForecast(lineSeries) : undefined;
   const coverageKey = coverage.join("|");
+  // Only the turn's own account: another account's reset did not touch it.
+  const inspectedTurn = turn ?? inspected;
+  const inspectedLimits = inspectedTurn && limitAccounts.find((account) => limitUsageAccountKey(account) === usageAccountKey(inspectedTurn));
+  const inspectedSeries = (snapshot?.preset === "five" ? fiveHourSeries(inspectedLimits) : undefined) ?? sinceResetSeries(inspectedLimits);
   const openThread = (row: OwnedUsageRow) => desktopApi?.openUsageThreadInMainWindow && isAppServerBackendKind(row.line.backend)
     ? () => void desktopApi.openUsageThreadInMainWindow!({
       backend: row.line.backend as AppServerBackendKind, threadId: row.line.threadId,
@@ -621,7 +662,8 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
   const chartMember = (key: string): UsageChartMember => {
     if (shownDimension === "thread") {
       const group = groupsByKey.get(key);
-      return { title: group?.title ?? key, onOpen: group ? openThread(group.rows[0]) : undefined };
+      const row = group?.rows[0] ?? threadRows.get(key);
+      return { title: group?.title ?? row?.title ?? key, onOpen: row ? openThread(row) : undefined };
     }
     if (shownDimension === "account") {
       const title = accountLabels.get(key) ?? key;
@@ -838,14 +880,15 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
       <UsageAccountTokenTrend accounts={tokenAccounts} focusKey={focusKey ?? focus?.key} onFocus={setFocusKey}
         accountLabel={(account) => { const key = accountTokenUsageAccountKey(account); return key ? accountLabels.get(key) : undefined; }}
         measuredRows={accountRows} now={snapshot.readAt} legacyOwnerLabels={legacyTokenOwners} />
+      {attribution ? <UsageAttributionBand attribution={attribution} from={snapshot.from} now={snapshot.to}
+        onShowNotCounted={() => setLens("excluded")} /> : null}
       {buckets ? <UsageTimeline buckets={buckets} selected={bucket} onSelect={setBucket}
+        placement={placement} onPlacement={(next) => { setPlacement(next); setBucket(undefined); }}
         dimension={shownDimension} onDimension={(next) => { setDimension(next); setFacet(undefined); }}
         dimensions={["thread", "model", "provider", ...multipleAccounts ? ["account" as const] : [], ...instances > 1 ? ["instance" as const] : []]}
-        series={shownDimension === "thread"
-          ? (scopedSummary?.groups ?? []).slice(0, USAGE_SERIES).map((group) => ({ ...chartMember(group.key), cost: money(group.cost) }))
-          : facets.slice(0, USAGE_SERIES).map((item) => ({ ...chartMember(item.value), cost: money(item.cost) }))}
+        series={ranking.slice(0, USAGE_SERIES).map((item) => ({ ...chartMember(item.value), cost: usageMoneyEstimate(item.cost, item.estimated) }))}
         member={chartMember}
-        limit={lineSeries ? { label: limitLabel(lineSeries), points: lineSeries.points, resets: lineSeries.resets } : undefined}
+        limit={lineSeries ? { label: limitLabel(lineSeries), points: lineSeries.points, resets: lineSeries.resets, began: unseenWindowStart(lineSeries) } : undefined}
         forecast={forecast} /> : null}
       <div className={`usage-results${inspected ? " has-inspector" : ""}`} ref={resultsRef}
         style={effectiveResultsHeight === undefined ? undefined : { flex: "none", height: effectiveResultsHeight }}>
@@ -853,14 +896,18 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
           <div className="usage-results__toolbar">
             {lens === "threads" ? <span className="usage-results__title"><span className="usage-eyebrow">Threads</span> <span className="usage-subtle">{filteredSummary?.groups.length ?? 0}{filteredSummary !== summary ? ` of ${summary.groups.length}` : ""}</span></span>
               : <button type="button" className="usage-link" onClick={() => setLens("threads")}>← Threads</button>}
-            {selectedInterval && lens === "threads" ? <button type="button" className="usage-chip" aria-label="Clear time filter"
-              onClick={() => setBucket(undefined)}>Completed {usageBucketLabel(selectedInterval, snapshot.to)}<span aria-hidden="true">×</span></button> : null}
+            {selectedInterval && (lens === "threads" || usedInBar) ? <button type="button" className="usage-chip" aria-label="Clear time filter"
+              onClick={() => setBucket(undefined)}>{placement === "used" ? "Used" : "Completed"} {usageBucketLabel(selectedInterval, snapshot.to)}<span aria-hidden="true">×</span></button> : null}
             <span className="usage-controls__spacer" />
             <label className="usage-search"><span className="usage-sr-only">Find a thread</span><input placeholder="Find a thread…" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
             {lens === "threads" ? <label><span className="usage-sr-only">Sort threads</span><Select value={sort} onChange={setSort} options={[
               { value: "cost", label: "Highest cost" }, { value: "tokens", label: "Most tokens" }, { value: "recent", label: "Latest completion" },
             ]} /></label> : null}
           </div>
+          {usedOutside && lens === "threads" && (usedInBar || usedOutside.size) ? <p className="usage-list-note">
+            {usedInBar ? "Completed turns that used something in this bar, at their whole cost." : "Completed turns only."}
+            {usedOutside.size ? <> The {usedInBar ? "bar" : "chart"} also holds usage from {usedOutside.size} {usedOutside.size === 1 ? "turn" : "turns"} outside the total. <button type="button" className="usage-link"
+              onClick={() => setLens("excluded")}>List {usedOutside.size === 1 ? "it" : "them"}</button></> : null}</p> : null}
           {activeFacet !== undefined && lens === "threads" ? <div className="usage-filter-note">{DIMENSION_LABELS[shownDimension]}: {activeFacet}<button type="button" onClick={() => setFacet(undefined)}>Clear {DIMENSION_LABELS[shownDimension].toLocaleLowerCase()} filter ×</button></div> : null}
           {hasOverviewFilters && lens === "threads" ? <div className="usage-filter-note">Overview filter: {overviewFilterSummary}<button type="button" onClick={clearOverviewFilters}>Clear filters ×</button></div> : null}
           {lens === "excluded" ? <p className="usage-list-note">Only work that both started and finished in this period counts toward the total.
@@ -869,7 +916,7 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
           <div className="usage-thread-list">
             {lens === "threads" ? groups.slice(0, 250).map((group) => {
               const row = group.rows[0];
-              const series = seriesIndex.get(group.key);
+              const series = shownDimension === "thread" ? seriesIndex.get(group.key) : undefined;
               const presentation = groupPresentation.get(group.key);
               const strip = presentation?.strip ?? [];
               const stripMax = presentation?.stripMax ?? 1;
@@ -892,9 +939,11 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
               aria-label={`Inspect ${row.title}`} aria-pressed={selectedExcluded === row} onClick={() => inspectExcluded(row)}>
               <span className="usage-thread__identity"><span><strong>{row.title}</strong><small>{row.owner} · started {time(row.line.startedAt ?? row.line.createdAt)}</small></span></span>
               <span className="usage-thread__reason">{usageNotCountedReason(row, snapshot.from, snapshot.to)}</span>
-              <span className="usage-thread__cost"><strong>{row.line.priceStatus === "priced" && row.line.currency === "USD" ? money(row.line.totalCostMicros) : "Unpriced"}</strong><small>not counted</small></span>
+              <span className="usage-thread__cost"><strong>{row.line.priceStatus === "priced" && row.line.currency === "USD" ? money(row.line.totalCostMicros) : "Unpriced"}</strong><small>{usedInBar?.has(row) ? `${usageMoneyEstimate(usedInBar.get(row)!.costMicros, usedInBar.get(row)!.estimatedMicros)} in this bar` : "not counted"}</small></span>
             </button>)}
-            {(lens === "threads" ? groups : excluded).length === 0 ? <div className="usage-empty"><strong>{search || hasOverviewFilters || activeFacet !== undefined ? "No matching threads" : "No usage in this period"}</strong><p>{search ? "Try a thread title or instance name." : hasOverviewFilters || activeFacet !== undefined ? "Try adjusting or clearing active filters." : "Choose a longer period."}</p></div> : null}
+            {(lens === "threads" ? groups : excluded).length === 0 ? <div className="usage-empty"><strong>{search || hasOverviewFilters || activeFacet !== undefined ? "No matching threads"
+              : onlyOutside ? "No completed turns used anything in this bar" : "No usage in this period"}</strong><p>{search ? "Try a thread title or instance name." : hasOverviewFilters || activeFacet !== undefined ? "Try adjusting or clearing active filters."
+              : onlyOutside ? "The turns outside the total made up all of it." : "Choose a longer period."}</p></div> : null}
             {(lens === "threads" ? groups : excluded).length > 250 ? <p className="usage-list-note">Showing 250 results. Filter by thread name or choose a shorter period.</p> : null}
           </div>
           <div className="usage-list-footer"><span>{summary.groups.length} threads · {summary.contained} turns in the total</span>
@@ -905,6 +954,7 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
         {inspected ? <UsageInspector group={selectedGroup} row={selectedExcluded} total={total} turn={turn}
           onTurn={(row) => { setTurn(row); setScope("turn"); }} onClose={closeInspector}
           onOpenThread={openThread(inspected)}
+          resets={inspectedSeries ? { limit: limitLabel(inspectedSeries), at: seriesResetTimes(inspectedSeries) } : undefined}
           scope={scope} onScope={setScope}
           models={models} defaultModel={defaultModel} model={selectedModel} onModel={setModel}
           entryLimit={entryLimit} onEntryLimit={setEntryLimit} characterLimit={characterLimit} onCharacterLimit={setCharacterLimit}

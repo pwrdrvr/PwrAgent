@@ -25,6 +25,7 @@ export const PWF3_SCHEDULED_RETURN_VERSION = 19;
 export const PWF3_WINDOW_SUMMARY_VERSION = 20;
 export const PWF3_VISUALIZATION_PREVIEW_VERSION = 21;
 export const PWF3_VISUALIZATION_SNAPSHOT_VERSION = 22;
+export const PWF3_USAGE_TIMELINE_VERSION = 23;
 export const PWF3_LINK_REFUSAL_VERSION = 4;
 
 // A scope names the legs on which the requirement applies. In particular,
@@ -74,6 +75,7 @@ export const pwf3ProfileHistory = {
     [PWF3_WINDOW_SUMMARY_VERSION, "desktop", "windowSummary"],
     [PWF3_VISUALIZATION_PREVIEW_VERSION, "desktop", "visualizationPreview"],
     [PWF3_VISUALIZATION_SNAPSHOT_VERSION, "desktop", "visualizationSnapshot"],
+    [PWF3_USAGE_TIMELINE_VERSION, "desktop", "usageTimeline"],
   ],
   THREAD_TODOS: [[1, "todos", "threadTodos"]],
   THREAD_DEPENDENCIES: [[1, "desktop", "dependencies"]],
@@ -144,6 +146,7 @@ export const pwf3Implementations: Record<Leg, readonly string[]> = {
     "windowSummary",
     "visualizationPreview",
     "visualizationSnapshot", "voiceStart", "phoneRelay", "placement",
+    "usageTimeline",
     "threadTodos", "dependencies", "git", "selectedWorkspace", "mergeProposal", "voiceMergeCard", "attachedReview",
     "schedules", "messaging", "destinationLookup", "unbind", "factory",
     "research", "pty", "tcp", "declareLink", "threadServices", "servers", "stopServer", "linkRefusal", "checkouts",

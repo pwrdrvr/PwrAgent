@@ -15,6 +15,7 @@ import {
   PWF3_LAUNCH_ORIGIN_VERSION,
   PWF3_MCP_AUTHORIZATION_FAILURES_VERSION,
   PWF3_PIN_PAGE_VERSION,
+  PWF3_USAGE_TIMELINE_VERSION,
   PWF3_WINDOW_SUMMARY_VERSION,
   Pwf3CollectionId as Id,
 } from "@pwragent/shared/contracts/pwf3";
@@ -4500,9 +4501,12 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async readUsageActivity(request: Input<"readUsageActivity">) {
     const client = this.native();
     if (!client) return super.readUsageActivity(request);
-    const { from, to, includeAccountTokenUsage } = request;
+    const { from, to, includeAccountTokenUsage, includeTimeline } = request;
     const { report } = await client.read({ tag: "usage.activity", selector: {
-      thread: { backend: "codex", threadId: client.peer }, window: omitUndefinedFields({ from, to, includeAccountTokenUsage }),
+      thread: { backend: "codex", threadId: client.peer }, window: {
+        ...omitUndefinedFields({ from, to, includeAccountTokenUsage }),
+        ...(includeTimeline && client.threadsVersion >= PWF3_USAGE_TIMELINE_VERSION && { includeTimeline: true as const }),
+      },
     } });
     return report ?? unsupported();
   }

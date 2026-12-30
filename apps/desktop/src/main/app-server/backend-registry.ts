@@ -11411,6 +11411,7 @@ export class DesktopBackendRegistry {
               backend: row.line.backend, threadId: row.line.threadId,
             })?.title ?? row.title
           : row.title,
+        ...(request.includeTimeline && this.isUsageTurnRunning(row.line) ? { running: true as const } : {}),
       })),
       readAt: Date.now(),
       rateLimits: this.planLimits.limits("codex") ?? [],
@@ -11427,6 +11428,12 @@ export class DesktopBackendRegistry {
       ...(includeAccountTokenUsage
         ? { accountTokenUsage: codexAccountTokenUsage ? [codexAccountTokenUsage] : [] }
         : {}) };
+  }
+
+  /** An open ledger row alone cannot say this: an interrupted turn stays open. */
+  private isUsageTurnRunning({ backend, threadId, turnId, completedAt }: ThreadUsageLineRecord): boolean {
+    return completedAt === undefined && turnId !== undefined && isAppServerBackendKind(backend)
+      && this.context.turnState.activeTurnIdForThread({ backend, threadId }) === turnId;
   }
 
   /**

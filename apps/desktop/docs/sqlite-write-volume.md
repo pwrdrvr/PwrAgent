@@ -193,6 +193,14 @@ usage path projects about **109 MB/day** of WAL, down from **254 MB/day**.
 The workload controls compare versions and the patch. They do not estimate
 the share of each feature in the packaged capture.
 
+Usage checkpoints join that same transaction. When an update to a usage line
+falls in a later 5-minute step than the line's previous update, one row keeps
+the totals being replaced. The `usage-checkpoints-long-turn` budget measures
+120 flushes over 20 minutes: no added commit, five added rows, and 20.6 KB of
+added WAL, about 4.1 KB a row. A line adds at most 12 rows an hour, and an idle
+or repeated reading adds none. Ten turns reporting for eight hours a day
+project 960 rows, or about **4 MB/day**.
+
 The existing Codex cadence runner provided a second control with 20,000
 seeded usage rows and five samples per case. During the active phase, median
 WAL bytes for 600 changing samples fell from 3,971,712 to 1,516,192, a **62%**
