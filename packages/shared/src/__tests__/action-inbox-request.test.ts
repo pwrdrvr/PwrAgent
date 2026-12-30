@@ -31,6 +31,16 @@ const ask = (questions: { title: string; options: string[] | null }[]) => buildO
   questions: [{ backend: "codex", threadId: "t", messageId: "m", createdAt: 1, questions }] })[0]!;
 
 describe("action inbox requests", () => {
+  it("names MCP cancellation for the request it answers, including forms", () => {
+    for (const wait of [form({}), form({ city: { type: "string" } })]) {
+      const choice = buildInboxRequestDetail(wait).choices.find(({ effect }) => effect === "cancel")!;
+      expect(choice.label).toBe("Cancel request");
+      expect(resolveInboxDecision(wait, choice.id, none)).toEqual({
+        type: "respond", response: { action: "cancel", content: null, _meta: null },
+      });
+    }
+  });
+
   it("shows the whole command, its folder and why it was asked", () => {
     const detail = buildInboxRequestDetail(command({ command: "rm -rf build && make", cwd: "/repo/app", reason: "Clean build" }));
     expect(detail.sections).toEqual(expect.arrayContaining([

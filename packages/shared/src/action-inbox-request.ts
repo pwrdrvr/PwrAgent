@@ -8,6 +8,7 @@ import {
   type InboxSection,
 } from "./action-inbox";
 import { approvalChoices, type ApprovalChoice } from "./approval-choices";
+import { MCP_CANCEL_REQUEST_LABEL } from "./mcp-elicitation-purpose";
 import { codexAsyncQuestionItemId, formatCodexAsyncQuestionReply } from "./codex-async-questions";
 import type { SubmitServerRequestRequest } from "./contracts/agent";
 import type {
@@ -209,7 +210,7 @@ function mcpDetail(wait: OperatorWait): Body {
   const unsupported = fields.find((field) => field.kind === "secret" || (field.kind === "unsupported" && field.required));
   const refuse: InboxChoice[] = [
     { id: "decline", label: "Decline", effect: "decline", role: "decline" },
-    { id: "cancel", label: "Cancel turn", effect: "cancel", role: "other" },
+    { id: "cancel", label: MCP_CANCEL_REQUEST_LABEL, effect: "cancel", role: "other" },
   ];
   if (unsupported) {
     return { sections, fields: [], choices: refuse, note: unsupported.kind === "secret"

@@ -2092,7 +2092,12 @@ describe("DesktopBackendRegistry", () => {
     await emitCompletedTurn(registry, backend, caller.threadId, caller.turnId);
   });
 
-  it("clears a command approval from idle get_thread_status after composer Stop, even after a cancelled MCP prompt", async () => {
+  const codexApprovals = [
+    { method: "item/commandExecution/requestApproval", response: { decision: "cancel" } },
+    { method: "item/fileChange/requestApproval", response: { decision: "cancel" } },
+    { method: "item/permissions/requestApproval", response: { permissions: {}, scope: "turn" } },
+  ] as const;
+  it.each(codexApprovals)("clears $method from idle get_thread_status after composer Stop following an MCP cancel", async ({ method, response }) => {
     const worker = { backend: "codex", threadId: "worker" } as const;
     const target = { threadId: worker.threadId, turnId: "current" };
     const codexClient = new MockBackendClient({
@@ -2123,10 +2128,10 @@ describe("DesktopBackendRegistry", () => {
     expect(codexClient.interruptTurnCallCount).toBe(0);
     expect(registry.getActiveTurnForThread(worker)).toMatchObject(target);
 
-    const approval = codexClient.emitRequest({
-      method: "item/commandExecution/requestApproval",
-      params: { ...target, itemId: "command", requestId: "approval", command: "pwd" },
-    });
+    const approval = Promise.allSettled([codexClient.emitRequest({
+      method,
+      params: { ...target, itemId: "item", requestId: "approval" },
+    })]);
     await waitForCondition(() => Boolean(registry.getPendingRequestForThread(worker)));
     await registry.interruptTurn({ ...worker, turnId: target.turnId });
     const status = await registryModules(registry).threadInspectionTools.handleThreadInspectionRequest({
@@ -2137,7 +2142,39 @@ describe("DesktopBackendRegistry", () => {
     expect(status).toMatchObject({ ok: true, data: { thread: { status: "idle" } } });
     expect(status).not.toHaveProperty("data.thread.pendingApprovals");
     expect(status).not.toHaveProperty("data.thread.pendingApprovalGuidance");
-    await expect(approval).resolves.toEqual({ decision: "cancel" });
+    expect(await approval).toEqual([{ status: "fulfilled", value: response }]);
+  });
+
+  it.each([
+    { stop: undefined, status: "interrupted" },
+    { stop: "previous", status: "interrupted" },
+    { stop: "current", status: "completed" },
+  ] as const)("retains answerable approvals without a matching confirmed stop ($stop, $status)", async ({ stop, status }) => {
+    const codexClient = new MockBackendClient({});
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    onTestFinished(() => registry.close());
+    const target = { threadId: "worker", turnId: "current" };
+    const worker = { backend: "codex", threadId: target.threadId } as const;
+    if (stop === "previous") {
+      await emitStartedTurn(registry, worker.backend, target.threadId, stop);
+      await registry.interruptTurn({ ...worker, turnId: stop });
+      await emitCompletedTurn(registry, worker.backend, target.threadId, stop);
+    }
+    await emitStartedTurn(registry, worker.backend, target.threadId, target.turnId);
+    const approvals = Promise.allSettled(codexApprovals.map(({ method }) => codexClient.emitRequest({
+      method, params: { ...target, requestId: method, itemId: method },
+    })));
+    await waitForCondition(() => registry.listPendingServerRequests().length === codexApprovals.length);
+    if (stop === target.turnId) await registry.interruptTurn({ ...worker, turnId: stop });
+    await codexClient.emit({
+      method: "turn/completed",
+      params: { ...target, turn: { id: target.turnId, status, output: [] } },
+    });
+    expect(registry.listPendingServerRequests()).toHaveLength(codexApprovals.length);
+    for (const { method, response } of codexApprovals) {
+      await registry.submitServerRequest({ ...worker, turnId: target.turnId, requestId: method, response });
+    }
+    expect(await approvals).toEqual(codexApprovals.map(({ response }) => ({ status: "fulfilled", value: response })));
   });
 
   it("reports a local backend turn-control capability denial", async () => {

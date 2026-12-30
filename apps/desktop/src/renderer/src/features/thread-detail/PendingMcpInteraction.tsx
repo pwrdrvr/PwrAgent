@@ -5,6 +5,7 @@ import {
   type ThreadTodoMergeMethod,
 } from "@pwragent/shared/contracts/thread-todos";
 import { type ForgeApprovalRememberOptionId } from "@pwragent/shared/contracts/forge-agent-tools";
+import { MCP_CANCEL_REQUEST_LABEL } from "@pwragent/shared/mcp-elicitation-purpose";
 import { placeListbox, Select, type ListboxPlacement } from "../../components/Select";
 import { CheckIcon, ChevronDownIcon } from "../../icons";
 import { openExternalUrl } from "../../lib/open-external-url";
@@ -254,7 +255,7 @@ export function PendingMcpInteraction(props: PendingMcpInteractionProps) {
               void props.onSubmit(props.state, "cancel");
             }}
           >
-            Cancel turn
+            {MCP_CANCEL_REQUEST_LABEL}
           </button>
           <button
             className="button button--ghost"

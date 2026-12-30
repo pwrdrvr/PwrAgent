@@ -31633,16 +31633,22 @@ export class DesktopBackendRegistry {
       const withdrawnForgeApprovals: AppServerPendingRequestNotification[] = [];
       const { threadId } = event.notification.params;
       const withdrawn = new Set(this.pendingServerRequests.forEndedTurn(event.backend, threadId, completedTurnId));
-      // Ordinary approvals can outlive a turn. Withdraw a command only when
-      // Codex confirms interruption of the exact turn we asked it to stop.
+      // Ordinary approvals can outlive a turn. Withdraw provider approvals
+      // only after Codex confirms the exact stop. Questionnaires and durable
+      // workflow cards retain their own answer and withdrawal rules.
       const stopped = event.backend === "codex"
-        && (event.notification.method === "turn/cancelled" || completedTurnStatus === "interrupted")
+        && (event.notification.method === "turn/cancelled"
+          || (event.notification.method === "turn/completed" && completedTurnStatus === "interrupted"))
         && this.requestedTurnStops.get(buildThreadIdentityKey(event.backend, threadId)) === completedTurnId;
       for (const key of this.pendingServerRequests.forRaisedTurn(event.backend, threadId, completedTurnId)) {
         const pending = this.pendingServerRequests.get(key);
-        if (stopped && pending?.notification.method === "item/commandExecution/requestApproval") {
+        if (!pending || withdrawn.has(key)) continue;
+        const method = pending.notification.method;
+        if (stopped && (method === "item/commandExecution/requestApproval"
+          || method === "item/fileChange/requestApproval"
+          || method === "item/permissions/requestApproval")) {
           withdrawn.add(key);
-        } else if (pending && !withdrawn.has(key)) {
+        } else {
           pending.raisedTurnEnded = true;
         }
       }

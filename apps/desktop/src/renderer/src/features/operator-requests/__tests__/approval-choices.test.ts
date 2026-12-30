@@ -47,7 +47,7 @@ describe("approvalChoices for a forge approval", () => {
     expect(choices.alternatives.map((choice) => choice.label)).toEqual([
       "Always allow Codex in pwrdrvr/PwrAgent",
       "Always allow gpt-5.5 in pwrdrvr/PwrAgent",
-      "Cancel turn",
+      "Cancel request",
     ]);
     const remember = choices.alternatives.find((choice) => choice.id === "remember:agent_model")!;
     expect(remember.effect).toBe("allow");

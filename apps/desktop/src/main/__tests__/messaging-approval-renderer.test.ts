@@ -123,6 +123,7 @@ describe("buildApprovalIntent", () => {
         },
         {
           id: "approval:mcp:cancel",
+          label: "Cancel request",
           decision: "cancel",
           response: { action: "cancel", content: null, _meta: null },
         },
