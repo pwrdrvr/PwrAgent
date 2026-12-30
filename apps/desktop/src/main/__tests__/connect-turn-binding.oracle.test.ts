@@ -93,6 +93,14 @@ it("requires a consumer decision for every registered variant", () => {
   expect(() => consumers({ ...pwf3Operations[0]!, method: "future.read" })).toThrow("no consumer");
 });
 
+it.each(["scan", "threads"])("keeps computer %s on direct verified ingress", variant => {
+  const op = getPwf3Operation("connect.computers", variant)!;
+  expect(consumers(op).delegatedPhone).toBe("outside delegated unary RPCs");
+  expect(() => consumers({ ...op, requiresConnectIngress: false })).toThrow("wrong phone ingress");
+  const grant = getPwf3Operation("connect.phoneGrant")!.variants[0]!;
+  expect(() => consumers({ ...op, phoneRoute: grant.phoneRoute })).toThrow("wrong delegated RPC consumer");
+});
+
 it("accepts only the delegated grant probe and denies direct phone ingress", () => {
   const grant = pwf3Operations.find(op => op.method === "connect.phoneGrant" && op.variant === undefined)!;
   expect(consumers(grant).delegatedPhone).toBe("ConnectDelegation");

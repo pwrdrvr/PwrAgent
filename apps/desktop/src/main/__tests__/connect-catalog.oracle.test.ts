@@ -10,7 +10,12 @@ import { ScriptedComputer } from "./helpers/connect-computer";
 import { connectPhone, phoneIdentity } from "./helpers/connect-phone";
 import { gatewayId, link, ownerIds, thread, topology } from "./helpers/connect-topology";
 
-vi.mock("../app-server/navigation-query-source", () => ({ loadLocalNavigationQueryIndex: async () => ({ threads: [], directories: [] }) }));
+vi.mock("../app-server/navigation-query-source", () => ({
+  loadLocalNavigationQueryIndex: async () => ({
+    threads: [{ id: "same", source: "codex", title: "Direct", linkedDirectories: [], inbox: { inInbox: false }, prs: [] }],
+    directories: [],
+  }),
+}));
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({}) }));
 vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
 
@@ -109,6 +114,32 @@ it.each([31, 32, 65])("reaches permitted extras without replacing the dashboard 
   const after = await viewer.read("collection.read", dashboard);
   expect(after.get(10)).toEqual(head.get(10));
   expect(after.get(2)).toEqual(head.get(2));
+});
+
+it.each([21, 24])("reads activity on the 32nd direct owner at CONNECT %i", async version => {
+  const { gateway, owners, reads, candidates } = await topology(gatewayId, [identity(32)]);
+  const remote = owners[0]!;
+  gateway.grants.set(remote.id, 7);
+  remote.grants.set(gateway.id, 7);
+  const direct = Array.from({ length: 31 }, (_, i) => new ScriptedComputer(identity(i + 1), 1));
+  for (const peer of direct) {
+    peer.connect(gateway.connectBridge);
+    candidates.set(peer.id, undefined);
+  }
+  const desktop = await link(gateway, remote, version);
+  const pin = { ...gateway, id: pairing, identity: { ...gateway.identity, id: pairing } };
+  const phone = await connectPhone(pin, reads, 15n);
+  onTestFinished(() => {
+    phone.close();
+    desktop.close();
+    for (const peer of direct) peer.link?.abort();
+  });
+  const { viewer } = phone;
+  const page = await viewer.read("connect.computers", tuple("scan"));
+  const selected = await viewer.read("connect.computers", tuple("threads", page.get(1), remote.id));
+  expect(rows(selected.get(2))[0]!.get(1)).toBe(thread.id);
+  const result = await readHistory(viewer, { ...thread, remote: remote.id }, undefined, "name", true, true);
+  expect(transcriptItems(result.get(1))[0]!.get(3)).toBe(remote.state.text);
 });
 
 it.each([
