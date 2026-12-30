@@ -297,8 +297,11 @@ The phone's worker differs from the desktop Director's:
   observations only for a phone allowed to start threads. The final page of
   an authenticated voice listing with
   `includeLoad` asks each permitted computer once, with up to six reads at a
-  time and a 2.5 second deadline for the whole group. Machine-purpose notes
-  are omitted from the voice assistant’s computer listing.
+  time and a 2.5 second deadline for the whole group. Within that same
+  budget the gateway rechecks relayed grants after collecting the reports.
+  It checks its own sharing switches again before disclosing local readings.
+  A refused grant removes the destination from suggestions. An absent
+  observation alone does not. The listing omits machine-purpose notes.
 - Capacity sharing reports the machine pool's total and granted CPU units and
   the number of waiting requests. Factory reservations already use this pool.
   An isolated development pool, a disabled checkout service or an unresolved

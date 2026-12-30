@@ -330,12 +330,16 @@ it.each(["sharing", "grant"] as const)("withholds accepted launch details on los
 it.each([16, 32, 64])("bounds placement reads by distinct owners and six concurrent probes (%i)", async n => {
   const f = fixture();
   let active = 0, peak = 0;
-  const probe = vi.fn(async () => {
+  const observe = async () => {
     active++;
     peak = Math.max(peak, active);
     await Promise.resolve();
     active--;
-    return () => ({ sampledAt: Date.now(), connection: "wired" as const });
+  };
+  const confirm = vi.fn(observe);
+  const probe = vi.fn(async () => {
+    await observe();
+    return Object.assign(() => ({ sampledAt: Date.now(), connection: "wired" as const }), { confirm });
   });
   f.reach.placement = probe;
   const instances = Array.from({ length: n }, (_, i) => machine("owner-" + i));
@@ -343,6 +347,7 @@ it.each([16, 32, 64])("bounds placement reads by distinct owners and six concurr
   expect(probe).not.toHaveBeenCalled();
   await f.invoke("list_federation_instances", { includeLoad: true, cursor: "more" }, { instances: [machine("owner-0")] });
   expect(probe).toHaveBeenCalledTimes(n);
+  expect(confirm).toHaveBeenCalledTimes(n);
   expect(peak).toBe(6);
 });
 
