@@ -19,7 +19,7 @@ const PROJECT_LIMIT = 100;
 const NOTICE_LIMIT = 100;
 const ROW_LIMIT = 200;
 const READ_LIMIT = 32;
-const priority = { needs_you: 0, failed: 1, held: 2, paused: 3, not_checking: 4, unknown: 5, working: 6, quiet: 7, recent: 8 };
+const priority = { needs_you: 0, failed: 1, held: 2, paused: 3, not_checking: 4, unknown: 5, working: 6, queued: 7, quiet: 8, recent: 9 };
 const number = (n?: number) => n !== undefined && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
 const safeId = (id: string) => isThreadLinkId(id) && !/[\p{Cc}\p{Cf}\uD800-\uDFFF]/u.test(id);
 const ref = (thread: NavigationThreadSummary) => ({ backend: thread.source, threadId: thread.id });

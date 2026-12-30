@@ -14,7 +14,7 @@ export type PhoneBoard = { status: Missing } | {
 
 const readMask = 3;
 const priority: Record<Row["state"], number> = {
-  needs_you: 0, failed: 1, not_checking: 2, held: 3, paused: 4, unknown: 5, working: 6, quiet: 7, recent: 8,
+  needs_you: 0, failed: 1, not_checking: 2, held: 3, paused: 4, unknown: 5, working: 6, queued: 7, quiet: 8, recent: 9,
 };
 const text = (value: unknown, max: number) => typeof value === "string" && !!value.trim() && value.length <= max;
 const available = (access: number | "offline") => access !== "offline" && (access & readMask) === readMask;

@@ -720,7 +720,7 @@ export const connectFactoryMetadata = row({ total: u32 });
 // must be read again on its own computer using the phone's current grant.
 export const connectFactoryBoardRow = row({
   kind: one("project", "workflow", "autopilot", "backlog", "notice"),
-  state: one("working", "quiet", "held", "paused", "failed", "unknown", "needs_you", "recent", "not_checking"),
+  state: one("working", "quiet", "held", "paused", "failed", "unknown", "needs_you", "recent", "not_checking", "queued"),
   title: units(200), projectKey: opt(text(64, 1)), project: opt(units(100)), detail: opt(units(300)),
   updatedAt: opt(u53), until: opt(u53), checkedAgoMs: opt(u53), thread: opt(threadKey),
   todoId: opt(id), steps: opt(array(units(120), 8)), partial: opt(bool),

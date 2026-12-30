@@ -7,7 +7,7 @@ import type { InboxRoute } from "./inbox-reads";
 
 const states = {
   working: "Working", quiet: "Quiet", held: "Held", paused: "Paused", failed: "Failed",
-  unknown: "Unknown", needs_you: "Needs you", recent: "Recent", not_checking: "Not checking",
+  unknown: "Unknown", needs_you: "Needs you", recent: "Recent", not_checking: "Not checking", queued: "Queued",
 };
 const kinds = { workflow: "Workflow", autopilot: "Autopilot", backlog: "Backlog", notice: "Notice", project: "Project" };
 
@@ -201,6 +201,7 @@ export class FactoryBoard {
     section("Check status", work.filter(({ row }) => row.state === "unknown" || row.state === "not_checking"));
     section("Projects", shown.filter(item => item.row.kind === "project"));
     section("Working", work.filter(({ row }) => row.state === "working"));
+    section("Queued", work.filter(({ row }) => row.state === "queued"));
     section("Recent", work.filter(({ row }) => row.state === "recent"));
     const focus = document.activeElement;
     const key = focus && this.feed.contains(focus) ? focus.getAttribute("data-key") : undefined;
