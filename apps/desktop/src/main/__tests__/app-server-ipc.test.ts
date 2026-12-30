@@ -17588,6 +17588,65 @@ describe("app server ipc", () => {
     expect(await local("get_forge_status", {}, context)).toMatchObject({ source: "cache", observations: [{ pr: { state: "failing" } }] });
   });
 
+  it("never pairs a live forge observation with a merge verdict for the cached head", async () => {
+    const { getDesktopAppServerService } = await import("../app-server/desktop-app-server-service");
+    const { PrReviewOfferCoordinator } = await import("../pr-status/pr-review-offer-coordinator");
+    const thread = { backend: "codex" as const, threadId: "thread-1" };
+    const cached = githubPr({ number: 944, org: "example", repo: "project", state: "passing",
+      url: "https://github.com/example/project/pull/944", headSha: "a".repeat(40) });
+    const live = { ...cached, headSha: "b".repeat(40) };
+    const key = buildPullRequestStatusKey(cached);
+    listThreads.mockResolvedValue([{ id: thread.threadId, source: thread.backend, title: "Fixture", linkedDirectories: [], updatedAt: 2000 }] as never);
+    getThreadOverlayState.mockResolvedValue({ ...thread, executionMode: "default", prs: [cached] });
+    registerAppServerIpcHandlers();
+    const service = getDesktopAppServerService();
+    const original = service["prReviewOfferCoordinator"];
+    const coordinator = new PrReviewOfferCoordinator({
+      getPr: () => cached,
+      ownerThread: async () => thread,
+      threadPrKeys: () => [key],
+      directories: () => [],
+      identity: {
+        gitProcessCount: 0, readReviewedBranchHead: vi.fn(), changeIdentity: vi.fn(), resolveTargetTip: vi.fn(),
+      },
+      recordFixedThrough: vi.fn(),
+      cards: { findByDependency: vi.fn(), findOpenByKey: vi.fn(), reconcileOffer: vi.fn() },
+      listReviews: () => [{ ...thread, id: "review", sourceKey: "managed-review:1", title: "Code review",
+        status: "handled", createdAt: 1, updatedAt: 1, items: [],
+        context: { workspacePath: "/fixture", headCommit: cached.headSha, pullRequest: cached } }],
+    });
+    const owner = vi.spyOn(service as unknown as { prReviewOfferOwner: () => Promise<typeof thread> }, "prReviewOfferOwner");
+    const refresh = vi.spyOn(service, "refreshThreadPullRequests");
+    try {
+      service["prReviewOfferCoordinator"] = coordinator;
+      service["prStatusRegistry"].set(key, { pr: cached, fetchedAt: 1 });
+      service["setThreadPrAttachment"](buildThreadIdentityKey(thread.backend, thread.threadId), {
+        backend: thread.backend, prs: [cached], primaryRepoKey: "github.com/example/project",
+      });
+      owner.mockResolvedValue(thread);
+      const local = setForgeReadHandlers.mock.calls.at(-1)?.[0];
+      const context = { ...thread, transport: "mcp" };
+      const ready = { reviewReadiness: [{ readiness: "ready_to_merge", headSha: cached.headSha, reviewId: "review" }] };
+      expect(await service.getThreadPullRequestAutomationStatus(thread)).toMatchObject(ready);
+      expect(await local("get_forge_status", {}, context)).toMatchObject({ prAutomation: ready });
+      fetchPullRequestByUrl.mockResolvedValueOnce(live);
+      const refreshed = await local("get_forge_status", { refresh: true, url: live.url }, context);
+      const changed = { reviewReadiness: [{ readiness: "status_changed", headSha: live.headSha, reviewed: false }] };
+      expect(refreshed).toMatchObject({ observations: [{ pr: live }], prAutomation: changed });
+      refresh.mockResolvedValueOnce({ ...thread, provider: "github.com", ghAvailable: true, prs: [live] });
+      expect(await service.checkThreadPullRequestStatusForTool(thread)).toMatchObject({
+        data: { pullRequestStatus: { prs: [live], prAutomation: changed } },
+      });
+      expect(await service.getThreadPullRequestAutomationStatus(thread)).toMatchObject(ready);
+    } finally {
+      refresh.mockRestore();
+      owner.mockRestore();
+      service["prReviewOfferCoordinator"] = original;
+      service["setThreadPrAttachment"](buildThreadIdentityKey(thread.backend, thread.threadId), undefined);
+      service["prStatusRegistry"].delete(key);
+    }
+  });
+
   it.each([false, true])("forge branch refresh preserves whether GitHub answered (%s)", async (answered) => {
     const { ForgePrFetcher } = await vi.importActual<typeof import("../pr-status/forge-pr-fetcher")>("../pr-status/forge-pr-fetcher");
     const { appServerService } = await import("../shell/ipc/app-server");

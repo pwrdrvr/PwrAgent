@@ -135,6 +135,12 @@ describe("PR review readiness", () => {
     }));
   });
 
+  it.each(["coverage_pending", "status_changed"] as const)("retains merge restrictions during %s", (readiness) => {
+    const params = { prNumber: 7, readiness, reviewed: false };
+    expect(describePrReviewReadiness({ ...params, neverMergeProject: "Fork" })).toContain("never merges");
+    expect(describePrReviewReadiness({ ...params, noMergePermission: true })).toContain("do not have permission");
+  });
+
   it("never tells the agent a merge is coming while the head is unreviewed or findings are open", () => {
     const readiness = fc.constantFrom<PrReviewReadiness>(
       "draft", "no_head", "queued", "conflicting", "ci_pending", "ci_failing", "ci_untested", "needs_review", "findings_open", "ready_to_merge",

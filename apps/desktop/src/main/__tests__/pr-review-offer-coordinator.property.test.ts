@@ -81,6 +81,7 @@ class World {
   ci: Ci = "pending";
   lifecycle: "open" | "merged" = "open";
   base = "main";
+  baseSha?: string;
   viewerCanMerge?: boolean;
   stackUnavailable = false;
   heldBy?: string;
@@ -102,6 +103,8 @@ class World {
   };
   readonly turnState = new RegistryTurnState();
   beforeChangeIdentity?: () => void;
+  beforeBranchHead?: () => Promise<void>;
+  beforeStackEvidence?: () => void;
 
   constructor() {
     this.head = this.commit(this.newChange());
@@ -125,6 +128,7 @@ class World {
       title: "Add the thing",
       headRefName: "feature",
       baseRefName: this.base,
+      ...(this.baseSha ? { baseSha: this.baseSha } : {}),
       headSha: this.head,
       state: this.ci,
       checkState: this.ci,
@@ -169,6 +173,7 @@ const identity = (world: World): PrChangeIdentitySource => ({
   },
   // The reviewed checkout is on the PR branch and at the PR head.
   readReviewedBranchHead: async () => {
+    if (world.beforeBranchHead) await world.beforeBranchHead();
     world.gitProcesses += 1;
     return world.head;
   },
@@ -209,11 +214,14 @@ function createHarness(
     neverMergeRefusal: () => neverMerge() ? "canvas never merges its pull requests." : undefined,
     getPr: () => world.pr(),
     stackHold: async () => world.heldBy ? { reason: world.heldBy, lowerKey: prKeyFor(1) } : undefined,
-    stackMergeEvidence: async () => ({
-      blocked: world.stackUnavailable || world.base !== "main" || [...world.lowers.values()].includes("open"),
-      lowerKeys: [...world.lowers.keys()].map(prKeyFor),
-      retryOnObservation: world.stackUnavailable,
-    }),
+    stackMergeEvidence: async () => {
+      world.beforeStackEvidence?.();
+      return {
+        blocked: world.stackUnavailable || world.base !== "main" || [...world.lowers.values()].includes("open"),
+        lowerKeys: [...world.lowers.keys()].map(prKeyFor),
+        retryOnObservation: world.stackUnavailable,
+      };
+    },
     isLowerPolled: () => world.lowerPolled,
     now: () => world.clock,
     directories: () => ["/work/project"],
@@ -457,6 +465,164 @@ it("discards stale coverage when a result lands during Git lookup", async () => 
     await transition(harness, CI_GREEN);
     expect(openOfferCards(todos)).toEqual([]);
     expect(reconcile.mock.calls).toEqual([]);
+  } finally {
+    harness.close();
+  }
+});
+
+it.each(["fixed through", "clean review"])("keeps late status reads and offers on the settled head (%s)", async (source) => {
+  const captureStarted = Promise.withResolvers<void>();
+  const capture = Promise.withResolvers<void>();
+  const reading = Promise.withResolvers<void>();
+  const staleAnswer = Promise.withResolvers<boolean>();
+  let reads = 0;
+  const harness = createHarness(undefined, undefined, undefined, undefined, async () => {
+    if (++reads === 2) reading.resolve();
+    return await staleAnswer.promise;
+  });
+  const { coordinator, world, todos } = harness;
+  try {
+    recordReview(world, source === "fixed through" ? 3 : 0);
+    world.head = world.commit(world.newChange());
+    world.ci = "passing";
+    const head = world.head;
+    if (source === "fixed through") {
+      world.beforeBranchHead = async () => {
+        captureStarted.resolve();
+        await capture.promise;
+      };
+      coordinator.handleReviewChanged(settleLatestOpen(world)!);
+      await captureStarted.promise;
+    }
+
+    // Both readers see the old anchor. Let the owner publish the new
+    // evidence and reconcile the card before either old answer returns.
+    const status = coordinator.assess(THREAD, PR_KEY, { coverage: true });
+    const offer = coordinator.evaluate(THREAD, PR_KEY);
+    await reading.promise;
+    if (source === "fixed through") capture.resolve();
+    else coordinator.handleReviewChanged(recordReview(world, 0));
+    await coordinator.idle();
+    const expected = { readiness: "ready_to_merge", reviewId: world.newestCovering()!.id };
+    expect(await coordinator.assess(THREAD, PR_KEY)).toMatchObject({ ...expected, headSha: head, openFindings: 0 });
+    expect(openOfferCards(todos).map((card) => card.action?.type)).toEqual(["merge_pull_request"]);
+
+    staleAnswer.resolve(false);
+    const late = await Promise.all([status, offer]);
+    expect(late.map((result) => result?.readiness)).toEqual([expected.readiness, expected.readiness]);
+    expect(late[0]).toMatchObject({ ...expected, headSha: head, openFindings: 0 });
+    expect(openOfferCards(todos).map((card) => card.action?.type)).toEqual(["merge_pull_request"]);
+  } finally {
+    capture.resolve();
+    staleAnswer.resolve(false);
+    harness.close();
+  }
+});
+
+it.each(["status", "merge card"])("honors findings arriving during the %s stack check", async (reader) => {
+  const harness = createHarness();
+  const { coordinator, world, todos } = harness;
+  try {
+    world.ci = "passing";
+    await reviewChanged(harness, recordReview(world, 0));
+    world.beforeStackEvidence = () => {
+      world.beforeStackEvidence = undefined;
+      coordinator.handleReviewChanged(recordReview(world, 1));
+    };
+    if (reader === "status") {
+      expect(await coordinator.assess(THREAD, PR_KEY)).toMatchObject({ readiness: "findings_open", openFindings: 1 });
+    } else {
+      expect(await coordinator.mergeOfferRefusal(THREAD, PR_KEY)).toEqual(expect.any(String));
+    }
+    await coordinator.idle();
+    expect(openOfferCards(todos)).toEqual([]);
+  } finally {
+    harness.close();
+  }
+});
+
+it("rechecks the registry when a fresh PR head arrives during a cached status read", async () => {
+  const harness = createHarness();
+  const { coordinator, world } = harness;
+  try {
+    world.ci = "passing";
+    await reviewChanged(harness, recordReview(world, 0));
+    world.beforeStackEvidence = () => {
+      world.beforeStackEvidence = undefined;
+      const previous = world.pr();
+      world.head = world.commit(world.newChange());
+      coordinator.handleTransition(computePrStatusTransition(previous, world.pr())!);
+    };
+    const read = await coordinator.assess(THREAD, PR_KEY, { coverage: true });
+    await coordinator.idle();
+    expect(read).toMatchObject({ readiness: "needs_review", headSha: world.head, headCovered: false });
+    expect(read).toEqual(await coordinator.assess(THREAD, PR_KEY, { coverage: true }));
+  } finally {
+    harness.close();
+  }
+});
+
+it("keeps the offer and snapshot consistent when only the base tip advances", async () => {
+  const harness = createHarness();
+  const { coordinator, world, todos } = harness;
+  try {
+    world.ci = "passing";
+    world.baseSha = "a".repeat(40);
+    recordReview(world, 0);
+    const snapshot = world.pr();
+    world.beforeStackEvidence = () => { world.baseSha = "b".repeat(40); };
+    await coordinator.evaluate(THREAD, PR_KEY);
+    expect(openOfferCards(todos).map((card) => card.action?.type)).toEqual(["merge_pull_request"]);
+    expect(await coordinator.assess(THREAD, PR_KEY, { snapshot })).toMatchObject({ readiness: "ready_to_merge" });
+  } finally {
+    harness.close();
+  }
+});
+
+it("fails closed if the owner stops during merge-card admission", async () => {
+  const harness = createHarness();
+  const { coordinator, world } = harness;
+  try {
+    world.ci = "passing";
+    recordReview(world, 0);
+    world.beforeStackEvidence = () => coordinator.close();
+    expect(await coordinator.mergeOfferRefusal(THREAD, PR_KEY)).toEqual(expect.any(String));
+  } finally {
+    harness.close();
+  }
+});
+
+it("reconciles from recorded evidence if fixed-through capture fails", async () => {
+  const harness = createHarness();
+  const { world, todos } = harness;
+  try {
+    world.ci = "passing";
+    world.beforeBranchHead = async () => { throw new Error("checkout unavailable"); };
+    await reviewChanged(harness, recordReview(world, 0));
+    expect(openOfferCards(todos).map((card) => card.action?.type)).toEqual(["merge_pull_request"]);
+  } finally {
+    harness.close();
+  }
+});
+
+it.each(["handled", "dismissed"] as const)("defers a review offer while Git is capturing a %s settlement", async (status) => {
+  const harness = createHarness(undefined, undefined, undefined, undefined, async () => false);
+  const { coordinator, world, todos } = harness;
+  try {
+    recordReview(world, 3);
+    world.head = world.commit(world.newChange());
+    world.ci = "passing";
+    let during;
+    world.beforeBranchHead = async () => {
+      during = await coordinator.assess(THREAD, PR_KEY, { coverage: true });
+      await coordinator.evaluate(THREAD, PR_KEY);
+    };
+    const reconcile = vi.spyOn(todos, "reconcileOffer");
+    const review = settleLatestOpen(world)!;
+    review.status = status;
+    await reviewChanged(harness, review);
+    expect(during).toMatchObject({ readiness: "coverage_pending", headCovered: false });
+    expect(reconcile.mock.calls.map(([plan]) => plan.raise?.action.type)).toEqual(["merge_pull_request"]);
   } finally {
     harness.close();
   }
@@ -1088,6 +1254,16 @@ describe("PR review and merge offers", () => {
       harness.coordinator.reevaluate([PR_KEY]);
       await harness.coordinator.idle();
       expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["merge_pull_request"]);
+
+      answer = "pending";
+      harness.world.ci = "pending";
+      expect(await harness.coordinator.mergeOfferRefusal(THREAD, PR_KEY)).toContain("checking review coverage");
+      harness.world.ci = "passing";
+      const status = await harness.coordinator.assess(THREAD, PR_KEY, { coverage: true });
+      harness.world.viewerCanMerge = false;
+      await harness.coordinator.evaluate(THREAD, PR_KEY);
+      expect(status).toMatchObject({ readiness: "coverage_pending", headCovered: false });
+      expect(openOfferCards(harness.todos)).toEqual([]);
     } finally {
       harness.close();
     }

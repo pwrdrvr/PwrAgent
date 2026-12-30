@@ -10047,7 +10047,12 @@ class DesktopAppServerService {
       branch: thread.observedGitBranch ?? thread.gitBranch,
       artifactDirectory: threadArtifactDirectory({ backend, threadId }),
     }, context.signal);
-    const prAutomation = await this.getThreadPullRequestAutomationStatus({ backend, threadId }, { backend: context.backend, threadId: context.threadId });
+    const snapshots = operation === "get_forge_status"
+      ? (result as { observations: Array<{ pr: PrSummary }> }).observations.map(({ pr }) => pr)
+      : undefined;
+    const prAutomation = await this.getThreadPullRequestAutomationStatus(
+      { backend, threadId }, { backend: context.backend, threadId: context.threadId }, "selected-stack", snapshots,
+    );
     return { ...(result as Record<string, unknown>), backend, threadId, prAutomation };
   }
 
@@ -10123,6 +10128,8 @@ class DesktopAppServerService {
         threadId,
       },
       context,
+      "selected-stack",
+      response.prs,
     );
 
     return {
@@ -11271,6 +11278,7 @@ class DesktopAppServerService {
     },
     context?: PwrAgentThreadInspectionContext,
     stackCheckoutSource: "selected-stack" | "pr-watch" = "selected-stack",
+    snapshots?: readonly PrSummary[],
   ): Promise<ThreadPullRequestAutomationStatus> {
     const overlay = await this.getOverlayStore().getThreadOverlayState(params);
     const autoFixEnabled = overlay?.prAutoDispatchEnabled === true;
@@ -11366,11 +11374,12 @@ class DesktopAppServerService {
       `Auto-fix is switched off for ${pr.org}/${pr.repo}#${pr.number} in this thread, so PwrAgent will not start a repair turn for it here. Do not poll its CI or create a monitor in its place; the operator can switch it back on in the thread's Pull requests panel or the composer's Auto-fix menu.`);
     const everyPrSwitchedOff = primaryPrs.length > 0
       && primaryPrs.every((pr) => pr.autoFixOff === true || handsOffUrls.has(pr.url));
-    const reviewReadiness = (await this.readPrReviewReadiness(params, primaryPrs))
+    const assessments = (await this.readPrReviewReadiness(params, primaryPrs, snapshots))
       .filter((entry) => !handsOffUrls.has(entry.prUrl));
+    const reviewReadiness = assessments.map(({ coveragePending: _pending, ...entry }) => entry);
     const neverMerge = forgeProject && projectNeverMerges(forgeProject.automation) ? forgeProject.label : undefined;
     const mergeBranches = projectMergeBranches(forgeProject?.automation);
-    const readinessGuidance = reviewReadiness
+    const readinessGuidance = assessments
       .filter((entry) => entry.readiness !== "closed")
       .map((entry) => {
         const matchedPr = primaryPrs.find((pr) => pr.url === entry.prUrl);
@@ -11381,7 +11390,7 @@ class DesktopAppServerService {
         );
         return describePrReviewReadiness({
           prNumber: entry.prNumber,
-          readiness: entry.readiness as Parameters<typeof describePrReviewReadiness>[0]["readiness"],
+          readiness: entry.coveragePending ? "coverage_pending" : entry.readiness as Parameters<typeof describePrReviewReadiness>[0]["readiness"],
           ...(entry.headSha ? { headSha: entry.headSha } : {}),
           reviewed: entry.reviewed,
           ...(entry.openFindings !== undefined ? { openFindings: entry.openFindings } : {}),
@@ -17045,15 +17054,20 @@ class DesktopAppServerService {
   private async readPrReviewReadiness(
     thread: PrReviewOfferThread,
     prs: PrSummary[],
-  ): Promise<ThreadPullRequestReviewReadiness[]> {
+    snapshots?: readonly PrSummary[],
+  ): Promise<Array<ThreadPullRequestReviewReadiness & { coveragePending?: boolean }>> {
     const coordinator = this.prReviewOfferCoordinator;
     if (!coordinator) return [];
-    const readiness: ThreadPullRequestReviewReadiness[] = [];
+    const readiness: Array<ThreadPullRequestReviewReadiness & { coveragePending?: boolean }> = [];
     for (const pr of prs.slice(0, 3)) {
       const prKey = getPrStatusKey(pr);
       const owner = await this.prReviewOfferOwner(prKey);
       if (owner?.backend !== thread.backend || owner.threadId !== thread.threadId) continue;
-      const assessment = await coordinator.assess(thread, prKey, { coverage: true })
+      // A forge snapshot is read-only. Never pair it with a different
+      // head's review or publish it as a polling transition.
+      const observed = snapshots?.find((candidate) => getPrStatusKey(candidate) === prKey);
+      const snapshot = observed && stabilizeGithubPrMergeState(this.prStatusRegistry.get(prKey)?.pr, observed);
+      const assessment = await coordinator.assess(thread, prKey, { coverage: true, snapshot })
         .catch(() => undefined);
       if (!assessment) continue;
       readiness.push({
@@ -17062,6 +17076,7 @@ class DesktopAppServerService {
         readiness: assessment.readiness,
         ...(assessment.headSha ? { headSha: assessment.headSha } : {}),
         reviewed: assessment.headCovered,
+        ...(assessment.coveragePending ? { coveragePending: true } : {}),
         ...(assessment.reviewId ? { reviewId: assessment.reviewId } : {}),
         ...(assessment.openFindings !== undefined ? { openFindings: assessment.openFindings } : {}),
       });
