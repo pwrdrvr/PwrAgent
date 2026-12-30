@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LOST_MS, MUTED_END_MS, PhoneCall, SILENT_END_MS, VoiceBlocked } from "../apps/ios/voice-call";
+import { encodeCbor } from "../packages/federation/src/pwf3/cbor";
 import { voiceLine } from "../apps/ios/voice-line";
 import { phoneSound, voiceFleet } from "./ios-voice-fixture.mjs";
 
@@ -834,6 +835,92 @@ it("does not let the timer from a healed gap end a second gap", async () => {
   expect(call.view.state).toBe("lost");
   await tick(1);
   expect(call.view.dropped).toBe(true);
+  await gone(it);
+});
+
+// A tool can commit before its reply is lost. Only a delivered completion
+// clears that uncertainty. Neither repeated events nor a new line convey consent.
+it.each(["pending", "lost reply", "confirmed", "end", "locked", "interrupted"])(
+  "fences replacement across a repeated tool event and media failure (%s)", async outcome => {
+    const { call, state, sound, line } = await running();
+    const tool = { kind: "tool", use: 1, tool: "send_message_to_thread" };
+    line.tell(said("Send the update", "user"), { ...tool, state: "running" });
+    await tick();
+    const gate = Promise.withResolvers();
+    state.slow = gate.promise;
+    line.repeats = 2;
+    line.cut();
+    await tick();
+    if (outcome !== "pending") line.tell({ ...tool, state: "done" });
+    if (outcome === "end") call.end();
+    if (outcome === "locked") {
+      state.hidden = true;
+      call.visible(false);
+      state.blocked = "Unlock first";
+    }
+    if (outcome === "interrupted") call.interrupt("phone", true);
+    if (outcome === "lost reply") sound.peers[0].become("failed");
+    gate.resolve();
+    await tick();
+    sound.peers[0].become("failed");
+    await tick(60_000);
+    expect(call.over).toBe(true);
+    expect(!!call.view.dropped).toBe(outcome === "confirmed");
+    if (outcome === "pending" || outcome === "lost reply") expect(call.view.reason).toContain("Check");
+    expect(call.view.words.map(word => word.text)).toEqual(["Send the update"]);
+    expect(line.tags.filter(tag => tag === "start")).toHaveLength(1);
+    expect(line.pushes.some(change => change.text !== undefined)).toBe(false);
+    expect(state.dials).toBe(2);
+    expect(sound.live).toBe(0);
+    expect(sound.opened).toBe(1);
+  },
+);
+
+it("stops dialing after one control outage even when every open fails immediately", async () => {
+  const it = await running(), { line, state, call } = it;
+  const before = state.dials;
+  line.refuse = new Error("Offline");
+  line.cut();
+  await tick(19_999);
+  expect(call.over).toBe(false);
+  expect(state.dials - before).toBe(10);
+  await tick(1);
+  expect(call.over).toBe(true);
+  await tick(40_000);
+  expect(state.dials - before).toBe(10);
+  expect(call.view.dropped).toBeFalsy();
+  await gone(it, true);
+});
+
+it.each([32, 64, 128])("bounds a quiet reconnect after %i acknowledged sentences", async count => {
+  const it = await running({ fleet: { version: 19 } });
+  const { call, fleet, line, sound } = it;
+  line.tell(...Array.from({ length: count }, (_, i) => said("Sentence " + i)));
+  await tick();
+  expect(call.view.words.at(-1).text).toBe("Sentence " + (count - 1));
+  const open = fleet.openViewer;
+  let requests = 0, replies = 0, bytes = 0;
+  fleet.openViewer = async (...args) => {
+    const viewer = await open(...args);
+    return { ...viewer, async read(method, params, owner) {
+      requests++;
+      bytes += encodeCbor(params).length;
+      const reply = await viewer.read(method, params, owner);
+      replies++;
+      bytes += encodeCbor(reply).length;
+      return reply;
+    } };
+  };
+  line.cut();
+  await tick();
+  line.waiting();
+  await tick();
+  expect(call.view.state).toBe("listening");
+  expect(sound.opened).toBe(1);
+  // Six current facts, the empty confirmation and the next outstanding listen.
+  expect({ requests, replies }).toEqual({ requests: 8, replies: 7 });
+  expect(bytes).toBeLessThanOrEqual(415);
+  call.end();
   await gone(it);
 });
 
