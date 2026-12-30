@@ -60,6 +60,8 @@ export function AppTitleBar(props: {
     voiceControl?: ReactNode;
     /** The agent notices bell; it renders nothing while there is none. */
     notificationsControl?: ReactNode;
+    /** The Updates button, while the sidebar that lists them is hidden. */
+    updatesControl?: ReactNode;
     addingProjectDirectory?: boolean;
     automationsActive: boolean;
     automationsSchedulingStatus?: AutomationSchedulingStatus;
@@ -117,6 +119,7 @@ export function AppTitleBar(props: {
               </button>
             ) : null}
             {isFederationWindow ? null : actions.notificationsControl}
+            {isFederationWindow ? null : actions.updatesControl}
             {isFederationWindow ? null : (
             <AutomationsButton
               active={actions.automationsActive}

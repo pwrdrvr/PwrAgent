@@ -7,6 +7,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AppUpdateCheckResult,
@@ -16,10 +17,40 @@ import type {
 import type { DesktopApi } from "../../../lib/desktop-api";
 import type { AppNoticeToastNotice } from "../../notifications/AppNoticeToast";
 import { AppUpdateBanner, updateCheckOutcomeNotice } from "../AppUpdateBanner";
+import { createUpdatesStore } from "../updates-store";
+import { UpdatesTray } from "../UpdatesTray";
 
 afterEach(() => {
   cleanup();
 });
+
+/** The banner and the tray, which between them hold the one offer. */
+function Surfaces(props: Omit<Parameters<typeof AppUpdateBanner>[0], "updates">) {
+  const [updates] = useState(createUpdatesStore);
+  return (
+    <>
+      <div data-testid="card"><AppUpdateBanner {...props} updates={updates} /></div>
+      <UpdatesTray store={updates} />
+    </>
+  );
+}
+
+/** Mounts with a download that Help -> Check for Updates found, on its card. */
+async function renderCard(desktopApi: DesktopApi, version = "1.6.17") {
+  let emitResult: ((result: AppUpdateCheckResult) => void) | undefined;
+  render(<Surfaces desktopApi={{
+    ...desktopApi,
+    onAppUpdateCheckResult: (callback) => {
+      emitResult = callback;
+      return vi.fn();
+    },
+  }} />);
+  act(() => {
+    emitResult?.({ status: "checking" });
+    emitResult?.({ status: "downloaded", version });
+  });
+  await screen.findByText(`Restart to update to v${version}.`);
+}
 
 function renderBanner(initialStatus: AppUpdateStatus) {
   let listener: ((status: AppUpdateStatus) => void) | undefined;
@@ -43,7 +74,7 @@ function renderBanner(initialStatus: AppUpdateStatus) {
   } satisfies DesktopApi;
 
   render(
-    <AppUpdateBanner
+    <Surfaces
       desktopApi={desktopApi}
       showNotice={(notice) => notices.push(notice)}
       dismissNotice={(id) => dismissed.push(id)}
@@ -82,25 +113,15 @@ describe("AppUpdateBanner", () => {
     expect(notice.copyText).toBe(manualUpdate.command);
   });
 
-  it("appears when an update has been downloaded", async () => {
-    renderBanner({ status: "downloaded", version: "1.2.3" });
-
-    expect(
-      await screen.findByText("Restart to update to v1.2.3."),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Restart" })).toBeEnabled();
-  });
-
   it("names a downgrade as a channel switch rather than an update", async () => {
-    renderBanner({
-      status: "downloaded",
-      version: "1.0.2",
-      direction: "downgrade",
+    const { emitResult } = renderBanner({ status: "idle" });
+    await act(async () => undefined);
+    act(() => {
+      emitResult({ status: "checking" });
+      emitResult({ status: "downloaded", version: "1.0.2", direction: "downgrade" });
     });
 
-    expect(
-      await screen.findByText("Restart to switch to v1.0.2."),
-    ).toBeInTheDocument();
+    expect(screen.getByText("Restart to switch to v1.0.2.")).toBeInTheDocument();
     expect(screen.getByText("Switch ready")).toBeInTheDocument();
     expect(screen.queryByText(/Restart to update/)).not.toBeInTheDocument();
   });
@@ -119,12 +140,14 @@ describe("AppUpdateBanner", () => {
   });
 
   it("calls the restart install IPC action", async () => {
-    const { desktopApi } = renderBanner({
-      status: "downloaded",
-      version: "1.2.3",
+    const { desktopApi, emitResult } = renderBanner({ status: "idle" });
+    await act(async () => undefined);
+    act(() => {
+      emitResult({ status: "checking" });
+      emitResult({ status: "downloaded", version: "1.2.3" });
     });
 
-    fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
+    fireEvent.click(screen.getByRole("button", { name: "Restart" }));
 
     await waitFor(() => {
       expect(desktopApi.installAppUpdate).toHaveBeenCalledTimes(1);
@@ -148,9 +171,9 @@ describe("AppUpdateBanner", () => {
       }),
       installAppUpdate: vi.fn(() => new Promise<{ status: "error"; message: string; canceled: true }>((resolve) => { finishInstall = resolve; })),
     } satisfies DesktopApi;
-    render(<AppUpdateBanner desktopApi={desktopApi} />);
+    await renderCard(desktopApi);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
+    fireEvent.click(screen.getByRole("button", { name: "Restart" }));
     await waitFor(() => expect(desktopApi.installAppUpdate).toHaveBeenCalledOnce());
     act(() => {
       progressListener?.({
@@ -187,9 +210,9 @@ describe("AppUpdateBanner", () => {
         installed: true as const,
       })),
     } satisfies DesktopApi;
-    render(<AppUpdateBanner desktopApi={desktopApi} />);
+    await renderCard(desktopApi);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Restart" }));
+    fireEvent.click(screen.getByRole("button", { name: "Restart" }));
     const note = await screen.findByText("v1.6.17 is installed. Restart PwrAgent to finish updating.");
     // A note beside the Restart that finishes the job, not an error.
     expect(note).toHaveClass("app-update-banner__detail");
@@ -216,8 +239,7 @@ describe("AppUpdateBanner", () => {
       })),
       installAppUpdate: vi.fn(async () => ({ status: "restarting" as const })),
     } satisfies DesktopApi;
-    render(<AppUpdateBanner desktopApi={desktopApi} />);
-    await screen.findByRole("button", { name: "Restart" });
+    await renderCard(desktopApi);
     if (eventBeforeRead) act(() => progressListener?.(null));
     await act(async () => {
       resolveRead({ version: "1.6.17", phase: "waiting-for-package-manager", lockHolder: "Ubuntu's automatic updates", cancelable: true });
@@ -241,8 +263,7 @@ describe("AppUpdateBanner", () => {
       }),
       installAppUpdate: vi.fn(async () => ({ status: "restarting" as const })),
     } satisfies DesktopApi;
-    render(<AppUpdateBanner desktopApi={desktopApi} />);
-    await screen.findByRole("button", { name: "Restart" });
+    await renderCard(desktopApi);
 
     act(() => {
       progressListener?.({ version: "1.6.17", phase: "authorizing", cancelable: false });
@@ -256,28 +277,6 @@ describe("AppUpdateBanner", () => {
     });
     expect(screen.getByRole("button", { name: "Restart" })).toBeEnabled();
     expect(desktopApi.installAppUpdate).not.toHaveBeenCalled();
-  });
-
-  it("can be dismissed for the current downloaded version", async () => {
-    const { desktopApi, emit } = renderBanner({ status: "idle" });
-
-    await waitFor(() => {
-      expect(desktopApi.onAppUpdateStatus).toHaveBeenCalledTimes(1);
-    });
-    act(() => {
-      emit({ status: "downloaded", version: "1.2.3" });
-    });
-    expect(
-      await screen.findByText("Restart to update to v1.2.3."),
-    ).toBeInTheDocument();
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "Dismiss update notification" }),
-    );
-
-    expect(
-      screen.queryByText("Restart to update to v1.2.3."),
-    ).not.toBeInTheDocument();
   });
 
   it("reports a menu check live, without a notice to run out a countdown", async () => {
@@ -562,10 +561,8 @@ describe("AppUpdateBanner", () => {
     act(() => {
       emit({ status: "downloaded", version: "1.2.3" });
     });
-    fireEvent.click(
-      screen.getByRole("button", { name: "Dismiss update notification" }),
-    );
-    expect(screen.queryByText("Restart to update to v1.2.3.")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss PwrAgent update" }));
+    expect(screen.queryByTestId("updates-tray")).toBeNull();
 
     // Asking again is asking to see the answer again.
     act(() => {
@@ -576,6 +573,7 @@ describe("AppUpdateBanner", () => {
     });
 
     expect(screen.getByText("Restart to update to v1.2.3.")).toBeInTheDocument();
+    expect(screen.queryByTestId("updates-tray")).toBeNull();
   });
 
   it("keeps the standing offer when the operator checks again", async () => {
@@ -591,12 +589,14 @@ describe("AppUpdateBanner", () => {
     act(() => {
       emit({ status: "downloaded", version: "1.2.3" });
     });
-    expect(screen.getByText("Restart to update to v1.2.3.")).toBeInTheDocument();
+    expect(screen.getByText("PwrAgent 1.2.3 ready")).toBeInTheDocument();
 
+    // The check moves the offer from the tray to the card it answers on.
     act(() => {
       emitResult({ status: "checking" });
     });
     expect(screen.getByText("Restart to update to v1.2.3.")).toBeInTheDocument();
+    expect(screen.queryByTestId("updates-tray")).toBeNull();
 
     act(() => {
       emitResult({ status: "downloaded", version: "1.2.3" });
@@ -622,7 +622,7 @@ describe("AppUpdateBanner", () => {
       installAppUpdate: vi.fn(async () => ({ status: "restarting" as const })),
     } satisfies DesktopApi;
 
-    render(<AppUpdateBanner desktopApi={desktopApi} />);
+    render(<Surfaces desktopApi={desktopApi} />);
     await waitFor(() => {
       expect(desktopApi.onAppUpdateStatus).toHaveBeenCalledTimes(1);
     });
@@ -630,19 +630,128 @@ describe("AppUpdateBanner", () => {
     act(() => {
       listener?.({ status: "downloaded", version: "1.2.3" });
     });
-    expect(
-      await screen.findByText("Restart to update to v1.2.3."),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("PwrAgent 1.2.3 ready")).toBeInTheDocument();
 
     await act(async () => {
       resolveInitialStatus?.({ status: "available", version: "1.2.3" });
     });
 
-    await waitFor(() => {
-      expect(
-        screen.getByText("Restart to update to v1.2.3."),
-      ).toBeInTheDocument();
+    expect(screen.getByText("PwrAgent 1.2.3 ready")).toBeInTheDocument();
+  });
+});
+
+describe("who owns a downloaded PwrAgent update", () => {
+  const card = () => screen.getByTestId("card");
+  const tray = () => screen.queryByTestId("updates-tray");
+  const homes = () => [
+    card().childElementCount > 0 ? "card" : undefined,
+    tray() ? "tray" : undefined,
+  ].filter(Boolean);
+
+  async function mounted(initial: AppUpdateStatus = { status: "idle" }) {
+    const banner = renderBanner(initial);
+    await waitFor(() => expect(banner.desktopApi.onAppUpdateCheckResult).toHaveBeenCalledOnce());
+    return banner;
+  }
+
+  it("puts a background find in the tray, and never raises a card for it", async () => {
+    const { desktopApi, notices } = await mounted({ status: "downloaded", version: "1.2.3" });
+    expect(await screen.findByText("PwrAgent 1.2.3 ready")).toBeInTheDocument();
+    expect(homes()).toEqual(["tray"]);
+    expect(notices).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "Restart to update PwrAgent to 1.2.3" }));
+    await waitFor(() => expect(desktopApi.installAppUpdate).toHaveBeenCalledOnce());
+    expect(screen.getByRole("button", { name: /^Restarting/u })).toBeDisabled();
+  });
+
+  it("gives the offer to exactly one surface through every hand-over", async () => {
+    const { emit, emitResult } = await mounted();
+    act(() => emit({ status: "downloaded", version: "1.2.3" }));
+    expect(homes()).toEqual(["tray"]);
+    // Asked from the menu: the answer is on the card they are watching.
+    act(() => emitResult({ status: "checking" }));
+    expect(homes()).toEqual(["card"]);
+    act(() => emitResult({ status: "downloaded", version: "1.2.3" }));
+    expect(homes()).toEqual(["card"]);
+    // Putting the card away does not make the tray ask the same thing.
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss update notification" }));
+    expect(homes()).toEqual([]);
+    act(() => emit({ status: "downloaded", version: "1.2.3" }));
+    expect(homes()).toEqual([]);
+    // A newer release is a new offer, and nobody asked for this one.
+    act(() => emit({ status: "downloaded", version: "1.2.4" }));
+    expect(homes()).toEqual(["tray"]);
+  });
+
+  it("takes the offer off the card when a background check replaces it", async () => {
+    const { emit, emitResult } = await mounted();
+    act(() => {
+      emitResult({ status: "checking" });
+      emitResult({ status: "downloaded", version: "1.2.3" });
     });
+    expect(homes()).toEqual(["card"]);
+    act(() => emit({ status: "downloading", version: "1.2.4", percent: 10 }));
+    expect(homes()).toEqual([]);
+    act(() => emit({ status: "downloaded", version: "1.2.4" }));
+    expect(homes()).toEqual(["tray"]);
+  });
+
+  it("returns a later background find to the tray after a menu check that found nothing", async () => {
+    const { emit, emitResult } = await mounted();
+    act(() => {
+      emitResult({ status: "checking" });
+      emitResult({ status: "no-update", version: "1.2.2" });
+    });
+    act(() => emit({ status: "downloaded", version: "1.2.3" }));
+    expect(homes()).toEqual(["tray"]);
+  });
+
+  it("stays dismissed from the tray for that version", async () => {
+    const { emit } = await mounted({ status: "downloaded", version: "1.2.3" });
+    fireEvent.click(await screen.findByRole("button", { name: "Dismiss PwrAgent update" }));
+    act(() => emit({ status: "downloaded", version: "1.2.3" }));
+    expect(homes()).toEqual([]);
+  });
+
+  it("keeps a failed restart, and the command that finishes it, in the row", async () => {
+    const { desktopApi, notices } = await mounted({ status: "downloaded", version: "1.2.3" });
+    const command = "sudo apt install ./PwrAgent.deb";
+    desktopApi.installAppUpdate.mockResolvedValueOnce({
+      status: "error",
+      message: "The package manager is not available.",
+      manualUpdate: { description: "Run this in a terminal.", command },
+    } as never);
+    fireEvent.click(await screen.findByRole("button", { name: "Restart to update PwrAgent to 1.2.3" }));
+    expect(await screen.findByText("The package manager is not available.")).toBeInTheDocument();
+    expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["Release notes", "Copy command", "Dismiss"]);
+    // A card for it would put an update back in front of an approval.
+    expect(notices).toEqual([]);
+    expect(homes()).toEqual(["tray"]);
+  });
+
+  it("shows a Linux install in the row, with Cancel as the last button while it can be", async () => {
+    let progressListener: ((progress: AppUpdateInstallProgress | null) => void) | undefined;
+    const cancelAppUpdateInstall = vi.fn(async () => true);
+    render(<Surfaces desktopApi={{
+      readAppUpdateStatus: async () => ({ status: "downloaded", version: "1.6.17" }),
+      onAppUpdateStatus: () => vi.fn(),
+      onAppUpdateInstallProgress: (callback) => {
+        progressListener = callback;
+        return vi.fn();
+      },
+      cancelAppUpdateInstall,
+    }} />);
+    await screen.findByText("PwrAgent 1.6.17 ready");
+    act(() => progressListener?.({
+      version: "1.6.17", phase: "waiting-for-package-manager", lockHolder: "Ubuntu's automatic updates", cancelable: true,
+    }));
+    expect(screen.getByText("Waiting for Ubuntu's automatic updates to finish before installing v1.6.17.")).toBeInTheDocument();
+    expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["Release notes", "Cancel"]);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(cancelAppUpdateInstall).toHaveBeenCalledOnce();
+    act(() => progressListener?.({ version: "1.6.17", phase: "authorizing", cancelable: false }));
+    // The password prompt is the way out now, so the row offers none.
+    expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["Release notes"]);
   });
 });
 
@@ -661,11 +770,26 @@ describe("the release page every card names a version to", () => {
   });
 
   it("opens the offered version's page from the sticky Restart card", async () => {
+    const { emitResult } = renderBanner({ status: "idle" });
+    await act(async () => undefined);
+    act(() => {
+      emitResult({ status: "checking" });
+      emitResult({ status: "downloaded", version: "1.2.3" });
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Release notes" }));
+
+    expect(openWindow).toHaveBeenCalledWith(
+      "https://github.com/pwrdrvr/PwrAgent/releases/tag/v1.2.3",
+      "_blank",
+      "noopener,noreferrer",
+    );
+  });
+
+  it("opens the offered version's page from the tray's row", async () => {
     renderBanner({ status: "downloaded", version: "1.2.3" });
 
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Release notes" }),
-    );
+    fireEvent.click(await screen.findByRole("button", { name: "Release notes for PwrAgent" }));
 
     expect(openWindow).toHaveBeenCalledWith(
       "https://github.com/pwrdrvr/PwrAgent/releases/tag/v1.2.3",
@@ -760,6 +884,7 @@ describe("AppUpdateBanner federation viewer isolation", () => {
       });
 
       expect(screen.queryByText(/Restart to update/i)).toBeNull();
+      expect(screen.queryByTestId("updates-tray")).toBeNull();
       expect(notices).toEqual([]);
     } finally {
       delete win.__pwragentFederationTarget;

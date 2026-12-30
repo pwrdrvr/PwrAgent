@@ -1,8 +1,8 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactElement } from "react";
+import { useId, type ReactElement } from "react";
 import { createPortal } from "react-dom";
 import type { AgentNotificationItem } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import { BellIcon } from "../../icons";
-import { useDismissableLayer } from "../../lib/useDismissableLayer";
+import { useAnchoredPopover } from "../../lib/useAnchoredPopover";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { agentNoticeKey, type AgentNotificationsController } from "./useAgentNotifications";
 
@@ -18,49 +18,13 @@ export function AgentNotificationsButton(props: {
   className?: string;
   now?: () => number;
 }): ReactElement | null {
-  const [open, setOpen] = useState(false);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const surfaceRef = useRef<HTMLDivElement>(null);
   const headingId = useId();
   const tooltip = useViewportTooltip({ className: "viewport-tooltip" });
   const controller = props.controller;
   const unread = controller?.snapshot.unread.length ?? 0;
   const scheduled = controller?.snapshot.scheduled.length ?? 0;
   const visible = unread > 0 || scheduled > 0;
-  useDismissableLayer({ open: open && visible, onDismiss: () => setOpen(false), surfaceRef, triggerRef });
-  const [position, setPosition] = useState<CSSProperties>();
-  // The list is a portal on <body>, placed under the bell, so a narrow
-  // sidebar's overflow never clips it.
-  useLayoutEffect(() => {
-    if (!open) return;
-    const place = () => {
-      const rect = triggerRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      const width = Math.min(POPOVER_WIDTH, window.innerWidth - 2 * POPOVER_MARGIN);
-      const left = Math.max(POPOVER_MARGIN, Math.min(rect.left - 8, window.innerWidth - width - POPOVER_MARGIN));
-      setPosition({ top: rect.bottom + 6, left, width });
-    };
-    place();
-    window.addEventListener("resize", place);
-    return () => window.removeEventListener("resize", place);
-  }, [open]);
-
-  // The list is a portal at the end of <body>, so Tab from the bell would
-  // skip it. Opening moves focus into it; Escape returns focus to the bell.
-  useEffect(() => {
-    if (open) surfaceRef.current?.focus();
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null;
-      if (target && (surfaceRef.current?.contains(target) || triggerRef.current?.contains(target))) return;
-      setOpen(false);
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    return () => document.removeEventListener("pointerdown", onPointerDown, true);
-  }, [open]);
+  const { open, setOpen, triggerRef, surfaceRef, position } = useAnchoredPopover(visible);
 
   if (!controller || !visible) return null;
   const now = props.now?.() ?? Date.now();
@@ -190,9 +154,6 @@ export function AgentNotificationsButton(props: {
     </span>
   );
 }
-
-const POPOVER_WIDTH = 360;
-const POPOVER_MARGIN = 16;
 
 /** "3:15 PM", or "6:00 PM, in 2 h 45 min" for a notice still waiting. */
 export function describeTime(at: number, now: number, future: boolean): string {

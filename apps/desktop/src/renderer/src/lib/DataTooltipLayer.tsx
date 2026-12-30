@@ -53,7 +53,8 @@ export function isTooltipTextClipped(element: HTMLElement): boolean {
     node.scrollWidth > node.clientWidth || node.scrollHeight > node.clientHeight);
 }
 
-function isFocusVisible(element: Element): boolean {
+/** False where the platform cannot say, so only a sure keyboard focus counts. */
+export function isFocusVisible(element: Element): boolean {
   try {
     return element.matches(":focus-visible");
   } catch {

@@ -62,7 +62,7 @@ for (const explicit of [false, true]) {
         version: explicit ? FAKE_CODEX_VERSION : CODEX_MINIMUM_RECOMMENDED_VERSION,
         advisory: explicit ? FAKE_CODEX_VERSION : null,
       });
-      const advisory = launched.window.locator(`[data-notice-id="codex-version:${FAKE_CODEX_VERSION}"]`);
+      const advisory = launched.window.locator("[data-update-item='codex']", { hasText: `${FAKE_CODEX_VERSION} is too old` });
       if (explicit) await expect(advisory).toBeVisible();
       else await expect(advisory).toHaveCount(0);
     } finally {

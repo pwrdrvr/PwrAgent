@@ -4,22 +4,22 @@ import type {
 import type { CodexInstallOffer } from "../onboarding/get-started-agents";
 
 /**
- * The one way out the Codex version notice offers for an old Codex:
- * - `user-update`: run the Codex's own installer, as the sidebar's Update does;
+ * The one way out the Codex row offers for a Codex that is too old:
+ * - `user-update`: run the Codex's own installer, as any other Codex update does;
  * - `openai-install`: install OpenAI's Codex under the PwrAgent root;
- * - `none`: neither, so the notice keeps its manual guidance.
+ * - `none`: neither, so the row keeps its manual guidance.
  */
-export type CodexNoticeAction = "user-update" | "openai-install" | "none";
+export type CodexUpdateAction = "user-update" | "openai-install" | "none";
 
 /**
- * Which action the notice offers. Never both, so the notice and the sidebar
- * pill never put two competing fixes in front of the operator.
+ * Which action the row offers. Never both, so two competing fixes are never
+ * in front of the operator.
  *
  * Until the owner's update state has been read, it is unknown whether the
  * installer can run, so the OpenAI install waits too: offering it first and
  * swapping it for Update a moment later invites a click on the wrong one.
  */
-export function codexNoticeAction(input: {
+export function codexUpdateAction(input: {
   /** The advisory's installer, when the Codex PwrAgent launches is too old. */
   installer: DesktopCodexInstaller | undefined;
   /** Get started's offer for the same snapshot (`codexInstallOffer`). */
@@ -36,7 +36,7 @@ export function codexNoticeAction(input: {
     /** An installer run is starting or under way. */
     running: boolean;
   };
-}): CodexNoticeAction {
+}): CodexUpdateAction {
   if (input.installer === undefined) return "none";
   if (!input.userUpdate.loaded) return "none";
   if (input.canStartUserUpdate && input.userUpdate.canRunUpdate) return "user-update";

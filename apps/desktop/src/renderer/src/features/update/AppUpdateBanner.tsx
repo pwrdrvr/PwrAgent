@@ -10,9 +10,11 @@
 //    date, unavailable, canceled, failed - it hands off to the ordinary
 //    auto-dismissing notice stack, which is where a notice that has finished
 //    talking belongs.
-//  - A downloaded update is actionable, so it keeps its sticky card with
-//    Restart on it. This is the one the operator meets without asking: a
-//    background check found the update.
+//  - A downloaded update is actionable. One the operator asked for keeps a
+//    sticky card with Restart on it, in the place they are watching. One a
+//    background check found is a row in the sidebar's Updates tray, where it
+//    cannot sit on top of an approval. Exactly one of the two owns the offer
+//    (`cardOwnsOffer`).
 //
 // Background (startup/periodic) checks raise no card at all. They never emit
 // `onAppUpdateCheckResult`, and the live card is gated on having seen one.
@@ -20,17 +22,19 @@
 // instead of one - the status channel alone cannot tell a check the operator
 // asked for from one the hour hand asked for. See AGENTS.md in this folder.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { releaseNotesUrl } from "@pwragent/shared/release-notes";
 import type {
   AppUpdateCheckResult,
   AppUpdateInstallProgress,
   AppUpdateStatus,
 } from "../../../../shared/app-metadata";
+import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { isFederationViewerWindow } from "../../lib/federation-window";
 import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 import { ProgressStrip } from "../../components/ProgressStrip";
+import { buildPwrAgentUpdateItem } from "./pwragent-update-item";
 import { openReleaseNotes, ReleaseNotesLink } from "./ReleaseNotesLink";
 import {
   UPDATE_PROGRESS_STATUS_LINES,
@@ -39,6 +43,8 @@ import {
   updateInstallProgressCopy,
   updateProgressCopy,
 } from "./update-progress";
+import type { UpdatesStore } from "./updates-store";
+import { usePublishedUpdate } from "./usePublishedUpdate";
 
 /** One menu check, one notice: the slot replaces its own previous answer
  *  rather than stacking a second one beside it. */
@@ -88,6 +94,8 @@ export function AppUpdateBanner(props: {
    *  sticky offer still work. */
   showNotice?: (notice: AppNoticeToastNotice) => void;
   dismissNotice?: (id: string) => void;
+  /** Where an offer nobody asked for goes. */
+  updates: UpdatesStore;
 }) {
   const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus>({
     status: "idle",
@@ -95,7 +103,11 @@ export function AppUpdateBanner(props: {
   const [dismissedVersion, setDismissedVersion] = useState<string | undefined>();
   const [restartError, setRestartError] = useState<string | undefined>();
   const [restartNote, setRestartNote] = useState<string | undefined>();
+  const [manualCommand, setManualCommand] = useState<string | undefined>();
   const [restarting, setRestarting] = useState(false);
+  // The operator asked from the menu, so the offer answers in the card they
+  // are watching. Otherwise it is the tray's.
+  const [cardOwnsOffer, setCardOwnsOffer] = useState(false);
   // A check the operator asked for is running. Only then does the live card
   // show: hourly background checks move the same statuses and must stay
   // silent.
@@ -130,6 +142,7 @@ export function AppUpdateBanner(props: {
     watchingRef.current = false;
     setWatching(false);
     setCanceling(false);
+    if (status.status !== "downloaded") setCardOwnsOffer(false);
     if (status.status === "downloaded") {
       // Actionable, so the sticky card below carries it and a transient
       // notice repeating the answer would say it twice. Adopted as the status
@@ -156,6 +169,16 @@ export function AppUpdateBanner(props: {
     let receivedEvent = false;
     const unsubscribe = desktopApi?.onAppUpdateStatus?.((status) => {
       receivedEvent = true;
+      // A newer release is replacing the offer while nobody watches. What it
+      // becomes is a background find, so it belongs to the tray.
+      if (
+        !watchingRef.current
+        && statusRef.current.status === "downloaded"
+        && status.status !== "downloaded"
+      ) {
+        setCardOwnsOffer(false);
+      }
+      statusRef.current = status;
       setUpdateStatus(status);
       // The check returns at `available` and lets the updater's own events
       // carry the download, so the status channel - not the result channel -
@@ -214,9 +237,11 @@ export function AppUpdateBanner(props: {
           // preceded it.
           watchingRef.current = true;
           setWatching(true);
+          setCardOwnsOffer(true);
           setCanceling(false);
           setDismissedVersion(undefined);
           setRestartError(undefined);
+          setManualCommand(undefined);
           setRestarting(false);
           if (outcomeNoticeIdRef.current !== undefined) {
             dismissNoticeRef.current?.(outcomeNoticeIdRef.current);
@@ -267,17 +292,19 @@ export function AppUpdateBanner(props: {
       return;
     }
     setRestartError(undefined);
+    setManualCommand(undefined);
     setRestartNote(undefined);
     setRestarting(false);
   }, [dismissedVersion, version]);
 
-  const handleRestart = async () => {
+  const handleRestart = useCallback(async () => {
     if (!desktopApi?.installAppUpdate) {
       setRestartError("Restart is not available in this build.");
       return;
     }
     setRestarting(true);
     setRestartError(undefined);
+    setManualCommand(undefined);
     setRestartNote(undefined);
     setCancelingInstall(false);
     const result = await desktopApi.installAppUpdate();
@@ -291,12 +318,17 @@ export function AppUpdateBanner(props: {
       if (result.canceled) return;
       setRestartError(result.message);
       if (result.manualUpdate) {
-        showNoticeRef.current?.({ ...updateCheckOutcomeNotice(result), title: "Update installation failed" });
+        setManualCommand(result.manualUpdate.command);
+        // The tray's row carries the command itself. A card for it would put
+        // an update back in the stack.
+        if (cardOwnsOffer) {
+          showNoticeRef.current?.({ ...updateCheckOutcomeNotice(result), title: "Update installation failed" });
+        }
       }
     }
-  };
+  }, [cardOwnsOffer, desktopApi]);
 
-  const handleCancelInstall = (): void => {
+  const handleCancelInstall = useCallback((): void => {
     const cancel = desktopApi?.cancelAppUpdateInstall;
     if (cancelingInstall || !cancel) {
       return;
@@ -311,7 +343,7 @@ export function AppUpdateBanner(props: {
       .catch(() => {
         setCancelingInstall(false);
       });
-  };
+  }, [cancelingInstall, desktopApi]);
 
   const handleCancel = (): void => {
     if (canceling) {
@@ -338,7 +370,7 @@ export function AppUpdateBanner(props: {
     watching && isUpdateCheckInProgress(updateStatus)
       ? updateProgressCopy(updateStatus)
       : undefined;
-  const offered = version !== undefined && dismissedVersion !== version;
+  const offered = cardOwnsOffer && version !== undefined && dismissedVersion !== version;
   // Any install of this version reports here, whichever surface started it:
   // Settings, an agent or a messaging command can each raise the password
   // prompt this card explains.
@@ -347,6 +379,36 @@ export function AppUpdateBanner(props: {
       ? updateInstallProgressCopy(installProgress)
       : undefined;
   const installing = restarting || installCopy !== undefined;
+
+  const trayItem = useMemo(() => {
+    if (isViewerWindow || cardOwnsOffer || version === undefined) return undefined;
+    return buildPwrAgentUpdateItem({
+      version,
+      switchingBack,
+      dismissed: dismissedVersion === version,
+      restarting,
+      install: installProgress?.version === version ? installProgress : undefined,
+      cancelingInstall,
+      error: restartError,
+      manualCommand,
+      note: restartNote,
+      onRestart: () => {
+        void handleRestart();
+      },
+      onCancelInstall: handleCancelInstall,
+      onCopyCommand: (command) => {
+        void copyText(command, desktopApi);
+      },
+      onDismiss: () => {
+        setDismissedVersion(version);
+      },
+    });
+  }, [
+    cancelingInstall, cardOwnsOffer, desktopApi, dismissedVersion, handleCancelInstall,
+    handleRestart, installProgress, isViewerWindow, manualCommand, restartError, restartNote,
+    restarting, switchingBack, version,
+  ]);
+  usePublishedUpdate(props.updates, "pwragent", trayItem);
 
   if (isViewerWindow || (!progress && !offered)) {
     return null;
@@ -496,7 +558,10 @@ export function AppUpdateBanner(props: {
                       ? "Dismiss channel switch notification"
                       : "Dismiss update notification"
                   }
-                  onClick={() => setDismissedVersion(version)}
+                  onClick={() => {
+                    setDismissedVersion(version);
+                    setCardOwnsOffer(false);
+                  }}
                 >
                   Dismiss
                 </button>

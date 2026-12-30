@@ -24,8 +24,70 @@ were updated for this location.
 
 So the live progress card is gated on having seen a `checking` tick on the
 *result* channel, and is then driven by the *status* channel. A background
-download must raise nothing: the operator did not ask, and the only thing
-worth interrupting them for is the finished, actionable offer.
+download must raise nothing: the operator did not ask. When it finishes, its
+offer goes to [the Updates tray](#the-updates-tray), not to a card.
+
+## The Updates tray
+
+Every update nobody asked for is a row in one tray at the sidebar's foot
+([UpdatesTray.tsx](../src/renderer/src/features/update/UpdatesTray.tsx)):
+PwrAgent, Codex, Grok and Antigravity, always in that order. Its run and its
+result show in the same row. The notice stack is for things that need an
+answer now, such as an approval. Offers used to share its pager, so an
+approval could be page 1 behind a Grok release on page 2.
+
+With the sidebar hidden, `UpdatesButton` beside the bell lists the same rows.
+A federation viewer window shows neither, because updates act on this
+machine.
+
+**One store, many producers.** `AppUpdateBanner`, `CodexUpdateSource`,
+`GrokUpdateSource` and `AntigravityUpdateSource` each publish at most one typed
+`UpdateItem` to [updates-store.ts](../src/renderer/src/features/update/updates-store.ts).
+The store lives outside React, so a download's progress re-renders the tray and
+not `App`. Codex has two things to say, a newer release and a version too old
+for the newest models, and `buildCodexUpdateItem` makes them one row with one
+action.
+
+**Exactly one surface owns PwrAgent's offer.** A menu check gives it to the
+card, where the operator is watching (`cardOwnsOffer`). The card keeps it until
+Dismiss, Restart, or a background check replaces the release. Every other offer
+is the tray's. Dismissal is shared, so putting one away never makes the other
+ask.
+
+**Rows hold still.** While the pointer is on the rows, or visible keyboard focus
+is in them, nothing in the background adds, removes or reorders one. A gone
+offer's row stays with its action off. Use `:focus-visible`, not focus: the
+focus a click leaves behind would freeze the tray. React sends no blur for a
+control its own commit removes, so `useUpdatesHold` also checks after each
+commit that focus is still inside. If focus fell to `<body>`, it moves to the
+row, the summary or the popover.
+
+**A failure is never left below the fold.** The rows scroll at 320px or 40vh.
+The store names the row to `reveal`: one the operator just started, or a new
+failure, once the rows are released. A list that opens with a failure opens at
+it, and an edge fades while rows continue past it.
+
+**The last column is the way out.** It holds Dismiss, Cancel, or nothing, in
+every state, for the reason the card's action row ends with Dismiss. Rows open
+above the summary, so the control just clicked does not move.
+
+**Update all** runs only offers whose own button says Update. Restart, Install,
+Check, Copy and Try again each do something its label does not say.
+
+**The stack makes room, but not under the operator's pointer.** Its lowest card
+sits 8px above the tray (`useToastStackLift`). That lift changes only while the
+stack is empty, or for something the operator did: they used the tray, or
+brought it back by closing Settings or showing the sidebar. A producer
+publishes a run after the click, so the store remembers which rows the operator
+`press`ed. An offer that arrives beside
+an approval may sit under it until it closes.
+
+**One announcer.** `UpdatesAnnouncer` mounts with the producers, because the tray can
+be hidden or covered. It says each arrival, success and failure once, and never
+a phase or a percentage.
+
+`updates-store.property.test.ts` models the row rules, and
+`renderer-layout/updates-tray.spec.ts` measures the geometry.
 
 ## `available` is the middle of the work here, not the end of it
 
@@ -168,8 +230,8 @@ decision open until the install settles.
 Progress goes out on `app:update-install-progress-event`, not on the status
 channel. A window that mounts mid-install reads the current phase from
 `app:read-update-install-progress`, and an event newer than that read wins.
-The offer card shows it whichever surface started the install, and
-names the lock holder. While the install waits before the password prompt,
+The offer's card or tray row shows it whichever surface started the install,
+and names the lock holder. While the install waits before the password prompt,
 the card's last slot is Cancel, and canceling is not an error. Once
 authorization is requested, the root package manager owns the install and
 Dismiss returns to that slot, disabled.
@@ -234,6 +296,7 @@ from `releaseNotesUrl` in
 | Settings → Updates, the status line and `Downloaded version:` | `Release notes` inline, scoped to the version that line names |
 | Banner live card (`available` / `downloading`) | `Release notes` leading the action row, Cancel trailing |
 | Banner offer card (`downloaded`) | `Release notes` leading the action row, Restart then Dismiss trailing |
+| Updates tray, PwrAgent row | `Release notes` in the fact line, or leading the action row under a strip. Restart then Dismiss trailing |
 | Settled-check notice (`no-update` / `canceled`) | `Release notes` as a notice action |
 | Settings → About, Build → Version | `Release notes` beside the version |
 | Settings → About, Changelog | `Open release notes` beside `Open changelog` |
@@ -246,7 +309,7 @@ Five things about that are load-bearing:
   `AppUpdateStatus` carries a bare version through every transition,
   including the ones electron-updater raises, which never saw
   `readAppUpdateReleaseVersions`' GitHub read. One composer that takes a
-  version is the only thing all seven surfaces can share. Deriving is exact
+  version is the only thing all eight surfaces can share. Deriving is exact
   because the release tag is `v` + the version, which `auto-updater.ts`
   already assumes when it strips that `v` off `tag_name`.
 - **No URL means no control.** `releaseNotesUrl` answers `undefined` for

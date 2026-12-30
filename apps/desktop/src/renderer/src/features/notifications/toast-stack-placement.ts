@@ -54,11 +54,13 @@ export function placeToastStack(input: {
   viewportHeight: number;
   /** The stack's inset from the window edge (`--app-toast-stack-edge`). */
   edge: number;
+  /** How far the bottom position is raised (`--app-toast-stack-lift`). */
+  lift: number;
   /** The window chrome band the top position stays under (`--chrome-band-h`). */
   chromeBand: number;
 }): ToastStackPlacement {
-  const { current, focused, stack, viewportHeight, edge, chromeBand } = input;
-  const bottomTop = viewportHeight - edge - stack.height;
+  const { current, focused, stack, viewportHeight, edge, lift, chromeBand } = input;
+  const bottomTop = viewportHeight - edge - lift - stack.height;
   const topTop = chromeBand + edge;
   const at = (top: number): Box => ({
     left: stack.left,
@@ -158,6 +160,7 @@ export function useToastStackPlacement(
         },
         viewportHeight: window.innerHeight,
         edge: cssPixels(style, "--app-toast-stack-edge"),
+        lift: cssPixels(style, "--app-toast-stack-lift"),
         chromeBand: cssPixels(style, "--chrome-band-h"),
       }));
     };

@@ -12,7 +12,7 @@ test.skip(
   "Set PWRAGENT_E2E_INSPECT=1 through the package script to run this manual inspector.",
 );
 
-test("opens the update restart banner until Electron is closed manually", async () => {
+test("opens the PwrAgent update row until Electron is closed manually", async () => {
   test.setTimeout(0);
 
   const app = await launchElectronApp({
@@ -47,20 +47,18 @@ test("opens the update restart banner until Electron is closed manually", async 
       },
     );
 
-    const banner = app.window.locator(".app-update-banner");
-    await expect(banner).toBeVisible();
-    await expect(banner).toContainText("Update ready");
-    await expect(banner).toContainText("Restart to update to v1.0.0-beta.7.");
-    await expect(banner.getByRole("button", { name: "Restart" })).toBeVisible();
-    await expect(
-      banner.getByRole("button", { name: "Dismiss update notification" }),
-    ).toBeVisible();
+    // Nobody asked for this check, so its offer is a row in the Updates tray.
+    const row = app.window.locator("[data-update-item='pwragent']");
+    await expect(row).toBeVisible();
+    await expect(row).toContainText("PwrAgent 1.0.0-beta.7 ready");
+    await expect(row.getByRole("button", { name: /^Restart/ })).toBeVisible();
+    await expect(row.getByRole("button", { name: "Dismiss PwrAgent update" })).toBeVisible();
 
     console.log(
       [
         "",
-        "Update banner inspection is ready.",
-        "The banner is driven by a synthetic downloaded-update IPC event.",
+        "Update row inspection is ready.",
+        "The row is driven by a synthetic downloaded-update IPC event.",
         "Close the Electron window or quit the app to finish this command.",
         "",
       ].join("\n"),
