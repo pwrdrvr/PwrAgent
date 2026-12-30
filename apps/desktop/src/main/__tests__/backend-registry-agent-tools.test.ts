@@ -2017,15 +2017,16 @@ describe("DesktopBackendRegistry", () => {
   });
 
   it.each([
-    { discovery: "omitted", initializeResult: {}, interruptEndsTurn: true },
-    { discovery: "empty", initializeResult: { methods: [] }, interruptEndsTurn: false },
-  ])("stops only the matching Codex turn with pending requests and $discovery methods", async ({ initializeResult, interruptEndsTurn }) => {
+    { discovery: "omitted", initializeResult: {}, terminal: "interrupted" },
+    { discovery: "empty", initializeResult: { methods: [] }, terminal: "turn/cancelled" },
+    { discovery: "empty", initializeResult: { methods: [] }, terminal: "cancelled" },
+  ])("stops only the matching Codex turn with pending requests and $discovery methods ($terminal)", async ({ initializeResult, terminal }) => {
     const backend = "codex";
     const target = { threadId: "worker", turnId: "current" };
     const caller = { threadId: "coordinator", turnId: "calling" };
     const codexClient = new MockBackendClient({
       initializeResult,
-      interruptEndsTurn,
+      interruptEndsTurn: terminal === "interrupted",
       threads: [{ id: target.threadId, title: "Worker", titleSource: "fallback", source: backend, linkedDirectories: [] }],
     });
     const registry = createDesktopBackendRegistry({
@@ -2074,12 +2075,15 @@ describe("DesktopBackendRegistry", () => {
     });
     expect(codexClient.interruptTurnCallCount).toBe(1);
     expect(codexClient.lastInterruptTurnParams).toMatchObject(target);
-    if (!interruptEndsTurn) {
+    if (terminal !== "interrupted") {
       // The RPC can return before the provider confirms cancellation.
       expect(registry.listPendingServerRequests()).toHaveLength(2);
-      await codexClient.emit({
+      await codexClient.emit(terminal === "turn/cancelled" ? {
         method: "turn/cancelled",
         params: { ...target, turn: { id: target.turnId, status: "cancelled" } },
+      } : {
+        method: "turn/completed",
+        params: { ...target, turn: { id: target.turnId, status: "cancelled", output: [] } },
       });
     }
     expect(registry.getActiveTurnForThread({ backend, ...target })).toBeUndefined();

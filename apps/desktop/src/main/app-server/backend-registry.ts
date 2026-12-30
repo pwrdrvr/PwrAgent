@@ -31638,7 +31638,8 @@ export class DesktopBackendRegistry {
       // workflow cards retain their own answer and withdrawal rules.
       const stopped = event.backend === "codex"
         && (event.notification.method === "turn/cancelled"
-          || (event.notification.method === "turn/completed" && completedTurnStatus === "interrupted"))
+          || (event.notification.method === "turn/completed"
+            && (completedTurnStatus === "interrupted" || completedTurnStatus === "cancelled")))
         && this.requestedTurnStops.get(buildThreadIdentityKey(event.backend, threadId)) === completedTurnId;
       for (const key of this.pendingServerRequests.forRaisedTurn(event.backend, threadId, completedTurnId)) {
         const pending = this.pendingServerRequests.get(key);
