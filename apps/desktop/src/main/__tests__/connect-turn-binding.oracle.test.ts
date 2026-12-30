@@ -58,7 +58,8 @@ function consumers({ method, variant, phoneRoute, requiresConnectIngress }: Oper
   if (method === "domain.read" && !Object.hasOwn(queries, String(variant))) throw Error("unbound query");
   const grant = method === "connect.phoneGrant" && variant === undefined;
   const callback = method === "connect.admitStart" && variant === undefined;
-  const native = grant || callback || supportsApplicationMethod(method) || resourceMethods.includes(method)
+  const placement = method === "connect.placement" && variant === undefined;
+  const native = grant || callback || placement || supportsApplicationMethod(method) || resourceMethods.includes(method)
     || method === "thread.describe" || method === "collection.read" || method === "directory"
     || method === "relay.pty" || method === "relay.tcp";
   const key = method + "/" + variant;
@@ -71,7 +72,7 @@ function consumers({ method, variant, phoneRoute, requiresConnectIngress }: Oper
     : method === "events.subscribe" ? variant === "git" || variant === "terminal"
     : method === "collection.read" ? variant === Id.PROJECT_DIRS || variant === Id.THREAD_LIST || variant === Id.THREAD_TODOS
     : ["resource.prepare", "resource.open", "resource.status", "resource.commit", "resource.abort"].includes(method)
-      || grant || method === "relay.pty" || phone === "direct and delegated" || phone === "delegated" || method === "thread.history" || method === "thread.window";
+      || grant || placement || method === "relay.pty" || phone === "direct and delegated" || phone === "delegated" || method === "thread.history" || method === "thread.window";
   if (delegated !== !!phoneRoute) throw Error("wrong delegated RPC consumer for " + method + "/" + variant);
   return {
     localOwner: ingress ? "verified Connect ingress" : "native owner or transport service",
@@ -95,6 +96,15 @@ it("accepts only the delegated grant probe and denies direct phone ingress", () 
   expect(() => consumers({ ...grant, requiresConnectIngress: true })).toThrow("wrong phone ingress");
   expect(() => consumers({ ...grant, phoneRoute: undefined })).toThrow("wrong delegated RPC consumer");
   expect(() => consumers({ ...grant, variant: "future" })).toThrow("no consumer");
+});
+
+it("hands placement only to ConnectDelegation on an attested desktop route", () => {
+  const placement = pwf3Operations.find(op => op.method === "connect.placement" && op.variant === undefined)!;
+  expect(placement.requiresConnectOwner).toBe(true);
+  expect(consumers(placement).delegatedPhone).toBe("ConnectDelegation");
+  expect(() => consumers({ ...placement, requiresConnectIngress: true })).toThrow("wrong phone ingress");
+  expect(() => consumers({ ...placement, phoneRoute: undefined })).toThrow("wrong delegated RPC consumer");
+  expect(() => consumers({ ...placement, variant: "future" })).toThrow("no consumer");
 });
 
 it("detects both a lost viewer command and an accidental new phone route", () => {
