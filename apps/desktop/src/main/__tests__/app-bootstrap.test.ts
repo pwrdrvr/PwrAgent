@@ -648,13 +648,13 @@ describe("createMainWindow", () => {
     emitWebContentsEvent("will-frame-navigate", {
       isMainFrame: false,
       url: "https://example.com/next",
-      frame: { name: HTML_PREVIEW_FRAME_NAME },
+      frame: { name: HTML_PREVIEW_FRAME_NAME + ":one" },
       preventDefault,
     });
     expect(preventDefault).toHaveBeenCalledOnce();
     expect(browserWindowState.send).toHaveBeenCalledWith(
       HTML_PREVIEW_NAVIGATION_CHANNEL,
-      { url: "https://example.com/next" },
+      { frameName: HTML_PREVIEW_FRAME_NAME + ":one", url: "https://example.com/next" },
     );
 
     // Another frame's navigation is blocked without telling the preview.
@@ -677,7 +677,7 @@ describe("createMainWindow", () => {
     emitWebContentsEvent("will-frame-navigate", {
       isMainFrame: false,
       url: "about:srcdoc#section-2",
-      frame: { name: HTML_PREVIEW_FRAME_NAME },
+      frame: { name: HTML_PREVIEW_FRAME_NAME + ":one" },
       preventDefault,
     });
     expect(preventDefault).not.toHaveBeenCalled();

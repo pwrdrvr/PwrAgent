@@ -1102,6 +1102,8 @@ function TranscriptMessageContent(props: TranscriptMessageProps & { isPendingStr
           <div className="transcript-message__text">
             {renderMessageSegment({
               stream,
+              message: props.message,
+              streaming,
               segment,
               index,
               applications: props.applications,
@@ -1610,6 +1612,8 @@ function isOnlyMarkdownReferenceDefinitionLines(lines: readonly string[]): boole
 }
 
 function renderMessageSegment(params: {
+  message?: AppServerThreadMessageEntry;
+  streaming?: boolean;
   stream?: AssistantTextStream;
   applications?: DesktopApplicationsSnapshot;
   desktopApi?: Pick<
@@ -1638,6 +1642,9 @@ function renderMessageSegment(params: {
     return (
       <InlineVisualization
         reference={params.segment.reference}
+        messageId={params.message?.id}
+        turnId={params.message?.turn?.id}
+        streaming={params.streaming}
         context={params.fileViewerContext}
         reader={params.desktopApi?.readMarkdownFile}
       />

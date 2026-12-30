@@ -257,8 +257,9 @@ export function applyWindowSecurityHardening(window: BrowserWindow): void {
       return;
     }
     event.preventDefault();
-    if (frameName(event) === HTML_PREVIEW_FRAME_NAME) {
-      const payload: HtmlPreviewNavigationEvent = { url: event.url };
+    const name = frameName(event);
+    if (name?.startsWith(HTML_PREVIEW_FRAME_NAME + ":") && name.length <= 80) {
+      const payload: HtmlPreviewNavigationEvent = { frameName: name, url: event.url };
       window.webContents.send(HTML_PREVIEW_NAVIGATION_CHANNEL, payload);
       return;
     }

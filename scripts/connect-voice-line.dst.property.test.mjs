@@ -116,8 +116,10 @@ async function replay(list) {
     if (call.over) break;
     for (const [who, words] of Object.entries(heard())) expect(words).toEqual(told[who].slice(0, words.length));
   }
-  // The network is good again, and both sides have time to agree.
+  // Restore the active line as well as future dials. Its arrival and return
+  // times still keep new traffic behind messages already in flight.
   net.delay = 20;
+  net.lines.at(-1).delay = net.delay;
   sound.mic = sound.voice = 0;
   await tick(26_000);
   if (!call.over) {
@@ -195,6 +197,14 @@ it("tells the computer at once that the phone was locked, however often the pers
   expect([...host.calls.values()].at(-1).brain.sound.visible).toBe(false);
   call.end();
   host.dispose();
+});
+
+it("delivers the quiet edge after a slow reconnection recovers without another dial", async () => {
+  expect(await replay([
+    { kind: "voice" }, { kind: "delay", ms: 3_000 }, { kind: "down", ms: 12_000 },
+    { kind: "wait", ms: 2_500 }, { kind: "hide" }, { kind: "hide" },
+    { kind: "words", who: "user" }, { kind: "words", who: "user" },
+  ])).toBe(false);
 });
 
 it("keeps the phone and its computer agreed over a slow line that breaks", async () => {

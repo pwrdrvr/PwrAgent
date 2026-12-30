@@ -35,7 +35,7 @@ type Download = {
   direction: "download";
   purpose: "filePull" | "preview" | "transcriptMedia";
   target: Target;
-  selector: { path: string } | { visualizationPath: string } | { turnId: string; itemId: string }
+  selector: { path: string } | { visualizationPath: string; visualizationMessageId?: string; visualizationTurnId?: string } | { turnId: string; itemId: string }
     | { url: string; kind: "image" | "audio" | "pdf" | "pdfCover"; preview?: true; offset?: number; maxBytes?: number };
 };
 type Prepare = Download | (Pick<ResourceRef, "name" | "digest" | "mediaType" | "length"> & {

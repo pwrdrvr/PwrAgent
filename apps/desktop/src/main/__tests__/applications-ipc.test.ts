@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { captureVisualizations } from "../visualization-snapshots";
 import { registerApplicationIpcHandlers } from "../shell/ipc/applications";
 import { APPLICATION_WORKSPACE_EXISTS_CHANNEL, MARKDOWN_FILE_READ_CHANNEL, MARKDOWN_COPY_SAVE_CHANNEL, MARKDOWN_COPY_REVEAL_CHANNEL, TRANSCRIPT_FILES_RESOLVE_CHANNEL } from "../../shared/ipc";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
@@ -330,6 +331,19 @@ describe("application IPC", () => {
       for (const file of [own, outside, other]) await writeFile(file, "hello");
       mocks.resolveThread.mockResolvedValue({ projectKey: project, linkedDirectories: [] });
       expect(await read(own)).toEqual({ path: own, content: "hello" });
+      vi.stubEnv("PWRAGENT_HOME", path.join(root, "profile"));
+      try {
+        const owner = { backend: "codex", threadId: thread.threadId } as const;
+        await captureVisualizations({ owner, messageId: "first", turnId: "turn", text: "::visualize" + JSON.stringify({ path: own }) },
+          async () => ({ source: "codex", id: thread.threadId, projectKey: project, linkedDirectories: [] } as never), {});
+        await writeFile(own, "updated");
+        expect(await read(own, { visualizationMessageId: "first" }))
+          .toEqual({ path: own, content: "hello", visualizationSource: "saved" });
+        expect(await read(own, { visualizationMessageId: "second" }))
+          .toEqual({ path: own, content: "updated", visualizationSource: "current" });
+      } finally {
+        vi.unstubAllEnvs();
+      }
       expect(await read(own, { thread: undefined })).toEqual({ path: own, error: expect.any(String) });
       for (const file of [outside, other]) {
         expect(await read(file)).toEqual({ path: file, error: expect.any(String) });
