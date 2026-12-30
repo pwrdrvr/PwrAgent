@@ -1017,6 +1017,10 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           }
         }
         if (projectWideTags.has(request.tag) && !authority?.allows(() => [undefined])) throw new CommandError(E.ERR_LINK_ORIGIN_FENCED);
+        // Marked actions belong to ConnectDelegation, where an authenticated
+        // phone and a live reverse route are mandatory. A desktop approval
+        // cannot consume one or silently drop the admission reference.
+        if (request.tag === "todo.action" && "typedInput" in request && request.typedInput.voiceStart) return false;
         // These change a card on the thread their scope names. The owner grants a
         // reviewed start to each peer by name, which stands in for the origin.
         const reviewedStart = request.tag === "todo.action" && !context.callerNamespace
