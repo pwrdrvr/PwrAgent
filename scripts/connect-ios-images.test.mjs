@@ -224,7 +224,7 @@ async function launch(net, { frame, version, now } = {}) {
   async function native(message) {
     const { action, slot, id, data } = message;
     if (id && action === "open") {
-      if (net.unreachable) throw new Error("Disconnected");
+      if (life.signal.aborted || net.unreachable) throw new Error("Disconnected");
       const inbox = [], waiting = [];
       const pin = { id: user.id, key: user.key, scopes: net.scopes };
       const options = phoneOptions({
@@ -309,7 +309,7 @@ async function launch(net, { frame, version, now } = {}) {
   const page = {
     $, $$, posted, urls, blobs, window,
     dials: () => sockets.size,
-    drop: net.ended = () => { for (const socket of sockets.values()) socket.session.close(); },
+    drop() { for (const socket of sockets.values()) socket.session.close(); },
     refresh: () => { for (const socket of sockets.values()) socket.session.refresh(); },
     /** What WebKit dispatches: one file per clipboard item, then its text. */
     paste(target, { files = [], text = "", uri = "" }) {
@@ -392,6 +392,12 @@ async function launch(net, { frame, version, now } = {}) {
       await vi.waitFor(() => expect($(".model-pill .name").textContent).not.toMatch(/^(Loading models…|—)?$/), 3000);
       return $("#new-thread-form textarea");
     },
+  };
+  // During the computer's cleanup tick an old retry timer can still fire.
+  // A terminated app no longer has a native bridge to open a new socket.
+  net.ended = () => {
+    life.abort();
+    page.drop();
   };
   return page;
 }
@@ -765,6 +771,19 @@ it("restores the draft when the computer refuses the turn itself", async () => {
   page.$("#send").click();
   await said(page, "Sent");
   expect(net.studio.turns).toEqual([{ thread: "same", text: "Again", images: [1, 2] }]);
+});
+
+it.each([false, true])("redials after losing a socket only if the app still runs (ended %s)", async ended => {
+  const net = await network();
+  const page = await launch(net);
+  await page.thread("same on " + gatewayId);
+  const dials = page.dials();
+  page.drop();
+  await settled();
+  if (ended) net.ended();
+  // Cover the whole first retry window, including a timer already armed at exit.
+  await pass(1000);
+  expect(page.dials() > dials).toBe(!ended);
 });
 
 it("keeps a draft’s images across a restart of the app, for its own thread only", async () => {
