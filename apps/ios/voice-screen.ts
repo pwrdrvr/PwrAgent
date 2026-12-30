@@ -8,6 +8,7 @@ import { PhoneCall, settled, VoiceRefused, type VoiceLine, type VoicePlace, type
 export type VoiceScreenPort = {
   /** The computer to talk through, or why there is none. */
   computer(): Computer | string;
+  hostChanged?(): void;
   name(host: Computer): string;
   /** The ID that other computers know it by. */
   instance(host: Computer): string;
@@ -160,6 +161,8 @@ export class VoiceScreen {
     return current && this.previous ? "Before the drop (snapshot at disconnect)\n" + this.previous + "\nAutomatic replacement\n" + current : current;
   }
   get running() { return !!this.call && !this.call.over; }
+  get currentHost() { return this.running ? this.host : undefined; }
+  private shownHost?: Computer;
 
   approvalChanged() { this.call?.approvalChanged(); }
 
@@ -202,6 +205,7 @@ export class VoiceScreen {
     this.drawn = {};
     this.asks.replaceChildren();
     if (typeof host === "string") {
+      this.host = undefined;
       this.call = undefined;
       this.show();
       return this.paint({ state: "ended", microphone: "off", muted: false, words: [], reason: host });
@@ -280,6 +284,10 @@ export class VoiceScreen {
     this.paintControls(view);
     this.paintStrip(view, label);
     for (const button of this.starters) button.hidden = !this.offered || this.running;
+    if (this.shownHost !== this.currentHost) {
+      this.shownHost = this.currentHost;
+      this.port.hostChanged?.();
+    }
   }
 
   private paintControls(view: VoiceView) {

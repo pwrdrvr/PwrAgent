@@ -73,7 +73,7 @@ import { ModelPicker } from "./model-picker";
 import { recentRows, rememberRecent, storedRecents, type Recent } from "./recents";
 import { appFacts, type PhoneApp } from "./build";
 import { failure, type ConnectAccount, type ConnectionState, type Problem, type SavedSignIn } from "./connection-facts";
-import { applyTextSize, openingPicks, PreferenceStore, voiceApprovals } from "./preferences";
+import { applyTextSize, callComputer, openingPicks, PreferenceStore, voiceApprovals } from "./preferences";
 import { SettingsScreen, type SettingsPage, type SettingsPort } from "./settings";
 import { decodeLaunchTargets, decodeTodos, refusalText, type ConnectLaunchOptions, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
 import { from64, PhoneSocket, to64, ways } from "./phone-socket";
@@ -256,6 +256,7 @@ type ActiveDashboard = {
   startsChanged(): void;
   reopenReview(target: ReviewReturn): void;
   openSettings(page?: SettingsPage): void;
+  voiceHostChanged(): void;
   openInbox(from: InboxReturn): void;
   /** A to-do is open again. Read it wherever it is listed. */
   todoReopened(todo: ConnectTodo): void;
@@ -1665,7 +1666,24 @@ function openDashboard(returnTo?: ReviewReturn) {
       undefined, boardReturn());
   }, arrange, (source, thread) => activeDashboard?.currentRow(source.host, route(source.host, {
     id: thread.threadId, backend: thread.backend, remote: source.remote, title: "",
-  }))?.title);
+  }))?.title, () => openSettings(undefined, true));
+
+  function voiceHostChanged() {
+    if (!board.active) return;
+    const next = voiceComputer(), current = voice.currentHost;
+    const chosen = preferences.current.voiceComputer;
+    const viewer = typeof next === "string" ? undefined : activeDashboard?.viewer(next);
+    const name = typeof next === "string" ? "" : displayName(next);
+    const nextLabel = current ? "Next call: " : "";
+    const message = typeof next === "string" ? nextLabel + next
+      : !viewer ? nextLabel + name + " isn’t connected." + (chosen ? " Calls won’t switch." : "")
+      : chosen ? (current ? "Next call starts on " : "Calls start on ") + name + "."
+      : (current ? "Next call would start on " : "Calls would start on ") + name + " now.";
+    const prefix = current ? "Through " + displayName(current) + ". " : "";
+    const via = current ? activeDashboard?.viewer(current) : viewer;
+    board.calls(computers.length > 1 || chosen ? prefix + message : "",
+      !!via?.voice && via.connect >= Pwf3ConnectVersion.factoryBoard);
+  }
   signal.addEventListener("abort", () => {
     factory.follow([], () => undefined);
     board.follow([], () => undefined);
@@ -2512,6 +2530,7 @@ function openDashboard(returnTo?: ReviewReturn) {
 
   const settingsScreen = new SettingsScreen({
     ...settingsPort,
+    behind: () => board.active ? "Factory" : tab,
     computers: () => owners.map(owner => {
       const { host, viewer } = owner, { since, until, problem, way = "cloudflare" } = connectionOf(host);
       return {
@@ -2554,11 +2573,11 @@ function openDashboard(returnTo?: ReviewReturn) {
     reconnect: id => owners.find(owner => owner.host.id === id)?.redial?.(),
   });
 
-  function openSettings(page?: SettingsPage) {
+  function openSettings(page?: SettingsPage, focusVoice = false) {
     if (settingsScreen.open) return;
     rememberView();
     if (reviewView) leaveReview(false);
-    settingsScreen.show(page);
+    settingsScreen.show(page, focusVoice);
   }
 
   function show(next: Exclude<Tab, "Settings">, choice = dashboard.choice(next), top = false, saveCurrent = true) {
@@ -3012,6 +3031,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       if (item && link) void checkReview(owner, item, link, target.scroll, tab);
     },
     openSettings,
+    voiceHostChanged,
     dismissControls: () => controls.dismiss(),
     refreshAges,
     retry() { for (const owner of owners) owner.retry?.(); },
@@ -3404,9 +3424,8 @@ function openDashboard(returnTo?: ReviewReturn) {
       todoCards.clear();
       const query = controls.viewFilter("Inbox").query;
       if (board.active) {
-        const host = voiceComputer();
-        const viewer = typeof host === "string" ? undefined : activeDashboard?.viewer(host);
-        nodes.push(...board.render(visibleInboxes, query, (viewer?.connect ?? 0) >= Pwf3ConnectVersion.factoryBoard, !!filter));
+        voiceHostChanged();
+        nodes.push(...board.render(visibleInboxes, query, !!filter));
       } else {
         const dreaming = factory.render(visibleInboxes, query);
         if (factory.active) nodes.push(...dreaming);
@@ -4291,6 +4310,8 @@ function watch(owner: Owner, signal: AbortSignal, render: () => void, supervisor
 /** Delete everything this iPhone keeps for a computer. The computer still lists the phone. */
 async function forgetComputer(host: Computer) {
   await remember(computers.filter(item => item.id !== host.id));
+  // Only explicit Forget resets this choice. A missing pairing must still block calls.
+  if (preferences.current.voiceComputer?.id === host.id) void preferences.set({ voiceComputer: undefined }).catch(storageFailure);
   forgotten.add(host);
   clearTimeout(dirtyLocal.get(host));
   dirtyLocal.delete(host);
@@ -6900,16 +6921,20 @@ function outside() { return !!away; }
 // A call has a line of its own, because the list and an open thread drop theirs
 // when the app leaves the screen.
 function voiceComputer() {
-  const live = computers.filter(host => activeDashboard?.viewer(host));
-  const able = live.filter(host => activeDashboard!.viewer(host)!.voice);
-  const [best] = (able.length ? able : live.length ? live : computers).toSorted((left, right) =>
-    (activeDashboard?.gateway(right).carries ?? 0) - (activeDashboard?.gateway(left).carries ?? 0));
-  if (best && live.length && !able.length) return "Update PwrAgent on " + displayName(best) + " to use voice.";
-  return best ?? "Pair a computer first.";
+  const chosen = preferences.current.voiceComputer;
+  const best = callComputer(computers.map(host => {
+    const viewer = activeDashboard?.viewer(host);
+    return { host, id: host.id, connected: !!viewer, voice: !!viewer?.voice, carries: activeDashboard?.gateway(host).carries ?? 0 };
+  }), chosen?.id);
+  if (!best) return chosen ? (chosen.name || "That computer") + " is not paired. Choose a computer in Settings → Voice."
+    : "Pair a computer first.";
+  if (best.connected && !best.voice) return "Update PwrAgent on " + displayName(best.host) + " to use voice.";
+  return best.host;
 }
 
 const voice = new VoiceScreen({
   computer: voiceComputer,
+  hostChanged: () => activeDashboard?.voiceHostChanged(),
   name: displayName,
   instance: host => activeDashboard?.gateway(host).id ?? host.id,
   async dial(host, signal, lost) {

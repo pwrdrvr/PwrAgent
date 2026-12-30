@@ -292,7 +292,7 @@ export class SettingsScreen {
 
   get open() { return !!this.page; }
 
-  show(page: SettingsPage = { kind: "root" }): void {
+  show(page: SettingsPage = { kind: "root" }, focusVoice = false): void {
     const { port } = this;
     const computer = page.kind === "computer" ? port.computers().find(({ id }) => id === page.id) : undefined;
     // It can have been forgotten meanwhile.
@@ -325,6 +325,11 @@ export class SettingsScreen {
       this.groups = new Groups(port.target, [live, head]);
     } else this.groups = new Groups(port.target, [live]);
     this.update();
+    if (focusVoice) {
+      const choice = port.target.querySelector<HTMLSelectElement>('[data-section="voice"] select');
+      choice?.focus({ preventScroll: true });
+      choice?.scrollIntoView?.({ block: "center" });
+    }
     if (root && !this.connect.busy) void this.ask("status");
   }
 
@@ -461,6 +466,8 @@ export class SettingsScreen {
   private root(computers: readonly SettingsComputer[]): Section[] {
     const { port } = this, { current } = port.preferences;
     const launchable = port.launchable(), chosen = current.computer;
+    const voice = current.voiceComputer;
+    const missing = voice && !computers.some(({ id }) => id === voice.id);
     const away = chosen && !launchable.some(({ id }) => id === chosen.id);
     return [{
       key: "computers", title: "Computers",
@@ -519,8 +526,19 @@ export class SettingsScreen {
       ],
     }, ...(port.voice ? [{
       key: "voice", title: "Voice",
-      rows: [["approve", { kind: "switch", label: "Approve by voice", on: current.voiceApproval === "voice",
-        note: "Off: approvals always need a tap.", set: on => this.choose({ voiceApproval: on ? "voice" : "tap" }) }] as const],
+      rows: [
+        (computers.length > 1 || !!voice) && ["host", { kind: "choice", label: "Start calls on", value: voice?.id ?? "",
+          note: missing ? "No longer paired. Choose a computer before calling."
+            : voice ? "Calls won’t switch to another computer." : "Prefers a connected computer that reaches the most others.",
+          options: [["", "Automatic"], ...computers.map(({ id, name }) => [id, name] as const),
+            ...(missing ? [[voice.id, (voice.name || "Computer") + " (not paired)"] as const] : [])],
+          set: id => {
+            const picked = computers.find(item => item.id === id);
+            if (!id || picked) this.choose({ voiceComputer: picked && { id, name: picked.name } });
+          } }],
+        ["approve", { kind: "switch", label: "Approve by voice", on: current.voiceApproval === "voice",
+          note: "Off: approvals always need a tap.", set: on => this.choose({ voiceApproval: on ? "voice" : "tap" }) }],
+      ],
     } satisfies Section] : []), ...(computers.length ? [this.savedThreads()] : []), {
       key: "phone", title: "This iPhone",
       foot: "Diagnostics name your computers and their addresses. They hold no keys, sign-in tokens, messages or drafts.",
@@ -609,6 +627,7 @@ export class SettingsScreen {
       foot: confirming ? name + " keeps this iPhone in its list until you choose Revoke " + computer.phone + " there. To use it here again, pair it again." : undefined,
       rows: confirming ? [
         ["what", { kind: "text", text: ["This deletes from this iPhone:", ...forgets(name, port.kept(id)).map(text => "• " + text + ".")].join("\n") }],
+        port.preferences.current.voiceComputer?.id === id && ["voice", { kind: "text", text: "Start calls on will return to Automatic." }],
         ["yes", { kind: "action", label: "Forget " + name, danger: true, run: () => void port.forget(id).catch(() => port.storageFailed()) }],
         ["no", { kind: "action", label: "Keep " + name, run: () => this.confirm("forget", false) }],
       ] : [["ask", { kind: "action", label: "Forget this computer…", danger: true, run: () => this.confirm("forget") }]],

@@ -1149,6 +1149,12 @@ main:has(> .dreaming-header) { container-type: inline-size; }
 .board-status p { margin: 6px 0; }
 .board-gap { color: var(--bright); background: var(--soft); padding: 9px 12px; border-radius: 12px; }
 .board-hint { margin: 8px 0; }
+.board-host:not([hidden]) {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 0 12px;
+  margin: 4px 14px 0; font-size: .9rem; line-height: 1.35;
+}
+.board-host span { flex: 1 1 12em; overflow-wrap: anywhere; }
+.board-host button { min-height: 44px; }
 .board-feed h2 { margin: 18px 0 0; font-size: 1.08rem; letter-spacing: -.01em; }
 .board-feed article { gap: 4px; padding: 12px 0; }
 .board-feed article strong { font-weight: 550; }

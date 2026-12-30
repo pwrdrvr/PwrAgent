@@ -66,3 +66,16 @@ it("cancels three obsolete reads so the replacement can run without exceeding th
   await new Promise(resolve => setImmediate(resolve));
   expect(reads.get(4)?.rows).toEqual([4]);
 });
+
+it("selects only the requested pairing or the original automatic gateway in pairing order", async () => {
+  const { callComputer } = await import("../apps/ios/preferences");
+  const candidate = fc.record({ connected: fc.boolean(), voice: fc.boolean(), carries: fc.nat(8) });
+  fc.assert(fc.property(fc.array(candidate, { maxLength: 32 }), fc.nat(32), (input, choice) => {
+    const paired = input.map((item, i) => ({ ...item, id: String(i) }));
+    const live = paired.filter(item => item.connected);
+    const able = live.filter(item => item.voice);
+    const [expected] = (able.length ? able : live.length ? live : paired).toSorted((a, b) => b.carries - a.carries);
+    expect(callComputer(paired)).toBe(expected);
+    expect(callComputer(paired, String(choice))).toBe(paired[choice]);
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 50) });
+});

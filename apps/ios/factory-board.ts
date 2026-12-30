@@ -75,6 +75,8 @@ export class FactoryBoard {
   private readonly summary = el("div", "", "board-status");
   private readonly feed = el("div", "", "factory-feed board-feed");
   private readonly hint = el("p", "Use the mic for GPT Live. On a call, just ask “How’s Factory?”", "board-hint");
+  private readonly host = el("div", "", "board-host");
+  private readonly destination = el("span");
   private selected = "";
   private choices = "";
   private view = "";
@@ -87,7 +89,13 @@ export class FactoryBoard {
     private readonly open: (from: InboxReturn, todoId: string, link: object, thread?: Row["thread"]) => void,
     private readonly thread: (route: InboxRoute, key: NonNullable<Row["thread"]>, title: string) => void,
     private readonly arrange: (parent: HTMLElement, nodes: HTMLElement[]) => void,
-    private readonly title?: (route: InboxRoute, thread: NonNullable<Row["thread"]>) => string | undefined) {
+    private readonly title?: (route: InboxRoute, thread: NonNullable<Row["thread"]>) => string | undefined,
+    changeHost?: () => void) {
+    const change = el("button", "Change");
+    change.setAttribute("aria-label", "Change where calls start");
+    change.onclick = () => { change.focus({ preventScroll: true }); changeHost?.(); };
+    this.host.append(this.destination, change);
+    this.host.hidden = true;
     this.entry.onclick = () => {
       this.active = true;
       this.changed();
@@ -166,9 +174,14 @@ export class FactoryBoard {
     if (Number.isFinite(next)) this.expiry = window.setTimeout(() => this.refreshAges(), next);
   }
 
-  render(routes: InboxRoute[], term: string, voice: boolean, filtered = false) {
-    this.hint.hidden = !voice;
-    const nodes = [this.header, this.controls, this.summary, this.hint, this.feed];
+  calls(message: string, canAsk: boolean) {
+    this.host.hidden = !message;
+    if (this.destination.textContent !== message) this.destination.textContent = message;
+    this.hint.hidden = !canAsk;
+  }
+
+  render(routes: InboxRoute[], term: string, filtered = false) {
+    const nodes = [this.header, this.controls, this.summary, this.host, this.hint, this.feed];
     const view = JSON.stringify([this.selected, term, filtered, routes.map(route => {
       const read = this.reads.status(route.id);
       return [route.id, route.name, route.state, route.state === "offline" && route.lastSeen,

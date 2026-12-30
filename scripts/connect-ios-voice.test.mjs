@@ -48,9 +48,10 @@ function webkitSound({ platform }) {
   return engine;
 }
 
-async function phone({ preferences, ...options } = {}) {
+async function phone({ preferences, paired, ...options } = {}) {
   const fleet = voiceFleet(machines(), options), sound = phoneSound();
   const engine = webkitSound(sound);
+  const other = paired && voiceFleet([machines()[1]], { ...options, ...paired });
   vi.spyOn(crypto.subtle, "digest").mockImplementation(async (_, bytes) => Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer);
   dom = new JSDOM(readFileSync(new URL("../apps/ios/Web/index.html", import.meta.url), "utf8"), { pretendToBeVisual: true });
   const { window } = dom, { document } = window;
@@ -65,11 +66,11 @@ async function phone({ preferences, ...options } = {}) {
   const host = { id: studio, hostname: "studio.example.com", label: "Studio", key, team: "team.cloudflareaccess.com", device: key, protocol: 3, provisioned: true };
   window.webkit = { messageHandlers: { phone: { postMessage: vi.fn(async ({ action, slot, voice }) =>
     voice ? sound.platform.native(voice) :
-    action === "read" && slot === "hosts" ? JSON.stringify([host]) : action === "public" ? key : action === "open" ? "ready" : action === "accessStatus" ? JSON.stringify({ saved: true }) : "") } } };
+    action === "read" && slot === "hosts" ? JSON.stringify(other ? [host, { ...host, id: mini, hostname: "mini.example.com", label: "Mini" }] : [host]) : action === "public" ? key : action === "open" ? slot === mini && paired?.signedOut ? "sign-in" : "ready" : action === "accessStatus" ? JSON.stringify({ saved: true }) : "") } } };
   // Each test loads the app anew, so a refusal must be of the class that its copy knows.
   const { ReadError } = await import("../packages/federation/relay/viewer");
   openViewer.mockImplementation(async (...args) => {
-    const viewer = await fleet.openViewer(...args), { read } = viewer;
+    const viewer = await (args[0].id === mini && other || fleet).openViewer(...args), { read } = viewer;
     return { ...viewer, read: (...call) => read(...call).catch(error => { throw error.code === undefined ? error : new ReadError(error.code, error.detail); }) };
   });
   await import("../apps/ios/client");
@@ -83,7 +84,7 @@ async function phone({ preferences, ...options } = {}) {
     await tick();
   };
   return {
-    fleet, line: fleet.line, sound, engine, window, document, at, voice, strip, talk, tick, press,
+    fleet, other, line: fleet.line, sound, engine, window, document, at, voice, strip, talk, tick, press,
     state: () => voice.querySelector("[data-part=state]").textContent,
     microphone: () => voice.querySelector("[data-part=microphone]").textContent,
     async tell(...events) { fleet.line.tell(...events); await tick(); },
@@ -601,4 +602,162 @@ it("reports Factory by voice and presents the owner's thread without navigating 
   expect(page.voice.querySelector(".voice-thread").textContent).toBe("BillingMini");
   expect(page.voice.open).toBe(true);
   expect(page.at("detail").hidden).toBe(true);
+});
+
+const preferred = { voiceComputer: { id: mini, name: "Old name" } };
+const callHost = () => document.querySelector('select[aria-label="Start calls on"]');
+async function chooseHost(page, id) {
+  const select = callHost();
+  select.value = id;
+  select.dispatchEvent(new window.Event("change"));
+  await page.tick();
+}
+
+it("pins calls through replacement and uses the changed choice only on the next tap", async () => {
+  const page = await phone({ paired: {}, preferences: preferred, version: 26 });
+  page.talk.click();
+  await page.tick();
+  expect(page.other.line.tags).toContain("startPlayback");
+  expect(page.line.tags).toEqual([]);
+  const live = () => page.other.line.tell({ kind: "answer", sdp: "v=0\r\n" }, { kind: "live" });
+  live();
+  await page.tick();
+  await page.press("Hide the call");
+  page.at("inbox").click();
+  await page.tick();
+  const main = page.at("main");
+  await page.press("Factory", main);
+  const change = main.querySelector(".board-host button");
+  change.focus();
+  change.click();
+  await page.tick();
+  expect(document.activeElement).toBe(callHost());
+  expect(page.at("back").textContent).toContain("Factory");
+  await chooseHost(page, studio);
+  page.at("back").click();
+  await page.tick(400);
+  expect(document.activeElement).toBe(change);
+  expect(main.querySelector(".board-host").textContent).toMatch(/Through Mini.*Next call.*Studio/i);
+  page.sound.peers.at(-1).become("failed");
+  await page.tick(100);
+  expect(page.other.line.tags.filter(tag => tag === "startPlayback")).toHaveLength(2);
+  expect(page.line.tags).toEqual([]);
+  live();
+  await page.tick();
+  await page.press("End call", page.strip);
+  expect(main.querySelector(".board-host").textContent).not.toContain("Through Mini");
+  page.talk.click();
+  await page.tick();
+  expect(page.line.tags).toContain("startPlayback");
+});
+
+it("refuses a missing saved call host without using another connected computer", async () => {
+  const page = await phone({ preferences: preferred });
+  page.talk.click();
+  await page.tick();
+  expect(page.voice.textContent).toMatch(/not paired.*Settings/i);
+  expect(page.line.tags).toEqual([]);
+  expect(page.sound.native).toEqual([]);
+  await page.press("Close");
+  await page.settings();
+  expect(callHost().selectedOptions[0].textContent).toContain("not paired");
+});
+
+it("never leaves a previous Through label on a refused start", async () => {
+  const page = await phone({ paired: { voice: false } });
+  await page.call();
+  await page.press("Hide the call");
+  await page.settings();
+  await chooseHost(page, mini);
+  await page.press("End call", page.strip);
+  page.at("back").click();
+  await page.tick(400);
+  page.talk.click();
+  await page.tick();
+  expect(page.voice.textContent).toContain("Update PwrAgent on Mini to use voice.");
+  expect(page.voice.textContent).not.toContain("Through Studio");
+  expect(page.other.line.tags).toEqual([]);
+});
+
+it.each([
+  [{ signedOut: true }, "Sign in to Mini first"],
+  [{ status: { state: "signed-out", detail: "Sign in to Codex on Mini." } }, "Sign in to Codex on Mini."],
+])("never redirects a chosen computer after a sign-in refusal %j", async (paired, message) => {
+  const page = await phone({ paired, preferences: preferred });
+  page.talk.click();
+  await page.tick();
+  expect(page.voice.textContent).toContain(message);
+  await page.press("Talk again");
+  expect(page.voice.textContent).toContain(message);
+  expect(page.line.tags).toEqual([]);
+});
+
+it("tries a disconnected pairing on its own line even when another gateway has more reach", async () => {
+  const page = await phone({ paired: {}, preferences: preferred, version: 26 });
+  page.other.disconnect();
+  await page.tick();
+  page.at("inbox").click();
+  await page.tick();
+  await page.press("Factory", page.at("main"));
+  expect(page.at("main").textContent).toMatch(/Mini isn’t connected.*won’t switch/);
+  expect(page.at("main").querySelector(".board-hint").hidden).toBe(true);
+  const targets = [];
+  const open = page.other.openViewer;
+  page.other.openViewer = (...args) => { targets.push(args[0].id); return open(...args); };
+  page.talk.click();
+  await page.tick();
+  expect(targets).toEqual([mini]);
+  expect(page.voice.textContent).toContain("Couldn’t reach");
+  page.other.down = false;
+  await page.press("Talk again");
+  expect(page.other.line.tags).toContain("startPlayback");
+  expect(page.line.tags).toEqual([]);
+});
+
+it("retains the automatic host through an outage after choosing a different computer during recovery", async () => {
+  const page = await phone({ paired: {} });
+  await page.call();
+  await page.press("Hide the call");
+  page.line.refuse = new Error("Offline");
+  page.sound.peers[0].become("failed");
+  await page.tick(3000);
+  await page.settings();
+  await chooseHost(page, mini);
+  page.line.refuse = undefined;
+  await page.tick(10000);
+  expect(page.line.tags.filter(tag => tag === "start")).toHaveLength(2);
+  expect(page.other.line.tags).toEqual([]);
+});
+
+it("returns to the filtered Factory page after changing the automatic gateway without refetching", async () => {
+  const { tuple } = await import("../packages/federation/relay/viewer");
+  let reads = 0;
+  const page = await phone({ paired: {}, version: 26, answer(machine, method, params) {
+    if (method !== "collection.read" || params.get(2)?.get?.(2) !== "connect-factory-board") return;
+    reads++;
+    return new Map([[6, [tuple("project", "working", machine.name, "same", "Store")]], [10, tuple(1)]]);
+  } });
+  page.at("inbox").click();
+  await page.tick();
+  const main = page.at("main");
+  await page.press("Factory", main);
+  const scope = main.querySelector(".factory-bar select");
+  scope.selectedIndex = 1;
+  scope.dispatchEvent(new window.Event("change"));
+  await page.tick();
+  const before = reads, key = scope.value;
+  expect(key).toBeTruthy();
+  expect(main.textContent).toContain("Calls would start on Studio now.");
+  const change = main.querySelector(".board-host button");
+  main.scrollTop = 123;
+  change.click();
+  await page.tick();
+  await chooseHost(page, mini);
+  page.at("back").click();
+  await page.tick(400);
+  expect(main.textContent).toContain("Calls start on Mini.");
+  expect(main.querySelector(".factory-bar select").value).toBe(key);
+  expect(main.scrollTop).toBe(123);
+  expect(document.activeElement).toBe(change);
+  expect(reads).toBe(before);
 });
