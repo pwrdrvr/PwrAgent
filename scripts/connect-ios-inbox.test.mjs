@@ -989,6 +989,7 @@ it("Factory never promotes missing, partial, contradictory or malformed evidence
     await page.press(index ? "Refresh" : "Factory", page.main);
     expect(page.main.textContent).toMatch(reason);
     expect(page.main.textContent).toMatch(/Legacy/);
+    expect(page.main.textContent).not.toMatch(/\d+ of \d+/);
     expect(page.main.textContent).not.toMatch(/Quiet|all clear|nothing needs/i);
     expect(page.button("Open work thread", page.main)).toBeUndefined();
   }

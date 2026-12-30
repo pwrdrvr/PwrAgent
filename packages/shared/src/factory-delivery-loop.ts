@@ -783,6 +783,10 @@ export const FACTORY_DELIVERY_LOOP_CHECKS = [
   { id: "capacity", label: "Capacity" },
 ] as const;
 
+export function factoryPlacementBlockCheck(reason: FactoryPlacementBlockReason): "capacity" | "harness" {
+  return reason === "no_eligible_host_with_capacity" || reason === "hosts_not_accepting_work" ? "capacity" : "harness";
+}
+
 export interface FactoryDeliveryLoopBlocker {
   check: typeof FACTORY_DELIVERY_LOOP_CHECKS[number]["id"];
   detail: string;

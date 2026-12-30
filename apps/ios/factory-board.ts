@@ -214,7 +214,8 @@ export class FactoryBoard {
       const { rows, total } = read.result;
       const truncated = !!read.result.continued || total > rows.length;
       if (truncated || rows.some(row => row.partial)) {
-        gaps.push("Partial results on " + name + (total > rows.length ? " · " + rows.length + " of " + total : "") + ".");
+        // The owner can signal incomplete coverage without knowing how many rows are missing.
+        gaps.push("Partial results on " + name + ".");
       } else if (!rows.length) gaps.push("No Factory status reported by " + name + ".");
       asOf = Math.min(asOf, read.checked!);
       for (const row of evidence(rows, truncated)) {

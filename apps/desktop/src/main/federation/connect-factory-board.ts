@@ -301,6 +301,9 @@ function summarize(project: Project, source: FactoryBoardSource, lease: string |
   }
   const active = rows.filter(row => row.state !== "recent").sort(compare)[0];
   const partial = project.partial || rows.some(row => row.partial);
+  if (backlog?.deliveryHold && (!active || priority[active.state] > priority.held)) {
+    return { ...result, state: "held", detail: backlogDetail[backlog.deliveryHold], partial: partial || undefined };
+  }
   if (active) return { ...result, state: active.state, detail: active.detail, partial: partial || undefined };
   if (partial || checks.some(check => check?.state !== "clear")) return unavailable("unknown", "Some Factory work is unconfirmed.");
   return { ...result, state: "quiet" };
@@ -328,7 +331,14 @@ export function factoryBoard(index: NavigationQueryIndex, cards: readonly Thread
   addNotices(notices, projects, threads);
   for (const run of workflows) {
     const owner = threads.get(buildThreadIdentityKey(run.backend, run.threadId));
-    if (!owner || run.running?.claim && run.running.claim.projectKey !== owner.key) continue;
+    const claim = run.running?.claim;
+    if (claim && claim.projectKey !== owner?.key) {
+      // The claim rules out Quiet but cannot authorize a thread handoff.
+      const claimed = projects.get(claim.projectKey);
+      if (claimed) claimed.partial = true;
+      continue;
+    }
+    if (!owner) continue;
     projects.get(owner.key)?.rows.push(workflow(run, owner.thread, now, source,
       run.running && operatorWait(index, owner.thread, live)));
   }

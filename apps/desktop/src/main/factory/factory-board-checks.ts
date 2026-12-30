@@ -1,6 +1,7 @@
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import {
-  FACTORY_DELIVERY_LOOP_TERMINAL_STATES as terminal, type FactoryDeliveryLoopConfig, type FactoryDeliveryLoopSnapshot,
+  FACTORY_DELIVERY_LOOP_TERMINAL_STATES as terminal, factoryPlacementBlockCheck,
+  type FactoryDeliveryLoopConfig, type FactoryDeliveryLoopSnapshot,
   type FactoryDeliveryLoopTickResult,
 } from "@pwragent/shared/factory-delivery-loop";
 import type { FactoryLocalItem, FactoryWorkflowLibrarySnapshot, FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
@@ -21,6 +22,7 @@ type Check = {
   state: BoardCheckState;
   successAt?: number;
   backlog?: Backlog[];
+  deliveryHold?: "capacity" | "harness";
   partial?: boolean;
 };
 
@@ -52,9 +54,8 @@ function backlog(snapshot: FactoryDeliveryLoopSnapshot, tick: FactoryDeliveryLoo
   // A late request for human input outranks any number of earlier waits.
   const groups: Record<Backlog["state"], Backlog[]> = { needs_you: [], held: [], unknown: [], queued: [] };
   const limit = 16;
-  const block = tick.blockedBy?.check;
-  if (block === "capacity" || block === "harness") groups.held.push({ state: "held", category: block });
-  let total = groups.held.length;
+  // The tick blocker summarizes a dispatch attempt. Only issues count as work.
+  let total = 0;
   const dispatched = new Set(tick.dispatchedIssueIds);
   const actions = new Map(tick.actions.map(action => [action.issueId, action]));
   const byId = new Map(snapshot.issues.map(issue => [issue.id, issue.state]));
@@ -63,10 +64,12 @@ function backlog(snapshot: FactoryDeliveryLoopSnapshot, tick: FactoryDeliveryLoo
     if (terminal.has(issue.state)) continue;
     total++;
     const action = actions.get(issue.id);
+    const placement = action?.placementBlockedReason ?? issue.placementBlockedReason;
     const blocked = issue.blockedBy.some(ref => !terminal.has(byId.get(ref.id) ?? byKey.get(ref.key) ?? ref.state));
     const category = issue.state === "requires_human" || issue.state === "input_required"
       || issue.state === "ready_for_owner_review" || action?.action === "escalate" ? "review"
-      : issue.placementBlockedReason || action?.placementBlockedReason || action?.deferredByWipCap ? "capacity"
+      : placement ? factoryPlacementBlockCheck(placement)
+      : action?.deferredByTickCap || action?.deferredByWipCap ? "capacity"
       : issue.dagBlocked || blocked || issue.state === "waiting_on_subtasks" ? "dependency"
       : action?.dispatchHold || snapshot.dispatchHoldsByIssueId?.[issue.id] ? "ownership"
       : issue.state === "deferred" ? "deferred"
@@ -136,7 +139,7 @@ export class FactoryBoardChecks {
     const lease = this.lease();
     const check: Check = { interval, state: "unknown", lease, successAt: this.read(key, channel, lease)?.successAt };
     checks[channel] = check;
-    return (state: BoardCheckState, data?: Pick<Check, "backlog" | "partial">, observedAt = this.now()) => {
+    return (state: BoardCheckState, data?: Pick<Check, "backlog" | "partial" | "deliveryHold">, observedAt = this.now()) => {
       if (!lease || this.lease() !== lease || checks[channel] !== check) return;
       const success = state === "clear" || state === "outstanding" || state === "held";
       checks[channel] = { ...check, ...data, state, ...(success ? { successAt: observedAt } : {}) };
@@ -158,6 +161,9 @@ export class FactoryBoardChecks {
         || (!tick.controls.ok && tick.controls.issuesRead !== 0)
         || snapshot.linearIssueCounts?.truncated || snapshot.atlassianIssueCounts?.truncated) return finish("unknown");
       const data = backlog(snapshot, tick);
+      if (block === "capacity" || block === "harness") {
+        return finish("held", { ...data, deliveryHold: block }, tick.evaluatedAt);
+      }
       const pending = tick.actions.some(action => action.action.startsWith("dispatch_") || action.action === "hold");
       finish(data.backlog.length || pending || tick.wipOccupancy?.active.total || snapshot.readyFrontIds?.length
         ? "outstanding" : "clear", data, tick.evaluatedAt);

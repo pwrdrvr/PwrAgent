@@ -879,7 +879,7 @@ export class PhoneVoiceCall {
       const page = access === "offline" || answer?.current?.() === false ? undefined : answer?.page;
       return [{ ...computer, page }];
     });
-    const complete = pages.length > 0 && pages.length + hidden.size === computers.length && pages.every(({ page }) => !!page);
+    const complete = pages.length > 0 && pages.length + hidden.size === computers.length && pages.every(({ page }) => !!page && !page.hidden);
     const partial = !complete || pages.some(({ page }) => !page || page.withheld || page.total > page.items.length);
     return { pages, complete, partial };
   }
@@ -899,8 +899,11 @@ export class PhoneVoiceCall {
         thread: item.threadTitle, threadId: item.threadId, backend: item.backend, minutesWaiting: Math.max(0, Math.round((Date.now() - item.openedAtMs) / 60_000)),
         pausesItsThread: item.blocking, alreadyAnswered: item.answered,
       })),
-      computers: pages.map(({ label, page }) => ({ computer: label, ...(page ? { waiting: page.total } : { error: "No current Inbox answer." }),
-        ...(page?.withheld ? { note: "This link may not show its approvals." } : {}) })),
+      computers: pages.map(({ label, page }) => {
+        if (!page) return { computer: label, error: "No current Inbox answer." };
+        if (page.hidden) return { computer: label, note: "Some waiting items are unavailable on this phone." };
+        return { computer: label, waiting: page.total, ...(page.withheld ? { note: "This link may not show its approvals." } : {}) };
+      }),
     };
   }
 

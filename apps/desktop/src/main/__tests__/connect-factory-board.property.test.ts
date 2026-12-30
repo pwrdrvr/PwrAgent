@@ -178,10 +178,14 @@ function deliveryFixture() {
   source.delivery = () => cfg;
   source.config = () => ({ tracking: { [key]: true }, projectPolicies: { [key]: { autopilotMode: "off" } } });
   let complete = false;
+  const stored = new Map<string, FactoryDeliveryLoopIssueInput>();
   const runtime = createFactoryDeliveryLoopRuntime({
     store: {
-      readConfig: () => cfg, listEnrolledConfigs: () => [cfg], listIssues: () => [],
-      saveIssuesBatch: () => 0,
+      readConfig: () => cfg, listEnrolledConfigs: () => [cfg], listIssues: () => [...stored.values()],
+      saveIssuesBatch: (_key, items) => {
+        for (const item of items) stored.set(item.id, item);
+        return items.length;
+      },
       saveConfig: next => { Object.assign(cfg, next); return true; },
       updateConfig: () => { throw new Error("unexpected write"); },
     },
@@ -198,6 +202,29 @@ function deliveryFixture() {
   onTestFinished(runtime.stop);
   return { runtime, checks, cfg, clock, read, markComplete: () => { complete = true; } };
 }
+
+it.each([
+  { action: "upsert", pending: false }, { action: "upsert", pending: true },
+  { action: "transition", pending: false }, { action: "transition", pending: true },
+])("retires delivery evidence on a local $action (pending sweep: $pending)", async ({ action, pending }) => {
+  const { runtime, checks, read, cfg, markComplete } = deliveryFixture();
+  markComplete();
+  await runtime.runScheduledSweep();
+  expect(read().rows[0]?.state).toBe("quiet");
+  const add = () => runtime.command({ projectKey: key, action: "upsert_local_item",
+    item: { id: "local-first", title: "Document startup", source: "local_brief", state: "todo" } });
+  if (action === "transition") {
+    await add();
+    checks.begin(key, "delivery", cfg.tickIntervalMs)("outstanding");
+  }
+  const finish = pending ? checks.begin(key, "delivery", cfg.tickIntervalMs) : undefined;
+  if (action === "transition") {
+    await runtime.command({ projectKey: key, action: "transition_local_item", issueId: "local-first", nextState: "requires_human" });
+  } else await add();
+  finish?.("clear");
+  expect(read().rows[0]).toMatchObject({ state: "unknown", partial: true });
+  expect(checks.read(key, "delivery", "one")).toBeUndefined();
+});
 
 it("requires complete tracker pages from an actual live delivery sweep", async () => {
   const { runtime, read, clock, cfg, markComplete } = deliveryFixture();
@@ -227,6 +254,62 @@ it.each([
     late("clear");
     expect(read().rows[0]?.state).toBe("unknown");
   }
+});
+
+it.each(["different", "ambiguous", "missing"])("withholds Quiet for an unresolved claim (thread home: %s)", home => {
+  const index = inventory(2);
+  const other = index.directories[1]!;
+  other.label = "Other";
+  other.threadKeys = home === "missing" ? [] : ["codex:local"];
+  if (home !== "ambiguous") index.directories[0]!.threadKeys = [];
+  const { read, checks, close } = setup(index);
+  onTestFinished(close);
+  for (const dir of index.directories) checks.begin(dir.key, "inventory", 100)("clear");
+  const claim = { projectKey: key, claimId: "id", planDigest: "plan", worktreePath: "/private/a", branch: "b",
+    baseBranch: "main", headOid: "head", baseOid: "base", policyKey: "policy" };
+  const { rows } = read([], [{ ...run, running: { ...run.running!, claim } }]);
+  expect(rows.filter(row => row.kind === "workflow")).toEqual([]);
+  expect(rows.find(row => row.title === "Other")).toMatchObject({ state: "quiet" });
+  expect(rows.find(row => row.title === "Example")).toMatchObject({ kind: "project", state: "unknown", partial: true });
+});
+
+it.each([
+  { check: "capacity", placementBlockedReason: "no_eligible_host_with_capacity", count: 1 },
+  { check: "harness", placementBlockedReason: "no_contained_outpost_available", count: 16 },
+  { check: "capacity", placementBlockedReason: undefined, count: 16 },
+] as const)("counts each blocked issue once ($check, $count issues)", ({ check, placementBlockedReason, count }) => {
+  const { checks, read, cfg, clock } = deliveryFixture();
+  const issues = Array.from({ length: count }, (_, i): FactoryDeliveryLoopIssueInput => ({
+    id: String(i), key: "ENG-" + (i + 1), title: "Private", state: "todo",
+    blockedBy: [], updatedAt: i, labels: [], attempts: createEmptyDeliveryLoopAttempts(), preflightStatus: "none",
+  }));
+  const tick: FactoryDeliveryLoopTickResult = {
+    dryRun: false, evaluatedAt: clock.now(), controls: { ok: true, errors: [], issuesRead: issues.length },
+    blockedBy: { check, detail: "internal", fix: "retry_sync" },
+    actions: [{ issueId: "0", issueKey: "ENG-1", state: "todo", nextState: "todo", action: "hold",
+      label: "", dryRunLabel: "", reason: "", deferredByTickCap: !placementBlockedReason, placementBlockedReason,
+      disarmAutoMerge: false, nextAttempts: createEmptyDeliveryLoopAttempts(), quotedUntrustedComments: [], blockedByKeys: [] }],
+    cycleGroups: [], tickBudgetUsed: { implement: 0, fix: 0, reviewer: 0, preflight: 0, notifications: 0 },
+  };
+  const snapshot = { issues, config: cfg, projectKey: key, linearConnected: true, liveExecutionAvailable: true };
+  checks.beginDelivery(cfg)({ snapshot, tick }, true);
+  const rows = read().rows;
+  expect(rows.filter(row => row.kind === "backlog" && row.state === "held").map(row => row.title)).toEqual(["ENG-1"]);
+  expect(rows.some(row => row.title === "ENG-" + count)).toBe(true);
+  expect(rows.some(row => row.partial)).toBe(false);
+  expect(rows.find(row => row.title === "ENG-1")?.detail).toContain(check === "harness" ? "harness" : "workers");
+
+  if (check === "harness") {
+    // The first action determines the tick's summary, not the next issue's reason.
+    issues[1]!.placementBlockedReason = "no_eligible_host_with_capacity";
+    checks.beginDelivery(cfg)({ snapshot, tick }, true);
+    expect(read().rows.find(row => row.title === "ENG-2")?.detail).toContain("workers");
+  }
+
+  // A project-wide hold remains visible even without a corresponding issue.
+  checks.beginDelivery(cfg)({ snapshot: { ...snapshot, issues: [] },
+    tick: { ...tick, actions: [], controls: { ...tick.controls, issuesRead: 0 } } }, true);
+  expect(read().rows).toMatchObject([{ kind: "project", state: "held" }]);
 });
 
 function checkedBacklog(waits: number) {

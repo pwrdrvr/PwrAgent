@@ -21,10 +21,10 @@ function ok(owner: Owner, current = () => true): PhoneBoard {
     { kind: "workflow", state: "working", title: owner ?? "home", thread: { backend: "codex", threadId: "same" } },
   ] };
 }
-function call(reach: PhoneReach, tool = "factory_status") {
+function call(reach: PhoneReach, tool = "factory_status", canEnd = false) {
   const events: VoiceEvent[] = [];
   const line = new PhoneVoiceCall(reach, {
-    emit: event => events.push(event), device: "phone", approvals: true, acts: true, speak: async () => {},
+    emit: event => events.push(event), device: "phone", approvals: true, acts: true, canEnd, speak: async () => {},
   });
   const read = async (args: object = {}, name = tool) => {
     const reply = await line.director().call({ own: true, tool: name, arguments: args },
@@ -114,6 +114,29 @@ it("bounds concurrent Inbox reads without losing owners beyond one dashboard pag
     expect(result.value.items).toHaveLength(Math.min(size, 40));
     expect(result.value.partial).toBe(size > 40);
     expect(computers.mock.calls.length).toBeLessThanOrEqual(2);
+  }
+});
+
+it.each([0, 1])("accounts for unresolved Inbox items in the spoken total and hang-up reminder (hidden=%i)", async hidden => {
+  const { line, read } = call(world({
+    computers: () => [home],
+    inbox: (async () => ({ total: 0, hidden, items: [] })) as unknown as PhoneReach["inbox"],
+  }), "list_waiting", true);
+  const { value } = await read();
+  line.person("After this, let’s end the call.", 1);
+  const end = await read({ summary: "Work continues." }, "end_call");
+  line.end();
+  expect(value.partial).toBe(hidden > 0);
+  expect(value.items).toEqual([]);
+  if (hidden) {
+    expect(value.incomplete).toBe(true);
+    expect(value.total).toBeUndefined();
+    expect(value.computers[0].waiting).toBeUndefined();
+    expect(value.computers[0].note).toMatch(/unavailable/);
+    expect(end.value.say).toContain("Check your inbox");
+  } else {
+    expect(value.total).toBe(0);
+    expect(end.value.say).toBe("Work continues.");
   }
 });
 
