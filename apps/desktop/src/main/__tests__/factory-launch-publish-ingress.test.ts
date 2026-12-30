@@ -5,6 +5,7 @@ import {
   resetAppServerServiceForTests,
 } from "../app-server/desktop-app-server-service";
 import * as settings from "../settings/desktop-settings-singleton";
+import { buildForgePrToolDefinitions } from "../agent-tools/pwragent-forge-pr-agent-tools";
 import { prepareFactoryLaunchCreate } from "../factory-launch-ingress";
 
 afterEach(() => {
@@ -51,15 +52,30 @@ it("blocks an early Factory draft even with ignoreBehindBase before the legacy p
   expect(resolveProject).not.toHaveBeenCalled();
 });
 
-it("refuses create_pull_request before approval and again at dispatch after enrollment", async () => {
+// A local publication hold must reach the caller at either gate, before any forge work.
+it.each(["preflight", "dispatch"] as const)("reports Factory ownership at create_pull_request %s", async (gate) => {
   const { execute, prepare } = owner("live");
-  const args = { repository, head: "sample:topic", draft: true };
-  await expect(appServerService.prepareForgePrToolForAgent("create_pull_request", args, context)).rejects.toThrow("PR Late");
-  await expect(appServerService.runForgePrToolForAgent("create_pull_request", args, {
-    ...context, threadId: "parallel",
-  })).rejects.toThrow("PR Late");
+  const tool = buildForgePrToolDefinitions(async (operation, args, caller) => {
+    if (gate === "preflight") await appServerService.prepareForgePrToolForAgent(operation, args, caller);
+    return appServerService.runForgePrToolForAgent(operation, args, caller);
+  }).find((definition) => definition.name === "create_pull_request")!;
+  const result = await tool.dispatch({
+    repository, head: "topic", base: "main", title: "Updates", body: "Private body", addLabels: ["ci:a11y"],
+    ...(gate === "dispatch" ? { head: "sample:topic", draft: true } : {}),
+    attachments: Array.from({ length: 8 }, (_, i) => ({ path: `/controlled/wt/${i}.png`, alt: `After: image, ${i}` })),
+  }, gate === "preflight" ? context : { ...context, threadId: "parallel" });
   expect(prepare).not.toHaveBeenCalled();
   expect(execute).not.toHaveBeenCalled();
+  expect(result).toMatchObject({ ok: false, code: "forbidden", message: expect.stringMatching(/PR Late.*Factory/) });
+  expect(JSON.stringify(result)).not.toMatch(/controlled|Private body|After:|providerFailure/);
+});
+
+it("keeps private enrollment read errors out of the final create check", async () => {
+  const read = () => { throw new Error("ghp_fixtureSecret /private/config.toml"); };
+  await expect(prepareFactoryLaunchCreate(read, { ...context, repository, head: "topic" },
+    async () => undefined, async () => [])).rejects.toMatchObject({
+    code: "cancelled", message: "Cannot confirm PR Late enrollment.",
+  });
 });
 
 it("preserves ordinary create_pull_request for a project in observation mode", async () => {

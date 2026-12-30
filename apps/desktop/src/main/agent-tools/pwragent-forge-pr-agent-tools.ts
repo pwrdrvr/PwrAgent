@@ -158,8 +158,11 @@ export function buildForgePrToolDefinitions(handler?: ForgePrToolHandler): Agent
           context.signal?.throwIfAborted();
           return agentToolSuccess(await handler(operation, args, context));
         } catch (error) {
-          return forgeToolFailure(error, context,
-            "Forge request failed. Check the gh or glab login, repository access and connectivity.");
+          // Unexpected exceptions can include private paths, subprocess arguments or credentials.
+          const detail = error instanceof TypeError ? "TypeError" : error instanceof RangeError ? "RangeError" : "unexpected error";
+          return forgeToolFailure(error, context, context.signal?.aborted
+            ? `${operation} was cancelled.`
+            : `PwrAgent could not complete ${operation} (${detail}).${write ? " Check the forge before retrying." : ""}`);
         }
       },
     };

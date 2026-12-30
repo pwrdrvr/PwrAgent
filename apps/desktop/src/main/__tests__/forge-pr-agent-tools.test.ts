@@ -30,6 +30,19 @@ beforeEach(() => forgetGithubForgeStacks());
 afterEach(() => forgetGithubForgeStacks());
 
 describe("GitHub tool contract", () => {
+  it("identifies the failed operation without echoing unexpected exceptions", async () => {
+    const tool = buildForgePrToolDefinitions(async () => {
+      throw new TypeError("ghp_fixtureSecret /private/shot.png");
+    }).find((definition) => definition.name === "create_pull_request")!;
+    const result = await tool.dispatch({ title: "Fix", head: "topic" }, {
+      backend: "codex", threadId: "t", transport: "codex_dynamic_tool",
+    });
+    expect(result).toMatchObject({
+      ok: false, code: "provider_error",
+      message: "PwrAgent could not complete create_pull_request (TypeError). Check the forge before retrying.",
+    });
+  });
+
   it("rejects unknown fields, missing requirements and cross-repository search", () => {
     expect(() => validateForgePrToolArgs("create_pull_request", { title: "x", head: "topic", threadId: "other" })).toThrow(/Unknown argument/);
     expect(() => validateForgePrToolArgs("merge_pull_request", { number: 1 })).toThrow(/requires expectedHeadSha/);
@@ -469,14 +482,15 @@ describe("GitHub attachments", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("uploads through gh with a body file and reads the new pull request back", async () => {
+  it("uploads through gh with a body file and reads the new pull request back despite event hints", async () => {
     const image = path.join(root, "shots", "after.png");
     let bodyText = "";
     let uploaded = "";
     const runGh = vi.fn<GhRunner>(async (args) => {
       bodyText = readFileSync(args[args.indexOf("--body-file") + 1]!, "utf8");
       uploaded = readFileSync(args[args.indexOf("--attach") + 1]!, "utf8");
-      return { stdout: "https://github.com/fixture/project/pull/44\n", stderr: "", exitCode: 0 };
+      const url = "https://github.com/fixture/project/pull/44";
+      return { stdout: `${url}\n`, stderr: `hint: instead of polling:\n    gh event listen --resource ${url}\n`, exitCode: 0 };
     });
     const { client } = harness(() => json(pull(44)), runGh);
     const result = await client.execute("create_pull_request", { title: "With screenshot", base: "main", body: `![After](${image})`, attachments: [{ path: image }] }, ctx({ directories: [root] })) as Record<string, unknown>;

@@ -41,7 +41,8 @@ export async function prepareFactoryLaunchCreate(
       }
     };
   } catch (error) {
-    throw new ForgeReadError("cancelled", error instanceof Error ? error.message : "Cannot confirm PR Late enrollment.");
+    if (error instanceof ForgeReadError) throw error;
+    throw new ForgeReadError("cancelled", "Cannot confirm PR Late enrollment.");
   }
 }
 
@@ -50,7 +51,7 @@ export function guardFactoryLaunchLocalPr(
 ) {
   const automation = enrolled(config, item.ownerProjectKey ?? item.projectKey);
   if (automation && !automation.excludedThreadRefs.includes(item.threadRef)) {
-    throw new Error("PR Late owns publication for this branch. Finish review and checks, then use the Factory approval.");
+    throw new ForgeReadError("forbidden", "PR Late owns publication for this branch. Let Factory open the PR after review and checks. Do not use gh to bypass this workflow.");
   }
 }
 
