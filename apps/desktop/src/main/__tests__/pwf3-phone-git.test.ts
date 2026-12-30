@@ -358,8 +358,12 @@ it("keeps one paired Git event in flight and drops its successor on revocation",
   const pending = Promise.withResolvers<void>();
   const writes = vi.spyOn(phone.session, "sendStream").mockReturnValue(pending.promise);
   onTestFinished(() => { pending.resolve(); writes.mockRestore(); });
+  // Publish in separate microtasks so the producer cannot coalesce them.
   selected.changedWorkspace(path);
+  await Promise.resolve();
+  expect(writes).toHaveBeenCalledTimes(1);
   selected.changedWorkspace(path);
+  await Promise.resolve();
   expect(writes).toHaveBeenCalledTimes(1);
   phone.pin.scopes = 7n;
   phone.session.refresh();
