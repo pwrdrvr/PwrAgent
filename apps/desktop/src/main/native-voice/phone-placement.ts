@@ -114,7 +114,7 @@ export class PhonePlacement {
     }
     const instances = rows.map(row => {
       const excluded = this.excludes(row.instanceId);
-      const eligible = canManage(row.instanceId) && !excluded && !row.shutdown
+      const eligible = canManage(row.instanceId) && !excluded && !this.needsMachineIdentity(row.instanceId) && !row.shutdown
         && row.assignedRoleMismatch !== "refused"
         && (row.isLocal || (row.capabilities.includes("thread_navigation")
           && row.capabilities.includes("turn_control") && row.capabilities.includes("launchpad_metadata")));

@@ -1263,15 +1263,15 @@ export function createThreadTodoRunners(params: {
         requestedWorkMode: chosenWorkMode ?? null,
         proposedWorkMode: action.workMode ?? null,
       });
-      if (claimBuilder) {
-        const registered = project && findExactThreadTodoProject(await listLocalProjects(project.key), project.key);
-        claimBuilder(registered);
-      }
+      const registered = claimBuilder && project
+        ? findExactThreadTodoProject(await listLocalProjects(project.key), project.key) : undefined;
       if (phoneStart) {
         if (access.executionMode !== "default") throw new ThreadTodoError("conflict", "The phone cannot raise access.");
         try { await phoneStart.admit(); }
         catch { throw new ThreadTodoError("conflict", "The phone can no longer start this card."); }
       }
+      // The one-use builder claim is the first irreversible effect of dispatch.
+      claimBuilder?.(registered);
       const started = await registry.startThread({
         backend: chosen.backend,
         ...(cwd ? { cwd } : {}),

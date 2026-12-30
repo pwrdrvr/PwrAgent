@@ -236,10 +236,13 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
       if (response && new Set<E>([E.ERR_SCOPE_DENIED, E.ERR_CONFLICT, E.ERR_INVALID_REQUEST, E.ERR_RESOURCE_NOT_FOUND]).has(response.error.code)) {
         throw new Error(("message" in response.error && response.error.message) || refused(response.error.code));
       }
-      // Only a receipt can turn an unanswered dispatch into success. A missing
+      // A receipt can confirm either success or a terminal refusal. A missing
       // receipt, a disconnect or lost permission cannot establish non-execution.
       const receipt = await route.request("command.receipt", tuple(tag, id, as.id, target)).catch(() => undefined);
       if (receipt?.ok) return;
+      if (receipt && (receipt.error.code === E.ERR_CONFLICT || receipt.error.code === E.ERR_INVALID_REQUEST)) {
+        throw new Error(("message" in receipt.error && receipt.error.message) || refused(receipt.error.code));
+      }
       throw new UnansweredError("Check the start on that computer when parked.");
     },
   };

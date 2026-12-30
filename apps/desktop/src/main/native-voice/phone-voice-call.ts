@@ -697,11 +697,14 @@ export class PhoneVoiceCall {
       return part;
     };
     const plan = await this.plan(detail, owner);
+    const destination = "destinationLabel" in plan ? plan.destinationLabel : undefined;
     const merge = mergeCard(detail);
     return {
       key: item.key, kind: item.kind, title: item.title, thread: item.threadTitle, computer: this.label(owner),
       ...(merge ? { merge: { url: merge.target.url, method: "squash" } } : {}),
-      parts: [...(request?.sections ?? []), ...(todo?.sections ?? [])].filter(() => left > 0).map(({ kind, label, text }) => ({ kind, label, text: cut(text) })),
+      parts: [...(request?.sections ?? []), ...(todo?.sections ?? [])].filter(() => left > 0).map(({ kind, label, text }) => ({
+        kind, label, text: cut(kind === "fact" && label === "Computer" && destination ? destination : text),
+      })),
       ...(todo?.prompt ? { prompt: cut(todo.prompt) } : {}),
       ...(request ? { questions: request.fields.map(({ id, label, description, kind, options, other }) => ({ id, label, description, kind, other,
         options: options?.map(({ value, label: name, description: about }) => ({ value, label: name, description: about })) })) } : {}),
@@ -754,6 +757,7 @@ export class PhoneVoiceCall {
       throw new Refusal("Read this card with read_waiting first, and tell the person what it will do. Then ask.");
     }
     let plan = await this.plan(detail, owner);
+    if (this.ended) throw new Refusal("The call ended.");
     const startId = "destination" in plan ? plan.destination : undefined;
     const startLabel = "destinationLabel" in plan ? plan.destinationLabel : undefined;
     const epoch = this.startEpoch;

@@ -64,7 +64,9 @@ export function fakeVoice() {
     async tool(name: string, args: Record<string, unknown> = {}, forward: Parameters<PhoneDirector["call"]>[1] = async () => { throw new Error("Not forwarded."); }) {
       const own = state.director!.spec.tools.some(tool => tool.name === name);
       const result = await state.director!.call({ own, tool: name, arguments: args,
-        operation: launchOperation({ backend: "codex", threadId: "worker", turnId: "turn", callId: "call" }) }, forward) as { success: boolean; contentItems: { text: string }[] };
+        ...(!own && name === "create_instance_thread" && {
+          operation: launchOperation({ backend: "codex", threadId: "worker", turnId: "turn", callId: "call" }),
+        }) }, forward) as { success: boolean; contentItems: { text: string }[] };
       return { ok: result.success, value: JSON.parse(result.contentItems[0]!.text) };
     },
   };

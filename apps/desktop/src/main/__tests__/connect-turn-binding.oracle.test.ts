@@ -15,7 +15,7 @@ vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () 
 
 // Independent of the registry. A new tag has to be handled by the named
 // consumer before it can join its family's direct or delegated phone path.
-const phoneConsumers = new Map<string, "direct" | "direct and delegated">([
+const phoneConsumers = new Map<string, "direct" | "direct and delegated" | "delegated">([
   // ConnectLinks opens and operates a socket on the paired gateway.
   ["connect.link/open", "direct"],
   ["connect.link/pull", "direct"],
@@ -39,6 +39,8 @@ const phoneConsumers = new Map<string, "direct" | "direct and delegated">([
   ["connect.inbox/list", "direct and delegated"],
   ["connect.inbox/item", "direct and delegated"],
   ["connect.inbox/decide", "direct and delegated"],
+  // Only the paired gateway probes a destination on the phone's behalf.
+  ["connect.checkStart/undefined", "delegated"],
 ]);
 
 // ConnectOperations validates the selector, admission and paired principal
@@ -54,26 +56,27 @@ function consumers({ method, variant, phoneRoute, requiresConnectIngress }: Oper
   const command = method === "command.dispatch" || method === "command.receipt";
   if (command && !Object.hasOwn(commands, String(variant))) throw Error("unbound command");
   if (method === "domain.read" && !Object.hasOwn(queries, String(variant))) throw Error("unbound query");
-  const native = supportsApplicationMethod(method) || resourceMethods.includes(method)
+  const callback = method === "connect.admitStart" && variant === undefined;
+  const native = callback || supportsApplicationMethod(method) || resourceMethods.includes(method)
     || method === "thread.describe" || method === "collection.read" || method === "directory"
     || method === "relay.pty" || method === "relay.tcp";
   const key = method + "/" + variant;
   const phone = phoneConsumers.get(key);
-  const direct = phone !== undefined;
-  if (!native && !direct) throw Error("no consumer for " + key);
-  if (direct !== !!requiresConnectIngress) throw Error("wrong phone ingress");
+  const ingress = phone !== undefined;
+  if (!native && !ingress) throw Error("no consumer for " + key);
+  if (ingress !== !!requiresConnectIngress) throw Error("wrong phone ingress");
   const delegated = command ? variant === "turn.start" || isConnectAction(variant) || serviceCommands.has(String(variant))
     : method === "domain.read" ? serviceQueries.has(String(variant))
     : method === "events.subscribe" ? variant === "git" || variant === "terminal"
     : method === "collection.read" ? variant === Id.PROJECT_DIRS || variant === Id.THREAD_LIST || variant === Id.THREAD_TODOS
     : ["resource.prepare", "resource.open", "resource.status", "resource.commit", "resource.abort"].includes(method)
-      || method === "relay.pty" || phone === "direct and delegated" || method === "thread.history" || method === "thread.window";
+      || method === "relay.pty" || phone === "direct and delegated" || phone === "delegated" || method === "thread.history" || method === "thread.window";
   if (delegated !== !!phoneRoute) throw Error("wrong delegated RPC consumer for " + method + "/" + variant);
   return {
-    localOwner: direct ? "verified Connect ingress" : "native owner or transport service",
-    remoteDesktop: direct ? "requires a phone pin" : "native peer protocol",
+    localOwner: ingress ? "verified Connect ingress" : "native owner or transport service",
+    remoteDesktop: ingress ? "requires a phone pin" : "native peer protocol",
     delegatedPhone: delegated ? "ConnectDelegation" : "outside delegated unary RPCs",
-    headless: direct ? "requires a paired gateway" : "shares owner ports where installed",
+    headless: ingress ? "requires a paired gateway" : "shares owner ports where installed",
     agent: "tools call owner services without a PWF3 client",
   };
 }
@@ -107,6 +110,19 @@ it.each([
   const known = getPwf3Operation(method, tag)!;
   expect(() => consumers(known)).not.toThrow();
   expect(() => consumers({ ...known, variant: "future" })).toThrow("no consumer for " + method + "/future");
+});
+
+it("separates the delegated destination check from the owner-only admission callback", () => {
+  const check = getPwf3Operation("connect.checkStart")!.variants[0]!;
+  const admit = getPwf3Operation("connect.admitStart")!.variants[0]!;
+  expect(consumers(check).delegatedPhone).toBe("ConnectDelegation");
+  expect(consumers(admit).delegatedPhone).toBe("outside delegated unary RPCs");
+  expect(() => consumers({ ...admit, phoneRoute: check.phoneRoute })).toThrow("wrong delegated RPC consumer");
+  expect(() => consumers({ ...check, phoneRoute: undefined })).toThrow("wrong delegated RPC consumer");
+  for (const op of [admit, check]) {
+    expect(() => consumers({ ...op, variant: "future" })).toThrow("no consumer");
+    expect(() => consumers({ ...op, requiresConnectIngress: !op.requiresConnectIngress })).toThrow("wrong phone ingress");
+  }
 });
 
 it("translates direct and delegated replies and recovers each terminal result through the typed lookup", async () => {

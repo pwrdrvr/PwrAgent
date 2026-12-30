@@ -26163,9 +26163,11 @@ export class DesktopBackendRegistry {
               || !(namespace === phone.spec.name || isAgentToolCallAllowed(allowed, { namespace, tool }))) {
               return toDynamicToolResponse({ ok: false, code: "forbidden", message: "This tool is unavailable to a phone’s voice call." });
             }
+            const operation = namespace !== phone.spec.name && tool === "create_instance_thread"
+              ? launchOperation({ backend: "codex", threadId, turnId: turnId ?? undefined,
+                callId: typeof request.params.callId === "string" ? request.params.callId.trim() : undefined }) : undefined;
             return await phone.call({ own: namespace === phone.spec.name, tool, arguments: request.params.arguments,
-              operation: launchOperation({ backend: "codex", threadId, turnId: turnId ?? undefined,
-                callId: typeof request.params.callId === "string" ? request.params.callId.trim() : undefined }) },
+              ...(operation && { operation }) },
               async (args, phoneStart) => {
                 if (tool === "create_instance_thread" && !phoneStart) {
                   return toDynamicToolResponse({ ok: false, code: "forbidden", message: "Phone authorization required." });

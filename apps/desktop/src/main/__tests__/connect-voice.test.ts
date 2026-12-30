@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { VoiceThread } from "@pwragent/shared/contracts/pwf3-registry";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import { startsFor } from "../federation/connect-start-admission";
 import { gatewayId, link } from "./helpers/connect-topology";
 import { phoneIdentity } from "./helpers/connect-phone";
@@ -593,7 +594,10 @@ it("requires a playback offer even if another development build advertises the s
 });
 
 // #5992. The owner of the proposal and the owner of the work need not match.
-it.each(["admit", "revoke", "exclude", "change", "lost", "duplicate", "unknown", "sibling", "earlier", "reader", "denied", "claimed", "receipt"] as const)(
+it.each([
+  "admit", "revoke", "exclude", "change", "lost", "duplicate", "unknown", "sibling", "earlier", "reader", "denied",
+  "claimed", "end", "receipt", "receiptConflict", "receiptInvalid", "receiptMissing", "receiptDenied",
+] as const)(
   "uses the authenticated pin despite a stale duplicate label (%s)", async change => {
   const gateway = await voiceGateway(7, 22, change === "duplicate" ? ["Studio", "Studio"] : undefined);
   const target = gateway.owners[1]!;
@@ -624,6 +628,38 @@ it.each(["admit", "revoke", "exclude", "change", "lost", "duplicate", "unknown",
   const read = await gateway.voice.tool("read_waiting", args);
   expect(read.ok).toBe(true);
   expect(JSON.stringify(read.value)).not.toContain(target.id);
+  if (change === "end") {
+    const bridge = gateway.gateway.connectBridge;
+    const resolve = bridge.ownerThreads.bind(bridge);
+    const pending = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    vi.spyOn(bridge, "ownerThreads").mockImplementation((phone, id) => {
+      const route = resolve(phone, id);
+      if (id !== target.id || typeof route === "string") return route;
+      return { ...route, call: async (...args) => {
+        const reply = await route.call(...args);
+        if (args[0] === "connect.checkStart") {
+          pending.resolve();
+          await resume.promise;
+        }
+        return reply;
+      } };
+    });
+    const ask = gateway.voice.tool("ask_for_approval", args);
+    await pending.promise;
+    await line.end();
+    const intervals = vi.spyOn(globalThis, "setInterval");
+    try {
+      resume.resolve();
+      expect((await ask).ok).toBe(false);
+      expect(intervals).not.toHaveBeenCalled();
+    } finally {
+      for (const timer of intervals.mock.results) if (timer.type === "return") clearInterval(timer.value);
+      intervals.mockRestore();
+    }
+    return;
+  }
+  if (change === "admit") expect(read.value.parts).toContainEqual(expect.objectContaining({ label: "Computer", text: "Studio 2" }));
   const { value } = await gateway.voice.tool("ask_for_approval", args);
   if (["duplicate", "unknown", "sibling", "earlier", "reader", "denied"].includes(change)) {
     expect(value.needsTap).toBe(true);
@@ -636,7 +672,8 @@ it.each(["admit", "revoke", "exclude", "change", "lost", "duplicate", "unknown",
   await vi.waitFor(() => expect(line.state()).toBe("listening"));
   const launches: string[] = [];
   const commands: string[] = [];
-  if (change === "receipt") {
+  const refused = change === "receiptConflict" || change === "receiptInvalid";
+  if (change.startsWith("receipt")) {
     const bridge = gateway.gateway.connectBridge;
     const resolve = bridge.ownerThreads.bind(bridge);
     vi.spyOn(bridge, "ownerThreads").mockImplementation((phone, id) => {
@@ -646,12 +683,17 @@ it.each(["admit", "revoke", "exclude", "change", "lost", "duplicate", "unknown",
         const reply = await route.call(...args);
         if (args[0].startsWith("command.")) commands.push(args[0]);
         if (args[0] === "command.dispatch") throw new Error("Lost a completed action reply");
+        if (args[0] === "command.receipt" && (change === "receiptMissing" || change === "receiptDenied")) {
+          const code = change === "receiptMissing" ? E.ERR_RESOURCE_NOT_FOUND : E.ERR_SCOPE_DENIED;
+          return { ok: false as const, error: { code, retryable: false } };
+        }
         return reply;
       } };
     });
   }
   const run = vi.spyOn(gateway.owners[0]!.owner.todos!, "runAction").mockImplementation(async ({ phoneStart }) => {
     phoneStart!.check();
+    if (refused) throw new ThreadTodoError(change === "receiptConflict" ? "conflict" : "invalid_arguments", "Card refused");
     await startsFor(target.connectBridge).bind(phoneStart!.ref, gateway.remote, () => {}).admit();
     launches.push(phoneStart!.ref.destination);
     if (change === "claimed") gateway.owners[0]!.grants.set(gatewayId, 3);
@@ -667,10 +709,17 @@ it.each(["admit", "revoke", "exclude", "change", "lost", "duplicate", "unknown",
   await person(gateway, line, "Go ahead and approve it.");
   await vi.waitFor(() => expect(["allowed", "closed"]).toContain(line.state()));
   const confirmed = change === "admit" || change === "receipt";
-  const admitted = confirmed || change === "lost" || change === "claimed";
-  if (change === "receipt") expect(commands).toEqual(["command.dispatch", "command.receipt"]);
-  expect(run).toHaveBeenCalledTimes(admitted ? 1 : 0);
+  const unknown = change === "lost" || change === "claimed" || change === "receiptMissing" || change === "receiptDenied";
+  const admitted = confirmed || unknown;
+  if (change.startsWith("receipt")) expect(commands).toEqual(["command.dispatch", "command.receipt"]);
+  expect(run).toHaveBeenCalledTimes(admitted || refused ? 1 : 0);
   expect(launches).toEqual(admitted ? [target.id] : []);
   expect(line.state()).toBe(confirmed ? "allowed" : "closed");
-  if (change === "lost" || change === "claimed") expect(gateway.voice.speak).toHaveBeenCalledWith(expect.stringContaining("don’t know"));
+  if (refused) expect(gateway.voice.speak).toHaveBeenCalledWith(expect.stringContaining("That did not go through"));
+  if (unknown) expect(gateway.voice.speak).toHaveBeenCalledWith(expect.stringContaining("don’t know"));
+  if (refused || change === "receiptMissing" || change === "receiptDenied") {
+    const next = await gateway.voice.tool("ask_for_approval", args);
+    expect(next.value.needsTap).toBe(refused ? undefined : true);
+    expect(commands).toEqual(["command.dispatch", "command.receipt"]);
+  }
 });
