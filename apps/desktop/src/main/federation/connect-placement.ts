@@ -57,6 +57,9 @@ export async function phonePlacement(session: () => Session, gateway: DashboardG
   const stillAllowed = () => {
     if (!current() || phone.peer !== device || gateway.local() !== local) return false;
     const live = gateway.threads?.(phone, owner);
+    // A new handle with identical rights cannot prove the original grant
+    // survived. On direct links a bridge refresh invalidates that proof,
+    // even for unrelated changes. Leave this sample unknown until the next read.
     return !!live && typeof live !== "string" && live.session === hop
       && hop.localId === local && hop.peer === (via ?? owner)
       && live.via === via && live.routeRevision === routeRevision && live.grant === grant
