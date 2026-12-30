@@ -16974,14 +16974,16 @@ class DesktopAppServerService {
           ...this.reviewCoverageThreads(prKey, [thread]),
         });
         if (coverage.judgedBy === "pending") return "pending";
+        if (coverage.reasonCode === "diff_unavailable" || coverage.reasonCode === "decision_model_unavailable"
+          || coverage.reasonCode === "decision_model_pending") return "unavailable";
         return coverage.verdict === "covered";
       },
       cards: todos,
       identity: new PrChangeIdentityReader(),
       log: (message, fields) => appServerLog.debug(message, fields),
     });
-    const unsubscribeReviews = reviews.addChangeListener((review) => {
-      coordinator.handleReviewChanged(review);
+    const unsubscribeReviews = reviews.addChangeListener((review, previousStatus) => {
+      coordinator.handleReviewChanged(review, previousStatus);
     });
     const unsubscribeLiveReviews = registry.onLiveReviewChanged((context) => coordinator.handleLiveReviewChanged(context));
     setThreadTodoMergeOfferGate(async (thread, pullRequest) =>

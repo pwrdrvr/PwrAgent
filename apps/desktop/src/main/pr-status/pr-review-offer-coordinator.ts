@@ -1,6 +1,6 @@
 import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { AppServerBackendKind, AppServerReviewContext } from "@pwragent/shared/contracts/normalized-app-server";
-import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import { isAutomaticCleanReview, type ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo, ThreadTodoAction } from "@pwragent/shared/contracts/thread-todos";
 import { hasActivePrReview, reviewPullRequestSnapshots } from "./active-pr-review";
 import type { PrChangeIdentitySource } from "./pr-change-identity";
@@ -97,7 +97,7 @@ export type PrReviewOfferPorts = {
     pr: PrSummary,
     review: ThreadReview,
     reviewedTreeMatches: boolean,
-  ): Promise<boolean | "pending">;
+  ): Promise<boolean | "pending" | "unavailable">;
   cards: PrOfferCardPort;
   identity: PrChangeIdentitySource;
   log?: (message: string, fields: Record<string, unknown>) => void;
@@ -314,7 +314,7 @@ export class PrReviewOfferCoordinator {
   }
 
   /** A review on a thread was recorded, settled, or reopened. */
-  handleReviewChanged(review: ThreadReview): void {
+  handleReviewChanged(review: ThreadReview, previousStatus?: ThreadReview["status"]): void {
     if (this.closed) return;
     const thread = { backend: review.backend, threadId: review.threadId };
     const prKeys = this.ports.threadPrKeys(thread).filter((prKey) => {
@@ -323,7 +323,8 @@ export class PrReviewOfferCoordinator {
     });
     if (prKeys.length === 0) return;
     this.invalidateReviewReads(prKeys);
-    const capture = review.status !== "open" && review.resolution !== undefined
+    const capture = review.status !== "open" && previousStatus !== review.status
+      && review.resolution !== undefined && !isAutomaticCleanReview(review)
       && (review.fixedThroughAt === undefined || review.fixedThroughAt < review.resolution.at);
     if (capture) this.settling.set(review.id, (this.settling.get(review.id) ?? 0) + 1);
     this.track((async () => {
@@ -482,9 +483,13 @@ export class PrReviewOfferCoordinator {
       ...(pr.headSha ? { headSha: pr.headSha } : {}),
       ...(headContentId ? { headContentId } : {}),
     });
-    const desired = (((neverMerge || noMergePermission) && offer?.kind === "merge") || (reviewInProgress && offer?.kind === "review"))
+    // Recovery may retire a disproven automatic merge, never replace it.
+    // Missing reviews or unavailable evidence alone prove nothing.
+    const staleMerge = recoveryOnly && open?.kind === "merge" && open.headSha === pr.headSha
+      && !reviewInProgress && assessment.confirmedUncovered && readiness === "needs_review";
+    const desired = (staleMerge || ((neverMerge || noMergePermission) && offer?.kind === "merge") || (reviewInProgress && offer?.kind === "review"))
       ? undefined : offer;
-    if (recoveryOnly && standing !== "ready_to_merge" && !withdrawMerge
+    if (recoveryOnly && !staleMerge && standing !== "ready_to_merge" && !withdrawMerge
       && !(reviewInProgress && open?.kind === "review")) {
       // Recovery can reopen the exact suppressed card, but may not create a
       // first review offer or recover one withdrawn for a different reason.
@@ -599,7 +604,7 @@ export class PrReviewOfferCoordinator {
     pr: PrSummary,
     coverageWhileWaiting: boolean,
     forOffer: boolean,
-  ): Promise<PrReviewAssessment & { lowerKeys?: string[]; retryOnObservation?: boolean; stackHold?: string }> {
+  ): Promise<PrReviewAssessment & { lowerKeys?: string[]; retryOnObservation?: boolean; stackHold?: string; confirmedUncovered?: boolean }> {
     const gate = prGateReadiness(pr);
     const head = pr.headSha;
     const hold = gate !== "closed" && await this.ports.stackHold?.(pr);
@@ -626,6 +631,7 @@ export class PrReviewOfferCoordinator {
       headSha: head!,
       headCovered: coverage.reviews.some((review) => review.coversHead),
       ...(pending ? { coveragePending: true } : {}),
+      ...(coverage.confirmedUncovered ? { confirmedUncovered: true } : {}),
       ...(standing.reviewId ? { reviewId: standing.reviewId } : {}),
       ...(standing.openFindings !== undefined ? { openFindings: standing.openFindings } : {}),
       ...(coverage.headContentId ? { headContentId: coverage.headContentId } : {}),
@@ -641,7 +647,7 @@ export class PrReviewOfferCoordinator {
     thread: PrReviewOfferThread,
     pr: PrSummary,
     keyUncoveredHead: boolean,
-  ): Promise<{ reviews: PrReviewCoverage[]; headContentId?: string; pending?: boolean }> {
+  ): Promise<{ reviews: PrReviewCoverage[]; headContentId?: string; pending?: boolean; confirmedUncovered?: boolean }> {
     const head = pr.headSha!.toLowerCase();
     const reviews = this.ports.listReviews(thread, pr)
       // A review that never ran covers nothing, even after it is dismissed.
@@ -684,6 +690,7 @@ export class PrReviewOfferCoordinator {
     };
     const coverage: PrReviewCoverage[] = [];
     let pending = false;
+    let confirmedUncovered = false;
     // Match Factory's anchor order. A pending or negative answer, or new
     // findings on a moved head, cannot fall through to an older approval.
     let candidates = reviews;
@@ -727,8 +734,9 @@ export class PrReviewOfferCoordinator {
         && openFindingCount(review) === 0
         && this.ports.substantialCoverage
       ) {
-        const substantial = await this.ports.substantialCoverage(thread, pr, review, coversHead).catch(() => false);
+        const substantial = await this.ports.substantialCoverage(thread, pr, review, coversHead).catch(() => "unavailable");
         pending = substantial === "pending";
+        confirmedUncovered = substantial === false;
         coversHead = substantial === true;
       }
       coverage.push({
@@ -745,7 +753,8 @@ export class PrReviewOfferCoordinator {
     const anyCovers = coverage.some((entry) => entry.coversHead);
     if (!anyCovers && reviews.some((review) => this.settling.has(review.id))) pending = true;
     if (!anyCovers && !pending && keyUncoveredHead) await headChange();
-    return { reviews: coverage, ...(headContentId ? { headContentId } : {}), ...(pending ? { pending: true } : {}) };
+    return { reviews: coverage, ...(headContentId ? { headContentId } : {}), ...(pending ? { pending: true } : {}),
+      ...(confirmedUncovered ? { confirmedUncovered: true } : {}) };
   }
 
   /**

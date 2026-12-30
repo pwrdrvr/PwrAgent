@@ -598,7 +598,8 @@ it("reconciles from recorded evidence if fixed-through capture fails", async () 
   try {
     world.ci = "passing";
     world.beforeBranchHead = async () => { throw new Error("checkout unavailable"); };
-    await reviewChanged(harness, recordReview(world, 0));
+    recordReview(world, 1);
+    await reviewChanged(harness, settleLatestOpen(world)!);
     expect(openOfferCards(todos).map((card) => card.action?.type)).toEqual(["merge_pull_request"]);
   } finally {
     harness.close();
@@ -714,7 +715,7 @@ async function push(harness: Harness, change: string): Promise<void> {
   });
 }
 
-function recordReview(world: World, findings: number): ThreadReview {
+function recordReview(world: World, findings: number, reviewedHead = world.head): ThreadReview {
   world.clock += 1;
   const review: ThreadReview = {
     ...THREAD,
@@ -726,7 +727,7 @@ function recordReview(world: World, findings: number): ThreadReview {
       workspacePath: "/work/project",
       gitBranch: "feature",
       baseBranch: "main",
-      headCommit: world.head,
+      headCommit: reviewedHead,
       pullRequest: world.prIdentity,
     },
     status: findings === 0 ? "handled" : "open",
@@ -743,7 +744,6 @@ function recordReview(world: World, findings: number): ThreadReview {
     updatedAt: world.clock,
   };
   world.reviews.push({ review });
-  if (findings === 0) world.settledThrough.set(review.id, world.head);
   return review;
 }
 
@@ -785,6 +785,14 @@ const commands: fc.Arbitrary<Command>[] = [
     name: `review:${findings}`,
     run: async (h) => await reviewChanged(h, recordReview(h.world, findings)),
   })),
+  fc.constant<Command>({
+    name: "pushDuringCleanReview",
+    run: async (h) => {
+      const reviewed = h.world.head;
+      await push(h, h.world.newChange());
+      await reviewChanged(h, recordReview(h.world, 0, reviewed));
+    },
+  }),
   fc.constant<Command>({
     name: "fixAndSettle",
     run: async (h) => {
@@ -1236,6 +1244,57 @@ describe("PR review and merge offers", () => {
       expect(openOfferCards(harness.todos).map((card) => card.action?.type)).toEqual(["start_review"]);
     } finally {
       harness.close();
+    }
+  });
+
+  it("recovers a stale automatic merge offer only on confirmed non-coverage of the same head", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const temp = createTempStateDb("pwragent-clean-recovery-");
+    let answer: boolean | "pending" = true;
+    let unavailable = false;
+    const harness = createHarness(StateDb.open(temp.dbPath), undefined, undefined, undefined, async () => {
+      if (unavailable) throw new Error("diff unavailable");
+      return answer;
+    });
+    const { world, todos } = harness;
+    try {
+      const reviewed = world.head;
+      world.head = world.commit(world.newChange());
+      world.ci = "passing";
+      recordReview(world, 0, reviewed);
+      await harness.coordinator.evaluate(THREAD, PR_KEY);
+      const [merge] = openOfferCards(todos);
+      expect(merge?.action?.type).toBe("merge_pull_request");
+      const recover = async () => {
+        harness.restart();
+        harness.coordinator.handleObservations([world.pr()]);
+        await harness.coordinator.idle();
+      };
+      answer = "pending";
+      await recover();
+      expect(openOfferCards(todos)).toEqual([merge]);
+      unavailable = true;
+      await recover();
+      expect(openOfferCards(todos)).toEqual([merge]);
+      unavailable = false;
+      answer = false;
+      const current = world.head;
+      world.head = world.commit(world.newChange());
+      await recover();
+      expect(openOfferCards(todos)).toEqual([merge]);
+      world.head = current;
+      const { writes } = await measureSqliteWrites(async () => {
+        await recover();
+        await recover();
+      });
+      expect(openOfferCards(todos)).toEqual([]);
+      expectSqliteWriteBudget({
+        scenario: "pr-review-recover-uncovered-merge", writes,
+        note: "Withdraw a proven stale automatic merge once on recovery. Repeat observations write nothing.",
+      });
+    } finally {
+      harness.close();
+      removeTempStateDbDir(temp.tempDir);
     }
   });
 

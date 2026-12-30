@@ -53,6 +53,12 @@ the eight newest reviews are read.
   findings settle. Commit and push a fix **before** marking its finding
   `addressed`. A fix committed after settlement is a new change, so PwrAgent
   offers another review.
+- **Clean results.** A review that reports no findings settles automatically.
+  It covers the change it read. If the checkout advances while the review is
+  running, the new commit still has to pass the usual coverage checks. An
+  older automatic clean result's fix marker is ignored on read. Editing a
+  note on a settled review does not record another fix. An explicit settlement
+  after reopening a review still counts.
 
 - **Committing reviewed uncommitted changes.** A review whose target is the
   checkout's uncommitted changes records the tree a commit of everything
@@ -219,6 +225,9 @@ separate poll or repository scan for merge offers.
   That observation can also reopen a card withdrawn for a running review
   when the current change still needs review and the owner has no live
   review for that head. Recovery only reopens the exact existing offer.
+  It can also withdraw an automatic merge offer for the same head when
+  the coverage check confirms that the review no longer covers it. This
+  creates no replacement. Missing or pending evidence leaves the card alone.
   A tracked lower PR's lifecycle change reconciles only its indexed green
   children. If a held child has an unknown or unpolled lower layer, an
   unchanged child poll may recheck the hold at most once every five minutes.
