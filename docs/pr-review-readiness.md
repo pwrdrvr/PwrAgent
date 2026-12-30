@@ -227,7 +227,9 @@ separate poll or repository scan for merge offers.
   review for that head. Recovery only reopens the exact existing offer.
   It can also withdraw an automatic merge offer for the same head when
   the coverage check confirms that the review no longer covers it. This
-  creates no replacement. Missing or pending evidence leaves the card alone.
+  creates no replacement, even when CI has stopped passing. Missing or
+  pending evidence leaves the card alone. An unchanged green poll can
+  retry unavailable coverage for that card at most once every five minutes.
   A tracked lower PR's lifecycle change reconciles only its indexed green
   children. If a held child has an unknown or unpolled lower layer, an
   unchanged child poll may recheck the hold at most once every five minutes.

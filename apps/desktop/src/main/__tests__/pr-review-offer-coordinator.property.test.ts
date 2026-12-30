@@ -579,6 +579,49 @@ it("keeps the offer and snapshot consistent when only the base tip advances", as
   }
 });
 
+it("does not lend base-dependent coverage to a snapshot with another base tip", async () => {
+  const harness = createHarness(undefined, undefined, undefined, undefined, async () => true);
+  const { coordinator, world } = harness;
+  try {
+    world.ci = "passing";
+    world.baseSha = "a".repeat(40);
+    recordReview(world, 0);
+    world.head = world.commit(world.newChange());
+    const snapshot = { ...world.pr(), baseSha: "b".repeat(40) };
+    expect(await coordinator.assess(THREAD, PR_KEY, { snapshot })).toMatchObject({
+      readiness: "status_changed", headCovered: false,
+    });
+    expect(await coordinator.assess(THREAD, PR_KEY)).toMatchObject({ readiness: "ready_to_merge" });
+  } finally {
+    harness.close();
+  }
+});
+
+it("blocks a superseded fix marker while capturing the next settlement", async () => {
+  const harness = createHarness(undefined, undefined, undefined, undefined, async () => false);
+  const { coordinator, world, todos } = harness;
+  try {
+    world.ci = "passing";
+    const reopened = recordReview(world, 1);
+    world.head = world.commit(world.newChange());
+    reopened.fixedThroughCommit = world.head;
+    reopened.fixedThroughAt = world.clock;
+    let during;
+    world.beforeBranchHead = async () => {
+      const status = await coordinator.assess(THREAD, PR_KEY);
+      const refusal = await coordinator.mergeOfferRefusal(THREAD, PR_KEY);
+      await coordinator.evaluate(THREAD, PR_KEY);
+      during = [status?.readiness, status?.headCovered, Boolean(refusal), openOfferCards(todos).length];
+      world.head = world.commit(world.newChange());
+    };
+    await reviewChanged(harness, settleLatestOpen(world)!);
+    expect(during).toEqual(["coverage_pending", false, true, 0]);
+    expect(await coordinator.assess(THREAD, PR_KEY)).toMatchObject({ readiness: "ready_to_merge", headCovered: true });
+  } finally {
+    harness.close();
+  }
+});
+
 it("fails closed if the owner stops during merge-card admission", async () => {
   const harness = createHarness();
   const { coordinator, world } = harness;
@@ -1328,7 +1371,9 @@ describe("PR review and merge offers", () => {
     }
   });
 
-  it.each([true, false])("reconciles a delayed status judgment of %s without creating a new review", async (covered) => {
+  it.each([
+    [true, "passing"], [false, "passing"], [false, "pending"], [false, "failing"],
+  ] as const)("reconciles a delayed status judgment of %s while CI is %s", async (covered, ci) => {
     let answer: boolean | "pending" | "unavailable" = covered ? "unavailable" : true;
     let settled: (() => void) | undefined;
     const harness = createHarness(undefined, undefined, undefined, undefined, async (_review, listener) => {
@@ -1347,10 +1392,43 @@ describe("PR review and merge offers", () => {
       answer = "pending";
       expect(await coordinator.assess(THREAD, PR_KEY)).toMatchObject({ readiness: "coverage_pending" });
       expect(openOfferCards(todos)).toEqual([original]);
+      world.ci = ci;
       answer = covered;
       settled?.();
       await coordinator.idle();
       expect(openOfferCards(todos).map((card) => card.action?.type)).toEqual(covered ? ["merge_pull_request"] : []);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it("retries unavailable recovery evidence on a bounded unchanged observation", async () => {
+    let answer: boolean | "unavailable" = true;
+    const check = vi.fn(async () => answer);
+    const harness = createHarness(undefined, undefined, undefined, undefined, check);
+    const { world, todos } = harness;
+    try {
+      const reviewed = world.head;
+      world.head = world.commit(world.newChange());
+      world.ci = "passing";
+      recordReview(world, 0, reviewed);
+      await harness.coordinator.evaluate(THREAD, PR_KEY);
+      harness.restart();
+      const observe = async () => {
+        harness.coordinator.handleObservations([world.pr()]);
+        await harness.coordinator.idle();
+      };
+      answer = "unavailable";
+      await observe();
+      answer = false;
+      await observe();
+      expect(check).toHaveBeenCalledTimes(2);
+      expect(openOfferCards(todos)[0]?.action?.type).toBe("merge_pull_request");
+      world.clock += 5 * 60_000;
+      await observe();
+      await observe();
+      expect(openOfferCards(todos)).toEqual([]);
+      expect(check).toHaveBeenCalledTimes(3);
     } finally {
       harness.close();
     }
