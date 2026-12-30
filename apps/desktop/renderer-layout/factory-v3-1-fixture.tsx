@@ -626,7 +626,13 @@ const api: Partial<DesktopApi> = {
       preview: workflow.steps.map((step) => ({ stepId: step.id, automatic: false, reason: "Observation only" })),
     };
   } : undefined,
-  listFactoryProjects: async () => params.has("outside") ? [pwrAgnt] : projectsList,
+  listFactoryProjects: async () => {
+    if (params.get("dreamingProjects") === "first") return [];
+    if (params.get("dreamingProjects") === "remote") return [{
+      key: "repo:github.com/example/harbor", label: "Harbor", remoteOnly: true, tracked: true, path: "",
+    }];
+    return params.has("outside") ? [pwrAgnt] : projectsList;
+  },
   readFactoryProjectsBatch: async (req) => {
     if (errorBanner) {
       throw new Error("Local Git is temporarily busy while loading Factory projects. Retry in a moment.");

@@ -109,7 +109,7 @@ export function inboxFleet(machines, { version = 11, scopes = 15, answer, steer 
       (fleet.links ??= []).push(disconnect);
       if (fleet.down) throw new Error("Offline");
       return {
-        navigation: 5, todos: 7, scopes, dashboard: true, actions: true, images: true, launch: true, inbox: version >= 11, steer, reopen, routing: true,
+        navigation: 5, todos: 7, connect: version, scopes, dashboard: true, actions: true, images: true, launch: true, inbox: version >= 11, steer, reopen, routing: true,
         checkLiveness() {}, close: () => identity.socket.close(), followThread() {}, followText() {}, closeDashboard() {},
         focusThread(lifetime, changed) {
           const selected = foreground = { changed };

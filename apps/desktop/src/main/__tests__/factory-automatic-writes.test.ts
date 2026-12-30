@@ -3,6 +3,8 @@ import { SqliteFactoryWorkflowRunStore } from "@pwragent/sqlite-storage/factory-
 import { reserveFactoryLaunchControl } from "../factory/factory-launch-controls";
 import { createFactoryAutomaticScheduler } from "../factory-automatic-scheduler";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { launchActivity } from "../factory/factory-launch-activity";
+import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
@@ -142,6 +144,99 @@ it("reserves Commit before Git, carries a concurrent hold through settlement and
   } finally {
     db.close();
     peer.close();
+    if (previous === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = previous;
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("writes reactions once per milestone, preserves unrelated reactions and rechecks equivalent work once", async () => {
+  const previous = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const { dbPath, tempDir } = createTempStateDb("factory-milestones-");
+  const db = StateDb.open(dbPath);
+  try {
+    const { ports, events, git, identity, errors } = automaticFixture("ask");
+    const overlay = new SqliteOverlayStore(db);
+    const markers = () => launchActivity(tempDir, request => overlay.mutateThreadReactions(request));
+    ports.store = new SqliteFactoryWorkflowRunStore(db);
+    ports.owner.reuse = async () => true;
+    const owner = createFactoryAutomaticScheduler(ports);
+    owner.request();
+    await owner.drain();
+    const target = events[0]!;
+    await overlay.mutateThreadReactions({ ...identity, mutation: { action: "add", emojis: ["🔥"] } });
+    const { writes } = await measureSqliteWrites(async () => {
+      await markers().mark(target, "🔭", "clear");
+      await markers().mark(target, "👀", "audit");
+      await markers().mark(target, "🚀", "review");
+      await markers().mark(target, "🚀", "review");
+      git.baseTipCommit = "c".repeat(40);
+      owner.request();
+      await owner.drain();
+      owner.request();
+      await owner.drain();
+      await markers().clear(target, ["👀", "🚀"]);
+      await markers().clear(target, ["👀", "🚀"]);
+    });
+    owner.dispose();
+    expect(errors).toEqual([]);
+    expect((await overlay.getThreadOverlayState(identity))?.reactions).toEqual(["🔥", "🔭"]);
+    expectSqliteWriteBudget({
+      scenario: "factory-launch-milestones",
+      note: "Three activity markers, one grouped invalidation and one equivalent range with fresh refresh and verification. Duplicate observations write nothing.",
+      writes,
+    });
+  } finally {
+    db.close();
+    if (previous === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = previous;
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("holds one paid claim across repeated observations until UX confirmation", async () => {
+  const previous = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const { dbPath, tempDir } = createTempStateDb("factory-ux-wait-");
+  const db = StateDb.open(dbPath);
+  try {
+    const { ports, item, errors } = automaticFixture("ask");
+    ports.store = new SqliteFactoryWorkflowRunStore(db);
+    const complete = ports.owner.advance;
+    let ready = false;
+    let starts = 0;
+    ports.owner.advance = async input => {
+      if (input.step.id !== "investigate" || ready) return complete(input);
+      if (!input.resume) starts++;
+      return { status: "running", turnId: "paid", ...(input.resume ? { uxHold: "Resume designer" } : {}) };
+    };
+    const owner = createFactoryAutomaticScheduler(ports);
+    owner.request();
+    await owner.drain();
+    const claim = item().run?.running?.claim;
+    const { writes } = await measureSqliteWrites(async () => {
+      owner.request();
+      await owner.drain();
+      owner.request();
+      await owner.drain();
+      expect(item().disposition).toMatchObject({ lane: "needs_you", pill: "UX review", reasonLine: "Resume designer" });
+      expect(item().run?.running).toMatchObject({ claim, uxHold: "Resume designer", turnId: "paid" });
+    });
+    ready = true;
+    owner.request();
+    await owner.drain();
+    owner.dispose();
+    expect(errors).toEqual([]);
+    expect(starts).toBe(1);
+    expect(item().run?.running).toBeUndefined();
+    expectSqliteWriteBudget({
+      scenario: "factory-launch-ux-hold",
+      note: "Record one UX hold on a paid claim. Unchanged observations write nothing.",
+      writes,
+    });
+  } finally {
+    db.close();
     if (previous === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
     else process.env[SQLITE_WRITE_METRICS_ENV] = previous;
     removeTempStateDbDir(tempDir);

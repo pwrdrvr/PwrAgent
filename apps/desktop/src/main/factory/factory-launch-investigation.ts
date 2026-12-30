@@ -1,4 +1,5 @@
-import { FACTORY_PR_LATE_SKILLS } from "@pwragent/shared/factory-workflow";
+import { resolve } from "node:path";
+import { factoryAuditSkills } from "@pwragent/shared/factory-workflow";
 import type { AppServerSkillSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { FactoryLaunchInput } from "../factory-automatic-scheduler";
@@ -12,9 +13,16 @@ export function investigationPrompt(
 ) {
   const mentions: string[] = [];
   const missing: string[] = [];
-  for (const name of FACTORY_PR_LATE_SKILLS) {
-    const skill = skills.find((candidate) => candidate.name === name && candidate.enabled !== false
-      && (!candidate.mentionOnly || candidate.path));
+  const enabled = skills.filter(skill => skill.enabled !== false && (!skill.mentionOnly || skill.path));
+  const policy = input.item.plan?.find(row => row.step.id === "investigate")?.step ?? input.step;
+  const names = factoryAuditSkills(enabled.map(skill => skill.name), policy.auditSkills);
+  if (names.length !== 3 || new Set(names).size !== 3 || names.some(name => !/^[\w.-]+$/.test(name))) {
+    throw new Error("Select three distinct audit skill names for Investigate.");
+  }
+  for (const name of names) {
+    const candidates = enabled.filter(skill => skill.name === name);
+    const local = resolve(input.worktreePath, ".agents", "skills", name, "SKILL.md");
+    const skill = candidates.find(skill => skill.path && resolve(input.worktreePath, skill.path) === local) ?? candidates[0];
     if (!skill) missing.push(name);
     else mentions.push(skill.path ? "[$" + name + "](" + skill.path + ")" : "$" + name);
   }
@@ -22,6 +30,9 @@ export function investigationPrompt(
     throw new Error(`Enable ${missing.join(", ")} for ${input.backend} on the machine running ${input.worktreePath}.`);
   }
   if (!repair && !saved.trim()) throw new Error("Restore the saved investigation prompt or its snippet.");
+  // Older saved copies of the built-in prompt name the fallback skills explicitly.
+  saved = saved.replace("Use `model-based-bug-hunt`, `ge-deterministic-simulation-testing` and `ge-scaling-audit` on this branch’s changes.",
+    "Use the selected audits on this branch’s changes.");
   return [
     `Work only in ${input.worktreePath} on ${input.branch} at ${input.headOid} against ${input.baseBranch} (${input.baseOid}).`,
     repair ? [

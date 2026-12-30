@@ -2,6 +2,12 @@ import { createHash } from "node:crypto";
 import type { FactoryDailyLimitSource } from "@pwragent/shared/factory-budget";
 import { spendMicros } from "@pwragent/shared/setup-proposal";
 import type { createFactoryLaunchSpendStorage } from "../storage/factory-admission-storage";
+import { FactoryLaunchHeld } from "./factory-launch-hold";
+
+export type FactoryLaunchSettlement = ((actualUsd: number) => Promise<void>) & {
+  /** Only for a proved pre-submit refusal of this exact subscription reservation. */
+  returnUnsentSlot?: () => void;
+};
 
 type Admission = {
   projectKey: string;
@@ -31,6 +37,7 @@ export function factoryLaunchSpend(
     limitSource?: FactoryDailyLimitSource;
     /** True only when the owner's live setup authorizes subscription unlimited coding turns. */
     unlimitedCoding?: boolean;
+    quotaOnly?: boolean;
   } | undefined>,
   clock = Date.now,
   /** The lowest limit in this machine's settings right now. It can drop while the setup is being read. */
@@ -46,7 +53,7 @@ export function factoryLaunchSpend(
       const used = Math.max(store.used(project, utcDay(now)), usedTodayUsd ? amount(usedTodayUsd(project, now)) : 0);
       return Math.max(0, amount(dailyUsd, Math.floor) - used) / 1_000_000;
     },
-    async reserveSpend({ projectKey, threadRef, claimId, planDigest, maxUsd, kind, unlimitedCoding }: Admission) {
+    async reserveSpend({ projectKey, threadRef, claimId, planDigest, maxUsd, kind, unlimitedCoding }: Admission): Promise<FactoryLaunchSettlement> {
       if (unlimitedCoding && kind === "decision") {
         throw new Error("Decision calls cannot disable the Factory daily dollar limit");
       }
@@ -59,20 +66,24 @@ export function factoryLaunchSpend(
       const key = createHash("sha256").update(claimId).digest("hex");
       const now = clock();
       if (unlimitedCoding) {
-        if (!current.unlimitedCoding) {
-          throw new Error("Subscription unlimited coding is not authorized for this turn");
-        }
         if (currentExplicitLimitUsd?.(projectKey) !== undefined) {
           throw new Error("An explicit machine or fleet daily limit is active; subscription unlimited coding cannot bypass it");
+        }
+        if (current.quotaOnly) throw FactoryLaunchHeld.quota();
+        if (!current.unlimitedCoding) {
+          throw new Error("Subscription unlimited coding is not authorized for this turn");
         }
         store.reserve({
           project: projectKey, day: utcDay(now), at: now, claim: key, plan: planDigest, thread: threadRef, kind,
           reserved: 0, limit: amount(effectiveLimitUsd, Math.floor), skipDollarLimit: true,
         });
-        return async (actualUsd: number) => {
+        return Object.assign(async (actualUsd: number) => {
           if (actualUsd !== 0) throw new Error("Factory charge exceeded its guaranteed maximum");
-        };
+        }, {
+          returnUnsentSlot: () => store.returnUnsentSlot(projectKey, key, threadRef, utcDay(now), kind),
+        });
       }
+      if (current.quotaOnly) throw new Error("Subscription quota cannot authorize a metered turn.");
       store.reserve({ project: projectKey, day: utcDay(now), at: now, claim: key, plan: planDigest, thread: threadRef, kind, reserved,
         limitNote: current.limitNote, ...(usedTodayUsd ? { readUsed: () => amount(usedTodayUsd(projectKey, now)) } : {}),
         // A limit lowered since the setup was read has no source in that read.

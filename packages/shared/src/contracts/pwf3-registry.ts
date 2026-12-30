@@ -27,7 +27,7 @@ import {
   PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
   PWF3_VISUALIZATION_PREVIEW_VERSION,
   PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, PWF3_LINK_REFUSAL_VERSION, PWF3_GIT_WORKSPACE_VERSION,
-  PWF3_WINDOW_SUMMARY_VERSION,
+  PWF3_WINDOW_SUMMARY_VERSION, PWF3_VOICE_MERGE_VERSION,
   WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
@@ -687,6 +687,28 @@ const connectTodoAction = row({
   executionMode: opt(one("inherit", "default", "auto", "full-access")), nativeAccessMode: opt(id),
   ciApprovals: opt(array(connectTodoCiApproval, 8, 1)),
 });
+// A separate, read-only projection. Review still requires the complete Inbox item.
+export const connectFactoryRow = row({
+  kind: one("repair", "draft", "notice", "workflow"), title: units(200), projectKey: opt(text(64, 1)),
+  project: opt(units(100)), updatedAt: u53, detail: opt(units(1000)), todoId: opt(id),
+  state: one("open", "running", "failed", "held", "recent", "desktop"),
+  steps: opt(array(units(120), 8)), until: opt(u53),
+});
+// A distinct selector means a development peer that only speaks the
+// original Factory projection cannot silently answer a scan-status read.
+export const connectDreamingRow = row({
+  kind: one("repair", "draft", "notice", "workflow", "scan", "correction", "reflection", "started", "measurement", "schedule"),
+  title: units(200), projectKey: opt(text(64, 1)), project: opt(units(100)), updatedAt: u53,
+  detail: opt(units(1000)), todoId: opt(id), state: one("open", "running", "failed", "held", "recent", "desktop"),
+  steps: opt(array(units(120), 8)), until: opt(u53),
+  scope: opt(one("profile", "project", "target")), source: opt(units(160)),
+  count: opt(u32), coverage: opt(one("partial", "unknown", "old")),
+  child: opt(threadKey), scanScopes: opt(array(text(80, 1), 16)),
+});
+export type ConnectDreamingRow = Infer<typeof connectDreamingRow>;
+export type ConnectFactoryRow = Infer<typeof connectFactoryRow>;
+export const connectFactoryMetadata = row({ total: u32 });
+
 const connectTodoRow = row({
   id, backend: id, threadId: id, threadTitle: opt(units(160)), project: opt(units(100)),
   title: units(200), detail: opt(units(1000)), kind: id, updatedAtMs: u64,
@@ -2072,7 +2094,8 @@ function buildCommands() {
       row({ outcome: one("revoked", "not_found"), notifiedPlatform: bool })),
     "setup.decide": operate(ownerTarget, ownerWork.setupDecideRequest, ownerWork.setupDecideReply),
     "git.merge": command(5, mergeScopes, Connect.viewer)(mergeTarget,
-      row({ expected: mergeExpected, method: prMethod, rememberMethod: opt(bool) }), mergeOutcome),
+      row({ expected: mergeExpected, method: prMethod, rememberMethod: opt(bool),
+        voiceCard: opt(row({ key: ownerWork.inboxKey, digest })) }), mergeOutcome),
   });
   return { ...placementCommands(), ...turnCommands(), ...workspaceCommands(), ...administration() };
 }
@@ -2328,7 +2351,7 @@ const voiceAsk = row({
   state: one("reading", "listening", "tap", "deciding", "allowed", "declined", "closed"), note: opt(units(240)),
 });
 export const voiceEndReasons = ["ended", "replaced", "lost-phone", "access", "service", "backend", "muted", "gateway"] as const;
-const voiceEvent = tagged("kind", 1, [
+const voiceEvents = [
   ["answer", row({ kind: lit("answer"), sdp: voiceSdp })],
   ["live", row({ kind: lit("live") })],
   ["said", row({ kind: lit("said"), role: one("user", "assistant"), text: units(4000), done: opt(lit(true)) })],
@@ -2340,8 +2363,15 @@ const voiceEvent = tagged("kind", 1, [
   ["open", row({ kind: lit("open"), thread: voiceThread })],
   ["ask", row({ kind: lit("ask"), ask: voiceAsk })],
   ["ended", row({ kind: lit("ended"), reason: one(...voiceEndReasons), detail: opt(units(240)) })],
+] as const;
+const voiceEvent = tagged("kind", 1, voiceEvents);
+// v19 keeps the original pull response byte-compatible. A closing instruction
+// names the finished user transcript that authorized it, never just a tool name.
+const voicePlaybackEvent = tagged("kind", 1, [
+  ...voiceEvents,
+  ["closing", row({ kind: lit("closing"), request: integer(1, 0xffffffff), summary: units(500) })],
 ] as const);
-export type VoiceEvent = Infer<typeof voiceEvent>;
+export type VoiceEvent = Infer<typeof voicePlaybackEvent>;
 export type VoiceThread = Infer<typeof voiceThread>;
 export type VoiceAsk = Infer<typeof voiceAsk>;
 const voiceCalls = {
@@ -2366,6 +2396,13 @@ const voiceCalls = {
   }), "one change", v => ["speaking", "hearing", "muted", "visible", "viewing", "text", "dismiss", "approvals"]
     .filter(name => (v as Record<string, unknown>)[name] !== undefined).length === 1), empty],
   end: [row({ tag: lit("end"), call: voiceCallId }), empty],
+  // Both peers must recognize this offer. A matching profile number alone
+  // cannot opt a development build into an unfamiliar playback contract.
+  startPlayback: [row({ tag: lit("startPlayback"), call: voiceCallId, sdp: voiceSdp, approvals: opt(lit(true)) }), empty],
+  resume: [row({ tag: lit("resume"), call: voiceCallId, line: u32, request: integer(1, 0xffffffff) }), empty],
+  listen: [row({ tag: lit("listen"), call: voiceCallId, line: u32, after: u32 }), row({
+    events: array(row({ seq: integer(1, 0xffffffff), event: voicePlaybackEvent }), 64),
+  })],
 } as const;
 type VoiceCalls = typeof voiceCalls;
 export type VoiceCall<K extends keyof VoiceCalls = keyof VoiceCalls> = { [T in K]: Infer<VoiceCalls[T][0]> }[K];
@@ -2487,6 +2524,8 @@ function collectionPhoneRoute(key: Id, request: ReturnType<typeof collectionRequ
     return { within, cases: [
       { equals: [[recordKeys(threadScope, "kind").kind, "thread"]], version },
       { equals: [[feed.kind, "feed"], [feed.feedId, "connect"]], version },
+      { equals: [[feed.kind, "feed"], [feed.feedId, "connect-factory"]], version: Connect.factoryFeed },
+      { equals: [[feed.kind, "feed"], [feed.feedId, "connect-dreaming"]], version: Connect.factoryFeed },
     ] };
   }
   const { kind, projection, verify } = recordKeys(reviewScope, "kind", "projection", "verify");
@@ -2554,6 +2593,18 @@ function buildRegistry() {
       let metadata: Schema | undefined;
       let profileVersion = 1;
       let requiredGrantScopes = mask;
+      if (key === Id.THREAD_TODOS) {
+        const selected = workScope.parse(value.scope, "encode", []).value;
+        if (selected.kind === "feed" && (selected.feedId === "connect-factory" || selected.feedId === "connect-dreaming")) {
+          return {
+            requiredGrantScopes: 3n, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+            additionalProfiles: [[ProfileId.NAVIGATION, PWF3_CONNECT_NAVIGATION_VERSION], [ProfileId.CONNECT, Connect.factoryFeed]] as const,
+            responseSchema: selected.feedId === "connect-dreaming"
+              ? collectionResponse(connectDreamingRow, connectFactoryMetadata)
+              : collectionResponse(connectFactoryRow, connectFactoryMetadata),
+          };
+        }
+      }
       if (key === Id.THREAD_LIST) {
         const selected = listScope.parse(value.scope, "encode", []).value;
         if (value.knownRange) {
@@ -2927,7 +2978,8 @@ function buildRegistry() {
     const { dispatch, lookup, receipt } = commandSchemas(tag);
     if (tag === "git.merge") {
       const options = { variant: tag, profileVersion: PWF3_GIT_WORKSPACE_VERSION, phoneRoute: viewerRoute };
-      register("command.dispatch", profileId, mask, dispatch, receipt, options);
+      register("command.dispatch", profileId, mask, dispatch, receipt, options, ({ typedInput }) =>
+        "voiceCard" in typedInput ? { profileVersion: PWF3_VOICE_MERGE_VERSION } : {});
       register("command.receipt", profileId, mask, lookup, receipt, options);
       continue;
     }
@@ -3266,7 +3318,7 @@ function buildRegistry() {
   // The gateway checks this phone's grant again for everything the voice does.
   for (const [tag, [request, response]] of Object.entries(voiceCalls)) {
     register<unknown>("connect.voice", ProfileId.CONNECT, 3n, request, response, {
-      variant: tag, profileVersion: Connect.voice, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+      variant: tag, profileVersion: tag === "startPlayback" || tag === "listen" || tag === "resume" ? Connect.voiceEnding : Connect.voice, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
     });
   }
   const dashboardStream = (event: typeof dashboardChange) => dashboardBatch(refine(event, "matching dashboard", change =>

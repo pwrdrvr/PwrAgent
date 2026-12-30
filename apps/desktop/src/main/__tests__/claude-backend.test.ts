@@ -12,6 +12,8 @@ import type { HookEvent, HookInput, Options, Query, SDKMessage, SDKUserMessage, 
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerThreadMessageOrigin } from "@pwragent/shared/contracts/normalized-app-server";
 import type { BackendModelOption } from "@pwragent/shared/contracts/backend";
+import { factoryModelPlan } from "../factory/factory-project-setup";
+import { selectFactoryCoding } from "../factory-selection";
 import {
   CLAUDE_FORK_SOURCE_GONE_MESSAGE, CLAUDE_SESSION_GONE_MESSAGE, CLAUDE_SESSION_GONE_REWIND_MESSAGE,
   CLAUDE_SESSION_STILL_PRESENT_MESSAGE, ClaudeBackend, ClaudeTurnActiveError,
@@ -4188,6 +4190,12 @@ describe("Claude SDK backend", () => {
 
   describe("Factory authority after an ordinary completed turn", () => {
     const verified = () => ({
+      usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: vi.fn().mockResolvedValue({
+        rate_limits_available: true, rate_limits: {
+          seven_day: { utilization: 25, resets_at: new Date(Date.now() + 86_400_000).toISOString() },
+          extra_usage: { is_enabled: false },
+        },
+      }),
       accountInfo: vi.fn().mockResolvedValue({ apiProvider: "firstParty", email: "worker@example.org", subscriptionType: "pro" }),
       setModel: vi.fn().mockResolvedValue(undefined),
       applyFlagSettings: vi.fn().mockResolvedValue(undefined),
@@ -4248,7 +4256,32 @@ describe("Claude SDK backend", () => {
       expect(f.backend.liveSessionThreadIds()).toEqual([f.threadId]);
       expect(f.backend.backgroundTaskThreadIds()).toEqual([]);
       expect((await f.backend.readThread(f.threadId)).threadStatus).toBe("idle");
-      const factoryAccountId = f.backend.factorySessionAccountId(f.threadId, "opus")!;
+      const claude = { ...f.backend.summary(), claudeExtraUsage: f.backend.factoryClaudeExtraUsage() };
+      const codex = {
+        ...claude, kind: "codex" as const, claude: undefined, rateLimits: [{ name: "Weekly", usedPercent: 40 }],
+        account: { type: "chatgpt" as const, accountId: "reviewer", planType: "pro", requiresOpenaiAuth: true },
+        launchpadOptions: { models: [{ id: "gpt-5.5", label: "Review" }] },
+        capabilities: { ...claude.capabilities, reviewRunner: true },
+      };
+      const models = { decision: "jev-latest", investigation: "opus", review: "gpt-5.5", repair: "opus" };
+      const decision = { model: models.decision, accountRevision: "a".repeat(64) };
+      expect(factoryModelPlan({ ...models, review: "opus" }, [claude], decision).holds)
+        .toContainEqual(expect.stringMatching(/independent review/i));
+      const plan = factoryModelPlan(models, [claude, codex], decision);
+      expect(plan.subscriptionCoding).toMatchObject({ eligible: true });
+      const selection = await selectFactoryCoding({
+        backend: "claude", threadId: f.threadId, threadRef: "pwragent://thread/" + f.threadId + "?backend=claude",
+        projectKey: "directory:" + f.root, role: "investigation", stepKind: "prompt", planDigest: plan.digest,
+        unlimitedCoding: true,
+        automation: { models, excludedThreadRefs: [], paused: false, mode: "live", spendUsd: 5, repairAuthority: "ask" },
+      }, {
+        listBackends: async () => ({ backends: [claude, codex], fetchedAt: 0 }),
+        factoryReviewerSupported: kind => kind === "codex", factoryUsageWindows: () => [], codexThreadProvider: () => undefined,
+        factoryClaudeAccount: (id, model) => f.backend.factorySessionAccountId(id, model),
+        factoryClaudeExtraUsage: () => f.backend.factoryClaudeExtraUsage(),
+      }, () => []);
+      expect(selection.effective).toMatchObject({ model: "opus", backend: "claude" });
+      const factoryAccountId = selection.effective!.factoryAccountId!;
       expect(factoryAccountId).toMatch(/^[a-f0-9]{64}$/);
       const factorySubmitting = vi.fn();
       await f.backend.startTurn({ threadId: f.threadId, input, model: "opus", factoryAccountId, factorySubmitting });

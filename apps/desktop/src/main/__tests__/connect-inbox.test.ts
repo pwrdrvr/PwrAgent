@@ -232,13 +232,17 @@ describe.each([["its own computer", gatewayId], ["another computer", ownerIds[0]
     expect([Buffer.from(same.digest).equals(first.digest), Buffer.from(other.digest).equals(first.digest)]).toEqual([true, false]);
   });
 
-  it("shows a whole start prompt and the hash that starts it", async () => {
-    const { phone } = await connected();
+  it.each([undefined, "dream-build-lint"])("shows the original provider and whole start prompt for an ordinary card with key %s", async key => {
+    const { phone, desks } = await connected();
+    const { state } = desks.get(at)!;
+    state.todos[0] = { ...state.todos[0]!, key };
     const { todo, request } = await open(phone.viewer, at, "todo");
     expect(request).toBeUndefined();
     expect(todo!.prompt).toBe(prompt);
     expect(Buffer.from(todo!.promptHash!)).toEqual(createHash("sha256").update(prompt).digest());
+    expect(todo!.todo.action?.label).toBe("Start thread");
     expect(todo!.sections).toContainEqual({ kind: "fact", label: "Provider", text: "codex" });
+    expect(todo!.sections.some(section => section.kind === "fact" && section.label === "Workspace")).toBe(false);
   });
 
   it("lets a phone with read access look and not answer", async () => {

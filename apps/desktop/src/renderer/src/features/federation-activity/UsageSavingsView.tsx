@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import {
   savingsPresets, savingsWindows, type AutomationSavingsSummary, type SavingsDay, type DreamingActor,
   type DreamingCandidate, type DreamingEvaluation, type DreamingResult, type DreamingSchedule,
@@ -6,11 +6,11 @@ import {
 } from "@pwragent/shared/automation-savings";
 import { Select } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { useNavigationQueryResource } from "../../lib/useNavigationQueryResource";
+import { useDreamingAgents } from "./useDreamingAgents";
 import {
   DREAMING_EVALUATION_DAYS, DREAMING_RESERVE_USD, dreamingActor, dreamingActorKey, dreamingExitLabel,
   dreamingFailed, dreamingProposals, dreamingRunBlock, dreamingSchedule, dreamingStatusLabel,
-  evaluationChangePct, evaluationDaysLeft, proposalEvaluation, type DreamingProposal,
+  evaluationChangePct, evaluationDaysLeft, failurePercent, isFailureShare, proposalEvaluation, type DreamingProposal,
 } from "./savings-dreaming";
 import "./usage-savings.css";
 
@@ -56,28 +56,6 @@ function useDreaming(desktopApi: DesktopApi | undefined, revision: number) {
     return () => { current = false; };
   }, [desktopApi, revision]);
   return [dreaming, setDreaming] as const;
-}
-
-type DreamingAgent = { actor: DreamingActor; label: string };
-
-/** Local Full Access Agents, from the owner's paged inventory, read only while a choice is needed. */
-function useLocalAgents(desktopApi: DesktopApi | undefined, active: boolean) {
-  const inventory = useNavigationQueryResource({
-    desktopApi,
-    active,
-    request: desktopApi?.getNavigationQueryPage ? {
-      protocol: 2,
-      consumer: "settings",
-      query: { kind: "messaging-threads", agentOnly: true },
-      pageSize: 100,
-    } : undefined,
-  });
-  const page = inventory.state?.page;
-  const agents = useMemo<DreamingAgent[]>(() => (page?.entries ?? []).flatMap(({ row }) =>
-    row.agent && !row.federation && row.executionMode === "full-access"
-      ? [{ actor: { backend: row.source, threadId: row.id }, label: row.agent.name || row.title }]
-      : []), [page]);
-  return { agents, loading: active && Boolean(desktopApi?.getNavigationQueryPage) && !page && !inventory.state?.error };
 }
 
 function SegmentedControl<T extends string | number>({ label, value, options, onChange }: {
@@ -153,15 +131,26 @@ function Leaders({ title, rows }: { title: string; rows: SavingsLeader[] }) {
 
 function PreviewScan({ preview }: { preview: NonNullable<DreamingResult["preview"]> }) {
   const headingId = useId();
-  const { candidates } = preview;
+  const { candidates, proposals = [] } = preview;
+  const offered = proposals.filter(item => item.status !== "new").length;
+  const untargeted = proposals.filter(item => item.status === "new"
+    && !item.projectKey && !item.targetProjectKey && !preview.targetProjectKey).length;
+  const ready = proposals.length - offered - untargeted;
+  const fixes = proposals.length === 1 ? "1 proposed fix" : proposals.length + " proposed fixes";
   return <section className="savings-preview" aria-labelledby={headingId}>
     <div className="savings-line">
       <h4 id={headingId}>Preview scan</h4>
       <span className="savings-note">
-        {count(candidates.length, "candidate")} · {preview.sampled ? "Sampled activity" : "All activity in 7 days"}
-        {" · "}A run would cost about {dollars(preview.estimatedUsd)}
+        {proposals.length ? fixes : count(candidates.length, "candidate")}
+        {proposals.length > 0 && candidates.length > 0 && " · " + count(candidates.length, "candidate")}
+        {" · "}{preview.sampled ? "Sampled activity" : "All activity in 7 days"}
+        {preview.estimatedUsd > 0 && " · A run would cost about " + dollars(preview.estimatedUsd)}
       </span>
     </div>
+    {proposals.length > 0 && <p className="savings-note">
+      {ready} ready for review · {offered} already offered · {untargeted} without a project.
+      {" "}Open Dreaming in Factory to inspect the evidence and choose a project.
+    </p>}
     {candidates.length
       ? <table aria-label="Preview candidates">
         <thead><tr><th scope="col">Name</th><th scope="col">Source</th><th scope="col">Runs</th>
@@ -172,7 +161,7 @@ function PreviewScan({ preview }: { preview: NonNullable<DreamingResult["preview
             : <><td>{dollars(candidate.micros / 1e6)}</td><td>{compact.format(candidate.tokens)}</td></>}
         </tr>)}</tbody>
       </table>
-      : <p>No repeated corrections or recurring spend to review.</p>}
+      : !proposals.length && <p>No repeated corrections or recurring spend to review.</p>}
   </section>;
 }
 
@@ -182,6 +171,7 @@ const evaluationLabels: Record<DreamingEvaluation["status"], string> = {
 };
 
 function perRun(evaluation: DreamingEvaluation, value: number) {
+  if (isFailureShare(evaluation.metric)) return failurePercent(value);
   return evaluation.metric === "usd" ? dollars(value) : compact.format(value) + " tokens";
 }
 
@@ -197,6 +187,7 @@ function Evaluations({ evaluations, now }: { evaluations: DreamingEvaluation[]; 
       <thead><tr><th scope="col">Change</th><th scope="col">Result</th><th scope="col">Per run</th>
         <th scope="col">Runs</th><th scope="col">Success</th></tr></thead>
       <tbody>{evaluations.map((evaluation) => {
+        const failure = isFailureShare(evaluation.metric);
         const change = evaluationChangePct(evaluation);
         const { status, beforeSuccessPct, afterSuccessPct } = evaluation;
         return <tr key={evaluation.id}>
@@ -204,7 +195,9 @@ function Evaluations({ evaluations, now }: { evaluations: DreamingEvaluation[]; 
           <td className={"savings-evaluation is-" + status}>{evaluationLabels[status]}
             {status === "collecting" && <small>{count(evaluationDaysLeft(evaluation, now), "day")} left</small>}</td>
           <td>{perRun(evaluation, evaluation.before)}{evaluation.after !== undefined && " → " + perRun(evaluation, evaluation.after)}
-            {change !== undefined && <small>{(change > 0 ? "+" : "") + change.toFixed(0)}%</small>}</td>
+            {failure ? <small>Failed or retried turns{evaluation.after !== undefined
+              && " · " + Number((evaluation.after - evaluation.before).toFixed(1)) + " pp"}</small>
+              : change !== undefined && <small>{(change > 0 ? "+" : "") + change.toFixed(0)}%</small>}</td>
           <td>{evaluation.beforeRuns.toLocaleString("en-US")} / {evaluation.afterRuns.toLocaleString("en-US")}</td>
           <td>{beforeSuccessPct === undefined ? "—" : beforeSuccessPct.toFixed(0) + "%"}
             {afterSuccessPct !== undefined && " → " + afterSuccessPct.toFixed(0) + "%"}</td>
@@ -219,7 +212,8 @@ function CorrectionRow({ proposal }: { proposal: DreamingProposal }) {
   const id = useId();
   return <li>
     <span className="savings-kind">{proposal.kind}</span>
-    <span>{proposal.slug}<small>{proposal.evidence}{proposal.file && <> · <span className="savings-path">{proposal.file}</span></>}</small></span>
+    <span>{proposal.slug}<small>{proposal.evidence}{proposal.file && <> · <span className="savings-path">{proposal.file}</span></>}</small>
+      {proposal.reviewHint && <small>{proposal.reviewHint}</small>}</span>
     <span className="savings-proposal__actions">
       {proposal.draft && <button type="button" className="savings-link" aria-expanded={open} aria-controls={id}
         aria-label={"Diff for " + proposal.slug} onClick={() => setOpen(!open)}>Diff</button>}
@@ -238,7 +232,8 @@ function Corrections({ rows }: { rows: DreamingProposal[] }) {
     </ul>
     {rows.length > 3 && <button type="button" className="savings-link" aria-expanded={expanded}
       onClick={() => setExpanded(!expanded)}>{expanded ? "Show fewer corrections" : "Show all " + rows.length + " corrections"}</button>}
-    <p className="savings-note">Apply changes manually. In the Dreaming thread, mark the To-do Done to record adoption or dismiss it.</p>
+    <p className="savings-note">{rows.some(row => row.draft) && "Apply changes manually. "}
+      In the Dreaming thread, mark the to-do done after addressing it or dismiss it.</p>
   </div>;
 }
 
@@ -307,7 +302,7 @@ function DreamingSection({ dreaming, update, desktopApi }: {
   const corrections = dreaming.proposals.filter(row => row.reviewOnly);
   const evaluations = result?.evaluations ?? [];
   const last = result?.last;
-  const { agents, loading } = useLocalAgents(desktopApi, !schedule);
+  const { agents, loading, loadMore, error: agentError } = useDreamingAgents(desktopApi, !schedule);
   const [chosen, setChosen] = useState<DreamingActor>();
   const [busy, setBusy] = useState<"run" | "preview" | "schedule">();
   const [failure, setFailure] = useState<string>();
@@ -356,9 +351,11 @@ function DreamingSection({ dreaming, update, desktopApi }: {
         <Select className="savings-agent" aria-labelledby={agentLabelId}
           value={actor ? dreamingActorKey(actor) : ""}
           disabled={!options.size}
-          placeholder={loading ? "Loading Agents…" : options.size ? "Choose an Agent" : "No Full Access Agents"}
+          placeholder={loading ? "Loading Agents…" : options.size || loadMore || agentError ? "Choose an Agent" : "No Full Access Agents"}
           options={[...options].map(([value, agent]) => ({ value, label: agent.label }))}
           onChange={(value) => setChosen(options.get(value)?.actor)} />
+        {loadMore && <button type="button" className="usage-button" disabled={loading || Boolean(busy)}
+          onClick={() => void loadMore()}>Load more Agents</button>}
       </span>}
       {desktopApi?.dreaming && <>
         <button type="button" className="usage-button savings-cta" disabled={block !== undefined || busy !== undefined}
@@ -400,7 +397,9 @@ function DreamingSection({ dreaming, update, desktopApi }: {
         : <span>No runs yet</span>}
       {block?.reason === "running" && <span>Refresh to see results</span>}
       {block?.reason === "cooldown" && <span>Run now available {timeLabel(block.until)}</span>}
-      {block?.reason === "agent" && !loading && <span>{options.size
+      {block?.reason === "agent" && !loading && <span>{agentError ? "Could not read Agents. Refresh to retry."
+        : loadMore ? "Showing part of the Agent list. Load more to see other local Full Access Agents."
+        : options.size
         ? "Choose an Agent to run Dreaming"
         : "Give an Agent Full Access in the main window, then Refresh"}</span>}
     </p>
@@ -450,7 +449,7 @@ function SavingsStart({ dreaming, update, desktopApi }: {
       </div></li>
       <li className={dreaming?.result?.evaluations.length ? "is-done" : undefined}><div>
         <strong>Review proposals</strong>
-        <p>Review instruction changes in To-dos. Test spend proposals here and track the ones you adopt.</p>
+        <p>Review instruction changes, test proposals and track adopted fixes in Dreaming.</p>
       </div></li>
       <li><div>
         <strong>Savings appear here</strong>
@@ -526,7 +525,8 @@ export function UsageSavingsView({ desktopApi, lens }: { desktopApi?: DesktopApi
   const [revision, refresh] = useState(0);
   const [data, setData] = useState<AutomationSavingsSummary>();
   const [error, setError] = useState(false);
-  const [dreaming, setDreaming] = useDreaming(desktopApi, revision);
+  const [linkError, setLinkError] = useState(false);
+  const [dreaming, setDreaming] = useDreaming(desktopApi?.openFactoryWindow ? undefined : desktopApi, revision);
   useEffect(() => {
     let current = true;
     setData(undefined);
@@ -547,6 +547,14 @@ export function UsageSavingsView({ desktopApi, lens }: { desktopApi?: DesktopApi
         options={savingsWindows.map((period) => ({ value: period, label: period + "d" }))} />
       <button type="button" className="usage-button" onClick={() => refresh(revision + 1)}>Refresh</button>
     </div>
+    {desktopApi?.openFactoryWindow && <div className="savings-line">
+      <span>Review recurring costs, failures and tracked repairs in Factory.</span>
+      <button type="button" className="usage-button" onClick={() => {
+        setLinkError(false);
+        void desktopApi.openFactoryWindow!("dreaming").catch(() => setLinkError(true));
+      }}>Open Dreaming in Factory</button>
+      {linkError && <span role="alert">Open Factory on the local machine and select Dreaming.</span>}
+    </div>}
     {data?.partial && <p className="usage-coverage" role="status">
       <strong>Showing the newest 20,000 entries.</strong><span>Earlier days in this period may be undercounted.</span>
     </p>}

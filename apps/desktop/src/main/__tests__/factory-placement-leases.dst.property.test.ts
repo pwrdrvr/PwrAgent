@@ -76,16 +76,12 @@ function createMemoryStore(): FactoryDeliveryLoopStore {
       }
       return written;
     },
-    pruneIssuesNotIn: (projectKey, keepIds) => {
-      const keep = new Set(keepIds);
+    pruneIssues: (projectKey, retiredIds) => {
       const map = issuesByProject.get(projectKey);
       if (!map) return 0;
       let removed = 0;
-      for (const id of map.keys()) {
-        if (!keep.has(id)) {
-          map.delete(id);
-          removed += 1;
-        }
+      for (const id of retiredIds) {
+        if (map.delete(id)) removed += 1;
       }
       return removed;
     },

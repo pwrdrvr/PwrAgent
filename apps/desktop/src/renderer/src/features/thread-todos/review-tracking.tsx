@@ -455,19 +455,30 @@ export function ReviewStatusRow(props: {
 }
 
 /**
- * A running review that will auto-fix when it lands. Don't auto-fix turns
- * that off for this review only.
+ * What a running review leads to: Auto-fix, the operator's next step, or
+ * both. The button stops all of it, for this review only.
  */
-export function ReviewAutoFixArmedRow(props: { busy: boolean; error?: string; onDisarm: () => void }) {
+export function ReviewAutoFixArmedRow(props: {
+  autoFix: boolean;
+  nextStep?: string;
+  busy: boolean;
+  error?: string;
+  onDisarm: () => void;
+}) {
+  const { autoFix, nextStep } = props;
   return (
     <>
       <div className="review-status" data-status="armed">
         <span className="review-status__state" data-status="armed">
           <PendingSpinner pairing="paired" size="sm" />
-          Auto-fix armed
+          {autoFix ? "Auto-fix armed" : "Next step armed"}
         </span>
         <span className="review-status__note">
-          This thread&apos;s agent settles the findings when the review ends.
+          {!autoFix
+            ? `When the review ends: ${nextStep}`
+            : nextStep
+              ? `This thread's agent settles the findings, then: ${nextStep}`
+              : "This thread's agent settles the findings when the review ends."}
         </span>
         <div className="review-status__actions">
           <button
@@ -476,7 +487,7 @@ export function ReviewAutoFixArmedRow(props: { busy: boolean; error?: string; on
             disabled={props.busy}
             onClick={props.onDisarm}
           >
-            Don&apos;t auto-fix
+            {!autoFix ? "Cancel next step" : nextStep ? "Don't fix or continue" : "Don't auto-fix"}
           </button>
         </div>
       </div>
@@ -491,14 +502,15 @@ export function ReviewAutoFixArmedRow(props: { busy: boolean; error?: string; on
  * running, finished with findings still open, or refused before it
  * started. Nothing once a finished run left nothing open.
  */
-export function ReviewAutoFixLine(props: { run: ReviewAutoFixRun | undefined; openCount: number }) {
+export function ReviewAutoFixLine(props: { run: ReviewAutoFixRun | undefined; openCount: number; nextStep?: string }) {
   const { run } = props;
+  const then = props.nextStep ? ` · then: ${props.nextStep}` : "";
   if (!run) return null;
   if (run.phase === "running") {
     return (
       <p className="review-todo__auto" data-phase="running">
         <PendingSpinner pairing="paired" size="sm" />
-        <span><strong>Auto-fixing</strong> · started when the review finished</span>
+        <span><strong>Auto-fixing</strong> · started when the review finished{then}</span>
       </p>
     );
   }
@@ -506,7 +518,7 @@ export function ReviewAutoFixLine(props: { run: ReviewAutoFixRun | undefined; op
     return (
       <p className="review-todo__auto" data-phase="queued" data-held="">
         <ClockIcon size={12} />
-        <span><strong>Auto-fix waiting</strong> · {run.hold}</span>
+        <span><strong>Auto-fix waiting</strong> · {run.hold}{then}</span>
       </p>
     );
   }
@@ -514,7 +526,7 @@ export function ReviewAutoFixLine(props: { run: ReviewAutoFixRun | undefined; op
     return (
       <p className="review-todo__auto" data-phase="queued">
         <ClockIcon size={12} />
-        <span><strong>Auto-fix queued</strong> · sends when the current turn ends</span>
+        <span><strong>Auto-fix queued</strong> · sends when the current turn ends{then}</span>
       </p>
     );
   }

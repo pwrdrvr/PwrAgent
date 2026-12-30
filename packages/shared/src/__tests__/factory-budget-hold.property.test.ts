@@ -258,15 +258,18 @@ describe("subscription unlimited coding mode", () => {
   it("classifies verified fixed-tier coding subscriptions fail-closed across backends and billing modes", () => {
     expect(classifyFactoryCodingSubscription({
       kind: "codex", available: true, account: { type: "chatgpt", accountId: "acct-1", planType: "pro" },
+      rateLimits: [{ name: "Weekly", usedPercent: 20 }],
     })).toEqual({ eligible: true, plan: "pro" });
     expect(classifyFactoryCodingSubscription({
       kind: "claude", available: true, account: { accountId: "acct-2", planType: "max_5x" },
+      claudeExtraUsage: { enabled: false },
+      rateLimits: [{ name: "Weekly", usedPercent: 20 }],
       claude: { authMethod: "claude-account", authStatus: "signed-in" },
     })).toEqual({ eligible: true, plan: "max_5x" });
     // Fail closed for API keys, OpenCode, unverified accounts, metered plans, and unavailable harnesses.
     for (const ineligible of [
       { kind: "codex" as const, available: true, account: { type: "apiKey" as const, accountId: "a", planType: "pro" } },
-      { kind: "codex" as const, available: true, account: { type: "chatgpt" as const, accountId: "a", planType: "pro", requiresOpenaiAuth: true } },
+      { kind: "codex" as const, available: true, account: { accountId: "a", planType: "pro", requiresOpenaiAuth: true } },
       { kind: "codex" as const, available: true, account: { type: "provider" as const, accountId: "a", planType: "pro" } },
       { kind: "codex" as const, available: true, codexOpenAiProviderEnabled: false, account: { type: "chatgpt" as const, accountId: "a", planType: "pro" } },
       { kind: "claude" as const, available: true, account: { accountId: "a", planType: "max" }, claude: { authMethod: "api-key" as const, authStatus: "signed-in" as const } },
@@ -278,20 +281,22 @@ describe("subscription unlimited coding mode", () => {
       { kind: "codex" as const, available: false, account: { type: "chatgpt" as const, accountId: "a", planType: "pro" } },
       { kind: "codex" as const, available: true, discoveryPending: true, account: { type: "chatgpt" as const, accountId: "a", planType: "pro" } },
     ]) {
-      expect(classifyFactoryCodingSubscription(ineligible).eligible).toBe(false);
+      expect(classifyFactoryCodingSubscription({ ...ineligible, rateLimits: [{ name: "Weekly", usedPercent: 20 }] }).eligible).toBe(false);
     }
     // Paid overages / credits: allowed with disclosure only while included subscription quota is verified and <100%;
     // refused whenever overage is active or included quota is exhausted/unverified.
     const withSafeOverage = classifyFactoryCodingSubscription({
       kind: "claude", available: true, account: { accountId: "a", planType: "max" },
+      claudeExtraUsage: { enabled: false },
       rateLimits: [
         { name: "5-hour", usedPercent: 40 },
         { name: "Extra usage", limitId: "extra_usage", usedPercent: 0 },
       ],
     });
-    expect(withSafeOverage).toMatchObject({ eligible: true, plan: "max", disclosure: expect.stringContaining("never authorizes paid overages") });
+    expect(withSafeOverage).toMatchObject({ eligible: true, plan: "max", disclosure: expect.stringContaining("A running turn can still use paid credits") });
     expect(classifyFactoryCodingSubscription({
       kind: "claude", available: true, account: { accountId: "a", planType: "max" },
+      claudeExtraUsage: { enabled: false },
       rateLimits: [
         { name: "5-hour", usedPercent: 100 },
         { name: "Extra usage", limitId: "extra_usage", usedPercent: 0 },
@@ -303,6 +308,43 @@ describe("subscription unlimited coding mode", () => {
         { name: "5-hour", usedPercent: 100 },
         { name: "Credits", windowKey: "credits", hasCredits: true, unlimited: false },
       ],
+    }).eligible).toBe(false);
+  });
+
+  it.each([true, false, undefined])("recognizes a verified ChatGPT workspace independently of requiresOpenaiAuth=%s", requiresOpenaiAuth => {
+    const account = { accountId: "workspace", planType: "pro", requiresOpenaiAuth };
+    for (const type of ["chatgpt", "apiKey", undefined] as const) {
+      expect(classifyFactoryCodingSubscription({
+        kind: "codex", available: true, account: { ...account, type },
+        rateLimits: [{ name: "Weekly", usedPercent: 20 }],
+      }).eligible).toBe(type === "chatgpt");
+    }
+  });
+
+  it.each([
+    { name: "5-hour", windowKey: "primary" as const, usedPercent: undefined },
+    { name: "Overage", usedPercent: 10 },
+  ])("holds $name even alongside a healthy weekly window", row => {
+    expect(classifyFactoryCodingSubscription({
+      kind: "codex", available: true, account: { type: "chatgpt", accountId: "workspace", planType: "pro" },
+      rateLimits: [{ name: "Weekly", windowKey: "secondary", usedPercent: 20 }, row],
+    }).eligible).toBe(false);
+  });
+
+  it("does not infer Claude paid usage from cached weekly limits", () => {
+    expect(classifyFactoryCodingSubscription({
+      kind: "claude", available: true, account: { accountId: "a", planType: "max" },
+      claude: { authMethod: "claude-account", authStatus: "signed-in" },
+      rateLimits: [{ name: "Weekly", usedPercent: 50 }],
+    }).eligible).toBe(false);
+  });
+
+  it("does not let a zero overage row hide paid Claude usage reported by the SDK", () => {
+    expect(classifyFactoryCodingSubscription({
+      kind: "claude", available: true, account: { accountId: "a", planType: "max" },
+      claude: { authMethod: "claude-account", authStatus: "signed-in" },
+      rateLimits: [{ name: "Weekly", usedPercent: 30 }, { name: "Extra usage", usedPercent: 0 }],
+      claudeExtraUsage: { enabled: true, usedCredits: 1, usedPercent: 0 },
     }).eligible).toBe(false);
   });
 
@@ -346,6 +388,7 @@ describe("subscription unlimited coding mode", () => {
     // NaN overage usedPercent must never pass `usedPercent > 0`.
     expect(classifyFactoryCodingSubscription({
       kind: "claude", available: true, account: { accountId: "a", planType: "max" },
+      claudeExtraUsage: { enabled: false },
       rateLimits: [
         { name: "5-hour", usedPercent: 20 },
         { name: "Extra usage", limitId: "extra_usage", usedPercent: Number.NaN },
@@ -364,6 +407,7 @@ describe("subscription unlimited coding mode", () => {
     // A second active overage row after a 0% overage row must not be masked by Array.find().
     expect(classifyFactoryCodingSubscription({
       kind: "claude", available: true, account: { accountId: "a", planType: "max" },
+      claudeExtraUsage: { enabled: false },
       rateLimits: [
         { name: "5-hour", usedPercent: 25 },
         { name: "Extra usage", limitId: "extra_usage", usedPercent: 0 },
@@ -374,6 +418,7 @@ describe("subscription unlimited coding mode", () => {
     // Case-variant limitId / windowKey overage markers must fail closed.
     expect(classifyFactoryCodingSubscription({
       kind: "claude", available: true, account: { accountId: "a", planType: "max" },
+      claudeExtraUsage: { enabled: false },
       rateLimits: [
         { name: "5-hour", usedPercent: 25 },
         { name: "Usage", limitId: "EXTRA_USAGE", usedPercent: 12 },
@@ -415,7 +460,7 @@ describe("subscription unlimited coding mode", () => {
     })).toMatchObject({
       eligible: true,
       plan: "max",
-      disclosure: expect.stringContaining("never authorizes paid overages"),
+      disclosure: expect.stringContaining("A running turn can still use paid credits"),
     });
     expect(classifyFactoryCodingSubscription({
       kind: "claude", available: true, account: { accountId: "a", planType: "max" },
@@ -427,19 +472,26 @@ describe("subscription unlimited coding mode", () => {
 
   it("never marks an account eligible when any overage/credit invariant is violated across arbitrary rate-limit lists", () => {
     type RateLimitRow = NonNullable<Parameters<typeof classifyFactoryCodingSubscription>[0]["rateLimits"]>[number];
-    const windowRow: fc.Arbitrary<RateLimitRow> = fc.oneof(
+    const windowRow = fc.oneof(
       fc.record({
+        kind: fc.constant("included"),
         name: fc.constantFrom("5-hour", "Weekly"),
         usedPercent: fc.oneof(fc.double({ min: 0, max: 120, noNaN: false }), fc.constant(undefined)),
         expires: fc.boolean(),
       }),
       fc.record({
+        kind: fc.constant("paid"),
         name: fc.constantFrom("Extra usage", "Overage", "Metered"),
         limitId: fc.constantFrom("overage", "OVERAGE", "extra_usage", "EXTRA_USAGE"),
         windowKey: fc.constantFrom("primary" as const, "secondary" as const, "individual" as const, undefined),
         usedPercent: fc.oneof(fc.constant(0), fc.double({ min: 0.1, max: 100, noNaN: true }), fc.constant(Number.NaN), fc.constant(undefined)),
       }),
       fc.record({
+        kind: fc.constant("paid"), name: fc.constantFrom("Overage", "Extra usage"),
+        usedPercent: fc.constantFrom(0, 10, undefined),
+      }),
+      fc.record({
+        kind: fc.constant("credits"),
         name: fc.constantFrom("Credits", "CREDITS"),
         windowKey: fc.constant("credits" as const),
         hasCredits: fc.boolean(),
@@ -447,32 +499,21 @@ describe("subscription unlimited coding mode", () => {
       }),
     );
 
-    fc.assert(fc.property(fc.array(windowRow, { minLength: 0, maxLength: 8 }), (rateLimits) => {
+    fc.assert(fc.property(fc.array(windowRow, { minLength: 0, maxLength: 8 }), (rows) => {
+      const rateLimits: RateLimitRow[] = rows.map(({ kind: _kind, ...row }) => row);
       const result = classifyFactoryCodingSubscription({
         kind: "claude",
         available: true,
         account: { accountId: "acct-prop", planType: "max" },
+        claudeExtraUsage: { enabled: false },
         claude: { authMethod: "claude-account", authStatus: "signed-in" },
         rateLimits,
       });
-      const isOverage = (r: RateLimitRow) => {
-        const id = r.limitId?.trim().toLowerCase();
-        const nm = r.name.trim().toLowerCase();
-        return id === "overage" || id === "extra_usage" || nm === "extra usage";
-      };
-      const isCredits = (r: RateLimitRow) => {
-        const id = r.limitId?.trim().toLowerCase();
-        const wk = r.windowKey?.trim().toLowerCase();
-        const nm = r.name.trim().toLowerCase();
-        return wk === "credits" || id === "credits" || nm === "credits";
-      };
-      const overages = rateLimits.filter(isOverage);
-      const paidCredits = rateLimits.filter((r) => isCredits(r) && r.hasCredits === true && r.unlimited !== true);
-      const subWindows = rateLimits.filter((r) => !isOverage(r) && !isCredits(r) && !r.expires && r.usedPercent !== undefined);
-      const anyExhaustedOrInvalid = subWindows.some((r) => !Number.isFinite(r.usedPercent) || (r.usedPercent as number) >= 100);
-      const anyOverageActiveOrInvalid = overages.some((r) => !Number.isFinite(r.usedPercent) || (r.usedPercent as number) > 0);
-      const mustReject = (overages.length > 0 && (anyOverageActiveOrInvalid || subWindows.length === 0 || anyExhaustedOrInvalid))
-        || (paidCredits.length > 0 && (subWindows.length === 0 || anyExhaustedOrInvalid));
+      // The generator knows which rows represent included quota and which
+      // represent paid usage. Credits alone never establish included quota.
+      const windows = rows.filter(row => row.kind === "included" && !("expires" in row && row.expires));
+      const mustReject = !windows.length || windows.some(row => !("usedPercent" in row && row.usedPercent !== undefined && row.usedPercent < 100))
+        || rows.some(row => row.kind === "paid" && (!("usedPercent" in row) || row.usedPercent !== 0));
       expect(result.eligible).toBe(!mustReject);
     }), { numRuns: Number(process.env.MBT_RUNS ?? 60) });
   });

@@ -117,7 +117,7 @@ describe("review auto-fix dispatcher", () => {
       submitTurn: async ({ input }) => { sends.push(input[0].text); },
       submitTurnIfIdle: async () => { throw new Error("unexpected admission"); },
       recordRun: () => {},
-      onContinuationBlocked: (_thread, message) => warnings.push(message),
+      onContinuationBlocked: (_thread, _reason, step) => warnings.push(step),
     });
     try {
       setProviderAutomationPoliciesResolver(() => ({
@@ -127,7 +127,7 @@ describe("review auto-fix dispatcher", () => {
       dispatcher.onSuccessfulReview(makeReview("fix"), "turn", "Publish after fixes", true);
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(sends).toEqual([]);
-      expect(warnings).toEqual([expect.stringContaining("Make a PR"), expect.stringContaining("Publish after fixes")]);
+      expect(warnings).toEqual(["Make a PR", "Publish after fixes"]);
     } finally {
       setProviderAutomationPoliciesResolver(undefined);
       dispatcher.dispose();
@@ -138,6 +138,7 @@ describe("review auto-fix dispatcher", () => {
     for (const late of [true, false]) {
       for (const outcome of ["refused", "failed", "cancelled", "turn/failed", "turn/cancelled", "turn/completed"]) {
         const sends: string[] = [];
+        const handedBack: string[] = [];
         const review = makeReview("tracked");
         const dispatcher = new ReviewAutoFixDispatcher({
           getReview: () => review,
@@ -154,6 +155,7 @@ describe("review auto-fix dispatcher", () => {
           },
           submitTurnIfIdle: async () => { throw new Error("unexpected idle admission"); },
           recordRun: () => {},
+          onContinuationBlocked: (_thread, _reason, step) => handedBack.push(step),
         });
         const arming = new ReviewAutoFixArming();
         const start = arming.starting(THREAD, "auto-fix", "resume");
@@ -166,9 +168,39 @@ describe("review auto-fix dispatcher", () => {
         await new Promise<void>((resolve) => setImmediate(resolve));
         const expected = outcome === "refused" || outcome === "failed" ? []
           : outcome === "turn/completed" ? ["fix", "resume"] : ["fix"];
-        expect({ late, outcome, sends }).toEqual({ late, outcome, sends: expected });
+        // A failed fix leaves the step to the operator. A cancelled one was stopped.
+        expect({ late, outcome, sends, handedBack }).toEqual({
+          late, outcome, sends: expected, handedBack: outcome === "turn/failed" ? ["resume"] : [],
+        });
+        expect(dispatcher.nextSteps(THREAD)).toEqual({});
         dispatcher.dispose();
       }
+    }
+  });
+
+  it("shows a held fix's next step, then hands it back once the operator settles the findings", async () => {
+    let review = makeReview("held");
+    const handedBack: string[] = [];
+    const dispatcher = new ReviewAutoFixDispatcher({
+      getReview: () => review,
+      isThreadArchived: () => false,
+      readStackHold: async () => "Waiting for #12",
+      submitTurn: async () => { throw new Error("unexpected send"); },
+      submitTurnIfIdle: async () => { throw new Error("unexpected admission"); },
+      recordRun: () => {},
+      onContinuationBlocked: (_thread, _reason, step) => handedBack.push(step),
+    });
+    try {
+      await dispatcher.dispatch(review.id, { thread: THREAD, continuation: "Make a PR" });
+      expect(dispatcher.nextSteps(THREAD)).toEqual({ [review.id]: "Make a PR" });
+      expect(handedBack).toEqual([]);
+      review = makeReview("held", false);
+      await dispatcher.dispatch(review.id);
+      await dispatcher.dispatch(review.id);
+      expect(handedBack).toEqual(["Make a PR"]);
+      expect(dispatcher.nextSteps(THREAD)).toEqual({});
+    } finally {
+      dispatcher.dispose();
     }
   });
 

@@ -109,6 +109,18 @@ describe("bundled skill index", () => {
     expect(withoutGuide).not.toContain(PWRAGENT_NATIVE_SKILLS_LINE);
   });
 
+  it.each(ROUTES)("points to the design contract before edits on %s only where handoffs are available", (route) => {
+    const required = ["read_tool_guide", "setup_discover", "handoff_task"];
+    for (let mask = 0; mask < 8; mask++) {
+      const available = required.filter((_, i) => (mask & (1 << i)) !== 0);
+      const hint = buildPwrAgentCapabilityOrientation(name => available.includes(name), route, PWRAGENT_NATIVE_SKILLS_LINE);
+      const planning = mask === 7;
+      for (const phrase of ["Before PR Late UI or workflow edits", "pwragent-factory-project-setup", "skill://factory-project-setup/SKILL.md"]) {
+        expect(hint?.includes(phrase) ?? false).toBe(planning);
+      }
+    }
+  });
+
   it("writes this build's skill set as a Claude Code plugin and leaves the older layout alone", async () => {
     const pwragentRoot = mkdtempSync(path.join(tmpdir(), "bundled-skill-set-"));
     roots.push(pwragentRoot);

@@ -21,6 +21,11 @@ import { ownOperatorRequests } from "../app-server/thread-dependency-operator-re
 import { stageTurnInputAttachment } from "../app-server/turn-input-attachment-files";
 import { localOperatorQuestionOperations, readLocalOperatorQueue } from "../operator-requests/operator-request-runtime";
 import type { ForgeObservation } from "../pr-status/forge-read-service";
+import { parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
+import { getOptionalOwnerHostServices } from "../owner-host";
+import { localMemberRole } from "../member-containment";
+import { readPhoneDreaming } from "../storage/desktop-automation-savings";
+import { createFactoryWorkflowRunStorage } from "../storage/factory-admission-storage";
 import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import type { ConnectActionsPort } from "./connect-actions";
@@ -249,6 +254,14 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       replied: repliedQuestions,
       todos: () => getThreadTodoService().list({ status: "open" }),
       todo: async card => (await getThreadTodoService().withDispatchDefaults([card]))[0]!,
+      prepareVoiceMergePolicy: async card => {
+        if (card.action?.type !== "merge_pull_request") throw new Error("Not a merge");
+        const ref = parsePullRequestReferenceUrl(card.action.pullRequest);
+        if (ref?.kind !== "github" || ref.provider !== "github.com") throw new Error("Unsupported merge host");
+        return registry.prepareOperatorPullRequestPolicy(card.threadId, {
+          provider: "github", host: ref.provider, owner: ref.org, repo: ref.repo,
+        }, card.backend, "approve_merge");
+      },
       entries: async ({ backend, threadId }) => (await registry.readThread({
         backend, threadId, limit: 10, viewOnly: true, includeTurns: true, countsAsActivity: false,
         includeAccounting: false, preserveAutomaticArchive: true,
@@ -260,6 +273,9 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       queued: thread => registry.queuedTexts(thread),
       dismiss: request => localOperatorQuestionOperations.dismiss(request),
     },
+    startsThroughViewer: () => !!getOptionalOwnerHostServices()?.runtimePolicy && localMemberRole() === "contained",
+    dreaming: readPhoneDreaming,
+    factoryRuns: () => createFactoryWorkflowRunStorage().list(100),
     todos: {
       list: async thread => {
         const todos = getThreadTodoService();

@@ -1,7 +1,7 @@
 import { lstat, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { draftRule, sensitive } from "@pwragent/owner-core/dreaming-corrections";
+import { correctionProjects, draftRule, sensitive } from "@pwragent/owner-core/dreaming-corrections";
 import type { WorkflowActor } from "@pwragent/owner-core/workflow-graph-engine";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { THREAD_TODO_DETAIL_MAX_LENGTH } from "@pwragent/shared/contracts/thread-todos";
@@ -43,8 +43,11 @@ export async function validSkill(text: string, name: string) {
   const header = /^---\n([\s\S]+?)\n---\n/.exec(text);
   if (!header || sensitive(text)) return false;
   try {
-    const { parse } = await import("yaml");
-    const fields = parse(header[1]!, { maxAliasCount: 0 });
+    // parse() emits warnings with snippets of the untrusted source.
+    const { parseDocument } = await import("yaml");
+    const document = parseDocument(header[1]!, { logLevel: "error", prettyErrors: false });
+    if (document.errors.length || document.warnings.length) return false;
+    const fields = document.toJS({ maxAliasCount: 0 });
     return fields?.name === name && typeof fields.description === "string" && !!fields.description.trim();
   } catch {
     return false;
@@ -68,7 +71,7 @@ async function inspect(root: string, file: string) {
   throw new Error("Directory target");
 }
 
-async function guidanceBudget(root: string, signal: AbortSignal) {
+export async function guidanceBudget(root: string, signal: AbortSignal) {
   const rootSize = await inspect(root, "AGENTS.md");
   if (rootSize !== undefined && rootSize >= 24576) return;
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
@@ -197,7 +200,8 @@ async function preview(p: Proposal, host: DesktopBackendRegistry, reads: ReturnT
     "@@ -0,0 +1," + lines.length + " @@", ...lines.map(line => "+" + line)].join("\n");
   const citations = p.citations.slice(0, 2).map(c => c.backend + "/" + c.threadId).join(", ");
   const detail = [
-    [p.runs + " corrections in 7 days", p.reruns && p.reruns + (p.reruns === 1 ? " retry" : " retries"),
+    [p.runs + " corrections in 7 days", correctionProjects(p),
+      p.reruns && p.reruns + (p.reruns === 1 ? " retry" : " retries"),
       p.declined && p.declined + (p.declined === 1 ? " declined finding" : " declined findings")].filter(Boolean).join(" · "),
     "Threads " + citations, "Review only. Apply manually and mark Done to record adoption, or dismiss.", "", patch,
   ].join("\n");

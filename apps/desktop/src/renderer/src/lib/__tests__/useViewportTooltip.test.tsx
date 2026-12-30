@@ -1689,6 +1689,44 @@ describe("observeTooltipAnchor native geometry", () => {
     target.remove();
   });
 
+  it("checks the live chip when a WebSocket observation arrives after the QUIC tooltip refresh", () => {
+    const callbacks: IntersectionObserverCallback[] = [];
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(callback: IntersectionObserverCallback) { callbacks.push(callback); }
+      observe(): void {}
+      disconnect(): void {}
+    });
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation(callback => frames.push(callback));
+    const target = document.createElement("span");
+    document.body.append(target);
+    const refreshed = { ...baseline, right: 270 };
+    let live = rect(refreshed);
+    const relocated: boolean[] = [];
+    const stop = observeTooltipAnchor(target, baseline, () => null, (observed = live) => {
+      relocated.push(!anchorRectsMatch(observed, refreshed));
+    });
+    const deliverOldBox = () => callbacks[0]!([{
+      target, boundingClientRect: rect(baseline), intersectionRatio: 0.9,
+    } as unknown as IntersectionObserverEntry], {} as IntersectionObserver);
+    try {
+      stop.updateBaseline(refreshed);
+      deliverOldBox();
+      expect(relocated).toEqual([false]);
+      // A real move before the next frame still dismisses the tooltip.
+      live = rect(baseline);
+      deliverOldBox();
+      expect(relocated).toEqual([false, true]);
+      frames[0]!(0);
+      deliverOldBox();
+      expect(relocated).toEqual([false, true]);
+      expect(callbacks).toHaveLength(2);
+    } finally {
+      stop();
+      target.remove();
+    }
+  });
+
   it("ignores floating-point roundoff and still detects a 1/64-pixel move", () => {
     expect(anchorRectsMatch({ ...baseline, top: 100 + 1e-13 }, baseline)).toBe(true);
     expect(anchorRectsMatch({ ...baseline, left: 200 + 1 / 64 }, baseline)).toBe(false);

@@ -23,7 +23,7 @@ export class SqliteFactoryLaunchSpendStore {
     const rows = this.state.raw.prepare(`
       SELECT thread, day, reserved_at AS at, actual, reserved, kind
       FROM factory_launch_spend INDEXED BY factory_launch_spend_day
-      WHERE project = ? AND day BETWEEN ? AND ?
+      WHERE project = ? AND day BETWEEN ? AND ? AND kind <> 'unsent'
     `).all(project, fromDay - 1, toDay) as {
       thread: string; day: number; at: number | null; actual: number | null; reserved: number; kind: string;
     }[];
@@ -110,6 +110,24 @@ export class SqliteFactoryLaunchSpendStore {
         this.state.raw.prepare(`INSERT INTO factory_launch_days(project, day, micros) VALUES (?, ?, ?)
           ON CONFLICT(project, day) DO UPDATE SET micros = excluded.micros`).run(project, day, total!);
       }
+    });
+  }
+
+  /** Only the original zero-cost reservation's caller can prove a pre-submit refusal.
+   * Retain the claim tombstone so even a lost journal cannot re-admit the same charge. */
+  returnUnsentSlot(project: string, claim: string, thread: string, day: number, kind: string) {
+    this.write(() => {
+      const db = this.state.raw;
+      if (kind === "decision" || kind === "unsent" || db.prepare(`
+        UPDATE factory_launch_spend SET kind = 'unsent'
+        WHERE project = ? AND claim = ? AND thread = ? AND day = ? AND kind = ? AND reserved = 0 AND actual = 0
+      `).run(project, claim, thread, day, kind).changes !== 1) throw new Error("Factory reservation changed");
+      if (db.prepare(`
+        UPDATE factory_launch_threads SET turns = turns - 1 WHERE project = ? AND day = ? AND thread = ? AND turns > 0
+      `).run(project, day, thread).changes !== 1) throw new Error("Factory turn count changed");
+      db.prepare(`
+        DELETE FROM factory_launch_threads WHERE project = ? AND day = ? AND thread = ? AND turns = 0 AND decisions = 0
+      `).run(project, day, thread);
     });
   }
 

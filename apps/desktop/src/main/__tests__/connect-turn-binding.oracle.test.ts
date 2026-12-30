@@ -21,11 +21,14 @@ const phoneConsumers = new Map<string, "direct" | "direct and delegated">([
   ["connect.link/pull", "direct"],
   ["connect.link/push", "direct"],
   ["connect.link/close", "direct"],
-  // ConnectVoice terminates all five calls at the paired gateway.
+  // ConnectVoice handles the call and its playback controls at the paired gateway.
   ["connect.voice/status", "direct"],
   ["connect.voice/start", "direct"],
+  ["connect.voice/startPlayback", "direct"],
   ["connect.voice/pull", "direct"],
+  ["connect.voice/listen", "direct"],
   ["connect.voice/push", "direct"],
+  ["connect.voice/resume", "direct"],
   ["connect.voice/end", "direct"],
   // ConnectDashboard aggregates the owner's summaries on the gateway.
   ["events.subscribe/dashboard", "direct"],

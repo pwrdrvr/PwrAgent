@@ -1,4 +1,5 @@
 import { ReviewAutoFixSwitch } from "../composer/ReviewAutoFixSwitch";
+import { REVIEW_NEXT_STEP_OPEN_FINDINGS, ReviewNextStepField, suggestsPullRequest } from "../composer/ReviewNextStepField";
 import { resolveReviewRunMode } from "../../lib/review-run-mode";
 import { ReviewLocationDropdown } from "../composer/ReviewLocationDropdown";
 import { reviewThreadForWorkspace } from "../../../../shared/pull-request-review";
@@ -25,6 +26,7 @@ type ReviewDirectory = Pick<NavigationDirectorySummary, "key" | "path"> & {
 export type StarMapReviewRequest = {
   runMode?: ReviewRunMode;
   afterReview?: ReviewAfterAction;
+  continuation?: string;
   cwd?: string;
   target: AppServerReviewTarget;
 };
@@ -38,6 +40,8 @@ type StarMapReviewSetupProps = {
   onSubmit: (request: StarMapReviewRequest) => void;
   /** Settings -> General -> Reviews. The switch starts here and still changes one review. */
   reviewAutoFixDefault?: boolean;
+  /** False for a thread another machine owns: Federation does not carry a next step. */
+  nextStepSupported?: boolean;
   submitting: boolean;
   thread: NavigationThreadSummary;
 };
@@ -238,6 +242,8 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
   const afterReview: ReviewAfterAction | undefined = autoFixSupported
     ? autoFix ? "auto-fix" : "wait"
     : undefined;
+  const [nextStep, setNextStep] = useState("");
+  const continuation = props.nextStepSupported ? nextStep.trim() : "";
   const reviewRunModeDecision = resolveReviewRunMode({
     ownerSummary: props.backend,
     requestedRunMode: runMode,
@@ -276,13 +282,20 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
     && !reviewRunModeDecision.submissionUnavailable
   );
 
+  const submitRequest = (): void => {
+    if (canSubmit && request) {
+      onSubmit({ ...request, ...(afterReview ? { afterReview } : {}), ...(continuation ? { continuation } : {}) });
+    }
+  };
   const submit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
-    if (canSubmit && request) onSubmit({ ...request, ...(afterReview ? { afterReview } : {}) });
+    submitRequest();
   };
 
   useEffect(() => {
     const handleKeyDown = (event: globalThis.KeyboardEvent): void => {
+      // An input method's own Enter and Escape are not the card's.
+      if (event.isComposing || event.keyCode === 229) return;
       const dialog = dialogRef.current;
       const targetNode = event.target;
       if (!dialog || !(targetNode instanceof Node)) return;
@@ -318,7 +331,7 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
       if (
         targetElement?.closest("textarea, select")
         || targetElement?.closest(".composer-dropdown")
-        || targetElement?.closest("[data-review-dismiss]")
+        || targetElement?.closest("[data-review-dismiss], [data-review-suggestion]")
       ) {
         return;
       }
@@ -348,7 +361,7 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
       }
       event.preventDefault();
       event.stopPropagation();
-      onSubmit({ ...nextRequest, ...(afterReview ? { afterReview } : {}) });
+      onSubmit({ ...nextRequest, ...(afterReview ? { afterReview } : {}), ...(continuation ? { continuation } : {}) });
     };
 
     // Capture is intentional: the Star Map layer owns Escape at its root,
@@ -360,6 +373,7 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
     branch,
     busy,
     commit,
+    continuation,
     customInstructions,
     onCancel,
     onSubmit,
@@ -507,6 +521,9 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
             </div>
           </div>
 
+          {continuation && afterReview !== "auto-fix" ? (
+            <p aria-hidden="true" className="composer__review-note">{REVIEW_NEXT_STEP_OPEN_FINDINGS}</p>
+          ) : null}
           {props.busy ? (
             <p className="star-map-review-setup__message" role="status">
               This review can start when the current turn finishes.
@@ -527,22 +544,34 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
               onToggle={() => setAutoFixChoice(!autoFix)}
             />
           ) : null}
-          <button
-            className="composer__secondary-action"
-            data-review-dismiss
-            disabled={props.submitting}
-            onClick={props.onCancel}
-            type="button"
-          >
-            Cancel
-          </button>
-          <button
-            className="composer__primary-action"
-            disabled={!canSubmit}
-            type="submit"
-          >
-            {props.submitting ? "Starting…" : "Start review"}
-          </button>
+          {props.nextStepSupported ? (
+            <ReviewNextStepField
+              value={nextStep}
+              autoFix={afterReview === "auto-fix"}
+              disabled={props.submitting}
+              suggestPullRequest={suggestsPullRequest(props.thread.prs)}
+              onChange={setNextStep}
+              onSubmit={submitRequest}
+            />
+          ) : null}
+          <div className="composer__review-action-buttons">
+            <button
+              className="composer__secondary-action"
+              data-review-dismiss
+              disabled={props.submitting}
+              onClick={props.onCancel}
+              type="button"
+            >
+              Cancel
+            </button>
+            <button
+              className="composer__primary-action"
+              disabled={!canSubmit}
+              type="submit"
+            >
+              {props.submitting ? "Starting…" : "Start review"}
+            </button>
+          </div>
         </footer>
       </form>
     </section>

@@ -177,12 +177,19 @@ export function observeTooltipAnchor(
       const thresholds = threshold === 1 ? [0, 1] : [0,
         Math.max(0, threshold - 0.000001),
         Math.min(1, threshold + 0.000001), 1];
-      intersection = new IntersectionObserver((entries) => {
-        if (disposed) return;
+      const observer = new IntersectionObserver((entries) => {
+        if (disposed || intersection !== observer) return;
         // A busy main thread can batch several crossings into one delivery.
         // Only the newest describes where the anchor is now.
         const entry = entries.findLast((entry) => entry.target === target);
         if (!entry) return;
+        // A live tooltip can remeasure its trigger after the browser sampled
+        // this box. Until the new root margin takes effect, check the live
+        // box so a queued sample cannot dismiss it or hide a real move.
+        if (!anchorRectsMatch(nextBaseline, currentBaseline)) {
+          check();
+          return;
+        }
         check(entry.boundingClientRect);
         // A clipped anchor can start below 100% intersection. Watch its actual
         // ratio as well so a further move still delivers a notification.
@@ -194,7 +201,8 @@ export function observeTooltipAnchor(
           }
         }
       }, { rootMargin, threshold: thresholds });
-      intersection.observe(target);
+      intersection = observer;
+      observer.observe(target);
     };
     observe(1);
     nativeGeometry = resize !== undefined && intersection !== undefined && !isInline;

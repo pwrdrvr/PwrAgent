@@ -50,7 +50,9 @@ import {
   buildLegacyEncodedThreadIdentityKey,
   buildThreadIdentityKey,
 } from "@pwragent/shared/contracts/navigation";
-import type { DreamingSchedule } from "@pwragent/shared/automation-savings";
+import {
+  dreamingScheduleSummary, dreamingScopeFields, type DreamingSchedule, type DreamingSchedules,
+} from "@pwragent/shared/automation-savings";
 import { prepareSqliteRead } from "./sqlite-prepared-read";
 import type { StateDb } from "./state-db.js";
 import { mergeTranscriptEvents } from "@pwragent/owner-core/automation-transcript-merge";
@@ -209,12 +211,15 @@ type AutomationRunArtifactPayload = {
 
 // The partial index sorts enabled before paused. Bound candidate decoding
 // even when there are many inbound-only or unsupported script bindings.
-export const dreamingScheduleSql = `
+const dreamingScheduleRows = `
   SELECT * FROM automations INDEXED BY automation_dreaming_schedule
   WHERE status IN ('enabled', 'paused')
     AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.scriptSlug') END = 'dreaming'
-  ORDER BY status, updated_at DESC, automation_id LIMIT 16
+  ORDER BY status, updated_at DESC, automation_id
 `;
+export const dreamingScheduleSql = dreamingScheduleRows + " LIMIT 16";
+const schedulePageSize = 128;
+export const dreamingSchedulesSql = dreamingScheduleRows + " LIMIT " + (schedulePageSize + 1);
 
 export class AutomationStore implements AutomationStorage {
   /**
@@ -472,13 +477,28 @@ export class AutomationStore implements AutomationStorage {
   }
 
   dreamingSchedule(): DreamingSchedule | undefined {
-    for (const row of this.stateDb.raw.prepare(dreamingScheduleSql).iterate()) {
+    return this.readDreamingSchedules(true).schedules[0];
+  }
+
+  dreamingSchedules(): DreamingSchedules {
+    return this.readDreamingSchedules(false);
+  }
+
+  private readDreamingSchedules(first: boolean): DreamingSchedules {
+    const schedules: DreamingSchedule[] = [];
+    let truncated = false;
+    const sql = first ? dreamingScheduleSql : dreamingSchedulesSql;
+    for (const row of this.stateDb.raw.prepare(sql).iterate()) {
+      if (schedules.length === schedulePageSize) return { schedules, truncated: true };
       const record = this.recordFromRow(row as AutomationRow);
-      if (!record?.schedule || record.executionMode !== "script") continue;
-      const { backend, threadId, status, nextRunAt, lastRunAt, lastRunStatus } = record;
-      return { id: record.id, backend, threadId, status, schedule: record.schedule, nextRunAt, lastRunAt, lastRunStatus };
+      if (!record?.schedule || record.executionMode !== "script" || !dreamingScopeFields(record.scriptInput)) {
+        truncated = true;
+        continue;
+      }
+      schedules.push(dreamingScheduleSummary(record));
+      if (first) break;
     }
-    return undefined;
+    return { schedules, truncated };
   }
 
   listAutomations(options: { includeDeleted?: boolean } = {}): AutomationRecord[] {

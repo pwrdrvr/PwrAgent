@@ -1,8 +1,8 @@
-import type { AutomationDetail } from "@pwragent/shared/contracts/automations";
-import type {
-  DreamingActor, DreamingEvaluation, DreamingResult, DreamingSchedule,
+import {
+  dreamingScheduleSummary, type DreamingActor, type DreamingEvaluation, type DreamingResult,
 } from "@pwragent/shared/automation-savings";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { isRepeatedCorrection } from "@pwragent/shared/dreaming-corrections";
 
 export const DREAMING_CARD_KEY_PREFIX = "dreaming-";
 /** The most one run sets aside for classification. A reserve, not a billing cap. */
@@ -23,6 +23,7 @@ export type DreamingProposal = {
   evidence?: string;
   draft?: string;
   reviewOnly?: boolean;
+  reviewHint?: string;
   file?: string;
 };
 
@@ -35,16 +36,27 @@ export type DreamingProposal = {
  */
 export function dreamingProposal(todo: ThreadTodo): DreamingProposal | undefined {
   if (todo.status !== "open" || !todo.key) return undefined;
+  if (/^reflection-[a-f0-9]{16}$/.test(todo.key) && !todo.action) {
+    const [evidence, ...draft] = (todo.detail ?? "").split("\n");
+    return { id: todo.id, kind: "Guidance", slug: todo.title, reviewOnly: true,
+      evidence, draft: draft.join("\n") || undefined };
+  }
   if (/^correction-[a-f0-9]{64}$/.test(todo.key) && !todo.action) {
     const detail = todo.detail ?? "";
     const split = detail.indexOf("\n\n--- ");
     const draft = split < 0 ? undefined : detail.slice(split + 2);
+    // Legacy cards append "Threads backend/id, …" and action instructions.
+    // The owner now puts numerical comparisons and project totals before these.
+    const evidence = (split < 0 ? detail : detail.slice(0, split))
+      .split(/^(?:Threads\b|Review only\b|Sources?\b|Citations?\b).*$/im, 1)[0]?.trim();
     const file = draft?.match(/^\+\+\+ b\/(.+)$/m)?.[1];
     const rule = draft?.trimEnd().split("\n").at(-1)?.replace(/^\+(?:- )?/, "").replaceAll("**", "");
     const target = todo.title.match(/^Review (.+?) · /)?.[1];
     return {
       id: todo.id, kind: target ? target[0]!.toUpperCase() + target.slice(1) : "Correction",
-      slug: rule || todo.title, reviewOnly: true, file, draft, evidence: detail.split("\n", 1)[0],
+      slug: rule || todo.title, reviewOnly: true, file, draft, evidence,
+      reviewHint: !draft && isRepeatedCorrection(todo.title, detail)
+        ? "Check whether the Agent loaded this rule for the affected runs." : undefined,
     };
   }
   if (!todo.key.startsWith(DREAMING_CARD_KEY_PREFIX)) return undefined;
@@ -117,7 +129,7 @@ export function dreamingStatusLabel(status: string): string {
   return label.charAt(0).toUpperCase() + label.slice(1);
 }
 
-export const dreamingFailed = (status: string) => status === "failed" || status === "cancelled";
+export { dreamingFailed } from "@pwragent/shared/automation-savings";
 
 /**
  * How a finished run ended. "review_ready" can still leave zero cards, so the
@@ -131,10 +143,7 @@ export function dreamingExitLabel(exit: string, proposals: number): string {
 }
 
 /** The schedule fields the Savings view shows, from a mutation response. */
-export function dreamingSchedule(automation: AutomationDetail): DreamingSchedule {
-  const { id, backend, threadId, status, schedule, nextRunAt, lastRunAt, lastRunStatus } = automation;
-  return { id, backend, threadId, status, schedule, nextRunAt, lastRunAt, lastRunStatus };
-}
+export const dreamingSchedule = dreamingScheduleSummary;
 
 /** Whole days left in an evaluation's 7-day after window, 0 once it closes. */
 export function evaluationDaysLeft(evaluation: Pick<DreamingEvaluation, "startedAt">, now: number): number {
@@ -154,4 +163,13 @@ export function proposalEvaluation(
   evaluations: readonly DreamingEvaluation[],
 ): DreamingEvaluation | undefined {
   return evaluations.find((evaluation) => evaluation.id === proposal.id);
+}
+
+/** Share of sampled turns with a failure, error or retry. Already on a 0–100 scale. */
+export function isFailureShare(metric: string) {
+  return metric === "failurePct";
+}
+
+export function failurePercent(value: number) {
+  return Number(value.toFixed(1)) + "%";
 }

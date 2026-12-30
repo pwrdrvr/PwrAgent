@@ -17,7 +17,7 @@ export type VoiceScreenPort = {
   openTodo(host: Computer, ask: VoiceAsk, item: InboxReply<"item">["item"]): void;
   approvals(): boolean;
 };
-type Native = (action: "begin" | "end" | "settings") => Promise<string>;
+type Native = (action: "begin" | "end" | "latency" | "settings") => Promise<string>;
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", className = "") {
   const node = document.createElement(tag);
@@ -48,7 +48,7 @@ const REDIAL_MS = 60_000;
 const PROBLEM_MS = 6_000;
 
 function defaultPlatform(native: Native): Omit<VoicePlatform, "dial" | "approvals"> {
-  let context: AudioContext | undefined, meters = 0;
+  let context: AudioContext | undefined, meters = 0, audibleUntil = 0;
   return {
     native,
     peer: () => new RTCPeerConnection(),
@@ -74,9 +74,34 @@ function defaultPlatform(native: Native): Omit<VoicePlatform, "dial" | "approval
         close() {
           source.disconnect();
           // Left running, it would keep the phone's audio awake after the call.
-          if (!--meters) void context!.suspend().catch(() => {});
+          if (!--meters) {
+            const lastCue = audibleUntil;
+            const suspend = () => { if (!meters && lastCue === audibleUntil) void context!.suspend().catch(() => {}); };
+            const left = (audibleUntil - context!.currentTime) * 1000;
+            if (left > 0) setTimeout(suspend, left);
+            else suspend();
+          }
         },
       };
+    },
+    tones(notes) {
+      if (!context || context.state === "suspended" || !meters) return;
+      try {
+        const start = Math.max(context.currentTime, audibleUntil);
+        for (const [index, frequency] of notes.slice(0, 3).entries()) {
+          const at = start + index * .16;
+          const oscillator = context.createOscillator(), gain = context.createGain();
+          oscillator.frequency.value = frequency;
+          gain.gain.setValueAtTime(0, at);
+          gain.gain.linearRampToValueAtTime(.07, at + .01);
+          gain.gain.linearRampToValueAtTime(0, at + .12);
+          oscillator.connect(gain);
+          gain.connect(context.destination);
+          oscillator.start(at);
+          oscillator.stop(at + .12);
+          audibleUntil = at + .16;
+        }
+      } catch { /* Audio cues must never hold up a call. */ }
     },
     hidden: () => document.hidden,
     now: () => performance.now(),
@@ -99,6 +124,7 @@ export class VoiceScreen {
   private view?: VoiceView;
   private place?: { host: Computer; owner?: string; thread: { backend: string; threadId: string } };
   private redialed = -Infinity;
+  private previous?: string;
   /** `sent` is the person's own tap. After it, nothing that the voice says about this request counts. */
   private request?: { ask: number; element: HTMLElement; busy: boolean; sent?: DecisionAttempt & { choice: string } };
   private drawn: { threads?: unknown; words?: unknown; state?: string } = {};
@@ -128,7 +154,13 @@ export class VoiceScreen {
   }
 
   private part(name: string) { return this.page.querySelector<HTMLElement>(`[data-part=${name}]`)!; }
+  diagnostics() {
+    const current = this.call?.diagnostics();
+    return current && this.previous ? "Before the drop (snapshot at disconnect)\n" + this.previous + "\nAutomatic replacement\n" + current : current;
+  }
   get running() { return !!this.call && !this.call.over; }
+
+  approvalChanged() { this.call?.approvalChanged(); }
 
   /** Whether the buttons that start a call are there. */
   offer(on: boolean) {
@@ -163,7 +195,8 @@ export class VoiceScreen {
 
   private start(earlier?: Pick<VoiceView, "words" | "muted">) {
     if (this.running) return this.show();
-    const host = this.port.computer();
+    this.previous = earlier ? this.call?.diagnostics() : undefined;
+    const host = earlier && this.host ? this.host : this.port.computer();
     this.request = this.problem = undefined;
     this.drawn = {};
     this.asks.replaceChildren();
@@ -175,19 +208,19 @@ export class VoiceScreen {
     this.host = host;
     const call: PhoneCall = this.call = new PhoneCall({ ...this.platform, dial: (signal, lost) => this.port.dial(host, signal, lost), approvals: this.port.approvals },
       view => { if (this.call === call) this.changed(view); }, thread => this.open(thread));
-    if (earlier) call.view.words = earlier.words;
+    if (earlier) call.view.words = earlier.words.map(word => ({ ...word, done: true }));
     else this.show();
     // Only the person turns the microphone on again.
     if (earlier?.muted) call.mute(true);
     this.paint(call.view);
     call.viewing(this.placeNow());
-    void call.start();
+    void call.start(!!earlier);
   }
 
   private changed(view: VoiceView) {
-    if (view.dropped && performance.now() - this.redialed > REDIAL_MS) {
+    if (view.dropped && !this.platform.hidden() && performance.now() - this.redialed > REDIAL_MS) {
       this.redialed = performance.now();
-      const note = { role: "assistant" as const, text: "The network changed, so this is a new call. It doesn’t remember what you said before.", done: true };
+      const note = { role: "assistant" as const, text: "The network changed. A new call won’t remember earlier words. An action may have finished. Check before asking again.", done: true };
       return this.start({ words: [...view.words, note], muted: view.muted });
     }
     // An end that the person did not ask for must be seen, not only stop.

@@ -110,6 +110,32 @@ async function chooseAgent(name: string) {
   await act(async () => { fireEvent.click(screen.getByRole("option", { name })); });
 }
 
+it("links to Factory Dreaming without querying an Agent or running a scan", async () => {
+  const desktopApi = { ...api(empty), openFactoryWindow: vi.fn(async () => {}) };
+  view(desktopApi);
+  const open = await screen.findByRole("button", { name: "Open Dreaming in Factory" });
+  fireEvent.click(open);
+  expect(desktopApi.openFactoryWindow).toHaveBeenCalledWith("dreaming");
+  expect(desktopApi.dreaming).not.toHaveBeenCalled();
+  expect(desktopApi.listThreadTodos).not.toHaveBeenCalled();
+});
+
+it("keeps the Agent inventory open when only a later page has local Full Access", async () => {
+  const desktopApi = api(empty);
+  desktopApi.getNavigationQueryPage.mockImplementation(async request => {
+    const page = await inventory(request.cursor ? [agentRows[0]!] : agentRows.slice(1))(request);
+    return { ...page, collectionSize: 3, rangeStart: request.cursor ? 2 : 0,
+      complete: Boolean(request.cursor), nextCursor: request.cursor ? undefined : "more" };
+  });
+  view(desktopApi);
+  const more = await screen.findByRole("button", { name: "Load more Agents" });
+  expect(screen.queryByText(/Give an Agent Full Access/)).toBeNull();
+  fireEvent.click(more);
+  await chooseAgent("Ops");
+  expect(desktopApi.getNavigationQueryPage.mock.calls[1]?.[0].cursor).toBe("more");
+  expect(screen.queryByRole("button", { name: "Load more Agents" })).toBeNull();
+});
+
 it("starts with the steps and offers only local Full Access Agents", async () => {
   const desktopApi = api(empty);
   view(desktopApi);
@@ -232,6 +258,31 @@ it("previews a scan without inference and shows sample coverage", async () => {
   expect(table).toHaveTextContent("610K");
 });
 
+it("counts targeted, already offered and unassigned builders even without classification candidates", async () => {
+  const desktopApi = api(summary, { schedule });
+  const fix = { source: "tool", slug: "pnpm", kind: "script" as const, status: "new" as const, runs: 5,
+    tokens: 4500, micros: 0, detail: "Repeated failure", failures: 3, affectedRuns: 3, retries: 1, lastAt: 1, errors: 0,
+    threads: 2, plan: "Test with a fixture", verification: ["Replay fixture"] };
+  desktopApi.dreaming.mockImplementation(async request => request.action === "preview" ? {
+    evaluations: [], preview: { sampled: true, estimatedUsd: 0, candidates: [], proposals: [
+      { ...fix, key: "one", title: "Fix the script", projectKey: "directory:/example" },
+      { ...fix, key: "two", title: "Review another", targetProjectKey: "directory:/tools" },
+      { ...fix, key: "three", title: "Old offer", status: "open", todoId: "already" },
+      { ...fix, key: "four", title: "Unassigned" },
+    ] },
+  } : { evaluations: [] });
+  view(desktopApi);
+  await screen.findByRole("region", { name: "Dreaming" });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Preview scan" })); });
+  const scan = await screen.findByRole("region", { name: "Preview scan" });
+  expect(scan).toHaveTextContent("4 proposed fixes");
+  expect(scan).toHaveTextContent("2 ready for review");
+  expect(scan).toHaveTextContent("1 already offered");
+  expect(scan).toHaveTextContent("1 without a project");
+  expect(scan).not.toHaveTextContent(/0 candidates|No repeated|\$0\.00/);
+  expect(desktopApi.dreaming.mock.calls.some(([request]) => request.action === "run")).toBe(false);
+});
+
 it("tests a draft inline and tracks it only after the adoption is confirmed", async () => {
   const desktopApi = api(summary, { schedule });
   const tracked: DreamingEvaluation = {
@@ -265,6 +316,18 @@ it("tests a draft inline and tracks it only after the adoption is confirmed", as
   expect(await within(list).findByText("Tracking")).toBeVisible();
   const changes = screen.getByRole("table", { name: "Tracked changes" });
   expect(changes).toHaveTextContent("Collecting7 days left");
+});
+
+it("labels failure share as a percentage of sampled turns, with percentage-point change", async () => {
+  const evaluation = {
+    id: "f", slug: "failed-checks", metric: "failurePct", startedAt: Date.now(), status: "improved",
+    beforeRuns: 8, afterRuns: 10, before: 37.5, after: 10,
+  } as unknown as DreamingEvaluation;
+  view(api(summary, { schedule, result: { evaluations: [evaluation] } }));
+  const region = await screen.findByRole("region", { name: "Tracked changes" });
+  expect(region).toHaveTextContent("37.5% → 10%");
+  expect(region).toHaveTextContent("-27.5 pp");
+  expect(region).not.toHaveTextContent("tokens");
 });
 
 it("labels evaluations without claiming the change caused them", async () => {
@@ -412,6 +475,32 @@ it("keeps the partial notice and labels the chart with the daily breakdown", asy
 it("reports a failed read", async () => {
   render(<UsageSavingsView desktopApi={{ readAutomationSavings: vi.fn(async () => { throw new Error("busy"); }) }} lens={null} />);
   expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t read savings. Refresh to try again.");
+});
+
+it("shows review-only instruction changes and never offers them as testable scripts", async () => {
+  const desktopApi = api(empty, { schedule });
+  desktopApi.listThreadTodos.mockResolvedValue({ todos: [{ ...card, key: "reflection-" + "c".repeat(16),
+    title: "Trim a duplicate instruction", detail: "AGENTS.md · 850 → 430 bytes\nReview only. Keep line 2." }] });
+  view(desktopApi);
+  const list = await screen.findByRole("list", { name: "Open Dreaming corrections" });
+  expect(list).toHaveTextContent("Trim a duplicate instruction");
+  expect(within(list).queryByRole("button", { name: /Test|I adopted/ })).toBeNull();
+  fireEvent.click(within(list).getByRole("button", { name: /review|diff/i }));
+  expect(list).toHaveTextContent("Keep line 2.");
+});
+
+it("treats a post-adoption reminder without a patch as a rule check on older owners", async () => {
+  const desktopApi = api(empty, { schedule, result: {
+    last: { actor: schedule, status: "succeeded", at: Date.now(), exit: "review_ready" },
+  } });
+  desktopApi.listThreadTodos.mockResolvedValue({ todos: [{ ...card, key: "correction-" + "b".repeat(64),
+    title: "Review repeated correction · Prefer · pnpm", detail: "3 corrections in 7 days\nThreads codex/private-reference" }] });
+  view(desktopApi);
+  const list = await screen.findByRole("list", { name: "Open Dreaming corrections" });
+  expect(screen.getByText(/Check whether the Agent loaded this rule/)).toBeVisible();
+  expect(screen.queryByText(/Apply changes manually/)).toBeNull();
+  expect(within(list).queryByRole("button")).toBeNull();
+  expect(list).not.toHaveTextContent("private-reference");
 });
 
 it("shows the correction preview without spending or offering test and tracking actions", async () => {

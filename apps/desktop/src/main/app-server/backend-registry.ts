@@ -8,6 +8,8 @@ import { scriptGatewayAvailable, scriptRequestAllowed, type ScriptPolicy } from 
 import { ScriptToolError } from "@pwragent/shared/script-tools";
 import type { ScriptSdkHandler } from "../agent-tools/pwragent-script-sdk-tool";
 import { EMBEDDINGS_EMBED_TOOL } from "@pwragent/shared/embeddings";
+import { knowledgeTools } from "../knowledge/knowledge-tools";
+import type { KnowledgeService } from "../knowledge/knowledge-service";
 import type { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { factoryWorkerGrants } from "../factory/factory-worker-grants";
 import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
@@ -63,7 +65,7 @@ import type { ThreadMcpConnections } from "./thread-mcp-connections";
 import type { ManagedReviewService } from "./managed-review-service";
 import { managedReviewEscalationDecline } from "./managed-review-approvals";
 import { resolveLocalReviewWorktreeRoot } from "./review-workspace-guard";
-import type { AgentToolMcpCatalogId } from "../agent-tools/agent-tool-mcp-server";
+import type { AgentToolMcpAuthorization, AgentToolMcpCatalogId } from "../agent-tools/agent-tool-mcp-server";
 import { buildManagedReviewLedgerToolRouter } from "../agent-tools/pwragent-managed-review-ledger-tools";
 import { isOnlyTaskMonitorWake, type SubAgentMonitorService } from "./subagent-monitor-service";
 import type { ThreadUsageLedger } from "./thread-usage-ledger";
@@ -617,6 +619,7 @@ import {
 } from "./acp-backend-adapter";
 import { routeAcpTitleHelper } from "./acp-thread-title-generator";
 import { acpStartedExecutionMode, applyAcpRuntimeSelection } from "./acp-runtime-selection";
+import { exceedsRestrictedAcpAccess, exceedsRestrictedAcpLaunchAccess, NATIVE_ACCESS_REFUSAL } from "./acp-launch-access";
 import {
   CodexThreadBusyBeforeStartError,
   extractRateLimitSummaries,
@@ -1103,6 +1106,7 @@ import {
   BACKEND_LABELS,
   EXECUTION_MODE_SUMMARIES,
   acpModelWriteWouldApplyThoughtLevel,
+  acpRuntimeForSessionStart,
   acpRuntimeModeDefaultsFromCapabilities,
   acpRuntimeStateRequiresFullAccess,
   backendMethodCommands,
@@ -1121,7 +1125,7 @@ import {
   readClientAccount,
   readClientRateLimits,
   resolveModelSettingsFromOptions,
-  sanitizeAcpRuntimeForExecutionMode,
+  resolveAcpLaunchRuntime,
 } from "./thread-model-options";
 import {
   buildLocalLinkedDirectory,
@@ -1329,6 +1333,11 @@ type QueuedExecutionMode = {
 export class ThreadInspectionUnavailable extends Error {}
 
 export class DesktopBackendRegistry {
+  /** Receipt observer only. The explicit Claude handoff retains its normal admission and routing. */
+  factoryUxAccepted?: (child: {
+    threadId: string; turnId: string; model?: string; reasoningEffort?: string;
+    origin: import("@pwragent/shared/contracts/thread-orchestration-tools").ThreadHandoffOrigin;
+  }) => void | Promise<void>;
   private readonly factoryTurnPins = new Map<string, FactoryTurnPin>();
   /** Immediate admissions only. This authority is never restored from a receipt. */
   private readonly factoryBuilderStarts = new Map<string, {
@@ -3215,6 +3224,7 @@ export class DesktopBackendRegistry {
       get workflowHandler() { return registry.workflowHandler; },
       get scriptHandler() { return registry.scriptHandler; },
       get scriptSdk() { return registry.scriptSdk; },
+      get knowledgeTools() { return registry.knowledgeTools; },
       get embeddingAgentTool() { return registry.readEmbeddingAgentTool?.(); },
       get openAIDecisionsHandler() { return registry.openAIDecisionsHandler; },
       get factoryHandler() { return registry.factoryHandler; },
@@ -3985,6 +3995,43 @@ export class DesktopBackendRegistry {
       const role = this.assignedAgents?.store.tools(context, { liveAssignment: true });
       if (name === "call_mcp_tool" && role && !role.includes("script_run")) return false;
       return scriptRequestAllowed(mode, name, args, policy.profile, servers, policy.capabilities, role);
+    });
+  }
+
+  private knowledgeTools?: ReturnType<typeof knowledgeTools>;
+
+  private knowledgeService?: KnowledgeService;
+
+  get dreamingKnowledge(): Pick<KnowledgeService, "recall"> | undefined {
+    return this.knowledgeService;
+  }
+
+  async reconcileRoleKnowledge(): Promise<void> {
+    const store = this.assignedAgents?.store;
+    if (store) await this.knowledgeService?.reconcileRoles(() => store.roleIds());
+  }
+
+  async purgeRoleKnowledge(id: string): Promise<void> {
+    await this.knowledgeService?.purgeRole(id);
+  }
+
+  setKnowledgeService(service: KnowledgeService): void {
+    this.knowledgeService = service;
+    this.knowledgeTools = knowledgeTools(service, {
+      permitted: async caller => {
+        if (!this.isLiveDynamicToolCall(caller.backend, caller)
+          || await this.resolveAgentCallerExecutionMode(caller) !== "full-access") return false;
+        const origin = await this.readCausalMessagingContext(caller);
+        return !origin.causalMessagingSource && !origin.causalMessagingAmbiguous;
+      },
+      current: caller => {
+        this.assertThreadOwnership();
+        if (!this.assignedAgents || !this.isLiveDynamicToolCall(caller.backend, caller)) return;
+        return {
+          thread: this.getCachedNavigationThread(caller),
+          ...this.assignedAgents.store.liveAccess(caller),
+        };
+      },
     });
   }
 
@@ -8830,6 +8877,7 @@ export class DesktopBackendRegistry {
     backend: AcpBackendId;
     cwd?: string;
     executionMode: ThreadExecutionMode;
+    rejectExecutionModePromotion?: true;
     title?: string;
     titleSource?: AcpSessionMetadata["titleSource"];
     promptPlaceholderTitle?: true;
@@ -8921,13 +8969,24 @@ export class DesktopBackendRegistry {
             executionMode: params.executionMode,
           });
         }
+        const verifyStartAccess = params.rejectExecutionModePromotion && params.executionMode !== "full-access";
         await this.applyAcpRuntimeSelection(
           params.backend,
           client,
           session.sessionId,
           effectiveAcpRuntime,
           params.reasoningEffort,
+          verifyStartAccess ? true : undefined,
         );
+        // The session can keep its own mode if it lacks a choice the cached
+        // menu offered. Check what was applied while failed-start cleanup owns it.
+        if (verifyStartAccess) {
+          const applied = this.acpBackend.getSession(params.backend, session.sessionId);
+          if (!applied) throw new Error("The destination could not confirm the session's access.");
+          if (exceedsRestrictedAcpAccess(applied.acpRuntime, this.acpBackend.getInstalledAgent(params.backend)?.runtimeCapabilities)) {
+            throw new Error(NATIVE_ACCESS_REFUSAL);
+          }
+        }
       } catch (error) {
         await cleanupFailedStartSession();
         const requestedModel = extractRequestedAcpModel();
@@ -9406,6 +9465,7 @@ export class DesktopBackendRegistry {
     sessionId: string,
     runtime: BackendAcpSessionRuntimeState | undefined,
     reasoningEffort?: string,
+    verifyStartAccess?: true,
   ): Promise<void> {
     await applyAcpRuntimeSelection({
       capabilities: this.acpBackend.getInstalledAgent(backend)?.runtimeCapabilities,
@@ -9413,6 +9473,7 @@ export class DesktopBackendRegistry {
       sessionId,
       runtime,
       reasoningEffort,
+      verifyStartAccess,
     });
   }
 
@@ -12572,6 +12633,13 @@ export class DesktopBackendRegistry {
     const mcpConnectionIds = requestedMcpConnectionIds
       ?? await this.threadMcpConnections.resolveNewThreadMcpConnectionIds();
     const modelSettings = await this.admitNewThreadModelSettings(backend, request);
+    // Direct phone and peer starts can bypass ThreadDirectoryService. Check
+    // the owner's defaults before creating a directory or running setup.
+    if (rejectExecutionModePromotion && isAcpBackendId(backend)
+      && exceedsRestrictedAcpLaunchAccess({ backend, executionMode, acpRuntime: request.acpRuntime },
+        this.acpBackend.getInstalledAgent(backend)?.runtimeCapabilities)) {
+      throw new Error(NATIVE_ACCESS_REFUSAL);
+    }
     let cwd: string | undefined =
       !request.cwd?.trim()
         ? await this.createScratchProjectDirectory()
@@ -12665,25 +12733,24 @@ export class DesktopBackendRegistry {
           now: acpRuntimeStartedAt,
         })
       : acpRuntimeWithDefaults;
-    const effectiveExecutionMode =
-      isAcpBackendId(backend) &&
-      acpAgent?.registryId === "qwen" &&
-      executionMode === "default" &&
-      acpRuntimeStateRequiresFullAccess({
-        runtime: acpRuntimeWithModel,
-        runtimeCapabilities: acpRuntimeCapabilities,
-      })
-        ? "full-access"
-        : executionMode;
-    if (rejectExecutionModePromotion && effectiveExecutionMode !== executionMode) {
-      throw new Error("The destination's native mode requires Full Access. Operator authorization is required for that launch.");
-    }
-    const modeSettings = executionModeSettings(effectiveExecutionMode);
-    const acpRuntime = sanitizeAcpRuntimeForExecutionMode({
+    const selection = {
       backend,
-      executionMode: effectiveExecutionMode,
+      executionMode,
       runtime: acpRuntimeWithModel,
-    });
+      runtimeCapabilities: acpRuntimeCapabilities,
+    };
+    // Recheck the owner's actual native settings, including defaults that
+    // were unavailable or changed since the caller read the project.
+    if (rejectExecutionModePromotion && isAcpBackendId(backend)
+      && exceedsRestrictedAcpLaunchAccess({ backend, executionMode, acpRuntime: acpRuntimeWithModel }, acpRuntimeCapabilities)) {
+      throw new Error(NATIVE_ACCESS_REFUSAL);
+    }
+    const acpRuntime = acpRuntimeForSessionStart(selection);
+    const effectiveExecutionMode = acpAgent?.registryId === "qwen" && executionMode === "default"
+      && acpRuntimeStateRequiresFullAccess({ runtime: resolveAcpLaunchRuntime(selection), runtimeCapabilities: acpRuntimeCapabilities })
+      ? "full-access"
+      : executionMode;
+    const modeSettings = executionModeSettings(effectiveExecutionMode);
     const client = backend === "codex"
       ? this.getClient(backend, effectiveExecutionMode)
       : undefined;
@@ -12728,6 +12795,7 @@ export class DesktopBackendRegistry {
       fileOutlineTool: this.fileOutlineTool,
       terminalOutputHandler: this.terminalOutputHandler,
       routingTools: this.routingTools,
+      knowledgeTools: this.knowledgeTools,
       embeddingAgentTool: this.readEmbeddingAgentTool?.(),
       openAIDecisionsHandler: this.openAIDecisionsHandler,
       factoryHandler: this.factoryHandler,
@@ -12887,6 +12955,7 @@ export class DesktopBackendRegistry {
             backend: backend as AcpBackendId,
             cwd,
             executionMode: effectiveExecutionMode,
+            rejectExecutionModePromotion,
             ...(initialPromptTitle
               ? {
                   title: initialPromptTitle,
@@ -16645,6 +16714,16 @@ export class DesktopBackendRegistry {
               });
             });
             startedTurnId = started.turnId;
+            if (overlay?.handoffOrigin && !endedTurnIds) {
+              try {
+                void Promise.resolve(this.factoryUxAccepted?.({
+                  threadId: params.threadId, turnId: started.turnId, origin: overlay.handoffOrigin,
+                  model: prepared.model, reasoningEffort: prepared.reasoningEffort,
+                })).catch(error => backendRegistryLog.warn("factory_ux_receipt_failed", { error: String(error) }));
+              } catch (error) {
+                backendRegistryLog.warn("factory_ux_receipt_failed", { error: String(error) });
+              }
+            }
             if (endedTurnIds) {
               if (!endedTurnIds.has(started.turnId)) {
                 this.activeClaudeCompactionTurns.set(params.threadId, started.turnId);
@@ -17857,7 +17936,7 @@ export class DesktopBackendRegistry {
 
   async startFactoryLaunchReview(
     params: StartReviewRequest,
-    launch: NonNullable<Parameters<ManagedReviewService["startReview"]>[6]>,
+    launch: NonNullable<Parameters<ManagedReviewService["startReview"]>[5]>,
   ): Promise<StartReviewResponse> {
     let submitting = false;
     try {
@@ -17865,7 +17944,7 @@ export class DesktopBackendRegistry {
         throw new Error("Factory requires a fresh independent managed review with bounded Auto-fix.");
       }
       await this.assertThreadCodexInferenceAvailable(params);
-      return await this.managedReviewService.startReview(params, false, undefined, undefined, undefined, undefined, {
+      return await this.managedReviewService.startReview(params, false, undefined, undefined, undefined, {
         ...launch,
         authorize: async (reservation) => {
           await launch.authorize(reservation);
@@ -23344,6 +23423,7 @@ export class DesktopBackendRegistry {
         fileOutlineTool: this.fileOutlineTool,
         terminalOutputHandler: this.terminalOutputHandler,
         routingTools: this.routingTools,
+        knowledgeTools: this.knowledgeTools,
         embeddingAgentTool: this.readEmbeddingAgentTool?.(),
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         factoryHandler: this.factoryHandler,
@@ -27709,6 +27789,7 @@ export class DesktopBackendRegistry {
         fileOutlineTool: this.fileOutlineTool,
         terminalOutputHandler: this.terminalOutputHandler,
         routingTools: this.routingTools,
+        knowledgeTools: this.knowledgeTools,
         embeddingAgentTool: this.readEmbeddingAgentTool?.(),
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         factoryHandler: this.factoryHandler,
@@ -28522,17 +28603,20 @@ export class DesktopBackendRegistry {
     return { visible, executionMode };
   }
 
-  private async authorizeAgentToolMcpCall(params: {
-    backend: AppServerBackendKind;
-    catalogId?: AgentToolMcpCatalogId;
-    threadId: string;
-    tool: string;
-    turnId: string;
-    arguments?: unknown;
-  }): Promise<string | null> {
+  private async authorizeAgentToolMcpCall(params: AgentToolMcpAuthorization): Promise<string | null> {
     if (this.isFactoryBuilderCall(params.backend, params)) return "Factory builders cannot call owner tools";
     const allowed = this.assignedAgents?.store.tools(params, { liveAssignment: true });
-    if (allowed && !allowed.includes(params.tool)) return "Tool outside assigned role";
+    if (allowed) {
+      // Assigned roles grant catalog tools. ACP discovers and calls those tools
+      // through wrappers. Recheck the actual tool again at catalog admission.
+      const envelope = params.discovery;
+      if (envelope && "restrictSearch" in envelope) {
+        if (!allowed.length) return "Tool outside assigned role";
+        envelope.restrictSearch(allowed);
+      } else if (!allowed.includes(envelope?.targetName ?? params.tool)) {
+        return "Tool outside assigned role";
+      }
+    }
     const refusal = localAgentToolRefusal(params.tool);
     if (refusal) return refusal;
     if (params.tool === GET_CURRENT_TURN_INPUT_SOURCE) return null;

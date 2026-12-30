@@ -397,6 +397,8 @@ it("distinguishes different start inputs while ignoring label changes on retry",
     const action = { type: "start_thread", label, promptHash: new Uint8Array(32).fill(hash) };
     screen.draw("main", { ...screen.todo(), items: [], action });
     screen.tap("main", "primary");
+    expect(screen.pending).toHaveLength(0);
+    screen.tap("main", "confirm");
     await settle();
     const sent = screen.pending.shift();
     sent.reject(new ReadError(WireErrorCode.ERR_PEER_DISCONNECTED, undefined, true));
@@ -420,6 +422,8 @@ it("uses the new pairing for thread links and navigation after a start", async (
   }
   document.querySelector(".todo-thread-link").click();
   screen.tap("main", "primary");
+  expect(screen.pending).toHaveLength(0);
+  screen.tap("main", "confirm");
   await settle();
   const sent = screen.pending.shift();
   sent.resolve(tuple(sent.request.get(3)).set(9, tuple(todoRevision(2), tuple("codex", "started"))));

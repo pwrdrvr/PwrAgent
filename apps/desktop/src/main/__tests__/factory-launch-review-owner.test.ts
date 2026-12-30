@@ -5,7 +5,7 @@ import { setDesktopOverlayStoreForTests, resetDesktopOverlayStoreForTests } from
 import { SqliteThreadReviewStorage } from "../storage/thread-review-storage-sqlite";
 import { ThreadReviewService } from "../thread-reviews/thread-review-service";
 import * as runtime from "../thread-reviews/thread-review-runtime";
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { parseTurnRoutingRule } from "@pwragent/shared/turn-routing";
@@ -22,23 +22,8 @@ import { StateDb } from "../state/state-db";
 import { getReviewAutoFixArming } from "../thread-reviews/review-auto-fix";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { MockBackendClient } from "./helpers/backend-registry-fixture";
-import { runIsolatedGitSync } from "./helpers/isolated-git";
+import { checkout } from "./helpers/factory-launch-checkout";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
-
-function checkout(directory: string) {
-  const cwd = join(realpathSync(directory), "repo");
-  mkdirSync(cwd);
-  const git = (...args: string[]) => runIsolatedGitSync(cwd, args).trim();
-  git("init", "-b", "topic");
-  git("config", "user.name", "Factory Test");
-  git("config", "user.email", "fixture@example.invalid");
-  git("commit", "--allow-empty", "-m", "base");
-  const baseOid = git("rev-parse", "HEAD");
-  writeFileSync(join(cwd, "test.txt"), "topic");
-  git("add", "test.txt");
-  git("commit", "-m", "topic");
-  return { cwd, git, baseOid, headOid: git("rev-parse", "HEAD") };
-}
 
 it("runs a real managed child on the pinned branch and charges only the existing owner admission budget", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");

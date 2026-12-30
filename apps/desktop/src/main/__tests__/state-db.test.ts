@@ -100,6 +100,19 @@ describe("StateDb", () => {
     expect(columnNames("thread_usage_lines").filter((column) => column === "account_key")).toHaveLength(1);
   });
 
+  it("adds the open Dreaming review index without attributing older cards to a scan", () => {
+    const dbPath = useFileStateDb();
+    stateDb.raw.exec("DROP INDEX dreaming_open_reviews");
+    stateDb.raw.exec("ALTER TABLE thread_todos DROP COLUMN dreaming_review_json");
+    stateDb.raw.exec(`INSERT INTO thread_todos (todo_id, backend, thread_id, kind, status, title, created_at, updated_at)
+      VALUES ('old', 'codex', 'owner', 'reminder', 'open', 'Older review', 1, 1)`);
+    stateDb.close();
+    stateDb = StateDb.open(dbPath);
+    expect(indexNames("thread_todos")).toContain("dreaming_open_reviews");
+    expect(stateDb.raw.prepare("SELECT title, dreaming_review_json FROM thread_todos WHERE todo_id = 'old'").get())
+      .toEqual({ title: "Older review", dreaming_review_json: null });
+  });
+
   it("adds the to-do checklist column to a v72 profile and keeps its cards", () => {
     const dbPath = useFileStateDb();
     stateDb.raw.exec("ALTER TABLE thread_todos DROP COLUMN items_json");

@@ -3,6 +3,7 @@ import type { FactoryProjectSetupSnapshot } from "@pwragent/shared/factory-workf
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { effectiveFactoryDailyLimit, factoryDailyLimitNote } from "@pwragent/shared/factory-budget";
+import { quotaOnlyHold } from "./factory-launch-hold";
 import { factoryLaunchSpend } from "./factory-launch-spend";
 import type { FactoryThreadHold } from "./factory-recovery-admission";
 
@@ -26,13 +27,19 @@ function projectHold(setup: FactoryProjectSetupSnapshot, projectKey: string): st
 }
 
 /** What stops automatic coding. Approved decision calls do not need this. */
-function automationHold({ automation, assignment, plan, localPolicy, effectiveMode, codingBudget }: FactoryProjectSetupSnapshot): string | undefined {
+function automationHold({ automation, assignment, plan, localPolicy, effectiveMode }: FactoryProjectSetupSnapshot): string | undefined {
   if (automation.mode !== "live") return "Observation only.";
   if (localPolicy?.autopilotMode !== "semi_auto") return "Enable Semi-auto in Factory Autopilot.";
   if (!["semi_auto", "enforce"].includes(effectiveMode)) return "Repository policy requires observation.";
   if (plan.holds.length || !plan.digest || plan.digest !== assignment.attestedPlanDigest) {
     return plan.holds[0] ?? "Preview and confirm the current model costs in Factory setup.";
   }
+}
+
+function codingHold(setup: FactoryProjectSetupSnapshot) {
+  const hold = automationHold(setup);
+  if (hold) return hold;
+  const { codingBudget } = setup;
   if (codingBudget?.mode === "unlimited" && !codingBudget.effectiveUnlimited) {
     return codingBudget.holdReason ?? "Subscription unlimited coding is unavailable.";
   }
@@ -49,7 +56,7 @@ export function factoryLaunchAuthority(ports: Ports) {
     return current;
   }
   function confirmedAutomation(setup: FactoryProjectSetupSnapshot) {
-    if (automationHold(setup)) return;
+    if (codingHold(setup)) return;
     return {
       ...setup.automation,
       planDigest: setup.plan.digest,
@@ -76,6 +83,9 @@ export function factoryLaunchAuthority(ports: Ports) {
     if (!current) return;
     const calls = kind === "decision" ? approvedDecisionCalls(current) : undefined;
     const authority = calls?.planDigest === planDigest ? calls : confirmedAutomation(current);
+    if (!authority && kind !== "decision" && !automationHold(current) && quotaOnlyHold(current)) {
+      return { spendUsd: current.automation.spendUsd, planDigest: current.plan.digest, quotaOnly: true };
+    }
     const limits = current.dailyLimits ?? [];
     const lowest = effectiveFactoryDailyLimit(limits);
     return authority && {
@@ -95,7 +105,7 @@ export function factoryLaunchAuthority(ports: Ports) {
       if (!ports.leaseHeld()) return;
       const setup = await ports.readSetup(projectKey);
       if (!ports.leaseHeld()) return;
-      const hold = projectHold(setup, projectKey) ?? automationHold(setup);
+      const hold = projectHold(setup, projectKey) ?? codingHold(setup);
       const { heldThreads } = setup.ownership;
       const excluded = new Set(setup.automation.excludedThreadRefs);
       const eligible = new Set(setup.eligibleThreadRefs);

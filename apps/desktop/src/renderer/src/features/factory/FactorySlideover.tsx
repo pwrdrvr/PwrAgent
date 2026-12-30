@@ -1,10 +1,11 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
 import { CloseIcon } from "../../icons";
 import { useModalDialog } from "../../lib/useModalDialog";
 
 export function FactorySlideover(props: {
   title: string;
   titleId: string;
+  returnFocus?: RefObject<HTMLElement | null>;
   testId?: string;
   headerTabs?: ReactNode;
   footer?: ReactNode;
@@ -12,7 +13,7 @@ export function FactorySlideover(props: {
   children: ReactNode;
 }) {
   const { title, titleId, testId, headerTabs, footer, onClose, children } = props;
-  const dialogRef = useModalDialog<HTMLDivElement>({ onClose });
+  const dialogRef = useModalDialog<HTMLDivElement>({ onClose, returnFocus: props.returnFocus });
   const previousTitle = useRef(titleId);
   const closeButton = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
@@ -63,7 +64,7 @@ const SHORTCUT_GROUPS: readonly { group: string; rows: readonly [readonly string
     rows: [
       [["j", "↓"], "Next item"],
       [["k", "↑"], "Previous item"],
-      [["1", "2", "3"], "Queue · Board · Backlog"],
+      [["1", "2", "3", "4"], "Queue · Board · Backlog · Dreaming"],
       [["t"], "Board: Kanban ↔ Timeline"],
       [["p"], "Project scope"],
     ],
@@ -145,6 +146,7 @@ export function FactoryShortcutsSheet(props: { onClose: () => void }) {
 export function FactoryModalSheet(props: {
   title: string;
   titleId: string;
+  returnFocus?: RefObject<HTMLElement | null>;
   testId?: string;
   hint?: string;
   onClose: () => void;

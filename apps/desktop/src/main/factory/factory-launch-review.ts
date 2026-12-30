@@ -22,12 +22,13 @@ function roleModel(input: FactoryLaunchInput, role: LaunchRole) {
 function evidence(input: FactoryLaunchInput, attempt: LaunchAttempt, detail: string): FactoryWorkflowCompletedStep {
   return {
     stepId: input.step.id, headOid: input.headOid, baseOid: input.baseOid, policyKey: input.policyKey,
+    ...(attempt.role !== "review" ? { auditClaimId: attempt.claimId } : {}),
     at: Date.now(), turnId: attempt.turnId, model: attempt.model,
     detail: attempt.reasoningEffort ? `${detail} · ${attempt.reasoningEffort} reasoning` : detail,
   };
 }
 
-function running(attempt: LaunchAttempt): Result {
+function running(attempt: LaunchAttempt): Extract<Result, { status: "running" }> {
   const model = attempt.reasoningEffort ? `${attempt.model} (${attempt.reasoningEffort})` : attempt.model;
   return {
     status: "running", turnId: attempt.turnId,
@@ -48,14 +49,25 @@ async function dispatch(
 ): Promise<Result> {
   const selection = await ports.select?.(input, role);
   const target = selection?.effective;
-  if (selection && !target) return blocked(selection.diagnostics.join(" "));
+  if (selection && !target) {
+    if (selection.quotaOnly && input.codingBudget?.effectiveUnlimited) {
+      await input.authorize();
+      throw FactoryLaunchHeld.quota();
+    }
+    return blocked(selection.diagnostics.join(" "));
+  }
   const model = target?.model ?? roleModel(input, role);
   const provider = target?.backend ?? await ports.backendForModel?.(model) ?? input.backend;
   if (target) {
     const original = input;
     const recheck = async (authorize: () => Promise<void>) => {
-      const current = (await ports.select!(original, role, authorize)).effective;
-      if (!current || current.backend !== provider || current.model !== model || current.slot !== target.slot
+      const decision = await ports.select!(original, role, authorize);
+      const current = decision.effective;
+      if (!current) {
+        if (decision.quotaOnly && original.codingBudget?.effectiveUnlimited) throw FactoryLaunchHeld.quota();
+        throw new Error(decision.diagnostics.join(" ") || "Factory selection is no longer authorized.");
+      }
+      if (current.backend !== provider || current.model !== model || current.slot !== target.slot
         || current.reasoningEffort !== target.reasoningEffort || current.accountRef !== target.accountRef
         || current.planDigest !== target.planDigest) {
         throw new FactoryLaunchHeld("Factory selection changed. Replan before starting a provider turn.");
@@ -82,12 +94,7 @@ async function dispatch(
   const prompt = role === "review" ? undefined : investigationPrompt(
     input, await ports.listSkills(input), repair ? "" : ports.savedPrompt(input), repair,
   );
-  try {
-    await input.authorize();
-  } catch (error) {
-    if (error instanceof FactoryLaunchHeld) return { status: "deferred", reason: error.message };
-    throw error;
-  }
+  await input.authorize();
   const id = journal.reserve(input, round);
   // A provider turn has no reliable final marginal charge on every backend.
   // Keep the full reservation unless a charge can be proven.
@@ -99,6 +106,11 @@ async function dispatch(
       ...(unlimitedCoding ? { unlimitedCoding: true } : {}),
     });
   } catch (error) {
+    if (error instanceof FactoryLaunchHeld) {
+      // The authority refused before writing to the ledger. Free only the unsent round.
+      journal.release(input, round);
+      throw error;
+    }
     if (!(error instanceof FactoryDailyLimitReached)) throw error;
     // The ledger refused inside its own transaction, so this step was never charged or sent.
     journal.release(input, round);
@@ -121,6 +133,7 @@ async function dispatch(
       const { turnId } = await ports.startTurn(input, { id, prompt, model, reasoningEffort, repair, factoryAccountId: target?.factoryAccountId });
       const attempt = { ...base, turnId, reviewId: repair?.id };
       journal.accept(input, attempt);
+      if (input.step.id === "investigate" && role === "investigation") await ports.mark?.(input, "👀", turnId);
       return running(attempt);
     }
     const response = await ports.startReview(input, {
@@ -138,12 +151,16 @@ async function dispatch(
     return running(attempt);
   } catch (error) {
     if (!submitting || error instanceof FactoryDispatchRefused) {
-      await settle(0);
       const cause = error instanceof FactoryDispatchRefused ? error.cause : error;
+      if (cause instanceof FactoryLaunchHeld && cause.quotaOnly && unlimitedCoding && settle.returnUnsentSlot) {
+        settle.returnUnsentSlot();
+      } else {
+        await settle(0);
+      }
       // A pause can offer the same claim again. A denial stays denied.
       if (cause instanceof FactoryLaunchHeld) {
         journal.release(input, round, true);
-        return { status: "deferred", reason: cause.message };
+        throw cause;
       }
     }
     throw error;
@@ -153,7 +170,12 @@ async function dispatch(
 async function readProof(ports: LaunchReviewPorts, journal: Journal, input: FactoryLaunchInput, attempt: LaunchAttempt) {
   const terminal = journal.terminal(input, attempt);
   if (terminal && terminal !== "completed") throw new Error(`Factory ${attempt.role} turn ${attempt.turnId} ${terminal}.`);
-  const turn = await ports.readTurn(input, attempt);
+  // A UX or quota wait can outlive the backend's replay window. Revalidate the
+  // saved proof and signatures without asking for, or buying, a new turn.
+  const pending = input.item.run?.running;
+  const saved = pending?.uxHold || pending?.quotaHold ? journal.proof(attempt) : undefined;
+  const turn = saved ? { status: "completed", text: "FACTORY_EVIDENCE " + JSON.stringify(saved) }
+    : await ports.readTurn(input, attempt);
   if (!turn || turn.status === "in_progress" || (!turn.status && !terminal)) {
     if (terminal || ports.active?.(input, attempt) === false) {
       throw new Error(`Restore turn ${attempt.turnId} to verify its investigation evidence.`);
@@ -187,6 +209,30 @@ function validateReview(
   return { review, mergeBase: context.baseCommit };
 }
 
+async function checkUx(ports: LaunchReviewPorts, input: FactoryLaunchInput, project: boolean) {
+  if (!ports.ux) return;
+  let ux;
+  try {
+    ux = await ports.ux(input);
+  } catch (error) {
+    await ports.clear?.(input, ["🔭"]);
+    throw error;
+  }
+  if (project) {
+    if (ux) await ports.mark?.(input, "🔭", ux.reviewTurnId);
+    else await ports.clear?.(input, ["🔭"]);
+  }
+  return ux;
+}
+
+async function afterPaidTurn(ports: LaunchReviewPorts, input: FactoryLaunchInput) {
+  try {
+    return { ux: await checkUx(ports, input, true) };
+  } catch (error) {
+    return { uxHold: error instanceof Error ? error.message : "Confirm the latest changes with the UX child." };
+  }
+}
+
 async function finishReview(
   ports: LaunchReviewPorts, journal: Journal, input: FactoryLaunchInput, initial: LaunchAttempt, mergeBase: string,
 ): Promise<Result> {
@@ -198,6 +244,10 @@ async function finishReview(
     : running(initial);
   const { review, mergeBase: reviewedBase } = validateReview(input, initial, result);
   if (reviewedBase !== mergeBase) return blocked("The review merge base changed. Inspect the branch before continuing.");
+  if (input.step.resolveFindings !== false && !input.item.disposition?.pausedAfter) {
+    await input.authorize();
+    await ports.mark?.(input, "🚀", initial.turnId);
+  }
   const limit = input.step.fixRounds ?? 2;
   if (!Number.isInteger(limit) || limit < 1 || limit > 3) return blocked("Choose one to three review repair rounds.");
   const repairs: LaunchAttempt[] = [];
@@ -231,6 +281,8 @@ async function finishReview(
     return blocked(`Review ${review.id} needs signed repairs and verified settlement through ${input.headOid}.`);
   }
   await input.authorize();
+  const clearance = await afterPaidTurn(ports, input);
+  if ("uxHold" in clearance) return { ...running(last ?? initial), uxHold: clearance.uxHold };
   if (review.items.length) {
     const current = ports.recordFixedThrough ? ports.recordFixedThrough(review, input.headOid) : review;
     if (current?.fixedThroughCommit !== input.headOid || current.status !== "handled"
@@ -238,9 +290,10 @@ async function finishReview(
       return blocked(`Review ${review.id} changed during settlement. Check its latest findings.`);
     }
   }
+  const { ux } = clearance;
   journal.settle(input, initial, review.id, repairs);
   const detail = `Reviewed ${initial.headOid} · ${review.id} · ${round}/${limit} repairs · verified through ${input.headOid}`;
-  const investigation = last && proof ? { ...evidence(input, last, proof.detail), stepId: "investigate" } : undefined;
+  const investigation = last && proof ? { ...evidence(input, last, proof.detail), ...(ux ? { ux } : {}), stepId: "investigate" } : undefined;
   return {
     status: "completed", detail, investigation,
     evidence: { ...evidence(input, initial, detail), reviewId: review.id, reviewedHeadOid: input.headOid },
@@ -307,6 +360,19 @@ export function createFactoryLaunchReview(ports: LaunchReviewPorts, journal = la
       const initial = journal.attempt(input, 0);
       if (input.item.agentRunning) return initial ? running(initial) : blocked("Wait for the implementing turn to finish.");
       const mergeBase = await ports.inspect(input);
+      const audit = input.step.id === "investigate";
+      if (!initial && audit && ports.clear) {
+        await input.authorize();
+        await ports.clear(input, ["👀", "🚀"]);
+      }
+      if (!initial && (audit || input.step.kind === "review") && ports.ux) {
+        await input.authorize();
+        await checkUx(ports, input, true);
+      }
+      if (audit && initial?.role === "investigation" && ports.mark) {
+        await input.authorize();
+        await ports.mark(input, "👀", initial.turnId);
+      }
       // The journal records a dispatch before it is paid for or sent. A claim without
       // one never started, and the ledger refuses the same charge if the file was lost.
       if (!initial) return await dispatch(ports, journal, input, input.step.kind === "review" ? "review" : "investigation");
@@ -314,26 +380,38 @@ export function createFactoryLaunchReview(ports: LaunchReviewPorts, journal = la
       const proof = await readProof(ports, journal, input, initial);
       if (!proof) return running(initial);
       await input.authorize();
-      return { status: "completed", evidence: evidence(input, initial, proof.detail), detail: proof.detail };
+      const clearance = audit ? await afterPaidTurn(ports, input) : { ux: undefined };
+      if ("uxHold" in clearance) return { ...running(initial), uxHold: clearance.uxHold };
+      const { ux } = clearance;
+      return { status: "completed", evidence: { ...evidence(input, initial, proof.detail), ...(ux ? { ux } : {}) }, detail: proof.detail };
     } catch (error) {
       // A pause or a saved setting never discards a finished turn. Record it on a later pass.
-      if (error instanceof FactoryLaunchHeld) return { status: "deferred", reason: error.message };
+      if (error instanceof FactoryLaunchHeld) {
+        return { status: "deferred", reason: error.message, ...(error.quotaOnly ? { quotaOnly: true } : {}) };
+      }
       return blocked(error instanceof Error ? error.message : "Factory could not verify the owner turn.");
     } finally {
       active.delete(input.claimId);
     }
   }
   async function validate(input: FactoryLaunchInput) {
+    await checkUx(ports, input, false);
     const row = input.item.run?.done.find((step) => step.stepId === "review");
     if (!row?.reviewId || row.headOid !== input.headOid || row.reviewedHeadOid !== input.headOid
       || row.policyKey !== input.policyKey || row.baseOid !== input.baseOid) {
       throw new Error("The current branch and base require verified independent review.");
     }
+    const currentFork = await ports.inspect(input);
+    if (row.sourceRange) {
+      if (!await ports.equivalent?.(input, row.sourceRange)) throw new Error("The reviewed change is no longer equivalent.");
+      input = { ...input, ...row.sourceRange };
+    }
     const { attempt, repairs } = journal.settlement(input, row.reviewId);
     const result = await ports.readReview(input, attempt);
     if (!result || attempt.turnId !== row.turnId) throw new Error("Restore the original managed review.");
     const { review, mergeBase } = validateReview(input, attempt, result);
-    if (mergeBase !== await ports.inspect(input) || review.id !== row.reviewId || review.status !== "handled"
+    const expectedFork = row.sourceRange ? await ports.mergeBase?.(input) : currentFork;
+    if (mergeBase !== expectedFork || review.id !== row.reviewId || review.status !== "handled"
       || review.items.some((item) => item.status !== "addressed" || !item.resolution?.note.trim() || item.resolution.actor === "system")
       || (review.items.length && (!repairs.length || review.fixedThroughCommit !== input.headOid
         || review.fixedThroughAt !== review.resolution?.at))) {
@@ -352,5 +430,23 @@ export function createFactoryLaunchReview(ports: LaunchReviewPorts, journal = la
     }
     if (head !== input.headOid) throw new Error("The branch advanced after review.");
   }
-  return { advance, validate, onTerminal: (event: Parameters<Journal["onTerminal"]>[0]) => journal.onTerminal(event) };
+  async function reuse(input: FactoryLaunchInput, source: { headOid: string; baseOid: string }) {
+    const audit = input.item.run?.done.find(row => row.stepId === "investigate");
+    if (!audit?.auditClaimId || !await ports.equivalent?.(input, source)) return false;
+    const original = { ...input, ...source, claimId: audit.auditClaimId };
+    const reviewed = input.item.run?.done.find(row => row.stepId === "review");
+    const reviewSource = reviewed?.sourceRange ?? (reviewed?.baseOid ? { headOid: reviewed.headOid, baseOid: reviewed.baseOid } : undefined);
+    const repair = reviewed?.reviewId && reviewSource
+      && journal.settlement({ ...input, ...reviewSource }, reviewed.reviewId).repairs.at(-1);
+    const attempt = repair || journal.attempt(original, 0);
+    if (!attempt || attempt.turnId !== audit.turnId || attempt.claimId !== audit.auditClaimId) return false;
+    const proof = investigationProof("FACTORY_EVIDENCE " + JSON.stringify(journal.proof(attempt)), attempt, source.headOid);
+    if (proof.commits.length) await ports.verifySignedRange(original, attempt.headOid, source.headOid, proof.commits);
+    if (reviewed && reviewSource) {
+      const row = { ...reviewed, headOid: input.headOid, baseOid: input.baseOid, reviewedHeadOid: input.headOid, sourceRange: reviewSource };
+      await validate({ ...input, item: { ...input.item, run: { ...input.item.run!, done: [row] } } });
+    }
+    return true;
+  }
+  return { advance, validate, reuse, onTerminal: (event: Parameters<Journal["onTerminal"]>[0]) => journal.onTerminal(event) };
 }

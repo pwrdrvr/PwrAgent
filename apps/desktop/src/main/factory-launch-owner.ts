@@ -1,3 +1,5 @@
+import { launchActivity, type LaunchReaction } from "./factory/factory-launch-activity";
+import { factoryLaunchUx } from "./factory/factory-launch-ux";
 import type { DesktopBackendRegistry } from "./app-server/backend-registry";
 import type { FactoryLaunchInput, FactoryLaunchOwner } from "./factory-automatic-scheduler";
 import { createFactoryLaunchPublisher, type FactoryLaunchPublication, type FactoryLaunchPublicationPorts } from "./factory-launch-publish";
@@ -9,12 +11,13 @@ type Stage = Pick<FactoryLaunchOwner, "advance">;
 
 export function factoryLaunchStages(
   readSetup: FactoryLaunchOwner["readSetup"],
-  review: Stage & Pick<FactoryLaunchOwner, "onTerminal"> & { validate(input: FactoryLaunchInput): Promise<void> },
+  review: Stage & Pick<FactoryLaunchOwner, "onTerminal" | "reuse"> & { validate(input: FactoryLaunchInput): Promise<void> },
   verification: Stage,
   publisher: Stage,
 ): FactoryLaunchOwner {
   return {
     readSetup,
+    ...(review.reuse ? { reuse: (input, source) => review.reuse!(input, source) } : {}),
     onTerminal: event => review.onTerminal(event),
     async advance(input: FactoryLaunchInput) {
       switch (input.step.kind) {
@@ -47,6 +50,7 @@ export function factoryLaunchStages(
 
 export function createFactoryLaunchOwner(options: {
   registry: DesktopBackendRegistry;
+  react: LaunchReaction;
   evidenceDir: string;
   readSetup: FactoryLaunchOwner["readSetup"];
   authority: ReturnType<typeof factoryLaunchAuthority>;
@@ -54,11 +58,25 @@ export function createFactoryLaunchOwner(options: {
   observePublication: (publication: FactoryLaunchPublication) => Promise<unknown>;
 }) {
   const { registry, evidenceDir, readSetup, authority } = options;
+  const activity = launchActivity(evidenceDir, options.react);
+  const ux = factoryLaunchUx(evidenceDir, async ({ origin, threadId, turnId }) => {
+    const cwd = origin.workspace.cwd;
+    if (await registry.resolveThreadWorkspaceCwd("claude", threadId) !== cwd
+      || await registry.resolveThreadWorkspaceCwd(origin.sourceBackend, origin.sourceThreadId) !== cwd) return;
+    const { replay } = await registry.readThread({
+      backend: "claude", threadId, includeTurns: true, viewOnly: true, limit: 20,
+      countsAsActivity: false, preserveAutomaticArchive: true, includeAccounting: false,
+    });
+    const final = replay.entries.findLast(entry => entry.turn?.id === turnId
+      && entry.type === "message" && entry.role === "assistant");
+    const status = replay.entries.findLast(entry => entry.turn?.id === turnId && entry.turn.status)?.turn?.status;
+    return status === "completed" && final?.type === "message" ? final.text : undefined;
+  });
   const review = createOwnerFactoryLaunchReview(registry, evidenceDir, {
     reserveSpend: authority.reserveSpend,
     maxTurnUsd: (input, role, model) => model && (input.automation.models[role] === model || input.automation.models.fallback === model)
       ? input.automation.turnMaxUsd : undefined,
-  });
+  }, { ...activity, ux: ux.ux });
   const verify = createFactoryLaunchVerify({ evidenceDir });
   const publish = createFactoryLaunchPublisher({
     ...options.publication,
@@ -67,8 +85,16 @@ export function createFactoryLaunchOwner(options: {
     validateReview: input => review.validate(input),
     observePublication: options.observePublication,
   });
+  const scheduler = factoryLaunchStages(readSetup, review, verify, publish);
+  scheduler.uxChildRef = ux.childRef;
+  scheduler.onTerminal = event => {
+    review.onTerminal(event);
+    // Missing or unreadable child proof leaves the parent on the UX hold.
+    void ux.ended(event).catch(() => undefined);
+  };
   return {
-    scheduler: factoryLaunchStages(readSetup, review, verify, publish),
+    uxAccepted: ux.accepted,
+    scheduler,
     verifyRecovery: (input: Parameters<typeof verify.verifyRecovery>[0]) => verify.verifyRecovery(input),
   };
 }

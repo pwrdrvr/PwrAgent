@@ -11266,6 +11266,85 @@ describe("Composer", () => {
     }));
   });
 
+  const nextStepFixture = (options: {
+    draftStore?: ReturnType<typeof createComposerDraftStore>;
+    remote?: boolean;
+  } = {}) => {
+    const startReview = vi.fn(async () => ({ backend: "codex" as const, threadId: "thread-1", reviewThreadId: "thread-1", turnId: "review" }));
+    const backend = backendSummary("codex");
+    backend.capabilities = { ...backend.capabilities, startReview: true, reviewRunMode: true, reviewRunner: true,
+      reviewCodexSubAgent: true, reviewAutoFix: true };
+    render(<Composer
+      backends={[backend]}
+      desktopApi={{ onAgentEvent: () => () => undefined, startReview }}
+      disabled={false} skills={[]}
+      draftStore={options.draftStore}
+      thread={{
+        id: "thread-1", title: "Next step", titleSource: "explicit",
+        source: "codex", executionMode: "default", inbox: { inInbox: false },
+        linkedDirectories: [],
+        ...(options.remote ? { federation: {
+          ref: { backend: "codex", threadId: "thread-1", target: { scope: "remote", instanceId: "peer" } },
+        } } : {}),
+      } as NavigationThreadSummary}
+    />);
+    return startReview;
+  };
+
+  it("sends the next step chosen in the review panel", async () => {
+    const startReview = nextStepFixture();
+    await openReviewComposer();
+    fireEvent.click(screen.getByRole("button", { name: "Use next step: Make a PR" }));
+    const field = screen.getByRole("textbox", { name: "Then, after the review" });
+    expect(field).toHaveValue("Make a PR");
+    // Enter and Escape belong to an input method while it composes.
+    fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(field, { key: "Escape", isComposing: true });
+    expect(field).toBeInTheDocument();
+    expect(startReview).not.toHaveBeenCalled();
+    fireEvent.change(field, { target: { value: " Make a PR \n" } });
+    await act(async () => { fireEvent.keyDown(field, { key: "Enter" }); });
+    expect(startReview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      afterReview: "auto-fix", continuation: "Make a PR",
+    }));
+  });
+
+  it("omits a blank next step", async () => {
+    const startReview = nextStepFixture();
+    await openReviewComposer();
+    fireEvent.change(screen.getByRole("textbox", { name: "Then, after the review" }), { target: { value: "  " } });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Start review" })); });
+    expect(startReview).toHaveBeenCalledTimes(1);
+    expect(startReview).not.toHaveBeenCalledWith(expect.objectContaining({ continuation: expect.anything() }));
+  });
+
+  it("offers no next step on a thread another machine owns", async () => {
+    nextStepFixture({ remote: true });
+    await openReviewComposer();
+    expect(screen.queryByRole("textbox", { name: "Then, after the review" })).not.toBeInTheDocument();
+  });
+
+  it("shows a queued review's next step and keeps its choices through Edit", async () => {
+    const draftStore = createComposerDraftStore();
+    draftStore.setQueuedTurns(buildThreadComposerScopeKey("codex", "thread-1"), [{
+      id: "queued-review", text: "/review release", imageAttachments: [], fileAttachments: [],
+      paused: true,
+      reviewCommand: {
+        displayText: "Review changes against release", runMode: "pwragent-sub-agent", afterReview: "wait",
+        continuation: "Make a PR", target: { type: "baseBranch", branch: "release" },
+      },
+    }]);
+    const startReview = nextStepFixture({ draftStore });
+    expect(screen.getByText(/Review changes against release, then: Make a PR/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(screen.getByRole("textbox", { name: "Then, after the review" })).toHaveValue("Make a PR");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Start review" })); });
+    expect(startReview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      target: { type: "baseBranch", branch: "release" }, runMode: "pwragent-sub-agent",
+      afterReview: "wait", continuation: "Make a PR",
+    }));
+  });
+
   it.each([
     { setting: undefined, expected: "auto-fix" },
     { setting: true, expected: "auto-fix" },
@@ -11445,7 +11524,10 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("button", { name: /Attached PR/ }));
     for (const pr of prs) choosePullRequest(pr.url);
     expect(screen.getByRole("button", { name: "Start 3 reviews" })).toBeInTheDocument();
+    // Three separate reviews would each run the step.
+    expect(screen.getByRole("textbox", { name: "Then, after the review" })).toBeDisabled();
     fireEvent.click(screen.getByRole("radio", { name: /Together/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Then, after the review" }), { target: { value: "Summarize" } });
     expect(screen.getByText(/One reviewer reads #20, #21 and #22 together, bottom of the stack first/)).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Auto-fix findings" })).toBeDisabled();
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Start combined review" })); });
@@ -11454,6 +11536,7 @@ describe("Composer", () => {
     expect(startReview).toHaveBeenCalledWith(expect.objectContaining({
       runMode: "pwragent-sub-agent",
       afterReview: "wait",
+      continuation: "Summarize",
       target: { type: "pullRequests", pullRequests: prs.map((pr) => ({ url: pr.url })) },
     }));
   });

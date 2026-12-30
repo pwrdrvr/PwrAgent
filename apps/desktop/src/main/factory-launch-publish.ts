@@ -343,7 +343,7 @@ export function createFactoryLaunchPublisher(ports: PublisherPorts) {
         await publicationReceipts(ports.evidenceDir, target, input).reserve(`rebase-${input.headOid}-${input.baseOid}`);
       });
       const changed = headOid !== input.headOid || baseOid !== input.baseOid;
-      return completed(input, changed ? "Branch or base changed. Repeat investigation, review and checks." : "Base refreshed.", headOid, baseOid);
+      return completed(input, changed ? "Branch or base changed. Compare paid evidence and verify the new range." : "Base refreshed.", headOid, baseOid);
     } catch (error) {
       if (error instanceof PendingPublication) return { status: "running", detail: error.message };
       return { status: "blocked", reason: error instanceof Error ? error.message : "Cannot verify publication. Refresh Factory." };
