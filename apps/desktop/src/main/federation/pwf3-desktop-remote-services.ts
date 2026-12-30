@@ -8,7 +8,7 @@ import type { FederationInstanceId, FederationThreadSelection, ReadOutpostHostPo
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { ThreadEvent } from "@pwragent/shared/contracts/pwf3-registry";
 import { ServiceLinkRefusal } from "./federation-services";
-import { PWF3_LINK_REFUSAL_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_REVIEW_CONTINUATION_VERSION, PWF3_LINK_REFUSAL_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
 import { type Dispatch, type DomainRead, type Lookup, type Receipt, type ThreadKey } from "@pwragent/shared/contracts/pwf3-registry";
 import { CommandError } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
@@ -98,6 +98,7 @@ export async function requestNativeThreadTodoOperation(
   request: Record<string, unknown> = {},
 ): Promise<unknown> {
   const value = omitUndefinedFields(request);
+  const steps = client.threadsVersion >= PWF3_REVIEW_CONTINUATION_VERSION ? { nextSteps: true as const } : {};
   switch (operation) {
     case "listTodos":
     case "listReviews":
@@ -105,7 +106,8 @@ export async function requestNativeThreadTodoOperation(
     case "listProjects":
     case "listDispatchEnvironments":
     case "readReviewAutoFix": {
-      const selector = work.todoCardsRequest.parse({ kind: operation, value }, "encode", []).value;
+      const selector = work.todoCardsRequest.parse({ kind: operation, value,
+        ...(operation === "readReviewAutoFix" && steps) }, "encode", []).value;
       const result = await client.read({ tag: "todo.cards", selector });
       if (result.kind !== operation) throw new CommandError(E.ERR_INVALID_REQUEST);
       let cursor = "cursor" in result && result.cursor;
@@ -136,7 +138,8 @@ export async function requestNativeThreadTodoOperation(
     case "viewerStart": {
       const typedInput = work.todoChangeRequest.parse({ kind: operation, value }, "encode", []).value;
       const receipt = await client.command({
-        ...admission(client.peer), tag: "todo.change", target: { owner: client.peer }, typedInput,
+        ...admission(client.peer), tag: "todo.change",
+        target: { owner: client.peer, ...(operation === "disarmReviewAutoFix" && steps) }, typedInput,
       });
       if (receipt.tag !== "todo.change" || receipt.outcome !== "completed" || receipt.result?.kind !== operation) {
         throw new Error(`Owner did not complete ${operation} (${receipt.outcome ?? receipt.state}).`);

@@ -398,15 +398,12 @@ it.each([false, true])("keeps review targets typed and returns the owner's recov
     { type: "custom", instructions: "Look for regressions" } as const,
     { type: "branch", branch: "topic" } as const, { type: "path", path: "packages" } as const,
   ]) {
-    const request = { ...thread, target, runMode: "pwragent-sub-agent" as const, fastMode: false, delivery: "inline" as const };
+    const request = { ...thread, target, continuation: "Make a PR", runMode: "pwragent-sub-agent" as const, fastMode: false, delivery: "inline" as const };
     expect(await backend.startReview(request)).toEqual(started);
     expect(startReview).toHaveBeenLastCalledWith(request);
   }
   const messagingSource = { ownerId: "inbox", requestId: "contact", instanceId: "viewer" };
   await expect(backend.startReview({ ...thread, target: { type: "uncommittedChanges" }, messagingSource })).rejects.toThrow();
-  // Released owners cannot read a next step, so it is refused rather than dropped.
-  await expect(backend.startReview({ ...thread, target: { type: "uncommittedChanges" }, continuation: "Make a PR" }))
-    .rejects.toThrow("only be set on the machine that owns the thread");
   expect(startReview).toHaveBeenCalledTimes(8);
   for (const action of ["arm", "cancel", "disarm", "retry-now"] as const) {
     expect(await backend.controlThreadTurnRecovery({ ...thread, action })).toEqual({ status: null, dispatched: false });

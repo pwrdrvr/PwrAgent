@@ -58,7 +58,7 @@ it.each([false, true])("persists only owner-captured review commits and bounded 
     createScheduledThreadAction: service.create.bind(service), updateScheduledThreadAction: service.update.bind(service),
     listScheduledThreadActions: async (input: typeof thread) => service.list(input),
   });
-  const review = { target: { type: "pullRequest", url }, runMode: "codex-sub-agent" } as const;
+  const review = { target: { type: "pullRequest", url }, continuation: "Make a PR", runMode: "codex-sub-agent" } as const;
   const { action } = await backend.createScheduledThreadAction({
     ...thread, kind: "review", review, scheduledFor: 3000, displayText: "Review PR",
   });

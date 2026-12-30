@@ -200,6 +200,8 @@ export type BackendCapabilities = {
    * the choice rather than promise a fix the owner would never send.
    */
   reviewAutoFix?: boolean;
+  /** Viewer-only. The owner whose negotiated route carries the review's next step. */
+  reviewContinuationOwner?: string;
   /** Native review/start with inline delivery (Codex's internal reviewer). */
   reviewCodexSubAgent?: boolean;
   /**

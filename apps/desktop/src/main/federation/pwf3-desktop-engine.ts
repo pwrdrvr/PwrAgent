@@ -17,6 +17,7 @@ import {
   PWF3_MCP_EVENT_DISCOVERY_VERSION,
   PWF3_PIN_PAGE_VERSION,
   PWF3_USAGE_TIMELINE_VERSION,
+  PWF3_REVIEW_CONTINUATION_VERSION,
   PWF3_WINDOW_SUMMARY_VERSION,
   Pwf3CollectionId as Id,
 } from "@pwragent/shared/contracts/pwf3";
@@ -2811,22 +2812,20 @@ function nativeDurable({ request }: Durable, steer: boolean) {
     && request.input.length === 1 && item?.type === "text" && Object.keys(item).every(key => key === "type" || key === "text");
 }
 
-// No released schema carries the field. An owner that never saw it would run
-// the review without the operator's choice.
-function refuseOwnerOnlyReviewOptions(
+function checkReviewOptions(
+  client: Client | undefined,
   { cyberAccessProgram, continuation }: Pick<Input<"startReview">, "cyberAccessProgram" | "continuation">,
 ): void {
   if (cyberAccessProgram) {
     throw new Error("Cyber access for one review can only be chosen on the machine that owns the thread. Change it on the thread instead.");
   }
-  if (continuation) {
-    throw new Error("A next step after review can only be set on the machine that owns the thread. Start the review there, or leave the next step out.");
+  if (continuation !== undefined && (!client || client.threadsVersion < PWF3_REVIEW_CONTINUATION_VERSION)) {
+    throw new Error("This connection cannot carry a next step. Update PwrAgent on the owner and any gateway, or clear the step.");
   }
 }
 
 function scheduledReviewInput(review: Input<"createScheduledThreadAction">["review"]) {
   if (!review) return;
-  refuseOwnerOnlyReviewOptions(review);
   const { target } = review;
   if (target.type === "commit") return { ...review, target: { ...target, title: target.title ?? undefined } };
   if (target.type === "pullRequest") return { ...review, target: { type: target.type, url: target.url } };
@@ -2840,6 +2839,7 @@ async function schedulePage(client: Client, selection: Infer<typeof scheduleSele
   const schema = collections[Id.SCHEDULED_ACTIONS];
   const scope_params = encodeValue(schema.scope, { kind: "project", projectKey: "scheduler", scheduleSelection: {
     ...selection, ...(client.threadsVersion >= 8 && { contacts: true as const }),
+    ...(client.threadsVersion >= PWF3_REVIEW_CONTINUATION_VERSION && { nextSteps: true as const }),
   } });
   const actions: import("@pwragent/shared/contracts/scheduled-thread-actions").ScheduledThreadAction[] = [];
   let metadata: Infer<typeof scheduleMetadata>;
@@ -4537,7 +4537,13 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         }),
       },
     });
-    return res.providers ?? unsupported();
+    const providers = res.providers ?? unsupported();
+    if (client.threadsVersion < PWF3_REVIEW_CONTINUATION_VERSION) return providers;
+    // Stamp only the viewer's copy. A catalog can outlive a route, so the
+    // command path checks the live client again before sending anything.
+    return { ...providers, backends: providers.backends.map(backend => ({
+      ...backend, capabilities: { ...backend.capabilities, reviewContinuationOwner: client.peer },
+    })) };
   }
 
   override async readUsageActivity(request: Input<"readUsageActivity">) {
@@ -4830,6 +4836,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   override async createScheduledThreadAction(request: Input<"createScheduledThreadAction">) {
     const client = this.native();
+    if (request.review) checkReviewOptions(client, request.review);
     if (!client) return super.createScheduledThreadAction(request);
     const { backend, threadId, federationTarget: _, scheduledFor, ...fields } = request;
     const typedInput = commands["schedule.upsert"].input.parse(omitUndefinedFields({
@@ -4845,6 +4852,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   override async updateScheduledThreadAction(request: Input<"updateScheduledThreadAction">) {
     const client = this.native();
+    if (request.review) checkReviewOptions(client, request.review);
     if (!client) return super.updateScheduledThreadAction(request);
     const { id, federationTarget: _, scheduledFor, ...fields } = structuredClone(request);
     const { target, existing, action } = await readAction(client, id);
@@ -4859,9 +4867,18 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
 
   override async cancelScheduledThreadAction(request: Input<"cancelScheduledThreadAction">) {
     const client = this.native();
+    const supportsSteps = client && client.threadsVersion >= PWF3_REVIEW_CONTINUATION_VERSION;
+    if (!supportsSteps && request.expectedReviewContinuation !== undefined) {
+      throw new Error("Edit this review on its own computer so you can see its next step.");
+    }
     if (!client) return super.cancelScheduledThreadAction(request);
-    const { target, existing } = await readAction(client, request.id);
-    await confirmed(client, { ...admission(client), tag: "schedule.cancel", target, typedInput: existing });
+    const { target, existing, action } = await readAction(client, request.id);
+    if (request.expectedReviewContinuation !== undefined
+      && (!action.review || (action.review.continuation ?? null) !== request.expectedReviewContinuation)) {
+      throw new Error("The review changed. Refresh the queue before editing it.");
+    }
+    await confirmed(client, { ...admission(client), tag: "schedule.cancel", target,
+      typedInput: { ...existing, ...(supportsSteps && action.review?.continuation && { nextSteps: true as const }) } });
     return { action: (await readAction(client, existing.actionId)).action };
   }
 
@@ -4961,8 +4978,8 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   }
 
   override async startReview(request: Input<"startReview">) {
-    refuseOwnerOnlyReviewOptions(request);
     const client = this.native();
+    checkReviewOptions(client, request);
     if (!client) return super.startReview(request);
     const thread = identity(request);
     const expectedTurnId = (await client.read({ tag: "turn.active", selector: thread })).turnId ?? "idle";
@@ -4973,6 +4990,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         : target.type === "pullRequests" ? { type: target.type, pullRequests: target.pullRequests.map(({ url }) => ({ url })) }
           : target.type === "commit" ? { ...target, title: target.title ?? undefined } : target,
       afterReview, runMode, delivery, cwd, reviewBackend, model, serviceTier, reasoningEffort, fastMode,
+      continuation: request.continuation,
     });
     const base = { ...admission(client), target: thread };
     const instructions = target.type === "custom" ? target.instructions : "";

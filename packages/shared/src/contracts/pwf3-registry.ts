@@ -2768,7 +2768,7 @@ function buildRegistry() {
         if (selected.kind === "project" && selected.scheduleSelection) {
           const steps = selected.scheduleSelection.nextSteps;
           return { requiredGrantScopes: 3n, additionalProfiles: [[1, 1], [2, steps ? PWF3_REVIEW_CONTINUATION_VERSION : 5]] as const,
-            responseSchema: collectionResponse(steps ? item : previousScheduleItem, scheduleMetadata) };
+            responseSchema: collectionResponse(steps ? collections[Id.SCHEDULED_ACTIONS].item : previousScheduleItem, scheduleMetadata) };
         }
       } else if (key === Id.THREAD_QUEUE) {
         const selected = queueScope.parse(value.scope, "encode", []).value;
@@ -3073,7 +3073,7 @@ function buildRegistry() {
       // select the same reply even after a reconnect.
       const previous = commandRecords(tag, ownerTarget, ownerWork.todoChangeRequest, ownerWork.previousTodoChangeReply);
       const options = { variant: tag, additionalProfiles: [[2, 5]] as const };
-      const select = ({ target }: { target: { owner: string; nextSteps?: true } }) => target.nextSteps
+      const select = ({ target }: { target: object }) => "nextSteps" in target
         ? { additionalProfiles: [[2, PWF3_REVIEW_CONTINUATION_VERSION]] as const }
         : { responseSchema: previous.receipt };
       register("command.dispatch", profileId, mask, dispatch, receipt, options, select);

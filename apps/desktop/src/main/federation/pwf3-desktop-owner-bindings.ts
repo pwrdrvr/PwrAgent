@@ -1,5 +1,5 @@
 import { readReviewPage } from "./pwf3-git-review";
-import { ownerWork } from "./pwf3-owner-work";
+import { ownerWork, recoverHiddenReviewStep } from "./pwf3-owner-work";
 import { ownerAccess } from "./pwf3-full-access";
 import { forgeReply } from "@pwragent/shared/contracts/pwf3-forge-reads";
 import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-contract";
@@ -630,7 +630,7 @@ function scheduledPayload(thread: ThreadKey, write: NonNullable<Infer<typeof com
 // An edit can fit in its RPC and still make the combined action impossible
 // to read. Reserve space for the collection header and owner status changes.
 function checkScheduleSize(action: Parameters<typeof scheduledRow>[0]) {
-  if (encodeCbor(scheduledRow(action, true)).length > 240 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
+  if (encodeCbor(scheduledRow(action, true, true)).length > 240 * 1024) throw new CommandError(E.ERR_ITEM_TOO_LARGE);
 }
 
 function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices["turns"] {
@@ -713,8 +713,14 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       return created.action?.id;
     },
     async cancel(input) {
-      if (!await current(input, input)) return false;
-      await requireFn(backend.cancelScheduledThreadAction)({ id: input.actionId });
+      const prior = await current(input, input);
+      if (!prior) return false;
+      const { action } = await requireFn(backend.cancelScheduledThreadAction)({ id: input.actionId });
+      // Older viewers cancel for both Edit and Delete, with no way to say
+      // which. Keep the unseen instruction out of the replacement review.
+      if (!input.nextSteps && prior.status !== "cancelled" && action.status === "cancelled" && action.review?.continuation) {
+        await recoverHiddenReviewStep(registry, local(input), action.review.continuation, action.id);
+      }
       return true;
     },
     async run(input) {

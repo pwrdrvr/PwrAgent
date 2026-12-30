@@ -376,6 +376,20 @@ export async function resolveExactTodoProject(
   };
 }
 
+export async function addReviewNextStepCard(
+  registry: DesktopBackendRegistry, todos: ThreadTodoService, thread: ReviewAutoFixThread,
+  detail: string, step: string, key?: string,
+) {
+  const placement = await readThreadTodoPlacement(registry, thread);
+  todos.add({
+    ...thread, ...placement,
+    input: {
+      ...(key && { key }), title: "Send the next step after review", detail,
+      action: { type: "send_message", prompt: step, target: { ...thread } },
+    },
+  });
+}
+
 /**
  * Connects the service to the registry: the agent tools raise cards through
  * it, and its main-process actions run through the registry, gh, and the
@@ -477,16 +491,9 @@ export function installThreadTodoRuntime(params: {
       return undefined;
     }
   };
-  // A card keeps the instruction for an operator who is elsewhere, and sends
-  // it with one click. It has no key, so one step never replaces another.
   const raiseNextStepCard = (thread: ReviewAutoFixThread, reason: string, step: string) => {
-    void readThreadTodoPlacement(registry, thread).then((placement) => todos.add({
-      ...thread, ...placement,
-      input: {
-        title: "Send the next step after review", detail: reason,
-        action: { type: "send_message", prompt: step, target: { ...thread } },
-      },
-    })).catch((error) => threadTodoLog.warn("could not raise a review's next step", { threadId: thread.threadId, error: String(error) }));
+    void addReviewNextStepCard(registry, todos, thread, reason, step)
+      .catch((error) => threadTodoLog.warn("could not raise a review's next step", { threadId: thread.threadId, error: String(error) }));
   };
   // A review started with auto-fix hands its open findings to the thread's
   // own agent as soon as it lands. Its own queue turn takes precedence over

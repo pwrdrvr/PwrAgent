@@ -32,7 +32,7 @@ type Host = Parameters<typeof bindDesktopEngine>[2];
 const thread = { backend: "codex", threadId: "t" } as const;
 export async function network(routed: boolean, queued = false, factoryGrant?: boolean,
   observe?: (receiver: string, sender: string, frame: Pwf3Frame) => void, ownerThreadsVersion?: number, peerAdmin = false, gitWrite = false,
-  published?: { side: "viewer" | "owner"; connect: 1 | 3 } | { side: "viewer" | "gateway" | "backup"; tcp: number } | { side: "owner"; git: 1 },
+  published?: { side: "viewer" | "gateway"; threads: number } | { side: "viewer" | "owner"; connect: 1 | 3 } | { side: "viewer" | "gateway" | "backup"; tcp: number } | { side: "owner"; git: 1 },
   servers?: Pick<import("../../federation/thread-servers").ThreadServers, "list" | "stop">, ownerTcpVersion?: number,
   readOnlyScopes?: bigint, ownerFeatureMask?: bigint) {
   const root = mkdtempSync(join(tmpdir(), "pwf3-engine-"));
@@ -285,6 +285,9 @@ export async function network(routed: boolean, queued = false, factoryGrant?: bo
             ...(ownerTcpVersion ? [[11, ownerTcpVersion] as const] : []),
             ...(published && "git" in published ? [[5, published.git] as const] : []),
           ]),
+        }),
+        ...(published && "threads" in published && here.identity.id === published.side && {
+          profiles: new Map(here.carrier.profiles).set(2, published.threads),
         }),
         ...(published && "tcp" in published && here.identity.id === published.side && {
           profiles: new Map(here.carrier.profiles).set(11, published.tcp),

@@ -340,6 +340,8 @@ export type UpdateScheduledThreadActionRequest = {
 };
 
 export type ScheduledThreadActionIdRequest = {
+  /** Viewer-side guard before cancelling to edit. Null means the row showed no step. */
+  expectedReviewContinuation?: string | null;
   id: string;
   federationTarget?: FederationTarget;
 };

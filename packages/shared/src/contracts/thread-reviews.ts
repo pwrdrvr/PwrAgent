@@ -157,8 +157,7 @@ export type ReviewAutoFixStatus = {
   runs: Record<string, ReviewAutoFixRun>;
   /**
    * The next instruction waiting on each review, by the running review's turn
-   * id, then by its review id while it is fixed. Local owners only: Federation
-   * does not carry it.
+   * id, then by its review id while it is fixed. Federation requires THREADS_CORE 25.
    */
   nextSteps?: Record<string, string>;
 };
