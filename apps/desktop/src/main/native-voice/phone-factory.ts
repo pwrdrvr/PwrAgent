@@ -44,6 +44,43 @@ function item(row: Row, instanceId: string | undefined, computer: string) {
   };
 }
 
+function boardComputers(reach: PhoneReach, id: string | undefined, local: string | undefined, seen: ReadonlyMap<string, string>) {
+  const visible = new Set<string | undefined>();
+  const candidates = new Set<string>();
+  const selected: PhoneComputer[] = [];
+  let omitted = false;
+  function select(computer: PhoneComputer) {
+    if (id && id !== (computer.owner ?? local)) return false;
+    if (selected.length === maxPhoneComputers) { omitted = true; return false; }
+    selected.push(computer);
+    return true;
+  }
+  for (const computer of reach.computers()) {
+    if (select(computer)) visible.add(computer.owner);
+    if (omitted || (id && selected.length)) break;
+  }
+  // A first question can precede both the Inbox and the computer picker.
+  // Prefer established links, then verify directory routes as this phone.
+  // Never look up an ID supplied only by voice.
+  if (!omitted && reach.discover && (!id || !selected.length)) {
+    for (const computer of reach.candidates?.() ?? []) {
+      const { owner } = computer;
+      if (!owner || visible.has(owner) || candidates.has(owner)) continue;
+      if (select(computer)) candidates.add(owner);
+      if (omitted || (id && selected.length)) break;
+    }
+  }
+  // Previously seen names explain gaps but never authorize new reads.
+  if (id) {
+    if (!selected.length) selected.push({ owner: id, label: "Requested computer" });
+  } else {
+    for (const [owner, label] of seen) {
+      if (!visible.has(owner) && !candidates.has(owner) && !select({ owner, label })) break;
+    }
+  }
+  return { selected, visible, candidates, omitted };
+}
+
 export class PhoneFactory {
   private active?: AbortController;
   // Only this call's previously readable labels. No saved results, no new
@@ -61,26 +98,23 @@ export class PhoneFactory {
     this.active?.abort();
     const active = this.active = new AbortController();
     const local = reach.local();
-    const visible = new Map(reach.computers().map(({ owner, label }) => [owner, label]));
-    const known = new Map(visible);
-    if (!id) {
-      for (const [owner, label] of this.seen) if (!known.has(owner)) known.set(owner, label);
-    } else if (!known.has(id === local ? undefined : id)) {
-      // No guessing or substitution if a specific owner isn't reachable.
-      known.set(id, this.seen.get(id) ?? "Requested computer");
-    }
-    const selected: PhoneComputer[] = [];
-    let omitted = false;
-    for (const [owner, label] of known) {
-      if (id && id !== (owner ?? local)) continue;
-      if (selected.length === maxPhoneComputers) { omitted = true; break; }
-      selected.push({ owner, label });
-    }
     try {
+      const scope = boardComputers(reach, id, local, this.seen);
+      const { selected, visible, candidates } = scope;
+      let omitted = scope.omitted;
+      const refused = new Set<string>();
       const answers = await phoneReads(selected, active.signal, async ({ owner }, signal): Promise<PhoneBoard> => {
-        // Previously seen names explain gaps, never authorize a new read.
-        // A caller-supplied ID cannot discover an unlisted computer either.
-        if (!visible.has(owner)) return { status: "unavailable" };
+        if (!visible.has(owner)) {
+          if (!owner || !candidates.has(owner) || !reach.discover) return { status: "unavailable" };
+          let incomplete = false;
+          const granted = await reach.discover(owner, () => { incomplete = true; });
+          if (signal.aborted || incomplete) return { status: "unavailable" };
+          if (!granted) {
+            refused.add(owner);
+            return { status: "unavailable" };
+          }
+          visible.add(owner);
+        }
         const access = reach.access(owner);
         if (!available(access)) return { status: access === "offline" ? "offline" : "denied" };
         return reach.factory!(owner, signal);
@@ -89,8 +123,15 @@ export class PhoneFactory {
       const matches: ReturnType<typeof item>[] = [];
       const computers = selected.map(({ owner, label }, index) => {
         const result = answers[index];
-        if (!visible.has(owner)) return { instanceId: owner, computer: label,
-          status: owner && this.seen.has(owner) ? "offline" as const : "unavailable" as const };
+        if (!visible.has(owner)) {
+          // A refused route is outside this phone's scope. An unfinished
+          // check leaves a gap. Neither discloses a new computer's name.
+          if (owner && candidates.has(owner) && !refused.has(owner)) omitted = true;
+          const prior = owner && this.seen.get(owner);
+          if (prior) return { instanceId: owner, computer: prior, status: "offline" as const };
+          if (id) return { instanceId: id, computer: "Requested computer", status: "unavailable" as const };
+          return;
+        }
         const access = reach.access(owner);
         const status = access === "offline" ? "offline" : !available(access) ? "denied" : result?.status ?? "unavailable";
         if (status === "denied") {
@@ -120,7 +161,7 @@ export class PhoneFactory {
           matches.push(item(row, instanceId, computer));
         }
         return { instanceId, computer, status, partial, counts };
-      });
+      }).filter(row => row !== undefined);
       matches.sort((a, b) => priority[a.state] - priority[b.state] || (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0));
       // Reachable peers alone give us no evidence of the full fleet on a cold call.
       const visibleAnswersComplete = computers.length > 0 && !omitted && computers.every(row => row.status === "ok" && !row.partial);

@@ -329,9 +329,12 @@ The phone's worker differs from the desktop Director's:
 
 The gateway reads the same owner projection as **Inbox → Factory**. It checks
 the phone's current read permission, route and session at each owner. It
-never borrows the desktop Agent's permissions. A snapshot covers up to
-32 visible computers, four reads at a time with one four-second deadline.
-One sleeping laptop can leave a gap while the others still answer.
+never borrows the desktop Agent's permissions. A first question can arrive
+before the Inbox opens. The call checks established links first, then asks
+about other registered routes using this phone's grant. Unverified names
+stay private. Every snapshot has at most 32 slots, four concurrent reads
+and one four-second deadline, including route checks. A sleeping laptop
+can leave a gap while the others still answer.
 
 `visibleAnswersComplete` describes only the owners the call can see. A
 fresh call cannot enumerate offline computers. Only an exact computer

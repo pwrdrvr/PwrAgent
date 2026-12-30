@@ -155,8 +155,11 @@ it("retires a relayed board answer if that owner's route is replaced before the 
     gateway.routes.set(m5, { via: m2, version: board, revision });
     expect(await gateway.connectBridge.discover(phone.session, m5)).toBe(true);
   };
-  await discover("outbound");
+  gateway.routes.set(m5, { via: m2, version: board, revision: "outbound" });
   await talk(phone);
+  // A new call hasn't opened the Inbox or the computer picker first.
+  const cold = (await voice.tool("factory_status")).value;
+  expect(cold.items.map((item: { instanceId: string }) => item.instanceId).sort()).toEqual([gatewayId, m2, m5]);
   const latest = async () => (await voice.tool("factory_status", { instanceId: m5 })).value;
   expect((await latest()).items).toMatchObject([{ instanceId: m5, state: "held" }]);
 

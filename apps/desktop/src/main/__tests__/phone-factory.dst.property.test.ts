@@ -240,6 +240,74 @@ it("keeps only one Inbox page of connection pins and consumes a card read once",
   }
 });
 
+it.each(["allow", "refuse", "incomplete", "slow"] as const)("checks only registered phone routes on a cold Factory call (%s)", async outcome => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const waiting = Promise.withResolvers<boolean>();
+  const board = vi.fn(async (owner: Owner) => ok(owner));
+  const discover = vi.fn(async (owner: string, incomplete?: () => void) => {
+    expect(owner).toBe("laptop");
+    if (outcome === "slow") return waiting.promise;
+    if (outcome === "incomplete") incomplete?.();
+    return outcome === "allow";
+  });
+  const { line, events, read } = call(world({
+    computers: () => peers.slice(0, 2), candidates: () => peers, discover, factory: board,
+  }));
+  try {
+    const guess = await read({ instanceId: "guessed" });
+    expect(guess.value.items).toEqual([]);
+    expect(discover).not.toHaveBeenCalled();
+    let answered = false;
+    const started = read().then(reply => { answered = true; return reply; });
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(answered).toBe(true);
+    const result = (await started).value;
+    expect(discover).toHaveBeenCalledTimes(1);
+    expect(result.items.map((item: { computer: string }) => item.computer)).toEqual(
+      outcome === "allow" ? ["M4", "M2", "M5"] : ["M4", "M2"]);
+    expect(result.visibleAnswersComplete).toBe(outcome === "allow" || outcome === "refuse");
+    waiting.resolve(true);
+    await vi.advanceTimersByTimeAsync(1);
+    if (outcome !== "allow") {
+      expect(JSON.stringify([result, events])).not.toMatch(/M5|laptop/);
+      expect(board.mock.calls.map(([owner]) => owner)).toEqual([undefined, "mini"]);
+    }
+  } finally {
+    waiting.resolve(false);
+    line.end();
+    vi.useRealTimers();
+  }
+});
+
+it("prioritizes reachable work within the first-call budget and only checks the requested owner for an exact read", async () => {
+  const routes = Array.from({ length: 64 }, (_, i) => ({ owner: "route-" + i, label: "Mac " + i }));
+  const candidates = vi.fn(() => [...routes, ...peers.slice(0, 2)]);
+  const discover = vi.fn(async (_owner: string) => true);
+  const board = vi.fn(async (owner: Owner) => ok(owner));
+  const { line, read } = call(world({
+    computers: () => peers.slice(0, 2), candidates, discover, factory: board,
+  }));
+  const wide = (await read()).value;
+  expect(wide.computers).toHaveLength(32);
+  expect(wide.omitted).toBe(true);
+  expect(wide.computers.slice(0, 2).map((row: { computer: string }) => row.computer)).toEqual(["M4", "M2"]);
+  expect(discover).toHaveBeenCalledTimes(30);
+  expect(board).toHaveBeenCalledTimes(32);
+  candidates.mockClear();
+  discover.mockClear();
+  board.mockClear();
+  const direct = (await read({ instanceId: "mini" })).value;
+  expect(direct.complete).toBe(true);
+  expect(candidates).not.toHaveBeenCalled();
+  expect(discover).not.toHaveBeenCalled();
+  const exact = (await read({ instanceId: "route-63" })).value;
+  expect(exact.complete).toBe(true);
+  expect(exact.computers).toMatchObject([{ computer: "Mac 63", status: "ok" }]);
+  expect(discover.mock.calls.map(([owner]) => owner)).toEqual(["route-63"]);
+  expect(board.mock.calls.map(([owner]) => owner)).toEqual(["mini", "route-63"]);
+  line.end();
+});
+
 it("does not look up a guessed owner or act on a remembered owner that disappeared", async () => {
   const factory = new PhoneFactory();
   const read = vi.fn(async (owner: Owner) => ok(owner));
