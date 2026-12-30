@@ -1,5 +1,6 @@
 /** One gateway and its dashboard owner list. A missing response is unknown. */
 export const maxPhoneComputers = 32;
+export const phoneReadScope = "Only computers visible to this phone. Other computers may be offline or not shared.";
 
 /** Budget one spoken answer across the fleet. Retain the responsive owners in
  * directory order. A late transport cannot mutate the returned snapshot, even

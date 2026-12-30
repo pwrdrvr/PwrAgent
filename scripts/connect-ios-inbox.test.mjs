@@ -174,7 +174,7 @@ it.each([
   expect(main.textContent).toContain("Nothing else to show.");
 });
 
-it("says nothing waits only when every computer said so", async () => {
+it("limits an empty Inbox to the computers checked, even when an offline laptop was never listed", async () => {
   const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini" }]);
   const { show, main, tick } = await phone(fleet);
   const release = fleet.hold();
@@ -183,7 +183,9 @@ it("says nothing waits only when every computer said so", async () => {
   expect(main.textContent).toContain("Checking Mini…");
   release();
   await tick();
-  expect(main.textContent).toContain("Nothing waits on you.");
+  expect(main.textContent).toContain("Nothing waiting on the computers checked.");
+  expect(main.textContent).toContain("Other computers may be offline or not shared.");
+  expect(main.textContent).not.toContain("Nothing waits on you.");
   expect(main.querySelector(".inbox-gaps")).toBeNull();
 });
 

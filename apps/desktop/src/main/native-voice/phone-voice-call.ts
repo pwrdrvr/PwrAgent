@@ -11,7 +11,7 @@ import { isVoiceApproval, planVoiceRequest } from "./voice-request";
 import { mergeCard, mergeQuestion, sameMergeCard, type MergeTarget, type VoiceMerge } from "./voice-merge";
 import { PhonePlacement } from "./phone-placement";
 import { PhoneFactory, type PhoneBoard } from "./phone-factory";
-import { phoneReads } from "./phone-reads";
+import { phoneReadScope, phoneReads } from "./phone-reads";
 
 const log = getMainLogger("pwragent:phone-voice");
 
@@ -877,7 +877,7 @@ export class PhoneVoiceCall {
     this.show("Waiting on you", items.flatMap(({ owner, item }) => this.row({ backend: item.backend, threadId: item.threadId, title: item.threadTitle, instanceId: owner, needsInput: true }, name)),
       this.shown?.title === "Waiting on you");
     return {
-      partial: partial || items.length > MAX_WAITING,
+      scope: phoneReadScope, partial: partial || items.length > MAX_WAITING,
       ...(complete ? { total: pages.reduce((sum, { page }) => sum + (page?.total ?? 0), 0) } : { incomplete: true }),
       items: items.slice(0, MAX_WAITING).map(({ owner, label, item }) => ({
         key: item.key, ...(owner ? { instanceId: owner } : {}), computer: label, kind: item.kind, label: item.label, title: item.title, detail: item.detail,

@@ -63,7 +63,9 @@ it("keeps voice useful on M4 and M2 while M5 is away, even with a read-only pair
     expect.objectContaining({ computer: "M4", status: "ok" }),
     expect.objectContaining({ computer: "M2", status: "ok" }),
   ]);
-  expect(JSON.stringify((await voice.tool("list_waiting")).value)).not.toContain("M5");
+  const inbox = (await voice.tool("list_waiting")).value;
+  expect(inbox).toMatchObject({ total: 0, partial: false, scope: value.scope });
+  expect(JSON.stringify(inbox)).not.toContain("M5");
   const unknown = (await voice.tool("factory_status", { instanceId: m5 })).value;
   expect(unknown.computers).toMatchObject([{ computer: "Requested computer", status: "unavailable" }]);
   expect(value.items).toEqual(expect.arrayContaining([

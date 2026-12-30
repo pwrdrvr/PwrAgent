@@ -139,8 +139,9 @@ export class InboxScreen {
       const checking = coverage.some(({ state }) => state === "loading");
       const complete = coverage.length > 0 && coverage.every(source => !inboxGap(source));
       const place = this.port.reads.project ? " in " + this.port.reads.project.label : "";
-      // Only every computer together can say that nothing waits.
-      const text = term ? "No loaded item matches." : checking ? "" : complete ? "Nothing waits on you" + place + "."
+      // A computer that was offline at launch may never have appeared.
+      const text = term ? "No loaded item matches." : checking ? "" : complete
+        ? "Nothing waiting" + place + " on the computers checked. Other computers may be offline or not shared."
         : "Nothing else to show" + place + ".";
       if (this.tail.textContent !== text) this.tail.textContent = text;
       if (text) nodes.push(this.tail);

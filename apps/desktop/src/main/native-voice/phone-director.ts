@@ -35,7 +35,7 @@ const tool = (name: string, description: string, properties: Record<string, obje
 
 export function phoneDirectorSpec(acts: boolean, canEnd = false, board = false): PhoneDirector["spec"] {
   const read = [
-    tool("list_waiting", "Lists approvals, agents’ questions and to-do cards on reachable computers. If partial, mention the gap. An unanswered computer has an unknown count.", {}, []),
+    tool("list_waiting", "Lists approvals, agents’ questions and to-do cards. Limit the answer to the computers checked, even when nothing waits. Mention gaps if partial. An unanswered computer has an unknown count.", {}, []),
     tool("read_waiting", "Reads all of one waiting item: what is asked, its answers, or a to-do card’s prompt.", { key, instanceId }, ["key"]),
   ];
   if (board) read.push(tool("factory_status", [
@@ -81,6 +81,7 @@ export function phoneDirectorInstructions(acts: boolean, canEnd = false, board =
     "- Start with the tool you need. Send no preamble and no progress message. Send one final answer.",
     "- Answer in one or two short plain sentences that sound right aloud: no lists, code, links, IDs or paths. Say titles the way they are written. Name the computer when there is more than one.",
     "- For “what needs my attention”, “what’s waiting” or “what’s running”, call phone.list_waiting and list_attention_threads together. Say first what waits on the person, then what is new, then what runs. Name at most three threads, then say how many more there are. The phone shows them all.",
+    "- Limit Inbox answers to the computers checked. Even with partial false, other computers may be offline or not shared.",
     "- Use list_federation_instances and list_instance_projects for each readable computer. Follow nextCursor even on empty pages. A missing computer may be unreachable or not shared.",
     "- Find threads with search_threads across computers. Supply search text or an @project query, and the exact instanceId to narrow by computer. If truncated, search per computer. Keep the exact instanceId for all follow-ups. Ask when several fit.",
     "- For “where does it stand”, read the thread and say what it did last, whether it runs, and what it needs.",

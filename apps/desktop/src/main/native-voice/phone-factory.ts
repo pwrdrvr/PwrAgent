@@ -1,7 +1,7 @@
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
 import type { ConnectFactoryBoardRow as Row } from "@pwragent/shared/contracts/pwf3-registry";
 import type { PhoneComputer, PhoneReach } from "./phone-voice-call";
-import { maxPhoneComputers, phoneReads } from "./phone-reads";
+import { maxPhoneComputers, phoneReadScope, phoneReads } from "./phone-reads";
 
 type Missing = "offline" | "denied" | "update" | "unavailable";
 export type PhoneBoard = { status: Missing } | {
@@ -124,7 +124,7 @@ export class PhoneFactory {
       // Reachable peers alone give us no evidence of the full fleet on a cold call.
       const visibleAnswersComplete = computers.length > 0 && !omitted && computers.every(row => row.status === "ok" && !row.partial);
       return {
-        scope: id ? "Only the requested computer." : "Only computers visible to this phone. Other computers may be offline or not shared.",
+        scope: id ? "Only the requested computer." : phoneReadScope,
         complete: !!id && visibleAnswersComplete, visibleAnswersComplete,
         computers, omitted, items: matches.slice(0, limit), more: Math.max(0, matches.length - limit),
       };
