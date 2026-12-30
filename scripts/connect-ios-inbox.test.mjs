@@ -1025,3 +1025,56 @@ it("Factory drops a revoked link’s late page and invalidates detached controls
   await page.tick();
   expect(page.main.textContent).not.toContain("Paused");
 });
+
+it("Factory hands the actual work thread to its own computer and leaves the approval there until confirmed", async () => {
+  const { workflowFleet } = await import("./ios-workflow-fixture.mjs");
+  const machine = (id, name) => ({
+    id, name, version: 21,
+    threads: [{ id: "thread-build", title: "Run checks", updatedAt: start, attention: "approval" }],
+    items: [waiting("build", "approval", "Review " + name, minutes(1), command())],
+    board: [tuple("workflow", "needs_you", "Run checks", "app", "Store").set(10, tuple("thread-build", "codex"))],
+  });
+  const fleet = workflowFleet([machine(studio, "Studio"), machine(mini, "Mini")]);
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  await page.pick("Store · Mini");
+  await page.press("Open work thread", page.main);
+  expect(document.getElementById("back").textContent).toContain("Factory");
+  const approval = document.querySelector(".thread-ask");
+  expect(approval.textContent).toContain("Review Mini");
+  approval.click();
+  await page.tick();
+  expect(page.button("Approve once")).toBeDefined();
+  expect(fleet.calls.filter(c => c.tag === "item").map(c => c.machine)).toEqual([mini]);
+  for (const label of ["Run checks", "Factory"]) {
+    const back = document.getElementById("back");
+    expect(back.textContent).toContain(label);
+    back.click();
+    await page.tick(400);
+  }
+  expect(page.main.querySelector(".factory-bar select").selectedOptions[0].textContent).toBe("Store · Mini");
+  expect(fleet.calls.filter(c => c.tag === "command" || c.tag === "decide")).toEqual([]);
+});
+
+it("Factory opens only the owner's matching to-do and returns to the board", async () => {
+  const card = { id: "build", backend: "codex", threadId: "thread-build", title: "Inspect the queue", project: "Store",
+    kind: "note", updatedAtMs: 5n };
+  const item = waiting("todo:build", "todo", card.title, minutes(2), { todo: { todo: card, sections: [] } });
+  const fleet = inboxFleet([{ id: studio, name: "Studio" }, { id: mini, name: "Mini", items: [item] }], {
+    version: 21, answer(owner, method, params) {
+      if (method === "collection.read" && params.get(2)?.get?.(2) === board) return boardPage(owner.id === mini
+        ? [tuple("backlog", "needs_you", "Waiting for input").set(11, "build")] : []);
+    },
+  });
+  const page = await phone(fleet);
+  await page.show();
+  await page.press("Factory", page.main);
+  await page.press("Review to-do", page.main);
+  expect(page.detail.textContent).toContain(card.title);
+  expect(document.getElementById("back").textContent).toContain("Factory");
+  document.getElementById("back").click();
+  await page.tick(400);
+  expect(page.main.textContent).toContain("Waiting for input");
+  expect(fleet.calls.filter(c => c.tag === "command" || c.tag === "decide")).toEqual([]);
+});

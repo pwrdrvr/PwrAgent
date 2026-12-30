@@ -590,3 +590,15 @@ it("recovers once when both connections fail and there is no outstanding action"
   expect(page.voice.querySelector(".voice-words").textContent).toContain("Check before asking again.");
   expect(decided(page)).toHaveLength(0);
 });
+
+it("reports Factory by voice and presents the owner's thread without navigating or taking action", async () => {
+  const page = await phone();
+  await page.call();
+  await page.tell({ kind: "tool", use: 1, tool: "factory_status", state: "running" });
+  expect(page.state()).toBe("Checking Factory");
+  await page.tell({ kind: "tool", use: 1, tool: "factory_status", state: "done" },
+    { kind: "threads", title: "Factory", threads: [{ owner: mini, backend: "codex", threadId: "billing", title: "Billing", computer: "Mini" }] });
+  expect(page.voice.querySelector(".voice-thread").textContent).toBe("BillingMini");
+  expect(page.voice.open).toBe(true);
+  expect(page.at("detail").hidden).toBe(true);
+});

@@ -61,7 +61,8 @@ import { firstRows, gapPages, moreRows, mostRows, newest, sameMessage, storable,
 import { TodoReads } from "./todo-reads";
 import { InboxScreen, type InboxReturn } from "./inbox";
 import { FactoryScreen } from "./factory";
-import { factoryPage } from "./factory-reads";
+import { FactoryBoard } from "./factory-board";
+import { boardPage, factoryPage } from "./factory-reads";
 import { InboxReads, type InboxRoute } from "./inbox-reads";
 import { ThreadStrip } from "./thread-strip";
 import { hideToast, toast } from "./toast";
@@ -1470,7 +1471,7 @@ type ReviewReturn = {
   scroll: number;
 };
 /** Where Back goes from a thread that another screen opened. */
-type ReturnTo = ReviewReturn | { label: string; dreaming(): void } | { label: string; inbox: InboxReturn };
+type ReturnTo = ReviewReturn | { label: string; returnToFeed(): void } | { label: string; inbox: InboxReturn };
 
 /** Where a transcript opens. Without one it opens at the newest message. */
 type Place = {
@@ -1629,7 +1630,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     reads: inboxReads, only: inboxFilter, query: () => controls.viewFilter("Inbox").query,
     viewer: host => byHost.get(host)?.viewer, undo: undoPort,
     openThread: (host, thread, back, problem) => connect(host, thread, undefined,
-      back ? { label: back.item.label, inbox: back } : factory.active ? { label: "Dreaming", dreaming: () => factory.returned() } : undefined,
+      back ? { label: back.item.label, inbox: back } : board.active ? boardReturn() : factory.active ? { label: "Dreaming", returnToFeed: () => factory.returned() } : undefined,
       undefined, problem),
     push(name, previous, again, label) {
       const view = pushView(name, previous, "‹ " + label);
@@ -1652,9 +1653,19 @@ function openDashboard(returnTo?: ReviewReturn) {
   });
   const factory = new FactoryScreen(() => { render(); }, from => inbox.open(from), (route, child, title) => {
     connect(route.host, { id: child.threadId, backend: child.backend, remote: route.remote, machine: route.name, title },
-      undefined, { label: "Dreaming", dreaming: () => factory.returned() });
+      undefined, { label: "Dreaming", returnToFeed: () => factory.returned() });
   });
-  signal.addEventListener("abort", () => factory.follow([], () => undefined), { once: true });
+  const boardReturn = () => ({ label: "Factory", returnToFeed: () => board.returned() });
+  const board: FactoryBoard = new FactoryBoard(() => render(), from => inbox.open({
+    ...from, back: { label: "Factory", run: () => popView(() => board.returned()) },
+  }), (route, thread, title) => {
+    connect(route.host, { id: thread.threadId, backend: thread.backend, remote: route.remote, machine: route.name, title },
+      undefined, boardReturn());
+  });
+  signal.addEventListener("abort", () => {
+    factory.follow([], () => undefined);
+    board.follow([], () => undefined);
+  }, { once: true });
   let inboxes: InboxRoute[] = [];
   let selectionId = 0;
   let reviewView: { reads: AbortController; owner: Owner; viewer?: Viewer; item: Work; key: string; baseline: string; shown: string; back: string; verifying: boolean;
@@ -2590,7 +2601,8 @@ function openDashboard(returnTo?: ReviewReturn) {
   for (const node of dock.querySelectorAll<HTMLButtonElement>("[data-tab]")) {
     node.onclick = () => {
       const next = node.dataset.tab as Exclude<Tab, "Settings">;
-      if (next === "Inbox" && factory.active) {
+      if (next === "Inbox" && (factory.active || board.active)) {
+        board.close();
         factory.close();
         show(next);
       } else if (tab !== next || reviewView || settingsScreen.open) show(next);
@@ -2603,7 +2615,7 @@ function openDashboard(returnTo?: ReviewReturn) {
   }
 
   function loadMore() {
-    if (tab === "Inbox") return factory.active ? undefined : inbox.more();
+    if (tab === "Inbox") return factory.active || board.active ? undefined : inbox.more();
     let available = 4 - owners.filter(o => o.busy || o.reading?.()).length;
     for (const owner of owners) {
       if (available <= 0) break;
@@ -3172,8 +3184,10 @@ function openDashboard(returnTo?: ReviewReturn) {
     remoteLabels = resolveRemoteLabels(owners, routes, filter || undefined);
     for (const owner of owners) if (owner.window) owner.todoReads?.follow(owner.window);
     inboxes = inboxRoutes(owners, routes, id => remoteLabels.get(id));
-    inboxReads.follow(inboxes, tab === "Inbox" && !factory.active);
-    factory.follow(tab === "Inbox" ? inboxes.filter(inboxFilter) : [], id => inboxReads.link(id), !!detailPane.hidden);
+    inboxReads.follow(inboxes, tab === "Inbox" && !factory.active && !board.active);
+    const visibleInboxes = tab === "Inbox" ? inboxes.filter(inboxFilter) : [];
+    factory.follow(visibleInboxes, id => inboxReads.link(id), !!detailPane.hidden);
+    board.follow(detailPane.hidden ? visibleInboxes : [], id => inboxReads.link(id));
     inboxChanged?.();
     catalog.refresh();
     followLaunch?.();
@@ -3193,7 +3207,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       drawReviewTodo();
     }
     settingsScreen.update();
-    title.textContent = tab === "Inbox" && factory.active ? "Dreaming" : tab;
+    title.textContent = tab === "Inbox" && board.active ? "Factory" : tab === "Inbox" && factory.active ? "Dreaming" : tab;
     for (const node of dock.querySelectorAll<HTMLButtonElement>("[data-tab]")) {
       if (node.dataset.tab === tab) node.setAttribute("aria-current", "page");
       else node.removeAttribute("aria-current");
@@ -3376,8 +3390,14 @@ function openDashboard(returnTo?: ReviewReturn) {
       for (const group of groups) if (group !== "Needs you") threads(group);
     } else if (tab === "Inbox") {
       todoCards.clear();
-      nodes.push(...factory.render(inboxes.filter(inboxFilter), controls.viewFilter("Inbox").query));
-      if (factory.active) inbox.changed();
+      const query = controls.viewFilter("Inbox").query;
+      if (board.active) nodes.push(...board.render(visibleInboxes, query));
+      else {
+        const dreaming = factory.render(visibleInboxes, query);
+        if (factory.active) nodes.push(...dreaming);
+        else nodes.push(board.entries(dreaming[0]!));
+      }
+      if (factory.active || board.active) inbox.changed();
       else nodes.push(...inbox.render());
     } else if (tab === "Threads") {
       todoCards.clear();
@@ -3624,6 +3644,12 @@ function inboxRoutes(owners: Owner[], routes: ReturnType<typeof through<Owner>>,
     const { host, viewer } = owner, { remote } = route;
     found.set(route.id, { host, session: viewer, state,
       ...(viewer && {
+        ...(viewer.connect < Pwf3ConnectVersion.factoryBoard || (viewer.navigation ?? 0) < 5 || !viewer.todos
+          ? { boardUpdate: displayName(host) }
+          : (remote ? version ?? 0 : viewer.connect) < Pwf3ConnectVersion.factoryBoard ? { boardUpdate: route.name }
+            : (viewer.scopes & 3) === 3 && route.todos && {
+              board: async () => boardPage(await viewer.read("collection.read", tuple(11, tuple("feed", "connect-factory-board"), undefined, 200), remote)),
+            }),
         ...(viewer.connect < Pwf3ConnectVersion.factoryFeed && { factoryGateway: displayName(host) }),
         ...(viewer.connect >= Pwf3ConnectVersion.factoryFeed && (version ?? viewer.connect) >= Pwf3ConnectVersion.factoryFeed
           && (viewer.scopes & 3) === 3 && route.todos && {
@@ -4554,8 +4580,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       skipNextPopAnim = false;
       return opens.back();
     }
-    if (returnTo && "dreaming" in returnTo && activeDashboard && !activeDashboard.signal.aborted) {
-      return popView(returnTo.dreaming);
+    if (returnTo && "returnToFeed" in returnTo && activeDashboard && !activeDashboard.signal.aborted) {
+      return popView(returnTo.returnToFeed);
     }
     const review = returnTo && "reviewKey" in returnTo ? returnTo : undefined;
     if (!activeDashboard || activeDashboard.signal.aborted) openDashboard(review);

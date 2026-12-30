@@ -21,6 +21,8 @@ export type InboxRoute = {
   /** An older build still sends its to-dos to Attention. */
   todos?: boolean;
   factoryGateway?: string;
+  board?(): Promise<ReturnType<typeof import("./factory-reads").boardPage>>;
+  boardUpdate?: string;
   factory?(): Promise<ReturnType<typeof import("./factory-reads").factoryPage>>;
   /** Whether it takes answers from this iPhone. */
   writable: boolean;

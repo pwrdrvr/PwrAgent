@@ -1,4 +1,4 @@
-import { connectFactoryMetadata, connectDreamingRow, type ConnectDreamingRow } from "../../packages/shared/src/contracts/pwf3-registry";
+import { connectFactoryBoardRow, connectFactoryMetadata, connectDreamingRow, type ConnectDreamingRow } from "../../packages/shared/src/contracts/pwf3-registry";
 import { ReadError } from "../../packages/federation/relay/viewer";
 import { type DetCbor, WireErrorCode } from "../../packages/shared/src/contracts/pwf3";
 import { decodeValue } from "../../packages/shared/src/contracts/pwf3-schema";
@@ -10,15 +10,22 @@ export function factoryPage(page: Map<number, DetCbor>) {
   return { rows: rows.map(row => decodeValue(connectDreamingRow, row)), total };
 }
 
-type Page = { rows: ConnectDreamingRow[]; total: number };
-type Source = { id: string; link: object; read(): Promise<Page> };
-type Entry = { source: Source; result?: Page; pending: boolean; checked?: number; error?: "denied" | "failed" };
+export function boardPage(page: Map<number, DetCbor>) {
+  const rows = page.get(6);
+  const { total } = decodeValue(connectFactoryMetadata, page.get(10));
+  if (!Array.isArray(rows) || rows.length > 200 || total < rows.length) throw Error("Invalid Factory page");
+  return { rows: rows.map(row => decodeValue(connectFactoryBoardRow, row)), total };
+}
+
+type Page<Row> = { rows: Row[]; total: number };
+type Source<Row> = { id: string; link: object; read(): Promise<Page<Row>> };
+type Entry<Row> = { source: Source<Row>; result?: Page<Row>; pending: boolean; checked?: number; error?: "denied" | "failed" };
 
 /** One bounded read per visible owner on entry or explicit refresh. An old
  * pairing, revoked link or dismissed page cannot publish into its successor. */
-export class FactoryReads {
-  private readonly entries = new Map<string, Entry>();
-  private readonly waiting = new Set<Entry>();
+export class FactoryReads<Row = ConnectDreamingRow> {
+  private readonly entries = new Map<string, Entry<Row>>();
+  private readonly waiting = new Set<Entry<Row>>();
   private active = 0;
 
   constructor(private readonly changed: () => void) {}
@@ -29,7 +36,7 @@ export class FactoryReads {
 
   status(id: string) { return this.entries.get(id); }
 
-  follow(sources: Source[], refresh = false, supersede = false) {
+  follow(sources: Source<Row>[], refresh = false, supersede = false) {
     const wanted = new Set(sources.map(source => source.id));
     for (const [id, entry] of this.entries) if (!wanted.has(id)) {
       this.entries.delete(id);
@@ -39,7 +46,7 @@ export class FactoryReads {
       const prior = this.entries.get(source.id);
       if (prior && prior.source.link === source.link && (!refresh || prior.pending && !supersede)) continue;
       if (prior) this.waiting.delete(prior);
-      const entry: Entry = { source, pending: true };
+      const entry: Entry<Row> = { source, pending: true };
       if (prior?.source.link === source.link) entry.result = prior.result;
       this.entries.set(source.id, entry);
       this.waiting.add(entry);
@@ -56,9 +63,9 @@ export class FactoryReads {
     }
   }
 
-  private async load(entry: Entry) {
+  private async load(entry: Entry<Row>) {
     const { source } = entry;
-    let result: Entry["result"];
+    let result: Entry<Row>["result"];
     try { result = await source.read(); }
     catch (error) {
       entry.error = error instanceof ReadError && error.code === WireErrorCode.ERR_SCOPE_DENIED ? "denied" : "failed";

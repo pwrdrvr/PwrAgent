@@ -38,6 +38,7 @@ const STATES: Record<VoiceState, string> = {
 };
 /** What a tool does, in the person's words. A name that is missing here still says that work goes on. */
 const TOOLS: Record<string, string> = {
+  factory_status: "Checking Factory",
   list_waiting: "Checking what waits on you", read_waiting: "Reading a request", ask_for_approval: "Preparing a question", answer_question: "Sending your answer",
   mark_todo_done: "Closing a to-do", list_attention_threads: "Checking your threads", search_threads: "Looking for a thread", search_federation_threads: "Looking for a thread",
   read_thread: "Reading the thread", get_thread_status: "Checking the thread", open_thread: "Opening the thread", send_message_to_thread: "Sending your message",
