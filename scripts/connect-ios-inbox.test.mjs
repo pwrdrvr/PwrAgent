@@ -1312,7 +1312,8 @@ it("Dreaming keeps legacy Factory workflows only on computers lacking the board"
   expect(page.main.textContent).toContain("Studio notice");
   expect(page.main.textContent).toContain("Mini workflow");
   expect(page.main.textContent).toContain("Mini notice");
-  expect(page.main.textContent).toContain("Studio scan");
+  expect(Array.from(page.main.querySelectorAll(".dream-scan strong"), node => node.textContent))
+    .toEqual(expect.arrayContaining(["Store · Studio", "Store · Mini"]));
 });
 
 it("follows visible work titles even when the inventory arrives later, without another board read", async () => {
