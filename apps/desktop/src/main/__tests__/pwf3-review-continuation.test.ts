@@ -107,17 +107,20 @@ it("budgets one recovery card for a hidden next step", async () => {
   expectSqliteWriteBudget({ scenario: "review-hidden-step", note: "One unseen review step returned to the operator.", writes });
 });
 
-it("repairs a failed recovery write once, including after the operator settles the card", async () => {
+it.each([1, 2])("repairs %s recovery write failure(s) without reopening settled cards", async failures => {
   const { backend, cards } = await fixture(true, "gateway");
-  const add = vi.spyOn(cards, "add").mockImplementationOnce(() => { throw new Error("write failed"); });
+  const add = vi.spyOn(cards, "add");
+  for (let i = 0; i < failures; i++) add.mockImplementationOnce(() => { throw new Error("write failed"); });
   const edit = () => backend.cancelScheduledThreadAction({ id: "id", expectedReviewContinuation: null });
-  await expect(edit()).rejects.toThrow();
-  expect(cards.list(thread)).toEqual([]);
+  if (failures === 2) {
+    await expect(edit()).rejects.toThrow();
+    expect(cards.list(thread)).toEqual([]);
+  }
   await edit();
   const [card] = cards.list(thread);
   expect(card.action).toMatchObject({ prompt: continuation });
   cards.resolve({ id: card.id, status: "done" });
   await edit();
   expect(cards.list({ ...thread, status: "all" })).toEqual([expect.objectContaining({ status: "done" })]);
-  expect(add).toHaveBeenCalledTimes(2);
+  expect(add).toHaveBeenCalledTimes(failures + 1);
 });

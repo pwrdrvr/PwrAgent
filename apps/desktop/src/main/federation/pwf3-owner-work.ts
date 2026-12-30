@@ -26,9 +26,16 @@ export async function recoverHiddenReviewStep(
   // A cancel can commit before the card write fails. A retry repairs that
   // gap, but must never reopen a card the operator has already settled.
   const placement = await readThreadTodoPlacement(registry, thread);
-  if (retry && todos.list({ ...thread, status: "all" }).some(card => card.key === key)) return;
-  addReviewNextStepCard(todos, thread, placement,
+  const recorded = () => todos.list({ ...thread, status: "all" }).some(card => card.key === key);
+  if (retry && recorded()) return;
+  const save = () => addReviewNextStepCard(todos, thread, placement,
     "This review was edited or removed on a computer that couldn't show its next step. The step wasn't sent.", step, key);
+  try {
+    save();
+  } catch {
+    // The cancelled row can disappear before the viewer can retry.
+    if (!recorded()) save();
+  }
 }
 
 /** Released viewers reject an Auto-fix status with a field they do not know. */
