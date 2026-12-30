@@ -277,9 +277,9 @@ The phone's worker differs from the desktop Director's:
   ignores the field, so the person is told to update it.
 - It gets a short list of ordinary tools and a `phone` namespace: `list_waiting`,
   `read_waiting`, `ask_for_approval`, `answer_question`, `mark_todo_done` and
-  `set_computer_use`. It
-  has no tool to stop a thread, merge, or run Factory. A phone that is paired to
-  read only gets no tool that acts.
+  `set_computer_use`. Compatible phones also get `factory_status` for reads.
+  It cannot stop a thread, change Factory settings or start an automation.
+  A phone paired to read only gets no tool that acts.
 - Every call passes [`PhoneVoiceCall`](../apps/desktop/src/main/native-voice/phone-voice-call.ts).
   It checks the phone's live grant on the named computer, passes only listed
   arguments, starts threads with default access, and leaves out computers that
@@ -324,6 +324,27 @@ The phone's worker differs from the desktop Director's:
   checkout says nothing about unreserved work on that computer.
 - Each action is logged with `source: "phone-voice"` and a short hash of the
   phone's key. Messages it sends show “Phone voice” as their origin.
+
+### Factory during a call
+
+The gateway reads the same owner projection as **Inbox → Factory**. It checks
+the phone's current read permission, route and session at each owner. It
+never borrows the desktop Agent's permissions. A snapshot covers up to
+32 visible computers, four reads at a time with one four-second deadline.
+One sleeping laptop can leave a gap while the others still answer.
+
+`visibleAnswersComplete` describes only the owners the call can see. A
+fresh call cannot enumerate offline computers. Only an exact computer
+query can report `complete`. A project filter matches names within that
+scope. Count workflow and backlog items separately from project summaries.
+Use the instance, backend and thread together for follow-ups. A to-do key
+opens a fresh Inbox read on that exact owner. Spending, lease and approval
+policy still belong to that computer.
+
+After a control reconnect, drop cached Inbox reads, late read results and
+unsubmitted spoken confirmations. The item stays in the Inbox. Retain a
+decision already in flight until its result is known or reported uncertain.
+Do not send the action again on the replacement line.
 
 ### Approving by voice
 

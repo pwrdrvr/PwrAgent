@@ -234,11 +234,25 @@ thread moves nothing. Tap **Newest first** to turn the order around, or choose o
 project. A project is its repository, so its clones and worktrees on every
 computer count as one, and another repository with the same name does not.
 
+Open **Inbox → Factory** to see what needs a decision, what is working,
+what is queued and what is on hold. **Refresh** takes a new snapshot of
+the computers this phone can reach. A project check can be older than
+the snapshot. **Quiet** requires a recent successful check, complete
+coverage and no active work. Missing computers can be absent entirely
+if they were offline before the phone connected.
+
+Open a work thread to inspect its progress or read the full Inbox item
+before deciding. Each action stays on its original computer. If a laptop
+goes offline, its work waits there. Other reachable computers can keep
+working. The board requires CONNECT v26, NAVIGATION v5 and THREAD_TODOS
+on the phone link and a compatible route to each owner. Older computers
+keep the Inbox and Dreaming features they already support.
+
 Open **Inbox → Dreaming** to compare computers or select a single computer and project. **Refresh** reads saved results. The phone refresh time is separate from each computer’s last scan. Only reviews still open from that exact scan count toward its total. A partial result can omit work the phone cannot see. A profile scan can span projects even when the repair targets a single project.
 
 **To review** lists proposed repairs before corrections and guidance. A missing price means cost was unmeasured. **Review repair** opens the whole to-do. Check the project, computer, prompt, provider and access before confirming **Start repair** in a new worktree. Use Back to return to Dreaming. Read-only phones can inspect the card. Both links require CONNECT v20, NAVIGATION v5 and THREAD_TODOS. Older computers keep their existing Inbox and Attention actions.
 
-**In progress** shows started fixes awaiting adoption. Choose **Open fix thread** to inspect the work or a recent setup failure on that computer. After adopting a fix, choose **Mark live** on its owner's desktop. **Measured change** compares recorded samples. For failure rates, a lower percentage of turns with failures, errors or retries is better. Run scans and manage **Schedules** on the owner’s desktop. **Factory** shows holds and recent steps on visible workflows.
+**In progress** shows started fixes awaiting adoption. Choose **Open fix thread** to inspect the work or a recent setup failure on that computer. After adopting a fix, choose **Mark live** on its owner's desktop. **Measured change** compares recorded samples. For failure rates, a lower percentage of turns with failures, errors or retries is better. Run scans and manage **Schedules** on the owner’s desktop. With an older gateway, Dreaming can still show recent Factory workflow steps.
 
 Tap an item to read all of it: the command, the changes, the questions, or the whole
 prompt a to-do starts. Then answer it there. The phone sends what you read along
@@ -279,6 +293,18 @@ the iPhone to the voice service. Ask what needs your attention, and the threads 
 names appear on the screen to tap. It can open a thread, read where it stands, reply,
 steer, start a thread, answer an agent’s question and close a to-do. It can do only
 what this iPhone’s pairing allows on each computer.
+
+Ask GPT Live “How’s Factory on my Mini?” or “What’s holding up Storefront?”
+The answer covers the computers visible through the computer hosting the
+call. A separate pairing can show more work on screen. Ask to read the
+waiting item, or to steer the named thread on its own computer. Changes
+to Factory automation, spending and grants stay on the computer.
+
+Before leaving home, check the connection over cellular while parked.
+Use a paired gateway that will stay online, with Codex signed in. A call
+doesn't transfer to a different computer. When the control connection
+changes, the app clears unanswered spoken prompts. Ask it to read the
+item again. Check the outcome of a submitted action before repeating it.
 
 The voice cannot approve anything itself. It reads one request out, and then your own
 “yes” approves exactly that request. A request that cannot be read out whole, that
