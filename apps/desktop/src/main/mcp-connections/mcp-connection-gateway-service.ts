@@ -33,7 +33,7 @@ import { isMcpError, isStreamableHttpError, loadedMcpTypes, mcpClient, mcpClient
 import { McpInitializationTransport } from "./mcp-initialization-transport";
 import { McpDiscovery, discoveryFailure, isMcpDiscoveryError, mcpDiscoveryContext, mcpDiscoveryPhaseContext, mcpRequestSignalContext, waitForMcp } from "./mcp-discovery";
 import { listedMcpSkills, offersMcpSkills, skillsAwareInstructions } from "./mcp-skills-relay";
-import { listUpstreamTools, McpModernStdioTransport } from "./mcp-modern-stdio";
+import { createRemoteMcpTransport, listUpstreamTools, McpModernTransport } from "./mcp-modern-transport";
 import { MAX_MCP_CONTEXT_RESULT_BYTES, mcpContextMethods, parseMcpContextRequest, type McpContextRequest } from "./mcp-gateway-context";
 import { unrelayedMcpCapabilities } from "./mcp-bridge-capabilities";
 import { createBoatHttpFetch } from "./boat-api";
@@ -1396,7 +1396,7 @@ export class McpConnectionGatewayService {
       const abort = (): void => { void transport?.close().catch(() => undefined); };
       controller.signal.addEventListener("abort", abort, { once: true });
       try {
-        const upstream = launch.mcpEvents ? new McpModernStdioTransport(transport) : transport;
+        const upstream = launch.mcpEvents ? new McpModernTransport(transport) : transport;
         await client.connect(upstream, { timeout: this.stdioTestTimeoutMs, signal: controller.signal });
         connected = true;
         const toolCount = await countSettingsTestTools(client, () => ({
@@ -1407,7 +1407,7 @@ export class McpConnectionGatewayService {
         return {
           ok: true,
           command: launch.command,
-          ...(upstream instanceof McpModernStdioTransport ? { eventDiscovery: upstream.eventDiscovery } : {}),
+          ...(upstream instanceof McpModernTransport ? { eventDiscovery: upstream.eventDiscovery } : {}),
           ...(version?.name ? { serverName: version.name } : {}),
           ...(version?.version ? { serverVersion: version.version } : {}),
           toolCount,
@@ -5024,17 +5024,14 @@ export class McpConnectionGatewayService {
         fetchFn: hopFetch,
         connectionId: connection.id,
       });
-      const { StreamableHTTPClientTransport } = await mcpClientStreamableHttp.load();
-      transport = new StreamableHTTPClientTransport(serverUrl, { fetch: fetchFn });
+      transport = await createRemoteMcpTransport(serverUrl, fetchFn, options.clientName, options.discovery.signal);
     } else {
       const coordinator = await this.ensureCoordinatorFor(connection);
       if (!(await coordinator.configured())) {
         throw new Error(`${connection.displayName} needs to be reauthorized in Settings → Plugins & MCPs.`);
       }
-      const { StreamableHTTPClientTransport } = await mcpClientStreamableHttp.load();
-      transport = new StreamableHTTPClientTransport(
-        new URL(connection.serverUrl),
-        { fetch: coordinator.authorizedFetch() },
+      transport = await createRemoteMcpTransport(
+        new URL(connection.serverUrl), coordinator, options.clientName, options.discovery.signal,
       );
     }
     const onClose = options.onClose;
@@ -5138,7 +5135,7 @@ export class McpConnectionGatewayService {
       const onClose = options.onClose;
       if (onClose) client.onclose = () => onClose(client);
       const upstream = connection.kind === "stdio" && launch.mcpEvents
-        ? new McpModernStdioTransport(transport) : transport;
+        ? new McpModernTransport(transport) : transport;
       const observed = new McpInitializationTransport(upstream);
       await client.connect(observed, {
         timeout: options.discovery.remaining(), signal: options.discovery.signal,
@@ -6493,7 +6490,7 @@ export class McpConnectionGatewayService {
             throw new Error("The MCP catalog could not be completely paged.");
           }
         }
-        return { tools, names: [...names], expiresAt };
+        return { tools, names: [...names], expiresAt, credentialGeneration: readDiscovery.catalogCredentialGeneration };
       });
     } catch (error) {
       if (isGatewayCatalogInvalidatedError(signal.reason)) {
@@ -6523,9 +6520,13 @@ export class McpConnectionGatewayService {
     // are checked live and don't change which tool the author reviewed.
     const scriptIdentity = scriptConnectionIdentity(connection);
     const sessionKey = JSON.stringify([token, this.sessionRevisionKey(token, connection.id, client)]);
-    const matchesCurrentState = (): boolean => {
+    const upstream = client.transport instanceof McpInitializationTransport ? client.transport.inner : client.transport;
+    const modern = upstream instanceof McpModernTransport ? upstream : undefined;
+    let listed: GatewayCatalogPayload | undefined;
+    const matchesCurrentState = (catalog = listed): boolean => {
       const current = this.registry.get(connection.id);
       return Boolean(current?.enabled)
+        && (catalog?.credentialGeneration === undefined || catalog.credentialGeneration === modern?.credentialGeneration)
         && this.gatewayEnabled()
         && this.grants.get(token) === grant
         && generation === (this.toolInventoryGenerations.get(connection.id) ?? 0)
@@ -6553,6 +6554,7 @@ export class McpConnectionGatewayService {
           token,
           {
             generation,
+            credentialGeneration: modern?.credentialGeneration,
             sessionKey,
             consentEpoch,
             displayName: connection.displayName,
@@ -6590,6 +6592,7 @@ export class McpConnectionGatewayService {
           },
         );
         fromCache = result.cached;
+        listed = result.entry;
         tools.push(...result.entry.tools);
         toolNames = result.entry.names;
       }
@@ -6933,10 +6936,21 @@ export class McpConnectionGatewayService {
             discovery.close();
             let result: Awaited<ReturnType<Client["callTool"]>>;
             try {
+              if (client.transport instanceof McpInitializationTransport && client.transport.inner instanceof McpModernTransport
+                && !client.transport.inner.matchesHttpRoute(tool.definition)) {
+                throw new McpError(-32020, "The MCP tool's routing headers changed.");
+              }
               toolSent = true;
               result = await client.callTool({ name: tool.toolName, arguments: values.arguments as Record<string, unknown> },
                 undefined, upstreamToolCallOptions(signal, onProgress));
             } catch (error) {
+              if (error instanceof McpError && error.code === -32020 && connection.kind === "remote"
+                && client.transport instanceof McpInitializationTransport && client.transport.inner instanceof McpModernTransport) {
+                // A changed routing annotation changes the definition the caller
+                // approved. Re-list under the caller's next search, never replay.
+                this.gatewayCatalogCache.evictToken(client, token);
+                throw staleGatewayTool(new McpError(error.code, "MCP routing headers did not match the server. Search again before retrying."));
+              }
               if (error instanceof McpError && error.code === ErrorCode.UrlElicitationRequired && interactive && elicitUrl) {
                 throw await this.offerRequiredUrlElicitations(token, client, error, signal);
               }

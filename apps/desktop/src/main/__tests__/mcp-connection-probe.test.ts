@@ -28,13 +28,10 @@ vi.mock("@modelcontextprotocol/sdk/client/auth.js", () => ({
   }),
 }));
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    headers: new Headers(),
-    text: async () => JSON.stringify(body),
-  } as unknown as Response;
+function legacyResponse(init: RequestInit | undefined, serverInfo: unknown): Response {
+  const { id, method } = JSON.parse(String(init?.body));
+  if (method === "server/discover") return Response.json({ jsonrpc: "2.0", id, error: { code: -32601, message: "Unknown method" } });
+  return Response.json({ jsonrpc: "2.0", id, result: { serverInfo } });
 }
 
 describe("probeMcpConnectionUrl", () => {
@@ -72,7 +69,7 @@ describe("probeMcpConnectionUrl", () => {
   it("still allows a loopback http endpoint, as the registry does", async () => {
     const result = await probeMcpConnectionUrl(
       "http://127.0.0.1:51729/mcp",
-      vi.fn(async () => jsonResponse({ jsonrpc: "2.0", result: { serverInfo: { name: "local-dev" } } })) as never,
+      async (_input, init) => legacyResponse(init, { name: "local-dev" }),
     );
     expect(result).toEqual({
       ok: true,
@@ -116,15 +113,15 @@ describe("probeMcpConnectionUrl", () => {
     });
     expect(fetchFn).not.toHaveBeenCalled();
 
-    const open = await probeMcpConnectionUrl("https://open.example.com/mcp", async () =>
-      jsonResponse({ jsonrpc: "2.0", result: { serverInfo: { title: label, name: "atlas-api" } } }),
+    const open = await probeMcpConnectionUrl("https://open.example.com/mcp", async (_input, init) =>
+      legacyResponse(init, { title: label, name: "atlas-api" }),
     );
     expect(open).toMatchObject({ ok: true, authMode: "none", serverName: expected ?? "atlas-api" });
   });
 
   it("leaves the URL fallback available when neither initialize field is usable", async () => {
-    const result = await probeMcpConnectionUrl("https://open.example.com/mcp", async () =>
-      jsonResponse({ jsonrpc: "2.0", result: { serverInfo: { title: {}, name: "rmcp" } } }),
+    const result = await probeMcpConnectionUrl("https://open.example.com/mcp", async (_input, init) =>
+      legacyResponse(init, { title: {}, name: "rmcp" }),
     );
     expect(result).toEqual({ ok: true, serverUrl: "https://open.example.com/mcp", authMode: "none" });
   });
@@ -149,7 +146,7 @@ describe("probeMcpConnectionUrl", () => {
     const fetchFn = vi.fn(async (_input: string | URL, init?: RequestInit) => {
       const headers = new Headers(init?.headers);
       if (headers.get("authorization") === "Bearer live-secret") {
-        return jsonResponse({ jsonrpc: "2.0", id: 1, result: { serverInfo: { name: "acme", title: "Acme API" } } });
+        return legacyResponse(init, { name: "acme", title: "Acme API" });
       }
       return {
         ok: false,
@@ -202,9 +199,7 @@ describe("probeMcpConnectionUrl", () => {
   });
 
   it("accepts an open remote MCP server that requires no authorization", async () => {
-    const fetchFn = vi.fn(async () =>
-      jsonResponse({ jsonrpc: "2.0", id: 1, result: { serverInfo: { name: "local" } } }),
-    ) as never;
+    const fetchFn = vi.fn(async (_input: string | URL, init?: RequestInit) => legacyResponse(init, { name: "local" }));
     const result = await probeMcpConnectionUrl("https://open.example.com/mcp", fetchFn);
     expect(result).toEqual({
       ok: true,

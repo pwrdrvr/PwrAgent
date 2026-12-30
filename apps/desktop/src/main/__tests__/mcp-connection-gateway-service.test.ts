@@ -302,6 +302,7 @@ describe("McpConnectionGatewayService", () => {
       const bearer = new Headers(init?.headers).get("authorization");
       if (init?.method !== "POST") return new Response(null, { status: 405 });
       const message = JSON.parse(String(init.body));
+      if (message.method === "server/discover") return new Response("Initialize first", { status: 400 });
       if (message.method === "tools/call") {
         if (message.params?.arguments?.hold) {
           peerStarted.resolve();
@@ -1116,6 +1117,7 @@ describe("McpConnectionGatewayService", () => {
           });
         }
         const message = JSON.parse(String(init?.body)) as { id?: number; method: string };
+        if (message.method === "server/discover") return new Response("Initialize first", { status: 400 });
         if (message.method === "notifications/initialized") {
           return new Response(null, { status: 202 });
         }
@@ -2380,6 +2382,7 @@ describe("McpConnectionGatewayService", () => {
     const fetchFn = vi.fn(async (input: string | URL, init?: RequestInit) => {
       const url = String(input);
       seenProbeHeaders.push({ url, apiKey: new Headers(init?.headers).get("x-api-key") });
+      if (new Headers(init?.headers).get("Mcp-Method") === "server/discover") return new Response(null, { status: 400 });
       return new Response(
         JSON.stringify({ jsonrpc: "2.0", id: 1, result: { serverInfo: { name: "Acme" } } }),
         { status: 200, headers: { "content-type": "application/json" } },

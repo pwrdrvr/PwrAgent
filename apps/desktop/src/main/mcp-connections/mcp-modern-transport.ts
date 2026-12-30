@@ -1,16 +1,19 @@
+import { isDeepStrictEqual } from "node:util";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { Transport, TransportSendOptions } from "@modelcontextprotocol/sdk/shared/transport.js";
-import type { JSONRPCMessage, JSONRPCRequest, ListToolsResult, RequestId, Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { JSONRPCMessage, JSONRPCRequest, ListToolsResult, RequestId, Result, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { MCP_SKILLS_EXTENSION } from "./mcp-skills-relay";
 import { MAX_MCP_CONTEXT_RESULT_BYTES } from "./mcp-gateway-context";
 import { mcpDiscoveryContext } from "./mcp-discovery";
 import { prepareJsonSchemaValidator, type CompiledSchema } from "./mcp-gateway-catalog";
 import { McpInitializationTransport } from "./mcp-initialization-transport";
-import { loadedMcpTypes, mcpTypes } from "./mcp-sdk";
+import { loadedMcpTypes, mcpClientStreamableHttp, mcpTypes } from "./mcp-sdk";
+import { MCP_EVENTS_EXTENSION, MCP_MODERN_VERSION, modernMcpError, modernMcpMetadata, modernServer } from "./mcp-modern-protocol";
+import { discoverMcpHttp, McpModernHttpTransport, type McpHttpSource } from "./mcp-modern-http";
+import { mcpHeaderBindings, type McpHeaderBinding } from "./mcp-http-routing";
+import { getMainLogger } from "../log";
 
-const PREFIX = "io.modelcontextprotocol/";
-const EVENTS = PREFIX + "events";
-const VERSION = "2026-07-28";
+const log = getMainLogger("pwragent:mcp-connections");
 // The v1 SDK uses numeric ids. A late probe must never answer initialize.
 const PROBE = "pwragent-discover";
 const LIST = "pwragent_events_list";
@@ -41,8 +44,15 @@ const eventTools: Tool[] = [
 ];
 
 type EventRead = { method: "events/list" } | { method: "events/poll"; name: string; limit: number };
-type OutputEntry = { schema: Record<string, unknown>; validator?: Promise<CompiledSchema> };
-type CatalogRead = { generation: number; id?: string };
+type ToolRoute = {
+  bindings?: McpHeaderBinding[];
+  credentialGeneration?: number;
+};
+type ToolMetadata = ToolRoute & {
+  schema?: Record<string, unknown>;
+  validator?: Promise<CompiledSchema>;
+};
+type CatalogRead = { generation: number; id?: string; credentialGeneration?: number };
 type Pending = { method: "tools/list"; first: boolean; read?: CatalogRead }
   | { method: "tools/call"; preparing: boolean; validate?: CompiledSchema }
   | (EventRead & { withProgress: boolean });
@@ -54,7 +64,7 @@ export async function listUpstreamTools(
   client: Client, ...[params, options]: Parameters<Client["listTools"]>
 ): ReturnType<Client["listTools"]> {
   const transport = client.transport instanceof McpInitializationTransport ? client.transport.inner : client.transport;
-  if (transport instanceof McpModernStdioTransport && transport.eventDiscovery !== "legacy") {
+  if (transport instanceof McpModernTransport && transport.eventDiscovery !== "legacy") {
     // The transport parses with ListToolsResultSchema before publishing its
     // validators. Avoid parsing and copying every tool a second time here.
     return await client.request({ method: "tools/list", params }, loadedMcpTypes().ResultSchema, options) as ListToolsResult;
@@ -168,12 +178,28 @@ function probeDeadline(expire: () => void): () => void {
   return () => clearTimeout(timer);
 }
 
+export async function createRemoteMcpTransport(
+  url: URL, source: McpHttpSource, clientName: string, signal: AbortSignal,
+): Promise<Transport> {
+  const fetchFn = typeof source === "function" ? source : source.authorizedFetch();
+  const discovery = await discoverMcpHttp(url, fetchFn, { name: clientName, version: "1.0.0" }, signal);
+  signal.throwIfAborted();
+  if (discovery.kind === "modern") {
+    return new McpModernTransport(new McpModernHttpTransport(url, source, discovery.result));
+  }
+  const { StreamableHTTPClientTransport, StreamableHTTPError } = await mcpClientStreamableHttp.load();
+  if (discovery.kind === "rejected") {
+    throw new StreamableHTTPError(discovery.status, "The MCP endpoint rejected discovery.");
+  }
+  return new StreamableHTTPClientTransport(url, { fetch: fetchFn });
+}
+
 /**
- * One opt-in local command. The SDK and the downstream bridge keep their
- * handshake. Only the subprocess sees the 2026 stateless wire protocol.
+ * The SDK and downstream bridge keep their handshake. HTTP has already
+ * negotiated before connect. Only opt-in stdio commands need a timed probe.
  * One explicit tool call maps to one upstream read, never a polling loop.
  */
-export class McpModernStdioTransport implements Transport {
+export class McpModernTransport implements Transport {
   onclose?: Transport["onclose"];
   onerror?: Transport["onerror"];
   onmessage?: Transport["onmessage"];
@@ -183,13 +209,39 @@ export class McpModernStdioTransport implements Transport {
   private upstreamTools = false;
   private metadata: Record<string, unknown> = {};
   private readonly pending = new Map<RequestId, Pending>();
-  private readonly outputs = new Map<string, OutputEntry>();
-  private outputBytes = 0;
+  private toolMetadata = new Map<string, ToolMetadata>();
+  private partialHttpCatalog?: Map<string, ToolMetadata>;
+  private readonly listedRoutes = new WeakMap<Tool, ToolRoute>();
+  private metadataBytes = 0;
   private nextGeneration = 0;
   private catalogGeneration = 0;
   private continuation?: CatalogRead;
 
   constructor(private readonly inner: Transport, private readonly deadline = probeDeadline) {}
+
+  get credentialGeneration(): number | undefined {
+    return this.inner instanceof McpModernHttpTransport ? this.inner.credentialGeneration : undefined;
+  }
+
+  private metadataFor(name: string): ToolMetadata | undefined {
+    // Pages already returned to a native caller are usable immediately.
+    // Keep the last complete catalog for names the refresh has yet to reach.
+    const entry = this.partialHttpCatalog?.get(name) ?? this.toolMetadata.get(name);
+    return entry?.credentialGeneration === undefined || entry.credentialGeneration === this.credentialGeneration ? entry : undefined;
+  }
+
+  /** A different catalog read on this pooled client may have changed which
+   * arguments leave the body. Check the approved definition just before
+   * callTool, whose synchronous send captures the route before any await. */
+  matchesHttpRoute(tool: Tool): boolean {
+    if (!(this.inner instanceof McpModernHttpTransport) || (this.events && (tool.name === LIST || tool.name === POLL))) return true;
+    const current = this.metadataFor(tool.name)?.bindings;
+    if (!current) return false;
+    const listed = this.listedRoutes.get(tool);
+    if (listed?.credentialGeneration !== undefined && listed.credentialGeneration !== this.credentialGeneration) return false;
+    const approved = listed?.bindings ?? mcpHeaderBindings(tool.inputSchema);
+    return approved === current || isDeepStrictEqual(approved, current);
+  }
 
   get eventDiscovery(): "legacy" | "unavailable" | "available" {
     return !this.modern ? "legacy" : this.events ? "available" : "unavailable";
@@ -207,8 +259,9 @@ export class McpModernStdioTransport implements Transport {
     this.probe?.stop();
     this.probe = undefined;
     this.pending.clear();
-    this.outputs.clear();
-    this.outputBytes = 0;
+    this.toolMetadata.clear();
+    this.partialHttpCatalog = undefined;
+    this.metadataBytes = 0;
     this.continuation = undefined;
   }
 
@@ -229,26 +282,28 @@ export class McpModernStdioTransport implements Transport {
     const { request } = this.probe;
     const id = request.id;
     if ("error" in message) {
-      if (![-32020, -32021, -32022].includes(message.error.code)) return this.fallback();
+      if (!modernMcpError(message.error.code)) return this.fallback();
       this.clear();
       this.onmessage?.({ ...message, id });
       return;
     }
     if (!("result" in message)) return;
     this.clear();
-    const result = message.result;
-    const caps = result.capabilities;
-    // Server identity is optional on the wire, required by the SDK.
-    const info = result._meta?.[PREFIX + "serverInfo"] ?? { name: "MCP server", version: "unknown" };
-    if (!Array.isArray(result.supportedVersions) || !result.supportedVersions.includes(VERSION)
-      || (result.resultType !== undefined && result.resultType !== "complete") || !record(caps) || !record(info)) {
-      this.onmessage?.(failure(id, "Invalid or incompatible MCP discovery result. Expected " + VERSION + "."));
+    this.initializeModern(request, message.result);
+  }
+
+  private initializeModern(request: JSONRPCRequest, result: Result): void {
+    const { id } = request;
+    const server = modernServer(result);
+    if (!server) {
+      this.onmessage?.(failure(id, "Invalid or incompatible MCP discovery result. Expected " + MCP_MODERN_VERSION + "."));
       return;
     }
+    const { capabilities: caps, info = { name: "MCP server", version: "unknown" } } = server;
     this.modern = true;
     this.upstreamTools = record(caps.tools);
     const extensions = record(caps.extensions) ? caps.extensions : {};
-    this.events = record(extensions[EVENTS]);
+    this.events = record(extensions[MCP_EVENTS_EXTENSION]);
     // Do not promise subscriptions/listen, server requests, or native Events
     // to legacy clients. Skills and resources keep their existing read paths.
     const skills = extensions[MCP_SKILLS_EXTENSION];
@@ -308,20 +363,36 @@ export class McpModernStdioTransport implements Transport {
       // successful chain supplies schemas for subsequent calls.
       const { first, read } = pending;
       const current = read && (first ? read.generation > this.catalogGeneration : read === this.continuation);
+      const http = this.inner instanceof McpModernHttpTransport;
+      // A native call carries only a tool name. Never expose a superseded
+      // HTTP page whose header bindings the transport will not install.
+      if (http && (!current || read.generation !== this.nextGeneration)) {
+        return this.onmessage?.(failure(id, "The MCP catalog changed during listing. List tools again."));
+      }
       const tools: unknown[] = [];
-      const outputs = new Map<string, OutputEntry>();
-      let bytes = first ? 0 : this.outputBytes;
+      const entries = new Map<string, ToolMetadata>();
+      let bytes = first ? 0 : this.metadataBytes;
+      const priorSize = first ? 0 : (this.partialHttpCatalog ?? this.toolMetadata).size;
+      const credentialGeneration = result.cacheScope === "public" ? undefined : this.credentialGeneration;
       for (const tool of result.tools) {
         const name = record(tool) ? tool.name : undefined;
         if (this.events && (name === LIST || name === POLL)) continue;
-        if (current && typeof name === "string" && record(tool) && record(tool.outputSchema)) {
+        const bindings = http && record(tool) ? mcpHeaderBindings(tool.inputSchema) : undefined;
+        if (bindings === null) {
+          log.warn("MCP tool omitted due to invalid x-mcp-header annotations", {
+            toolName: typeof name === "string" ? name.slice(0, 128) : undefined,
+          });
+          continue;
+        }
+        if (current && typeof name === "string" && record(tool) && (http || record(tool.outputSchema))) {
           // The bridge can receive arbitrary pages outside gateway search.
-          // Apply the same catalog limits to retained validation metadata.
-          bytes += Buffer.byteLength(JSON.stringify([name, tool.outputSchema]));
-          if (outputs.size + (first ? 0 : this.outputs.size) >= 2_000 || bytes > 2 * 1024 * 1024) {
-            return this.onmessage?.(failure(id, "The MCP output schemas exceed the discovery size limit."));
+          // Commit routing and validation metadata together, within the same budget.
+          const schema = record(tool.outputSchema) ? tool.outputSchema : undefined;
+          bytes += Buffer.byteLength(JSON.stringify([name, schema, bindings]));
+          if (entries.size + priorSize >= 2_000 || bytes > 2 * 1024 * 1024) {
+            return this.onmessage?.(failure(id, "The MCP tool metadata exceeds the discovery size limit."));
           }
-          outputs.set(name, { schema: tool.outputSchema });
+          entries.set(name, { schema, bindings, credentialGeneration });
         }
         tools.push(legacyTool(tool));
       }
@@ -335,11 +406,33 @@ export class McpModernStdioTransport implements Transport {
       });
       if (!parsed.success) return this.onmessage?.(failure(id, "Invalid MCP tool list."));
       if (current) {
-        if (first) this.outputs.clear();
-        for (const [name, entry] of outputs) this.outputs.set(name, entry);
-        this.outputBytes = bytes;
+        const catalog = first ? entries : this.partialHttpCatalog ?? this.toolMetadata;
+        if (!first) {
+          for (const [name, entry] of entries) catalog.set(name, entry);
+        }
+        if (http && parsed.data.nextCursor !== undefined) {
+          // An abandoned refresh must never restore a header that a page
+          // already returned to the caller has replaced or removed.
+          for (const [name, entry] of entries) {
+            const prior = this.toolMetadata.get(name);
+            if (prior && (prior.credentialGeneration !== entry.credentialGeneration
+              || !isDeepStrictEqual(prior.bindings, entry.bindings))) this.toolMetadata.delete(name);
+          }
+          this.partialHttpCatalog = catalog;
+        } else {
+          this.toolMetadata = catalog;
+          this.partialHttpCatalog = undefined;
+        }
+        if (http) {
+          for (const tool of parsed.data.tools) {
+            const entry = entries.get(tool.name);
+            if (entry) this.listedRoutes.set(tool, { bindings: entry.bindings, credentialGeneration });
+          }
+        }
+        this.metadataBytes = bytes;
         this.catalogGeneration = read.generation;
-        this.continuation = parsed.data.nextCursor === undefined ? undefined : { ...read };
+        this.continuation = parsed.data.nextCursor === undefined ? undefined
+          : { ...read, credentialGeneration: read.credentialGeneration ?? credentialGeneration };
       }
       return this.onmessage?.({ ...message, result: parsed.data });
     }
@@ -367,11 +460,8 @@ export class McpModernStdioTransport implements Transport {
 
   async send(message: JSONRPCMessage, options?: TransportSendOptions): Promise<void> {
     if ("method" in message && message.method === "initialize" && "id" in message) {
-      this.metadata = {
-        [PREFIX + "protocolVersion"]: VERSION,
-        [PREFIX + "clientInfo"]: message.params?.clientInfo,
-        [PREFIX + "clientCapabilities"]: { extensions: { [EVENTS]: {}, [MCP_SKILLS_EXTENSION]: {} } },
-      };
+      this.metadata = modernMcpMetadata(message.params?.clientInfo);
+      if (this.inner instanceof McpModernHttpTransport) return this.initializeModern(message, this.inner.discovery);
       this.probe = { request: message, stop: this.deadline(() => this.fallback()) };
       try {
         await this.inner.send({ jsonrpc: "2.0", id: PROBE, method: "server/discover", params: { _meta: this.metadata } });
@@ -397,6 +487,8 @@ export class McpModernStdioTransport implements Transport {
     }
     const { id } = message;
     let { method, params = {} } = message;
+    let bindings: McpHeaderBinding[] | undefined;
+    let expectedGeneration: number | undefined;
     if (method === "tools/list") {
       if (this.events && !this.upstreamTools) return this.onmessage?.({ jsonrpc: "2.0", id, result: { tools: eventTools } });
       const first = params.cursor === undefined;
@@ -405,6 +497,10 @@ export class McpModernStdioTransport implements Transport {
       const readId = mcpDiscoveryContext.getStore()?.catalogReadId;
       const read = first ? { generation: ++this.nextGeneration, id: readId }
         : this.continuation?.id === readId ? this.continuation : undefined;
+      if (this.inner instanceof McpModernHttpTransport && read?.generation !== this.nextGeneration) {
+        return this.onmessage?.(failure(id, "The MCP catalog changed during listing. List tools again."));
+      }
+      expectedGeneration = read?.credentialGeneration;
       this.pending.set(id, { method, first, read });
     } else if (this.events && method === "tools/call" && (params.name === LIST || params.name === POLL)) {
       const args = params.arguments === undefined ? {} : params.arguments;
@@ -421,10 +517,15 @@ export class McpModernStdioTransport implements Transport {
         ...(progressToken !== undefined ? { _meta: { progressToken } } : {}),
       };
     } else if (method === "tools/call") {
-      const entry = typeof params.name === "string" ? this.outputs.get(params.name) : undefined;
-      const pending: Pending = { method, preparing: !!entry };
+      const entry = typeof params.name === "string" ? this.metadataFor(params.name) : undefined;
+      if (this.inner instanceof McpModernHttpTransport && !entry) {
+        return this.onmessage?.(failure(id, "List this server's tools before calling an unknown tool.", -32602));
+      }
+      bindings = entry?.bindings;
+      expectedGeneration = entry?.credentialGeneration;
+      const pending: Pending = { method, preparing: !!entry?.schema };
       this.pending.set(id, pending);
-      if (entry) {
+      if (entry?.schema) {
         // Prepare only the selected tool, before it can have side effects.
         // Concurrent calls share the same compilation, even for schemas too
         // large for the process-wide cache. Each call pins its own validator.
@@ -441,7 +542,15 @@ export class McpModernStdioTransport implements Transport {
       }
     }
     try {
-      await this.inner.send({ ...message, method, params: { ...params, _meta: { ...params._meta, ...this.metadata } } }, options);
+      const meta = { ...params._meta, ...this.metadata };
+      // The v1 client assigns its own numeric request id to tool progress.
+      // A downstream token on another request could alias that handler.
+      if (this.inner instanceof McpModernHttpTransport && (message.method !== "tools/call" || meta.progressToken !== id)) {
+        delete meta.progressToken;
+      }
+      const request = { ...message, method, params: { ...params, _meta: meta } };
+      if (this.inner instanceof McpModernHttpTransport) await this.inner.send(request, options, bindings, expectedGeneration);
+      else await this.inner.send(request, options);
     } catch (error) {
       this.pending.delete(id);
       throw error;

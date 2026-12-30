@@ -131,6 +131,11 @@ export class McpOAuthSessionCoordinator {
     return this.runtimeState;
   }
 
+  /** Local revision only. No credential material leaves the coordinator. */
+  get credentialGeneration(): number {
+    return this.generation;
+  }
+
   get detail(): string | undefined {
     return this.runtimeDetail;
   }
@@ -312,7 +317,7 @@ export class McpOAuthSessionCoordinator {
     this.setState("disconnected");
   }
 
-  authorizedFetch(): FetchLike {
+  authorizedFetch(beforeSend?: (credentialGeneration: number) => void): FetchLike {
     return async (url, init) => {
       // SDK v1 only supplies a session-wide fetch signal. Bind each POST to
       // its caller too, without closing the shared transport or notification GET.
@@ -323,6 +328,7 @@ export class McpOAuthSessionCoordinator {
       }
       init?.signal?.throwIfAborted();
       const initial = await this.tokenSnapshot();
+      beforeSend?.(initial.generation);
       const response = await this.fetchProtectedResource(
         url,
         init,
@@ -347,6 +353,7 @@ export class McpOAuthSessionCoordinator {
         // token's rejection.
       }
       const refreshed = await this.tokenSnapshot();
+      beforeSend?.(refreshed.generation);
       const retried = await this.fetchProtectedResource(
         url,
         init,
@@ -637,6 +644,7 @@ export class McpOAuthSessionCoordinator {
           credential: structuredClone(credential),
           epoch: expectedEpoch,
         };
+        this.generation += 1;
       }
       throw error;
     }

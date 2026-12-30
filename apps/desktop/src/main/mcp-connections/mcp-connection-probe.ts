@@ -6,7 +6,10 @@ import { GITHUB_MCP_PUBLIC_HOST, githubMcpServerUrlHost } from "@pwragent/shared
 import { isMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import { usableRemoteMcpDisplayName } from "@pwragent/shared/mcp-paste-parser";
 import { createMcpIpcTransport } from "./mcp-ipc-http";
-import { isStreamableHttpError, mcpClient, mcpClientAuth } from "./mcp-sdk";
+import { McpHttpResponseError, readMcpHttpResponse } from "./mcp-http-response";
+import { discoverMcpHttp } from "./mcp-modern-http";
+import { MCP_MODERN_VERSION, modernMcpError, modernServer } from "./mcp-modern-protocol";
+import { isMcpError, isStreamableHttpError, mcpClient, mcpClientAuth } from "./mcp-sdk";
 
 type ServerInfo = { title?: unknown; name?: unknown };
 
@@ -123,11 +126,13 @@ function isStorableProbeUrl(url: URL): boolean {
 type InitializeProbe =
   | { kind: "mcp"; serverName?: string }
   | { kind: "oauth_challenge"; scheme?: string; status: number }
-  | { kind: "not_mcp"; status: number }
+  | { kind: "not_mcp" }
+  | { kind: "incompatible_protocol"; message: string }
   | { kind: "unreachable"; detail: string };
 
 /**
- * Ask the endpoint to initialize an MCP session.
+ * Use the same discovery request as the gateway. An older server still
+ * gets its initialize probe within the original deadline.
  *
  * This is the one question that separates "wrong URL" from "right URL, auth
  * PwrAgent cannot hold". A 401 means it is an MCP server behind auth; a
@@ -145,6 +150,21 @@ async function probeInitialize(
     MCP_CONNECTION_PROBE_TIMEOUT_MS,
   );
   try {
+    const clientInfo = { name: "PwrAgent", version: "probe" };
+    const discovery = await discoverMcpHttp(url, fetchFn, clientInfo, controller.signal, extraHeaders);
+    if (discovery.kind === "modern") {
+      return { kind: "mcp", serverName: mcpServerInfoDisplayName(modernServer(discovery.result)?.info) };
+    }
+    if (discovery.kind === "rejected") {
+      const { status, challenge } = discovery;
+      if (status !== 401 && status !== 403) return { kind: "not_mcp" };
+      return { kind: "oauth_challenge", status, scheme: challenge?.split(/[\s,]/, 1)[0]?.toLowerCase() };
+    }
+    controller.signal.throwIfAborted();
+    const initialize = {
+      jsonrpc: "2.0" as const, id: 1, method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo },
+    };
     const response = await fetchFn(url, {
       method: "POST",
       headers: {
@@ -152,18 +172,10 @@ async function probeInitialize(
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
       },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-06-18",
-          capabilities: {},
-          clientInfo: { name: "PwrAgent", version: "probe" },
-        },
-      }),
+      body: JSON.stringify(initialize),
       signal: controller.signal,
     });
+    if (!response.ok) void response.body?.cancel().catch(() => undefined);
     if (response.status === 401 || response.status === 403) {
       const challenge = response.headers.get("www-authenticate") ?? undefined;
       return {
@@ -172,31 +184,20 @@ async function probeInitialize(
         status: response.status,
       };
     }
-    if (!response.ok) {
-      return { kind: "not_mcp", status: response.status };
-    }
-    const text = await response.text();
-    // A streamable-HTTP server answers as SSE, so the JSON-RPC envelope can
-    // arrive inside a `data:` frame rather than as the whole body.
-    const payload = text.includes('"jsonrpc"')
-      ? text.slice(text.indexOf("{", text.indexOf('"jsonrpc"') - 64))
-      : text;
-    try {
-      const parsed = JSON.parse(payload) as {
-        jsonrpc?: unknown;
-        result?: { serverInfo?: ServerInfo };
-      };
-      if (parsed.jsonrpc !== "2.0") {
-        return { kind: "not_mcp", status: response.status };
-      }
-      return {
-        kind: "mcp",
-        serverName: mcpServerInfoDisplayName(parsed.result?.serverInfo),
-      };
-    } catch {
-      return { kind: "not_mcp", status: response.status };
-    }
+    if (!response.ok) return { kind: "not_mcp" };
+    const reply = await readMcpHttpResponse(response, initialize, controller.signal);
+    if ("error" in reply) return { kind: "not_mcp" };
+    return { kind: "mcp", serverName: mcpServerInfoDisplayName(reply.result.serverInfo as ServerInfo | undefined) };
   } catch (error) {
+    if (isMcpError(error) && (modernMcpError(error.code) || error.code === -32601)) {
+      const message = error.code === -32022
+        ? `The server rejected MCP ${MCP_MODERN_VERSION} and offered no compatible version.`
+        : error.code === -32021 ? "The server requires an MCP capability this client does not offer."
+        : error.code === -32020 ? "The server rejected the MCP discovery headers."
+        : "The server did not recognize the MCP discovery request.";
+      return { kind: "incompatible_protocol", message };
+    }
+    if (error instanceof McpHttpResponseError) return { kind: "not_mcp" };
     return {
       kind: "unreachable",
       detail: error instanceof Error ? error.message : String(error),
@@ -260,6 +261,7 @@ export async function probeMcpConnectionUrl(
   const hasHeaders = Boolean(options.headers && Object.keys(options.headers).length > 0);
   if (hasHeaders) {
     const initialize = await probeInitialize(url, fetchFn, options.headers);
+    if (initialize.kind === "incompatible_protocol") return { ok: false, problem: initialize.kind, message: initialize.message };
     if (initialize.kind === "mcp") {
       return {
         ok: true,
@@ -320,6 +322,7 @@ export async function probeMcpConnectionUrl(
   }
 
   const initialize = await probeInitialize(url, fetchFn);
+  if (initialize.kind === "incompatible_protocol") return { ok: false, problem: initialize.kind, message: initialize.message };
   if (initialize.kind === "unreachable") {
     return {
       ok: false,
