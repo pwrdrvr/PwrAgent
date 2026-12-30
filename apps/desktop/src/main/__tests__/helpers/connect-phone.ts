@@ -23,7 +23,7 @@ export interface PhoneTransport {
 
 /** The shipped phone client over the shipped verified ingress. */
 export async function connectPhone(gateway: Gateway, reads: ConnectReads, scopes: bigint, user = phoneIdentity(), verified = true,
-  version?: number, transport?: PhoneTransport) {
+  version?: number | { connect?: number; git: number }, transport?: PhoneTransport) {
   const abort = new AbortController();
   const pin = { id: user.id, key: user.key, scopes };
   const changed = vi.fn(), closed = vi.fn();
@@ -43,8 +43,10 @@ export async function connectPhone(gateway: Gateway, reads: ConnectReads, scopes
     connected(session) { gateway.connectBridge.phone(session); bound.resolve(); },
     local: { pins: () => [pin], pairing: () => false, observe() {}, subscribe: () => () => {} },
   }, () => [pin], verified);
-  // An older build on either end negotiates its own CONNECT version.
-  if (version) options.profiles = new Map(options.profiles).set(13, version);
+  // Limit the actual handshake to the revisions shared with an older build.
+  const connect = typeof version === "number" ? version : version?.connect;
+  if (connect) options.profiles = new Map(options.profiles).set(13, connect);
+  if (typeof version === "object") options.profiles = new Map(options.profiles).set(5, version.git);
   if (transport?.now) options.now = transport.now;
   const session: Session = new Session({
     pause() {}, resume() {},

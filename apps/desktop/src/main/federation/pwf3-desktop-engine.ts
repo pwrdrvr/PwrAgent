@@ -1294,7 +1294,19 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
       register(viewer, target, source) {
         const actor = app.operations.source(viewer);
         const register = actor ? actor.server.register.bind(actor.server) : app.subscriptions.register;
-        const unregister = register(actor?.caller ?? viewer, target, {
+        // The publisher authorizes and indexes the desktop's workspace. Only
+        // the direct phone's subscription key and events use its pairing host.
+        const pairedHost = target.topic === "git" && actor?.session.authenticatedConnectIngress
+          ? actor.session.localId : undefined;
+        let wireTarget = target;
+        if (pairedHost !== undefined) {
+          const { scope } = target;
+          if (target.owner !== owner || !scope || typeof scope !== "object" || !("owner" in scope) || scope.owner !== owner) {
+            throw new CommandError(E.ERR_SCOPE_DENIED);
+          }
+          wireTarget = { ...target, owner: pairedHost, scope: { ...scope, owner: pairedHost } };
+        }
+        const unregister = register(actor?.caller ?? viewer, wireTarget, {
           get current() { return source.current; },
           authorized: source.authorized?.bind(source),
           follow(after, abort, ack, deliver, expired) {
@@ -1320,7 +1332,13 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
                 }, { once: true });
               }
             }
-            source.follow(after, abort, ack, deliver, expired);
+            source.follow(after, abort, ack, pairedHost === undefined ? deliver : update => {
+              const { event } = update;
+              if (!event || typeof event !== "object" || !("owner" in event) || event.owner !== owner) {
+                throw new CommandError(E.ERR_SCOPE_DENIED);
+              }
+              return deliver({ ...update, event: { ...event, owner: pairedHost } });
+            }, expired);
           },
         });
         // Publication can independently detach on grant loss or a cursor

@@ -243,6 +243,10 @@ export class ConnectOperations {
         await visible(request.target.gitThread);
         check();
       }
+      // Only the verified direct session can attest the pairing host. A
+      // delegated request must address the desktop itself.
+      const caller = request.tag === "git.merge" && route === undefined
+        ? { ...context, pairedMergeHost: session.localId } : context;
       if ("typedInput" in request) {
         if (request.tag === "pty.open") {
           const { thread, dirId, resumeSessionId, streamId } = request.typedInput;
@@ -254,8 +258,8 @@ export class ConnectOperations {
           throw refusal(E.ERR_SCOPE_DENIED);
         }
         check();
-        answer = await owner.dispatch(request, context);
-      } else answer = await owner.receipt(request, context);
+        answer = await owner.dispatch(request, caller);
+      } else answer = await owner.receipt(request, caller);
     } else throw refusal(E.ERR_SCOPE_DENIED);
     check();
     return value(encodeNativeResponse(call, answer, false));

@@ -98,6 +98,27 @@ function fixture(crashAfter?: Receipt["state"], onReplyDrift?: (tag: Receipt["ta
 
 const dispatched = async () => ({ state: "dispatched" } as const);
 
+it("keeps the desktop journal key while binding only a direct Git merge to its pairing host", async () => {
+  const { engine, rows } = fixture();
+  const phone = { authenticatedOrigin: "phone:one", pairedMergeHost: "pairing", grants: 55n };
+  const key = { tag: "git.merge", owner: "pairing", requestId: "id", target: { gitThread: target, url: "https://example.org/pr/1" } } as const;
+  const input = { ...key, createdAtMs: 100n, payloadHash: new Uint8Array(32), typedInput: {
+    method: "squash", expected: { head: "a", base: "b", sourceBranch: "work", targetBranch: "main", queue: false },
+  } } satisfies Dispatch;
+  const payloadHash = await commandHash(input, encode);
+  const result = await engine.dispatch(phone, { ...input, payloadHash }, dispatched);
+  expect(result).toMatchObject({ owner: "pairing", payloadHash });
+  expect([...rows.keys()].map(id => JSON.parse(id)[0])).toEqual(["owner"]);
+  expect(engine.lookup(phone, key)).toEqual(result);
+  expect(() => engine.lookup({ ...phone, pairedMergeHost: "other" }, { ...key, owner: "other" }))
+    .toThrow(new CommandError(E.ERR_CONFLICT));
+  expect(() => engine.lookup(phone, { ...key, owner: "owner" })).toThrow(new CommandError(E.ERR_SCOPE_DENIED));
+  expect(() => engine.lookup(phone, { tag: "turn.queue", owner: "pairing", requestId: "id", target }))
+    .toThrow(new CommandError(E.ERR_SCOPE_DENIED));
+  expect(() => engine.lookup({ ...phone, callerNamespace: "routed" }, { ...key, callerScope: "routed" }))
+    .toThrow(new CommandError(E.ERR_SCOPE_DENIED));
+});
+
 it("resumes only an unclaimed admission with its original work ID across two owners", async () => {
   const f = fixture("accepted");
   const input = await command();

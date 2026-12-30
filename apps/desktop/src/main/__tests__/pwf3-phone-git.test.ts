@@ -1,14 +1,16 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { workspacePatchLimit, type ViewerWorkspace } from "@pwragent/shared/contracts/pwf3-registry";
+import { commandSchemas, workspacePatchLimit, type ViewerWorkspace } from "@pwragent/shared/contracts/pwf3-registry";
+import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { commandIdentity, prepareCommand } from "@pwragent/federation/pwf3-client/commands";
 import * as executable from "../app-server/git-executable";
 import { runIsolatedGit } from "./helpers/isolated-git";
 import { measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { deviceScopes, phoneGit, phoneMerge } from "@pwragent/shared/contracts/pwf3-phone";
-import { tuple } from "../../../../../packages/federation/relay/viewer";
+import { fields, tuple } from "../../../../../packages/federation/relay/viewer";
 import { phoneIdentity, connectPhone, type PhoneTransport } from "./helpers/connect-phone";
 import { gatewayId, link, ownerIds, topology } from "./helpers/connect-topology";
 import { GitLabPrFetcher } from "../pr-status/gitlab-pr-fetcher";
@@ -17,6 +19,8 @@ import { mergeTarget, ownerGit } from "./helpers/phone-git";
 
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({}) }));
 vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
+
+const pairingId = "00000000-0000-4000-8000-000000000099";
 
 async function graph(scopes = phoneMerge, version = 17, options: {
   saved?: Parameters<typeof topology>[6];
@@ -30,10 +34,33 @@ async function graph(scopes = phoneMerge, version = 17, options: {
   owner!.grants.set(gateway.id, 7);
   gateway.state.git = owner!.state.git = true;
   const hop = await link(gateway, owner!, version);
-  const phone = await connectPhone(gateway, reads, scopes, options.user, true, undefined, options.transport);
+  const paired = { id: pairingId, identity: { ...gateway.identity, id: pairingId }, connectBridge: gateway.connectBridge };
+  const phone = await connectPhone(paired, reads, scopes, options.user, true, undefined, options.transport);
   onTestFinished(() => { phone.close(); hop.close(); });
   return { ...t, owner: owner!, local, distant, hop, phone };
 }
+
+it.each([false, true])("binds merge dispatch and recovery to the original wire owner (routed %s)", async routed => {
+  const { phone, owner, local, distant } = await graph();
+  const remote = routed ? owner.id : undefined;
+  const git = phone.viewer.git(remote);
+  const command = await prepareCommand(git.prepare(await git.preflight(mergeTarget), "squash"));
+  expect(command.owner).toBe(remote ?? pairingId);
+  const wrong = await prepareCommand({ ...command, owner: routed ? pairingId : gatewayId });
+  const schemas = commandSchemas("git.merge");
+  const dispatch = (input: typeof command) => phone.viewer.read("command.dispatch", fields(encodeValue(schemas.dispatch, input)), remote);
+  await expect(dispatch(wrong)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  await expect(dispatch({ ...command, payloadHash: wrong.payloadHash })).rejects.toThrow();
+  expect([...local.writes, ...distant.writes]).toEqual([]);
+  const receipt = await git.dispatch(command);
+  expect(receipt).toMatchObject({ state: "completed", owner: command.owner, payloadHash: command.payloadHash });
+  const lookup = commandIdentity(wrong);
+  if (lookup.tag !== "git.merge") throw new Error("Expected a Git merge lookup");
+  await expect(phone.viewer.read("command.receipt", fields(encodeValue(schemas.lookup, lookup)), remote))
+    .rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(await git.recover(command)).toEqual(receipt);
+  expect([...local.writes, ...distant.writes]).toHaveLength(1);
+});
 
 it.each([false, true])("uses one verified phone merge operation for three methods and duplicate taps (routed %s)", async routed => {
   const { phone, owner, local, distant } = await graph();
@@ -312,13 +339,41 @@ it.each([false, true])("watches only the selected workspace with a read-only Git
   expect(views).toHaveLength(2);
   expect(other).not.toHaveBeenCalled();
   expect([local, distant].map(host => host.refresh.mock.calls.length)).toEqual([0, 0]);
+  const beforeRevocation = resolve.mock.calls.length;
   phone.pin.scopes = 7n;
   phone.session.refresh();
   selected.changedWorkspace(path);
   await vi.waitFor(() => expect(errors).toHaveLength(1));
-  watch.close();
+  selected.changedWorkspace(path);
   await expect(git.status(thread)).rejects.toThrow();
+  await expect(git.diff(thread, views[1]!)).rejects.toThrow();
+  expect(resolve).toHaveBeenCalledTimes(beforeRevocation);
+  watch.close();
   expect(views).toHaveLength(2);
+});
+
+it("keeps one paired Git event in flight and drops its successor on revocation", async () => {
+  const { phone, selected, path, show, resolve } = await workspace(false);
+  const { views, errors } = show();
+  await vi.waitFor(() => expect(views).toHaveLength(1));
+  const reads = resolve.mock.calls.length;
+  const pending = Promise.withResolvers<void>();
+  const writes = vi.spyOn(phone.session, "sendStream").mockReturnValue(pending.promise);
+  onTestFinished(() => { pending.resolve(); writes.mockRestore(); });
+  // Publish in separate microtasks so the producer cannot coalesce them.
+  selected.changedWorkspace(path);
+  await Promise.resolve();
+  expect(writes).toHaveBeenCalledTimes(1);
+  selected.changedWorkspace(path);
+  await Promise.resolve();
+  expect(writes).toHaveBeenCalledTimes(1);
+  phone.pin.scopes = 7n;
+  phone.session.refresh();
+  pending.resolve();
+  await vi.waitFor(() => expect(errors).toHaveLength(1));
+  expect(writes).toHaveBeenCalledTimes(1);
+  expect(resolve).toHaveBeenCalledTimes(reads);
+  expect(views).toHaveLength(1);
 });
 
 it("refuses an older hop before reading the workspace or admitting an interest", async () => {
