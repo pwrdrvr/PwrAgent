@@ -350,6 +350,26 @@ it.each([false, true])("watches only the selected workspace with a read-only Git
   expect(views).toHaveLength(2);
 });
 
+it("keeps one paired Git event in flight and drops its successor on revocation", async () => {
+  const { phone, selected, path, show, resolve } = await workspace(false);
+  const { views, errors } = show();
+  await vi.waitFor(() => expect(views).toHaveLength(1));
+  const reads = resolve.mock.calls.length;
+  const pending = Promise.withResolvers<void>();
+  const writes = vi.spyOn(phone.session, "sendStream").mockReturnValue(pending.promise);
+  onTestFinished(() => { pending.resolve(); writes.mockRestore(); });
+  selected.changedWorkspace(path);
+  selected.changedWorkspace(path);
+  expect(writes).toHaveBeenCalledTimes(1);
+  phone.pin.scopes = 7n;
+  phone.session.refresh();
+  pending.resolve();
+  await vi.waitFor(() => expect(errors).toHaveLength(1));
+  expect(writes).toHaveBeenCalledTimes(1);
+  expect(resolve).toHaveBeenCalledTimes(reads);
+  expect(views).toHaveLength(1);
+});
+
 it("refuses an older hop before reading the workspace or admitting an interest", async () => {
   const { git, resolve } = await workspace(true, phoneGit, 16);
   await expect(git.status(mergeTarget.gitThread)).rejects.toThrow();
