@@ -55,6 +55,8 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
   }, id, root, [], pin => pin)!;
   const grants = new Map<string, Grant>();
   const connectBridge = new ConnectBridge();
+  const routes = new Map<string, { via: string; version: number; revision: string }>();
+  const phoneGrants = new Map<string, number>();
   const receipts = new Map<string, DurableTurnReceipt>();
   const submitted: string[] = [];
   const created: string[] = [], dismissed: string[] = [];
@@ -138,7 +140,16 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
     services: () => services, pty: () => state.terminals, resourceCheckoutProtocol: () => undefined,
     connected() {}, disconnected() {}, callbacks: () => ({ onEnvelope() {} }),
     connectThreads: { threads: owner, onChanged(listener: () => void) { state.changed = listener; return () => {}; } },
-    routing: { local: id, next: (peer: string) => peer, source: () => [], revoked: () => false },
+    routedThreadsVersion: (peer: string) => routes.has(peer) ? 21 : undefined,
+    routing: {
+      local: id, next: (peer: string) => routes.get(peer)?.via ?? peer,
+      source: (peer: string, via: string) => routes.get(peer)?.via === via
+        ? [...capabilities[grants.get(peer) ?? 0], ...(state.launch && grants.get(peer) === 7
+          ? ["launchpad_metadata", "remote_project_management_v1"] : [])] : undefined,
+      revoked: () => false,
+    },
+    phoneRoute: (peer: string) => routes.get(peer),
+    phoneGrant: (gateway: string, device: string) => phoneGrants.get(gateway + "/" + device) ?? 0,
   } as unknown as Parameters<typeof bindApplication>[2];
   const backend = { applicationWorkspaceExists: async () => state.launch };
   const events = new Set<(event: AgentEvent) => void>();
@@ -170,7 +181,7 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
     await stop();
     if (!saved) rmSync(root, { recursive: true, force: true });
   });
-  return { id, app, carrier, preview, db, permissions, services, namedPorts, namesPort, paired, connectBridge, grants, owner, receipts, submitted, created, dismissed, state, backend, registry, changedWorkspace,
+  return { id, app, carrier, routes, phoneGrants, preview, db, permissions, services, namedPorts, namesPort, paired, connectBridge, grants, owner, receipts, submitted, created, dismissed, state, backend, registry, changedWorkspace,
     identity: await carrier.keys.loadOrCreate(), stop, profile: { root, keys, paired } };
 }
 export type Computer = Awaited<ReturnType<typeof computer>>;
@@ -227,8 +238,11 @@ export async function topology(id = gatewayId, ids: readonly string[] = ownerIds
     ...gateway.owner, starts: startsFor(bridge),
     resources: () => gateway.app.resources, operations: () => gateway.app.operations,
     gateway: {
+      summaryReader: (active, owner) => bridge.summaryReader(active, owner),
+      listed: (active, owner) => bridge.listed(active, owner),
+      discover: (active, owner, incomplete) => bridge.discover(active, owner, incomplete),
       local: () => gateway.id, owners: active => bridge.summaryOwners(active),
-      access: active => bridge.threadAccess(active), threads: (active, owner) => bridge.ownerThreads(active, owner),
+      access: (active, siblings) => bridge.threadAccess(active, siblings), threads: (active, owner) => bridge.ownerThreads(active, owner),
       version: (active, owner) => bridge.ownerVersion(active, owner),
       ...(names ? { labels: () => new Map(owners.map(({ id: owner }, i) => [owner, names[i]!])) } : {}),
     },

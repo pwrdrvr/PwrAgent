@@ -64,7 +64,7 @@ export class ConnectReads {
     this.actions = new ConnectActions(owner, (backend, threadId) =>
       this.invalidate(backend && threadId ? new Set([JSON.stringify([backend, threadId])]) : undefined));
     if (gateway?.threads) this.relay = new ConnectRelay({
-      local: () => gateway.local(), threads: (phone, target) => gateway.threads!(phone, target), resources: () => owner.resources?.(),
+      listed: gateway.listed, local: () => gateway.local(), threads: (phone, target) => gateway.threads!(phone, target), resources: () => owner.resources?.(),
       operations: () => owner.operations?.(),
     });
     this.stopLive = owner.live?.follow(this.readers);

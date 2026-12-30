@@ -275,7 +275,11 @@ async function connectScenario(request: CloudflareSetupRequest): Promise<Cloudfl
   };
   const invite = { url: "https://studio.example.test/pair#synthetic-invite", nonce: "nonce-1", expires: Date.now() + 300_000 };
   const status: Record<string, CloudflareSetupStatus> = {
-    published: { ...gateway, connect: phones },
+    published: { ...gateway, connect: { ...phones,
+      relayGateway: "pwr_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      devices: phones.devices!.map(device => ({ ...device, key: device.key.padEnd(43, "A") })),
+      omitted: [{ label: "Office", reason: "relayed" }],
+    } },
     invite: { ...gateway, connected: true, connect: inviteDismissed ? phones : { ...phones, invite } },
     candidate: { ...gateway, connect: { ...phones, invite: { ...invite, candidate: { key: "a9b8c7d6e5f4", code: "482 913" } } } },
     failing: {

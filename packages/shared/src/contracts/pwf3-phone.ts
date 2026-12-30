@@ -10,6 +10,12 @@ export interface ConnectDevice {
   permissions?: PhonePermission[];
 }
 
+/** One quoted TOML array entry. Only the target owner may enable sending. */
+export function phoneRelayEntry(gateway: string | undefined, key: string) {
+  if (!gateway || !/^[A-Za-z0-9_-]{1,128}$/.test(gateway) || !/^[A-Za-z0-9_-]{43}$/.test(key)) return;
+  return JSON.stringify(gateway + "/device-" + key + "/read");
+}
+
 export const phoneScope: Record<PhonePermission, bigint> = {
   attachments: Pwf3GrantScope.SCOPE_BLOB_WRITE,
   terminal: Pwf3GrantScope.SCOPE_PTY_OPERATE,

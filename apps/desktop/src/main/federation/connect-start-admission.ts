@@ -136,7 +136,8 @@ export function startRoute(gateway: DashboardGateway, phone: Session, destinatio
   };
   const link = resolve();
   const check = () => {
-    if (resolve()?.session !== link?.session) denyStart();
+    const now = resolve();
+    if (now?.session !== link?.session || now?.via !== link?.via || now?.routeRevision !== link?.routeRevision) denyStart();
   };
   const request = async (method: string, params: DetCbor, budget = 20_000) => {
     check();

@@ -61,11 +61,11 @@ export function fakeVoice() {
     state, port, sessions, speak, text, notify,
     said: (role: "user" | "assistant", words: string) => notify("transcript/done", { role, text: words }),
     /** The worker calls one of its tools. */
-    async tool(name: string, args: Record<string, unknown> = {}, forward: Parameters<PhoneDirector["call"]>[1] = async () => { throw new Error("Not forwarded."); }) {
+    async tool(name: string, args: Record<string, unknown> = {}, forward: Parameters<PhoneDirector["call"]>[1] = async () => { throw new Error("Not forwarded."); }, callId = "call") {
       const own = state.director!.spec.tools.some(tool => tool.name === name);
       const result = await state.director!.call({ own, tool: name, arguments: args,
         ...(!own && name === "create_instance_thread" && {
-          operation: launchOperation({ backend: "codex", threadId: "worker", turnId: "turn", callId: "call" }),
+          operation: launchOperation({ backend: "codex", threadId: "worker", turnId: "turn", callId }),
         }) }, forward) as { success: boolean; contentItems: { text: string }[] };
       return { ok: result.success, value: JSON.parse(result.contentItems[0]!.text) };
     },

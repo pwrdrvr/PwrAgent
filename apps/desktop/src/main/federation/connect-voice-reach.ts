@@ -109,7 +109,7 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
       if (!startDestination) return;
       const phone = session();
       // Never send the gateway a list of candidate IDs, or reveal an unlisted destination to the phone.
-      const ids = [gateway.local(), ...gateway.access?.(phone).keys() ?? []];
+      const ids = [gateway.local(), ...gateway.access?.(phone, true).keys() ?? []];
       const matches = ids.filter(id => destinationRef(card.id, card.updatedAtMs, id).equals(startDestination));
       return matches.length === 1 ? matches[0] : undefined;
     },
@@ -136,7 +136,18 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
         live();
       });
     },
-    computers: () => [{ label: name() }, ...[...gateway.labels?.() ?? []].map(([owner, label]) => ({ owner, label }))],
+    computers: () => [{ label: name() }, ...[...gateway.labels?.() ?? []].flatMap(([owner, label]) =>
+      typeof gateway.threads?.(session(), owner) === "object" ? [{ owner, label }] : [])],
+    discover: gateway.discover && (async (owner, incomplete) => {
+      const phone = session();
+      return await gateway.discover!(phone, owner, incomplete) && session() === phone;
+    }),
+    pin: owner => {
+      const phone = session();
+      const route = gateway.threads?.(phone, owner);
+      if (!route || typeof route === "string" || !route.via) return;
+      return () => session() === phone && !!route.currentGrant?.();
+    },
     access: owner => {
       const phone = session();
       // Nobody holds the phone's rights while its connection is gone.
@@ -146,13 +157,20 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
       const threads = gateway.threads?.(phone, owner) ?? "offline";
       return threads === "offline" ? "offline" : threads === "denied" ? 0 : threads.grant;
     },
-    shares: owner => {
+    shares: (owner, discovered) => {
+      const active = session();
+      const route = gateway.threads?.(active, owner);
+      // A grant from a sibling belongs to one authenticated path. Never
+      // reuse the direct-link summary cache across a path change.
+      if (typeof route === "object" && route.via) {
+        return discovered ? Promise.resolve(true) : gateway.discover?.(active, owner) ?? Promise.resolve(false);
+      }
       const known = shares.get(owner);
       if (known && known.until > performance.now()) return known.answer;
       // The phone's own list asks the same question. Each computer answers for itself.
       const answer = (async () => {
         const phone = session();
-        const read = gateway.owners(phone)?.get(owner);
+        const read = gateway.summaryReader ? gateway.summaryReader(phone, owner) : gateway.owners(phone)?.get(owner);
         return !!read && (await read(phone, 1, undefined, AbortSignal.timeout(SHARES_WAIT_MS))).ok;
       })().catch(() => false);
       const entry = { until: performance.now() + SHARES_MS, answer };
@@ -171,7 +189,7 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
         // The end-to-end version is the minimum of both legs. Only the
         // desktop session tells us what the owner itself negotiated.
         const link = gateway.threads?.(phone, owner);
-        return !!link && typeof link !== "string" && supportsVoiceMerge(link.session.profiles);
+        return !!link && typeof link !== "string" && !link.via && supportsVoiceMerge(link.session.profiles);
       };
       if (!ownerCompatible()) return;
       return prepareVoiceMerge(peer, target, card, async (method, params) => {

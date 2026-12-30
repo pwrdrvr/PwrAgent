@@ -20095,6 +20095,7 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 /* Linked iPhones read as one list; the stack's gap goes around it, not between rows. */
 .connect-devices { display: grid; }
 .connect-devices > .cloudflare-setup__client { padding-block: 8px; }
+.connect-devices .connect-relay-grant { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
 .connect-devices label {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);

@@ -1,13 +1,21 @@
 import {
+  WireErrorCode as E, Pwf3CollectionId,
   PWF3_GIT_REVIEW_VERSION, Pwf3ConnectVersion, Pwf3CoreFeature, Pwf3PeerRole, Pwf3ProfileId,
   type DetCbor, type Pwf3IpcResult, type CollectionResponse,
 } from "@pwragent/shared/contracts/pwf3";
 import { phoneOperations, phoneRouteVersion } from "@pwragent/shared/contracts/pwf3-phone";
+import { decodeCollectionResponse } from "../pwf3/budget-encoder";
+import { encodeCbor, failure } from "../pwf3/cbor";
+import { requestMap, tuple } from "../pwf3-navigation/wire";
 import type { NativeRoute } from "./native-rpc";
-import { connectActionsVersion, connectGrants } from "./connect-route";
+import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
+import { connectActionsVersion, connectGrants, connectLeg } from "./connect-route";
 import type { Session } from "./session";
 
-type SummaryReader = ((phone: Session, limit: number, cursor: Uint8Array | undefined,
+export const dashboardRemoteSlots = 31;
+
+export type SummaryReader = ((phone: Session, limit: number, cursor: Uint8Array | undefined,
   signal: AbortSignal, knownRev?: Uint8Array) => Promise<Pwf3IpcResult<CollectionResponse>>)
   & { readonly supportsKnownRev?: boolean; readonly historyWindow?: boolean };
 
@@ -19,6 +27,10 @@ export type ThreadCall = (method: string, params: DetCbor, budget: number, signa
 /** What a phone may do on one owner, and the CONNECT version both legs share. */
 export type OwnerThreads = {
   session: Session;
+  via?: string;
+  routeRevision?: string;
+  /** Desktop legs only. A gateway service may negotiate independently of the viewer. */
+  ownerVersion?: number;
   grant: number;
   version: number;
   call: ThreadCall;
@@ -26,6 +38,11 @@ export type OwnerThreads = {
    * means membership or policy changed and requires full resolution. */
   currentGrant?: () => number | undefined;
 };
+
+type Sibling = { via: string; version: number; revision: string; grant: number };
+type Candidate = { link: Link; route: Sibling; grant: number };
+type Verified = Candidate & { read: SummaryReader };
+type Probe = Candidate & { result: Promise<boolean | undefined>; withdrawn: boolean };
 
 type Link = {
   summaries?: SummaryReader;
@@ -42,7 +59,7 @@ function supported({ session: { profiles, features, role, peerRole } }: Link, ve
 }
 
 // One instance per desktop runtime. It knows which computers a phone paired
-// here reaches: every one directly connected to this gateway.
+// here reaches. A directory entry alone never becomes a phone route.
 export class ConnectBridge {
   private readonly summaryListeners = new Set<() => void>();
   private generation = 0;
@@ -55,12 +72,159 @@ export class ConnectBridge {
   /** A link, its grant or this gateway's policy changed. */
   refresh() {
     this.generation++;
+    // Drop retired identities even if the same route becomes eligible again
+    // before the next phone call. Repeated scans retain at most one reader
+    // per phone and currently eligible directory entry.
+    for (const phone of this.phones) {
+      const routes = this.verified.get(phone);
+      if (routes) for (const [owner, route] of routes) {
+        if ((this.current(phone, owner, route) & route.grant) !== route.grant) routes.delete(owner);
+      }
+      const pending = this.probing.get(phone);
+      if (pending) for (const [owner, probe] of pending) {
+        if ((this.current(phone, owner, probe) & probe.grant) !== probe.grant) probe.withdrawn = true;
+      }
+    }
     for (const listener of this.summaryListeners) listener();
   }
 
   private readonly peers = new Set<Link>();
+  private ordered?: string[];
   private readonly byOwner = new Map<string, Set<Link>>();
   private readonly phones = new Set<Session>();
+  private readonly verified = new WeakMap<Session, Map<string, Verified>>();
+  private readonly probing = new WeakMap<Session, Map<string, Probe>>();
+  private sibling?: (id: string) => Sibling | undefined;
+
+  setSiblingRoute(resolve: ((id: string) => Sibling | undefined) | undefined) {
+    this.sibling = resolve;
+    this.refresh();
+  }
+
+  private candidate(phone: Session, owner: string) {
+    if (this.byOwner.has(owner) || !phone.peer || !this.phoneGrant(phone)) return;
+    const route = this.sibling?.(owner);
+    if (!route || route.version < Pwf3ConnectVersion.phoneRelay) return;
+    const links = this.byOwner.get(route.via);
+    if (links?.size !== 1) return;
+    const link = links.values().next().value!;
+    if (!supported(link, Pwf3ConnectVersion.phoneRelay) || !link.threads
+      || link.session.peerRole !== Pwf3PeerRole.dual) return;
+    const grant = this.threadGrant(link) & this.phoneGrant(phone) & route.grant & 15;
+    if ((grant & 3) === 3) return { link, route, grant };
+  }
+
+  private current(phone: Session, owner: string, prior: Pick<Verified, "link" | "route">) {
+    const now = this.candidate(phone, owner);
+    return now?.link === prior.link && now.route.revision === prior.route.revision
+      && now.route.via === prior.route.via && now.route.version === prior.route.version ? now.grant : 0;
+  }
+
+  /** Probe one directory candidate, never a fan-out. A positive answer is
+   * only a display ceiling. Every forwarded operation checks the owner again. */
+  async discover(phone: Session, owner: string, incomplete?: () => void) {
+    phone.refresh();
+    if (this.byOwner.has(owner)) {
+      this.verified.get(phone)?.delete(owner);
+      return typeof this.ownerThreads(phone, owner) !== "string";
+    }
+    const pending = this.probing.get(phone) ?? new Map<string, Probe>();
+    const prior = pending.get(owner);
+    if (prior) {
+      const result = await prior.result;
+      if (result === undefined) incomplete?.();
+      return result === true;
+    }
+    const routes = this.verified.get(phone) ?? new Map<string, Verified>();
+    const candidate = this.candidate(phone, owner);
+    if (!candidate) {
+      routes.delete(owner);
+      return false;
+    }
+    if (pending.size >= 8) {
+      incomplete?.();
+      return false;
+    }
+    this.probing.set(phone, pending);
+    this.verified.set(phone, routes);
+    const { link, route, grant } = candidate;
+    const check = async () => {
+      const device = phone.peer!;
+      const result = await link.threads!("connect.phoneGrant", new Map(), 5000, phone.signal, {
+        destination: owner, path: [device, link.session.localId], delegatedCaller: "phone:" + device, effectiveScopeMask: BigInt(grant),
+      });
+      phone.refresh();
+      if (probe.withdrawn) return false;
+      if (!result.ok) {
+        if (result.error.code === E.ERR_OVERLOADED_BUSY || result.error.code === E.ERR_DEADLINE_EXCEEDED) return;
+        return false;
+      }
+      if (!(result.value instanceof Map)) return false;
+      const access = result.value.get(1);
+      if (access !== 3 && access !== 7 && access !== 15) return false;
+      const live = access & grant & this.current(phone, owner, candidate);
+      if ((live & 3) !== 3) return false;
+      const saved = routes.get(owner);
+      if (saved && this.current(phone, owner, saved) && saved.grant === live) return true;
+      const read: SummaryReader = async (active, limit, cursor, signal, known_rev) => {
+        if (active !== phone || routes.get(owner)?.read !== read) return failure(E.ERR_PEER_OFFLINE);
+        const target = this.ownerThreads(active, owner);
+        if (typeof target === "string" || target.session !== link.session) return failure(E.ERR_PEER_OFFLINE);
+        const params = requestMap({ collection_id: Pwf3CollectionId.THREAD_LIST, page_limit: limit, cursor, known_rev,
+          scope_params: tuple("connect-owner", "summary", owner, Buffer.from(device.slice(7), "base64url")) });
+        const reply = await target.call("collection.read", params, 5000, signal, {
+          destination: owner, path: [device, link.session.localId], delegatedCaller: "phone:" + device, effectiveScopeMask: 3n,
+        });
+        return reply.ok ? decodeCollectionResponse(encodeCbor(reply.value)) : reply;
+      };
+      routes.set(owner, { link, route, grant: live, read });
+      return true;
+    };
+    const probe: Probe = { ...candidate, withdrawn: false, result: check().catch(() => undefined) };
+    pending.set(owner, probe);
+    const ok = await probe.result;
+    pending.delete(owner);
+    if (!ok && (ok === false || probe.withdrawn || !this.current(phone, owner, candidate))) routes.delete(owner);
+    if (ok === undefined) incomplete?.();
+    return ok === true;
+  }
+
+  summaryReader(phone: Session, id: string) {
+    if (!phone.authenticatedConnectIngress || !this.phones.has(phone)) return;
+    const links = this.byOwner.get(id);
+    if (links) {
+      const link = links.values().next().value;
+      return links.size === 1 && link && supported(link, 2) && (link.grant() & 3) === 3 ? link.summaries : undefined;
+    }
+    const saved = this.verified.get(phone)?.get(id);
+    return saved && this.current(phone, id, saved) ? saved.read : undefined;
+  }
+
+  private relay(phone: Session, owner: string): OwnerThreads | "offline" {
+    const routes = this.verified.get(phone);
+    const saved = routes?.get(owner);
+    if (!saved) return "offline";
+    const { link, route } = saved;
+    const currentGrant = () => routes?.get(owner) === saved ? saved.grant & this.current(phone, owner, saved) : 0;
+    const grant = currentGrant();
+    if ((grant & 3) !== 3) return "offline";
+    const call: ThreadCall = async (method, params, budget, signal, target) => {
+      phone.refresh();
+      const mask = target.effectiveScopeMask;
+      if (target.destination !== owner || target.path.length !== 2 || target.path[0] !== phone.peer
+        || target.path[1] !== link.session.localId || target.delegatedCaller !== "phone:" + phone.peer
+        || (BigInt(currentGrant()) & mask) !== mask
+        || !connectLeg(link.session, false, method, params, encodeValue(routeSchema, target))) return failure(E.ERR_PEER_OFFLINE);
+      const reply = await link.threads!(method, params, budget, AbortSignal.any([signal, phone.signal]), target);
+      phone.refresh();
+      if ((BigInt(currentGrant()) & mask) !== mask) return failure(E.ERR_PEER_DISCONNECTED);
+      if (!reply.ok && reply.error.code === E.ERR_PEER_OFFLINE) routes?.delete(owner);
+      return reply;
+    };
+    return { session: link.session, grant, call, currentGrant, via: route.via, routeRevision: route.revision,
+      ownerVersion: Math.min(route.version, phoneRouteVersion(link.session.features, link.session.profiles)),
+      version: Math.min(route.version, this.version(phone, link)) };
+  }
 
   phone = (session: Session) => {
     if (!session.profiles?.has(Pwf3ProfileId.CONNECT) || session.signal.aborted) return;
@@ -79,6 +243,7 @@ export class ConnectBridge {
     });
     const identity = session.peer;
     if (!connectVersion || !identity || session.signal.aborted) return;
+    for (const phone of this.phones) this.verified.get(phone)?.delete(identity);
     const link: Link = { session, summaries: reader, threads,
       grant: () => {
         if (session.signal.aborted) return 0;
@@ -87,16 +252,32 @@ export class ConnectBridge {
       } };
     this.peers.add(link);
     const links = this.byOwner.get(identity) ?? new Set<Link>();
+    this.ordered = undefined;
     this.byOwner.set(identity, links);
     links.add(link);
     session.signal.addEventListener("abort", () => {
       this.peers.delete(link);
+      for (const phone of this.phones) {
+        const routes = this.verified.get(phone);
+        if (routes) for (const [id, saved] of routes) if (saved.link === link) routes.delete(id);
+      }
       links.delete(link);
-      if (!links.size) this.byOwner.delete(identity);
+      if (!links.size) {
+        this.byOwner.delete(identity);
+        this.ordered = undefined;
+      }
       this.refresh();
     }, { once: true });
     session.onConnectNarrowed(() => this.refresh());
     this.refresh();
+  }
+
+  /** The signed viewer's retained map has 32 slots including its gateway.
+   * The voice catalog is independent of this one wire projection. */
+  listed(phone: Session, owner: string) {
+    if (!phone.authenticatedConnectIngress || !this.phones.has(phone) || !this.byOwner.has(owner)) return false;
+    if (this.byOwner.size <= dashboardRemoteSlots) return !!this.summaryReader(phone, owner);
+    return this.summaryLinks(dashboardRemoteSlots).has(owner);
   }
 
   summaryOwners(phone: Session) {
@@ -129,7 +310,11 @@ export class ConnectBridge {
   /** The CONNECT version a phone's calls to this owner can use, end to end. */
   ownerVersion(phone: Session, owner: string) {
     const link = this.byOwner.get(owner)?.values().next().value;
-    if (!link) return 0;
+    if (!link) {
+      const sibling = this.relay(phone, owner);
+      return sibling === "offline" ? 0 : Math.min(sibling.version, Pwf3ConnectVersion.factoryFeed);
+    }
+    if (this.byOwner.get(owner)?.size !== 1) return 0;
     const version = this.version(phone, link);
     // The dashboard exposes one CONNECT revision and a Git service bit.
     // Keep ordinary Git available without advertising review on an older
@@ -152,14 +337,8 @@ export class ConnectBridge {
     const allowed = this.phoneGrant(phone);
     if ((allowed & 3) !== 3) return "denied";
     const links = this.byOwner.get(owner);
-    if (!links) return "offline";
-    // Below capacity a unique eligible link is necessarily listed. Consult
-    // the aggregate only if ambiguity or the 31-owner ceiling can remove it.
-    // Cache identities only, never an authorization decision.
-    if (links.size > 1 || this.byOwner.size > 31) {
-      if (!this.summaryLinks()?.has(owner)) return "offline";
-      if (links.size > 1) return "denied";
-    }
+    if (!links) return this.relay(phone, owner);
+    if (links.size !== 1) return "offline";
     const link = links.values().next().value!;
     if (!link.summaries || !supported(link, 2)) return "offline";
     const current = link.grant();
@@ -177,7 +356,7 @@ export class ConnectBridge {
     };
   }
 
-  threadAccess(phone: Session) {
+  threadAccess(phone: Session, includeSiblings = false) {
     const access = new Map<string, number>();
     const allowed = this.phoneGrant(phone);
     const listed = this.summaryLinks();
@@ -185,6 +364,10 @@ export class ConnectBridge {
       // The manage bit follows the phone's own pairing, which it already knows.
       const grant = this.threadGrant(link) & allowed & ~8;
       if (link.session.peer && listed?.has(link.session.peer) && (grant & 3) === 3) access.set(link.session.peer, grant);
+    }
+    if (includeSiblings) for (const owner of this.verified.get(phone)?.keys() ?? []) {
+      const relay = this.relay(phone, owner);
+      if (relay !== "offline") access.set(owner, relay.grant & ~8);
     }
     return access;
   }
@@ -198,19 +381,19 @@ export class ConnectBridge {
     return this.threadGrant(link) ? "open" : "list";
   }
 
-  private summaryLinks() {
+  private summaryLinks(limit = Infinity) {
     const owners = new Map<string, SummaryReader>();
-    const conflicts = new Set<string>();
-    for (const link of this.peers) {
-      const { peer: id } = link.session;
-      if (!id || !link.summaries || !supported(link, 2) || (link.grant() & 3) !== 3) continue;
-      // A computer that reconnects before its old link ends has two. Only
-      // that identity is ambiguous, so only its rows are withheld.
-      if (owners.has(id)) conflicts.add(id);
-      else if (owners.size >= 31) return;
-      else owners.set(id, link.summaries);
+    // Reconnecting the same owners must not exchange their dashboard slots.
+    const ids = this.ordered ??= [...this.byOwner.keys()].sort();
+    for (const id of ids) {
+      const links = this.byOwner.get(id)!;
+      // A reconnect may briefly leave two paths. Withhold only that identity,
+      // even when the two links disagree about rights or protocol support.
+      if (links.size !== 1) continue;
+      const link = links.values().next().value!;
+      if (link.summaries && supported(link, 2) && (link.grant() & 3) === 3) owners.set(id, link.summaries);
+      if (owners.size >= limit) break;
     }
-    for (const id of conflicts) owners.delete(id);
     return owners;
   }
 }

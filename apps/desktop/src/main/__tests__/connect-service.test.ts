@@ -488,6 +488,8 @@ it("explains missing computers only while a phone is paired", async () => {
   const service = getManagedConnect();
   await service.run({ action: "restore" });
   expect(service.status.omitted).toEqual(state.omissions);
+  expect(service.status.relayGateway).toBe(state.localId);
+  expect(service.status.relayGateway).not.toBe(state.saved?.host);
   // Without a phone there is nothing to explain.
   await service.run({ action: "connect-revoke", key });
   expect(service.status.omitted).toBeUndefined();

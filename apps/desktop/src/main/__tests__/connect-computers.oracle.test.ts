@@ -84,6 +84,30 @@ function fleet(computers: Computer[], localThreads = 1, version?: number) {
   };
 }
 
+it("shows a partial signed dashboard without reading owners beyond its 31 remote slots", async () => {
+  const t = fleet(Array.from({ length: 34 }, (_, n) => new Computer(name(n), 1)));
+  await t.dial();
+  await t.listed(32);
+  expect(t.shown?.partial).toBe(true);
+  expect([...t.shown!.owners.keys()]).toEqual(t.computers.slice(0, 31).map(c => c.id));
+  expect(t.computers.slice(31).map(c => c.reads)).toEqual([0, 0, 0]);
+  expect(t.bridge.threadAccess(t.phone.session).size).toBe(34);
+  const first = t.computers[0]!;
+  // During an overlap the ambiguous identity must project exactly as
+  // offline. Reserving a visible slot would reveal the hidden route.
+  const overlap = new Computer(first.id, 1);
+  overlap.connect(t.bridge);
+  const hidden = [...t.bridge.summaryOwners(t.phone.session)!.keys()];
+  expect(hidden).not.toContain(first.id);
+  expect(t.bridge.listed(t.phone.session, first.id)).toBe(false);
+  overlap.link!.abort();
+  first.link!.abort();
+  expect([...t.bridge.summaryOwners(t.phone.session)!.keys()]).toEqual(hidden);
+  first.connect(t.bridge);
+  expect(t.bridge.listed(t.phone.session, first.id)).toBe(true);
+  expect(t.bridge.listed(t.phone.session, t.computers[31]!.id)).toBe(false);
+});
+
 async function reconnect(count: number, gap: number) {
   const t = fleet(Array.from({ length: count }, (_, n) => new Computer(name(n), 1)));
   void t.dial();

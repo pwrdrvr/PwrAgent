@@ -502,10 +502,10 @@ it("admits every registered variant, then denies missing profiles, grants and cl
     const responder = resolved.allowedResponderRoles[0];
     const grant = resolved.requiredGrantScopes;
     const authorize = (profiles: ReadonlyMap<number, number>, mask: bigint, to: PeerRole) =>
-      authorizePwf3Operation(op.method === "connect.admitStart" ? PeerRole.owner : client,
+      authorizePwf3Operation(op.method === "connect.admitStart" ? PeerRole.owner : op.method === "connect.phoneGrant" ? PeerRole.gateway : client,
         { ...support, profiles, authenticatedConnectIngress: op.variant === "dashboard" || op.requiresConnectIngress },
         mask, op.method, wire, to);
-    const desktopOnly = op.method === "connect.admitStart" || op.method === "connect.checkStart";
+    const desktopOnly = op.method === "connect.admitStart" || op.method === "connect.checkStart" || op.method === "connect.phoneGrant";
     const offered = desktopOnly ? new Map(support.profiles).set(ProfileId.CONNECT, PWF3_CONNECT_DESKTOP_VERSION) : support.profiles;
     if (desktopOnly) expect(authorize(support.profiles, grant, responder), key).toBe(E.ERR_PROFILE_UNSUPPORTED);
     expect(authorize(offered, grant, responder), key).toBeUndefined();

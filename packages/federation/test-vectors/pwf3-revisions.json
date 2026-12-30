@@ -66,9 +66,11 @@
     "13@19": {"profile":"CONNECT","legs":["gateway","services"],"requires":["voiceEnding"]},
     "13@20": {"profile":"CONNECT","legs":["desktop","gateway","services"],"requires":["factoryFeed"]},
     "13@21": {"profile":"CONNECT","legs":["desktop","gateway","services"],"requires":["phoneReview"]},
-    "13@22": {"profile":"CONNECT","legs":["desktop"],"requires":["voiceStart"]}
+    "13@22": {"profile":"CONNECT","legs":["desktop"],"requires":["voiceStart"]},
+    "13@23": {"profile":"CONNECT","legs":["desktop"],"requires":["phoneRelay"]}
   },
   "witnesses": {
+    "13@23 phoneRelay connect.phoneGrant 1B": {"operation":"connect.phoneGrant","below":771,"grant":"3","request":"oA==","reply":"oQEP"},
     "13@22 voiceStart command.dispatch/launchpad.materialize 74B": {"operation":"command.dispatch/launchpad.materialize","below":0,"grant":"8","request":"pwF1bGF1bmNocGFkLm1hdGVyaWFsaXplAmF4A2F4BAAFWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAahAWF4B6A=","reply":"qgFheAJheANYIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABGtkaXNwYXRjaGluZwUBBgIHCgt1bGF1bmNocGFkLm1hdGVyaWFsaXplDKEBYXgNogEBAgI="},
     "13@22 voiceStart command.dispatch/todo.action 203B": {"operation":"command.dispatch/todo.action","below":0,"grant":"8","request":"pwFrdG9kby5hY3Rpb24CZW93bmVyA2dyZXF1ZXN0BAEFWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaiAWZ0aHJlYWQCogFmdGhyZWFkAmVjb2RleAekAWRjYXJkAlAAAAAAAAAAAAAAAAAAAAAAA2xzdGFydF90aHJlYWQEpAFnZGVmYXVsdAJsZGF5YnJlYWtCbHVlA1ggAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEZ2RlZmF1bHQ=","reply":"qgFncmVxdWVzdAJlb3duZXIDWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAARrZGlzcGF0Y2hpbmcFAQYCBwoLa3RvZG8uYWN0aW9uDKIBZnRocmVhZAKiAWZ0aHJlYWQCZWNvZGV4DaIBAQIC"},
     "13@22 voiceStart connect.inbox/item 10B": {"operation":"connect.inbox/item","below":0,"grant":"3","request":"ogFkaXRlbQJheA==","reply":"owGnAWF4AmR0b2RvA2RDYXJkBGVBdWRpdAYBB2Vjb2RleAhmdGhyZWFkAlggAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEpAGmAWRjYXJkAmVjb2RleANmdGhyZWFkBmVBdWRpdAhnaGFuZG9mZgkBAoADZUF1ZGl0BFggAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},
@@ -1306,6 +1308,8 @@
     "connect.inbox/item 12B UeUDuvQUG0wM3dgRCxuZ0Y+uOycIQA7ji71NMFM5274=": "13@22 roles=1->2,4 features=256 grants=15 verified response=rq3pQ2s29pEP6ndbP6/tmtbwE1/XFQgIODVaClNOdig= phone=22",
     "connect.inbox/decide": "13@11 roles=1->2,4 features=256 grants=15 verified",
     "connect.inbox/decide 53B CMU7BsNMxVydAxSAnCUeTRxPDQa4B9T5cKG48EYO8IU=": "13@11 roles=1->2,4 features=256 grants=15 verified response=U6qduRqfA5Do0LghM6ws7tQtfXjd/kIljfI4xfSnCzY= phone=11",
+    "connect.phoneGrant": "13@23 roles=3,4->2,4 features=256 grants=3 owner",
+    "connect.phoneGrant 1B wZp5f6H9WQzS5bQtHPXyRuKbkWhOL4dAS4HcNFx6VqA=": "13@23 roles=3,4->2,4 features=256 grants=3 owner response=EY21xPfQ1T993168tsuXH5wlYyLHzyPKnVu8VhKI2ao= phone=23",
     "connect.voice/status": "13@15 roles=1->2,4 features=256 grants=3 verified",
     "connect.voice/status 9B kGkhloDKvc2b0sc38X7gOxHgi4xkLWDMotPuOtwfON4=": "13@15 roles=1->2,4 features=256 grants=3 verified response=mE5mdqF3l5ak0OnMrfLKZZhN693J7n0PNNLOf8rR4kQ=",
     "connect.voice/start": "13@15 roles=1->2,4 features=256 grants=3 verified",
@@ -1964,6 +1968,7 @@
     "connect.link/open": "stxIvPY5nTUBa2VdnLYTBxUCAG/06IfyxVlOer7QOts=",
     "connect.link/pull": "FQpeAR1tIivRpw83PRudZ8TN8F5ofEEnfjkKOsOgSk8=",
     "connect.link/push": "MF+TBrpgu8M89reOJFqpvZRFVcYShEL4w3xs0tSLFb8=",
+    "connect.phoneGrant": "5QCDpwneVGzHeB+WdgJ5KkDO5kmb1hjJqtxCVhj6jEA=",
     "connect.voice/end": "qjSaTu1iEMnXoXrik5ouSjZ3A8ObPjng+c0P86MMlKM=",
     "connect.voice/listen": "/mhagA4FGhG3tFTkkez4/lStbH3Rh96BiJ+PDsgqyPE=",
     "connect.voice/pull": "VwCj4zVUhuSpLxH/s1a2HatLcB42D0ZQ8uXgbjrdOtY=",
@@ -2138,6 +2143,7 @@
     "connect.inbox/list": {"cases":[{"version":11}]},
     "connect.inbox/item": {"cases":[{"has":3,"version":22},{"version":11}]},
     "connect.inbox/decide": {"cases":[{"version":11}]},
+    "connect.phoneGrant": {"cases":[{"version":23}]},
     "events.subscribe/git": {"within":3,"cases":[{"version":17,"equals":[[2,true]]}]},
     "events.subscribe/terminal": {"cases":[{"version":17}]}
   }

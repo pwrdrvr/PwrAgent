@@ -17,6 +17,7 @@ import { fingerprints } from "@pwragent/shared/contracts/__tests__/pwf3-fingerpr
 import { navigationCases } from "./pwf3-admission-corpus";
 import { checkIntegration, type Contract, requestGate } from "./pwf3-profile-check";
 import { decodeNativeRequest } from "../native-rpc";
+import { connectLeg } from "../connect-route";
 import type { Session } from "../session";
 
 const conditional: Record<string, string[]> = JSON.parse(
@@ -139,6 +140,7 @@ function startCases(marked: boolean): Witness[] {
   ];
 }
 const witnesses: Witness[] = [
+  { change: "phoneRelay", profile: 13, floor: 23, grant: 3n, method: "connect.phoneGrant", request: tuple(), reply: tuple(15) },
   ...startCases(false), ...startCases(true),
   { ...admission, method: "connect.admitStart", request: minimalReference, reply: false, grant: 7n },
   { ...admission, method: "connect.admitStart", request: reference, reply: true, grant: 7n },
@@ -221,12 +223,13 @@ function probe(w: Witness) {
   const reply = decode(wire(w.reply));
   const review = w.change === "attachedReview" || w.change === "phoneReview";
   const reverse = method === "connect.admitStart";
-  const ingress = !review && profile === 13 && method !== "events.subscribe" && !reverse && !(w.change === "voiceStart" && method === "command.dispatch");
+  const relay = method === "connect.phoneGrant";
+  const ingress = !relay && !review && profile === 13 && method !== "events.subscribe" && !reverse && !(w.change === "voiceStart" && method === "command.dispatch");
   const gate = (v: number, scopes = grant, verified = ingress, threads = 5, features = w.features ?? 0n,
     navigation = w.change === "factoryFeed" ? 5 : 2) => {
     const profiles = new Map([[1, navigation], [2, threads], [3, 1], [profile, v]]);
     if (review) profiles.set(profile === 5 ? 13 : 5, profile === 5 ? 21 : 4);
-    return authorizePwf3Operation(reverse ? PeerRole.owner : PeerRole.client, {
+    return authorizePwf3Operation(reverse ? PeerRole.owner : relay ? PeerRole.gateway : PeerRole.client, {
       profiles, coreFeatureBits: CORE_NATIVE | features, authenticatedConnectIngress: verified,
     }, scopes, method, request, reverse ? PeerRole.gateway : PeerRole.owner);
   };
@@ -290,6 +293,33 @@ it("keeps ordinary Git, the merge card, playback, feeds and attached review inde
       }
     }
   }
+});
+
+it("never turns next-hop Git, attached review, merge or terminal support into sibling access", () => {
+  const device = "device-" + "v".repeat(43);
+  const profiles = new Map([[1, 5], [2, 21], [3, 1], [5, 4], [13, 23]]);
+  const session = {
+    localId: "gateway", peer: "hub", role: PeerRole.dual, peerRole: PeerRole.dual,
+    receiveScopes: 127n, peerReceiveScopes: 127n, profiles,
+    features: CORE_NATIVE | Pwf3CoreFeature.CORE_PHONE_OPERATIONS | Pwf3CoreFeature.CORE_STREAM_RELAY,
+  } as unknown as Session;
+  const route = (owner: string) => tuple(owner, [device, "gateway"], 127n, "phone:" + device);
+  const cases = [
+    ["domain.read", tuple("git.preflight", tuple(thread, "https://github.com/example/repo/pull/7").set(5, true))],
+    ["domain.read", reviewRequest], ["command.dispatch", voiceMerge(true).request], ["relay.pty", tuple(1)],
+  ] as const;
+  expect(connectLeg(session, false, "connect.phoneGrant", tuple(), route("sibling"))?.grants).toBe(15n);
+  for (const [method, params] of cases) {
+    expect(connectLeg(session, false, method, params, route("hub"))?.kind, method).toBe("owner");
+    expect(connectLeg(session, false, method, params, route("sibling")), method).toBeUndefined();
+  }
+  for (const type of ["start_review", "merge_pull_request", "start_thread"]) {
+    const params = tuple("todo.action", "sibling", "x", 0, new Uint8Array(32), startTarget,
+      tuple("card", new Uint8Array(16), type));
+    expect(connectLeg(session, false, "command.dispatch", params, route("sibling")), type).toBeUndefined();
+  }
+  profiles.set(13, 22);
+  expect(connectLeg(session, false, "connect.phoneGrant", tuple(), route("sibling"))).toBeUndefined();
 });
 
 it("restricts the visualization selector to thread previews", () => {
