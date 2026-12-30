@@ -2617,7 +2617,12 @@ export function createFactoryDeliveryLoopRuntime(
     before: FactoryDeliveryLoopConfig | undefined,
     after: FactoryDeliveryLoopConfig,
   ): void {
-    if (linearScopeKey(before) === linearScopeKey(after)) return;
+    const scopeChanged = linearScopeKey(before) !== linearScopeKey(after);
+    if (scopeChanged || before?.redMainEnabled !== after.redMainEnabled
+      || !isDeepStrictEqual(before?.enabledTrackers, after.enabledTrackers)) {
+      options.boardChecks?.invalidate("delivery", projectKey);
+    }
+    if (!scopeChanged) return;
     linearScopeRevisionByProject.set(projectKey, (linearScopeRevisionByProject.get(projectKey) ?? 0) + 1);
     lastLinearObservationByProject.delete(projectKey);
     lastSyncedIssuesByProject.delete(projectKey);
@@ -3788,6 +3793,8 @@ export function createFactoryDeliveryLoopRuntime(
     }
     inFlightByProject.add(input.projectKey);
     try {
+      // Manual selections can dispatch work but cannot establish full coverage.
+      if (!input.dryRunOverride) options.boardChecks?.invalidate("delivery", input.projectKey);
       return await evaluateTickInternal(input);
     } finally {
       inFlightByProject.delete(input.projectKey);

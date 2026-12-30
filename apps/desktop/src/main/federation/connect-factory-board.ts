@@ -63,7 +63,7 @@ const steps: Record<string, string> = {
   commit: "Commit", push: "Push", implement: "Implement", audit: "Audit", ux: "UX review",
 };
 
-function workflow(run: FactoryWorkflowRun, thread: NavigationThreadSummary, now: number): Row {
+function workflow(run: FactoryWorkflowRun, thread: NavigationThreadSummary, now: number, source?: FactoryBoardSource): Row {
   const hold = factoryLocalHold(run, now);
   const row: Row = {
     kind: "workflow", state: "recent", thread: ref(thread), updatedAt: number(run.updatedAt),
@@ -79,7 +79,8 @@ function workflow(run: FactoryWorkflowRun, thread: NavigationThreadSummary, now:
     if (run.running.turnId?.startsWith("pending:") || (!run.running.turnId && run.running.claim)) {
       return { ...row, state: "held", detail: "Dispatch pending." };
     }
-    return isNavigationThreadRunning(thread) ? { ...row, state: "working" }
+    return run.running.turnId && isNavigationThreadRunning(thread) && source?.activeTurnId(ref(thread)) === run.running.turnId
+      ? { ...row, state: "working" }
       : { ...row, state: "unknown", partial: true, detail: "Waiting for confirmation from the work thread." };
   }
   if (run.failed) return { ...row, state: "failed", detail: "Check the failed step on this computer." };
@@ -100,11 +101,11 @@ function autopilot(run: FactoryRun, project: Project, threads: Map<string, Visib
   const role = run.activeRole?.toLowerCase();
   const current = role && Object.hasOwn(run.threads, role) ? run.threads[role as keyof FactoryRun["threads"]] : undefined;
   const refs = new Set([run.linkedThread?.threadRef, ...Object.values(run.threads)].filter(Boolean));
-  const link = current ?? (refs.size === 1 ? [...refs][0] : undefined);
+  const link = role ? current : refs.size === 1 ? [...refs][0] : undefined;
   const parsed = link && parseThreadUrl(link);
   const local = parsed && parsed.backend && !parsed.instanceId && !parsed.profile && !parsed.messageId
     && buildThreadUrl(parsed) === link ? threads.get(buildThreadIdentityKey(parsed.backend, parsed.threadId)) : undefined;
-  if (refs.size && local?.project !== project) {
+  if (refs.size && (!role || current) && local?.project !== project) {
     if (run.status !== "completed") project.partial = true;
     return;
   }
@@ -171,6 +172,16 @@ function summarize(project: Project, source: FactoryBoardSource, lease: string |
   const checks = channels.map(channel => source.checks.read(key, channel, lease));
   const ages = checks.map(check => number(check?.successAt) !== undefined ? number(now - check!.successAt!) : undefined);
   if (ages.length && ages.every(age => age !== undefined)) result.checkedAgoMs = Math.max(...ages);
+  // An unavailable inventory or launch check affects the summary, not the
+  // independently confirmed requests from a live delivery sweep.
+  const i = channels.indexOf("delivery");
+  const backlog = checks[i];
+  if (delivery?.mode === "live" && backlog && ages[i] !== undefined && ages[i] < 3 * backlog.interval) {
+    for (const item of backlog.backlog ?? []) {
+      rows.push({ kind: "backlog", title: "Backlog", state: item.state, detail: backlogDetail[item.category],
+        updatedAt: number(item.updatedAt), partial: item.state === "unknown" || undefined });
+    }
+  }
   if (assignment?.automation?.paused || delivery?.enrolled && delivery.mode === "dry_run"
     || inventory && !source.polling(key) || checks.some(check => check?.state === "paused")) {
     return unavailable("paused", "A Factory scheduler is paused.");
@@ -183,10 +194,6 @@ function summarize(project: Project, source: FactoryBoardSource, lease: string |
     if (!check || check.state === "unknown" || ages[i] === undefined) return unavailable("unknown", "Check coverage is incomplete.");
     if (!(ages[i]! < 3 * check.interval)) return unavailable("unknown", "The last successful check is stale.");
     if (check.partial) project.partial = true;
-    for (const item of check.backlog ?? []) {
-      rows.push({ kind: "backlog", title: "Backlog", state: item.state, detail: backlogDetail[item.category],
-        updatedAt: number(item.updatedAt), partial: item.state === "unknown" || undefined });
-    }
   }
   const active = rows.filter(row => row.state !== "recent").sort(compare)[0];
   const partial = project.partial || rows.some(row => row.partial);
@@ -209,7 +216,7 @@ export function factoryBoard(index: NavigationQueryIndex, cards: readonly Thread
   for (const run of runs.slice(0, 100)) {
     const owner = threads.get(buildThreadIdentityKey(run.backend, run.threadId));
     if (!owner || run.running?.claim && run.running.claim.projectKey !== owner.project.key) continue;
-    owner.project.rows.push(workflow(run, owner.thread, now));
+    owner.project.rows.push(workflow(run, owner.thread, now, source));
   }
 
   const rows: Row[] = [];

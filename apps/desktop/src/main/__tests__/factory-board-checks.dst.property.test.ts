@@ -1,5 +1,7 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
+import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
+import { FactoryBoardChecks } from "../factory/factory-board-checks";
 import { startFactoryInventoryScheduler } from "../factory/factory-inventory-scheduler";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
@@ -35,4 +37,43 @@ it("records only completed checks, isolates failures and fences an in-flight sto
       clock.restore();
     }
   }), { numRuns: dstRunCount(8) });
+});
+
+it("retires the previous inventory after discovery fails, then recovers on a fresh check", async () => {
+  const checks = new FactoryBoardChecks(() => "lease");
+  let fail = false;
+  const key = "directory:/local";
+  const scheduler = startFactoryInventoryScheduler({
+    leaseHeld: () => true,
+    list: async () => {
+      if (fail) throw new Error("unavailable");
+      return [{ key, label: "Local", path: "/local", tracked: true }];
+    },
+    mode: async () => "observe",
+    sync: async () => "clear",
+    beginCheck: project => checks.begin(project, "inventory", 100),
+    discoveryFailed: () => checks.invalidate("inventory"),
+    failed: () => {},
+  });
+  try {
+    for (const unavailable of [false, true, false]) {
+      fail = unavailable;
+      await scheduler.tick();
+      expect(checks.read(key, "inventory", "lease")?.state === "clear").toBe(!fail);
+    }
+  } finally { scheduler.stop(); }
+});
+
+it("a launch discovery cannot restore evidence after a configuration change in the same lease", () => {
+  const checks = new FactoryBoardChecks(() => "lease");
+  const key = "directory:/local";
+  const item = { projectKey: key } as FactoryLocalItem;
+  const before = checks.beginLaunch();
+  checks.invalidate("launch");
+  before([item]);
+  expect(checks.read(key, "launch", "lease")).toBeUndefined();
+  const late = checks.beginLaunch();
+  checks.beginLaunch()([item], new Set([key]));
+  late([item]);
+  expect(checks.read(key, "launch", "lease")?.state).toBe("failed");
 });

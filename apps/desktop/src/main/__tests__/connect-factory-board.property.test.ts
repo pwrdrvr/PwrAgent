@@ -5,7 +5,7 @@ import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigat
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
-import { defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopConfig } from "@pwragent/shared/factory-delivery-loop";
+import { defaultFactoryDeliveryLoopConfig, type FactoryDeliveryLoopConfig, type FactoryDeliveryLoopSnapshot, type FactoryDeliveryLoopTickResult } from "@pwragent/shared/factory-delivery-loop";
 import { FactoryBoardChecks, installFactoryBoardSource, type FactoryBoardSource } from "../factory/factory-board-checks";
 import { createFactoryDeliveryLoopRuntime } from "../factory/factory-delivery-loop-runtime";
 import { factoryBoard } from "../federation/connect-factory-board";
@@ -37,7 +37,7 @@ function setup(index = inventory()) {
   const tracking = Object.fromEntries(index.directories.map(dir => [dir.key, true]));
   const source: FactoryBoardSource = {
     checks, config: () => ({ tracking }), lease: () => lease.id, polling: () => true,
-    delivery: () => undefined, runs: () => [],
+    delivery: () => undefined, runs: () => [], activeTurnId: () => undefined,
   };
   const remove = installFactoryBoardSource(source);
   return { checks, source, clock, lease, index, close: () => { remove(); clock.restore(); },
@@ -161,7 +161,7 @@ it("bounds per-read work, preserves distinct same-name projects, and reports ove
   }
 });
 
-it("requires complete tracker pages from an actual live delivery sweep", async () => {
+function deliveryFixture() {
   const { checks, read, source, clock, close } = setup();
   onTestFinished(close);
   const cfg: FactoryDeliveryLoopConfig = { ...defaultFactoryDeliveryLoopConfig(key), mode: "live", enrolled: true, enabledTrackers: ["local"] };
@@ -171,7 +171,7 @@ it("requires complete tracker pages from an actual live delivery sweep", async (
   const runtime = createFactoryDeliveryLoopRuntime({
     store: {
       readConfig: () => cfg, listEnrolledConfigs: () => [cfg], listIssues: () => [],
-      saveIssuesBatch: () => 0, saveConfig: () => false, updateConfig: () => { throw new Error("unexpected write"); },
+      saveIssuesBatch: () => 0, saveConfig: next => { Object.assign(cfg, next); return true; }, updateConfig: () => { throw new Error("unexpected write"); },
     },
     boardChecks: checks, now: clock.now, leaseHeld: () => true,
     evaluateRefineryAuthority: async () => ({ authorized: true, repositoryKey: "test", role: "primary",
@@ -184,10 +184,91 @@ it("requires complete tracker pages from an actual live delivery sweep", async (
     ports: { dispatchTask: async () => { throw new Error("unexpected dispatch"); }, transitionIssueState: async () => {} },
   });
   onTestFinished(runtime.stop);
+  return { runtime, checks, cfg, clock, read, markComplete: () => { complete = true; } };
+}
+
+it("requires complete tracker pages from an actual live delivery sweep", async () => {
+  const { runtime, read, clock, cfg, markComplete } = deliveryFixture();
   expect(await runtime.runScheduledSweep()).toBe(1);
   expect(read().rows[0]?.state).toBe("unknown");
   clock.advance(cfg.tickIntervalMs);
-  complete = true;
+  markComplete();
   expect(await runtime.runScheduledSweep()).toBe(1);
   expect(read().rows[0]).toMatchObject({ state: "quiet", checkedAgoMs: 0 });
+});
+
+it.each([
+  { action: "set_trackers", enabledTrackers: ["github"] },
+  { action: "set_linear_scope", linearTeamKey: "ENG" },
+  { action: "set_atlassian_scope", atlassianProjectKey: "DEV" },
+  { action: "evaluate_tick", issueIds: ["selected"] },
+])("retires a scheduled all-clear after $action", async command => {
+  const { runtime, checks, read, markComplete } = deliveryFixture();
+  markComplete();
+  await runtime.runScheduledSweep();
+  expect(read().rows[0]?.state).toBe("quiet");
+  await runtime.command({ ...command, projectKey: key });
+  expect(read().rows[0]?.state).toBe("unknown");
+  if (command.action !== "evaluate_tick") {
+    const late = checks.begin(key, "delivery", 100);
+    await runtime.command({ action: "set_linear_scope", projectKey: key, linearTeamKey: "NEW" });
+    late("clear");
+    expect(read().rows[0]?.state).toBe("unknown");
+  }
+});
+
+function checkedBacklog(waits: number) {
+  const fixture = setup();
+  const { source, clock, checks, close } = fixture;
+  onTestFinished(close);
+  const config: FactoryDeliveryLoopConfig = { ...defaultFactoryDeliveryLoopConfig(key), mode: "live", enrolled: true };
+  source.delivery = () => config;
+  const issues = Array.from({ length: waits + 1 }, (_, i) => ({
+    id: String(i), state: i === waits ? "input_required" : "todo", blockedBy: [], updatedAt: i,
+  }));
+  const snapshot = { issues, config } as FactoryDeliveryLoopSnapshot;
+  const tick = { dryRun: false, evaluatedAt: clock.now(), controls: { ok: true, errors: [], issuesRead: issues.length },
+    actions: [] } as unknown as FactoryDeliveryLoopTickResult;
+  checks.beginDelivery(config)({ snapshot, tick }, true);
+  return fixture;
+}
+
+it("keeps fresh human requests when inventory is missing, paused or failed, but expires stale delivery", () => {
+  const { read, checks, clock } = checkedBacklog(0);
+  for (const state of ["unknown", "paused", "failed", "not_checking"] as const) {
+    checks.begin(key, "inventory", 100)(state);
+    expect(read().rows[0]).toMatchObject({ kind: "backlog", state: "needs_you" });
+    expect(read().rows.find(row => row.kind === "project")?.partial).toBe(true);
+  }
+  clock.advance(3 * defaultFactoryDeliveryLoopConfig(key).tickIntervalMs);
+  expect(read().rows.some(row => row.kind === "backlog")).toBe(false);
+});
+
+it("keeps human requests ahead of routine holds past the 16-item delivery limit", () => {
+  const { checks, read } = checkedBacklog(16);
+  checks.begin(key, "inventory", 100)("clear");
+  const { rows } = read();
+  expect(rows.filter(row => row.kind === "backlog")).toHaveLength(16);
+  expect(rows[0]).toMatchObject({ kind: "backlog", state: "needs_you" });
+  expect(rows.find(row => row.kind === "project")?.partial).toBe(true);
+});
+
+it("does not attribute an unassigned review to the previous builder", () => {
+  const { read, source, close } = setup();
+  onTestFinished(close);
+  source.runs = () => [{ projectKey: key, status: "active", activeRole: "Reviewer",
+    threads: { builder: "pwragent://thread/local?backend=codex" } } as FactoryRun];
+  const row = read().rows.find(item => item.kind === "autopilot");
+  expect(row?.state).toBe("unknown");
+  expect(row?.thread).toBeUndefined();
+});
+
+it("a running thread only proves work on the matching turn", () => {
+  const { read, source, close } = setup();
+  onTestFinished(close);
+  for (const active of [undefined, "other", "active"]) {
+    source.activeTurnId = () => active;
+    const row = read([], [run]).rows.find(item => item.kind === "workflow");
+    expect(row?.state).toBe(active === "active" ? "working" : "unknown");
+  }
 });

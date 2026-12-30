@@ -1257,6 +1257,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   if (factoryAutopilot) {
     const scheduler = startFactoryInventoryScheduler({
       beginCheck: key => boardChecks.begin(key, "inventory", INVENTORY_INTERVAL_MS),
+      discoveryFailed: () => boardChecks.invalidate("inventory"),
       leaseHeld: () => factoryLeaseHeld() && settings.isForgeEnabled("github"),
       recoverOwner: () => { factoryProfileOwner.recover(); },
       list: async () => {
@@ -2497,6 +2498,7 @@ wireOwnerRendererEvents();
       ownerSubscriptions.add(installFactoryBoardSource({
         checks: boardChecks,
         lease: () => factoryLeaseHeld() ? factoryProfileOwner.leaseId : undefined,
+        activeTurnId: thread => registry.context.turnState.activeTurnIdForThread(thread),
         config: () => config.read("factory"),
         polling: key => settings.isForgeEnabled("github") && service.factoryAllowsBackgroundPolling(key),
         delivery: key => deliveryLoopStore.readConfig(key),

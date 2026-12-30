@@ -1,6 +1,6 @@
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import type { FactoryDeliveryLoopConfig, FactoryDeliveryLoopSnapshot, FactoryDeliveryLoopTickResult } from "@pwragent/shared/factory-delivery-loop";
-import type { FactoryLocalItem, FactoryWorkflowLibrarySnapshot } from "@pwragent/shared/factory-workflow";
+import type { FactoryLocalItem, FactoryWorkflowLibrarySnapshot, FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
 import type { FactoryTrackingConfigSlice } from "./factory-local-authority";
 
 export type BoardCheckState = "clear" | "outstanding" | "held" | "paused" | "failed" | "unknown" | "not_checking";
@@ -22,6 +22,7 @@ type Check = {
 export interface FactoryBoardSource {
   checks: FactoryBoardChecks;
   lease(): string | undefined;
+  activeTurnId(thread: Pick<FactoryWorkflowRun, "backend" | "threadId">): string | undefined;
   config(): FactoryTrackingConfigSlice & { workflowLibrary?: FactoryWorkflowLibrarySnapshot };
   polling(key: string): boolean;
   delivery(key: string): FactoryDeliveryLoopConfig | undefined;
@@ -39,13 +40,16 @@ export function currentFactoryBoardSource() {
 
 // Keep only categories, never an issue, a thread reference, a policy or an error.
 function backlog(snapshot: FactoryDeliveryLoopSnapshot, tick: FactoryDeliveryLoopTickResult) {
-  const items: Backlog[] = [];
+  // A late request for human input outranks any number of earlier waits.
+  const groups: Record<Backlog["state"], Backlog[]> = { needs_you: [], held: [], unknown: [] };
+  const limit = 16;
   const block = tick.blockedBy?.check;
-  if (block === "capacity" || block === "harness") items.push({ state: "held", category: block });
+  if (block === "capacity" || block === "harness") groups.held.push({ state: "held", category: block });
+  let total = groups.held.length;
   const dispatched = new Set(tick.dispatchedIssueIds);
   for (const issue of snapshot.issues) {
     if (issue.state === "done" || issue.state === "canceled" || issue.state === "duplicate") continue;
-    if (items.length === 16) return { backlog: items, partial: true };
+    total++;
     const category = issue.state === "requires_human" || issue.state === "input_required"
       || issue.state === "ready_for_owner_review" ? "review"
       : issue.placementBlockedReason ? "capacity"
@@ -53,10 +57,10 @@ function backlog(snapshot: FactoryDeliveryLoopSnapshot, tick: FactoryDeliveryLoo
       : snapshot.dispatchHoldsByIssueId?.[issue.id] ? "ownership"
       : issue.state === "deferred" ? "deferred"
       : issue.liveTask || dispatched.has(issue.id) || issue.executionLease ? "pending" : "dispatch";
-    items.push({ category, updatedAt: issue.updatedAt,
-      state: category === "review" ? "needs_you" : category === "pending" ? "unknown" : "held" });
+    const state = category === "review" ? "needs_you" : category === "pending" ? "unknown" : "held";
+    if (groups[state].length < limit) groups[state].push({ category, updatedAt: issue.updatedAt, state });
   }
-  return { backlog: items };
+  return { backlog: [...groups.needs_you, ...groups.held, ...groups.unknown].slice(0, limit), partial: total > limit };
 }
 
 /** Last completed observation per scheduler, fenced by process lease generation.
@@ -64,6 +68,7 @@ function backlog(snapshot: FactoryDeliveryLoopSnapshot, tick: FactoryDeliveryLoo
 export class FactoryBoardChecks {
   private readonly projects = new Map<string, Partial<Record<Scheduler, Check>>>();
   private enrolled = new Set<string>();
+  private launchGeneration = 0;
   enrollmentPartial = true;
 
   constructor(private readonly lease: () => string | undefined, private readonly now = Date.now) {}
@@ -79,10 +84,14 @@ export class FactoryBoardChecks {
   }
 
   invalidate(channel: Scheduler, key?: string) {
-    if (channel === "delivery" && key === undefined) this.enrollmentPartial = true;
-    for (const [project, checks] of this.projects) {
-      if (key === undefined || project === key) delete checks[channel];
+    if (channel === "launch") this.launchGeneration++;
+    if (key !== undefined) {
+      const checks = this.projects.get(key);
+      if (checks) delete checks[channel];
+      return;
     }
+    if (channel === "delivery") this.enrollmentPartial = true;
+    for (const checks of this.projects.values()) delete checks[channel];
   }
 
   read(key: string, channel: Scheduler, lease: string | undefined) {
@@ -128,8 +137,9 @@ export class FactoryBoardChecks {
 
   beginLaunch() {
     const lease = this.lease();
+    const generation = ++this.launchGeneration;
     return (items?: readonly FactoryLocalItem[], failures?: ReadonlySet<string>) => {
-      if (!lease || lease !== this.lease()) return;
+      if (!lease || lease !== this.lease() || generation !== this.launchGeneration) return;
       this.invalidate("launch");
       if (!items) return;
       // Discovery can return [] for an unavailable provider. Only observed

@@ -9,6 +9,7 @@ export function startFactoryInventoryScheduler(ports: {
   leaseHeld(): boolean;
   recoverOwner?(): void;
   list(): Promise<FactoryProjectOption[]>;
+  discoveryFailed?(): void;
   mode(key: string): Promise<FactoryAutopilotMode>;
   beginCheck?(key: string): (state: BoardCheckState, data?: undefined, observedAt?: number) => void;
   sync(project: FactoryProjectOption, active: () => boolean): Promise<void | BoardCheckState | {
@@ -40,7 +41,10 @@ export function startFactoryInventoryScheduler(ports: {
           ports.failed(error);
         }
       }
-    } catch (error) { ports.failed(error); }
+    } catch (error) {
+      ports.discoveryFailed?.();
+      ports.failed(error);
+    }
     finally { busy = false; }
   }
   const timer = setInterval(() => void tick(), INVENTORY_INTERVAL_MS);
