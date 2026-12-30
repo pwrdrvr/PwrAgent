@@ -23,7 +23,7 @@ export type InboxReturn = { owner: string; item: InboxItem["item"]; answers: Ans
   /** The questions as they were asked. An answer stays only with the same question. */
   asked?: Map<string, string>;
   /** Return to the Factory snapshot after reviewing a to-do. */
-  board?: { todoId: string; link: object; run(): void };
+  board?: { todoId: string; link: object; thread?: { threadId: string; backend: string }; run(): void };
   factory?: import("../../packages/shared/src/contracts/pwf3-registry").ConnectDreamingRow;
   /** The request that was read. */
   digest?: string;
@@ -399,7 +399,10 @@ class InboxDetail {
       if (this.busy) { this.revision = undefined; return; }
       const reply = decodeInboxReply("item", raw);
       const { board } = this.from;
-      if (board && (reply.item.key !== this.key || reply.item.kind !== "todo" || reply.todo?.todo.id !== board.todoId)) {
+      const expected = board?.thread;
+      if (board && (reply.item.key !== this.key || reply.item.kind !== "todo" || reply.todo?.todo.id !== board.todoId
+        || expected && (reply.item.threadId !== expected.threadId || reply.item.backend !== expected.backend
+          || reply.todo.todo.threadId !== expected.threadId || reply.todo.todo.backend !== expected.backend))) {
         this.shown = undefined;
         this.port.status.textContent = "";
         return this.finish("This to-do changed. Return to Factory to review it again.");

@@ -23,6 +23,7 @@ export type InboxRoute = {
   factoryGateway?: string;
   board?(signal: AbortSignal): Promise<ReturnType<typeof import("./factory-reads").boardPage>>;
   boardUpdate?: string;
+  lastSeen?: number;
   factory?(): Promise<ReturnType<typeof import("./factory-reads").factoryPage>>;
   /** Whether it takes answers from this iPhone. */
   writable: boolean;

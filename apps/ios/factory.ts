@@ -123,7 +123,7 @@ export class FactoryScreen {
     const view = JSON.stringify([this.device, this.selected, term, routes.map(route => {
       const read = this.reads.status(route.id);
       return [route.id, route.name, route.state, route.outdated, route.factoryGateway, !!route.factory,
-        route.writable, read?.pending, !!read?.result, read?.error];
+        !!route.board, route.writable, read?.pending, !!read?.result, read?.error];
     })]);
     const nodes = [this.heading, this.controls, this.summary, this.gaps, this.body];
     if (view === this.lastView) return nodes;
@@ -158,8 +158,11 @@ export class FactoryScreen {
       if (read?.pending) gaps.push("Refreshing " + name + "…");
       if (read?.checked) checked = Math.min(checked, read.checked);
       if (page.rows.some(row => row.kind === "schedule" && row.coverage === "partial")) gaps.push("Some schedules on " + name + " may be missing.");
-      if (page.total > page.rows.length) gaps.push(name + " shows " + page.rows.length + " of " + page.total + " items.");
+      if (page.total > page.rows.length) gaps.push(route.board ? "Some results on " + name + " may be missing."
+        : name + " shows " + page.rows.length + " of " + page.total + " items.");
       for (const row of page.rows) {
+        // Some notices are only available here. Workflow runs moved to Factory.
+        if (route.board && row.kind === "workflow") continue;
         const key = JSON.stringify([id, row.projectKey, row.scope ?? "project"]);
         const subject = row.scope === "profile" ? "Local profile" : row.scope === "target" ? "Profile → " + row.project
           : row.project ?? "No project recorded";
@@ -195,7 +198,8 @@ export class FactoryScreen {
     this.gaps.hidden = !warnings;
     if (this.gaps.textContent !== warnings) this.gaps.textContent = warnings;
     if (this.summary.textContent !== status) this.summary.textContent = status;
-    const signature = JSON.stringify([!!loaded, shown.map(({ row, route }) => [row, route.id, route.name, route.writable, this.reads.status(route.id)?.pending])]);
+    const signature = JSON.stringify([!!loaded, shown.map(({ row, route }) =>
+      [row, route.id, route.name, route.writable, !!route.board, this.reads.status(route.id)?.pending])]);
     if (signature !== this.content) {
       this.content = signature;
       const parts: HTMLElement[] = [];
@@ -227,10 +231,12 @@ export class FactoryScreen {
         ["In progress", ["started"], "No started fixes visible."],
         ["Measured change", ["measurement"], "No tracked results available."],
         ["Schedules", ["schedule"], "No schedules visible."],
+        ["Notices", ["notice"], ""],
         ["Factory", ["notice", "workflow"], ""],
       ];
       for (const [name, kinds, empty] of groups) {
-        const rows = shown.filter(({ row }) => kinds.includes(row.kind));
+        const rows = shown.filter(({ row, route }) => kinds.includes(row.kind)
+          && (row.kind !== "notice" || !!route.board === (name === "Notices")));
         if (!loaded || !rows.length && !empty) continue;
         parts.push(el("h2", name));
         if (!rows.length) parts.push(el("p", empty, "todo-sub"));

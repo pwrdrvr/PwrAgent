@@ -1658,12 +1658,14 @@ function openDashboard(returnTo?: ReviewReturn) {
       undefined, { label: "Dreaming", returnToFeed: () => factory.returned() });
   });
   const boardReturn = (): ReturnTo => ({ label: "Factory", returnToFeed: () => board.returned() });
-  const board: FactoryBoard = new FactoryBoard(() => render(), (from, todoId, link) => inbox.open({
-    ...from, board: { todoId, link, run: () => popView(() => board.returned()) },
+  const board: FactoryBoard = new FactoryBoard(() => render(), (from, todoId, link, thread) => inbox.open({
+    ...from, board: { todoId, link, thread, run: () => popView(() => board.returned()) },
   }), (route, thread, title) => {
     connect(route.host, { id: thread.threadId, backend: thread.backend, remote: route.remote, machine: route.name, title },
       undefined, boardReturn());
-  }, arrange);
+  }, arrange, (source, thread) => activeDashboard?.currentRow(source.host, route(source.host, {
+    id: thread.threadId, backend: thread.backend, remote: source.remote, title: "",
+  }))?.title);
   signal.addEventListener("abort", () => {
     factory.follow([], () => undefined);
     board.follow([], () => undefined);
@@ -3404,7 +3406,7 @@ function openDashboard(returnTo?: ReviewReturn) {
       if (board.active) {
         const host = voiceComputer();
         const viewer = typeof host === "string" ? undefined : activeDashboard?.viewer(host);
-        nodes.push(...board.render(visibleInboxes, query, (viewer?.connect ?? 0) >= Pwf3ConnectVersion.factoryBoard));
+        nodes.push(...board.render(visibleInboxes, query, (viewer?.connect ?? 0) >= Pwf3ConnectVersion.factoryBoard, !!filter));
       } else {
         const dreaming = factory.render(visibleInboxes, query);
         if (factory.active) nodes.push(...dreaming);
@@ -3686,7 +3688,8 @@ function inboxRoutes(owners: Owner[], routes: ReturnType<typeof through<Owner>>,
     // A gateway can still reach a computer whose own pairing is down.
     if (up !== "live" && found.get(id)?.state === "live") continue;
     add(owner, up === "live" && !owner.viewer?.inbox ? "update" : up, { id, name: displayName(owner.host), writable: manages(owner),
-      count: owner.window?.inbox?.count, revision: owner.window?.inbox?.revision, todos: (owner.viewer?.todos ?? 0) >= 1 });
+      lastSeen: owner.lastSeen ?? owner.updated, count: owner.window?.inbox?.count, revision: owner.window?.inbox?.revision,
+      todos: (owner.viewer?.todos ?? 0) >= 1 });
   }
   return [...found.values()];
 }
