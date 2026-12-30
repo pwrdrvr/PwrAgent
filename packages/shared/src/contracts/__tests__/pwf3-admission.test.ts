@@ -22,7 +22,8 @@ function revision(operations: readonly Operation[]) {
 
 it("pins every registered variant's declared and minimum-request admission at application revision 1", () => {
   expect(revision(pwf3Operations)).toEqual({
-    "collection.read": "NzSaaFnItVsHoyVv0mO8gantOC8XEIxa8ey86YuUU1c=",
+    // The read-only Factory board adds a CONNECT 26 variant to THREAD_TODOS.
+    "collection.read": "Fl6fvqbIQCiTQ7/ry/eN4OYSxTta9lEMSc8tZi7XbNE=",
     // git.merge now selects WORKSPACE_GIT 3 only for a voice card.
     "command.dispatch": "HhMMjE0LAz2QDIaltNcvFZK84q1jXeVeao4IPsarvg8=",
     "command.receipt": "BpLV7jy6H27Yyz90IVwFhOrB6WNJeNnQ9BSmSQBnSA8=",
