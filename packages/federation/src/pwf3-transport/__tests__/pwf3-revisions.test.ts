@@ -343,11 +343,11 @@ it("requires placement on the resolved desktop leg before forwarding", () => {
     for (const path of [[device, "gateway"], [device, "gateway", "transit"]]) {
       const route = tuple("owner", path, 15n, "phone:" + device);
       for (const localId of path.length === 2 ? ["owner", "transit"] : ["owner"]) {
-        const session = {
+        const session: Partial<Session> = {
           localId, peer: path.at(-1), role: localId === "owner" ? PeerRole.owner : PeerRole.gateway,
           peerRole: PeerRole.gateway, receiveScopes: 7n, peerReceiveScopes: 7n, profiles, features,
-        } as Session;
-        const call = decodeNativeRequest(session, "incoming", "connect.placement", tuple(), route);
+        };
+        const call = decodeNativeRequest(session as Session, "incoming", "connect.placement", tuple(), route);
         expect(call.ok ? call.value.connect : false).toBe(version >= 24 && capable ? "owner" : false);
       }
     }
