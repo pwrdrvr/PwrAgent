@@ -128,7 +128,17 @@ export class PhoneFactory {
           // check leaves a gap. Neither discloses a new computer's name.
           if (owner && candidates.has(owner) && !refused.has(owner)) omitted = true;
           const prior = owner && this.seen.get(owner);
-          if (prior) return { instanceId: owner, computer: prior, status: "offline" as const };
+          if (owner && prior) {
+            // A direct grant can be withdrawn between reads, removing the
+            // owner from computers(). Only report a remembered offline name
+            // when there is no explicit denial from the current phone.
+            const access = reach.access(owner);
+            if (access !== "offline" && !available(access)) {
+              this.seen.delete(owner);
+              return { status: "denied" as const };
+            }
+            return { instanceId: owner, computer: prior, status: "offline" as const };
+          }
           if (id) return { instanceId: id, computer: "Requested computer", status: "unavailable" as const };
           return;
         }

@@ -326,6 +326,33 @@ it("does not look up a guessed owner or act on a remembered owner that disappear
   expect(read).toHaveBeenCalledExactlyOnceWith(undefined, expect.any(AbortSignal));
 });
 
+it.each([true, false])("distinguishes denied access from a sleeping owner on later reads (listed: %s)", async listed => {
+  // After a direct phone grant changes the owner can leave computers() before
+  // it leaves the gateway directory. A prior label must not defeat that change.
+  for (const targeted of [false, true]) {
+    const factory = new PhoneFactory();
+    const board = vi.fn(async (owner: Owner) => ok(owner));
+    const reach = world({ factory: board });
+    const args = targeted ? { instanceId: "laptop" } : {};
+    expect((await factory.read(reach, args)).computers).toContainEqual(expect.objectContaining({ computer: "M5" }));
+    board.mockClear();
+    reach.computers = () => peers.slice(0, 2);
+    reach.candidates = () => listed ? peers : peers.slice(0, 2);
+    reach.discover = async () => false;
+    reach.access = owner => owner === "laptop" ? 0 : 3;
+    const denied = await factory.read(reach, args);
+    expect(denied.computers).toContainEqual({ status: "denied" });
+    expect(denied.visibleAnswersComplete).toBe(false);
+    expect(JSON.stringify(denied)).not.toMatch(/M5|laptop/);
+
+    // Going offline afterwards must not bring back the old label.
+    reach.access = owner => owner === "laptop" ? "offline" : 3;
+    const disconnected = await factory.read(reach, {});
+    expect(JSON.stringify(disconnected)).not.toMatch(/M5|laptop/);
+    expect(board.mock.calls.some(([owner]) => owner === "laptop")).toBe(false);
+  }
+});
+
 it("retains answers from home under a single deadline, even if a peer ignores cancellation", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
