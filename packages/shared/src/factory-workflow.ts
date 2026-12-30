@@ -5,7 +5,18 @@ import type { FactoryAutopilotMode } from "./factory-autopilot";
 import type { FactoryPostMergeContinuationProjection } from "./factory-continuation";
 import { isPendingTurnId } from "./turn-placeholder";
 import { classifyFactoryChangedFileGroup } from "./factory-proof";
-import { factoryDailyLimitRefusalReason, type FactoryDailyLimitRefusal } from "./factory-budget";
+import {
+  FACTORY_CODING_BUDGET_MODES,
+  factoryDailyLimitRefusalReason,
+  resolveFactoryCodingBudgetMode,
+  type FactoryCodingBudgetMode,
+  type FactoryDailyLimitRefusal,
+} from "./factory-budget";
+export {
+  FACTORY_CODING_BUDGET_MODES,
+  resolveFactoryCodingBudgetMode,
+  type FactoryCodingBudgetMode,
+};
 
 export const FACTORY_WORKFLOW_STEP_KINDS = [
   "commit",
@@ -49,6 +60,10 @@ export const MAX_FACTORY_PROMPT_TEXT_LENGTH = 16_000;
 export const DEFAULT_FACTORY_REVIEW_FIX_ROUNDS = 2;
 
 export interface FactoryWorkflowStep {
+  /** PR Late investigation policy. "off" is an explicit operator exemption, never UX evidence. */
+  uxReview?: "auto" | "required" | "off";
+  /** Operator-selected catalog names, in model, simulation, scaling order. */
+  auditSkills?: [string, string, string];
   /** Stable identifier within a workflow; workflow runs key step records on this id. */
   id: string;
   kind: FactoryWorkflowStepKind;
@@ -124,6 +139,11 @@ export interface FactoryProjectAutomation extends FactoryModelSelection {
   jevMaxUsd?: number;
   /** Operator-attested upper bound per coding turn, including retries. */
   turnMaxUsd?: number;
+  /**
+   * Optional explicit operator opt-in (`"unlimited"`) to disable the Factory dollar budget
+   * for eligible subscription-covered coding turns. Defaults to `"capped"` when omitted.
+   */
+  codingBudgetMode?: FactoryCodingBudgetMode;
 }
 
 export function resolveFactoryProjectAutomation(assignment?: FactoryProjectWorkflowAssignment): FactoryProjectAutomation {
@@ -258,11 +278,31 @@ export interface FactoryProjectDispatchHold extends FactoryDispatchHold {
   threads: number;
 }
 
+export interface FactorySubscriptionCodingPlanSummary {
+  /** Every ineligible role has verified identity and billing policy, but lacks included quota. */
+  quotaOnly?: true;
+  eligible: boolean;
+  reason?: string;
+  coveredPlans?: string[];
+  disclosures?: string[];
+}
+
+export interface FactoryCodingBudgetState {
+  /** Requested/saved project option (`"capped"` default or `"unlimited"` opt-in). */
+  mode: FactoryCodingBudgetMode;
+  /** True only when subscription unlimited coding is attested, eligible, and not blocked by an explicit higher-level dollar cap or pause. */
+  effectiveUnlimited: boolean;
+  /** Why `mode === "unlimited"` is currently held and cannot bypass the dollar budget. */
+  holdReason?: string;
+}
+
 export interface FactoryProjectSetupSnapshot {
   requestCeilings?: typeof FACTORY_LAUNCH_REQUEST_CEILINGS;
   localPolicy?: import("./factory-autopilot").FactoryLocalProjectPolicy;
   effectiveMode: FactoryAutopilotMode;
-  plan: { digest: string; summaries: string[]; holds: string[] };
+  plan: { digest: string; summaries: string[]; holds: string[]; subscriptionCoding?: FactorySubscriptionCodingPlanSummary };
+  /** Effective coding budget evaluation for this setup snapshot. */
+  codingBudget?: FactoryCodingBudgetState;
   /** Present on operator and Agent readback only. Schedulers decide from the authority itself. */
   dispatchHolds?: FactoryProjectDispatchHold[];
   /** Present only while the saved approval matches the current model and account. */
@@ -341,11 +381,23 @@ export interface FactoryVerificationEvidence {
   signature: string;
 }
 
+export interface FactoryLaunchUxEvidence {
+  childThreadId: string;
+  designTurnId: string;
+  designHeadOid: string;
+  reviewTurnId: string;
+  reviewHeadOid: string;
+}
+
 export interface FactoryWorkflowCompletedStep {
   stepId: string;
   headOid: string;
   baseOid?: string;
   patchIds?: string[];
+  /** Original paid evidence. Never use this range to approve or publish. */
+  sourceRange?: { headOid: string; baseOid: string };
+  auditClaimId?: string;
+  ux?: FactoryLaunchUxEvidence;
   /** Hash of the effective owner policy, never prompt text. */
   policyKey?: string;
   /** Independent review verified through this commit, including signed repairs. */
@@ -370,6 +422,10 @@ export function hasFactoryTurnReceipt(threadId: string, receipt: FactoryWorkflow
 }
 
 export interface FactoryWorkflowRunningStep {
+  /** The next provider effect awaits verified subscription quota on this same claim. */
+  quotaHold?: string;
+  /** Paid turn is durable and awaits same-child confirmation, never a new dispatch. */
+  uxHold?: string;
   stepId: string;
   startedAt: number;
   turnId?: string;
@@ -406,6 +462,8 @@ export interface FactoryWorkflowLogEntry {
     model: string;
     reasoningEffort?: string;
     reservedUsd: number;
+    /** True when admitted under subscription unlimited coding mode (no dollar reservation). */
+    unlimitedCoding?: boolean;
   };
   at: number;
   stepId: string;
@@ -588,6 +646,8 @@ export interface FactoryProjectSkill {
 }
 
 export interface FactoryProjectSkillsResponse {
+  /** Enabled, mentionable skills actually reported by each harness, before repository deduplication. */
+  auditCatalog?: Record<string, string[]>;
   projectKey: string;
   configuredHarnesses: string[];
   skills: FactoryProjectSkill[];
@@ -685,7 +745,17 @@ export const FACTORY_PR_LATE_SKILLS = [
   "model-based-bug-hunt", "ge-deterministic-simulation-testing", "ge-scaling-audit",
 ] as const;
 
-export const FACTORY_PR_LATE_INVESTIGATION_PROMPT = "Use `model-based-bug-hunt`, `ge-deterministic-simulation-testing` and `ge-scaling-audit` on this branch’s changes. Find and fix problems before publication. Test the rules against an independent model, replay credible async failures, and measure growing work at matched sizes where applicable. Record why any technique does not apply. Reproduce failures before fixing them, keep small named regressions, and commit signed fixes locally. Do not push or open a PR.";
+export const FACTORY_REPO_AUDITS = ["model-based-bug-hunt", "dst-state-machine-audit", "pwragent-scaling-audit"] as const;
+
+export function factoryAuditSkills(available: readonly string[], override?: FactoryWorkflowStep["auditSkills"]) {
+  const names = new Set(available);
+  return override ?? FACTORY_REPO_AUDITS.map((name, index) => names.has(name) ? name : FACTORY_PR_LATE_SKILLS[index]!);
+}
+
+export const FACTORY_UX_TITLE = "Factory UX design";
+export const FACTORY_UX_PLANNING = 'Before UI or workflow work, request operator authority for a Claude handoff_task titled "Factory UX design" (model opus[1m], high, same_workspace, subthread, environment none). Ask for design ending with FACTORY_UX_DESIGN <full HEAD>. Wait for completion before editing. Resume that child after implementation to review and confirm all fixes, ending with FACTORY_UX_CLEAR <full HEAD> only when clear.';
+
+export const FACTORY_PR_LATE_INVESTIGATION_PROMPT = "Use the three selected project audits on this branch’s changes. Find and fix problems before publication. Test the rules against an independent model, replay credible async failures, and measure growing work at matched sizes where applicable. Record why any technique does not apply. Reproduce failures before fixing them, keep small named regressions, and commit signed fixes locally. Do not push or open a PR.";
 
 export const BUILTIN_FACTORY_WORKFLOWS: readonly FactoryWorkflow[] = [
   {
@@ -784,6 +854,7 @@ export function factoryWorkflowPolicyKey(workflow: FactoryWorkflow | ResolvedPro
   return JSON.stringify([id, revision, workflow.steps.map((step) => [
     step.id, step.kind, step.label, step.badge, step.gate, isStepEnabled(step),
     step.when, step.text, step.snippetId, step.autoCommitIdleMin, step.resolveFindings, step.fixRounds, step.draft,
+    ...(step.uxReview || step.auditSkills ? [step.uxReview, step.auditSkills] : []),
   ])]);
 }
 
@@ -815,6 +886,8 @@ export function normalizeFactoryPrLateSteps(steps: readonly FactoryWorkflowStep[
       step.badge = custom.badge;
       if (custom.gate === "pause") step.gate = "pause";
       if (step.kind === "prompt") {
+        if (custom.uxReview) step.uxReview = custom.uxReview;
+        if (custom.auditSkills) step.auditSkills = [...custom.auditSkills];
         if (custom.snippetId) {
           step.snippetId = custom.snippetId;
           // The owner binds the resolved text to this step before planning.
@@ -1358,7 +1431,7 @@ export function deriveLocalPrePrPlan(
           subLabel = "0 open";
         } else if (thread.review.status === "running" || run?.running?.stepId === step.id) {
           status = "running";
-          subLabel = "Reviewing";
+          subLabel = run?.running?.uxHold ?? "Reviewing";
         } else if (thread.review.status === "open" && thread.review.open > 0) {
           // The launch adapter owns per-review repair counts. The summary counts unrelated reviews too.
           const outOfRounds = step.resolveFindings === false || (!late && thread.review.rounds >= maxRounds);
@@ -1414,7 +1487,7 @@ export function deriveLocalPrePrPlan(
           subLabel = badgeLabel ?? "Passed";
         } else if (run?.running?.stepId === step.id) {
           status = "running";
-          subLabel = "Running";
+          subLabel = run.running.uxHold ?? "Running";
         } else if (failureApplies && failed.stepId === step.id && (!head || normalizedOid(failed.headOid) === head)) {
           status = "blocked";
           blockedReason = failed.reason;
@@ -1746,6 +1819,21 @@ export function disposeLocalThread(params: {
   // A claimed step also waits, because its result can start a repair. Its own stopped turn is a failure instead.
   if (stoppedTurn && isSemiAuto && !isHeld && !agentRunning && run?.running?.claim && run.running.turnId !== stoppedTurn.turnId) {
     return waitForTurn(stoppedTurn, nextStep);
+  }
+
+  if (run?.running?.quotaHold && !agentRunning && !isHeld) {
+    return {
+      lane: "needs_you", reasonRank: 2, pill: "Plan quota", pillKind: "decision",
+      reasonLine: run.running.quotaHold, auto: false, nextStep,
+    };
+  }
+
+  // A finished paid turn waiting on the design child is not still coding.
+  if (run?.running?.uxHold && !agentRunning && !isHeld) {
+    return {
+      lane: "needs_you", reasonRank: 2, pill: "UX review", pillKind: "decision",
+      reasonLine: run.running.uxHold, auto: false, nextStep,
+    };
   }
 
   // 1. Running step (or active agent turn) stays in Pre-PR background.

@@ -1,6 +1,6 @@
 # PwrAgent Repository Guidance
 
-Read the task-specific references below before doing the work they cover. They contain mandatory requirements, scoped approvals, and procedures; they are loaded on demand rather than repeated here.
+Read the applicable references before starting each task.
 
 ## Sources and Scope
 
@@ -23,16 +23,22 @@ Read the task-specific references below before doing the work they cover. They c
 - A finding not worth doing needs no card; explain that decision in your reply.
 - Settle every tracked finding with `update_review_item`: `addressed` with what changed, `declined` with the reason, or `deferred` after raising a card and passing its id as `todoId`. Claude Code's `skipped` becomes `declined` without a reason; defer it if still worth doing. See [finding outcomes](docs/thread-reviews.md#finding-outcomes).
 
+## Branch workflow
+
+Unless the operator overrides, use `manage_thread_reactions` on the work thread.
+
+- 👀 Add when starting all three audits on a committed branch. Run [DST](.agents/skills/dst-state-machine-audit/SKILL.md), [model-based bug hunting](.agents/skills/model-based-bug-hunt/SKILL.md) and [scaling](.agents/skills/pwragent-scaling-audit/SKILL.md) before PR.
+- 🚀 Add once review with auto-fix has run.
+- 🔭 For UX or workflow changes, use a same-worktree child for upfront design via the Claude provider, Opus 5.6 (1M, high). Use Antigravity only on operator request. Add after the same child reviews the implementation and you address its findings.
+
+For major development, clear only affected reactions and restore them on rerun. Keep 🔭 for unrelated changes. CI fixes and conflict rebases alone require no reruns.
+
+After merge, remove only 👀, 🚀 and 🔭. After a direct push to `main`, remove those markers and add ✅ once `origin/main` contains the intended commits.
+
 ## Bounded Command Output
 
-- Keep model-visible output bounded; tool output enters thread context and can be replayed.
-- Start broad discovery with `rg -l` or `rg --count-matches`. Exclude `__tests__` unless tests are in scope. Then inspect only needed files and line ranges; use `rg -n -C` only on a selected file or small file set.
-- Give `sed` an explicit file and line range; it does not use an ignore file. Use the minimum context needed for the next decision.
-- Do not combine content-producing reads and searches with `&&`: their standard output becomes one tool result.
-- For an intentionally broad scan, redirect all output to an ignored `.local/` log. Report the exact command, exit state, matching file and result counts, failures and warnings, then return only a bounded tail or the fields needed next.
-- For native file reads, locate the symbol and request its line range. Start Git inspection with `git diff --stat`, then open the relevant hunks.
-- Run the smallest test target that exercises the change. For verbose commands, archive both output streams, preserve the original exit status, and return failing test names and the relevant error block. When available, `capture_token_miser_command` provides an exact-output handle for supported foreground commands.
-- Do not use tool-result truncation as an output budget.
+- Start with `rg -l`, `rg --count-matches` (exclude `__tests__` unless relevant), or `git diff --stat`. Inspect only pertinent hunks, symbols and line ranges. Scope `rg -n -C` narrowly. Give `sed` files and ranges. Never join reads with `&&` or rely on truncation.
+- Run focused tests. Log both streams of verbose commands and broad scans under ignored `.local/`, preserving exit status. For scans report command, status, file and match counts, failures and warnings. Return only needed fields, bounded tails or failing tests with error blocks. Use `capture_token_miser_command` for exact output when available.
 
 ## Ownership and Data Boundaries
 
@@ -54,7 +60,7 @@ Follow [local CPU checkout](docs/local-cpu-checkout.md) to reserve CPU capacity 
 - Run unit tests, lint, and typecheck locally or in repository CI. After code edits, run `pnpm lint:oxlint`; production unbound-method checking uses `pnpm lint:oxlint:typed`. Fix all lint errors. `pnpm build` strips types and does not replace lint or `pnpm typecheck`. Run `pnpm lint:boundaries` before pushing.
 - If a macOS desktop test bootstrap fails in `stage-runtime.mjs` with a `codesign` invalid-signature error inside a Codex sandbox, follow [the codesign note](docs/development-checks.md#codex-sandbox-codesign-failure); never re-sign binaries, weaken signature checks, drop the build hook, or open a repair card.
 - Bug fixes must state the broken rule as a property, model, or oracle test and confirm it fails on pre-fix code; so must rule-heavy logic, state machines, concurrency, and state derived from git, provider events, or an owning instance. Commit counterexamples as examples; generated tests only within [CI budget](docs/property-model-oracle-testing.md#what-to-check-in). Read it first: examples alone have asserted bugs as correct.
-- Use [model-based-bug-hunt](.agents/skills/model-based-bug-hunt/SKILL.md) (state/ordering), [pwragent-scaling-audit](.agents/skills/pwragent-scaling-audit/SKILL.md) (quadratic fanout), [pwragent-parity-audit](.agents/skills/pwragent-parity-audit/SKILL.md) (field drops/parity), [dst-state-machine-audit](.agents/skills/dst-state-machine-audit/SKILL.md) (async seams), [ui-geometric-invariant-audit](.agents/skills/ui-geometric-invariant-audit/SKILL.md) (UI layout/a11y), and [boundary-mutation-policy-audit](.agents/skills/boundary-mutation-policy-audit/SKILL.md) (mutation/policy).
+- Also use [parity](.agents/skills/pwragent-parity-audit/SKILL.md) for field drops, [geometry](.agents/skills/ui-geometric-invariant-audit/SKILL.md) for layout/a11y and [mutation policy](.agents/skills/boundary-mutation-policy-audit/SKILL.md) for mutations.
 - Keep a separate `pnpm install` per worktree. Never share root or package `node_modules`: package links can bind to donor source and installs/native staging can mutate shared files.
 - Never automatically request sudo during install/launch, run the app as root, or disable sandboxing. Before Linux dependency installation, dev/preview launch, or fatal SUID sandbox repair, read [Linux sandbox setup](docs/development-checks.md#linux-sandbox-setup).
 - Linux checks do not verify macOS or Windows behavior. Use native CI or the corresponding PwrSuiteLab skill. For lab operations, read the exact macOS/Windows skill routes in [desktop test operations](docs/development-checks.md#desktop-test-operations); do not improvise product-local Tart labs or direct Tart/SSH access.

@@ -54,6 +54,7 @@ function runtime(change: string, boundary: string) {
   Object.assign(registry, {
     codexClient: client,
     factoryBuilderStarts: new Map(),
+    codexCompactions: new Map(),
     compactionRecoveryStops: new Map(), compactionRecoveryAdmissions: new Map(),
     threadInterruption: { interruptTurn: interrupted },
     threadGoals: new ThreadGoalControl({

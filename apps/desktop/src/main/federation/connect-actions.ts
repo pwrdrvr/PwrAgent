@@ -8,6 +8,7 @@ import { record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
 import { actionIdentity, connectActionTags, connectLifetimeMs, type ConnectActionReceipts, type ConnectActionRequest } from "@pwragent/owner-core/connect-action-receipts";
 import { CommandError, type CommandWork, type ConnectRefusal } from "@pwragent/owner-core/pwf3-command-receipts";
+import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
 import {
   commandSchemas, commands, dispatchHashInput, dispatchKeys, lookupKeys, validatePwf3Request, type Dispatch, type Receipt,
 } from "@pwragent/shared/contracts/pwf3-registry";
@@ -32,6 +33,8 @@ import { FALLBACK_PROJECT_UNAVAILABLE_LABEL, sanitizeProjectDisplayName } from "
 import { createCollectionService, projectCollection } from "../app-server/pwf3-collection-service";
 import { prSummariesEqual } from "../app-server/thread-pull-request-summaries";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
+import { dreamingFeed, phoneRepeat, type PhoneDreaming } from "./connect-dreaming";
+import { factoryFeed } from "./connect-factory";
 import { boundedText, threadRow } from "./connect-inventory";
 import type { ConnectInboxPort } from "./connect-inbox";
 import {
@@ -157,6 +160,9 @@ export interface ConnectActionsPort {
     /** A v10 phone's settings. Absent, the thread starts on this computer's defaults. */
     choice?: ConnectLaunchChoice;
   }): Promise<ConnectThreadStart>;
+  startsThroughViewer?(): boolean;
+  dreaming?(cards: readonly ThreadTodo[]): PhoneDreaming;
+  factoryRuns?(): readonly import("@pwragent/shared/factory-workflow").FactoryWorkflowRun[];
   todos?: ConnectTodoPort;
   /** Requests, questions and cards that wait on the operator (CONNECT v11). */
   inbox?: ConnectInboxPort;
@@ -348,7 +354,7 @@ function formatTodoAction(todo: ThreadTodo, todos: ConnectTodoPort) {
       : undefined;
     const executionMode = threadTodoSeenExecutionMode(action);
     const nativeMode = threadTodoSeenNativeAccessMode(action);
-    return tuple("start_thread", "Start thread", undefined, undefined,
+    return tuple("start_thread", isDreamingBuilderKey(todo.key) ? "Start repair" : "Start thread", undefined, undefined,
       preview, promptHash,
       action.backend ?? todo.dispatchDefaults?.thread.backend,
       action.title ? boundedText(action.title, 160) : undefined,
@@ -371,13 +377,15 @@ function formatTodoAction(todo: ThreadTodo, todos: ConnectTodoPort) {
 
 /** One card as a phone lists it. Its prompt is a preview; CONNECT v11 reads the whole one. */
 export function connectTodoRow(todo: ThreadTodo, thread: NavigationThreadSummary, todos: ConnectTodoPort) {
-  const projectLabel = sanitizeProjectDisplayName(todo.targetProject?.label, { projectKey: todo.targetProject?.key })
-    ?? sanitizeProjectDisplayName(todo.sourceProject?.label, { projectKey: todo.sourceProject?.key });
+  const project = todo.targetProject ?? todo.sourceProject;
+  const projectLabel = sanitizeProjectDisplayName(project?.label, { projectKey: project?.key });
   const action = formatTodoAction(todo, todos);
   const githubOnlyNote = !action && todo.ciApprovals?.length
     ? ["Review on GitHub:", ...todo.ciApprovals.slice(0, 2).map(e => e.url)].join(" ")
     : undefined;
-  const detailText = [todo.detail, githubOnlyNote].filter(Boolean).join("\n") || undefined;
+  const repeat = phoneRepeat(todo);
+  const detailText = repeat ? repeat.detail + "\nRead the adopted rule on the owning computer before marking Done. Dismiss stops reminders for this repeat."
+    : [todo.detail, githubOnlyNote].filter(Boolean).join("\n") || undefined;
   const steps = todo.items?.length
     ? todo.items.slice(0, 32).map(step => tuple(step.id, boundedText(step.text, 300), step.checked, step.prerequisite || undefined))
     : undefined;
@@ -387,7 +395,7 @@ export function connectTodoRow(todo: ThreadTodo, thread: NavigationThreadSummary
     todo.threadId,
     thread.title ? boundedText(thread.title, 160) : undefined,
     projectLabel ? boundedText(projectLabel, 100) : undefined,
-    boundedText(todo.title, 200),
+    boundedText(repeat?.title ?? todo.title, 200),
     detailText ? boundedText(detailText, 1000) : undefined,
     todo.kind,
     BigInt(todo.updatedAt),
@@ -602,6 +610,44 @@ export class ConnectActions {
     if (!(scope instanceof Map) || !this.port.todos) return failure(E.ERR_SCOPE_DENIED);
     const index = await this.inventory(abort);
     let list: readonly ThreadTodo[];
+    const dreaming = scope.get(1) === "feed" && scope.get(2) === "connect-dreaming";
+    if (dreaming || scope.get(1) === "feed" && scope.get(2) === "connect-factory") {
+      if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
+      // The normal feed enriches every card with provider defaults. Only
+      // the reviewed Inbox item needs those settings here.
+      const cards = this.port.inbox?.todos() ?? await this.port.todos.list();
+      abort.throwIfAborted();
+      if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
+      if (dreaming && !this.port.dreaming) return failure(E.ERR_SCOPE_DENIED);
+      const running = (id: string) => !!this.port.todos?.isRunning?.(id);
+      const now = Date.now(), viewerOnly = this.port.startsThroughViewer?.();
+      const factory = factoryFeed(index, dreaming ? [] : cards,
+        this.port.factoryRuns?.() ?? [], running, opaqueConnectProjectKey, now, viewerOnly);
+      const feed: import("@pwragent/shared/contracts/pwf3-registry").ConnectDreamingRow[] = dreaming
+        ? [...dreamingFeed(index, cards, this.port.dreaming!(cards), running, opaqueConnectProjectKey, now, viewerOnly), ...factory]
+        : factory;
+      // Prefer proposals and holds ahead of recent thread activity. Leave room
+      // for the collection envelope even for multibyte titles and checklists.
+      const rows: DetCbor[] = [];
+      let budget = 180 * 1024;
+      for (const entry of feed) {
+        const row = tuple(entry.kind, entry.title, entry.projectKey, entry.project, entry.updatedAt,
+          entry.detail, entry.todoId, entry.state, entry.steps, entry.until,
+          entry.scope, entry.source, entry.count, entry.coverage,
+          entry.child && tuple(entry.child.threadId, entry.child.backend), entry.scanScopes);
+        budget -= encodeCbor(row).length;
+        if (budget < 0 || rows.length === 100) break;
+        rows.push(row);
+      }
+      const snapshot = projectCollection(rows, 1n, undefined, { scope, metadata: tuple(feed.length) });
+      if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
+      return this.collections.read("connect:" + caller.receipts, request, {
+        ...deniedSources,
+        [Id.THREAD_TODOS]: () => ({
+          ...snapshot, epoch: Buffer.from(snapshot.revision).readBigUInt64BE(), seq: 0n,
+        }),
+      }, page, true);
+    }
     if (scope.get(1) === "feed" && scope.get(2) === "connect") {
       list = await this.port.todos.list();
     } else {

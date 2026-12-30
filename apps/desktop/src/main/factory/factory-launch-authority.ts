@@ -3,6 +3,7 @@ import type { FactoryProjectSetupSnapshot } from "@pwragent/shared/factory-workf
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { effectiveFactoryDailyLimit, factoryDailyLimitNote } from "@pwragent/shared/factory-budget";
+import { quotaOnlyHold } from "./factory-launch-hold";
 import { factoryLaunchSpend } from "./factory-launch-spend";
 import type { FactoryThreadHold } from "./factory-recovery-admission";
 
@@ -12,6 +13,7 @@ type Ports = {
   primaryRepository(projectKey: string): Promise<string | undefined>;
   store: Parameters<typeof factoryLaunchSpend>[0];
   currentLimitUsd?(projectKey: string): number | undefined;
+  currentExplicitLimitUsd?(projectKey: string): number | undefined;
   usedTodayUsd?(projectKey: string, now: number): number;
 };
 
@@ -34,6 +36,15 @@ function automationHold({ automation, assignment, plan, localPolicy, effectiveMo
   }
 }
 
+function codingHold(setup: FactoryProjectSetupSnapshot) {
+  const hold = automationHold(setup);
+  if (hold) return hold;
+  const { codingBudget } = setup;
+  if (codingBudget?.mode === "unlimited" && !codingBudget.effectiveUnlimited) {
+    return codingBudget.holdReason ?? "Subscription unlimited coding is unavailable.";
+  }
+}
+
 /** Obtain a new owner decision at each boundary. A pre-PR selection does
  * not give a later review, model call, repair or merge any authority. */
 export function factoryLaunchAuthority(ports: Ports) {
@@ -45,8 +56,13 @@ export function factoryLaunchAuthority(ports: Ports) {
     return current;
   }
   function confirmedAutomation(setup: FactoryProjectSetupSnapshot) {
-    if (automationHold(setup)) return;
-    return { ...setup.automation, planDigest: setup.plan.digest };
+    if (codingHold(setup)) return;
+    return {
+      ...setup.automation,
+      planDigest: setup.plan.digest,
+      ...(setup.codingBudget ? { codingBudget: setup.codingBudget } : {}),
+      unlimitedCoding: setup.codingBudget?.effectiveUnlimited === true,
+    };
   }
   /** Risk classifications only. This needs neither Semi-auto nor confirmed coding costs, so it
    * must never admit a coding turn, publication or merge. Recovery still needs confirmed costs. */
@@ -67,15 +83,21 @@ export function factoryLaunchAuthority(ports: Ports) {
     if (!current) return;
     const calls = kind === "decision" ? approvedDecisionCalls(current) : undefined;
     const authority = calls?.planDigest === planDigest ? calls : confirmedAutomation(current);
+    if (!authority && kind !== "decision" && !automationHold(current) && quotaOnlyHold(current)) {
+      return { spendUsd: current.automation.spendUsd, planDigest: current.plan.digest, quotaOnly: true };
+    }
     const limits = current.dailyLimits ?? [];
     const lowest = effectiveFactoryDailyLimit(limits);
     return authority && {
-      ...authority, limitNote: factoryDailyLimitNote(limits),
+      ...authority, limitNote: factoryDailyLimitNote(limits, kind !== "decision" && current.codingBudget?.effectiveUnlimited ? "unlimited" : undefined),
+      // Decision calls never disable the Factory daily dollar limit.
+      unlimitedCoding: kind !== "decision" && current.codingBudget?.effectiveUnlimited === true,
       // The resolved policy can hold a lower amount than any limit that is still listed.
       ...(lowest && lowest.usd === authority.spendUsd ? { limitSource: lowest.source } : {}),
     };
   }, Date.now, (projectKey) => ports.currentLimitUsd?.(projectKey),
-  ports.usedTodayUsd && ((projectKey, now) => ports.usedTodayUsd!(projectKey, now)));
+  ports.usedTodayUsd && ((projectKey, now) => ports.usedTodayUsd!(projectKey, now)),
+  ports.currentExplicitLimitUsd && ((projectKey) => ports.currentExplicitLimitUsd!(projectKey)));
   return {
     readAutomation,
     /** One setup read explains `readAutomation` for every thread in the project. It grants nothing. */
@@ -83,7 +105,7 @@ export function factoryLaunchAuthority(ports: Ports) {
       if (!ports.leaseHeld()) return;
       const setup = await ports.readSetup(projectKey);
       if (!ports.leaseHeld()) return;
-      const hold = projectHold(setup, projectKey) ?? automationHold(setup);
+      const hold = projectHold(setup, projectKey) ?? codingHold(setup);
       const { heldThreads } = setup.ownership;
       const excluded = new Set(setup.automation.excludedThreadRefs);
       const eligible = new Set(setup.eligibleThreadRefs);

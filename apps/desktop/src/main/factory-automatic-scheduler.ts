@@ -14,6 +14,7 @@ import type {
   FactoryWorkflowLogEntry,
   FactoryWorkflowStep,
 } from "@pwragent/shared/factory-workflow";
+import { FactoryLaunchHeld, quotaOnlyHold } from "./factory/factory-launch-hold";
 import type { FactoryLaunchSelection } from "./factory/factory-stopped-turns";
 
 export interface FactoryLaunchReservation {
@@ -37,6 +38,7 @@ export interface FactoryLaunchInput {
   step: FactoryWorkflowStep;
   policyKey: string;
   automation: FactoryProjectAutomation;
+  codingBudget?: FactoryProjectSetupSnapshot["codingBudget"];
   openPrAuthority: FactoryOpenPrAuthority;
   approved?: boolean;
   claimId: string;
@@ -50,13 +52,12 @@ export interface FactoryLaunchInput {
   authorizeReserved?: (reservation: FactoryLaunchReservation) => Promise<void>;
 }
 
-/** A temporary deadline became active before an effect was authorized. */
-export class FactoryLaunchHeld extends Error {}
+export { FactoryLaunchHeld };
 
 export type FactoryLaunchResult =
   /** Nothing was sent. `until` holds the thread, so a daily limit isn't retried on every observation. */
-  | { status: "deferred"; reason: string; until?: number }
-  | { status: "running"; turnId?: string; detail?: string; attempt?: FactoryWorkflowLogEntry["attempt"] }
+  | { status: "deferred"; reason: string; until?: number; quotaOnly?: true }
+  | { status: "running"; uxHold?: string; turnId?: string; detail?: string; attempt?: FactoryWorkflowLogEntry["attempt"] }
   /** `askPerson` keeps a previous range from restarting on its own. */
   | { status: "blocked"; reason: string; askPerson?: boolean }
   | {
@@ -71,6 +72,9 @@ export type FactoryLaunchResult =
 
 export interface FactoryLaunchOwner {
   advance(input: FactoryLaunchInput): Promise<FactoryLaunchResult>;
+  /** Compare receipts without dispatching, repairing, resuming a gate or authorizing publication. */
+  reuse?(input: FactoryLaunchInput, source: { headOid: string; baseOid: string }): Promise<boolean>;
+  uxChildRef?(item: FactoryLocalItem): string | undefined;
   readSetup(projectKey: string): Promise<FactoryProjectSetupSnapshot>;
   onTerminal(event: { backend: AppServerBackendKind; threadId: string; turnId: string; status: string }): void;
 }
@@ -151,6 +155,8 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
   const reconcileOnly = Boolean(claim && (superseded || claim.policyKey !== item.policyKey || claim.baseBranch !== item.baseBranch
     || lostPrerequisite
     || (current?.step.kind !== "rebase" && claim.baseOid !== git.baseTipCommit)
+    // A quota wait before first submission has no turn that could have changed HEAD.
+    || (run?.running?.quotaHold && !run.running.turnId && claim.headOid !== item.headOid)
     || (current?.step.kind === "open_pr" && claim.headOid !== item.headOid)));
   // A removed custom prompt still needs a receipt lookup. Never dispatch its old text.
   const step: FactoryWorkflowStep | undefined = current?.step ?? (reconcileOnly && run?.running
@@ -189,22 +195,27 @@ function launchStep(item: FactoryLocalItem, now: number, approval?: FactoryAdvan
   };
 }
 
-function authorized(setup: FactoryProjectSetupSnapshot, item: FactoryLocalItem, step: FactoryWorkflowStep, approved: boolean) {
+function admission(setup: FactoryProjectSetupSnapshot, item: FactoryLocalItem, step: FactoryWorkflowStep, approved: boolean) {
   const { automation, plan, workflow } = setup;
   const saved = workflow.steps.find((entry) => entry.id === step.id);
   // The owner resolves the snippet into item.plan and binds its text in policyKey.
   const effective = saved?.snippetId && saved.kind === "prompt" ? { ...saved, text: step.text } : saved;
-  return setup.projectKey === item.projectKey && setup.tracked && setup.ownership.complete && Boolean(setup.owner.instanceId)
+  const granted = setup.projectKey === item.projectKey && setup.tracked && setup.ownership.complete && Boolean(setup.owner.instanceId)
     && setup.eligibleThreadRefs.includes(item.threadRef)
     && setup.localPolicy?.autopilotMode === "semi_auto"
     && (setup.effectiveMode === "semi_auto" || setup.effectiveMode === "enforce")
     && automation.mode === "live" && !automation.paused && !automation.excludedThreadRefs.includes(item.threadRef)
     && (step.kind !== "review" && step.kind !== "prompt" || (Number.isFinite(automation.spendUsd) && automation.spendUsd > 0
-      && typeof automation.turnMaxUsd === "number" && Number.isFinite(automation.turnMaxUsd) && automation.turnMaxUsd >= 0))
+      && (setup.codingBudget?.mode === "unlimited"
+        || (typeof automation.turnMaxUsd === "number" && Number.isFinite(automation.turnMaxUsd) && automation.turnMaxUsd >= 0))))
     && Boolean(plan.digest) && !plan.holds.length && plan.digest === setup.assignment.attestedPlanDigest
     && workflow.workflowId === item.workflowId && workflow.prMode === item.prMode
     && isDeepStrictEqual(effective, step)
     && (step.kind !== "open_pr" || setup.openPrAuthority === (approved ? "ask" : "auto_ready"));
+  if (!granted) return "denied";
+  if ((step.kind === "prompt" || step.kind === "review") && setup.codingBudget?.mode === "unlimited"
+    && !setup.codingBudget.effectiveUnlimited) return quotaOnlyHold(setup) ? "quota" : "denied";
+  return "allowed";
 }
 
 function append(run: FactoryWorkflowRun, step: FactoryWorkflowStep, event: FactoryWorkflowLogEntry["event"],
@@ -225,7 +236,13 @@ function publicationReceipt(result: Extract<FactoryLaunchResult, { status: "comp
 function settle(run: FactoryWorkflowRun, input: FactoryLaunchInput, result: FactoryLaunchResult, at: number) {
   const { step, headOid, baseOid, policyKey } = input;
   if (result.status === "running") {
-    if (!result.turnId || run.running?.turnId === result.turnId) return;
+    const waiting = run.running?.quotaHold;
+    if (waiting) run = { ...run, running: { ...run.running!, quotaHold: undefined } };
+    if (result.uxHold) {
+      if (!waiting && run.running?.uxHold === result.uxHold) return;
+      return append({ ...run, running: { ...run.running!, uxHold: result.uxHold } }, step, "note", headOid, at, result.uxHold);
+    }
+    if (!result.turnId || run.running?.turnId === result.turnId) return waiting && result.turnId ? run : undefined;
     return append({ ...run, running: { ...run.running!, turnId: result.turnId } }, step, "note", headOid, at,
       result.detail, result.attempt);
   }
@@ -271,6 +288,15 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
   const refusals = new Map<string, { row: string; at: number }>();
   const read = (item: FactoryLocalItem) => store.get(item.backend, item.threadId);
 
+  function waitForQuota(run: FactoryWorkflowRun, step: FactoryWorkflowStep, headOid: string) {
+    const reason = FactoryLaunchHeld.quota().message;
+    if (run.running && run.running.quotaHold !== reason) {
+      store.compareAndSet(run, append({ ...run, running: { ...run.running, quotaHold: reason } },
+        step, "note", headOid, now(), reason));
+    }
+    return { status: "deferred" as const, reason, quotaOnly: true as const };
+  }
+
   async function advance(item: FactoryLocalItem, approval?: FactoryAdvanceLocalStepRequestPayload) {
     const selection = launchStep(item, now(), approval);
     if (!selection || disposed || busy.has(item.key) || !ports.ready(item) || !isDeepStrictEqual(read(item), item.run)) return;
@@ -287,7 +313,14 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       const setup = await owner.readSetup(projectKey);
       const planDigest = setup.plan.digest;
       const previous = selection.resume ? item.run?.running?.claim : undefined;
-      if (!selection.reconcileOnly && (!authorized(setup, item, step, approved) || (previous && previous.planDigest !== planDigest))) return;
+      if (!selection.reconcileOnly) {
+        if (previous && previous.planDigest !== planDigest) return;
+        const decision = admission(setup, item, step, approved);
+        if (decision === "quota" && previous && !disposed && ports.ready(item, setup)) {
+          return waitForQuota(item.run!, step, headOid);
+        }
+        if (decision !== "allowed") return;
+      }
       if (selection.reconcileOnly && (!setup.tracked || !setup.ownership.complete || setup.automation.mode !== "live"
         || setup.automation.paused || !setup.eligibleThreadRefs.includes(item.threadRef)
         || setup.automation.excludedThreadRefs.includes(item.threadRef))) return;
@@ -323,6 +356,49 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
           if (!store.compareAndSet(item.run, resumed)) return;
           request();
           return { status: "gate_resumed" as const };
+        }
+        // Only the two standard paid phases can follow a proven equivalent change.
+        // Keep their source range immutable across arbitrarily many base advances.
+        const paid = base.done.filter(row => row.stepId === "investigate" || row.stepId === "review");
+        const audit = paid.find(row => row.stepId === "investigate");
+        const review = paid.find(row => row.stepId === "review");
+        if (owner.reuse && step.id === "investigate" && !base.running
+          && base.workflowId === item.workflowId && !item.review.open && paid.length <= 2
+          && audit?.baseOid && audit.policyKey === policyKey && hasFactoryTurnReceipt(threadId, audit)
+          && (audit.headOid !== headOid || audit.baseOid !== baseOid)
+          && (!review || (review.policyKey === policyKey && review.headOid === audit.headOid
+            && review.baseOid === audit.baseOid && review.reviewedHeadOid === audit.headOid
+            && review.reviewId && hasFactoryTurnReceipt(threadId, review)))
+          && item.plan.every(entry => entry.step.kind !== "prompt" || entry.step.id === "investigate")) {
+          const source = audit.sourceRange ?? { headOid: audit.headOid, baseOid: audit.baseOid };
+          let reusable: boolean;
+          try {
+            reusable = await owner.reuse({
+              ...claim, backend, threadId, item, step, ownerProjectKey: projectKey, automation: setup.automation,
+              openPrAuthority: setup.openPrAuthority, resume: false,
+              authorize: async () => { throw new Error("Evidence comparison cannot authorize work."); },
+            }, source);
+          } catch (error) {
+            const reason = error instanceof Error ? error.message : "Check prior Factory evidence before retrying.";
+            if (!disposed && ports.ready(item, setup)) store.compareAndSet(item.run, append({ ...base,
+              failed: { stepId: step.id, headOid, baseOid, policyKey, reason, at },
+            }, step, "failed", headOid, at, reason));
+            return;
+          }
+          if (reusable) {
+            const current = await owner.readSetup(projectKey);
+            if (admission(current, item, step, approved) !== "allowed" || current.revision !== setup.revision
+              || current.plan.digest !== planDigest || current.owner.instanceId !== setup.owner.instanceId
+              || await ports.confirm(item, selection) || disposed || held(item, now()) || !ports.ready(item, current)) return;
+            const done = paid.map(row => ({
+              ...row, headOid, baseOid, sourceRange: row.sourceRange ?? { headOid: row.headOid, baseOid: row.baseOid! },
+              ...(row.stepId === "review" ? { reviewedHeadOid: headOid } : {}),
+            }));
+            const next = append({ ...base, done, failed: undefined }, step, "note", headOid, now(),
+              "Reused equivalent branch work from " + source.headOid + ". Refresh and verify this exact range.");
+            if (store.compareAndSet(item.run, next)) request();
+            return;
+          }
         }
         // A replacement review invalidates even a same-SHA verification:
         // verification signs the identity of the prerequisite receipts.
@@ -363,9 +439,15 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         checkReservation();
         const live = await owner.readSetup(projectKey);
         checkReservation();
-        if (!authorized(live, item, step, approved)
-          || live.plan.digest !== planDigest || live.owner.instanceId !== setup.owner.instanceId) {
+        const decision = admission(live, item, step, approved);
+        if (decision === "denied" || live.plan.digest !== planDigest || live.owner.instanceId !== setup.owner.instanceId) {
           throw new Error("Factory ownership, plan or grant changed. Refresh the project.");
+        }
+        if (step.kind === "prompt" || step.kind === "review") {
+          if (decision === "quota" && setup.codingBudget?.effectiveUnlimited) throw FactoryLaunchHeld.quota();
+          if (decision !== "allowed" || Boolean(live.codingBudget?.effectiveUnlimited) !== Boolean(setup.codingBudget?.effectiveUnlimited)) {
+            throw new Error(live.codingBudget?.holdReason ?? "Factory coding budget authority changed.");
+          }
         }
         // Still allowed, but planned from older settings, such as a daily limit that was just raised.
         if (live.revision !== setup.revision) throw new FactoryLaunchHeld("Project settings changed during this step.");
@@ -381,7 +463,7 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       const input: FactoryLaunchInput = {
         item: { ...item, run }, backend, threadId, projectKey, ownerProjectKey: projectKey, baseBranch,
         step, approved, branch, worktreePath, headOid, baseOid, policyKey, reconcileOnly: selection.reconcileOnly,
-        automation: setup.automation, openPrAuthority: setup.openPrAuthority, planDigest,
+        automation: setup.automation, codingBudget: setup.codingBudget, openPrAuthority: setup.openPrAuthority, planDigest,
         claimId: claim.claimId, resume: Boolean(previous),
         authorize: () => authorize(), authorizeReserved: (reservation) => authorize(reservation),
       };
@@ -401,6 +483,7 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         // A held review keeps the claim that owns its earlier turns.
         const fresh = !previous && (step.kind === "prompt" || step.kind === "review");
         // Losing this write to a pause or resume is safe. A claim that never started is offered again.
+        if (result.quotaOnly) return waitForQuota(run, step, headOid);
         if (fresh || result.until !== undefined) {
           store.compareAndSet(run, append({
             ...run, ...(fresh ? { running: undefined } : {}), ...(result.until !== undefined ? { heldUntil: result.until } : {}),

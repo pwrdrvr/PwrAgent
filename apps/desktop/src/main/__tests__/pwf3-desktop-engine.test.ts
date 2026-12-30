@@ -15,7 +15,7 @@ import fc from "fast-check";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import * as navigation from "../app-server/navigation-query-source";
-import { PWF3_WINDOW_SUMMARY_VERSION, Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_VISUALIZATION_PREVIEW_VERSION, Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
 import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
@@ -877,6 +877,13 @@ it("uses the owner's project-only preview resolver and enforces 2 MiB before str
   const request = { path, thread: { ...thread, threadId: "archived" } };
   await expect(pullDesktopMarkdown(client.transfers, request)).resolves.toMatchObject({ content: "project only" });
   methods.length = 0;
+  const chart = { ...request, path: join(root, "chart.html"), inlineVisualization: true };
+  writeFileSync(chart.path, "<p>chart</p>");
+  await expect(pullDesktopMarkdown(client.transfers, chart)).resolves.toMatchObject({ content: "<p>chart</p>" });
+  methods.length = 0;
+  writeFileSync(chart.path, Buffer.alloc(1048577));
+  await expect(pullDesktopMarkdown(client.transfers, chart).then((result) => result.content?.length)).rejects.toThrow();
+  expect(methods).not.toContain("resource.open");
   writeFileSync(path, Buffer.alloc(2097153));
   await expect(pullDesktopMarkdown(client.transfers, { ...request, thread })).rejects.toThrow();
   expect(methods).not.toContain("resource.open");
@@ -1798,7 +1805,7 @@ it.each([
   { routed: false, version: undefined }, { routed: true, version: undefined }, { routed: false, version: 15 }, { routed: true, version: 15 },
 ])("rereads one turn mid-turn and still shows a late edit to a settled one (gateway $routed, owner version $version)", async ({ routed, version }) => {
   const { openBackend, owner, client } = await network(routed, false, undefined, undefined, version);
-  expect(client.threadsVersion).toBe(version ?? PWF3_WINDOW_SUMMARY_VERSION);
+  expect(client.threadsVersion).toBe(version ?? PWF3_VISUALIZATION_PREVIEW_VERSION);
   const row = (turnId: string, id: string, label: string, status: "completed" | "in_progress") => ({
     type: "activity", id, summary: "work", status: "completed", turn: { id: turnId, status },
     details: [{ kind: "command", id, label, status: "completed" }],

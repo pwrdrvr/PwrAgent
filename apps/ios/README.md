@@ -199,6 +199,12 @@ thread moves nothing. Tap **Newest first** to turn the order around, or choose o
 project. A project is its repository, so its clones and worktrees on every
 computer count as one, and another repository with the same name does not.
 
+Open **Inbox → Dreaming** to compare computers or select a single computer and project. **Refresh** reads saved results. The phone refresh time is separate from each computer’s last scan. Only reviews still open from that exact scan count toward its total. A partial result can omit work the phone cannot see. A profile scan can span projects even when the repair targets a single project.
+
+**To review** lists proposed repairs before corrections and guidance. A missing price means cost was unmeasured. **Review repair** opens the whole to-do. Check the project, computer, prompt, provider and access before confirming **Start repair** in a new worktree. Use Back to return to Dreaming. Read-only phones can inspect the card. Both links require CONNECT v20, NAVIGATION v5 and THREAD_TODOS. Older computers keep their existing Inbox and Attention actions.
+
+**In progress** shows started fixes awaiting adoption. Choose **Open fix thread** to inspect the work or a recent setup failure on that computer. After adopting a fix, choose **Mark live** on its owner's desktop. **Measured change** compares recorded samples. For failure rates, a lower percentage of turns with failures, errors or retries is better. Run scans and manage **Schedules** on the owner’s desktop. **Factory** shows holds and recent steps on visible workflows.
+
 Tap an item to read all of it: the command, the changes, the questions, or the whole
 prompt a to-do starts. Then answer it there. The phone sends what you read along
 with your answer, so a computer refuses an answer to a request that changed. The
@@ -250,8 +256,57 @@ locked or another app is in front, and it keeps the screen from locking by itsel
 A locked iPhone cannot approve by voice or open a thread. It also cannot sign in again, so
 a call whose connection breaks then ends. A phone call or Siri turns the microphone
 off until it is over. A muted or interrupted call ends 30 seconds after its last
-answer, and a silent one after five minutes. When the network changes, the call
-starts again once by itself, without its earlier conversation.
+answer, and a silent one after five minutes.
+
+Each WebRTC disconnect gets up to 15 seconds to heal. A failed peer ends that
+wait immediately. The control line can reconnect to the same call for up to
+20 seconds. Before signaling recovery, the phone waits for replay to finish
+and the computer to confirm the call is still live. An older computer may take
+another eight quiet seconds to confirm. When audio fails, the app can start
+one new call per minute on the same computer while in front. It tries to open the line up to three
+times within 20 seconds (at 0, 2 and 12 seconds if failures are immediate),
+before sending a single start. Mute carries over. Old
+words stay on the screen only. If an action or question was outstanding, check
+the result before asking again. An unconfirmed tap blocks automatic replacement
+even if the spoken question has closed. Leave a dropped call alone until parked.
+
+With the call's audio context running, two falling tones signal a break, two
+rising tones signal the same call returning, and three rising tones signal a
+new call with no earlier conversation. iOS can silence these cues. A tone
+doesn't confirm that a request went through.
+
+### Finishing a voice call
+
+With CONNECT v19 at both ends, say “end the call”, “hang up”, or “after this,
+let’s end the call”. Goodbye alone does nothing. Speak again while the
+summary is being prepared or spoken to stay on the line. Ending leaves work running and unanswered
+approvals in Inbox. With an older phone or computer, wait until parked
+before tapping **End call**.
+
+The coordinator can call tools only before it gives the live voice its final
+answer. Its last tool, `phone.end_call`, returns the one summary to read and
+sends the phone a `closing` event tied to the numbered user transcript.
+The phone sends the usual `end` after playback. Both peers must understand
+the `startPlayback` offer. A legacy `start` always keeps manual hang-up,
+even if a development build advertises the same CONNECT version.
+
+The phone matches the WebRTC output transcript and buffer start and stop by
+response ID. While waiting for the gateway, it keeps evidence for up to four
+responses and the last unmatched assistant transcript in memory for up to
+35 seconds. Replaying an earlier “Goodbye” cannot erase newer audio. The
+phone excludes playback already accounted for by a previous assistant turn.
+Only the finished user request and its matching `closing` authorize ending.
+If speech interrupts early output, the phone cancels a delayed closing
+that matches the interrupted response's words. An audio interruption also
+cancels a request delivered while paused.
+A server stop only means the server drained its buffer. The
+phone also waits for audio on the incoming stream and a quiet interval that
+includes the output route's reported latency. If that evidence never comes,
+the phone ends 35 seconds after arming. A single short chime marks completion
+on the existing audio context when available and uninterrupted. The phone
+never activates a route to play the chime. A control-line break during the
+summary does not trigger a redial. Speaking again cancels the ending and
+allows recovery to resume.
 
 When a computer connects or disconnects, only its rows come and go. The rest
 of the list stays on screen. This needs CONNECT v6 on both the phone and the
@@ -280,7 +335,7 @@ the list never polls individual reviews. An open review stays open. It checks
 again when its pull request changes or the computer reconnects, and a merge
 that waits for you is on it.
 
-On WORKSPACE_GIT 3 and CONNECT 19, Git read permission adds individual
+On WORKSPACE_GIT 4 and CONNECT 21, Git read permission adds individual
 checks, comments, reviews, discussions and diff pages. Each page comes
 from the attached review on its original computer. Refresh the review if
 the branch or commit changed. Pages stay in memory only while reading.
@@ -409,6 +464,16 @@ pages retry automatically with backoff. For an expired page or new activity,
 refresh the affected computer to reload the browsed range. The phone replaces
 those pages together only after they all load.
 
+A late dashboard page does not by itself close the session shared with an
+open thread. The page retries after a second, doubling the wait up to
+30 seconds with jitter. A lost connection resumes the feed and checks
+whether the partially read range still belongs to that revision. A thread
+retries a timed-out title or history page separately, starting at two
+seconds. A network change shortens local waits to at most a second.
+**Recheck dashboard** skips the dashboard's local wait. Both respect a
+longer wait requested by the owner. Refresh taps during the same read
+share its result.
+
 An approved sender can submit replies with up to 16 KiB of text. The phone
 stores each ID and pending reply in the device Keychain before transmission.
 It takes another reply in the same thread once the computer confirms every
@@ -498,6 +563,17 @@ is saved from every computer, and keeps pairings, sign-ins, drafts and stars. Se
 
 **Copy diagnostics** copies the states, addresses, versions and last problems.
 It never holds a key, a token, a message or a draft.
+
+For a parked test, copy diagnostics during a call and again after a break.
+Record the network and lock state separately. The computer's **Route** is for
+app data. The **Voice call** section shows its own control socket, the selected
+WebRTC audio pair's candidate types and protocols, round-trip time, inbound
+jitter and cumulative packet counts. WebRTC samples are up to five seconds
+apart while running. Missing measurements stay unknown. An automatic replacement
+also includes the previous call's snapshot at disconnect. The last iOS session
+port types observed during capture don't prove which microphone WebKit used.
+Share just the voice section for audio troubleshooting. The rest includes
+computer names and addresses.
 
 Preferences are kept in the app’s user defaults, which updates keep. Without a
 saved choice, everything behaves as it did before Settings had them. They cover the

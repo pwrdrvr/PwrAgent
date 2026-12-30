@@ -265,6 +265,8 @@ export type ScheduledThreadReviewPayload = {
   runMode?: ReviewRunMode;
   /** What follows the review once it runs; see `StartReviewRequest.afterReview`. */
   afterReview?: ReviewAfterAction;
+  /** See `StartReviewRequest.continuation`. */
+  continuation?: string;
   cwd?: string;
   /**
    * Reviewer override captured when the review was queued, so releasing it

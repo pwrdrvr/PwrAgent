@@ -22,7 +22,7 @@ it("preserves v1.6.32 with the three published v1.6.33 Connect changes after rem
   expect(added.map(({ method, variant }) => method + "/" + variant)).toEqual([
     "connect.link/open", "connect.link/pull", "connect.link/push", "connect.link/close",
     "connect.image/check", "connect.image/put", "connect.image/get", "connect.inbox/list", "connect.inbox/item", "connect.inbox/decide",
-    "connect.voice/status", "connect.voice/start", "connect.voice/pull", "connect.voice/push", "connect.voice/end",
+    "connect.voice/status", "connect.voice/start", "connect.voice/pull", "connect.voice/push", "connect.voice/end", "connect.voice/startPlayback", "connect.voice/resume", "connect.voice/listen",
   ]);
   const serverOps = pwf3Operations.filter(op => op.variant === "tcp.servers" || op.variant === "tcp.stopServer");
   expect(serverOps.map(op => [op.method, op.variant, op.profileId, op.profileVersion, op.requiredGrantScopes])).toEqual([
@@ -46,12 +46,14 @@ it("preserves v1.6.32 with the three published v1.6.33 Connect changes after rem
   expect(windows.map(op => [op.profileId, op.profileVersion, op.requiredGrantScopes, op.coreFeatureBits]))
     .toEqual([[2, 1, 3n, 0x1100n]]);
   const merges = pwf3Operations.filter(op => op.variant === "git.merge");
+  // A regular phone or desktop merge still uses the original command.
+  expect(fingerprints(merges, true)["command.dispatch/git.merge"]).toBe("I7vszTUi53EOfw+vqoUwk3AISY4FxK8pPasUtc7bRgo=");
   expect(merges.map(op => [op.method, op.profileId, op.profileVersion, op.requiredGrantScopes])).toEqual([
     ["command.dispatch", 5, 2, 55n], ["command.receipt", 5, 2, 55n],
   ]);
   const reviews = pwf3Operations.filter(op => op.variant === "git.review");
   expect(reviews.map(op => [op.method, op.profileId, op.profileVersion, op.additionalProfiles, op.requiredGrantScopes, op.phoneRoute]))
-    .toEqual([["domain.read", 5, 3, [[13, 19]], 19n, { cases: [{ version: 19 }] }]]);
+    .toEqual([["domain.read", 5, 4, [[13, 21]], 19n, { cases: [{ version: 21 }] }]]);
   const earlier = pwf3Operations.filter(op => !added.includes(op) && !serverOps.includes(op) && !unbindOps.includes(op)
     && !windows.includes(op) && !work.includes(op) && !merges.includes(op) && !reviews.includes(op));
   expect(earlier).toHaveLength(Object.keys(published).length);

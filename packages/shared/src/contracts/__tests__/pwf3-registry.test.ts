@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { TextDecoder } from "node:util";
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { PWF3_CORE_FEATURE_MASK, Pwf3CoreFeature, WireErrorCode as E, type DetCbor } from "../pwf3";
+import { PWF3_CONNECT_PHONE_VERSION, PWF3_CORE_FEATURE_MASK, Pwf3CoreFeature, WireErrorCode as E, type DetCbor } from "../pwf3";
 import {
   array, bytes, decodeCanonical, decodeValue, encodeCanonical, encodeValue, integer, optional,
   recursive, SchemaError, serializeSchema, struct, text, u32, u64, type CanonicalCodec,
@@ -101,7 +101,8 @@ const examples = vectors(codec, sha256);
 const fromHex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const support = {
   coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map(Object.values(ProfileId).map(k =>
-    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 19 : k === ProfileId.WORKSPACE_GIT ? 3 : k === ProfileId.THREADS_CORE ? 11 : k === ProfileId.REALTIME_TCP || k === ProfileId.MESSAGING ? 3 : 2])),
+    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? PWF3_CONNECT_PHONE_VERSION
+      : k === ProfileId.WORKSPACE_GIT ? 4 : k === ProfileId.THREADS_CORE ? 11 : k === ProfileId.REALTIME_TCP || k === ProfileId.MESSAGING ? 3 : 2])),
 };
 const client = PeerRole.client;
 
@@ -509,6 +510,11 @@ it("admits every registered variant, then denies missing profiles, grants and cl
     const missing = new Map(support.profiles);
     missing.delete(resolved.profileId);
     expect(authorize(missing, grant, responder), key).toBe(E.ERR_PROFILE_UNSUPPORTED);
+    if (op.method === "connect.voice") {
+      const older = new Map(support.profiles).set(ProfileId.CONNECT, resolved.profileVersion - 1);
+      expect(authorize(older, grant, responder), key).toBe(E.ERR_PROFILE_UNSUPPORTED);
+      expect(authorizePwf3Operation(client, support, grant, op.method, wire, responder), key).toBe(E.ERR_SCOPE_DENIED);
+    }
     for (const [id, version] of resolved.additionalProfiles) {
       const narrow = new Map(support.profiles);
       narrow.set(id, version - 1);

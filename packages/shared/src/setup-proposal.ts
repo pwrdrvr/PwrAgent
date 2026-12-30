@@ -1,6 +1,6 @@
 import type { FederationRemoteTarget } from "./contracts/federation";
 import type { AppServerBackendKind } from "./contracts/normalized-app-server";
-import { factoryDailyLimitSources } from "./factory-budget";
+import { factoryDailyLimitSources, type FactoryCodingBudgetMode } from "./factory-budget";
 
 export const factorySetupGrants = [
   "track_project", "pr_late", "route_jev", "observe_merge", "open_ready_pr", "repair_push", "semi_auto",
@@ -34,6 +34,7 @@ export interface FactorySetupPreferences extends Partial<import("./factory-workf
   dailyUsd?: number;
   decisionMaxUsd?: number;
   turnMaxUsd?: number;
+  codingBudgetMode?: FactoryCodingBudgetMode;
   semiAuto?: boolean;
   autoMergeLow?: boolean;
 }
@@ -61,7 +62,15 @@ export interface FactorySetupSpending {
     /** An approval in effect now that the route change would end. */
     replaces?: { model: string; maxUsd: number };
   };
-  codingTurns: { confirmed: boolean; maxUsd?: number };
+  codingTurns: {
+    confirmed: boolean;
+    maxUsd?: number;
+    budgetMode?: FactoryCodingBudgetMode;
+    unlimitedEligible?: boolean;
+    unlimitedHoldReason?: string;
+    subscriptionPlans?: string[];
+    disclosures?: string[];
+  };
   requestCeilings: { threadsPerProjectDay: number; turnsPerThreadDay: number; decisionsPerThreadDay: number };
   /** Why an unoffered spending grant is unavailable. Separate from proposal prerequisites. */
   holds: { grant: FactorySpendingGrant; reason: string }[];
@@ -72,6 +81,7 @@ export interface FactorySpendingApproval {
   dailyUsd?: number;
   decisionMaxUsd?: number;
   turnMaxUsd?: number;
+  codingBudgetMode?: FactoryCodingBudgetMode;
 }
 
 export interface FactorySetupPlan {
@@ -313,17 +323,39 @@ export function setupSpendingIssues(
   const callMissing = amountIssue(amounts.decisionMaxUsd, "Enter the most one decision call can cost. It must be above $0.");
   // A daily limit that is itself wrong can't be quoted as the one another amount exceeds.
   const exceeds = (usd: number, limit: number) => limit > 0 && usd > limit && (!daily || isSpendAmount(amounts.dailyUsd));
-  if (amounts.turnMaxUsd !== undefined && !coding) return add("Review the coding cost approval again.");
+  if ((amounts.turnMaxUsd !== undefined || amounts.codingBudgetMode !== undefined) && !coding) {
+    return add("Review the coding cost approval again.");
+  }
+  if (coding && !plan.codingPlan) {
+    return add("Coding turns are unavailable.");
+  }
+  if (amounts.codingBudgetMode !== undefined
+    && amounts.codingBudgetMode !== "capped"
+    && amounts.codingBudgetMode !== "unlimited") {
+    return add("Choose capped or subscription unlimited coding mode.", "coding_turns");
+  }
+  if (amounts.codingBudgetMode === "unlimited" && amounts.turnMaxUsd !== undefined) {
+    return add("Unlimited subscription mode does not use a per-turn dollar maximum.", "coding_turns");
+  }
   if (plan.codingPlan && (coding || automatic)) {
     if (!spending || (coding && !offered.includes("coding_turns"))) return add("Coding turns are unavailable.");
     const left = plan.requiredGrants.find((grant) => (grant === "route_jev" || grant === "model_plan") && !grants.includes(grant));
     if (left) add("Include the reviewed models and decision route.", left);
     if (plan.codingPlan.requiresConfirmation && !coding) add("Confirm coding costs before enabling automation.", "coding_turns");
     const limit = effectiveDailyUsd(spending, daily ? amounts.dailyUsd : undefined);
+    const unlimitedCoding = coding
+      ? amounts.codingBudgetMode === "unlimited"
+      : spending.codingTurns.budgetMode === "unlimited";
     const turn = coding ? amounts.turnMaxUsd : spending.codingTurns.maxUsd;
     const call = calls ? amounts.decisionMaxUsd : spending.decision?.maxUsd;
     if (!(limit > 0)) add(daily ? dailyMissing : "Set a daily limit before enabling automation.", "daily_spend");
-    if (turn === undefined || turn < 0 || spendMicros(turn) === undefined) {
+    if (unlimitedCoding) {
+      if (!spending.codingTurns.unlimitedEligible) {
+        add(spending.codingTurns.unlimitedHoldReason
+          ?? "Unlimited coding mode requires eligible verified subscription plans and no explicit repository, machine, or fleet daily limit.",
+        "coding_turns");
+      }
+    } else if (turn === undefined || turn < 0 || spendMicros(turn) === undefined) {
       add(coding ? amountIssue(turn, "Enter the most one coding turn can cost, or 0 if it has no marginal cost.")
         : "Confirm coding costs before enabling automation.", "coding_turns");
     } else if (exceeds(turn, limit)) {
@@ -373,9 +405,9 @@ export function codingTurnCoverage(
   plan: FactorySetupPlan, grants: readonly FactorySetupGrant[], amounts: FactorySpendingApproval,
 ): { turns: number; short?: string } | undefined {
   const { spending } = plan;
-  const { turnMaxUsd: turn } = amounts;
-  // A turn with no marginal cost holds nothing.
-  if (!spending || !turn || setupSpendingIssues(plan, grants, amounts).length) return undefined;
+  const { turnMaxUsd: turn, codingBudgetMode } = amounts;
+  // Subscription unlimited mode and zero-marginal-cost turns do not divide a daily dollar cap.
+  if (!spending || codingBudgetMode === "unlimited" || !turn || setupSpendingIssues(plan, grants, amounts).length) return undefined;
   const limit = effectiveDailyUsd(spending, amounts.dailyUsd);
   const call = amounts.decisionMaxUsd ?? spending.decision?.maxUsd;
   const branchUsd = codingTurnRoom(limit, call);

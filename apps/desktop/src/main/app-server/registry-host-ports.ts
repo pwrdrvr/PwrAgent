@@ -217,6 +217,7 @@ export interface RegistryHostPorts {
     backend: AcpBackendId;
     cwd?: string;
     executionMode: ThreadExecutionMode;
+    rejectExecutionModePromotion?: true;
     title?: string;
     titleSource?: AppServerThreadTitleSource;
     promptPlaceholderTitle?: true;

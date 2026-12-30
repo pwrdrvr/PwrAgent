@@ -4,7 +4,15 @@ import { reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
 import { capableCodingModel, factoryCodingAccountRef } from "./factory-selection-policy";
 import { factoryPolicyDailyLimits } from "@pwragent/owner-core/factory-day-cost";
 import { factoryFleetSpendLimit } from "@pwragent/owner-core/factory-fleet";
-import type { FactoryDailyLimit, FactoryDayCost } from "@pwragent/shared/factory-budget";
+import {
+  factorySubscriptionClassifier,
+  explicitHigherLevelDailyLimit,
+  factoryDailyLimitSources,
+  resolveFactoryCodingBudgetMode,
+  type FactoryClaudeExtraUsage,
+  type FactoryDailyLimit,
+  type FactoryDayCost,
+} from "@pwragent/shared/factory-budget";
 import { getMainLogger } from "../log";
 import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
@@ -62,8 +70,8 @@ export interface FactorySetupOwnerPorts {
   ): Promise<FactoryWorkflowLibrarySnapshot>;
 }
 
-type Catalog = readonly (Pick<BackendSummary, "kind" | "account" | "launchpadOptions" | "available" | "discoveryPending">
-  & { codexOpenAiProviderEnabled?: boolean; capabilities?: Pick<BackendSummary["capabilities"], "reviewRunner"> })[];
+type Catalog = readonly (Pick<BackendSummary, "kind" | "account" | "launchpadOptions" | "available" | "discoveryPending" | "rateLimits" | "claude">
+  & { codexOpenAiProviderEnabled?: boolean; claudeExtraUsage?: FactoryClaudeExtraUsage; capabilities?: Pick<BackendSummary["capabilities"], "reviewRunner"> })[];
 type Decision = { model: string; accountRevision: string };
 
 const claudeSessionRequirement = "Claude requires an existing idle first-party session on the implementing thread with a verified account, plan, matching context and no background work.";
@@ -82,15 +90,20 @@ export function factoryModelChoices(backends: Catalog, decisions: readonly (Deci
     if (!available || discoveryPending || backend.codexOpenAiProviderEnabled === false) continue;
     const verified = accountRef && account?.planType;
     if (!verified && kind !== "claude") continue;
+    const classify = verified ? factorySubscriptionClassifier(backend) : undefined;
     for (const model of launchpadOptions?.models ?? []) {
       const { id } = model;
       if (model.providerId || counts.get(id) !== 1 || !capableCodingModel(id) || id.length > 128 || codexProviderIdOfModel(id)) continue;
-      if (!verified) {
+      if (!verified || !classify) {
         awaitingSession.push(id);
         continue;
       }
+      const subscription = classify(id);
       coding.push({
         model: id, backend: kind, plan: account.planType, accountRef,
+        ...(subscription.eligible
+          ? { subscriptionEligible: true as const, subscriptionPlan: subscription.plan, ...(subscription.disclosure ? { subscriptionDisclosure: subscription.disclosure } : {}) }
+          : { subscriptionEligible: false as const, subscriptionIneligibleReason: subscription.reason, quotaOnly: subscription.quotaOnly }),
         ...(kind === "claude" ? { sessionRequirement: claudeSessionRequirement } : {}),
         roles: ["investigation", "repair", "fallback",
           ...(kind === "codex" && capabilities?.reviewRunner !== false) || (kind.startsWith("acp:") && capabilities?.reviewRunner) ? ["review"] : []],
@@ -139,6 +152,10 @@ function evaluateModelPlan(
   const summaries: string[] = [];
   const holds: string[] = [];
   const invalidChoices: string[] = [];
+  const coveredPlans: string[] = [];
+  const subscriptionDisclosures: string[] = [];
+  const subscriptionIneligible: string[] = [];
+  let quotaHolds = 0;
   let awaitingSession = false;
   function invalid(reason: string) {
     holds.push(reason);
@@ -165,10 +182,13 @@ function evaluateModelPlan(
       awaitingSession = true;
       const reason = `No live Claude session verifies the account and plan for ${id}. Claude closes its session after an ordinary completed turn.`;
       if (!holds.includes(reason)) invalid(reason);
+      subscriptionIneligible.push(reason);
       return [role, id];
     }
     if (!route || (ref && ref !== route.accountRef)) {
-      invalid(`Cannot verify a unique provider, account and plan for ${role} (${id}).`);
+      const reason = `Cannot verify a unique provider, account and plan for ${role} (${id}).`;
+      invalid(reason);
+      subscriptionIneligible.push(reason);
       return [role, id];
     }
     if (!route.roles.includes(role)) invalid(`Independent review is unavailable for ${route.backend} (${id}).`);
@@ -176,11 +196,29 @@ function evaluateModelPlan(
     if (reasoningEffort && !route.reasoningEfforts.includes(reasoningEffort)) invalid(`Unsupported ${role} effort for ${id}.`);
     if (contextWindow && contextWindow !== route.contextWindow) invalid(`Unsupported ${role} context window for ${id}.`);
     if (route.sessionRequirement && !summaries.includes(route.sessionRequirement)) summaries.push(route.sessionRequirement);
+    if (route.subscriptionEligible) {
+      const entry = `${role} · ${route.backend} / ${id} · ${route.plan} (${route.accountRef.slice(0, 8)})`;
+      coveredPlans.push(entry);
+      if (route.subscriptionDisclosure && !subscriptionDisclosures.includes(route.subscriptionDisclosure)) {
+        subscriptionDisclosures.push(route.subscriptionDisclosure);
+      }
+    } else {
+      if (route.quotaOnly) quotaHolds++;
+      subscriptionIneligible.push(`${role} (${id}): ${route.subscriptionIneligibleReason ?? "Not on a verified coding subscription."}`);
+    }
     const details = [reasoningEffort, contextWindow && `${contextWindow} tokens`].filter(Boolean).join(" · ");
     summaries.push(`${role} · ${route.backend} / ${id} · ${route.plan} (${route.accountRef.slice(0, 8)})${details ? " · " + details : ""}`);
     return [role, id, route.accountRef, ...ref ? [ref] : [], ...reasoningEffort || contextWindow ? [reasoningEffort, contextWindow] : []];
   });
-  return { digest: setupDigest(bindings), summaries, holds, ...invalidChoices.length ? { invalidChoices } : {},
+  const subscriptionEligible = !holds.length && !subscriptionIneligible.length && coveredPlans.length > 0;
+  const subscriptionCoding = subscriptionEligible
+    ? { eligible: true, coveredPlans, ...(subscriptionDisclosures.length ? { disclosures: subscriptionDisclosures } : {}) }
+    : {
+      eligible: false,
+      ...(!holds.length && quotaHolds > 0 && quotaHolds === subscriptionIneligible.length ? { quotaOnly: true as const } : {}),
+      reason: subscriptionIneligible[0] ?? holds[0] ?? "Select verified subscription coding models before disabling the coding dollar limit.",
+    };
+  return { digest: setupDigest(bindings), summaries, holds, subscriptionCoding, ...invalidChoices.length ? { invalidChoices } : {},
     ...awaitingSession ? { awaitingSession } : {} };
 }
 
@@ -236,7 +274,12 @@ function retainDecisionCalls(
 }
 
 function applyAttestation(
-  before: Assignment | undefined, proposed: Assignment, plan: Plan, reattest: boolean, env: FactorySetupEnvironment,
+  before: Assignment | undefined,
+  proposed: Assignment,
+  plan: Plan,
+  reattest: boolean,
+  env: FactorySetupEnvironment,
+  explicitLimit?: FactoryDailyLimit,
 ): Assignment {
   const assignment = { ...proposed };
   delete assignment.attestedPlanDigest;
@@ -246,9 +289,31 @@ function applyAttestation(
   if (!assignment.automation) return assignment;
   const automation = { ...assignment.automation };
   assignment.automation = automation;
+  const beforeMode = resolveFactoryCodingBudgetMode(before?.automation);
+  const nextMode = resolveFactoryCodingBudgetMode(automation);
+  if (nextMode === "unlimited") {
+    const canAttestUnlimited = !plan.holds.length && plan.subscriptionCoding?.eligible === true && !explicitLimit;
+    if (canAttestUnlimited && reattest) {
+      assignment.attestedPlanDigest = plan.digest;
+      automation.codingBudgetMode = "unlimited";
+      delete automation.turnMaxUsd;
+    } else if (!plan.holds.length && before?.attestedPlanDigest === plan.digest
+      && beforeMode === "unlimited" && before.automation?.jevMaxUsd === automation.jevMaxUsd) {
+      assignment.attestedPlanDigest = plan.digest;
+      automation.codingBudgetMode = "unlimited";
+      delete automation.turnMaxUsd;
+    } else {
+      delete automation.jevMaxUsd;
+      delete automation.turnMaxUsd;
+      delete automation.codingBudgetMode;
+    }
+    return assignment;
+  }
+  delete automation.codingBudgetMode;
   if (!plan.holds.length && reattest) {
     assignment.attestedPlanDigest = plan.digest;
   } else if (!plan.holds.length && before?.attestedPlanDigest === plan.digest
+    && beforeMode === "capped"
     && before.automation?.turnMaxUsd === automation.turnMaxUsd && before.automation?.jevMaxUsd === automation.jevMaxUsd) {
     assignment.attestedPlanDigest = plan.digest;
   } else {
@@ -270,21 +335,23 @@ export function projectSetupSnapshot(
   const selected = proposed?.assignment ?? current ?? { workflowId: BUILTIN_PR_EARLY_WORKFLOW_ID };
   const selection = resolveFactoryProjectAutomation(selected);
   const plan = env.modelPlan(selection.models, selection.modelOptions);
+  const localPolicy = config.projectPolicies?.[projectKey];
+  const policyLimits = factoryPolicyDailyLimits(policy, localPolicy?.dailySpendUsd,
+    factoryFleetSpendLimit(config, { projectKey, repositoryKey: env.repositoryKey }, owner.instanceId));
+  const explicitLimit = explicitHigherLevelDailyLimit(policyLimits);
   // An Agent editing only the workflow cannot erase approvals during a temporary discovery outage.
   // Runtime eligibility is still checked against the current model plan below.
   const assignment = proposed?.preserveAutomation
     ? { ...selected, ...(current?.attestedPlanDigest ? { attestedPlanDigest: current.attestedPlanDigest } : {}) }
-    : proposed ? applyAttestation(current, selected, plan, proposed.reattestCosts === true, env) : selected;
+    : proposed ? applyAttestation(current, selected, plan, proposed.reattestCosts === true, env, explicitLimit) : selected;
   const effective = proposed ? { ...library, assignments: { ...library.assignments, [projectKey]: assignment } } : library;
   const workflow = resolveEffectiveProjectWorkflow(projectKey, effective, policy.workflow, localOnly);
   const profileWorkflow = resolveEffectiveProjectWorkflow(projectKey, effective, undefined, localOnly);
-  const localPolicy = config.projectPolicies?.[projectKey];
   const automation = { ...resolveFactoryProjectAutomation(assignment) };
-  const policyLimits = factoryPolicyDailyLimits(policy, localPolicy?.dailySpendUsd,
-    factoryFleetSpendLimit(config, { projectKey, repositoryKey: env.repositoryKey }, owner.instanceId));
   const dailyLimits: FactoryDailyLimit[] = [{ source: "setup", usd: automation.spendUsd }, ...policyLimits];
   // The resolved policy also holds when its text can't be read again.
   automation.spendUsd = Math.min(policy.autopilot.dailySpendUsd, ...dailyLimits.map((limit) => limit.usd));
+  const requestedCodingMode = resolveFactoryCodingBudgetMode(proposed ? selected.automation : automation);
   if (plan.holds.length || assignment.attestedPlanDigest !== plan.digest) {
     delete automation.jevMaxUsd;
     delete automation.turnMaxUsd;
@@ -292,6 +359,25 @@ export function projectSetupSnapshot(
     const awaiting = plan.awaitingSession && assignment.attestedPlanDigest;
     if (!awaiting && assignment.attestedPlanDigest !== plan.digest) plan.holds.push("Preview and confirm the current model costs in Factory setup.");
   }
+  let codingBudgetHold: string | undefined;
+  if (requestedCodingMode === "unlimited") {
+    if (explicitLimit) {
+      codingBudgetHold = `${factoryDailyLimitSources[explicitLimit.source]} sets an explicit daily limit ($${explicitLimit.usd.toFixed(2)}). Remove it or switch coding turns back to capped mode.`;
+    } else if (!plan.subscriptionCoding?.eligible) {
+      codingBudgetHold = plan.subscriptionCoding?.reason ?? "All coding roles must use verified subscription plans to disable the coding dollar limit.";
+    } else if (plan.holds.length) {
+      codingBudgetHold = plan.holds[0];
+    } else if (assignment.attestedPlanDigest !== plan.digest || resolveFactoryCodingBudgetMode(automation) !== "unlimited") {
+      codingBudgetHold = "Preview and confirm subscription unlimited coding for the current model plan in Factory setup.";
+    } else if (automation.paused) {
+      codingBudgetHold = "Automation is paused.";
+    } else if (!(automation.spendUsd > 0)) {
+      codingBudgetHold = "Daily limit is $0. Set a positive daily budget for metered calls or resume spending.";
+    }
+  }
+  const codingBudget: NonNullable<Setup["codingBudget"]> = requestedCodingMode === "unlimited"
+    ? { mode: "unlimited", effectiveUnlimited: !codingBudgetHold, ...(codingBudgetHold ? { holdReason: codingBudgetHold } : {}) }
+    : { mode: "capped", effectiveUnlimited: false };
   // A missing policy file defaults to off without anyone choosing it. An explicit
   // off, or a policy that could not be read, still withholds approved calls.
   const callsOff = localPolicy?.autopilotMode === "off"
@@ -310,8 +396,13 @@ export function projectSetupSnapshot(
     : plan.holds[0];
   const preview = workflow.steps.map((step) => {
     if (step.enabled === false) return { stepId: step.id, automatic: false, reason: "Disabled" };
-    if (!hold && (step.kind === "prompt" || step.kind === "review")
-      && (!automation.spendUsd || automation.turnMaxUsd === undefined)) hold = "Authorize a daily budget and confirm the per-turn maximum.";
+    if (!hold && (step.kind === "prompt" || step.kind === "review")) {
+      if (codingBudget.mode === "unlimited") {
+        if (!codingBudget.effectiveUnlimited) hold = codingBudget.holdReason ?? "Subscription unlimited coding is unavailable.";
+      } else if (!automation.spendUsd || automation.turnMaxUsd === undefined) {
+        hold = "Authorize a daily budget and confirm the per-turn maximum.";
+      }
+    }
     if (!hold && step.gate === "ask") hold = "Operator approval required.";
     const manualCommit = step.kind === "commit" && step.autoCommitIdleMin == null;
     const reason = hold ?? (manualCommit ? "Wait for a clean commit. Auto-commit is off."
@@ -324,7 +415,7 @@ export function projectSetupSnapshot(
     return { stepId: step.id, automatic, reason };
   });
   return { projectKey, owner, ownership, tracked, eligibleThreadRefs, localPolicy, effectiveMode, assignment,
-    requestCeilings: FACTORY_LAUNCH_REQUEST_CEILINGS,
+    requestCeilings: FACTORY_LAUNCH_REQUEST_CEILINGS, codingBudget,
     ...(decisionCalls ? { decisionCalls } : {}),
     automation, dailyLimits, workflow, profileWorkflow, preview, plan, openPrAuthority, revision: setupRevision(projectKey, env, parsed) };
 }
@@ -358,6 +449,9 @@ export async function operatorProjectSetup(ports: FactorySetupOwnerPorts, input:
   if (!env.ownership.complete) throw new Error("Cannot verify Factory ownership. Refresh before saving.");
   if (request.reattestCosts && (request.expectedPlanDigest !== preview.plan.digest || preview.plan.holds.length)) {
     throw new Error("Preview the verified model plan again before confirming costs.");
+  }
+  if (request.reattestCosts && preview.codingBudget?.mode === "unlimited" && !preview.codingBudget.effectiveUnlimited) {
+    throw new Error(preview.codingBudget.holdReason ?? "Subscription unlimited coding is unavailable for this plan.");
   }
   const decisionRevision = preview.assignment.attestedPlanDigest || preview.assignment.decisionCalls
     ? env.decisionRevision?.(preview.assignment.automation?.models.decision)

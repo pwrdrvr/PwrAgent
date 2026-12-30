@@ -568,3 +568,23 @@ it.each([4, 8, 16])("coalesces %i desktop notifications through rebase, failed c
     appServerService.preparePrPollingShutdown();
   }
 });
+
+it("hydrates the Claude handoff overlay before automatic launch discovery", async () => {
+  resetAppServerServiceForTests();
+  const host = appServerService as unknown as {
+    loadPrStatusRegistry(): Promise<void>;
+    getOverlayStore(): unknown;
+    hydrateFactoryLocalThreadSummaries(threads: unknown[], backend: unknown, launch?: boolean):
+      Promise<Parameters<typeof launchCheckout.discoverFactoryLaunchThreads>[0]>;
+  };
+  const handoffOrigin = { taskTitle: "Factory UX design", workspace: { mode: "same_workspace" } };
+  host.getOverlayStore = () => ({ getThreadOverlayStates: async () => ({ child: { handoffOrigin } }) });
+  host.loadPrStatusRegistry = async () => {};
+  const rows = await host.hydrateFactoryLocalThreadSummaries([{
+    id: "child", source: "claude", linkedDirectories: [{ id: "one", path: "/test/project", kind: "local" }],
+  }], undefined, true);
+  const git = vi.fn(async () => "");
+  await launchCheckout.discoverFactoryLaunchThreads(rows, new Map([[projectKey, { branch: "main", oid: baseOid }]]), git);
+  expect(rows[0]?.handoffOrigin).toEqual(handoffOrigin);
+  expect(git).not.toHaveBeenCalled();
+});

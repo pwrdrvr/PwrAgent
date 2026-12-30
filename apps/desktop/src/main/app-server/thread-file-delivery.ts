@@ -38,6 +38,11 @@ export function verifiedThreadFilePrompt(prompt: AppServerTextInputItem, files: 
   return result;
 }
 
+export function verifiedThreadAttachments(input: readonly AppServerTurnInputItem[]) {
+  const files = input.flatMap(item => item.type === "text" ? verifiedPrompts.get(item)?.files ?? [] : []);
+  return files.length ? files.map(({ name, bytes, sha256 }) => ({ name, sizeBytes: bytes, sha256 })) : undefined;
+}
+
 export function turnControlInputIdentity(item: AppServerTurnInputItem) {
   return item.type === "text" ? verifiedPrompts.get(item) ?? item : item;
 }

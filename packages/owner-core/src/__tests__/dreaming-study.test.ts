@@ -6,6 +6,22 @@ const paid = { source: "automation", slug: "ci", micros: 1_000_000, tokens: 0, a
 const study = startStudy([paid, paid], "automation", "ci", "id", now);
 const cheap = { ...paid, at: now + 1, micros: 100_000 };
 
+it("keeps study scope in every metric and separates an explicit destination from project evidence", () => {
+  const projectKey = "directory:/app";
+  for (const metric of ["failurePct", "usd", "tokens"] as const) {
+    const pinned = { ...study, metric, builderKey: "local", projectKey };
+    const directed = { ...pinned, id: "other", projectKey: null, targetProjectKey: projectKey };
+    for (const observations of [[], [cheap], [cheap, cheap]]) {
+      const [own, profile] = evaluateStudies([pinned, directed], observations, now + 1);
+      expect(own).toMatchObject({ projectKey });
+      expect(own).not.toHaveProperty("targetProjectKey");
+      expect(profile).toMatchObject({ targetProjectKey: projectKey });
+      expect(profile).not.toHaveProperty("projectKey");
+      expect(own).not.toHaveProperty("builderKey");
+    }
+  }
+});
+
 it("counts only matching post-adoption runs and never equates absence with improvement", () => {
   const other = [{ ...cheap, source: "workflow" }, { ...cheap, slug: "lint" }, paid, { ...cheap, at: now + studyWindow + 1 }];
   expect(evaluateStudies([study], other, now + studyWindow)[0]).toMatchObject({ status: "inconclusive", afterRuns: 0 });

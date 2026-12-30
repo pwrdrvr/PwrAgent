@@ -57,13 +57,13 @@ it("serializes competing screens against one receipt per owner and canonical URL
 
 it("uses both current grants and both negotiated legs for routed review controls", () => {
   for (const services of [0, 16, 48]) for (const routed of [0, 16, 48]) for (const access of [3, 7]) {
-    for (const gitVersion of [undefined, 2, 3]) for (const connect of [undefined, 18, 19]) for (const version of [undefined, 18, 19]) {
+    for (const gitVersion of [undefined, 3, 4]) for (const connect of [undefined, 20, 21]) for (const version of [undefined, 20, 21]) {
       const viewer = { gitVersion, connect, scopes: 7, services };
       const owner = { access, state: "included", services: routed, version };
-      const eligible = gitVersion === 3 && connect === 19;
+      const eligible = gitVersion === 4 && connect === 21;
       expect(reviewAccess(viewer, {})).toBe(eligible ? services : 0);
       expect(reviewAccess(viewer, { remote: "node" }, owner)).toBe(
-        eligible && access === 7 && version === 19 ? Math.min(services, routed) : 0);
+        eligible && access === 7 && version === 21 ? Math.min(services, routed) : 0);
     }
   }
 });

@@ -726,7 +726,7 @@ describe("AgentToolMcpServer", () => {
       const readOnlyNames = [
         "get_automation_run", "get_automation_run_artifact", "list_automation_runs",
         "list_automations", "summarize_automation_status",
-        "search_threads", "read_thread", "get_thread_status",
+        "search_threads", "read_thread", "get_thread_status", "list_pending_thread_messages",
         "list_thread_terminals", "read_terminal_output",
         "get_forge_status", "list_ci_runs", "get_ci_run", "get_ci_job",
         "read_ci_job_log", "get_commit_checks", "list_ci_artifacts", "download_ci_artifact",
@@ -742,6 +742,7 @@ describe("AgentToolMcpServer", () => {
         "decisions_list",
         "decisions_batch_results",
         "read_factory_state",
+        "read_factory_portfolio",
         "read_factory_pr_evidence",
         "read_factory_project_setup",
         "assess_factory_pr",

@@ -2,6 +2,7 @@ import type { StartReviewRequest, StartReviewResponse } from "@pwragent/shared/c
 import type { AppServerSkillSummary, AppServerThreadReviewEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { FactoryLaunchInput, FactoryLaunchOwner } from "../factory-automatic-scheduler";
+import type { FactoryLaunchSettlement } from "./factory-launch-spend";
 
 export type LaunchRole = "investigation" | "review" | "repair";
 export type LaunchTerminal = Parameters<FactoryLaunchOwner["onTerminal"]>[0];
@@ -14,7 +15,8 @@ export interface FactoryLaunchSpend {
     claimId: string;
     maxUsd: number;
     planDigest: string;
-  }): Promise<(actualUsd: number) => Promise<void>>;
+    unlimitedCoding?: boolean;
+  }): Promise<FactoryLaunchSettlement>;
   maxTurnUsd(input: FactoryLaunchInput, role: LaunchRole, model: string): number | undefined;
 }
 
@@ -31,10 +33,16 @@ export interface LaunchAttempt {
   reviewBackend?: FactoryLaunchInput["backend"];
   reviewId?: string;
   maxUsd: number;
+  unlimitedCoding?: boolean;
 }
 
 export interface LaunchReviewPorts extends FactoryLaunchSpend {
   evidenceDir: string;
+  mergeBase?(input: FactoryLaunchInput): Promise<string>;
+  equivalent?(input: FactoryLaunchInput, source: { headOid: string; baseOid: string }): Promise<boolean>;
+  mark?(input: FactoryLaunchInput, emoji: "👀" | "🚀" | "🔭", turnId: string): Promise<void>;
+  clear?(input: FactoryLaunchInput, emojis: ("👀" | "🚀" | "🔭")[]): Promise<void>;
+  ux?(input: FactoryLaunchInput): Promise<import("@pwragent/shared/factory-workflow").FactoryLaunchUxEvidence | undefined>;
   /** Inspect the current worktree without fetching. Return the merge base of the two immutable commits. */
   inspect(input: FactoryLaunchInput): Promise<string>;
   verifySignedRange(input: FactoryLaunchInput, from: string, to: string, commits: string[]): Promise<void>;

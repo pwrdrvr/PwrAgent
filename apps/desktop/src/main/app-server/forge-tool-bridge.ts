@@ -557,12 +557,16 @@ export class ForgeToolBridge {
   }
 
   /** The local operator's confirmation supplies consent for Ask and Auto. Settings still bind. */
-  async prepareOperatorPullRequestPolicy(threadId: string, repository: ForgeRepository, backend: AppServerBackendKind = "codex"): Promise<() => void> {
+  async prepareOperatorPullRequestPolicy(
+    threadId: string, repository: ForgeRepository, backend: AppServerBackendKind = "codex",
+    group: "pull_requests" | "approve_merge" = "pull_requests",
+  ): Promise<() => void> {
     const identity = await this.resolveForgeAgentIdentity({ backend, threadId });
     return () => {
-      const access = resolveForgeAgentToolAccess(this.resolveForgeToolPolicy(), "pull_requests", repository, identity);
+      const access = resolveForgeAgentToolAccess(this.resolveForgeToolPolicy(), group, repository, identity);
       if (access.level === "off") {
-        throw new ForgeReadError("tools_disabled", "Settings → Git → Agent forge tools does not permit opening a pull request for this project and implementation thread.");
+        const action = group === "approve_merge" ? "merging" : "opening";
+        throw new ForgeReadError("tools_disabled", `Settings → Git → Agent forge tools does not permit ${action} a pull request for this project and implementation thread.`);
       }
     };
   }

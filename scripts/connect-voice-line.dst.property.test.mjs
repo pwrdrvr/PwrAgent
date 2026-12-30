@@ -20,12 +20,12 @@ const reach = () => ({ local: () => "gateway", computers: () => [], access: () =
  * them. Each line keeps its order. A line can be slow, and can break for the
  * phone long before the gateway hears of it, with calls still on their way.
  */
-function rig() {
+function rig(canEnd = false) {
   const voice = fakeVoice(), sound = phoneSound();
   const host = new ConnectVoice(voice.port, reach, () => Date.now());
-  const net = { delay: 20, down: false, lines: [] };
+  const net = { delay: 20, down: false, lines: [], tones: [] };
   const call = new PhoneCall({
-    ...sound.platform, hidden: () => false, approvals: () => true, now: () => performance.now(),
+    ...sound.platform, tones: notes => net.tones.push(notes), hidden: () => false, approvals: () => true, now: () => performance.now(),
     async dial(signal, lost) {
       await new Promise(resolve => setTimeout(resolve, 50));
       if (net.down) throw new Error("Offline");
@@ -40,7 +40,7 @@ function rig() {
         lost();
       } };
       const at = side => { line[side] = Math.max(line[side], Date.now() + line.delay); return line[side] - Date.now(); };
-      const session = { peer: "device-a", scopes: 15n, signal: gone.signal, refresh() {}, send({ streamId, frameType, payload }) {
+      const session = { profiles: new Map([[13, canEnd ? 19 : 18]]), peer: "device-a", scopes: 15n, signal: gone.signal, refresh() {}, send({ streamId, frameType, payload }) {
         setTimeout(() => {
           const call = waiting.get(streamId);
           if (!line.open || !call) return;
@@ -59,7 +59,7 @@ function rig() {
       signal.addEventListener("abort", close, { once: true });
       let streams = 0;
       return {
-        voice: true, close, inbox: async () => { throw new Error("none"); },
+        voice: true, canEnd, close, inbox: async () => { throw new Error("none"); },
         call: request => new Promise((resolve, reject) => {
           if (!line.open) return reject(new Error("Disconnected"));
           const streamId = ++streams;
@@ -142,6 +142,41 @@ async function replay(list) {
   return over;
 }
 
+it.each([13_000, 16_000])("confirms a quiet live call promptly after a %i ms outage", async outage => {
+  const { net, call, host } = rig();
+  void call.start();
+  await vi.advanceTimersByTimeAsync(1_000);
+  net.down = true;
+  net.lines.at(-1).cut(0);
+  await vi.advanceTimersByTimeAsync(outage);
+  net.down = false;
+  await vi.advanceTimersByTimeAsync(VOICE_GRACE_MS + 500 - outage);
+  expect(call.view.state).toBe("listening");
+  expect(net.tones).toEqual([[660, 440], [440, 660]]);
+  call.end();
+  host.dispose();
+});
+
+// Both the event count and the encoded length can split replay before the end.
+it.each([[65, 5, true], [14, 3_500, true], [65, 5, false]])("confirms only live calls after replay of %i words of length %i (ended %s)", async (count, length, ended) => {
+  const { net, call, host, voice } = rig();
+  void call.start();
+  await vi.advanceTimersByTimeAsync(1_000);
+  net.down = true;
+  net.lines.at(-1).cut(0);
+  await vi.advanceTimersByTimeAsync(2_000);
+  for (let i = 0; i < count; i++) voice.said("assistant", "a".repeat(length) + i);
+  if (ended) voice.notify("closed", { reason: "done" });
+  net.down = false;
+  await vi.advanceTimersByTimeAsync(3_000);
+  expect(call.over).toBe(ended);
+  expect(call.view.words.at(-1).text).toBe("a".repeat(length) + (count - 1));
+  expect(net.tones).toEqual(ended ? [[660, 440]] : [[660, 440], [440, 660]]);
+  if (ended) expect(call.diagnostics()).toContain("last recovery unknown");
+  call.end();
+  host.dispose();
+});
+
 it("believes the new connection, not what an old one still delivers", async () => {
   // The computer thought that the phone was in sight for the rest of the call.
   expect(await replay([{ kind: "delay", ms: 3_000 }, { kind: "cut", lag: 0 }, { kind: "wait", ms: 2_500 }, { kind: "hide" }, { kind: "delay", ms: 20 }, { kind: "cut", lag: 5_000 }])).toBe(false);
@@ -169,3 +204,53 @@ it("keeps the phone and its computer agreed over a slow line that breaks", async
   if (process.env.MBT_RUNS) console.warn({ kept });
   expect(kept).toBeGreaterThan(0);
 }, process.env.MBT_RUNS ? 120_000 : undefined);
+
+it("drains the single requested live response before stopping the session on both ends", async () => {
+  const { voice, sound, host, call, net } = rig(true);
+  const tick = ms => vi.advanceTimersByTimeAsync(ms);
+  void call.start();
+  await tick(500);
+  voice.said("user", "End this call.");
+  const { ok, value } = await voice.tool("end_call", { summary: "The task was sent." });
+  expect(ok).toBe(true);
+  await tick(150);
+  const reply = type => sound.peers[0].channel.onmessage({ data: JSON.stringify({ type, response_id: "one", transcript: value.say }) });
+  reply("output_audio_buffer.started");
+  voice.said("assistant", value.say);
+  sound.voice = .3;
+  await tick(2000);
+  sound.voice = 0;
+  await tick(3000);
+  expect(voice.state.live).toBe(1);
+  reply("response.output_audio_transcript.done");
+  reply("output_audio_buffer.stopped");
+  await tick(4000);
+  expect(voice.state).toMatchObject({ live: 0, stopped: 1 });
+  expect(net.tones).toEqual([[880]]);
+  expect(call.view.dropped).toBeFalsy();
+  expect(voice.speak).not.toHaveBeenCalled();
+  host.dispose();
+});
+
+it("plays only the completion chime when a replay ends with a requested summary", async () => {
+  const { voice, net, host, call } = rig(true);
+  const tick = ms => vi.advanceTimersByTimeAsync(ms);
+  void call.start();
+  await tick(500);
+  voice.said("user", "End this call.");
+  await tick(200);
+  net.down = true;
+  net.lines.at(-1).cut(0);
+  await tick(2_000);
+  for (let i = 0; i < 65; i++) voice.said("assistant", "Buffered " + i);
+  const { ok } = await voice.tool("end_call", { summary: "The task was sent." });
+  expect(ok).toBe(true);
+  net.down = false;
+  await tick(3_000);
+  expect(net.tones).toEqual([]);
+  await tick(36_000);
+  expect(call.over).toBe(true);
+  expect(net.tones).toEqual([[880]]);
+  expect(call.view.dropped).toBeFalsy();
+  host.dispose();
+});

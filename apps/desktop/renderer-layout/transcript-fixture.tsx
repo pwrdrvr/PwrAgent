@@ -5,6 +5,7 @@ import type { AppServerThreadEntry, AppServerThreadMessageEntry } from "@pwragen
 import type { ThreadViewportState } from "../src/renderer/src/lib/useThreadSessionState";
 import { recordTranscriptAppend } from "../src/renderer/src/lib/transcript-append";
 import { TranscriptList } from "../src/renderer/src/features/thread-detail/TranscriptList";
+import { TranscriptMessage } from "../src/renderer/src/features/thread-detail/TranscriptMessage";
 import { useTranscriptWindow } from "../src/renderer/src/features/thread-detail/useTranscriptWindow";
 import { ImageGalleryLayer, openImageGallery } from "../src/renderer/src/features/thread-detail/ImageGalleryLayer";
 import { collectThreadImageGallery } from "../src/renderer/src/features/thread-detail/thread-image-gallery";
@@ -189,6 +190,32 @@ const fixtureEntries = {
 
 const requests: string[] = [];
 const transcriptLayout = {
+  visualization(content: string, text = '::visualize{"path":"/work/chart.html","title":"Throughput","mode":"wide"}') {
+    const thread = { backend: "codex", threadId: "visual" } as const;
+    flushSync(() => root.render(
+      <main>
+        <TranscriptMessage
+          parentThreadId={thread.threadId}
+          skills={[]}
+          parentThreadBackend={thread.backend}
+          fileViewerContext={{ key: "visual", title: "Files", thread }}
+          desktopApi={{
+            copyText: async () => undefined,
+            readMarkdownFile: async ({ path }) => ({ path, content }),
+          }}
+          message={{ type: "message", id: "visual", role: "assistant", text, parts: [{ type: "text", text }] }}
+        />
+      </main>,
+    ));
+  },
+  visualizationControls() {
+    const card = document.querySelector<HTMLElement>(".visualization")!;
+    const surface = "Inline visualization";
+    return {
+      overflow: checkNoHorizontalOverflow(card, { surface }),
+      hits: checkInteractiveHitTests(card, { surface, selector: "button" }),
+    };
+  },
   reads: () => requests,
   controls() {
     const root = panel.current!.querySelector(".transcript-list__gaps")!;

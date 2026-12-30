@@ -65,7 +65,13 @@ export function mergeState(pr: Review): { text: string; warn: boolean } {
     || (pr.merge === "mergeable" ? "No conflicts" : "Status unknown"), warn: false };
 }
 
-function confirmation(todo: ConnectTodo) {
+// Older Dreaming drafts print both an unknown cost and a sub-cent
+// sample as zero. Leave the actual command prompt untouched.
+export function sampledCost(text: string) {
+  return text.replace(/(sampled runs in 7 days · )0\.00 USD/u, "$1cost unmeasured or below $0.01");
+}
+
+function confirmation(todo: ConnectTodo, handlers: TodoCardHandlers) {
   const { action } = todo;
   if (action?.type === "merge_pull_request") {
     const review = todoReview(todo);
@@ -75,8 +81,16 @@ function confirmation(todo: ConnectTodo) {
     const first = action.ciApprovals?.[0];
     return "Approve " + (first?.environments.join(", ") || "deployment") + (first?.repository ? " on " + first.repository : "") + "?";
   }
-  if (action?.type === "start_thread" && action.executionMode === "full-access") {
-    return "Start this thread with Full Access? It can change anything on that computer without asking.";
+  if (action?.type === "start_thread") {
+    const access = action.executionMode ?? "inherit";
+    const native = action.nativeAccessMode && action.nativeAccessMode !== "none" ? " · " + action.nativeAccessMode : "";
+    const repair = handlers.confirmRepair || action.label === "Start repair";
+    if (!repair && access === "default" && !native) return;
+    const mode = access === "inherit" ? "Inherit from source thread (may include Full Access)"
+      : access === "full-access" ? "Full Access" : access === "default" ? "Default access" : "Automatic";
+    const start = repair ? "Start one repair in " + (todo.project ?? "this project") : "Start this thread";
+    return start + " on " + handlers.hostLabel + "? Access · " + mode + native
+      + (access === "full-access" ? ". It can change anything on that computer without asking." : "");
   }
 }
 
@@ -89,6 +103,9 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, words = "", className
 
 export type TodoCardHandlers = {
   hostLabel: string;
+  confirmRepair?: boolean;
+  /** A gateway may lose this owner while the command is being prepared. */
+  current?(): boolean;
   viewer: Viewer | undefined;
   /** False when the card's own computer accepts no changes from here. */
   writable?: boolean;
@@ -141,8 +158,9 @@ export function renderTodoCard(initial: ConnectTodo, handlers: TodoCardHandlers)
     try {
       const { id, created } = todoRequest(state, request);
       const command = await make(id, created);
-      if (state.todo !== todo || blocked()) {
-        state.message = "";
+      if (state.todo !== todo || blocked() || handlers.current?.() === false) {
+        state.failed = true;
+        state.message = "The connection or to-do changed. Nothing was sent.";
         return;
       }
       receipt = await viewer.read("command.dispatch", command, remote);
@@ -162,7 +180,7 @@ export function renderTodoCard(initial: ConnectTodo, handlers: TodoCardHandlers)
   }
 
   function primary(todo: ConnectTodo) {
-    if (needsSteps(todo) || (confirmation(todo) && state.confirming !== todo)) return;
+    if (needsSteps(todo) || (confirmation(todo, handlers) && state.confirming !== todo)) return;
     const { action } = todo, label = primaryLabel(todo);
     const thread = { id: todo.threadId, backend: todo.backend };
     const waiting = "Working on " + hostLabel + "…", accept = (receipt: Fields) => completed(todo, label, receipt);
@@ -267,7 +285,7 @@ export function renderTodoCard(initial: ConnectTodo, handlers: TodoCardHandlers)
       nodes.push(press(threadTitle + " ›", () => handlers.onOpenThread(todo.host,
         { id: todo.threadId, backend: todo.backend, title: threadTitle, remote }), "todo-thread-link"));
     }
-    if (todo.detail) nodes.push(el("p", todo.detail, "todo-detail"));
+    if (todo.detail) nodes.push(el("p", sampledCost(todo.detail), "todo-detail"));
     const named = todoReview(todo), sameReview = action?.pullRequest === initial.action?.pullRequest;
     const standing = sameReview && handlers.review ? mergeState(handlers.review) : undefined;
     if (named) {
@@ -304,7 +322,7 @@ export function renderTodoCard(initial: ConnectTodo, handlers: TodoCardHandlers)
       nodes.push(feedback);
     }
 
-    const confirm = confirmation(todo), needs = needsSteps(todo);
+    const confirm = confirmation(todo, handlers), needs = needsSteps(todo);
     if (!preview && state.confirming === todo && confirm && idle && !why && !needs) {
       const box = el("div", "", "todo-confirm"), row = el("div", "", "todo-confirm-row");
       box.append(el("p", confirm, "todo-confirm-text"));

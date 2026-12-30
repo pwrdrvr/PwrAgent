@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ModelUsage, SDKControlGetUsageResponse } from "@anthropic-ai/claude-agent-sdk";
-import { claudeRateLimits, claudeStreamRateLimits, claudeTurnUsage } from "../claude/claude-usage";
+import { classifyFactoryCodingSubscription } from "@pwragent/shared/factory-budget";
+import { claudeExtraUsage, claudeRateLimits, claudeStreamRateLimits, claudeTurnUsage } from "../claude/claude-usage";
 
 const model: ModelUsage = {
   inputTokens: 100, outputTokens: 40, thinkingTokens: 10,
@@ -71,5 +72,45 @@ describe("Claude usage normalization", () => {
     expect(names).toEqual(["Weekly Fable limit"]);
     expect(claudeStreamRateLimits({ status: "allowed", rateLimitType: "overage", utilization: 0.2 })[0].name)
       .toBe("Extra usage");
+  });
+  it("distinguishes an unavailable Claude reading from a successful one without extra usage", () => {
+    const usage = (available: boolean) => ({ rate_limits_available: available, rate_limits: {
+      seven_day: { utilization: 20 },
+    } }) as unknown as SDKControlGetUsageResponse;
+    expect(claudeExtraUsage(usage(false))).toBeUndefined();
+    expect(claudeExtraUsage(usage(true))).toEqual({ enabled: false });
+  });
+
+  it("preserves Claude extra_usage separately for fail-closed Factory subscription overage classification", () => {
+    const activeOverageUsage = { rate_limits_available: true, rate_limits: {
+      seven_day: { utilization: 100, resets_at: "2026-10-27T00:00:00Z" },
+      extra_usage: { is_enabled: true, used_credits: 50, utilization: 12, monthly_limit: 500 },
+    } } as unknown as SDKControlGetUsageResponse;
+    expect(claudeExtraUsage(activeOverageUsage)).toEqual({ enabled: true, usedCredits: 50, usedPercent: 12 });
+    expect(classifyFactoryCodingSubscription({
+      kind: "claude",
+      available: true,
+      account: { accountId: "acct-claude", planType: "max" },
+      claude: { authMethod: "claude-account", authStatus: "signed-in" },
+      rateLimits: claudeRateLimits(activeOverageUsage),
+      claudeExtraUsage: claudeExtraUsage(activeOverageUsage),
+    }).eligible).toBe(false);
+
+    const enabledZeroUsage = { rate_limits_available: true, rate_limits: {
+      seven_day: { utilization: 22, resets_at: "2026-10-27T00:00:00Z" },
+      extra_usage: { is_enabled: true, used_credits: 0, utilization: null, monthly_limit: null },
+    } } as unknown as SDKControlGetUsageResponse;
+    expect(classifyFactoryCodingSubscription({
+      kind: "claude",
+      available: true,
+      account: { accountId: "acct-claude", planType: "max" },
+      claude: { authMethod: "claude-account", authStatus: "signed-in" },
+      rateLimits: claudeRateLimits(enabledZeroUsage),
+      claudeExtraUsage: claudeExtraUsage(enabledZeroUsage),
+    })).toMatchObject({
+      eligible: true,
+      plan: "max",
+      disclosure: expect.stringContaining("A running turn can still use paid credits"),
+    });
   });
 });

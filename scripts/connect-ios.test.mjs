@@ -514,6 +514,129 @@ it.each(["fits", "oversized", "denied"])("shrinks an oversized history page at m
   expect(detail.querySelectorAll("article")).toHaveLength(outcome === "fits" ? 4 : outcome === "denied" ? 0 : 3);
 });
 
+it("does not let feed events cut short history backoff or reread an unchanged title on retry", async () => {
+  const attempts = [], header = vi.fn();
+  const { main, tick, detailStatus, invalidate } = await phone({ header, history() {
+    attempts.push(Date.now());
+    if (attempts.length <= 2) throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  invalidate();
+  await tick(1900);
+  expect(attempts).toHaveLength(1);
+  await tick(4100);
+  expect(attempts.map(at => at - attempts[0])).toEqual([0, 2000, 6000]);
+  expect(header).toHaveBeenCalledTimes(2);
+  expect(detailStatus.textContent).toContain("Up to date");
+});
+
+it("recovers the title alone after a timeout, even if history came first", async () => {
+  const history = vi.fn(), header = vi.fn().mockRejectedValueOnce(new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED));
+  const { main, tick, detailStatus, detail } = await phone({ header, history });
+  main.querySelector(".thread").click();
+  await tick();
+  expect(detail.querySelectorAll("article")).toHaveLength(3);
+  await tick(30000);
+  expect(detailStatus.textContent).toContain("Up to date");
+  expect(header).toHaveBeenCalledTimes(2);
+  expect(history).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the compact window live and the title retry bounded under feed changes", async () => {
+  const header = vi.fn().mockRejectedValueOnce(new ReadError(WireErrorCode.ERR_RATE_LIMITED, undefined, true, 7000));
+  const readWindow = vi.fn(async () => compactPage("last", "Latest answer"));
+  const { main, tick, invalidate, detail, detailStatus } = await phone({ header, configureViewer(viewer) {
+    viewer.historyWindow = true;
+    viewer.readWindow = readWindow;
+  } });
+  main.querySelector(".thread").click();
+  await tick();
+  for (let i = 0; i < 3; i++) {
+    invalidate();
+    await tick(1000);
+  }
+  expect(header).toHaveBeenCalledTimes(1);
+  expect(detail.textContent).toContain("Latest answer");
+  expect(detailStatus.textContent).toContain("Up to date");
+  const reads = readWindow.mock.calls.length;
+  await tick(5000);
+  expect(header).toHaveBeenCalledTimes(2);
+  expect(readWindow).toHaveBeenCalledTimes(reads);
+});
+
+it("recovers once after delayed, reordered and lost reads across network and lock changes", async () => {
+  const steps = fc.array(fc.constantFrom("lock", "disconnect", "network", "delay", "timeout", "answer", "refresh"),
+    { minLength: 3, maxLength: 12, size: "max" });
+  await fc.assert(fc.asyncProperty(steps, async schedule => {
+    const pending = [], reply = vi.fn();
+    let slow = false;
+    const history = vi.fn(() => {
+      if (!slow) return;
+      const gate = Promise.withResolvers();
+      pending.push(gate);
+      return gate.promise;
+    });
+    try {
+      const { main, tick, detailStatus, detail, disconnect } = await phone({ history, reply });
+      main.querySelector(".thread").click();
+      await tick();
+      type("One action");
+      document.getElementById("send").click();
+      await tick(1000);
+      const refresh = () => document.getElementById("refresh").click();
+      slow = true;
+      refresh();
+      await tick();
+      for (const step of schedule) {
+        if (step === "lock") {
+          visibility(true);
+          await tick(6000);
+          visibility(false);
+        } else if (step === "disconnect") disconnect(ownerId);
+        else if (step === "network") window.dispatchEvent(new window.Event("pwragent-network-change"));
+        else if (step === "delay") await tick(3000);
+        else if (step === "answer") pending.pop()?.resolve();
+        else if (step === "timeout") pending.shift()?.reject(new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED));
+        else refresh();
+        await tick();
+        expect(detail.querySelectorAll("article")).toHaveLength(3);
+      }
+      slow = false;
+      for (const gate of pending.reverse()) gate.resolve();
+      await tick(60000);
+      expect(detailStatus.textContent).toContain("Up to date");
+      expect(reply).toHaveBeenCalledTimes(1);
+      // On the restored link, a burst of taps joins one read, even when the
+      // response takes longer than the coalescing interval for feed events.
+      const before = history.mock.calls.length;
+      slow = true;
+      refresh();
+      refresh();
+      await tick(3000);
+      slow = false;
+      pending.pop().resolve();
+      await tick(3000);
+      expect(history.mock.calls.length).toBe(before + 1);
+    } finally { resetPage(); }
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
+
+it("releases a stalled read on disconnect and ignores its late answer", async () => {
+  const gate = Promise.withResolvers();
+  const history = vi.fn().mockReturnValueOnce(gate.promise);
+  const { main, tick, detailStatus, disconnect } = await phone({ history });
+  main.querySelector(".thread").click();
+  await tick();
+  disconnect(ownerId);
+  await tick(10000);
+  expect(detailStatus.textContent).toContain("Up to date");
+  gate.reject(new ReadError(WireErrorCode.ERR_SCOPE_DENIED));
+  await tick(10000);
+  expect(history).toHaveBeenCalledTimes(2);
+  expect(detailStatus.textContent).toContain("Up to date");
+});
+
 it.each(["header", "history"])("honors late %s denial after its sibling times out", async denied => {
   const gate = Promise.withResolvers();
   let refreshing = false;
@@ -1481,11 +1604,15 @@ it("demotes a retained latest answer when a new head supplies another one", asyn
   expect(latest()).toEqual(["B"]);
 });
 
-it("keeps loaded pages when an earlier page of another computer's thread fails", async () => {
+it("keeps loaded pages and resumes only the timed-out earlier page of another computer's thread", async () => {
+  let missed = false;
   const { thread, routed, tick, detail, detailStatus } = await remotePhone({ answer(_method, owner, params) {
     const before = params.get(3);
-    if (before === "older") throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
-    const id = before ? "older" : "first";
+    if (before === "older" && !missed) {
+      missed = true;
+      throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+    }
+    const id = before === "older" ? "oldest" : before ? "older" : "first";
     return tuple([tuple(id, [tuple(id, "assistant", "Page " + id, "message", 0)])], id, undefined, tuple(1, 0));
   } });
   thread("Task A").click();
@@ -1496,10 +1623,13 @@ it("keeps loaded pages when an earlier page of another computer's thread fails",
   expect(detail.textContent).toContain("Page older");
   earlier();
   await tick();
-  expect(detailStatus.textContent).toContain("Try again");
   const reads = routed.length;
-  await tick(60000);
+  await tick(1950);
   expect(routed).toHaveLength(reads);
+  await tick(60000);
+  expect(routed).toHaveLength(reads + 1);
+  expect(detailStatus.textContent).toContain("Up to date");
+  expect(detail.textContent).toContain("Page oldest");
   expect(detail.textContent).toContain("Page older");
   expect(detail.textContent).toContain("Page first");
 });
@@ -2538,6 +2668,68 @@ function openRecheck() {
   return button;
 }
 
+it("returns an open thread to service before a lost lower page of the resumed list arrives", async () => {
+  const { follow, row, snapshot, change, more } = dashboardFixture();
+  let slow = false;
+  const history = vi.fn();
+  const { main, tick, detailStatus, disconnect, opens } = await phone({ followDashboard: follow, history, page(_, cursor) {
+    if (!cursor) return snapshot(0, [row("a", "Work", 2)], true);
+    if (slow) throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+    return snapshot(0, [row("b", "Other", 1)]);
+  } });
+  more();
+  await tick();
+  main.querySelector(".thread").click();
+  await tick();
+  expect(history).toHaveBeenCalledOnce();
+  slow = true;
+  follow.mockImplementationOnce((_cursor, feed) => {
+    change(1, [row("a", "Changed", 3)], true);
+    feed.ready();
+  });
+  disconnect(ownerId);
+  await tick(3500);
+  expect(opens()).toBe(2);
+  expect(detailStatus.textContent).toContain("Up to date");
+  expect(history).toHaveBeenCalledTimes(2);
+});
+
+it("lets a fifth computer page while four others wait for their retry timers", async () => {
+  const { follow, row, snapshot, more } = dashboardFixture();
+  const extra = Array.from({ length: 4 }, (_, i) => ({
+    id: computerId(i + 2), label: "Studio " + i, key: "B".repeat(43),
+  }));
+  const asked = [];
+  const { tick } = await phone({ extra, followDashboard: follow, page(_, cursor, id) {
+    if (!cursor) return snapshot(0, [row(id, "Head", 2)], true);
+    asked.push(id);
+    if (asked.length <= 4) throw new ReadError(WireErrorCode.ERR_RATE_LIMITED, undefined, true, 5000);
+    return snapshot(0, [row("tail", "Tail", 1)]);
+  } });
+  more();
+  await tick(100);
+  expect(new Set(asked).size).toBe(4);
+  more();
+  await tick(100);
+  expect(asked).toHaveLength(5);
+  expect(new Set(asked).size).toBe(5);
+});
+
+it("settles a failed gateway recheck and allows another during catch-up", async () => {
+  const { follow, row, snapshot } = dashboardFixture();
+  const page = vi.fn(() => snapshot(0, [row("a", "Work", 1)]));
+  const { tick } = await phone({ followDashboard: follow, page });
+  page.mockRejectedValueOnce(new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED));
+  const check = openRecheck();
+  check.click();
+  await tick();
+  expect(check.disabled).toBe(false);
+  check.click();
+  await tick();
+  expect(page).toHaveBeenCalledTimes(3);
+  expect(check.disabled).toBe(false);
+});
+
 it("shares one visible Filters recheck until the gateway range is applied or aborted", async () => {
   const { follow, row, snapshot } = dashboardFixture();
   const { tick, calls, main } = await phone({ followDashboard: follow, page: () => snapshot(0, [row("a", "Work", 1)]) });
@@ -2722,8 +2914,9 @@ it.each(["update", "resume", "expiry", "failure"])("keeps a complete applied ran
   if (cause === "resume") follow.mock.calls[1][1].ready();
   await tick();
   expect(main.querySelectorAll(".thread")[1]).toBe(anchor);
-  // A change shows at once. A list that is read anew waits until it is whole.
-  expect(main.textContent).toContain(cause === "expiry" || cause === "resume" ? "Original" : "Updated");
+  // A resumed feed confirms its head before the lower page arrives. An
+  // expired feed still waits for a complete replacement.
+  expect(main.textContent).toContain(cause === "expiry" ? "Original" : "Updated");
   if (cause === "failure") pending.reject(new Error("offline"));
   else pending.resolve(snapshot(1, [tail]));
   await tick();
@@ -7978,6 +8171,132 @@ const compactPage = (id, text, before) => ({
     { type: "deferred", id: "work-" + id, count: 3, kind: "activity" },
     { type: "message", role: "assistant", text, id, trailingBytes: 0 },
   ], before,
+});
+
+it.each([WireErrorCode.ERR_ITEM_TOO_LARGE, WireErrorCode.ERR_DEADLINE_EXCEEDED])(
+  "keeps an unconfirmed head status across an access change and an older page (%s)", async code => {
+    let failed = false;
+    const app = await remotePhone({ advertised: [true], windowReader: async (_cache, _thread, before) => {
+      if (before) return compactPage("first", "Earlier answer");
+      if (failed) throw new ReadError(code);
+      return compactPage("last", "Last answer", "older");
+    } });
+    app.thread("Task A").click();
+    await app.tick();
+    failed = true;
+    document.getElementById("refresh").click();
+    await app.tick();
+    const message = code === WireErrorCode.ERR_ITEM_TOO_LARGE ? "Message too large" : "Catching up";
+    await app.setAccess([3, 7]);
+    expect(app.detailStatus.textContent).toContain(message);
+    [...app.detail.querySelectorAll("button")].find(node => node.textContent === "Earlier messages").click();
+    await app.tick();
+    expect(app.detail.textContent).toContain("Earlier answer");
+    expect(app.detailStatus.textContent).toContain(message);
+  });
+
+it.each(["head", "older"])("respects the owner's delay on repeated manual %s reads", async part => {
+  const reads = [];
+  const app = await remotePhone({ advertised: [true], windowReader: async (_cache, _thread, before) => {
+    reads.push(before ?? "head");
+    if (reads.length === 2) throw new ReadError(WireErrorCode.ERR_RATE_LIMITED, undefined, true, 5000);
+    return before ? compactPage("first", "Earlier answer") : compactPage("last", "Last answer", "older");
+  } });
+  app.thread("Task A").click();
+  await app.tick();
+  const request = () => (part === "head" ? document.getElementById("refresh")
+    : [...app.detail.querySelectorAll("button")].find(node => node.textContent === "Earlier messages")).click();
+  request();
+  await app.tick();
+  for (let i = 0; i < 5; i++) request();
+  await app.tick(4999);
+  expect(reads).toEqual(["head", part]);
+  await app.tick(1);
+  expect(reads).toEqual(["head", part, part]);
+});
+
+it("preserves a permanent head failure through a lost earlier page and its retry", async () => {
+  let heads = 0, older = 0;
+  const app = await remotePhone({ advertised: [true], windowReader: async (_cache, _thread, before) => {
+    if (!before) {
+      if (++heads > 1) throw new ReadError(WireErrorCode.ERR_ITEM_TOO_LARGE);
+      return compactPage("last", "Last answer", "older");
+    }
+    if (++older === 1) throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+    return compactPage("first", "Earlier answer");
+  } });
+  app.thread("Task A").click();
+  await app.tick();
+  document.getElementById("refresh").click();
+  await app.tick();
+  expect(app.detailStatus.textContent).toContain("Message too large");
+  [...app.detail.querySelectorAll("button")].find(node => node.textContent === "Earlier messages").click();
+  await app.tick(3000);
+  expect(app.detail.textContent).toContain("Earlier answer");
+  expect(app.detailStatus.textContent).toContain("Message too large");
+  expect([heads, older]).toEqual([2, 2]);
+});
+
+it("keeps the head retry deadline when an earlier cursor expires", async () => {
+  const reads = [];
+  const app = await remotePhone({ advertised: [true], windowReader: async (_cache, _thread, before) => {
+    reads.push(before ?? "head");
+    if (before) throw new ReadError(WireErrorCode.ERR_CURSOR_EXPIRED);
+    if (reads.length === 2) throw new ReadError(WireErrorCode.ERR_RATE_LIMITED, undefined, true, 10000);
+    return compactPage("last", "Last answer", "older");
+  } });
+  app.thread("Task A").click();
+  await app.tick();
+  document.getElementById("refresh").click();
+  await app.tick();
+  [...app.detail.querySelectorAll("button")].find(node => node.textContent === "Earlier messages").click();
+  await app.tick(9999);
+  expect(reads).toEqual(["head", "head", "older"]);
+  await app.tick(1);
+  expect(reads).toEqual(["head", "head", "older", "head"]);
+});
+
+it.each(["head", "older"])("preserves both reads when the %s times out across another request", async first => {
+  const reads = [];
+  let lost = false, handle = 0;
+  const app = await remotePhone({ advertised: [true], windowReader: async (_cache, _thread, before) => {
+    reads.push(before ?? "head");
+    if (reads.length === 2) {
+      lost = true;
+      throw new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED);
+    }
+    return before ? compactPage("first", "Earlier answer") : compactPage("last", lost ? "Updated answer" : "Original answer", "older-" + ++handle);
+  } });
+  app.thread("Task A").click();
+  await app.tick();
+  const older = () => [...app.detail.querySelectorAll("button")].find(node => node.textContent === "Earlier messages").click();
+  if (first === "head") document.getElementById("refresh").click();
+  else older();
+  await app.tick();
+  app.invalidateThread();
+  if (first === "head") older();
+  await app.tick(1500);
+  if (first === "head") expect(app.detailStatus.textContent).not.toContain("Up to date");
+  expect(reads.filter(read => read.startsWith(first))).toHaveLength(first === "head" ? 2 : 1);
+  await app.tick(5000);
+  expect(reads.filter(read => read !== "head")).toEqual(first === "older" ? ["older-1", "older-2"] : ["older-1"]);
+  expect(app.detail.textContent).toContain("Earlier answer");
+  expect(app.detail.textContent).toContain("Updated answer");
+  expect(app.detailStatus.textContent).toContain("Up to date");
+});
+
+it("shortens local delays on a network change but honors owner retry hints", async () => {
+  const header = vi.fn().mockRejectedValueOnce(new ReadError(WireErrorCode.ERR_RATE_LIMITED, undefined, true, 5000));
+  const history = vi.fn().mockRejectedValueOnce(new ReadError(WireErrorCode.ERR_DEADLINE_EXCEEDED));
+  const { main, tick } = await phone({ history, header });
+  main.querySelector(".thread").click();
+  await tick();
+  pathRestored();
+  await tick(1100);
+  expect(history).toHaveBeenCalledTimes(2);
+  expect(header).toHaveBeenCalledTimes(1);
+  await tick(3900);
+  expect(header).toHaveBeenCalledTimes(2);
 });
 
 it.each([false, true])("uses one bounded window per user request, including empty pages (routed=%s)", async routed => {

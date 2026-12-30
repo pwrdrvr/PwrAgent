@@ -150,11 +150,17 @@ export type ReviewAutoFixStatus = {
   armedTurnIds: string[];
   /** Each landed review's Auto-fix run, by review id. */
   runs: Record<string, ReviewAutoFixRun>;
+  /**
+   * The next instruction waiting on each review, by the running review's turn
+   * id, then by its review id while it is fixed. Local owners only: Federation
+   * does not carry it.
+   */
+  nextSteps?: Record<string, string>;
 };
 
 export type ReadReviewAutoFixRequest = ThreadReviewIdentity;
 
-/** Turns Auto-fix off for one running review. */
+/** Turns Auto-fix off for one running review, and drops its next step. */
 export type DisarmReviewAutoFixRequest = ThreadReviewIdentity & { turnId: string };
 
 /** A finding status by its current name, or undefined when it names none. */

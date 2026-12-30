@@ -20,7 +20,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function phone(lab = false, services = 48, version = 19) {
+async function phone(lab = false, services = 48, version = 21, gitVersion = 4) {
   const key = "A".repeat(43);
   const selected = review({ number: 7, title: "Fix rounding" });
   if (lab) selected.set(1, "gitlab.com").set(2, "acme/group").set(13, "gitlab");
@@ -72,7 +72,7 @@ async function phone(lab = false, services = 48, version = 19) {
   });
   openViewer.mockImplementation(async (...args) => {
     const viewer = await fleet.openViewer(...args);
-    return { ...viewer, connect: version, gitVersion: 3, get services() { return state.services; },
+    return { ...viewer, connect: version, gitVersion, get services() { return state.services; },
       git: remote => gitOperations({ peer: remote ?? host, read, command, receipt }, code => Error(String(code))),
       async read(...args) {
         if (args[0] === "collection.read" && args[1].get(2)?.get(1) === "exact") exact(args[1].get(2), args[2]);
@@ -114,16 +114,16 @@ it("derives review access from both ends and never reports merge without read", 
   const { reviewAccess } = await import("../apps/ios/review-actions");
   const permissions = [0, 16, 32, 48];
   const mismatches = [];
-  for (const connect of [18, 19]) for (const gitVersion of [2, 3]) for (const scopes of [3, 7, 15]) {
+  for (const connect of [18, 19, 20, 21]) for (const gitVersion of [2, 3, 4]) for (const scopes of [3, 7, 15]) {
     for (const services of permissions) {
       const viewer = { connect, gitVersion, scopes, services };
-      const canRead = connect >= 19 && gitVersion >= 3 && scopes >= 7 && [16, 48].includes(services);
+      const canRead = connect >= 21 && gitVersion >= 4 && scopes >= 7 && [16, 48].includes(services);
       const local = reviewAccess(viewer, {});
       if (local !== (canRead ? services : 0)) mismatches.push({ viewer, local });
-      for (const state of ["included", "offline"]) for (const version of [18, 19]) for (const access of [3, 7]) {
+      for (const state of ["included", "offline"]) for (const version of [18, 19, 20, 21]) for (const access of [3, 7]) {
         for (const granted of permissions) {
           const owner = { state, version, access, services: granted };
-          const read = canRead && state === "included" && version >= 19 && access === 7 && [16, 48].includes(granted);
+          const read = canRead && state === "included" && version >= 21 && access === 7 && [16, 48].includes(granted);
           const expected = !read ? 0 : services === 48 && granted === 48 ? 48 : 16;
           const actual = reviewAccess(viewer, { remote }, owner);
           if (expected !== actual) mismatches.push({ viewer, owner, expected, actual });
@@ -229,11 +229,13 @@ it("keeps inspection read-only and does not offer actions on an earlier negotiat
   await tap("Reviews");
   expect(find("Check merge options")).toBeUndefined();
 });
-it("leaves only the existing summary on CONNECT 18", async () => {
-  const { find, body } = await phone(false, 48, 18);
+it.each([[18, 2], [19, 3], [20, 3], [20, 4], [21, 3]])("leaves only the summary on CONNECT %i and Git %i", async (version, git) => {
+  const { find, body, read, command } = await phone(false, 48, version, git);
   expect(body.textContent).toContain("Fix rounding");
   expect(find("Check runs")).toBeUndefined();
   expect(find("Check merge options")).toBeUndefined();
+  expect(read).not.toHaveBeenCalled();
+  expect(command).not.toHaveBeenCalled();
 });
 
 it.each(["Diff", "checks", "git.preflight"])("cancels %s on dismissal or replacement", async stage => {

@@ -1,5 +1,6 @@
 import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
+import { factorySubscriptionClassifier, type FactoryClaudeExtraUsage } from "@pwragent/shared/factory-budget";
 import type { FactoryProjectAutomation } from "@pwragent/shared/factory-workflow";
 import { usageAccountKey } from "../usage-account-identity";
 import { defaultReasoningEffort, reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
@@ -24,6 +25,8 @@ export type CodingRequest = {
   threadRef: string;
   automation: Plan;
   planDigest: string;
+  /** True only when the owner's live setup authorizes subscription unlimited coding turns. */
+  unlimitedCoding?: boolean;
 };
 export type CodingTarget = {
   backend: BackendSummary["kind"];
@@ -35,7 +38,8 @@ export type CodingTarget = {
   planDigest: string;
 };
 export type CodingOwner = Pick<DesktopBackendRegistry,
-  "listBackends" | "factoryClaudeAccount" | "factoryReviewerSupported" | "codexThreadProvider" | "factoryUsageWindows">;
+  "listBackends" | "factoryClaudeAccount" | "factoryReviewerSupported" | "codexThreadProvider" | "factoryUsageWindows">
+  & { factoryClaudeExtraUsage?(): FactoryClaudeExtraUsage | undefined };
 
 export function factoryCodingAccountRef({ kind, account }: Pick<BackendSummary, "kind" | "account">) {
   if (!account?.accountId?.trim() || !account.planType?.trim()) return;
@@ -67,12 +71,16 @@ export function factoryUsage(owner: CodingOwner, backends: readonly BackendSumma
 }
 
 export function codingHold(request: CodingRequest) {
-  const { automation, threadRef, role, stepKind } = request;
+  const { automation, threadRef, role, stepKind, unlimitedCoding } = request;
   if (automation.excludedThreadRefs.includes(threadRef)) return "Thread excluded.";
   if (automation.mode !== "live" || automation.paused) return "Factory automation inactive.";
-  if (!request.planDigest || !Number.isFinite(automation.spendUsd) || automation.spendUsd <= 0
-    || automation.turnMaxUsd === undefined || !Number.isFinite(automation.turnMaxUsd)
-    || automation.turnMaxUsd < 0 || automation.turnMaxUsd > automation.spendUsd) return "Confirm model costs and spend ceilings.";
+  if (!request.planDigest || !Number.isFinite(automation.spendUsd) || automation.spendUsd <= 0) {
+    return "Confirm model costs and spend ceilings.";
+  }
+  if (!unlimitedCoding && (automation.turnMaxUsd === undefined || !Number.isFinite(automation.turnMaxUsd)
+    || automation.turnMaxUsd < 0 || automation.turnMaxUsd > automation.spendUsd)) {
+    return "Confirm model costs and spend ceilings.";
+  }
   if ((stepKind === "prompt" && role !== "investigation") || (stepKind === "review" && role === "investigation")
     || (stepKind === "recovery" && (role !== "repair" || automation.repairAuthority !== "auto_push"))) return "Role unavailable for this step.";
   if (!automation.models[role]) return "No approved model for this role.";
@@ -90,6 +98,8 @@ export const CLAUDE_SESSION_UNVERIFIED = "No live Claude session verifies the ac
 /** One catalog index serves the approved slots and any model offered as an alternative. */
 export function codingResolver(owner: CodingOwner, backends: readonly BackendSummary[], now: number) {
   const catalog = new Map<string, { entry: BackendSummary; candidate: BackendModelOption }[]>();
+  const quotaHolds = new Set<Slot>();
+  const subscriptionByBackend = new Map<BackendSummary, ReturnType<typeof factorySubscriptionClassifier>>();
   for (const entry of backends) {
     for (const candidate of entry.launchpadOptions?.models ?? []) {
       const matches = catalog.get(candidate.id);
@@ -98,12 +108,12 @@ export function codingResolver(owner: CodingOwner, backends: readonly BackendSum
     }
   }
   function resolve(
-    request: Pick<CodingRequest, "automation" | "role" | "backend" | "threadId" | "planDigest">, slot: Slot,
+    request: Pick<CodingRequest, "automation" | "role" | "backend" | "threadId" | "planDigest" | "unlimitedCoding">, slot: Slot,
     { model, options }: { model?: string; options?: Options } = {
       model: request.automation.models[slot], options: request.automation.modelOptions?.[slot],
     },
   ): CodingTarget | string {
-    const { role, backend, threadId, planDigest } = request;
+    const { role, backend, threadId, planDigest, unlimitedCoding } = request;
     if (!capableCodingModel(model)) {
       return "Choose a capable coding model.";
     }
@@ -112,7 +122,6 @@ export function codingResolver(owner: CodingOwner, backends: readonly BackendSum
     const { entry, candidate } = matches[0]!;
     if (!entry.available || entry.discoveryPending || candidate.providerId || codexProviderIdOfModel(model)
       || entry.codexOpenAiProviderEnabled === false) return "Provider unavailable or unsupported endpoint.";
-    if (entry.quotaHeldUntil !== undefined && entry.quotaHeldUntil > now) return "Provider quota on hold.";
     if (role === "review") {
       if (!owner.factoryReviewerSupported(entry.kind) || (entry.kind === "codex" && !entry.capabilities.reviewRunner)) {
         return "Provider cannot run independent managed review.";
@@ -125,6 +134,23 @@ export function codingResolver(owner: CodingOwner, backends: readonly BackendSum
     const accountRef = factoryCodingAccountRef(entry);
     if (!accountRef && entry.kind === "claude") return CLAUDE_SESSION_UNVERIFIED;
     if (!accountRef || (options?.accountRef !== undefined && accountRef !== options.accountRef)) return "Account or plan unverified.";
+    let quotaOnly = false;
+    if (unlimitedCoding) {
+      let classify = subscriptionByBackend.get(entry);
+      if (!classify) {
+        classify = factorySubscriptionClassifier(
+          entry.kind === "claude"
+            ? { ...entry, claudeExtraUsage: owner.factoryClaudeExtraUsage?.() }
+            : entry,
+        );
+        subscriptionByBackend.set(entry, classify);
+      }
+      const subscription = classify(model);
+      if (!subscription.eligible && subscription.quotaOnly) quotaOnly = true;
+      else if (!subscription.eligible) {
+        return `Subscription unlimited coding unavailable for ${entry.kind} (${model}): ${subscription.reason}`;
+      }
+    }
     if (options?.contextWindow !== undefined && (!Number.isSafeInteger(options.contextWindow)
       || options.contextWindow <= 0 || candidate.contextWindow !== options.contextWindow)) return "Context window mismatch.";
     const factoryAccountId = entry.kind === "claude" ? owner.factoryClaudeAccount(threadId, model) : undefined;
@@ -138,18 +164,23 @@ export function codingResolver(owner: CodingOwner, backends: readonly BackendSum
       ?? (candidate.supportsReasoning ? defaultReasoningEffort(entry.launchpadOptions, candidate) : undefined);
     if (reasoningEffort !== undefined && (!reasoningEffort || !candidate.supportsReasoning
       || !reasoningEffortsForModel(entry.launchpadOptions, candidate).includes(reasoningEffort))) return "Reasoning effort unavailable: " + reasoningEffort;
+    // A quota wait may resume automatically. Check every permanent refusal first.
+    if (quotaOnly || (entry.quotaHeldUntil !== undefined && entry.quotaHeldUntil > now)) {
+      if (unlimitedCoding) quotaHolds.add(slot);
+      return quotaOnly ? "Included subscription quota is exhausted or unverified." : "Provider quota on hold.";
+    }
     return { slot, backend: entry.kind, model, reasoningEffort, accountRef, planDigest, factoryAccountId };
   }
-  return { resolve, models: [...catalog.keys()] };
+  return { resolve, quotaHolds, models: [...catalog.keys()] };
 }
 
 /** Resolve just the two operator-attested slots once, independent of rule count. */
 export function codingTargets(request: CodingRequest, owner: CodingOwner, backends: readonly BackendSummary[], now: number) {
   const { automation, role } = request;
-  const { resolve } = codingResolver(owner, backends, now);
+  const { resolve, quotaHolds } = codingResolver(owner, backends, now);
   const primary = resolve(request, role);
   const fallback = automation.models.fallback && resolve(request, "fallback");
-  return (member?: FactoryModel): CodingTarget | string => {
+  const choose = (member?: FactoryModel): CodingTarget | string => {
     if (!member) return primary;
     let reason = "Model not approved for this role or fallback.";
     for (const [slot, target] of [[role, primary], ["fallback", fallback]] as const) {
@@ -162,4 +193,5 @@ export function codingTargets(request: CodingRequest, owner: CodingOwner, backen
     }
     return reason;
   };
+  return Object.assign(choose, { quotaOnly: quotaHolds.has(role) });
 }

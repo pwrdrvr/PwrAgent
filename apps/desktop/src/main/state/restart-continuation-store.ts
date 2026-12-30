@@ -22,7 +22,7 @@ export { RESTART_CONTINUATION_SCHEMA } from "@pwragent/sqlite-storage/state-sche
 
 /** Queue settings a saved queued message keeps across the restart. */
 export type StoredRestartQueuedFields = Partial<Pick<ThreadTurnQueueEntry,
-  | "origin" | "turnInputSource" | "delivery" | "operatorEdited" | "agentMessages" | "agentMessageOrigins" | "executionMode"
+  | "origin" | "turnInputSource" | "delivery" | "operatorEdited" | "verifiedAttachments" | "agentMessages" | "agentMessageOrigins" | "executionMode"
   | "approvalPolicy" | "sandbox" | "model" | "collaborationMode" | "serviceTier"
   | "reasoningEffort" | "fastMode" | "reviewFix" | "automationRunId" | "automationName" | "title"
 >> & {
@@ -178,6 +178,16 @@ export class RestartContinuationStore {
       "UPDATE restart_continuations SET entry_id = ?, created_at = ?, payload = ? WHERE entry_id = ? AND owner_instance_id = ?",
     ).run(replacement.id, replacement.createdAt, JSON.stringify(replacement), oldId, instanceId);
     if (result.changes !== 1) throw new Error("The queued message no longer belongs to this owner.");
+  }
+
+  /** Retire a recipient selection together, before removing any live member. */
+  removeQueued(instanceId: string, ids: readonly string[]): void {
+    const remove = this.db.prepare("DELETE FROM restart_continuations WHERE entry_id = ? AND owner_instance_id = ?");
+    this.db.transaction(() => {
+      for (const id of ids) {
+        if (remove.run(id, instanceId).changes !== 1) throw new Error("The queued message no longer belongs to this owner.");
+      }
+    })();
   }
 
   remove(entryId: string): void {

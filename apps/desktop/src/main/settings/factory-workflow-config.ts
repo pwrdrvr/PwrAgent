@@ -89,6 +89,11 @@ function parseStepRow(row: TomlRow): { owner: string; position: number; step: Fa
       gate,
       enabled: kind === "commit" || kind === "open_pr" ? true : enabled,
       ...(when ? { when } : {}),
+      ...(kind === "prompt" && (row.ux_review === "auto" || row.ux_review === "required" || row.ux_review === "off")
+        ? { uxReview: row.ux_review } : {}),
+      ...(kind === "prompt" && Array.isArray(row.audit_skills) && row.audit_skills.length === 3
+        && row.audit_skills.every(name => typeof name === "string")
+        ? { auditSkills: row.audit_skills as [string, string, string] } : {}),
       ...(snippetId ? { snippetId } : text !== undefined ? { text } : {}),
       ...(kind === "commit" ? { autoCommitIdleMin: autoCommitIdleMin ?? null } : {}),
       ...(resolveFindings !== undefined ? { resolveFindings } : {}),
@@ -112,6 +117,8 @@ function serializeStepRow(owner: string, position: number, step: FactoryWorkflow
   if (step.kind !== "commit" && step.kind !== "open_pr" && step.enabled === false) row.enabled = false;
   if (step.kind === "prompt") {
     if (step.when) row.when = step.when;
+    if (step.uxReview) row.ux_review = step.uxReview;
+    if (step.auditSkills) row.audit_skills = step.auditSkills;
     if (step.snippetId?.trim()) row.snippet_id = step.snippetId.trim();
     else if (step.text !== undefined) row.text = step.text.slice(0, MAX_FACTORY_PROMPT_TEXT_LENGTH);
   }
@@ -229,7 +236,7 @@ function approvedProjectEdit(
   if (grants.includes("route_jev")) {
     if (!decision?.startsWith("jev-")) throw new Error("Select a bound Jev model.");
     row.decision_model = decision;
-    remove.push("decision_account_ref", "attested_plan_digest", "turn_max_usd", "jev_max_usd", "decision_call_plan_digest", "decision_call_max_usd");
+    remove.push("decision_account_ref", "attested_plan_digest", "turn_max_usd", "jev_max_usd", "coding_budget_mode", "decision_call_plan_digest", "decision_call_max_usd");
   }
   if (grants.includes("model_plan")) {
     const fields = [...Object.values(modelFields), ...modelOptionFields];
@@ -239,17 +246,29 @@ function approvedProjectEdit(
       if (value !== undefined) row[field] = value;
       else remove.push(field);
     }
-    remove.push("attested_plan_digest", "turn_max_usd", "jev_max_usd");
+    remove.push("attested_plan_digest", "turn_max_usd", "jev_max_usd", "coding_budget_mode");
   }
   if (grants.includes("coding_turns")) {
     const turn = approved.automation?.turnMaxUsd;
     const jev = approved.automation?.jevMaxUsd;
-    if (!approved.attestedPlanDigest || turn === undefined || !Number.isFinite(turn) || turn < 0 || !isSpendAmount(jev)) {
-      throw new Error("Confirm the model plan and both cost guarantees.");
+    const unlimited = approved.automation?.codingBudgetMode === "unlimited";
+    if (unlimited) {
+      if (!approved.attestedPlanDigest || turn !== undefined || !isSpendAmount(jev)) {
+        throw new Error("Confirm the subscription model plan and Jev cost guarantee without a per-turn dollar maximum.");
+      }
+      row.attested_plan_digest = approved.attestedPlanDigest;
+      row.coding_budget_mode = "unlimited";
+      row.jev_max_usd = jev;
+      remove.push("turn_max_usd");
+    } else {
+      if (!approved.attestedPlanDigest || turn === undefined || !Number.isFinite(turn) || turn < 0 || !isSpendAmount(jev)) {
+        throw new Error("Confirm the model plan and both cost guarantees.");
+      }
+      row.attested_plan_digest = approved.attestedPlanDigest;
+      row.turn_max_usd = turn;
+      row.jev_max_usd = jev;
+      remove.push("coding_budget_mode");
     }
-    row.attested_plan_digest = approved.attestedPlanDigest;
-    row.turn_max_usd = turn;
-    row.jev_max_usd = jev;
   }
   if (grants.includes("daily_spend")) {
     const usd = approved.automation?.spendUsd;
@@ -287,6 +306,13 @@ export function factoryProjectWorkflowEdits(
   const before = library.assignments[projectKey];
   if (operatorGrants) {
     return [approvedProjectEdit(projectKey, before, operatorGrants, assignment, operatorTracking)];
+  }
+  const policy = (value?: FactoryProjectWorkflowAssignment) => {
+    const audit = value?.override?.steps.find(step => step.id === "investigate");
+    return JSON.stringify([audit?.uxReview ?? "auto", audit?.auditSkills]);
+  };
+  if (operatorTracking === undefined && policy(before) !== policy(assignment)) {
+    throw new Error("Only the local operator can change PR Late audit skills or UX policy.");
   }
   if (operatorTracking === undefined && raisesProjectAutomation(before, assignment)) {
     throw new Error("Only the local operator can raise Factory automation authority.");

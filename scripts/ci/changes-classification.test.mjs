@@ -144,6 +144,7 @@ const paths = [
   { path: "scripts/ios-turn-fixture.mjs", product: false, ios: true },
   { path: "scripts/connect-ios-voice.test.mjs", product: false, ios: true },
   { path: "scripts/connect-ios-voice.dst.property.test.mjs", product: false, ios: true },
+  { path: "scripts/connect-ios-voice-ending.property.test.mjs", product: false, ios: true },
   { path: "scripts/connect-voice-line.dst.property.test.mjs", product: false, ios: true },
   { path: "scripts/ios-voice-fixture.mjs", product: false, ios: true },
   { path: "scripts/connect-ios.test.mjs", product: false, ios: true },
@@ -292,6 +293,10 @@ it("runs both job groups for every shared input to the actual Safari bundle on P
     expect(await classify([{ filename }]), filename).toMatchObject(expected);
     expect(await classifyReleasePush([filename], { forced: false }), filename).toMatchObject(expected);
   }
+});
+
+it("runs the playback properties in the iPhone job for iOS-only changes", () => {
+  expect(jobSection("ios")).toMatch(/run: pnpm exec vitest run .*scripts\/connect-ios-voice-ending\.property\.test\.mjs/u);
 });
 
 it("runs each Connect iOS suite in the iPhone job even when the workspace tests are skipped", async () => {

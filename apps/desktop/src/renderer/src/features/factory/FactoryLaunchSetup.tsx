@@ -107,7 +107,9 @@ function LaunchProject(props: Props & {
     setError(undefined);
     setPreview(undefined);
   }
-  const saveHeld = Boolean(preview && (!preview.ownership.complete || (draft?.attest && preview.plan.holds.length)));
+  const saveHeld = Boolean(preview && (!preview.ownership.complete
+    || (draft?.attest && (preview.plan.holds.length
+      || (preview.codingBudget?.mode === "unlimited" && !preview.codingBudget.effectiveUnlimited)))));
   async function submit(write: boolean) {
     if (!saved || !draft || (write && (!preview || saveHeld))) return false;
     return send(() => launchRequest(saved, draft, write ? preview : undefined), write);
@@ -198,7 +200,9 @@ function LaunchProject(props: Props & {
                 <h3>Owner preview</h3>
                 <LaunchSummary snapshot={preview} />
                 {!preview.ownership.complete && <p>Save held until ownership is confirmed. Preview again after reconnecting the peer.</p>}
-                {draft.attest && <p>Saving confirms the cost guarantees above for this exact plan, including retries and fallback.</p>}
+                {draft.attest && <p>{draft.codingBudgetMode === "unlimited"
+                  ? "Saving disables the Factory dollar limit for verified subscription coding turns on this exact plan. Metered decision calls, non-dollar ceilings and provider limits still apply."
+                  : "Saving confirms the cost guarantees above for this exact plan, including retries and fallback."}</p>}
               </div>}
               <div className="factory-launch-actions">
                 <button ref={actionButton} type="button" className="button button--primary" onClick={() => void submit(Boolean(preview && !saveHeld))}>
@@ -233,8 +237,10 @@ function LaunchSummary({ snapshot }: { snapshot: Snapshot }) {
   const { automation, workflow, plan, localPolicy } = snapshot;
   const rows = new Map(snapshot.preview.map((row) => [row.stepId, row]));
   const current = snapshot.assignment.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID;
-  const limitNote = factoryDailyLimitNote(snapshot.dailyLimits ?? []);
-  const turnsNote = factoryDailyTurnsNote(automation.spendUsd, automation.turnMaxUsd, factoryLaunchTurnsPerBranch(workflow));
+  const unlimitedEffective = snapshot.codingBudget?.effectiveUnlimited === true;
+  const codingMode = unlimitedEffective ? "unlimited" as const : "capped" as const;
+  const limitNote = factoryDailyLimitNote(snapshot.dailyLimits ?? [], codingMode);
+  const turnsNote = factoryDailyTurnsNote(automation.spendUsd, automation.turnMaxUsd, factoryLaunchTurnsPerBranch(workflow), codingMode);
   return (
     <section>
       <h3>{workflow.workflowName} · {automation.paused ? "Paused" : automation.mode === "live" ? "Live requested" : "Observation only"}</h3>
@@ -248,7 +254,20 @@ function LaunchSummary({ snapshot }: { snapshot: Snapshot }) {
           <p>Open PR · {snapshot.openPrAuthority === "auto_ready" ? "Ready after verification" : "Ask"} ·
             Repairs · {automation.repairAuthority === "auto_push" ? "Allow pushes" : "Ask"} ·
             Merge · {automation.mergeAuthority === "auto_low" ? "Low risk only" : "Observe"}</p>
-          <p>Effective daily limit · {usd(automation.spendUsd)} · Turn guarantee · {usd(automation.turnMaxUsd)} · Jev guarantee · {usd(automation.jevMaxUsd)}</p>
+          {unlimitedEffective ? (
+            <>
+              <p>Coding turns · Dollar limit disabled (subscription plan) · Metered daily limit · {usd(automation.spendUsd)} · Jev guarantee · {usd(automation.jevMaxUsd)}</p>
+              {plan.subscriptionCoding?.coveredPlans && plan.subscriptionCoding.coveredPlans.length > 0 && (
+                <p>Covered plans · {plan.subscriptionCoding.coveredPlans.join(" · ")}</p>
+              )}
+            </>
+          ) : (
+            <p>Effective daily limit · {usd(automation.spendUsd)} · Turn guarantee · {usd(automation.turnMaxUsd)} · Jev guarantee · {usd(automation.jevMaxUsd)}</p>
+          )}
+          {snapshot.codingBudget?.mode === "unlimited" && !unlimitedEffective && snapshot.codingBudget.holdReason && (
+            <p>Subscription unlimited held · {snapshot.codingBudget.holdReason}</p>
+          )}
+          {unlimitedEffective && plan.subscriptionCoding?.disclosures?.map((note, i) => <p key={"sub-" + i}>{note}</p>)}
           {limitNote && <p>{limitNote}</p>}
           {turnsNote && <p>{turnsNote}</p>}
           <ul>{Object.entries(launchRoles).map(([role, label]) => (
@@ -361,16 +380,33 @@ function LaunchControls({ saved, draft, edit, items, snippets, disabled }: {
           Investigation, review, repair and fallback share the coding limit.</p>
         <p>Zero daily limit prevents automatic calls. Project ceilings still apply.</p>
         <div className="factory-launch-grid">
-          <label>Coding turn maximum (USD)
-            <input inputMode="decimal" value={draft.turn}
-              onChange={(event) => edit({ ...draft, turn: event.target.value, attest: Boolean(event.target.value || draft.jev) })} />
+          <label>Coding turn budget
+            <Select value={draft.codingBudgetMode} disabled={disabled} options={[
+              { value: "capped", label: "Capped (per-turn USD)" },
+              { value: "unlimited", label: "Subscription unlimited (no coding USD cap)" },
+            ]} onChange={(value) => {
+              const mode = value === "unlimited" ? "unlimited" : "capped";
+              edit({
+                ...draft, codingBudgetMode: mode,
+                turn: mode === "unlimited" ? "" : draft.turn,
+                attest: true,
+              });
+            }} />
           </label>
+          {draft.codingBudgetMode !== "unlimited" && (
+            <label>Coding turn maximum (USD)
+              <input inputMode="decimal" value={draft.turn}
+                onChange={(event) => edit({ ...draft, turn: event.target.value, attest: Boolean(event.target.value || draft.jev) })} />
+            </label>
+          )}
           <label>Jev call maximum (USD)
             <input inputMode="decimal" value={draft.jev}
-              onChange={(event) => edit({ ...draft, jev: event.target.value, attest: Boolean(event.target.value || draft.turn) })} />
+              onChange={(event) => edit({ ...draft, jev: event.target.value, attest: Boolean(event.target.value || draft.turn || draft.codingBudgetMode === "unlimited") })} />
           </label>
         </div>
-        <p>These are your guarantees for the provider, account and plan, including retries and fallback. Enter zero only for no marginal cost. Leave unknown costs blank to hold calls.</p>
+        <p>{draft.codingBudgetMode === "unlimited"
+          ? "Disables the Factory dollar cap only for eligible verified subscription coding turns (investigation, review, repair, eligible fallback). Metered calls (Jev, OpenAI Decisions), paid fallbacks, paid overages and explicit repository/machine/fleet caps are never bypassed. Non-dollar daily ceilings and provider limits still apply."
+          : "These are your guarantees for the provider, account and plan, including retries and fallback. Enter zero only for no marginal cost. Leave unknown costs blank to hold calls."}</p>
       </section>
       <section>
         <h3>Operator controls</h3>

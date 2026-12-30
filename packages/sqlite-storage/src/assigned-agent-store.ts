@@ -3,6 +3,8 @@ import { lineageNode, taskLineage, type TaskPrice } from "@pwragent/owner-core/a
 import {
   taskKey, type AgentDefinition, type AssignedAgent, type TaskActor, type TaskEdge, type TaskThread,
 } from "@pwragent/shared/assigned-agents";
+import type { ReflectionOutcome } from "@pwragent/owner-core/dreaming-reflection";
+import { studyWindow } from "@pwragent/owner-core/dreaming-study";
 import type { StateDb } from "./state-db";
 
 export const ASSIGNED_AGENT_SCHEMA = `
@@ -184,6 +186,65 @@ function parseDispatchRow(row: RawDispatchRow): AssignedDispatchRecord {
 export class AssignedAgentStore {
   constructor(private readonly state: StateDb, private readonly alive: (pid: number) => boolean) {}
 
+  /** No recovery, owner liveness checks or transcript fields. Bound both tails
+   * before filtering so even an empty project cannot scan profile history.
+   * Dispatches can identify legacy profile workers only by their exact turn. */
+  reflectionOutcomes(projectKey: string, now: number): ReflectionOutcome[] {
+    if (!projectKey.startsWith("directory:") || !Number.isSafeInteger(now)) return [];
+    return this.state.raw.prepare(`
+      WITH recent AS MATERIALIZED (
+        SELECT rowid AS seq FROM task_edges ORDER BY rowid DESC LIMIT 2048
+      ), requests AS MATERIALIZED (
+        SELECT rowid AS seq FROM assigned_dispatches ORDER BY rowid DESC LIMIT 2048
+      ), candidates AS (
+        SELECT e.id, json_extract(e.metadata, '$.roleId') AS role,
+          NULL AS project_key, NULL AS dispatch
+        FROM recent CROSS JOIN task_edges e ON e.rowid = recent.seq
+        UNION ALL
+        SELECT json_array(d.worker_backend, d.worker_thread_id, d.worker_turn_id),
+          d.role_id, d.project_key, d.status
+        FROM requests CROSS JOIN assigned_dispatches d ON d.rowid = requests.seq
+        WHERE d.worker_turn_id IS NOT NULL AND d.project_key = @project
+      ), turns AS (
+        SELECT id, role, max(project_key) AS project_key, max(dispatch) AS dispatch
+        FROM candidates GROUP BY id, role
+      )
+      SELECT e.id, e.backend, e.thread AS threadId, json_extract(e.metadata, '$.child.turnId') AS turnId,
+        a.id AS roleId, a.slug AS role,
+        json_extract(e.metadata, '$.roleTemplate.key') AS template,
+        json_extract(e.metadata, '$.roleTemplate.version') AS templateVersion,
+        CASE WHEN json_extract(e.metadata, '$.parent.turnId') <> ''
+          THEN json_array(e.parent_backend, e.parent_thread, json_extract(e.metadata, '$.parent.turnId')) END AS parent,
+        json_extract(e.metadata, '$.workflow.runId') AS run,
+        json_extract(e.metadata, '$.workflow.nodeId') AS node,
+        json_extract(e.metadata, '$.workflow.itemIndex') AS item,
+        j.task AS task, prior.task AS retryTask,
+        json_extract(e.metadata, '$.startedAt') AS startedAt,
+        json_extract(e.metadata, '$.finishedAt') AS finishedAt,
+        json_extract(e.metadata, '$.status') AS status,
+        json_extract(e.metadata, '$.failure') AS failure,
+        turns.dispatch
+      FROM turns CROSS JOIN task_edges e ON e.id = turns.id
+      CROSS JOIN assigned_agents a ON a.id = json_extract(e.metadata, '$.roleId')
+      LEFT JOIN workflow_action_journal j ON j.task = json_extract(e.metadata, '$.workflow.taskId')
+        AND j.run = json_extract(e.metadata, '$.workflow.runId')
+        AND j.scope = json_array(e.parent_backend, e.parent_thread)
+      LEFT JOIN workflow_graph_runs r ON r.id = j.run AND r.scope = j.scope
+      -- The journal identity pins the qualified step, visit, item and attempt.
+      -- Change only the run component, then require the same rendered input.
+      LEFT JOIN workflow_action_journal prior ON prior.scope = j.scope
+        AND prior.identity = json_set(j.identity, '$[0]', json_extract(r.summary, '$.retryOf'))
+        AND prior.run = json_extract(r.summary, '$.retryOf')
+        AND json_extract(prior.metadata, '$.version') = json_extract(j.metadata, '$.version')
+        AND json_extract(prior.metadata, '$.evidence.prompts[0].digest') = json_extract(j.metadata, '$.evidence.prompts[0].digest')
+      WHERE a.id = turns.role AND a.project IN ('', @project)
+        AND coalesce(json_extract(e.metadata, '$.projectKey'), nullif(a.project, ''), turns.project_key) = @project
+        AND startedAt BETWEEN @since AND @now AND finishedAt BETWEEN startedAt AND @now
+        AND json_extract(e.metadata, '$.child.turnId') <> ''
+      ORDER BY finishedAt DESC, e.id LIMIT 2048
+    `).all({ project: projectKey, since: now - studyWindow, now }) as ReflectionOutcome[];
+  }
+
   /** Local operator directory. Read the actual bindings, never join a worker by display name. */
   directory() {
     this.reconcileDispatches();
@@ -230,6 +291,10 @@ export class AssignedAgentStore {
       if (remove && current) this.delete(current);
       else this.writeDefinition(input, current, input.paused ?? current?.paused);
     }).immediate();
+  }
+
+  roleIds(): string[] {
+    return this.state.raw.prepare("SELECT id FROM assigned_agents").pluck().all() as string[];
   }
 
   list(projectKey?: string): AssignedAgent[] {
@@ -721,18 +786,27 @@ export class AssignedAgentStore {
     this.state.raw.prepare("INSERT INTO assigned_threads VALUES (?, ?, ?)").run(ref.backend, ref.threadId, JSON.stringify(tools));
   }
 
-  tools(ref: TaskThread, options?: { liveAssignment: boolean }): string[] | undefined {
+  tools(ref: TaskThread, options?: { liveAssignment: boolean; profileOnly?: boolean }): string[] | undefined {
+    if (options?.liveAssignment) {
+      const { role, tools } = this.liveAccess(ref);
+      return options.profileOnly && role && role.scope !== "profile" ? [] : tools;
+    }
     const data = this.state.raw.prepare("SELECT tools FROM assigned_threads WHERE backend = ? AND thread = ?")
       .pluck().get(ref.backend, ref.threadId);
     const saved = typeof data === "string" ? JSON.parse(data) as string[] : undefined;
-    if (!options?.liveAssignment) return saved;
+    return saved;
+  }
+
+  /** Resolve identity and its effective ceiling from the same task edge. */
+  liveAccess(ref: TaskThread): { role?: AssignedAgent; tools?: string[] } {
+    const saved = this.tools(ref);
 
     // A worker's creation-time ceiling survives role edits. Recheck its current
     // role by immutable id, including workers that started unrestricted.
     const raw = this.state.raw.prepare(`SELECT metadata FROM task_edges
       WHERE backend = ? AND thread = ? AND json_extract(metadata, '$.agentMode') IS NOT NULL
       ORDER BY json_extract(metadata, '$.startedAt') DESC LIMIT 1`).pluck().get(ref.backend, ref.threadId);
-    if (typeof raw !== "string") return saved ? [] : undefined;
+    if (typeof raw !== "string") return { tools: saved ? [] : undefined };
     const edge = JSON.parse(raw) as TaskEdge;
     // A legacy singleton can still prove ownership by its active binding.
     // A role name on its own cannot identify an isolated or replaced worker.
@@ -742,15 +816,15 @@ export class AssignedAgentStore {
           AND json_extract(definition, '$.activeSingletonThreadRef.backend') = ?
           AND json_extract(definition, '$.activeSingletonThreadRef.threadId') = ?`)
         .pluck().get(edge.roleSlug ?? "", ref.backend, ref.threadId);
-    if (typeof definition !== "string") return [];
+    if (typeof definition !== "string") return { tools: [] };
     const role = JSON.parse(definition) as AssignedAgent;
     const bound = role.activeSingletonThreadRef;
     if (role.paused || role.mode !== edge.agentMode || (role.mode === "singleton"
-      && (bound?.backend !== ref.backend || bound.threadId !== ref.threadId))) return [];
-    if (!role.toolAllowlist) return saved;
-    if (!saved) return role.toolAllowlist;
+      && (bound?.backend !== ref.backend || bound.threadId !== ref.threadId))) return { tools: [] };
+    if (!role.toolAllowlist) return { role, tools: saved };
+    if (!saved) return { role, tools: role.toolAllowlist };
     const current = new Set(role.toolAllowlist);
-    return saved.filter(name => current.has(name));
+    return { role, tools: saved.filter(name => current.has(name)) };
   }
 
   start(edge: TaskEdge, onRecorded?: () => void) {

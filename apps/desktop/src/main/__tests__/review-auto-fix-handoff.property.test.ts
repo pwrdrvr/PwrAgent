@@ -6,7 +6,7 @@ import { buildTurnUserMessageOriginId } from "../app-server/thread-transcript-he
 import { setProviderAutomationPoliciesResolver } from "../settings/provider-automation-policy-service";
 import { StateDb } from "../state/state-db";
 import { getReviewAutoFixRuns, readReviewAutoFixStatus, resetReviewAutoFixArmingForTests } from "../thread-reviews/review-auto-fix";
-import { installThreadTodoRuntime, resetThreadTodoServiceForTests } from "../thread-todos/thread-todo-runtime";
+import { getThreadTodoService, installThreadTodoRuntime, resetThreadTodoServiceForTests } from "../thread-todos/thread-todo-runtime";
 import { createDeferred, createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
 import { messagingAccessHarness } from "./fixtures/messaging-access-harness";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
@@ -54,7 +54,11 @@ const findings = {
 describe("review Auto-fix handoff", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it.each(["clean", "findings", "restricted after fix"])("handles the final review turn (%s)", async (scenario) => {
+  // The next step runs once, last, whoever asked for the review and whether
+  // it started at once or waited for a running turn.
+  it.each(["agent", "operator", "operator queued"].flatMap((requester) =>
+    ["clean", "findings", "restricted after fix"].map((scenario) => ({ requester, scenario })),
+  ))("handles the final review turn ($requester, $scenario)", async ({ requester, scenario }) => {
     const hasFindings = scenario !== "clean";
     const temp = createTempStateDb("pwragent-review-continuation-");
     db = StateDb.open(temp.dbPath);
@@ -73,26 +77,25 @@ describe("review Auto-fix handoff", () => {
         feed: { loadOwners: async () => [], managedThreadKeys: () => new Set(), onDelta: () => {} },
         readReviewStackHold: async () => undefined,
       });
-      await client.emit({ method: "turn/started",
-        params: { threadId: thread.threadId, turnId: "request", turn: { id: "request" } } });
-      const result = await registry["performServerRequest"]("codex", {
-        method: "item/tool/call",
-        params: { threadId: thread.threadId, turnId: "request", callId: "review", requestId: "review",
-          namespace: "pwragent", tool: "start_review",
-          arguments: { target: { type: "uncommittedChanges" }, runMode: "codex-sub-agent",
-            afterReview: "auto-fix", continuation: "Make a PR" } },
-      });
-      expect(result).toMatchObject({ success: true });
-      await client.emit(completed("request"));
+      const review = { target: { type: "uncommittedChanges" as const }, runMode: "codex-sub-agent" as const,
+        afterReview: "auto-fix" as const, continuation: "Make a PR" };
+      if (requester !== "operator") {
+        await client.emit({ method: "turn/started",
+          params: { threadId: thread.threadId, turnId: "request", turn: { id: "request" } } });
+      }
+      if (requester === "agent") {
+        const result = await registry["performServerRequest"]("codex", {
+          method: "item/tool/call",
+          params: { threadId: thread.threadId, turnId: "request", callId: "review", requestId: "review",
+            namespace: "pwragent", tool: "start_review", arguments: review },
+        });
+        expect(result).toMatchObject({ success: true });
+      } else {
+        await expect(registry.submitReview({ ...thread, ...review }))
+          .resolves.toMatchObject({ status: requester === "operator" ? "started" : "scheduled" });
+      }
+      if (requester !== "operator") await client.emit(completed("request"));
       await vi.waitFor(() => expect(readReviewAutoFixStatus(thread).armedTurnIds).toEqual([reviewTurnId]));
-      const warnings: string[] = [];
-      registry.onEvent(({ notification }) => {
-        if (notification.method === "warning"
-          && notification.params.threadId === thread.threadId
-          && typeof notification.params.message === "string") {
-          warnings.push(notification.params.message);
-        }
-      });
       const artifact = structuredClone(findings);
       if (!hasFindings) artifact.params.item.reviewOutput.findings = [];
       await client.emit(artifact);
@@ -109,7 +112,9 @@ describe("review Auto-fix handoff", () => {
         await client.emit(completed("repair"));
       }
       if (scenario === "restricted after fix") {
-        await vi.waitFor(() => expect(warnings).toContainEqual(expect.stringContaining("Make a PR")));
+        await vi.waitFor(() => expect(getThreadTodoService().list({ ...thread })).toContainEqual(expect.objectContaining({
+          status: "open", action: expect.objectContaining({ type: "send_message", prompt: "Make a PR", target: thread }),
+        })));
         expect(client.startTurnCalls).toHaveLength(1);
         return;
       }

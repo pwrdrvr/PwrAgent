@@ -33260,7 +33260,9 @@ ol.connect-grants { padding-left: 36px; margin: 0; }
 
 .star-map-review-setup__actions {
   display: flex;
+  flex-wrap: wrap;
   flex: 0 0 auto;
+  align-items: center;
   justify-content: flex-end;
   gap: 8px;
   padding: 8px 12px;
@@ -40335,6 +40337,126 @@ button.inbox-entry__thread:focus-visible {
 
 .transcript-monitor-result__content .transcript-message__text-block:first-child {
   margin-top: 0;
+}
+
+.visualization-slot {
+  margin: 0;
+  width: min(100%, 736px);
+  min-width: 0;
+}
+
+.visualization {
+  position: static;
+  margin: 0;
+  width: 100%;
+  padding: 0;
+  color: inherit;
+  /* Clip, not hidden: focus inside a hidden box can still scroll it. */
+  overflow: clip;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+
+.visualization-slot[data-wide="true"] {
+  width: min(100%, 1024px);
+}
+
+.visualization__header,
+.visualization__status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  font-size: var(--transcript-text-size);
+  line-height: 1.4;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.visualization__header {
+  min-height: 34px;
+  padding: 2px 6px 2px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.visualization__header span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.visualization button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  width: 28px;
+  height: 28px;
+  cursor: pointer;
+}
+
+.visualization__status button {
+  width: auto;
+  margin-left: auto;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+}
+
+.visualization-slot:focus-visible,
+.visualization button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.visualization button:hover {
+  color: var(--text-primary);
+  background: var(--bg-panel-hover);
+}
+
+.visualization__loading {
+  min-height: 320px;
+  display: grid;
+  place-items: center;
+  font-size: var(--transcript-text-size);
+  color: var(--text-secondary);
+}
+
+.visualization > iframe {
+  display: block;
+  width: 100%;
+  border: 0;
+  color-scheme: inherit;
+}
+
+.visualization:modal {
+  display: flex;
+  flex-direction: column;
+  position: fixed;
+  inset: 24px;
+  margin: auto;
+  width: calc(100vw - 48px);
+  height: calc(100vh - 48px);
+  max-width: none;
+  max-height: none;
+}
+
+.visualization::backdrop {
+  background: var(--scrim-opaque);
+}
+
+.visualization:modal > :not(iframe) {
+  flex: none;
+}
+
+.visualization:modal > iframe {
+  flex: 1;
+  min-height: 0;
 }
 
 .transcript-message--table-wide {
@@ -69862,6 +69984,100 @@ select.composer__review-input {
 .composer__review-after:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+}
+
+/* The next step sits beside the switch, for the same reason, and drops to its
+   own line before it gets too narrow to read. */
+.composer__review-next {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 260px;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.composer__review-next[data-disabled] {
+  opacity: 0.48;
+}
+
+/* The box wears the field's paint and focus ring, so the suggestion reads as
+   part of the field. */
+.composer__review-next-box {
+  display: flex;
+  min-height: 30px;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 4px 3px 10px;
+}
+
+.composer__review-next-box:has(textarea:focus-visible) {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.composer__review-next-box textarea {
+  min-width: 0;
+  max-height: calc(5 * 1.4em);
+  flex: 1 1 auto;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-primary);
+  field-sizing: content;
+  font: inherit;
+  line-height: 1.4;
+  overflow-y: auto;
+  resize: none;
+}
+
+/* The placeholder must not size the empty field to two lines. */
+.composer__review-next-box textarea:placeholder-shown {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer__review-next-box textarea::placeholder {
+  color: var(--text-muted);
+}
+
+.composer__review-next-suggestion {
+  flex: none;
+  min-height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.composer__review-next-suggestion:hover {
+  color: var(--text-primary);
+}
+
+.composer__review-next-suggestion:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.composer__review-next-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .composer__review-after-box {

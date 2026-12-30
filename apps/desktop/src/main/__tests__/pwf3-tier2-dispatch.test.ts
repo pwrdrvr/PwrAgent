@@ -6,7 +6,7 @@ import { decodeCbor, encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { decodeNativeRequest, decodeNativeResponse, encodeNativeRequest, encodeNativeResponse } from "@pwragent/federation/pwf3-transport/native-rpc";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { commandHash } from "@pwragent/owner-core/pwf3-command-receipts";
-import { PWF3_CORE_FEATURE_MASK, WireErrorCode as E, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_CORE_FEATURE_MASK, pwf3ProfileOffers, WireErrorCode as E, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { commands, queries, PeerRole, ProfileId, type Dispatch, type DomainRead } from "@pwragent/shared/contracts/pwf3-registry";
 import { sample } from "./helpers/pwf3-operation-sample";
 import { SqliteCommandReceiptStore } from "@pwragent/sqlite-storage/pwf3-command-receipt-store";
@@ -28,7 +28,7 @@ function roundTrip(input: DetCbor) {
 const caller = { authenticatedOrigin: "viewer", grants: 8191n, role: PeerRole.client };
 function endpoint(receiveScopes = caller.grants) {
   return {
-    profiles: new Map(Object.values(ProfileId).map(profile => [profile, profile === ProfileId.CONNECT ? 19 : 5])),
+    profiles: pwf3ProfileOffers("desktop"),
     features: PWF3_CORE_FEATURE_MASK, role: PeerRole.dual, peerRole: PeerRole.dual,
     peerReceiveScopes: caller.grants, receiveScopes,
   } as unknown as Session;

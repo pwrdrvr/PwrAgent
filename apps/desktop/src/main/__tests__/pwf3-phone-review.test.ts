@@ -1,6 +1,6 @@
 import { expect, it, onTestFinished, vi } from "vitest";
-import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import { phoneGit } from "@pwragent/shared/contracts/pwf3-phone";
+import { Pwf3ProfileId, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { phoneGit, phoneMerge } from "@pwragent/shared/contracts/pwf3-phone";
 import type { ReviewPage } from "@pwragent/shared/contracts/pwf3-registry";
 import { pageUnifiedDiff } from "../pr-status/forge-pr-tool-shared";
 import { connectPhone } from "./helpers/connect-phone";
@@ -10,13 +10,16 @@ import { gitThread, mergeTarget, ownerGit } from "./helpers/phone-git";
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({}) }));
 vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
 
-async function fixture(routed: boolean, lab: boolean, version = 19) {
+async function fixture(routed: boolean, lab: boolean, version = 21, ownerGitVersion?: number, scopes = phoneGit) {
   const { gateway, owners: [owner], reads } = await topology(gatewayId, [ownerIds[0]], undefined, undefined, undefined, true);
   gateway.grants.set(owner!.id, 7);
   owner!.grants.set(gateway.id, 7);
   gateway.state.git = owner!.state.git = true;
+  if (ownerGitVersion !== undefined) {
+    owner!.carrier.profiles = new Map(owner!.carrier.profiles).set(Pwf3ProfileId.WORKSPACE_GIT, ownerGitVersion);
+  }
   const hop = await link(gateway, owner!, version);
-  const phone = await connectPhone(gateway, reads, phoneGit, undefined, true, routed ? 19 : version);
+  const phone = await connectPhone(gateway, reads, scopes, undefined, true, routed ? undefined : version);
   onTestFinished(() => { phone.close(); hop.close(); });
   const node = routed ? owner! : gateway;
   const git = phone.viewer.git(routed ? node.id : undefined);
@@ -49,11 +52,13 @@ async function fixture(routed: boolean, lab: boolean, version = 19) {
       prs: state.attached ? [state.pr, ...state.others] : [] } }),
     readAttachedReview: ({ operation, args }: { operation: string; args: Record<string, unknown> }) => reply(operation, args),
   });
-  return { target, git, state, live, reply, phone, writes, source };
+  const advertised = () => gateway.connectBridge.ownerVersion(phone.session, owner!.id);
+  return { target, git, state, live, reply, phone, writes, source, hop, advertised };
 }
 
 it.each([false, true])("pages the selected review with no cross-owner fallback or writes (GitLab routed %s)", async routed => {
-  const { git, target, reply, state, writes } = await fixture(routed, routed);
+  const { git, target, reply, state, writes, advertised } = await fixture(routed, routed);
+  if (routed) expect(advertised()).toBe(21);
   for (const [i, section] of (["checks", "comments", "reviews", "discussion", "diff"] as const).entries()) {
     state.others = Array.from({ length: 4 << i }, () => ({ ...state.pr, number: 9 }));
     reply.mockClear();
@@ -188,8 +193,30 @@ it("rejects a changed cursor and a denied read without exposing diagnostics", as
   await expect(comments()).rejects.toMatchObject({ code: E.ERR_BACKEND_UNAVAILABLE, message: expect.not.stringContaining("private diagnostic") });
 });
 
-it.each([false, true])("never substitutes an older route or a general forge read (routed %s)", async routed => {
-  const { git, target, reply } = await fixture(routed, false, 18);
+it.each([
+  [false, 18], [true, 18], [false, 19], [true, 19], [false, 20], [true, 20],
+] as const)("never substitutes a general forge read on an older leg (routed %s, CONNECT %i)", async (routed, version) => {
+  const { git, target, reply } = await fixture(routed, false, version);
   await expect(git.review({ target, section: "checks" })).rejects.toThrow();
   expect(reply).not.toHaveBeenCalled();
 });
+
+it.each([[17, 2], [19, 3], [20, 3], [21, 2], [21, 3]])(
+  "keeps ordinary merge and recovery on a CONNECT %i Git %i owner without attached review", async (version, gitVersion) => {
+    const { git, target, reply, phone, hop, writes, advertised } = await fixture(true, false, version, gitVersion, phoneMerge);
+    expect([phone.viewer.connect, phone.viewer.gitVersion]).toEqual([21, 4]);
+    expect(hop.client.profiles?.get(Pwf3ProfileId.CONNECT)).toBe(version);
+    expect(hop.client.profiles?.get(Pwf3ProfileId.WORKSPACE_GIT)).toBe(gitVersion);
+    await expect(git.review({ target, section: "checks" })).rejects.toThrow();
+    expect(reply).not.toHaveBeenCalled();
+    expect(writes).toHaveLength(0);
+    const proposal = await git.preflight(mergeTarget);
+    const command = git.prepare(proposal, "squash");
+    expect(command.typedInput).not.toHaveProperty("voiceCard");
+    const result = await git.dispatch(command);
+    expect(result.result).toMatchObject({ ok: true });
+    expect((await git.recover(command)).result).toEqual(result.result);
+    expect(writes).toHaveLength(1);
+    expect(advertised()).toBe(Math.min(20, version));
+  },
+);

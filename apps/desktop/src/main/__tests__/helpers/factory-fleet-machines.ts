@@ -288,7 +288,10 @@ tracked = true
       saveFactorySetupAssignment: saveAssignment,
       readFactorySetupProject: readProject,
       readFactoryReconciliationEnvironment: environment,
-      listFactoryProjectSkills: async () => ({ skills: FACTORY_PR_LATE_SKILLS.map((name) => ({ name })) }),
+      listFactoryProjectSkills: async () => ({
+        skills: FACTORY_PR_LATE_SKILLS.map((name) => ({ name })),
+        auditCatalog: { codex: [...FACTORY_PR_LATE_SKILLS] },
+      }),
     };
     const fleet = createDesktopFactoryFleet({
       service: service as never,

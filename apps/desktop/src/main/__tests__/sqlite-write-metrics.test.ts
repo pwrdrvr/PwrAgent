@@ -222,6 +222,38 @@ describe("incident evidence", () => {
     } finally { await f.registry.close(); }
   });
 
+  it("settles one failed family and its exact retry without retaining commands", async () => {
+    const f = fixture();
+    try {
+      const { writes } = await measureSqliteWrites(async () => {
+        await f.complete("a", "pnpm test /private/example", 0, "failed");
+        await f.complete("b", "pnpm test /private/example");
+        await f.complete("b", "pnpm test /private/example");
+        await f.finish();
+        await f.finish();
+      });
+      expect((await f.read()).invocations).toEqual([]);
+      const rows = stateDb.raw.prepare(savingsSignalsSql).all({ 1: 0, 2: Date.now() }) as Array<{ source: string }>;
+      expect(rows.filter(row => row.source === "tool")).toEqual([
+        expect.objectContaining({ slug: "pnpm-test", success: 0, retries: 1, tokens: 0 }),
+      ]);
+      expect(JSON.stringify(stateDb.raw.prepare("SELECT * FROM thread_tool_turn_summaries").all()))
+        .not.toContain("private");
+      expectSqliteWriteBudget({ scenario: "tool-family-retry", note: "One failed family and its repeated completion", writes });
+    } finally { await f.registry.close(); }
+  });
+
+  it("keeps a successful single tool completion and settlement write-free", async () => {
+    const f = fixture();
+    try {
+      const { writes } = await measureSqliteWrites(async () => {
+        await f.complete("a", "pnpm test /private/example");
+        await f.finish();
+      });
+      expectSqliteWriteBudget({ scenario: "tool-family-success", note: "One ordinary successful family with settlement", writes });
+    } finally { await f.registry.close(); }
+  });
+
   it("retains small failed procedures once without writing command history", async () => {
     const f = fixture();
     try {

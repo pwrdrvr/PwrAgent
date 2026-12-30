@@ -1,3 +1,4 @@
+import { isDreamingBuilderKey } from "../thread-todos/dreaming-builder";
 import { useState } from "react";
 import {
   threadTodoBlockingItems,
@@ -90,6 +91,7 @@ export function FactoryBacklogLane(props: FactoryBacklogLaneProps) {
       <ul className="factory-decision-cards">
         {cards.map((card) => {
           const threadUrl = threadTodoUrl(card);
+          const builder = isDreamingBuilderKey(card.key);
           const ownerKey = todoOwnerKey(card);
           const remoteInstanceId = card.federationTarget?.scope === "remote"
             ? card.federationTarget.instanceId
@@ -169,7 +171,8 @@ export function FactoryBacklogLane(props: FactoryBacklogLaneProps) {
               ) : null}
               {card.error ? <p className="factory-warning" role="alert">{card.error}</p> : null}
               <div className="factory-decision-card__actions">
-                {canStart && hostOptions.length > 0 ? (
+                {builder && <span className="factory-context">Review in Dreaming on the owner</span>}
+                {!builder && canStart && hostOptions.length > 0 ? (
                   <label className="factory-backlog-host-pick">
                     <span className="factory-context">Start on</span>
                     <Select
@@ -183,7 +186,7 @@ export function FactoryBacklogLane(props: FactoryBacklogLaneProps) {
                     />
                   </label>
                 ) : null}
-                {canStart ? (
+                {!builder && canStart ? (
                   <button
                     type="button"
                     className="button button--primary"
@@ -193,7 +196,7 @@ export function FactoryBacklogLane(props: FactoryBacklogLaneProps) {
                     {isBusy ? "Starting…" : "Start now"}
                   </button>
                 ) : null}
-                {onPromoteToBrief ? (
+                {!builder && onPromoteToBrief ? (
                   <button
                     type="button"
                     className="button button--secondary"

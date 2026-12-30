@@ -11,6 +11,7 @@ import type {
   PersonaToolOption,
   PersonaWorker,
 } from "@pwragent/shared/persona-directory";
+import { EMBEDDINGS_EMBED_TOOL } from "@pwragent/shared/embeddings";
 import { toSavedPromptName } from "@pwragent/shared/saved-prompts";
 import type { AssignedDispatchRecord } from "@pwragent/sqlite-storage/assigned-agent-store";
 import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
@@ -85,6 +86,26 @@ export const ROLE_CONFIGURABLE_TOOLS: readonly PersonaToolOption[] = [
     category: "memory",
   },
   {
+    name: "knowledge_recall",
+    label: "Read shared knowledge",
+    description: "Search notes shared with this project and role. Requires Full Access.",
+    category: "memory",
+    requiresFullAccess: true,
+  },
+  {
+    name: EMBEDDINGS_EMBED_TOOL,
+    label: "Use embeddings",
+    description: "Enable local semantic recall with Read shared knowledge. Also allows direct embedding calls. With Full Access and hosted access enabled, direct calls can send text to OpenAI and incur charges.",
+    category: "memory",
+  },
+  {
+    name: "knowledge_note",
+    label: "Manage shared knowledge",
+    description: "Publish or delete shared project and role notes. Requires Full Access.",
+    category: "memory",
+    requiresFullAccess: true,
+  },
+  {
     name: "prompt_template_list",
     label: "List prompt templates",
     description: "See saved prompts.",
@@ -119,6 +140,26 @@ export const ROLE_CONFIGURABLE_TOOLS: readonly PersonaToolOption[] = [
     label: "Read proposal results",
     description: "Read the outcome of this thread’s setup proposal.",
     category: "factory",
+  },
+  {
+    name: "dreaming_preview",
+    label: "Preview Dreaming",
+    description: "Inspect recurring work and suggested repairs. Project roles can preview only their own project. Requires Full access.",
+    category: "factory",
+    requiresFullAccess: true,
+  },
+  {
+    name: "read_factory_portfolio",
+    label: "Read Factory groups",
+    description: "Preview project dependencies and read coordinated work.",
+    category: "factory",
+  },
+  {
+    name: "manage_factory_portfolio",
+    label: "Coordinate Factory projects",
+    description: "Manage local groups and queue ready work. Requires Configure Factory workflow and Full access.",
+    category: "factory",
+    requiresFullAccess: true,
   },
   {
     name: "configure_factory_project_workflow",

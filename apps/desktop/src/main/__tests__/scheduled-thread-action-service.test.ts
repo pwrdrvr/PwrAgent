@@ -162,6 +162,24 @@ describe("ScheduledThreadActionService", () => {
     expect(store.get(action.id)?.review?.cyberAccessProgram).toBe(expected);
   });
 
+  // The next step belongs to the thread, so it outlives a change of reviewer
+  // by a machine that cannot see it.
+  it.each([
+    ["the same reviewer", { model: "blue" }, "Make a PR"],
+    ["another reviewer", { reviewBackend: "claude", model: "opus" }, "Make a PR"],
+    ["a new next step", { model: "blue", continuation: "Push" }, "Push"],
+  ] as const)("dispatches a scheduled review with its next step after an edit to %s", async (_edit, change, expected) => {
+    const harness = createHarness();
+    const target = { type: "uncommittedChanges" as const };
+    const { action } = await harness.service.create({
+      backend: "codex", threadId: "thread-1", kind: "review", scheduledFor: 20_000, displayText: "Review",
+      review: { target, reviewBackend: "codex", model: "blue", continuation: "Make a PR" },
+    });
+    await harness.service.update({ id: action.id, review: { target, reviewBackend: "codex", ...change } });
+    await harness.service.sendNow({ id: action.id });
+    expect(harness.submitReview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ continuation: expected }), true);
+  });
+
   // Standard matters as much as Daybreak: without it the review inherits the thread's Daybreak.
   it.each(["standard", "daybreakBlue", undefined] as const)("dispatches a scheduled review with its Cyber access %s", async (program) => {
     const harness = createHarness();

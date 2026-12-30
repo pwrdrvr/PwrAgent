@@ -41,6 +41,7 @@ export function storedRestartQueuedEntry(entry: ThreadTurnQueueEntry, position: 
     queued: {
       origin: entry.origin,
       ...(entry.turnInputSource ? { turnInputSource: entry.turnInputSource } : {}),
+      ...(entry.verifiedAttachments ? { verifiedAttachments: entry.verifiedAttachments } : {}),
       ...(entry.operatorEdited ? { operatorEdited: true } : {}),
       ...(entry.delivery ? { delivery: entry.delivery } : {}),
       ...(entry.agentMessages ? { agentMessages: entry.agentMessages } : {}),

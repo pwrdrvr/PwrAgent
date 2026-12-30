@@ -113,6 +113,11 @@ function decodeConnect(session: Session, direction: Direction, method: string, p
     : session.features & Pwf3CoreFeature.CORE_NATIVE ? undefined : E.ERR_UNSUPPORTED_VERSION;
   if (code) return failure(code);
   if (resolved.coreFeatureBits & ~session.features) return failure(E.ERR_PROFILE_UNSUPPORTED);
+  // CONNECT carries the delegated request. A Git service grant only proves
+  // workspace support, so check the selected operation before replacing its
+  // primary profile on both sides of the owner link.
+  if (connect === "owner" && resolved.profileId === Pwf3ProfileId.WORKSPACE_GIT
+    && (session.profiles?.get(resolved.profileId) ?? 0) < resolved.profileVersion) return failure(E.ERR_PROFILE_UNSUPPORTED);
   if ((grants & scopes) !== scopes) return failure(E.ERR_SCOPE_DENIED);
   const operation = connect === "phone" ? { ...resolved, requiredGrantScopes: scopes } : {
     ...resolved, profileId: Pwf3ProfileId.CONNECT, profileVersion: version, additionalProfiles: [],

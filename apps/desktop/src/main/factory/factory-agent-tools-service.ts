@@ -1,3 +1,4 @@
+import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot, FactoryWorktreePoolSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import { buildPullRequestStatusKey, isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { FACTORY_TODO_FOCUS_UNAVAILABLE } from "@pwragent/shared/contracts/factory-tools";
@@ -24,7 +25,10 @@ import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/threa
 import type { FactoryPolicy, FactoryPrMergeableState, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import type { FactoryFleetSnapshot } from "@pwragent/shared/factory-fleet";
 import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
-import { factoryBudgetOutlook, factoryDailyTurnsNote, type FactoryDayBudget } from "@pwragent/shared/factory-budget";
+import {
+  factoryBudgetOutlook, factoryDailyTurnsNote,
+  type FactoryCodingBudgetMode, type FactoryDayBudget,
+} from "@pwragent/shared/factory-budget";
 import { sensitiveKind, type FactoryRiskAssessment, type LandingRisk } from "@pwragent/shared/factory-landing-risk";
 import {
   classifyFactoryQueueBucket,
@@ -240,16 +244,22 @@ export async function handleFactoryProjectSetup(
       ...env, localOnly: environment?.localOnly ?? githubStatus?.hasGithubOrigin === false,
     }, project));
     // The same reading as the cap, divided by what one coding turn reserves.
-    const turnMaxUsd = snapshot.workflow.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
-      && snapshot.workflow.prMode === "late"
-      && snapshot.automation.spendUsd > 0
+    const isPrLate = snapshot.workflow.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+      && snapshot.workflow.prMode === "late";
+    const turnMaxUsd = isPrLate && snapshot.automation.spendUsd > 0
       ? snapshot.automation.turnMaxUsd
       : undefined;
     const budget = env.costToday && factoryBudgetOutlook(
-      factoryDayBudget(env.costToday, snapshot.dailyLimits ?? []), turnMaxUsd,
+      factoryDayBudget(env.costToday, snapshot.dailyLimits ?? []),
+      turnMaxUsd,
+      isPrLate && snapshot.codingBudget ? {
+        codingBudgetMode: snapshot.codingBudget.mode,
+        codingBudgetHoldReason: snapshot.codingBudget.holdReason,
+      } : undefined,
     );
     const turnsNote = factoryDailyTurnsNote(
       snapshot.automation.spendUsd, turnMaxUsd, factoryLaunchTurnsPerBranch(snapshot.workflow),
+      isPrLate && snapshot.codingBudget?.effectiveUnlimited ? "unlimited" : "capped",
     );
     return { ok: true, data: {
       ...snapshot,
@@ -470,11 +480,17 @@ export async function handleFactoryProjectSetup(
 
 export interface FactoryAgentToolsDeps extends FactoryRiskPorts {
   assessRisk?: ReturnType<typeof createFactoryRiskAssessor>;
+  portfolio?: (request: PwrAgentFactoryRequest<"read_factory_portfolio" | "manage_factory_portfolio">) => Promise<PwrAgentFactoryResponse>;
   projectSetup?: FactoryProjectSetupPorts;
   listProjects: () => Promise<FactoryProjectOption[]>;
   readLocalItems?: (projectKey: string) => Promise<FactoryLocalItem[]>;
   /** Today's cost against the limit in force, and the confirmed maximum one coding turn reserves. Reads only. */
-  readBudget?: (projectKey: string) => Promise<{ budget: FactoryDayBudget; turnMaxUsd?: number } | undefined>;
+  readBudget?: (projectKey: string) => Promise<{
+    budget: FactoryDayBudget;
+    turnMaxUsd?: number;
+    codingBudgetMode?: FactoryCodingBudgetMode;
+    codingBudgetHoldReason?: string;
+  } | undefined>;
   readProject: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
   readFocus: () => { focus: OperatorFocusSnapshot; receivedAt: number } | undefined;
   sendUiCommand: (command: FactoryUiCommandInput) => Promise<PwrAgentFactoryResponse<FocusFactoryItemToolData> | undefined>;
@@ -1151,7 +1167,14 @@ export function createFactoryAgentToolsHandler(
     ]);
     // The budget explains holds. It names its limits from the policy just read, and a failed read must not hide the board.
     const budgetRead = await deps.readBudget?.(active.key).catch(() => undefined);
-    const budget = budgetRead && factoryBudgetOutlook(budgetRead.budget, budgetRead.turnMaxUsd);
+    const budget = budgetRead && factoryBudgetOutlook(
+      budgetRead.budget,
+      budgetRead.turnMaxUsd,
+      budgetRead.codingBudgetMode ? {
+        codingBudgetMode: budgetRead.codingBudgetMode,
+        codingBudgetHoldReason: budgetRead.codingBudgetHoldReason,
+      } : undefined,
+    );
     const runs = deps.listAutopilotRuns ? deps.listAutopilotRuns(active.key) : [];
     const runByPr = new Map<number, FactoryRun>();
     for (const run of runs) {
@@ -1392,7 +1415,7 @@ export function createFactoryAgentToolsHandler(
     const backlogTodos = args.includeBacklog === false
       ? undefined
       : openTodos
-          .filter((t) => t.action?.type === "start_thread")
+          .filter((t) => t.action?.type === "start_thread" && !isDreamingBuilderKey(t.key))
           .slice(0, MAX_LISTED_TODOS)
           .map((t) => ({
             id: t.id,
@@ -1995,6 +2018,10 @@ export function createFactoryAgentToolsHandler(
   return async (request: PwrAgentFactoryRequest): Promise<PwrAgentFactoryResponse> => {
     try {
       switch (request.operation) {
+        case "read_factory_portfolio":
+        case "manage_factory_portfolio":
+          if (!deps.portfolio) return { ok: false, error: { code: "provider_unavailable", message: "Factory groups need a local owner." } };
+          return await deps.portfolio(request);
         case "read_factory_project_setup":
         case "configure_factory_project_workflow":
           if (!deps.projectSetup) return { ok: false, error: { code: "provider_unavailable", message: "Factory setup requires an active owner profile." } };

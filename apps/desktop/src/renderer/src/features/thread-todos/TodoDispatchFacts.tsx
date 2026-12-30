@@ -1,3 +1,4 @@
+import { isDreamingBuilderKey } from "./dreaming-builder";
 import { isDaybreak, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
@@ -163,9 +164,10 @@ export function useTodoDispatchTarget(params: {
     ...(params.localMachine ? { local: params.localMachine } : {}),
   });
   const project = threadTodoActionProject(todo);
+  const builder = isDreamingBuilderKey(todo.key);
   const director = action?.directorDestination;
-  const fixedPeer = director && !director.isLocal ? director : undefined;
-  const chosen = machines.find((entry) => entry.available && (fixedPeer
+  const fixedPeer = !builder && director && !director.isLocal ? director : undefined;
+  const chosen = builder ? undefined : machines.find((entry) => entry.available && (fixedPeer
     ? entry.key === fixedPeer.instanceId || entry.instanceId === fixedPeer.instanceId
     : entry.key === choices.machine));
   const machine = fixedPeer ? chosen ?? {
@@ -178,7 +180,7 @@ export function useTodoDispatchTarget(params: {
     placementSibling: false,
     access: false,
   } : !director && chosen && (chosen.key === owner.key || project) ? chosen : owner;
-  const offeredMachines = director ? [machine] : machines;
+  const offeredMachines = director || builder ? [machine] : machines;
   const onOwner = machine.key === owner.key;
   const machineKeyForCatalog = canConfigureStart ? machine.key : owner.key;
   const machineBackends = useTodoMachineBackends(machineKeyForCatalog);
@@ -224,7 +226,7 @@ export function useTodoDispatchTarget(params: {
 
   const defaultWorkMode: ThreadTodoWorkMode = action?.workMode ?? "local";
   const scratch = isThreadTodoScratch(onOwner ? todo.targetProject : project);
-  const workMode = scratch ? "local" : choices.workMode ?? defaultWorkMode;
+  const workMode = builder ? "worktree" : scratch ? "local" : choices.workMode ?? defaultWorkMode;
 
   const placement = todoDispatchPlacement({
     todo, ...(choices.placement ? { picked: choices.placement } : {}), onOwner,
@@ -249,7 +251,8 @@ export function useTodoDispatchTarget(params: {
 
   const missingProject = (!onOwner || director) && environmentState.status === "ready" && !environmentState.response.projectFound;
   const canLoadBackends = context.api?.listBackends !== undefined;
-  const startBlockedReason = programNotice ?? (fixedPeer && !chosen ? `${fixedPeer.instanceLabel} is unavailable.`
+  const startBlockedReason = programNotice ?? (builder && director ? "Review the destination on the owning Agent."
+    : fixedPeer && !chosen ? `${fixedPeer.instanceLabel} is unavailable.`
     : missingProject
       ? missingProjectMessage(machine.label, project?.label)
     : legacy || onOwner ? undefined
@@ -427,7 +430,7 @@ function useDispatchAccess(params: {
         ? `${providerLabel}'s own access modes can only be chosen on ${params.owner.label}, the card's machine.`
         : `Update PwrAgent on ${params.machine.label} to choose access here.`
     : undefined;
-  const editable = stored !== undefined && lockedReason === undefined && setAccess !== undefined
+  const editable = !isDreamingBuilderKey(todo.key) && stored !== undefined && lockedReason === undefined && setAccess !== undefined
     && resolved.options.length > 0;
   const pendingHere = pending?.todoId === todo.id && pending.updatedAt === todo.updatedAt;
   return {
@@ -742,7 +745,7 @@ export function TodoDispatchFacts(props: {
     </span>
   );
   const whereValue = target.workMode === "worktree" ? "New worktree" : localLabel;
-  const where = target.legacy ? whereValue : (
+  const where = target.legacy || isDreamingBuilderKey(todo.key) ? whereValue : (
     <TodoFactMenu
       label="Where the new thread works"
       value={whereValue}

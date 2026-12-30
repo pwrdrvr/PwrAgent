@@ -951,6 +951,218 @@ describe("queued-steer and compaction dispatch races", () => {
     return { registry, codexClient };
   }
 
+  it.each(["accepted", "rejected"])("retains a same-turn wake until a claimed steer is %s", async outcome => {
+    const { registry, codexClient } = await codexSteerFixture();
+    const target = { backend: "codex" as const, threadId: SESSION_ID };
+    const turnId = "persistent";
+    const start = () => codexClient.emit({
+      method: "turn/started", params: { threadId: SESSION_ID, turn: { id: turnId } },
+    });
+    const queue = registryTurnQueue(registry);
+    const ack = createDeferred<void>();
+    const steer = vi.spyOn(codexClient, "steerTurn").mockImplementationOnce(async () => {
+      await ack.promise;
+      if (outcome === "rejected") throw new Error("no active turn to steer");
+      return { threadId: SESSION_ID, turnId };
+    }).mockResolvedValue({ threadId: SESSION_ID, turnId });
+    await start();
+    await queue.submitSteer({
+      ...target, origin: "manual", input: [{ type: "text", text: "report" }],
+      messageOrigin: { kind: "agent", sourceThread: { backend: "codex", threadId: "child" } },
+    });
+    await drainQueueTicks();
+    expect(queue.hasDispatchInFlight(target)).toBe(true);
+    await start();
+    await start();
+    await drainQueueTicks();
+    expect(steer).toHaveBeenCalledTimes(1);
+    ack.resolve();
+    await drainQueueTicks();
+    expect(steer).toHaveBeenCalledTimes(outcome === "rejected" ? 2 : 1);
+    expect(queue.getQueuedEntries(target)).toEqual([]);
+    expect(codexClient.startTurnCalls).toEqual([]);
+  });
+
+  it("keeps matching compaction evidence during a pending turn start", async () => {
+    const { registry, codexClient } = await codexSteerFixture();
+    const target = { backend: "codex" as const, threadId: SESSION_ID };
+    const turnId = "incoming";
+    const owner = registry as unknown as { observeTurnStarted(delivery: unknown): Promise<void> };
+    const observe = owner.observeTurnStarted.bind(owner);
+    const entered = createDeferred<void>();
+    const release = createDeferred<void>();
+    vi.spyOn(owner, "observeTurnStarted").mockImplementationOnce(async delivery => {
+      entered.resolve();
+      await release.promise;
+      await observe(delivery);
+    });
+    const compact = (method: "item/started" | "item/completed", id: string) => codexClient.emit({
+      method, params: { threadId: SESSION_ID, turnId: id, item: { type: "contextCompaction", id: "compact" } },
+    });
+    const starting = codexClient.emit({
+      method: "turn/started", params: { threadId: SESSION_ID, turn: { id: turnId } },
+    });
+    await entered.promise;
+    await compact("item/started", turnId);
+    await compact("item/completed", "stale");
+    release.resolve();
+    await starting;
+    const steer = vi.spyOn(codexClient, "steerTurn").mockResolvedValue({ threadId: SESSION_ID, turnId });
+    await registryTurnQueue(registry).submitSteer({
+      ...target, origin: "manual", input: [{ type: "text", text: "report" }],
+      messageOrigin: { kind: "agent", sourceThread: { backend: "codex", threadId: "child" } },
+    });
+    await drainQueueTicks();
+    expect(steer).not.toHaveBeenCalled();
+    await compact("item/completed", turnId);
+    await drainQueueTicks();
+    expect(steer).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries an unsent batch on Codex re-registration but never replays an acknowledged batch into a replacement", async () => {
+    const { registry, codexClient } = await codexSteerFixture();
+    const target = { backend: "codex" as const, threadId: SESSION_ID };
+    const start = (id: string) => codexClient.emit({
+      method: "turn/started", params: { threadId: SESSION_ID, turn: { id } },
+    });
+    const queue = registryTurnQueue(registry);
+    const ack = createDeferred<void>();
+    const steer = vi.spyOn(codexClient, "steerTurn")
+      .mockRejectedValueOnce(new Error("no active turn to steer"))
+      .mockImplementationOnce(async () => {
+        await ack.promise;
+        return { threadId: SESSION_ID, turnId: "original" };
+      });
+    await start("original");
+    await queue.submitSteer({
+      ...target, origin: "manual", input: [{ type: "text", text: "only once" }],
+      messageOrigin: { kind: "agent", sourceThread: { backend: "codex", threadId: "child" } },
+    });
+    await drainQueueTicks();
+    expect(queue.getQueuedEntries(target)).toMatchObject([{ delivery: "queued-steer" }]);
+    await start("original");
+    await drainQueueTicks();
+    expect(queue.hasDispatchInFlight(target)).toBe(true);
+    await start("replacement");
+    await drainQueueTicks();
+    ack.resolve();
+    await drainQueueTicks();
+    expect(steer.mock.calls.map(([call]) => call.expectedTurnId)).toEqual(["original", "original"]);
+    expect(queue.getQueuedEntries(target)).toEqual([]);
+    expect(codexClient.startTurnCalls).toEqual([]);
+  });
+
+  it("rechecks a deferred FIFO on accepted operator guidance and serializes 20 + 12 + 1 across acknowledgements", async () => {
+    const { registry, codexClient } = await codexSteerFixture();
+    const target = { backend: "codex" as const, threadId: SESSION_ID };
+    const turnId = "persistent";
+    await codexClient.emit({ method: "turn/started", params: { threadId: SESSION_ID, turn: { id: turnId } } });
+    const queue = registryTurnQueue(registry);
+    const ack = createDeferred<void>();
+    const batches: string[][] = [];
+    const steer = vi.spyOn(codexClient, "steerTurn").mockRejectedValueOnce(new Error("no active turn to steer"))
+      .mockImplementation(async ({ input }) => {
+        const reports = input.flatMap(item => item.type === "text" && item.text.startsWith("id-") ? [item.text] : []);
+        if (reports.length) {
+          batches.push(reports);
+          if (batches.length === 2) await ack.promise;
+        }
+        return { threadId: SESSION_ID, turnId };
+      });
+    const post = (i: number) => queue.submitSteer({
+      ...target, origin: "manual", input: [{ type: "text", text: `id-${i}` }],
+      messageOrigin: { kind: "agent", sourceThread: { backend: "codex", threadId: `child-${i % 2}` } },
+    });
+    const ids = Array.from({ length: 32 }, (_, i) => i);
+    await Promise.all(ids.map(post));
+    await drainQueueTicks();
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(queue.getQueuedEntries(target)).toHaveLength(32);
+    const request = { ...target, expectedTurnId: turnId, requestId: "operator", input: [{ type: "text" as const, text: "Continue" }] };
+    await registry.steerTurn(request, undefined, "desktop");
+    await drainQueueTicks();
+    expect(batches.map(batch => batch.length)).toEqual([20, 12]);
+    expect(queue.hasDispatchInFlight(target)).toBe(true);
+    await post(32);
+    await registry.steerTurn(request, undefined, "desktop");
+    await drainQueueTicks();
+    expect(batches).toHaveLength(2);
+    ack.resolve();
+    await drainQueueTicks();
+    expect(batches.map(batch => batch.length)).toEqual([20, 12, 1]);
+    expect(batches.flat()).toEqual([...ids, 32].map(i => `id-${i}`));
+    expect(steer).toHaveBeenCalledTimes(5);
+    expect(queue.getQueuedEntries(target)).toEqual([]);
+  });
+
+  it.each(["live item", "owner phase", "rejection", "late rejection"] as const)(
+    "drains distinct FIFO batches on same-turn Codex compact release (%s)", async (path) => {
+      const { registry, codexClient } = await codexSteerFixture();
+      const target = { backend: "codex" as const, threadId: SESSION_ID };
+      const turnId = "persistent";
+      const queue = registryTurnQueue(registry);
+      const compact = (method: "item/started" | "item/completed", id = "compact") => codexClient.emit({
+        method, params: { threadId: SESSION_ID, turnId, item: { type: "contextCompaction", id } },
+      });
+      await codexClient.emit({
+        method: "turn/started", params: { threadId: SESSION_ID, turn: { id: turnId } },
+      });
+      const start = vi.spyOn(codexClient, "startTurn");
+      const steer = vi.spyOn(codexClient, "steerTurn").mockResolvedValue({ threadId: SESSION_ID, turnId });
+      const post = (i: number) => queue.submitSteer({
+        ...target, origin: "manual", createdAt: 1000 + i, id: `report-${i}`,
+        input: [{ type: "text", text: `report-${i}` }],
+        messageOrigin: { kind: "agent", sourceThread: { backend: "codex", threadId: `worker-${i % 3}` } },
+      });
+      await post(0);
+      await drainQueueTicks();
+      expect(steer).toHaveBeenCalledTimes(1);
+      steer.mockClear();
+      const rejected = path.endsWith("rejection");
+      const release = createDeferred<void>();
+      if (rejected) {
+        steer.mockImplementationOnce(async () => {
+          if (path === "late rejection") await release.promise;
+          throw new Error("cannot steer a compact turn");
+        });
+      } else if (path === "live item") {
+        await compact("item/started");
+      } else {
+        registry.setThreadAutoCompactionReader(() => ({ threadId: SESSION_ID, turnId, phase: "compacting", via: "steer" }));
+      }
+      const ids = Array.from({ length: 23 }, (_, i) => i + 1);
+      await Promise.all(ids.map(post));
+      await drainQueueTicks();
+      if (path === "live item") await compact("item/completed", "previous");
+      await drainQueueTicks();
+      expect(steer).toHaveBeenCalledTimes(rejected ? 1 : 0);
+      steer.mockClear();
+      if (path === "owner phase") {
+        registry.setThreadAutoCompactionReader(() => undefined);
+        await registry.publishLocalEvent({ ...target, notification: {
+          method: "thread/autoCompaction/updated", params: { threadId: SESSION_ID, phase: "armed" },
+        } });
+      } else {
+        await compact("item/completed");
+      }
+      release.resolve();
+      await drainQueueTicks();
+      await drainQueueTicks();
+      // Only provider-accepted batches count. A rejection must restore the original members.
+      const batches = steer.mock.calls.map(([call]) => call.input.flatMap(part => part.type === "text" ? [part.text] : []));
+      expect(batches.map(batch => batch.filter(text => text.startsWith("report-")).length)).toEqual([20, 3]);
+      expect(batches.flat().filter(text => text.startsWith("report-"))).toEqual(ids.map(i => `report-${i}`));
+      expect(batches[0]![1]).toContain("worker-1");
+      expect(batches[0]![1]).toContain(new Date(1001).toISOString());
+      await compact("item/completed");
+      await post(24);
+      await drainQueueTicks();
+      expect(steer).toHaveBeenCalledTimes(3);
+      expect(queue.getQueuedEntries(target)).toEqual([]);
+      expect(start).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(["initial admission", "RPC admission", "late rejection"] as const)(
     "refuses a stale Codex steer when a replacement turn compacts at %s",
     async (phase) => {

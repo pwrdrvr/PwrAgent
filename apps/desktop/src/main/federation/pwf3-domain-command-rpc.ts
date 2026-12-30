@@ -238,7 +238,9 @@ export class DomainCommandRpc {
     if (!server.owner) return failure(E.ERR_PROFILE_UNSUPPORTED);
     switch (call.method) {
       case "domain.read":
-        return { ok: true, value: { kind: "value", value: await server.owner.read(call.request, context, signal) } };
+        return { ok: true, value: { kind: "value", value: await server.owner.read(call.request, {
+          ...context, route: route?.path ?? [context.authenticatedOrigin],
+        }, signal) } };
       case "command.dispatch":
         return { ok: true, value: { kind: "value", value: await server.owner.dispatch(call.request, {
           ...context, route: route?.path ?? [context.authenticatedOrigin], monotonicDeadline: performance.now() + budget, signal,

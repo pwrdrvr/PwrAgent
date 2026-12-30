@@ -137,6 +137,20 @@ the operator and the continuation follows the review itself. Failed or
 cancelled turns stop the chain. Like Auto-fix, the handoff lives in the
 running owner and does not survive a restart. No timer is needed.
 
+The operator sets the same field with **Then** in the review panel or Star
+Map's Start review card. It lasts for one review and is never remembered. A
+queued or scheduled review keeps it in its payload, and **Edit** reopens the
+panel with it. Several pull requests reviewed separately cannot have one,
+because each review would run it. While the review runs, its card shows the
+step beside the Auto-fix state, and one button stops both. The review's To-do
+card names the step while the fix waits or runs. When the owner cannot send
+the step, it raises a To-do card that explains why and sends it with one
+click: the review reported no result, the fix failed or never ran, or the
+provider requires manual dispatch. Stopping or cancelling the review or its
+fix drops the step. Only the machine that owns the thread offers the field: Federation does
+not carry it, and strips it from the scheduled reviews and Auto-fix state it
+sends to other machines.
+
 A repair turn also locks further non-operator `start_review` calls durably in
 the thread's admission record (`lockedAfterRepair`), so a later scheduled
 follow-up, dependency notice, CI watch wake, or owner restart cannot start

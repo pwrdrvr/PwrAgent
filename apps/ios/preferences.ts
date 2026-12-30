@@ -90,7 +90,8 @@ export function voiceApprovals() {
 export class PreferenceStore {
   current: Preferences;
 
-  constructor(saved: unknown, private readonly write: (json: string) => Promise<unknown>) {
+  constructor(saved: unknown, private readonly write: (json: string) => Promise<unknown>,
+    private readonly voiceApprovalChanged?: () => void) {
     this.current = readPreferences(saved);
     approval = this.current.voiceApproval;
   }
@@ -98,6 +99,7 @@ export class PreferenceStore {
   async set(change: Partial<Preferences>) {
     this.current = { ...this.current, ...change };
     approval = this.current.voiceApproval;
+    if ("voiceApproval" in change) this.voiceApprovalChanged?.();
     if ("text" in change) applyTextSize(this.current.text);
     await this.write(JSON.stringify(this.current));
   }

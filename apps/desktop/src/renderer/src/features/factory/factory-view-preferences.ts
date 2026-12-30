@@ -8,7 +8,7 @@
  */
 import { normalizeFactoryScopeFilter, type FactoryScopeFilter } from "./factory-scope-filter";
 
-export type FactoryHomeView = "queue" | "board" | "backlog";
+export type FactoryHomeView = "queue" | "board" | "backlog" | "dreaming";
 export type FactoryViewMode = "kanban" | "timeline";
 
 export interface FactoryViewPreferences {
@@ -51,7 +51,7 @@ export function readFactoryViewPreferences(): FactoryViewPreferences {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return DEFAULT_FACTORY_VIEW_PREFERENCES;
     }
-    const homeView: FactoryHomeView = parsed.homeView === "queue" || parsed.homeView === "board" || parsed.homeView === "backlog"
+    const homeView: FactoryHomeView = parsed.homeView === "queue" || parsed.homeView === "board" || parsed.homeView === "backlog" || parsed.homeView === "dreaming"
       ? parsed.homeView
       : DEFAULT_FACTORY_VIEW_PREFERENCES.homeView;
     // Migrate retired "list" preference cleanly to "kanban".

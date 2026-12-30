@@ -23,6 +23,8 @@ export type SpokenRequest = {
   exact: string;
   /** A shorter question, once the whole one was heard. */
   again: string;
+  /** High-impact actions require this whole answer, never a general yes. */
+  reply?: string;
 };
 
 /** What the phone last reported. It outlives any one request. */
@@ -87,6 +89,17 @@ export function wasReadOut(request: Pick<SpokenRequest, "question" | "exact">, h
   return share(request.question, last) >= 0.8 && share(request.exact, last) >= 0.95;
 }
 
+/** No fuzzy word overlap, question marks, alternative targets or unfinished replies. */
+function matchesReply(expected: string, heard: string) {
+  const normalize = (text: string) => text.trim().toLowerCase()
+    .replace(/(?<=\d),(?=\d{3}\b)/gu, "")
+    .replace(/\bpr #(?=\d)/gu, "pr ")
+    .replace(/\bsquash-merge\b/gu, "squash merge")
+    .replace(/\b(code(?: is)?) (\d) ?(\d) ?(\d) ?(\d)\b/gu, "$1 $2$3$4$5")
+    .replace(/[.,!]$/u, "").replace(/[.,]?\s+/gu, " ");
+  return normalize(expected) === normalize(heard);
+}
+
 export class SpokenConsent {
   state: ConsentState = "reading";
   private wanted: { question: string; exact: string };
@@ -141,6 +154,7 @@ export class SpokenConsent {
   assistant(text: string, at: number): ConsentEffect[] {
     if (!this.open) return [];
     this.pass(at);
+    if (this.request.reply && (this.state === "listening" || this.heard.length + text.length > 2000)) return this.to("tap");
     this.heard += " " + text;
     // The words can come before their sound. They may ask something else.
     if (this.state === "listening" && !wasReadOut(this.wanted, this.heard)) {
@@ -154,6 +168,12 @@ export class SpokenConsent {
   user(text: string, at: number): ConsentEffect[] {
     if (!this.open) return [];
     this.pass(at);
+    if (this.request.reply) {
+      if (readAnswer(text) === "no") return this.to("closed", "Left waiting.");
+      if (!this.fresh || this.state !== "listening" || this.at - this.startedAt >= READ_MS || this.at - this.listeningSince >= LISTEN_MS
+        || !matchesReply(this.request.reply, text)) return this.to("tap");
+      return this.decide("yes");
+    }
     const answer = readAnswer(text);
     const listening = this.state === "listening";
     this.early = this.sound.hearing && !this.fresh ? this.at : undefined;
@@ -171,7 +191,7 @@ export class SpokenConsent {
   }
 
   private decide(answer: "yes" | "decline"): ConsentEffect[] {
-    if (!this.sound.visible) return this.to("tap", "Unlock your phone to approve this.");
+    if (!this.sound.visible) return this.to("tap");
     return [...this.to("deciding"), { kind: "decide", choice: answer === "yes" ? "allow" : "decline" }];
   }
 
@@ -181,7 +201,10 @@ export class SpokenConsent {
     const { speaking, hearing, visible, working } = this.sound;
     if (before.speaking) this.spokenMs += Math.max(0, at - this.at);
     this.at = Math.max(at, this.at);
-    if (!visible) return this.to("tap", "Unlock your phone to approve this.");
+    if (!visible) return this.to("tap");
+    // The transcript can finish before the last burst of audio. Reopen
+    // until quiet, but never carry a possible answer across new speech.
+    if (this.request.reply && speaking && this.state === "listening" && this.fresh) return this.to("tap");
     if (before.speaking !== speaking || before.working !== working) this.quietSince = this.at;
     const effects: ConsentEffect[] = [];
     if (this.state === "listening" && speaking && !before.speaking) {
@@ -216,6 +239,11 @@ export class SpokenConsent {
 
   private settle(): ConsentEffect[] {
     const { speaking, hearing, visible, working } = this.sound;
+    // An overlapping answer can be transcribed long after the mic goes
+    // quiet. A later noise must never make that answer fresh.
+    if (this.request.reply && this.early !== undefined) return this.to("tap");
+    if (this.request.reply && (this.at - this.startedAt >= READ_MS
+      || (this.state === "listening" && this.at - this.listeningSince >= LISTEN_MS))) return this.to("tap");
     if (this.state === "listening") {
       if (this.held && this.at - this.held.at >= LATE_SOUND_MS) return this.read(this.request, "Let me finish, then answer.");
       if (this.sealed !== undefined && this.at - this.sealed >= LATE_TRANSCRIPT_MS) return [...this.reopen(), ...this.settle()];
@@ -225,7 +253,8 @@ export class SpokenConsent {
     if (this.early !== undefined && !hearing && this.at - this.early >= LATE_TRANSCRIPT_MS) this.early = undefined;
     const words = plain(this.wanted.question).split(" ").length;
     if (!speaking && visible && !hearing && this.early === undefined
-      && this.spokenMs >= words * MIN_WORD_MS && wasReadOut(this.wanted, this.heard)) {
+      && this.spokenMs >= words * MIN_WORD_MS
+      && (this.request.reply ? matchesReply(this.request.question, this.heard) : wasReadOut(this.wanted, this.heard))) {
       this.fresh = false;
       this.sealed = this.held = undefined;
       this.listeningSince = this.at;

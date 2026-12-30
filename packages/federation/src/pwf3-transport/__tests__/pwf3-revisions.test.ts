@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import {
-  type DetCbor, Pwf3CoreFeature, Pwf3ProfileId, pwf3ProfileHistory, pwf3ProfileLegs,
+  type DetCbor, Pwf3CoreFeature, Pwf3ProfileId, pwf3ProfileHistory, pwf3ProfileLegs, WireErrorCode,
 } from "@pwragent/shared/contracts/pwf3";
 import {
   authorizePwf3Operation, connectCallVersion, CORE_NATIVE, describePwf3Operation, getPwf3Operation, type Operation, PeerRole,
@@ -16,6 +16,8 @@ import { decodeCbor, encodeBytes } from "../../pwf3/cbor-values";
 import { fingerprints } from "@pwragent/shared/contracts/__tests__/pwf3-fingerprints";
 import { navigationCases } from "./pwf3-admission-corpus";
 import { checkIntegration, type Contract, requestGate } from "./pwf3-profile-check";
+import { decodeNativeRequest } from "../native-rpc";
+import type { Session } from "../session";
 
 const conditional: Record<string, string[]> = JSON.parse(
   readFileSync(new URL("../../../test-vectors/pwf3-conditional-v1.json", import.meta.url), "utf8"),
@@ -85,6 +87,17 @@ function receipt(tag: string, target: DetCbor) {
   return tuple("request", "owner", new Uint8Array(32), "dispatching", 1, 2, 10,
     undefined, undefined, undefined, tag, target, tuple(1, 2));
 }
+function voiceMerge(marked: boolean): Witness {
+  // Match the published minimum dispatch byte for byte apart from the card.
+  const target = tuple(tuple("x", "x"), "x");
+  const input = tuple(tuple("x", "x", "x", "x", false), "squash");
+  if (marked) input.set(4, tuple("x", new Uint8Array(32)));
+  return {
+    change: "voiceMergeCard", profile: 5, floor: 3, grant: 55n, method: "command.dispatch", plain: !marked,
+    request: tuple("git.merge", "x", "x", 0, new Uint8Array(32), target, input),
+    reply: receipt("git.merge", target).set(1, "x").set(2, "x"),
+  };
+}
 const create = tuple("thread.create", "owner", "request", tuple("owner"));
 const staged = new Map(create).set(6, true);
 const starting = receipt("thread.create", tuple("owner")).set(14, [tuple("setup", 1)]);
@@ -101,11 +114,18 @@ const windowDeferredPlain = tuple("deferred", "call-1", "turn-1", undefined, und
 const windowDeferredSummary = tuple("deferred", "call-1", "turn-1", undefined, undefined, undefined, "activity", 1, "Ran cargo test");
 const windowReplyPlain = tuple("replace", windowDigest, undefined, tuple(1, 2), [windowDeferredPlain]);
 const windowReplySummary = tuple("replace", windowDigest, undefined, tuple(1, 2), [windowDeferredSummary]);
+const preview = { change: "visualizationPreview", profile: 2, floor: 21, grant: 259n, method: "resource.prepare" };
+const previewTarget = tuple("thread", thread);
+const previewReply = tuple(tuple("id", new Uint8Array(32), 1, "chart.html", "text/plain", "owner", 30000, "preview"),
+  tuple("prepared", 0));
 const witnesses: Witness[] = [
-  { change: "attachedReview", profile: 5, floor: 3, grant: 19n, method: "domain.read",
+  voiceMerge(false), voiceMerge(true),
+  { ...preview, request: tuple("download", "preview", previewTarget, tuple("/reports/chart.html")), reply: previewReply, plain: true },
+  { ...preview, request: tuple("download", "preview", previewTarget, tuple().set(8, "/chart.html")), reply: previewReply },
+  { change: "attachedReview", profile: 5, floor: 4, grant: 19n, method: "domain.read",
     request: tuple("git.review", tuple(minimalReview, "checks")), reply: tuple(minimalReview, "checks", 0, [], false) },
-  { change: "attachedReview", profile: 5, floor: 3, grant: 19n, method: "domain.read", request: reviewRequest, reply: reviewReply },
-  { change: "phoneReview", profile: 13, floor: 19, grant: 19n, method: "domain.read", request: reviewRequest, reply: reviewReply },
+  { change: "attachedReview", profile: 5, floor: 4, grant: 19n, method: "domain.read", request: reviewRequest, reply: reviewReply },
+  { change: "phoneReview", profile: 13, floor: 21, grant: 19n, method: "domain.read", request: reviewRequest, reply: reviewReply },
   { ...pin, request: pins(), reply: page, plain: true },
   { ...pin, request: pins(""), reply: first },
   { ...pin, request: pins("held"), reply: delta },
@@ -114,12 +134,29 @@ const witnesses: Witness[] = [
   { ...phone, change: "pictureDownload", floor: 13, method: "connect.image", request: download, reply: piece },
   { ...phone, change: "activity", floor: 14, request: activity, reply: live },
   { ...phone, change: "steps", floor: 14, request: tuple(thread, 1, "earlier").set(11, true), reply: steps },
+  { ...phone, change: "voiceEnding", floor: 19, method: "connect.voice", request: tuple("startPlayback", "xxxxxxxx", "x"), reply: tuple() },
+  { ...phone, change: "voiceEnding", floor: 19, method: "connect.voice", request: tuple("resume", "xxxxxxxx", 0, 1), reply: tuple() },
+  { ...phone, change: "voiceEnding", floor: 19, method: "connect.voice", request: tuple("listen", "xxxxxxxx", 0, 0),
+    reply: tuple([tuple(2, tuple("closing", 1, "The work is running."))]) },
   { ...phone, change: "voice", floor: 15, method: "connect.voice", request: tuple("status"), reply: tuple("ready") },
   {
     change: "phoneOperations", profile: 13, floor: 17, grant: 519n, features: Pwf3CoreFeature.CORE_PHONE_OPERATIONS,
     method: "command.dispatch", request: tuple("turn.start", "owner", "request", 123, new Uint8Array(32),
       thread, tuple("hello", [attachment], "queue").set(25, true)),
     reply: receipt("turn.start", thread),
+  },
+  {
+    ...phone, change: "factoryFeed", floor: 20, method: "collection.read",
+    request: tuple(11, tuple("feed", "connect-factory"), undefined, 200),
+    reply: tuple(3, new Uint8Array(32), tuple(1, 0), new Uint8Array(32), new Uint8Array(16),
+      [tuple("repair", "Reuse checks", "proj:a", "App", 42, "12 runs", "card", "open")]).set(10, tuple(1)),
+  },
+  {
+    ...phone, change: "factoryFeed", floor: 20, method: "collection.read",
+    request: tuple(11, tuple("feed", "connect-dreaming"), undefined, 200),
+    reply: tuple(3, new Uint8Array(32), tuple(1, 0), new Uint8Array(32), new Uint8Array(16),
+      [tuple("scan", "Completed", undefined, undefined, 42, undefined, undefined, "recent")
+        .set(11, "profile").set(14, "partial")]).set(10, tuple(1)),
   },
   { ...startup, method: "command.receipt", request: staged, reply: starting },
   {
@@ -156,9 +193,10 @@ function probe(w: Witness) {
   const reply = decode(wire(w.reply));
   const review = w.change === "attachedReview" || w.change === "phoneReview";
   const ingress = !review && profile === 13 && method !== "events.subscribe";
-  const gate = (v: number, scopes = grant, verified = ingress, threads = 5, features = w.features ?? 0n) => {
-    const profiles = new Map([[1, 2], [2, threads], [profile, v]]);
-    if (review) profiles.set(profile === 5 ? 13 : 5, profile === 5 ? 19 : 3);
+  const gate = (v: number, scopes = grant, verified = ingress, threads = 5, features = w.features ?? 0n,
+    navigation = w.change === "factoryFeed" ? 5 : 2) => {
+    const profiles = new Map([[1, navigation], [2, threads], [3, 1], [profile, v]]);
+    if (review) profiles.set(profile === 5 ? 13 : 5, profile === 5 ? 21 : 4);
     return authorizePwf3Operation(PeerRole.client, {
       profiles, coreFeatureBits: CORE_NATIVE | features, authenticatedConnectIngress: verified,
     }, scopes, method, request);
@@ -168,7 +206,8 @@ function probe(w: Witness) {
   expect(gate(floor)).toBeUndefined();
   expect(gate(floor, grant >> 1n)).toBe(514);
   if (w.features) expect(gate(floor, grant, true, 5, 0n)).toBe(771);
-  if (review) expect(connectCallVersion(method, request)).toBe(19);
+  if (w.change === "factoryFeed") expect(gate(floor, grant, true, 5, 0n, 4)).toBe(771);
+  if (review) expect(connectCallVersion(method, request)).toBe(21);
   else if (profile === 5) expect(connectCallVersion(method, request)).toBe(17);
   if (profile === 11) expect(gate(floor, grant, false, 4)).toBe(771);
   if (ingress) {
@@ -180,6 +219,60 @@ function probe(w: Witness) {
 }
 
 it.each(witnesses)("replays $change $method (plain=$plain) on both sides of v$floor", probe);
+
+it("keeps ordinary Git, the merge card, playback, feeds and attached review independent on mixed legs", () => {
+  const device = "device-" + "v".repeat(43);
+  const features = CORE_NATIVE | Pwf3CoreFeature.CORE_PHONE_OPERATIONS;
+  const route = tuple("host", [device, "hub"], 55n, "phone:" + device);
+  const gitCalls = [
+    ["domain.read", tuple("git.preflight", tuple(thread, "https://github.com/example/repo/pull/7").set(5, true)), 2, 17],
+    ["command.dispatch", voiceMerge(false).request, 2, 17],
+    ["command.receipt", tuple("git.merge", "x", "x", tuple(tuple("x", "x"), "x")), 2, 17],
+    ["command.dispatch", voiceMerge(true).request, 3, 17],
+    ["domain.read", reviewRequest, 4, 21],
+  ] as const;
+  for (const git of [2, 3, 4]) for (const connect of [17, 18, 19, 20, 21]) {
+    const profiles = new Map([[1, 5], [2, 21], [3, 1], [5, git], [13, connect]]);
+    const label = `Git ${git}, CONNECT ${connect}`;
+    const ingress = (method: string, request: DetCbor) => authorizePwf3Operation(PeerRole.client, {
+      profiles, authenticatedConnectIngress: true, coreFeatureBits: features,
+    }, 55n, method, request);
+    expect(ingress("connect.voice", tuple("startPlayback", "xxxxxxxx", "x")), label)
+      .toBe(connect >= 19 ? undefined : WireErrorCode.ERR_PROFILE_UNSUPPORTED);
+    expect(ingress("collection.read", tuple(11, tuple("feed", "connect-factory"), undefined, 200)), label)
+      .toBe(connect >= 20 ? undefined : WireErrorCode.ERR_PROFILE_UNSUPPORTED);
+    for (const [method, params, minimumGit, minimumConnect] of gitCalls) {
+      const request = decode(wire(params));
+      const supported = git >= minimumGit && connect >= minimumConnect;
+      const call = `${label}, ${method} requires ${minimumGit}/${minimumConnect}`;
+      expect(ingress(method, request), call).toBe(supported ? undefined : WireErrorCode.ERR_PROFILE_UNSUPPORTED);
+      for (const direction of ["outgoing", "incoming"] as const) {
+        const outgoing = direction === "outgoing";
+        const session: Partial<Session> = {
+          localId: outgoing ? "hub" : "host", peer: outgoing ? "host" : "hub",
+          role: outgoing ? PeerRole.gateway : PeerRole.owner, peerRole: outgoing ? PeerRole.owner : PeerRole.gateway,
+          receiveScopes: 55n, peerReceiveScopes: 55n, features, profiles,
+        };
+        const result = decodeNativeRequest(session as Session, direction, method, request, route);
+        expect(result.ok ? result.value.connect : false, call + " " + direction).toBe(supported ? "owner" : false);
+        if (!result.ok && connect >= minimumConnect && git < minimumGit) {
+          expect(result.error.code, call + " " + direction).toBe(WireErrorCode.ERR_PROFILE_UNSUPPORTED);
+        }
+      }
+    }
+  }
+});
+
+it("restricts the visualization selector to thread previews", () => {
+  const selector = tuple().set(8, "/chart.html");
+  for (const request of [
+    tuple("download", "filePull", previewTarget, selector),
+    tuple("download", "preview", tuple("owner", "owner"), selector),
+    tuple("download", "preview", previewTarget, new Map(selector).set(1, "/file.md")),
+  ]) {
+    expect(() => getPwf3Operation("resource.prepare")!.resolve(request)).toThrow(SchemaError);
+  }
+});
 
 it("binds retained slots, activity and refusal events to the exact offer", () => {
   expect([pins(), pins(""), pins("held"), delta].map(v => encodeBytes(v).length)).toEqual([82, 84, 88, 46]);

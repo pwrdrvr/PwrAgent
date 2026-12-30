@@ -1060,6 +1060,7 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
       },
       {
         id: "todo-git-1",
+        key: "dream-build-" + "a".repeat(64),
         threadId: "t2",
         backend: "codex",
         kind: "handoff",
@@ -1118,6 +1119,11 @@ describe("Factory v3 — Morning Decision Queue & Direct Merge", () => {
     // 3. Multi-host start_thread to-do renders custom <Select> combobox, ZERO native <select> elements!
     expect(backlog.querySelectorAll("select")).toHaveLength(0);
     expect(within(backlog).getAllByRole("combobox", { name: /Start host for/i }).length).toBeGreaterThan(0);
+
+    const builderRow = within(backlog).getByText("Prune stale packfile refs").closest<HTMLElement>('[role="listitem"]')!;
+    expect(within(builderRow).queryByRole("combobox", { name: /Start host/ })).toBeNull();
+    expect(within(builderRow).queryByRole("button", { name: "Dispatch" })).toBeNull();
+    expect(within(builderRow).getByRole("button", { name: "Review in Dreaming" })).toBeEnabled();
 
     // 4. In dry run, Linear PWR-412 renders a plan decision chip (replacing the old italic
     //    dry-run note) instead of offering a Dispatch button that can only fail, and the loop

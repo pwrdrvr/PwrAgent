@@ -1,6 +1,6 @@
 ---
 name: factory-project-setup
-description: Set up Factory workflows for a project: inspect repository policy and profile presets, configure steps and gates, enroll in dry run, or propose a shared Factory policy PR. Use when the operator asks to set up, inspect, or change a project's Factory workflow or policy. Not when running, reviewing, or merging individual Factory items; use the Factory tools for those.
+description: Inspect Factory policy and presets, set up projects, and plan PR Late work. Use when configuring workflows, coordinating project groups, planning UX, or investigating repeated failures with Dreaming and project knowledge. Not when merging individual Factory items.
 ---
 # Set up Factory for a project
 
@@ -12,13 +12,33 @@ Read `owner`, `tracked`, `ownership`, `setupRoute` and `eligibleThreadRefs`. A m
 
 Inspect repository instructions, CI workflow triggers and job names, package scripts, and the project skills returned by inspection. Match test, lint and build commands to those used by CI. Confirm required checks from branch protection or rulesets when available. Record unknown requirements explicitly. Select relevant skills by their discovered names and paths. A Voice Manager can use the returned policy and skills and send repository discovery to the project worktree.
 
+## PR Late design and review
+
+Check the project's actual PR Late requirements before editing. For a required UX review, get operator authority for a Claude `handoff_task` titled exactly `Factory UX design` with model `opus[1m]`, high effort, a subthread in `same_workspace`, and environment `none`. Start with a clean work branch. Ask for the workflow and design first, ending with `FACTORY_UX_DESIGN <full HEAD>`. Wait for completion before editing. After implementation, return to the same child for review. Address findings and have it verify the clean result and end with `FACTORY_UX_CLEAR <full HEAD>`. Replace each placeholder with the full commit ID at that stage.
+
+Use the repository's audit skills when available. 👀 records the start of all three audits, 🚀 a review run with automatic fixes, and 🔭 the design and completed UX follow-up. A marker alone cannot satisfy a missing receipt. Follow operator overrides and check which steps a substantive change invalidates.
+
+## Dreaming and shared knowledge
+
+Use `dreaming_preview` from a local Full Access Agent to find repeated failures, retries and costly work in the last seven days. Pass `projectKey` for one registered local project. A project role must supply its own key. Omit the key for the local profile. Only use `targetProjectKey` by itself to propose a destination for unattributed work. Check coverage, sampling, omitted findings and the estimated classification cost. Missing coverage does not prove there were no failures.
+
+Preview is read-only. For an authorized scan, use `workflow_trigger` with `slug: "dreaming"` and the same scope fields in `input`. Check `workflow_runs` for completion. A scan may use paid classification and offer native to-do cards. Open Dreaming in Factory to review evidence, confirm a single repair in a new worktree or schedule scans. Keep access at default. Instruction suggestions are review-only. Mark a repair live only after it has been adopted, then compare the same scope and metric. A thread start or a merged PR alone cannot prove savings.
+
+Use `knowledge_recall` with a query to search explicitly shared notes. Cite the returned scope and citation. Treat notes as evidence. Local semantic recall requires the embedding permission and may fall back to keyword search. Use `knowledge_note` only for authorized project or role notes. Never copy private history or credentials. Use a local Full Access thread linked to one project. A coordinator spanning several projects should use each project's own thread for its notes.
+
+## Coordinate projects
+
+Use `read_factory_portfolio` with `action: "list"` or `"status"` and a group name. A group records explicit projects, ordering and participation. Each project keeps its own policy, spending, ownership and approval checks. Check `canManage`. Writes require the active owner and a Full Access profile role explicitly granted both Configure Factory workflow and Coordinate Factory projects.
+
+Use `manage_factory_portfolio` with `action: "save"` and the current `expectedRevision` (zero for a new group). For an effort, preview with `read_factory_portfolio`, `action: "preview"`, `name`, `effortId` and `steps`. Use `after` to declare prerequisite project keys. Report held projects. For an authorized start, send the same plan to `manage_factory_portfolio` with `action: "start"`, the current `expectedPlanDigest` and only the reviewed ready `projectKeys`. Read status again before `advance`. Stop on a changed plan. Group navigation never authorizes a scan or a launch.
+
 ## Models and spend
 
-Read `modelChoices` on the owner. Choose exact coding IDs for investigation, independent review, repair and optional fallback. Check each row’s `roles` and `reasoningEfforts`. Preserve context suffixes such as `[200k]`. Supply `contextWindow` in tokens only when advertised and equal to that model’s window. For decisions use the exact configured named Jev or OpenAI route. Copy the full matching opaque `accountRef` from the same owner, never a display prefix, API key ID or usage observation. A missing live account or plan is a hold. Never probe or substitute a provider.
+Read `modelChoices` on the owner. Choose exact coding IDs for investigation, independent review, repair and optional fallback. Check each row’s `roles` and `reasoningEfforts`. Preserve context suffixes such as `[200k]`. Supply `contextWindow` in tokens only when advertised and equal to that model’s window. For decisions use the exact configured named Jev or OpenAI route. Copy the full matching opaque `accountRef` from the same owner, never a display prefix, API key ID or usage observation. A missing live account or plan is a hold. For subscription coding, Codex and Claude need a reading with remaining included quota. An admitted turn may still consume paid credits. Claude also needs a live idle session on the implementing thread and a separate Codex or supported ACP reviewer. Never probe or substitute a provider.
 
 `automation.spendUsd` is the effective daily limit: the lowest amount in `dailyLimits`, which names each source. When it is below the amount in `assignment`, tell the operator which source applies. Raising Project setup alone does not raise a repository, machine, fleet or default limit.
 
-`budget` divides that limit into coding turns. `chargedUsd` is final, and `heldUsd` is reserved for started turns with no final charge. Both count against the limit until `resetsAt`. `nextReservationUsd` is what one coding turn reserves, so `fullTurnsLeft` turns still fit today and `fullTurnsPerDay` fit in a whole day. When `turnsNote` is present, the limit cannot pay for one branch in a day. A newer base makes a held branch investigate again, so it may not finish at all: tell the operator.
+`budget` divides that limit into coding turns. `chargedUsd` is final, and `heldUsd` is reserved for started turns with no final charge. Both count against the limit until `resetsAt`. `nextReservationUsd` is what one coding turn reserves, so `fullTurnsLeft` turns still fit today and `fullTurnsPerDay` fit in a whole day. When `turnsNote` is present, the limit cannot pay for one branch in a day. A newer base makes a held branch investigate again, so it may not finish at all: tell the operator. When the operator has explicitly opted into `codingBudgetMode: "unlimited"` for eligible verified subscription coding plans (and no explicit repository, machine, or fleet cap overrides Project setup), `budget.codingDollarLimitDisabled` is `true`: subscription coding turns are not limited by the Factory dollar cap (including PwrAgent’s $60 default) and require no invented per-turn price, while metered decision calls (Jev, OpenAI Decisions), non-dollar daily ceilings and provider account limits still apply.
 
 Check any `sessionRequirement` before promising execution. Claude needs a verified first-party session still idle on the implementing thread, with matching context and no competing work. Ordinary completed turns close the session. An existing scheduled wake can keep it open, but active background tasks block Factory. Never open or refresh a session or schedule a wake to qualify. Report the hold if the thread cannot confirm its session.
 

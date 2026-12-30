@@ -26,6 +26,14 @@ const catalog: DynamicToolSpec[] = [{
 
 describe("PwrAgent tool discovery", () => {
   it.each(["codex", "codexDirect", "claude", "acp", "acpDirect"] as const)(
+    "teaches the portable inline visualization syntax on %s",
+    (route) => {
+      const hint = buildPwrAgentCapabilityOrientation(() => true, route);
+      expect(hint).toContain("::visualize");
+      expect(hint).toContain("absolute path");
+    },
+  );
+  it.each(["codex", "codexDirect", "claude", "acp", "acpDirect"] as const)(
     "names only available forge entry points before discovery on %s",
     (route) => {
       const names = ["get_pull_request", "create_pull_request", "get_forge_status"];

@@ -170,6 +170,7 @@ import {
   resolveCodexEnvironmentSelection,
   sameMcpConnectionIds,
 } from "./thread-launchpad-helpers";
+import { exceedsRestrictedAcpLaunchAccess, NATIVE_ACCESS_REFUSAL } from "./acp-launch-access";
 import {
   getAvailableExecutionMode,
   launchpadDefaultsEqual,
@@ -1835,6 +1836,11 @@ export class ThreadDirectoryService {
       operation?.stage(id, change);
       pending?.stage(id, change);
     };
+    const restrictAccess = options?.messageOrigin?.kind === "agent" && !options.messageOrigin.operatorApproved;
+    if (restrictAccess && isAcpBackendId(launchpad.backend)
+      && exceedsRestrictedAcpLaunchAccess(launchpad, this.context.providers.acp.getInstalledAgent(launchpad.backend)?.runtimeCapabilities)) {
+      throw new Error(NATIVE_ACCESS_REFUSAL);
+    }
     if (launchpad.workMode === "worktree") stage("worktree");
     const preparedWorkspace =
       await listingDiagnostics.trace("workflow", { query: "workspace-preparation" }, () => this.host().gitDirectoryService.prepareLaunchpadWorkspace(
@@ -2015,8 +2021,7 @@ export class ThreadDirectoryService {
     const startThreadResponse = await this.host().startThread({
       backend: launchpad.backend,
       executionMode: launchpad.executionMode,
-      ...(options?.messageOrigin?.kind === "agent" && !options.messageOrigin.operatorApproved
-        ? { rejectExecutionModePromotion: true } : {}),
+      ...(restrictAccess ? { rejectExecutionModePromotion: true } : {}),
       agent: launchpadAgent,
       ...(initialPromptTitle ? { initialPromptTitle } : {}),
       cwd: workspace.cwd,
