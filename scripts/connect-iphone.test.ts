@@ -644,12 +644,24 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
               });
               if (!readable.length) return notify("error/no-readable-row");
               capturing = true;
-              const top = Math.round(rows[0].getBoundingClientRect().top);
-              // The healthy list starts at the safe area and the dock fills to the bottom edge.
+              // Both verified gateways offer the catalog. A clipped live
+              // button must fail even if it leaves room for more rows.
+              const status = q("#status");
+              const bar = status.getBoundingClientRect();
+              const hit = document.elementFromPoint(bar.left + bar.width / 2, bar.top + bar.height / 2);
+              status.focus({ preventScroll: true });
+              if (!status.matches("button.live.has-catalog:enabled") || status.tabIndex < 0
+                || document.activeElement !== status || !status.contains(hit) || status.getAttribute("aria-haspopup") !== "dialog"
+                || Math.abs(bar.top) > 1 || Math.abs(bar.left) > 1 || Math.abs(bar.right - innerWidth) > 1
+                || bar.height < 44 || bar.height > 46 || Math.abs(bounds.top - bar.bottom) > 1) {
+                return notify("error/catalog-status-" + [bar.top, bar.width, bar.height, bounds.top, status.contains(hit)].join("-"));
+              }
+              status.blur();
+              const top = rows[0].getBoundingClientRect().top;
               const minimum = Math.floor((bounds.height - 4) / 55);
-              if (top > 5 || readable.length < minimum || readable.some(row =>
+              if (top < bounds.top || top - bounds.top > 5 || readable.length < minimum || readable.some(row =>
                 row.getBoundingClientRect().height < 44) || area.scrollWidth > area.clientWidth
-                || Math.abs(dockRect.bottom - innerHeight) > 2) {
+                || Math.abs(bounds.bottom - dockRect.top) > 1 || Math.abs(dockRect.bottom - innerHeight) > 2) {
                 return notify("error/compact-layout-" + top + "-" + readable.length + "-expected-" + minimum + "-dock-" + Math.round(dockRect.bottom) + "-" + innerHeight);
               }
               const gate = new RealSocket("${endpoint}/test/visible/" + top + "/" + readable.length);

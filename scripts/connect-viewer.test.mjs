@@ -36,7 +36,7 @@ function message(lane, type, ...values) {
   return Buffer.concat([header, payload]);
 }
 
-async function handshake(grantReduced, navigation = 4, git) {
+async function handshake(grantReduced, navigation = 4, git, connect = 17) {
   const host = identity(randomUUID()), device = identity("device");
   const sent = [];
   const closed = vi.fn(), changed = vi.fn(), disconnected = vi.fn();
@@ -61,12 +61,12 @@ async function handshake(grantReduced, navigation = 4, git) {
   expect(init.profiles.get(3)).toBe(1);
   // Every view of a paired computer offers CONNECT. A thread view that did not
   // told the reader to update a current computer to open its localhost links.
-  expect(init.profiles.get(13)).toBe(21);
+  expect(init.profiles.get(13)).toBe(25);
   expect(init.pq).toBeUndefined();
   // Default to the original navigation and thread dialect. A Git owner can
   // select an earlier Git revision independently of the viewer's offer.
   const selected = git
-    ? { features: 0x4120n, scopes: 55n, profiles: new Map([[1, navigation], [2, 1], [5, git], [13, 17]]) }
+    ? { features: 0x4120n, scopes: 55n, profiles: new Map([[1, navigation], [2, 1], [5, git], [13, connect]]) }
     : { features: 0x120n, scopes: 15n, profiles: new Map([[1, navigation], [2, 1]]) };
   const server = respond(host, init, { ...init, ...selected });
   deliver(encodeServerAccept(server.reply));
@@ -447,6 +447,17 @@ it.each([1, 2, 3, 4])("uses the owner's selected WORKSPACE_GIT v%i for ordinary 
     expect([viewer.gitVersion, viewer.connect]).toEqual([git, 17]);
     // Git read (16) and merge (32) remain available from v2 onward.
     expect(viewer.services).toBe(git >= 2 ? 48 : 0);
+  } finally {
+    viewer.close();
+  }
+});
+
+it.each([19, 20, 21, 22, 23, 24, 25])("keeps the negotiated CONNECT %i independent of the Git offer", async connect => {
+  const { send, opening } = await handshake(undefined, 5, 4, connect);
+  send(message(1, 11, 2, 55));
+  const viewer = await opening;
+  try {
+    expect([viewer.connect, viewer.gitVersion, viewer.dashboard]).toEqual([connect, 4, true]);
   } finally {
     viewer.close();
   }

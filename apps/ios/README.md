@@ -125,7 +125,8 @@ the federation instance ID, so they never open the gateway’s similarly named
 threads, reviews, drafts or reply routes.
 
 The dashboard can list 31 other computers through a gateway. With CONNECT
-v25 on the phone and gateway, tap the computer status above the list and
+v25 on the phone and gateway, the live computer count stays visible above
+the list. Tap it or focus it with the keyboard and press Return, then
 choose **Other computers…** under the connection you want to use. Each tap
 checks up to 16 more candidates. **Keep looking** checks the next batch.
 A batch can be empty even when there are more batches to check. A short
@@ -786,7 +787,9 @@ recover automatically before pairing. It uses an isolated CA and a local TLS fix
 place of Cloudflare and the browser tap. It checks anonymous HTTP and
 upgrade rejection with zero origin requests, a denied bearer, reauthentication,
 PKCE, the loopback callback and token rotation. The app pairs with two PWF3
-owners with colliding thread IDs, opens the read-only copy first, then reads an automated message, recovers a refused submission, taps Send
+owners with colliding thread IDs. It checks the live count's touch target
+and keyboard focus, the rows immediately below it and the bottom dock.
+It opens the read-only copy first, then reads an automated message, recovers a refused submission, taps Send
 twice and loses the connection after dispatch. The owner reopens the SQLite
 ledger. The fixture models provisional and queued receipts before returning
 the saved dispatch result. The phone receives an update, opens a localhost page through its own listener with
@@ -800,7 +803,9 @@ Chromium at iPhone sizes and saves screenshots. The page is the real one; only t
 computers are made up. Add `--webkit` to measure in Playwright's WebKit, which is
 closer to the iPhone and finds overflow that Chromium does not.
 
-`node scripts/ios-workflow-geometry.mjs` does the same for every other workflow:
+`node scripts/ios-workflow-geometry.mjs` also checks that with an older
+gateway the first row of a fully live list starts within five points of
+the top. It checks the other workflows, including
 the lists, a thread, its to-dos, an approval, questions, a review and a merge, with
 larger text, a narrow phone and an open keyboard. It also takes `--webkit`, and
 `--source` measures an older page to compare.

@@ -199,8 +199,8 @@ it.each([true, false])("keeps held replies reachable after selection loss, queue
   expect(extra.machines[0].sent).toHaveLength(1);
 });
 
-it("makes no extra reads and hides the picker when the gateway has no catalog", async () => {
-  const { $, requests, tick } = await phone({ version: 21 });
+it.each([19, 20, 21, 22, 23, 24])("makes no extra reads and hides the picker at CONNECT %i", async version => {
+  const { $, requests, tick } = await phone({ version });
   expect($("#computers-sheet").open).toBe(true);
   expect($("#computers-list").textContent).not.toContain("Other computers");
   await tick(60_000);
