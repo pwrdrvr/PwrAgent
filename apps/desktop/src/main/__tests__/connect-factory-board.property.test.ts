@@ -110,7 +110,8 @@ it("projects only visible local work, without disclosing private payloads or usi
   const { rows } = read([notice], [held]);
   expect(rows[0]).toMatchObject({ kind: "notice", state: "needs_you", todoId: "card" });
   expect(rows.find(row => row.kind === "workflow")).toMatchObject({
-    state: "held", detail: "Waiting for budget.", until: held.heldUntil, thread: { threadId: "local", backend: "codex" },
+    state: "held", detail: "Waiting for budget. Check the project limit on this computer.",
+    until: held.heldUntil, thread: { threadId: "local", backend: "codex" },
   });
   expect(JSON.stringify(rows)).not.toContain("private");
   expect(read([notice, notice]).rows.every(row => !row.todoId)).toBe(true);
@@ -136,9 +137,15 @@ it("does not mistake pending dispatch for working or show stale autopilot thread
   const current = { projectKey: key, status: "active", threads: { builder: linked }, title: "private",
     activeRole: "Builder", blockerReason: "private", prNumber: 42, updatedAt: 101 } as FactoryRun;
   source.runs = () => [current];
+  expect(read().rows[0]).toMatchObject({ kind: "autopilot", state: "unknown" });
+  source.activeTurnId = () => "live";
   expect(read().rows[0]).toMatchObject({ kind: "autopilot", state: "working", thread: { threadId: thread.id } });
+  current.status = "waiting";
+  expect(read().rows[0]).toMatchObject({ kind: "autopilot", state: "queued" });
+  current.blockerKind = "checks_failed";
+  expect(read().rows[0]).toMatchObject({ kind: "autopilot", state: "held", detail: "Check the failed CI jobs on the pull request." });
   const pending = { ...run, running: { ...run.running!, turnId: "pending:local" } };
-  expect(read([], [pending]).rows[0]).toMatchObject({ kind: "workflow", state: "held" });
+  expect(read([], [pending]).rows.find(row => row.kind === "workflow")?.state).toBe("queued");
   current.threads.builder = linked + "&instanceId=foreign";
   expect(read().rows.map(row => row.state)).toEqual(["unknown"]);
   expect(JSON.stringify(read())).not.toContain("private");
@@ -328,3 +335,79 @@ it.each(["approvalRequestThreadKeys", "inputRequestThreadKeys", "userInputReques
     expect(state()).toBeUndefined();
   },
 );
+
+it("shows public work keys, distinguishing normal waiting from actual holds and unconfirmed execution", () => {
+  const { source, checks, read, close, clock } = setup();
+  onTestFinished(close);
+  const config: FactoryDeliveryLoopConfig = { ...defaultFactoryDeliveryLoopConfig(key), mode: "live", enrolled: true };
+  source.delivery = () => config;
+  checks.begin(key, "inventory", 100)("clear");
+  const issues = ["ENG-123", "#35", "TODO-ABCD1234", "CI-123", "private/token:42", "APP-42"].map(
+    (name, i): FactoryDeliveryLoopIssueInput => ({
+      id: "private" + i, key: name, title: "secret", state: i === 1 ? "pending_ci" : i === 3 ? "input_required" : "todo",
+      blockedBy: i === 1 ? [{ id: "closed", key: "APP-1", state: "done" }] : [],
+      dagBlocked: i === 2, dagBlockedReason: "private", updatedAt: i, labels: [],
+      attempts: createEmptyDeliveryLoopAttempts(), preflightStatus: "none",
+    }));
+  const snapshot: FactoryDeliveryLoopSnapshot = { issues, config, projectKey: key, linearConnected: true, liveExecutionAvailable: true };
+  const tick: FactoryDeliveryLoopTickResult = {
+    dryRun: false, evaluatedAt: clock.now(), controls: { ok: true, errors: [], issuesRead: issues.length },
+    actions: [], cycleGroups: [], tickBudgetUsed: { implement: 0, fix: 0, reviewer: 0, preflight: 0, notifications: 0 },
+    dispatchedIssueIds: ["private5"],
+  };
+  checks.beginDelivery(config)({ snapshot, tick }, true);
+  const rows = read().rows.filter(row => row.kind === "backlog");
+  expect(JSON.stringify(rows)).not.toMatch(/private|secret|token/);
+  expect(rows.map(row => [row.title, row.state])).toEqual([
+    ["CI-123", "needs_you"], ["TODO-ABCD1234", "held"], ["APP-42", "unknown"],
+    ["Backlog", "queued"], ["#35", "queued"], ["ENG-123", "queued"],
+  ]);
+  expect(rows.find(row => row.title === "#35")?.detail).toContain("CI");
+});
+
+it("separates delivery-only projects and inactive PR Late from independent quiet checks", () => {
+  const { checks, source, read, index, close } = setup(inventory(2));
+  onTestFinished(close);
+  const other = index.directories[1]!.key;
+  source.config = () => ({ tracking: { [key]: true, [other]: true }, projectPolicies: {
+    [key]: { autopilotMode: "off" }, [other]: { autopilotMode: "observe" },
+  }, workflowLibrary: { workflows: [], snippets: [], assignments: {
+    [key]: { workflowId: "pr-late", automation: { mode: "observe", paused: true, models: {}, repairAuthority: "ask",
+      mergeAuthority: "observe", excludedThreadRefs: [], spendUsd: 0 } },
+  } } });
+  source.delivery = id => id === key ? { ...defaultFactoryDeliveryLoopConfig(key), enrolled: true, mode: "live" } : undefined;
+  checks.begin(key, "delivery", 100)("clear");
+  checks.begin(other, "inventory", 100)("clear");
+  expect(read().rows.map(row => row.state)).toEqual(["quiet", "quiet"]);
+  source.runs = id => id === other ? Array.from({ length: 101 }, () => ({ projectKey: other, status: "completed", threads: {} } as FactoryRun)) : [];
+  expect(read().rows.filter(row => row.kind === "project" && row.state === "quiet")).toHaveLength(1);
+});
+
+it("a live PR Late grant requires a fresh sweep and proof that the project has no possible work", () => {
+  const { checks, source, read, index, clock, close } = setup();
+  onTestFinished(close);
+  source.config = () => ({ tracking: { [key]: true }, projectPolicies: { [key]: { autopilotMode: "semi_auto" } },
+    workflowLibrary: { workflows: [], snippets: [], assignments: {
+      [key]: { workflowId: "pr-late", automation: { mode: "live", paused: false, models: {}, repairAuthority: "ask",
+        mergeAuthority: "observe", excludedThreadRefs: [], spendUsd: 0 } },
+    } } });
+  checks.begin(key, "inventory", 150_000)("clear");
+  expect(read().rows[0]?.state).toBe("unknown");
+  checks.beginLaunch()([]);
+  expect(read().rows[0]?.state).toBe("unknown");
+  index.threads = [];
+  index.directories[0]!.threadKeys = [];
+  expect(read().rows[0]?.state).toBe("quiet");
+  index.threads = [{ ...thread, homeProject: { directoryKey: key } }];
+  expect(read().rows[0]?.state).toBe("unknown");
+  index.threads = [];
+  const sweep = checks.beginLaunch();
+  expect(read().rows[0]?.state).toBe("unknown");
+  checks.invalidate("launch");
+  sweep([]);
+  expect(read().rows[0]?.state).toBe("unknown");
+  checks.beginLaunch()([]);
+  expect(read().rows[0]?.state).toBe("quiet");
+  clock.advance(180_000);
+  expect(read().rows[0]?.state).toBe("unknown");
+});

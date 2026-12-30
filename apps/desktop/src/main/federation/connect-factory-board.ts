@@ -10,10 +10,10 @@ import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigatio
 import type { FactoryRun, FactoryRunBlockerKind } from "@pwragent/shared/factory-autopilot";
 import { BUILTIN_PR_LATE_WORKFLOW_ID, factoryLocalHold, type FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
 import { currentFactoryBoardSource, type FactoryBoardSource } from "../factory/factory-board-checks";
-import { isFactoryProjectTracked } from "../factory/factory-local-authority";
+import { hasFactoryLaunchGrant, isFactoryProjectTracked } from "../factory/factory-local-authority";
 import { boundedText, opaqueConnectProjectKey } from "./connect-inventory";
 
-type Project = { key: string; label: string; rows: Row[]; partial?: boolean };
+type Project = { key: string; label: string; rows: Row[]; partial?: boolean; empty: boolean };
 type Visible = { thread: NavigationThreadSummary; key: string };
 const PROJECT_LIMIT = 100;
 const NOTICE_LIMIT = 100;
@@ -26,6 +26,7 @@ const ref = (thread: NavigationThreadSummary) => ({ backend: thread.source, thre
 type LiveInputs = {
   input(thread: ReturnType<typeof ref>): boolean;
   questions: ReadonlySet<string>;
+  ready: boolean;
 };
 
 function operatorWait(index: NavigationQueryIndex, thread: NavigationThreadSummary, live?: LiveInputs) {
@@ -88,7 +89,7 @@ function visibleProjects(index: NavigationQueryIndex, named: ReadonlySet<string>
       }
     }
     const label = sanitizeProjectDisplayName(dir.label, { projectKey: dir.key }) ?? "Factory project";
-    projects.set(dir.key, { key: dir.key, label, rows: [] });
+    projects.set(dir.key, { key: dir.key, label, rows: [], empty: dir.threadKeys?.length === 0 });
   }
   const seen = new Set<string>();
   for (const dir of index.directories ?? []) {
@@ -102,6 +103,22 @@ function visibleProjects(index: NavigationQueryIndex, named: ReadonlySet<string>
     ?.some(item => item.state === "needs_you") ? 0 : named.has(project.key) ? 1 : 2;
   const ordered = [...projects.values()].sort((a, b) => rank(a) - rank(b));
   return { projects, ordered, overflow };
+}
+
+// A directory's navigation group alone can omit a linked checkout. A
+// conflicting or incomplete local link can veto idle, never establish access.
+function checkEmptyProjects(index: NavigationQueryIndex, projects: Map<string, Project>) {
+  function occupied(key?: string) {
+    const project = key && projects.get(key);
+    if (project) project.empty = false;
+  }
+  for (const thread of index.threads) {
+    if (thread.federation) continue;
+    occupied(thread.homeProject?.directoryKey);
+    occupied(thread.checkoutProject?.key);
+    occupied(thread.projectKey);
+    for (const dir of thread.linkedDirectories) occupied("directory:" + canonicalizeNavigationPath(dir.path));
+  }
 }
 
 const steps: Record<string, string> = {
@@ -122,13 +139,14 @@ function workflow(run: FactoryWorkflowRun, thread: NavigationThreadSummary, now:
   };
   if (wait && run.running) return { ...row, state: "needs_you", detail: wait };
   if (hold) return { ...row, state: hold.stepId ? "held" : "paused", until: number(hold.until),
-    detail: !hold.stepId ? "Autopilot paused." : /budget|daily limit|spending limit/iu.test(hold.reason ?? "")
-      ? "Waiting for budget." : "Workflow step on hold." };
-  if (run.running?.quotaHold) return { ...row, state: "held", detail: "Waiting for quota." };
-  if (run.running?.uxHold) return { ...row, state: "held", detail: "Waiting for UX review." };
+    detail: !hold.stepId ? "Autopilot paused. Check the project settings on this computer."
+      : /budget|daily limit|spending limit/iu.test(hold.reason ?? "")
+        ? "Waiting for budget. Check the project limit on this computer." : "Open the work thread to review the hold." };
+  if (run.running?.quotaHold) return { ...row, state: "held", detail: "Waiting for quota. Check provider availability on this computer." };
+  if (run.running?.uxHold) return { ...row, state: "held", detail: "Open the work thread to review the UX hold." };
   if (run.running) {
     if (run.running.turnId?.startsWith("pending:") || (!run.running.turnId && run.running.claim)) {
-      return { ...row, state: "held", detail: "Dispatch pending." };
+      return { ...row, state: "queued", detail: "Dispatch pending." };
     }
     return run.running.turnId && isNavigationThreadRunning(thread) && source?.activeTurnId(ref(thread)) === run.running.turnId
       ? { ...row, state: "working" }
@@ -139,12 +157,16 @@ function workflow(run: FactoryWorkflowRun, thread: NavigationThreadSummary, now:
 }
 
 const blockers: Record<FactoryRunBlockerKind, string> = {
-  checks_failed: "Checks failed.", review_blocked: "Waiting for review.", round_cap: "Review limit reached.",
-  seats_needed: "Reviewer needed.", spec_approval: "Specification needs approval.", triage_human: "Triage needs input.",
-  spend_cap: "Waiting for budget.", concurrency_cap: "Waiting for capacity.", merge_hold: "Merge on hold.",
-  hands_off: "Autopilot paused.", forge_paused: "Forge polling paused.", head_moved: "The branch changed.",
-  verifier_failed: "Verification failed.", enqueue_failed: "Queueing failed.", dispatch_failed: "Dispatch failed.",
-  reverted: "Change reverted.",
+  checks_failed: "Check the failed CI jobs on the pull request.", review_blocked: "Resolve the outstanding review feedback.",
+  round_cap: "Review limit reached. Review the remaining feedback on this computer.",
+  seats_needed: "Check reviewer availability.", spec_approval: "Review the specification on this computer.",
+  triage_human: "Review the triage request on this computer.",
+  spend_cap: "Waiting for budget. Check the project limit on this computer.",
+  concurrency_cap: "Waiting for capacity. Check active runs.", merge_hold: "Review the merge hold on the pull request.",
+  hands_off: "Autopilot paused. Check project settings.", forge_paused: "Check forge polling on this computer.",
+  head_moved: "The branch changed. Review the latest commit.",
+  verifier_failed: "Review the failed verification step.", enqueue_failed: "Check the queue on this computer.",
+  dispatch_failed: "Review the failed dispatch on this computer.", reverted: "Review the reverted change.",
 };
 
 function localIdentity(link: string | undefined) {
@@ -153,7 +175,8 @@ function localIdentity(link: string | undefined) {
     && buildThreadUrl(parsed) === link ? buildThreadIdentityKey(parsed.backend, parsed.threadId) : undefined;
 }
 
-function autopilot(run: FactoryRun, project: Project, threads: Map<string, Visible>, now: number): Row | undefined {
+function autopilot(run: FactoryRun, project: Project, threads: Map<string, Visible>, now: number,
+  index: NavigationQueryIndex, live: LiveInputs | undefined, source: FactoryBoardSource): Row | undefined {
   if (run.projectKey !== project.key || run.status === "cancelled" || run.status === "taken_over") return;
   const role = run.activeRole?.toLowerCase();
   const current = role && Object.hasOwn(run.threads, role) ? run.threads[role as keyof FactoryRun["threads"]] : undefined;
@@ -170,13 +193,18 @@ function autopilot(run: FactoryRun, project: Project, threads: Map<string, Visib
   const row: Row = { kind: "autopilot", state: "recent", updatedAt: number(run.updatedAt),
     title: pr ? "Pull request #" + pr : "Autopilot", thread: local && ref(local.thread) };
   if (run.status === "completed") return row;
+  const wait = local && operatorWait(index, local.thread, live);
+  if (wait) return { ...row, state: "needs_you", detail: wait };
   const detail = run.blockerKind && Object.hasOwn(blockers, run.blockerKind) ? blockers[run.blockerKind] : undefined;
   if (run.status === "needs_you") return { ...row, state: "needs_you", detail: detail ?? "Review this run on the owner." };
   const until = number(run.snoozedUntil);
   if (run.status === "paused" || (until && until > now)) return { ...row, state: "paused", detail: detail ?? "Autopilot paused.",
     until: until && until > now ? until : undefined };
-  if (detail || run.status === "waiting") return { ...row, state: "held", detail: detail ?? "Waiting for Autopilot." };
-  return local && isNavigationThreadRunning(local.thread) ? { ...row, state: "working" }
+  if (detail) return { ...row, state: "held", detail };
+  if (run.status === "waiting") return { ...row, state: "queued", detail: "Waiting for checks or review." };
+  const turn = current && local && source.activeTurnId(ref(local.thread));
+  return run.status === "active" && local?.thread.threadStatus === "active" && turn && !turn.startsWith("pending:")
+    ? { ...row, state: "working" }
     : { ...row, state: "unknown", partial: true, detail: "Autopilot activity is unconfirmed." };
 }
 
@@ -221,9 +249,11 @@ function addNotices(notices: ReturnType<typeof selectNotices>, projects: Map<str
 }
 
 const backlogDetail = {
-  capacity: "Waiting for capacity or placement.", harness: "Waiting for a harness.", dependency: "Waiting for dependencies.",
+  capacity: "Check available workers and placement on this computer.", harness: "Check harness availability on this computer.",
+  dependency: "Check the unfinished prerequisites in the tracker.",
   review: "Review this item on the owner.", dispatch: "Waiting for dispatch.", ownership: "Existing work blocks dispatch.",
-  deferred: "Work deferred.", pending: "Task activity is unconfirmed.",
+  deferred: "Check the deferred item in the tracker.", pending: "Task activity is unconfirmed.",
+  ci: "Waiting for CI.", external: "Waiting for external review.", hold: "Review the dispatch hold on this computer.",
 };
 
 function summarize(project: Project, source: FactoryBoardSource, lease: string | undefined,
@@ -241,7 +271,8 @@ function summarize(project: Project, source: FactoryBoardSource, lease: string |
     ...(delivery?.enrolled ? ["delivery" as const] : []),
     ...(launch ? ["launch" as const] : []),
   ];
-  const checks = channels.map(channel => source.checks.read(key, channel, lease));
+  const checks = channels.map(channel => source.checks.read(key, channel, lease)
+    ?? (channel === "launch" && inventory && project.empty ? source.checks.emptyProjectLaunch(lease) : undefined));
   const ages = checks.map(check => number(check?.successAt) !== undefined ? number(now - check!.successAt!) : undefined);
   if (ages.length && ages.every(age => age !== undefined)) result.checkedAgoMs = Math.max(...ages);
   // An unavailable inventory or launch check affects the summary, not the
@@ -251,15 +282,15 @@ function summarize(project: Project, source: FactoryBoardSource, lease: string |
   const age = ages[deliveryIndex];
   if (delivery?.mode === "live" && backlog && age !== undefined && age < 3 * backlog.interval) {
     for (const item of backlog.backlog ?? []) {
-      rows.push({ kind: "backlog", title: "Backlog", state: item.state, detail: backlogDetail[item.category],
+      rows.push({ kind: "backlog", title: item.key ?? "Backlog", state: item.state, detail: backlogDetail[item.category],
         updatedAt: number(item.updatedAt), partial: item.state === "unknown" || undefined });
     }
   }
-  if (assignment?.automation?.paused || delivery?.enrolled && delivery.mode === "dry_run"
+  if (launch && assignment.automation?.paused || delivery?.enrolled && delivery.mode === "dry_run"
     || inventory && !source.polling(key) || checks.some(check => check?.state === "paused")) {
     return unavailable("paused", "A Factory scheduler is paused.");
   }
-  if (!channels.length || checks.some(check => check?.state === "not_checking")) {
+  if (!channels.length || launch && !hasFactoryLaunchGrant(key, config) || checks.some(check => check?.state === "not_checking")) {
     return unavailable("not_checking", "This computer is not checking this project.");
   }
   if (checks.some(check => check?.state === "failed")) return unavailable("failed", "A Factory check failed.");
@@ -303,23 +334,31 @@ export function factoryBoard(index: NavigationQueryIndex, cards: readonly Thread
   }
 
   const rows: Row[] = [];
-  let capped = overflow || notices.overflow || runs.length > 100 || index.coverage?.state !== "complete"
-    || !source || source.checks.enrollmentPartial;
+  const incomplete = notices.overflow || runs.length > 100 || index.coverage?.state !== "complete" || !source;
+  let capped = incomplete || overflow || source?.checks.enrollmentPartial;
   const selected = ordered.filter(project => project.rows.length || isFactoryProjectTracked(project.key, config)
     || source?.checks.hasDelivery(project.key));
   const current: { project: Project; run: FactoryRun }[] = [];
   const identities = new Set<string>();
   if (source && config && lease) {
+    if (selected.some(project => project.empty && hasFactoryLaunchGrant(project.key, config))) {
+      if (live && !live.ready) for (const project of selected) project.empty = false;
+      else checkEmptyProjects(index, projects);
+    }
     for (const project of selected.slice(0, READ_LIMIT)) {
       if (!isFactoryProjectTracked(project.key, config)) continue;
       const remaining = 100 - current.length;
       if (!remaining) {
         capped = true;
-        break;
+        project.partial = true;
+        continue;
       }
       try {
         const recent = source.runs(project.key, remaining + 1);
-        if (recent.length > remaining) capped = true;
+        if (recent.length > remaining) {
+          capped = true;
+          project.partial = true;
+        }
         for (const run of recent.slice(0, remaining)) {
           current.push({ project, run });
           for (const link of [run.linkedThread?.threadRef, ...Object.values(run.threads)]) {
@@ -334,7 +373,7 @@ export function factoryBoard(index: NavigationQueryIndex, cards: readonly Thread
   }
   const owners = visibleThreads(index, identities);
   for (const { project, run } of current) {
-    const row = autopilot(run, project, owners, now);
+    const row = autopilot(run, project, owners, now, index, live, source!);
     if (row) project.rows.push(row);
   }
   for (const [position, project] of selected.entries()) {
@@ -351,7 +390,7 @@ export function factoryBoard(index: NavigationQueryIndex, cards: readonly Thread
     for (const row of project.rows) rows.push({ ...row, ...place });
     rows.push({ ...summary, ...place });
   }
-  if (capped || rows.length > ROW_LIMIT) {
+  if (incomplete) {
     for (const row of rows) {
       if (row.kind !== "project") continue;
       row.partial = true;

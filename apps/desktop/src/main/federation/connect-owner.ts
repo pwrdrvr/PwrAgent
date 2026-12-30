@@ -286,6 +286,7 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
       // operator queue, request payloads or question history for a board read.
       input: thread => registry.hasNavigationInputRequest(thread),
       questions: getLocalOpenQuestionThreadKeys(),
+      ready: !registry.isRestartGateClosed?.() && registry.getStartupProviderRefreshStatus?.()?.state === "ready",
     }),
     todos: {
       list: async thread => {

@@ -5,6 +5,7 @@ import { Pwf3ConnectVersion } from "@pwragent/shared/contracts/pwf3";
 import { connectFactoryBoardRow } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import { PendingServerRequests } from "../app-server/pending-server-requests";
 import { FactoryBoardChecks, installFactoryBoardSource } from "../factory/factory-board-checks";
 import { raiseFactoryRunNotice } from "../factory/factory-run-notice";
 import { setOpenQuestionSource } from "../operator-requests/open-question-thread-keys";
@@ -80,7 +81,9 @@ it("links a real owner notice to its exact Inbox item, withholds project-only li
   const raw = await phone.viewer.read("collection.read", request, m2);
   const rows = (raw.get(6) as unknown[]).map(row => decodeValue(connectFactoryBoardRow, row));
   expect(JSON.stringify(rows)).not.toMatch(/private|confidential/i);
-  expect(rows.find(row => row.kind === "workflow")).toMatchObject({ state: "held", detail: "Waiting for budget.", until });
+  expect(rows.find(row => row.kind === "workflow")).toMatchObject({
+    state: "held", detail: "Waiting for budget. Check the project limit on this computer.", until,
+  });
   expect(rows.filter(row => row.kind === "notice")).toHaveLength(2);
   expect(rows.find(row => row.kind === "notice" && !row.todoId)?.thread).toBeUndefined();
   expect(rows.find(row => row.todoId === card.id)).toMatchObject({ thread: work, state: "needs_you" });
@@ -119,12 +122,14 @@ it("projects live native decisions and async questions ahead of working on the e
     });
   }
   const questions = new Set<string>();
-  const pending = new Map<string, object>();
+  const pending = new PendingServerRequests();
+  const decisions = new Set<string>();
   setOpenQuestionSource({ getOpenQuestionThreadKeys: () => questions });
   onTestFinished(() => setOpenQuestionSource(undefined));
   const registry = {
     onEvent: () => () => {},
-    hasNavigationInputRequest: ({ backend, threadId }: typeof work) => pending.has(backend + ":" + threadId),
+    hasNavigationInputRequest: ({ backend, threadId }: typeof work) =>
+      decisions.has(backend + ":" + threadId) || !!pending.latestFor(backend, threadId),
     listPendingServerRequests: () => { throw new Error("must not list request bodies"); },
   };
   const port = connectOwnerPort(registry as unknown as Parameters<typeof connectOwnerPort>[0], {} as Parameters<typeof connectOwnerPort>[1]);
@@ -144,15 +149,23 @@ it("projects live native decisions and async questions ahead of working on the e
     expect(JSON.stringify(rows)).not.toMatch(/private|secret|command|token|credential/i);
     return rows.filter(row => row.kind === "workflow");
   };
-  pending.set("claude:builder", { reason: "private" });
+  function request(backend: "codex" | "claude", method: string) {
+    pending.set(backend, { backend, resolve: vi.fn(), reject: vi.fn(), notification: { method, params: {
+      threadId: "builder", turnId: "turn", requestId: "test", prompt: "private command",
+      justification: "token", acpMcpToolDetail: "secret credential",
+    } } });
+  }
+  request("claude", "turn/requestApproval");
   expect((await read()).map(row => row.state)).toEqual(["working", "working"]);
-  for (const kind of ["decision", "approval", "question"]) {
+  for (const kind of ["decision", "turn/requestApproval", "item/tool/requestUserInput", "question"]) {
     if (kind === "question") questions.add("codex:builder");
-    else pending.set("codex:builder", { kind, prompt: "private command", reason: "token", tool: "secret credential" });
+    else if (kind === "decision") decisions.add("codex:builder");
+    else request("codex", kind);
     const rows = await read();
     expect(rows[0]).toMatchObject({ state: "needs_you", thread: work, title: "Fix builder" });
     expect(rows[1]).toMatchObject({ state: "working", thread: { threadId: "other" } });
-    pending.delete("codex:builder");
+    pending.delete("codex");
+    decisions.clear();
     questions.clear();
     expect((await read()).every(row => row.state === "working")).toBe(true);
   }
