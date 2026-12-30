@@ -29,7 +29,7 @@ import {
   PWF3_VISUALIZATION_PREVIEW_VERSION,
   PWF3_VISUALIZATION_SNAPSHOT_VERSION,
   PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, PWF3_LINK_REFUSAL_VERSION, PWF3_GIT_WORKSPACE_VERSION,
-  PWF3_WINDOW_SUMMARY_VERSION, PWF3_VOICE_MERGE_VERSION, PWF3_GIT_REVIEW_VERSION,
+  PWF3_USAGE_TIMELINE_VERSION, PWF3_WINDOW_SUMMARY_VERSION, PWF3_VOICE_MERGE_VERSION, PWF3_GIT_REVIEW_VERSION,
   WireErrorCode as E, wireRetryable,
   type DetCbor,
 } from "./pwf3";
@@ -42,7 +42,7 @@ import {
 import { FACTORY_BUILDER_ISOLATION } from "./durable-turn-requests";
 import { QUEUED_DISPLAY_TEXT_MAX_RAW } from "../queued-display-text";
 import { acpRuntime, runtime, selection, selectionRequest } from "./pwf3-selected-detail";
-import { activityReport, activityWindow, analysisOptions, analysisReport, family, familyOptions, pricing } from "./pwf3-pricing";
+import { activityReport, activityTimelineReport, activityWindow, analysisOptions, analysisReport, family, familyOptions, pricing } from "./pwf3-pricing";
 import { checkoutAction, checkoutOutcome, checkoutQuery, checkoutReply } from "./pwf3-checkouts";
 import { placement, parentMutation, parentReply, childOrder, ordered, mount } from "./pwf3-placement";
 import { deliveryAction, destinationQuery, destinationReply } from "./pwf3-messaging";
@@ -1284,6 +1284,8 @@ const originalContext = row({
 const original = row({
   attachmentId: id, name: label, mimeType: id, sizeBytes: u32, sha256: text(64, 64), receivedAt: u64, expiresAt: u64,
 });
+
+const activityTimelineReply = row({ items: array(totals, 200), nextCursor: opt(cursor), report: opt(activityTimelineReport) });
 
 function buildQueries() {
   const nav = query(1, 1n);
@@ -2961,9 +2963,15 @@ function buildRegistry() {
         selector.facts ? { additionalProfiles: [[2, 5]] } : {});
       continue;
     }
-    if (tag === "usage.activity" || tag === "usage.analysis" || tag === "output.inspect") {
+    if (tag === "usage.activity") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
-        "window" in selector || "options" in selector || "source" in selector ? { profileVersion: 5 } : {});
+        selector.window?.includeTimeline ? { profileVersion: PWF3_USAGE_TIMELINE_VERSION, responseSchema: activityTimelineReply }
+          : "window" in selector ? { profileVersion: 5 } : {});
+      continue;
+    }
+    if (tag === "usage.analysis" || tag === "output.inspect") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag }, ({ selector }) =>
+        "options" in selector || "source" in selector ? { profileVersion: 5 } : {});
       continue;
     }
     if (tag === "tcp.servers") {

@@ -62,6 +62,7 @@ import {
   ensureThreadUsageActivitySchema,
   THREAD_USAGE_ACTIVITIES_MOVED_META_KEY,
 } from "./thread-usage-activities";
+import { ensureThreadUsageCheckpointSchema } from "./thread-usage-checkpoints";
 import {
   attachSqliteWriteMetrics,
   isSqliteWriteMetricsEnabled,
@@ -2452,6 +2453,7 @@ export class StateDb {
       ensureThreadSubAgentSchema(db);
       ensureThreadManagedMembershipSchema(db);
       ensureThreadUsageActivitySchema(db);
+      ensureThreadUsageCheckpointSchema(db);
       if (!tableColumnExists(db, "thread_usage_turns", "acp_compaction_before_tokens")) {
         db.transaction(() => {
           if (!tableColumnExists(db, "thread_usage_turns", "acp_compaction_before_tokens")) {

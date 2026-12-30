@@ -141,6 +141,14 @@ function startCases(marked: boolean): Witness[] {
 }
 const catalog = { ...phone, floor: 25, change: "computerCatalog", method: "connect.computers" };
 const scan = new Uint8Array(16).fill(1), selected = new Uint8Array(16).fill(2), next = new Uint8Array(16).fill(3);
+const usageLine = tuple("codex", "thread", "openai", "USD", 7, 10, 2, 4, 6, 0, 12).set(15, 4).set(18, 100).set(37, 2)
+  .set(39, "priced").set(47, "turn").set(51, "live").set(54, "pending").set(57, 1).set(58, "line");
+const usageRow = tuple(usageLine, "Title", 200);
+const usageReply = (item: Map<number, DetCbor>) => tuple([]).set(3, tuple([item], false, 300, []));
+// The corpus's own requests, so each gate is explained by a witness.
+const usageWindow = (timeline: boolean) => tuple("usage.activity",
+  tuple(tuple("x", "x")).set(4, timeline ? tuple(0, 0).set(4, true) : tuple(0, 0)));
+const timeline = { change: "usageTimeline", profile: 2, floor: 23, grant: 3n, method: "domain.read" };
 const witnesses: Witness[] = [
   { ...catalog, request: tuple("scan"), reply: tuple(scan, [], next) },
   { ...catalog, request: tuple("scan", scan, next), reply: tuple(scan, [tuple("owner", "Office", 7, 16, "ABCDEF12", false)]) },
@@ -151,6 +159,9 @@ const witnesses: Witness[] = [
   { ...admission, method: "connect.admitStart", request: minimalReference, reply: false, grant: 7n },
   { ...admission, method: "connect.admitStart", request: reference, reply: true, grant: 7n },
   { ...admission, method: "connect.checkStart", request: tuple("x"), reply: true, grant: 15n },
+  { ...timeline, request: usageWindow(false), reply: usageReply(usageRow), plain: true },
+  { ...timeline, request: usageWindow(true),
+    reply: usageReply(new Map(usageRow).set(6, true).set(7, [tuple(110, 190, 1, 2, 0, 1, 3)])) },
   { ...snapshot, request: tuple("download", "preview", previewTarget, tuple().set(8, "/other.html")), reply: previewReply, plain: true },
   { ...snapshot, request: tuple("download", "preview", previewTarget, tuple().set(8, "/chart.html").set(9, "message").set(10, "turn")),
     reply: tuple(tuple("id", new Uint8Array(32), 1, "chart.html", "application/vnd.pwragent.visualization+html", "owner", 30000, "preview"),

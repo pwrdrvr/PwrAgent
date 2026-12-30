@@ -39,7 +39,8 @@ them.
   superseded rows do not contribute.
 - Boundary-crossing, unfinished and unattributed rows remain inspectable
   through the **not counted** link, each with its reason. Their whole-row
-  prices are never assigned to the window or prorated.
+  prices are never added to the total. What they used inside the window is
+  stated separately, under [Cost attribution](#cost-attribution).
 - A row with no recorded completion is read only while its last ledger update
   falls inside the window. A turn whose end was never observed (an interrupted
   turn, or an ACP turn that never reported one) recorded nothing after that
@@ -76,6 +77,55 @@ them.
   the RPC are reported as partial coverage. Remote reads use the existing
   `thread_detail` capability. Titles are fetched for the bounded result
   through the search-document identity index.
+
+## Cost attribution
+
+A turn's price lands whole where the turn ended. A seven-hour turn that ends
+at 10:01 PM therefore puts all of its cost in the 10 PM bar, though most of it
+was used earlier and perhaps before a reset. Turns still running are in no bar.
+The page states both readings and never mixes them.
+
+- The strip above the chart appears when any turn crosses the period's edge or
+  has no end. **Used in this period** is the list price of everything reported
+  in it, whichever turn it belongs to. Every other figure is the part of that
+  one group of turns used, so they add up to it, with the turns' whole cost
+  beside it where that is more. **Completed turns** is the page's total.
+  **Carried in** is turns that began earlier and ended here. **Running now** is
+  turns their owner is running. **No recorded end** is open turns that no owner
+  says are running, including those of older peers. **Finished later** is turns
+  that ended after a past period.
+- **Place cost** switches the chart. **At completion**, the default, puts each
+  completed turn in the bar where it ended, and hatches a bar when at least a
+  tenth of it was used before the bar began. **When used** puts cost in the
+  bars where it was reported, including turns outside the total, and hatches
+  the estimated part.
+  Threads, models and accounts then rank and take their chart colors by what
+  they used in the period, so a carried-in or running turn is named.
+  Selecting a bar lists the completed turns that used something in it, and links
+  to the turns outside the total that did, each with its part of the bar.
+- Selecting a turn that crossed its own account's reset shows its cost before
+  and after it. A reset is one seen between two readings, or the start of the
+  limit's current window.
+- Every figure is list price. None is a share of a plan: a limit's percentage
+  is account-wide and is never divided among threads.
+
+**Measured or estimated.** The owner keeps a turn's running totals in
+`thread_usage_checkpoints`. When an update falls in a later 5-minute step than
+the line's previous update, the totals being replaced are kept, in the same
+transaction. Usage is placed exactly at every 5-minute boundary, and so in
+every hour. A reset that falls inside a step can split the usage reported
+across it. That part, and every turn recorded before checkpoints existed or by
+an older peer, is spread evenly over the time it is known to span. Such
+figures are marked **est.** and the strip says how much of the total they are.
+A checkpoint is priced at the turn's final average rate for each token type,
+so the parts always add up to the turn. When a turn has only a
+provider-reported price, the recorded running cost is used. A background
+helper rollup is placed at its completion.
+
+An owner thins the checkpoints it returns to one per hour or chart bar, plus
+the first after each window edge. It sends them, and the running mark, only
+when asked (`includeTimeline`). Over Federation both need `THREADS_CORE` v23.
+An older owner is not asked, and its rows are estimated.
 
 ## Account limits
 

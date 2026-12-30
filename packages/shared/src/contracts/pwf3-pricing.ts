@@ -2,7 +2,7 @@ import type { TaskLineageNode } from "../assigned-agents";
 import type { ReadThreadFamilyPricingResponse } from "../thread-family-pricing";
 import type { AppServerReadThreadResponse } from "./normalized-app-server";
 import { backend } from "./pwf3-navigation-fields";
-import type { ReadUsageActivityResponse, AnalyzeUsageActivityResponse } from "./usage-activity";
+import type { ReadUsageActivityResponse, AnalyzeUsageActivityResponse, UsageActivityRow } from "./usage-activity";
 import { SchemaError, array, bool, enumeration as one, literal, optional as opt, recursive, struct as row, text, u53, type Schema } from "./pwf3-schema";
 import { usd } from "./pwf3-selected-detail";
 
@@ -114,10 +114,15 @@ const limitFields = {
 const observation = row({
   observedAt: u53, provider: opt(id), accountKey: opt(label), planType: opt(label), limits: array(row(limitFields), 512),
 });
-export const activityWindow = row({ from: u53, to: u53, includeAccountTokenUsage: opt(bool) });
-export const activityReport: Schema<ReadUsageActivityResponse> = row({
-  rows: array(row({ line, title: label, updatedAt: u53, accountKey: opt(label),
-    rollup: opt(row({ kind: id, count: u53, groupKey: opt(label) })) }), 16384),
+export const activityWindow = row({ from: u53, to: u53, includeAccountTokenUsage: opt(bool), includeTimeline: opt(literal(true)) });
+const activityRow = { line, title: label, updatedAt: u53, accountKey: opt(label),
+  rollup: opt(row({ kind: id, count: u53, groupKey: opt(label) })) };
+const checkpoint = row({
+  previousAt: u53, at: u53, uncachedInputTokens: u53, cachedInputTokens: u53, cacheWriteInputTokens: u53,
+  outputTokens: u53, totalCostMicros: u53,
+});
+const report = (item: Schema<UsageActivityRow>): Schema<ReadUsageActivityResponse> => row({
+  rows: array(item, 16384),
   truncated: bool, readAt: u53,
   rateLimits: array(row({ ...limitFields, limitName: opt(label), remaining: opt(quantity), windowSeconds: opt(quantity) }), 512),
   limitObservation: opt(observation), limitHistory: opt(array(observation, 8192)),
@@ -131,6 +136,11 @@ export const activityReport: Schema<ReadUsageActivityResponse> = row({
       currentStreakDays: opt(u53), longestStreakDays: opt(u53) })),
   }), 512)),
 });
+export const activityReport = report(row(activityRow));
+/** THREADS_CORE v23. Only a viewer that asks can read when a turn's usage was reported. */
+export const activityTimelineReport = report(row({
+  ...activityRow, running: opt(literal(true)), checkpoints: opt(array(checkpoint, 8928)),
+}));
 export const analysisOptions = row({
   turnId: opt(id), model: id, modelBackend: opt(modelBackend), entryLimit: u53, characterLimit: u53,
 });
