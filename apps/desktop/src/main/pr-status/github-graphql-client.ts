@@ -71,7 +71,7 @@ const graphqlLog = getMainLogger("pwragent:pr-graphql");
  */
 
 /** How many aliased PR lookups go into one GraphQL request. */
-const DEFAULT_BATCH_SIZE = 40;
+export const GITHUB_PR_BATCH_SIZE = 40;
 /**
  * Check suites read per head commit. A commit carries one suite per workflow
  * run plus one per installed checks app; PwrAgent's own heads carry at most 9.
@@ -1123,7 +1123,7 @@ export class GithubGraphqlPrClient {
       options.sleep
       ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.now = options.now ?? (() => Date.now());
-    this.batchSize = Math.max(1, options.batchSize ?? DEFAULT_BATCH_SIZE);
+    this.batchSize = Math.max(1, options.batchSize ?? GITHUB_PR_BATCH_SIZE);
     this.onRepositoryAccess = options.onRepositoryAccess;
     this.onAuthenticationFailure = options.onAuthenticationFailure;
   }

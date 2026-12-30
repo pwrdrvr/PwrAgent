@@ -3,22 +3,34 @@ import type { OwnerThreadIdentity } from "./thread-storage.js";
 export const AGENT_REVIEW_LIMIT = 3;
 
 export type OperatorReviewInput = { turnId: string; observedAt?: number };
-type ReviewAttempt = { turnId: string; diff?: string };
+type ReviewAttempt = {
+  turnId: string;
+  diff?: string;
+  /** Canonical destination PRs. A new head changes the diff, never the identity. */
+  pullRequestKeys?: readonly string[];
+};
 
 export type AgentReviewAdmission = OwnerThreadIdentity & ReviewAttempt & {
   /** True when the claiming turn itself is a genuine non-review-fix operator turn. */
   isOperatorTurn?: boolean;
+  /** Owner-verified repairs that merged before this new PR opened. Never persisted as authority. */
+  mergedRepairKeys?: readonly string[];
+  /** Resolve historical keys at claim time, including renames learned during the forge read. */
+  canonicalizePrKey?: (key: string) => string;
 };
+type ReviewClaim = Omit<AgentReviewAdmission, keyof OwnerThreadIdentity>;
 type AgentReviewBudgetWindow = {
   /** Last genuine operator turn that cleared or anchored this window. */
   operatorTurnId?: string;
   attempts: ReviewAttempt[];
   /**
    * True once a review-fix or merge-conflict repair turn runs (or any turn
-   * addresses a review finding). Blocks non-operator `start_review` calls
-   * until a genuine non-review-fix operator turn rearms the budget.
+   * addresses a review finding). Only a genuine non-review-fix operator
+   * turn clears this lock and rearms the budget.
    */
   lockedAfterRepair?: true;
+  /** Absent on legacy locks and repairs without reliable PR provenance. Those lock the whole thread. */
+  repairedPullRequestKeys?: readonly string[];
 };
 export type AgentReviewBudget = AgentReviewBudgetWindow & {
   /** Legacy field written by older builds; read as fallback for `operatorTurnId`. */
@@ -38,7 +50,17 @@ export interface AgentReviewAdmissionStore {
   readAgentReviewBudget(thread: OwnerThreadIdentity): AgentReviewBudget | undefined;
   claimAgentReview(request: AgentReviewAdmission): AgentReviewRefusal | undefined;
   rearmAgentReviews(thread: OwnerThreadIdentity, operatorInput: OperatorReviewInput): void;
-  recordAgentReviewRepair(thread: OwnerThreadIdentity, turnId?: string): void;
+  recordAgentReviewRepair(
+    thread: OwnerThreadIdentity,
+    turnId?: string,
+    pullRequestKeys?: readonly string[],
+    canonicalizePrKey?: (key: string) => string,
+  ): void;
+}
+
+/** The budget and the status cache can have observed different repository names. */
+export function reviewRepairStatusKeys(keys: readonly string[], canonicalizePrKey?: (key: string) => string): readonly string[] {
+  return canonicalizePrKey ? [...new Set([...keys, ...keys.map(canonicalizePrKey)])] : keys;
 }
 
 function budgetOperatorTurnId(current: AgentReviewBudget | undefined): string | undefined {
@@ -51,6 +73,7 @@ function budgetWindow(current: AgentReviewBudget | undefined): AgentReviewBudget
     ...(operatorTurnId ? { operatorTurnId } : {}),
     attempts: current?.attempts ?? [],
     ...(current?.lockedAfterRepair ? { lockedAfterRepair: true as const } : {}),
+    ...(current?.repairedPullRequestKeys ? { repairedPullRequestKeys: current.repairedPullRequestKeys } : {}),
   };
 }
 
@@ -73,46 +96,69 @@ export function rearmAgentReviewBudget(
 /**
  * Record a review-fix or merge-conflict repair turn on the thread. If the turn
  * had just rearmed the budget as an operator turn, restore the earlier window
- * first (undoing any review it queued before addressing a finding), then lock
- * non-operator `start_review` calls until the next genuine operator turn.
+ * first (undoing any review it queued before addressing a finding). Repairs
+ * accumulate. An unattributed repair can widen a scoped lock, never narrow it.
  */
 export function recordAgentReviewRepair(
   current: AgentReviewBudget | undefined,
   turnId?: string,
+  pullRequestKeys?: readonly string[],
 ): AgentReviewBudget | undefined {
-  if (turnId && current?.operatorTurnId === turnId && current.beforeOperatorTurn) {
-    return { ...current.beforeOperatorTurn, lockedAfterRepair: true };
-  }
-  if (current?.lockedAfterRepair) return undefined;
-  return { ...budgetWindow(current), lockedAfterRepair: true };
+  const restore = turnId && current?.operatorTurnId === turnId ? current.beforeOperatorTurn : undefined;
+  const previous = restore ?? budgetWindow(current);
+  const { repairedPullRequestKeys: existing, ...window } = previous;
+  const scoped = pullRequestKeys?.length && (!previous.lockedAfterRepair || existing?.length);
+  const keys = scoped ? [...new Set([...(existing ?? []), ...pullRequestKeys])] : undefined;
+  if (!restore && previous.lockedAfterRepair && keys?.length === existing?.length) return undefined;
+  return { ...window, lockedAfterRepair: true, ...(keys ? { repairedPullRequestKeys: keys } : {}) };
+}
+
+/** The set the owner must prove merged before admitting a first review of a new PR. */
+export function requiredReviewMerges(
+  window: AgentReviewBudgetWindow,
+  pullRequestKeys: readonly string[] | undefined,
+  canonicalizePrKey: (key: string) => string = (key) => key,
+): readonly string[] | undefined {
+  const repaired = window.repairedPullRequestKeys;
+  if (!window.lockedAfterRepair || !repaired?.length || pullRequestKeys?.length !== 1) return undefined;
+  const key = pullRequestKeys[0] && canonicalizePrKey(pullRequestKeys[0]);
+  const samePr = (previous: string) => canonicalizePrKey(previous) === key;
+  if (!key || repaired.some(samePr) || window.attempts.some((attempt) => attempt.pullRequestKeys?.some(samePr))) return undefined;
+  return repaired;
 }
 
 function effectiveWindow(
   current: AgentReviewBudget | undefined,
   request: Pick<AgentReviewAdmission, "turnId" | "isOperatorTurn">,
-): { attempts: ReviewAttempt[]; lockedAfterRepair: boolean } {
-  if (!current) return { attempts: [], lockedAfterRepair: false };
+): AgentReviewBudgetWindow {
+  if (!current) return { attempts: [] };
   if (request.isOperatorTurn && (current.attempts.length > 0 || current.lockedAfterRepair)
     && budgetOperatorTurnId(current) !== request.turnId) {
-    return { attempts: [], lockedAfterRepair: false };
+    return { attempts: [] };
   }
-  return { attempts: current.attempts, lockedAfterRepair: Boolean(current.lockedAfterRepair) };
+  return budgetWindow(current);
 }
 
 export function canClaimAgentReview(
   current: AgentReviewBudget | undefined,
-  request: Pick<AgentReviewAdmission, "turnId" | "diff" | "isOperatorTurn">,
+  request: ReviewClaim,
 ): AgentReviewRefusal | undefined {
   return reviewRefusal(effectiveWindow(current, request), request);
 }
 
 function reviewRefusal(
-  window: { attempts: ReviewAttempt[]; lockedAfterRepair: boolean },
-  request: ReviewAttempt,
+  window: AgentReviewBudgetWindow,
+  request: ReviewClaim,
 ): AgentReviewRefusal | undefined {
   if (window.attempts.some(({ turnId }) => turnId === request.turnId)) return "duplicate_turn";
   if (window.attempts.length >= AGENT_REVIEW_LIMIT) return "limit";
-  if (window.lockedAfterRepair) return "after_repair";
+  if (window.lockedAfterRepair) {
+    const { canonicalizePrKey } = request;
+    const required = requiredReviewMerges(window, request.pullRequestKeys, canonicalizePrKey);
+    if (!required || !request.mergedRepairKeys) return "after_repair";
+    const merged = new Set(canonicalizePrKey ? request.mergedRepairKeys.map(canonicalizePrKey) : request.mergedRepairKeys);
+    if (!required.every((key) => merged.has(canonicalizePrKey?.(key) ?? key))) return "after_repair";
+  }
   if (request.diff && window.attempts.some(({ diff }) => diff === request.diff)) return "duplicate_diff";
   return undefined;
 }
@@ -131,8 +177,13 @@ export function claimAgentReviewBudget(
     request.turnId === budgetOperatorTurnId(current) ? current?.beforeOperatorTurn : budgetWindow(current)
   );
   return {
+    ...window,
     ...(operatorTurnId ? { operatorTurnId } : {}),
-    attempts: [...window.attempts, { turnId: request.turnId, ...(request.diff ? { diff: request.diff } : {}) }],
+    attempts: [...window.attempts, {
+      turnId: request.turnId,
+      ...(request.diff ? { diff: request.diff } : {}),
+      ...(request.pullRequestKeys ? { pullRequestKeys: request.pullRequestKeys } : {}),
+    }],
     ...(beforeOperatorTurn ? { beforeOperatorTurn } : {}),
   };
 }

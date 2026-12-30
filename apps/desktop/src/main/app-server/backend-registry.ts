@@ -1591,6 +1591,8 @@ export class DesktopBackendRegistry {
   >();
   private codexMessageContextTurnSequence = 0;
   private readonly codexMessageContextTurnObservations = new Map<string, Map<string, number>>();
+  /** The notification may be the only acknowledgement of a Codex turn start. */
+  private readonly earlyRepairStarts = new WeakSet<StartingTurnOrigin>();
   private readonly acceptedThreadControlRequests = new Map<
     string,
     AcceptedThreadControlRequest
@@ -2062,12 +2064,13 @@ export class DesktopBackendRegistry {
     terminalObserved = false,
   ): void {
     if (!entry) return;
+    const alreadyLocked = entry.reviewFix && this.earlyRepairStarts.has(this.context.turnState.startingOrigin(entry));
     this.context.turnState.bindStartingOrigin(entry, turn);
     const identity = { ...turn, backend: entry.backend };
     const isPendingCodexTurn = entry.backend === "codex" && isPendingTurnId(turn.threadId, turn.turnId);
-    if (entry.reviewFix || this.isReviewFixTurn(identity)) {
-      this.managedReviewService.observeRepairReviewInput(identity);
-    } else if (!isPendingCodexTurn) {
+    if (entry.reviewFix) {
+      if (!alreadyLocked) this.managedReviewService.observeRepairReviewInput(identity, entry.origin);
+    } else if (!isPendingCodexTurn && !this.isReviewFixTurn(identity)) {
       this.managedReviewService.observeOperatorReviewInput(identity, entry.turnInputSource);
     }
     if ((entry.turnInputSource !== undefined || entry.reviewFix) && !terminalObserved
@@ -2163,6 +2166,10 @@ export class DesktopBackendRegistry {
 
   setThreadPullRequestCanonicalizer(canonicalizer: ThreadPullRequestCanonicalizer | null | undefined): void {
     this.forgeToolBridge.setThreadPullRequestCanonicalizer(canonicalizer);
+  }
+
+  setReviewPullRequestLookup(lookup: Parameters<ManagedReviewService["setReviewPullRequestLookup"]>[0]): void {
+    this.managedReviewService.setReviewPullRequestLookup(lookup);
   }
 
   setPullRequestReferenceResolver(resolver: PullRequestReferenceResolver | null | undefined): void {
@@ -3888,10 +3895,10 @@ export class DesktopBackendRegistry {
         update: (identity, request, context) => {
           const turn = context?.turnId ? { ...identity, turnId: context.turnId } : undefined;
           const outcome = reviews.update(identity, request, turn && {
-            beforeAddressingFinding: () => {
+            beforeAddressingFinding: (review) => {
               // Both writes share the review transaction in the profile database.
               if (this.isLiveDynamicToolCall(turn.backend, turn)) {
-                this.managedReviewService.recordReviewRepairInTransaction(turn);
+                this.managedReviewService.recordReviewRepairInTransaction(turn, review.context);
               }
             },
           });
@@ -31593,9 +31600,19 @@ export class DesktopBackendRegistry {
         const canTransferPending = this.context.turnState.transferPendingCodexTurnInputSource(threadId, turnId, observedTurnSequence);
         if (canTransferPending) {
           const turn = { backend: "codex" as const, threadId, turnId };
-          if (pendingReviewFix || this.isReviewFixTurn(turn)) {
-            this.managedReviewService.observeRepairReviewInput(turn);
-          } else if (pendingSource !== undefined) {
+          // A placeholder and a dynamically addressed finding already persisted
+          // their repairs. An unbound start may never get its RPC reply.
+          if (pendingSource === undefined && !isPendingTurnId(threadId, turnId)
+            && this.context.turnState.readTurnReviewFix(turn) === undefined && this.isReviewFixTurn(turn)) {
+            const starting = this.findStartingTurnOrigin(turn);
+            if (starting?.reviewFix && starting.turnId === undefined) {
+              if (this.managedReviewService.observeRepairReviewInput(turn, starting.origin)) {
+                this.earlyRepairStarts.add(starting);
+              }
+              this.context.turnState.rememberTurnInputSource(turn, starting.turnInputSource ?? "unknown",
+                starting.admittedCodexTurnSequence, true);
+            }
+          } else if (pendingSource !== undefined && !pendingReviewFix && !this.isReviewFixTurn(turn)) {
             this.managedReviewService.observeOperatorReviewInput(turn, pendingSource);
           }
           this.bindCodexTurnToolAvailability(threadId, turnId);

@@ -18,6 +18,7 @@ function reviewService() {
     insert,
     enrollReview: vi.fn(),
     update: vi.fn(),
+    recordAgentReviewRepair: vi.fn(),
     runExclusive: (work) => work(),
   };
   return { service: new ThreadReviewService(storage), insert };

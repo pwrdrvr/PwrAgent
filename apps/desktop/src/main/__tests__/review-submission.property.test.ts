@@ -14,12 +14,20 @@ import type {
 import { buildPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
-import { immutableReviewDiffHash, isTargetCoveredByRecordedReviews } from "../app-server/agent-review-submission";
+import {
+  immutableReviewDiffHash,
+  isTargetCoveredByRecordedReviews,
+  requestedPullRequestKeys,
+} from "../app-server/agent-review-submission";
+import { reviewedPullRequestKeys } from "../pr-status/active-pr-review";
+import { resolvePostRepairPullRequest, type ReviewPullRequestLookup } from "../app-server/pull-request-review";
 import { buildAgentFollowUpToolHandler } from "../scheduled-actions/agent-follow-up-tool";
 import { ScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
 import { ScheduledThreadActionStore } from "../storage/scheduled-thread-action-store";
 import { autoFixReviewFindingsPrompt, fixReviewFindingsPrompt, isReviewFixPromptText } from "../../shared/review-fix-prompts";
 import * as gitExecutable from "../app-server/git-executable";
+import { PullRequestRepositoryAliases } from "../pr-status/pr-repository-aliases";
+import { setProviderAutomationPoliciesResolver } from "../settings/provider-automation-policy-service";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 import { SqliteThreadReviewStorage } from "../storage/thread-review-storage-sqlite";
@@ -45,8 +53,9 @@ function commit(value: number): Extract<AppServerReviewTarget, { type: "commit" 
   return { type: "commit", sha: value.toString(16).padStart(40, "0"), title: null };
 }
 
-async function withReviewOwner<T>(run: (owner: {
+type ReviewOwner = {
   registry: DesktopBackendRegistry;
+  codexClient: MockBackendClient;
   ask: (turnId: string, target: AppServerReviewTarget, callId: string, cwd?: string) => Promise<boolean>;
   askDetail: (turnId: string, target: AppServerReviewTarget, callId: string, cwd?: string) => Promise<{ accepted: boolean; text: string }>;
   emitStarted: (turnId: string) => Promise<void>;
@@ -55,8 +64,11 @@ async function withReviewOwner<T>(run: (owner: {
   settleFinding: (turnId: string, reviewId: string, itemId: string) => Promise<boolean>;
   settleFindingResult: (turnId: string, reviewId: string, itemId: string, note?: string) => Promise<{ success: boolean; contentItems: Array<{ text?: string }> }>;
   providerStarts: () => number;
-}) => Promise<T>, options: {
+};
+
+async function withReviewOwner<T>(run: (owner: ReviewOwner) => Promise<T>, options: {
   overlayStore?: ReturnType<typeof createOverlayStoreMock> | SqliteOverlayStore;
+  lookup?: ReviewPullRequestLookup;
   turnPrefix?: string;
   startTurnResults?: Array<{ threadId: string; turnId: string }>;
   beforeReview?: () => Promise<void>;
@@ -81,6 +93,7 @@ async function withReviewOwner<T>(run: (owner: {
   const registry = createDesktopBackendRegistry({
     codexClient, overlayStore: options.overlayStore ?? createOverlayStoreMock(), threadTitleGenerationService: null,
   });
+  registry.setReviewPullRequestLookup(options.lookup);
   const server = registry as unknown as {
     handleServerRequest(backend: "codex", request: AppServerPendingRequestNotification): Promise<{ success: boolean; contentItems: Array<{ text?: string }> }>;
   };
@@ -118,6 +131,7 @@ async function withReviewOwner<T>(run: (owner: {
   try {
     return await run({
       registry,
+      codexClient,
       ask: async (turnId, target, callId, cwd) => (await askDetail(turnId, target, callId, cwd)).accepted,
       askDetail,
       emitStarted,
@@ -190,18 +204,20 @@ async function replayRepairAdmissions(steps: ReviewRepairStep[], key: OperatorRe
   }
 }
 
-function installReviewFinding(registry: DesktopBackendRegistry, reviews: ThreadReviewService) {
+function installReviewFinding(registry: DesktopBackendRegistry, reviews: ThreadReviewService, pr = pullRequest, add = vi.fn()) {
   registry.setPwrAgentThreadTodoHandler({
-    add: vi.fn(), update: vi.fn(), list: vi.fn(), resolve: vi.fn(),
+    add, update: vi.fn(), list: vi.fn(), resolve: vi.fn(),
     reviews: {
       record: (identity, input) => reviews.record(identity, input),
       list: (identity, status) => reviews.list({ ...identity, status }),
+      contextFor: (identity, id) => reviews.contextFor(identity, id),
+      hasMatchingReview: (identity, matches) => reviews.hasMatchingReview(identity, matches),
       update: (identity, request, context) => reviews.updateWithOutcome(request, "agent", identity, undefined, context?.beforeAddressingFinding),
     },
   });
   return reviews.record(thread, {
     sourceKey: "review-1", title: "Initial review", items: [{ title: "Correct watch attribution" }],
-    context: { workspacePath: "/repo", pullRequest, headCommit: commit(1).sha },
+    context: { workspacePath: "/repo", pullRequest: pr, headCommit: commit(1).sha },
   });
 }
 
@@ -219,6 +235,25 @@ function seedUnrelatedReviewAdmissions(registry: DesktopBackendRegistry, count: 
 }
 
 describe("agent review submission", () => {
+  it("uses destination identities from recorded snapshots and only explicit URLs from requests", () => {
+    const snapshot = {
+      pullRequest: { ...pullRequest, org: "source-fork", url: "https://github.com/Another/Project/pull/1" },
+      capturedAt: 1, baseCommit: commit(1).sha, mergeBaseCommit: commit(2).sha, headCommit: commit(3).sha,
+    };
+    const target = { type: "pullRequest" as const, url: pullRequest.url, snapshot };
+    const other = "github.com/another/project#1";
+    expect(reviewedPullRequestKeys({ workspacePath: "/repo", pullRequest, pullRequestSnapshot: snapshot }))
+      .toEqual([pullRequest.prKey, other]);
+    expect(requestedPullRequestKeys(target)).toEqual([pullRequest.prKey]);
+    expect(requestedPullRequestKeys({
+      type: "pullRequests", pullRequests: [target, { url: snapshot.pullRequest.url }],
+    })).toEqual([pullRequest.prKey, other]);
+    expect(requestedPullRequestKeys(commit(1))).toBeUndefined();
+    for (const url of ["https://other.example/example/project/pull/1", pullRequest.url + "0".repeat(20)]) {
+      expect(requestedPullRequestKeys({ ...target, url })).toBeUndefined();
+    }
+  });
+
   it("identifies the same set of PR diffs across reordered requests and refreshed snapshots", () => {
     const snapshot = (number: number, capturedAt: number): AppServerReviewPullRequestSnapshot => ({
       pullRequest: {
@@ -371,7 +406,9 @@ describe("agent review submission", () => {
         await owner.complete(wake);
         if (accepted) await owner.complete("review-4");
         expect(accepted).toBe(false);
-        expect(overlayStore.readAgentReviewBudget(thread)).toEqual({ ...prior, lockedAfterRepair: true });
+        expect(overlayStore.readAgentReviewBudget(thread)).toEqual({
+          ...prior, lockedAfterRepair: true, repairedPullRequestKeys: [pullRequest.prKey],
+        });
         expectSqliteWriteBudget({ scenario: "agent-review-operator-reclassified", writes: settlement.writes,
           note: "The owner settles the finding and restores the prior review budget together in one commit. At 100 reclassifications/day, about 1.65 MB/day total." });
       }, { overlayStore });
@@ -902,6 +939,450 @@ describe("agent review submission", () => {
     });
   });
 
+  function setupPullRequestReview() {
+    const db = openInMemoryStateDb();
+    const overlayStore = new SqliteOverlayStore(db);
+    let now = 0;
+    const reviews = new ThreadReviewService(new SqliteThreadReviewStorage(db), undefined, () => ++now);
+    const repaired = {
+      ...pullRequest, number: 160, url: "https://github.com/example/project/pull/160",
+      prKey: "github.com/example/project#160", state: "passing" as const, lifecycleState: "merged" as const, mergedAt: 1000,
+    };
+    const fresh = {
+      ...pullRequest, number: 161, url: "https://github.com/example/project/pull/161",
+      prKey: "github.com/example/project#161", state: "pending" as const, lifecycleState: "open" as const, createdAt: 2000,
+      baseRefName: "main", headRefName: "next", baseSha: commit(3).sha, headSha: commit(4).sha,
+    };
+    const fetch = vi.fn<ReviewPullRequestLookup["fetch"]>().mockResolvedValue([repaired, fresh]);
+    const aliases = new PullRequestRepositoryAliases();
+    const git = vi.spyOn(gitExecutable, "runGitCommand").mockImplementation(async (_cwd, args) => {
+      const stdout = args[0] === "remote" ? (args.length === 1 ? "origin" : "https://github.com/example/project.git")
+        : args[0] === "rev-parse" ? args[2]!.split("^")[0]!
+        : args[0] === "merge-base" ? fresh.baseSha : "";
+      return { stdout, stderr: "" };
+    });
+    return {
+      overlayStore, reviews, repaired, fresh, fetch, git, aliases, lookup: { fetch, aliases },
+      dispose: () => {
+        git.mockRestore();
+        db.close();
+      },
+    };
+  }
+
+  it("requires an unambiguous attachment and matching cached and fresh forge identities", async () => {
+    const { repaired, fresh, fetch, lookup, dispose } = setupPullRequestReview();
+    try {
+      const target = { type: "pullRequest" as const, url: fresh.url + "/" };
+      const keys = [repaired.prKey];
+      const cache = { [repaired.prKey]: { pr: repaired } };
+      const foreign = { ...repaired, url: repaired.url.replace("/example/", "/another/") };
+      for (const attachments of [[], [fresh, fresh], [repaired]]) {
+        expect(await resolvePostRepairPullRequest(target, attachments, keys, cache, lookup)).toBeUndefined();
+      }
+      expect(await resolvePostRepairPullRequest(target, [fresh], [], cache, lookup)).toBeUndefined();
+      const unsupported = { ...fresh, url: fresh.url.replace("github.com", "forge.example") };
+      expect(await resolvePostRepairPullRequest({ ...target, url: unsupported.url }, [unsupported], keys, cache, lookup))
+        .toBeUndefined();
+      expect(await resolvePostRepairPullRequest(target, [fresh], keys, { [repaired.prKey]: { pr: foreign } }, lookup))
+        .toBeUndefined();
+      const otherKey = "forge.example/example/project#160";
+      const otherHost = { ...repaired, url: repaired.url.replace("github.com", "forge.example") };
+      expect(await resolvePostRepairPullRequest(target, [fresh], [otherKey], { [otherKey]: { pr: otherHost } }, lookup))
+        .toBeUndefined();
+      expect(fetch).not.toHaveBeenCalled();
+      for (const result of [
+        [repaired], [foreign, fresh], [repaired, { ...fresh, url: fresh.url + "/files" }],
+        [{ ...repaired, mergedAt: -1 }, fresh], [{ ...repaired, mergedAt: 0 }, fresh],
+        [{ ...repaired, mergedAt: 0.5 }, fresh], [repaired, { ...fresh, headSha: undefined }],
+        [repaired, { ...fresh, headSha: "abcdef0" }],
+      ]) {
+        fetch.mockResolvedValueOnce(result);
+        expect(await resolvePostRepairPullRequest(target, [fresh], keys, cache, lookup)).toBeUndefined();
+      }
+      expect(await resolvePostRepairPullRequest(target, [{ ...fresh, url: target.url }], keys, cache, lookup)).toEqual(fresh);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("fails closed when the owner refuses a verification batch", async () => {
+    const { repaired, fresh, aliases, dispose } = setupPullRequestReview();
+    try {
+      const fetch = vi.fn(async () => []);
+      const result = await resolvePostRepairPullRequest(
+        { type: "pullRequest", url: fresh.url }, [fresh], [repaired.prKey],
+        { [repaired.prKey]: { pr: repaired } }, { aliases, fetch },
+      );
+      expect(result).toBeUndefined();
+      expect(fetch).toHaveBeenCalledWith([fresh.url, repaired.url]);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("persists the scoped repair when turn/started precedes a lost turn/start reply", async () => {
+    const { overlayStore, reviews, repaired, dispose } = setupPullRequestReview();
+    try {
+      await withReviewOwner(async (owner) => {
+        const review = installReviewFinding(owner.registry, reviews, repaired);
+        const start = vi.spyOn(owner.codexClient, "startTurn").mockImplementation(async () => {
+          await owner.emitStarted("early-fix");
+          throw new Error("lost turn/start reply");
+        });
+        await expect(owner.registry.startTurn({
+          ...thread, input: [{ type: "text", text: "Fix the findings" }],
+          messageOrigin: { kind: "pwragent", reviewAutoFix: { reviewId: review.id, findingCount: 1 } },
+        }, "automation")).rejects.toThrow("lost turn/start reply");
+        start.mockRestore();
+        expect(overlayStore.readAgentReviewBudget(thread)?.repairedPullRequestKeys).toEqual([repaired.prKey]);
+      }, { overlayStore });
+      await withReviewOwner(async (owner) => {
+        const wake = await owner.start("automation");
+        expect(await owner.ask(wake, commit(5), "after-lost-reply")).toBe(false);
+        expect(overlayStore.readAgentReviewBudget(thread)?.attempts).toEqual([]);
+      }, { overlayStore });
+    } finally {
+      dispose();
+    }
+  });
+
+  it("does not reclassify an early repair when the reply arrives after the PR merged", async () => {
+    const { overlayStore, reviews, repaired, dispose } = setupPullRequestReview();
+    try {
+      await withReviewOwner(async (owner) => {
+        const review = installReviewFinding(owner.registry, reviews, repaired);
+        const record = vi.spyOn(overlayStore, "recordAgentReviewRepair");
+        vi.spyOn(owner.codexClient, "startTurn").mockImplementationOnce(async () => {
+          await owner.emitStarted("early-fix");
+          expect(overlayStore.readAgentReviewBudget(thread)?.repairedPullRequestKeys).toEqual([repaired.prKey]);
+          await overlayStore.writePrStatusCacheEntries([{
+            provider: repaired.provider, prKey: repaired.prKey, pr: repaired, fetchedAt: 1500,
+          }]);
+          await owner.emitStarted("early-fix");
+          return { threadId: thread.threadId, turnId: "early-fix" };
+        });
+        await owner.registry.startTurn({
+          ...thread, input: [{ type: "text", text: "Fix the findings" }],
+          messageOrigin: { kind: "pwragent", reviewAutoFix: { reviewId: review.id, findingCount: 1 } },
+        }, "automation");
+        expect(record).toHaveBeenCalledOnce();
+        expect(overlayStore.readAgentReviewBudget(thread)?.repairedPullRequestKeys).toEqual([repaired.prKey]);
+      }, { overlayStore });
+    } finally {
+      dispose();
+    }
+  });
+
+  it("a merge watch can request the first auto-fix review of a newly opened PR after repairing #160", async () => {
+    const { overlayStore, reviews, repaired, fresh, fetch, lookup, dispose } = setupPullRequestReview();
+    try {
+      await withReviewOwner(async (owner) => {
+        const review = installReviewFinding(owner.registry, reviews, repaired);
+        expect(overlayStore.claimAgentReview({
+          ...thread, turnId: "first", diff: "original", pullRequestKeys: [repaired.prKey],
+        })).toBeUndefined();
+        const fix = await owner.registry.submitTurnIfIdle({
+          ...thread, origin: "automation", input: [{ type: "text", text: "Fix the findings" }],
+          messageOrigin: { kind: "pwragent", reviewAutoFix: { reviewId: review.id, findingCount: 1 } },
+        });
+        if (!("turnId" in fix)) throw new Error("Expected auto-fix turn");
+        expect(fix.turnId).toBe(buildPendingTurnId(thread.threadId));
+        await owner.emitStarted("real-fix");
+        expect(overlayStore.readAgentReviewBudget(thread)?.repairedPullRequestKeys).toEqual([repaired.prKey]);
+        expect(await owner.settleFinding("real-fix", review.id, review.items[0]!.id)).toBe(true);
+        await owner.complete("real-fix");
+      }, { overlayStore, startTurnResults: [{ threadId: thread.threadId, turnId: buildPendingTurnId(thread.threadId) }] });
+      await withReviewOwner(async (owner) => {
+        installReviewFinding(owner.registry, reviews, repaired);
+        await overlayStore.writePrStatusCacheEntries([{
+          // In-app merges can be timestamped by a fast local clock.
+          provider: repaired.provider, prKey: repaired.prKey, pr: { ...repaired, mergedAt: 3000 }, fetchedAt: 3100,
+        }]);
+        const wake = await owner.start("automation", {
+          kind: "watch", prKey: repaired.prKey, prNumber: repaired.number, headSha: commit(2).sha, outcome: "merged",
+        });
+        await overlayStore.addThreadPullRequestReference({
+          ...thread, pr: { ...fresh, createdAt: undefined, headSha: undefined },
+        });
+        const args = {
+          target: { type: "pullRequest", url: fresh.url }, afterReview: "auto-fix", continuation: "Continue the migration",
+        };
+        const request = { registry: owner.registry, ...thread, turnId: wake, tool: "start_review", args };
+        const history = vi.spyOn(reviews, "hasMatchingReview");
+        const result = await callRegistryMcpTool({ ...request, callId: "first-review" });
+        expect(result?.structuredContent, JSON.stringify(result?.content)).toMatchObject({ status: "scheduled" });
+        const retry = await callRegistryMcpTool({ ...request, callId: "retry" });
+        expect(retry?.structuredContent).toEqual(result?.structuredContent);
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(fetch).toHaveBeenCalledWith([fresh.url, repaired.url]);
+        expect(history).toHaveBeenCalledTimes(2); // preflight and final admission, including a matching retry
+        const pending = registryModules(owner.registry).turnState.reviewAdmissionsForThread(thread);
+        expect(pending).toHaveLength(1);
+        expect(pending[0]?.request).toMatchObject({
+          ...args, target: { ...args.target, snapshot: { headCommit: fresh.headSha } },
+        });
+        const budget = overlayStore.readAgentReviewBudget(thread);
+        expect(budget?.lockedAfterRepair).toBe(true);
+        expect(budget?.attempts.map((attempt) => attempt.pullRequestKeys)).toEqual([[repaired.prKey], [fresh.prKey]]);
+      }, { overlayStore, lookup, cwd: "/repo" });
+    } finally {
+      dispose();
+    }
+  });
+
+  it("refuses a prior review of the new PR on an older head beyond the review list limit", async () => {
+    const { overlayStore, reviews, repaired, fresh, fetch, lookup, dispose } = setupPullRequestReview();
+    try {
+      await withReviewOwner(async (owner) => {
+        installReviewFinding(owner.registry, reviews, repaired);
+        overlayStore.recordAgentReviewRepair(thread, "fix", [repaired.prKey]);
+        await overlayStore.addThreadPullRequestReference({ ...thread, pr: fresh });
+        await overlayStore.writePrStatusCacheEntries([{
+          provider: repaired.provider, prKey: repaired.prKey, pr: repaired, fetchedAt: 1500,
+        }]);
+        const prior = reviews.record(thread, {
+          sourceKey: "earlier-head", title: "Earlier head", items: [], clean: true,
+          context: { workspacePath: "/repo", pullRequest: fresh, headCommit: commit(5).sha },
+        });
+        for (let index = 0; index < 500; index++) {
+          reviews.record(thread, { sourceKey: `other-${index}`, title: "Other review", items: [], clean: true });
+        }
+        expect(reviews.list({ ...thread, status: "all" })).not.toContainEqual(prior);
+        const wake = await owner.start("automation");
+        const result = await owner.askDetail(wake, { type: "pullRequest", url: fresh.url }, "older-head");
+        expect(result.accepted).toBe(false);
+        expect(result.text).toContain("already covered");
+        expect(fetch).not.toHaveBeenCalled();
+        expect(overlayStore.readAgentReviewBudget(thread)?.attempts).toEqual([]);
+      }, { overlayStore, lookup, cwd: "/repo" });
+    } finally {
+      dispose();
+    }
+  });
+
+  it("a different URL, an earlier PR or a stale merge observation cannot override a repair", async () => {
+    const { overlayStore, reviews, repaired, fresh, fetch, lookup, git, dispose } = setupPullRequestReview();
+    try {
+      await withReviewOwner(async (owner) => {
+        installReviewFinding(owner.registry, reviews, repaired);
+        const repair = await owner.start("automation", {
+          kind: "auto-fix", prKey: repaired.prKey, prNumber: repaired.number,
+          headSha: commit(2).sha, eventKinds: ["merge-conflict"],
+        });
+        await owner.complete(repair);
+        const wake = await owner.start("automation", {
+          kind: "watch", prKey: repaired.prKey, prNumber: repaired.number, headSha: commit(2).sha, outcome: "merged",
+        });
+        await overlayStore.setThreadPullRequests({ ...thread, prs: [repaired, fresh] });
+        const implicit = await owner.askDetail(wake, { type: "baseBranch", branch: "main" }, "implicit");
+        expect(implicit.accepted).toBe(false);
+        expect(implicit.text).toContain("explicit pullRequest target");
+        const ask = async (id: string, url = fresh.url) => {
+          const result = await owner.askDetail(wake, { type: "pullRequest", url }, id);
+          expect(result.accepted).toBe(false);
+          expect(result.text).toContain("does not automatically schedule another review");
+        };
+        await ask("no-status");
+        await overlayStore.writePrStatusCacheEntries([{
+          provider: repaired.provider, prKey: repaired.prKey, pr: { ...repaired, lifecycleState: "closed" }, fetchedAt: 1400,
+        }]);
+        await ask("closed-only");
+        await overlayStore.writePrStatusCacheEntries([{
+          provider: repaired.provider, prKey: repaired.prKey, pr: repaired, fetchedAt: 1500,
+        }]);
+        await ask("same-pr-after-push", repaired.url);
+        owner.registry.setPwrAgentThreadTodoHandler(undefined);
+        await ask("review-history-unavailable");
+        installReviewFinding(owner.registry, reviews, repaired);
+        expect(fetch).not.toHaveBeenCalled();
+        fetch.mockResolvedValueOnce([fresh, { ...repaired, mergedAt: fresh.createdAt + 1 }]);
+        await ask("already-open");
+        fetch.mockResolvedValueOnce([fresh]);
+        await ask("missing-repaired-pr");
+        fetch.mockResolvedValueOnce([fresh, { ...repaired, lifecycleState: "closed" }]);
+        await ask("stale-merge");
+        fetch.mockResolvedValueOnce([{ ...fresh, createdAt: undefined }, repaired]);
+        await ask("no-creation-time");
+        fetch.mockResolvedValueOnce([{ ...fresh, lifecycleState: "closed" }, repaired]);
+        await ask("closed-target");
+        expect(git.mock.calls.some(([, args]) => args[0] === "update-ref")).toBe(false);
+        // A second owner records another repair while this owner resolves the fresh PR.
+        fetch.mockImplementationOnce(async () => {
+          overlayStore.recordAgentReviewRepair(thread, "another-turn", ["github.com/example/project#162"]);
+          return [repaired, fresh];
+        });
+        await ask("concurrent-repair");
+        expect(fetch).toHaveBeenCalledTimes(6);
+        expect(overlayStore.readAgentReviewBudget(thread)?.attempts).toEqual([]);
+        expect(registryModules(owner.registry).turnState.reviewAdmissionsForThread(thread)).toHaveLength(0);
+      }, { overlayStore, lookup, cwd: "/repo" });
+    } finally {
+      dispose();
+    }
+  });
+
+  async function withPostRepairReview(run: (
+    owner: ReviewOwner,
+    fixture: ReturnType<typeof setupPullRequestReview>,
+    add: ReturnType<typeof vi.fn>,
+  ) => Promise<void>) {
+    const fixture = setupPullRequestReview();
+    const { overlayStore, reviews, repaired, fresh, lookup, dispose } = fixture;
+    try {
+      await withReviewOwner(async (owner) => {
+        const add = vi.fn(async () => ({ todo: { id: "manual", title: "Start review" } }));
+        installReviewFinding(owner.registry, reviews, repaired, add);
+        overlayStore.recordAgentReviewRepair(thread, "fix", [repaired.prKey]);
+        await overlayStore.addThreadPullRequestReference({ ...thread, pr: fresh });
+        await overlayStore.writePrStatusCacheEntries([{
+          provider: repaired.provider, prKey: repaired.prKey, pr: repaired, fetchedAt: 1500,
+        }]);
+        await run(owner, fixture, add);
+      }, { overlayStore, lookup, cwd: "/repo" });
+    } finally {
+      setProviderAutomationPoliciesResolver(undefined);
+      dispose();
+    }
+  }
+
+  it("a new PR still requires manual dispatch for a restricted reviewer, and an ineligible PR gets no card", async () => {
+    await withPostRepairReview(async (owner, { overlayStore, repaired, fresh, fetch }, add) => {
+      const turnId = await owner.start("automation");
+      setProviderAutomationPoliciesResolver(() => ({ codex: { provider: "codex", mode: "require_human_dispatch" } }));
+      const target = { type: "pullRequest" as const, url: fresh.url };
+      fetch.mockResolvedValueOnce([repaired, { ...fresh, createdAt: repaired.mergedAt }]);
+      expect((await owner.askDetail(turnId, target, "ineligible")).text).toContain("after a review-fix");
+      expect(add).not.toHaveBeenCalled();
+      expect((await owner.askDetail(turnId, target, "eligible")).text).toContain("direct operator dispatch");
+      expect(add).toHaveBeenCalledTimes(1);
+      expect(overlayStore.readAgentReviewBudget(thread)?.attempts).toEqual([]);
+      expect(owner.providerStarts()).toBe(0);
+    });
+  });
+
+  it("recognizes an earlier review across a repository transfer and push", async () => {
+    await withPostRepairReview(async (owner, { overlayStore, reviews, fresh, fetch, aliases }, add) => {
+      const former = {
+        ...fresh, org: "former", url: fresh.url.replace("/example/", "/former/"),
+        prKey: "github.com/former/project#161", headSha: commit(9).sha,
+      };
+      reviews.record(thread, {
+        sourceKey: "before-transfer", title: "Earlier head", items: [], clean: true,
+        context: { workspacePath: "/repo", pullRequest: former, headCommit: former.headSha },
+      });
+      expect(aliases.learn(former.url, fresh)).toBe(true);
+      const turnId = await owner.start("automation");
+      const result = await owner.askDetail(turnId, { type: "pullRequest", url: fresh.url }, "renamed");
+      expect(result.text).toContain("already covered");
+      expect(fetch).not.toHaveBeenCalled();
+      expect(add).not.toHaveBeenCalled();
+      expect(overlayStore.readAgentReviewBudget(thread)?.attempts).toEqual([]);
+    });
+  });
+
+  it("does not use an earlier merge under a renamed repository as evidence for a later repair", async () => {
+    await withPostRepairReview(async (owner, { overlayStore, repaired, aliases }) => {
+      expect(aliases.learn(repaired.url.replace("/example/", "/former/"), repaired)).toBe(true);
+      await owner.start("automation", {
+        kind: "auto-fix", prKey: "github.com/former/project#160", prNumber: 160,
+        headSha: commit(2).sha, eventKinds: ["merge-conflict"],
+      });
+      expect(overlayStore.readAgentReviewBudget(thread)).toEqual({ attempts: [], lockedAfterRepair: true });
+    });
+  });
+
+  it("rechecks previous attempts with a repository rename learned during Git resolution", async () => {
+    await withPostRepairReview(async (owner, { overlayStore, repaired, fresh, aliases, git }) => {
+      const former = "github.com/former/project#161";
+      expect(overlayStore.claimAgentReview({
+        ...thread, turnId: "prior", pullRequestKeys: [former], mergedRepairKeys: [repaired.prKey],
+      })).toBeUndefined();
+      const run = git.getMockImplementation()!;
+      git.mockImplementation(async (cwd, args, ...rest) => {
+        if (args[0] === "merge-base") aliases.learn(fresh.url.replace("/example/", "/former/"), fresh);
+        return run(cwd, args, ...rest);
+      });
+      const turnId = await owner.start("automation");
+      const result = await owner.askDetail(turnId, { type: "pullRequest", url: fresh.url }, "learned");
+      expect(result.text).toContain("after a review-fix");
+      expect(overlayStore.readAgentReviewBudget(thread)?.attempts).toEqual([{ turnId: "prior", pullRequestKeys: [former] }]);
+      expect(registryModules(owner.registry).turnState.reviewAdmissionsForThread(thread)).toHaveLength(0);
+    });
+  });
+
+  it.each(["former", "current"])("can verify a renamed repair with its %s status cache key", async (cache) => {
+    await withPostRepairReview(async (owner, { overlayStore, repaired, fresh, aliases, fetch }) => {
+      const before = {
+        ...repaired, org: "former", number: 4, prKey: "github.com/former/project#4",
+        url: "https://github.com/former/project/pull/4",
+      };
+      const after = {
+        ...before, org: "current", prKey: "github.com/current/project#4",
+        url: "https://github.com/current/project/pull/4",
+      };
+      overlayStore.recordAgentReviewRepair(thread, "another", [before.prKey]);
+      expect(aliases.learn(before.url, after)).toBe(true);
+      const pr = cache === "current" ? after : before;
+      await overlayStore.writePrStatusCacheEntries([{ provider: pr.provider, prKey: pr.prKey, pr, fetchedAt: 1500 }]);
+      fetch.mockResolvedValueOnce([after, fresh, repaired]);
+      const turnId = await owner.start("automation");
+      expect(await owner.ask(turnId, { type: "pullRequest", url: fresh.url }, "first")).toBe(true);
+      expect(fetch).toHaveBeenCalledWith([fresh.url, repaired.url, after.url]);
+    });
+  });
+
+  it.each(["headCommit", "fixedThroughCommit"])("checks the verified head against %s before manual dispatch", async (field) => {
+    await withPostRepairReview(async (owner, { overlayStore, reviews, fresh, fetch }, add) => {
+      // An attachment is a hint. Only the forge supplies the head used for coverage.
+      await overlayStore.addThreadPullRequestReference({ ...thread, pr: { ...fresh, headSha: commit(9).sha } });
+      const prior = reviews.record(thread, {
+        sourceKey: "branch", title: "Branch review", items: [{ title: "Earlier finding" }],
+        context: { workspacePath: "/repo", headCommit: field === "headCommit" ? fresh.headSha : commit(1).sha },
+      });
+      if (field === "fixedThroughCommit") {
+        const settled = reviews.update({
+          id: prior.id, itemId: prior.items[0]!.id, status: "addressed", note: "Fixed.",
+        }, "user", thread);
+        reviews.recordFixedThrough(prior.id, fresh.headSha, settled.resolution!.at);
+      }
+      const turnId = await owner.start("automation");
+      setProviderAutomationPoliciesResolver(() => ({ codex: { provider: "codex", mode: "require_human_dispatch" } }));
+      const result = await owner.askDetail(turnId, { type: "pullRequest", url: fresh.url }, field);
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(add).not.toHaveBeenCalled();
+      expect(result.text).toContain("already covered");
+      expect(overlayStore.readAgentReviewBudget(thread)?.attempts).toEqual([]);
+    });
+  });
+
+  it.each(["forge lookup", "merge-base"])("rejects a PR detached during %s without consuming its first attempt", async (step) => {
+    await withPostRepairReview(async (owner, { overlayStore, repaired, fresh, fetch, git }, add) => {
+      const turnId = await owner.start("automation");
+      const detach = () => overlayStore.detachThreadPullRequest({ ...thread, pr: fresh });
+      if (step === "forge lookup") {
+        setProviderAutomationPoliciesResolver(() => ({ codex: { provider: "codex", mode: "require_human_dispatch" } }));
+        fetch.mockImplementationOnce(async () => {
+          await detach();
+          return [repaired, fresh];
+        });
+      } else {
+        const run = git.getMockImplementation()!;
+        git.mockImplementation(async (cwd, args, ...rest) => {
+          if (args[0] === "merge-base") await detach();
+          return run(cwd, args, ...rest);
+        });
+      }
+      const target = { type: "pullRequest" as const, url: fresh.url };
+      const result = await owner.askDetail(turnId, target, "detached");
+      expect(fetch).toHaveBeenCalledOnce();
+      expect(add).not.toHaveBeenCalled();
+      expect(overlayStore.readAgentReviewBudget(thread)?.attempts).toEqual([]);
+      expect(registryModules(owner.registry).turnState.reviewAdmissionsForThread(thread)).toHaveLength(0);
+      expect(result.text).toContain("after a review-fix");
+    });
+  });
+
   it("blocks automated follow-up, dependency-notice, and CI wakes from starting another review after a review-fix turn across restarts", async () => {
     const { dbPath, tempDir } = createTempStateDb("review-loop-after-fix-");
     const stateDb = StateDb.open(dbPath);
@@ -1114,6 +1595,54 @@ describe("agent review submission", () => {
     expect(isTargetCoveredByRecordedReviews({ target: { type: "pullRequest", url: pullRequest.url, snapshot: prSnapshot(fix, 2) } }, [handled])).toBe(false);
     expect(isTargetCoveredByRecordedReviews({ target: { type: "commit", sha: other, title: null } }, [handled])).toBe(false);
     expect(isTargetCoveredByRecordedReviews({ target: { type: "commit", sha: fix, title: null } }, [dismissed, failed])).toBe(false);
+  });
+
+  it("writes once when another PR joins a repair lock and nothing on replay or a stale claim", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const { dbPath, tempDir } = createTempStateDb("review-repair-scope-");
+    const db = StateDb.open(dbPath);
+    try {
+      const store = new SqliteOverlayStore(db);
+      const first = "github.com/example/project#160";
+      const second = "github.com/example/project#161";
+      store.recordAgentReviewRepair(thread, "repair-1", [first]);
+      const { writes } = await measureSqliteWrites(() => store.recordAgentReviewRepair(thread, "repair-2", [second]));
+      expectSqliteWriteBudget({
+        scenario: "agent-review-repair-scope",
+        note: "One additional repaired PR in a locked window. At 100 scope changes/day, about 0.82 MB/day.",
+        writes,
+      });
+      const repeat = await measureSqliteWrites(() => {
+        store.recordAgentReviewRepair(thread, "repeat", [second, first]);
+        return store.claimAgentReview({
+          ...thread, turnId: "wake", pullRequestKeys: ["github.com/example/project#162"], mergedRepairKeys: [first],
+        });
+      });
+      expect(repeat.result).toBe("after_repair");
+      expect(repeat.writes.commits).toBe(0);
+      expect(store.readAgentReviewBudget(thread)?.repairedPullRequestKeys).toEqual([first, second]);
+    } finally {
+      db.close();
+      removeTempStateDbDir(tempDir);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("does not attribute a late fix on a reused branch to the PR that already merged", async () => {
+    const db = openInMemoryStateDb();
+    try {
+      const store = new SqliteOverlayStore(db);
+      const key = pullRequest.prKey;
+      store.recordAgentReviewRepair(thread, "before-merge", [key]);
+      await store.writePrStatusCacheEntries([{
+        provider: pullRequest.provider, prKey: key, fetchedAt: 1000,
+        pr: { ...pullRequest, state: "passing", lifecycleState: "merged", mergedAt: 900 },
+      }]);
+      store.recordAgentReviewRepair(thread, "late-fix", [key]);
+      expect(store.readAgentReviewBudget(thread)).toEqual({ attempts: [], lockedAfterRepair: true });
+    } finally {
+      db.close();
+    }
   });
 
   it("holds the durable repair lock write cost to one commit on transition and zero on repeats", async () => {

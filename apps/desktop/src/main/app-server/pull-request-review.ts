@@ -2,11 +2,13 @@ import type {
   AppServerReviewPullRequestSnapshot,
   AppServerReviewTarget,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { GithubPrFetcher } from "../pr-status/github-pr-fetcher";
 import { parseGitHubRemote } from "../pr-status/git-remote";
+import type { PullRequestRepositoryAliases } from "../pr-status/pr-repository-aliases";
 import {
   EXPLICIT_REVIEW_PULL_REQUEST_URL,
+  normalizePullRequestUrl,
   PULL_REQUEST_SET_CHANGED_PATHS_MAX,
   pullRequestSetProblem,
 } from "../../shared/pull-request-review";
@@ -16,6 +18,62 @@ import type { ReviewGitRunner } from "./review-workspace-guard";
 type PullRequestTarget = Extract<AppServerReviewTarget, { type: "pullRequest" }>;
 type PullRequestSetTarget = Extract<AppServerReviewTarget, { type: "pullRequests" }>;
 const commitPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+export type ReviewPullRequestLookup = {
+  readonly aliases: Pick<PullRequestRepositoryAliases, "canonicalizeKey" | "canonicalizeUrl">;
+  fetch: (urls: readonly string[]) => Promise<PrSummary[]>;
+};
+
+function isForgeTimestamp(value: number | undefined): value is number {
+  return value !== undefined && value > 0 && Number.isSafeInteger(value);
+}
+
+export function attachedReviewPullRequest(
+  url: string,
+  attachments: readonly PrSummary[],
+  aliases: ReviewPullRequestLookup["aliases"],
+): PrSummary | undefined {
+  const current = aliases.canonicalizeUrl(url);
+  const attached = attachments.filter((pr) => aliases.canonicalizeUrl(normalizePullRequestUrl(pr.url)) === current);
+  // The launch path requires the explicit URL. A second alias is ambiguous.
+  return attached.length === 1 && normalizePullRequestUrl(attached[0]!.url) === url ? attached[0] : undefined;
+}
+
+/** Verify ordering on one forge clock. Locally observed merges can have a
+ * local timestamp, and an attachment can be just a placeholder. */
+export async function resolvePostRepairPullRequest(
+  target: PullRequestTarget,
+  attachments: readonly PrSummary[],
+  repairKeys: readonly string[],
+  statuses: Readonly<Record<string, { pr: PrSummary }>>,
+  { aliases, fetch }: ReviewPullRequestLookup,
+): Promise<PrSummary | undefined> {
+  const url = normalizePullRequestUrl(target.url);
+  if (!repairKeys.length || !EXPLICIT_REVIEW_PULL_REQUEST_URL.test(url)) return undefined;
+  const attached = attachedReviewPullRequest(url, attachments, aliases);
+  if (!attached) return undefined;
+  const urls = new Set([url]);
+  for (const key of repairKeys) {
+    const current = aliases.canonicalizeKey(key);
+    const pr = (statuses[current] ?? statuses[key])?.pr;
+    if (pr?.lifecycleState !== "merged" || aliases.canonicalizeKey(buildPullRequestStatusKey(pr)) !== current) return undefined;
+    const repairedUrl = aliases.canonicalizeUrl(normalizePullRequestUrl(pr.url));
+    if (!EXPLICIT_REVIEW_PULL_REQUEST_URL.test(repairedUrl)) return undefined;
+    urls.add(repairedUrl);
+  }
+  const fresh = await fetch([...urls]);
+  const keyOf = (pr: PrSummary) => aliases.canonicalizeKey(buildPullRequestStatusKey(pr));
+  const byKey = new Map(fresh.map((pr) => [keyOf(pr), pr]));
+  const candidate = byKey.get(keyOf(attached));
+  if (candidate?.url !== url || candidate.lifecycleState !== "open" || !isForgeTimestamp(candidate.createdAt)
+    || !commitPattern.test(candidate.headSha ?? "")) return undefined;
+  for (const key of repairKeys) {
+    const repaired = byKey.get(aliases.canonicalizeKey(key));
+    if (repaired?.lifecycleState !== "merged" || !isForgeTimestamp(repaired.mergedAt)
+      || repaired.mergedAt >= candidate.createdAt) return undefined;
+  }
+  return candidate;
+}
 
 /** Incoming snapshots are ignored. Only internal scheduler release may reuse one. */
 export async function resolvePullRequestReview(params: {

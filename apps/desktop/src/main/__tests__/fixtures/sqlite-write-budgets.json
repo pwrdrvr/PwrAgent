@@ -1,4 +1,5 @@
 {
+  "agent-review-repair-scope": {"commits": 1, "note": "One additional repaired PR in a locked window. At 100 scope changes/day, about 0.82 MB/day.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "pr-clean-review-moved-head": {"commits": 2, "note": "One clean result and one review offer for a new change. No fixed-through write.", "observedWalBytes": 53560, "rowsChanged": 2, "statements": 2},
   "pr-review-recover-uncovered-merge": {"commits": 1, "note": "Withdraw a proven stale automatic merge once on recovery. Repeat observations write nothing.", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1},
   "correction-recurrence": {"commits": 17, "note": "One model-free review and generation receipt", "observedWalBytes": 333720, "rowsChanged": 32, "statements": 33},
@@ -1727,7 +1728,7 @@
     "rowsChanged": 3,
     "statements": 3
   },
-  "thread-review-reported-outcomes": {"commits": 1, "note": "One re-report settling three findings (fixed, no_change_needed, skipped), then 99 identical re-reports. One commit for the whole report; repeats write nothing. ~8 KB per report: ~0.8 MB/day at 100 reports/day, 0 MB/day idle.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
+  "thread-review-reported-outcomes": {"commits": 1, "note": "One report settles three findings (fixed, no_change_needed, skipped) and records the repair in one commit. 99 repeats write nothing. ~21 KB per report, ~2.06 MB/day at 100 reports/day, 0 MB/day idle.", "observedWalBytes": 20600, "rowsChanged": 2, "statements": 2},
   "thread-review-tracking-start": {"commits": 1, "note": "One profile tracking boundary; 100 service starts and reads. No repeated initialization or idle commits.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "thread-rewind-and-undo": {"commits": 2, "note": "One operator rewind recorded, then marked undone: one commit each, no per-turn or idle writes. ~16 KB per action: ~1.6 MB/day at 100 rewinds and undos/day, 0 MB/day idle.", "observedWalBytes": 32960, "rowsChanged": 2, "statements": 2},
   "thread-sandbox-cleanup-two": {

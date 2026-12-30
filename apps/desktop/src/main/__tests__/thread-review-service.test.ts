@@ -16,6 +16,7 @@ import {
 } from "../thread-reviews/thread-review-service";
 import { completedThreadReview, reportedThreadReviewOutcomes } from "../thread-reviews/thread-review-events";
 import { StateDb } from "../state/state-db";
+import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
@@ -511,6 +512,37 @@ describe("persistent thread reviews", () => {
     const CLAUDE = { backend: "claude" as const, threadId: "claude-owner" };
     const THREE = { ...INPUT, items: [...INPUT.items, { title: "Guard the parse" }] };
 
+    it("includes newly fixed findings in the same repair window and transaction as Claude's report", () => {
+      const store = new SqliteOverlayStore(db);
+      const storage = new SqliteThreadReviewStorage(db);
+      const reviews = new ThreadReviewService(storage);
+      const first = "github.com/example/project#40";
+      const next = "github.com/example/project#41";
+      store.recordAgentReviewRepair(CLAUDE, "previous", [first]);
+      const review = reviews.record(CLAUDE, {
+        ...THREE, context: { workspacePath: "/repo", pullRequest: {
+          provider: "github.com", org: "example", repo: "project", number: 41, url: "https://github.com/example/project/pull/41",
+        } },
+      }, "automatic");
+      reviews.applyReportedOutcomes(CLAUDE, THREE.sourceKey, [
+        { index: 1, outcome: "skipped" }, { index: 2, outcome: "no_change_needed" }, { index: 1, outcome: "fixed" },
+      ]);
+      expect(store.readAgentReviewBudget(CLAUDE)?.repairedPullRequestKeys).toEqual([first]);
+      const fixed = [{ index: 0, outcome: "fixed" as const }];
+      vi.spyOn(storage, "update").mockImplementationOnce(() => { throw new Error("rollback"); });
+      expect(() => reviews.applyReportedOutcomes(CLAUDE, THREE.sourceKey, fixed)).toThrow("rollback");
+      expect(reviews.get(review.id)?.items[0]?.status).toBe("open");
+      expect(store.readAgentReviewBudget(CLAUDE)?.repairedPullRequestKeys).toEqual([first]);
+      reviews.applyReportedOutcomes(CLAUDE, THREE.sourceKey, fixed);
+      expect(store.readAgentReviewBudget(CLAUDE)?.repairedPullRequestKeys).toEqual([first, next]);
+      expect(store.claimAgentReview({
+        ...CLAUDE, turnId: "wake", pullRequestKeys: ["github.com/example/project#42"], mergedRepairKeys: [first],
+      })).toBe("after_repair");
+      store.rearmAgentReviews(CLAUDE, { turnId: "operator" });
+      reviews.applyReportedOutcomes(CLAUDE, THREE.sourceKey, fixed);
+      expect(store.readAgentReviewBudget(CLAUDE)?.lockedAfterRepair).toBeUndefined();
+    });
+
     it("settles every reported outcome the way Claude Code does, and handles the review when none remain", () => {
       const review = service.record(CLAUDE, THREE, "automatic");
       const partial = service.applyReportedOutcomes(CLAUDE, THREE.sourceKey, [
@@ -580,7 +612,7 @@ describe("persistent thread reviews", () => {
         for (let index = 0; index < 100; index++) service.applyReportedOutcomes(CLAUDE, THREE.sourceKey, outcomes);
       });
       expect(writes.commits).toBe(1);
-      expectSqliteWriteBudget({ scenario: "thread-review-reported-outcomes", note: "One re-report settling three findings (fixed, no_change_needed, skipped), then 99 identical re-reports. One commit for the whole report; repeats write nothing. ~8 KB per report: ~0.8 MB/day at 100 reports/day, 0 MB/day idle.", writes });
+      expectSqliteWriteBudget({ scenario: "thread-review-reported-outcomes", note: "One report settles three findings (fixed, no_change_needed, skipped) and records the repair in one commit. 99 repeats write nothing. ~21 KB per report, ~2.06 MB/day at 100 reports/day, 0 MB/day idle.", writes });
     });
   });
 });

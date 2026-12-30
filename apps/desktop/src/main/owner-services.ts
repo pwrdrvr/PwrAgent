@@ -2229,6 +2229,7 @@ wireOwnerRendererEvents();
     registry,
     readDefaultMergeMethod: () => settings.resolveDefaultMergeMethod(),
     readReviewStackHold: (review, observation) => getDesktopAppServerService().automationStackHold(review, observation),
+    canonicalizePrKey: (key) => getDesktopAppServerService().reviewPullRequestLookup.aliases.canonicalizeKey(key),
     registerContinueAfter: async ({ backend, threadId, continueAfter }) => {
       await getDesktopAppServerService().manageThreadDependencies({
         action: "create",
@@ -3017,6 +3018,7 @@ export async function disposeAppServerOwnerServices(): Promise<void> {
   registry?.setTerminalOutputToolHandler?.(undefined);
   registry?.setThreadPullRequestStatusToolHandler(undefined);
   registry?.setThreadPullRequestCanonicalizer(undefined);
+  registry?.setReviewPullRequestLookup(undefined);
   registry?.setStackThreadActivityReader(undefined);
   registry?.setPullRequestReferenceResolver(undefined);
   registry?.setThreadPrimaryGitRepositoryReader(undefined);
@@ -3250,6 +3252,7 @@ export function wireAppServerOwnerServices(): void {
     async (prs, demand, verifyAttachments) =>
       await appServerService.canonicalizeStoredPullRequests(prs, demand, verifyAttachments),
   );
+  getDesktopBackendRegistry().setReviewPullRequestLookup(appServerService.reviewPullRequestLookup);
   getDesktopBackendRegistry().setStackThreadActivityReader((key) => appServerService.stackThreadActivity(key));
   getDesktopBackendRegistry().setPullRequestReferenceResolver(
     async (params) => await appServerService.resolvePullRequestReference(params),

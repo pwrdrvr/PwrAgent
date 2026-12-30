@@ -4462,6 +4462,19 @@ describe("DesktopBackendRegistry", () => {
       return { registry, threadId, cwd, repo, pr, secondPr, store, overlayStore };
     }
 
+    it("keeps Claude Code on the thread workspace when admitting a verified post-repair PR", async () => {
+      const { registry, threadId, cwd, pr } = await fixture();
+      await git(cwd, ["remote", "add", "origin", "https://github.com/example/repo.git"]);
+      const baseSha = (await git(cwd, ["rev-parse", "HEAD"])).trim();
+      await git(cwd, ["commit", "--allow-empty", "-m", "New PR"]);
+      const headSha = (await git(cwd, ["rev-parse", "HEAD"])).trim();
+      const request = await registryModules(registry).managedReviewService.prepareReviewRequest({
+        backend: "claude", threadId, runMode: "claude-code-review", target: { type: "pullRequest", url: pr.url },
+      }, false, { ...pr, baseRefName: "main", baseSha, headSha });
+      expect(request.target).toMatchObject({ snapshot: { baseCommit: baseSha, headCommit: headSha } });
+      expect(request).not.toHaveProperty("cwd");
+    });
+
     it("runs the agent tool's combined review as one Claude Code command after the parent turn completes", async () => {
       vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
       const temp = createTempStateDb("pwragent-agent-review-contact-");

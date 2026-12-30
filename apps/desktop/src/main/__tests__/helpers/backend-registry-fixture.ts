@@ -597,9 +597,11 @@ export function createOverlayStoreMock(params?: {
       const next = rearmAgentReviewBudget(reviewBudgets.get(key), input);
       if (next) reviewBudgets.set(key, next);
     },
-    recordAgentReviewRepair: ({ backend, threadId }: Pick<AgentReviewAdmission, "backend" | "threadId">, turnId?: string) => {
+    recordAgentReviewRepair: (
+      { backend, threadId }: Pick<AgentReviewAdmission, "backend" | "threadId">, turnId?: string, pullRequestKeys?: readonly string[],
+    ) => {
       const key = buildThreadIdentityKey(backend, threadId);
-      const next = recordAgentReviewRepair(reviewBudgets.get(key), turnId);
+      const next = recordAgentReviewRepair(reviewBudgets.get(key), turnId, pullRequestKeys);
       if (next) reviewBudgets.set(key, next);
     },
     listAllActivePrStatusWatches: async (): Promise<ThreadPullRequestWatchSummary[]> => [],

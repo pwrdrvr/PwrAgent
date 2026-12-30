@@ -151,12 +151,33 @@ fix drops the step. Only the machine that owns the thread offers the field: Fede
 not carry it, and strips it from the scheduled reviews and Auto-fix state it
 sends to other machines.
 
-A repair turn also locks further non-operator `start_review` calls durably in
-the thread's admission record (`lockedAfterRepair`), so a later scheduled
-follow-up, dependency notice, CI watch wake, or owner restart cannot start
-another review loop until a genuine non-review-fix operator turn rearms the
-thread. Agent follow-ups scheduled with `schedule_follow_up` during a
-review-fix turn also inherit `reviewFix: true` on their persisted turn payload.
+A repair turn locks further non-operator `start_review` calls in the thread's
+admission record (`lockedAfterRepair`). For Codex, either the start response or
+an earlier `turn/started` event can establish the lock. Pushes, scheduled
+follow-ups, dependency notices, watch notifications and owner restarts leave
+that lock in place.
+Follow-ups scheduled with `schedule_follow_up` during a review-fix turn also
+inherit `reviewFix: true` on their persisted turn payload.
+
+For a migration spanning several PRs, a later automation turn can carry out an
+operator's instruction to request the first review of a new PR. Target one
+attached GitHub.com PR explicitly with `pullRequest`. The owner checks the
+forge host, destination repository and PR number against every repair and
+previous attempt, and checks the thread's review history across all heads.
+Known repository renames apply to all three checks. The owner must have
+observed each repaired PR merge. It uses the enabled GitHub integration and
+the shared PR request budget to verify that the target is open and was
+created strictly after all those merges. Before scheduling a review or creating
+a manual-dispatch card, it checks that the PR is still attached and that
+no earlier review or fix covers the head returned by GitHub.
+This admission consumes the usual allowance and keeps the repair lock.
+Provider approvals still apply. A merge notification never starts a review
+by itself.
+
+Settle findings before merging. A repair of a PR already observed as closed
+or merged, a repair without reliable PR identity, and an older lock without
+PR history all require a genuine non-review-fix operator turn to rearm the
+thread. Missing or ambiguous merge evidence also blocks admission.
 In addition, non-operator `start_review` calls are refused without writes when
 recorded thread reviews already cover the requested commit or pull request
 head, either as a reviewed `headCommit` or as a handled review's
@@ -171,10 +192,10 @@ so a restart cannot replay that admission. Even a failed start counts as an
 attempt. A new non-review-fix turn started by the operator clears used attempts
 and any repair lock durably, independent of wall-clock ordering. If that turn
 later addresses a finding, settling the finding restores the previous budget
-and re-applies the repair lock in the same transaction. Recording a repair lock
-when a declared review-fix turn starts costs one commit (~8 KB WAL, about
-0.82 MB/day at 100 repairs/day); repeated repair turns while already locked
-write nothing. The operator can also start an individual review directly.
+and re-applies the repair lock in the same transaction. Recording a repair
+lock or adding a repaired PR to it costs one commit (~8 KB WAL, about
+0.82 MB/day at 100 changes/day). Repeating an unchanged lock writes nothing.
+The operator can also start an individual review directly.
 
 ## Import and the queue
 
@@ -275,9 +296,10 @@ review reported it `fixed`."), so an agent reading `list_reviews` can tell an
 automatic outcome from one it recorded. A reported outcome never overrides an
 outcome already recorded for that finding. An
 outcome report that matches no earlier review is recorded as a new review with
-those outcomes. The checked-in `thread-review-reported-outcomes` budget
-measures one commit per settling report (~8 KB WAL, about 0.8 MB/day at 100
-reports per day). Repeats make no commits.
+those outcomes. A newly reported `fixed` outcome records the repaired PR in the
+same transaction as the finding. The `thread-review-reported-outcomes` budget
+measures one commit for a report with a repair (~21 KB WAL, about 2.06 MB/day
+at 100 reports per day). Repeats make no commits.
 
 A `skipped` finding is real, and the report gives no reason for it. A
 `PostToolUse` hook on `ReportFindings` (`claudeReportFindingsHooks`) therefore
