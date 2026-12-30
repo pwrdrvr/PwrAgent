@@ -107,17 +107,23 @@ it("a conflicting start retry cancels the question and cannot re-enable spoken M
   expect(git.refresh).toHaveBeenCalledTimes(1);
 });
 
-it.each([false, true])("cannot acquire playback evidence by reconnecting (ambiguous first line %s)", async ambiguous => {
-  const { ask, line, phone, gateway, reads, git } = await setup(false, scopes, { phone: ambiguous ? 19 : 20, legacyStart: ambiguous });
+it.each([
+  { first: 19, second: 20, parked: true },
+  { first: 20, second: 19, parked: true },
+  { first: 18, second: 18, parked: false },
+  { first: 20, second: 20, parked: false },
+])("requires compatible lines throughout a call ($first to $second)", async ({ first, second, parked }) => {
+  const { ask, line, phone, gateway, reads, git } = await setup(false, scopes, { phone: first, legacyStart: first === 19 });
   line.on = false;
   phone.close();
-  const next = await connectPhone(gateway, reads, scopes, phone.user, true, { connect: ambiguous ? 20 : 19, git: 3 });
+  const next = await connectPhone(gateway, reads, scopes, phone.user, true, { connect: second, git: 3 });
   onTestFinished(() => next.close());
   for (const change of [{ visible: true }, { muted: false }, { approvals: true }]) {
     await send(next, { tag: "push", call: line.call, line: 2, ...change });
   }
-  expect(await ask()).toMatchObject({ needsTap: true });
-  expect(git.refresh).not.toHaveBeenCalled();
+  if (parked) expect(await ask()).toMatchObject({ needsTap: true });
+  else confirmation((await ask()).say);
+  expect(git.refresh).toHaveBeenCalledTimes(parked ? 0 : 1);
 });
 
 it("keeps playback separate from opting in to spoken approvals", async () => {
@@ -305,7 +311,7 @@ it("requires fresh sound after a pause in the final audio of the readback", asyn
 });
 
 it.each(["lock", "reconnect"])("recovers an in-flight routed receipt after %s", async cause => {
-  const { ask, hear, answer, git, line, gateway, reads, phone, voice } = await setup(true);
+  const { ask, hear, answer, git, line, gateway, reads, phone, voice, hop, peer } = await setup(true);
   const written = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
   git.state.pause = async at => {
     if (at !== "write") return;
@@ -317,8 +323,13 @@ it.each(["lock", "reconnect"])("recovers an in-flight routed receipt after %s", 
   await answer(confirmation(say));
   await written.promise;
   try {
-    if (cause === "lock") await line.say({ visible: false });
-    else {
+    if (cause === "lock") {
+      await line.say({ visible: false });
+      // This link cannot accept another voiceCard, but can read a receipt.
+      hop.close();
+      const replacement = await link(gateway, peer, 19);
+      onTestFinished(() => replacement.close());
+    } else {
       line.on = false;
       phone.close();
       const next = await connectPhone(gateway, reads, scopes, phone.user);
