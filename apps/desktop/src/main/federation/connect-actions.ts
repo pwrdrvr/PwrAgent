@@ -36,7 +36,7 @@ import { prSummariesEqual } from "../app-server/thread-pull-request-summaries";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import { dreamingFeed, phoneRepeat, type PhoneDreaming } from "./connect-dreaming";
 import { factoryFeed } from "./connect-factory";
-import { boundedText, threadRow } from "./connect-inventory";
+import { boundedText, opaqueConnectProjectKey, threadRow } from "./connect-inventory";
 import type { ConnectInboxPort } from "./connect-inbox";
 import {
   launchRow, maxEnvironmentBytes,
@@ -298,9 +298,7 @@ function attachment(thread: NavigationThreadSummary, key: ReturnType<typeof reco
     && pr.repo === key.get(3) && pr.number === key.get(4));
 }
 
-export function opaqueConnectProjectKey(dirKey: string): string {
-  return "proj:" + createHash("sha256").update(dirKey, "utf8").digest("base64url").slice(0, 22);
-}
+export { opaqueConnectProjectKey };
 
 function approvableCiEntries(todo: ThreadTodo) {
   return (todo.ciApprovals ?? [])

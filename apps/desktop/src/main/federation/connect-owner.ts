@@ -30,6 +30,7 @@ import { getThreadTodoService } from "../thread-todos/thread-todo-runtime";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import { localPlacement } from "./connect-placement-owner";
 import type { ConnectActionsPort } from "./connect-actions";
+import { factoryBoard } from "./connect-factory-board";
 import { boundedText } from "./connect-inventory";
 import {
   admitEnvironment, admitLaunch, describeEnvironments, describeLaunch, maxLaunchBytes,
@@ -278,6 +279,8 @@ export function connectOwnerPort(registry: ReturnType<typeof getDesktopBackendRe
     startsThroughViewer: () => !!getOptionalOwnerHostServices()?.runtimePolicy && localMemberRole() === "contained",
     dreaming: readPhoneDreaming,
     factoryRuns: () => createFactoryWorkflowRunStorage().list(100),
+    // The extra row signals incomplete coverage without counting the table.
+    factoryBoard: (index, cards) => factoryBoard(index, cards, createFactoryWorkflowRunStorage().list(101), Date.now()),
     todos: {
       list: async thread => {
         const todos = getThreadTodoService();

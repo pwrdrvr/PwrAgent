@@ -1,34 +1,18 @@
-import { createHash } from "node:crypto";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { sanitizeProjectDisplayName } from "@pwragent/shared/connect-display-labels";
 import {
   buildThreadIdentityKey, isNavigationThreadRunning, type NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import { buildThreadUrl, isThreadLinkId, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import type { ConnectFactoryBoardRow as Row } from "@pwragent/shared/contracts/pwf3-registry";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import type { FactoryRun, FactoryRunBlockerKind } from "@pwragent/shared/factory-autopilot";
 import { BUILTIN_PR_LATE_WORKFLOW_ID, factoryLocalHold, type FactoryWorkflowRun } from "@pwragent/shared/factory-workflow";
 import { currentFactoryBoardSource, type FactoryBoardSource } from "../factory/factory-board-checks";
 import { isFactoryProjectTracked } from "../factory/factory-local-authority";
+import { opaqueConnectProjectKey } from "./connect-inventory";
 
-export type ConnectFactoryBoardRow = {
-  kind: "project" | "workflow" | "autopilot" | "backlog" | "notice";
-  state: "working" | "quiet" | "held" | "paused" | "failed" | "unknown" | "needs_you" | "recent" | "not_checking";
-  title: string;
-  projectKey?: string;
-  project?: string;
-  detail?: string;
-  updatedAt?: number;
-  until?: number;
-  checkedAgoMs?: number;
-  thread?: { threadId: string; backend: string };
-  todoId?: string;
-  steps?: string[];
-  partial?: boolean;
-};
-
-type Row = ConnectFactoryBoardRow;
 type Project = { key: string; label: string; rows: Row[]; partial?: boolean };
 type Visible = { thread: NavigationThreadSummary; project: Project };
 const priority = { needs_you: 0, failed: 1, held: 2, paused: 3, not_checking: 4, unknown: 5, working: 6, quiet: 7, recent: 8 };
@@ -154,12 +138,12 @@ function addNotices(cards: readonly ThreadTodo[], { projects, threads }: ReturnT
     const summary = card.backend === "codex" && card.threadId === project.key;
     const owner = threads.get(buildThreadIdentityKey(card.backend, card.threadId));
     if (!summary && owner?.project !== project) continue;
-    const valid = !summary && safeId(card.id) && !duplicate.has(card.id);
+    const target = !summary && owner && safeId(card.id) && !duplicate.has(card.id) ? ref(owner.thread) : undefined;
     project.rows.push({ kind: "notice", state: "needs_you", updatedAt: number(card.updatedAt),
       title: card.dependencyId.startsWith("factory-notice:factory-revert-") ? "Reverted change"
         : card.dependencyId.startsWith("factory-notice:factory-merged-") ? "Merged pull request" : "Factory notice",
-      detail: valid ? "Review the open Inbox item." : "Review this notice on the owner.",
-      todoId: valid ? card.id : undefined });
+      detail: target ? "Review the open Inbox item." : "Review this notice on the owner.",
+      ...(target && { thread: target, todoId: card.id }) });
   }
 }
 
@@ -238,7 +222,7 @@ export function factoryBoard(index: NavigationQueryIndex, cards: readonly Thread
     const { key, label } = project;
     const tracked = isFactoryProjectTracked(key, config);
     if (!tracked && !project.rows.length && !source?.checks.hasDelivery(key)) continue;
-    const place = { projectKey: "proj:" + createHash("sha256").update(key).digest("base64url").slice(0, 22), project: label };
+    const place = { projectKey: opaqueConnectProjectKey(key), project: label };
     let summary: Row = { kind: "project", title: label, state: "unknown", partial: true, detail: "Factory status is unavailable." };
     if (source && config && reads++ < 32) {
       try {
@@ -268,6 +252,11 @@ export function factoryBoard(index: NavigationQueryIndex, cards: readonly Thread
         row.detail = "Factory coverage is incomplete.";
       }
     }
+  }
+  // PWF3 treats a missing key and a present invalid value differently.
+  // These are newly projected records. Never mutate the inventory or a run.
+  for (const row of rows) {
+    for (const key of Object.keys(row) as (keyof Row)[]) if (row[key] === undefined) delete row[key];
   }
   return { rows: rows.sort(compare), total: rows.length + Number(capped) };
 }
