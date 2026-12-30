@@ -159,10 +159,15 @@ During that catch-up, a timeout on one page leaves the feed and any open
 thread connected. The phone waits before asking for the missing page again.
 If the connection itself breaks, the phone resumes the feed first. It can
 continue from the pages already checked against that same revision, even
-during a refresh that started a new feed. If the gateway has already spent
-the page cursor and the reply was lost, the phone rebuilds from the head.
-A change to the head replaces the starting point. Losing the pairing or its read
-access discards it. The phone never writes this position to disk.
+during a refresh that started a new feed. If the reply was lost, the gateway
+can read that page again, including the final page. It checks every contributing
+computer again and returns the same next cursor. Using that next cursor retires
+the previous one. Retrying a page cannot extend its original 90-second deadline.
+
+An older gateway may have spent the cursor. The phone allows for a racing
+feed update and rebuilds from the head after a second refusal. A change to
+the head replaces the starting point. Losing the pairing or its read access
+discards it. The phone never writes this position to disk.
 
 The title and messages of an open thread can arrive separately. If only the
 title times out, the messages stay live while the phone checks the title
@@ -179,24 +184,34 @@ The phone reconnects to the same revision. The figures count the resume
 cursor, collection read parameters and returned pages encoded as CBOR.
 They exclude authentication, framing, encryption and lower network layers.
 
-The fixture issues a fresh 32-byte continuation for each page. If the
-last request never reached the gateway, the phone can resume with that
-continuation. If only the reply was lost, the gateway has already replaced
-it. The phone allows for a racing feed update before rebuilding on a second
-refusal. The original version rebuilt in both cases.
+The fixture issues a fresh 32-byte continuation for each new page. Each
+row below measures work after reconnect. A lost reply means the gateway
+processed the request before the cut. A lost request never reached it.
 
-| Pages in view | Either loss at `fc269fbb0d` | Lost request with resume | Lost reply with resume |
+| Pages in view | Lost reply at `93d806eb5d` | Lost request or reply with page replay | Nothing missing |
 | --- | --- | --- | --- |
-| 4 | 8 requests, 1,192 bytes | 2 requests, 278 bytes | 8 requests, 1,192 bytes |
-| 8 | 12 requests, 2,286 bytes | 2 requests, 278 bytes | 12 requests, 2,286 bytes |
-| 16 | 20 requests, 4,474 bytes | 2 requests, 278 bytes | 20 requests, 4,474 bytes |
+| 4 | 8 requests, 1,192 bytes | 2 requests, 278 bytes | 1 request, 5 bytes |
+| 8 | 12 requests, 2,286 bytes | 2 requests, 278 bytes | 1 request, 5 bytes |
+| 16 | 20 requests, 4,474 bytes | 2 requests, 278 bytes | 1 request, 5 bytes |
 
-With nothing missing, both versions send one five-byte cursor at all three
-depths. The four-page case checks all three budgets on every run. These counts
-cover the list alone. An open thread verifies its text separately. The
-fixture drops replies and connections at the viewer boundary and cannot
-measure cellular packet loss or behavior on a locked device.
+Before page replay, a lost request already cost 2 requests and 278 bytes.
+The tests check both cuts and the unchanged budget at all three depths.
+These counts cover the phone's list alone. An open thread verifies its text
+separately. The fixture cannot measure cellular packet loss or behavior on
+a locked device.
 
+The desktop gateway keeps one checkpoint per history, up to eight histories.
+It saves the last input cursor and range digest (32 bytes each), page limit,
+expiry and one starting position per contributor. An owner cursor is at most
+64 bytes. It stores no extra rows and makes no disk writes. A retry costs one
+normal page read per contributor. In the desktop fixture with one local and
+one remote contributor and a 32-byte remote cursor, V8 serialized the extra
+replay state to 217 bytes at depths 4, 8 and 16. With 32 contributors each
+holding a 32-byte cursor it took 2,231 bytes. These sizes include synthetic
+owner names and exclude heap overhead.
+
+* `connect-dashboard-resume.dst.test.ts` checks the desktop gateway across
+  generated interruptions, expired inputs, refusals and owner page boundaries.
 * `scripts/connect-ios-gateway.dst.property.test.mjs` restarts the app at any moment
   while the computers change.
 * `scripts/connect-ios-saved.dst.property.test.mjs` runs the real page against a
