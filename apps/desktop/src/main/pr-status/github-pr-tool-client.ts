@@ -152,7 +152,10 @@ async function defaultGhRunner(args: string[], options: Parameters<GhRunner>[1])
   try {
     // A configured relative path was probed from the app's cwd, not the staging directory.
     const selected = discovery.selectedCommand;
-    const command = creating && path.basename(selected) !== selected ? path.resolve(selected) : selected;
+    // Keep symlink/.. traversal identical to the discovery probe.
+    const command = creating && !path.isAbsolute(selected) && path.basename(selected) !== selected
+      ? `${process.cwd()}${path.sep}${selected}`
+      : selected;
     const { stdout, stderr } = await execFileAsync(command, args, {
       ...(options.cwd ? { cwd: options.cwd } : {}),
       env: { ...buildPwrAgentChildProcessEnv(process.env), GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", NO_COLOR: "1" },
@@ -546,7 +549,7 @@ export class GithubPrToolClient {
       let staged = false;
       try {
         const validated = await validateForgeAttachments(attachments, { directories: ctx.directories, privateRoots: ctx.privateRoots, ...(this.options.tempRoots ? { tempRoots: this.options.tempRoots } : {}) });
-        dir = await fs.mkdtemp(path.join(os.tmpdir(), "pwragent-gh-"));
+        dir = await fs.mkdtemp(path.resolve(os.tmpdir(), "pwragent-gh-"));
         // gh reads private copies of the checked bytes, so a path swapped after
         // validation cannot publish another file. It rewrites a body reference
         // only when it equals the --attach path byte-for-byte, so references
@@ -1065,6 +1068,9 @@ export class GithubPrToolClient {
           followUps.push("PR created, but its details could not be read. Use get_pull_request to verify it. Do not retry creation.");
           return writeResult({
             created: true, pullRequest: { number, url }, url,
+            ...(args.base !== undefined && args.registerStack !== false ? {
+              stackWarning: "Automatic stack registration was not attempted. If the base is another open PR’s branch, use create_pull_request_stack with the existing PR numbers in bottom-first order.",
+            } : {}),
             ...(warning ? { attachmentWarning: warning } : {}),
           });
         }

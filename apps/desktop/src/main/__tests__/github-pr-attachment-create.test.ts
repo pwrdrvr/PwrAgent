@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +6,7 @@ import { crc32, deflateSync } from "node:zlib";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { buildForgePrToolDefinitions } from "../agent-tools/pwragent-forge-pr-agent-tools";
 import { ForgeCiClient } from "../pr-status/forge-ci-client";
+import type { ForgePrToolArgs } from "../pr-status/forge-pr-tool-contract";
 import { ForgePrToolService } from "../pr-status/forge-pr-tool-service";
 import { GithubPrToolClient, type GhRunner } from "../pr-status/github-pr-tool-client";
 import { json, pull, repo } from "./github-pr-tool-test-fixture";
@@ -83,20 +84,34 @@ function fixture(runGh?: GhRunner, readback = () => json(pull(44)), count = 1) {
     remotes: [repo, { ...repo, repo: "other" }], attached: [], privateRoots: [],
     directories: [path.join(root, "stale-parent"), worktree],
   };
-  const tool = buildForgePrToolDefinitions(async (operation, args) => {
+  const execute = async (args: ForgePrToolArgs) => {
+    const operation = "create_pull_request";
     const prepared = await service.prepare(operation, args, scope);
     return service.execute(operation, prepared.args, scope);
-  }).find((t) => t.name === "create_pull_request")!;
-  const create = () => tool.dispatch({
-    repository: repo, title: "Eight screenshots", head: "topic", base: "main", body, attachments, registerStack: false,
-  }, { backend: "codex", threadId: "parent", transport: "codex_dynamic_tool" });
-  return { create, takeToken, fence };
+  };
+  const args = { repository: repo, title: "Eight screenshots", head: "topic", base: "main", body, attachments, registerStack: false };
+  const tool = buildForgePrToolDefinitions((_operation, input) => execute(input)).find((t) => t.name === "create_pull_request")!;
+  const dispatch = () => tool.dispatch(args, { backend: "codex", threadId: "parent", transport: "codex_dynamic_tool" });
+  // Exercise the service directly with native paths, including Windows drive letters.
+  const create = (overrides: Partial<ForgePrToolArgs> = {}) => execute({ ...args, ...overrides });
+  return { create, dispatch, takeToken, fence };
 }
 
-it.skipIf(process.platform === "win32").each([false, true])("runs the resolved CLI once with eight exact PNGs, stale first directory=%s", async (stale) => {
-  if (!stale) mkdirSync(path.join(root, "stale-parent"));
+it.skipIf(process.platform === "win32").each(["ordinary", "absolute", "relative"])("runs the resolved %s CLI once with eight exact PNGs", async (mode) => {
+  if (mode === "ordinary") {
+    mkdirSync(path.join(root, "stale-parent"));
+  } else {
+    // The first checkout is gone. The probed executable is reached through a
+    // symlink followed by "..", so lexical normalization would change it.
+    mkdirSync(path.join(root, "bin", "nested"), { recursive: true });
+    symlinkSync(path.join(root, "bin", "nested"), path.join(root, "link"));
+    const base = mode === "absolute" ? root : path.relative(process.cwd(), root);
+    preference.mockReturnValue(`${base}/link/../fixture-cli`);
+  }
   const log = path.join(root, "published");
-  writeFileSync(preference(), `#!${process.execPath}
+  // Feed Node stdin so it cannot normalize the script path a second time.
+  writeFileSync(preference(), `#!/bin/sh
+exec "${process.execPath}" - "$@" <<'NODE'
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 if (args.includes("--version")) {
@@ -111,9 +126,10 @@ const exact = uploads.every(([file, alt], i) => alt === "Shot " + i &&
   fs.readFileSync(file).equals(fs.readFileSync(${JSON.stringify(worktree)} + "/.local/shot-" + i + ".png")));
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify([args.slice(0, 10), uploads.length, body === expected, exact]));
 console.log("${url}");
+NODE
 `, { mode: 0o700 });
-  const { create, fence, takeToken } = fixture(undefined, () => json(pull(44)), 8);
-  const result = await create();
+  const { dispatch, fence, takeToken } = fixture(undefined, () => json(pull(44)), 8);
+  const result = await dispatch();
   expect(result, JSON.stringify(result)).toMatchObject({ ok: true, data: { created: true, url } });
   expect(JSON.parse(readFileSync(log, "utf8"))).toEqual([
     ["pr", "create", "--head", "topic", "--base", "main", "--title", "Eight screenshots", "-R", "fixture/project"],
@@ -127,10 +143,10 @@ it("reports failed local staging before dispatch without private diagnostics", a
   const run = vi.fn<GhRunner>();
   const { create, fence } = fixture(run);
   vi.spyOn(fs, "writeFile").mockRejectedValueOnce(Object.assign(new Error(secret), { code: "ENOSPC" }));
-  const result = await create();
+  const result = await create().catch((error: Error) => error.message);
   expect(run).not.toHaveBeenCalled();
   expect(fence).not.toHaveBeenCalled();
-  expect(result).toMatchObject({ ok: false, message: expect.stringMatching(/before.*dispatch.*space/i) });
+  expect(result).toMatch(/before.*dispatch.*space/i);
   expect(JSON.stringify(result)).not.toMatch(/private|fixture-secret/);
 });
 
@@ -146,7 +162,8 @@ it.each(["cleanup", "readback", "partial upload"])("keeps the published PR after
   }
   const result = await create();
   expect(run).toHaveBeenCalledTimes(1);
-  expect(result).toMatchObject({ ok: true, data: { created: true, url, pullRequest: { number: 44 } } });
+  expect(result).toMatchObject({ created: true, url, pullRequest: { number: 44 } });
+  expect(result).not.toHaveProperty("stackWarning");
   expect(JSON.stringify(result)).toMatch(/warning|followUpErrors/i);
   expect(JSON.stringify(result)).not.toMatch(/private|fixture-secret/);
 });
@@ -154,8 +171,28 @@ it.each(["cleanup", "readback", "partial upload"])("keeps the published PR after
 it("never retries or trusts an unrelated URL when publication is uncertain", async () => {
   const run = vi.fn<GhRunner>(async () => ({ stdout: "https://github.com/other/project/pull/44", stderr: secret, exitCode: 1 }));
   const { create } = fixture(run);
-  const result = await create();
+  const result = await create().catch((error: Error) => error.message);
   expect(run).toHaveBeenCalledTimes(1);
-  expect(result).toMatchObject({ ok: false, message: expect.stringMatching(/check.*before retrying/i) });
+  expect(result).toMatch(/check.*before retrying/i);
   expect(JSON.stringify(result)).not.toMatch(/private|fixture-secret/);
+});
+
+it("anchors the staging directory before changing cwd with relative temporary storage", async () => {
+  const run = vi.fn<GhRunner>(async () => ({ stdout: url, stderr: "", exitCode: 0 }));
+  const { create } = fixture(run);
+  vi.spyOn(os, "tmpdir").mockReturnValue(".");
+  await create();
+  const [args, options] = run.mock.calls[0]!;
+  expect(path.isAbsolute(options.cwd!)).toBe(true);
+  expect(path.dirname(args[args.indexOf("--body-file") + 1]!)).toBe(options.cwd);
+  expect(path.dirname(path.dirname(args[args.indexOf("--attach") + 1]!))).toBe(options.cwd);
+});
+
+it("explains how to finish stack registration without creating a second PR after readback failure", async () => {
+  const run = vi.fn<GhRunner>(async () => ({ stdout: url, stderr: "", exitCode: 0 }));
+  const { create } = fixture(run, () => json({}, 503));
+  expect(await create({ base: "parent", registerStack: undefined })).toMatchObject({
+    created: true, url, stackWarning: expect.stringMatching(/not attempted.*create_pull_request_stack/i),
+  });
+  expect(run).toHaveBeenCalledTimes(1);
 });
