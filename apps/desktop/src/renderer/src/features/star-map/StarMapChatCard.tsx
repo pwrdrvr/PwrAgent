@@ -1108,12 +1108,12 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
       }
       setReviewError(undefined);
       setReviewSubmitting(true);
-      // Match the main review composer: accepting the configured request
-      // closes the setup immediately. review/start can spend noticeable time
-      // resolving its model, workspace, and managed-child path; keeping the
-      // form onscreen until that promise settles makes a real click look dead.
-      setReviewSetupOpen(false);
-      setReviewComposerKey((current) => current + 1);
+      // Keep the form mounted until the owner accepts a next step. A
+      // reconnect can change the route after the catalog was read.
+      if (!request.continuation) {
+        setReviewSetupOpen(false);
+        setReviewComposerKey((current) => current + 1);
+      }
       try {
         await desktopApi.startReview({
           backend: thread.source,
@@ -1123,12 +1123,10 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
           delivery: "inline",
         });
         setReviewSetupOpen(false);
+        if (request.continuation) setReviewComposerKey((current) => current + 1);
       } catch (error) {
-        setSendError(
-          error instanceof Error
-            ? error.message
-            : "Could not start that review.",
-        );
+        const report = request.continuation ? setReviewError : setSendError;
+        report(error instanceof Error ? error.message : "Could not start that review.");
       } finally {
         setReviewSubmitting(false);
       }
@@ -2458,7 +2456,10 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
                         || queuedRowActionIds.has(queued.id)
                       }
                       onClick={() => {
-                        void editQueuedTurn(queued);
+                        // The compact editor restores plain text only. Keep
+                        // review options and the owner's action together.
+                        if (queued.reviewCommand) onOpenFull(thread);
+                        else void editQueuedTurn(queued);
                       }}
                     >
                       <PencilIcon size={14} />

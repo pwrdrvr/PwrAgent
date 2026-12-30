@@ -64,14 +64,14 @@ it.each([
   await backend.startReview({ ...thread, target });
   expect(startReview).toHaveBeenCalledExactlyOnceWith({ ...thread, target });
   expect((await backend.listScheduledThreadActions(thread)).actions).toEqual([{ ...current, review: { target } }]);
-  await expect(backend.cancelScheduledThreadAction({ id: "id", expectedReviewContinuation: null })).rejects.toThrow("Edit");
+  await expect(backend.cancelScheduledThreadAction({ id: "id", expectedReviewContinuation: continuation })).rejects.toThrow("Edit");
   expect(cancel).not.toHaveBeenCalled();
   expect(await todo(client, "readReviewAutoFix", thread)).toEqual({ status: { armedTurnIds: ["turn"], runs: {} } });
   if (older !== "owner") {
     // Released viewers do not distinguish Edit from Delete or know that
     // Don't auto-fix also drops an instruction. Recovery is once per change.
     for (let i = 0; i < 2; i++) {
-      await backend.cancelScheduledThreadAction({ id: "id" });
+      await backend.cancelScheduledThreadAction({ id: "id", ...(i && { expectedReviewContinuation: null }) });
       expect(await todo(client, "disarmReviewAutoFix", { ...thread, turnId: "turn" })).toEqual({
         disarmed: !i, status: { armedTurnIds: [], runs: {} },
       });
@@ -86,7 +86,8 @@ it.each([
 it.each([false, true])("checks the step shown before cancelling to edit, routed=%s", async routed => {
   const { backend, client, cancel, cards } = await fixture(routed);
   for (const stale of [null, "Different"]) {
-    await expect(backend.cancelScheduledThreadAction({ id: "id", expectedReviewContinuation: stale })).rejects.toThrow("changed");
+    expect(await backend.cancelScheduledThreadAction({ id: "id", expectedReviewContinuation: stale }))
+      .toEqual({ action: current, reviewChanged: true });
   }
   expect(cancel).not.toHaveBeenCalled();
   const { actions } = await backend.listScheduledThreadActions(thread);
@@ -104,4 +105,19 @@ it("budgets one recovery card for a hidden next step", async () => {
   const { writes } = await measureSqliteWrites(() => recoverHiddenReviewStep(owner.desktop.registry, thread, continuation, "id"));
   expect(cards.list(thread)).toHaveLength(1);
   expectSqliteWriteBudget({ scenario: "review-hidden-step", note: "One unseen review step returned to the operator.", writes });
+});
+
+it("repairs a failed recovery write once, including after the operator settles the card", async () => {
+  const { backend, cards } = await fixture(true, "gateway");
+  const add = vi.spyOn(cards, "add").mockImplementationOnce(() => { throw new Error("write failed"); });
+  const edit = () => backend.cancelScheduledThreadAction({ id: "id", expectedReviewContinuation: null });
+  await expect(edit()).rejects.toThrow();
+  expect(cards.list(thread)).toEqual([]);
+  await edit();
+  const [card] = cards.list(thread);
+  expect(card.action).toMatchObject({ prompt: continuation });
+  cards.resolve({ id: card.id, status: "done" });
+  await edit();
+  expect(cards.list({ ...thread, status: "all" })).toEqual([expect.objectContaining({ status: "done" })]);
+  expect(add).toHaveBeenCalledTimes(2);
 });

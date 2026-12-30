@@ -11333,7 +11333,7 @@ describe("Composer", () => {
     expect(screen.queryByRole("textbox", { name: "Then, after the review" })).not.toBeInTheDocument();
   });
 
-  it.each([false, true])("edits a peer review only with a lossless next step read (supported=%s)", async supported => {
+  it.each([false, true])("edits a peer review with the displayed next step (supported=%s)", async supported => {
     const draftStore = createComposerDraftStore();
     const federationTarget = { scope: "remote", instanceId: "peer" } as const;
     const key = buildThreadComposerScopeKey("codex", "thread-1", federationTarget);
@@ -11344,17 +11344,21 @@ describe("Composer", () => {
         ...(supported && { continuation: "Make a PR" }), target: { type: "baseBranch", branch: "release" },
       },
     }]);
-    const cancel = vi.fn<NonNullable<DesktopApi["cancelScheduledThreadAction"]>>();
+    const cancel = vi.fn<NonNullable<DesktopApi["cancelScheduledThreadAction"]>>().mockResolvedValue({
+      action: { id: "scheduled", backend: "codex", threadId: "thread-1", status: "cancelled", scheduledFor: 1,
+        origin: "desktop", kind: "review", createdAt: 1, updatedAt: 2, displayText: "Review" },
+    });
     const startReview = nextStepFixture({ draftStore, remote: true, negotiatedOwner: supported ? "peer" : undefined,
       cancelScheduledThreadAction: cancel });
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Edit" })); });
+    expect(cancel).toHaveBeenCalledExactlyOnceWith({
+      id: "scheduled", federationTarget, expectedReviewContinuation: supported ? "Make a PR" : null,
+    });
     if (!supported) {
-      expect(cancel).not.toHaveBeenCalled();
-      expect(screen.getByText(/Edit this review on its own computer/)).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Edit" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("textbox", { name: "Then, after the review" })).not.toBeInTheDocument();
       return;
     }
-    expect(cancel).toHaveBeenCalledExactlyOnceWith({ id: "scheduled", federationTarget, expectedReviewContinuation: "Make a PR" });
     expect(screen.getByRole("textbox", { name: "Then, after the review" })).toHaveValue("Make a PR");
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Start review" })); });
     expect(startReview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({

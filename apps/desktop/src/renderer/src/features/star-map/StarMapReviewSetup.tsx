@@ -555,7 +555,13 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
               autoFix={afterReview === "auto-fix"}
               disabled={props.submitting}
               suggestPullRequest={suggestsPullRequest(props.thread.prs)}
-              onChange={setNextStep}
+              onChange={(value) => {
+                if (stepBlocked && !value.trim()) {
+                  requestAnimationFrame(() => (dialogRef.current?.querySelector<HTMLButtonElement>("button[type=submit]:enabled")
+                    ?? targetRefs.current[0])?.focus());
+                }
+                setNextStep(value);
+              }}
               onSubmit={submitRequest}
             />
           ) : null}

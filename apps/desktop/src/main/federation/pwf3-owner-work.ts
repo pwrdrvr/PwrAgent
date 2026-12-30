@@ -9,7 +9,7 @@ import {
 } from "./federation-setup-proposals";
 import type { DesktopEngineServices } from "./pwf3-desktop-owner-bindings";
 import { omitUndefinedFields as clean } from "./pwf3-desktop-domain-adapter";
-import { addReviewNextStepCard, getThreadTodoService, runWithTodoBeforeWrite } from "../thread-todos/thread-todo-runtime";
+import { addReviewNextStepCard, getThreadTodoService, readThreadTodoPlacement, runWithTodoBeforeWrite } from "../thread-todos/thread-todo-runtime";
 import { InboxRefusal } from "./connect-inbox";
 import type { ReviewAutoFixStatus } from "@pwragent/shared/contracts/thread-reviews";
 
@@ -17,14 +17,18 @@ const completed = { state: "completed", outcome: "completed" } as const;
 const failed = { state: "completed", outcome: "failed" } as const;
 class PreWriteRevokedError extends Error {}
 
-export function recoverHiddenReviewStep(
-  registry: DesktopEngineServices["registry"], thread: Parameters<typeof addReviewNextStepCard>[2], step: string, actionId?: string,
+export async function recoverHiddenReviewStep(
+  registry: DesktopEngineServices["registry"], thread: Parameters<typeof readThreadTodoPlacement>[1],
+  step: string, actionId: string, retry = false,
 ) {
-  const detail = actionId
-    ? "This review was edited or removed on a computer that couldn't show its next step. The step wasn't sent."
-    : "Auto-fix was stopped on a computer that couldn't show the review's next step. The step wasn't sent.";
-  return addReviewNextStepCard(registry, getThreadTodoService(), thread, detail, step,
-    actionId && `review-step:${actionId}`);
+  const todos = getThreadTodoService();
+  const key = `review-step:${actionId}`;
+  // A cancel can commit before the card write fails. A retry repairs that
+  // gap, but must never reopen a card the operator has already settled.
+  const placement = await readThreadTodoPlacement(registry, thread);
+  if (retry && todos.list({ ...thread, status: "all" }).some(card => card.key === key)) return;
+  addReviewNextStepCard(todos, thread, placement,
+    "This review was edited or removed on a computer that couldn't show its next step. The step wasn't sent.", step, key);
 }
 
 /** Released viewers reject an Auto-fix status with a field they do not know. */
@@ -185,10 +189,17 @@ export function ownerWork(desktop: Pick<DesktopEngineServices, "registry" | "rev
             return { ...completed, result: { kind: input.kind, value: clean(await runWithTodoBeforeWrite(beforeWrite, () => desktop.reviews.raisePlan(input.value))) } };
           case "disarmReviewAutoFix": {
             const { backend, threadId, turnId } = input.value;
-            const step = !target.nextSteps && desktop.reviews.readReviewAutoFix({ backend, threadId }).status.nextSteps?.[turnId];
+            const thread = { backend, threadId };
+            const hiddenStep = () => desktop.reviews.readReviewAutoFix(thread).status.nextSteps?.[turnId];
+            const placement = !target.nextSteps && hiddenStep() && await readThreadTodoPlacement(desktop.registry, thread);
+            // Recheck after placement. Nothing may yield between observing
+            // the step, dropping it from memory and saving its card.
+            beforeWrite();
+            const step = placement && hiddenStep();
             const result = desktop.reviews.disarmReviewAutoFix(input.value);
-            if (step && result.disarmed) {
-              await recoverHiddenReviewStep(desktop.registry, { backend, threadId }, step);
+            if (placement && step && result.disarmed) {
+              addReviewNextStepCard(getThreadTodoService(), thread, placement,
+                "Auto-fix was stopped on a computer that couldn't show the review's next step. The step wasn't sent.", step);
             }
             return { ...completed, result: { kind: input.kind, value: clean(wireAutoFix(result, target.nextSteps)) } };
           }

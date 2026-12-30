@@ -155,8 +155,7 @@ The viewer keeps an already typed step visible if support disappears and
 waits for the operator to clear it or reconnect.
 
 **Edit** cancels a queued review before opening the panel. The viewer checks
-the step against a fresh read first. On an older route, edit on the owning
-computer. An older viewer cannot tell the owner whether a cancellation was
+the step against a fresh read first. A changed step refreshes the row and leaves it queued. An older viewer cannot tell the owner whether a cancellation was
 an edit or a deletion. If it cancels a review or turns off Auto-fix without
 seeing a step, the updated owner returns that instruction on a **Send the
 next step after review** card. The operator decides whether to send it.

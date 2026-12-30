@@ -718,8 +718,8 @@ function bindTurnPorts(desktop: DesktopEngineServices): DesktopPlatformServices[
       const { action } = await requireFn(backend.cancelScheduledThreadAction)({ id: input.actionId });
       // Older viewers cancel for both Edit and Delete, with no way to say
       // which. Keep the unseen instruction out of the replacement review.
-      if (!input.nextSteps && prior.status !== "cancelled" && action.status === "cancelled" && action.review?.continuation) {
-        await recoverHiddenReviewStep(registry, local(input), action.review.continuation, action.id);
+      if (!input.nextSteps && action.status === "cancelled" && action.review?.continuation) {
+        await recoverHiddenReviewStep(registry, local(input), action.review.continuation, action.id, prior.status === "cancelled");
       }
       return true;
     },

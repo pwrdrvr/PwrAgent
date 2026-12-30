@@ -4868,14 +4868,14 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async cancelScheduledThreadAction(request: Input<"cancelScheduledThreadAction">) {
     const client = this.native();
     const supportsSteps = client && client.threadsVersion >= PWF3_REVIEW_CONTINUATION_VERSION;
-    if (!supportsSteps && request.expectedReviewContinuation !== undefined) {
+    if (!supportsSteps && typeof request.expectedReviewContinuation === "string") {
       throw new Error("Edit this review on its own computer so you can see its next step.");
     }
-    if (!client) return super.cancelScheduledThreadAction(request);
+    if (!client) return super.cancelScheduledThreadAction({ id: request.id });
     const { target, existing, action } = await readAction(client, request.id);
-    if (request.expectedReviewContinuation !== undefined
+    if (supportsSteps && request.expectedReviewContinuation !== undefined
       && (!action.review || (action.review.continuation ?? null) !== request.expectedReviewContinuation)) {
-      throw new Error("The review changed. Refresh the queue before editing it.");
+      return { action, reviewChanged: true as const };
     }
     await confirmed(client, { ...admission(client), tag: "schedule.cancel", target,
       typedInput: { ...existing, ...(supportsSteps && action.review?.continuation && { nextSteps: true as const }) } });

@@ -310,7 +310,7 @@ import {
 } from "./ReviewPullRequestPicker";
 import { readRendererFederationTarget } from "../../lib/federation-window";
 import { handoffLockApproval, HandoffWorktreeLockNotice, useHandoffWorktreeLock } from "./HandoffWorktreeLockNotice";
-import { isScheduledThreadAction } from "../../lib/useScheduledThreadActionProjection";
+import { applyScheduledActionProjection, isScheduledThreadAction } from "../../lib/useScheduledThreadActionProjection";
 import {
   agentEventMatchesThread,
   threadSummaryIdentityKey,
@@ -15008,14 +15008,19 @@ function useComposerController(props: ComposerProps) {
                   const actionId = queued.scheduledActionId ?? queued.failedScheduledActionId;
                   if (actionId && queued.reviewCommand && reviewOwnerTarget?.scope === "remote") {
                     const cancel = props.desktopApi?.cancelScheduledThreadAction;
-                    if (!reviewNextStepSupported || !cancel) {
-                      setSendError("Edit this review on its own computer so you can see its next step.");
+                    if (!cancel) {
+                      setSendError("Scheduled action cancellation is unavailable.");
                       return;
                     }
                     const expectedReviewContinuation = queued.reviewCommand.continuation ?? null;
                     void runQueuedRowAction(queued, async () => {
                       try {
-                        await cancel({ id: actionId, federationTarget: reviewOwnerTarget, expectedReviewContinuation });
+                        const result = await cancel({ id: actionId, federationTarget: reviewOwnerTarget, expectedReviewContinuation });
+                        if (result.reviewChanged) {
+                          applyScheduledActionProjection(draftStore, result.action, reviewOwnerTarget);
+                          setSendError("The review changed. Check it and edit again.");
+                          return;
+                        }
                         editQueuedTurn();
                       } catch (error) {
                         setSendError(error instanceof Error ? error.message : String(error));
@@ -15778,9 +15783,14 @@ function useComposerController(props: ComposerProps) {
             <ReviewNextStepField
               value={reviewConfig?.nextStep ?? ""}
               autoFix={reviewAutoFixSupported && reviewAutoFixChecked && !reviewPullRequestBatch}
-              disabled={reviewSeparateBatch}
+              disabled={reviewSeparateBatch && !reviewStepBlocked}
               suggestPullRequest={reviewConfig?.target !== "pullRequest" && suggestsPullRequest(props.thread?.prs)}
               onChange={(nextStep) => {
+                if (reviewStepBlocked && !nextStep.trim()) {
+                  const panel = reviewConfigRef.current;
+                  requestAnimationFrame(() => (panel?.querySelector<HTMLButtonElement>(".composer__primary-action:not(:disabled)")
+                    ?? panel?.querySelector<HTMLButtonElement>("[data-review-dismiss]"))?.focus());
+                }
                 setReviewConfig((current) => ({
                   ...(current ?? createReviewConfig({ directory: props.directory, thread: props.thread })),
                   nextStep,

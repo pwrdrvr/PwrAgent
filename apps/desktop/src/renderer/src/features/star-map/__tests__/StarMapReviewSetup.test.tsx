@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BackendCapabilities, BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
@@ -120,7 +120,7 @@ describe("Star Map review setup Auto-fix", () => {
     expect(Boolean(screen.queryByRole("button", { name: "Use next step: Make a PR" }))).toBe(suggested);
   });
 
-  it("keeps typed text and blocks Start if the route loses support", () => {
+  it("keeps typed text and blocks Start if the route loses support", async () => {
     const onSubmit = vi.fn();
     const setup = (nextStepSupported: boolean) => <StarMapReviewSetup busy={false} backend={backend(true)} directories={[]}
       nextStepSupported={nextStepSupported} onCancel={vi.fn()} onSubmit={onSubmit} submitting={false} thread={thread} />;
@@ -133,7 +133,7 @@ describe("Star Map review setup Auto-fix", () => {
     fireEvent.keyDown(field, { key: "Enter" });
     expect(onSubmit).not.toHaveBeenCalled();
     fireEvent.change(field, { target: { value: "" } });
-    expect(screen.getByRole("button", { name: "Start review" })).toBeEnabled();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Start review" })).toHaveFocus());
   });
 
   it("offers no next step on an older route", () => {

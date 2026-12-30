@@ -374,5 +374,7 @@ export type ListScheduledThreadActionsResponse = {
 };
 
 export type ScheduledThreadActionMutationResponse = {
+  /** A viewer Edit found a changed review. Refresh from action without cancelling. */
+  reviewChanged?: true;
   action: ScheduledThreadAction;
 };

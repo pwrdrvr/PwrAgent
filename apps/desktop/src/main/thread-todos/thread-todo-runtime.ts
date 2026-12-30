@@ -376,18 +376,22 @@ export async function resolveExactTodoProject(
   };
 }
 
-export async function addReviewNextStepCard(
-  registry: DesktopBackendRegistry, todos: ThreadTodoService, thread: ReviewAutoFixThread,
+export function addReviewNextStepCard(
+  todos: ThreadTodoService, thread: ReviewAutoFixThread, placement: Awaited<ReturnType<typeof readThreadTodoPlacement>>,
   detail: string, step: string, key?: string,
 ) {
-  const placement = await readThreadTodoPlacement(registry, thread);
-  todos.add({
-    ...thread, ...placement,
-    input: {
-      ...(key && { key }), title: "Send the next step after review", detail,
-      action: { type: "send_message", prompt: step, target: { ...thread } },
-    },
-  });
+  try {
+    todos.add({
+      ...thread, ...placement,
+      input: {
+        ...(key && { key }), title: "Send the next step after review", detail,
+        action: { type: "send_message", prompt: step, target: { ...thread } },
+      },
+    });
+  } catch (error) {
+    threadTodoLog.warn("could not save a review's next step", { threadId: thread.threadId, error: String(error) });
+    throw new Error("The review's next step could not be saved.", { cause: error });
+  }
 }
 
 /**
@@ -492,7 +496,7 @@ export function installThreadTodoRuntime(params: {
     }
   };
   const raiseNextStepCard = (thread: ReviewAutoFixThread, reason: string, step: string) => {
-    void addReviewNextStepCard(registry, todos, thread, reason, step)
+    void readThreadTodoPlacement(registry, thread).then(placement => addReviewNextStepCard(todos, thread, placement, reason, step))
       .catch((error) => threadTodoLog.warn("could not raise a review's next step", { threadId: thread.threadId, error: String(error) }));
   };
   // A review started with auto-fix hands its open findings to the thread's
