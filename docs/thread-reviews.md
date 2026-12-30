@@ -147,9 +147,21 @@ card names the step while the fix waits or runs. When the owner cannot send
 the step, it raises a To-do card that explains why and sends it with one
 click: the review reported no result, the fix failed or never ran, or the
 provider requires manual dispatch. Stopping or cancelling the review or its
-fix drops the step. Only the machine that owns the thread offers the field: Federation does
-not carry it, and strips it from the scheduled reviews and Auto-fix state it
-sends to other machines.
+fix drops the step.
+
+Federation carries **Then** when the viewer, every gateway and the owner
+support THREADS_CORE 22. An older route still supports ordinary reviews.
+The viewer keeps an already typed step visible if support disappears and
+waits for the operator to clear it or reconnect.
+
+**Edit** cancels a queued review before opening the panel. The viewer checks
+the step against a fresh read first. On an older route, edit on the owning
+computer. An older viewer cannot tell the owner whether a cancellation was
+an edit or a deletion. If it cancels a review or turns off Auto-fix without
+seeing a step, the updated owner returns that instruction on a **Send the
+next step after review** card. The operator decides whether to send it.
+One recovery costs one SQLite commit (about 25 KB WAL, or 0.25 MB per day
+at ten recoveries). Reads add no writes.
 
 A repair turn locks further non-operator `start_review` calls in the thread's
 admission record (`lockedAfterRepair`). For Codex, either the start response or

@@ -303,7 +303,7 @@ import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../l
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
 import { prefersClaudeCodeReview, resolveReviewRunMode } from "../../lib/review-run-mode";
 import { ReviewAutoFixSwitch } from "./ReviewAutoFixSwitch";
-import { REVIEW_NEXT_STEP_OPEN_FINDINGS, ReviewNextStepField, suggestsPullRequest } from "./ReviewNextStepField";
+import { REVIEW_NEXT_STEP_OPEN_FINDINGS, REVIEW_NEXT_STEP_UNAVAILABLE, ReviewNextStepField, suggestsPullRequest, supportsReviewNextStep } from "./ReviewNextStepField";
 import {
   orderReviewPullRequests,
   ReviewPullRequestPicker,
@@ -6981,10 +6981,10 @@ function useComposerController(props: ComposerProps) {
   // Together needs an owner that takes a combined target.
   const reviewPullRequestSetSupported =
     reviewThreadOwnerSummary?.capabilities.reviewPullRequestSet === true;
-  // Only the machine that owns the thread can take a next step: Federation
-  // does not carry it.
+  const reviewOwnerTarget = reviewThreadFederationTarget ?? rendererFederationTarget;
   const reviewNextStepSupported = Boolean(props.thread)
-    && (reviewThreadFederationTarget ?? rendererFederationTarget)?.scope !== "remote";
+    && supportsReviewNextStep(reviewOwnerTarget, reviewThreadOwnerSummary?.capabilities.reviewContinuationOwner);
+  const reviewStepBlocked = !reviewNextStepSupported && Boolean(reviewConfig?.nextStep?.trim());
   const reviewPullRequestsTogether = reviewPullRequestBatch
     && reviewPullRequestSetSupported
     && selectedReviewPullRequests.length <= PULL_REQUEST_SET_MAX
@@ -8711,6 +8711,10 @@ function useComposerController(props: ComposerProps) {
   const submitReviewConfig = async (
     config: ReviewConfigState | undefined,
   ): Promise<void> => {
+    if (!reviewNextStepSupported && config?.nextStep?.trim()) {
+      setSendError(REVIEW_NEXT_STEP_UNAVAILABLE);
+      return;
+    }
     // A checked PR this project can no longer review (detached while the
     // panel was open) is dropped rather than failing the rest: the list no
     // longer draws it, so the operator could not uncheck it.
@@ -12737,7 +12741,7 @@ function useComposerController(props: ComposerProps) {
   const { reviewStartDisabled, reviewStartLabel, reviewStartButtonRef } = useComposerReviewStart();
 
   function useComposerReviewStart() {
-    const reviewStartDisabled = !buildConfiguredReviewCommand(reviewConfig)
+    const reviewStartDisabled = reviewStepBlocked || !buildConfiguredReviewCommand(reviewConfig)
       || (reviewWorkspaceSelectionRequired && !reviewConfig?.workspaceCwd)
       || reviewSubmissionUnavailable;
     const reviewStartLabel = reviewPullRequestsTogether
@@ -14999,6 +15003,26 @@ function useComposerController(props: ComposerProps) {
                     setComposerDraftFromCanonical(editable.text);
                     requestAnimationFrame(() => inputRef.current?.focus());
                   };
+                  // A scheduled review is an owner action, even when held
+                  // behind a queue entry or shown as a failed local row.
+                  const actionId = queued.scheduledActionId ?? queued.failedScheduledActionId;
+                  if (actionId && queued.reviewCommand && reviewOwnerTarget?.scope === "remote") {
+                    const cancel = props.desktopApi?.cancelScheduledThreadAction;
+                    if (!reviewNextStepSupported || !cancel) {
+                      setSendError("Edit this review on its own computer so you can see its next step.");
+                      return;
+                    }
+                    const expectedReviewContinuation = queued.reviewCommand.continuation ?? null;
+                    void runQueuedRowAction(queued, async () => {
+                      try {
+                        await cancel({ id: actionId, federationTarget: reviewOwnerTarget, expectedReviewContinuation });
+                        editQueuedTurn();
+                      } catch (error) {
+                        setSendError(error instanceof Error ? error.message : String(error));
+                      }
+                    });
+                    return;
+                  }
                   if (!backendOwned) {
                     void dismissFailedScheduledAction(queued);
                     editQueuedTurn();
@@ -15750,7 +15774,7 @@ function useComposerController(props: ComposerProps) {
               }}
             />
           ) : null}
-          {reviewNextStepSupported ? (
+          {reviewNextStepSupported || reviewStepBlocked ? (
             <ReviewNextStepField
               value={reviewConfig?.nextStep ?? ""}
               autoFix={reviewAutoFixSupported && reviewAutoFixChecked && !reviewPullRequestBatch}
@@ -15793,6 +15817,7 @@ function useComposerController(props: ComposerProps) {
             </button>
           </div>
         </div>
+        {reviewStepBlocked ? <p role="alert" className="composer__review-note">{REVIEW_NEXT_STEP_UNAVAILABLE}</p> : null}
         {reviewAutoFixSupported && reviewPullRequestBatch ? (
           <p className="composer__review-note">
             {reviewPullRequestsTogether

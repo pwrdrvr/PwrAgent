@@ -120,7 +120,23 @@ describe("Star Map review setup Auto-fix", () => {
     expect(Boolean(screen.queryByRole("button", { name: "Use next step: Make a PR" }))).toBe(suggested);
   });
 
-  it("offers no next step on a thread another machine owns", () => {
+  it("keeps typed text and blocks Start if the route loses support", () => {
+    const onSubmit = vi.fn();
+    const setup = (nextStepSupported: boolean) => <StarMapReviewSetup busy={false} backend={backend(true)} directories={[]}
+      nextStepSupported={nextStepSupported} onCancel={vi.fn()} onSubmit={onSubmit} submitting={false} thread={thread} />;
+    const { rerender } = render(setup(true));
+    const field = screen.getByRole("textbox", { name: "Then, after the review" });
+    fireEvent.change(field, { target: { value: "Make a PR" } });
+    rerender(setup(false));
+    expect(field).toHaveValue("Make a PR");
+    expect(screen.getByRole("button", { name: "Start review" })).toBeDisabled();
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSubmit).not.toHaveBeenCalled();
+    fireEvent.change(field, { target: { value: "" } });
+    expect(screen.getByRole("button", { name: "Start review" })).toBeEnabled();
+  });
+
+  it("offers no next step on an older route", () => {
     renderSetup(true);
     expect(screen.queryByRole("textbox", { name: "Then, after the review" })).not.toBeInTheDocument();
   });

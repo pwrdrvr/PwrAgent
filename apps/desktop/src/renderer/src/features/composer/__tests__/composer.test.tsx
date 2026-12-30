@@ -11276,14 +11276,16 @@ describe("Composer", () => {
   const nextStepFixture = (options: {
     draftStore?: ReturnType<typeof createComposerDraftStore>;
     remote?: boolean;
+    negotiatedOwner?: string;
+    cancelScheduledThreadAction?: DesktopApi["cancelScheduledThreadAction"];
   } = {}) => {
     const startReview = vi.fn(async () => ({ backend: "codex" as const, threadId: "thread-1", reviewThreadId: "thread-1", turnId: "review" }));
     const backend = backendSummary("codex");
     backend.capabilities = { ...backend.capabilities, startReview: true, reviewRunMode: true, reviewRunner: true,
-      reviewCodexSubAgent: true, reviewAutoFix: true };
+      reviewCodexSubAgent: true, reviewAutoFix: true, reviewContinuationOwner: options.negotiatedOwner };
     render(<Composer
       backends={[backend]}
-      desktopApi={{ onAgentEvent: () => () => undefined, startReview }}
+      desktopApi={{ onAgentEvent: () => () => undefined, startReview, cancelScheduledThreadAction: options.cancelScheduledThreadAction }}
       disabled={false} skills={[]}
       draftStore={options.draftStore}
       thread={{
@@ -11325,10 +11327,39 @@ describe("Composer", () => {
     expect(startReview).not.toHaveBeenCalledWith(expect.objectContaining({ continuation: expect.anything() }));
   });
 
-  it("offers no next step on a thread another machine owns", async () => {
-    nextStepFixture({ remote: true });
+  it.each([undefined, "other"])("hides Then without a matching negotiated owner (%s)", async negotiatedOwner => {
+    nextStepFixture({ remote: true, negotiatedOwner });
     await openReviewComposer();
     expect(screen.queryByRole("textbox", { name: "Then, after the review" })).not.toBeInTheDocument();
+  });
+
+  it.each([false, true])("edits a peer review only with a lossless next step read (supported=%s)", async supported => {
+    const draftStore = createComposerDraftStore();
+    const federationTarget = { scope: "remote", instanceId: "peer" } as const;
+    const key = buildThreadComposerScopeKey("codex", "thread-1", federationTarget);
+    draftStore.setQueuedTurns(key, [{
+      id: "queued-review", scheduledActionId: "scheduled", text: "/review release", imageAttachments: [], fileAttachments: [],
+      reviewCommand: {
+        displayText: "Review changes against release", runMode: "pwragent-sub-agent", afterReview: "wait",
+        ...(supported && { continuation: "Make a PR" }), target: { type: "baseBranch", branch: "release" },
+      },
+    }]);
+    const cancel = vi.fn<NonNullable<DesktopApi["cancelScheduledThreadAction"]>>();
+    const startReview = nextStepFixture({ draftStore, remote: true, negotiatedOwner: supported ? "peer" : undefined,
+      cancelScheduledThreadAction: cancel });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Edit" })); });
+    if (!supported) {
+      expect(cancel).not.toHaveBeenCalled();
+      expect(screen.getByText(/Edit this review on its own computer/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Edit" })).toBeInTheDocument();
+      return;
+    }
+    expect(cancel).toHaveBeenCalledExactlyOnceWith({ id: "scheduled", federationTarget, expectedReviewContinuation: "Make a PR" });
+    expect(screen.getByRole("textbox", { name: "Then, after the review" })).toHaveValue("Make a PR");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Start review" })); });
+    expect(startReview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      federationTarget, afterReview: "wait", continuation: "Make a PR",
+    }));
   });
 
   it("shows a queued review's next step and keeps its choices through Edit", async () => {

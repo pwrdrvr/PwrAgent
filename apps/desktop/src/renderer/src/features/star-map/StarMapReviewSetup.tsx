@@ -1,5 +1,5 @@
 import { ReviewAutoFixSwitch } from "../composer/ReviewAutoFixSwitch";
-import { REVIEW_NEXT_STEP_OPEN_FINDINGS, ReviewNextStepField, suggestsPullRequest } from "../composer/ReviewNextStepField";
+import { REVIEW_NEXT_STEP_OPEN_FINDINGS, REVIEW_NEXT_STEP_UNAVAILABLE, ReviewNextStepField, suggestsPullRequest } from "../composer/ReviewNextStepField";
 import { resolveReviewRunMode } from "../../lib/review-run-mode";
 import { ReviewLocationDropdown } from "../composer/ReviewLocationDropdown";
 import { reviewThreadForWorkspace } from "../../../../shared/pull-request-review";
@@ -243,7 +243,8 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
     ? autoFix ? "auto-fix" : "wait"
     : undefined;
   const [nextStep, setNextStep] = useState("");
-  const continuation = props.nextStepSupported ? nextStep.trim() : "";
+  const continuation = nextStep.trim();
+  const stepBlocked = !props.nextStepSupported && Boolean(continuation);
   const reviewRunModeDecision = resolveReviewRunMode({
     ownerSummary: props.backend,
     requestedRunMode: runMode,
@@ -279,6 +280,7 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
     && (!workspaceSelectionRequired || workspaceCwd)
     && !busy
     && !submitting
+    && !stepBlocked
     && !reviewRunModeDecision.submissionUnavailable
   );
 
@@ -355,6 +357,7 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
         || (workspaceSelectionRequired && !workspaceCwd)
         || busy
         || submitting
+        || stepBlocked
         || reviewRunModeDecision.submissionUnavailable
       ) {
         return;
@@ -374,6 +377,7 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
     busy,
     commit,
     continuation,
+    stepBlocked,
     customInstructions,
     onCancel,
     onSubmit,
@@ -521,7 +525,8 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
             </div>
           </div>
 
-          {continuation && afterReview !== "auto-fix" ? (
+          {stepBlocked ? <p role="alert" className="composer__review-note">{REVIEW_NEXT_STEP_UNAVAILABLE}</p> : null}
+          {continuation && !stepBlocked && afterReview !== "auto-fix" ? (
             <p aria-hidden="true" className="composer__review-note">{REVIEW_NEXT_STEP_OPEN_FINDINGS}</p>
           ) : null}
           {props.busy ? (
@@ -544,7 +549,7 @@ export function StarMapReviewSetup(props: StarMapReviewSetupProps) {
               onToggle={() => setAutoFixChoice(!autoFix)}
             />
           ) : null}
-          {props.nextStepSupported ? (
+          {props.nextStepSupported || stepBlocked ? (
             <ReviewNextStepField
               value={nextStep}
               autoFix={afterReview === "auto-fix"}

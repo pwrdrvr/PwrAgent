@@ -1,3 +1,4 @@
+import { supportsReviewNextStep } from "../composer/ReviewNextStepField";
 import { useAccessReset } from "../composer/CyberAccess";
 import { isRetiredDaybreakAlias, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
@@ -2549,7 +2550,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
             busy={session.threadBusy}
             directories={navigationSources.directories}
             error={reviewError}
-            nextStepSupported={federationTarget?.scope !== "remote"}
+            nextStepSupported={supportsReviewNextStep(federationTarget, backendSummary?.capabilities.reviewContinuationOwner)}
             onCancel={closeReviewSetup}
             onSubmit={submitReviewSetup}
             reviewAutoFixDefault={props.reviewAutoFixDefault}
