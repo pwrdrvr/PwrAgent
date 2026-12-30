@@ -385,6 +385,37 @@ it("discards reports across a reconnect while the last owner is still answering"
   expect(JSON.stringify(await result)).not.toContain('"wired"');
 });
 
+it("drops a late owner without losing the other measurements or waiting for another wave", async () => {
+  const f = fixture();
+  const deadline = new AbortController();
+  const completed = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<void>();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  try {
+    f.reach.placement = async owner => {
+      if (owner === "b") {
+        await pending.promise;
+        return () => ({ sampledAt: Date.now(), connection: "metered" });
+      }
+      if (owner === "f") queueMicrotask(() => completed.resolve());
+      return () => ({ sampledAt: Date.now(), connection: "wifi" });
+    };
+    const result = f.list(["a", "b", "c", "d", "e", "f"].map(id => machine(id)));
+    await completed.promise;
+    deadline.abort();
+    const page = await result;
+    pending.resolve();
+    expect(timeout).toHaveBeenCalledWith(2_500);
+    expect(page.instances[0].placement.connectionClass).toBe("wifi");
+    expect(page.instances[1].placement.connectionClass).toBeNull();
+    expect(page.suggestedInstanceIds).toContain("b");
+    expect(JSON.stringify(page)).not.toContain("metered");
+  } finally {
+    pending.resolve();
+    timeout.mockRestore();
+  }
+});
+
 it("explains an earlier draining owner when the final request contains only the cursor", async () => {
   const f = fixture();
   f.reach.placement = async id => () => ({ sampledAt: Date.now(), availability: id === "a" ? "draining" : "available" });

@@ -335,6 +335,25 @@ it("never turns next-hop Git, attached review, merge or terminal support into si
   expect(connectLeg(session, false, "connect.phoneGrant", tuple(), route("sibling"))).toBeUndefined();
 });
 
+it("requires placement on the resolved desktop leg before forwarding", () => {
+  const device = "device-" + "v".repeat(43);
+  for (const version of [21, 22, 23, 24]) for (const capable of [false, true]) {
+    const profiles = new Map([[1, 5], [2, 21], [3, 1], [5, 2], [13, version]]);
+    const features = CORE_NATIVE | (capable ? Pwf3CoreFeature.CORE_PHONE_OPERATIONS : 0n);
+    for (const path of [[device, "gateway"], [device, "gateway", "transit"]]) {
+      const route = tuple("owner", path, 15n, "phone:" + device);
+      for (const localId of path.length === 2 ? ["owner", "transit"] : ["owner"]) {
+        const session = {
+          localId, peer: path.at(-1), role: localId === "owner" ? PeerRole.owner : PeerRole.gateway,
+          peerRole: PeerRole.gateway, receiveScopes: 7n, peerReceiveScopes: 7n, profiles, features,
+        } as Session;
+        const call = decodeNativeRequest(session, "incoming", "connect.placement", tuple(), route);
+        expect(call.ok ? call.value.connect : false).toBe(version >= 24 && capable ? "owner" : false);
+      }
+    }
+  }
+});
+
 it("restricts the visualization selector to thread previews", () => {
   const selector = tuple().set(8, "/chart.html");
   for (const request of [
