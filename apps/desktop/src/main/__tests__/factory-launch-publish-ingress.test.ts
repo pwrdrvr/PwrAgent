@@ -7,6 +7,7 @@ import {
 import * as settings from "../settings/desktop-settings-singleton";
 import { buildForgePrToolDefinitions } from "../agent-tools/pwragent-forge-pr-agent-tools";
 import { prepareFactoryLaunchCreate } from "../factory-launch-ingress";
+import { automaticFixture } from "./helpers/factory-automatic-fixture";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -68,6 +69,14 @@ it.each(["preflight", "dispatch"] as const)("reports Factory ownership at create
   expect(execute).not.toHaveBeenCalled();
   expect(result).toMatchObject({ ok: false, code: "forbidden", message: expect.stringMatching(/PR Late.*Factory/) });
   expect(JSON.stringify(result)).not.toMatch(/controlled|Private body|After:|providerFailure/);
+});
+
+it("preserves a PR Late refusal discovered during final GitHub admission", async () => {
+  const { library, item } = automaticFixture("auto_ready", projectKey);
+  await expect(prepareFactoryLaunchCreate(
+    () => ({ tracking: { [projectKey]: true }, workflowLibrary: library }),
+    { ...context, repository, head: "topic" }, async () => "github.com/sample/project", async () => [item()],
+  )).rejects.toMatchObject({ code: "forbidden", message: expect.stringContaining("PR Late") });
 });
 
 it("keeps private enrollment read errors out of the final create check", async () => {

@@ -30,17 +30,33 @@ beforeEach(() => forgetGithubForgeStacks());
 afterEach(() => forgetGithubForgeStacks());
 
 describe("GitHub tool contract", () => {
-  it("identifies the failed operation without echoing unexpected exceptions", async () => {
+  it.each([
+    ["create_pull_request", TypeError, "TypeError"],
+    ["list_pull_requests", RangeError, "RangeError"],
+    ["list_pull_requests", Error, "unexpected error"],
+  ] as const)("identifies a failed %s without echoing private exception text (%s)", async (operation, Failure, detail) => {
     const tool = buildForgePrToolDefinitions(async () => {
-      throw new TypeError("ghp_fixtureSecret /private/shot.png");
-    }).find((definition) => definition.name === "create_pull_request")!;
-    const result = await tool.dispatch({ title: "Fix", head: "topic" }, {
+      throw new Failure("ghp_fixtureSecret /private/shot.png");
+    }).find((definition) => definition.name === operation)!;
+    const write = operation === "create_pull_request";
+    const result = await tool.dispatch(write ? { title: "Fix", head: "topic" } : {}, {
       backend: "codex", threadId: "t", transport: "codex_dynamic_tool",
     });
+    const message = `PwrAgent could not complete ${operation} (${detail}).`;
     expect(result).toMatchObject({
       ok: false, code: "provider_error",
-      message: "PwrAgent could not complete create_pull_request (TypeError). Check the forge before retrying.",
+      message: write ? `${message} Check the forge before retrying.` : message,
     });
+  });
+
+  it("reports cancellation without exposing the abort reason", async () => {
+    const handler = vi.fn();
+    const tool = buildForgePrToolDefinitions(handler).find((definition) => definition.name === "create_pull_request")!;
+    const result = await tool.dispatch({ title: "Fix", head: "topic" }, {
+      backend: "codex", threadId: "t", transport: "codex_dynamic_tool", signal: AbortSignal.abort("private reason"),
+    });
+    expect(handler).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: false, code: "cancelled", message: "create_pull_request was cancelled." });
   });
 
   it("rejects unknown fields, missing requirements and cross-repository search", () => {
