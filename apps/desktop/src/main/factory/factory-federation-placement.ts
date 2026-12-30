@@ -19,6 +19,7 @@ import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import {
   resolveFactoryAvailability,
+  strictestFactoryAvailability,
   unknownFactoryAvailability,
   type FactoryAvailabilitySnapshot,
   type ResolvedFactoryAvailability,
@@ -171,6 +172,7 @@ export function canReadFactoryPlan(peer: FactoryPlacementPeerInfo): boolean {
 
 interface AvailabilityConnection {
   supportsPlans: boolean;
+  requiresKeyedDispatch: boolean;
   pending?: Promise<ResolvedFactoryAvailability | undefined>;
 }
 
@@ -591,9 +593,18 @@ export function createFactoryFederationPlacementService(
     const current = new Map<string, AvailabilityConnection>();
     for (const peer of peers) {
       if (peer.status !== "connected") continue;
-      const supportsPlans = canReadFactoryPlan(peer);
+      const keyed = peer.capabilities.includes(FACTORY_FEDERATION_V3_CAPABILITY);
       const previous = availabilityConnections.get(peer.instanceId);
-      current.set(peer.instanceId, previous?.supportsPlans === supportsPlans ? previous : { supportsPlans });
+      // Losing a migrated peer's self row can hide v3 without changing its owner's rules.
+      const last = lastPeerAvailability.get(peer.instanceId);
+      const requiresKeyedDispatch = keyed
+        || previous?.requiresKeyedDispatch === true
+        || last?.connection.requiresKeyedDispatch === true
+        || last?.snapshot?.enrolled === true;
+      const supportsPlans = requiresKeyedDispatch ? keyed : canReadFactoryPlan(peer);
+      const unchanged = previous?.supportsPlans === supportsPlans
+        && previous.requiresKeyedDispatch === requiresKeyedDispatch;
+      current.set(peer.instanceId, unchanged ? previous : { supportsPlans, requiresKeyedDispatch });
     }
     availabilityConnections = current;
   }
@@ -610,17 +621,21 @@ export function createFactoryFederationPlacementService(
   ): Promise<ResolvedFactoryAvailability | undefined> {
     if (!read) return undefined;
     const last = lastPeerAvailability.get(instanceId);
-    const known = !connection || last?.connection === connection ? last : undefined;
     const resolveKnown = (): ResolvedFactoryAvailability | undefined =>
-      known?.snapshot ? resolveFactoryAvailability(known.snapshot, now()) : undefined;
-    const resolveSilent = (): ResolvedFactoryAvailability =>
-      resolveKnown() ?? unknownFactoryAvailability("It did not report whether it is accepting work.");
+      last?.snapshot ? resolveFactoryAvailability(last.snapshot, now()) : undefined;
+    const resolveSilent = (): ResolvedFactoryAvailability | undefined => {
+      // The owner's schedule still applies, but silence cannot confirm willingness.
+      const restriction = resolveKnown();
+      const unknown = unknownFactoryAvailability("It did not report whether it is accepting work.");
+      return restriction ? strictestFactoryAvailability([restriction, unknown]) : unknown;
+    };
     if (!connection) return resolveKnown();
     const current = () => availabilityConnections.get(instanceId) === connection;
     const retired = () => unknownFactoryAvailability("The connection changed during placement.");
     if (!current()) return retired();
-    if (known && isFresh(known.fetchedAt, known.silent ? PEER_FAILURE_CACHE_TTL_MS : PEER_LOAD_CACHE_TTL_MS)) {
-      return known.silent ? resolveSilent() : resolveKnown();
+    if (last?.connection === connection
+      && isFresh(last.fetchedAt, last.silent ? PEER_FAILURE_CACHE_TTL_MS : PEER_LOAD_CACHE_TTL_MS)) {
+      return last.silent ? resolveSilent() : resolveKnown();
     }
     if (connection.pending) return await connection.pending;
     connection.pending = (async () => {
@@ -639,7 +654,7 @@ export function createFactoryFederationPlacementService(
         setBoundedCacheEntry(
           lastPeerAvailability,
           instanceId,
-          { connection, fetchedAt: now(), silent: true, ...(known?.snapshot ? { snapshot: known.snapshot } : {}) },
+          { connection, fetchedAt: now(), silent: true, snapshot: last?.snapshot },
           MAX_PEER_LOAD_CACHE_ENTRIES,
         );
         return resolveSilent();
@@ -783,20 +798,27 @@ export function createFactoryFederationPlacementService(
 
     const peers = deps.listPlacementPeers();
     const readAvailability = deps.peerAvailabilityFor?.(peers);
-    if (readAvailability) observeConnections(peers);
+    observeConnections(peers);
     const peerCandidates = await Promise.all(
       peers.map(async (peer): Promise<FactoryPlacementCandidateHost | undefined> => {
         if (!peer.instanceId || peer.instanceId === local.instanceId) return undefined;
         const connection = availabilityConnections.get(peer.instanceId);
         const connected = peer.status === "connected";
-        const canDispatch = connected
+        const requiresKeyedDispatch = connection?.requiresKeyedDispatch === true;
+        const lostKeyedDispatch = requiresKeyedDispatch && !connection.supportsPlans;
+        const canDispatch = connected && !lostKeyedDispatch
           && peer.capabilities.includes("turn_control")
           && peer.capabilities.includes("thread_navigation");
-        const requiresKeyedDispatch = peer.capabilities.includes(FACTORY_FEDERATION_V3_CAPABILITY);
-        const lookup = await lookUpPeerProject(peer, normalizedRepoKey, canDispatch);
+        const lookup: PeerProjectLookup = lostKeyedDispatch
+          ? { reach: "unsupported", detail: "This machine no longer advertises keyed Factory dispatch." }
+          : await lookUpPeerProject(peer, normalizedRepoKey, canDispatch);
         const peerProject = lookup.reach === "ready" ? lookup.project : undefined;
         const [availability, load] = await Promise.all([
-          resolvePeerAvailability(peer.instanceId, lookup.reach !== "denied" ? connection : undefined, readAvailability),
+          resolvePeerAvailability(
+            peer.instanceId,
+            lostKeyedDispatch || lookup.reach === "denied" ? undefined : connection,
+            readAvailability,
+          ),
           peerProject ? probePeerLoadCached(peer.instanceId) : undefined,
         ]);
         const resources = hostResources(load, now());
@@ -813,6 +835,7 @@ export function createFactoryFederationPlacementService(
           })
           : { status: "unavailable" as const, freeSlots: 0, sampledAt: now() };
 
+        const status = lastPeerAvailability.get(peer.instanceId);
         return {
           instanceId: peer.instanceId,
           instanceLabel: peer.label,
@@ -834,7 +857,7 @@ export function createFactoryFederationPlacementService(
           activeLeaseCount: byInstance.get(peer.instanceId) ?? 0,
           machineActiveLeaseCount: peerMachineLeases,
           reach: lookup.reach,
-          enrolled: lastPeerAvailability.get(peer.instanceId)?.snapshot?.enrolled === true,
+          enrolled: status?.connection === connection && !status?.silent && status?.snapshot?.enrolled === true,
           ...(lookup.reach !== "ready" ? { reachDetail: lookup.detail } : {}),
           ...(availability ? { availability } : {}),
           ...(resources ? { resources } : {}),

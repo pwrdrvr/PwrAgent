@@ -353,15 +353,20 @@ function placementDirectory(ids: string[], scheduler?: fc.Scheduler) {
   const disconnected = new Set<string>();
   const unavailable = new Set<string>();
   const legacy = new Set<string>();
+  const silent = new Set<string>();
+  const enrolled = new Set<string>();
+  const machines = new Map<string, string>();
   const work = { listings: 0, visits: 0, requests: 0 };
   function listPlacementPeers(): FactoryPlacementPeerInfo[] {
     work.listings++;
     return ids.map((instanceId) => {
       work.visits++;
       return {
-        instanceId, label: instanceId, machineId: `hw-${instanceId}`,
+        instanceId, label: instanceId, machineId: machines.get(instanceId) ?? `hw-${instanceId}`,
         status: disconnected.has(instanceId) ? "disconnected" : "connected",
-        capabilities: ["turn_control", "thread_navigation", ...legacy.has(instanceId) ? [] : ["factory_federation_v3"]],
+        // A migrated peer keeps its saved v2 permissions when its v3 self row disappears.
+        capabilities: ["turn_control", "thread_navigation", "factory_federation_v2",
+          ...(legacy.has(instanceId) ? [] : ["factory_federation_v3"])],
         effectiveRole: "full", isContainedOutpost: false, isOutpost: false, isAlwaysOn: false, isInteractive: true,
       };
     });
@@ -375,11 +380,13 @@ function placementDirectory(ids: string[], scheduler?: fc.Scheduler) {
         return {
           async readFactoryPeerStatus() {
             work.requests++;
+            if (silent.has(instanceId)) throw federationError("timeout");
             const mode = unavailable.has(instanceId) ? "unavailable" : "available";
             await scheduler?.schedule(Promise.resolve(), instanceId);
             return {
               instanceId, instanceLabel: instanceId, sampledAt: Date.now(), projects: [],
               availability: { plan: { ...defaultFactoryAvailabilityPlan(), mode } },
+              ...(enrolled.has(instanceId) ? { enrollment: { grants: [], dailySpendUsd: 0 } } : {}),
             };
           },
         };
@@ -387,7 +394,7 @@ function placementDirectory(ids: string[], scheduler?: fc.Scheduler) {
     },
     now: Date.now,
   } as unknown as DesktopFactoryFleetDeps);
-  const { service, starts } = makeFleet([], {
+  const { service, starts, reuses } = makeFleet([], {
     listPlacementPeers,
     discoverPeerProject: async () => ({ ownerProjectKey: PROJECT }),
     peerAvailabilityFor: placementAvailability(fleet),
@@ -397,7 +404,11 @@ function placementDirectory(ids: string[], scheduler?: fc.Scheduler) {
     }),
   });
   return {
-    work, disconnected, unavailable, legacy, starts,
+    work, disconnected, unavailable, legacy, silent, enrolled, machines, starts, reuses,
+    resume: (id: string) => {
+      const thread = ownedThread(id);
+      return service.dispatchThread(dispatchInput(makeIssue({ owningThreadId: thread }), thread));
+    },
     discover: () => service.discoverCandidates({ projectKey: PROJECT, repositoryKey: REPO }),
     dispatch: () => service.dispatchThread(dispatchInput(makeIssue({ placementOverride: { executionTarget: "peer" } }))),
   };
@@ -439,6 +450,58 @@ it("does not reuse a legacy peer's missing plan once it can report availability"
   fleet.legacy.clear();
   fleet.unavailable.add(M5);
   expect((await fleet.discover()).at(-1)?.availability?.state).toBe("unavailable");
+});
+
+it("continues to support a peer that has only advertised legacy dispatch", async () => {
+  const fleet = placementDirectory([M2]);
+  fleet.legacy.add(M2);
+  expect((await fleet.dispatch()).placed).toBe(true);
+  expect(fleet.starts).toEqual([M2]);
+});
+
+it.each(["available", "unavailable"])("never starts legacy work after an %s v3 owner loses support", async mode => {
+  const fleet = placementDirectory([M5]);
+  if (mode === "unavailable") fleet.unavailable.add(M5);
+  await fleet.discover();
+  fleet.legacy.add(M5);
+  expect((await fleet.dispatch()).placed).toBe(false);
+  expect(fleet.starts).toEqual([]);
+  const downgraded = (await fleet.discover()).at(-1);
+  expect(downgraded?.requiresKeyedDispatch).toBe(true);
+  if (mode === "unavailable") expect(downgraded?.availability?.state).toBe("unavailable");
+  fleet.legacy.clear();
+  fleet.unavailable.clear();
+  expect((await fleet.dispatch()).placed).toBe(true);
+  expect(fleet.work.requests).toBe(2);
+});
+
+it.each([M5, M2])("keeps an unavailable machine closed to existing work on %s after a silent reconnect", async owner => {
+  const fleet = placementDirectory([M2, M5]);
+  fleet.machines.set(M2, "shared");
+  fleet.machines.set(M5, "shared");
+  fleet.enrolled.add(M5);
+  fleet.unavailable.add(M5);
+  expect((await fleet.discover()).at(-1)?.enrolled).toBe(true);
+  fleet.disconnected.add(M5);
+  await fleet.discover();
+  fleet.disconnected.clear();
+  fleet.silent.add(M5);
+  expect((await fleet.resume(owner)).placed).toBe(false);
+  expect(fleet.reuses).toEqual([]);
+  expect((await fleet.discover()).at(-1)).toMatchObject({ enrolled: false, availability: { state: "unavailable" } });
+  expect(fleet.work.requests).toBe(3);
+});
+
+it("does not carry willingness or enrollment through a silent reconnect", async () => {
+  const fleet = placementDirectory([M5]);
+  fleet.enrolled.add(M5);
+  await fleet.discover();
+  fleet.disconnected.add(M5);
+  await fleet.discover();
+  fleet.disconnected.clear();
+  fleet.silent.add(M5);
+  expect((await fleet.discover()).at(-1)).toMatchObject({ enrolled: false, availability: { state: "draining" } });
+  expect((await fleet.dispatch()).placed).toBe(false);
 });
 
 it("refuses to dispatch when the selected peer disconnects during discovery", async () => {
