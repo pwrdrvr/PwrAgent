@@ -1137,6 +1137,15 @@ export function createFactoryDeliveryLoopOwnerWiring(deps: FactoryDeliveryLoopOw
       atlassianTrackerItems.filter((item) => item.relationsHydrated === false).map((item) => item.id),
     );
     const trackerReadMeta = {
+      // A fulfilled adapter may have returned an incomplete page. Defaults
+      // include unconfigured trackers, but explicit selections require proof.
+      trackerCoverage: {
+        selected: enabledTrackers,
+        explicit: input.config.enabledTrackers !== undefined || input.policy?.intake.trackers !== undefined,
+        complete: fetched.completeByKind,
+        linearScoped: Boolean(linearTeamKey),
+        jiraScoped: Boolean(atlassianScope.projectKey),
+      },
       ...(atlassianIssueCounts ? { atlassianIssueCounts } : {}),
       ...(atlassianFailedHard ? { atlassianReadFailed: true } : {}),
       fetchedAtlassianIssueIds: new Set(atlassianTrackerItems.map((item) => item.id)),

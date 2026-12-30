@@ -26,7 +26,8 @@ import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/threa
 import { createFactoryOperatorCommands, lazyFactoryCommand } from "./factory/factory-operator-commands";
 import { syncFactoryHeadlessInventory } from "./factory/factory-headless-inventory";
 import { raiseFactoryRunNotice } from "./factory/factory-run-notice";
-import { startFactoryInventoryScheduler } from "./factory/factory-inventory-scheduler";
+import { INVENTORY_INTERVAL_MS, startFactoryInventoryScheduler } from "./factory/factory-inventory-scheduler";
+import { FactoryBoardChecks, installFactoryBoardSource } from "./factory/factory-board-checks";
 import { factoryDispatchThread, resolveFactoryDispatchBackend } from "./factory/factory-dispatch-backend";
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
@@ -769,6 +770,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     ownerSubscriptions.add(() => { leaseManager.release("factory"); });
   }
   const factoryLeaseHeld = () => factoryProfileOwner.status().held;
+  const boardChecks = new FactoryBoardChecks(() => factoryProfileOwner.leaseId);
   const factoryOwner = {
     federation: federationRuntime,
     leaseHeld: factoryLeaseHeld,
@@ -1254,6 +1256,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   }
   if (factoryAutopilot) {
     const scheduler = startFactoryInventoryScheduler({
+      beginCheck: key => boardChecks.begin(key, "inventory", INVENTORY_INTERVAL_MS),
       leaseHeld: () => factoryLeaseHeld() && settings.isForgeEnabled("github"),
       recoverOwner: () => { factoryProfileOwner.recover(); },
       list: async () => {
@@ -1275,14 +1278,20 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       mode: async (key) => (await factoryAutopilot.readPolicy(key)).policy.autopilot.mode,
       sync: async (project, active) => {
         const allowed = () => active() && service.factoryAllowsBackgroundPolling(project.key);
-        if (!allowed()) return;
+        if (!allowed()) return "paused";
         const refinery = await service.evaluateLocalFactoryRefineryAuthority(project.key, {
           leaseHeld: factoryLeaseHeld(),
         });
-        if (!refinery.authorized) return;
-        await syncFactoryHeadlessInventory(project.key, await service.readFactoryInventory(project.key, allowed), allowed, factoryAutopilot,
+        if (!refinery.authorized) return "not_checking";
+        const inventory = await service.readFactoryInventory(project.key, allowed);
+        if (!inventory || inventory.projectKey !== project.key) return "unknown";
+        let complete = false;
+        await syncFactoryHeadlessInventory(project.key, inventory, allowed, factoryAutopilot,
           (...args) => service.getForgeCiClient().requestGithub(...args),
-          async (input) => { await factoryAutopilotPostMergeRef?.observeMainCommits(input); });
+          async (input) => { await factoryAutopilotPostMergeRef?.observeMainCommits(input); },
+          () => { complete = true; });
+        if (!complete) return "unknown";
+        return { state: inventory.pullRequests.length ? "outstanding" : "clear", observedAt: inventory.authority.observedAt };
       },
       failed: (error) => mainLog.warn("Factory inventory sync failed", { error: String(error) }),
     });
@@ -1922,7 +1931,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   }));
   registry.factoryUxAccepted = launch.uxAccepted;
   ownerSubscriptions.add(() => { registry.factoryUxAccepted = undefined; });
-  service.installFactoryLaunchOwner(launch.scheduler);
+  service.installFactoryLaunchOwner({ ...launch.scheduler, beginBoardSweep: () => boardChecks.beginLaunch() });
   const researchEnabled = () => getDesktopSettingsService().resolveResearchEnabled?.() === true;
   const readReadyDecisionProviders = async () =>
     readyDecisionProviders(await readDecisionProvidersReadiness(getDesktopSettingsService()));
@@ -2484,6 +2493,21 @@ wireOwnerRendererEvents();
     });
     const linearTracker = createLinearFactoryTracker(linearClient);
     const deliveryLoopStore = createFactoryDeliveryLoopStorage();
+    if (factoryAutopilot) {
+      ownerSubscriptions.add(installFactoryBoardSource({
+        checks: boardChecks,
+        lease: () => factoryLeaseHeld() ? factoryProfileOwner.leaseId : undefined,
+        config: () => config.read("factory"),
+        polling: key => settings.isForgeEnabled("github") && service.factoryAllowsBackgroundPolling(key),
+        delivery: key => deliveryLoopStore.readConfig(key),
+        runs: (key, limit) => factoryAutopilot.engine.listRuns(key, limit),
+      }));
+      ownerSubscriptions.add(config.subscribe(["factory"], () => {
+        boardChecks.invalidate("inventory");
+        boardChecks.invalidate("launch");
+        boardChecks.invalidate("delivery");
+      }));
+    }
     const { pool, recoverPool, unsubscribe } = wireFactoryWorktreePool({
       registry, deliveryLoopStore,
       leaseHeld: factoryLeaseHeld,
@@ -2818,6 +2842,7 @@ wireOwnerRendererEvents();
       },
     });
     const runtime = createFactoryDeliveryLoopRuntime({
+      boardChecks,
       store: deliveryLoopStore,
       worktreePool: pool,
       dagStore: factoryWorkItemDag,
@@ -2861,6 +2886,7 @@ wireOwnerRendererEvents();
         disarmAutoMerge: deliveryLoopWiring.ports.disarmAutoMerge,
       },
       onSchedulerError: (projectKey, error) => {
+        if (projectKey === "*") boardChecks.invalidate("delivery");
         mainLog.warn("Factory delivery loop scheduled tick failed", {
           projectKey,
           error: error instanceof Error ? error.message : String(error),

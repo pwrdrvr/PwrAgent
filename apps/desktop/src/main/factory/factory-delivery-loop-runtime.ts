@@ -160,6 +160,13 @@ const MAX_TICK_ISSUES = 500;
 const DEFAULT_SCHEDULER_POLL_INTERVAL_MS = 15_000;
 
 export interface FactoryDeliveryLoopSyncResult {
+  trackerCoverage?: {
+    selected: FactoryTrackerKind[];
+    explicit: boolean;
+    complete: Record<FactoryTrackerKind, boolean>;
+    linearScoped: boolean;
+    jiraScoped: boolean;
+  };
   issues: FactoryDeliveryLoopIssueInput[];
   linearIssueCounts?: FactoryLinearIssueCounts;
   linearReadFailed?: boolean;
@@ -416,6 +423,7 @@ export interface FactoryDeliveryLoopLivePorts {
 }
 
 export interface FactoryDeliveryLoopRuntimeOptions {
+  boardChecks?: Pick<import("./factory-board-checks").FactoryBoardChecks, "observeEnrollment" | "beginDelivery" | "invalidate">;
   store?: FactoryDeliveryLoopStore;
   dagStore?: FactoryWorkItemDagStore;
   leaseHeld(): boolean;
@@ -2629,7 +2637,8 @@ export function createFactoryDeliveryLoopRuntime(
     return observation;
   }
 
-  async function evaluateTickInternal(input: Parameters<FactoryDeliveryLoopRuntime["evaluateTick"]>[0])
+  async function evaluateTickInternal(input: Parameters<FactoryDeliveryLoopRuntime["evaluateTick"]>[0],
+    coverage?: { complete: boolean })
     : Promise<{ snapshot: FactoryDeliveryLoopSnapshot; tick: FactoryDeliveryLoopTickResult }> {
     const runSignal = abortController.signal;
     const scopeRevision = linearScopeRevisionByProject.get(input.projectKey);
@@ -2725,6 +2734,13 @@ export function createFactoryDeliveryLoopRuntime(
       fetchedAtlassianIssueIds = new Set();
     } else if (syncResult) {
       observation = observeLinearScope(input.projectKey, config, syncResult);
+    }
+    const proof = syncResult?.trackerCoverage;
+    if (coverage && proof && availableTrackers && !syncWarnings.length && !unhydratedAtlassianIssueIds?.size
+      && isDeepStrictEqual(initialResolved.config, config) && initialResolved.policy?.source.commitOid === policy?.source.commitOid) {
+      const required = proof.selected.filter(kind => proof.explicit || (kind === "linear" ? proof.linearScoped
+        : kind === "atlassian" ? proof.jiraScoped : availableTrackers[kind]));
+      coverage.complete = required.length > 0 && required.every(kind => availableTrackers[kind] && proof.complete[kind]);
     }
     const trackerMeta = {
       githubConnected, availableTrackers, configSources,
@@ -3667,6 +3683,7 @@ export function createFactoryDeliveryLoopRuntime(
       options.onSchedulerError?.("*", error);
       return 0;
     }
+    options.boardChecks?.observeEnrollment(enrolledConfigs);
     if (enrolledConfigs.length === 0) return 0;
 
     let evaluatedCount = 0;
@@ -3688,10 +3705,14 @@ export function createFactoryDeliveryLoopRuntime(
 
       inFlightByProject.add(cfg.projectKey);
       lastScheduledAtByProject.set(cfg.projectKey, currentNow);
+      const finish = options.boardChecks?.beginDelivery(cfg);
+      const coverage = { complete: false };
       try {
-        await evaluateTickInternal({ projectKey: cfg.projectKey });
+        const result = await evaluateTickInternal({ projectKey: cfg.projectKey }, coverage);
         evaluatedCount += 1;
+        if (!stopped) finish?.(result, coverage.complete);
       } catch (error) {
+        finish?.();
         if (!(error instanceof Error && error.name === "AbortError")) {
           options.onSchedulerError?.(cfg.projectKey, error);
         }
@@ -3727,6 +3748,7 @@ export function createFactoryDeliveryLoopRuntime(
   }
 
   function enrollmentChanged(projectKey: string, enrolled: boolean): void {
+    options.boardChecks?.invalidate("delivery", projectKey);
     lastScheduledAtByProject.delete(projectKey);
     if (schedulerTimer && enrolled) {
       void runScheduledSweep().catch((error) => options.onSchedulerError?.(projectKey, error));
