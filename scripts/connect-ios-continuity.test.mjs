@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
 import { afterEach, expect, it, vi } from "vitest";
 import { openViewer } from "../packages/federation/relay/viewer";
+import { encodeInboxReply } from "../packages/shared/src/contracts/pwf3-registry";
 import { waiting } from "./ios-inbox-fixture.mjs";
 import { phoneSound, voiceFleet } from "./ios-voice-fixture.mjs";
 
@@ -133,4 +134,53 @@ it("cannot start voice with just an offline M5 pairing", async () => {
   expect(away.line.tags).toEqual([]);
   expect(page.sound.live).toBe(0);
   expect(document.querySelector("#voice [data-part=state]").textContent).toBe("Call ended");
+});
+
+it("shows M4 and M2 while the only pairing still waits for a stale M5 inbox reply", async () => {
+  const m5 = machine(5), m2 = machine(2), m4 = machine(4);
+  for (const owner of [m4, m2, m5]) owner.items = [waiting(owner.name, "approval", owner.name + " task", now)];
+  const pending = Promise.withResolvers();
+  const blocked = vi.fn(() => pending.promise);
+  const home = voiceFleet([m4, m5, m2], {
+    answer: (owner, method) => owner === m5 && method === "connect.inbox" ? blocked() : undefined,
+  });
+  const page = await phone(home);
+  await page.click("#inbox");
+  const tasks = () => [...document.querySelectorAll(".inbox-row .row-title")].map(node => node.textContent).sort();
+  expect(tasks()).toEqual(["M2 task", "M4 task"]);
+  expect(blocked).toHaveBeenCalledOnce();
+  home.machines.splice(1, 1);
+  home.change();
+  await tick();
+  // Deliver the old owner's completed read after its route disappeared.
+  pending.resolve(encodeInboxReply("list", { items: [m5.items[0].item], total: 1, projects: [], revision: new Uint8Array(8).fill(1) }));
+  await tick();
+  expect(tasks()).toEqual(["M2 task", "M4 task"]);
+  expect(blocked).toHaveBeenCalledOnce();
+  await page.start(home);
+});
+
+it("replaces failed audio on M4 alone even after the first pairing comes back", async () => {
+  const away = voiceFleet([machine(5), machine(2)]);
+  away.machines[0].items.push(waiting("back", "approval", "M5 returned", now));
+  away.down = true;
+  const home = voiceFleet([machine(4), machine(2)]);
+  const page = await phone(away, home);
+  const call = await page.start(home);
+  away.down = false;
+  window.dispatchEvent(new window.Event("online"));
+  await tick(2_000);
+  await page.click('#voice [data-part="hide"]');
+  await page.click("#inbox");
+  expect(document.getElementById("main").textContent).toContain("M5 returned");
+  page.sound.peers[0].become("disconnected");
+  await tick(14_999);
+  expect(home.line.call).toBe(call);
+  await tick(1);
+  expect(home.line.call).not.toBe(call);
+  home.line.tell({ kind: "answer", sdp: "v=0\r\n" }, { kind: "live" });
+  await tick();
+  expect(page.sound).toMatchObject({ live: 1, opened: 2 });
+  expect(home.line.opened).toBe(2);
+  expect(away.line.tags).toEqual([]);
 });
