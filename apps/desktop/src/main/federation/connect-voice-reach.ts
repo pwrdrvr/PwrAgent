@@ -4,12 +4,12 @@ import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { bindDecision, decideOperator, type ViewerInboxCall } from "@pwragent/federation/pwf3-client/operator";
-import { Pwf3ConnectVersion, Pwf3ProfileId, PWF3_VOICE_MERGE_VERSION, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3ConnectVersion, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { phoneMerge, phoneRouteVersion } from "@pwragent/shared/contracts/pwf3-phone";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { commandSchemas, decodeInboxReply, encodeInboxCall, validatePwf3Response, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
 import { UnansweredError, type PhoneReach } from "../native-voice/phone-voice-call";
-import { prepareVoiceMerge, VoiceMergeNotSent } from "./connect-voice-merge";
+import { prepareVoiceMerge, supportsVoiceMerge, VoiceMergeNotSent } from "./connect-voice-merge";
 import type { ConnectActions } from "./connect-actions";
 import type { DashboardGateway } from "./connect-dashboard";
 import type { ConnectInbox } from "./connect-inbox";
@@ -36,8 +36,9 @@ function refused(code: E): string {
  * screens make, with the phone's own grants, so voice can do nothing that a
  * tap could not.
  */
-export function phoneReach({ session, gateway, inbox, relay, actions, caller, name, localCommand }: {
+export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, actions, caller, name, localCommand }: {
   session: () => Session;
+  mergeCompatible: () => boolean;
   gateway: DashboardGateway;
   inbox: ConnectInbox;
   relay: ConnectRelay;
@@ -119,12 +120,15 @@ export function phoneReach({ session, gateway, inbox, relay, actions, caller, na
       await request(owner, call) as InboxReply<K>,
     prepareMerge: async (owner, target, signal, card) => {
       const phone = session(), peer = owner ?? phone.localId;
-      const supportsCard = (leg: Session) => (leg.profiles?.get(Pwf3ProfileId.WORKSPACE_GIT) ?? 0) >= PWF3_VOICE_MERGE_VERSION;
-      if (!peer || !phone.authenticatedConnectIngress || !supportsCard(phone)) return;
-      if (owner !== undefined) {
+      if (!peer || !phone.authenticatedConnectIngress || !mergeCompatible()) return;
+      const ownerCompatible = () => {
+        if (owner === undefined) return true;
+        // The end-to-end version is the minimum of both legs. Only the
+        // desktop session tells us what the owner itself negotiated.
         const link = gateway.threads?.(phone, owner);
-        if (!link || typeof link === "string" || !supportsCard(link.session)) return;
-      }
+        return !!link && typeof link !== "string" && supportsVoiceMerge(link.session.profiles);
+      };
+      if (!ownerCompatible()) return;
       return prepareVoiceMerge(peer, target, card, async (method, params) => {
         // A replacement line can only learn the outcome of this exact command.
         const lookup = method === "command.receipt";
@@ -142,6 +146,10 @@ export function phoneReach({ session, gateway, inbox, relay, actions, caller, na
         const budget = method === "command.dispatch" ? MERGE_MS : BUDGET_MS;
         const active = AbortSignal.any([current.signal, AbortSignal.timeout(budget), ...lookup ? [] : [signal]]);
         if (owner === undefined) return localCommand(current, method, params, active, budget);
+        // The link may have changed while the person heard the code.
+        if (method === "command.dispatch" && !ownerCompatible()) {
+          throw new VoiceMergeNotSent("That computer can’t confirm a spoken merge.");
+        }
         const result = await relay.request(current, owner, method, params, active, budget);
         if (!result.ok) throw new Error(refused(result.error.code));
         return result.value;

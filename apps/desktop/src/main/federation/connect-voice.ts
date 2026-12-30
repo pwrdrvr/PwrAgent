@@ -12,6 +12,7 @@ import { phoneVoicePrompt } from "../native-voice/phone-director";
 import { PhoneVoiceCall, type PhoneReach } from "../native-voice/phone-voice-call";
 import { wellFormed } from "./connect-inbox";
 import { boundedText } from "./connect-inventory";
+import { supportsVoiceMerge } from "./connect-voice-merge";
 
 const log = getMainLogger("pwragent:phone-voice");
 
@@ -43,6 +44,8 @@ type Live = {
   id: string; device: string; owner: number;
   /** The connection that speaks for the phone now. */
   session: Session;
+  /** A replacement line cannot supply missing evidence for an earlier one. */
+  mergeCompatible: boolean;
   /** Its number, which the phone counts up each time it connects again. */
   line: number;
   /** Last event already queued when the phone reconnected. */
@@ -74,7 +77,7 @@ export class ConnectVoice {
   private readonly closing = new Map<string, number>();
   private timer?: ReturnType<typeof setInterval>;
 
-  constructor(private readonly port: ConnectVoicePort, private readonly reach: (session: () => Session) => PhoneReach,
+  constructor(private readonly port: ConnectVoicePort, private readonly reach: (session: () => Session, mergeCompatible: () => boolean) => PhoneReach,
     private readonly now: () => number = Date.now, private readonly pullWaitMs = PULL_WAIT_MS) {}
 
   async handle(frame: Pwf3Frame, signal: AbortSignal, session: Session): Promise<void> {
@@ -108,7 +111,10 @@ export class ConnectVoice {
     if (live?.id !== request.call) throw new VoiceRefusal(E.ERR_RESOURCE_NOT_FOUND, "This call ended.");
     // The newest connection speaks for the phone. A broken one can still deliver what it held.
     if (request.line < live.line) throw new VoiceRefusal(E.ERR_RESOURCE_NOT_FOUND, "The phone connected again.");
-    if (session !== live.session || (live.line && live.line !== request.line)) live.brain.reconnect();
+    if (session !== live.session || (live.line && live.line !== request.line)) {
+      live.mergeCompatible &&= supportsVoiceMerge(session.profiles);
+      live.brain.reconnect();
+    }
     if (live.line && request.line > live.line) live.resumeThrough = live.seq;
     live.line = request.line;
     live.session = session;
@@ -156,9 +162,12 @@ export class ConnectVoice {
   private async start({ tag, call, sdp, approvals }: VoiceCall<"start" | "startPlayback">, device: string, session: Session): Promise<void> {
     if (!sdp.startsWith("v=0")) throw new VoiceRefusal(E.ERR_INVALID_REQUEST, "The phone’s audio offer was not valid.");
     const previous = this.calls.get(device);
+    const mergeCompatible = supportsVoiceMerge(session.profiles, tag === "startPlayback");
     if (previous?.id === call) {
       // The reply to the first one was lost. Its events are all still here.
       if (previous.session !== session) previous.brain.reconnect();
+      else if (previous.mergeCompatible && !mergeCompatible) previous.brain.cancelMerge();
+      previous.mergeCompatible &&= mergeCompatible;
       previous.session = session;
       previous.usedAt = this.now();
       return;
@@ -172,8 +181,9 @@ export class ConnectVoice {
     if (session.signal.aborted) throw new VoiceRefusal(E.ERR_SCOPE_DENIED, "The phone disconnected.");
     const acts = (session.scopes & 15n) === 15n;
     const canEnd = tag === "startPlayback" && (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) >= Pwf3ConnectVersion.voiceEnding;
-    const live: Live = { id: call, device, owner: --owners, session, line: 0, log: [], seq: 0, sent: 0, usedAt: this.now(), started: Promise.resolve(), brain: undefined! };
-    live.brain = new PhoneVoiceCall(this.reach(() => live.session), {
+    const live: Live = { id: call, device, owner: --owners, session, mergeCompatible,
+      line: 0, log: [], seq: 0, sent: 0, usedAt: this.now(), started: Promise.resolve(), brain: undefined! };
+    live.brain = new PhoneVoiceCall(this.reach(() => live.session, () => live.mergeCompatible), {
       emit: event => this.emit(live, event), speak: text => this.port.sessions.speak(live.owner, call, text),
       acts, canEnd, approvals: approvals === true, device: createHash("sha256").update(device).digest("hex").slice(0, 8),
     });

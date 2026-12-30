@@ -1,7 +1,7 @@
 import { gitOperations, type MergeRequest } from "@pwragent/federation/pwf3-client/git";
 import type { QueryResult } from "@pwragent/federation/pwf3-client/operations";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
-import type { DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3ConnectVersion, Pwf3ProfileId, PWF3_VOICE_MERGE_VERSION, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { commandSchemas, queries, validatePwf3Response, type DomainRead } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { UnansweredError } from "../native-voice/phone-voice-call";
@@ -9,6 +9,16 @@ import type { VoiceMerge } from "../native-voice/voice-merge";
 
 /** The gateway refused the command before handing it to either transport. */
 export class VoiceMergeNotSent extends Error {}
+
+// A preview used Git 3 + CONNECT 19 for review, without reliable phone
+// cancellation or owner voiceCard support. Only the published phone sent
+// startPlayback. Published desktop links went from CONNECT 18 to 20.
+export function supportsVoiceMerge(profiles: ReadonlyMap<number, number> | undefined, playback = false) {
+  const git = profiles?.get(Pwf3ProfileId.WORKSPACE_GIT) ?? 0;
+  const connect = profiles?.get(Pwf3ProfileId.CONNECT) ?? 0;
+  return git >= PWF3_VOICE_MERGE_VERSION && connect >= Pwf3ConnectVersion.viewer
+    && (git !== PWF3_VOICE_MERGE_VERSION || connect !== Pwf3ConnectVersion.voiceEnding || playback);
+}
 
 /** Same owner checks, conditional write and receipt binding as a paired phone.
  * Never use todo.action here. It can choose a default method and has no head guard. */

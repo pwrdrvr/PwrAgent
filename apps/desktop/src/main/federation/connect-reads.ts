@@ -73,8 +73,8 @@ export class ConnectReads {
     if (owner.links) this.links = new ConnectLinks(owner.links);
     const { inbox, relay } = this;
     if (owner.voice && gateway && inbox && relay) {
-      this.voice = new ConnectVoice(owner.voice, session => phoneReach({
-        session, gateway, inbox, relay, actions: this.actions, caller: this.caller, name: () => owner.ownerName?.() ?? "This computer",
+      this.voice = new ConnectVoice(owner.voice, (session, mergeCompatible) => phoneReach({
+        session, mergeCompatible, gateway, inbox, relay, actions: this.actions, caller: this.caller, name: () => owner.ownerName?.() ?? "This computer",
         localCommand: async (phone, method, params, signal, budget) => {
           const operations = this.owner.operations?.();
           if (!operations) throw new Error("Owner unavailable");
