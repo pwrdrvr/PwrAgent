@@ -33,8 +33,31 @@ export type UsageGroup = {
 };
 
 /** Ledger rows describe their owner as `backend` + `threadId`. */
-const threadKey = (backend: string, threadId: string) => JSON.stringify([backend, threadId]);
+export const usageThreadKey = (backend: string, threadId: string) => JSON.stringify([backend, threadId]);
 const priced = (row: OwnedUsageRow) => row.line.priceStatus === "priced" && row.line.currency === "USD";
+
+/**
+ * What another copy of the same usage knows about its timing. Two reads of
+ * one ledger line each keep the checkpoints near their own window's edges, so
+ * those combine. Another ledger's totals were seen at other moments, so its
+ * checkpoints only stand in when the preferred copy has none.
+ */
+function mergeTimeline(preferred: OwnedUsageRow, other: OwnedUsageRow): Pick<OwnedUsageRow, "checkpoints" | "running"> | undefined {
+  // A finished copy settles whether the turn is still running.
+  const running = !preferred.running && other.running && preferred.line.completedAt === undefined;
+  let checkpoints: OwnedUsageRow["checkpoints"];
+  if (other.checkpoints?.length && other.line.scope === preferred.line.scope) {
+    const sameLine = other.owner === preferred.owner && other.line.usageLineId === preferred.line.usageLineId;
+    if (!preferred.checkpoints?.length) checkpoints = other.checkpoints;
+    else if (sameLine) {
+      const known = new Set(preferred.checkpoints.map((item) => item.at));
+      const more = other.checkpoints.filter((item) => !known.has(item.at));
+      if (more.length) checkpoints = [...preferred.checkpoints, ...more].sort((a, b) => a.at - b.at);
+    }
+  }
+  if (!running && !checkpoints) return undefined;
+  return { ...running ? { running: true } : {}, ...checkpoints ? { checkpoints } : {} };
+}
 
 export function summarizeUsageActivity(rows: OwnedUsageRow[], from: number, to: number) {
   // A newer peer splits a helper bucket by account. An older peer reports
@@ -68,8 +91,10 @@ export function summarizeUsageActivity(rows: OwnedUsageRow[], from: number, to: 
     // Older peers omit account identity even for the same durable turn. Keep
     // any recorded key while preserving the authoritative/newest copy's usage
     // and routing fields. Neither peer's current login proves attribution.
-    const accountKey = preferred.accountKey ?? (replace ? existing.accountKey : row.accountKey);
-    unique.set(key, accountKey === preferred.accountKey ? preferred : { ...preferred, accountKey });
+    const other = replace ? existing : row;
+    const accountKey = preferred.accountKey ?? other.accountKey;
+    const timeline = mergeTimeline(preferred, other);
+    unique.set(key, accountKey === preferred.accountKey && !timeline ? preferred : { ...preferred, ...timeline, accountKey });
   }
   const contained: OwnedUsageRow[] = [];
   let boundary = 0;
@@ -84,12 +109,12 @@ export function summarizeUsageActivity(rows: OwnedUsageRow[], from: number, to: 
   // ancestor present in the window; a helper whose parent spent nothing here
   // keeps its own row.
   const parents = new Map<string, string>();
-  const present = new Set(contained.map((row) => threadKey(row.line.backend, row.line.threadId)));
+  const present = new Set(contained.map((row) => usageThreadKey(row.line.backend, row.line.threadId)));
   for (const row of contained) {
     const parentThreadId = row.line.parentThreadId;
     if (!parentThreadId || parentThreadId === row.line.threadId) continue;
-    const parent = threadKey(row.line.backend, parentThreadId);
-    if (present.has(parent)) parents.set(threadKey(row.line.backend, row.line.threadId), parent);
+    const parent = usageThreadKey(row.line.backend, parentThreadId);
+    if (present.has(parent)) parents.set(usageThreadKey(row.line.backend, row.line.threadId), parent);
   }
   const rootOf = (key: string) => {
     let current = key;
@@ -99,7 +124,7 @@ export function summarizeUsageActivity(rows: OwnedUsageRow[], from: number, to: 
   const groups = new Map<string, UsageGroup & { helperKeys: Set<string>; titleRow?: OwnedUsageRow }>();
   for (const row of contained) {
     const line = row.line;
-    const own = threadKey(line.backend, line.threadId);
+    const own = usageThreadKey(line.backend, line.threadId);
     const key = rootOf(own);
     let group = groups.get(key);
     if (!group) {

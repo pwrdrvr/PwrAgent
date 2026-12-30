@@ -398,6 +398,23 @@ function describeSeries(provider: string, key: string, reading: UsageLimitReadin
     latest, windowStart, pacePerHour };
 }
 
+type LimitRestarts = Pick<LimitSeries, "resets" | "windowStart">;
+
+/** The current window's start, when no pair of readings saw that restart. */
+export function unseenWindowStart({ resets, windowStart }: LimitRestarts): number | undefined {
+  return windowStart !== undefined && resets.some((reset) => reset.after <= windowStart && windowStart <= reset.before)
+    ? undefined : windowStart;
+}
+
+/**
+ * When a limit is known to have restarted: every reset seen between readings,
+ * and the current window's start if none of them was it.
+ */
+export function seriesResetTimes(series: LimitRestarts): number[] {
+  const began = unseenWindowStart(series);
+  return [...series.resets.map((reset) => reset.at), ...began === undefined ? [] : [began]].sort((a, b) => a - b);
+}
+
 /** Each account's "since reset" series, chosen once: every limit row asks. */
 const sinceResetByAccount = new WeakMap<readonly LimitSeries[], { series: LimitSeries | undefined }>();
 

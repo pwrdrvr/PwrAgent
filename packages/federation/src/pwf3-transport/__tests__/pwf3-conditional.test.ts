@@ -39,7 +39,10 @@ function fingerprint(key: string, requests: string[]) {
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
   expect(Object.keys(baseline)).toHaveLength(197);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(675);
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(676);
+  // The usage timeline appends one decision. A plain usage window keeps its admission and reply.
+  expect(fingerprint("domain.read/usage.activity", baseline["domain.read/usage.activity"].slice(1, -1)))
+    .toBe("A8VXdkT9Aolpy1e5ugqQbB5/J+Gk5w8oTKNanbOmjbs=");
   // The three pre-Events requests keep the exact older MCP report schema.
   expect(fingerprint("domain.read/mcp.describe", baseline["domain.read/mcp.describe"].slice(1, -1)))
     .toBe("DuDR6dDpoS75BEQRbj2F6H8vsknPjjvnC6ac3bcvjew=");
@@ -197,10 +200,10 @@ function discover() {
 
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
-  // THREADS_CORE 22 adds one saved chart selector and Git 4 / CONNECT 21 add six review selectors.
+  // THREADS_CORE 24 adds one MCP Events selector, 23 one usage window selector, and 22 one saved chart selector.
+  // Git 4 / CONNECT 21 add six review selectors.
   // A marked materialization, a voice start action, an identified card and a thread-page cursor.
-  // THREADS_CORE 23 adds one MCP Events selector.
-  expect(nonMinimal).toBe(4386);
+  expect(nonMinimal).toBe(4387);
   expect(result).toEqual(baseline);
 });
 

@@ -1822,6 +1822,28 @@ it.each([[0], [3], [1, 1], [1], [1, 2]].map(offsets => ({ offsets })))(
   },
 );
 
+it.each([
+  { routed: false, version: undefined }, { routed: true, version: undefined }, { routed: false, version: 22 }, { routed: true, version: 22 },
+])("asks for usage times only where the owner can send them (gateway $routed, owner version $version)", async ({ routed, version }) => {
+  const { openBackend, owner } = await network(routed, false, undefined, undefined, version);
+  const row = { title: "Long turn", updatedAt: 200, line: {
+    usageLineId: "line", backend: "codex", threadId: "t", turnId: "u", provider: "openai", currency: "USD", source: "live" as const,
+    scope: "turn" as const, status: "pending" as const, priceStatus: "priced" as const, createdAt: 100, inputTokens: 10, cachedInputTokens: 4,
+    uncachedInputTokens: 6, outputTokens: 2, reasoningOutputTokens: 0, totalTokens: 12, cachedInputCostMicros: 4,
+    uncachedInputCostMicros: 1, outputCostMicros: 2, totalCostMicros: 7,
+  } };
+  const timeline = { running: true as const, checkpoints: [{ previousAt: 110, at: 190, uncachedInputTokens: 1, cachedInputTokens: 2,
+    cacheWriteInputTokens: 0, outputTokens: 1, totalCostMicros: 3 }] };
+  const readUsageActivity = vi.fn(async (request: { includeTimeline?: boolean }) => ({
+    rows: [{ ...row, ...(request.includeTimeline && timeline) }], truncated: false, readAt: 300, rateLimits: [],
+  }));
+  Object.assign(owner.desktop.backend, { readUsageActivity });
+  const asked = await openBackend().readUsageActivity({ from: 1, to: 301, includeTimeline: true });
+  expect(asked.rows).toEqual([version === undefined ? { ...row, ...timeline } : row]);
+  expect((await openBackend().readUsageActivity({ from: 1, to: 301 })).rows).toEqual([row]);
+  expect(readUsageActivity.mock.calls.map(([request]) => request.includeTimeline)).toEqual([version === undefined ? true : undefined, undefined]);
+});
+
 // The owner, its journal and the wire are real here, and each read makes its
 // own backend and client, as the runtime does.
 it.each([

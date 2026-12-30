@@ -479,11 +479,11 @@ it("accounts for each backend name once, including four retired handlers", () =>
 it("negotiates each MCP report extension without moving the earlier request floors", () => {
   const operation = getPwf3Operation("domain.read", "mcp.describe")!;
   const thread = { backend: "codex", threadId: "worker" };
-  for (const version of [5, 13, 23]) {
+  for (const version of [5, 13, 24]) {
     const wire = encodeValue(operation.requestSchema, {
       tag: "mcp.describe", selector: {
         thread, mcpDetails: true, ...(version >= 13 && { mcpAuthorizationFailures: true }),
-        ...(version >= 23 && { mcpEventDiscovery: true }),
+        ...(version >= 24 && { mcpEventDiscovery: true }),
       },
     });
     expect(operation.resolve(wire)).toMatchObject({

@@ -30,9 +30,9 @@ it("indexes quota resets once when drawing the history line", () => {
     return { kind: "scheduled" as const, at, after: at - HOUR, get before() { resetReads += 1; return at; } };
   });
   const { container } = render(<UsageTimeline
-    buckets={[{ from: HOUR, to: pointCount * HOUR, cost: 0, rows: 0, series: [], other: 0, members: [] }]}
+    buckets={[{ from: HOUR, to: pointCount * HOUR, cost: 0, rows: 0, series: [], other: 0, carryIn: 0, estimated: 0, members: [] }]}
     series={[]} member={(key) => ({ title: key })} limit={{ label: "Usage", points, resets }}
-    onSelect={vi.fn()} dimension="thread" dimensions={["thread"]} onDimension={vi.fn()}
+    onSelect={vi.fn()} dimension="thread" dimensions={["thread"]} onDimension={vi.fn()} placement="completion" onPlacement={vi.fn()}
   />);
   expect(container.querySelectorAll(".usage-timeline__line polyline")).toHaveLength(resetCount + 1);
   expect(resetReads).toBe(resetCount);
@@ -879,8 +879,8 @@ it("names what is in a slice on hover, in stack order, and follows the segment u
   expect(card).toHaveTextContent(/^10\sAM–10:15\sAM\$28\.00/);
   expect(card).toHaveTextContent("8 completed turns · 7 threads");
   // Top of the stack first: the highest series down to series 0, then Other, counted.
-  expect(cardRows(card)).toEqual(["e thread1 turn · This instance$3.00", "d thread1 turn · This instance$4.00",
-    "c thread1 turn · This instance$5.00", "b thread1 turn · This instance$6.00", "a thread2 turns · This instance$7.00",
+  expect(cardRows(card)).toEqual(["e thread1 turn · $2.57 est. used earlier · This instance$3.00", "d thread1 turn · $3.43 est. used earlier · This instance$4.00",
+    "c thread1 turn · $4.29 est. used earlier · This instance$5.00", "b thread1 turn · $5.14 est. used earlier · This instance$6.00", "a thread2 turns · $5.93 est. used earlier · This instance$7.00",
     "2 other threads2 turns$3.00"]);
   expect(card).toHaveTextContent("Click to pin and filter");
   expect(plot).toHaveClass("is-dimmed");
@@ -943,7 +943,7 @@ it("pins a slice on click, says so in the chart and the list, and walks slices b
   expect(document.querySelector(".usage-results__title")).toHaveTextContent("Threads 7 of 8");
   expect(screen.getByRole("button", { name: "Clear time filter" })).toHaveTextContent(/^Completed 10\sAM–10:15\sAM×$/);
   // Pinned, Other lists its threads, and each name opens its thread.
-  expect(cardRows(card).slice(-2)).toEqual(["f thread ↗1 turn · This instance$2.00", "g thread ↗1 turn · This instance$1.00"]);
+  expect(cardRows(card).slice(-2)).toEqual(["f thread ↗1 turn · $1.71 est. used earlier · This instance$2.00", "g thread ↗1 turn · $0.86 est. used earlier · This instance$1.00"]);
   fireEvent.click(within(card).getByRole("button", { name: "Open g thread" }));
   expect(openUsageThreadInMainWindow).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "g" });
   expect(within(document.querySelector<HTMLElement>(".usage-timeline__legend")!).getByRole("button", { name: "Open a thread" }))
@@ -981,7 +981,7 @@ it("reads a slice by model, and a pinned model name narrows the threads to it", 
   const slice = bar(/^10\sAM–10:15\sAM:/);
   fireEvent.mouseEnter(slice);
   expect(cardOf(slice)).toHaveTextContent("3 completed turns · 2 models");
-  expect(cardRows(cardOf(slice))).toEqual(["Grok 51 turn · This instance$1.00", "GPT-62 threads · 2 turns$5.00"]);
+  expect(cardRows(cardOf(slice))).toEqual(["Grok 51 turn · $0.81 est. used earlier · This instance$1.00", "GPT-62 threads · 2 turns · $4.24 est. used earlier$5.00"]);
   fireEvent.click(slice);
   const card = screen.getByRole("group", { name: /slice$/ });
   fireEvent.click(within(card).getByRole("button", { name: "Grok 5" }));
@@ -1572,4 +1572,69 @@ it("classifies PWF3 unsupported and offline wire errors accurately in coverage n
   await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(
     "Not included: OldPeer needs a PwrAgent update to share usage · DroppedPeer is offline.",
   ));
+});
+
+it("explains a carried-in turn and running work, and places both when they were used", async () => {
+  const at = (hour: number, minute = 0) => new Date(2026, 8, 28, hour, minute).getTime();
+  const seen = (previousAt: number, time: number, tokens: number, micros: number) => ({ previousAt, at: time, uncachedInputTokens: tokens,
+    cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, totalCostMicros: micros });
+  // Provider-priced, so a checkpoint's own cost stands. $255.42 in all, $251 of it by 10 AM.
+  const priced = { uncachedInputCostMicros: 0, cachedInputCostMicros: 0, outputCostMicros: 0, cacheWriteInputTokens: 0, cachedInputTokens: 0,
+    uncachedInputTokens: 1000, inputTokens: 1000, outputTokens: 0, totalTokens: 1000 };
+  const long = { ...sliceTurn("orchard", 1, 255.42, { ...priced, createdAt: at(3, 5), startedAt: at(3, 5) }), updatedAt: at(10, 1),
+    checkpoints: [seen(at(8, 59), at(9), 900, 240_000_000), seen(at(9, 59), at(10), 980, 251_000_000)] };
+  const running = { ...sliceTurn("runner", 0, 6, { ...priced, startedAt: at(11, 1), createdAt: at(11, 1), completedAt: undefined }),
+    updatedAt: at(11, 10), running: true as const };
+  const { plot } = await renderSlices([long, running, sliceTurn("a", 5, 4)]);
+
+  const band = within(screen.getByRole("region", { name: "Cost attribution" }));
+  const item = (term: string) => band.getByText(term).closest("div")!;
+  // $15.42 of the long turn, all of the running one, and the contained turn.
+  expect(item("Used in this period")).toHaveTextContent("$25.42");
+  expect(item("Completed turns")).toHaveTextContent("$4.00");
+  expect(item("Carried in")).toHaveTextContent(/\$15\.42of \$255\.42 in 1 turn from before .*\. The rest was used before then/);
+  expect(item("Running now")).toHaveTextContent(/\$6\.00so far in 1 turn/);
+  expect(band.queryByText("No recorded end")).not.toBeInTheDocument();
+  // No share of the plan is claimed for any turn.
+  expect(screen.getByRole("region", { name: "Cost attribution" })).not.toHaveTextContent("%");
+
+  // At completion, the default, the bars are the total's turns alone.
+  expect(within(plot).getByRole("button", { name: /^10\sAM–10:15\sAM:/ })).toHaveAccessibleName(/\$4\.00, 1 completed turns/);
+  const place = within(screen.getByRole("group", { name: "Place cost" }));
+  expect(place.getByRole("button", { name: "At completion" })).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(place.getByRole("button", { name: "When used" }));
+  const usedPlot = within(screen.getByRole("group", { name: "Filter threads by when usage was reported" }));
+  expect(usedPlot.getByRole("button", { name: /^11\sAM–11:15\sAM:/ })).toHaveAccessibleName(/\$6\.00 used, 1 turn$/);
+  // Colors now rank by use in the period, so the carried-in turn leads though it completed nothing here.
+  expect([...document.querySelectorAll(".usage-timeline__legend .usage-timeline__legend-item")].slice(0, 3).map((entry) => entry.textContent))
+    .toEqual(["orchard thread · $15.42", "runner thread · $6.00", "a thread · $4.00"]);
+
+  // This bar holds only the running turn: the list says so and reaches it.
+  const results = within(screen.getByRole("region", { name: "Usage results" }));
+  expect(results.getByText(/The chart also holds usage from 2 turns outside the total/)).toBeInTheDocument();
+  fireEvent.click(usedPlot.getByRole("button", { name: /^11\sAM–11:15\sAM:/ }));
+  expect(results.getByText("No completed turns used anything in this bar")).toBeInTheDocument();
+  expect(results.queryByRole("button", { name: /^Inspect / })).not.toBeInTheDocument();
+  expect(results.getByText(/also holds usage from 1 turn outside the total/)).toBeInTheDocument();
+  fireEvent.click(results.getByRole("button", { name: "List it" }));
+  expect(results.getAllByRole("button", { name: /^Inspect / }).map((entry) => entry.getAttribute("aria-label"))).toEqual(["Inspect runner thread"]);
+  expect(results.getByText("$6.00 in this bar")).toBeInTheDocument();
+  expect(results.getByText(/Still running; cost so far/)).toBeInTheDocument();
+  fireEvent.click(results.getByRole("button", { name: "Clear time filter" }));
+  expect(results.getByRole("button", { name: "Inspect orchard thread" })).toBeInTheDocument();
+});
+
+it("hatches the thread whose cost was used earlier, not whichever is lowest in the bar", async () => {
+  // "quick" is the larger, so it is drawn lowest; only "slow" ran before the bar.
+  const quick = { ...sliceTurn("quick", 5, 6, { startedAt: new Date(2026, 8, 28, 10, 1).getTime() }) };
+  const { bar } = await renderSlices([quick, sliceTurn("slow", 5, 4)]);
+  const slice = bar(/^10\sAM–10:15\sAM:/);
+  expect(slice.querySelector(".usage-series--0 .usage-timeline__hatch")).toBeNull();
+  // 30 of its 35 minutes came before 10 AM.
+  expect(slice.querySelector<HTMLElement>(".usage-series--1 .usage-timeline__hatch")!.style.height).toMatch(/^85\.7/);
+});
+
+it("shows no attribution strip when every turn began and ended in the period", async () => {
+  await renderSlices([sliceTurn("a", 5, 4), sliceTurn("b", 6, 2)]);
+  expect(screen.queryByRole("region", { name: "Cost attribution" })).not.toBeInTheDocument();
 });

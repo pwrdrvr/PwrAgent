@@ -554,7 +554,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 | Offer | Core features | Profiles | Scope ceiling |
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
-| Current desktop | `0x7ded` | `{1:2,2:23,3:1,4:1,5:4,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:24}` | 8191 |
+| Current desktop | `0x7ded` | `{1:2,2:24,3:1,4:1,5:4,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:24}` | 8191 |
 | Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:4,10:1,13:25}` | 639 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x7dec`). Set bit 9 only while a native QUIC link is available (`0x7fed` with compression).
@@ -1006,7 +1006,7 @@ For this variant alone, Dispatch and Receipt carry the V1 canonical SHA-256 dige
 
 **MCP authorization failures (THREADS_CORE v13).** When every hop supports v13, a viewer may request `mcpAuthorizationFailures: true` (selector key 5) alongside `mcpDetails: true` (key 4) on `mcp.describe`. The owner omits `authorizationFailures` (`mcpReport` key 7) unless the viewer opts in. The existing details request still requires only v5.
 
-**MCP Events discovery (THREADS_CORE v23).** When every hop supports v23, a viewer can request `mcpEventDiscovery: true` (selector key 6) with `mcpDetails` on `mcp.describe`. Only then may a connection in `mcpReport` carry `eventDiscovery` (key 9). Optional keys 1 and 2 report the native and gateway sessions separately. Each is one of `legacy`, `unavailable`, `available`, `timed_out` or `late`. The owner reports only ready local sessions with Events enabled. No command runs to answer this request.
+**MCP Events discovery (THREADS_CORE v24).** When every hop supports v24, a viewer can request `mcpEventDiscovery: true` (selector key 6) with `mcpDetails` on `mcp.describe`. Only then may a connection in `mcpReport` carry `eventDiscovery` (key 9). Optional keys 1 and 2 report the native and gateway sessions separately. Each is one of `legacy`, `unavailable`, `available`, `timed_out` or `late`. The owner reports only ready local sessions with Events enabled. No command runs to answer this request.
 
 **Star Map intake (THREADS_CORE v15).** A viewer sends `pwragentOrigin: true` on `launchpad.materialize` for a plain PwrAgent intake launch. It requires v15 at every hop. Reject the launch if the route cannot preserve its origin or if the request also carries `messageOrigin`.
 
@@ -1076,6 +1076,8 @@ Purpose is explicit. Never classify by `thread-file:`, synthetic MIME, extension
 **Inline visualizations (THREADS_CORE v21).** A `resource.prepare` download with purpose `preview` and a thread target may select an HTML chart with `visualizationPath` at selector key 8. Require scope mask 259, as for other previews. The owner checks file-pull permission, thread ownership, the resolved HTML extension and the 1 MiB limit before transfer. If the peer lacks v21, do not retry with the ordinary path selector. Ordinary previews retain their v2 encoding and admission rules.
 
 **Saved visualizations (THREADS_CORE v22).** Preview selector key 9 adds the assistant message ID to key 8. Optional key 10 supplies the turn ID for replay. The same grants apply. Only the owning thread may supply the saved HTML. The resource media type is `application/vnd.pwragent.visualization+html` for saved bytes and `text/plain` for a live fallback. A v21 peer receives only key 8. No viewer request creates a saved copy.
+
+**Usage timeline (THREADS_CORE v23).** `usage.activity` window key 4, `includeTimeline`, asks when each row's usage was reported. The reply's rows may then carry key 6, `running`, and key 7, `checkpoints`: the line's earlier running totals with the times they were last reported and replaced. The same grants apply. A v22 owner never receives key 4, and a viewer that omits it receives the earlier row shape.
 
 Lane 5 BLOB_CHUNK contains only `u64_be(offset) || raw bytes`. Enforce ordered offsets, credit, bounded staging and backpressure. BLOB_ACK records hop progress. STREAM_BARRIER must traverse the downstream chain before success. Recover interrupted commit by status, never infer success from a fragment ACK. Reject foreign, corrupt, mismatched or expired refs. A turn references only committed resources. The owner verifies inbox files, sanitizes names and generates the manifest locally from actual paths, sizes and digests. Ignore peer-supplied manifests. Only the same authorized steer and its immediate, definitively safe fallback may reuse the prepared files. An uncertain steer requires receipt recovery first.
 

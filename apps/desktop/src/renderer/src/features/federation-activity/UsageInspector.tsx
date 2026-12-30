@@ -9,7 +9,8 @@ import {
   type UsageAnalysisModelBackend,
 } from "@pwragent/shared/contracts/usage-activity";
 import { Select } from "../../components/Select";
-import { usageClock, usageMoney } from "./usage-activity-presentation";
+import { usageClock, usageMoney, usageMoneyEstimate, usageWhen } from "./usage-activity-presentation";
+import { usageBetween } from "./usage-attribution";
 import type { OwnedUsageRow, UsageGroup } from "./usage-activity-summary";
 import { UsageSignals, turnSignals } from "./UsageSignals";
 import { PendingSpinner } from "../../components/PendingSpinner";
@@ -96,6 +97,8 @@ export function UsageInspector(props: {
   onClose: () => void;
   /** Focus the main window on this thread; absent where no window can show it. */
   onOpenThread?: () => void;
+  /** When the inspected turn's own account limit restarted. */
+  resets?: { limit: string; at: readonly number[] };
   scope: AnalysisScope;
   onScope: (scope: AnalysisScope) => void;
   models: AnalysisModelChoice[];
@@ -145,6 +148,15 @@ export function UsageInspector(props: {
   const models = [props.defaultModel,
     ...props.models.map((item) => ({ value: analysisModelKey(item.backend, item.id), label: item.label, description: item.agent }))
       .filter((item) => item.value !== props.defaultModel.value)];
+
+  // A thread of several turns has no one split; its selected turn does.
+  const single = turn ?? (group && group.rows.length > 1 ? undefined : lead);
+  const pieces = props.resets && single && !single.rollup && priced(single) ? usageBetween(single, props.resets.at) : [];
+  const resetWhen = (at: number) => usageWhen(at, single!.line.completedAt ?? single!.updatedAt);
+  const acrossResets = pieces.length > 1 ? <p className="usage-inspector__resets">
+    {props.resets!.limit} reset during this turn: {pieces.map((piece, index) => <span key={piece.from}>
+      {index ? ", " : ""}<strong>{usageMoneyEstimate(piece.cost, piece.estimated)}</strong> {index ? "after" : "before"} {resetWhen(index ? piece.from : piece.to)}</span>)}
+  </p> : null;
 
   const turnList = group ? <div className="usage-turns">
     <div className="usage-eyebrow">Turns in window <span className="usage-subtle">· cached · cost</span></div>
@@ -203,6 +215,7 @@ export function UsageInspector(props: {
       <h2>{group?.title ?? lead.title}</h2>
       {props.onOpenThread ? <button type="button" className="usage-link usage-inspector__open" onClick={props.onOpenThread}>Open thread ↗</button> : null}
       <p className="usage-inspector__owner">{lead.owner}{lead.line.model ? ` · ${lead.line.modelLabel ?? lead.line.model}` : ""}</p>
+      {acrossResets}
       <div className="usage-inspector__cost"><strong>{group ? usageMoney(group.cost) : "Excluded"}</strong>
         <span>{group
           ? `${props.total ? Math.round(group.cost / props.total * 100) : 0}% of the window · ${group.rows.length} ${group.rows.length === 1 ? "turn" : "turns"}${group.helperThreads ? `, ${usageMoney(group.helperCost)} from helpers` : ""}`
