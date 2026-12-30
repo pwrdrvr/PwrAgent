@@ -234,12 +234,13 @@ export async function topology(id = gatewayId, ids: readonly string[] = ownerIds
   const gateway = await computer(id, extend?.(id), !!preview, saved?.get(id));
   const owners = await Promise.all(ids.map((owner, index) => computer(owner, extend?.(owner), preview === "launch" || preview && index === 0, saved?.get(owner))));
   const { connectBridge: bridge } = gateway;
+  const candidates = new Map(owners.map(({ id: owner }, i) => [owner, names?.[i]]));
   const reads = new ConnectReads({
     ...gateway.owner, starts: startsFor(bridge),
     resources: () => gateway.app.resources, operations: () => gateway.app.operations,
     gateway: {
       dashboard: active => bridge.dashboard(active),
-      candidates: () => new Map(owners.map(({ id: owner }, i) => [owner, names?.[i]])),
+      candidates: () => new Map(candidates),
       summaryReader: (active, owner) => bridge.summaryReader(active, owner),
       listed: (active, owner) => bridge.listed(active, owner),
       discover: (active, owner, incomplete) => bridge.discover(active, owner, incomplete),
@@ -251,7 +252,7 @@ export async function topology(id = gatewayId, ids: readonly string[] = ownerIds
     ...extra,
   });
   onTestFinished(() => reads.dispose());
-  return { gateway, owners, reads,
+  return { gateway, owners, reads, candidates,
     // The runtime calls these when any policy or link changes.
     refresh() {
       for (const { app, connectBridge } of [gateway, ...owners]) {

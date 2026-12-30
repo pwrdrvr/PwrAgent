@@ -195,8 +195,8 @@ function discover() {
 it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional witness set from descriptors", () => {
   const { result, nonMinimal } = discover();
   // THREADS_CORE 22 adds one saved chart selector and Git 4 / CONNECT 21 add six review selectors.
-  // A marked materialization, a voice start action and an identified card.
-  expect(nonMinimal).toBe(4384);
+  // A marked materialization, a voice start action, an identified card and a thread-page cursor.
+  expect(nonMinimal).toBe(4385);
   expect(result).toEqual(baseline);
 });
 

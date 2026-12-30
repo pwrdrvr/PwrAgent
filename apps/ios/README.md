@@ -130,12 +130,16 @@ choose **Other computers…** under the connection you want to use. Each tap
 checks up to 16 more candidates. **Keep looking** checks the next batch.
 A batch can be empty even when there are more batches to check. A short
 code beside each name helps distinguish computers with the same name.
+Match it with the code in Federation settings. The code is a display hint
+only. It cannot verify identity or direct a request.
 
 Choose a computer to see up to 25 of its threads at a time, including their
 project names. Tap a thread to open it, or **New thread** to choose a project
 and confirm a start on that computer if permitted. The picker leaves the
 combined dashboard unchanged. It does not refresh in the background or add
 these threads to saved lists. Use **Refresh** in a thread to see new messages.
+To select a second thread, go back and tap the status again. The picker
+rechecks the same computer. Use **Other computers** to start a new scan.
 The picker supports reading, replies and new
 threads within the computer's permissions. It does not offer terminal, file
 transfer or attached review tools. Check again if the connection changes, a scan

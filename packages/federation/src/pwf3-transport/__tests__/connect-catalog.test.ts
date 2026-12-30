@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { Pwf3ProfileId, pwf3Implementations, pwf3ProfileOffers } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CoreFeature, Pwf3ProfileId, pwf3Implementations, pwf3ProfileOffers, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import {
   authorizePwf3Operation, connectCallVersion, CORE_NATIVE, PeerRole, validatePwf3Request, validatePwf3Response,
 } from "@pwragent/shared/contracts/pwf3-registry";
@@ -53,5 +53,33 @@ it("rejects partial continuations, oversized batches, duplicate identities and i
     tuple(token, Array.from({ length: 17 }, (_, i) => new Map(row).set(1, "office" + i))),
     tuple(token, [], new Uint8Array(17))]) {
     expect(() => validatePwf3Response(method, scan, bad)).toThrow();
+  }
+});
+
+it.each([19, 20, 21, 25])("does not grant desktop revisions on a phone offering CONNECT %i", version => {
+  const call = (method: string, params: ReturnType<typeof tuple>) => authorizePwf3Operation(PeerRole.client, {
+    profiles: pwf3ProfileOffers("services").set(Pwf3ProfileId.CONNECT, version), coreFeatureBits: CORE_NATIVE, authenticatedConnectIngress: true,
+  }, 15n, method, params);
+  expect(call("connect.inbox", tuple("item", "x"))).toBeUndefined();
+  expect(call("connect.inbox", tuple("item", "x", true))).toBe(E.ERR_PROFILE_UNSUPPORTED);
+  expect(call("connect.checkStart", tuple("x"))).toBe(E.ERR_PROFILE_UNSUPPORTED);
+  expect(call("connect.phoneGrant", tuple())).toBe(E.ERR_SCOPE_DENIED);
+  expect(call("connect.placement", tuple())).toBe(E.ERR_SCOPE_DENIED);
+  const target = tuple("thread", tuple("x", "codex"));
+  const command = (input: ReturnType<typeof tuple>) =>
+    call("command.dispatch", tuple("todo.action", "owner", "request", 1, new Uint8Array(32), target, input));
+  const proposal = tuple("card", new Uint8Array(16), "start_thread", tuple("default", "daybreakBlue", new Uint8Array(32), "default"));
+  expect(command(proposal)).toBeUndefined();
+  expect(command(proposal.set(5, tuple("x", "x", "x", "x", "x", "x")))).toBe(E.ERR_PROFILE_UNSUPPORTED);
+});
+
+it.each([PeerRole.gateway, PeerRole.dual])("preserves desktop grant and placement reads on role %i", role => {
+  for (const version of [21, 22, 23, 24]) {
+    const call = (method: string, params = tuple()) => authorizePwf3Operation(role, {
+      profiles: pwf3ProfileOffers("desktop").set(Pwf3ProfileId.CONNECT, version), coreFeatureBits: CORE_NATIVE | Pwf3CoreFeature.CORE_PHONE_OPERATIONS,
+    }, 15n, method, params);
+    expect(call("connect.computers", scan)).toBe(E.ERR_SCOPE_DENIED);
+    expect(call("connect.phoneGrant")).toBe(version >= 23 ? undefined : E.ERR_PROFILE_UNSUPPORTED);
+    expect(call("connect.placement")).toBe(version >= 24 ? undefined : E.ERR_PROFILE_UNSUPPORTED);
   }
 });

@@ -92,6 +92,7 @@ it.each([31, 32, 65])("reaches permitted extras without replacing the dashboard 
     expect(traffic.frames - before.frames).toBe(4);
     expect(traffic.bytes - before.bytes).toBeLessThan(2048);
     const entries = rows(page.get(2));
+    if (i === 0 && count > 31) expect(entries[0]).toEqual(tuple(identity(32), "Office", 7, 5, "B0C5AD35"));
     seen.push(...entries.map(row => row.get(1)));
     if (!page.has(3)) {
       if (entries.length) {
@@ -110,16 +111,19 @@ it.each([31, 32, 65])("reaches permitted extras without replacing the dashboard 
   expect(after.get(2)).toEqual(head.get(2));
 });
 
-it("binds a same-name sibling's project, thread and launch to one phone session, then honors revocation", async () => {
-  const { gateway, owners, reads } = await topology(gatewayId, ownerIds, undefined, {}, ["Studio", "Studio"]);
+it.each([31, 32, 65])("binds a sibling's project, thread and launch to one session, then honors revocation at T=%i", async count => {
+  const { gateway, owners, reads, candidates } = await topology(gatewayId, ownerIds, undefined, {}, ["Studio", "Studio"]);
   const hub = owners[0]!, sibling = owners[1]!;
   const version = Pwf3ConnectVersion.phoneRelay;
   for (const a of [gateway, hub, sibling]) {
     for (const b of [gateway, hub, sibling]) if (a !== b) a.grants.set(b.id, 7);
     a.carrier.profiles = new Map(a.carrier.profiles).set(13, version);
   }
-  const direct = Array.from({ length: 31 }, (_, i) => new ScriptedComputer(identity(100 + i), 1));
-  for (const peer of direct) peer.connect(gateway.connectBridge);
+  const direct = Array.from({ length: count - 2 }, (_, i) => new ScriptedComputer(identity(100 + i), 1));
+  for (const peer of direct) {
+    peer.connect(gateway.connectBridge);
+    candidates.set(peer.id, undefined);
+  }
   const first = await link(gateway, hub, version);
   const last = await link(hub, sibling, version);
   gateway.routes.set(sibling.id, { via: hub.id, version, revision: "a" });
@@ -137,12 +141,18 @@ it("binds a same-name sibling's project, thread and launch to one phone session,
   });
   const scan = () => viewer.read("connect.computers", tuple("scan"));
   const ids = (page: Awaited<ReturnType<typeof scan>>) => rows(page.get(2)).map(entry => entry.get(1));
+  const expected = (allowed: boolean) => [
+    ...direct.length >= 31 ? [hub.id] : [],
+    sibling.id,
+    ...direct.slice(31).map(peer => peer.id),
+  ].slice(0, 16).filter(id => allowed || id !== sibling.id);
   sibling.phoneGrants.set(pairing + "/" + phone.user.id, 15);
-  expect(ids(await scan())).toEqual([hub.id]);
+  expect(ids(await scan())).toEqual(expected(false));
   const grant = gateway.id + "/" + phone.user.id;
   sibling.phoneGrants.set(grant, 15);
   const page = await scan();
-  expect(ids(page)).toEqual([hub.id, sibling.id]);
+  expect(ids(page)).toEqual(expected(true));
+  if (direct.length >= 31) expect(rows(page.get(2))[0]!.get(5)).toBe("11E594F4");
   const request = tuple("threads", page.get(1), sibling.id);
   const offline = { code: E.ERR_PEER_OFFLINE };
   await expect(projectTargets(viewer, sibling.id)).rejects.toMatchObject(offline);

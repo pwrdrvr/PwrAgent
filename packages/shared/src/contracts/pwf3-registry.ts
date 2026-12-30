@@ -23,7 +23,7 @@ import { activityDetail, approvalEvidence, decimal, messageOriginMessaging } fro
 import { CELESTIAL_ICON_IDS } from "./celestial";
 import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
 import {
-  Pwf3ConnectVersion as Connect, Pwf3PeerRole, Pwf3ProfileId, PWF3_CONNECT_NAVIGATION_VERSION,
+  Pwf3ConnectVersion as Connect, Pwf3PeerRole, Pwf3ProfileId, pwf3ProfileHistory, PWF3_CONNECT_NAVIGATION_VERSION,
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
   PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
   PWF3_VISUALIZATION_PREVIEW_VERSION,
@@ -3700,6 +3700,11 @@ export function resolvePwf3Stream(method: string, request: DetCbor, features: bi
   return { operation: op, validate };
 }
 
+// A gateway-only offer can be numerically higher than desktop-only work
+// skipped on this leg. Check the resolved variant, including command tails.
+const desktopConnect = new Set<number>(pwf3ProfileHistory.CONNECT.filter(([, leg]) => leg === "desktop").map(([v]) => v));
+const phoneConnect = new Set<number>(pwf3ProfileHistory.CONNECT.filter(([, leg]) => leg === "gateway").map(([v]) => v));
+
 export function authorizePwf3Operation(
   role: PeerRole, support: OperationSupport & { authenticatedConnectIngress?: boolean },
   grants: bigint, method: string, request: DetCbor,
@@ -3717,6 +3722,9 @@ export function authorizePwf3Operation(
   }
   if (!op.allowedCallerRoles.includes(role) || !op.allowedResponderRoles.includes(responder)) return E.ERR_SCOPE_DENIED;
   if (op.requiresConnectIngress && !support.authenticatedConnectIngress) return E.ERR_SCOPE_DENIED;
+  if (phoneConnect.has(support.profiles.get(ProfileId.CONNECT) ?? 0)
+    && ((op.profileId === ProfileId.CONNECT && desktopConnect.has(op.profileVersion))
+      || op.additionalProfiles.some(([key, v]) => key === ProfileId.CONNECT && desktopConnect.has(v)))) return E.ERR_PROFILE_UNSUPPORTED;
   if ((op.coreFeatureBits & ~support.coreFeatureBits)
     || !((support.profiles.get(op.profileId) ?? 0) >= op.profileVersion)
     || op.additionalProfiles.some(([key, version]) => !((support.profiles.get(key) ?? 0) >= version))) {

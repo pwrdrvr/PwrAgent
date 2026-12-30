@@ -1827,9 +1827,8 @@ function openDashboard(returnTo?: ReviewReturn) {
   status.onclick = () => {
     flushPendingPop(false, false);
     if (!document.body.classList.contains("compact") || !detailPane.hidden) return;
-    catalog.clear();
-    renderComputersSheet(owners, catalog);
     openModalDialog(computersSheet);
+    if (!catalog.reopen()) renderComputersSheet(owners, catalog);
   };
   const sheetListeners = new window.AbortController();
   signal.addEventListener("abort", () => sheetListeners.abort(), { once: true });
@@ -1909,6 +1908,8 @@ function openDashboard(returnTo?: ReviewReturn) {
     const shownSheet = new window.AbortController();
     const draft = newThread;
     chosen?.signal.addEventListener("abort", () => {
+      if (newThreadSheet.open && !signal.aborted) toast(draft.starting
+        ? "Thread start not confirmed. Check Other computers again." : "Connection changed. Check Other computers again.", { warn: true });
       if (newThreadSheet.open) newThreadSheet.close();
       if (!shownSheet.signal.aborted) leaveNewThread();
     }, { signal: shownSheet.signal });
@@ -1928,6 +1929,8 @@ function openDashboard(returnTo?: ReviewReturn) {
       if (draft.starting && !signal.aborted && !chosen) {
         draft.left = true;
         draft.adopt?.();
+      } else if (chosen && !chosen.signal.aborted && draft.starting && !signal.aborted) {
+        toast("Thread start not confirmed. Check Other computers again.", { warn: true });
       }
     }, { signal: shownSheet.signal });
     draft.left = undefined;
@@ -2087,7 +2090,6 @@ function openDashboard(returnTo?: ReviewReturn) {
     const withdraw = () => {
       if (!chosen || chosen.signal.aborted) return;
       catalog.clear(chosen);
-      toast(unavailable, { warn: true });
     };
     const refusedDefaults = () => draft.refused?.owner === selected.id && draft.refused.backend === backend
       ? draft.refused.defaults : undefined;
@@ -2325,6 +2327,10 @@ function openDashboard(returnTo?: ReviewReturn) {
       Object.assign(draft, { owner: selected.id, project: projectSelect.value, starting: true, problem: undefined });
       userPickedProject = userPickedBackend = true;
       draft.show?.();
+      if (chosen) {
+        errorNode.hidden = false;
+        errorNode.textContent = "Starting… Keep this open until your thread is ready.";
+      }
       let problem: string | undefined, stale = false;
       const { host } = owner, projectName = cachedTargets?.projects.find(({ key }) => key === projectKey)?.label;
       const shows = settings();
@@ -2832,6 +2838,10 @@ function openDashboard(returnTo?: ReviewReturn) {
     let missed = false;
     for (const item of [...pending.values()]) {
       if ((item.thread.remote ?? "") !== computer || onWay.has(item.id)) continue;
+      if (item.catalog && !catalog.selected(host, computer)) {
+        name(item);
+        continue;
+      }
       // Whoever waited longest gets the next free lookup.
       if (link.out < settleLanes) link.out++;
       else await new Promise<void>(free => { link.line.push(free); });
@@ -3234,23 +3244,28 @@ function openDashboard(returnTo?: ReviewReturn) {
     if (panel) nodes.push(panel);
     for (const owner of pending) {
       const unconfirmed = owner.settling?.unconfirmed, { full } = replies(owner.host);
-      const threads = new Map<string, { thread: Thread; count: number; queued: number; ended?: "failed" | "cancelled" }>();
-      for (const { id, thread } of owner.pending!.values()) {
+      const threads = new Map<string, { thread: Thread; count: number; queued: number; ended?: "failed" | "cancelled"; pick: boolean }>();
+      for (const { id, thread, catalog: extra } of owner.pending!.values()) {
         // A full store refuses the next reply, so say what is in it.
         const named = !!unconfirmed?.has(id) && !onWay.has(id) && !accepted.has(id);
         if (!named && !full) continue;
         const key = route(owner.host, thread), known = threads.get(key);
         threads.set(key, { thread, count: (known?.count ?? 0) + Number(named), queued: (known?.queued ?? 0) + Number(!named),
-          ended: known?.ended ?? unconfirmed?.get(id) });
+          ended: known?.ended ?? unconfirmed?.get(id), pick: !!known?.pick || !!extra });
       }
-      for (const { thread, count, queued, ended } of threads.values()) {
+      for (const { thread, count, queued, ended, pick } of threads.values()) {
         const machine = thread.remote ? nameOf(owner.host, thread.remote) : displayName(owner.host);
-        const notice = button("", () => connect(owner.host, thread), "notice unconfirmed");
+        const choose = () => pick && thread.remote && !catalog.selected(owner.host, thread.remote);
+        const notice = button("", () => {
+          if (!choose()) return connect(owner.host, thread);
+          catalog.clear();
+          status.click();
+        }, "notice unconfirmed");
         const about = element("span", !count ? queued > 1 ? queued + " replies queued" : "Reply queued"
           : count > 1 ? count + (ended ? " replies need attention" : " replies not confirmed")
           : ended ? "Turn " + ended : "Reply not confirmed");
-        about.append(element("small", thread.title + " · " + machine));
-        notice.append(about, element("span", "Open thread ›", "go"));
+        about.append(element("small", choose() ? "Through " + displayName(owner.host) : thread.title + " · " + machine));
+        notice.append(about, element("span", choose() ? "Find computer ›" : "Open thread ›", "go"));
         nodes.push(notice);
       }
     }
@@ -5341,10 +5356,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       // The pending receipt is already durable. Commit the draft transition
       // before dispatch so even a lost reply cannot revive a sent draft.
       await saveLocal(host);
-      if (signal.aborted) return void carry(host, item);
+      if (signal.aborted) {
+        if (!chosen) void carry(host, item);
+        return;
+      }
       const answer = viewer ? await ask(viewer, item, true) : "unsent";
       settled();
       if (answer) conclude(await applyAnswer(item, answer) ?? showHeld);
+      if (chosen && !signal.aborted && !chosen.signal.aborted && (answer === "queued" || answer === "sent")) void load();
     } catch (error) {
       settled();
       // A reason for the images means the computer never took the turn.
@@ -5430,7 +5449,8 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
     }
     void dispatch({ id: crypto.randomUUID(), created: Date.now(), text, ...(images && { images }), ...(steer && { steer }),
-      thread, device: host.device, host: host.id }, assets);
+      ...(chosen ? { catalog: true, thread: { id, backend, title: "Thread", remote } } : { thread }),
+      device: host.device, host: host.id }, assets);
   }
 
   function clearUpdate() {
@@ -6647,6 +6667,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
 
   function observeRoute(state: ReturnType<ViewerRoute<Viewer>["state"]>) {
     if (!shared || signal.aborted || denied) return;
+    if (chosen && (state.kind !== "ready" || state.viewer !== chosen.viewer)) return denyRead(true);
     if (state.kind === "removed") return denyRead();
     if (suspended) return;
     if (state.kind === "legacy") {
@@ -6680,7 +6701,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     viewer = opened;
     signInNote.remove();
     opened.focusThread(own.signal, changed, scopes => {
-      if ((scopes & 3) !== 3) denyRead();
+      if (chosen || (scopes & 3) !== 3) denyRead();
       else changed();
     }, !!chosen);
     void readSelection(own, opened).catch(() => {

@@ -2,7 +2,7 @@ import { fields, tuple, type openViewer } from "../../packages/federation/relay/
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
 import type { ViewerRoute } from "../../packages/federation/src/pwf3-client/session";
 import { FALLBACK_REMOTE_MACHINE_LABEL, sanitizeMachineDisplayName } from "../../packages/shared/src/connect-display-labels";
-import { work, type Computer, type Work } from "./dashboard";
+import { age, work, type Computer, type Work } from "./dashboard";
 
 type Viewer = Awaited<ReturnType<typeof openViewer>>;
 type Desktop = { host: Computer; state: string; viewer?: Viewer; route: ViewerRoute<Viewer> };
@@ -14,6 +14,7 @@ type Visit = {
   lifetime: AbortController;
   expires: number;
   selected?: Entry;
+  revision?: Uint8Array;
 };
 export type ChosenComputer = Entry & { host: Computer; viewer: Viewer; signal: AbortSignal };
 
@@ -82,6 +83,14 @@ export class ComputerBrowser {
 
   showing() { return !!this.visit && this.sheet.open; }
 
+  reopen() {
+    this.refresh();
+    const visit = this.visit;
+    if (!visit?.selected || !visit.revision) return false;
+    void this.page(visit, visit.revision, undefined, visit.selected);
+    return true;
+  }
+
   browse(gateway: Desktop) {
     return action("Other computers…", () => this.begin(gateway), "Through " + this.port.label(gateway.host));
   }
@@ -98,15 +107,21 @@ export class ComputerBrowser {
     if (this.current(visit)) void this.page(visit);
   }
 
-  private show(visit: Visit, message: string, choices: HTMLElement[] = []) {
+  private show(visit: Visit, message: string, choices: HTMLElement[] = [], restart = false) {
     const status = document.createElement("p");
     status.className = "computers-hint";
     status.setAttribute("role", "status");
+    status.tabIndex = -1;
     status.textContent = message;
-    const back = action("‹ Back", () => { if (this.visit === visit) this.clear(); });
+    const back = action(restart ? "‹ Other computers" : "‹ Back", () => {
+      if (this.visit !== visit) return;
+      this.clear();
+      if (restart) this.begin(visit.gateway);
+    });
+    back.setAttribute("aria-label", restart ? "Check other computers again" : "Back");
     this.panel.replaceChildren(back, status, ...choices);
     this.sheet.scrollTop = 0;
-    back.focus({ preventScroll: true });
+    status.focus({ preventScroll: true });
   }
 
   private async page(visit: Visit, revision?: Uint8Array, cursor?: Uint8Array, entry?: Entry) {
@@ -134,11 +149,13 @@ export class ComputerBrowser {
           const target: Entry = { id, name, access: rights & 7, manage: rights === 15, version: Number(value.get(4)), state: "included" };
           choices.push(action(name, () => void this.page(visit, token, undefined, target), target.access === 3 ? "Read only" : undefined, true));
         }
+        choices.sort((a, b) => (a.textContent ?? "").localeCompare(b.textContent ?? ""));
         if (next) choices.push(action("Keep looking", () => void this.page(visit, token, next)));
-        this.show(visit, rows.length ? through : "No other computers available here.", choices);
+        this.show(visit, rows.length ? through : next ? "None in this batch." : "No more computers to check.", choices);
         return;
       }
       visit.selected = entry;
+      visit.revision = token;
       clearTimeout(this.timer);
       visit.expires = Date.now() + 880_000;
       this.timer = setTimeout(() => this.clear(), 880_000);
@@ -155,10 +172,10 @@ export class ComputerBrowser {
       for (const row of rows) {
         const item = work(gateway.host, row);
         choices.push(action(item.title, () => use(() => this.port.open({ ...item, remote: entry.id, machine: entry.name })),
-          [item.project, item.state].filter(Boolean).join(" · "), true));
+          [item.project, item.state === "Recent" ? "" : item.state, age(item.updated)].filter(Boolean).join(" · "), true));
       }
       if (next) choices.push(action("Older threads", () => void this.page(visit, token, next, entry)));
-      this.show(visit, entry.name + " · " + through + (rows.length ? "" : " · No threads here"), choices);
+      this.show(visit, entry.name + " · " + through + (rows.length ? "" : " · No threads here"), choices, true);
     } catch {
       if (!this.current(visit) || !this.sheet.open) return this.refresh();
       visit.selected = undefined;

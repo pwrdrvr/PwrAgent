@@ -43,11 +43,12 @@ async function phone({ version = 25, wait, access = 15 } = {}) {
   const extra = workflowFleet([{ id: other, name: "Studio", threads: [
     { id: "a", title: "Release", updatedAt: 100, turns: [{ id: "t", items: [{ id: "answer", text: "The extra computer" }] }] },
   ] }], { version: 16 });
-  const requests = [];
+  const requests = [], routed = [];
   openViewer.mockImplementation(async (...args) => {
     const viewer = await local.openViewer(...args), target = await extra.openViewer(...args);
     return { ...viewer, async read(method, params, remote) {
       if (remote) {
+        routed.push(method);
         expect(remote).toBe(other);
         return target.read(method, params, remote);
       }
@@ -57,7 +58,7 @@ async function phone({ version = 25, wait, access = 15 } = {}) {
       if (params.get(1) === "scan") return params.has(3)
         ? tuple(token, [tuple("same-name", "Studio", 3, 16, "BB123456"), tuple(other, "Studio", access, 16, "AA654321")])
         : tuple(token, [], next);
-      expect(params).toEqual(tuple("threads", token, other));
+      expect(params).toEqual(tuple("threads", requests.length === 3 ? token : next, other));
       const row = tuple("a", undefined, undefined, "Release", undefined, 1, undefined, 100).set(17, "codex").set(18, "recent").set(19, false).set(20, "Shop");
       return tuple(next, [row]);
     } };
@@ -75,7 +76,7 @@ async function phone({ version = 25, wait, access = 15 } = {}) {
   $("#status").click();
   await tick();
   expect(requests).toHaveLength(0);
-  return { requests, writes, local, extra, $, press, tick };
+  return { requests, writes, routed, local, extra, $, press, tick };
 }
 
 it("makes no extra reads and hides the picker when the gateway has no catalog", async () => {
@@ -118,6 +119,32 @@ it("pins the project and the confirmed Start to the chosen computer", async () =
   await tick(200);
   expect(extra.machines[0].created).toMatchObject([{ project: "dir:web" }]);
   expect(local.machines[0].created).toHaveLength(0);
+});
+
+it("refreshes after a reply and reopens the same computer with one fresh check", async () => {
+  const { $, requests, routed, extra, press, tick } = await phone({ access: 7 });
+  await press("Other computers");
+  expect($("#computers-list").textContent).toContain("None in this batch");
+  await press("Keep looking");
+  await press("Studio · AA654321");
+  await press("Release");
+  const history = () => routed.filter(method => method === "thread.history").length;
+  expect(history()).toBe(1);
+  const prompt = $("footer textarea");
+  prompt.value = "Please continue";
+  prompt.dispatchEvent(new window.Event("input"));
+  $("#send").click();
+  await tick(500);
+  expect(extra.machines[0].sent).toEqual([{ thread: "a", text: "Please continue" }]);
+  expect(history()).toBe(2);
+  await tick(5000);
+  expect(history()).toBe(2);
+  $("#back").click();
+  await tick();
+  $("#status").click();
+  await tick();
+  expect(requests.map(params => params.get(1))).toEqual(["scan", "scan", "threads", "threads"]);
+  expect($("#computers-list").textContent).toContain("Release");
 });
 
 it("discards late results after the sheet closes", async () => {

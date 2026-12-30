@@ -160,10 +160,13 @@ export class ConnectReads {
     }
   }
 
-  invalidateLabels() { this.aggregate?.relabel(); }
+  invalidateLabels() {
+    this.catalog?.refresh(this.feeds.keys());
+    this.aggregate?.relabel();
+  }
   invalidateRemote(owner: string) { this.aggregate?.invalidate(owner); }
   refreshDashboard() {
-    this.catalog?.invalidate();
+    this.catalog?.refresh(this.feeds.keys());
     this.relay?.refresh();
     this.aggregate?.refresh();
   }

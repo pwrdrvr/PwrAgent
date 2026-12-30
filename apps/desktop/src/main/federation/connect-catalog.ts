@@ -16,7 +16,7 @@ interface Directory {
 
 type Binding = Omit<OwnerThreads, "call"> & { reader: SummaryReader };
 type Scan = {
-  directory: string;
+  directory: symbol;
   revision: Buffer;
   offset: number;
   next?: Buffer;
@@ -45,7 +45,7 @@ const matches = (token: Buffer | undefined, value: DetCbor | undefined) => !!tok
 
 function same(prior: Binding, current: Binding | undefined) {
   return current && current.reader === prior.reader && current.session === prior.session
-    && (!prior.currentGrant || prior.currentGrant() === prior.grant)
+    && (prior.currentGrant?.() ?? current.grant) === prior.grant
     && current.grant === prior.grant && current.version === prior.version
     && current.via === prior.via && current.routeRevision === prior.routeRevision;
 }
@@ -56,11 +56,28 @@ function same(prior: Binding, current: Binding | undefined) {
 export class ConnectCatalog {
   private visits = new WeakMap<Session, Visit>();
   private readonly reading = new WeakSet<Session>();
+  // One untrusted directory per gateway, never one copy per phone or page.
+  private directory?: { key: symbol; ids: string[]; labels: ReadonlyMap<string, string | undefined> };
+  private expiry?: NodeJS.Timeout;
 
   constructor(private readonly gateway: Directory, private readonly now = () => performance.now()) {}
 
   close(phone: Session) { this.visits.delete(phone); }
-  invalidate() { this.visits = new WeakMap(); }
+  invalidate() {
+    this.visits = new WeakMap();
+    this.refresh([]);
+  }
+
+  refresh(phones: Iterable<Session>) {
+    clearTimeout(this.expiry);
+    this.directory = undefined;
+    for (const phone of phones) {
+      const visit = this.visits.get(phone);
+      if (!visit) continue;
+      const selected = visit.selection;
+      if (!selected || !this.current(phone, visit) || !same(selected.owner, this.owner(phone, selected.id))) this.close(phone);
+    }
+  }
 
   private current(phone: Session, visit: Visit) {
     phone.refresh();
@@ -125,18 +142,20 @@ export class ConnectCatalog {
       const id = request.get(3);
       if (tag !== "threads" || typeof id !== "string") return;
       const prior = visit.selection;
+      const continuing = request.has(4);
       const owner = prior ? prior.owner : visit.scan?.rows.get(id);
-      if (!owner || (prior ? prior.id !== id || !matches(prior.revision, request.get(2)) || !matches(prior.next, request.get(4))
-        : !matches(visit.scan?.revision, request.get(2)) || request.has(4))) return;
+      if (!prior && visit.scan?.directory !== this.directory?.key) return;
+      if (!owner || (prior ? prior.id !== id || !matches(prior.revision, request.get(2)) || continuing && !matches(prior.next, request.get(4))
+        : !matches(visit.scan?.revision, request.get(2)) || continuing)) return;
       visit.scan = visit.selection = undefined;
       if (!await this.gateway.discover(phone, id) || !active() || !same(owner, this.owner(phone, id))) return;
-      const result = await owner.reader(phone, threads, prior?.cursor, abort);
+      const result = await owner.reader(phone, threads, continuing ? prior?.cursor : undefined, abort);
       if (!result?.ok || result.value.kind !== "Page" || result.value.items.length > threads
         || !active() || !same(owner, this.owner(phone, id))) return;
       const { items, next_cursor: cursor, collection_rev: collection } = result.value;
-      if (prior && !Buffer.from(prior.collection).equals(collection)) return;
+      if (prior && continuing && !Buffer.from(prior.collection).equals(collection)) return;
       const next = cursor && randomBytes(16);
-      const revision = prior?.revision ?? randomBytes(16);
+      const revision = prior && continuing ? prior.revision : randomBytes(16);
       visit.selection = { id, owner, revision, collection, cursor, next };
       visit.expires = this.now() + 900_000;
       return tuple(revision, items, next);
@@ -145,21 +164,36 @@ export class ConnectCatalog {
     }
   }
 
-  private async scan(phone: Session, visit: Visit, prior: Scan | undefined, signal: AbortSignal, active: () => boolean) {
+  private snapshot(phone: Session, local: string) {
     // Never derive a route from the label. Sort by stable identity, excluding
     // the dashboard so visiting it never changes or re-reads those 31 slots.
     const shown = this.gateway.dashboard(phone);
     if (!shown) return;
     const labels = this.gateway.candidates();
-    const ids = [...labels.keys()].filter(id => id && id !== visit.local && !shown.has(id)).sort();
-    const directory = createHash("sha256").update(JSON.stringify(ids)).digest("hex");
-    if (prior && prior.directory !== directory) return;
+    const ids = [...labels.keys()].filter(id => id && id !== local && !shown.has(id)).sort();
+    const previous = this.directory;
+    if (!previous || previous.ids.length !== ids.length
+      || ids.some((id, i) => id !== previous.ids[i] || labels.get(id) !== previous.labels.get(id))) {
+      this.directory = { ids, labels, key: Symbol() };
+    }
+    clearTimeout(this.expiry);
+    this.expiry = setTimeout(() => { this.directory = undefined; }, 120_000).unref();
+    return this.directory;
+  }
+
+  private async scan(phone: Session, visit: Visit, prior: Scan | undefined, signal: AbortSignal, active: () => boolean) {
+    const snapshot = prior ? this.directory : this.snapshot(phone, visit.local);
+    if (!snapshot || prior && prior.directory !== snapshot.key) return;
+    const { ids, labels } = snapshot;
     const offset = prior?.offset ?? 0;
     const candidates = ids.slice(offset, offset + batch);
     const found = new Map<string, Binding>();
     let index = 0;
+    // Each probe can take five seconds. Leave it that much of the eight
+    // second budget and resume at the first unexamined identity.
+    const startBefore = this.now() + 2_900;
     const worker = async () => {
-      while (index < candidates.length && active()) {
+      while (index < candidates.length && active() && this.now() < startBefore) {
         const id = candidates[index++]!;
         try {
           if (!await this.gateway.discover(phone, id) || !active()) continue;
@@ -178,7 +212,7 @@ export class ConnectCatalog {
       }
     };
     await Promise.all(Array.from({ length: Math.min(4, candidates.length) }, worker));
-    if (!active()) return;
+    if (!active() || snapshot !== this.directory) return;
     const rows = new Map<string, Binding>();
     const entries: DetCbor[] = [];
     for (const id of candidates) {
@@ -196,8 +230,8 @@ export class ConnectCatalog {
       entries.push(tuple(id, sanitizeMachineDisplayName(labels.get(id), { instanceId: id }), rights, version, code));
     }
     const revision = prior?.revision ?? randomBytes(16);
-    const next = offset + batch < ids.length ? randomBytes(16) : undefined;
-    visit.scan = { directory, revision, next, offset: offset + batch, rows };
+    const next = offset + index < ids.length ? randomBytes(16) : undefined;
+    visit.scan = { directory: snapshot.key, revision, next, offset: offset + index, rows };
     return tuple(revision, entries, next);
   }
 }

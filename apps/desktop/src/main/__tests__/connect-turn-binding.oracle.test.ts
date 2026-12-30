@@ -30,6 +30,9 @@ const phoneConsumers = new Map<string, "direct" | "direct and delegated" | "dele
   ["connect.voice/push", "direct"],
   ["connect.voice/resume", "direct"],
   ["connect.voice/end", "direct"],
+  // ConnectCatalog binds both reads to the verified gateway session.
+  ["connect.computers/scan", "direct"],
+  ["connect.computers/threads", "direct"],
   // ConnectDashboard aggregates the owner's summaries on the gateway.
   ["events.subscribe/dashboard", "direct"],
   // ConnectImages and ConnectInbox also serve a delegated phone.
@@ -125,6 +128,7 @@ it("delegates attached review reads and keeps general forge reads on desktop", (
 
 it.each([
   ["connect.image", "put"], ["connect.link", "open"], ["connect.inbox", "decide"], ["connect.voice", "status"],
+  ["connect.computers", "scan"], ["connect.computers", "threads"],
 ] as const)("requires a consumer for a new tag within %s", (method, tag) => {
   const known = getPwf3Operation(method, tag)!;
   expect(() => consumers(known)).not.toThrow();

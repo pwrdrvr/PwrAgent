@@ -1,4 +1,6 @@
 import { expect, it } from "vitest";
+import fc from "fast-check";
+import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import { record, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
@@ -11,7 +13,7 @@ function connection(peer: string) {
     refresh() {}, receiveScopes: 15n } as unknown as Session;
 }
 
-function lab(count = 32) {
+function lab(count = 32, scheduler?: fc.Scheduler, now?: () => number) {
   const phone = connection("device");
   const ids = Array.from({ length: count }, (_, i) => "peer-" + String(i + 1).padStart(4, "0"));
   const routes = new Map(ids.map((id, i) => [id, {
@@ -19,11 +21,13 @@ function lab(count = 32) {
     call: async () => failure(E.ERR_SCOPE_DENIED), currentGrant: undefined as (() => number | undefined) | undefined,
   }]));
   const labels = new Map(ids.map(id => [id, "Studio"]));
-  const work = { discoveries: 0, summaries: 0, active: 0, peak: 0, time: 0, change: 1, reject: false, wait: undefined as Promise<void> | undefined };
+  const work = { snapshots: 0, discoveries: 0, summaries: 0, active: 0, peak: 0, time: 0, change: 1, reject: false,
+    wait: undefined as Promise<void> | undefined };
   const readers = new Map<string, SummaryReader>();
   for (const id of ids) {
     readers.set(id, async (_session, limit, cursor) => {
       work.summaries++;
+      if (scheduler) await scheduler.schedule(Promise.resolve(), "read " + id);
       if (work.reject) return failure(E.ERR_SCOPE_DENIED);
       const start = cursor?.[0] ?? 0;
       return { ok: true, value: {
@@ -34,17 +38,20 @@ function lab(count = 32) {
     });
   }
   const catalog = new ConnectCatalog({
-    local: () => "gateway", candidates: () => labels, dashboard: () => new Set(ids.slice(0, 31)),
+    local: () => "gateway",
+    candidates() { work.snapshots++; return labels; },
+    dashboard: () => new Set(ids.slice(0, 31)),
     threads: (_phone, id) => routes.get(id) ?? "offline",
     async discover(_phone, id) {
       work.discoveries++;
       work.peak = Math.max(++work.active, work.peak);
-      await work.wait;
+      if (scheduler) await scheduler.schedule(Promise.resolve(), "discover " + id);
+      else await work.wait;
       work.active--;
       return routes.has(id);
     },
     summaryReader: (_phone, id) => readers.get(id),
-  }, () => work.time);
+  }, now ?? (() => work.time));
   const read = (...args: (DetCbor | undefined)[]) => catalog.read(phone, tuple(...args), phone.signal);
   return { catalog, ids, labels, phone, read, readers, routes, work };
 }
@@ -53,6 +60,48 @@ function list(value: DetCbor | undefined) {
   if (!Array.isArray(value)) throw new Error("Expected a page");
   return value.map(entry => record(entry));
 }
+
+it("publishes only live identities in directory order and retires every replaced selection", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.array(fc.boolean(), { minLength: 2, maxLength: 16 }),
+    fc.constantFrom("unchanged", "close", "narrow", "replace", "expire"), async (scheduler, accessible, change) => {
+      const clock = createSimulatedClock();
+      try {
+        const { read, routes, phone, catalog, ids, work } = lab(31 + accessible.length, scheduler, clock.monotonic);
+        const extra = ids.slice(31);
+        for (const [i, id] of extra.entries()) if (i && !accessible[i]) routes.delete(id);
+        const run = async <T>(task: Promise<T>) => {
+          let done = false;
+          const result = task.finally(() => { done = true; });
+          await drainSchedulerUntil(scheduler, () => done);
+          return result;
+        };
+        const page = await run(read("scan"));
+        expect(list(page!.get(2)).map(row => row.get(1))).toEqual(extra.filter((_, i) => !i || accessible[i]));
+        expect(work.peak).toBeLessThanOrEqual(4);
+        const id = extra[0]!;
+        let invalid = false;
+        const select = read("threads", page!.get(1), id).then(result => {
+          if (invalid) expect(result).toBeUndefined();
+          return result;
+        });
+        const churn = scheduler.schedule(Promise.resolve(), change).then(() => {
+          clock.jump(-1_000_000);
+          if (change === "expire") clock.advance(900_000);
+          if (change === "narrow") routes.get(id)!.grant = 3;
+          if (change === "replace") routes.get(id)!.session = connection(id);
+          if (change === "close") catalog.close(phone);
+          invalid = change !== "unchanged";
+        });
+        const [selected] = await run(Promise.all([select, churn]));
+        expect(!!catalog.admit(phone, id)).toBe(!invalid);
+        if (!invalid) expect(selected?.get(2)).toBeDefined();
+        expect(work.discoveries).toBe(extra.length + 1);
+        catalog.invalidate();
+      } finally {
+        clock.restore();
+      }
+    }), { numRuns: dstRunCount(5) });
+});
 
 it.each([31, 32, 47, 48, 64, 97])("visits each extra identity exactly once for %i peers", async count => {
   const { catalog, ids, phone, read, work } = lab(count);
@@ -103,6 +152,25 @@ it("replaces the scanned page with one selected owner and one single-use thread 
   expect(await read("threads", first!.get(1), id, first!.get(3))).toBeUndefined();
 });
 
+it("takes one local snapshot per scan even when some pages contain no permitted computers", async () => {
+  for (const count of [32, 64, 128]) {
+    const { ids, routes, read, work } = lab(31 + count);
+    for (const id of ids.slice(31, 47)) routes.delete(id);
+    let page = await read("scan");
+    expect(list(page!.get(2))).toHaveLength(0);
+    let bytes = encodeCbor(page!).length;
+    for (let offset = 16; offset < count; offset += 16) {
+      page = await read("scan", page!.get(1), page!.get(3));
+      bytes += encodeCbor(page!).length;
+      expect(list(page!.get(2)).map(row => row.get(1))).toEqual(ids.slice(31 + offset, 47 + offset));
+    }
+    expect(page!.has(3)).toBe(false);
+    expect(bytes).toBeLessThan(64 * count);
+    expect(work.discoveries).toBe(count);
+    expect(work.snapshots).toBe(1);
+  }
+});
+
 it("never publishes a denied, missing, offline, ambiguous or refusing endpoint", async () => {
   const { ids, routes, labels, read, work } = lab(36);
   labels.delete(ids[31]!);
@@ -128,6 +196,7 @@ it("rejects late discoveries, cross-session cursors, replaced directories and ch
   const more = tuple("scan", page!.get(1), page!.get(3));
   expect(await catalog.read(connection(phone.peer!), more, phone.signal)).toBeUndefined();
   labels.delete(ids[55]!);
+  catalog.refresh([phone]);
   expect(await catalog.read(phone, more, phone.signal)).toBeUndefined();
   const id = ids[31]!;
   const first = await read("threads", (await read("scan"))!.get(1), id);
@@ -179,6 +248,40 @@ it("never accepts a late result on a replacement selection of the same identity"
   expect(again()).toBe(true);
   catalog.invalidate();
   expect(again()).toBe(false);
+});
+
+it("keeps a selected direct computer across unrelated churn and fences an actual replacement", async () => {
+  const { catalog, phone, routes, ids, read, work } = lab(32);
+  const id = ids[31]!, route = routes.get(id)!;
+  let generation = 0;
+  route.currentGrant = () => generation === 0 ? 15 : undefined;
+  const scan = await read("scan");
+  const first = await read("threads", scan!.get(1), id);
+  const valid = catalog.admit(phone, id)!;
+  routes.set(id, { ...route, currentGrant: () => 15 });
+  generation++;
+  catalog.refresh([phone]);
+  expect(valid()).toBe(true);
+  work.change++;
+  const fresh = await read("threads", first!.get(1), id);
+  expect(fresh!.get(1)).not.toEqual(first!.get(1));
+  expect(valid()).toBe(false);
+  expect(await read("threads", first!.get(1), id)).toBeUndefined();
+  routes.set(id, { ...route, session: connection(id), currentGrant: () => 15 });
+  catalog.refresh([phone]);
+  routes.set(id, { ...route, currentGrant: () => 15 });
+  expect(catalog.admit(phone, id)).toBeUndefined();
+});
+
+it("keeps completed results and resumes after a slow wave without skipping a candidate", async () => {
+  const { ids, read, work } = lab(40);
+  const pending = read("scan");
+  work.time += 5000;
+  const page = await pending;
+  expect(list(page!.get(2)).map(row => row.get(1))).toEqual(ids.slice(31, 35));
+  const next = await read("scan", page!.get(1), page!.get(3));
+  expect(list(next!.get(2)).map(row => row.get(1))).toEqual(ids.slice(35));
+  expect(work.discoveries).toBe(9);
 });
 
 it("a scan requires client ingress and both read scopes before any discovery", async () => {

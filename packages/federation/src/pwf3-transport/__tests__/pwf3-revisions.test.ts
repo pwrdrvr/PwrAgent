@@ -144,7 +144,7 @@ const scan = new Uint8Array(16).fill(1), selected = new Uint8Array(16).fill(2), 
 const witnesses: Witness[] = [
   { ...catalog, request: tuple("scan"), reply: tuple(scan, [], next) },
   { ...catalog, request: tuple("scan", scan, next), reply: tuple(scan, [tuple("owner", "Office", 7, 16, "ABCDEF12")]) },
-  { ...catalog, request: tuple("threads", scan, "owner"), reply: tuple(selected, [], next) },
+  { ...catalog, request: tuple("threads", new Uint8Array(16), "x"), reply: tuple(selected, [], next) },
   { ...catalog, request: tuple("threads", selected, "owner", next), reply: tuple(selected, []) },
   { change: "phoneRelay", profile: 13, floor: 23, grant: 3n, method: "connect.phoneGrant", request: tuple(), reply: tuple(15) },
   ...startCases(false), ...startCases(true),
