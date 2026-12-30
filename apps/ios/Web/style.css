@@ -1152,9 +1152,13 @@ main:has(> .dreaming-header) { container-type: inline-size; }
 .board-feed h2 { margin: 18px 0 0; font-size: 1.08rem; letter-spacing: -.01em; }
 .board-feed article { gap: 4px; padding: 12px 0; }
 .board-feed article strong { font-weight: 550; }
+.board-feed article time { display: inline; margin: 0; font-size: inherit; color: inherit; }
 .board-feed article:is([data-state=quiet], [data-state=working]) strong { color: var(--ready); }
 .board-feed article[data-state=recent] strong { color: var(--secondary); }
 .board-feed article[data-state=failed] strong { color: #ff968a; }
 .board-feed .todo-sub { font-size: .86rem; color: var(--secondary); }
 .board-feed button { max-width: 100%; overflow-wrap: anywhere; }
 .board-feed button[aria-disabled=true] { opacity: .55; }
+@container (width < 21em) {
+  #base:has(> #talk:not([hidden])) .board-feed { padding-inline-end: 76px; }
+}
