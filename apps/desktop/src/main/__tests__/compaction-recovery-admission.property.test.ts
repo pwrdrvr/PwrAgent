@@ -55,7 +55,7 @@ function runtime(change: string, boundary: string) {
     codexClient: client,
     factoryBuilderStarts: new Map(),
     codexCompactions: new Map(),
-    compactionRecoveryStops: new Map(), compactionRecoveryAdmissions: new Map(),
+    requestedTurnStops: new Map(), compactionRecoveryAdmissions: new Map(),
     threadInterruption: { interruptTurn: interrupted },
     threadGoals: new ThreadGoalControl({
       read: async () => null,

@@ -3477,11 +3477,11 @@ export class DesktopBackendRegistry {
           }
           return;
         }
+        // Keep the existing shutdown policy: only wait for a Codex stop
+        // on quit when the server explicitly advertised interruption.
         codexInterruptSupported ??= this.codexClient
           .getInitializeResult()
-          .then((result) =>
-            buildCapabilities(result.methods ?? [], "codex").interruptTurn
-          );
+          .then((result) => result.methods?.includes("turn/interrupt") ?? false);
         if (!(await codexInterruptSupported)) {
           counts.unsupported += 1;
           unasked.add(key);
@@ -18375,12 +18375,12 @@ export class DesktopBackendRegistry {
     this.assertOrdinaryThread(params.backend, params.threadId);
     // Revoke recovery synchronously, before interruption can yield. Keep this
     // turn's revocation even if the provider's cancellation acknowledgement is lost.
-    this.compactionRecoveryStops.set(buildThreadIdentityKey(params.backend, params.threadId), params.turnId);
+    this.requestedTurnStops.set(buildThreadIdentityKey(params.backend, params.threadId), params.turnId);
     this.onTurnRecoveryOperatorActivity?.({ backend: params.backend, threadId: params.threadId });
     return await this.withGoalGate(params, "stop", () => this.threadInterruption.interruptTurn(params));
   }
 
-  private readonly compactionRecoveryStops = new Map<string, string>();
+  private readonly requestedTurnStops = new Map<string, string>();
   private readonly compactionRecoveryAdmissions = new Map<string, { allowed: () => boolean; admit: () => boolean }>();
 
   /** Never queue, start a turn, or steer an assignment that replaced the compacted turn. */
@@ -18390,7 +18390,7 @@ export class DesktopBackendRegistry {
   }> {
     if (params.backend !== "codex") return { status: "discarded" };
     const allowed = () => canSubmit() && !this.isRestartGateClosed()
-      && this.compactionRecoveryStops.get(buildThreadIdentityKey(params.backend, params.threadId)) !== params.expectedTurnId
+      && this.requestedTurnStops.get(buildThreadIdentityKey(params.backend, params.threadId)) !== params.expectedTurnId
       && this.getActiveTurnForThread(params)?.turnId === params.expectedTurnId;
     if (!allowed()) return { status: "discarded" };
     if (await this.isThreadLocked(params)) return { status: "busy" };
@@ -31631,8 +31631,22 @@ export class DesktopBackendRegistry {
         || (event.notification.method === "turn/completed"
           && (completedTurnStatus === "completed" || completedTurnStatus === "failed"));
       const withdrawnForgeApprovals: AppServerPendingRequestNotification[] = [];
-      const withdrawn = this.pendingServerRequests.forEndedTurn(event.backend, event.notification.params.threadId, completedTurnId);
-      if (withdrawn) {
+      const { threadId } = event.notification.params;
+      const withdrawn = new Set(this.pendingServerRequests.forEndedTurn(event.backend, threadId, completedTurnId));
+      // Ordinary approvals can outlive a turn. Withdraw a command only when
+      // Codex confirms interruption of the exact turn we asked it to stop.
+      const stopped = event.backend === "codex"
+        && (event.notification.method === "turn/cancelled" || completedTurnStatus === "interrupted")
+        && this.requestedTurnStops.get(buildThreadIdentityKey(event.backend, threadId)) === completedTurnId;
+      for (const key of this.pendingServerRequests.forRaisedTurn(event.backend, threadId, completedTurnId)) {
+        const pending = this.pendingServerRequests.get(key);
+        if (stopped && pending?.notification.method === "item/commandExecution/requestApproval") {
+          withdrawn.add(key);
+        } else if (pending && !withdrawn.has(key)) {
+          pending.raisedTurnEnded = true;
+        }
+      }
+      if (withdrawn.size) {
         if (endedWithoutOperator) {
           for (const key of withdrawn) {
             const request = this.pendingServerRequests.get(key)!.notification;
@@ -31640,10 +31654,6 @@ export class DesktopBackendRegistry {
           }
         }
         await this.settlePendingRequests(withdrawn, ({ notification }) => buildHeadlessAutomationRequestCancelResponse(notification));
-      }
-      for (const key of this.pendingServerRequests.forRaisedTurn(event.backend, event.notification.params.threadId, completedTurnId)) {
-        const pending = this.pendingServerRequests.get(key);
-        if (pending) pending.raisedTurnEnded = true;
       }
       delivery.withdrawnForgeApprovals = withdrawnForgeApprovals;
     }
