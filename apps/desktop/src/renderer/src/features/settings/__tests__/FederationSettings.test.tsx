@@ -1,4 +1,5 @@
 import "@testing-library/jest-dom/vitest";
+import { webcrypto } from "node:crypto";
 import {
   act,
   cleanup,
@@ -594,6 +595,30 @@ describe("FederationSettings", () => {
       expect(
         `${control.tagName.toLowerCase()}[${control.getAttribute("aria-label")}]: ${control.className}`,
       ).toMatch(/\bsettings-(input|select)\b/);
+    }
+  });
+
+  it.each([
+    ["00000000-0000-4000-8000-000000000001", "11E594F4"],
+    ["00000000-0000-4000-8000-000000000032", "B0C5AD35"],
+    ["pwr_é", "6420D939"],
+    [undefined, ""],
+  ] as const)("shows the read-only computer code for this profile (%s)", async (instanceId, expected) => {
+    vi.stubGlobal("crypto", webcrypto);
+    try {
+      const health: FederationHealthStatus = { instanceId, enabled: true, role: "gateway", status: "listening", peers: [] };
+      const write = vi.fn(async () => true);
+      render(<FederationSettings desktopApi={{ readFederationHealth: async () => ({ health }) }}
+        snapshot={settingsSnapshot()} saving={false} onSettingsChanged={vi.fn()}
+        onClearSecret={vi.fn(async () => true)} onReplaceSecret={vi.fn(async () => true)} onWriteConfig={write} />);
+      const code = await screen.findByRole("textbox", { name: "Computer code" });
+      await waitFor(() => expect(code).toHaveValue(expected));
+      expect(code).toHaveAttribute("readonly");
+      expect(code).toHaveAttribute("placeholder", "Not available");
+      if (instanceId) expect(code.outerHTML).not.toContain(instanceId);
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 

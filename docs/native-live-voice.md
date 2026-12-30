@@ -288,6 +288,10 @@ The phone's worker differs from the desktop Director's:
   for the call, including a brief reconnect. The final page of a machine
   listing recommends one eligible profile per host. A missing measurement
   stays unknown. A reported LAN path says nothing about Wi-Fi.
+- Settings → Federation → Configuration shows a read-only computer code for
+  distinguishing profiles with the same name. It is the first eight uppercase
+  hexadecimal digits of SHA-256 over the exact UTF-8 Federation instance ID.
+  A code can collide. Never use one to authenticate, grant access or route work.
 - Settings → Federation → Phone placement has two independent switches per
   profile, both off by default. The gateway and voice assistant receive these
   observations only for a phone allowed to start threads. The final page of

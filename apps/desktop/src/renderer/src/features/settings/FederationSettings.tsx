@@ -110,6 +110,21 @@ function FederationReach() {
   </div>;
 }
 
+/** Display hint only. Pairing and routing use their own identities. */
+function ComputerCode({ instanceId }: { instanceId?: string }) {
+  const [code, setCode] = useState("");
+  useEffect(() => {
+    if (!instanceId || !globalThis.crypto?.subtle) return;
+    let active = true;
+    const bytes = new TextEncoder().encode(instanceId);
+    void globalThis.crypto.subtle.digest("SHA-256", bytes).then(digest => {
+      if (active) setCode(Array.from(new Uint8Array(digest, 0, 4), byte => byte.toString(16).padStart(2, "0")).join("").toUpperCase());
+    }).catch(() => { /* Leave unavailable. Never substitute the raw ID. */ });
+    return () => { active = false; };
+  }, [instanceId]);
+  return <input className="settings-input" aria-label="Computer code" value={code} placeholder="Not available" readOnly />;
+}
+
 function ShowConnectCode({ className }: { className: string }) {
   const focus = useFocusSettingsSection();
   return <button type="button" className={className} onClick={() => focus?.("connect")}>Show code</button>;
@@ -1369,6 +1384,12 @@ export function FederationSettings(props: FederationSettingsProps) {
                 readOnly
               />
             }
+          />
+          <SettingsField
+            layout="trailing"
+            label="Computer code"
+            sub="Tells apart computers with the same name. Each profile has its own code. It can’t be used to connect or pair."
+            control={<ComputerCode key={effectiveHealth.instanceId} instanceId={effectiveHealth.instanceId} />}
           />
           <SettingsField
             layout="trailing"
