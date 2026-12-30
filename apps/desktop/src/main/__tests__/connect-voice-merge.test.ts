@@ -38,7 +38,11 @@ async function setup(routed = false, grant = scopes, profile: {
     kind: "merge", status: "open", createdAt: 1, updatedAt: 1,
     action: { type: "merge_pull_request", pullRequest: mergeTarget.url, expectedHeadSha: git.state.pr.headSha } } as ThreadTodo;
   inbox.state.todos = [card];
-  const phone = await connectPhone(gateway, reads, grant, undefined, true, { connect: profile.phone, git: profile.phoneGit ?? 3 });
+  // The Connect pairing host and the desktop federation ID are distinct.
+  const host = crypto.randomUUID();
+  const paired = { id: host, identity: { ...gateway.identity, id: host }, connectBridge: gateway.connectBridge };
+  const phone = await connectPhone(paired, reads, grant, undefined, true, { connect: profile.phone, git: profile.phoneGit ?? 3 });
+  const redial = (connect?: number) => connectPhone(paired, reads, grant, phone.user, true, { connect, git: 3 });
   const call = crypto.randomUUID();
   if (profile.legacyStart) await send(phone, { tag: "start", call, sdp: offer, approvals: true });
   const line = await talk(phone, call, !profile.legacyStart, 0, profile.approvals);
@@ -61,7 +65,7 @@ async function setup(routed = false, grant = scopes, profile: {
     await line.say({ hearing: false });
     voice.said("user", text);
   }
-  return { git, card, inbox, line, phone, voice, args, ask, hear, answer, gateway, reads, policy, hop, peer: peer! };
+  return { git, card, inbox, line, phone, voice, args, ask, hear, answer, gateway, redial, policy, hop, peer: peer! };
 }
 
 // Two builds negotiated the same numbers. Only the published phone knows
@@ -113,10 +117,10 @@ it.each([
   { first: 18, second: 18, parked: false },
   { first: 20, second: 20, parked: false },
 ])("requires compatible lines throughout a call ($first to $second)", async ({ first, second, parked }) => {
-  const { ask, line, phone, gateway, reads, git } = await setup(false, scopes, { phone: first, legacyStart: first === 19 });
+  const { ask, line, phone, redial, git } = await setup(false, scopes, { phone: first, legacyStart: first === 19 });
   line.on = false;
   phone.close();
-  const next = await connectPhone(gateway, reads, scopes, phone.user, true, { connect: second, git: 3 });
+  const next = await redial(second);
   onTestFinished(() => next.close());
   for (const change of [{ visible: true }, { muted: false }, { approvals: true }]) {
     await send(next, { tag: "push", call: line.call, line: 2, ...change });
@@ -311,7 +315,7 @@ it("requires fresh sound after a pause in the final audio of the readback", asyn
 });
 
 it.each(["lock", "reconnect"])("recovers an in-flight routed receipt after %s", async cause => {
-  const { ask, hear, answer, git, line, gateway, reads, phone, voice, hop, peer } = await setup(true);
+  const { ask, hear, answer, git, line, gateway, redial, phone, voice, hop, peer } = await setup(true);
   const written = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
   git.state.pause = async at => {
     if (at !== "write") return;
@@ -332,7 +336,7 @@ it.each(["lock", "reconnect"])("recovers an in-flight routed receipt after %s", 
     } else {
       line.on = false;
       phone.close();
-      const next = await connectPhone(gateway, reads, scopes, phone.user);
+      const next = await redial();
       onTestFinished(() => next.close());
       await send(next, { tag: "push", call: line.call, line: 2, visible: true });
     }
@@ -343,7 +347,7 @@ it.each(["lock", "reconnect"])("recovers an in-flight routed receipt after %s", 
 });
 
 it("can recover only the original receipt after a lost dispatch reply and reconnect", async () => {
-  const { ask, hear, answer, git, line, gateway, reads, phone, voice } = await setup();
+  const { ask, hear, answer, git, line, gateway, redial, phone, voice } = await setup();
   const operations = gateway.app.operations!;
   const original = operations.request.bind(operations);
   const requests = vi.spyOn(operations, "request").mockImplementation(async (...args) => {
@@ -351,7 +355,7 @@ it("can recover only the original receipt after a lost dispatch reply and reconn
     if (args[2] === "command.dispatch") {
       line.on = false;
       phone.close();
-      const next = await connectPhone(gateway, reads, scopes, phone.user);
+      const next = await redial();
       onTestFinished(() => next.close());
       await send(next, { tag: "push", call: line.call, line: 2, visible: true });
       throw new Error("lost reply");
@@ -455,13 +459,13 @@ it("refuses a changed or unready card and a changed head after readback", async 
 });
 
 it("discards the question on a replacement connection even for the same device", async () => {
-  const { ask, hear, phone, line, voice, git, gateway, reads } = await setup();
+  const { ask, hear, phone, line, voice, git, redial } = await setup();
   const { say } = await ask();
   await hear(say);
   await vi.waitFor(() => expect(line.state()).toBe("listening"));
   line.on = false;
   phone.close();
-  const next = await connectPhone(gateway, reads, scopes, phone.user);
+  const next = await redial();
   onTestFinished(() => next.close());
   await send(next, { tag: "push", call: line.call, line: 2, hearing: true });
   voice.said("user", confirmation(say));
