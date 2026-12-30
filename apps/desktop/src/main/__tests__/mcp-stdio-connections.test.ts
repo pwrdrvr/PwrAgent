@@ -101,6 +101,13 @@ function handle(message) {
       case "resources/read": return result({ contents: [{ uri, text: "Play." }] });
       case "tools/list": {
         const inputSchema = { type: "object" };
+        if (mode === "modern-tool-pages" || mode === "modern-endless") {
+          const cursors = [undefined, "", "", "same", "same"];
+          const page = calls++;
+          if (mode === "modern-tool-pages" && message.params.cursor !== cursors[page]) return fail();
+          const tools = page === 2 ? [] : [{ name: "look_" + page, inputSchema }];
+          return result({ tools, nextCursor: mode === "modern-endless" ? "" : cursors[page + 1] });
+        }
         if (mode.startsWith("modern-overlap")) {
           if (message.params.cursor === undefined) return result({ tools: [], nextCursor: "same" });
           if (message.params.cursor !== "same") return fail();
@@ -532,6 +539,33 @@ describe.skipIf(process.platform === "win32")("local command MCP connections", (
     expect(await rpc.request("tools/call", { name: "ticks", arguments: { broken: true } })).toMatchObject({
       isError: true, structuredContent: { reason: "paused" }, content: [{ text: "Game paused" }],
     });
+  });
+
+  it("counts, inventories and searches every tool when pages reuse opaque cursors", async () => {
+    const fixture = makeFixture();
+    let id = "";
+    const { service } = createService(fixture, { readGatewaySelection: async () => [id] });
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: "modern-tool-pages", secret: false }]), mcpEvents: true };
+    const expected = ["look_0", "look_1", "look_3", "look_4", "pwragent_events_list", "pwragent_events_poll"];
+    expect.soft(await service.testStdioConnection({ stdio })).toMatchObject({ ok: true, toolCount: expected.length });
+    id = (await service.createConnection({ displayName: "Game", stdio })).id;
+    await expect.soft(service.listConnectionTools({ connectionId: id })).resolves.toMatchObject({
+      tools: expected, scriptPins: expected.map((toolName) => ({ toolName })),
+    });
+    await expect(service.requestGatewayToolOperation({
+      connectionId: id, scopeKey: JSON.stringify(["gateway", "codex", "pages"]),
+      operation: "gateway/tools/list", signal: new AbortController().signal,
+    })).resolves.toMatchObject(expected.map((toolName) => ({ toolName })));
+  });
+
+  it("does not report a partial Settings count when every tool page has a continuation", async () => {
+    const fixture = makeFixture();
+    const { service } = createService(fixture);
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: "modern-endless", secret: false }]), mcpEvents: true };
+    expect(await service.testStdioConnection({ stdio })).toMatchObject({
+      ok: false, problem: "no_handshake", message: expect.stringContaining("20 pages"),
+    });
+    expect(fs.readFileSync(path.join(fixture.pidDir, "wire"), "utf8").match(/tools\/list/g)).toHaveLength(20);
   });
 
   it("follows an empty cursor, refreshes when the first page expires and reuses fresh pages", async () => {
