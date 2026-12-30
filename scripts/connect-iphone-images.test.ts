@@ -155,11 +155,19 @@ test("a native Paste reaches a new thread and a reply, and a draft survives a re
     if input["action"] == "pasteImages" {`);
   // The system's picker opens, but no test can tap in it: it is another
   // process. Dismiss it, or answer as if these photos had been chosen.
+  // Check the picker this bridge presented. Its presenter can itself be
+  // a sheet, and the WebView need not stay in the foreground window.
+  edit("Photos.swift", "  private weak var picker: PHPickerViewController?", `
+  private weak var picker: PHPickerViewController?
+  var presentedPhotoForTest: String {
+    guard let picker, picker.presentingViewController != nil, picker.viewIfLoaded?.window != nil,
+          !picker.isBeingPresented, !picker.isBeingDismissed else { return "" }
+    return String(describing: type(of: picker))
+  }`);
   edit("PwrAgent.swift", '    if input["action"] == "pickPhotos" {', `
     if input["action"] == "testPicker" {
-      let top = view?.window?.rootViewController?.presentedViewController
       if input["data"] == "close" { photos.cancel() }
-      replyHandler(top.map { String(describing: type(of: $0)) } ?? "", nil)
+      replyHandler(photos.presentedPhotoForTest, nil)
       return
     }
     if input["action"] == "pickPhotos", let kinds = input["data"] {
@@ -261,7 +269,7 @@ enum TestPicture {
       const q = selector => document.querySelector(selector), all = selector => [...document.querySelectorAll(selector)];
       const sleep = ms => new Promise(done => setTimeout(done, ms));
       async function until(what, read) {
-        for (let i = 0; i < 150; i++) { const value = read(); if (value) return value; await sleep(100); }
+        for (let i = 0; i < 150; i++) { const value = await read(); if (value) return value; await sleep(100); }
         throw Error("Waited for " + what + ". " + document.body.innerText.slice(0, 300));
       }
       async function paste(field, kinds, box, count) {
@@ -276,14 +284,20 @@ enum TestPicture {
         testPhotos = undefined;
       }
       async function picker(name) {
-        q(".add-photos:not(#photos)").click();
-        await until("the photo picker", () => q(".compose-box .shots-note").textContent.includes("Adding photos…"));
-        await sleep(2500);
-        const shown = await native({ action: "testPicker" });
-        if (!shown.includes("PHPicker")) throw Error("No picker: " + shown);
+        const box = "#new-thread-sheet[open] .compose-box";
+        const button = await until("Add photos in New thread", () => {
+          const target = q(box + ' button[aria-label="Add photos"]');
+          if (!target || target.disabled) return;
+          const rect = target.getBoundingClientRect();
+          if (rect.width && rect.height && target.contains(document.elementFromPoint(
+            rect.x + rect.width / 2, rect.y + rect.height / 2))) return target;
+        });
+        button.click();
+        await until("the photo picker", () => q(box + " .shots-note").textContent.includes("Adding photos…"));
+        await until("the system photo picker to appear", async () => (await native({ action: "testPicker" })).includes("PHPicker"));
         await tell("shot-" + name);
         await native({ action: "testPicker", data: "close" });
-        await until("the picker to close", () => !q(".compose-box .shots-note").textContent.includes("Adding photos…"));
+        await until("the picker to close", () => !q(box + " .shots-note").textContent.includes("Adding photos…"));
         await sleep(600);
       }
       const shot = async name => { await sleep(700); measure(); await tell("shot-" + name); };
