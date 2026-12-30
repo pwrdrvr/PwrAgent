@@ -1,5 +1,3 @@
-/** One gateway and its dashboard owner list. A missing response is unknown. */
-export const maxPhoneComputers = 32;
 export const phoneReadScope = "Only computers visible to this phone. Other computers may be offline or not shared.";
 
 /** Budget one spoken answer across the fleet. Retain the responsive owners in
@@ -8,19 +6,23 @@ export const phoneReadScope = "Only computers visible to this phone. Other compu
 export async function phoneReads<S, R>(
   sources: readonly S[], life: AbortSignal, read: (source: S, signal: AbortSignal) => Promise<R>, budgetMs = 4_000,
 ): Promise<(R | undefined)[]> {
-  const count = Math.min(sources.length, maxPhoneComputers);
+  // Factory selects a dashboard page. Inbox may also have catalog owners.
+  const count = sources.length;
   const results = Array<R | undefined>(count).fill(undefined);
   if (life.aborted || !count) return results;
   const deadline = new AbortController();
   const signal = AbortSignal.any([life, deadline.signal]);
+  // A busy chain of synchronous answers can run before the timer gets a turn.
+  const until = performance.now() + budgetMs;
+  const current = () => !signal.aborted && performance.now() < until;
   const timer = setTimeout(() => deadline.abort(), budgetMs);
   let next = 0;
   const worker = async () => {
-    while (!signal.aborted && next < count) {
+    while (next < count && current()) {
       const index = next++;
       try {
         const result = await read(sources[index]!, signal);
-        if (!signal.aborted) results[index] = result;
+        if (current()) results[index] = result;
       } catch { /* This owner's answer stays unknown. */ }
     }
   };

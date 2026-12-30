@@ -1,7 +1,7 @@
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
 import type { ConnectFactoryBoardRow as Row } from "@pwragent/shared/contracts/pwf3-registry";
 import type { PhoneComputer, PhoneReach } from "./phone-voice-call";
-import { maxPhoneComputers, phoneReadScope, phoneReads } from "./phone-reads";
+import { phoneReadScope, phoneReads } from "./phone-reads";
 
 type Missing = "offline" | "denied" | "update" | "unavailable";
 export type PhoneBoard = { status: Missing } | {
@@ -13,6 +13,7 @@ export type PhoneBoard = { status: Missing } | {
 };
 
 const readMask = 3;
+const maxPhoneComputers = 32; // The gateway and one page of dashboard owners.
 const priority: Record<Row["state"], number> = {
   needs_you: 0, failed: 1, not_checking: 2, held: 3, paused: 4, unknown: 5, working: 6, queued: 7, quiet: 8, recent: 9,
 };

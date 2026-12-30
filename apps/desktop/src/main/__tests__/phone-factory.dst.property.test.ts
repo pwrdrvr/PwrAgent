@@ -76,7 +76,9 @@ it.each(["timeout", "revoke", "replace", "reconnect", "end"] as const)(
         const labels = change === "timeout" ? ["M4", "M2"] : ["M4"];
         expect(result.success).toBe(true);
         expect(result.value.partial).toBe(true);
-        expect(result.value.total).toBe(labels.length);
+        expect(result.value.incomplete).toBe(true);
+        expect(result.value.total).toBeUndefined();
+        expect(result.value.computers.filter((computer: { waiting?: number }) => computer.waiting === 1)).toHaveLength(labels.length);
         expect(result.value.items.map((item: { computer: string }) => item.computer)).toEqual(labels);
         expect(shown.at(-1)?.threads.map(t => t.computer)).toEqual(labels);
         expect(result.value.computers.find((c: { computer: string }) => c.computer === "M5")).not.toHaveProperty("waiting");
@@ -89,8 +91,8 @@ it.each(["timeout", "revoke", "replace", "reconnect", "end"] as const)(
     }
   });
 
-it("bounds concurrent Inbox reads and reports a truncated owner list", async () => {
-  for (const size of [8, 16, 32, 48]) {
+it("bounds concurrent Inbox reads without losing owners beyond one dashboard page", async () => {
+  for (const size of [8, 16, 32, 48, 65]) {
     let peak = 0, active = 0, seen = 0;
     const computers = vi.fn(() => [home, ...Array.from({ length: size - 1 }, (_, i) => ({ owner: String(i), label: "Mac " + i }))]);
     const { read, line } = call(world({
@@ -106,8 +108,11 @@ it("bounds concurrent Inbox reads and reports a truncated owner list", async () 
     const result = await read();
     line.end();
     expect(peak).toBeLessThanOrEqual(4);
-    expect(seen).toBe(Math.min(size, 32));
-    expect(result.value.partial).toBe(size > 32);
+    expect(seen).toBe(size);
+    expect(result.value.total).toBe(size);
+    expect(result.value.computers).toHaveLength(size);
+    expect(result.value.items).toHaveLength(Math.min(size, 40));
+    expect(result.value.partial).toBe(size > 40);
     expect(computers.mock.calls.length).toBeLessThanOrEqual(2);
   }
 });
