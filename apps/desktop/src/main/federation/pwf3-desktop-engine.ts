@@ -47,7 +47,7 @@ import { phoneGit } from "@pwragent/shared/contracts/pwf3-phone";
 import { viewerWorkspaces } from "./pwf3-git-workspace";
 import { gitOperations, type GitInterest } from "@pwragent/federation/pwf3-client/git";
 import { terminalOperations } from "@pwragent/federation/pwf3-client/terminal";
-import { CommandError, commandHash, type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
+import { CommandError, commandHash, commandWireOwner, type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import {
@@ -900,7 +900,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         }
         if (request.tag === "todo.change" || request.tag === "research.apply"
           || request.tag === "notifications.change" || request.tag === "operator.respond") {
-          if (context.callerNamespace || request.target.owner !== owner) return false;
+          if (context.callerNamespace || request.target.owner !== commandWireOwner(owner, context, request)) return false;
           if (request.tag === "operator.respond" && "typedInput" in request
             && request.target.operatorAction !== request.typedInput.kind) return false;
           if (request.tag === "operator.respond" && request.target.operatorAction === "decide") {
@@ -1299,7 +1299,10 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         const pairedHost = target.topic === "git" && actor?.session.authenticatedConnectIngress
           ? actor.session.localId : undefined;
         let wireTarget = target;
-        if (pairedHost !== undefined) {
+        if (target.topic === "terminal" && actor?.session.authenticatedConnectIngress) {
+          if (target.owner !== owner) throw new CommandError(E.ERR_SCOPE_DENIED);
+          wireTarget = { ...target, owner: actor.session.localId };
+        } else if (pairedHost !== undefined) {
           const { scope } = target;
           if (target.owner !== owner || !scope || typeof scope !== "object" || !("owner" in scope) || scope.owner !== owner) {
             throw new CommandError(E.ERR_SCOPE_DENIED);
