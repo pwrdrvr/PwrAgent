@@ -4019,6 +4019,7 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
     request: MaterializeDirectoryLaunchpadRequest,
     options?: MaterializeDirectoryLaunchpadOptions,
   ): Promise<MaterializeDirectoryLaunchpadResponse> {
+    if (options?.voiceStart) throw new Error("Update the destination before starting by phone.");
     const qualified = request.input && this.qualifyThreadLinks(request.input);
     const input = qualified && this.prepareTurnInput
       ? await this.prepareTurnInput(qualified)

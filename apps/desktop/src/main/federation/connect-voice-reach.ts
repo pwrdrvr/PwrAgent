@@ -7,10 +7,11 @@ import { bindDecision, decideOperator, type ViewerInboxCall } from "@pwragent/fe
 import { Pwf3ConnectVersion, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { phoneMerge, phoneRouteVersion } from "@pwragent/shared/contracts/pwf3-phone";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
-import { commandSchemas, decodeInboxReply, encodeInboxCall, validatePwf3Response, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
+import { commandSchemas, voiceStart, decodeInboxReply, encodeInboxCall, validatePwf3Response, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
 import { UnansweredError, type PhoneReach } from "../native-voice/phone-voice-call";
 import { prepareVoiceMerge, supportsVoiceMerge, VoiceMergeNotSent } from "./connect-voice-merge";
-import type { ConnectActions } from "./connect-actions";
+import { denyStart, destinationRef, startRoute, supportsStart, type ConnectStartAdmissions } from "./connect-start-admission";
+import { actionRefusal, type ConnectActions } from "./connect-actions";
 import type { DashboardGateway } from "./connect-dashboard";
 import type { ConnectInbox } from "./connect-inbox";
 import type { ConnectRelay } from "./connect-relay";
@@ -36,9 +37,10 @@ function refused(code: E): string {
  * screens make, with the phone's own grants, so voice can do nothing that a
  * tap could not.
  */
-export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, actions, caller, name, localCommand }: {
+export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, starts, actions, caller, name, localCommand }: {
   session: () => Session;
   mergeCompatible: () => boolean;
+  starts?: ConnectStartAdmissions;
   gateway: DashboardGateway;
   inbox: ConnectInbox;
   relay: ConnectRelay;
@@ -58,7 +60,17 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, ac
   async function request(owner: string | undefined, call: ViewerInboxCall) {
     const phone = session();
     const send = async (command: InboxCall) => {
-      const params = encodeInboxCall(command);
+      if (command.tag === "item" && owner && starts) {
+        const link = gateway.threads?.(phone, owner);
+        if (link && typeof link !== "string" && supportsStart(link.session) && (link.grant & 15) === 15) {
+          const route = startRoute(gateway, phone, owner);
+          const response = await route.request("connect.inbox", encodeInboxCall({ ...command, identifyStart: true }));
+          if (!response.ok) throw new Error(refused(response.error.code));
+          return decodeInboxReply("item", response.value);
+        }
+      }
+      const params = encodeInboxCall(command.tag === "item" && !owner && caller(phone).allows(15n)
+        ? { ...command, identifyStart: true } : command);
       const reply = owner === undefined
         ? await inbox.call(params, { ...caller(phone), decides: () => true }, AbortSignal.timeout(BUDGET_MS))
         : await remote(owner, "connect.inbox", params);
@@ -90,7 +102,34 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, ac
   const shares = new Map<string, { until: number; answer: Promise<boolean> }>();
   return {
     local: () => gateway.local(),
-    localStartDestination: card => inbox.startDestination(card) ?? gateway.local(),
+    startDestination: (owner, detail) => {
+      const { todo: card, startDestination } = detail;
+      if (!owner) return inbox.startDestination(card) ?? gateway.local();
+      if (!startDestination) return;
+      const phone = session();
+      // Never send the gateway a list of candidate IDs, or reveal an unlisted destination to the phone.
+      const ids = [gateway.local(), ...gateway.access?.(phone).keys() ?? []];
+      const matches = ids.filter(id => destinationRef(card.id, card.updatedAtMs, id).equals(startDestination));
+      return matches.length === 1 ? matches[0] : undefined;
+    },
+    canStart: async id => {
+      const phone = session();
+      await startRoute(gateway, phone, id).verify();
+      return session() === phone;
+    },
+    prepareStart: (id, owner, operation, live) => {
+      if (!starts) denyStart();
+      const phone = session();
+      const destination = startRoute(gateway, phone, id);
+      const source = owner && owner !== id ? startRoute(gateway, phone, owner) : undefined;
+      return starts.issue({ gateway: destination.local, device: destination.device, source: owner ?? destination.local,
+        destination: id, operation }, destination.session, () => {
+        if (phone !== session()) denyStart();
+        source?.check();
+        destination.check();
+        live();
+      });
+    },
     computers: () => [{ label: name() }, ...[...gateway.labels?.() ?? []].map(([owner, label]) => ({ owner, label }))],
     access: owner => {
       const phone = session();
@@ -155,7 +194,7 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, ac
         return result.value;
       });
     },
-    todo: async (owner, { todo }, action, as) => {
+    todo: async (owner, { todo }, action, as, phoneStart) => {
       const card = todo!.todo;
       const id = owner ?? session().localId;
       const revision = Buffer.alloc(16);
@@ -165,12 +204,33 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, ac
       const start = action === "run" && type === "start_thread"
         ? tuple("default", "daybreakBlue", todo!.promptHash, card.action!.executionMode ?? "inherit", card.action!.nativeAccessMode ?? "none") : undefined;
       if (action === "run" && !type) throw new Error("This card has no action to run.");
-      const input = action === "done" ? tuple(card.id, revision) : tuple(card.id, revision, type, start);
+      const input = action === "done" ? tuple(card.id, revision) : tuple(card.id, revision, type, start, phoneStart && encodeValue(voiceStart, phoneStart.ref));
       const target = tuple("thread", tuple(card.threadId, card.backend));
       const hash = createHash("sha256").update(encodeCbor(tuple(tag, id, undefined, undefined, undefined, target, input))).digest();
       const args = tuple(tag, id, as.id, as.at, hash, target, input);
-      if (owner === undefined) await actions.command(tag, true, args, caller(session()));
-      else await remote(owner, "command.dispatch", args);
+      if (!phoneStart) {
+        if (owner === undefined) await actions.command(tag, true, args, caller(session()));
+        else await remote(owner, "command.dispatch", args);
+        return;
+      }
+      phoneStart.check();
+      const phone = session();
+      if (!owner) {
+        try {
+          await actions.command(tag, true, args, { ...caller(phone), bindStart: () => phoneStart });
+        } catch (error) {
+          if (actionRefusal(error).code !== E.ERR_INTERNAL) throw error;
+          throw new UnansweredError("Check the start on that computer when parked.");
+        }
+        return;
+      }
+      const route = startRoute(gateway, phone, owner);
+      const response = await route.request("command.dispatch", args).catch(() => undefined);
+      if (response?.ok) return;
+      if (response && new Set<E>([E.ERR_SCOPE_DENIED, E.ERR_CONFLICT, E.ERR_INVALID_REQUEST, E.ERR_RESOURCE_NOT_FOUND]).has(response.error.code)) {
+        throw new Error(refused(response.error.code));
+      }
+      throw new UnansweredError("Check the start on that computer when parked.");
     },
   };
 }

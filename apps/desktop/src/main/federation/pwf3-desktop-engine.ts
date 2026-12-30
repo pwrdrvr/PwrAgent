@@ -5,6 +5,7 @@ import { ForgeReadError, validateForgeReadArgs } from "../pr-status/forge-tool-c
 import { dependency, dependencyMetadata, dependencyMutation, dependencySelection } from "@pwragent/shared/contracts/pwf3-dependencies";
 import { projectChildSummary } from "../app-server/pwf3-owner-projections";
 import { buildDesktopPlatformServices, readCheckoutViews, type DesktopEngineServices } from "./pwf3-desktop-owner-bindings";
+import { startsFor } from "./connect-start-admission";
 import { ConnectInbox } from "./connect-inbox";
 import type { FederationNavigationPagePatch, NavigationRow } from "@pwragent/shared/contracts/navigation";
 import { collections, commands, fullRow, queries, scheduleMetadata, type scheduleSelection } from "@pwragent/shared/contracts/pwf3-registry";
@@ -574,7 +575,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
     const source = host.connectThreads?.threads;
     const decisions = source?.inbox && source.todos ? new ConnectInbox(source.inbox, source.todos, signal => source.index(signal)) : undefined;
     const ports = buildDesktopPlatformServices({
-      owner, desktop: { ...desktop, decisions, launchpadAuthority: app.origins }, services: host.services(),
+      owner, desktop: { ...desktop, decisions, launchpadAuthority: app.origins, starts: host.connectBridge && startsFor(host.connectBridge) }, services: host.services(),
       reviewOwner, workspaceSession: viewer => ingress(viewer)?.signal,
       isThreadServices: (service): service is DesktopThreadServices => service instanceof DesktopThreadServices,
       pty: terminals.ports, leaseTarget,
@@ -986,7 +987,9 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
         }
         if (request.tag === "directory.attach" && "typedInput" in request && !checkHostFilePathSafety(request.typedInput.dirId).ok) return false;
         if (request.tag === "launchpad.materialize" && "typedInput" in request) {
-          const { launchpad, parentThreadInstanceId, scheduledFor } = request.typedInput;
+          const { launchpad, parentThreadInstanceId, scheduledFor, voiceStart } = request.typedInput;
+          if (voiceStart && (voiceStart.operation !== request.requestId || voiceStart.operation !== request.typedInput.operationId
+            || voiceStart.destination !== owner || voiceStart.source !== viewer || !host.connectBridge)) return false;
           if (context.callerNamespace || !caps.includes("turn_control")
             || (scheduledFor !== undefined && !caps.includes("scheduled_actions"))
             || (parentThreadInstanceId && parentThreadInstanceId !== viewer)
@@ -3512,6 +3515,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
   override async materializeDirectoryLaunchpad(...args: Parameters<Backend["materializeDirectoryLaunchpad"]>):
     ReturnType<Backend["materializeDirectoryLaunchpad"]> {
     const client = this.native();
+    if (!client && args[1]?.voiceStart) throw new CommandError(E.ERR_PROFILE_UNSUPPORTED);
     if (!client) return super.materializeDirectoryLaunchpad(...args);
     const [{ directoryKey, launchpad, input, federationTarget: _target, collaborationMode, ...settings }, options] = args;
     // Refuse before uploading the draft's images.
@@ -3563,7 +3567,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     const messageOrigin = attributed && origin?.operatorApproved && origin.threadTodo
       ? { ...attributed, threadTodo: origin.threadTodo } : attributed;
     const typedInput = omitUndefinedFields({
-      ...settings, messageOrigin, collaborationMode: mode, clearDeveloperInstructions, input: staged?.input,
+      ...settings, messageOrigin, voiceStart: options?.voiceStart, collaborationMode: mode, clearDeveloperInstructions, input: staged?.input,
       pwragentOrigin: intake ? true as const : undefined,
       reviewTarget: settings.reviewTarget?.type === "commit"
         ? { ...settings.reviewTarget, title: settings.reviewTarget.title ?? undefined } : settings.reviewTarget,
@@ -3607,6 +3611,9 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     };
     try {
       const receipt = record && hash ? await client.digests.run(record, hash, send) : await send();
+      if (options?.voiceStart && (receipt.outcome === "failed" || receipt.outcome === "cancelled")) {
+        throw new CommandError(E.ERR_SCOPE_DENIED, "The destination refused this phone launch.");
+      }
       if (receipt.tag !== "launchpad.materialize" || receipt.outcome !== "completed" || !receipt.result) {
         throw unconfirmedCreation("Launchpad creation was not confirmed.", receipt);
       }

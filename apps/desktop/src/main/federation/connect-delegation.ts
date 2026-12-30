@@ -59,6 +59,7 @@ export class ConnectDelegation {
   private readonly rpc = new CollectionRpc(() => { throw new Error("Owner cannot initiate phone requests"); });
 
   constructor(private readonly port: {
+    starts?: import("./connect-start-admission").ConnectStartAdmissions;
     threads: ConnectThreadOwner & ConnectActionsPort;
     resources?(): import("./pwf3-resource-rpc").ResourceRpc;
     operations?(): ConnectOperations;
@@ -142,6 +143,12 @@ export class ConnectDelegation {
       if (!principal || !version || connectVersion(session) < version) throw refusal(E.ERR_SCOPE_DENIED);
       const caller: ConnectCaller = {
         owner: session.localId, origin: session.peer,
+        bindStart: ref => {
+          if (!this.port.starts || ref.gateway !== session.peer || "phone:" + ref.device !== principal.caller) throw refusal(E.ERR_SCOPE_DENIED);
+          return this.port.starts.bind(ref, session.localId, () => {
+            if (signal.aborted || !caller.allows(15n)) throw refusal(E.ERR_SCOPE_DENIED);
+          });
+        },
         // Another gateway cannot read or occupy this one's receipts, even
         // when it attests the same phone.
         receipts: principal.caller + "@" + session.peer,
@@ -149,6 +156,10 @@ export class ConnectDelegation {
         // grant itself is read again here, on each step that uses it.
         allows: mask => (principal.grants() & mask) === mask,
       };
+      if (method === "connect.checkStart") {
+        reply(2, fields(record(envelope.get(3)).get(1) === session.localId && caller.allows(15n)));
+        return true;
+      }
       if (method === "collection.read") return await this.read(frame, envelope, signal, session, caller);
       if (viewerService(method, envelope.get(3)) && typeof method === "string") {
         const operations = this.port.operations?.();

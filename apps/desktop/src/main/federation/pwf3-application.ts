@@ -4,6 +4,7 @@ import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain"
 import { nativeEntry } from "./pwf3-directory";
 import type { ConnectActionsPort } from "./connect-actions";
 import { ConnectOperations } from "./connect-operations";
+import { startsFor } from "./connect-start-admission";
 import { ConnectDelegation } from "./connect-delegation";
 import type { ConnectThreadOwner } from "./connect-threads";
 import { ownerNavigation } from "../app-server/owner-capabilities";
@@ -367,10 +368,17 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       else if (event.frameType === 2) host.pty()!.resize(viewer, { sessionId: terminal, cols: event.cols, rows: event.rows });
     },
   });
+  const starts = host.connectBridge && startsFor(host.connectBridge);
+  if (starts) starts.owner = {
+    session: gateway => byPeer.get(gateway),
+    grant: (session, gateway) => session.peer === gateway && ((connectGrants.get(session)?.() ?? 0) & 15) === 15
+      && (session.receiveScopes & session.peerReceiveScopes & 7n) === 7n,
+    ask: native.admitStart,
+  };
   const delegation = host.connectThreads && new ConnectDelegation({
     operations: () => operations,
     resources: () => resources,
-    threads: host.connectThreads.threads, grant: session => connectGrants.get(session)?.() ?? 0,
+    starts, threads: host.connectThreads.threads, grant: session => connectGrants.get(session)?.() ?? 0,
     decides: session => !!session.peer && !!host.capabilities(session.peer, get(session).upstream)?.includes("pending_request_control"),
   });
   const stopThreadChanges = host.connectThreads?.onChanged((...thread) => delegation!.invalidate(...thread));
@@ -383,6 +391,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   const removeRpc = policy.setPwf3RpcDelegate(async (frame, signal, session) => {
     const started = performance.now();
     const { navigation } = get(session);
+    if (starts?.handle(frame, session)) return;
     if (await delegation?.handle(frame, signal, session) || await native.handle(frame, signal, session)) return;
     if (await resources.handle(session, frame, signal) || await realtime.handle(session, frame, signal)) return;
     if (await navigation.handle(frame, signal, relay(session, started), relayDescribe(session, started))) return;
@@ -832,6 +841,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   carrier.supportsNative = method => method === "thread.describe" || method === "collection.read"
     || supportsApplicationMethod(method) || resourceMethods.includes(method) || !!supportsNative?.(method)
     || (method === "connect.image" && !!(host.connectThreads?.threads.images || host.connectThreads?.threads.pictures))
+    || (method === "connect.admitStart" && !!starts) || (method === "connect.checkStart" && !!delegation)
     || (method === "connect.inbox" && !!host.connectThreads?.threads.inbox);
   carrier.routedNavigation = true;
   carrier.adaptClient = (session, callbacks) => {

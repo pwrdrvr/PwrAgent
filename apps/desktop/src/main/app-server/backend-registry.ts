@@ -182,6 +182,7 @@ import {
 } from "./restart-continuation-gate";
 import { supportsNativeVoice, type NativeVoiceBackend, type NativeVoiceToolCall } from "../codex-app-server/native-voice-protocol";
 import type { DirectorVoiceBackend, NativeVoiceEventPayload } from "../codex-app-server/native-voice-session";
+import { launchOperation } from "../federation/connect-start-admission";
 import type { PhoneDirector } from "../native-voice/phone-director";
 import { DirectorVoiceTurn, retireLegacyVoiceManager, VOICE_MANAGER_AGENT_INSTRUCTIONS } from "../native-voice/voice-manager-thread";
 import type { NativeVoiceCapability } from "../../shared/native-voice";
@@ -26162,8 +26163,16 @@ export class DesktopBackendRegistry {
               || !(namespace === phone.spec.name || isAgentToolCallAllowed(allowed, { namespace, tool }))) {
               return toDynamicToolResponse({ ok: false, code: "forbidden", message: "This tool is unavailable to a phone’s voice call." });
             }
-            return await phone.call({ own: namespace === phone.spec.name, tool, arguments: request.params.arguments },
-              async (args) => await this.handleServerRequest("codex", { ...request, params: { ...request.params, arguments: args } }));
+            return await phone.call({ own: namespace === phone.spec.name, tool, arguments: request.params.arguments,
+              operation: launchOperation({ backend: "codex", threadId, turnId: turnId ?? undefined,
+                callId: typeof request.params.callId === "string" ? request.params.callId.trim() : undefined }) },
+              async (args, phoneStart) => {
+                if (tool === "create_instance_thread" && !phoneStart) {
+                  return toDynamicToolResponse({ ok: false, code: "forbidden", message: "Phone authorization required." });
+                }
+                return this.handleServerRequest("codex", { ...request, params: { ...request.params, arguments: args } },
+                  undefined, undefined, phoneStart);
+              });
           }
           // Nothing a phone’s worker asks for reaches the person: it has no
           // tool that needs approval, and an approval must never look like one
@@ -27459,6 +27468,7 @@ export class DesktopBackendRegistry {
     request: AppServerPendingRequestNotification,
     signal?: AbortSignal,
     lifetime?: "workflow",
+    phoneStart?: import("../federation/connect-start-admission").PhoneStart,
   ): Promise<unknown> {
     if (this.isFactoryBuilderCall(backend, request.params)) {
       return request.method === "item/tool/call"
@@ -27479,7 +27489,7 @@ export class DesktopBackendRegistry {
       return await this.observeNativeVoiceToolCall(
         backend,
         request,
-        this.performServerRequest(backend, request, signal, lifetime),
+        this.performServerRequest(backend, request, signal, lifetime, phoneStart),
       );
     }
     const key = [backend, request.params.threadId, request.params.turnId, callId]
@@ -27517,7 +27527,7 @@ export class DesktopBackendRegistry {
       return await accepted.promise;
     }
 
-    const promise = this.performServerRequest(backend, request, signal);
+    const promise = this.performServerRequest(backend, request, signal, undefined, phoneStart);
     this.acceptedDynamicToolCalls.set(key, { promise, signature });
     return await this.observeNativeVoiceToolCall(backend, request, promise);
   }
@@ -27570,6 +27580,7 @@ export class DesktopBackendRegistry {
     request: AppServerPendingRequestNotification,
     signal?: AbortSignal,
     lifetime?: "workflow",
+    phoneStart?: import("../federation/connect-start-admission").PhoneStart,
   ): Promise<unknown> {
     if (signal?.aborted) return buildHeadlessAutomationRequestCancelResponse(request);
     if (request.method === "item/tool/call") {
@@ -27779,7 +27790,8 @@ export class DesktopBackendRegistry {
         workflowHandler: this.workflowHandler,
         scriptHandler: this.scriptHandler,
         scriptSdk: this.scriptSdk,
-        federationHandler: this.federationHandler,
+        federationHandler: phoneStart && this.federationHandler
+          ? request => this.federationHandler!(request, { phoneStart }) : this.federationHandler,
         mcpGatewayTools: this.mcpGatewayTools,
         mcpConnectionHandler: async (connectionRequest) =>
           await this.threadMcpConnections.handleAgentMcpConnectionRequest(connectionRequest),

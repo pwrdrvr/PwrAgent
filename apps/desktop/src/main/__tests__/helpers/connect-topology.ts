@@ -16,6 +16,7 @@ import type { FederationPtyService } from "../../federation/federation-pty-servi
 import type { ConnectActionsPort } from "../../federation/connect-actions";
 import { ThreadTodoError } from "../../thread-todos/thread-todo-service";
 import type { ConnectThreadOwner } from "../../federation/connect-threads";
+import { startsFor } from "../../federation/connect-start-admission";
 import { ConnectReads } from "../../federation/connect-reads";
 import { bindApplication } from "../../federation/pwf3-application";
 import { ProductionPolicy } from "../../federation/pwf3-production-policy";
@@ -221,7 +222,7 @@ export async function topology(id = gatewayId, ids: readonly string[] = ownerIds
   const owners = await Promise.all(ids.map((owner, index) => computer(owner, extend?.(owner), preview && index === 0, saved?.get(owner))));
   const { connectBridge: bridge } = gateway;
   const reads = new ConnectReads({
-    ...gateway.owner,
+    ...gateway.owner, starts: startsFor(bridge),
     resources: () => gateway.app.resources, operations: () => gateway.app.operations,
     gateway: {
       local: () => gateway.id, owners: active => bridge.summaryOwners(active),

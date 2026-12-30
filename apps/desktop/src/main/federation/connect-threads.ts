@@ -44,6 +44,7 @@ export interface ConnectThreadOwner {
 
 /** The authenticated phone behind one call, however it reached this owner. */
 export interface ConnectCaller {
+  bindStart?(ref: import("@pwragent/shared/contracts/pwf3-registry").VoiceStart): import("./connect-start-admission").PhoneStart;
   /** The owner identity this caller must name in every command. */
   owner: string;
   /** Authenticated first hop, distinct from a delegated caller. */

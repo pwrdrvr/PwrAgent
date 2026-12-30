@@ -1,0 +1,77 @@
+import { expect, it, vi } from "vitest";
+import type { MaterializeDirectoryLaunchpadOptions } from "@pwragent/shared/contracts/agent";
+import { startsFor } from "../federation/connect-start-admission";
+import { createFederationAgentToolsHandler } from "../federation/federation-agent-tools-service";
+import { gatewayId } from "./helpers/connect-topology";
+import { talk, voiceGateway } from "./helpers/phone-voice";
+
+vi.mock("../settings/desktop-settings-singleton", () => ({
+  getDesktopSettingsService: () => ({ readFederationConfig: () => ({ instanceLabel: "Laptop" }) }),
+}));
+vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({}) }));
+vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
+vi.mock("../app-server/navigation-query-source", () => ({ loadLocalNavigationQueryIndex: async () => ({ threads: [], directories: [] }) }));
+
+// #5990. The desktop can still launch after a phone loses permission.
+for (const local of [true, false]) {
+  it.each(["lock", "exclude", "disconnect", "changed", "revoke", "lost", "accepted"])("checks the phone after project preparation (" + (local ? "local" : "peer") + ", %s)", async change => {
+    const gateway = await voiceGateway(7, 22);
+    const line = await talk(await gateway.dial());
+    const instanceId = local ? gatewayId : gateway.remote;
+    const directory = { key: "dir:/repo", kind: "directory", label: "Repo", path: "/repo", threadKeys: [] };
+    const waiting = Promise.withResolvers<void>(), ready = Promise.withResolvers<void>();
+    const launches: string[] = [];
+    const backend = {
+      getNavigationQueryPage: async () => ({ protocol: 2, complete: true, directories: [directory] }),
+      getNavigationLaunchpadConfig: async () => {
+        waiting.resolve();
+        await ready.promise;
+        return { protocol: 2, directoryKey: directory.key, defaults: { backend: "codex", executionMode: "full-access", workMode: "local" } };
+      },
+      materializeDirectoryLaunchpad: async (_request: unknown, options: MaterializeDirectoryLaunchpadOptions) => {
+        await options.beforeDispatch?.();
+        if (options.voiceStart) {
+          const destination = startsFor(gateway.owners[0]!.connectBridge);
+          await destination.bind(options.voiceStart, gatewayId, () => {}).admit();
+        } else await options.admitPhoneStart?.();
+        launches.push(instanceId);
+        if (change === "lost") {
+          gateway.gateway.grants.set(gateway.remote, 3);
+          throw Object.assign(new Error("reply lost"), { uncertain: true });
+        }
+        return { backend: "codex", threadId: "new", executionMode: "default", workMode: "local" };
+      },
+    };
+    const runtime = {
+      health: async () => ({ instanceId: gatewayId, peers: [{ id: gateway.remote, status: "connected", label: "Owner", capabilities: ["thread_navigation"] }] }),
+      localBackend: () => backend, remoteBackend: () => backend,
+      remoteNavigationLaunchpadConfig: backend.getNavigationLaunchpadConfig, remoteNavigationQueryPage: backend.getNavigationQueryPage,
+      mountCreatedThreadOnTurnViewers: async () => [],
+    };
+    const handler = createFederationAgentToolsHandler({ runtime: () => runtime as never, collectHostInfo: async () => ({}) as never });
+    const action = gateway.voice.tool("create_instance_thread", { instanceId, projectKey: directory.key, input: "go" }, async (args, phoneStart) => {
+      const response = await handler({
+        context: { backend: "codex", threadId: "worker", turnId: "turn", callId: "call" }, operation: "create_instance_thread",
+        args: args as never,
+      }, { phoneStart });
+      return { success: response.ok, contentItems: [{ type: "inputText", text: JSON.stringify(response.ok ? response.data : response.error) }] };
+    });
+    await Promise.race([waiting.promise, action.then(result => { throw new Error(JSON.stringify(result)); })]);
+    if (change === "lock") await line.say({ visible: false });
+    if (change === "exclude") await gateway.voice.tool("set_computer_use", { instanceId, use: "exclude" });
+    if (change === "disconnect") line.phone.close();
+    if (change === "changed") gateway.peer.close();
+    if (change === "revoke") gateway.owners[0]!.grants.set(gatewayId, 3);
+    ready.resolve();
+    const result = await action;
+    const permitted = change === "accepted" || (local && (change === "changed" || change === "revoke"));
+    if (change === "lost") {
+      expect(result.value.code).toBe("outcome_unknown");
+      const retry = vi.fn();
+      await gateway.voice.tool("create_instance_thread", { instanceId: gatewayId, projectKey: directory.key, input: "go" }, retry);
+      expect(retry).not.toHaveBeenCalled();
+    }
+    expect(launches).toEqual(permitted || change === "lost" ? [instanceId] : []);
+    expect(result.ok).toBe(permitted);
+  });
+}

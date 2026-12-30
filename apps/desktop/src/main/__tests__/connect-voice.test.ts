@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { VoiceThread } from "@pwragent/shared/contracts/pwf3-registry";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
-import { gatewayId } from "./helpers/connect-topology";
+import { startsFor } from "../federation/connect-start-admission";
+import { gatewayId, link } from "./helpers/connect-topology";
 import { phoneIdentity } from "./helpers/connect-phone";
 import { approval, offer, send, talk, voiceGateway, type VoiceGateway } from "./helpers/phone-voice";
 
@@ -258,7 +259,7 @@ describe.each([["its own computer", gatewayId], ["another computer", "remote"]] 
 });
 
 it.each(["owner", "pinned"] as const)("applies exclusions set while the person is answering a start card (%s)", async route => {
-  const gateway = await voiceGateway();
+  const gateway = await voiceGateway(7, 22);
   const destination = route === "pinned" ? gateway.remote : gatewayId;
   gateway.desks.get(gatewayId)!.state.todos = [{
     id: "card", backend: "codex", threadId: "same", title: "Audit", kind: "handoff", status: "open", createdAt: 1, updatedAt: 1,
@@ -589,4 +590,47 @@ it("requires a playback offer even if another development build advertises the s
   await vi.waitFor(() => expect(gateway.voice.state.director).toBeDefined());
   expect(gateway.voice.state.director!.spec.tools.map(tool => tool.name)).not.toContain("end_call");
   await send(phone, { tag: "end", call });
+});
+
+// #5992. The owner of the proposal and the owner of the work need not match.
+it.each(["admit", "revoke", "exclude", "change", "lost"] as const)("uses the authenticated pin despite a stale duplicate label (%s)", async change => {
+  const gateway = await voiceGateway(7, 22);
+  const target = gateway.owners[1]!;
+  gateway.gateway.grants.set(target.id, 7);
+  target.grants.set(gatewayId, 7);
+  await link(gateway.gateway, target, 22);
+  gateway.desks.get(gateway.remote)!.state.todos = [{
+    id: "card", backend: "codex", threadId: "same", title: "Audit", kind: "handoff", status: "open", createdAt: 1, updatedAt: 1,
+    action: { type: "start_thread", prompt: "Audit it.", executionMode: "default",
+      directorDestination: { instanceId: target.id, instanceLabel: "Studio 1", isLocal: false } },
+  } as ThreadTodo];
+  const line = await talk(await gateway.dial());
+  const args = { key: await waitingKey(gateway, "todo"), instanceId: gateway.remote };
+  await gateway.voice.tool("read_waiting", args);
+  const { value } = await gateway.voice.tool("ask_for_approval", args);
+  expect(value.needsTap).toBeUndefined();
+  expect(value.say).toContain("Studio 2");
+  await readOut(gateway, line, value.say);
+  await vi.waitFor(() => expect(line.state()).toBe("listening"));
+  const launches: string[] = [];
+  const run = vi.spyOn(gateway.owners[0]!.owner.todos!, "runAction").mockImplementation(async ({ phoneStart }) => {
+    phoneStart!.check();
+    await startsFor(target.connectBridge).bind(phoneStart!.ref, gateway.remote, () => {}).admit();
+    launches.push(phoneStart!.ref.destination);
+    if (change === "lost") throw new Error("lost answer");
+    return { updatedAt: 2 };
+  });
+  if (change === "revoke") target.grants.set(gatewayId, 3);
+  if (change === "exclude") await gateway.voice.tool("set_computer_use", { instanceId: target.id, use: "exclude" });
+  if (change === "change") {
+    const action = gateway.desks.get(gateway.remote)!.state.todos[0]!.action;
+    if (action?.type === "start_thread") action.directorDestination!.instanceId = gatewayId;
+  }
+  await person(gateway, line, "Go ahead and approve it.");
+  await vi.waitFor(() => expect(["allowed", "closed"]).toContain(line.state()));
+  const admitted = change === "admit" || change === "lost";
+  expect(run).toHaveBeenCalledTimes(admitted ? 1 : 0);
+  expect(launches).toEqual(admitted ? [target.id] : []);
+  expect(line.state()).toBe(change === "admit" ? "allowed" : "closed");
+  if (change === "lost") expect(gateway.voice.speak).toHaveBeenCalledWith(expect.stringContaining("don’t know"));
 });

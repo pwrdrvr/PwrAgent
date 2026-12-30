@@ -502,11 +502,15 @@ it("admits every registered variant, then denies missing profiles, grants and cl
     const responder = resolved.allowedResponderRoles[0];
     const grant = resolved.requiredGrantScopes;
     const authorize = (profiles: ReadonlyMap<number, number>, mask: bigint, to: PeerRole) =>
-      authorizePwf3Operation(client, { ...support, profiles, authenticatedConnectIngress: op.variant === "dashboard" || op.method.startsWith("connect.") },
+      authorizePwf3Operation(op.method === "connect.admitStart" ? PeerRole.owner : client,
+        { ...support, profiles, authenticatedConnectIngress: op.variant === "dashboard" || op.requiresConnectIngress },
         mask, op.method, wire, to);
-    expect(authorize(support.profiles, grant, responder), key).toBeUndefined();
-    expect(authorize(support.profiles, 0n, responder), key).toBe(E.ERR_SCOPE_DENIED);
-    expect(authorize(support.profiles, grant, client), key).toBe(E.ERR_SCOPE_DENIED);
+    const desktopOnly = op.method === "connect.admitStart" || op.method === "connect.checkStart";
+    const offered = desktopOnly ? new Map(support.profiles).set(ProfileId.CONNECT, 22) : support.profiles;
+    if (desktopOnly) expect(authorize(support.profiles, grant, responder), key).toBe(E.ERR_PROFILE_UNSUPPORTED);
+    expect(authorize(offered, grant, responder), key).toBeUndefined();
+    expect(authorize(offered, 0n, responder), key).toBe(E.ERR_SCOPE_DENIED);
+    expect(authorize(offered, grant, client), key).toBe(E.ERR_SCOPE_DENIED);
     const missing = new Map(support.profiles);
     missing.delete(resolved.profileId);
     expect(authorize(missing, grant, responder), key).toBe(E.ERR_PROFILE_UNSUPPORTED);

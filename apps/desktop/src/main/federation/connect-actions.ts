@@ -98,6 +98,7 @@ export interface ConnectTodoPort {
     threadId: string;
     revision: number;
     actionId: string;
+    phoneStart?: import("./connect-start-admission").PhoneStart;
     start?: {
       model: string;
       promptHash: Uint8Array;
@@ -973,9 +974,14 @@ export class ConnectActions {
             nativeAccessMode: startRec.has(5) ? string(startRec.get(5)) : "none",
           };
         }
+        const ref = command.tag === "todo.action" && command.typedInput.voiceStart;
+        const phoneStart = ref && caller.bindStart?.(ref);
+        if (ref && (!phoneStart || ref.operation !== requestId || !start || start.executionMode !== "default"
+          || start.nativeAccessMode !== "none")) throw refusal(E.ERR_SCOPE_DENIED);
         const prior = claim();
         if (prior) return prior;
-        const res = await run(() => todos.runAction({ id: itemId, backend: backendRaw, threadId, revision, actionId, start }));
+        const res = await run(() => todos.runAction({ id: itemId, backend: backendRaw, threadId, revision, actionId, start,
+          ...(phoneStart && { phoneStart }) }));
         const started = res.startedThread ? tuple(
           res.startedThread.backend,
           res.startedThread.threadId,

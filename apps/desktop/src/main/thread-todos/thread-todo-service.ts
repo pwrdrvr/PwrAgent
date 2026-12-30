@@ -133,6 +133,7 @@ export type ThreadTodoActionRunners = {
    * under the source thread, and a cross-project start is always top-level.
    */
   startThread: (params: {
+    phoneStart?: import("../federation/connect-start-admission").PhoneStart;
     /** After model, access and environment checks, immediately before dispatch. */
     claimBuilder?: (directory?: ThreadTodoProjectCandidate) => void;
     sourceBackend: AppServerBackendKind;
@@ -153,6 +154,7 @@ export type ThreadTodoActionRunners = {
   }>;
   /** The same, on a federation peer, in that peer's copy of `project`. */
   startThreadOnInstance?: (params: {
+    phoneStart?: import("../federation/connect-start-admission").PhoneStart;
     remoteSource?: boolean;
     sourceExecutionMode?: ThreadExecutionMode;
     instanceId: string;
@@ -1747,6 +1749,7 @@ export class ThreadTodoService {
       mergeMethod?: ThreadTodoMergeMethod;
       rememberMergeMethod?: boolean;
       seenPrompt?: string;
+      phoneStart?: import("../federation/connect-start-admission").PhoneStart;
       startOnInstanceId?: string;
       startNewThread?: boolean;
       messageTarget?: ThreadTodoMessageTarget;
@@ -1937,6 +1940,7 @@ export class ThreadTodoService {
       const plan = startPlan(todo, action);
       const started: Awaited<ReturnType<ThreadTodoActionRunners["startThread"]>> & Pick<ThreadTodoInstanceStartedThread, "notice"> = startOnInstance && dispatchInstanceId
         ? await startOnInstance({
+            ...(options.phoneStart && { phoneStart: options.phoneStart }),
             instanceId: dispatchInstanceId,
             sourceBackend: todo.backend,
             sourceThreadId: todo.threadId,
@@ -1951,6 +1955,7 @@ export class ThreadTodoService {
             ...choices,
           })
         : await runners.startThread({
+            ...(options.phoneStart && { phoneStart: options.phoneStart }),
             ...(builder ? { claimBuilder } : {}),
             sourceBackend: todo.backend,
             sourceThreadId: todo.threadId,
@@ -1971,7 +1976,7 @@ export class ThreadTodoService {
       }
       return this.finish(id, startResult(started));
     } catch (error) {
-      if (builder && error instanceof ThreadTodoError && error.code === "conflict") throw error;
+      if ((builder || options.phoneStart) && error instanceof ThreadTodoError && error.code === "conflict") throw error;
       if (action.type === "merge_pull_request") {
         const terminal = this.lookupTerminalForTodo(todo);
         if (terminal) {

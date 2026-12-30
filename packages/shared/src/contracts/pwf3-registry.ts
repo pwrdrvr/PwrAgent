@@ -79,6 +79,10 @@ export function selectTranscript(policy: SubscriptionInterestPolicy, owner: stri
 
 const id = text(512, 1);
 const peer = text(128, 1);
+export const voiceStart = row({
+  gateway: peer, device: peer, source: peer, destination: peer, token: text(64, 1), operation: text(128, 1),
+});
+export type VoiceStart = Infer<typeof voiceStart>;
 const label = text(1024);
 const body = text(32768);
 const digest = bytes(32, 32);
@@ -1932,7 +1936,7 @@ function buildCommands() {
       codexEnvironmentSelector: opt(id), worktreeBase: opt(one("current_branch", "default_branch")),
       requiredWorkMode: opt(one("local", "worktree")), collaborationMode: opt(collaborationMode), reviewTarget: opt(reviewTarget),
       // THREADS_CORE v15. An intake launch is automated even without a source thread.
-      pwragentOrigin: opt(lit(true)),
+      pwragentOrigin: opt(lit(true)), voiceStart: opt(voiceStart),
     }), materialized),
     "launchpad.manage": manage(union(directory, row({ creationKey: row({ operationId: id }) })),
       union(row({ action: one("create", "cancel"), revision, operationId: opt(id) }), row({ cancelCreation: lit(true) })),
@@ -2006,8 +2010,8 @@ function buildCommands() {
     "todo.check": phoneTodo(workScope, row({ ...todoAction, checked: bool })),
     "todo.project": todos(workScope, row({ ...todoAction, projectKey: id })),
     "todo.access": todos(workScope, row({ ...todoAction, peerId: peer, enabled: bool })),
-    "todo.action": phoneTodo(workScope, refine(row({ ...todoAction, actionId: id, start: opt(reviewedStart) }),
-      "reviewed choices belong to a thread start", v => !v.start || v.actionId === "start_thread"),
+    "todo.action": phoneTodo(workScope, refine(row({ ...todoAction, actionId: id, start: opt(reviewedStart), voiceStart: opt(voiceStart) }),
+      "reviewed choices belong to a thread start", v => (!v.voiceStart || !!v.start) && (!v.start || v.actionId === "start_thread")),
       row({ revision, startedThread: opt(row({ backend: id, threadId: id, instanceId: opt(peer), instanceLabel: opt(label),
         setupFailure: opt(label) })), result: opt(body), prelaunchRefusal: opt(bool) })),
     "todo.plan": todos(workScope, row({ ...todoAction, plan: body })),
@@ -2293,7 +2297,7 @@ const inboxRequest = row({
 const inboxTodo = row({
   todo: connectTodoRow, sections: array(inboxSection, 64),
   // The whole prompt, and the hash that the v7 start command repeats.
-  prompt: opt(inboxText), promptHash: opt(digest),
+  prompt: opt(inboxText), promptHash: opt(digest), startDestination: opt(digest),
 });
 const inboxCalls = {
   list: [
@@ -2314,7 +2318,7 @@ const inboxCalls = {
     }),
   ],
   item: [
-    row({ tag: lit("item"), key: inboxKey }),
+    row({ tag: lit("item"), key: inboxKey, identifyStart: opt(lit(true)) }),
     refine(row({ item: inboxItem, digest, request: opt(inboxRequest), todo: opt(inboxTodo) }), "one kind of item",
       v => (v.item.kind === "todo") === !!v.todo && !v.request === !!v.todo),
   ],
@@ -3205,6 +3209,8 @@ function buildRegistry() {
       { has: turnKeys.connectImages, version: Connect.images },
     ] : tag === "thread.create" ? [
       { after: lastPlainLaunchField, version: Connect.launch },
+    ] : tag === "todo.action" ? [
+      { has: 5, version: Connect.admission },
     ] : tag === "todo.resolve" ? [
       { has: todoReopenField, version: Connect.reopen },
     ] : [];
@@ -3226,7 +3232,10 @@ function buildRegistry() {
           requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_BLOB_WRITE, additionalProfiles: [[2, 2]] as const,
         } };
       }
-      const gate = dispatchGate(v);
+      const baseGate = dispatchGate(v);
+      const gate = "voiceStart" in v.typedInput ? {
+        ...baseGate, additionalProfiles: [...(baseGate.additionalProfiles ?? additionalProfiles), [ProfileId.CONNECT, Connect.admission] as const],
+      } : baseGate;
       if (tag === "launchpad.materialize" && "pwragentOrigin" in v.typedInput) {
         if ("messageOrigin" in v.typedInput) throw new SchemaError("constraint", ["typedInput"], "one launch origin");
         return { ...gate, profileVersion: PWF3_LAUNCH_ORIGIN_VERSION };
@@ -3345,7 +3354,22 @@ function buildRegistry() {
     variant: "get", profileVersion: Connect.pictures, phoneRoute: { cases: [{ version: Connect.pictures }] },
     requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
   });
+  // Desktop legs only. The return call is direct and has no phone route.
+  register("connect.admitStart", ProfileId.CONNECT, 7n, voiceStart, bool, {
+    profileVersion: Connect.admission, allowedCallerRoles: owners, allowedResponderRoles: gateways,
+  });
+  register("connect.checkStart", ProfileId.CONNECT, 15n, row({ destination: peer }), bool, {
+    profileVersion: Connect.admission, phoneRoute: { cases: [{ version: Connect.admission }] },
+    requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+  });
   for (const [tag, [request, response]] of Object.entries(inboxCalls)) {
+    if (tag === "item") {
+      register("connect.inbox", ProfileId.CONNECT, 3n, inboxCalls.item[0], response, {
+        variant: tag, profileVersion: Connect.inbox, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+        phoneRoute: { cases: [{ has: 3, version: Connect.admission }, { version: Connect.inbox }] },
+      }, item => item.identifyStart ? { profileVersion: Connect.admission, requiredGrantScopes: 15n } : {});
+      continue;
+    }
     register<unknown>("connect.inbox", ProfileId.CONNECT, tag === "decide" ? 15n : 3n, request, response, {
       variant: tag, profileVersion: Connect.inbox, phoneRoute: { cases: [{ version: Connect.inbox }] },
       requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
