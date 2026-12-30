@@ -107,17 +107,17 @@ it("binds every negotiated field and direction to the proof", () => {
 // prefix of each profile independently and knows nothing about the registry.
 const releases = [
   [17, 3, 12, 1], [18, 3, 14, 1], [17, 4, 15, 1], [19, 4, 16, 1], [19, 4, 17, 2], [19, 4, 18, 2], [20, 4, 18, 2], [21, 4, 18, 2],
-  [21, 4, 18, 3], [22, 4, 18, 3],
+  [21, 4, 18, 3], [22, 4, 18, 3], [23, 4, 24, 4], [24, 4, 26, 4], [25, 4, 26, 4],
 ] as const;
 
 async function reconnect(sequence: readonly number[], pick: (bound: number) => number) {
   for (const [step, index] of sequence.entries()) {
     const [threads, tcp, connect, git] = releases[index]!;
-    const peer = new Map([[1, 2], [2, threads], [5, git], [11, tcp], [13, connect]]);
+    const peer = new Map([[1, 2], [2, threads], [3, 1], [5, git], [11, tcp], [13, connect]]);
     const current = pwf3ProfileOffers("desktop");
     const [left, right] = step % 2 ? [peer, current] : [current, peer];
     const expected = new Map<number, number>();
-    for (const [id, ceiling] of [[1, 2], [2, 24], [5, 3], [11, 4], [13, 18]]) {
+    for (const [id, ceiling] of [[1, 2], [2, 25], [3, 1], [5, 4], [11, 4], [13, 26]]) {
       for (let v = 1; v <= ceiling && v <= peer.get(id)!; v++) expected.set(id, v);
     }
     const grant = step % 2 ? 1n : 129n | 259n;
@@ -138,6 +138,8 @@ async function reconnect(sequence: readonly number[], pick: (bound: number) => n
           .toBe(threads < 21 ? 771 : grant === 1n ? 514 : undefined);
         expect(check("resource.prepare", preview.set(4, tuple().set(8, "/chart.html").set(9, "message"))))
           .toBe(threads < 22 ? 771 : grant === 1n ? 514 : undefined);
+        expect(check("domain.read", tuple("todo.cards", tuple("readReviewAutoFix", tuple("codex", "thread"), true))))
+          .toBe(threads < 25 ? 771 : grant === 1n ? 514 : undefined);
         const selector = tuple(tuple("group-members", [tuple("root", "codex")]), "main-sidebar", undefined, "pins", 3);
         expect(check("domain.read", tuple("navigation.workspace", selector.set(10, true).set(11, ""))))
           .toBe(threads >= 18 ? undefined : 771);
@@ -153,6 +155,9 @@ async function reconnect(sequence: readonly number[], pick: (bound: number) => n
 
 it("renegotiates independent profiles after an upgrade, rollback and reconnect", () =>
   reconnect([0, 1, 3, 5, 6, 7, 8, 7, 6, 5, 4, 2, 0], bound => bound - 1));
+
+it("checks the To-do read grant on both sides of a review upgrade and rollback", () =>
+  reconnect([0, 12, 12, 11, 0], bound => bound - 1));
 
 it("selects the common prefix and current grant despite fragmented carrier flights", async () => {
   await fc.assert(fc.asyncProperty(

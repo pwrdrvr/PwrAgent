@@ -38,8 +38,8 @@ function fingerprint(key: string, requests: string[]) {
 }
 
 it("pins conditional admission and selected reply and stream schemas at application revision 1", () => {
-  expect(Object.keys(baseline)).toHaveLength(197);
-  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(677);
+  expect(Object.keys(baseline)).toHaveLength(201);
+  expect(Object.values(baseline).reduce((count, rows) => count + rows.length - 1, 0)).toBe(693);
   // The usage timeline appends one decision. A plain usage window keeps its admission and reply.
   expect(fingerprint("domain.read/usage.activity", baseline["domain.read/usage.activity"].slice(1, -1)))
     .toBe("A8VXdkT9Aolpy1e5ugqQbB5/J+Gk5w8oTKNanbOmjbs=");
@@ -55,7 +55,9 @@ it("pins conditional admission and selected reply and stream schemas at applicat
   const commands = "events.subscribe/command";
   const staged = Buffer.from(encodeBytes(tuple(0, "command",
     tuple("thread.create", "x", "x", tuple("x")).set(6, true), tuple(0, 0)))).toString("base64");
-  expect(fingerprint(commands, baseline[commands].slice(1).filter(request => request !== staged)))
+  const steps = Buffer.from(encodeBytes(tuple(0, "command",
+    tuple("todo.change", "x", "x", tuple("x", true)), tuple(0, 0)))).toString("base64");
+  expect(fingerprint(commands, baseline[commands].slice(1).filter(request => request !== staged && request !== steps)))
     .toBe("m7MkfrdFN7o8o5kMhu1jSKHs9+e2+qrqvW89Fs2zYXU=");
   // CONNECT 20 adds phone feeds. Replay the two published requests
   // with the original descriptor, including their negotiated decisions.
@@ -207,7 +209,8 @@ it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional w
   // Git 4 / CONNECT 21 add six review selectors.
   // A marked materialization, a voice start action, an identified card and a thread-page cursor.
   // CONNECT 26 adds a read-only Factory board request. CONNECT 27 adds the launch offer and decision selectors.
-  expect(nonMinimal).toBe(4390);
+  // Review steps add 15 more cases.
+  expect(nonMinimal).toBe(4405);
   expect(result).toEqual(baseline);
 });
 

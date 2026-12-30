@@ -318,8 +318,9 @@ const reviewAutoFixRunRunning = row({ phase: lit("running"), at: decimal });
 const reviewAutoFixRunFinished = row({ phase: lit("finished"), at: decimal });
 const reviewAutoFixRunFailed = row({ phase: lit("failed"), at: decimal, reason: valueText });
 const reviewAutoFixRun = union(reviewAutoFixRunQueued, reviewAutoFixRunRunning, reviewAutoFixRunFinished, reviewAutoFixRunFailed);
-const reviewAutoFixStatus = row({ armedTurnIds: array(valueText, 4096), runs: keyed(reviewAutoFixRun) });
-const readReviewAutoFixResult = row({ status: reviewAutoFixStatus });
+const autoFixFields = { armedTurnIds: array(valueText, 4096), runs: keyed(reviewAutoFixRun) };
+const previousAutoFixStatus = row(autoFixFields);
+const reviewAutoFixStatus = row({ ...autoFixFields, nextSteps: opt(keyed(valueText)) });
 
 export const todoCardsRequest = tagged("kind", 1, [
   ["listTodos", row({ kind: lit("listTodos"), value: listThreadTodosRequest, cursor: opt(token) })],
@@ -327,16 +328,18 @@ export const todoCardsRequest = tagged("kind", 1, [
   ["snapshotFeed", row({ kind: lit("snapshotFeed"), value: row({}), cursor: opt(token) })],
   ["listProjects", row({ kind: lit("listProjects"), value: listThreadTodoProjectsRequest })],
   ["listDispatchEnvironments", row({ kind: lit("listDispatchEnvironments"), value: listThreadTodoDispatchEnvironmentsRequest })],
-  ["readReviewAutoFix", row({ kind: lit("readReviewAutoFix"), value: threadReviewIdentity })],
+  ["readReviewAutoFix", row({ kind: lit("readReviewAutoFix"), value: threadReviewIdentity, nextSteps: opt(lit(true)) })],
 ]);
-export const todoCardsReply = tagged("kind", 1, [
+const todoCardsResult = (status: typeof reviewAutoFixStatus) => tagged("kind", 1, [
   ["listTodos", row({ kind: lit("listTodos"), value: listThreadTodosResponse, cursor: opt(token) })],
   ["listReviews", row({ kind: lit("listReviews"), value: listReviewsResult, cursor: opt(token) })],
   ["snapshotFeed", row({ kind: lit("snapshotFeed"), value: threadTodoFeedSnapshot, cursor: opt(token) })],
   ["listProjects", row({ kind: lit("listProjects"), value: listThreadTodoProjectsResponse })],
   ["listDispatchEnvironments", row({ kind: lit("listDispatchEnvironments"), value: listThreadTodoDispatchEnvironmentsResponse })],
-  ["readReviewAutoFix", row({ kind: lit("readReviewAutoFix"), value: readReviewAutoFixResult })],
+  ["readReviewAutoFix", row({ kind: lit("readReviewAutoFix"), value: row({ status }) })],
 ]);
+export const previousTodoCardsReply = todoCardsResult(previousAutoFixStatus);
+export const todoCardsReply = todoCardsResult(reviewAutoFixStatus);
 const operatorRequestThread = row({ backend, threadId: valueText });
 const federationOperatorQueueRead = row({
   refreshOwners: opt(array(valueText, 4096)),
@@ -912,7 +915,6 @@ const runThreadTodoActionRequest = row({
 });
 const raiseThreadTodoPlanRequest = row({ backend, threadId: valueText, title: valueText, items: array(valueText, 4096) });
 const disarmReviewAutoFixRequest = row({ backend, threadId: valueText, turnId: valueText });
-const disarmReviewAutoFixResult = row({ disarmed: bool, status: reviewAutoFixStatus });
 const reviewThreadTodoCiDeploymentRequest = row({
   id: valueText,
   url: valueText,
@@ -974,7 +976,7 @@ export const todoChangeRequest = tagged("kind", 1, [
   ["reviewCiDeployment", row({ kind: lit("reviewCiDeployment"), value: reviewThreadTodoCiDeploymentRequest })],
   ["viewerStart", row({ kind: lit("viewerStart"), value: viewerStartRequest })],
 ]);
-export const todoChangeReply = tagged("kind", 1, [
+const todoChangeResult = (status: typeof reviewAutoFixStatus) => tagged("kind", 1, [
   ["updateReview", row({ kind: lit("updateReview"), value: updateReviewResult })],
   ["resolveTodo", row({ kind: lit("resolveTodo"), value: threadTodoMutationResponse })],
   ["resolveTodosBatch", row({ kind: lit("resolveTodosBatch"), value: resolveThreadTodoBatchResponse })],
@@ -983,10 +985,12 @@ export const todoChangeReply = tagged("kind", 1, [
   ["setAccess", row({ kind: lit("setAccess"), value: threadTodoMutationResponse })],
   ["runAction", row({ kind: lit("runAction"), value: threadTodoMutationResponse })],
   ["raisePlan", row({ kind: lit("raisePlan"), value: threadTodoMutationResponse })],
-  ["disarmReviewAutoFix", row({ kind: lit("disarmReviewAutoFix"), value: disarmReviewAutoFixResult })],
+  ["disarmReviewAutoFix", row({ kind: lit("disarmReviewAutoFix"), value: row({ disarmed: bool, status }) })],
   ["reviewCiDeployment", row({ kind: lit("reviewCiDeployment"), value: threadTodoMutationResponse })],
   ["viewerStart", row({ kind: lit("viewerStart"), value: viewerStartResult })],
 ]);
+export const previousTodoChangeReply = todoChangeResult(previousAutoFixStatus);
+export const todoChangeReply = todoChangeResult(reviewAutoFixStatus);
 const appServerTextInputItem = row({ type: lit("text"), text: valueText });
 const appServerImageInputItem = row({ type: lit("image"), name: opt(valueText), url: valueText });
 const appServerFileInputItem = row({

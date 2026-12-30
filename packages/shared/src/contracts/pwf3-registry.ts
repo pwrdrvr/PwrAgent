@@ -29,6 +29,7 @@ import {
   PWF3_MCP_EVENT_DISCOVERY_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
   PWF3_VISUALIZATION_PREVIEW_VERSION,
   PWF3_VISUALIZATION_SNAPSHOT_VERSION,
+  PWF3_REVIEW_CONTINUATION_VERSION,
   PWF3_PIN_PAGE_VERSION, PWF3_THREAD_LIST_WATCH_VERSION, PWF3_LINK_REFUSAL_VERSION, PWF3_GIT_WORKSPACE_VERSION,
   PWF3_USAGE_TIMELINE_VERSION, PWF3_WINDOW_SUMMARY_VERSION, PWF3_VOICE_MERGE_VERSION, PWF3_GIT_REVIEW_VERSION,
   WireErrorCode as E, wireRetryable,
@@ -367,7 +368,7 @@ const reviewOptions = row({
   target: reviewTarget, delivery: opt(one("inline", "detached")), cwd: opt(text(4096, 1)),
   runMode: opt(one("codex-sub-agent", "pwragent-sub-agent", "claude-code-review")),
   afterReview: opt(one("auto-fix", "wait")), reviewBackend: opt(nativeBackend), model: opt(id),
-  serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool),
+  serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool), continuation: opt(body),
 });
 const reviewSource = row({ ownerId: id, requestId: id, connectionId: opt(id), surfaceSelector: opt(label), instanceId: opt(peer) });
 const attribution = row({
@@ -386,13 +387,14 @@ const messagingOrigin = row({
   source: opt(row({ ownerId: id, requestId: id, connectionId: opt(id), surfaceSelector: opt(label) })),
   fullAccess: opt(lit(true)),
 });
-const scheduledReview = {
+const previousScheduledReview = {
   target: reviewTarget, delivery: opt(one("inline", "detached")), cwd: opt(text(4096, 1)),
   runMode: opt(one("codex-sub-agent", "pwragent-sub-agent", "claude-code-review")),
   afterReview: opt(one("auto-fix", "wait")), reviewBackend: opt(nativeBackend), model: opt(id),
   serviceTier: opt(id), reasoningEffort: opt(id), fastMode: opt(bool), messagingSource: opt(reviewSource),
   todo: opt(row({ id, allowOpenItems: opt(bool) })), draftText: opt(body),
 };
+const scheduledReview = { ...previousScheduledReview, continuation: opt(body) };
 // Only the owner can capture a review. The write grammar deliberately
 // accepts URL references without a caller-supplied repository snapshot.
 const capturedReview = {
@@ -433,21 +435,25 @@ const scheduleWrite = union(
     displayText: body, ...scheduleContent }),
   row({ operation: lit("update"), displayText: opt(body), reschedule: bool, ...scheduleContent }),
 );
-const scheduleAction = row({
-  id, backend: nativeBackend, threadId: id, kind: scheduleKind, origin: scheduleOrigin,
-  status: one("held", "scheduled", "dispatching", "queued", "started", "cancelled", "failed"),
-  scheduledFor: u53, displayText: body, ...scheduleContent, review: opt(row({ ...scheduledReview, target: scheduledReadTarget })),
-  notification: opt(row({ title: label, body, urgency: one("normal", "high"),
-    link: opt(union(row({ kind: lit("url"), url: label }), row({ kind: lit("file"), path: label }))) })),
-  queueEntryId: opt(id), turnId: opt(id), errorMessage: opt(body), manualReleaseRequired: opt(bool),
-  holdCause: opt(lit("thread_lock")), createdAt: u53, updatedAt: u53,
-});
+function scheduledItem<T extends typeof previousScheduledReview>(review: T) {
+  const scheduleAction = row({
+    id, backend: nativeBackend, threadId: id, kind: scheduleKind, origin: scheduleOrigin,
+    status: one("held", "scheduled", "dispatching", "queued", "started", "cancelled", "failed"),
+    scheduledFor: u53, displayText: body, ...scheduleContent, review: opt(row({ ...review, target: scheduledReadTarget })),
+    notification: opt(row({ title: label, body, urgency: one("normal", "high"),
+      link: opt(union(row({ kind: lit("url"), url: label }), row({ kind: lit("file"), path: label }))) })),
+    queueEntryId: opt(id), turnId: opt(id), errorMessage: opt(body), manualReleaseRequired: opt(bool),
+    holdCause: opt(lit("thread_lock")), createdAt: u53, updatedAt: u53,
+  });
+  return row({ id, kind: id, status: id, displayText: label, scheduledTime: u64, action: opt(scheduleAction) });
+}
+const previousScheduleItem = scheduledItem(previousScheduledReview);
 export const scheduleSelection = union(
   // Only a viewer that speaks THREADS_CORE v8 can read who sent a contact's message.
-  row({ actionId: id, contacts: opt(lit(true)) }),
+  row({ actionId: id, contacts: opt(lit(true)), nextSteps: opt(lit(true)) }),
   row({ projectionProtocol: opt(lit(2)), cursor: opt(label), backend: opt(nativeBackend), threadId: opt(id),
     kind: opt(scheduleKind), includeTerminal: opt(bool), includeFailed: opt(bool), terminalUpdatedAfter: opt(u53),
-    contacts: opt(lit(true)) }),
+    contacts: opt(lit(true)), nextSteps: opt(lit(true)) }),
 );
 export const scheduleMetadata = row({ projectionProtocol: opt(lit(2)), revision: opt(label), complete: opt(bool),
   nextCursor: opt(label), observedAt: opt(u53) });
@@ -759,9 +765,7 @@ export const collections = {
     transitionId: id, fromMode: id, toMode: id, status: id, time: u64,
   })),
   [Id.SCHEDULED_ACTIONS]: collection(6, 1n, union(threadScope,
-    row({ kind: lit("project"), projectKey: text(4106, 1), scheduleSelection: opt(scheduleSelection) })), row({
-    id, kind: id, status: id, displayText: label, scheduledTime: u64, action: opt(scheduleAction),
-  })),
+    row({ kind: lit("project"), projectKey: text(4106, 1), scheduleSelection: opt(scheduleSelection) })), scheduledItem(scheduledReview)),
   [Id.THREAD_TODOS]: collection(3, 1n, workScope, todo),
   [Id.THREAD_DEPENDENCIES]: collection(4, 1n, union(threadScope, project,
     row({ kind: lit("feed"), feedId: id, dependencySelection: opt(dependencySelection) })), edge),
@@ -1880,7 +1884,7 @@ function buildCommands() {
     "schedule.upsert": schedule(threadKey, row({
       existing: opt(row(scheduled)), scheduledAt: u64, repeatMs: opt(bigint(1n)), target: scheduleTarget, scheduleWrite: opt(scheduleWrite),
     }), action),
-    "schedule.cancel": schedule(threadKey, row(scheduled)),
+    "schedule.cancel": schedule(threadKey, row({ ...scheduled, nextSteps: opt(lit(true)) })),
     "schedule.run": schedule(threadKey, row(scheduled)),
     "mcp.configure": manage(threadKey, row({ connections: array(id, 100), mcpOptions: opt(mcp.options) }),
       row({ revision, mcpSelection: opt(mcp.selection) })),
@@ -2127,7 +2131,7 @@ function buildCommands() {
     "tcp.declareLink": forward(row({ threadId: id, backend: id, refusalReason: opt(lit(true)) }), linkEndpoint,
       union(threadService, row({ refusalReason: one("port_unmentioned", "forwarding_disabled") }, { refusalReason: 13 }))),
     "tcp.stopServer": forward(threadKey, row(serverIdentity)),
-    "todo.change": todos(ownerTarget, ownerWork.todoChangeRequest, ownerWork.todoChangeReply),
+    "todo.change": todos(row({ owner: peer, nextSteps: opt(lit(true)) }), ownerWork.todoChangeRequest, ownerWork.todoChangeReply),
     "operator.respond": operate(union(row({ owner: peer, operatorAction: one("reply", "markSeen", "dismiss") }), operatorDecision),
       ownerWork.operatorRespondRequest, ownerWork.operatorRespondReply),
     "research.apply": investigate(ownerTarget, ownerWork.researchApplyRequest, ownerWork.researchApplyReply),
@@ -2760,10 +2764,11 @@ function buildRegistry() {
         }
       } else if (key === Id.SCHEDULED_ACTIONS) {
         const selected = collections[Id.SCHEDULED_ACTIONS].scope.parse(value.scope, "encode", []).value;
+        projection = previousScheduleItem;
         if (selected.kind === "project" && selected.scheduleSelection) {
-          requiredGrantScopes = 3n;
-          return { requiredGrantScopes, additionalProfiles: [[1, 1], [2, 5]] as const,
-            responseSchema: collectionResponse(collections[Id.SCHEDULED_ACTIONS].item, scheduleMetadata) };
+          const steps = selected.scheduleSelection.nextSteps;
+          return { requiredGrantScopes: 3n, additionalProfiles: [[1, 1], [2, steps ? PWF3_REVIEW_CONTINUATION_VERSION : 5]] as const,
+            responseSchema: collectionResponse(steps ? item : previousScheduleItem, scheduleMetadata) };
         }
       } else if (key === Id.THREAD_QUEUE) {
         const selected = queueScope.parse(value.scope, "encode", []).value;
@@ -2835,7 +2840,14 @@ function buildRegistry() {
         ({ selector }) => ownerInterestGate(selector.interest));
       continue;
     }
-    if (tag === "todo.cards" || tag === "operator.queue" || tag === "research.records"
+    if (tag === "todo.cards") {
+      register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, additionalProfiles: [[2, 5]] },
+        ({ selector }) => selector.kind === "readReviewAutoFix" && selector.nextSteps
+          ? { additionalProfiles: [[2, PWF3_REVIEW_CONTINUATION_VERSION]] as const }
+          : { responseSchema: ownerWork.previousTodoCardsReply });
+      continue;
+    }
+    if (tag === "operator.queue" || tag === "research.records"
       || tag === "notifications.inbox" || tag === "setup.proposals") {
       register("domain.read", q.profileId, q.mask, queryRequest(tag), q.result, { variant: tag, additionalProfiles: [[2, 5]] });
       continue;
@@ -3056,6 +3068,18 @@ function buildRegistry() {
   for (const tag of Object.keys(commands) as CommandTag[]) {
     const { profileId, mask, phoneVersion } = commands[tag];
     const { dispatch, lookup, receipt } = commandSchemas(tag);
+    if (tag === "todo.change") {
+      // Bind the offer to the command identity so receipt reads and streams
+      // select the same reply even after a reconnect.
+      const previous = commandRecords(tag, ownerTarget, ownerWork.todoChangeRequest, ownerWork.previousTodoChangeReply);
+      const options = { variant: tag, additionalProfiles: [[2, 5]] as const };
+      const select = ({ target }: { target: { owner: string; nextSteps?: true } }) => target.nextSteps
+        ? { additionalProfiles: [[2, PWF3_REVIEW_CONTINUATION_VERSION]] as const }
+        : { responseSchema: previous.receipt };
+      register("command.dispatch", profileId, mask, dispatch, receipt, options, select);
+      register("command.receipt", profileId, mask, lookup, receipt, options, select);
+      continue;
+    }
     if (tag === "git.merge") {
       const options = { variant: tag, profileVersion: PWF3_GIT_WORKSPACE_VERSION, phoneRoute: viewerRoute };
       register("command.dispatch", profileId, mask, dispatch, receipt, options, ({ typedInput }) =>
@@ -3065,7 +3089,7 @@ function buildRegistry() {
     }
     const additionalProfiles: Gate["additionalProfiles"] =
       tag === "tcp.declareLink" || tag === "tcp.stopServer" || tag === "messaging.unbind"
-      || tag === "todo.change" || tag === "operator.respond" || tag === "research.apply"
+      || tag === "operator.respond" || tag === "research.apply"
       || tag === "notifications.change" || tag === "setup.decide" ? [[2, 5]] : tag === "factory.pr" ? [[5, 1]] : tag === "review.messaging" ? [[7, 1]] : [];
     const shared = {
       variant: tag, additionalProfiles,
@@ -3160,8 +3184,12 @@ function buildRegistry() {
         || "assignment" in v.typedInput || "intake" in v.typedInput)) {
         return { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: attached(v.typedInput) ? mask | 512n : mask };
       }
+      if (tag === "schedule.cancel" && "nextSteps" in v.typedInput) {
+        return { additionalProfiles: [[2, PWF3_REVIEW_CONTINUATION_VERSION]] as const };
+      }
       if (tag === "schedule.upsert" && "scheduleWrite" in v.typedInput && v.typedInput.scheduleWrite) {
         const write = v.typedInput.scheduleWrite;
+        const floor = write.review?.continuation !== undefined ? PWF3_REVIEW_CONTINUATION_VERSION : 5;
         const messaging = write.operation === "create" && write.origin === "messaging" && write.review?.todo;
         if (write.turn?.messagingOrigin) {
           const { messageOrigin, executionMode, approvalPolicy, sandbox, reviewFix, steerFallbackInputSource } = write.turn;
@@ -3169,9 +3197,9 @@ function buildRegistry() {
             || (write.operation === "create" && write.origin !== "messaging")) {
             throw new SchemaError("constraint", ["typedInput"], "one source and the thread's own access");
           }
-          return { additionalProfiles: [[2, 8]] as const, requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE };
+          return { additionalProfiles: [[2, Math.max(floor, 8)]] as const, requiredGrantScopes: mask | Pwf3GrantScope.SCOPE_MESSAGING_MANAGE };
         }
-        return { additionalProfiles: [[2, 5]] as const, requiredGrantScopes: messaging ? mask | 2048n : mask };
+        return { additionalProfiles: [[2, floor]] as const, requiredGrantScopes: messaging ? mask | 2048n : mask };
       }
       if ("authorityAction" in v.typedInput || "placementInput" in v.typedInput) return { additionalProfiles: [[2, 5]] as const };
       if (tag === "approval.decide" && "screenshots" in v.typedInput) {
@@ -3190,6 +3218,9 @@ function buildRegistry() {
         || (tag === "approval.guardian" && "event" in v.typedInput)
         || "stopDetails" in v.typedInput || "attempts" in v.typedInput || "modeDetails" in v.typedInput
         || "modelOptions" in v.typedInput) return { profileVersion: 5 };
+      if ("reviewOptions" in v.typedInput && v.typedInput.reviewOptions?.continuation !== undefined) {
+        return { profileVersion: PWF3_REVIEW_CONTINUATION_VERSION };
+      }
       if ("queueOptions" in v.typedInput || "reviewOptions" in v.typedInput || "reviewSource" in v.typedInput || "recoveryAction" in v.typedInput
         || "recoverNow" in v.typedInput || "compactDetails" in v.typedInput) return { profileVersion: 5 };
       if ("messagingOrigin" in v.typedInput) {

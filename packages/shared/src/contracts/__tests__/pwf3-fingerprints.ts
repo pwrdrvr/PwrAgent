@@ -106,6 +106,7 @@ const optionalSuffixes = new Map([
   ["collection.read/1", ["projectPicker/4", "archiveLookup/4", "headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37", "knownRange/9", "scheduledReturn/69"]],
   ["events.subscribe/collection", ["projectPicker/4", "archiveLookup/4", "dependencySelection/3", "inspect/4", "inspection/10", "scheduleSelection/3", "action/6", "headCommit/19", "launch/2", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37", "knownRange/9", "scheduledReturn/69"]],
   ["collection.read/10", ["scheduleSelection/3", "action/6"]],
+  ["command.dispatch/schedule.cancel", ["nextSteps/3"]],
   ["command.dispatch/schedule.upsert", ["scheduleWrite/5"]],
   ["collection.read/6", ["inspect/4", "inspection/10"]],
   ["collection.read/13", ["desktop/6"]],
