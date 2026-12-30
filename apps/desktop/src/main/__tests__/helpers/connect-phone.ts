@@ -1,11 +1,15 @@
 import { generateKeyPairSync, sign } from "node:crypto";
-import { vi } from "vitest";
+import { expect, vi } from "vitest";
+import { commandIdentity, prepareCommand } from "@pwragent/federation/pwf3-client/commands";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { commandSchemas, type Dispatch } from "@pwragent/shared/contracts/pwf3-registry";
+import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { phoneOptions } from "@pwragent/federation/pwf3-transport/connect-host";
 import type { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
-import { openViewer } from "../../../../../../packages/federation/relay/viewer";
+import { fields, openViewer } from "../../../../../../packages/federation/relay/viewer";
 import type { ConnectReads } from "../../federation/connect-reads";
-import type { Pwf3IdentityKeyStore } from "../../federation/pwf3-identity-key-store";
+import { Pwf3IdentityKeyStore } from "../../federation/pwf3-identity-key-store";
 
 /** One phone identity, reusable across connections. */
 export function phoneIdentity() {
@@ -15,6 +19,36 @@ export function phoneIdentity() {
 }
 
 type Gateway = { id: string; identity: ReturnType<typeof Pwf3IdentityKeyStore.fromPem>; connectBridge: ConnectBridge };
+
+/** ConnectService creates a separate host identity from the desktop's federation identity. */
+export function pairingHost({ connectBridge }: Gateway): Gateway {
+  const id = "00000000-0000-4000-8000-000000000099";
+  const pem = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  return { id, identity: Pwf3IdentityKeyStore.fromPem(id, pem), connectBridge };
+}
+
+/** Exercise the ingress even for addresses the viewer would never select. */
+export async function checkPhoneAddress(viewer: Awaited<ReturnType<typeof openViewer>>, remote: string | undefined,
+  command: Extract<Dispatch, { tag: "operator.respond" | "pty.open" }>, other: string) {
+  const schemas = commandSchemas(command.tag);
+  const dispatch = (value: typeof command) => viewer.read("command.dispatch", fields(encodeValue(schemas.dispatch, value)), remote);
+  const lookup = (value: typeof command) => {
+    const key = commandIdentity(value);
+    if (key.tag !== command.tag) throw new Error("Expected the original command tag");
+    return viewer.read("command.receipt", fields(encodeValue(schemas.lookup, key)), remote);
+  };
+  const wrongTarget = command.tag === "pty.open"
+    ? { ...command, target: { owner: other } }
+    : { ...command, target: { ...command.target, owner: other } };
+  for (const input of [{ ...command, owner: other }, wrongTarget, { ...wrongTarget, owner: other }]) {
+    const wrong = await prepareCommand(input);
+    await expect(dispatch(wrong)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+    await expect(lookup(wrong)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  }
+  await expect(dispatch({ ...command, payloadHash: (await prepareCommand(wrongTarget)).payloadHash }))
+    .rejects.toMatchObject({ code: E.ERR_INVALID_REQUEST });
+  await expect(lookup(command)).rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND });
+}
 
 export interface PhoneTransport {
   deliver(direction: "up" | "down", bytes: Uint8Array, receive: (bytes: Uint8Array) => void): void;

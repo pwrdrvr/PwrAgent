@@ -229,10 +229,11 @@ export class ConnectOperations {
       answer = await owner.read(query, context, signal);
     } else if (method === "command.dispatch" || method === "command.receipt") {
       const request = validatePwf3Request(method, params);
-      if (request.owner !== identity.owner || request.callerScope !== undefined) throw refusal(E.ERR_SCOPE_DENIED);
+      if (request.owner !== identity.owner || request.callerScope !== undefined
+        || ("owner" in request.target && request.target.owner !== identity.owner)) throw refusal(E.ERR_SCOPE_DENIED);
       if (decision) {
         if (request.tag !== "operator.respond" || request.target.operatorAction !== "decide"
-          || request.target.owner !== identity.owner || ("typedInput" in request && request.typedInput.kind !== "decide")
+          || ("typedInput" in request && request.typedInput.kind !== "decide")
           || (request.target.itemKind === "request" && !session.authenticatedConnectIngress && !decides())) {
           throw refusal(E.ERR_SCOPE_DENIED);
         }
@@ -245,8 +246,7 @@ export class ConnectOperations {
       }
       // Only the verified direct session can attest the pairing host. A
       // delegated request must address the desktop itself.
-      const caller = request.tag === "git.merge" && route === undefined
-        ? { ...context, pairedMergeHost: session.localId } : context;
+      const caller = route === undefined ? { ...context, pairedCommandHost: session.localId } : context;
       if ("typedInput" in request) {
         if (request.tag === "pty.open") {
           const { thread, dirId, resumeSessionId, streamId } = request.typedInput;

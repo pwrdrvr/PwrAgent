@@ -98,9 +98,35 @@ function fixture(crashAfter?: Receipt["state"], onReplyDrift?: (tag: Receipt["ta
 
 const dispatched = async () => ({ state: "dispatched" } as const);
 
+it("requires the authenticated command owner and every explicit phone target to agree before journal lookup", () => {
+  const { engine } = fixture();
+  const addresses = ["owner", "pairing", "other"];
+  for (const callerNamespace of [undefined, "delegated"]) {
+    const actor = { authenticatedOrigin: "phone:one", pairedCommandHost: "pairing", callerNamespace, grants: 79n };
+    for (const owner of addresses) {
+      const base = { owner, requestId: "missing", callerScope: callerNamespace };
+      const check = (key: Lookup, expected: string) => {
+        const allowed = key.owner === expected && (!("owner" in key.target) || key.target.owner === expected);
+        expect(() => engine.lookup(actor, key)).toThrow(new CommandError(allowed ? E.ERR_RESOURCE_NOT_FOUND : E.ERR_SCOPE_DENIED));
+      };
+      const direct = callerNamespace === undefined ? "pairing" : "owner";
+      for (const address of addresses) {
+        check({ ...base, tag: "pty.open", target: { owner: address } }, direct);
+        check({ ...base, tag: "operator.respond", target: {
+          owner: address, operatorAction: "decide", thread: target, itemKind: "request",
+        } }, direct);
+        check({ ...base, tag: "operator.respond", target: { owner: address, operatorAction: "dismiss" } }, "owner");
+      }
+      for (const tag of ["pty.detach", "pty.reattach", "pty.close", "pty.resize", "pty.rename"] as const) {
+        check({ ...base, tag, target: { sessionId: "shell" } }, tag === "pty.resize" || tag === "pty.rename" ? "owner" : direct);
+      }
+    }
+  }
+});
+
 it("keeps the desktop journal key while binding only a direct Git merge to its pairing host", async () => {
   const { engine, rows } = fixture();
-  const phone = { authenticatedOrigin: "phone:one", pairedMergeHost: "pairing", grants: 55n };
+  const phone = { authenticatedOrigin: "phone:one", pairedCommandHost: "pairing", grants: 55n };
   const key = { tag: "git.merge", owner: "pairing", requestId: "id", target: { gitThread: target, url: "https://example.org/pr/1" } } as const;
   const input = { ...key, createdAtMs: 100n, payloadHash: new Uint8Array(32), typedInput: {
     method: "squash", expected: { head: "a", base: "b", sourceBranch: "work", targetBranch: "main", queue: false },
@@ -110,7 +136,7 @@ it("keeps the desktop journal key while binding only a direct Git merge to its p
   expect(result).toMatchObject({ owner: "pairing", payloadHash });
   expect([...rows.keys()].map(id => JSON.parse(id)[0])).toEqual(["owner"]);
   expect(engine.lookup(phone, key)).toEqual(result);
-  expect(() => engine.lookup({ ...phone, pairedMergeHost: "other" }, { ...key, owner: "other" }))
+  expect(() => engine.lookup({ ...phone, pairedCommandHost: "other" }, { ...key, owner: "other" }))
     .toThrow(new CommandError(E.ERR_CONFLICT));
   expect(() => engine.lookup(phone, { ...key, owner: "owner" })).toThrow(new CommandError(E.ERR_SCOPE_DENIED));
   expect(() => engine.lookup(phone, { tag: "turn.queue", owner: "pairing", requestId: "id", target }))

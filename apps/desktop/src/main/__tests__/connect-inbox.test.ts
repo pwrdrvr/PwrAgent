@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
+import { commandIdentity, prepareCommand } from "@pwragent/federation/pwf3-client/commands";
+import type { OperatorDecision } from "@pwragent/federation/pwf3-client/operator";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { codexAsyncQuestionItemId, formatCodexAsyncQuestionReply } from "@pwragent/shared/codex-async-questions";
 import type { AppServerPendingRequestNotification, AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
@@ -12,7 +14,7 @@ import type { ConnectTodoPort } from "../federation/connect-actions";
 import { ConnectInbox, type ConnectInboxPort } from "../federation/connect-inbox";
 import { answerInbox } from "../../../../../packages/federation/relay/viewer";
 import { gatewayId, link, ownerIds, topology } from "./helpers/connect-topology";
-import { connectPhone, phoneIdentity } from "./helpers/connect-phone";
+import { checkPhoneAddress, connectPhone, pairingHost, phoneIdentity } from "./helpers/connect-phone";
 
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({}) }));
 vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () => ({}) }));
@@ -68,9 +70,10 @@ async function connected(version = 11, scopes = 15n, desktop = false) {
   t.gateway.grants.set(owner!.id, 7);
   owner!.grants.set(t.gateway.id, 7);
   const active = await link(t.gateway, owner!, version);
-  const dial = (allowed = scopes, user = phoneIdentity()) => connectPhone(t.gateway, t.reads, allowed, user, true, desktop ? undefined : 16);
+  const paired = pairingHost(t.gateway);
+  const dial = (allowed = scopes, user = phoneIdentity()) => connectPhone(paired, t.reads, allowed, user, true, desktop ? undefined : 16);
   const phone = await dial();
-  return { ...t, owner: owner!, desks, phone, dial, link: active };
+  return { ...t, owner: owner!, desks, phone, paired, dial, link: active };
 }
 type Connected = Awaited<ReturnType<typeof connected>>;
 type Viewer = Connected["phone"]["viewer"];
@@ -335,6 +338,34 @@ it("names the computer that disconnected instead of an empty inbox", async () =>
 });
 
 describe.each([false, true])("operator decisions on a verified phone (routed %s)", routed => {
+  it("binds both owners before admission and records a changed request after admission", async () => {
+    const { gateway, owner, phone, desks, paired, dial } = await connected(17, 15n, true);
+    const remote = routed ? owner.id : undefined;
+    const wire = remote ?? paired.id;
+    const machine = routed ? owner : gateway;
+    const { item, digest, request } = await open(phone.viewer, machine.id, "approval");
+    const choice = request!.choices.find(c => c.role === "primary")!.id;
+    const command = await prepareCommand<OperatorDecision>({
+      tag: "operator.respond", owner: wire, requestId: randomUUID(), createdAtMs: BigInt(Date.now()), payloadHash: new Uint8Array(32),
+      target: { owner: wire, thread: { backend: item.backend, threadId: item.threadId }, operatorAction: "decide", itemKind: "request" },
+      typedInput: { kind: "decide", value: { key: item.key, digest, choice } },
+    });
+    await checkPhoneAddress(phone.viewer, remote, command, routed ? paired.id : gateway.id);
+    const { state, respond } = desks.get(machine.id)!;
+    expect(respond).not.toHaveBeenCalled();
+    expect(machine.db!.raw.prepare("SELECT count(*) AS n FROM pwf3_command_events").get()).toMatchObject({ n: 0 });
+    state.serverRequests = [approval(machine.id.at(-1)!, 100, { command: "changed" })];
+    const client = phone.viewer.operations(remote);
+    const receipt = await client.command(command);
+    expect(receipt).toMatchObject({ ...commandIdentity(command), payloadHash: command.payloadHash,
+      state: "completed", outcome: "failed", result: { kind: "decide", value: { refused: "changed" } } });
+    expect(await client.receipt(commandIdentity(command))).toEqual(receipt);
+    phone.close();
+    const narrowed = await dial(7n, phone.user);
+    await expect(narrowed.viewer.operations(remote).receipt(commandIdentity(command))).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+    expect(respond).not.toHaveBeenCalled();
+  });
+
   it("refuses a legacy mutation when this route supports durable decisions", async () => {
     const { gateway, owner, phone, desks } = await connected(17, 15n, true);
     const at = routed ? owner.id : gateway.id;
@@ -382,7 +413,8 @@ it.each([false, true])("reads a lost answer from the owner after both hosts rest
   const id = remote ?? gatewayId;
   const held = Promise.withResolvers<void>();
   let withhold = false;
-  const phone = await connectPhone(first.gateway, first.reads, 15n, phoneIdentity(), true, undefined, {
+  const host = pairingHost(first.gateway);
+  const phone = await connectPhone(host, first.reads, 15n, phoneIdentity(), true, undefined, {
     deliver(direction, bytes, receive) {
       if (withhold && direction === "down") held.resolve();
       else queueMicrotask(() => receive(bytes));
@@ -408,8 +440,10 @@ it.each([false, true])("reads a lost answer from the owner after both hosts rest
   const machines = [first.gateway, first.owner];
   for (const node of machines) await node.stop();
   const second = await network(new Map(machines.map(node => [node.id, node.profile])));
-  const same = await connectPhone(second.gateway, second.reads, 15n, phone.user);
-  const different = await connectPhone(second.gateway, second.reads, 15n);
+  const rotated = pairingHost(second.gateway);
+  expect(rotated.identity.key).not.toEqual(host.identity.key);
+  const same = await connectPhone(rotated, second.reads, 15n, phone.user);
+  const different = await connectPhone(rotated, second.reads, 15n);
   await expect(run(different.viewer)).rejects.toMatchObject({ code: E.ERR_CONFLICT });
   const checked = vi.spyOn(same.viewer, "read");
   const noWrites = await measureSqliteWrites(async () => {
@@ -443,27 +477,28 @@ it.each([false, true])("does not execute an approval under a question grant (rou
   }
 });
 
-it.each(["grant", "request", "gateway"] as const)("rechecks the %s at the last await before answering a routed edit", async change => {
-  const { phone, owner, desks } = await connected(17, 15n, true);
-  const { state, entries, respond } = desks.get(owner.id)!;
+it.each(["grant", "request", "gateway", "direct"] as const)("rechecks %s access or content at the last await before answering an edit", async change => {
+  const { phone, owner, gateway, desks } = await connected(17, 15n, true);
+  const machine = change === "direct" ? gateway : owner;
+  const { state, entries, respond } = desks.get(machine.id)!;
   const edit = (itemId: string): Pending => ({ backend: "codex", createdAt: 100, notification: { method: "item/fileChange/requestApproval",
     params: { threadId: "same", turnId: "turn", requestId: "1", itemId, reason: itemId } } as AppServerPendingRequestNotification });
   state.serverRequests = [edit("read")];
-  const { item, digest, request } = await open(phone.viewer, owner.id, "approval");
+  const { item, digest, request } = await open(phone.viewer, machine.id, "approval");
   entries.mockImplementationOnce(async () => {
     if (change === "grant") owner.state.decides = false;
     if (change === "request") state.serverRequests = [edit("different")];
-    if (change === "gateway") {
+    if (change === "gateway" || change === "direct") {
       phone.pin.scopes = 3n;
       phone.session.refresh();
     }
     return [];
   });
-  await expect(answerInbox(phone.viewer, owner.id, 17, { id: randomUUID(), at: Date.now() }, item, {
+  await expect(answerInbox(phone.viewer, change === "direct" ? undefined : owner.id, 17, { id: randomUUID(), at: Date.now() }, item, {
     key: item.key, digest, choice: request!.choices.find(c => c.role === "primary")!.id,
   })).rejects.toMatchObject({ code: change === "request" ? E.ERR_CONFLICT : E.ERR_SCOPE_DENIED });
   // Wait past the owner's writer, even when the relay has already refused the reply.
-  const terminal = owner.db!.raw.prepare(`
+  const terminal = machine.db!.raw.prepare(`
     SELECT receipt_json FROM pwf3_command_events WHERE json_extract(receipt_json, '$.tag') = 'operator.respond'
       AND json_extract(receipt_json, '$.state') IN ('completed', 'uncertain')
   `);

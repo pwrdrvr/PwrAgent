@@ -12,7 +12,7 @@ export interface CommandCaller {
   authenticatedOrigin: string;
   callerNamespace?: string;
   /** Verified local Connect host, never a value from a command or a route. */
-  readonly pairedMergeHost?: string;
+  readonly pairedCommandHost?: string;
   grants: bigint;
   /** On the performance.now() clock, so a wall-clock change cannot expire live work. */
   readonly monotonicDeadline?: number;
@@ -108,8 +108,11 @@ type Command = Dispatch | Lookup;
 /** A direct phone addresses its pairing host. Keep that owner in the hashed
  * payload and receipt, but keep the native journal keyed by the desktop. */
 export function commandWireOwner(owner: string, caller: CommandCaller, request: Command) {
-  return request.tag === "git.merge" && caller.callerNamespace === undefined
-    ? caller.pairedMergeHost ?? owner : owner;
+  if (caller.callerNamespace !== undefined || !caller.pairedCommandHost) return owner;
+  return request.tag === "git.merge"
+    || (request.tag === "operator.respond" && request.target.operatorAction === "decide")
+    || request.tag === "pty.open" || request.tag === "pty.detach" || request.tag === "pty.reattach" || request.tag === "pty.close"
+    ? caller.pairedCommandHost : owner;
 }
 
 export function matchCommand(encode: Encode, request: Command, prior: Receipt, hash?: Uint8Array) {
@@ -167,8 +170,9 @@ export class CommandReceipts {
 
   private identity(caller: CommandCaller, request: Command) {
     const { authenticatedOrigin, callerNamespace } = caller;
-    if (!authenticatedOrigin || request.owner !== commandWireOwner(this.owner, caller, request) || request.callerScope !== callerNamespace
-      || ("owner" in request.target && request.target.owner !== this.owner)) {
+    const wireOwner = commandWireOwner(this.owner, caller, request);
+    if (!authenticatedOrigin || request.owner !== wireOwner || request.callerScope !== callerNamespace
+      || ("owner" in request.target && request.target.owner !== wireOwner)) {
       throw new CommandError(E.ERR_SCOPE_DENIED);
     }
     const scope = durableFederationCallerScope(authenticatedOrigin, callerNamespace);

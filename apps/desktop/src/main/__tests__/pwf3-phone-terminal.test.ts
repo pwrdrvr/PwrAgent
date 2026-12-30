@@ -1,11 +1,14 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import { setImmediate } from "node:timers/promises";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { validatePwf3Request } from "@pwragent/shared/contracts/pwf3-registry";
+import { commandIdentity, prepareCommand } from "@pwragent/federation/pwf3-client/commands";
+import { admission } from "@pwragent/federation/pwf3-client/operations";
 import { measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
 import type { TerminalHandle } from "@pwragent/federation/pwf3-client/terminal-streams";
-import { connectPhone } from "./helpers/connect-phone";
+import { checkPhoneAddress, connectPhone, pairingHost } from "./helpers/connect-phone";
 import { gatewayId, link, ownerIds, thread, topology } from "./helpers/connect-topology";
 import { ownerPty } from "./helpers/phone-terminal";
 
@@ -36,10 +39,51 @@ async function graph(scopes = phoneTerminal, version = 17) {
   gateway.grants.set(owner!.id, 7);
   owner!.grants.set(gateway.id, 7);
   const hop = await link(gateway, owner!, version);
-  const phone = await connectPhone(gateway, reads, scopes);
+  const paired = pairingHost(gateway);
+  const phone = await connectPhone(paired, reads, scopes);
   onTestFinished(() => { phone.close(); hop.close(); });
-  return { ...t, owner: owner!, local, distant, hop, phone };
+  return { ...t, owner: owner!, local, distant, hop, phone, paired };
 }
+
+it.each([false, true])("binds terminal commands and reconnect receipts to the same phone and owner (routed %s)", async routed => {
+  const { gateway, owner, local, distant, phone, paired, reads } = await graph();
+  const remote = routed ? owner.id : undefined;
+  const wire = remote ?? paired.id;
+  const client = phone.viewer.operations(remote);
+  const machine = routed ? owner : gateway;
+  const open = await prepareCommand({
+    ...admission(client), tag: "pty.open", target: { owner: wire }, typedInput: { thread: target, ...size, streamId: 0x40000001 },
+  });
+  await checkPhoneAddress(phone.viewer, remote, open, routed ? paired.id : gateway.id);
+  expect(machine.db!.raw.prepare("SELECT count(*) AS n FROM pwf3_command_events").get()).toMatchObject({ n: 0 });
+  const sent = vi.spyOn(phone.viewer, "read");
+  const terminals = phone.viewer.terminals(remote);
+  const signal = new AbortController().signal;
+  const first = await terminals.attach(target, size, sink(), signal);
+  const { sessionId } = first.session;
+  await first.detach();
+  const next = await terminals.attach(target, { ...size, sessionId }, sink(), signal);
+  await next.close();
+  const commands = sent.mock.calls.flatMap(([method, params]) =>
+    method === "command.dispatch" ? [validatePwf3Request(method, params)] : []);
+  expect(commands.map(input => input.tag)).toEqual(["pty.open", "pty.detach", "pty.reattach", "pty.close"]);
+  phone.close();
+  const replacement = await connectPhone(paired, reads, phoneTerminal, phone.user);
+  const other = await connectPhone(paired, reads, phoneTerminal);
+  onTestFinished(() => { replacement.close(); other.close(); });
+  const resumed = replacement.viewer.operations(remote);
+  for (const command of commands) {
+    const key = commandIdentity(command);
+    expect(command.owner).toBe(wire);
+    expect(command.target).toEqual(command.tag === "pty.open" ? { owner: wire } : { sessionId });
+    const receipt = await resumed.receipt(key);
+    expect(receipt).toMatchObject({ ...key, payloadHash: command.payloadHash, state: "completed", outcome: "completed" });
+    expect(await resumed.command(command)).toEqual(receipt);
+    await expect(other.viewer.operations(remote).receipt(key)).rejects.toMatchObject({ code: E.ERR_RESOURCE_NOT_FOUND });
+  }
+  expect((routed ? distant : local).processes).toHaveLength(1);
+  expect((routed ? local : distant).processes).toHaveLength(0);
+});
 
 it.each([false, true])("uses the shipping viewer and desktop PTY with one bound stream (routed %s)", async routed => {
   const { phone, owner, local, distant } = await graph();
@@ -138,10 +182,13 @@ it.each([false, true])("retire the writer on a narrow grant and reject late keyb
 });
 
 it("refuses ordinary senders, older routes, unlisted threads and another device's live terminal", async () => {
-  const { gateway, reads, owner, phone, distant, local } = await graph(phoneTerminal, 16);
-  const send = await connectPhone(gateway, reads, 15n);
+  const { paired, reads, owner, phone, distant, local } = await graph(phoneTerminal, 16);
+  const send = await connectPhone(paired, reads, 15n);
   onTestFinished(send.close);
   expect(() => send.viewer.terminals()).toThrow();
+  const older = await connectPhone(paired, reads, phoneTerminal, undefined, true, 16);
+  onTestFinished(older.close);
+  expect(() => older.viewer.terminals()).toThrow();
   const abort = new AbortController();
   await expect(phone.viewer.terminals(owner.id).attach(target, size, sink(), abort.signal)).rejects.toThrow();
   const localView = phone.viewer.terminals();
@@ -149,7 +196,7 @@ it("refuses ordinary senders, older routes, unlisted threads and another device'
   expect(distant.processes).toHaveLength(0);
   expect(local.processes).toHaveLength(0);
   const { session } = await localView.attach(target, size, sink(), abort.signal);
-  const other = await connectPhone(gateway, reads, phoneTerminal);
+  const other = await connectPhone(paired, reads, phoneTerminal);
   onTestFinished(other.close);
   const stranger = other.viewer.terminals();
   expect(await stranger.list(target)).toEqual([]);

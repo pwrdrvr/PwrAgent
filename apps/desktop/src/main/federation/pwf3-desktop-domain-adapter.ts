@@ -1175,9 +1175,10 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   if (context.currentAccess && !live) deny();
   if (live) context = { ...context, grants: context.grants & live.grants, threadAuthority: live.threadAuthority };
   const caps = live?.caps ?? options.capabilities(viewer);
-  if (("owner" in request && request.owner !== commandWireOwner(options.owner, context, request))
+  const wireOwner = read ? options.owner : commandWireOwner(options.owner, context, request);
+  if (("owner" in request && request.owner !== wireOwner)
     || !viewer || viewer === options.owner || (mask & ~context.grants)
-    || ("owner" in target && target.owner !== options.owner)
+    || ("owner" in target && target.owner !== wireOwner)
     || !caps.includes(capability) || !options.authorize(context, request, caps)) deny();
   if (request.tag === "thread.admission" && request.selector.ownerAdmission && !(context.grants & 2048n)) deny();
   if (request.tag === "thread.backends" && request.selector.providerQuery
