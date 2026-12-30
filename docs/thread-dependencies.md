@@ -329,30 +329,68 @@ its parent waits on the child, deadlocks silently.
 - **Shown in Continue After** under the prerequisite's activity line: "Waiting
   on you since 10:46 AM: …" when only the operator can unblock it, "Held
   since 10:46 AM: …" otherwise.
-- **A Waiting on you card** on the waiting thread, for each prerequisite held
-  on the operator while the wait waits: "\<prerequisite\> is waiting on you",
-  with the hold's note. Its Mark done (`mark_dependency_done`) marks that
-  prerequisite done as the operator; Dismiss only hides it. The waiting
-  thread hosts it because the wait, and so the hold, lives with that thread's
-  owner, whichever machine the prerequisite runs on. Each card names one hold
+
+#### Requests to the operator
+
+A hold with `blockedOn: "operator"` asks the operator to act on the
+prerequisite thread, so that thread shows the request. The waiting
+thread shows it too, and each says whether it is blocking or blocked. Only the
+prerequisite counts in Attention. The hold on the wait stays the only record. Every surface below reads it again and stores no copy,
+so a changed or ended hold withdraws the request everywhere.
+
+| Thread | Row | In the thread |
+| --- | --- | --- |
+| Prerequisite, which asks | `dependencyBlocked`: an Attention member, with a "Waiting on you" chip | "This thread is blocking …", the note, "Review…" and "Release wait…" |
+| Waiting | A quiet "Blocked" chip | "This thread is blocked by …", the same note, "Open request" and "Release wait…" |
+
+- **One request per note.** Several waits held with the same note on one
+  thread are one request that names every thread it blocks. Different notes
+  stay separate.
+- **Releasing is its own action.** "Release wait…" confirms first, then marks
+  the prerequisite done as the operator (`mark_done`). It does not do what the
+  thread asked for. "Review…" opens the review panel and leaves the wait alone.
+- **An optional notice.** While `general.operator_request_notices` is on (the
+  default), a request the operator has not seen raises a notice in the
+  corner. "Open request" opens the prerequisite thread. Opening or closing the
+  notice records only that it was seen, in the viewer's
+  `operator_seen_items`, so the request, the row mark and the wait stay. The
+  key names the thread and `heldAt`: a restart does not raise the notice
+  again, and a new hold does. Opening the prerequisite thread also counts as
+  seeing it.
+- **Across machines.** The wait stays with its owner. An owner that advertises
+  `thread_dependency_requests_v1` reads the waits its peers keep on its
+  threads, and marks its own rows from them. The waiting thread's owner sends
+  it a `check_notices` when a hold changes, and it reads again when a peer
+  connects. A reading is kept while its peer is away and dropped when the peer
+  is revoked. Both calls go through `PeerCalls`: a burst of changes shares one
+  call every 150 ms, since one listing covers them all, and a connected peer
+  that does not answer is tried again for a few minutes, further apart each
+  time. The last reading stays in place meanwhile. Shutdown ends these calls
+  and retries before it stops the Federation runtime, since a failed call reads
+  that runtime; peers read again on the next connection.
+- **When the prerequisite cannot show it**, the waiting thread does. This
+  covers a prerequisite that names a `subject` instead of a thread, and one
+  whose owner lacks the capability or has not connected since this owner
+  started. The waiting thread then wears `dependencyBlocked` and gets a
+  Waiting on you card with the hold's note. The card's Release wait
+  (`mark_dependency_done`) marks that prerequisite done; Dismiss only hides
+  it. Each card names one hold
   (`marked-done-hold:<wait>:<condition>:<heldAt>`), so a dismissed card stays
-  dismissed until the prerequisite holds on the operator again. A rolling
-  re-registration carries the hold into the replacement wait, whose new id
-  raises the card again. A lifted hold,
-  Mark Done, Settle or an ended wait withdraws it. The owner syncs the cards
-  from the wait's change notification; agents can neither raise nor edit one,
-  and messaging offers its Mark done under `message.reply`.
-- **In Attention.** The owner marks the waiting thread's row
-  `dependencyBlocked` (`operatorBlockedConsumers`), so it stays an Attention
-  member once read and through Snooze, under its own Waiting on you card row
-  and Directories filter, and its Continue After chip says "Waiting on you".
-  See [Attention lens](thread-navigation-rules.md#attention-lens). The card,
-  the row mark and the chip share one rule,
-  `threadDependencyOperatorHeldIndexes`.
+  dismissed until the prerequisite holds on the operator again. A lifted hold,
+  Mark Done, Settle, an ended wait, or an owner that can now show the request
+  withdraws it. Agents can neither raise nor edit one, and messaging offers
+  its Release wait under `message.reply`.
+
+See [Attention lens](thread-navigation-rules.md#attention-lens).
+`threadDependencyRequestShownOnPrerequisite` decides which thread shows a
+request.
 
 The rules are a model test, `thread-dependency-hold.property.test.ts`, over
 holds, Mark Done, Settle, turn ends and cancels on waits of either mode, and
-`thread-dependency-hold-cards.test.ts` for the cards. The
+`thread-dependency-hold-cards.test.ts` for the cards.
+`thread-dependency-operator-requests.model.test.ts` checks where a request
+shows across two machines through repeated holds, several waiting threads,
+restarts, disconnects and older peers. The
 `thread-dependency-hold` write budget is one commit per changed hold, and
 `thread-dependency-hold-card` one commit to raise a card and one to withdraw
 it.
@@ -763,16 +801,39 @@ then every 2 min. GitHub reads the latest check runs
 (up to 300) and the combined commit statuses; GitLab reads the pipelines for
 the commit on the target branch, one check each.
 
+GitHub can finish a workflow without starting or concluding some of its
+jobs. Once the settlement window has elapsed, if only GitHub Actions checks
+remain queued and nothing is running, the owner reads one page of up to 100
+workflow runs for the observed SHA. Watches and report enrichment share
+the listing and its index. To resolve queued checks, the listing request
+must have started after every check page in that poll was fetched. A fresh
+page therefore forces a refresh even if the older listing is still cached
+or in flight. Concurrent watches can join the same refresh.
+
+The current attempt must own the check suite on that SHA. Run and attempt
+IDs in job links must agree. An active attempt of any workflow represented
+by the checks keeps the wait open, even if its jobs still show an earlier
+success. If an attempt number is missing, the owner retries instead of
+assuming an older numbered attempt is current.
+
+A completed workflow replaces its stale queued checks with one workflow
+result. The notice links to the run and preserves any actual failed jobs.
+A queued job alone provides no evidence of a failed step or a runner problem.
+Other workflows and pending commit statuses still block settlement. A missing
+or ambiguous owner, an unrecognized terminal result or an unavailable Actions
+listing uses the existing unreadable-check retry window. A day of continuous
+read failures reports a diagnostic. Time alone never resolves a queued job
+as a success or failure.
+
 The checks decide the outcome once none is queued or running:
 
 - Any failed check (failure, timed out, startup failure, action required,
   error, or an unknown conclusion) fails the wait. The notice groups linked
   failed checks by GitHub Actions run when identified and lists checks whose
-  workflow is unknown. A settled failure can read one page of workflow runs
-  for that SHA through the shared read cache to add names and trigger events.
-  This lookup runs outside the serial polling loop and has 750 ms to enrich
-  the report before it uses the available job and run links. The commit checks
-  decide the outcome.
+  workflow is unknown. A settled failure can read the same page of workflow
+  runs to add names and trigger events. This optional lookup runs outside the
+  serial polling loop and has 750 ms to enrich the report before it uses the
+  available job and run links.
 - The wake asks the agent to verify aggregate checks against their linked job
   evidence and report what failed in each run. If the PR head passed, the
   agent compares the relevant workflow on the head, the observed target-branch

@@ -108,7 +108,7 @@ describe("summarizeThreadDependencies", () => {
     expect(summarizeThreadDependencies([waiting]).get("codex:consumer")!.tooltip).not.toContain("reminds you");
   });
 
-  it("says Waiting on you while a prerequisite is held on the operator, below an uncertain delivery", () => {
+  it("says Blocked while a prerequisite is held on the operator, below an uncertain delivery", () => {
     const condition = { backend: "codex" as const, threadId: "sidebar-fix", when: "marked_done" as const, title: "Sidebar fix" };
     const blocked: ThreadDependency = {
       ...waiting, id: "blocked", conditions: [condition], holdMerge: true,
@@ -119,7 +119,12 @@ describe("summarizeThreadDependencies", () => {
       evidence: [{ ...blocked.evidence[0]!, hold: { note: "Waiting for CI", heldBy: "agent:codex:sidebar-fix", heldAt: 2 } }] };
     const indicators = summarizeThreadDependencies([blocked, quiet]);
     // Over Merge held, which only informs.
-    expect(indicators.get("codex:consumer")).toMatchObject({ label: "Waiting on you", alert: false });
+    expect(indicators.get("codex:consumer")).toMatchObject({ label: "Blocked", alert: false });
+    expect(indicators.get("codex:consumer")!.tooltip).toContain("Sidebar fix is waiting on you: Waiting for an operator-started review");
+    // Something that is no thread has no row of its own to ask on.
+    const subject = { ...condition, threadId: "", subject: "Vendor reply" };
+    expect(summarizeThreadDependencies([{ ...blocked, conditions: [subject],
+      evidence: [{ ...blocked.evidence[0]!, condition: subject }] }]).get("codex:consumer")!.label).toBe("Waiting on you");
     expect(indicators.get("codex:other")!.label).toBe("Merge held");
     const withDelivery = summarizeThreadDependencies([blocked,
       { ...waiting, id: "uncertain", status: "dispatching", error: "Delivery was interrupted", createdAt: 3 }]);

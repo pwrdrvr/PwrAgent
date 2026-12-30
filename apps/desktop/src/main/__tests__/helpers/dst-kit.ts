@@ -5,9 +5,15 @@ import { vi } from "vitest";
  * Deterministic virtual clock backed by a `Date.now` spy.
  * Supports both forward advancement and backward clock jumps (e.g. NTP/sleep
  * adjustments like #5053) while keeping simulation runs reproducible by seed.
+ *
+ * `monotonic` stands in for `performance.now()`: elapsed time moves it, wall
+ * clock changes (`jump`, `set`) do not. Pass it to any seam that production
+ * feeds from `performance.now()`, such as a PWF3 `Session`. It does not spy on
+ * `performance.now` itself.
  */
 export interface SimulatedClock {
   now: () => number;
+  monotonic: () => number;
   advance: (deltaMs: number) => number;
   jump: (deltaMs: number) => number;
   set: (timestampMs: number) => number;
@@ -16,11 +22,15 @@ export interface SimulatedClock {
 
 export function createSimulatedClock(initialMs = 1_700_000_000_000): SimulatedClock {
   let currentMs = initialMs;
+  let monotonicMs = 0;
   const spy = vi.spyOn(Date, "now").mockImplementation(() => currentMs);
   return {
     now: () => currentMs,
+    monotonic: () => monotonicMs,
     advance: (deltaMs: number) => {
-      currentMs += Math.max(0, deltaMs);
+      const elapsed = Math.max(0, deltaMs);
+      currentMs += elapsed;
+      monotonicMs += elapsed;
       return currentMs;
     },
     jump: (deltaMs: number) => {

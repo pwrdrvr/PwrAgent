@@ -99,7 +99,7 @@ describe("density rules", () => {
     expect(flow[0]!.body).toMatch(/display:\s*none/);
   });
 
-  for (const titleLine of [".thread-row__pr-rollup", ".thread-row__title-reactions", ".thread-row__title-draft"]) {
+  for (const titleLine of [".thread-row__pr-rollup", ".thread-row__title-reactions", ".thread-row__title-check-in", ".thread-row__title-draft"]) {
     it(`shows ${titleLine} on Minimal's title line only`, () => {
       const rules = rulesMentioning(titleLine);
       const base = rules.find((rule) => rule.selectors.includes(titleLine));

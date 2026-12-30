@@ -19413,6 +19413,32 @@ describe("MessagingController", () => {
     });
   });
 
+  it("replaces inline charts without relaying the machine's path", async () => {
+    const harness = await createHarness();
+    await bindThread(harness);
+    harness.delivered.length = 0;
+    await harness.controller.handleBackendEvent({
+      backend: "codex",
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          item: {
+            id: "item-1",
+            type: "agentMessage",
+            text: 'Throughput\n\n\ue200visualize\ue202{"path":"/work/throughput.html"}\ue201',
+          },
+        },
+      },
+    } satisfies AgentEvent);
+    expect(harness.delivered[0]).toMatchObject({
+      kind: "message",
+      role: "assistant",
+      parts: [{ type: "text", text: "Throughput\n\nInteractive visualization · Open in PwrAgent Desktop" }],
+    });
+  });
+
   it("strips Codex Desktop git directives from assistant output", async () => {
     const harness = await createHarness();
     await bindThread(harness);

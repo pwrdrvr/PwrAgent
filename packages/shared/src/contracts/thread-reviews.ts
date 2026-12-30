@@ -108,6 +108,11 @@ export type ThreadReview = ThreadReviewIdentity & {
   fixedThroughAt?: number;
 };
 
+/** A clean result settles itself. No findings were open while the checkout advanced. */
+export function isAutomaticCleanReview(review: Pick<ThreadReview, "items"> & Partial<Pick<ThreadReview, "status" | "resolution">>): boolean {
+  return review.status === "handled" && review.items.length === 0 && review.resolution?.actor === "system";
+}
+
 export type RecordThreadReviewInput = Pick<ThreadReview, "sourceKey" | "sourceUrl" | "title" | "summary" | "context" | "couldNotRun"> & {
   items: Array<Pick<ThreadReviewItem, "title" | "body" | "priority" | "category" | "codeLocation">>;
   /** Only a structured review with no findings is automatically handled. */
@@ -150,11 +155,17 @@ export type ReviewAutoFixStatus = {
   armedTurnIds: string[];
   /** Each landed review's Auto-fix run, by review id. */
   runs: Record<string, ReviewAutoFixRun>;
+  /**
+   * The next instruction waiting on each review, by the running review's turn
+   * id, then by its review id while it is fixed. Local owners only: Federation
+   * does not carry it.
+   */
+  nextSteps?: Record<string, string>;
 };
 
 export type ReadReviewAutoFixRequest = ThreadReviewIdentity;
 
-/** Turns Auto-fix off for one running review. */
+/** Turns Auto-fix off for one running review, and drops its next step. */
 export type DisarmReviewAutoFixRequest = ThreadReviewIdentity & { turnId: string };
 
 /** A finding status by its current name, or undefined when it names none. */
@@ -167,9 +178,17 @@ export function normalizeThreadReviewItemStatus(value: unknown): ThreadReviewIte
 /**
  * A review with each finding under its current status name. A record from an
  * older build, or from a peer that runs one, can still say `dismissed`.
- * Returns the same object when nothing needed renaming.
+ * Older owners also recorded checkout HEAD as a fix for clean results.
+ * Ignore those markers on read without rewriting stored history.
  */
-export function normalizeThreadReview<T extends Pick<ThreadReview, "items">>(review: T): T {
+export function normalizeThreadReview<T extends Pick<ThreadReview, "items"> & Partial<ThreadReview>>(review: T): T {
+  if ((review.fixedThroughCommit !== undefined || review.fixedThroughAt !== undefined)
+    && isAutomaticCleanReview(review)) {
+    const clean = { ...review };
+    delete clean.fixedThroughCommit;
+    delete clean.fixedThroughAt;
+    return clean;
+  }
   if (review.items.every((item) => (THREAD_REVIEW_ITEM_STATUSES as readonly string[]).includes(item.status))) return review;
   return {
     ...review,

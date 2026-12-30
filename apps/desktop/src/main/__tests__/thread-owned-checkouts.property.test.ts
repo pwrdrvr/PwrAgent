@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import fc from "fast-check";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { gitLaunchCircuitBreaker } from "../git-info/git-launch-circuit-breaker";
 import { candidateCheckoutDirectories, resolveOwnedMaintenanceCheckouts } from "../app-server/thread-owned-checkouts";
 import type { ThreadArchiveCandidate } from "../app-server/thread-archive-sweeper";
 
@@ -64,8 +65,15 @@ describe("maintenance repository scope", () => {
     await mkdir(path.join(outside, "src"));
     const candidate = owner("child", path.join(outside, "src"));
     candidate.thread.projectKey = primary;
-    const checkouts = await resolveOwnedMaintenanceCheckouts([candidate, owner("gone", path.join(root, "gone"))]);
-    expect(checkouts.map((row) => row.path)).toEqual([outside]);
+    // Each distinct cwd needs a fresh Git read, even when the fleet exceeds the launch window.
+    const capacity = vi.spyOn(gitLaunchCircuitBreaker, "metadataReadDelayMs");
+    try {
+      const checkouts = await resolveOwnedMaintenanceCheckouts([candidate, owner("gone", path.join(root, "gone"))]);
+      expect(checkouts.map((row) => row.path)).toEqual([outside]);
+      expect(capacity).toHaveBeenCalled();
+    } finally {
+      capacity.mockRestore();
+    }
     expect((await git(outside, "rev-parse", "--show-toplevel")).stdout.trim()).toBe(outside.replaceAll("\\", "/"));
     await rm(primary, { recursive: true });
     expect((await resolveOwnedMaintenanceCheckouts([owner("known-with-missing-repo", outside)])).map((row) => row.path)).toEqual([outside]);

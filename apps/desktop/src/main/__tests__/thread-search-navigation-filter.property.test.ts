@@ -107,7 +107,10 @@ beforeAll(async () => {
     approvalRequestThreadKeys: new Set(approvals), userInputRequestThreadKeys: keys("input"),
   }));
   vi.spyOn(runtimeStorage, "createThreadDependencyStorage").mockReturnValue({
-    activeConsumers: consumers("waiting"), deliveryReviewConsumers: consumers("delivery"), operatorBlockedConsumers: consumers("blocked"),
+    activeConsumers: consumers("waiting"), deliveryReviewConsumers: consumers("delivery"), 
+    operatorHeldPrerequisites: () => [
+      { backend: "codex", threadId: "elsewhere", condition: { backend: "codex", threadId: "blocked", when: "marked_done" } },
+    ],
   } as never);
   setOpenQuestionSource({ getOpenQuestionThreadKeys: () => keys("question") });
   // The provider listing still says idle. Only the registry knows of the turn.

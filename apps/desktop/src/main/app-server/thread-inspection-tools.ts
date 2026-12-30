@@ -1200,11 +1200,10 @@ export class ThreadInspectionTools {
           backend: args.backend,
           threadId,
           ...(instanceId ? { instanceId } : {}),
-          limit: 0,
-          includeTurns: false,
+          kind: "metadata",
         });
         if (remote) {
-          const lastError = inspectionError(remote.read);
+          const lastError = remote.metadata?.lastError ?? (remote.read && inspectionError(remote.read));
           const summary = remote.summary
             ? toThreadInspectionSummaryFromNavigation(remote.summary)
             : toThreadInspectionSummary(remote.thread, undefined, undefined);
@@ -1223,9 +1222,7 @@ export class ThreadInspectionTools {
                   title: summary.title,
                 }),
                 ...(lastError ? { lastError } : {}),
-                status:
-                  remote.read.threadStatus
-                  ?? remote.read.replay.threadStatus,
+                status: remote.metadata?.threadStatus ?? remote.read?.threadStatus ?? remote.read?.replay.threadStatus,
               },
             },
           };

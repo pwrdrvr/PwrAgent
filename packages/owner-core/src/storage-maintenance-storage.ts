@@ -10,6 +10,7 @@ export type StorageMaintenanceRecord = {
   ownerPid?: number;
   antigravityRolloutsCompactionAttemptedAt?: number;
   antigravityRolloutsCompacted?: boolean;
+  legacyToolHistoryRetired?: boolean;
 };
 
 export type StartupStorageMaintenanceWork = { database: boolean; antigravityRollouts: boolean };

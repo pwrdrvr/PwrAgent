@@ -187,6 +187,14 @@ Agent working in a repository never has files written into that repository.
 
 ## PwrAgent capability orientation
 
+The desktop transcript recognizes an explicit visualization line in assistant
+prose on every backend. The capability hint asks for a self-contained HTML
+file in the thread workspace and a standalone reference such as
+`::visualize{"path":"/work/chart.html","title":"Throughput","mode":"wide"}`.
+Only the absolute path is required. The OpenAI Visualize content reference
+uses the same payload. User messages, fenced examples and ordinary HTML links
+keep their existing behavior. Text-only messaging receives a short fallback.
+
 Ordinary threads receive short guidance for delegation, Job Monitors, source
 outlines and forge work according to their PwrAgent catalog. The forge hint
 names available entry points (`get_pull_request`, `create_pull_request` and

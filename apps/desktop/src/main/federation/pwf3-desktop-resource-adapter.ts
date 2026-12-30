@@ -1,6 +1,6 @@
 import { replayImages } from "./pwf3-history-entry";
 import { createHash, randomUUID } from "node:crypto";
-import { constants, copyFile, link, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { link, mkdtemp, realpath, rename, rmdir } from "node:fs/promises";
 import path from "node:path";
 import { resolveReadableLocalFilePath } from "@pwragent/agent-tools/local-file-access";
 import { fields } from "@pwragent/federation/pwf3-transport/session";
@@ -15,7 +15,9 @@ import { threadInboxRoot, THREAD_FILE_MIME } from "../app-server/thread-file-del
 import { MAX_TURN_INPUT_ATTACHMENT_BYTES as maxBytes, sanitizeTurnAttachmentName } from "../app-server/turn-input-attachment-files";
 import { checkHostFilePathSafety, readSafeRegularFileBounded, resolveCanonicalPwragentRoots } from "../host-path-safety";
 import { parseSupportedImageDataUrl, readTranscriptImageProtocolRequest, toTranscriptImageProtocolUrl } from "../transcript-images";
-import { FILE_PUSH_MAX_BYTES, type FilePushResult } from "@pwragent/federation/federation-file-push";
+import { filePushLifetime, filePushQuota, sourceDigest, type UploadSource } from "./pwf3-file-stage";
+import type { FilePushResult } from "@pwragent/federation/federation-file-push";
+import { uploadResource, verifyCommit } from "@pwragent/federation/pwf3-client/resources";
 import { reconnectUpload, type ResourceHost, type ResourceRpc, type UploadProgress } from "./pwf3-resource-rpc";
 
 type Resources = NonNullable<ResourceHost["resources"]>;
@@ -37,6 +39,7 @@ type Access = {
     ReturnType<NonNullable<Resources["download"]>>;
   inbox?: string;
   filePushEnabled?: Resources["filePushEnabled"];
+  filePushDirectory?: Resources["filePushDirectory"];
 };
 
 function fail(code: E = E.ERR_SCOPE_DENIED): never {
@@ -49,12 +52,14 @@ function mediaSelector(turnId: string, itemId: string, index: number) {
   return createHash("sha256").update(JSON.stringify([turnId, itemId, index])).digest("hex");
 }
 
-async function readImage(url: string, additionalAllowedRoots: string[]) {
+/** One transcript image, from the roots its thread may show and no others. */
+export async function readImage(url: string, additionalAllowedRoots: string[], preview = false) {
   const parsed = parseTranscriptImageUrl(url);
   const local = parsed.kind === "file" ? toTranscriptImageProtocolUrl(url)
     : parsed.kind === "local-file" ? url : fail(E.ERR_RESOURCE_NOT_FOUND);
-  const image = await readTranscriptImageProtocolRequest(local, { additionalAllowedRoots });
-  return { name: "image", mediaType: image.mimeType, bytes: Buffer.from(image.dataBase64, "base64") };
+  const image = await readTranscriptImageProtocolRequest(local, { additionalAllowedRoots, preview });
+  return { name: "image", mediaType: image.mimeType, bytes: Buffer.from(image.dataBase64, "base64"),
+    ...(image.preview && { reduced: true }) };
 }
 
 export function desktopHistoryMedia(owner: string, options: Pick<Access, "registry" | "canRead">) {
@@ -124,6 +129,7 @@ export function createDesktopResourceAdapter(options: Access): Resources {
   return {
     inbox: options.inbox ?? threadInboxRoot(),
     filePushEnabled: options.filePushEnabled,
+    filePushDirectory: options.filePushDirectory,
     async download({ purpose, target, selector }, caller) {
       if (target.kind === "owner" && purpose === "transcriptMedia" && "url" in selector) {
         if (!options.ownerMedia) fail(E.ERR_PROFILE_UNSUPPORTED);
@@ -190,10 +196,10 @@ function messagingTarget(destination: Destination) {
   return { kind: "project" as const, projectKey: "messaging:" + hash(key).toString("hex") };
 }
 
-async function verifiedCommit(client: Client, ref: ResourceRef, bytes: Uint8Array, signal?: AbortSignal, report?: UploadProgress) {
+async function verifiedCommit(client: Client, ref: ResourceRef, bytes: UploadSource, signal?: AbortSignal, report?: UploadProgress) {
   signal?.throwIfAborted();
-  if (BigInt(bytes.length) !== ref.length || !hash(bytes).equals(ref.digest)) fail(E.ERR_CONFLICT);
-  const committed = await client.commit(ref, signal).catch(async error => {
+  if (BigInt(bytes.length) !== ref.length || !sourceDigest(bytes).equals(ref.digest)) fail(E.ERR_CONFLICT);
+  return verifyCommit(ref, () => client.commit(ref, signal), async error => {
     // A reply can be lost after the owner crossed the commit barrier. Check
     // the exact reference without replaying a potentially durable publish.
     signal?.throwIfAborted();
@@ -203,13 +209,8 @@ async function verifiedCommit(client: Client, ref: ResourceRef, bytes: Uint8Arra
       status = await reconnectUpload(client, ref, report, signal);
       if (status.state === "committed" && status.verifiedOffset === ref.length) report.progress(bytes.length, bytes.length);
     }
-    if (status?.state !== "committed" || status.verifiedOffset !== ref.length) throw error;
-    return ref;
+    return status;
   });
-  if (committed.transferId !== ref.transferId || committed.owner !== ref.owner || committed.purpose !== ref.purpose
-    || committed.length !== ref.length || committed.name !== ref.name || committed.mediaType !== ref.mediaType
-    || committed.lifetime !== ref.lifetime || !Buffer.from(committed.digest).equals(ref.digest)) fail(E.ERR_CONFLICT);
-  return committed;
 }
 
 // ResourceRpc selects the direct or routed session. Neither path serializes
@@ -222,27 +223,21 @@ export function desktopTransfers(client: Client, owner: string) {
   }
 
   async function upload(request: Pick<Upload, "purpose" | "target" | "name" | "mediaType">,
-    bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
+    bytes: UploadSource, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
     signal?.throwIfAborted();
-    if (bytes.length > (request.purpose === "filePush" ? FILE_PUSH_MAX_BYTES : maxBytes)) fail(E.ERR_ITEM_TOO_LARGE);
+    if (bytes.length > (request.purpose === "filePush" ? filePushQuota : maxBytes)) fail(E.ERR_ITEM_TOO_LARGE);
     if (request.purpose === "threadFile" && request.target.kind !== "thread") fail();
     if (request.purpose === "turnInput" && request.target.kind === "owner") fail();
     const name = request.purpose === "filePush" ? pushName(request.name) : sanitizeTurnAttachmentName(request.name);
-    const { ref } = await client.prepare(owner, {
-      ...request, name, direction: "upload", requestedLifetime: 600000n, digest: hash(bytes), length: BigInt(bytes.length),
+    return uploadResource(owner, {
+      ...request, name, direction: "upload", requestedLifetime: request.purpose === "filePush" ? BigInt(filePushLifetime) : 600000n,
+      digest: sourceDigest(bytes), length: BigInt(bytes.length),
+    }, {
+      prepare: metadata => client.prepare(owner, metadata, signal),
+      transfer: ref => client.upload(ref, bytes, 0, signal, report),
+      finish: ref => verifiedCommit(client, ref, bytes, signal, report),
+      release: releaseUpload,
     }, signal);
-    try {
-      if (ref.owner !== owner || ref.purpose !== request.purpose || ref.name !== name || ref.mediaType !== request.mediaType) {
-        fail(E.ERR_CONFLICT);
-      }
-      await client.upload(ref, bytes, 0, signal, report);
-      const saved = await verifiedCommit(client, ref, bytes, signal, report);
-      signal?.throwIfAborted();
-      return saved;
-    } catch (error) {
-      await releaseUpload(ref);
-      throw error;
-    }
   }
 
   async function download(request: Omit<Download, "direction">, signal?: AbortSignal, expected?: ResourceRef) {
@@ -280,7 +275,7 @@ export function desktopTransfers(client: Client, owner: string) {
     transcriptUrl(thread: ThreadKey, selector: Extract<Download["selector"], { url: string }>, signal?: AbortSignal) {
       return download({ purpose: "transcriptMedia", target: { kind: "thread", thread }, selector }, signal);
     },
-    filePush(name: string, bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
+    filePush(name: string, bytes: UploadSource, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
       return upload({ purpose: "filePush", target: { kind: "owner", owner }, name, mediaType: "application/octet-stream" }, bytes, signal, report);
     },
     turnInput(thread: ThreadKey, name: string, mediaType: string, bytes: Uint8Array, signal?: AbortSignal, report?: import("./pwf3-resource-rpc").UploadProgress) {
@@ -318,44 +313,48 @@ export function desktopFilePush(resources: Pick<ResourceRpc, "deliverFilePush">,
     const name = pushName(ref.name);
     const directory = options.directory();
     if (!path.isAbsolute(directory)) fail(E.ERR_STORAGE_IO);
-    return resources.deliverFilePush(session, viewer, ref, async (bytes, authorize) => {
-      await mkdir(directory, { recursive: true });
+    return resources.deliverFilePush(session, viewer, ref, async (stage, authorize) => {
       const root = await realpath(directory);
-      const staging = await mkdtemp(path.join(root, ".pwragent-transfer-"));
-      try {
-        const source = path.join(staging, "data");
-        await writeFile(source, bytes, { flag: "wx", mode: 0o600 });
-        const ext = path.extname(name);
-        const stem = name.slice(0, name.length - ext.length);
-        // Keep the first numbered copy familiar. After that, avoid probing
-        // every previous download, even when several writers race.
-        for (let i = 0; i < 6; i++) {
-          const suffix = i < 2 ? i : randomUUID();
-          const destination = path.join(root, suffix ? `${stem} (${suffix})${ext}` : name);
-          if (Buffer.byteLength(destination) > 4096 || options.directory() !== directory) fail(E.ERR_STORAGE_IO);
+      if (root !== stage.root) fail(E.ERR_STORAGE_IO);
+      const source = stage.path;
+      const ext = path.extname(name);
+      const stem = name.slice(0, name.length - ext.length);
+      // Keep the first numbered copy familiar. After that, avoid probing
+      // every previous download, even when several writers race.
+      for (let i = 0; i < 6; i++) {
+        const suffix = i < 2 ? i : randomUUID();
+        let destination = path.join(root, suffix ? `${stem} (${suffix})${ext}` : name);
+        if (Buffer.byteLength(destination) > 4096 || options.directory() !== directory) fail(E.ERR_STORAGE_IO);
+        try {
+          authorize();
           try {
-            authorize();
-            try {
-              await link(source, destination);
-            } catch (error) {
-              const code = (error as NodeJS.ErrnoException).code;
-              if (!["EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "ENOSYS"].includes(code ?? "")) throw error;
-              if (options.directory() !== directory) fail(E.ERR_STORAGE_IO);
-              authorize();
-              await copyFile(source, destination, constants.COPYFILE_EXCL);
-            }
+            await link(source, destination);
           } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
-            throw error;
+            const code = (error as NodeJS.ErrnoException).code;
+            if (!["EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "ENOSYS"].includes(code ?? "")) throw error;
+            // Without hard links there is no portable no-replace rename.
+            // Claim a fresh directory so rename is atomic and cannot clobber
+            // another download. Never copy into a visible partial file.
+            const folder = await mkdtemp(path.join(root, "PwrAgent-"));
+            try {
+              destination = path.join(folder, name);
+              if (Buffer.byteLength(destination) > 4096 || options.directory() !== directory) fail(E.ERR_STORAGE_IO);
+              authorize();
+              await rename(source, destination);
+            } catch (failure) {
+              await rmdir(folder);
+              throw failure;
+            }
           }
-          const result = { path: destination, sizeBytes: bytes.length, sha256: Buffer.from(ref.digest).toString("hex") };
-          options.onCompleted(viewer, result);
-          return result;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+          throw error;
         }
-        fail(E.ERR_STORAGE_IO);
-      } finally {
-        await rm(staging, { recursive: true, force: true });
+        const result = { path: destination, sizeBytes: stage.length, sha256: Buffer.from(ref.digest).toString("hex") };
+        options.onCompleted(viewer, result);
+        return result;
       }
+      fail(E.ERR_STORAGE_IO);
     });
   };
 }

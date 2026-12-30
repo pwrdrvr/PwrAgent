@@ -2,8 +2,10 @@ import {
   BUILTIN_FACTORY_WORKFLOWS,
   BUILTIN_PR_LATE_WORKFLOW_ID,
   normalizeFactoryPrLateSteps,
+  resolveFactoryCodingBudgetMode,
   resolveFactoryProjectAutomation,
   withFactoryOpenPrAuthority,
+  type FactoryCodingBudgetMode,
   type FactoryLocalItem,
   type FactoryProjectAutomation,
   type FactoryProjectModelRole,
@@ -26,6 +28,7 @@ export interface LaunchDraft {
   daily: string;
   turn: string;
   jev: string;
+  codingBudgetMode: FactoryCodingBudgetMode;
   attest: boolean;
 }
 
@@ -33,14 +36,16 @@ export function launchDraft(saved: FactoryProjectSetupSnapshot): LaunchDraft {
   const active = saved.assignment.workflowId === preset.id;
   // Never carry a different workflow's authority into PR Late.
   const automation = active ? saved.automation : resolveFactoryProjectAutomation();
+  const codingBudgetMode = active ? resolveFactoryCodingBudgetMode(saved.assignment.automation ?? automation) : "capped";
   return {
     tracked: saved.tracked,
     steps: normalizeFactoryPrLateSteps(active ? saved.profileWorkflow.steps : preset.steps),
     ready: active && saved.openPrAuthority === "auto_ready",
     automation,
     daily: String((active ? saved.assignment.automation?.spendUsd : undefined) ?? automation.spendUsd),
-    turn: automation.turnMaxUsd?.toString() ?? "",
+    turn: codingBudgetMode === "unlimited" ? "" : (automation.turnMaxUsd?.toString() ?? ""),
     jev: automation.jevMaxUsd?.toString() ?? "",
+    codingBudgetMode,
     attest: false,
   };
 }
@@ -51,8 +56,11 @@ export function changeLaunchModel(draft: LaunchDraft, role: FactoryProjectModelR
   const modelOptions = { ...draft.automation.modelOptions };
   if (draft.automation.models[role] !== value) delete modelOptions[role];
   return {
-    ...draft, turn: "", jev: "", attest: false,
-    automation: { ...draft.automation, models, modelOptions, turnMaxUsd: undefined, jevMaxUsd: undefined },
+    ...draft, turn: "", jev: "", codingBudgetMode: "capped", attest: false,
+    automation: {
+      ...draft.automation, models, modelOptions,
+      turnMaxUsd: undefined, jevMaxUsd: undefined, codingBudgetMode: undefined,
+    },
   };
 }
 
@@ -76,10 +84,12 @@ export function launchRequest(
     }
     return step.kind === "open_pr" ? withFactoryOpenPrAuthority(step, openPrAuthority) : step;
   });
+  const unlimited = draft.codingBudgetMode === "unlimited";
   const automation = {
     ...draft.automation, spendUsd: amount(draft.daily),
-    turnMaxUsd: draft.turn === "" ? undefined : amount(draft.turn),
+    turnMaxUsd: unlimited || draft.turn === "" ? undefined : amount(draft.turn),
     jevMaxUsd: draft.jev === "" ? undefined : amount(draft.jev),
+    codingBudgetMode: unlimited ? "unlimited" as const : undefined,
   };
   return {
     projectKey: saved.projectKey, expectedRevision: saved.revision,
@@ -129,15 +139,16 @@ export function launchApproval(item: FactoryLocalItem) {
   const policyKey = item.policyKey;
   const { nextStep: next, pausedAfter } = item.disposition;
   const run = item.run;
+  const waiting = Boolean(item.disposition.stoppedTurn);
   const now = Date.now();
   if (!isPublicationWorkflow(item) || item.prMode !== "late" || !headOid || !baseOid || !policyKey
-    || item.peer || item.agentRunning || run?.running || item.detached || !item.worktreePath
+    || item.peer || item.agentRunning || (run?.running && !waiting) || item.detached || !item.worktreePath
     || !item.branch || item.branch === item.baseBranch || item.continuation || item.review.status === "running"
     || item.git.dirtyFiles !== 0 || item.git.untrackedFiles !== 0 || !(Number(item.git.baseAheadCommitCount) > 0)
     || item.git.rebaseInProgress || item.git.conflictedFiles?.length
     || (item.ownerProjectKey && item.ownerProjectKey !== item.projectKey)
     || (item.snoozedUntil ?? 0) > now || (run?.heldUntil ?? 0) > now || !next
-    || (next.status !== "current" && next.status !== "blocked")) return;
+    || (next.status !== "current" && next.status !== "blocked" && !waiting)) return;
 
   const approval = { headOid, baseOid, policyKey };
   const matches = (entry: { headOid?: string; baseOid?: string; policyKey?: string }) =>
@@ -154,12 +165,15 @@ export function launchApproval(item: FactoryLocalItem) {
     };
   }
 
-  if (next.stale) return;
   const stepId = next.step.id;
+  // The step keeps its own grants. This only accepts the turn that Factory is waiting on.
+  if (waiting) return { label: `${run?.running ? "Continue" : "Start"} ${next.step.label} at ${short}`, request: { stepId, approval } };
   const retry = next.status === "blocked" && run?.failed?.stepId === stepId && matches(run.failed);
-  if (retry && next.step.kind === "verify") {
-    return { label: "Retry Verify at " + short, request: { stepId, approval } };
+  if (retry && next.step.kind !== "open_pr") {
+    return { label: `Retry ${next.step.label} at ${short}`, request: { stepId, approval } };
   }
+  // An older receipt marks the step stale. It can't hide a failure at this exact range.
+  if (next.stale) return;
   if (next.step.kind !== "open_pr" || next.step.draft || next.step.gate === "auto_draft"
     || run?.done.some((row) => row.stepId === stepId && matches(row))) return;
   if (!retry && (next.status !== "current" || next.step.gate !== "ask" || run?.failed?.stepId === stepId)) return;

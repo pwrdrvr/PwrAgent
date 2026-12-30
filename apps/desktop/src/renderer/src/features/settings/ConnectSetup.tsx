@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import type { CloudflareSetupRequest, CloudflareSetupStatus, ConnectOmission } from "@pwragent/shared/contracts/federation-cloudflare";
+import { phonePermissions, phoneRelayEntry, type PhonePermission } from "@pwragent/shared/contracts/pwf3-phone";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { SettingsCopyButton } from "./SettingsCopyValue";
@@ -8,6 +9,14 @@ import { SettingsPendingIndicator } from "./SettingsLayout";
 
 type Request = Extract<CloudflareSetupRequest, { action: `connect-${string}` }>;
 type Action = Request["action"];
+type Removal = { action: "connect-unlink" } | { action: "connect-revoke"; key: string }
+  | { action: "connect-permission"; key: string; permission: PhonePermission; allow: false };
+const permissionNames: Record<PhonePermission, string> = {
+  attachments: "Attach files to messages",
+  terminal: "Terminal access (run shell commands)",
+  git: "Read Git status and diffs",
+  merge: "Merge attached pull requests after checks pass",
+};
 type Status = NonNullable<CloudflareSetupStatus["connect"]>;
 type Repair = NonNullable<CloudflareSetupStatus["connectRepair"]>;
 type Step = NonNullable<Repair["step"]>;
@@ -75,10 +84,19 @@ const badges: Partial<Record<Tone, ReactNode>> = {
 const omissions: [ConnectOmission, string][] = [
   ["protocol", "Uses the legacy Federation protocol. Turn on “Use Federation protocol v3” in Settings → Federation on both computers."],
   ["update", "Update PwrAgent on it."],
-  ["relayed", "Connected through another gateway. Connect it directly to this computer, or pair the iPhone with that gateway."],
+  ["relayed", "Connected through another gateway. For dashboard access, connect it directly to this computer or pair the iPhone with that gateway."],
   ["access", "Peer access does not cover threads. Set Peer access to Full in Settings → Federation on both computers."],
   ["read-only", "Listed, but its threads do not open. Update PwrAgent on it."],
 ];
+
+function RelayGrant({ gateway, deviceKey, api }: { gateway?: string; deviceKey: string; api?: DesktopApi }) {
+  const entry = phoneRelayEntry(gateway, deviceKey);
+  if (!entry) return null;
+  return <small className="connect-relay-grant">
+    <span>Relay grant · Read only</span>
+    <SettingsCopyButton iconOnly label={"relay grant for iPhone " + deviceKey.slice(0, 8)} desktopApi={api} value={entry} />
+  </small>;
+}
 
 function Omitted({ computers }: { computers: NonNullable<NonNullable<CloudflareSetupStatus["connect"]>["omitted"]> }) {
   const listed = computers.every(({ reason }) => reason === "read-only");
@@ -218,6 +236,27 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
       setStep(undefined);
     }
   }, [busy, configure, onRepaired, reach]);
+  // A phone can be lost during a check or a repair, so taking one away does not wait for either.
+  const [removing, setRemoving] = useState<string>();
+  const remove = async (request: Removal) => {
+    if (!configure || removing) return;
+    setRemoving("key" in request ? request.key : request.action);
+    setError(undefined);
+    // Nobody asked for a new pairing code after this.
+    if (request.action === "connect-unlink") generation.current++;
+    try {
+      setStatus((await configure(request)).connect);
+      setConfirmUnlink(false);
+    } catch {
+      setError("Connect could not complete that change. Check the connection and try again.");
+    } finally {
+      setRemoving(undefined);
+    }
+  };
+  const removal = (label: string, request: Removal) => (
+    <button type="button" className="button button--secondary" disabled={!configure || !status || !!removing}
+      aria-busy={removing === ("key" in request ? request.key : request.action) || undefined} onClick={() => void remove(request)}>{label}</button>
+  );
   const open = (request: CloudflareSetupRequest) => {
     void configure?.(request).catch(() => setError("Could not open Cloudflare. Check the connection and try again."));
   };
@@ -340,12 +379,33 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
           </div>
         </>}
         {status.devices?.length ? <div className="connect-devices">
-          {status.devices.map(({ key, send }) => <div key={key} className="cloudflare-setup__client">
-            <span>iPhone · {key.slice(0, 8)} · {send ? "Read and send" : "Read only"}</span>
-            {button("Revoke " + key.slice(0, 8), { action: "connect-revoke", key })}
+          {status.devices.map(({ key, send, permissions }) => <div key={key} className="cloudflare-setup__client">
+            <div>
+              <span>iPhone · {key.slice(0, 8)} · {send ? "Read and send" : "Read only"}</span>
+              {send && phonePermissions.map(permission => {
+                const checked = !!permissions?.includes(permission);
+                const change = { action: "connect-permission", permission, key } as const;
+                return <small key={permission}><label>
+                  <input type="checkbox" checked={checked} aria-label={permissionNames[permission] + " on iPhone " + key.slice(0, 8)}
+                    disabled={!configure || !!removing || (!checked && (!enabled || !!busy || status.state !== "online"
+                      || (permission === "merge" && !permissions?.includes("git"))))}
+                    onChange={() => checked ? void remove({ ...change, allow: false }) : void run({ ...change, allow: true })} />
+                  {" "}{permissionNames[permission]}
+                </label></small>;
+              })}
+              <RelayGrant gateway={status.relayGateway} deviceKey={key} api={api} />
+            </div>
+            {removal("Revoke " + key.slice(0, 8), { action: "connect-revoke", key })}
           </div>)}
         </div> : null}
-        {status.devices?.length ? <p>A paired iPhone also opens threads on your other connected computers, with the same access it has here.</p> : null}
+        {status.devices?.length ? <p>A paired iPhone also opens threads on your directly connected computers, with the same access it has here. Reconnect the iPhone to use new permissions. Removing a permission takes effect immediately.</p> : null}
+        {status.devices?.some(device => phoneRelayEntry(status.relayGateway, device.key)) && <p>
+          For voice access through another gateway, copy the grant. On the computer with the threads, paste it inside
+          {" "}<code>phone_relay_grants = [ … ]</code> under <code>[federation]</code> in <code>config.toml</code>.
+          The gateway in between can read relayed content. Read only prevents sending and starting work.
+          Change <code>read</code> to <code>send</code> or <code>manage</code> to allow more.
+          Duplicates block access. Remove the entry to end it.
+        </p>}
         {status.omitted?.length ? <Omitted computers={status.omitted} /> : null}
         {!enabled && status.invite && !checkingQr && <p role="status">Pairing is paused until gateway checks pass.</p>}
         {(checkingQr || (invite && !candidate)) && <>
@@ -374,12 +434,12 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
         {confirmUnlink && <>
           <p>Disconnect and forget all phones? The Federation gateway will keep running.</p>
           <div className="settings-button-row">
-            {button("Stop and unlink", { action: "connect-unlink" })}
+            {removal("Stop and unlink", { action: "connect-unlink" })}
             <button type="button" className="button button--secondary" onClick={() => setConfirmUnlink(false)}>Keep linked</button>
           </div>
         </>}
       </>}
-      <SettingsPendingIndicator pending={!!busy && !repairing} label={busy === "connect-gateway" ? "Checking Cloudflare Access…" : "Updating Connect…"} />
+      <SettingsPendingIndicator pending={!!removing || (!!busy && !repairing)} label={busy === "connect-gateway" ? "Checking Cloudflare Access…" : "Updating Connect…"} />
       {status?.detail && !showRepair && <p role="status">{status.detail}</p>}
       {status?.compatibility && <p role="note">{status.compatibility.detail}</p>}
       {error && <p role="alert" className="cloudflare-setup__error">{error}</p>}

@@ -317,6 +317,7 @@ export function useQueuedTurnRelease(params: {
             delivery: "inline",
             ...(reviewCommand.runMode ? { runMode: reviewCommand.runMode } : {}),
             ...(reviewCommand.afterReview ? { afterReview: reviewCommand.afterReview } : {}),
+            ...(reviewCommand.continuation ? { continuation: reviewCommand.continuation } : {}),
             ...(reviewCommand.cwd ? { cwd: reviewCommand.cwd } : {}),
             // A reviewer picked when the review was queued replaces the
             // thread's settings wholesale — its model names an entry in
@@ -329,6 +330,9 @@ export function useQueuedTurnRelease(params: {
                     : {}),
                   ...(reviewCommand.reviewer.reasoningEffort
                     ? { reasoningEffort: reviewCommand.reviewer.reasoningEffort }
+                    : {}),
+                  ...(reviewCommand.reviewer.cyberAccessProgram
+                    ? { cyberAccessProgram: reviewCommand.reviewer.cyberAccessProgram }
                     : {}),
                 }
               : {

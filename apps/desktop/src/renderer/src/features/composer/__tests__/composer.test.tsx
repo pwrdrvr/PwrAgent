@@ -7334,10 +7334,11 @@ describe("Composer", () => {
   ])("keeps the highlighted thread when owner results reorder the # picker before $key", async ({ key, moveSelection }) => {
     const first: NavigationThreadSummary = {
       id: "loaded-first", source: "codex", title: "Bound model notes", titleSource: "explicit",
-      linkedDirectories: [], inbox: { inInbox: false },
+      linkedDirectories: [], inbox: { inInbox: false }, updatedAt: 2_000,
     };
-    const second = { ...first, id: "loaded-second", title: "Earlier bound model thread" };
-    const ownerMatch = { ...first, id: "owner-match", title: "Bound model" };
+    const second = { ...first, id: "loaded-second", title: "Earlier bound model thread", updatedAt: 1_000 };
+    // Updated last, so the owner's answer puts it above both loaded rows.
+    const ownerMatch = { ...first, id: "owner-match", title: "Bound model", updatedAt: 3_000 };
     const selected = moveSelection ? second : first;
     const ownerReady = createDeferred<void>();
     const desktopApi: DesktopApi = {
@@ -7840,6 +7841,7 @@ describe("Composer", () => {
           ...currentThread,
           id,
           title: isAgent ? "Weekly triage" : "Weekly notes",
+          updatedAt: Date.now() - (isAgent ? 2 : 5) * 60 * 60_000,
           ...(isAgent ? {
             agent: {
               name: "Weekly triage",
@@ -7893,11 +7895,11 @@ describe("Composer", () => {
           const badge = row.getByLabelText("Agent thread");
           expect(badge).toHaveTextContent(/^Agent$/);
           expect(badge.closest("[title], [data-tooltip]")).toBeNull();
-          expect(row.queryByText("Thread", { exact: true })).not.toBeInTheDocument();
         } else {
-          expect(row.getByText("Thread", { exact: true })).toBeInTheDocument();
           expect(row.queryByText("Agent", { exact: true })).not.toBeInTheDocument();
         }
+        // Every thread row shows its age, as a ⌘K row does.
+        expect(row.getByText(result.agent ? "2h" : "5h", { exact: true })).toBeInTheDocument();
       }
     },
   );
@@ -11264,6 +11266,85 @@ describe("Composer", () => {
     }));
   });
 
+  const nextStepFixture = (options: {
+    draftStore?: ReturnType<typeof createComposerDraftStore>;
+    remote?: boolean;
+  } = {}) => {
+    const startReview = vi.fn(async () => ({ backend: "codex" as const, threadId: "thread-1", reviewThreadId: "thread-1", turnId: "review" }));
+    const backend = backendSummary("codex");
+    backend.capabilities = { ...backend.capabilities, startReview: true, reviewRunMode: true, reviewRunner: true,
+      reviewCodexSubAgent: true, reviewAutoFix: true };
+    render(<Composer
+      backends={[backend]}
+      desktopApi={{ onAgentEvent: () => () => undefined, startReview }}
+      disabled={false} skills={[]}
+      draftStore={options.draftStore}
+      thread={{
+        id: "thread-1", title: "Next step", titleSource: "explicit",
+        source: "codex", executionMode: "default", inbox: { inInbox: false },
+        linkedDirectories: [],
+        ...(options.remote ? { federation: {
+          ref: { backend: "codex", threadId: "thread-1", target: { scope: "remote", instanceId: "peer" } },
+        } } : {}),
+      } as NavigationThreadSummary}
+    />);
+    return startReview;
+  };
+
+  it("sends the next step chosen in the review panel", async () => {
+    const startReview = nextStepFixture();
+    await openReviewComposer();
+    fireEvent.click(screen.getByRole("button", { name: "Use next step: Make a PR" }));
+    const field = screen.getByRole("textbox", { name: "Then, after the review" });
+    expect(field).toHaveValue("Make a PR");
+    // Enter and Escape belong to an input method while it composes.
+    fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(field, { key: "Escape", isComposing: true });
+    expect(field).toBeInTheDocument();
+    expect(startReview).not.toHaveBeenCalled();
+    fireEvent.change(field, { target: { value: " Make a PR \n" } });
+    await act(async () => { fireEvent.keyDown(field, { key: "Enter" }); });
+    expect(startReview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      afterReview: "auto-fix", continuation: "Make a PR",
+    }));
+  });
+
+  it("omits a blank next step", async () => {
+    const startReview = nextStepFixture();
+    await openReviewComposer();
+    fireEvent.change(screen.getByRole("textbox", { name: "Then, after the review" }), { target: { value: "  " } });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Start review" })); });
+    expect(startReview).toHaveBeenCalledTimes(1);
+    expect(startReview).not.toHaveBeenCalledWith(expect.objectContaining({ continuation: expect.anything() }));
+  });
+
+  it("offers no next step on a thread another machine owns", async () => {
+    nextStepFixture({ remote: true });
+    await openReviewComposer();
+    expect(screen.queryByRole("textbox", { name: "Then, after the review" })).not.toBeInTheDocument();
+  });
+
+  it("shows a queued review's next step and keeps its choices through Edit", async () => {
+    const draftStore = createComposerDraftStore();
+    draftStore.setQueuedTurns(buildThreadComposerScopeKey("codex", "thread-1"), [{
+      id: "queued-review", text: "/review release", imageAttachments: [], fileAttachments: [],
+      paused: true,
+      reviewCommand: {
+        displayText: "Review changes against release", runMode: "pwragent-sub-agent", afterReview: "wait",
+        continuation: "Make a PR", target: { type: "baseBranch", branch: "release" },
+      },
+    }]);
+    const startReview = nextStepFixture({ draftStore });
+    expect(screen.getByText(/Review changes against release, then: Make a PR/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(screen.getByRole("textbox", { name: "Then, after the review" })).toHaveValue("Make a PR");
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Start review" })); });
+    expect(startReview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      target: { type: "baseBranch", branch: "release" }, runMode: "pwragent-sub-agent",
+      afterReview: "wait", continuation: "Make a PR",
+    }));
+  });
+
   it.each([
     { setting: undefined, expected: "auto-fix" },
     { setting: true, expected: "auto-fix" },
@@ -11443,7 +11524,10 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("button", { name: /Attached PR/ }));
     for (const pr of prs) choosePullRequest(pr.url);
     expect(screen.getByRole("button", { name: "Start 3 reviews" })).toBeInTheDocument();
+    // Three separate reviews would each run the step.
+    expect(screen.getByRole("textbox", { name: "Then, after the review" })).toBeDisabled();
     fireEvent.click(screen.getByRole("radio", { name: /Together/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Then, after the review" }), { target: { value: "Summarize" } });
     expect(screen.getByText(/One reviewer reads #20, #21 and #22 together, bottom of the stack first/)).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Auto-fix findings" })).toBeDisabled();
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Start combined review" })); });
@@ -11452,6 +11536,7 @@ describe("Composer", () => {
     expect(startReview).toHaveBeenCalledWith(expect.objectContaining({
       runMode: "pwragent-sub-agent",
       afterReview: "wait",
+      continuation: "Summarize",
       target: { type: "pullRequests", pullRequests: prs.map((pr) => ({ url: pr.url })) },
     }));
   });
@@ -13316,6 +13401,66 @@ describe("Composer", () => {
     );
     // A default is not a pick, so it must not push real picks off the list.
     expect(recordModelSettingsRecent).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    // [thread program, toggle Blue in the picker, program sent, mode sent]
+    [undefined, true, "daybreakBlue", "pwragent-sub-agent"],
+    ["daybreakBlue", false, undefined, "pwragent-sub-agent"],
+    ["daybreakBlue", true, "standard", "codex-sub-agent"],
+  ] as const)("reviews a thread on %s with Blue toggled %s", async (threadProgram, toggles, sent, runMode) => {
+    const startReview = vi.fn(async (_request: StartReviewRequest) => ({
+      backend: "codex" as const, threadId: "codex-thread", reviewThreadId: "review-1", turnId: "turn-1",
+    }));
+    const recordModelSettingsRecent = vi.fn(async () => undefined);
+    const onSetThreadModelSettings = vi.fn(async () => undefined);
+    const codex = backendSummary("codex", { models: [{
+      id: "gpt-6-astra", label: "GPT-6-Astra", current: true,
+      availableAccessPrograms: { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" },
+    }] });
+    codex.capabilities = {
+      ...codex.capabilities, startReview: true, reviewRunner: true, reviewRunMode: true, reviewCodexSubAgent: true,
+    };
+    render(
+      <Composer
+        backends={[codex]}
+        desktopApi={{
+          onAgentEvent: () => () => undefined,
+          listModelSettingsRecents: async () => ({ recents: [] }),
+          recordModelSettingsRecent,
+          startReview,
+        }}
+        disabled={false}
+        onSetThreadModelSettings={onSetThreadModelSettings}
+        skills={[]}
+        thread={{
+          id: "codex-thread", title: "Codex thread", titleSource: "explicit", source: "codex",
+          model: "gpt-6-astra", ...(threadProgram ? { cyberAccessProgram: threadProgram } : {}),
+          executionMode: "default", linkedDirectories: [], inbox: { inInbox: false },
+        }}
+      />
+    );
+    fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "/review" } });
+    fireEvent.keyDown(screen.getByLabelText("Reply"), { key: "Enter" });
+    const reviewTarget = screen.getByRole("group", { name: "Review target" });
+    const panel = within(openModelSettings("Reviewer model", within(reviewTarget)));
+    const blue = panel.getByRole("button", { name: "Daybreak Blue" });
+    expect(blue).toHaveAttribute("aria-pressed", String(threadProgram === "daybreakBlue"));
+    expect(blue).toHaveAttribute("aria-description", "This review requests Daybreak Blue");
+    if (toggles) fireEvent.click(blue);
+
+    await act(async () => {
+      fireEvent.click(within(reviewTarget).getByRole("button", { name: "Start review" }));
+    });
+    expect(startReview).toHaveBeenCalledTimes(1);
+    const request = startReview.mock.calls[0]![0];
+    expect(request).toMatchObject({ runMode, model: "gpt-6-astra" });
+    expect(request.cyberAccessProgram).toBe(sent);
+    // The choice is this review's alone.
+    expect(onSetThreadModelSettings).not.toHaveBeenCalled();
+    for (const call of recordModelSettingsRecent.mock.calls) {
+      expect(JSON.stringify(call)).not.toContain("cyberAccessProgram");
+    }
   });
 
   it("lists reviewer models the way the model pill does: current first, superseded under Other", async () => {
@@ -22397,38 +22542,64 @@ describe("Composer", () => {
     expect(reset).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["standard", "daybreakBlue"] as const)("holds Send for unconfirmed %s without exposing stale controls", (cyberAccessProgram) => {
+  // Codex names no programs until it has fetched the account's catalog, as
+  // after a start with no network. The owner passes the saved choice through.
+  it.each(["standard", "daybreakBlue"] as const)("sends with unconfirmed %s and leaves the saved choice alone", async (cyberAccessProgram) => {
     const onSetThreadModelSettings = vi.fn();
+    const startTurn = vi.fn(async () => ({ backend: "codex" as const, threadId: "lost", turnId: "turn" }));
     const composer = (backend: BackendSummary) => <Composer skills={[]} backends={[backend]}
       onSetThreadModelSettings={onSetThreadModelSettings}
+      desktopApi={{ startTurn, onAgentEvent: () => () => undefined }}
       thread={{ id: "lost", title: "Lost catalog", titleSource: "explicit", source: "codex", model: "sol",
         cyberAccessProgram, linkedDirectories: [], inbox: { inInbox: false } }} />;
     const view = render(composer(backendSummary("codex")));
-    expect(screen.getByText("Loading models…")).toBeInTheDocument();
-    expect(screen.queryByText("Use default settings")).toBeNull();
-    view.rerender(composer(backendSummary("codex", { models: [{
-      id: "sol", current: true, availableAccessPrograms: cyberAccessProgram === "standard"
-        ? undefined : { daybreakAvailability: "default", cyber: ["daybreakBlue"] },
-    }] })));
     fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Hello" } });
-    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
-    expect(screen.queryByText("Loading models…")).toBeNull();
-    expect(screen.queryByText(/Daybreak|Cyber setting/)).toBeNull();
+    const catalogs = [undefined, { daybreakAvailability: "default" as const, cyber: ["daybreakBlue" as const] }];
+    for (const availableAccessPrograms of catalogs) {
+      view.rerender(composer(backendSummary("codex", { models: [{ id: "sol", current: true, availableAccessPrograms }] })));
+      expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+      expect(view.container.querySelector(".composer__access-notice")).toBeNull();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(startTurn).toHaveBeenCalledOnce());
     expect(onSetThreadModelSettings).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Use default settings" }));
-    expect(onSetThreadModelSettings).toHaveBeenCalledExactlyOnceWith({ cyberAccessProgram: undefined });
   });
 
-  it("clears a revoked selection once without showing an enrollment prompt", () => {
+  it("turns a refused program off once and says what happened and why", () => {
     const onSetThreadModelSettings = vi.fn();
-    const view = render(<Composer skills={[]} backends={[backendSummary("codex", { models: [{
-      id: "sol", current: true, availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "enrollmentRequired" },
-    }] })]} onSetThreadModelSettings={onSetThreadModelSettings}
-      thread={{ id: "revoked", title: "Thread", titleSource: "explicit", source: "codex", model: "sol",
-        cyberAccessProgram: "daybreakBlue", linkedDirectories: [], inbox: { inInbox: false } }} />);
+    const composer = (cyberAccessProgram?: "daybreakBlue", id = "revoked") => <Composer skills={[]}
+      backends={[backendSummary("codex", { models: [{ id: "sol", label: "GPT-6-Sol", current: true,
+        availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "enrollmentRequired" } }] })]}
+      onSetThreadModelSettings={onSetThreadModelSettings}
+      thread={{ id, title: "Thread", titleSource: "explicit", source: "codex", model: "sol",
+        cyberAccessProgram, linkedDirectories: [], inbox: { inInbox: false } }} />;
+    const view = render(composer("daybreakBlue"));
     fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Hello" } });
-    expect(view.container.innerHTML).not.toMatch(/daybreak|cyber|trusted access/i);
     expect(onSetThreadModelSettings).toHaveBeenCalledExactlyOnceWith({ cyberAccessProgram: undefined });
+    // The change has not landed, or it failed: the thread is held, and the
+    // operator can turn the program off themselves.
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(screen.getByText("Daybreak Blue unavailable")).toBeInTheDocument();
+    expect(screen.getByText(/signed-in account doesn’t have access/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Turn off Daybreak Blue" }));
+    expect(onSetThreadModelSettings).toHaveBeenCalledTimes(2);
+
+    view.rerender(composer());
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+    expect(screen.getByText("Daybreak Blue turned off")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(view.container.innerHTML).not.toMatch(/daybreak/i);
+    expect(onSetThreadModelSettings).toHaveBeenCalledTimes(2);
+  });
+
+  it("names the model when the account has access but the model does not", () => {
+    render(<Composer skills={[]} backends={[backendSummary("codex", { models: [{ id: "sol", label: "GPT-6.2-Sol", current: true,
+      availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "unavailableForModel" } }] })]}
+      thread={{ id: "peer", title: "Peer", titleSource: "explicit", source: "codex", model: "sol",
+        cyberAccessProgram: "daybreakBlue", linkedDirectories: [], inbox: { inInbox: false } }} />);
+    expect(screen.getByText(/GPT-6\.2-Sol doesn’t offer it/)).toBeInTheDocument();
+    // This window cannot change the thread, so it offers no dead button.
+    expect(screen.queryByRole("button", { name: /Turn off/ })).toBeNull();
   });
 
   it("keeps /lock and /goal local while a retired Daybreak alias blocks model turns", async () => {

@@ -86,14 +86,20 @@ export function useSnoozeWakeClock(params: {
       onWakeRef.current?.(now);
       return;
     }
-    const delayMs = Math.min(Math.max(0, nextWakeAt - now), MAX_SNOOZE_TIMER_DELAY_MS);
-    const handle = host.setTimeout(() => {
-      const firedAt = host.now();
-      setClockNow(firedAt);
-      if (firedAt >= nextWakeAt) {
-        onWakeRef.current?.(firedAt);
-      }
-    }, delayMs);
+    let handle: SnoozeWakeTimerHandle;
+    // A timer can fire before its wake: past the clamp, or after the wall clock
+    // moved back. `nextWakeAt` is unchanged then, so this effect would not run
+    // again, and the wake would never come unless the timer arms itself.
+    const arm = (from: number): void => {
+      const delayMs = Math.min(Math.max(0, nextWakeAt - from), MAX_SNOOZE_TIMER_DELAY_MS);
+      handle = host.setTimeout(() => {
+        const firedAt = host.now();
+        setClockNow(firedAt);
+        if (firedAt >= nextWakeAt) onWakeRef.current?.(firedAt);
+        else arm(firedAt);
+      }, delayMs);
+    };
+    arm(now);
     const unsubscribeVisibility = host.subscribeVisibility?.(() => {
       const resumedAt = host.now();
       setClockNow((prev) => (resumedAt > prev ? resumedAt : prev));

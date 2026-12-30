@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getDesktopMessagingStore, resetDesktopMessagingStoreForTests, setDesktopMessagingStoreForTests } from "../messaging/desktop-messaging-store";
 import { initializeAppState, resetAppStateForTests } from "../state/app-state";
 import fs from "node:fs";
@@ -6,19 +6,22 @@ import os from "node:os";
 import path from "node:path";
 
 describe("desktop messaging store", () => {
+  const workspaceHome = process.env.PWRAGENT_HOME;
   let tmpDir: string;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-msg-store-test-"));
-    process.env.PWRAGENT_HOME = tmpDir;
+    vi.stubEnv("PWRAGENT_HOME", tmpDir);
     initializeAppState();
   });
 
   afterEach(() => {
     resetDesktopMessagingStoreForTests();
     resetAppStateForTests();
-    delete process.env.PWRAGENT_HOME;
+    vi.unstubAllEnvs();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+    // The next owner-host setup runs before this suite's beforeEach.
+    expect(process.env.PWRAGENT_HOME).toBe(workspaceHome);
   });
 
   it("returns the app messaging store by default", () => {

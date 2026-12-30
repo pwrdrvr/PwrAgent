@@ -1,6 +1,7 @@
 import { buildThreadComposerScopeKey } from "../features/composer/useComposerDraftStore";
 import { observeLaunchpadScheduledAction } from "../features/composer/launchpad-composer-handoff";
 import { useEffect, useReducer } from "react";
+import { isClaudeCodeReviewLevel } from "@pwragent/shared/review-command";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { ScheduledThreadAction } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import { isRemoteThreadTodoId, remoteThreadTodoId } from "@pwragent/shared/contracts/thread-todos";
@@ -436,6 +437,10 @@ function projectionFromAction(action: ScheduledThreadAction, target: FederationT
             displayText: action.displayText,
             runMode: action.review.runMode,
             ...(action.review.afterReview ? { afterReview: action.review.afterReview } : {}),
+            ...(action.review.continuation ? { continuation: action.review.continuation } : {}),
+            ...(action.review.runMode === "claude-code-review" && isClaudeCodeReviewLevel(action.review.reasoningEffort)
+              ? { codeReviewLevel: action.review.reasoningEffort }
+              : {}),
             target: action.review.target,
             // A scheduled review can also be released client-side, so the
             // picked reviewer has to survive the round trip through this
@@ -449,6 +454,9 @@ function projectionFromAction(action: ScheduledThreadAction, target: FederationT
                       : {}),
                     ...(action.review.reasoningEffort
                       ? { reasoningEffort: action.review.reasoningEffort }
+                      : {}),
+                    ...(action.review.cyberAccessProgram
+                      ? { cyberAccessProgram: action.review.cyberAccessProgram }
                       : {}),
                   },
                 }

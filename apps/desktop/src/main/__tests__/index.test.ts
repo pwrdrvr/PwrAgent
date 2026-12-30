@@ -135,6 +135,7 @@ const remoteBackendMock = vi.fn();
 const federationRuntimeRestartMock = vi.fn<() => Promise<void>>();
 const federationShutdownExitingMock = vi.fn();
 const disposeDesktopFederationRuntimeMock = vi.fn<() => Promise<void>>();
+const stopPeerOperatorRequestsMock = vi.fn();
 const drainRemoteProjectClonesMock = vi.fn<() => Promise<void>>();
 const connectedPeerTargetsMock = vi.fn(() => [] as Array<{
   target: { scope: "remote"; instanceId: string };
@@ -698,6 +699,7 @@ vi.mock("../messaging/messaging-runtime", () => { const mocked = {
     onPlatformStatus: vi.fn(() => () => {}),
     getPlatformStatuses: vi.fn(() => []),
     setAppUpdateControls: vi.fn(),
+    endStartRetries: vi.fn(),
   })),
   disposeDesktopMessagingRuntime: disposeDesktopMessagingRuntimeMock,
 }; return { ...mocked, initializeDesktopMessagingRuntime: mocked.getDesktopMessagingRuntime }; });
@@ -879,6 +881,7 @@ vi.mock("../app-server/backend-registry", () => { const mocked = {
     refreshProvidersAtStartup: refreshProvidersAtStartupMock,
     scheduleTokenMiserLegacyCleanup: scheduleTokenMiserLegacyCleanupMock,
     setMessagingAgentToolService: setMessagingAgentToolServiceMock,
+    setKnowledgeService: vi.fn(),
     setEmbeddingAgentTool: vi.fn(),
     setMessagingWorkingUpdatesSettings: setMessagingWorkingUpdatesSettingsMock,
     setPwrAgentAppManagementHandler: setPwrAgentAppManagementHandlerMock,
@@ -1079,6 +1082,7 @@ describe("bootstrapApp", async () => {
       return [name];
     });
     const handlers = [
+      "registry.setKnowledgeService",
       "registry.setEmbeddingAgentTool",
       "registry.setCreationNavigationReader",
       "federation.setRemoteProjectService",
@@ -1351,6 +1355,7 @@ describe("bootstrapApp", async () => {
     federationRuntimeRestartMock.mockResolvedValue();
     federationShutdownExitingMock.mockReset();
     disposeDesktopFederationRuntimeMock.mockReset();
+    stopPeerOperatorRequestsMock.mockReset();
     drainRemoteProjectClonesMock.mockReset();
     disposeDesktopFederationRuntimeMock.mockResolvedValue();
     connectedPeerTargetsMock.mockReset();
@@ -4102,6 +4107,11 @@ describe("bootstrapApp", async () => {
       disposeDesktopFederationRuntimeMock.mock.invocationCallOrder[0],
     );
 
+    // A peer read that ends without the runtime must find itself stopped.
+    expect(stopPeerOperatorRequestsMock.mock.invocationCallOrder[0]).toBeLessThan(
+      disposeDesktopFederationRuntimeMock.mock.invocationCallOrder[0],
+    );
+
     // A replacement instance must not be able to acquire the profile lease
     // while this process's listener is still bound (EADDRINUSE deadlock).
     expect(disposeDesktopFederationRuntimeMock).toHaveBeenCalledTimes(1);
@@ -4385,6 +4395,7 @@ vi.mock("../app-server/desktop-app-server-service", () => {
     setThreadParent: vi.fn(),
     setThreadDependencyWaitRegisteredHook: vi.fn(),
     preparePrPollingShutdown: preparePrPollingShutdownMock,
+    stopPeerOperatorRequests: stopPeerOperatorRequestsMock,
     close: vi.fn(async () => {}),
   };
   return {

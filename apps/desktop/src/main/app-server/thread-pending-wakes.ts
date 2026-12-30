@@ -247,6 +247,7 @@ function pullRequestWakes(
         prKey,
         ...(prNumber !== undefined ? { prNumber } : {}),
         state: state.state,
+        ...(state.hold ? { hold: state.hold } : {}),
         ...(state.handledBy ? { handledBy: state.handledBy } : {}),
         ...(state.prEnded ? { prEnded: state.prEnded } : {}),
         durable: true,

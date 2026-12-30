@@ -73,10 +73,10 @@ export type RegistryDirectoryStore = Pick<BackendRegistryOverlayStoreLike,
 > & Partial<Pick<BackendRegistryOverlayStoreLike, "setThreadWorktreeRegistration">>;
 
 export type RegistryToolAccountingStore = Pick<BackendRegistryOverlayStoreLike,
-  "readThreadToolAccounting" | "persistThreadToolInvocationBoundary"
+  "readThreadToolAccounting" | "persistThreadToolInvocationBoundary" | "observeToolCompletion" | "finishToolTurn"
   | "readTokenMiserLegacyReplayCounts"
   | "markThreadToolInvocationsNoisy" | "setThreadSpendAlertPending"
-  | "claimMonitorJobSuggestion" | "markThreadToolInvocationNoisy" | "readRecentThreadToolInvocations"
+  | "claimMonitorJobSuggestion" | "markThreadToolInvocationNoisy"
   | "upsertThreadToolInvocation" | "upsertThreadToolInvocations" | "upsertThreadToolInvocationAlert"
 >;
 

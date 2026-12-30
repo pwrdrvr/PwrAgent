@@ -1,0 +1,38 @@
+diff --git a/lib/worker/workerProcessEntry.js b/lib/worker/workerProcessEntry.js
+index 2b14f560e12fa24079dd64d09bee329d6cf65304..c9581003f4accc4882576f2141e435540e5ad01c 100644
+--- a/lib/worker/workerProcessEntry.js
++++ b/lib/worker/workerProcessEntry.js
+@@ -1405,25 +1405,33 @@ var WorkerMain = class extends import_common3.ProcessRunner {
+     return this._runFinished;
+   }
+   async gracefullyClose() {
++    const diagnostics = globalThis[Symbol.for("pwragent.playwrightShutdownDiagnostics")];
++    diagnostics?.workerPhase("stop");
+     try {
+       await this._stop();
+       if (!this._config) {
++        diagnostics?.workerEnd();
+         return;
+       }
+       const fakeTestInfo = new TestInfoImpl(this._config, this._project, this._params, void 0, 0, emtpyTestInfoCallbacks);
+       const runnable = { type: "teardown" };
++      diagnostics?.workerPhase("load");
+       await fakeTestInfo._runWithTimeout(runnable, () => this._loadIfNeeded()).catch(() => {
+       });
++      diagnostics?.workerPhase("test-fixtures");
+       await this._fixtureRunner.teardownScope("test", fakeTestInfo, runnable).catch(() => {
+       });
++      diagnostics?.workerPhase("worker-fixtures");
+       await this._fixtureRunner.teardownScope("worker", fakeTestInfo, runnable).catch(() => {
+       });
++      diagnostics?.workerPhase("registered-processes");
+       await fakeTestInfo._runWithTimeout(runnable, () => gracefullyCloseAll()).catch(() => {
+       });
+       this._fatalErrors.push(...fakeTestInfo.errors);
+     } catch (e) {
+       this._fatalErrors.push(testInfoError(e));
+     }
++    diagnostics?.workerEnd(this._fatalErrors.length > 0);
+     if (this._fatalErrors.length) {
+       this._appendProcessTeardownDiagnostics(this._fatalErrors[this._fatalErrors.length - 1]);
+       const payload = { fatalErrors: this._fatalErrors.map(import_common3.ipc.toTestInfoErrorPayload) };

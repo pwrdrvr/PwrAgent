@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { parseGhStackCatalog } from "../catalog";
-import { inferPullRequestStacks, stackLayerBinding, stackLayerHealth } from "../stack-status";
+import { indexStackLayerBindings, inferPullRequestStacks, stackLayerBinding, stackLayerHealth } from "../stack-status";
 
 describe("read-only stack derivation", () => {
   it("reads v1's optional fields and refuses to interpret later schemas", () => {
@@ -74,4 +74,20 @@ describe("read-only stack derivation", () => {
     expect(inferPullRequestStacks([b2, a, a2, b], new Set())).toEqual([[a, a2], [b, b2]]);
     expect(inferPullRequestStacks([b2, a, a2, b, pr(5, "a3", "a")], new Set())).toEqual([[b, b2]]);
   });
+});
+
+it("indexes checkout and attachment evidence once per clone for all layers", () => {
+  for (const size of [5, 10, 20]) {
+    let visits = 0;
+    const threads = Array.from({ length: size }, (_, index) => ({
+      key: String(index), title: String(index), paths: [String(index)],
+      get attached() { visits++; return [index]; },
+    }));
+    const worktrees = threads.map(({ key }) => ({ path: key, branch: key }));
+    const bind = indexStackLayerBindings(worktrees, threads);
+    for (const [index, thread] of threads.entries()) {
+      expect(bind(thread.key, index)).toMatchObject({ role: "layer", thread: { key: thread.key } });
+    }
+    expect(visits).toBe(size);
+  }
 });

@@ -131,7 +131,7 @@ import {
 } from "./backend-registry-types";
 import {
   LIVE_THREAD_USAGE_FLUSH_INTERVAL_MS,
-  TOOL_INVOCATION_DELTA_FLUSH_INTERVAL_MS,
+  TOOL_INCIDENT_RETRY_INTERVAL_MS,
   USAGE_TURN_REPAIR_BATCH_LIMIT,
   USAGE_TURN_REPAIR_PEER_QUIET_MS,
 } from "./backend-registry-runtime-helpers";
@@ -204,6 +204,12 @@ type TokenMiserLedgerWriteOptions = {
   staleGateCards?: Set<string>;
 };
 
+type ToolOutputStream = {
+  total: ThreadToolInvocationRecord;
+  sinceAlert?: ThreadToolInvocationRecord;
+  alerted: boolean;
+};
+
 /** Collaborators the composition root builds for this module. */
 export interface ThreadUsageLedgerDependencies {
   readonly managedReviewService: ManagedReviewService;
@@ -222,7 +228,6 @@ export interface ThreadUsageLedgerHost extends Pick<RegistryHostPorts,
   | "turnLimitObservation"
 > {
   readonly codexBackendSummary: BackendSummary | undefined;
-  readonly registrySessionId: string;
   readonly registrySessionStartedAt: number;
   readonly resolveCodexLocalModelIdsFn: () => string[];
   readonly resolveTokenMiserEnabledFn: () => boolean;
@@ -465,7 +470,29 @@ export class ThreadUsageLedger {
 
   /** Replaces a pending live usage line; the hub stamps a terminal turn's end on it. */
   setPendingLiveThreadUsageLine(usageKey: string, line: PendingLiveThreadUsageLine): void {
+    const scope = this.pendingPricingScope(line);
+    const previous = this.pendingLiveThreadUsageLines.get(usageKey);
+    if (previous && this.pendingPricingScope(previous) !== scope) {
+      this.removePendingLiveThreadUsageLine(usageKey);
+    }
     this.pendingLiveThreadUsageLines.set(usageKey, line);
+    const index = this.pendingPricingByScope.get(scope) ?? new LivePricingLines();
+    index.set(usageKey, line.line);
+    this.pendingPricingByScope.set(scope, index);
+  }
+
+  private pendingPricingScope({ backend, line }: PendingLiveThreadUsageLine): string {
+    return JSON.stringify([backend, line.parentThreadId ?? line.threadId]);
+  }
+
+  private removePendingLiveThreadUsageLine(usageKey: string): void {
+    const previous = this.pendingLiveThreadUsageLines.get(usageKey);
+    if (!previous) return;
+    this.pendingLiveThreadUsageLines.delete(usageKey);
+    const scope = this.pendingPricingScope(previous);
+    const index = this.pendingPricingByScope.get(scope);
+    index?.delete(usageKey);
+    if (!index?.size) this.pendingPricingByScope.delete(scope);
   }
 
   /** Holds a gate's metadata until its usage is recorded; the Token Miser store reports each update. */
@@ -722,6 +749,8 @@ export class ThreadUsageLedger {
     PendingLiveThreadUsageLine
   >();
 
+  private readonly pendingPricingByScope = new Map<string, LivePricingLines>();
+
   private readonly pendingTokenMiserInterceptions = new Map<
     string,
     TokenMiserObjectMetadata
@@ -776,6 +805,7 @@ export class ThreadUsageLedger {
    * for this, so gate cards update in the order the store reported them.
    */
   private tokenMiserLivePublishChain: Promise<void> = Promise.resolve();
+  private savingTokenMiserGates?: Map<string, PendingLiveThreadUsageLine | undefined>;
   private tokenMiserLedgerPersistenceChain: Promise<void> = Promise.resolve();
 
   private readonly tokenMiserHistoryRepairs = new Map<string | undefined, Promise<void>>();
@@ -816,12 +846,7 @@ export class ThreadUsageLedger {
 
   private readonly threadPricingPublications = new Map<string, Promise<void>>();
 
-  /**
-   * Streamed command-output accounting waiting to be written, keyed by
-   * invocation id. Deltas fold together here instead of each one paying a
-   * sqlite read+write on the event hot path; see
-   * `TOOL_INVOCATION_DELTA_FLUSH_INTERVAL_MS`.
-   */
+  /** Only failed incident writes enter the retry queue. */
   private readonly pendingToolInvocationDeltas = new Map<
     string,
     ThreadToolInvocationRecord
@@ -830,16 +855,10 @@ export class ThreadUsageLedger {
   /** Ref-counted invocation ids queued or running on `toolInvocationDeltaFlushChain`. */
   private readonly inFlightToolInvocationDeltaIds = new Map<string, number>();
 
-  /**
-   * Full in-memory output totals for active commands. Flush windows clear the
-   * sqlite write buffer every 250ms, but warning thresholds must span those
-   * windows or a steady stream of small chunks never reaches the configured
-   * large-output boundary.
-   */
-  private readonly streamedToolInvocationOutputTotals = new Map<
-    string,
-    ThreadToolInvocationRecord
-  >();
+  private readonly streamsByTurn = new Map<string, Set<string>>();
+
+  /** Counts for active streams. Only alert boundaries release a delta to SQLite. */
+  private readonly streamedToolInvocationOutputTotals = new Map<string, ToolOutputStream>();
 
   /**
    * Short-lived polling samples used only for replay-amplification detection.
@@ -2762,7 +2781,7 @@ export class ThreadUsageLedger {
         && pending.line.threadId === params.threadId
         && (params.turnId === undefined || pending.line.turnId === params.turnId)
       ) {
-        this.pendingLiveThreadUsageLines.delete(usageLineId);
+        this.removePendingLiveThreadUsageLine(usageLineId);
       }
     }
   }
@@ -2777,10 +2796,7 @@ export class ThreadUsageLedger {
       !existing
       || pending.observationSequence > existing.observationSequence
     ) {
-      this.pendingLiveThreadUsageLines.set(
-        pending.line.usageLineId,
-        pending,
-      );
+      this.setPendingLiveThreadUsageLine(pending.line.usageLineId, pending);
     }
     this.scheduleLiveThreadUsageFlush();
   }
@@ -2886,7 +2902,7 @@ export class ThreadUsageLedger {
         continue;
       }
       pending.push(entry);
-      this.pendingLiveThreadUsageLines.delete(usageLineId);
+      this.removePendingLiveThreadUsageLine(usageLineId);
     }
     if (this.pendingLiveThreadUsageLines.size > 0) {
       this.scheduleLiveThreadUsageFlush();
@@ -2976,10 +2992,7 @@ export class ThreadUsageLedger {
       !newer
       || pending.observationSequence > newer.observationSequence
     ) {
-      this.pendingLiveThreadUsageLines.set(
-        pending.line.usageLineId,
-        pending,
-      );
+      this.setPendingLiveThreadUsageLine(pending.line.usageLineId, pending);
     }
     this.scheduleLiveThreadUsageFlush();
   }
@@ -3427,8 +3440,11 @@ export class ThreadUsageLedger {
     ) {
       const params = readRecord(event.notification.params);
       const threadId = readNonEmptyString(params?.threadId);
-      const turnId = readNonEmptyString(params?.turnId);
+      const turnId = readNonEmptyString(params?.turnId) ?? readNonEmptyString(readRecord(params?.turn)?.id);
       if (threadId && turnId) {
+        const scope = JSON.stringify([event.backend, threadId, turnId]);
+        this.clearToolStreams(scope);
+        this.context.stores.toolAccounting.finishToolTurn?.(event.backend, threadId, turnId);
         const key = taskMonitorThreadKey(event.backend, threadId);
         if (this.pendingAcpMonitorJobSuggestions.get(key)?.turnId === turnId) {
           this.pendingAcpMonitorJobSuggestions.delete(key);
@@ -3465,7 +3481,7 @@ export class ThreadUsageLedger {
     const observedItemType = event.notification.method === "item/completed"
       ? readNotificationItemType(event.notification)
       : undefined;
-    const invocation =
+    let invocation =
       readBloatDetection?.invocation
       ?? (observedForAccounting
         ? (
@@ -3489,14 +3505,43 @@ export class ThreadUsageLedger {
             now,
           }));
     if (!invocation) {
+      if (observedForAccounting && event.notification.method === "item/completed") {
+        this.context.stores.toolAccounting.observeToolCompletion?.(observedForAccounting, false);
+      }
       return;
     }
 
+    const stream = this.streamedToolInvocationOutputTotals.get(invocation.invocationId);
+    const method = event.notification.method;
+    if (method === "item/started" || method === "item/commandExecution/outputDelta") {
+      if (!stream && invocation.turnId) {
+        const scope = JSON.stringify([invocation.backend, invocation.threadId, invocation.turnId]);
+        if (!this.streamsByTurn.has(scope) && this.streamsByTurn.size >= 1024) {
+          this.clearToolStreams(this.streamsByTurn.keys().next().value!);
+        }
+        const ids = this.streamsByTurn.get(scope) ?? new Set<string>();
+        ids.add(invocation.invocationId);
+        this.streamsByTurn.set(scope, ids);
+      }
+      if (method === "item/started") {
+        // Starts provide attribution but no durable history or polling sample.
+        if (!stream) this.streamedToolInvocationOutputTotals.set(invocation.invocationId, { total: invocation, alerted: false });
+        return;
+      }
+    }
+    if (stream) {
+      const start = stream.total;
+      const sparse = !invocation.normalizedCommand || invocation.normalizedCommand === invocation.toolName;
+      invocation = {
+        ...invocation,
+        ...(sparse ? { normalizedCommand: start.normalizedCommand, category: start.category } : {}),
+        startedAt: start.startedAt ?? start.observedAt,
+        processId: invocation.processId ?? start.processId,
+        sessionId: invocation.sessionId ?? start.sessionId,
+      };
+    }
     if (event.notification.method === "item/commandExecution/outputDelta") {
-      // Streamed output never triggers noisy-polling detection (that only
-      // looks at `write_stdin`). Ordinary deltas can wait for the flush timer;
-      // a qualifying repeated-output or cap-hit boundary becomes durable
-      // before its live alert reaches listeners.
+      // Accumulate counters in memory, including across timer and shutdown flushes.
       const buffered = this.bufferStreamedToolInvocationDelta(invocation);
       const crossedLargeOutputBoundary =
         (
@@ -3529,9 +3574,11 @@ export class ThreadUsageLedger {
         if (!incident.shouldNotify) {
           return;
         }
+        buffered.stream.alerted = true;
+        buffered.stream.sinceAlert = undefined;
         const stored = await this.persistStreamedToolInvocationAlertBoundary({
           alert: incident.aggregate.alert,
-          invocationId: invocation.invocationId,
+          delta: buffered.delta,
         });
         await this.emitThreadToolAccountingUpdated({
           backend: stored.backend,
@@ -3545,10 +3592,16 @@ export class ThreadUsageLedger {
     const invocationWithStreamedOutput =
       mergeToolInvocationLifecycleWithStreamedOutput(
         invocation,
-        this.streamedToolInvocationOutputTotals.get(invocation.invocationId),
+        stream?.total,
       );
     if (event.notification.method === "item/completed") {
       this.streamedToolInvocationOutputTotals.delete(invocation.invocationId);
+      if (invocation.turnId) {
+        const scope = JSON.stringify([invocation.backend, invocation.threadId, invocation.turnId]);
+        const ids = this.streamsByTurn.get(scope);
+        ids?.delete(invocation.invocationId);
+        if (!ids?.size) this.streamsByTurn.delete(scope);
+      }
     }
     let shouldNotify = event.notification.method === "item/completed";
     const triggeredAlerts: ThreadToolInvocationAlert[] = [];
@@ -3600,14 +3653,7 @@ export class ThreadUsageLedger {
           invocationIds: rawLargeOutputDetection!.invocationIds,
         }
       : undefined;
-    const isVolatileDeferredCheck =
-      invocationWithStreamedOutput.category === "polling"
-      && (
-        invocationWithStreamedOutput.toolName === "wait"
-        || invocationWithStreamedOutput.toolName === "write_stdin"
-        || invocationWithStreamedOutput.toolName === "exec"
-        || invocationWithStreamedOutput.toolName === "sleep"
-      );
+    const isVolatileDeferredCheck = invocationWithStreamedOutput.category === "polling";
     const pollingRecord: PollingToolInvocationRecord = {
       ...invocationWithStreamedOutput,
       ...pollingMetadata,
@@ -3627,36 +3673,8 @@ export class ThreadUsageLedger {
             pollingRecord.yieldTimeMs ?? existingVolatile.yieldTimeMs,
         }
       : pollingRecord;
-    const shouldReadPersistedRecent =
-      !isVolatileDeferredCheck || volatileRecent.length < 5;
-    const rawPollingDetection =
-      toolOutputAlertPolicy.repeatedQueuedChecksEnabled
-      && typeof this.context.stores.toolAccounting.readRecentThreadToolInvocations === "function"
-      ? detectNoisyPolling({
-          current: mergedPollingRecord,
-          now,
-          recent: [
-            ...volatileRecent,
-            ...(shouldReadPersistedRecent
-              ? this.context.stores.toolAccounting.readRecentThreadToolInvocations({
-                  backend: invocationWithStreamedOutput.backend,
-                  limit:
-                    invocationWithStreamedOutput.toolName === "commandExecution"
-                      ? 50
-                      : 12,
-                  ...(invocationWithStreamedOutput.toolName === "wait"
-                    ? {}
-                    : {
-                        processId: invocationWithStreamedOutput.processId,
-                        sessionId: invocationWithStreamedOutput.sessionId,
-                      }),
-                  since: toolAccountingLookbackSince(now),
-                  threadId: invocationWithStreamedOutput.threadId,
-                  toolName: invocationWithStreamedOutput.toolName,
-                })
-              : []),
-          ],
-        })
+    const rawPollingDetection = isVolatileDeferredCheck && toolOutputAlertPolicy.repeatedQueuedChecksEnabled
+      ? detectNoisyPolling({ current: mergedPollingRecord, now, recent: volatileRecent })
       : undefined;
     const pollingIncident = rawPollingDetection
       ? mergeLargeToolOutputIncident({
@@ -3729,10 +3747,15 @@ export class ThreadUsageLedger {
           ? "large-output"
           : deterministicNoisyReason;
 
-    // Wait only if an earlier delta flush or alert-boundary write for THIS
-    // invocation is queued or in flight, and absorb any still-buffered delta
-    // for THIS invocation into the lifecycle write below rather than draining
-    // unrelated threads' 250ms coalescing windows.
+    if (event.notification.method === "item/completed") {
+      this.context.stores.toolAccounting.observeToolCompletion?.(invocationWithStreamedOutput, Boolean(stream?.alerted));
+    }
+
+    // The incident explorer needs flagged cases. Routine calls should never
+    // cause a write, a history summary scan or a viewer notification.
+    if (!noisyReason && !stream?.alerted) return;
+
+    // An alert on this stream must land before its terminal update.
     while ((this.inFlightToolInvocationDeltaIds.get(invocation.invocationId) ?? 0) > 0) {
       await this.toolInvocationDeltaFlushChain;
     }
@@ -3761,7 +3784,9 @@ export class ThreadUsageLedger {
         ? [readBloatIncident.aggregate.alert]
         : []),
     ];
-    if (isVolatileDeferredCheck && !largeOutputDetection) {
+    const shellPollBoundary = shouldPersistPollingAlert && invocation.toolName === "commandExecution"
+      && event.notification.method === "item/completed";
+    if (!shellPollBoundary && isVolatileDeferredCheck && !largeOutputDetection && !readBloatDetection && !deterministicNoisyReason) {
       if (
         pollingDetection
         && shouldPersistPollingAlert
@@ -3790,12 +3815,8 @@ export class ThreadUsageLedger {
     if (pendingDeltaForInvocation) {
       this.pendingToolInvocationDeltas.delete(invocation.invocationId);
     }
-    // On terminal completion (`status !== "in_progress"`), sqlite takes
-    // `MAX(existing, incoming)`, so passing `invocationWithStreamedOutput`
-    // (which carries the full streamed total across prior flushes + the
-    // un-flushed delta) lands both in one commit. For an `in_progress`
-    // lifecycle event arriving after a delta, sqlite sums `existing + incoming`,
-    // so carry only the un-flushed delta to avoid double-counting prior flushes.
+    // SQLite takes the maximum for terminal totals but sums in-progress
+    // writes. Only include failed deltas in an in-progress update.
     const invocationWithUnflushedDelta =
       event.notification.method === "item/completed"
         ? invocationWithStreamedOutput
@@ -3806,7 +3827,7 @@ export class ThreadUsageLedger {
             )
           : invocation;
     const previousNoisyInvocationIds =
-      pollingDetection && previousPersistedPollingCount === undefined
+      pollingDetection && !shellPollBoundary && previousPersistedPollingCount === undefined
         ? pollingDetection.invocationIds.filter(
             (invocationId) => invocationId !== invocation.invocationId,
           )
@@ -3826,6 +3847,20 @@ export class ThreadUsageLedger {
         : {}),
       ...(suggestedPrompt ? { suggestedPrompt } : {}),
     };
+    const peers = this.reserveIncidentStreams(largeOutputNotifying ? largeOutputDetection?.alert : undefined, invocation.invocationId);
+    const evidence = [...peers];
+    if (shellPollBoundary && rawPollingDetection) {
+      const ids = new Set(rawPollingDetection.invocationIds);
+      for (const prior of volatileRecent) {
+        if (prior.invocationId !== invocation.invocationId && ids.has(prior.invocationId)) {
+          evidence.push({ ...prior, noisy: true, noisyReason: "repeat-polling-output", source: "live" });
+        }
+      }
+    }
+    // A completion can trigger the aggregate while its peers are streaming.
+    // Give their terminal handlers the same barrier as a delta-triggered alert.
+    const peerWrite = peers.length ? Promise.withResolvers<void>() : undefined;
+    if (peerWrite) this.toolInvocationDeltaFlushChain = this.toolInvocationDeltaFlushChain.then(() => peerWrite.promise);
     let stored: ThreadToolInvocationRecord;
     try {
       if (
@@ -3833,6 +3868,7 @@ export class ThreadUsageLedger {
       ) {
         stored = await this.context.stores.toolAccounting.persistThreadToolInvocationBoundary({
           alerts: alertsToPersist,
+          ...(evidence.length ? { evidence } : {}),
           invocation: invocationToPersist,
           noisyInvocationIds: previousNoisyInvocationIds,
           ...(previousNoisyInvocationIds.length
@@ -3840,6 +3876,7 @@ export class ThreadUsageLedger {
             : {}),
         });
       } else {
+        for (const row of evidence) await this.context.stores.toolAccounting.upsertThreadToolInvocation({ invocation: row });
         stored = await this.context.stores.toolAccounting.upsertThreadToolInvocation({
           invocation: invocationToPersist,
         });
@@ -3872,7 +3909,11 @@ export class ThreadUsageLedger {
       if (pendingDeltaForInvocation) {
         this.requeueFailedToolInvocationDelta(pendingDeltaForInvocation);
       }
+      for (const row of peers) this.requeueFailedToolInvocationDelta(row);
       throw error;
+    } finally {
+      for (const row of peers) this.unmarkToolInvocationDeltaInFlight(row.invocationId);
+      peerWrite?.resolve();
     }
     if (pollingDetection && shouldPersistPollingAlert) {
       this.persistedToolInvocationAlertCounts.set(
@@ -3902,54 +3943,59 @@ export class ThreadUsageLedger {
     }
   }
 
-  private bufferStreamedToolInvocationDelta(
-    invocation: ThreadToolInvocationRecord,
-  ): {
-    current: ThreadToolInvocationRecord;
-    previousOutputChars: number;
-  } {
-    const accumulated = this.pendingToolInvocationDeltas.get(
-      invocation.invocationId,
-    );
-    const pending = accumulated
-      ? mergeStreamedToolInvocationDeltas(accumulated, invocation)
-      : invocation;
-    const accumulatedTotal = this.streamedToolInvocationOutputTotals.get(
-      invocation.invocationId,
-    );
-    const current = accumulatedTotal
-      ? mergeStreamedToolInvocationDeltas(accumulatedTotal, invocation)
-      : invocation;
-    this.pendingToolInvocationDeltas.set(
-      invocation.invocationId,
-      pending,
-    );
-    this.streamedToolInvocationOutputTotals.set(invocation.invocationId, current);
-    this.scheduleStreamedToolInvocationFlush();
-    return {
-      current,
-      previousOutputChars: accumulatedTotal?.outputChars ?? 0,
-    };
+  private clearToolStreams(scope: string): void {
+    for (const id of this.streamsByTurn.get(scope) ?? []) this.streamedToolInvocationOutputTotals.delete(id);
+    this.streamsByTurn.delete(scope);
   }
 
-  /**
-   * Replace the threshold-crossing delta's ordinary buffered write with one
-   * durable invocation-plus-alert boundary. Reserving the pending delta before
-   * joining the flush chain prevents a timer drain from stealing it, while the
-   * chain still guarantees that any older window lands first.
-   */
+  private bufferStreamedToolInvocationDelta(invocation: ThreadToolInvocationRecord) {
+    const id = invocation.invocationId;
+    const previous = this.streamedToolInvocationOutputTotals.get(id);
+    const current = previous ? mergeStreamedToolInvocationDeltas(previous.total, invocation) : invocation;
+    // The first alert can use the running total. Subsequent escalations must
+    // add only the bytes since the previous alert to the in-progress row.
+    const delta = !previous?.alerted
+      ? current
+      : previous.sinceAlert
+        ? mergeStreamedToolInvocationDeltas(previous.sinceAlert, invocation)
+        : invocation;
+    const stream: ToolOutputStream = {
+      total: current,
+      sinceAlert: delta,
+      alerted: previous?.alerted ?? false,
+    };
+    this.streamedToolInvocationOutputTotals.set(id, stream);
+    return { current, previousOutputChars: previous?.total.outputChars ?? 0, delta, stream };
+  }
+
+  /** Only the bounded alert membership can contribute earlier streams. Reserve
+   * their counters before yielding so an escalation cannot charge them twice. */
+  private reserveIncidentStreams(alert: ThreadToolInvocationAlert | undefined, trigger: string) {
+    const evidence: ThreadToolInvocationRecord[] = [];
+    for (const id of alert?.invocationIds ?? []) {
+      const stream = this.streamedToolInvocationOutputTotals.get(id);
+      if (id === trigger || !stream || stream.alerted) continue;
+      stream.alerted = true;
+      stream.sinceAlert = undefined;
+      this.markToolInvocationDeltaInFlight(id);
+      evidence.push({
+        ...stream.total, noisy: true, noisyReason: "large-output", source: "live",
+        outputState: stream.total.outputTruncated ? "truncated" : "available",
+      });
+    }
+    return evidence;
+  }
+
   private persistStreamedToolInvocationAlertBoundary(params: {
     alert: ThreadToolInvocationAlert;
-    invocationId: string;
+    delta: ThreadToolInvocationRecord;
   }): Promise<ThreadToolInvocationRecord> {
-    const pending = this.pendingToolInvocationDeltas.get(params.invocationId);
-    if (!pending) {
-      return Promise.reject(
-        new Error(`Missing streamed tool invocation boundary ${params.invocationId}`),
-      );
-    }
-    this.pendingToolInvocationDeltas.delete(params.invocationId);
-    this.markToolInvocationDeltaInFlight(params.invocationId);
+    const { invocationId } = params.delta;
+    const evidence = this.reserveIncidentStreams(params.alert, invocationId);
+    const retry = this.pendingToolInvocationDeltas.get(invocationId);
+    this.pendingToolInvocationDeltas.delete(invocationId);
+    const pending = retry ? mergeStreamedToolInvocationDeltas(retry, params.delta) : params.delta;
+    this.markToolInvocationDeltaInFlight(invocationId);
     const invocation = {
       ...pending,
       noisy: true,
@@ -3965,9 +4011,11 @@ export class ThreadUsageLedger {
         ) {
           return await this.context.stores.toolAccounting.persistThreadToolInvocationBoundary({
             alerts: [params.alert],
+            ...(evidence.length ? { evidence } : {}),
             invocation,
           });
         }
+        for (const row of evidence) await this.context.stores.toolAccounting.upsertThreadToolInvocation({ invocation: row });
         const stored = await this.context.stores.toolAccounting.upsertThreadToolInvocation({
           invocation,
         });
@@ -3981,9 +4029,11 @@ export class ThreadUsageLedger {
         return stored;
       } catch (error) {
         this.requeueFailedToolInvocationDelta(invocation);
+        for (const row of evidence) this.requeueFailedToolInvocationDelta(row);
         throw error;
       } finally {
-        this.unmarkToolInvocationDeltaInFlight(params.invocationId);
+        this.unmarkToolInvocationDeltaInFlight(invocationId);
+        for (const row of evidence) this.unmarkToolInvocationDeltaInFlight(row.invocationId);
       }
     });
     this.toolInvocationDeltaFlushChain = persisted.then(
@@ -4046,14 +4096,13 @@ export class ThreadUsageLedger {
     this.pendingToolInvocationDeltaTimer = setTimeout(() => {
       this.pendingToolInvocationDeltaTimer = undefined;
       void this.flushStreamedToolInvocationDeltas();
-    }, TOOL_INVOCATION_DELTA_FLUSH_INTERVAL_MS);
+    }, TOOL_INCIDENT_RETRY_INTERVAL_MS);
     this.pendingToolInvocationDeltaTimer.unref?.();
   }
 
   /**
-   * Write every accumulated stream-output record. Callers get a promise for
-   * their own flush *and* for any flush already in flight, so the terminal
-   * `item/completed` write always follows the deltas it came after.
+   * Drain failed incident writes after earlier boundaries on the same chain.
+   * Routine live counters never enter this queue, including at shutdown.
    */
   flushStreamedToolInvocationDeltas(): Promise<void> {
     const flushed = this.toolInvocationDeltaFlushChain.then(() =>
@@ -5300,11 +5349,11 @@ export class ThreadUsageLedger {
           : entry.disposition === "passed_through"
             ? `Evaluate ${entry.toolName} output`
           : `Gate ${entry.toolName} output`,
+        // Gates are terminal at creation. Only unfinished work needs process
+        // and registry IDs for orphan recovery on the next startup.
         status: "success",
         createdAt: entry.createdAt,
         updatedAt: entry.createdAt,
-        ownerRuntimeInstanceId: this.host().runtimeInstanceId,
-        ownerRegistrySessionId: this.host().registrySessionId,
         backend: tokenMiserMetadataBackend(entry),
         agentName: "Token Miser",
         ...(entry.helperUsage?.model
@@ -5352,8 +5401,9 @@ export class ThreadUsageLedger {
   publishLiveTokenMiserLedgerEntryInOrder(
     entry: TokenMiserObjectMetadata,
   ): Promise<void> {
+    const tracked = this.pendingTokenMiserInterceptions.has(entry.objectId);
     const publish = this.tokenMiserLivePublishChain.then(() =>
-      this.publishLiveTokenMiserLedgerEntry(entry),
+      this.publishLiveTokenMiserLedgerEntry(entry, tracked),
     );
     this.tokenMiserLivePublishChain = publish.catch(() => undefined);
     return publish;
@@ -5361,6 +5411,7 @@ export class ThreadUsageLedger {
 
   private async publishLiveTokenMiserLedgerEntry(
     entry: TokenMiserObjectMetadata,
+    tracked: boolean,
   ): Promise<void> {
     if (this.context.lifecycle.closed) {
       return;
@@ -5382,9 +5433,18 @@ export class ThreadUsageLedger {
             threadId: entry.threadId,
           })
         : undefined;
-    const linesById = new Map(storedLines.map((line) => [line.usageLineId, line]));
-    for (const { backend, line } of this.pendingLiveThreadUsageLines.values()) {
-      if (backend === entryBackend && (line.parentThreadId ?? line.threadId) === entry.threadId) linesById.set(line.usageLineId, line);
+    // A terminal save can retire this gate during either read or while
+    // the publish is queued. Never put a settled card back in the live rail.
+    const retired = () => tracked && !this.pendingTokenMiserInterceptions.has(entry.objectId);
+    if (retired()) return;
+    const pending = this.pendingPricingByScope.get(JSON.stringify([entryBackend, entry.threadId]));
+    // Keep stored ordering on replacement, then append only the two rows
+    // that can price this gate. Other buffered helpers are unrelated.
+    const linesById = new Map(storedLines.map((line) =>
+      [line.usageLineId, pending?.get(line.usageLineId) ?? line] as const,
+    ));
+    for (const line of [pending?.forSource(monitorId), pending?.forParent(entry.threadId, entry.turnId)]) {
+      if (line) linesById.set(line.usageLineId, line);
     }
     const scopeKey = this.liveTokenMiserScopeKey(entry.threadId, entryBackend);
     const live = this.liveTokenMiserUsageLines.get(scopeKey);
@@ -5411,15 +5471,26 @@ export class ThreadUsageLedger {
       )
     ) {
       if (typeof this.context.stores.usage.upsertThreadUsageLines === "function") {
-        this.bufferLiveThreadUsageLine({
+        const helper = {
           backend: entryBackend,
           line: artifact.gateUsageLine,
           observationSequence: ++this.liveThreadUsageObservationSequence,
-        });
-      } else if (typeof this.context.stores.usage.upsertThreadUsageLine === "function") {
+        };
+        // The terminal save owns this write until it either commits or
+        // returns the original observation to the normal retry buffer.
+        if (this.savingTokenMiserGates?.has(entry.objectId)) {
+          this.savingTokenMiserGates.set(entry.objectId, helper);
+        } else {
+          this.bufferLiveThreadUsageLine(helper);
+        }
+      } else if (
+        !this.savingTokenMiserGates?.has(entry.objectId)
+        && typeof this.context.stores.usage.upsertThreadUsageLine === "function"
+      ) {
         await this.context.stores.usage.upsertThreadUsageLine({
           line: artifact.gateUsageLine,
         });
+        if (retired()) return;
         logUnpricedThreadUsageLine(artifact.gateUsageLine);
       }
     }
@@ -5575,9 +5646,20 @@ export class ThreadUsageLedger {
     // Pacing lets later flushes arrive before an earlier batch writes. Keep
     // their database writes in call order, independently of the live publish
     // chain. A failed batch rejects its caller without blocking the next one.
-    const persisted = this.tokenMiserLedgerPersistenceChain.then(() =>
-      this.writeTokenMiserLedgerEntries(metadata, options),
-    );
+    const persisted = this.tokenMiserLedgerPersistenceChain.then(async () => {
+      if (options.historical || !metadata.length) return this.writeTokenMiserLedgerEntries(metadata, options);
+      this.savingTokenMiserGates = new Map(metadata.map((entry) => [entry.objectId, undefined]));
+      try {
+        return await this.writeTokenMiserLedgerEntries(metadata, options);
+      } catch (error) {
+        for (const helper of this.savingTokenMiserGates.values()) {
+          if (helper) this.requeueFailedLiveThreadUsageLine(helper);
+        }
+        throw error;
+      } finally {
+        this.savingTokenMiserGates = undefined;
+      }
+    });
     this.tokenMiserLedgerPersistenceChain = persisted.then(() => undefined, () => undefined);
     return persisted;
   }
@@ -5669,8 +5751,8 @@ export class ThreadUsageLedger {
           });
           const existingSubAgent = existingSubAgents.get(tokenMiserMonitorId(entry));
           // Compare the same stable projection before building display text.
-          // Owner ids change every process; parentTurnId still participates
-          // so old cards acquire the rail's turn nesting on reconciliation.
+          // Leave older cards with owner IDs alone unless their accounting
+          // or the rail's parent-turn nesting actually changes.
           if (
             !options.chargesOnly && (!existingSubAgent
             || tokenMiserSubAgentProjectionChanged(
@@ -5724,6 +5806,8 @@ export class ThreadUsageLedger {
       // only the version we persisted; its replacement stays live and pending
       // until a later flush records it.
       const settledEntries = options.historical ? [] : entries.filter((entry) => {
+        // The charge is durable even if a notification or later thread fails.
+        this.savingTokenMiserGates?.delete(entry.objectId);
         const pending = this.pendingTokenMiserInterceptions.get(entry.objectId);
         return pending === undefined || pending === entry;
       });

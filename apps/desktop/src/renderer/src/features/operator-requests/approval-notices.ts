@@ -27,7 +27,7 @@ import {
 } from "@pwragent/shared/pending-request-response";
 import { openExternalUrl } from "../../lib/open-external-url";
 import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
-import { approvalDisplayCommand } from "../thread-detail/approval-display-command";
+import { approvalDisplayCommand } from "@pwragent/shared/approval-display-command";
 import { cleanComposerErrorMessage } from "../composer/composer-error-message";
 import type { TodoSplitMenuEntry } from "../thread-todos/TodoSplitButton";
 import { ciApprovalCheckText, threadTodoCiApprovals } from "../thread-todos/thread-todo-ci-approval";
@@ -35,8 +35,8 @@ import {
   APPROVAL_STILL_OPEN_MESSAGE,
   approvalChoices,
   type ApprovalChoice,
-} from "./approval-choices";
-import { operatorWaitLabel, type OperatorWait } from "./operator-waits";
+} from "@pwragent/shared/approval-choices";
+import { operatorWaitLabel, type OperatorWait } from "@pwragent/shared/operator-waits";
 
 const APPROVAL_NOTICE_PREFIX = "operator-approval:";
 const NO_TODOS: readonly ThreadTodo[] = [];
@@ -139,7 +139,7 @@ export function buildApprovalNotices(input: ApprovalNoticeInput): AppNoticeToast
   return notices;
 }
 
-/** Allow answers first, then Decline and Cancel turn below a rule. */
+/** Allow answers first, then decline and cancellation choices below a rule. */
 function approvalMenuEntries(
   wait: OperatorWait,
   onAnswer: (wait: OperatorWait, choice: ApprovalChoice) => void,

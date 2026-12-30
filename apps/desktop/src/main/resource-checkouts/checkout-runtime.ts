@@ -78,10 +78,11 @@ export async function initializeResourceCheckouts(
   } catch (error) {
     warn(error);
   }
+  const primaryMachinePool = await checkoutRootCanHostMachine(root, resolvePwragentRoot({ env: {} }), true);
   if (machineId && /^mach_[0-9a-f-]{36}$/i.test(machineId)) {
     const identity = JSON.stringify([machineId, evidence.hostBinding ?? null]);
     machineUnresolved = OWNERSHIP_CONFLICTS.alternateRoot;
-    if (await checkoutRootCanHostMachine(root, resolvePwragentRoot({ env: {} }), isPackaged)) {
+    if (!isPackaged || primaryMachinePool) {
       try { machineStore = await openCheckoutStorage(() => openMachineCheckoutStorage(root, identity)); }
       catch (error) {
         warn(error);
@@ -111,7 +112,7 @@ export async function initializeResourceCheckouts(
   });
   runtime = new DesktopResourceCheckoutService({
     viewer: { instanceId, profile, machineId, instanceLabel: defaultInstanceLabel() },
-    machineStore, machineUnresolved, adoptMachineStore, machineCpuCount: cpus().length, externalStore, externalUnresolved,
+    machineStore, machineUnresolved, adoptMachineStore, machineCpuCount: cpus().length, primaryMachinePool, externalStore, externalUnresolved,
     readBindings: () => readExternalCheckoutBindings(root).bindings, openExternalStore,
     bindings, factoryCpuBindings, allowAgentDrafts, approvedLabCheckouts, agentToolsEnabled, machineCpuBudgetPublisher, warn,
     bootId: evidence.hostBinding ? evidence.bootId : undefined,

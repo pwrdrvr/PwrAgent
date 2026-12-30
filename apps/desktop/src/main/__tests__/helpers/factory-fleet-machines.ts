@@ -25,7 +25,7 @@ import { buildDeliveryLoopDispatchPrompt } from "../../factory/factory-delivery-
 import { createFactoryDispatchHost } from "../../factory/factory-dispatch-host";
 import { createFactoryFederationPlacementService, factoryPeerLoad } from "../../factory/factory-federation-placement";
 import { createFactoryFleetCommands } from "../../factory/factory-fleet-command";
-import { createDesktopFactoryFleet } from "../../factory/factory-fleet-wiring";
+import { createDesktopFactoryFleet, placementAvailability } from "../../factory/factory-fleet-wiring";
 import { createFactoryHeldWork } from "../../factory/factory-held-work";
 import { factoryLaunchAuthority } from "../../factory/factory-launch-authority";
 import { createFactoryRemoteDispatch } from "../../factory/factory-peer-dispatch";
@@ -288,7 +288,10 @@ tracked = true
       saveFactorySetupAssignment: saveAssignment,
       readFactorySetupProject: readProject,
       readFactoryReconciliationEnvironment: environment,
-      listFactoryProjectSkills: async () => ({ skills: FACTORY_PR_LATE_SKILLS.map((name) => ({ name })) }),
+      listFactoryProjectSkills: async () => ({
+        skills: FACTORY_PR_LATE_SKILLS.map((name) => ({ name })),
+        auditCatalog: { codex: [...FACTORY_PR_LATE_SKILLS] },
+      }),
     };
     const fleet = createDesktopFactoryFleet({
       service: service as never,
@@ -298,7 +301,7 @@ tracked = true
       } as never,
       config: { read: (section) => config.read(section) },
       settings: { writeConfigPatchTargeted: async ({ factory: patch }: { factory: Record<string, unknown> }) => { await write(patch); } } as never,
-      spend: { used: (key, day) => spendStore.used(key, day) },
+      usedTodayUsd: (key) => spendStore.used(key, Math.floor(now() / 86_400_000)) / 1_000_000,
       workHolders: new SqliteFactoryWorkHolderStore(db),
       placedWork: async (repositoryKeys) => await heldWork.placedWork(repositoryKeys),
       localLabel: () => spec.label,
@@ -375,7 +378,7 @@ tracked = true
       probeLocalLoadStatus: async () => factoryPeerLoad(load()),
       probePeerLoadStatus: async (peer) => factoryPeerLoad(await remote(peer).getLoadStatus()),
       readLocalAvailability: () => fleet.localAvailability(),
-      readPeerAvailability: async (peer) => await fleet.peerAvailability(peer),
+      peerAvailabilityFor: placementAvailability(fleet),
       projectMembers: (repositoryKey) => fleet.projectMembers(repositoryKey),
       localEnrolled: () => fleet.localEnrolled(),
       dispatchLocal: async ({ prompt, existingThreadId }) => {

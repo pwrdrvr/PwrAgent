@@ -9,9 +9,9 @@ import {
   MCP_PROJECT_TOOL_APPROVAL_CHOICE_META_KEY,
   MCP_PROJECT_TOOL_APPROVAL_OFFER_META_KEY,
 } from "@pwragent/shared/contracts/mcp-connections";
-import { createMcpElicitationState } from "../../thread-detail/mcp-elicitation";
-import { approvalChoices } from "../approval-choices";
-import type { OperatorWait } from "../operator-waits";
+import { createMcpElicitationState } from "@pwragent/shared/mcp-elicitation";
+import { approvalChoices } from "@pwragent/shared/approval-choices";
+import type { OperatorWait } from "@pwragent/shared/operator-waits";
 
 function forgeWait(meta: Record<string, unknown>): OperatorWait {
   const mcp = createMcpElicitationState({
@@ -47,7 +47,7 @@ describe("approvalChoices for a forge approval", () => {
     expect(choices.alternatives.map((choice) => choice.label)).toEqual([
       "Always allow Codex in pwrdrvr/PwrAgent",
       "Always allow gpt-5.5 in pwrdrvr/PwrAgent",
-      "Cancel turn",
+      "Cancel request",
     ]);
     const remember = choices.alternatives.find((choice) => choice.id === "remember:agent_model")!;
     expect(remember.effect).toBe("allow");

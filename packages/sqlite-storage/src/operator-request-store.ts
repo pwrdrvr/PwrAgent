@@ -18,6 +18,7 @@ type AsyncQuestionRow = {
 
 /** Resolved questions and seen marks older than this are pruned at start. */
 export const OPERATOR_REQUEST_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+export const OPERATOR_DEPENDENCY_REQUEST_SEEN_RETENTION_MS = 365 * 24 * 60 * 60 * 1000;
 
 /**
  * An open question is a pending operator request, the same class of record as
@@ -185,10 +186,15 @@ export class OperatorRequestStore implements OperatorRequestStorage {
    */
   prune(now: number): void {
     const cutoff = now - OPERATOR_REQUEST_RETENTION_MS;
+    // Nothing here says whether a Continue After request still stands: its
+    // wait can live on a peer. Its mark (operatorDependencyRequestItemKey)
+    // is kept long past any wait instead.
+    const requestCutoff = now - OPERATOR_DEPENDENCY_REQUEST_SEEN_RETENTION_MS;
     // The keys built here are operatorQuestionItemKey and operatorTodoItemKey,
     // including the review:<id> cards projected by threadReviewTodo.
     const staleSeen = `FROM operator_seen_items
       WHERE seen_at < ?
+        AND (item_key NOT LIKE 'dependency-request:%' OR seen_at < ?)
         AND item_key NOT IN (
           SELECT 'question:' || backend || ':' || thread_id || ':' || message_id
             FROM operator_async_questions WHERE status = 'open'
@@ -206,7 +212,7 @@ export class OperatorRequestStore implements OperatorRequestStorage {
             WHERE status != 'open' AND resolved_at < ?) AS questions,
           (SELECT COUNT(*) ` + staleSeen + ") AS seen",
       )
-      .get(cutoff, cutoff) as { questions: number; seen: number };
+      .get(cutoff, cutoff, requestCutoff) as { questions: number; seen: number };
     // A clean start writes nothing.
     if (stale.questions === 0 && stale.seen === 0) return;
     this.stateDb.raw.transaction(() => {
@@ -217,7 +223,7 @@ export class OperatorRequestStore implements OperatorRequestStorage {
         .run(cutoff);
       this.stateDb.raw
         .prepare("DELETE " + staleSeen)
-        .run(cutoff);
+        .run(cutoff, requestCutoff);
     })();
   }
 }

@@ -341,7 +341,7 @@ export type NavigationDetailRegistry = Pick<
   | "readNavigationThreadLink"
   | "readSelectedWorkspaceGitStatus"
   | "resolveThread"
-> & Partial<Pick<DesktopBackendRegistry, "findUnrecordedWorktreeCheckpoint" | "resolveNativeSubAgentsForThread" | "queueGeneration">>;
+> & Partial<Pick<DesktopBackendRegistry, "getScheduledReturn" | "findUnrecordedWorktreeCheckpoint" | "resolveNativeSubAgentsForThread" | "queueGeneration">>;
 
 type ActionHistorySnapshot = {
   version: string;
@@ -419,10 +419,11 @@ export class NavigationDetailService {
     const storedLaunchpad = projectedLaunchpad && !options?.includeLocalAgentDraft
       ? redactLaunchpadAgentDraft(projectedLaunchpad) : projectedLaunchpad;
     const inspectPath = storedLaunchpad?.federationTarget?.scope === "remote" ? undefined : storedLaunchpad?.directoryPath;
-    const [environmentOptions, directoryGitStatus] = inspectPath ? await Promise.all([
+    const [environmentOptions, gitSample] = inspectPath ? await Promise.all([
       listCodexEnvironmentOptions(inspectPath),
-      this.registry.readSelectedWorkspaceGitStatus(inspectPath),
+      this.registry.readSelectedWorkspaceGitStatus(inspectPath).then((status) => ({ status, fetchedAt: Date.now() })),
     ]) : [undefined, undefined];
+    const directoryGitStatus = gitSample?.status;
     const launchpad: NavigationLaunchpadConfiguration | undefined = storedLaunchpad ? {
       backend: storedLaunchpad.backend,
       codexModelProviderId: storedLaunchpad.codexModelProviderId,
@@ -470,6 +471,8 @@ export class NavigationDetailService {
       protocol: NAVIGATION_QUERY_PROTOCOL_VERSION,
       revision: configRevision,
       ...(request.knownRevision === configRevision ? { unchanged: true, directoryKey: request.directoryKey } : payload),
+      // Observation time orders reads without changing the content revision.
+      ...(request.knownRevision !== configRevision && gitSample?.status ? { gitStatusFetchedAt: gitSample.fetchedAt } : {}),
     };
     if (responseBytes(response) > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
       throw new NavigationQueryError("navigation_item_too_large", "Selected launchpad configuration exceeds the bounded detail budget.");
@@ -765,8 +768,10 @@ export class NavigationDetailService {
     // exists. Viewers on other instances get the owner's answer.
     const workspaceHibernated = workspaceMissing ? undefined
       : checkoutHibernation.progress ?? describeHibernatedThreadWorkspace(thread, checkoutHibernation.restoring);
+    const scheduledReturn = this.registry.getScheduledReturn?.(thread);
     const configuration = {
       ...thread,
+      ...(scheduledReturn ? { scheduledReturn } : {}),
       ...(environmentOptions ? { codexEnvironmentOptions: environmentOptions } : {}),
       ...(primaryGitRepository ? { primaryGitRepository } : {}),
       ...(workspaceMissing ? { workspaceMissing } : {}),

@@ -37,7 +37,7 @@ function profile() {
   const file = join(directory, "state.db");
   let db: StateDb;
   onTestFinished(() => {
-    if (db.raw.open) db.close();
+    if (db?.raw.open) db.close();
     rmSync(directory, { recursive: true, force: true });
   });
   return (options: Partial<DesktopDomainOptions> = {}, platform?: DesktopPlatformServices) => {
@@ -55,22 +55,22 @@ function profile() {
 }
 
 it.each(["cancel", "expire"])("refuses a rename if the caller cancels or times out during hashing (%s)", async event => {
-  const start = Date.now();
-  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  const start = performance.now();
+  const clock = vi.spyOn(performance, "now").mockReturnValue(start);
   onTestFinished(() => { clock.mockRestore(); });
   const renameThread = vi.fn();
   const owner = profile()({ threadService: ownerCapabilities({ renameThread }).threads, origin: () => "viewer" });
   const command = await rename();
   const controller = new AbortController();
   const caller = {
-    ...context, signal: controller.signal, deadlineAt: start + 1000,
+    ...context, signal: controller.signal, monotonicDeadline: start + 1000,
     threadAuthority: decideThreadAuthority({ actor: "viewer", directAdmin: false, canOperate: true, fullThreadAccess: true }),
   };
   const { writes } = await measureSqliteWrites(async () => {
     // Dispatch runs synchronously through the first check and yields to the digest.
     const pending = owner.dispatch(command, caller);
     if (event === "cancel") controller.abort();
-    else clock.mockReturnValue(caller.deadlineAt);
+    else clock.mockReturnValue(caller.monotonicDeadline);
     await expect(pending).rejects.toMatchObject({ code: event === "cancel" ? E.ERR_CANCELLED : E.ERR_DEADLINE_EXCEEDED });
   });
   expect(writes.commits).toBe(0);
@@ -92,7 +92,7 @@ it("commits one admission, dispatch and outcome, then rechecks rename authority 
   const owner = open(options);
   await expect(owner.dispatch(command, { ...context, signal: AbortSignal.abort() }))
     .rejects.toMatchObject({ code: E.ERR_CANCELLED });
-  await expect(owner.dispatch(command, { ...context, deadlineAt: Date.now() - 1 }))
+  await expect(owner.dispatch(command, { ...context, monotonicDeadline: performance.now() - 1 }))
     .rejects.toMatchObject({ code: E.ERR_DEADLINE_EXCEEDED });
   expect(() => owner.receipt(lookup, context)).toThrow(expect.objectContaining({ code: E.ERR_RESOURCE_NOT_FOUND }));
   expect(renameThread).not.toHaveBeenCalled();
@@ -144,8 +144,8 @@ it("rejects unavailable operations before admission and rechecks revocation afte
 it("denies every registered operation without its feature or grants", async () => {
   const open = profile();
   const denied = { code: E.ERR_SCOPE_DENIED };
-  expect(Object.keys(queries)).toHaveLength(87);
-  expect(Object.keys(commands)).toHaveLength(167);
+  expect(Object.keys(queries)).toHaveLength(88);
+  expect(Object.keys(commands)).toHaveLength(168);
   for (const grants of [8191n, 0n]) {
     const owner = open({ capabilities: () => grants ? [] : FEDERATION_CAPABILITIES });
     const caller = { ...context, grants };
@@ -598,6 +598,15 @@ it("retires TCP leases for every viewer of a removed service and keeps other ser
   expect(owner.tcpOpen).toHaveBeenCalledOnce();
 });
 
+it("copies only the requested declaration when leasing one of many ports on a thread", async () => {
+  const owner = tcpOwner();
+  for (let port = 8000; port < 8031; port++) await owner.advertise(port);
+  const service = await owner.advertise(8031);
+  await owner.lease(service);
+  const rows = await Promise.all(owner.list.mock.results.map(result => result.value));
+  expect(rows.flat().length).toBeLessThanOrEqual(2);
+});
+
 it("removes a renewed TCP lease's service without rediscovering unrelated threads", async () => {
   const owner = tcpOwner(16);
   const input = await owner.renew(await owner.lease(await owner.advertise(8080)));
@@ -724,10 +733,31 @@ it("binds file.push to blob-write admission and replays the completed delivery w
   expect(filePush).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ authenticatedOrigin: "viewer", grants: 512n }), request.typedInput.ref);
 });
 
+it.each(["queue", "reject"] as const)("checks the agent target before reserving a %s turn", async policy => {
+  const check = vi.fn().mockRejectedValue(new Error("Above target access"));
+  const submit = vi.fn().mockResolvedValue({ status: "started", turnId: "turn" });
+  const owner = profile()({ allowExecutionOverrides: () => true, registry: {
+    submitTurn: submit, submitTurnIfIdle: submit, assertAgentMessageWithinThreadAccess: check, onEvent: () => vi.fn(),
+  } as unknown as Registry });
+  const request = await start(policy);
+  if (request.tag !== "turn.start") throw new Error();
+  Object.assign(request.typedInput, {
+    executionMode: "full-access", messageOrigin: { kind: "agent", sourceThread: { backend: "codex", threadId: "source" } },
+  });
+  request.payloadHash = await commandHash(request, encodeCbor);
+  await expect(owner.dispatch(request, context)).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(submit).not.toHaveBeenCalled();
+  check.mockResolvedValue(undefined);
+  await expect(owner.dispatch(request, context)).resolves.toMatchObject({ state: "dispatched" });
+  expect(submit).toHaveBeenCalledOnce();
+});
+
 it("rechecks execution overrides and stamps attributed submissions with the authenticated peer", async () => {
   const submitTurn = vi.fn().mockResolvedValue({ status: "started", turnId: "turn" });
   const allowExecutionOverrides = vi.fn(() => false);
-  const owner = profile()({ allowExecutionOverrides, registry: { submitTurn, onEvent: () => vi.fn() } as unknown as Registry });
+  const owner = profile()({ allowExecutionOverrides, registry: {
+    submitTurn, assertAgentMessageWithinThreadAccess: vi.fn(), onEvent: () => vi.fn(),
+  } as unknown as Registry });
   const request = await start("queue");
   if (request.tag !== "turn.start") throw new Error();
   const sourceThread = { backend: "claude" as const, threadId: "source", turnId: "invoker" };

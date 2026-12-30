@@ -22,7 +22,7 @@ function values(payload: OtlpMetricsPayload) {
   }));
 }
 
-it("does not revisit unchanged windows on every metrics flush", () => {
+it("does not revisit unchanged windows on every metrics flush", async () => {
   const exporter = new Pwf3OtlpExporter({ endpoint });
   exporter.start();
   try {
@@ -30,7 +30,7 @@ it("does not revisit unchanged windows on every metrics flush", () => {
     exporter.renderer(1, { ...sample(5), get items() { reads++; return 5; } });
     for (let i = 0; i < 4; i++) {
       exporter.renderer(2, sample(i));
-      expect(values(exporter.buildMetricsPayload()).items).toBe(5 + i);
+      expect(values(await exporter.collectMetricsPayload()).items).toBe(5 + i);
     }
     expect(reads).toBe(1);
   } finally {
@@ -38,7 +38,7 @@ it("does not revisit unchanged windows on every metrics flush", () => {
   }
 });
 
-it("forgets live gauges when a window closes while recording is disabled", () => {
+it("forgets live gauges when a window closes while recording is disabled", async () => {
   const exporter = new Pwf3OtlpExporter({ endpoint });
   exporter.start();
   try {
@@ -46,7 +46,7 @@ it("forgets live gauges when a window closes while recording is disabled", () =>
     exporter.stop();
     // The window destruction hook has no active recorder to notify here.
     exporter.start();
-    expect(values(exporter.buildMetricsPayload())).toMatchObject({
+    expect(values(await exporter.collectMetricsPayload())).toMatchObject({
       items: 0, transcripts: 0, retained_bytes: 0, commits: 1,
     });
   } finally {
@@ -69,11 +69,13 @@ async function replay(scheduler: fc.Scheduler, steps: Step[]) {
   let mono = 0;
   let posted = 0;
   let accepted: ReturnType<typeof values> | undefined;
+  const firstPostStarted = Promise.withResolvers<void>();
   const exporter = new Pwf3OtlpExporter({
     endpoint, now: clock.now, monotonicNow: () => mono,
     fetchImpl: async (_url, init) => {
       const payload = JSON.parse(init?.body ?? "") as OtlpMetricsPayload;
       const ok = ++posted > 1;
+      if (posted === 1) firstPostStarted.resolve();
       await scheduler.schedule(Promise.resolve());
       if (ok) accepted = values(payload);
       return { ok, status: ok ? 200 : 503 };
@@ -92,7 +94,8 @@ async function replay(scheduler: fc.Scheduler, steps: Step[]) {
     exporter.start();
     send(1, 2);
     const first = exporter.flush();
-    const changes = steps.map(step => scheduler.schedule(Promise.resolve()).then(() => {
+    await firstPostStarted.promise;
+    const changes = steps.map(step => scheduler.schedule(Promise.resolve()).then(async () => {
       if (step.action === "restart") {
         exporter.stop();
         live.clear();
@@ -104,7 +107,9 @@ async function replay(scheduler: fc.Scheduler, steps: Step[]) {
       } else {
         send(step.window, step.items);
       }
-      expect(values(exporter.buildMetricsPayload())).toMatchObject(expected());
+      const snapshot = exporter.collectMetricsPayload();
+      const want = expected();
+      expect(values(await snapshot)).toMatchObject(want);
     }));
     let done = false;
     const all = Promise.allSettled([first, ...changes]).then(results => {

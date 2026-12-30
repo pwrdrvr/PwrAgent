@@ -7,11 +7,13 @@ import { Pwf3GrantScope, Pwf3ProfileId, WireErrorCode as E } from "@pwragent/sha
 import {
   desktopEntry,
   pullRequest,
-  stripV11PullRequestFromDesktopEntry,
+  compatibleDesktopEntry,
   withPullRequestThreadsVersion,
 } from "@pwragent/shared/contracts/pwf3-navigation-fields";
 import { PeerRole, type Dispatch, type DomainRead } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { gitOperations } from "@pwragent/federation/pwf3-client/git";
+import { mergeTarget, ownerGit } from "./helpers/phone-git";
 import { decodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { canBypassPullRequestProtection } from "@pwragent/shared/pull-request-merge-offer";
 import { prSummariesEqual } from "../app-server/thread-pull-request-summaries";
@@ -29,7 +31,7 @@ import {
   checkPeerApplicationWorkspace,
   readPeerApplications,
 } from "../../renderer/src/lib/useDesktopApplications";
-import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
+import { dstRunCount } from "./helpers/dst-kit";
 import { network } from "./helpers/pwf3-desktop-network";
 
 const ALL_ADMIN_CAPS: readonly FederationCapability[] = [
@@ -65,6 +67,7 @@ function makePr(overrides: Partial<PrSummary> = {}): PrSummary {
     lifecycleState: "open",
     reviewState: "ready_for_review",
     mergeState: "mergeable",
+    headRefName: "feature", baseRefName: "main",
     headSha: "1111111111111111111111111111111111111111",
     baseSha: "2222222222222222222222222222222222222222",
     viewerCanMerge: true,
@@ -143,20 +146,17 @@ describe("PWF3 git-write, PR merge, and viewer desktop peer ops (MBT, DST, scali
             }, owned, options)),
         });
 
-        let mergeResult: { ok: boolean } | undefined;
-        let done = false;
-        const mergePromise = scheduler.schedule(Promise.resolve(), "merge-call").then(async () => {
-          mergeResult = await backend.mergeThreadPullRequestV1({
+        const mergePromise = scheduler.schedule(Promise.resolve(), "merge-call").then(() =>
+          backend.mergeThreadPullRequestV1({
             ...thread,
             url,
             method,
             ...(bypassChecks ? { bypassChecks: true } : {}),
-          });
-          done = true;
-        });
+          }));
 
+        let mutation: Promise<void> | undefined;
         if (midFlightMutation !== "none") {
-          void scheduler.schedule(Promise.resolve(), `mutate:${midFlightMutation}`).then(() => {
+          mutation = scheduler.schedule(Promise.resolve(), `mutate:${midFlightMutation}`).then(() => {
             if (midFlightMutation === "revoke_admin") {
               livePr = { ...livePr, viewerCanMergeAsAdmin: false };
             } else if (midFlightMutation === "narrow_method") {
@@ -169,8 +169,10 @@ describe("PWF3 git-write, PR merge, and viewer desktop peer ops (MBT, DST, scali
           });
         }
 
-        await drainSchedulerUntil(scheduler, () => done);
-        await mergePromise;
+        // Each run replaces the same owner's fixture. A slow transport can
+        // outlive a fixed number of event-loop turns and submit into the
+        // next run while fast-check shrinks the failing schedule.
+        const [mergeResult] = await scheduler.waitFor(Promise.all([mergePromise, mutation]));
 
         // Universal safety invariants across every schedule:
         for (const call of submitted) {
@@ -188,12 +190,19 @@ describe("PWF3 git-write, PR merge, and viewer desktop peer ops (MBT, DST, scali
           }
         }
         if (submitted.length === 0) {
-          expect(mergeResult?.ok).toBe(false);
+          expect(mergeResult.ok).toBe(false);
         } else {
-          expect(mergeResult?.ok).toBe(true);
+          expect(mergeResult.ok).toBe(true);
         }
       },
-    ), { numRuns: dstRunCount(20) });
+    ), {
+      numRuns: dstRunCount(20),
+      // A delayed rebase appeared in the next squash case on a queued PR.
+      examples: [
+        [fc.schedulerFor([2, 1]), "rebase", false, false, false, true, false, false, "revoke_admin"],
+        [fc.schedulerFor([2, 1]), "squash", false, false, false, true, false, false, "revoke_admin"],
+      ],
+    });
   });
 
   it("named counterexample: remote merge-queue PR with mergeProtectionBlocked=true still enqueues without bypass", async () => {
@@ -304,14 +313,19 @@ describe("PWF3 git-write, PR merge, and viewer desktop peer ops (MBT, DST, scali
       orderKey: "a",
     });
     const entryV11 = makeEntry(prWithV11);
-    const downgraded = stripV11PullRequestFromDesktopEntry(entryV11);
+    const row = decodeValue(desktopEntry, entryV11);
+    const scheduledReturn = { at: 960_000, recurring: false, waiting: true };
+    const timed = encodeValue(desktopEntry, { ...row, fields: { ...row.fields, scheduledReturn } });
+    expect(decodeValue(desktopEntry, compatibleDesktopEntry(timed, 19)).fields.scheduledReturn).toEqual(scheduledReturn);
+    expect(compatibleDesktopEntry(timed, 18)).toEqual(entryV11);
+    const downgraded = compatibleDesktopEntry(entryV11, 10);
     expect(downgraded).not.toBe(entryV11);
     const decodedDowngraded = decodeValue(desktopEntry, downgraded);
     expect(decodedDowngraded.fields.prs?.[0]?.mergeProtectionBlocked).toBeUndefined();
     expect(decodedDowngraded.fields.prs?.[0]?.viewerCanMergeAsAdmin).toBeUndefined();
     const { mergeProtectionBlocked: _b, viewerCanMergeAsAdmin: _a, ...prWithoutV11 } = prWithV11;
     const entryV10 = makeEntry(prWithoutV11);
-    expect(stripV11PullRequestFromDesktopEntry(entryV10)).toBe(entryV10);
+    expect(compatibleDesktopEntry(entryV10, 10)).toBe(entryV10);
 
     // Live PWF3 v10 link strips keys 36-37 on git.pullRequests wire replies while v11 preserves them.
     const framesV10: Uint8Array[] = [];
@@ -610,4 +624,84 @@ describe("PWF3 git-write, PR merge, and viewer desktop peer ops (MBT, DST, scali
       }
     }
   });
+});
+
+it("shares guarded selections in both desktop directions and refuses queue changes before a write", async () => {
+  const { viewer, owner, client, backend, legacy } = await network(false, false, undefined, undefined, undefined, false, true);
+  for (const node of [owner, viewer]) node.caps.push("thread_pull_request_merge_v1");
+  const thread = { backend: "codex", threadId: "t" } as const;
+  const target = { ...mergeTarget, gitThread: thread };
+  const hosts = [ownerGit(owner.desktop.backend, thread), ownerGit(viewer.desktop.backend, thread)];
+  expect(await backend.mergeThreadPullRequestV1({ ...thread, url: target.url, method: "merge" })).toMatchObject({ ok: true });
+  for (const [i, peer] of [client, owner.engine.client("viewer")!].entries()) {
+    expect(peer.gitVersion()).toBe(4);
+    const host = hosts[i]!;
+    const git = gitOperations(peer, code => new Error(String(code)));
+    for (const method of ["merge", "squash", "rebase"] as const) {
+      const count = host.writes.length;
+      const request = git.prepare(await git.preflight(target), method);
+      const answer = await git.dispatch(request);
+      expect(answer.result?.ok).toBe(true);
+      expect((await git.recover(request)).result).toEqual(answer.result);
+      expect((await git.dispatch(request)).result).toEqual(answer.result);
+      expect(host.writes).toHaveLength(count + 1);
+      expect(host.writes.at(-1)).toContain("--" + method);
+    }
+    const count = host.writes.length;
+    // A queue proposal allows a method that the direct merge policy denies.
+    // A gate reporting "queue disabled" must never convert it to a direct merge.
+    host.state.pr = {
+      ...host.state.pr, allowedMergeMethods: ["merge"], mergeProtectionBlocked: true,
+      mergeQueue: { kind: "merge_queue", state: "not_queued" },
+    };
+    const offer = await git.preflight(target);
+    expect(offer.proposal.expected.queue).toBe(true);
+    expect((await git.dispatch(git.prepare(offer, "squash"))).result?.ok).toBe(false);
+    expect(host.writes).toHaveLength(count);
+  }
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it("admits only the original selection before publication and never retries a published effect", async () => {
+  const { viewer, owner, client } = await network(true, false, undefined, undefined, undefined, false, true);
+  for (const node of [owner, viewer]) node.caps.push("thread_pull_request_merge_v1");
+  const { state, writes } = ownerGit(owner.desktop.backend);
+  const initial = state.pr;
+  const git = gitOperations(client, code => new Error(String(code)));
+  const races = ["head", "base", "detach", "hold", "check", "method", "retarget"] as const;
+  const points = ["before", "refresh", "gate", "write", "settled"] as const;
+  await fc.assert(fc.asyncProperty(
+    fc.constantFrom(...races), fc.constantFrom(...points), fc.boolean(),
+    async (race, at, loseAnswer) => {
+      state.pr = { ...initial };
+      state.attached = true;
+      state.held = false;
+      state.loseAnswer = loseAnswer;
+      state.pause = async () => {};
+      const request = git.prepare(await git.preflight(mergeTarget), "merge");
+      function change() {
+        switch (race) {
+          case "head": state.pr.headSha = "d".repeat(40); break;
+          case "base": state.pr.baseSha = "e".repeat(40); break;
+          case "detach": state.attached = false; break;
+          case "hold": state.held = true; break;
+          case "check": state.pr.checkState = "failing"; break;
+          case "method": state.pr.allowedMergeMethods = ["squash"]; break;
+          case "retarget": state.pr.baseRefName = "release"; break;
+        }
+      }
+      const before = writes.length;
+      if (at === "before") change();
+      state.pause = async stage => { if (stage === at) change(); };
+      const answer = await git.dispatch(request);
+      if (at === "settled") change();
+      const published = at === "write" || at === "settled";
+      const expected = published && loseAnswer ? "uncertain" : "completed";
+      for (const receipt of [answer, await git.recover(request), await git.dispatch(request)]) {
+        expect(receipt.state).toBe(expected);
+        if (expected === "completed") expect(receipt.result?.ok).toBe(published);
+      }
+      expect(writes.length - before).toBe(Number(published));
+    },
+  ), { numRuns: dstRunCount(20) });
 });

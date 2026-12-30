@@ -54,6 +54,8 @@ const LAUNCHPAD_WORKTREE_BASES = ["current_branch", "default_branch"] as const;
 
 export type PwrAgentFederationHandler = (
   request: PwrAgentFederationRequest,
+  /** An internal page consumer may already have this instance's catalog. */
+  options?: { skipBackendCatalog?: boolean; phoneStart?: import("../federation/connect-start-admission").PhoneStart },
 ) => PwrAgentFederationResponse | Promise<PwrAgentFederationResponse>;
 
 /** Internal UI callers must obey the same argument contract as agent tools. */
@@ -135,7 +137,7 @@ function descriptionForOperation(
     case "handoff_instance_thread":
       return "Copy or move a thread to another enrolled PwrAgent with its Git work, including unpushed and uncommitted changes. Set sourceInstanceId for a remote owner. For Git threads, pass targetRepositoryPath from list_instance_projects. Without continuation, an idle Codex thread is copied with history, and move archives it. With sourceBackend and continuation, any backend restarts from a summary, and move locks the source. Do not retry a slow request. Check search_federation_threads after a disconnect. Return threadLink verbatim and report warnings.";
     case "push_instance_file":
-      return "Push a local file to another enrolled PwrAgent instance. Use list_federation_instances first: the receiver must advertise receiverPermissions.filePush=true and the file_push capability. sourcePath is an absolute path on this machine. name is an optional plain filename. The receiver chooses the folder (Downloads by default) and never overwrites files. Maximum 512 MiB. Returns the saved remote path, size, and SHA-256. Only send files the user asked to transfer.";
+      return "Push a local file to another enrolled PwrAgent instance. Use list_federation_instances first: the receiver must advertise receiverPermissions.filePush=true and the file_push capability. sourcePath is an absolute path on this machine. name is an optional plain filename. The receiver chooses the folder (Downloads by default) and never overwrites files. Large transfers require PWFv3 peers and available receiver disk quota. Returns the saved remote path, size, and SHA-256. Only send files the user asked to transfer.";
     case "list_federation_instances":
       return "List the local instance and known PwrAgent peers. Results include identity, purpose, status, capabilities, and host facts. Use this before you route work to a machine. Profiles with the same machineId share one host. Do not add their CPU, memory, or disk capacity. Host facts come from the last connection. Set includeLoad=true for current load, available memory, free disk, and sample time. A peer can omit load if it does not reply in time. Load is per machineId. Count it once. Use query instead of paging when possible. Cursor tokens expire after about one minute. A local-only result is valid when Federation is disabled. Only local or connected instances can accept work.";
     case "list_instance_projects":
@@ -204,7 +206,7 @@ function inputSchemaForOperation(
         required: ["instanceId", "sourcePath"],
         properties: {
           instanceId: { type: "string", description: "Receiving instance from list_federation_instances." },
-          sourcePath: { type: "string", description: "Absolute local path to a regular file, at most 512 MiB." },
+          sourcePath: { type: "string", description: "Absolute local path to a regular file." },
           name: { type: "string", description: "Optional destination filename without a directory." },
         },
       };
@@ -232,7 +234,7 @@ function inputSchemaForOperation(
           includeLoad: {
             type: "boolean",
             description:
-              "Set true to get current load, available memory, free disk, and sampledAt. A slow peer can omit `load`. Count each machineId once.",
+              "Set true for current load, available memory, free disk, sampledAt and the reported connection path when known. A slow peer can omit `load`. Count each machineId once. Check shutdown even without load.",
           },
         },
       };

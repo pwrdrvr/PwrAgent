@@ -6,6 +6,7 @@ import {
 import { getMainLogger } from "../log";
 import { createThreadDependencyStorage } from "../storage/desktop-runtime-storage";
 import type { DesktopBackendRegistry } from "./backend-registry";
+import { threadsWithOperatorRequests } from "./thread-dependency-operator-requests";
 
 const navigationQueryLog = getMainLogger("pwragent:navigation-query");
 
@@ -19,7 +20,7 @@ function readDependencyRowKeys(): { waiting: ReadonlySet<string>; review: Readon
     return {
       waiting: keys(store.activeConsumers()),
       review: keys(store.deliveryReviewConsumers()),
-      blocked: keys(store.operatorBlockedConsumers()),
+      blocked: keys(threadsWithOperatorRequests(store.operatorHeldPrerequisites())),
     };
   } catch (error) {
     // Rows keep no Continue After marks rather than failing the listing; the
@@ -31,8 +32,8 @@ function readDependencyRowKeys(): { waiting: ReadonlySet<string>; review: Readon
 
 /**
  * Marks this owner's rows with its turn queue's held messages, its active
- * Continue After registrations, its deliveries to review, and its
- * prerequisites held on the operator. A peer's row keeps the marks its
+ * Continue After registrations, its deliveries to review, and the threads
+ * that asked the operator for something another thread waits on. A peer's row keeps the marks its
  * owner set. Rows whose marks are unchanged stay the same object.
  */
 export function markHeldAndWaitingRows(

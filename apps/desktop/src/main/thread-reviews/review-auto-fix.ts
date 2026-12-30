@@ -58,6 +58,12 @@ export class ReviewAutoFixArming {
   /** Turns that ended while a start on the same thread had no turn id yet. */
   private readonly endedWhilePending = new Map<string, Map<string, boolean>>();
 
+  /**
+   * Called with the next step of a review that completed without a result.
+   * Nothing will send it, so the operator has to.
+   */
+  onStepUnsent: (thread: ReviewAutoFixThread, step: string) => void = () => {};
+
   /** Called when a thread's armed reviews change, so viewers can refresh. */
   constructor(private readonly onArmedChange: (thread: ReviewAutoFixThread) => void = () => {}) {}
 
@@ -71,12 +77,22 @@ export class ReviewAutoFixArming {
       .map((start) => start.turnId!);
   }
 
-  /** Turns Auto-fix off for one running review. False when it is not armed. */
+  /** The next instruction of each running review, by turn id. */
+  nextSteps(thread: ReviewAutoFixThread): Record<string, string> {
+    return Object.fromEntries((this.starts.get(threadKey(thread)) ?? [])
+      .flatMap((start) => start.turnId && start.continuation ? [[start.turnId, start.continuation]] : []));
+  }
+
+  /**
+   * Turns Auto-fix off for one running review and drops its next step. Once
+   * the review lands its fix is on the way, so only the step can be dropped.
+   * False when there is nothing to stop.
+   */
   disarm(thread: ReviewAutoFixThread, turnId: string): boolean {
     const start = (this.starts.get(threadKey(thread)) ?? [])
-      .find((entry) => entry.turnId === turnId && entry.autoFix && !entry.landed);
+      .find((entry) => entry.turnId === turnId && ((entry.autoFix && !entry.landed) || entry.continuation));
     if (!start) return false;
-    start.autoFix = false;
+    if (!start.landed) start.autoFix = false;
     // Do not proceed past a repair the operator explicitly stopped.
     start.continuation = undefined;
     this.onArmedChange(thread);
@@ -85,9 +101,10 @@ export class ReviewAutoFixArming {
 
   /** Runs a change and reports it when the thread's armed reviews moved. */
   private tracking<T>(thread: ReviewAutoFixThread, change: () => T): T {
-    const before = this.armedTurnIds(thread).join("\0");
+    const seen = () => JSON.stringify([this.armedTurnIds(thread), this.nextSteps(thread)]);
+    const before = seen();
     const result = change();
-    if (this.armedTurnIds(thread).join("\0") !== before) this.onArmedChange(thread);
+    if (seen() !== before) this.onArmedChange(thread);
     return result;
   }
 
@@ -123,9 +140,7 @@ export class ReviewAutoFixArming {
           // instead of arming a dead turn.
           const remaining = current.filter((entry) => entry !== start);
           this.replace(key, remaining);
-          if (ended.get(turnId)) {
-            start.onSuccess?.(start.continuation, start.autoFix);
-          }
+          if (ended.get(turnId)) this.finish(thread, start);
           return;
         }
         // This review is now the thread's one running review, so earlier
@@ -209,8 +224,13 @@ export class ReviewAutoFixArming {
         this.endedWhilePending.set(key, ended);
       }
       this.replace(key, remaining);
-      if (succeeded && finished) finished.onSuccess?.(finished.continuation, finished.autoFix);
+      if (succeeded && finished) this.finish(thread, finished);
     });
+  }
+
+  private finish(thread: ReviewAutoFixThread, start: Start): void {
+    if (start.landed) start.onSuccess?.(start.continuation, start.autoFix);
+    else if (start.continuation) this.onStepUnsent(thread, start.continuation);
   }
 
   onThreadArchived(thread: ReviewAutoFixThread): void {
@@ -334,6 +354,7 @@ let listener: (thread: ReviewAutoFixThread) => void = () => {};
 const notify = (thread: ReviewAutoFixThread) => listener(thread);
 let arming: ReviewAutoFixArming | undefined;
 let runs: ReviewAutoFixRuns | undefined;
+let fixNextSteps: (thread: ReviewAutoFixThread) => Record<string, string> = () => ({});
 
 export function getReviewAutoFixArming(): ReviewAutoFixArming {
   return arming ??= new ReviewAutoFixArming(notify);
@@ -348,15 +369,26 @@ export function setReviewAutoFixListener(next: (thread: ReviewAutoFixThread) => 
   listener = next;
 }
 
+/** Where the next steps waiting on a fix are read from. */
+export function setReviewFixNextSteps(read: typeof fixNextSteps): void {
+  fixNextSteps = read;
+}
+
 /** A thread's Auto-fix state for its viewers. */
 export function readReviewAutoFixStatus(thread: ReviewAutoFixThread): ReviewAutoFixStatus {
-  return { armedTurnIds: getReviewAutoFixArming().armedTurnIds(thread), runs: getReviewAutoFixRuns().of(thread) };
+  const nextSteps = { ...getReviewAutoFixArming().nextSteps(thread), ...fixNextSteps(thread) };
+  return {
+    armedTurnIds: getReviewAutoFixArming().armedTurnIds(thread),
+    runs: getReviewAutoFixRuns().of(thread),
+    ...(Object.keys(nextSteps).length > 0 ? { nextSteps } : {}),
+  };
 }
 
 export function resetReviewAutoFixArmingForTests(): void {
   arming = undefined;
   runs = undefined;
   listener = () => {};
+  fixNextSteps = () => ({});
 }
 
 /**
@@ -419,7 +451,7 @@ export type ReviewAutoFixDispatcherDeps = {
   ) => Promise<{ status: string }>;
   recordRun: (thread: ReviewAutoFixThread, reviewId: string, event: ReviewAutoFixRunEvent) => void;
   onHeld?: (thread: ReviewAutoFixThread, reason: string) => void;
-  onContinuationBlocked?: (thread: ReviewAutoFixThread, message: string) => void;
+  onContinuationBlocked?: (thread: ReviewAutoFixThread, reason: string, step: string) => void;
   onSendFailed?: (thread: ReviewAutoFixThread, reason: string) => void;
   now?: () => number;
 };
@@ -516,7 +548,12 @@ export class ReviewAutoFixDispatcher {
   onFixQueue(thread: ReviewAutoFixThread, id: string, status: string, terminalStatus?: string): void {
     if (status !== "terminal" && status !== "cancelled" && status !== "failed") return;
     const text = this.takeContinuation(thread, id);
-    if (text && status === "terminal" && terminalStatus === "turn/completed") this.resume(thread, text);
+    if (!text) return;
+    if (status === "terminal" && terminalStatus === "turn/completed") this.resume(thread, text);
+    // Whoever cancelled the fix stopped the step with it.
+    else if (status === "failed" || terminalStatus === "turn/failed") {
+      this.handBack(thread, "The Auto-fix turn after the review failed, so the next step was not sent.", text);
+    }
   }
 
   private takeContinuation(thread: ReviewAutoFixThread, id: string): string | undefined {
@@ -527,15 +564,30 @@ export class ReviewAutoFixDispatcher {
     return text;
   }
 
+  /** The next step of each landed review whose fix has not ended, by review id. */
+  nextSteps(thread: ReviewAutoFixThread): Record<string, string> {
+    const key = threadKey(thread);
+    return Object.fromEntries([
+      ...[...this.byThread.get(key) ?? []].flatMap((pending) =>
+        pending.continuation ? [[pending.id, pending.continuation] as const] : []),
+      ...this.awaitingFix.get(key) ?? [],
+    ]);
+  }
+
+  /** The owner will not send this step, so the operator has to. */
+  private handBack(thread: ReviewAutoFixThread, reason: string, step: string): void {
+    if (!this.disposed && !this.deps.isThreadArchived(thread)) this.deps.onContinuationBlocked?.(thread, reason, step);
+  }
+
   private dispatchBlocked(thread: ReviewAutoFixThread, text: string | undefined, needsFix: boolean): boolean {
     const policy = evaluateDesktopProviderAutomationPolicy({
       provider: thread.backend, callerOrigin: "automation",
     });
     if (policy.decision !== "require_human_dispatch") return false;
     if (!text) return true;
-    const next = needsFix ? "Run Auto-fix manually, then send" : "Send";
-    this.deps.onContinuationBlocked?.(thread,
-      `The review continuation requires manual dispatch on ${thread.backend}. ${next} this instruction in this thread: ${text}`);
+    this.handBack(thread, needsFix
+      ? "This provider needs you to send each turn. Fix the review's findings first, then send the next step."
+      : "This provider needs you to send each turn.", text);
     return true;
   }
 
@@ -549,7 +601,7 @@ export class ReviewAutoFixDispatcher {
       input: [{ type: "text", text }],
     }).catch((error) => {
       this.deps.onSendFailed?.(thread, String(error));
-      this.deps.onContinuationBlocked?.(thread, `Could not start the review continuation. Send this instruction manually: ${text}`);
+      this.handBack(thread, "The next step after the review could not start.", text);
     });
   }
 
@@ -640,6 +692,7 @@ export class ReviewAutoFixDispatcher {
     this.endedTurnsByThread.delete(key);
     this.awaitingFix.delete(key);
     for (const pending of [...this.byThread.get(key) ?? []]) {
+      pending.continuation = undefined;
       if (this.isCurrent(pending)) this.cancelReview(pending);
     }
   }
@@ -704,6 +757,10 @@ export class ReviewAutoFixDispatcher {
   private cancelReview(pending: PendingAutoFix): void {
     this.forget(pending);
     if (this.disposed) return;
+    if (pending.continuation) {
+      this.handBack(pending.thread, "The review's findings were settled before Auto-fix ran, so the next step was not sent.",
+        pending.continuation);
+    }
     this.deps.recordRun(pending.thread, pending.id, { kind: "queue", status: "cancelled", at: this.now() });
   }
 
@@ -776,8 +833,8 @@ export class ReviewAutoFixDispatcher {
       const review = this.deps.getReview(id);
       if (!review) return;
       if (pending?.continuation) {
-        this.deps.onContinuationBlocked?.(review,
-          `Auto-fix could not start. Resolve the findings, then send this instruction manually: ${pending.continuation}`);
+        this.handBack(review, "Auto-fix could not start. Settle the review's findings first, then send the next step.",
+          pending.continuation);
       }
       this.deps.onSendFailed?.(review, reason);
       this.deps.recordRun(review, id, { kind: "sendFailed", reason, at: this.now() });
@@ -857,6 +914,7 @@ export class ReviewAutoFixDispatcher {
       return;
     }
     if (this.dispatchBlocked(current, pending.continuation, true)) {
+      pending.continuation = undefined;
       this.cancelReview(pending);
       return;
     }

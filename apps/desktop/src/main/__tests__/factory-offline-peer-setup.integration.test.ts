@@ -198,6 +198,8 @@ async function createIntegratedHarness(options: {
 
   const state = {
     m2Outcome: options.m2Outcome ?? "absent",
+    extraPeers: [] as Array<{ target: { instanceId: string }; label: string; capabilities: string[] }>,
+    inventoryCalls: [] as string[],
     m5Online: options.m5Online ?? false,
     m5LiveThreads: [] as FactoryRepoThread[],
     localThreads: options.localThreads ?? [
@@ -277,6 +279,7 @@ async function createIntegratedHarness(options: {
   vi.spyOn(federationRuntimeModule, "getExistingDesktopFederationRuntime").mockReturnValue({
     factoryLocalIdentity: () => ({ instanceId: M4_ID }),
     connectedPeerTargets: () => [
+      ...state.extraPeers,
       ...(state.m2Outcome !== "absent"
         ? [{ capabilities: [FACTORY_FEDERATION_CAPABILITY, "thread_navigation"], target: { instanceId: M2_ID }, label: "M2 Max" }]
         : []),
@@ -286,6 +289,7 @@ async function createIntegratedHarness(options: {
     ],
     remoteBackend: (target: { instanceId: string }) => ({
       readFactoryPeerLocalItems: async (): Promise<FactoryPeerLocalItemsResponse> => {
+        state.inventoryCalls.push(target.instanceId);
         if (target.instanceId === M5_ID) {
           return { items: [], deliveryOwnership: { [REPO]: state.m5LiveThreads } };
         }
@@ -627,6 +631,78 @@ share_usd = 2.5
           },
         });
       }
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("checks only eligible peers and keeps cached ownership until a capable reconnect answers", async () => {
+    const harness = await createIntegratedHarness({ m2Outcome: "complete" });
+    const { state, readSetup, localMineRef, localSharedRef, localPrHeldRef } = harness;
+    try {
+      state.extraPeers = [
+        { target: { instanceId: "viewer" }, label: "Viewer", capabilities: ["thread_navigation"] },
+        { target: { instanceId: "guest" }, label: "Guest", capabilities: ["unrelated_capability"] },
+      ];
+      const offline = await readSetup(PROJECT_KEY);
+      expect(state.inventoryCalls).toEqual([M2_ID]);
+      expect(offline.ownership.complete).toBe(true);
+      expect(offline.eligibleThreadRefs).toEqual([localMineRef]);
+      expect(offline.ownership.warnings).toEqual([
+        expect.stringContaining("M5 Max is offline"),
+        expect.stringContaining("1 of 3 connected peers"),
+      ]);
+      const notice = offline.ownership.warnings[1]!;
+      expect(notice).toContain("Viewer (missing factory_federation_v1)");
+      expect(notice).toContain("Guest (missing factory_federation_v1 and thread_navigation)");
+      expect(notice).not.toContain("unrelated_capability");
+
+      // A connected pin is not an authoritative empty inventory.
+      state.extraPeers = [{ target: { instanceId: M5_ID }, label: "M5 Max", capabilities: [FACTORY_FEDERATION_CAPABILITY] }];
+      state.m5Pins = sevenOfflineM5Pins("M5 Max");
+      const partial = await readSetup(PROJECT_KEY);
+      expect(state.inventoryCalls).toEqual([M2_ID, M2_ID]);
+      expect(partial.ownership.complete).toBe(true);
+      expect(partial.ownership.warnings).toEqual([expect.stringContaining("M5 Max (missing thread_navigation)")]);
+      expect(partial.eligibleThreadRefs).toEqual([localMineRef]);
+      expect(partial.ownership.heldThreads?.[localSharedRef]).toContain("M5 Max");
+      expect(partial.ownership.heldThreads?.[localPrHeldRef]).toContain("#5840");
+
+      state.m2Outcome = "scope_denied";
+      const denied = await readSetup(PROJECT_KEY);
+      expect(denied.ownership.complete).toBe(false);
+      expect(denied.ownership.blockingWarningCount).toBe(1);
+      expect(denied.ownership.warnings).toEqual([
+        expect.stringContaining("ERR_SCOPE_DENIED"), ...partial.ownership.warnings,
+      ]);
+
+      state.extraPeers = [];
+      state.m2Outcome = "complete";
+      state.m5Online = true;
+      const live = await readSetup(PROJECT_KEY);
+      expect(state.inventoryCalls).toEqual([M2_ID, M2_ID, M2_ID, M2_ID, M5_ID]);
+      expect(live.ownership).toEqual({ complete: true, warnings: [] });
+      expect(live.eligibleThreadRefs).toEqual(expect.arrayContaining([localMineRef, localSharedRef, localPrHeldRef]));
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("bounds skipped peer diagnostics independently of connection order and label length", async () => {
+    const harness = await createIntegratedHarness({ m5Pins: [] });
+    try {
+      harness.state.extraPeers = Array.from({ length: 100 }, (_, index) => ({
+        target: { instanceId: String(index) }, label: `Peer ${index}\n${"x".repeat(500)}`, capabilities: [],
+      }));
+      const { ownership } = await harness.readSetup(PROJECT_KEY);
+      expect(ownership.complete).toBe(true);
+      expect(ownership.warnings).toEqual([expect.stringContaining("0 of 100 connected peers")]);
+      expect(ownership.warnings[0]).toContain("95 more");
+      expect(ownership.warnings[0]).not.toMatch(/\n|x{80}/);
+      expect(ownership.warnings[0]!.length).toBeLessThan(800);
+      harness.state.extraPeers.reverse();
+      expect((await harness.readSetup(PROJECT_KEY)).ownership).toEqual(ownership);
+      expect(harness.state.inventoryCalls).toEqual([]);
     } finally {
       await harness.close();
     }

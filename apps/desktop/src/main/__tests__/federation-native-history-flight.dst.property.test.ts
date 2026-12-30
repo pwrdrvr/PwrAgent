@@ -7,6 +7,7 @@ import { body } from "@pwragent/federation/pwf3-navigation/wire";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { FEDERATION_EVENT_STREAM_METHOD } from "../federation/federation-event-stream";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
+import { snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { network } from "./helpers/pwf3-desktop-network";
 
@@ -124,6 +125,10 @@ function gates() {
 it.each([false, true])("starts a fresh native recovery read after a new stream epoch during a delayed owner reply (gateway %s)", async routed => {
   const graph = await owner(routed);
   const { acknowledge, read, recovery } = viewer(graph, routed);
+  // The initial compatibility acknowledgement fences pending reads but
+  // cannot retire a previous epoch or count as a native SUB_RESET.
+  expect(snapshotPwf3Telemetry().history["viewer.reset"]).toBeUndefined();
+  expect(snapshotPwf3Telemetry().history["viewer.legacyReset"]).toBeUndefined();
   const replies = gates();
   graph.delayReplies(replies.wait);
   const earlier = read();
@@ -135,10 +140,14 @@ it.each([false, true])("starts a fresh native recovery read after a new stream e
   acknowledge("second");
   // A duplicate acknowledgement leaves the recovery read shareable.
   acknowledge("second");
+  expect(snapshotPwf3Telemetry().history["viewer.legacyReset"]).toBe(1);
+  expect(snapshotPwf3Telemetry().history["viewer.reset"]).toBeUndefined();
   const later = read();
   await settle(() => graph.requests.length === 2);
   replies.release(first);
-  expect(texts(await earlier)).toEqual(["needle"]);
+  // An acknowledged replacement epoch explicitly retires the old
+  // capture, even when it wins the race with the recovery reply.
+  await expect(earlier).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
   // The earlier completion must not release the recovery read for sharing.
   const sharer = read();
   await drain();
@@ -165,7 +174,8 @@ it.each([false, true])("keeps an earlier capture's conflict out of the native re
   // Recovery completes independently while the earlier capture is still held.
   expect((await Promise.all(recovery)).map(texts)).toEqual([oracle, oracle]);
   provider.resolve();
-  expect(texts(await earlier)).toEqual(oracle);
+  // The owner's internal retry cannot reauthorize the retired reader.
+  await expect(earlier).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
   expect(graph.requests).toHaveLength(2);
 });
 
@@ -249,7 +259,8 @@ const commands: Command[] = [
 // generation, else it costs one owner request. A new epoch or a grant refresh
 // starts a generation; a duplicate or another owner's epoch does not. Every
 // read returns a prefix of the owner transcript at least as new as its
-// generation's start. Only an owner change in flight explains ERR_CONFLICT.
+// generation's start. An epoch change retires all outstanding reads on
+// the old stream. A grant refresh splits sharing even on the same session.
 async function replay(graph: Graph, routed: boolean, steps: Command[]) {
   graph.reset();
   const before = graph.requests.length;
@@ -272,7 +283,7 @@ async function replay(graph: Graph, routed: boolean, steps: Command[]) {
     if (!replyGates.has(id)) replyGates.set(id, held(replies));
     return replyGates.get(id)!.promise;
   });
-  type Group = { generation: number; limit: number; settled: boolean; changed: boolean; faulted: boolean };
+  type Group = { generation: number; limit: number; settled: boolean; changed: boolean; faulted: boolean; retired?: boolean };
   type Read = { step: string; floor: number; group: Group; outcome?: (string | undefined)[] | number };
   const groups: Group[] = [];
   const reads: Read[] = [];
@@ -299,8 +310,10 @@ async function replay(graph: Graph, routed: boolean, steps: Command[]) {
         generation++;
         floor = version;
         const start = recovery.length;
-        if (command === "epoch") acknowledge(epoch = "e" + generation);
-        else graph.viewer.engine.refreshNative();
+        if (command === "epoch") {
+          for (const group of open) group.retired = true;
+          acknowledge(epoch = "e" + generation);
+        } else graph.viewer.engine.refreshNative();
         for (const pending of recovery.slice(start)) issue(pending, step);
       } else if (command === "duplicate") acknowledge(epoch);
       else if (command === "unrelated") acknowledge("u" + index, "other");
@@ -323,8 +336,9 @@ async function replay(graph: Graph, routed: boolean, steps: Command[]) {
   }
   const oracle = await graph.transcript();
   const checked = reads.map(({ step, floor, group, outcome }) => typeof outcome === "number"
-    ? { step, explained: group.faulted || ((outcome === E.ERR_CONFLICT || outcome === E.ERR_CURSOR_EXPIRED) && group.changed) }
-    : { step, explained: !!outcome && outcome.length - 1 >= floor && JSON.stringify(outcome) === JSON.stringify(oracle.slice(0, outcome.length)) });
+    ? { step, explained: group.faulted || (group.retired && outcome === E.ERR_CURSOR_EXPIRED)
+      || ((outcome === E.ERR_CONFLICT || outcome === E.ERR_CURSOR_EXPIRED) && group.changed) }
+    : { step, explained: !group.retired && !!outcome && outcome.length - 1 >= floor && JSON.stringify(outcome) === JSON.stringify(oracle.slice(0, outcome.length)) });
   expect(checked).toEqual(reads.map(({ step }) => ({ step, explained: true })));
   const changedGroups = groups.filter(group => group.changed).length;
   const outcomes = groups.map(group => new Set(reads.filter(entry => entry.group === group).map(entry => JSON.stringify(entry.outcome))).size);
@@ -336,6 +350,10 @@ async function replay(graph: Graph, routed: boolean, steps: Command[]) {
 // Shrunk from main, where a read after the acknowledgement joined the earlier one.
 it.each([false, true])("model counterexample: read, epoch, read (gateway %s)", async routed => {
   await replay(await owner(routed), routed, ["read", "epoch", "read"]);
+});
+
+it("keeps sharing a pending page after another limit finishes at the same cut", async () => {
+  await replay(await owner(false), false, ["read", "page", "provide", "deliver", "hydrate", "page"]);
 });
 
 it.each([false, true])("model: native reads share only within a generation (gateway %s)", async routed => {
@@ -355,10 +373,12 @@ it.each([false, true])("isolates native recovery reads across provider, reply an
     runtime.hydrateThreadMessageOrigins = value => scheduler.schedule(Promise.resolve(value), "origin hydration");
     graph.delayProvider(() => scheduler.schedule(Promise.resolve(), "owner provider"));
     graph.delayReplies(id => scheduler.schedule(Promise.resolve(), "owner reply " + id));
-    const earlier = read().then(texts, (error: { code?: number }) => error.code);
+    let retired = false;
+    const earlier = read().then(value => ({ retired, value: texts(value) }), (error: { code?: number }) => ({ retired, value: error.code }));
     let done = false;
     const outcome = scheduler.schedule(Promise.resolve(), "owner change and acknowledgement").then(() => {
       graph.change("fresh");
+      retired = true;
       acknowledge("second");
       acknowledge("second");
       return Promise.all([earlier, Promise.all([...recovery, read()].map(next => next.then(texts, (error: { code?: number }) => error.code)))]);
@@ -371,9 +391,10 @@ it.each([false, true])("isolates native recovery reads across provider, reply an
     }
     const [old, recovered] = await outcome;
     const oracle = await graph.transcript();
-    // An earlier read may predate the change, observe it or lose a capture
-    // race. It never decides what a read after the acknowledgement returns.
-    expect([["needle"], oracle, E.ERR_CONFLICT]).toContainEqual(old);
+    // The original page may finish before retirement. After retirement
+    // it must fail closed, even if its provider recaptured the new rows.
+    if (old.retired) expect([E.ERR_CURSOR_EXPIRED, E.ERR_CONFLICT]).toContain(old.value);
+    else expect(old.value).toEqual(["needle"]);
     expect(recovered).toEqual([oracle, oracle, oracle]);
     expect(graph.requests.length - before).toBe(2);
   }), { numRuns: dstRunCount(5) });

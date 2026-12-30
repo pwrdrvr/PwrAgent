@@ -16,11 +16,13 @@ it("preserves v1.6.32 with the three published v1.6.33 Connect changes after rem
     "domain.read/queue.lookup": "Ttt3MAPN4bVx7eGu9IugxaBrMxr0D1jY9xiOOl9cfDM=",
     "search.threads": "PgS8VmcYme+204KZcjSRxvmd2VNIYaXy/bHJua9f3Kg=",
   };
-  // CONNECT v8 and v9 each add a family. No published operation may join it.
-  const added = pwf3Operations.filter(({ method }) => method === "connect.link" || method === "connect.image");
+  // CONNECT v8, v9, v11 and v15 each add a family, and v13 a read. No published operation may join it.
+  const added = pwf3Operations.filter(({ method }) => method === "connect.link" || method === "connect.image" || method === "connect.inbox"
+    || method === "connect.voice");
   expect(added.map(({ method, variant }) => method + "/" + variant)).toEqual([
     "connect.link/open", "connect.link/pull", "connect.link/push", "connect.link/close",
-    "connect.image/check", "connect.image/put",
+    "connect.image/check", "connect.image/put", "connect.image/get", "connect.inbox/list", "connect.inbox/item", "connect.inbox/decide",
+    "connect.voice/status", "connect.voice/start", "connect.voice/pull", "connect.voice/push", "connect.voice/end", "connect.voice/startPlayback", "connect.voice/resume", "connect.voice/listen",
   ]);
   const serverOps = pwf3Operations.filter(op => op.variant === "tcp.servers" || op.variant === "tcp.stopServer");
   expect(serverOps.map(op => [op.method, op.variant, op.profileId, op.profileVersion, op.requiredGrantScopes])).toEqual([
@@ -28,6 +30,8 @@ it("preserves v1.6.32 with the three published v1.6.33 Connect changes after rem
     ["command.dispatch", "tcp.stopServer", 11, 3, 128n],
     ["command.receipt", "tcp.stopServer", 11, 3, 128n],
   ]);
+  // Owners and viewers from v1.6.41 and v1.6.42 read these bytes, so what THREADS_CORE v14 adds must stay optional.
+  expect(fingerprints(serverOps, true)["domain.read/tcp.servers"]).toBe("28TQN+0sNbRY2N3VascyQpXl4GU+7qcqw6Ic0LHEvgQ=");
   const unbindOps = pwf3Operations.filter(op => op.variant === "messaging.unbind");
   expect(unbindOps.map(op => [op.method, op.profileId, op.profileVersion, op.additionalProfiles, op.requiredGrantScopes])).toEqual([
     ["command.dispatch", 7, 3, [[2, 5]], 2052n],
@@ -38,8 +42,29 @@ it("preserves v1.6.32 with the three published v1.6.33 Connect changes after rem
     "todo.change", "operator.respond", "research.apply", "notifications.change", "setup.decide",
   ].includes(String(op.variant)));
   expect(work).toHaveLength(17);
-  const earlier = pwf3Operations.filter(op => !added.includes(op) && !serverOps.includes(op) && !unbindOps.includes(op)
-    && !work.includes(op));
+  const windows = pwf3Operations.filter(op => op.method === "thread.window");
+  expect(windows.map(op => [op.profileId, op.profileVersion, op.requiredGrantScopes, op.coreFeatureBits]))
+    .toEqual([[2, 1, 3n, 0x1100n]]);
+  const merges = pwf3Operations.filter(op => op.variant === "git.merge");
+  // A regular phone or desktop merge still uses the original command.
+  expect(fingerprints(merges, true)["command.dispatch/git.merge"]).toBe("I7vszTUi53EOfw+vqoUwk3AISY4FxK8pPasUtc7bRgo=");
+  expect(merges.map(op => [op.method, op.profileId, op.profileVersion, op.requiredGrantScopes])).toEqual([
+    ["command.dispatch", 5, 2, 55n], ["command.receipt", 5, 2, 55n],
+  ]);
+  const reviews = pwf3Operations.filter(op => op.variant === "git.review");
+  expect(reviews.map(op => [op.method, op.profileId, op.profileVersion, op.additionalProfiles, op.requiredGrantScopes, op.phoneRoute]))
+    .toEqual([["domain.read", 5, 4, [[13, 21]], 19n, { cases: [{ version: 21 }] }]]);
+  const starts = pwf3Operations.filter(op => op.method === "connect.admitStart" || op.method === "connect.checkStart");
+  expect(starts.map(op => [op.method, op.profileId, op.profileVersion, op.requiredGrantScopes])).toEqual([
+    ["connect.admitStart", 13, 22, 7n], ["connect.checkStart", 13, 22, 15n],
+  ]);
+  const grants = pwf3Operations.filter(op => op.method === "connect.phoneGrant");
+  expect(grants.map(op => [op.profileId, op.profileVersion, op.requiredGrantScopes, op.requiresConnectOwner]))
+    .toEqual([[13, 23, 3n, true]]);
+  const placement = pwf3Operations.filter(op => op.method === "connect.placement");
+  expect(placement.map(op => [op.profileId, op.profileVersion, op.requiredGrantScopes])).toEqual([[13, 24, 15n]]);
+  const earlier = pwf3Operations.filter(op => !placement.includes(op) && !grants.includes(op) && !starts.includes(op) && !added.includes(op) && !serverOps.includes(op) && !unbindOps.includes(op)
+    && !windows.includes(op) && !work.includes(op) && !merges.includes(op) && !reviews.includes(op));
   expect(earlier).toHaveLength(Object.keys(published).length);
   expect(fingerprints(earlier, true)).toEqual(published);
   expect(fingerprints(pwf3Operations)).toEqual({ ...published, ...extensions });

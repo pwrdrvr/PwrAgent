@@ -514,6 +514,13 @@ export type StartReviewRequest = {
    * the `reviewAutoFix` capability.
    */
   afterReview?: ReviewAfterAction;
+  /**
+   * The thread's next instruction, e.g. "Make a PR". The owner sends it once
+   * after a successful review and any Auto-fix turn that review started. It
+   * belongs to the thread and never reaches the reviewer. Local owners only:
+   * Federation does not carry it.
+   */
+  continuation?: string;
   /** Omitted legacy requests use native review unless provider/workspace constraints require managed review. */
   runMode?: ReviewRunMode;
   backend: AppServerBackendKind;
@@ -536,6 +543,12 @@ export type StartReviewRequest = {
   serviceTier?: string;
   reasoningEffort?: string;
   fastMode?: boolean;
+  /**
+   * Cyber access for this review alone. Omitted, a Codex review inherits the
+   * thread's program. Codex's `review/start` cannot name one, so Daybreak runs
+   * on the PwrAgent Sub Agent. Local owners only: Federation does not carry it.
+   */
+  cyberAccessProgram?: CyberAccessProgram;
 };
 
 export type StartReviewResponse = {
@@ -1266,6 +1279,8 @@ export type EnsureDirectoryLaunchpadResponse = {
    * branch picker independent of notification/render ordering.
    */
   gitStatus?: NavigationDirectoryGitStatus | null;
+  /** Same owner sample time as the corresponding directory Git update. */
+  gitStatusFetchedAt?: number;
   /**
    * The provider the instance that runs the new thread chose instead of the
    * request's `preferredBackend`, because it cannot start that one. Absent
@@ -1417,6 +1432,11 @@ export type MaterializedDirectoryLaunchpadThread = {
 };
 
 export type MaterializeDirectoryLaunchpadOptions = {
+  /** Only the desktop gateway can supply a phone start. Never accepted from tool arguments. */
+  voiceStart?: import("./pwf3-registry").VoiceStart;
+  admitPhoneStart?: () => Promise<void>;
+  /** Sender only. Revalidate the caller after staging remote input, immediately before sending. */
+  beforeDispatch?: () => Promise<void>;
   /** Local host hook for the effective parent, after resolving the draft and before preparing a workspace. */
   authorizeParent?: (backend: AppServerBackendKind, threadId: ThreadIdentifier) => void;
   /** Owner-side attachment preparation runs only after startup registration. */
@@ -1736,6 +1756,11 @@ export type ModelSettingsRecent = {
   fastMode?: boolean;
 };
 
+/** A picked reviewer. Recents never keep its Cyber access. */
+export type ReviewerSettings = ModelSettingsRecent & {
+  cyberAccessProgram?: CyberAccessProgram;
+};
+
 export type ListModelSettingsRecentsResponse = {
   recents: ModelSettingsRecent[];
 };
@@ -1789,6 +1814,9 @@ export type RegisterDirectoryFromDiskResponse =
       currentBranch?: string;
       launchpad: NavigationLaunchpadDraft;
       defaults: NavigationLaunchpadDefaults;
+      /** Git status read during registration; null means the folder is not a Git repository. */
+      gitStatus?: NavigationDirectoryGitStatus | null;
+      gitStatusFetchedAt?: number;
     }
   | {
       ok: false;

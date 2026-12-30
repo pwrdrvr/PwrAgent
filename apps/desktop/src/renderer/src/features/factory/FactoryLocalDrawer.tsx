@@ -1,6 +1,8 @@
 import { useId, useMemo, useRef, useState, type RefObject } from "react";
 import type { FactoryContinuationControlAction } from "@pwragent/shared/factory-continuation";
 import {
+  factoryHeldStepReason,
+  factoryLocalHold,
   inspectOpenPrNowOverride,
   resolveStepPromptText,
   type FactoryAdvanceLocalStepOverrideKind,
@@ -99,7 +101,7 @@ function FactoryLocalDrawerSheet(props: {
   const [landingMethod, setLandingMethod] = useState<FactoryLocalLandingMethod>("squash");
 
   const nextStep = item.disposition.nextStep;
-  const pausedAfter = item.disposition.pausedAfter;
+  const { pausedAfter, stoppedTurn } = item.disposition;
   const protectedLate = isPublicationWorkflow(item);
   const localOnly = item.prMode === "local";
   const verify = item.plan.find((entry) => entry.step.kind === "verify");
@@ -113,10 +115,12 @@ function FactoryLocalDrawerSheet(props: {
   const ahead = item.git.baseAheadCommitCount ?? item.git.unpushedCommits;
   const behind = item.git.baseBehindCommitCount ?? (item.git.isBehindBase ? 1 : 0);
   const overrideInfo = useMemo(() => inspectOpenPrNowOverride(item.plan), [item.plan]);
-  const isHeld = Boolean(item.run?.heldUntil && item.run.heldUntil > Date.now());
+  const now = Date.now();
+  const localHold = factoryLocalHold(item.run, now);
+  const isHeld = Boolean(localHold);
   const continuation = item.continuation;
   const continuationLoopEnabled = continuation?.loopEnabled ?? item.continuationLoopEnabled ?? false;
-  const continuationPaused = Boolean(continuation?.pausedUntil && continuation.pausedUntil > Date.now());
+  const continuationPaused = Boolean(continuation?.pausedUntil && continuation.pausedUntil > now);
 
   const resolvedNextPrompt = nextStep?.step.kind === "prompt"
     ? resolveStepPromptText(nextStep.step, item.projectKey, snippets)
@@ -508,7 +512,7 @@ function FactoryLocalDrawerSheet(props: {
             head={item.headOid} base={item.git.baseTipCommit} policyKey={item.policyKey} />
         )}
         <section className="factory-decision-card" data-testid="factory-decision-card">
-          {approval && !isHeld && (
+          {approval && !isHeld && !stoppedTurn && (
             <p className="factory-stage-trace">
               Approve once for <code>{approval.headOid}</code> on base <code>{approval.baseOid}</code>
               {" "}with policy <code>{approval.policyKey}</code>.
@@ -696,7 +700,13 @@ function FactoryLocalDrawerSheet(props: {
           <div className="factory-decision-card__autopilot">
             {protectedLate ? (
               <>
-                <span>{isHeld ? "This thread is paused." : "Manage eligibility and permissions on the owning machine."}</span>
+                <span>
+                  {isHeld ? factoryHeldStepReason(localHold, nextStep?.step.id) ?? "This thread is paused."
+                    : stoppedTurn && nextStep
+                      ? `The last turn in this thread ${stoppedTurn.status === "failed" ? "failed" : "was stopped"}, so Factory is waiting. `
+                        + `It continues after another turn completes${decision ? `, or ${item.run?.running ? "continue" : "start"} ${nextStep.step.label} now` : ""}.`
+                      : "Manage eligibility and permissions on the owning machine."}
+                </span>
                 {isHeld && !item.peer && <button type="button" className="factory-link-btn" disabled={busy}
                   onClick={() => onAdvanceStep({ stepId: nextStep?.step.id ?? "commit", override: "release_hold" })}>
                   Resume for this thread

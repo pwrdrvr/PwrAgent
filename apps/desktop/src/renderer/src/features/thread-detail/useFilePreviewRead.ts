@@ -7,7 +7,10 @@ export type FilePreviewLoadState =
   | {
     status: "loaded";
     content: string;
+    /** Revision of the displayed content, never a pending or failed reload. */
+    loadedRevision?: string;
     threadWorkspace?: boolean;
+    visualizationSource?: "saved" | "current";
     /** The newest re-read failed, so this content may be out of date. */
     refreshError?: string;
   }
@@ -95,7 +98,7 @@ export function useFilePreviewRead(
         source,
         reader: activeReader,
         retryOnError: false,
-        result: readFile(activeReader, activeRequest),
+        result: readFile(activeReader, activeRequest, source.revision),
       };
       readRef.current = nextRead;
       return nextRead;
@@ -122,7 +125,7 @@ export function useFilePreviewRead(
 }
 
 /** Loaded content outlives a re-read of its document, and a failed one. */
-function nextShownState(shown: LoadState, next: LoadState): LoadState {
+export function nextShownState(shown: LoadState, next: LoadState): LoadState {
   if (shown.status !== "loaded") {
     return next;
   }
@@ -131,6 +134,8 @@ function nextShownState(shown: LoadState, next: LoadState): LoadState {
   }
   if (next.status === "loaded") {
     return shown.content === next.content
+      && shown.loadedRevision === next.loadedRevision
+      && shown.visualizationSource === next.visualizationSource
       && shown.threadWorkspace === next.threadWorkspace
       && shown.refreshError === undefined
       ? shown
@@ -142,6 +147,7 @@ function nextShownState(shown: LoadState, next: LoadState): LoadState {
 async function readFile(
   reader: NonNullable<DesktopApi["readMarkdownFile"]>,
   request: ReadMarkdownFileRequest,
+  revision?: string,
 ): Promise<LoadState> {
   try {
     const response = await reader(request);
@@ -150,6 +156,8 @@ async function readFile(
       : {
         status: "loaded",
         content: response.content,
+        visualizationSource: response.visualizationSource,
+        ...(revision !== undefined ? { loadedRevision: revision } : {}),
         ...(response.threadWorkspace ? { threadWorkspace: true } : {}),
       };
   } catch (error) {

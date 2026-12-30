@@ -21,12 +21,12 @@ import { useFloatingPanelRect, type FloatingPanelLimits } from "../../lib/useFlo
 import { tooltipHandlers, useViewportTooltip } from "../../lib/useViewportTooltip";
 import { PendingApprovalCard } from "../thread-detail/PendingApprovalCard";
 import { PendingMcpInteraction } from "../thread-detail/PendingMcpInteraction";
-import { buildMcpElicitationResponse, createMcpElicitationState } from "../thread-detail/mcp-elicitation";
+import { buildMcpElicitationResponse, createMcpElicitationState } from "@pwragent/shared/mcp-elicitation";
 import { PendingQuestionnaire } from "../thread-detail/PendingQuestionnaire";
 import {
   buildQuestionnaireResponse,
   createQuestionnaireState,
-} from "../thread-detail/questionnaire";
+} from "@pwragent/shared/questionnaire";
 import {
   getWindowNativeVoiceController,
   MUTED_IDLE_END_MS,

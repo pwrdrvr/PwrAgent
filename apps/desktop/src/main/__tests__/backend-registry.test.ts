@@ -37,6 +37,7 @@ import {
 import { threadTurnError, turnFailureEntry } from "@pwragent/shared/turn-error";
 import { registryModules } from "../app-server/backend-registry-wiring";
 import { PWRAGENT_TOOL_SEARCH, VOICE_MANAGER_EAGER_TOOLS } from "../agent-tools/pwragent-tool-search";
+import { PHONE_VOICE_LABEL, phoneDirectorInstructions, phoneDirectorSpec, phoneDirectorTools } from "../native-voice/phone-director";
 import fc from "fast-check";
 import { FEDERATION_BACKEND_METHODS, FEDERATION_BACKEND_METHOD_CAPABILITIES, registerFederationBackendHandlers, type FederationBackendOperations } from "../federation/federation-backend-bridge";
 import { FederationRouter } from "../federation/federation-router";
@@ -1354,7 +1355,7 @@ describe("DesktopBackendRegistry", () => {
       receive = handlers;
       return {
         threadId, retire,
-        start: async () => {}, stop: async () => {}, text: async () => {},
+        start: async () => {}, stop: async () => {}, text: async () => {}, speak: async () => {},
         onEvent: () => () => {}, onDisconnect: () => () => {},
       };
     });
@@ -1413,6 +1414,59 @@ describe("DesktopBackendRegistry", () => {
       await second.retire();
       second.release();
       expect(client.startTurnCalls).toHaveLength(0);
+    } finally { await registry.close(); }
+  });
+
+  it("gives a phone’s Director only its own tools, ordinary access and no approval of its own", async () => {
+    let receive!: Parameters<CodexAppServerClient["startDirectorWorker"]>[1];
+    const threadId = "phone-director";
+    const startDirectorWorker = vi.fn(async (
+      _settings: Parameters<CodexAppServerClient["startDirectorWorker"]>[0],
+      handlers: Parameters<CodexAppServerClient["startDirectorWorker"]>[1],
+    ) => {
+      receive = handlers;
+      return { threadId, retire: async () => {}, start: async () => {}, stop: async () => {}, text: async () => {}, speak: async () => {},
+        onEvent: () => () => {}, onDisconnect: () => () => {} };
+    });
+    const overlay = createOverlayStoreMock();
+    const registry = createDesktopBackendRegistry({ codexClient: Object.assign(voiceClient(), { startDirectorWorker }), overlayStore: {
+      ...overlay, getLaunchpadDefaults: async () => ({ ...await overlay.getLaunchpadDefaults(), executionMode: "full-access" as const }),
+    } });
+    const events = vi.fn(), emit = vi.fn();
+    registry.onEvent(events);
+    const call = vi.fn(async () => ({ success: true, contentItems: [] }));
+    try {
+      const voice = await registry.acquireDirectorVoiceBackend(emit, {
+        instructions: phoneDirectorInstructions(true), tools: phoneDirectorTools(true), spec: phoneDirectorSpec(true), label: PHONE_VOICE_LABEL, call,
+      });
+      const settings = startDirectorWorker.mock.calls[0]![0];
+      // This computer starts threads with Full Access. A phone's voice does not.
+      expect(settings).toMatchObject({ toolsOnly: true, sandbox: "workspace-write", defaultModeRequestUserInput: false });
+      expect(pwragentDynamicTools(settings.dynamicTools).map(({ name }) => name).sort()).toEqual([...phoneDirectorTools(true)].sort());
+      expect(settings.dynamicTools?.at(-1)).toMatchObject({ name: "phone" });
+      const turnId = "turn";
+      const tool = (namespace: string, name: string, turn = turnId) => receive.request({ method: "item/tool/call",
+        params: { threadId, turnId: turn, requestId: "call", callId: "call", namespace, tool: name, arguments: {} } });
+      receive.notify({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
+      await expect(tool("phone", "list_waiting")).resolves.toMatchObject({ success: true });
+      expect(call).toHaveBeenCalledExactlyOnceWith({ own: true, tool: "list_waiting", arguments: {} }, expect.any(Function));
+      for (const [namespace, name, turn] of [["pwragent", "merge_pull_request"], ["pwragent", "stop_thread"], ["other", "list_waiting"], ["phone", "list_waiting", "earlier"]] as const) {
+        await expect(tool(namespace, name, turn)).resolves.toMatchObject({ success: false });
+      }
+      expect(call).toHaveBeenCalledOnce();
+      await expect(tool("pwragent", "list_federation_instances")).resolves.toMatchObject({ success: true });
+      expect(call).toHaveBeenLastCalledWith({ own: false, tool: "list_federation_instances", arguments: {} }, expect.any(Function));
+      await expect(tool("pwragent", "create_instance_thread")).resolves.toMatchObject({ success: true });
+      expect(call).toHaveBeenLastCalledWith({
+        own: false, tool: "create_instance_thread", arguments: {}, operation: expect.stringMatching(/^create-instance-thread:[a-f0-9]{64}$/),
+      }, expect.any(Function));
+      emit.mockClear();
+      await expect(receive.request({ method: "item/commandExecution/requestApproval", params: { threadId, turnId, requestId: "approval", command: "pwd" } }))
+        .resolves.toMatchObject({ decision: "cancel" });
+      expect(emit).not.toHaveBeenCalled();
+      expect(events).not.toHaveBeenCalled();
+      await voice.retire();
+      voice.release();
     } finally { await registry.close(); }
   });
 
@@ -7079,6 +7133,209 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
+  it.each([
+    { key: "mode", listed: true, allowed: true },
+    { key: "mode", listed: false, allowed: false },
+    { key: "permission_mode", listed: true, allowed: false },
+  ])("a listed session mode overrides only its mirror ($key, listed $listed)", async ({ key, listed, allowed }) => {
+    const { acpBackendId, registry, sessions, acpClient } = createKimiAcpRegistry({
+      runtimeCapabilities: {
+        schemaVersion: 1, status: "discovered",
+        configOptions: [{ id: key, category: "mode", label: "Mode", type: "select", currentValue: "yolo",
+          values: (listed ? ["default", "yolo"] : ["yolo"]).map(value => ({ value })) }],
+      },
+    });
+    try {
+      const launch = registry.startThread({
+        backend: acpBackendId,
+        cwd: "/repo/project",
+        executionMode: "default",
+        rejectExecutionModePromotion: true,
+        acpRuntime: { currentModeId: "default" },
+      });
+      if (allowed) {
+        await expect(launch).resolves.toMatchObject({ executionMode: "default" });
+        expect(sessions[0]?.acpRuntime?.currentModeId).toBe("default");
+        expect(acpClient.setRuntimeOption).toHaveBeenCalledWith(expect.objectContaining({
+          source: "configOption", optionId: key, value: "default",
+        }));
+      } else {
+        await expect(launch).rejects.toThrow("native mode requires Full Access");
+        expect(sessions).toHaveLength(0);
+      }
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each(["default", "yolo", "legacy"] as const)("uses the real ACP client's live mode and reply (%s) on restricted starts", async reply => {
+    const backend = "acp:kimi";
+    const sessionId = "restricted-session";
+    const mode = {
+      id: "mode", category: "mode", label: "Mode", type: "select" as const,
+      values: [{ value: "default" }, { value: "yolo" }],
+    };
+    const transport = new FakeAcpAgentTransport({
+      "session/new": {
+        sessionId,
+        configOptions: reply === "legacy"
+          ? [{ id: "model", category: "model", type: "select", label: "Model", values: [{ value: "sample" }] }]
+          : [{ ...mode, currentValue: "yolo" }],
+        modes: { currentModeId: "yolo", availableModes: [{ id: "default", name: "Default" }, { id: "yolo", name: "Yolo" }] },
+      },
+      "session/set_config_option": { configOptions: [{ ...mode, currentValue: reply }] },
+    });
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }), overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([createKimiAgentRecord(backend, {
+        schemaVersion: 1, status: "discovered", configOptions: [mode],
+      })]),
+      acpSessionStore: store, createAcpTransport: () => transport, threadTitleGenerationService: null,
+    });
+    try {
+      const launch = registry.startThread({
+        backend, cwd: "/repo/project", executionMode: "default", rejectExecutionModePromotion: true,
+        acpRuntime: { currentModeId: "default" },
+      });
+      if (reply === "yolo") {
+        await expect(launch).rejects.toThrow("native mode requires Full Access");
+        expect(store.getSession(backend, sessionId)).toBeUndefined();
+      } else {
+        await expect(launch).resolves.toMatchObject({ executionMode: "default" });
+        expect(store.getSession(backend, sessionId)?.acpRuntime?.currentModeId).toBe("default");
+      }
+      expect(transport.requests.filter(({ method }) => method.startsWith("session/set_")).map(({ method }) => method))
+        .toEqual([reply === "legacy" ? "session/set_mode" : "session/set_config_option"]);
+    } finally {
+      await registry.close();
+      db.close();
+    }
+  });
+
+  it.each(["default", "yolo"] as const)("checks the mode the live session kept (%s) before accepting a restricted launch", async kept => {
+    const { acpBackendId, registry, acpClient, sessions } = createKimiAcpRegistry({
+      runtimeCapabilities: {
+        schemaVersion: 1, status: "discovered",
+        configOptions: [{ id: "mode", category: "mode", label: "Mode", type: "select", currentValue: "yolo",
+          values: [{ value: "default" }, { value: "yolo" }] }],
+      },
+    });
+    // Model the live menu declining a write the cached menu offered. The
+    // client records what the new session kept, even if the write didn't fail.
+    acpClient.setRuntimeOption.mockImplementation(async () => {
+      const applied = { currentModeId: kept, configValues: { mode: kept } };
+      sessions[0].acpRuntime = applied;
+      return applied;
+    });
+    const deleteSession = vi.fn(async (id: string) => {
+      expect(id).toBe(sessions[0].sessionId);
+      sessions.splice(0, 1);
+      return true;
+    });
+    Object.assign(acpClient, { deleteSession });
+    try {
+      const launch = registry.startThread({
+        backend: acpBackendId, cwd: "/repo/project", executionMode: "default",
+        rejectExecutionModePromotion: true, acpRuntime: { currentModeId: "default" },
+      });
+      if (kept === "default") {
+        await expect(launch).resolves.toMatchObject({ executionMode: "default" });
+        expect(deleteSession).not.toHaveBeenCalled();
+      } else {
+        await expect(launch).rejects.toThrow("native mode requires Full Access");
+        expect(deleteSession).toHaveBeenCalledOnce();
+        expect(sessions).toHaveLength(0);
+      }
+      expect(acpClient.setRuntimeOption).toHaveBeenCalledWith(expect.objectContaining({ optionId: "mode", value: "default" }));
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each(["permission_mode", "custom"])("rejects unclassified %s Yolo with partial owner discovery", async key => {
+    const { acpBackendId, registry, acpClient } = createKimiAcpRegistry({
+      runtimeCapabilities: { schemaVersion: 1, status: "failed" },
+    });
+    try {
+      await expect(registry.startThread({
+        backend: acpBackendId, cwd: "/repo/project", executionMode: "default",
+        rejectExecutionModePromotion: true, acpRuntime: { configValues: { [key]: "yolo" } },
+      })).rejects.toThrow("native mode requires Full Access");
+      expect(acpClient.startSession).not.toHaveBeenCalled();
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each(["mode", "permission_mode", "custom"])("checks the direct start's %s default before preparing a worktree", async key => {
+    const prepareLaunchpadWorkspace = vi.fn(async () => { throw new Error("reached workspace preparation"); });
+    const { acpBackendId, registry } = createKimiAcpRegistry({
+      runtimeCapabilities: {
+        schemaVersion: 1, status: "discovered",
+        configOptions: [{ id: key, category: key === "mode" ? "mode" : undefined, label: key, type: "select",
+          currentValue: "yolo", values: [{ value: "default" }, { value: "yolo" }] }],
+      },
+      gitDirectoryService: { prepareLaunchpadWorkspace },
+    });
+    try {
+      const request = {
+        backend: acpBackendId, cwd: "/repo/project", executionMode: "default", workMode: "worktree",
+        rejectExecutionModePromotion: true,
+      } as const;
+      await expect(registry.startThread(request)).rejects.toThrow("native mode requires Full Access");
+      expect(prepareLaunchpadWorkspace).not.toHaveBeenCalled();
+      await expect(registry.startThread({ ...request, acpRuntime: { configValues: { [key]: "default" } } }))
+        .rejects.toThrow("reached workspace preparation");
+      expect(prepareLaunchpadWorkspace).toHaveBeenCalledOnce();
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each([false, true])("checks the owner's native default before preparing an agent worktree (approved %s)", async operatorApproved => {
+    const prepareLaunchpadWorkspace = vi.fn(async () => { throw new Error("reached workspace preparation"); });
+    const { acpBackendId, registry } = createKimiAcpRegistry({
+      runtimeCapabilities: { schemaVersion: 1, status: "discovered", modes: { currentModeId: "yolo", availableModes: [] } },
+      gitDirectoryService: { prepareLaunchpadWorkspace },
+    });
+    const directoryKey = "directory:/repo/project";
+    try {
+      await expect(registry.materializeDirectoryLaunchpad({
+        directoryKey,
+        launchpad: {
+          directoryKey, directoryKind: "directory", directoryLabel: "project", directoryPath: "/repo/project",
+          backend: acpBackendId, executionMode: "default", prompt: "", workMode: "worktree", createdAt: 1, updatedAt: 1,
+        },
+      }, { messageOrigin: { kind: "agent", ...(operatorApproved ? { operatorApproved: true } : {}) } }))
+        .rejects.toThrow(operatorApproved ? "reached workspace preparation" : "native mode requires Full Access");
+      expect(prepareLaunchpadWorkspace).toHaveBeenCalledTimes(operatorApproved ? 1 : 0);
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each(["preset", "owner"] as const)("rejects native Full Access from the %s before starting a Default Access Kimi session", async source => {
+    const { acpBackendId, registry, sessions } = createKimiAcpRegistry({
+      runtimeCapabilities: source === "owner" ? {
+        schemaVersion: 1, status: "discovered", modes: { currentModeId: "yolo", availableModes: [] },
+      } : undefined,
+    });
+    try {
+      await expect(registry.startThread({
+        backend: acpBackendId,
+        cwd: "/repo/project",
+        executionMode: "default",
+        rejectExecutionModePromotion: true,
+        acpRuntime: source === "preset" ? { currentModeId: "yolo", updatedAt: 1 } : undefined,
+      })).rejects.toThrow("native mode requires Full Access");
+      expect(sessions).toHaveLength(0);
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("keeps new Kimi sessions at default when startup /yolo fails", async () => {
     const { acpBackendId, registry, sessions } = createKimiAcpRegistry({
       sendControlPrompt: vi.fn(async () => {
@@ -7310,6 +7567,7 @@ describe("DesktopBackendRegistry", () => {
       backend: acpBackendId,
       cwd: "/repo/project",
       executionMode: "default",
+      rejectExecutionModePromotion: true,
       acpRuntime: {
         configValues: { "approval-mode": "yolo" },
         currentModeId: "yolo",
@@ -7329,6 +7587,7 @@ describe("DesktopBackendRegistry", () => {
       source: "configOption",
       optionId: "approval-mode",
       value: "default",
+      verifyStartAccess: true,
     });
     expect(setRuntimeOption).toHaveBeenCalledWith({
       sessionId: "session-1",
@@ -7336,6 +7595,7 @@ describe("DesktopBackendRegistry", () => {
       optionId: "mode",
       value: "default",
       sessionStartMode: true,
+      verifyStartAccess: true,
     });
     expect(setRuntimeOption).not.toHaveBeenCalledWith(
       expect.objectContaining({ value: "yolo" }),
@@ -9283,7 +9543,7 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
-  it.each(["daybreakBlue", "standard"] as const)("resets stored %s when Codex no longer advertises access programs", async (program) => {
+  it.each(["daybreakBlue", "standard"] as const)("resets stored %s on request while Codex advertises no access programs", async (program) => {
     const db = openInMemoryStateDb();
     const overlayStore = new SqliteOverlayStore(db);
     const codexClient = new MockBackendClient({ models: [{ id: "sol" }, { id: "terra" }] });
@@ -9291,7 +9551,6 @@ describe("DesktopBackendRegistry", () => {
     const identity = { backend: "codex" as const, threadId: "lost-catalog" };
     try {
       await overlayStore.setThreadModelSettings({ ...identity, model: "sol", cyberAccessProgram: program });
-      await expect(registry.startTurn({ ...identity, input: [{ type: "text", text: "Blocked" }] })).rejects.toThrow(/Cyber/);
       const metadata = vi.spyOn(codexClient, "updateThreadMetadata");
       const updates: unknown[] = [];
       registry.onEvent(({ notification }) => {
@@ -9318,6 +9577,25 @@ describe("DesktopBackendRegistry", () => {
       await registry.startTurn({ ...identity, input: [{ type: "text", text: "Recovered" }] });
       expect(codexClient.lastStartTurnParams?.model).toBe("terra");
       expect(codexClient.lastStartTurnParams).not.toHaveProperty("cyberAccessProgram");
+    } finally {
+      await registry.close();
+      db.close();
+    }
+  });
+
+  // Codex answers from a built-in list that names no programs until it has
+  // fetched the account's catalog, as after a start with no network.
+  it("requests the saved program while Codex advertises no access programs, and keeps it saved", async () => {
+    const db = openInMemoryStateDb();
+    const overlayStore = new SqliteOverlayStore(db);
+    const codexClient = new MockBackendClient({ models: [{ id: "sol" }] });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    const identity = { backend: "codex" as const, threadId: "offline-start" };
+    try {
+      await overlayStore.setThreadModelSettings({ ...identity, model: "sol", cyberAccessProgram: "daybreakBlue" });
+      await registry.startTurn({ ...identity, input: [{ type: "text", text: "Continue" }] });
+      expect(codexClient.lastStartTurnParams).toMatchObject({ model: "sol", cyberAccessProgram: "daybreakBlue" });
+      expect((await overlayStore.getThreadOverlayState(identity))?.cyberAccessProgram).toBe("daybreakBlue");
     } finally {
       await registry.close();
       db.close();

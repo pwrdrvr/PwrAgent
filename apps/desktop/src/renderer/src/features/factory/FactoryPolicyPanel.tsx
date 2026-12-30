@@ -38,6 +38,7 @@ import {
 import { Select, type SelectOption } from "../../components/Select";
 import { nextRovingIndex } from "../../lib/roving-index";
 import { OutpostHostPolicy, OutpostHostPolicyRead } from "../../components/OutpostHostPolicy";
+import { FactoryBudgetSummary } from "./FactoryBudgetSummary";
 import { FactoryPrImportControl } from "./FactoryRemotePrs";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { useFederationHealth } from "../../lib/useFederationHealth";
@@ -948,9 +949,7 @@ export function FactoryLocalAutopilotPanel(props: {
       {effectiveMode !== "off" && snapshot ? (
         <div className="factory-ap-field">
           <span className="factory-ap-field__label">Daily budget</span>
-          <div className="factory-ap-help factory-num">
-            ${snapshot.dailySpendCapUsd.toFixed(0)} per day · Today ${snapshot.todaySpendUsd.toFixed(2)}
-          </div>
+          <FactoryBudgetSummary snapshot={snapshot} />
         </div>
       ) : null}
 

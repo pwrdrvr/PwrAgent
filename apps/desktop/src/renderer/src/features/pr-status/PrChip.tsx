@@ -264,6 +264,7 @@ export const PrChip = memo(function PrChip(props: PrChipProps) {
     props.watch?.autoFixBlocked?.reason,
     props.watch?.autoFixBlocked?.reason === "handled_by_other_thread"
       ? props.watch.autoFixBlocked.threadTitle
+      : props.watch?.autoFixBlocked?.reason === "held" ? props.watch.autoFixBlocked.detail
       : undefined,
     watchStopHint,
     cardActions,

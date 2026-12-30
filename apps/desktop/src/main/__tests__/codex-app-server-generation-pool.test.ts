@@ -68,6 +68,32 @@ describe("Codex app server generations", () => {
     expect(fixture.gen(2).calls).toEqual([{ method: "startTurn", threadId }]);
   });
 
+  it("a passive tail never moves, releases or claims a thread on process rotation", async () => {
+    const fixture = poolFixture();
+    const idle = (await fixture.pool.startThread({})).threadId;
+    const busy = (await fixture.pool.startThread({})).threadId;
+    await fixture.pool.startTurn({ threadId: busy, input: [] });
+    fixture.upgrade("0.161.0");
+    await fixture.pool.checkAppServerInstallation();
+    const read = (threadId: string) => fixture.pool.readHistoryTail({
+      backend: "codex", threadId, signal: new AbortController().signal, items: 1, bytes: 32,
+    });
+    await read(busy);
+    await read(idle);
+    expect(fixture.gen(1).released).toEqual([]);
+    expect(fixture.gen(1).raw.readHistoryTail.mock.calls.map(([p]) => p.threadId)).toEqual([busy, idle]);
+    const late = Promise.withResolvers<{ kind: string }>();
+    fixture.gen(1).raw.readHistoryTail.mockImplementationOnce(() => late.promise);
+    const stale = read(idle);
+    await fixture.pool.startTurn({ threadId: idle, input: [] });
+    expect(fixture.gen(1).released).toEqual([idle]);
+    late.resolve({ kind: "page" });
+    expect(await stale).toEqual({ kind: "unavailable", reason: "changed" });
+    await read(idle);
+    expect(fixture.gen(2).raw.readHistoryTail).toHaveBeenCalledOnce();
+    await fixture.pool.close();
+  });
+
   it("moves an idle thread on its next turn and stops delivering the old process's events for it", async () => {
     const fixture = poolFixture();
     const idle = (await fixture.pool.startThread({})).threadId;

@@ -162,6 +162,26 @@ it("saves the configured daily limit on unrelated edits under a lower effective 
   expect(setup.mock.calls.at(-1)?.[0]).toMatchObject({ action: "save", assignment: { automation: { spendUsd: 4 } } });
 });
 
+it("says when the limit in force cannot pay for one branch's turns in a day", async () => {
+  // Project setup allows $500, PwrAgent's default stops at $60, and each coding turn reserves $35.
+  const saved = snapshot({ projectKey, action: "save", tracked: true, expectedRevision: "r1",
+    assignment: { workflowId: "pr-late", automation: { ...resolveFactoryProjectAutomation(), spendUsd: 500, turnMaxUsd: 35 } } });
+  const read = (spendUsd: number) => async () => ({
+    ...saved, automation: { ...saved.automation, spendUsd },
+    dailyLimits: [{ source: "setup" as const, usd: 500 }, { source: "default" as const, usd: spendUsd }],
+  });
+  const first = mount(read(60));
+  await screen.findByText("Project setup allows $500.00, but PwrAgent’s default stops at $60.00. "
+    + "Set autopilot.daily_spend_usd in .pwragent/FACTORY.md to raise it.");
+  expect(screen.getByText("$60.00 a day pays for 1 full turn of $35.00. One branch needs at least 2, so it cannot finish in one day."))
+    .toBeVisible();
+  first.unmount();
+  // A limit that covers investigation and review needs no warning.
+  mount(read(70));
+  await screen.findByText(/PwrAgent’s default stops at \$70\.00/);
+  expect(screen.queryByText(/a day pays for/)).toBeNull();
+});
+
 it("withdrawing the last guarantee lets a paused project save an unresolved model plan", async () => {
   const setup = vi.fn(async (request: FactoryProjectSetupRequest) => ({
     ...snapshot(request), plan: { digest: "unresolved", summaries: [], holds: ["Choose a model"] },
@@ -281,4 +301,83 @@ it("keeps approved decision calls through an unrelated PR Late edit", async () =
 it("shows an active decision-call approval on every workflow", async () => {
   mount(async () => approvedSnapshot("pr-early"));
   expect(await screen.findByText("Decision calls · Allowed · Up to $0.10 each")).toBeVisible();
+});
+
+it("enables and reverses subscription unlimited coding without an invented turnMaxUsd and blocks save when ineligible", async () => {
+  let eligible = true;
+  let current: FactoryProjectSetupSnapshot = {
+    ...snapshot({
+      projectKey, action: "preview", tracked: true, expectedRevision: "r1",
+      assignment: { workflowId: "pr-late", automation: { ...resolveFactoryProjectAutomation(), spendUsd: 500, turnMaxUsd: 35 } },
+    }),
+    dailyLimits: [{ source: "setup", usd: 500 }, { source: "default", usd: 60 }],
+    plan: {
+      digest: "plan", summaries: ["Test provider"], holds: [],
+      subscriptionCoding: { eligible: true, coveredPlans: ["Codex (pro)"], disclosures: [] },
+    },
+    codingBudget: { mode: "capped", effectiveUnlimited: false },
+  };
+  const setup = vi.fn(async (request: FactoryProjectSetupRequest): Promise<FactoryProjectSetupSnapshot> => {
+    if (!("action" in request)) return current;
+    const mode = request.assignment.automation?.codingBudgetMode === "unlimited" ? "unlimited" as const : "capped" as const;
+    const baseSnap = snapshot(request);
+    const next: FactoryProjectSetupSnapshot = {
+      ...baseSnap,
+      dailyLimits: [{ source: "setup", usd: request.assignment.automation?.spendUsd ?? 0 }, { source: "default", usd: 60 }],
+      plan: {
+        ...baseSnap.plan,
+        subscriptionCoding: eligible
+          ? { eligible: true, coveredPlans: ["Codex (pro)"], disclosures: ["Provider subscription limits still apply."] }
+          : { eligible: false, coveredPlans: [], disclosures: [], reason: "Explicit machine daily limit cannot be bypassed." },
+      },
+      codingBudget: mode === "unlimited"
+        ? {
+          mode, effectiveUnlimited: eligible,
+          ...eligible ? {} : { holdReason: "Explicit machine daily limit cannot be bypassed." },
+        }
+        : { mode, effectiveUnlimited: false },
+    };
+    if (request.action === "save") current = next;
+    return next;
+  });
+  mount(setup);
+  fireEvent.click(await screen.findByText("Edit PR Late"));
+  expect(screen.getByLabelText("Coding turn maximum (USD)")).toHaveValue("35");
+  chooseSelectOption(screen.getByLabelText("Coding turn budget"), "Subscription unlimited (no coding USD cap)");
+  expect(screen.queryByLabelText("Coding turn maximum (USD)")).toBeNull();
+  fireEvent.click(screen.getByText("Preview changes"));
+  await screen.findByText("Owner preview");
+  expect(screen.getByText(/Coding turns · Dollar limit disabled \(subscription plan\)/)).toBeVisible();
+  expect(screen.getByText(/Covered plans · Codex \(pro\)/)).toBeVisible();
+  expect(screen.getByText(/Provider subscription limits still apply\./)).toBeVisible();
+  fireEvent.click(screen.getByText("Save PR Late"));
+  await screen.findByText("Saved on Test owner");
+  const savedReq = setup.mock.calls.at(-1)?.[0];
+  expect(savedReq).toMatchObject({
+    action: "save", reattestCosts: true,
+    assignment: { automation: { codingBudgetMode: "unlimited", spendUsd: 500 } },
+  });
+  expect(savedReq && "assignment" in savedReq ? savedReq.assignment.automation?.turnMaxUsd : null).toBeUndefined();
+
+  // Switching back to capped mode restores the per-turn USD field and removes codingBudgetMode.
+  fireEvent.click(screen.getByText("Edit PR Late"));
+  chooseSelectOption(screen.getByLabelText("Coding turn budget"), "Capped (per-turn USD)");
+  fireEvent.change(screen.getByLabelText("Coding turn maximum (USD)"), { target: { value: "35" } });
+  fireEvent.click(screen.getByText("Preview changes"));
+  await screen.findByText("Owner preview");
+  fireEvent.click(screen.getByText("Save PR Late"));
+  await screen.findByText("Saved on Test owner");
+  const revertedReq = setup.mock.calls.at(-1)?.[0];
+  expect(revertedReq && "assignment" in revertedReq ? revertedReq.assignment.automation?.codingBudgetMode : null).toBeUndefined();
+  expect(revertedReq && "assignment" in revertedReq ? revertedReq.assignment.automation?.turnMaxUsd : null).toBe(35);
+
+  // When ineligible (e.g. explicit machine cap), previewing unlimited holds Save.
+  eligible = false;
+  fireEvent.click(screen.getByText("Edit PR Late"));
+  chooseSelectOption(screen.getByLabelText("Coding turn budget"), "Subscription unlimited (no coding USD cap)");
+  fireEvent.click(screen.getByText("Preview changes"));
+  await screen.findByText("Owner preview");
+  expect(screen.getByText(/Explicit machine daily limit cannot be bypassed\./)).toBeVisible();
+  expect(screen.queryByText("Save PR Late")).toBeNull();
+  expect(screen.getByText("Preview again")).toBeVisible();
 });

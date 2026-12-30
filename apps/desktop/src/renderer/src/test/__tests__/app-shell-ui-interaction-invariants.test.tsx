@@ -17,6 +17,7 @@ import {
 } from "../../features/settings/SettingsSearch";
 import type { SettingsSearchItem } from "../../features/settings/settings-search";
 import { AppUpdateBanner } from "../../features/update/AppUpdateBanner";
+import { createUpdatesStore } from "../../features/update/updates-store";
 import type { DesktopApi } from "../../lib/desktop-api";
 import {
   checkLabelContentNameMatch,
@@ -277,6 +278,7 @@ describe("App shell overlay interaction & accessibility invariants", () => {
           desktopApi={desktopApi}
           showNotice={vi.fn()}
           dismissNotice={vi.fn()}
+          updates={createUpdatesStore()}
         />,
       );
       // Flush the snapshot and its follow-up effects before inspecting the banner.
@@ -303,6 +305,8 @@ describe("App shell overlay interaction & accessibility invariants", () => {
     progress.view.unmount();
 
     const offered = await renderUpdateBranch({ status: "downloaded", version: "1.2.3" });
+    // The offer is the card's once the operator checks from the menu.
+    act(() => offered.emitResult({ status: "checking" }));
     expect(within(offered.view.container).getByRole("status")).toHaveTextContent("Restart to update to v1.2.3.");
     await assertAllowedRoles(offered.view.container, "AppUpdateBanner (offered)");
     offered.view.unmount();
@@ -317,6 +321,7 @@ describe("App shell overlay interaction & accessibility invariants", () => {
         stack: { left: 16, right: 396, height: 88 },
         viewportHeight: 760,
         edge: 16,
+        lift: 0,
         chromeBand: 40,
       }),
     ).toBe("top");
@@ -329,6 +334,7 @@ describe("App shell overlay interaction & accessibility invariants", () => {
         stack: { left: 16, right: 396, height: 88 },
         viewportHeight: 760,
         edge: 16,
+        lift: 0,
         chromeBand: 40,
       }),
     ).toBe("bottom");
@@ -341,6 +347,7 @@ describe("App shell overlay interaction & accessibility invariants", () => {
         stack: { left: 16, right: 396, height: 88 },
         viewportHeight: 760,
         edge: 16,
+        lift: 0,
         chromeBand: 40,
       }),
     ).toBe("bottom");

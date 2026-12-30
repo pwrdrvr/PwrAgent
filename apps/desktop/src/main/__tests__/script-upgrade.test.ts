@@ -79,6 +79,24 @@ export default async function(ctx) {
   return { workspace, file, legacy, sent, dispatch, dbPath, store, service, registry, policy, close, tempDir };
 }
 
+it("runs only the exact pre-scope Dreaming binding with its original revision", async () => {
+  const f = fixture();
+  try {
+    const previous = defineScript({
+      slug: "dreaming", name: "Dreaming",
+      description: "Schedule this script in Automations to scan for recurring spend and propose changes for review.",
+      capabilities: { tools: ["workflow_trigger"] },
+    }, `export default async function(ctx) {
+    return await ctx.tools.workflow_trigger({ slug: "dreaming" });
+  }`);
+    const binding = { scriptSlug: "dreaming", scriptScope: "builtin" as const, scriptRevision: scriptRevision(previous.manifest) };
+    expect(await f.dispatch(binding)).toMatchObject({ status: "succeeded", revision: binding.scriptRevision, toolCallCount: 1 });
+    await expect(f.dispatch({ ...binding, scriptRevision: "0".repeat(64) })).rejects.toThrow(/Rebind/);
+  } finally {
+    f.close();
+  }
+});
+
 it("a bound repository poll retains its old suppression cursor and receipt across upgrade", async () => {
   const f = fixture();
   try {

@@ -34,6 +34,7 @@ function fixture() {
     retireReviewThread: vi.fn(async () => true),
     startRealtime: vi.fn(async () => undefined),
     readThreadSummary: vi.fn(async () => ({ id: "persisted" })),
+    readHistoryTail: vi.fn(async () => ({ kind: "page" })),
     readThread: vi.fn(async () => ({ entries: [] })),
     readThreadToolInvocation: vi.fn(async () => []),
     readTurnRoot: vi.fn(async () => "root-turn"),
@@ -233,6 +234,32 @@ describe("provider-specific Codex runtimes", () => {
     expect(await client.retireReviewThread(params)).toBe(true);
     expect(local.raw.retireReviewThread).toHaveBeenCalledExactlyOnceWith(params);
     expect(primary.raw.retireReviewThread).not.toHaveBeenCalled();
+  });
+
+  it("a passive tail uses existing runtimes without discovery, construction or adoption", async () => {
+    const { client, primary, local, create } = setup();
+    const read = () => client.readHistoryTail({
+      backend: "codex", threadId: "persisted", items: 1, bytes: 64, signal: new AbortController().signal,
+    });
+    await read();
+    expect(create).not.toHaveBeenCalled();
+    expect(primary.raw.readThreadSummary).not.toHaveBeenCalled();
+    expect(primary.raw.readHistoryTail).toHaveBeenCalledOnce();
+    // Discovering an active provider later must change the source.
+    primary.providers.set("persisted", "bonsai");
+    await client.startThread({ model: "@bonsai/Bonsai.gguf" });
+    await read();
+    expect(local.raw.readHistoryTail).toHaveBeenCalledOnce();
+    expect(primary.raw.readThreadSummary).not.toHaveBeenCalled();
+    await client.close();
+  });
+
+  it("inspects cold metadata once without a provider discovery read that wakes the runtime", async () => {
+    const { primary, local, client } = setup();
+    primary.providers.set("persisted", "bonsai");
+    await client.readThreadSummary("persisted", { ifRunning: true });
+    expect(primary.raw.readThreadSummary).toHaveBeenCalledExactlyOnceWith("persisted", { ifRunning: true });
+    expect(local.raw.readThreadSummary).not.toHaveBeenCalled();
   });
 
   it("resolves persisted thread ownership through App Server before a turn, including plain model IDs", async () => {

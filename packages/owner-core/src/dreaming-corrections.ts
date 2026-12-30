@@ -68,7 +68,7 @@ export function draftRule(rule: CorrectionRule) {
   return (policy === "forbid" ? "Do not **" + action : "**" + action[0]!.toUpperCase() + action.slice(1)) + "** " + subject + ".";
 }
 
-function validCitation(id: string) {
+export function validCitation(id: string) {
   return /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id)
     || (/^[\w.-]{1,96}$/.test(id) && !sensitive(id));
 }
@@ -129,6 +129,25 @@ export function correctionSignals(source: Source, entries: AppServerThreadEntry[
   return rows;
 }
 
+const projectLimit = 6;
+
+/** Letters rank counts within this finding. No project names or durable identifiers. */
+export function correctionProjects({ projectCount, projectRuns }: Pick<CorrectionCluster, "projectCount" | "projectRuns">,
+  repeat = false) {
+  if (!projectCount || !Number.isSafeInteger(projectCount) || projectCount < 1) return "";
+  const total = projectCount + (projectCount === 1 ? " project" : " projects");
+  const counts = projectRuns?.slice(0, projectLimit);
+  if (!counts || counts.length !== Math.min(projectCount, projectLimit)
+    || counts.some(count => !Number.isSafeInteger(count) || count <= 0)) return total;
+  return total + (repeat ? " · Shared · repeats by project " : " · by project ")
+    + counts.map((count, i) => String.fromCharCode(65 + i) + " " + count).join(", ")
+    + (projectCount > projectLimit ? " …" : "");
+}
+
+function correctionKey(project: string, rule: CorrectionRule) {
+  return "correction-" + createHash("sha256").update(JSON.stringify([project, rule])).digest("hex");
+}
+
 export function clusterCorrections(rows: Signal[], now: number,
   prior?: (keys: string[]) => ReadonlySet<string>): CorrectionCluster[] {
   const groups = new Map<string, { cluster: CorrectionCluster; threads: Set<string> }>();
@@ -140,7 +159,7 @@ export function clusterCorrections(rows: Signal[], now: number,
     const event = thread + ":" + row.id;
     if (seen.has(event)) continue;
     seen.add(event);
-    const key = "correction-" + createHash("sha256").update(JSON.stringify([project, rule])).digest("hex");
+    const key = correctionKey(project, rule);
     let group = groups.get(key);
     if (!group) {
       group = { threads: new Set(), cluster: { source: "correction", key, rule, runs: 0, reruns: 0,
@@ -164,4 +183,142 @@ export function clusterCorrections(rows: Signal[], now: number,
   const suppressed = prior?.(result.map(cluster => cluster.key));
   return result.filter(cluster => !suppressed?.has(cluster.key))
     .sort((a, b) => b.runs - a.runs || a.key.localeCompare(b.key));
+}
+
+type Outcome = { key: string; status: string; at: number; todoId?: string; previousAt?: number };
+export type CorrectionRead = { project: string; times: number[] };
+
+export function repeatKey(root: string, todoId: string, at: number) {
+  return "correction-" + createHash("sha256").update(JSON.stringify([root, todoId, at])).digest("hex");
+}
+
+type Event = { row: Signal; local: string; common?: string };
+type Repeat = { adopted: Outcome; shared: boolean; project: string; signals: Signal[] };
+
+function comparison(group: Repeat, reads: CorrectionRead[], now: number, destination?: string) {
+  const { adopted, shared, project, signals } = group;
+  const after = signals.filter(row => row.at > adopted.at);
+  if (!after.length) return [];
+  // The baseline for a later adoption begins at the previous adoption,
+  // not at the beginning of the original problem.
+  const inBaseline = (at: number) => at > (adopted.previousAt ?? -Infinity) && at <= adopted.at;
+  const beforeCount = signals.filter(row => inBaseline(row.at) && row.kind !== "declined").length;
+  const afterCount = after.filter(row => row.kind !== "declined").length;
+  const beforeReads = reads.filter(r => r.times.some(inBaseline)).length;
+  const afterReads = reads.filter(r => r.times.some(at => at > adopted.at)).length;
+  const rate = (count: number, denominator: number) =>
+    count + (count === 1 ? " correction" : " corrections") + " / "
+      + denominator + (denominator === 1 ? " thread read" : " threads read");
+  const before = !recent(adopted.at, now) || !beforeReads ? "baseline unavailable" : rate(beforeCount, beforeReads);
+  const post = afterReads ? rate(afterCount, afterReads) : "thread reads unavailable";
+  const declined = after.length - afterCount;
+  const perProject = new Map<string, number>();
+  const sources = new Map<string, CorrectionCluster["citations"][number]>();
+  for (const { backend, threadId, project } of after) {
+    perProject.set(project, (perProject.get(project) ?? 0) + 1);
+    sources.set(JSON.stringify([backend, threadId]), { backend, threadId });
+  }
+  const citations = [...sources.values()].sort((a, b) => a.threadId.localeCompare(b.threadId)
+    || a.backend.localeCompare(b.backend)).slice(0, 4);
+  const counts = [...perProject.values()].sort((a, b) => b - a);
+  const scope = shared ? correctionProjects({ projectCount: counts.length, projectRuns: counts }, true)
+    : project.startsWith("repo:") ? "Repository" : "Project";
+  const count = signals.filter(row => row.kind !== "declined").length;
+  const summary = count + (count === 1 ? " correction" : " corrections") + " in 7 days · " + scope + " · Before " + before + " · After " + post
+    + (declined ? " · " + declined + (declined === 1 ? " declined finding" : " declined findings") + " after adoption" : "");
+  const { subject, policy, action } = signals[0]!.rule;
+  const verb = policy === "forbid" ? "Do not " + action : action[0]!.toUpperCase() + action.slice(1);
+  const rule = verb + " · " + subject;
+  const todoId = adopted.todoId ?? "";
+  return [{
+    source: "correction", slug: "Repeated after adoption · " + rule, runs: after.length, tokens: 0, micros: 0,
+    key: repeatKey(adopted.key, todoId, adopted.at), rule, summary, citations,
+    shared, destination: shared ? undefined : destination, evidence: { root: adopted.key, todoId, at: adopted.at },
+  }];
+}
+
+/** Only a profile scan can join identical rule slots across registered
+ * projects. Never select a repository as the destination of a shared rule. */
+export function correctionReport(rows: Signal[], now: number, registered: ReadonlySet<string>,
+  outcomes: (keys: string[]) => Outcome[], reads: CorrectionRead[] = [], scoped = false,
+  destinations?: ReadonlyMap<string, string>) {
+  const shared = "profile:registered";
+  const keys = new Set<string>();
+  const seen = new Set<string>();
+  const events: Event[] = [];
+  for (const row of rows) {
+    if (!recent(row.at, now) || !validCitation(row.threadId) || sensitive(row.backend)) continue;
+    if (!draftRule(row.rule)) continue;
+    const id = JSON.stringify([row.backend, row.threadId, row.id]);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const local = correctionKey(row.project, row.rule);
+    const common = registered.has(row.project) ? correctionKey(shared, row.rule) : undefined;
+    keys.add(local);
+    if (common) keys.add(common);
+    events.push({ row, local, common });
+  }
+  const prior = new Map<string, Outcome>();
+  function loadHistory(requested: Set<string>) {
+    for (const outcome of outcomes([...requested])) {
+      if ((prior.get(outcome.key)?.at ?? -1) < outcome.at) prior.set(outcome.key, outcome);
+    }
+  }
+  loadHistory(keys);
+  const active: Signal[] = [];
+  const repeated = new Map<string, Repeat>();
+  const eligible = new Map<string, Map<string, number>>();
+  for (const { row, local, common } of events) {
+    const own = prior.get(local);
+    const profile = common ? prior.get(common) : undefined;
+    // A previously dismissed or still-open review in either applicable
+    // scope must not be re-offered by switching scan scope.
+    if (own && own.status !== "adopted" || profile && profile.status !== "adopted") continue;
+    const history = own && profile ? own.at >= profile.at ? own : profile : own ?? profile;
+    if (history) {
+      const group: Repeat = repeated.get(history.key) ?? { adopted: history, shared: history === profile,
+        project: row.project, signals: [] };
+      group.signals.push(row);
+      repeated.set(history.key, group);
+      continue;
+    }
+    if (common && !scoped) {
+      const included = eligible.get(common) ?? new Map<string, number>();
+      included.set(row.project, (included.get(row.project) ?? 0) + 1);
+      eligible.set(common, included);
+    }
+    active.push(row);
+  }
+  const projected = active.map(row => {
+    if (!registered.has(row.project) || (eligible.get(correctionKey(shared, row.rule))?.size ?? 0) < 2) return row;
+    return { ...row, project: shared, repo: false };
+  });
+  const corrections = clusterCorrections(projected, now);
+  for (const item of corrections) {
+    const scopes = eligible.get(item.key);
+    if (scopes) {
+      item.projectCount = scopes.size;
+      item.projectRuns = [...scopes.values()].sort((a, b) => b - a).slice(0, projectLimit);
+    }
+  }
+  // Check local overrides even for projects with successful reads but
+  // no matching events. Batch only the missing keys for shared adoptions.
+  const overrides = new Set<string>();
+  const projects = new Set(reads.map(r => r.project).filter(p => registered.has(p)));
+  for (const group of repeated.values()) {
+    if (!group.shared) continue;
+    for (const project of projects) {
+      const key = correctionKey(project, group.signals[0]!.rule);
+      if (!keys.has(key)) overrides.add(key);
+    }
+  }
+  if (overrides.size) loadHistory(overrides);
+  const recurrences = [...repeated.values()].flatMap(group => comparison(group, reads.filter(read => {
+    if (!group.shared) return read.project === group.project;
+    if (!registered.has(read.project)) return false;
+    const local = prior.get(correctionKey(read.project, group.signals[0]!.rule));
+    return !local || local.status === "adopted" && local.at < group.adopted.at;
+  }), now, destinations?.get(group.project)))
+    .sort((a, b) => b.runs - a.runs || a.key.localeCompare(b.key));
+  return { corrections, recurrences };
 }

@@ -77,12 +77,17 @@ export interface Options extends crypto.Negotiation {
   supportsNative?: (method: string) => boolean;
   /** Only a route-aware desktop handler may accept key 5 on navigation reads. */
   routedNavigation?: boolean;
-  /** Local evidence of a direct Access-verified Connect socket, never a peer declaration. */
+  /**
+   * Local evidence that this carrier may serve one of the gateway's phones: a
+   * direct Access-verified socket, or a PwrDrvr Connect session whose device an
+   * approved phone key vouched for. Never a peer declaration.
+   */
   verifiedConnectIngress?: boolean;
   /** Desktop direct streams use the same opener parity as relay bindings. */
   directionalStreams?: boolean;
   /** Separate ceiling for reverse calls into the initiator. Defaults to no access. */
   receiveScopes?: bigint;
+  /** Throws while this host cannot say whom it accepts. */
   pins(): readonly crypto.Pin[];
   observePairing?: (peer: crypto.Peer) => void;
   now(): number;
@@ -298,11 +303,18 @@ export class Session {
   private writing = false;
   private flushScheduled = false;
   private pending = 0;
+  private pendingBulk = 0;
   private pendingRelay = 0;
   private paused = false;
   private closed?: E;
   get closeCode() { return this.closed; }
   private ping?: number;
+  /** When the carrier took the ping, which waits behind the frame being sent. On the timer's clock. */
+  private pinged?: number;
+  /** Something arrived from the peer since the last check. */
+  private heard = false;
+  /** The carrier took something since the last check. */
+  private moved = false;
   private running = new Map<number, {
     task: AbortController; required: bigint; native?: NativeCall; routed?: boolean;
     streamed?: StreamedReplyState; onReplySettled?: () => void;
@@ -328,8 +340,18 @@ export class Session {
     if (pin && !established) this.client = crypto.initiate(options.identity, options, pin);
     this.timer = setInterval(() => {
       if (this.keys && !this.remoteRole) return this.close(protocol);
-      if (!this.keys || this.ping !== undefined) return this.close();
+      // A slow carrier can take longer than this over one frame. The ping waits
+      // behind the frame being sent and its answer behind the one the peer is
+      // sending, whose records prove as much as the answer would. So the
+      // session ends when nothing arrived since the last check, and the ping
+      // left in time to be answered or the carrier took nothing either.
+      const silent = this.ping !== undefined && !this.heard
+        && (this.pinged === undefined ? !this.moved : performance.now() - this.pinged >= 10000);
+      if (!this.keys || silent) return this.close();
+      this.heard = this.moved = false;
+      if (this.ping !== undefined) return;
       this.ping = Math.floor(options.now());
+      this.pinged = undefined;
       this.send(control(3, this.ping));
     }, 20000);
     if (this.client) port.write(crypto.encodeClientInit(this.client.init), () => {});
@@ -382,7 +404,7 @@ export class Session {
 
   // A resource.open grant covers chunks and acknowledgements in both
   // directions, including downloads on a read-only link.
-  private readonly bulk = new Map<number, { scope: bigint; reverse: boolean; signal: AbortSignal; routed?: boolean }>();
+  private readonly bulk = new Map<number, { scope: bigint; reverse: boolean; signal: AbortSignal; writes: AbortController; routed?: boolean }>();
 
   allocateBulkId() {
     // Keep native bindings clear of the compatibility stream allocator
@@ -397,8 +419,12 @@ export class Session {
       || (scope & ~(incoming ? this.localGrant : this.remoteGrant))) throw new Error("Bulk binding unavailable");
     const reverse = incoming === this.initiator;
     const signal = this.dataSignal(scope, reverse);
-    this.bulk.set(streamId, { scope, reverse, signal, ...(routed ? { routed: true } : {}) });
-    return { signal, release: () => this.bulk.delete(streamId) };
+    const writes = new AbortController();
+    this.bulk.set(streamId, { scope, reverse, signal, writes, ...(routed ? { routed: true } : {}) });
+    return { signal, release: () => {
+      this.bulk.delete(streamId);
+      writes.abort();
+    } };
   }
 
   // Grants can only narrow. Retain only bindings live at revocation, keyed
@@ -496,8 +522,11 @@ export class Session {
 
   refresh() {
     if (!this.keys || this.closed) return;
+    let pins: readonly crypto.Pin[];
+    // A host that cannot say whom it accepts has not revoked anyone.
+    try { pins = this.options.pins(); } catch { return this.close(); }
     try {
-      const next = crypto.pinnedScopes(this.keys.peer, this.options.pins()) & this.localGrant;
+      const next = crypto.pinnedScopes(this.keys.peer, pins) & this.localGrant;
       if (next !== this.localGrant) {
         this.narrow(next, true);
         this.send(control(10, next));
@@ -605,6 +634,10 @@ export class Session {
   }
 
   private start(renew: boolean) {
+    if (this.selected & Pwf3CoreFeature.CORE_BULK_WINDOW) {
+      this.mux.credit.enableBulkWindow();
+      this.inbound.enableBulkWindow();
+    }
     if (this.selected & Pwf3CoreFeature.CORE_STREAM_RELAY) this.mux.enableRelays();
     this.codec.zstd = (this.selected & Pwf3CoreFeature.CORE_ZSTD) !== 0n;
     this.mux.push(control(Pwf3FrameType.Control.SESSION_ROLE, this.role, this.localGrant), this.options.now());
@@ -618,7 +651,6 @@ export class Session {
     route?: NativeRoute, written?: (sent: boolean) => void) {
     signal.throwIfAborted();
     if (this.closed || !this.remoteRole || !uint(remaining) || uint(streamId) <= this.lastRequestId || streamId > 0x7fffffff) throw protocol;
-    if (this.pendingRpc.size >= 4096) throw flow;
     this.observer?.selected((methods.has(method) || registeredMethod(method)) ? method : "other", !!route);
     const envelope = new Map<number, DetCbor>([[1, method], [2, remaining], [3, params]]);
     if (route) envelope.set(5, encodeValue(routeSchema, route));
@@ -637,6 +669,11 @@ export class Session {
     const required = native?.operation.requiredGrantScopes ?? rule?.[0] ?? 0n;
     if (this.remoteRole === PeerRole.client || (required & ~this.remoteGrant)) {
       return this.dispatchError(streamId, E.ERR_SCOPE_DENIED);
+    }
+    if (!this.mux.canStartRpc(this.pendingRpc.size, this.role !== PeerRole.client)
+      || !this.mux.canQueueRpcPayload(payload.length)) {
+      written?.(false);
+      return this.dispatchError(streamId, E.ERR_OVERLOADED_BUSY);
     }
     const cancel = () => {
       const pending = this.pendingRpc.get(streamId);
@@ -803,6 +840,11 @@ export class Session {
         } else if (frame.frameType === 2 || frame.frameType === 5) {
           const rpc = this.running.get(frame.streamId);
           if (rpc?.task.signal.aborted) return complete?.(false);
+          if (rpc?.native?.method === "domain.read" && !this.mux.canQueueRpcPayload(frame.payload.length)) {
+            // Fail this read before Mux.push would close the whole link.
+            complete?.(false);
+            return this.abortReply(frame.streamId, E.ERR_OVERLOADED_BUSY);
+          }
           if (rpc?.native && !responseValid(rpc.native, frame, rpc)) {
             rpc.task.abort();
             complete?.(false);
@@ -819,6 +861,9 @@ export class Session {
       const bulk = frame.lane === 5 && this.bulk.get(frame.streamId);
       if (bulk) {
         if (bulk.signal.aborted) return complete?.(false);
+        // Remove a credit-blocked producer on cancellation. ACKs and
+        // aborts must still drain after the binding is released.
+        if (complete) lifetime = bulk.writes.signal;
         required = bulk.reverse ? bulk.scope << reverseMaskShift : bulk.scope;
         if (bulk.routed) routed = true;
       }
@@ -943,7 +988,7 @@ export class Session {
         ...(routed ? { routed: true } : {}),
       };
     }
-    if (frame.lane !== 1) this.mux.credit.change(frame.lane, frame.streamId, bytes.length);
+    if (frame.lane !== 1) this.mux.credit.change(frame.lane, frame.streamId, this.mux.credit.cost(frame, bytes.length));
     if (frame.lane === 4 && !this.retiredRelays.has(frame.streamId)) {
       const queue = this.realtimeCredit.get(frame.streamId) ?? new Set();
       queue.add({ remaining: bytes.length, done: item.consumed });
@@ -951,6 +996,8 @@ export class Session {
     }
     const size = bytes.length;
     const written = () => {
+      this.moved = true;
+      if (frame.lane === 1 && frame.frameType === 3) this.pinged = performance.now();
       this.observer?.sent(frame.lane, frame.frameType, size, method, sentMeta);
       item.complete?.(true);
       this.scheduleFlush();
@@ -972,8 +1019,12 @@ export class Session {
     const write = () => {
       if (this.closed) return;
       const record = records.shift();
-      if (record) this.port.write(record, write);
-      else {
+      if (record) {
+        this.port.write(record, () => {
+          this.moved = true;
+          write();
+        });
+      } else {
         this.writing = false;
         written();
       }
@@ -989,6 +1040,7 @@ export class Session {
       if (bytes.readBigUInt64BE() !== this.expected) throw protocol;
       const part = this.rx.receive(bytes);
       this.expected++;
+      this.heard = true;
       // The count-based rotation can land between consecutive fragments.
       if (this.partial && this.expected === BigInt(PWF3_REKEY_RECORDS) + 1n) {
         const update = unwrap(Pwf3Codec.decode(part, this.codec));
@@ -1027,6 +1079,7 @@ export class Session {
     if (this.closed) return;
     try {
       const frame = unwrap(Pwf3Codec.decode(data, this.codec));
+      this.heard = true;
       if (!this.remoteRole && (frame.lane !== 1 || frame.frameType !== Pwf3FrameType.Control.SESSION_ROLE)) throw protocol;
       if (frame.lane === 1) {
         if (this.observer && frame.frameType === Pwf3FrameType.Control.PEER_DIR_DELTA) {
@@ -1159,7 +1212,10 @@ export class Session {
 
   private dispatchError(streamId: number, code: E, remote = false, routed = false) {
     const error: Pwf3Frame = { lane: 2, streamId, frameType: 3, flags: 0,
-      payload: encodeWireError({ code, retryable: wireRetryable[code] }) };
+      payload: encodeWireError({
+        code, retryable: wireRetryable[code],
+        ...(code === E.ERR_OVERLOADED_BUSY && { retry_after_ms: 100 }),
+      }) };
     if (remote) this.send(error, undefined, routed);
     else {
       // A terminal notification must remain deliverable after the session signal aborts.
@@ -1174,6 +1230,7 @@ export class Session {
 
   private deliver(frame: Pwf3Frame, size: number) {
     // The peer's credit also bounds what a frozen session can hold.
+    size = this.inbound.cost(frame, size);
     this.inbound.change(frame.lane, frame.streamId, size);
     if (this.frozen) this.held.push(() => this.accept(frame, size));
     else this.accept(frame, size);
@@ -1182,11 +1239,15 @@ export class Session {
   private accept(frame: Pwf3Frame, size: number) {
     if (this.closed) return;
     const { lane, streamId } = frame;
+    // Bulk has its own bounded window. A slow disk must never pause the
+    // QUIC streams carrying RPCs, publications or realtime traffic.
     const retained = Math.max(size, frame.payload.length);
+    const separateBulk = lane === 5 && this.inbound.bulkAvailable !== undefined;
+    if (separateBulk) this.pendingBulk += retained;
     const relay = lane === 4 && streamId >= 0x40000000;
     if (relay) this.pendingRelay += retained;
     this.pending += retained;
-    if (!this.paused && this.pending >= receivePauseBytes) {
+    if (!this.paused && this.pending - this.pendingBulk >= receivePauseBytes) {
       this.paused = true;
       this.port.pause();
     }
@@ -1215,12 +1276,14 @@ export class Session {
         this.consumed.consume(lane, streamId, size, flush);
       }
       this.pending -= retained;
+      if (separateBulk) this.pendingBulk -= retained;
       if (relay) this.pendingRelay -= retained;
       this.flushCredit();
       // A stalled relay can only drain after reading its cancellation.
       // Keep the aggregate high watermark, but apply hysteresis to the
       // remaining traffic independently of the credit-bounded relay window.
-      if (this.paused && this.pending < receivePauseBytes && this.pending - this.pendingRelay < 512 * 1024) {
+      const interactive = this.pending - this.pendingBulk;
+      if (this.paused && interactive < receivePauseBytes && interactive - this.pendingRelay < 512 * 1024) {
         this.paused = false;
         this.port.resume();
       }

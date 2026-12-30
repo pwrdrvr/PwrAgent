@@ -54,6 +54,11 @@ export type ThreadServer = {
   port: number;
   /** The process name, such as `node`. Never its arguments, which may hold secrets. */
   command: string;
+  /**
+   * The owner's guess that this is a test or a helper, not something to open:
+   * it just started, on a port the system picked. Older owners never say so.
+   */
+  shortLived?: true;
 };
 /** Asks the owner to declare the port of a loopback link its thread shows. */
 export type ServiceLinkDeclaration = ServiceThread & {

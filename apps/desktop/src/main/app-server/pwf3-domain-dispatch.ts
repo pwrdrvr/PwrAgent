@@ -1,3 +1,4 @@
+import type { DesktopBackendRegistry } from "./backend-registry";
 import type { OwnerOperationContext } from "@pwragent/owner-core/owner-capabilities";
 import type { ThreadAuthority } from "@pwragent/owner-core/thread-origin";
 import type { FederationCapability } from "@pwragent/shared/contracts/federation";
@@ -24,7 +25,7 @@ export interface OwnerContext extends CommandCaller {
   readonly threadAuthority?: ThreadAuthority;
   /** Recheck the admitted request just before a deferred owner effect. */
   recheck?: () => void;
-  currentAccess?(): {
+  readonly currentAccess?: () => {
     caps: readonly FederationCapability[];
     grants: bigint;
     threadAuthority?: ThreadAuthority;
@@ -49,7 +50,7 @@ type QueryHandlers = {
   [K in QueryTag]: (services: OwnerQueries, request: Query<K>, context: ReadContext) => Promise<QueryResult<K>>;
 };
 type CommandHandlers = {
-  [K in CommandTag]: (services: OwnerCommands, request: Command<K>, context: OwnerContext,
+  [K in CommandTag]: (services: Pick<OwnerCommands, Method<K>>, request: Command<K>, context: OwnerContext,
     work: CommandWork) => Promise<Progress<K>>;
 };
 
@@ -80,6 +81,7 @@ export const queryHandlers: QueryHandlers = {
   "files.recent": (s, r, c) => s.filesRecent(r.selector, c),
   "files.browse": (s, r, c) => s.filesBrowse(r.selector, c),
   "git.forge": (s, r, c) => s.gitForge(r.selector, c),
+  "git.review": (s, r, c) => s.gitReview(r.selector, c),
   "git.preflight": (s, r, c) => s.gitPreflight(r.selector, c),
   "git.heldWakes": (s, r, c) => s.gitHeldWakes(r.selector, c),
   "git.drift": (s, r, c) => s.gitDrift(r.selector, c),
@@ -231,6 +233,7 @@ export const commandHandlers: CommandHandlers = {
   "git.watch": (s, r, c, w) => s.gitWatch(r.target, r.typedInput, c, w),
   "git.automation": (s, r, c, w) => s.gitAutomation(r.target, r.typedInput, c, w),
   "git.resolveWake": (s, r, c, w) => s.gitResolveWake(r.target, r.typedInput, c, w),
+  "git.merge": (s, r, c, w) => s.gitMerge(r.target, r.typedInput, c, w),
   "git.squashMerge": (s, r, c, w) => s.gitSquashMerge(r.target, r.typedInput, c, w),
   "git.expectedBranch": (s, r, c, w) => s.gitExpectedBranch(r.target, r.typedInput, c, w),
   "git.retainDrift": (s, r, c, w) => s.gitRetainDrift(r.target, r.typedInput, c, w),
@@ -314,6 +317,27 @@ export const commandHandlers: CommandHandlers = {
   "outpost.update": (s, r, c, w) => s.outpostUpdate(r.target, r.typedInput, c, w),
   "outpost.shutdown": (s, r, c, w) => s.outpostShutdown(r.target, r.typedInput, c, w),
 };
+
+type CreationRegistry = Pick<DesktopBackendRegistry, "startThread" | "renameThread">;
+
+/** One effect for an admitted creation. Each ingress resolves its own project and allowed settings first. */
+export async function startOwnedThread(registry: CreationRegistry, settings: Parameters<CreationRegistry["startThread"]>[0],
+  options: {
+    recheck?: () => void;
+    created?: (thread: Awaited<ReturnType<CreationRegistry["startThread"]>>) => void | Promise<void>;
+    title?: string;
+    optionalTitle?: boolean;
+  }) {
+  options.recheck?.();
+  const thread = await registry.startThread({ ...settings, rejectExecutionModePromotion: true });
+  await options.created?.(thread);
+  if (options.title !== undefined) {
+    const name = registry.renameThread({ backend: thread.backend, threadId: thread.threadId, name: options.title });
+    if (options.optionalTitle) await name.catch(() => {});
+    else await name;
+  }
+  return thread;
+}
 
 export class DomainDispatcher {
   readonly receipts: CommandReceipts;

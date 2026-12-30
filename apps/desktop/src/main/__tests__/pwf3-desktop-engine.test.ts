@@ -1,5 +1,6 @@
 import { declareNativeThreadService, leaseNativeThreadService, listNativeThreadServices } from "../federation/pwf3-desktop-remote-services";
 import { entrySegments, installImages } from "../federation/pwf3-history-entry";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerReadThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
 import { localEngine, ownerCapabilities } from "../app-server/owner-capabilities";
 import { readThreadForPeer } from "../federation/federation-owner-thread-reads";
@@ -14,7 +15,7 @@ import fc from "fast-check";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { FederationRpcEndpoint } from "@pwragent/federation/federation-rpc";
 import * as navigation from "../app-server/navigation-query-source";
-import { Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { PWF3_VISUALIZATION_SNAPSHOT_VERSION, Pwf3GrantScope, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { measureSqliteWrites } from "@pwragent/sqlite-storage/sqlite-write-metrics";
 import { canonicalDurableSteerRequest, canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
@@ -29,6 +30,7 @@ import { snapshotPwf3Telemetry } from "../federation/pwf3-telemetry";
 import { ThreadOrigins } from "../federation/pwf3-thread-origins";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { revision } from "../federation/pwf3-desktop-domain-adapter";
+import { captureVisualizations } from "../visualization-snapshots";
 import { network, legacyClient } from "./helpers/pwf3-desktop-network";
 import * as factoryStorage from "../storage/factory-admission-storage";
 import * as events from "../federation/pwf3-desktop-event-publisher";
@@ -142,6 +144,12 @@ it("bounds owner inventory probes for actual TCP lease dispatches", async () => 
     expect(lease.outcome).toBe("completed");
     expect.soft(owner.threadExists.mock.calls.length, "declarations " + i).toBeLessThanOrEqual(2);
   }
+
+  // A sweep during the last dispatch used to charge all 32 threads to that lease.
+  // Run the same sweep in its own measurement window.
+  owner.threadExists.mockClear();
+  await owner.reapServices();
+  expect(owner.threadExists).toHaveBeenCalledTimes(32);
 });
 
 it.each([false, true])("returns the registered clone and cancels only the caller's active clone (gateway %s)", async routed => {
@@ -863,6 +871,28 @@ it("retries by attachment content across windows and rejects changed bytes", asy
   expect(methods).not.toContain("resource.prepare");
 });
 
+it.each([false, true])("retains only the assistant's saved HTML over native preview (gateway %s)", async (routed) => {
+  const { root, client } = await network(routed);
+  vi.stubEnv("PWRAGENT_HOME", join(root, "profile"));
+  try {
+    const path = join(root, "chart.html");
+    writeFileSync(path, "saved");
+    const request = { path, thread, inlineVisualization: true, visualizationMessageId: "message", visualizationTurnId: "turn" };
+    const { writes } = await measureSqliteWrites(() => captureVisualizations({
+      owner: thread, messageId: "message", turnId: "turn", text: "::visualize" + JSON.stringify({ path }),
+    }, async () => ({ source: thread.backend, id: thread.threadId, projectKey: root, linkedDirectories: [] } as never), {}));
+    expect(writes.commits).toBe(0);
+    writeFileSync(path, "live");
+    await expect(pullDesktopMarkdown(client.transfers, request)).resolves.toMatchObject({
+      content: "saved", visualizationSource: "saved",
+    });
+    await expect(pullDesktopMarkdown(client.transfers, { ...request, visualizationMessageId: "other" }))
+      .resolves.toMatchObject({ content: "live", visualizationSource: "current" });
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 it("uses the owner's project-only preview resolver and enforces 2 MiB before streaming", async () => {
   const { root, client, methods } = await network(false);
   const path = join(root, "file.md");
@@ -870,6 +900,13 @@ it("uses the owner's project-only preview resolver and enforces 2 MiB before str
   const request = { path, thread: { ...thread, threadId: "archived" } };
   await expect(pullDesktopMarkdown(client.transfers, request)).resolves.toMatchObject({ content: "project only" });
   methods.length = 0;
+  const chart = { ...request, path: join(root, "chart.html"), inlineVisualization: true };
+  writeFileSync(chart.path, "<p>chart</p>");
+  await expect(pullDesktopMarkdown(client.transfers, chart)).resolves.toMatchObject({ content: "<p>chart</p>" });
+  methods.length = 0;
+  writeFileSync(chart.path, Buffer.alloc(1048577));
+  await expect(pullDesktopMarkdown(client.transfers, chart).then((result) => result.content?.length)).rejects.toThrow();
+  expect(methods).not.toContain("resource.open");
   writeFileSync(path, Buffer.alloc(2097153));
   await expect(pullDesktopMarkdown(client.transfers, { ...request, thread })).rejects.toThrow();
   expect(methods).not.toContain("resource.open");
@@ -1681,6 +1718,37 @@ it("matches an attributed assistant message ahead of identical reasoning", async
   expect(legacy).not.toHaveBeenCalled();
 });
 
+it("preserves a 480-operation review across cold and cached desktop history pages", async () => {
+  const { backend, owner, methods, legacy } = await network(false);
+  const activity = {
+    type: "activity", id: "review", turn: { id: "review-child", rootTurnId: "parent" },
+    summary: "Ran 479 commands · Used 1 tool",
+    details: Array.from({ length: 480 }, (_, i) => ({
+      id: "exec-" + i, kind: "command", label: "Run " + i + " " + "界".repeat(75),
+      command: {
+        displayCommand: "display " + i + " " + "a".repeat(200),
+        rawCommand: "command " + i + " " + "b".repeat(200),
+        source: i === 479 ? "tool" : "shell",
+        output: "result " + i + " " + "🙂".repeat(1000),
+      },
+    })),
+  };
+  owner.entries.unshift(activity, { type: "activity", id: "setup", summary: "Environment setup", details: [] });
+  vi.spyOn(owner.desktop.registry, "getActiveTurnForThread").mockReturnValue(undefined);
+  const read = vi.spyOn(owner.desktop.registry, "readThread");
+  // Both the initial window and its continuation must agree with the local replay.
+  const full = await backend.readThread({ ...thread, limit: 3 });
+  expect(full.replay.entries).toEqual(owner.entries);
+  const latest = await backend.readThread({ ...thread, limit: 2 });
+  expect(latest.replay.pagination.previousCursor).toBe("pwf3:turn:setup");
+  const earlier = await backend.readThread({ ...thread, limit: 1, before: latest.replay.pagination.previousCursor });
+  expect([...earlier.replay.entries, ...latest.replay.entries]).toEqual(owner.entries);
+  expect(earlier.replay.pagination.hasPreviousPage).toBe(false);
+  expect(methods.filter(method => method === "thread.history").length).toBeGreaterThan(3);
+  expect(read).toHaveBeenCalledOnce();
+  expect(legacy).not.toHaveBeenCalled();
+});
+
 it.each(["sequence", "capture", "header"])("rejects native %s failures without a compatibility read", async mode => {
   const { client, legacy, owner } = await network(true);
   const backend = new DesktopRemoteBackend(() => client, () => [], new FederationRpcEndpoint({
@@ -1705,13 +1773,17 @@ it.each(["sequence", "capture", "header"])("rejects native %s failures without a
   };
   owner.entries.unshift(mode === "header" ? {
     type: "activity", id: "tool", turn: { id: "prior" }, summary: "tool",
-    details: Array.from({ length: 300 }, (_, i) => ({ id: String(i), kind: "command", label: "x".repeat(1000) })),
+    // Even with all useful strings out of line, the structure alone exceeds 256 KiB.
+    details: Array.from({ length: 12000 }, (_, i) => ({
+      id: "exec-" + i, kind: "command", label: "test", status: "completed",
+    })),
   } : {
     type: "message", id: "large", turn: { id: "prior" }, role: "assistant",
     text: "x".repeat(mode === "capture" ? 17 * 1024 * 1024 : 140000),
   });
   await expect(backend.readThread({ ...thread, limit: 2 })).rejects.toMatchObject({
     code: mode === "sequence" ? E.ERR_CURSOR_EXPIRED : E.ERR_ITEM_TOO_LARGE,
+    ...(mode !== "sequence" && { message: expect.stringContaining("owning machine") }),
   });
   expect(continuation).toHaveBeenCalledTimes(mode === "sequence" ? 4 : 0);
   expect(compat).not.toHaveBeenCalled();
@@ -1749,6 +1821,93 @@ it.each([[0], [3], [1, 1], [1], [1, 2]].map(offsets => ({ offsets })))(
     }
   },
 );
+
+// The owner, its journal and the wire are real here, and each read makes its
+// own backend and client, as the runtime does.
+it.each([
+  { routed: false, version: undefined }, { routed: true, version: undefined }, { routed: false, version: 15 }, { routed: true, version: 15 },
+])("rereads one turn mid-turn and still shows a late edit to a settled one (gateway $routed, owner version $version)", async ({ routed, version }) => {
+  const { openBackend, owner, client } = await network(routed, false, undefined, undefined, version);
+  expect(client.threadsVersion).toBe(version ?? PWF3_VISUALIZATION_SNAPSHOT_VERSION);
+  const row = (turnId: string, id: string, label: string, status: "completed" | "in_progress") => ({
+    type: "activity", id, summary: "work", status: "completed", turn: { id: turnId, status },
+    details: [{ kind: "command", id, label, status: "completed" }],
+  });
+  const completed = (turnId: string) => {
+    for (const listener of owner.listeners) {
+      listener({ backend: "codex", notification: { method: "item/completed",
+        params: { threadId: "t", turnId, item: { id: turnId, type: "commandExecution" } } } } as AgentEvent);
+    }
+  };
+  // The owner reads one turn more than it sends, to find the boundary.
+  const snapshot = vi.spyOn(ownerCapabilities(owner.desktop.registry).history, "snapshot");
+  const read = async () => {
+    snapshot.mockClear();
+    const { replay } = await openBackend().readThread({ ...thread, limit: 20 });
+    return { labels: replay.entries.flatMap(entry => entry.type === "activity" ? entry.details.map(detail => detail.label) : []),
+      turns: snapshot.mock.calls.map(([{ limit }]) => limit! - 1) };
+  };
+  owner.entries.splice(0, owner.entries.length, row("one", "a", "first", "completed"), row("active", "b", "tool 1", "in_progress"));
+  expect(await read()).toEqual({ labels: ["first", "tool 1"], turns: [20] });
+
+  owner.entries.push(row("active", "c", "tool 2", "in_progress"));
+  completed("active");
+  expect(await read()).toEqual({ labels: ["first", "tool 1", "tool 2"], turns: [version ? 20 : 1] });
+
+  owner.entries[0] = row("one", "a", "first, with files", "completed");
+  completed("one");
+  expect(await read()).toEqual({ labels: ["first, with files", "tool 1", "tool 2"], turns: version ? [20] : [1, 20] });
+  completed("active");
+  expect(await read()).toEqual({ labels: ["first, with files", "tool 1", "tool 2"], turns: [version ? 20 : 1] });
+});
+
+// A read can move to a route through an older gateway after the client was made.
+it("rereads the page without a revision when the route refuses one", async () => {
+  const { backend, owner, client } = await network(false);
+  owner.entries.splice(0, owner.entries.length,
+    { type: "message", id: "a", role: "assistant", text: "done", turn: { id: "one", status: "completed" } },
+    { type: "message", id: "b", role: "user", text: "go", turn: { id: "active", status: "in_progress" } });
+  const send = client.history.read;
+  const read = vi.spyOn(client.history, "read").mockImplementation(async (request, ...rest) => request.earlierRevision
+    ? { ok: false, error: { code: E.ERR_PROFILE_UNSUPPORTED } } as Awaited<ReturnType<typeof send>> : send(request, ...rest));
+  const fallback = new DesktopRemoteBackend(() => client, () => [], new FederationRpcEndpoint({
+    localInstanceId: "viewer", remoteInstanceId: "owner", sendEnvelope: vi.fn(),
+  }));
+  expect((await fallback.readThread(thread)).replay.entries.map(entry => entry.id)).toEqual(["a", "b"]);
+  expect(read).toHaveBeenCalledTimes(2);
+  expect((await backend.readThread(thread)).replay.entries).toHaveLength(2);
+});
+
+it("downloads each image of a turn once when that turn ends", async () => {
+  const { client, legacy } = await network(false);
+  const backend = new DesktopRemoteBackend(() => client, () => [], new FederationRpcEndpoint({
+    localInstanceId: "viewer", remoteInstanceId: "owner", sendEnvelope: legacy,
+  }));
+  const ref = { owner: "owner", purpose: "transcriptMedia" as const, transferId: "shot", length: 1n,
+    mediaType: "image/png", digest: new Uint8Array(32), lifetime: 100n, name: "shot" };
+  const download = vi.spyOn(client.transfers, "transcriptMedia").mockResolvedValue({ ref, bytes: Buffer.from("x") });
+  let status: "in_progress" | "completed" = "in_progress";
+  vi.spyOn(client.history, "read").mockImplementation(async ({ limit }) => {
+    const earlier = { turnId: "one", items: entrySegments({
+      type: "message", id: "ask", role: "user", text: "ask", turn: { id: "one", status: "completed" },
+    }) };
+    const latest = { turnId: "two", items: [...entrySegments({
+      type: "activity", id: "a", summary: "work", turn: { id: "two", status },
+      details: [{ kind: "command", id: "d", label: "tool", images: [{ type: "image", url: "file:///shot.png" }] }],
+    }), { itemId: "a", role: "tool" as const, origin: "activity", offset: 1, content: ref }] };
+    return { ok: true, value: {
+      snapshot: { epoch: 1n, seq: 1n },
+      ...(limit === 1 ? { turns: [latest], earlierTurnId: "two" } : { turns: [earlier, latest] }),
+    } };
+  });
+  expect((await backend.readThread(thread)).threadStatus).toBe("active");
+  download.mockClear();
+  status = "completed";
+  const ended = await backend.readThread(thread);
+  expect(ended.threadStatus).toBe("idle");
+  expect(ended.replay.entries.at(-1)).toMatchObject({ details: [{ images: [{ url: "data:image/png;base64,eA==" }] }] });
+  expect(download).toHaveBeenCalledOnce();
+});
 
 it("rejects noncanonical slot names even when they coerce to an existing index", () => {
   expect(() => installImages({ id: "m", type: "message", text: "", role: "assistant",
@@ -1922,7 +2081,7 @@ it.each([false, true])("carries migrated SCOPE_GIT_WRITE bidirectionally on full
   const ownerMerge = vi.fn(async () => ({ ok: true as const, summary: "Rebased and merged #9" }));
   const viewerMerge = vi.fn(async () => ({ ok: true as const, summary: "Merged #10" }));
   const pr = {
-    provider: "github.com", org: "p", repo: "r", number: 9, headSha: "a", baseSha: "b",
+    provider: "github.com", org: "p", repo: "r", number: 9, headSha: "a", baseSha: "b", headRefName: "work", baseRefName: "main",
     viewerCanMerge: true, checkState: "passing", mergeState: "mergeable", lifecycleState: "open",
     allowedMergeMethods: ["squash", "merge", "rebase"],
   };
@@ -1980,5 +2139,54 @@ it.each([false, true])("keeps SCOPE_GIT_WRITE fail-closed in both directions via
   await expect(reverse.switchThreadBranch({ ...thread, branch: "feat/denied" })).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
   expect(ownerSwitch).not.toHaveBeenCalled();
   expect(viewerSwitch).not.toHaveBeenCalled();
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("freezes the delivery and original target before staging a message (gateway %s)", async routed => {
+  const { backend, submitTurn, legacy } = await network(routed);
+  const request = { ...thread, input: [{ type: "text" as const, text: "first" }], model: "initial" };
+  const sent = backend.startTurn(request);
+  request.model = "late";
+  request.input[0]!.text = "later";
+  await sent;
+  expect(submitTurn.mock.calls[0]![0]).toMatchObject({ model: "initial", input: [{ type: "text", text: "first" }] });
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("joins at admission without selecting a particular turn (gateway %s)", async routed => {
+  const { backend, submitTurn, legacy } = await network(routed);
+  const message = { ...thread, input: [{ type: "text" as const, text: "join or start" }], delivery: "steer" as const };
+  await expect(backend.startTurn(message)).resolves.toMatchObject({ queueStatus: "started", turnId: "next" });
+  expect(submitTurn).toHaveBeenCalledOnce();
+  expect(submitTurn.mock.calls[0]![0]).toMatchObject({ delivery: "steer", input: message.input });
+  await expect(backend.startTurn({ ...message, model: "not-a-join" })).rejects.toThrow();
+  expect(submitTurn).toHaveBeenCalledOnce();
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("does not downgrade a join into a new message on a previous owner (gateway %s)", async routed => {
+  const { backend, submitTurn, legacy } = await network(routed, false, undefined, undefined, undefined, false, false,
+    undefined, undefined, undefined, undefined, 0x1fffn);
+  await expect(backend.startTurn({ ...thread, input: [{ type: "text", text: "join" }], delivery: "steer" })).rejects.toThrow();
+  expect(submitTurn).not.toHaveBeenCalled();
+  expect(legacy).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("reports one queued fallback when the exact turn expires during the steer (gateway %s)", async routed => {
+  const { owner, client, submitTurn, legacy } = await network(routed, true);
+  const steer = vi.spyOn(owner.desktop.registry, "steerTurn").mockRejectedValue(new Error("no active turn to steer"));
+  const command = {
+    tag: "turn.steer", owner: "owner", requestId: "fallback", createdAtMs: BigInt(Date.now()),
+    target: thread, payloadHash: new Uint8Array(32),
+    typedInput: { input: "only once", fallback: "queue", expectedTurnId: "active" },
+  } as const;
+  const receipt = await client.command(command);
+  const entryId = submitTurn.mock.calls[0]?.[0].queueEntryId;
+  expect(entryId).toBeTruthy();
+  expect(receipt).toMatchObject({ state: "accepted", queueEntryId: entryId,
+    result: { disposition: "queued", turnId: entryId, queueEntryId: entryId } });
+  expect(await client.command(command)).toEqual(receipt);
+  expect(steer).toHaveBeenCalledOnce();
+  expect(submitTurn).toHaveBeenCalledOnce();
   expect(legacy).not.toHaveBeenCalled();
 });

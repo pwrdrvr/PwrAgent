@@ -3,7 +3,9 @@ import {
   settleMergeMethod,
   type ThreadTodoMergeMethod,
 } from "@pwragent/shared/contracts/thread-todos";
-import { ForgeReadError, repositoryKey, type ForgeRepository } from "./forge-tool-contract";
+import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import { ForgeReadError, repositoryKey, type ForgeReadArgs, type ForgeRepository } from "./forge-tool-contract";
 import { repositoryFromPr, resolveForgeRepositories, type ForgeReadScope } from "./forge-read-service";
 import type { ForgePrToolContext } from "./forge-pr-tool-shared";
 import type { ForgePrToolArgs, ForgePrToolOperation } from "./forge-pr-tool-contract";
@@ -12,7 +14,17 @@ import { readLiveStackCatalogs } from "../stacks/stack-reader";
 export type ForgePrToolScope = Pick<ForgeReadScope, "remotes" | "attached" | "branch"> & {
   directories: string[];
   privateRoots: readonly string[];
+  expectedReviewUrl?: string;
 };
+
+/** Owner-local evidence for one selected page. Never accepted from a tool or the wire. */
+export type AttachedReviewOperation = "get_pull_request" | "list_issue_comments" | "list_pull_request_reviews"
+  | "list_pull_request_review_threads" | "get_pull_request_diff";
+export type AttachedReviewRead = { backend: AppServerBackendKind; threadId: string; attachment: PrSummary } & (
+  | { operation: AttachedReviewOperation; args: ForgePrToolArgs }
+  | { operation: "get_commit_checks"; args: ForgeReadArgs }
+);
+export type AttachedReviewHandler = (request: AttachedReviewRead, signal: AbortSignal) => Promise<unknown>;
 
 /** What a call acts on, settled before the operator is asked. */
 export type ForgePrToolPreparedCall = {
@@ -133,7 +145,7 @@ export class ForgePrToolService {
     const stackCatalogs = stackEvidence?.flatMap((catalog) => catalog.status === "ok" ? [catalog.catalog] : []);
     return await this.options.clients[repository.provider].execute(operation, args, {
       prepareCreate: this.options.prepareCreate,
-      repository, branch: scope.branch, directories: scope.directories, attached,
+      repository, branch: scope.branch, directories: scope.directories, attached, expectedReviewUrl: scope.expectedReviewUrl,
       privateRoots: scope.privateRoots, defaultMergeMethod: this.options.defaultMergeMethod, assertCanMerge: this.options.assertCanMerge, stackCatalogs, signal,
     });
   }

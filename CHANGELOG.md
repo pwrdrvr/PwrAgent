@@ -1,5 +1,51 @@
 # Changelog
 
+## v1.6.47 - 2026-12-28
+- Federation History - Load remote threads during active turns and keep their transcripts live. Desktop and iPhone can fetch smaller history pages and load older messages as needed.
+- Thread Navigation - Sort the # picker like Cmd+K, show each thread's age, and surface scheduled check-ins on thread rows.
+- Messaging - Reconnect after a platform fails to start and resume paused platforms without asking for another acknowledgement.
+- Daybreak - Keep threads usable until Codex reports that access has been refused.
+- GitHub and MCP - Keep merges, CI artifact downloads, and log reads working on slow networks. Reuse MCP tool catalogs across overlapping requests.
+
+## v1.6.46 - 2026-12-28
+- iPhone Connect - Reach approved computers through the PwrDrvr Connect relay, switch to native QUIC when available, and see which route is in use. Reconnect through either route after a drop.
+- iPhone To-dos - Undo a dismissal and keep confirmations tied to the current card and its blocking steps.
+- Antigravity - Show scheduled check-ins and keep their sessions open while they wait.
+- Factory - Keep review decisions stable across CI updates and rebases.
+- Federation - Recover remote thread history after route changes and keep links responsive when large replies stall.
+- Diagnostics - Report partial renderer heap snapshots when a capture is interrupted.
+
+## v1.6.45 - 2026-12-27
+- iPhone Voice - Start a live voice call from the thread list or a thread through a paired computer, and see requests that need your attention during the call.
+- iPhone Threads - Reopen saved threads immediately, see images, links, timestamps, and live text, and keep draft images across app restarts.
+- iPhone Settings - See connection and sign-in status, check how much the app has saved, and clear saved data.
+- Federation and Connect - Deliver live updates over native links and retry Connect when Cloudflare Access expires.
+- Factory - Count only Factory work against the daily budget.
+- Reviews - Ask for the machine name when publishing a review.
+
+## v1.6.44 - 2026-12-26
+- iPhone Inbox - Review and respond to approvals, questions, and other items that need your attention across connected computers.
+- iPhone Composer - Choose a model, reasoning level, and speed in one picker with recent selections. Steer a reply into a running turn or send another reply after the owner confirms the previous one is queued.
+- Desktop To-dos - See items from every connected computer in the All view. Sort by age, group by project, or filter by repository.
+- Continue After - Show pending requests on the thread that made them.
+- Federation History - Load large Connect histories in pages and refresh the full thread page when a remote turn finishes.
+
+## v1.6.43 - 2026-12-26
+- Factory - See why work is waiting and resume it when eligible. Continue from a setup proposal through to its first Factory PR.
+- Federation - See whether each link uses native QUIC or WebSocket. Stream large file pushes and resume from the last acknowledged byte. Preserve authorized Full Access when launching agents on paired computers.
+- Thread Ports - Find the selected thread's servers in its header or sidebar. Short-lived helper servers are grouped separately.
+- Pull Requests and Reviews - Keep PR stack positions consistent across threads. Published GitHub review artifacts identify the reviewer and omit local checkout paths.
+- Telemetry - Export OTLP through the OpenTelemetry SDK and distinguish data by host, profile, and runtime.
+- Thread Cards and Archiving - Restore committed line counts and include hibernated threads in repository archive quotas.
+
+## v1.6.42 - 2026-12-25
+- Reviews - Use Daybreak access for managed reviews and keep the artifact reviewer open at the same place while other threads update.
+- Factory and Setup - Keep work on reachable computers moving when a peer goes offline. Explain ownership holds and show when a setup decision was refused.
+- Federation - Keep navigation updates smaller across paired computers and windows. Check that a plan update still targets the current to-do card before saving it.
+- Git and Pull Requests - Push the correct branch when a tag has the same name, and settle merge-build watches when completed Actions runs leave stale checks queued.
+- Boat - Check access when a Codex handoff is bound or resumed, and show authorization denials in thread MCP diagnostics.
+- Minor - Update Electron and editor dependencies, and clear the Antigravity compacting indicator when the turn resumes.
+
 ## v1.6.41 - 2026-12-25
 - Federation - Restore live updates for to-dos and thread dependencies on paired computers, recover subscriptions after reconnecting, and load large thread histories more reliably.
 - Remote Git and Pull Requests - Restore Git writes in both directions and support the available PR merge methods on paired computers.

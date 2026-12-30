@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as acpKit from "@pwrdrvr/agent-acp";
 import { AcpRolloutStore } from "../acp/acp-rollout-store";
-import { loadAcpReplayKit } from "../acp/acp-session-normalizer";
+import { AcpSessionReplayNormalizer, loadAcpReplayKit } from "../acp/acp-session-normalizer";
 import { mergeAcpSyntheticHistory } from "../acp/acp-workspace-history";
 import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
 
@@ -22,6 +22,30 @@ describe("AcpRolloutStore", () => {
 
   afterEach(() => {
     fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("drops old passive normalizers under pressure and rebuilds on a workspace change", async () => {
+    const store = new AcpRolloutStore(tempDir);
+    const signal = new AbortController().signal;
+    const read = async (sessionId: string, cwd = "/work") => {
+      const source = await store.passiveSource({ sessionId, backendId: "acp:kimi", cwd }, signal);
+      expect(source?.replay().messages[0]?.text).toBe(sessionId);
+    };
+    const apply = vi.spyOn(AcpSessionReplayNormalizer.prototype, "apply");
+    try {
+      for (const sessionId of ["a", "b", "c", "d", "e"]) {
+        store.appendUpdate({ backendId: "acp:kimi", sessionId, receivedAt: 1,
+          update: { kind: "pwragent_user_prompt", prompt: sessionId, turnId: "turn" } });
+        await read(sessionId);
+      }
+      for (const sessionId of ["b", "c", "d", "e"]) await read(sessionId);
+      expect(apply).toHaveBeenCalledTimes(5);
+      await read("a");
+      await read("a", "/different");
+      expect(apply).toHaveBeenCalledTimes(7);
+    } finally {
+      apply.mockRestore();
+    }
   });
 
   it("shares overlapping archive reads and reloads same-size replacements from another store", async () => {

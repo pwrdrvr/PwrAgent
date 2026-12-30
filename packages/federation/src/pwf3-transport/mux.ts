@@ -9,8 +9,10 @@ export function unwrap<T>(result: Pwf3IpcResult<T>): T {
   return result.value;
 }
 
+const laneItemLimit = 4096;
 const streamLimit = 512 * 1024;
 const connectionLimit = 8 * streamLimit;
+const bulkLimit = 8 * 1024 * 1024;
 export const receivePauseBytes = 2 * 1024 * 1024;
 // Lane 4 is uncompressed. Keep one 64 KiB margin below socket pause
 // and reserve a maximum-size interruption for each of the 64 bindings.
@@ -25,14 +27,28 @@ export function reverseRelay(streamId: number) {
 
 export class Credit {
   private total = 0;
+  private separateBulk = false;
   private relayBytes = 0;
   private lanes = new Map<number, number>();
   private streams = new Map<string, number>();
 
   constructor(private readonly changed?: (lane: number, stream: number, delta: number) => void) {}
 
+  // Both endpoints opt in. Charge expanded bytes even with Zstd, and
+  // bound the number of queued handlers for tiny frames as well.
+  enableBulkWindow() { this.separateBulk = true; }
+
+  cost(frame: Pwf3Frame, wire: number) {
+    return this.separateBulk && frame.lane === 5
+      ? Math.max(4096, wire, PWF3_HEADER_BYTES + frame.payload.length) : wire;
+  }
+
+  get bulkAvailable() {
+    return this.separateBulk ? bulkLimit - (this.lanes.get(5) ?? 0) : undefined;
+  }
+
   get available() {
-    // Lane and connection limits are equal, so total usage is the tighter bound.
+    // Negotiated bulk credit never spends the interactive connection budget.
     return connectionLimit - this.total;
   }
 
@@ -41,10 +57,11 @@ export class Credit {
   }
 
   streamAllows(lane: number, stream: number, bytes: number) {
-    return (this.streams.get(lane + "/" + stream) ?? 0) + bytes <= streamLimit;
+    return (this.streams.get(lane + "/" + stream) ?? 0) + bytes <= (this.separateBulk && lane === 5 ? bulkLimit : streamLimit);
   }
 
   allows(lane: number, stream: number, bytes: number) {
+    if (lane === 5 && this.separateBulk) return bytes <= this.bulkAvailable! && this.streamAllows(lane, stream, bytes);
     return this.total + bytes <= connectionLimit
       && (this.lanes.get(lane) ?? 0) + bytes <= connectionLimit
       && this.streamAllows(lane, stream, bytes);
@@ -54,7 +71,7 @@ export class Credit {
     const key = lane + "/" + stream;
     const next = (this.streams.get(key) ?? 0) + bytes;
     if (!Number.isSafeInteger(bytes) || !bytes || next < 0 || !this.allows(lane, stream, bytes)) throw flow;
-    this.total += bytes;
+    if (lane !== 5 || !this.separateBulk) this.total += bytes;
     if (lane === 4 && stream >= 0x40000000) this.relayBytes += bytes;
     this.lanes.set(lane, (this.lanes.get(lane) ?? 0) + bytes);
     if (next) this.streams.set(key, next);
@@ -187,11 +204,13 @@ class ReadyStreams {
       const live = this.ready.filter((entry): entry is Stream => !!entry);
       let capacity = 8;
       while (capacity < 2 * live.length) capacity *= 2;
+      const previous = this.minimum;
       this.minimum = new Float64Array(2 * capacity).fill(Infinity);
       this.ready = live;
       for (const [slot, entry] of live.entries()) {
+        // Keep the listed charge, including expansion and the Lane 5 floor.
+        this.minimum[capacity + slot] = previous[previous.length / 2 + entry.slot!]!;
         entry.slot = slot;
-        this.minimum[capacity + slot] = entry.items.first!.value.bytes.length;
       }
       for (let i = capacity - 1; i > 0; i--) {
         this.minimum[i] = Math.min(this.minimum[2 * i]!, this.minimum[2 * i + 1]!);
@@ -267,6 +286,7 @@ export class Mux {
 
   private lanes = Array.from({ length: 6 }, () => new Lane());
   private cursor = 0;
+  private queuedCancels = 0;
   private reserve = 0;
   readonly credit = new Credit((lane, id) => this.refresh(lane, id));
 
@@ -294,8 +314,9 @@ export class Mux {
     const type = item?.frame.frameType;
     const reserve = lane === 4 && id >= 0x40000000 && type && type <= 4
       ? PWF3_HEADER_BYTES + (type <= 2 ? 0 : 2) : 0;
-    if (lane !== 1 && item && this.credit.streamAllows(lane, id, item.bytes.length + reserve)) {
-      queue.list(stream, item.bytes.length);
+    const cost = item ? this.credit.cost(item.frame, item.bytes.length) : 0;
+    if (lane !== 1 && item && this.credit.streamAllows(lane, id, cost + reserve)) {
+      queue.list(stream, cost);
     } else {
       queue.unlist(stream);
     }
@@ -306,6 +327,21 @@ export class Mux {
   // frames so an overloaded publisher can reset without losing the link.
   canPublish(payloadBytes: number) {
     return this.lanes[3]!.bytes + payloadBytes + PWF3_HEADER_BYTES <= connectionLimit - streamLimit;
+  }
+
+  // On a bidirectional link either endpoint can fill the queue. Budget one
+  // slot per local call (request or cancel) and one per crossed call (chunk,
+  // result or terminal error). An unsent cancel outlives its pending call.
+  canStartRpc(pending: number, bidirectional: boolean) {
+    return pending + this.queuedCancels < (bidirectional ? laneItemLimit / 2 : laneItemLimit);
+  }
+
+  // Requests and concurrent read replies share the same writer.
+  // Leave a window for small siblings and errors, reserving the last
+  // half of that window for terminal errors even under small-read load.
+  canQueueRpcPayload(payloadBytes: number) {
+    const reserve = payloadBytes > 32 * 1024 ? streamLimit : streamLimit / 2;
+    return this.lanes[2]!.bytes + payloadBytes + PWF3_HEADER_BYTES <= connectionLimit - reserve;
   }
 
   push(frame: Pwf3Frame, queued: number, required = 0n, complete?: Item["complete"], publication?: AbortSignal, consumed?: () => void, routed?: boolean) {
@@ -320,7 +356,7 @@ export class Mux {
     const retained = request
       ? Math.max(bytes.length, frame.payload.length + PWF3_HEADER_BYTES + (frame.route?.length ?? 0))
       : Math.max(bytes.length, frame.payload.length);
-    if (queue.bytes + retained > connectionLimit || queue.count >= 4096) throw flow;
+    if (queue.bytes + retained > connectionLimit || queue.count >= laneItemLimit) throw flow;
     if (complete && bytes.length > streamLimit) throw flow;
     // Pwf3Codec.encode already validated the frame and serialized immutable wire bytes.
     // Retain an isolated frame snapshot without re-decoding or decompressing outbound bytes.
@@ -341,6 +377,7 @@ export class Mux {
     queue.streams.set(streamId, stream);
     const link = stream.items.append(item);
     if (request) stream.request = link;
+    if (lane === 2 && frame.frameType === 4) this.queuedCancels++;
     // Lane 3 shares stream zero across publishers. Only unlink this
     // publication, even when a reverse feed uses the same subscription ID.
     if (publication) {
@@ -375,6 +412,7 @@ export class Mux {
     if (link === stream.items.first) queue.unlist(stream);
     stream.items.remove(link);
     if (stream.request === link) stream.request = undefined;
+    if (lane === 2 && link.value.frame.frameType === 4) this.queuedCancels--;
     queue.count--;
     queue.bytes -= link.value.retained;
     this.refresh(lane, streamId);
@@ -452,7 +490,8 @@ export class Mux {
     while (idle < order.length) {
       const lane = order[this.cursor]!;
       const queue = this.lanes[lane]!;
-      const stream = !writable || writable(lane) ? queue.firstFitting(available, this.credit) : undefined;
+      const budget = lane === 5 ? this.credit.bulkAvailable ?? available : available;
+      const stream = !writable || writable(lane) ? queue.firstFitting(budget, this.credit) : undefined;
       if (stream) {
         const link = stream.items.first!;
         if (queue.deficit >= link.value.bytes.length) {

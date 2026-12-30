@@ -723,6 +723,15 @@ function emptyApplicationsSnapshot(): DesktopApplicationsSnapshot {
 }
 
 const DEFAULT_MESSAGING_INPUT_DEBOUNCE_MS = 500;
+/** The credential each messaging provider cannot connect without. */
+const MESSAGING_PROVIDER_CREDENTIALS = [
+  ["telegram", "telegramBotToken", TELEGRAM_BOT_TOKEN_ENV],
+  ["discord", "discordBotToken", DISCORD_BOT_TOKEN_ENV],
+  ["mattermost", "mattermostBotToken", MATTERMOST_BOT_TOKEN_ENV],
+  ["slack", "slackBotToken", SLACK_BOT_TOKEN_ENV],
+  ["feishu", "feishuAppSecret", FEISHU_APP_SECRET_ENV],
+  ["line", "lineChannelAccessToken", LINE_CHANNEL_ACCESS_TOKEN_ENV],
+] as const;
 const MAX_MESSAGING_INPUT_DEBOUNCE_MS = 5_000;
 const DEFAULT_HOT_CPU_HEAP_SNAPSHOT_LIMIT = 2;
 const MIN_HOT_CPU_HEAP_SNAPSHOT_LIMIT = 2;
@@ -1320,25 +1329,7 @@ export class DesktopSettingsService {
           config.general?.confirmQuitWithInProgressThreads,
           true,
         ),
-        // Default on: with the Attention lens ranked by turn start, leaving
-        // this off would park a long-running turn below a short one that
-        // started later, which reads oddly for a review queue.
-        attentionPromoteOnTurnEnd: this.resolveConfigBoolean(
-          config.general?.attentionPromoteOnTurnEnd,
-          true,
-        ),
-        // Default on: a pin means "not done with this", and a pin that sinks
-        // below newer threads in Updated or Created is easy to forget.
-        pinnedThreadsOnTop: this.resolveConfigBoolean(
-          config.general?.pinnedThreadsOnTop,
-          true,
-        ),
-        // Default on: a review is usually started to be acted on, and the
-        // point of Auto-fix is that nobody has to come back to send it.
-        autoFixReviews: this.resolveConfigBoolean(
-          config.general?.autoFixReviews,
-          true,
-        ),
+        ...this.resolveThreadSwitches(config.general),
         // Default on: agents then run the same toolchain the setup script
         // selected. The variables are filtered for secrets when captured.
         passSetupVariablesToAgents: this.resolveConfigBoolean(
@@ -1689,6 +1680,10 @@ export class DesktopSettingsService {
         launchpadConnectionsDock: {
           value: config.ui?.launchpadConnectionsDock ?? "launchpad",
           source: config.ui?.launchpadConnectionsDock === undefined ? "default" : "config",
+        },
+        threadPortsDock: {
+          value: config.ui?.threadPortsDock ?? "header",
+          source: config.ui?.threadPortsDock === undefined ? "default" : "config",
         },
       },
       federation: {
@@ -2462,6 +2457,10 @@ export class DesktopSettingsService {
 
   readExperimentalConfig(): ConfigDomainMap["experimental"] {
     return this.configStore.read("experimental");
+  }
+
+  readSavedFactoryAvailability() {
+    return this.configStore.read("factory").availability;
   }
 
   readFederationConfig(): ConfigDomainMap["federation"] {
@@ -3281,6 +3280,35 @@ export class DesktopSettingsService {
     );
   }
 
+  /**
+   * The providers this patch switches on whose credential is already here.
+   * Credentials cannot be saved before the safety principles are
+   * acknowledged, and ones older than that rule belong to an operator who was
+   * already connected. Either way, off and on again is not a new connection.
+   *
+   * Synchronous on purpose: awaiting here would let a later "off" write land
+   * before this "on".
+   */
+  private readConnectedMessagingProviders(
+    patch: DesktopSettingsConfigPatch,
+  ): ReadonlySet<string> {
+    return new Set(MESSAGING_PROVIDER_CREDENTIALS
+      .filter(([provider, secret, envKey]) =>
+        patch.messaging?.[provider]?.enabled === true
+        && (readEnvString(this.env, envKey) !== undefined
+          || this.hasStoredSecret(secret)))
+      .map(([provider]) => provider));
+  }
+
+  /** Presence only; an unreadable store counts as empty. */
+  private hasStoredSecret(secret: DesktopSettingsSecretName): boolean {
+    try {
+      return this.options.secretStore.hasSecretSync?.(secret) ?? false;
+    } catch {
+      return false;
+    }
+  }
+
   private async writeConfigPatchUnheld(
     patch: DesktopSettingsConfigPatch,
     discoveryPermit?: ProviderDiscoveryPermit,
@@ -3358,7 +3386,12 @@ export class DesktopSettingsService {
         throw new Error("Unlock Secure Storage before reassigning a proxy placeholder.");
       }
     }
-    const update = await this.configStore.write(patch, CONFIG_DOMAIN_KEYS, guard);
+    const update = await this.configStore.write(
+      patch,
+      CONFIG_DOMAIN_KEYS,
+      guard,
+      this.readConnectedMessagingProviders(patch),
+    );
     if (patch.models?.codex?.providers !== undefined) {
       this.emitCodexModelProviderKeysChanged();
     }
@@ -6491,6 +6524,7 @@ export class DesktopSettingsService {
         value: federation?.pwrdrvrConnectRoute ?? "fallback",
         source: federation?.pwrdrvrConnectRoute === undefined ? "default" : "config",
       } satisfies DesktopSettingsValue<DesktopPwrDrvrConnectRoute>,
+      pwrdrvrConnectPhones: this.resolveConfigBoolean(federation?.pwrdrvrConnectPhones, false),
       vpnPreference: {
         value: federation?.vpnPreference ?? "avoid",
         source: federation?.vpnPreference === undefined ? "default" : "config",
@@ -6509,6 +6543,8 @@ export class DesktopSettingsService {
       ),
       resourceCheckoutsEnabled: this.resolveResourceCheckoutSetting(federation),
       allowRemoteShells: this.resolveConfigBoolean(federation?.allowRemoteShells, true),
+      sharePhoneCapacity: this.resolveConfigBoolean(federation?.sharePhoneCapacity, false),
+      sharePhoneConnection: this.resolveConfigBoolean(federation?.sharePhoneConnection, false),
       allowPortForwarding: this.resolveConfigBoolean(federation?.allowPortForwarding, false),
       allowFilePush: this.resolveConfigBoolean(federation?.allowFilePush, false),
       allowFilePull: this.resolveConfigBoolean(federation?.allowFilePull, false),
@@ -6652,6 +6688,37 @@ export class DesktopSettingsService {
     return {
       value: configValue ?? DEFAULT_THREAD_TODO_MERGE_METHOD,
       source: configValue === undefined ? "default" : "config",
+    };
+  }
+
+  /** How threads ask for attention and move in the lists; all default on. */
+  private resolveThreadSwitches(general: DesktopSettingsConfig["general"]) {
+    return {
+      // Default on: with the Attention lens ranked by turn start, leaving
+      // this off would park a long-running turn below a short one that
+      // started later, which reads oddly for a review queue.
+      attentionPromoteOnTurnEnd: this.resolveConfigBoolean(
+        general?.attentionPromoteOnTurnEnd,
+        true,
+      ),
+      // Default on: a held wait stops other threads, and the thread that
+      // asks may be nowhere on screen.
+      operatorRequestNotices: this.resolveConfigBoolean(
+        general?.operatorRequestNotices,
+        true,
+      ),
+      // Default on: a pin means "not done with this", and a pin that sinks
+      // below newer threads in Updated or Created is easy to forget.
+      pinnedThreadsOnTop: this.resolveConfigBoolean(
+        general?.pinnedThreadsOnTop,
+        true,
+      ),
+      // Default on: a review is usually started to be acted on, and the
+      // point of Auto-fix is that nobody has to come back to send it.
+      autoFixReviews: this.resolveConfigBoolean(
+        general?.autoFixReviews,
+        true,
+      ),
     };
   }
 

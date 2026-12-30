@@ -26,6 +26,8 @@ export function applyFederationConfigPatch(
   const needsFullRestart = keys.some(
     (key) => key !== "cloudflareGatewayEnabled"
       && key !== "outpostModelProxies"
+      && key !== "sharePhoneCapacity"
+      && key !== "sharePhoneConnection"
       && key !== "resourceCheckoutsEnabled",
   );
   if (needsFullRestart) {
@@ -51,12 +53,16 @@ export function subscribeFederationConfig(
     const {
       cloudflareGatewayEnabled: beforeEnabled,
       outpostModelProxies: beforeProxies,
+      sharePhoneCapacity: _beforePhoneCapacity,
+      sharePhoneConnection: _beforePhoneConnection,
       resourceCheckoutsEnabled: _beforeCheckouts,
       ...before
     } = previous;
     const {
       cloudflareGatewayEnabled: afterEnabled,
       outpostModelProxies: afterProxies,
+      sharePhoneCapacity: _afterPhoneCapacity,
+      sharePhoneConnection: _afterPhoneConnection,
       resourceCheckoutsEnabled: _afterCheckouts,
       ...after
     } = values.federation;

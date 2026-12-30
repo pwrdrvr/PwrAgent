@@ -843,6 +843,20 @@ export const DESKTOP_FEDERATION_MODE_DEFAULT: DesktopFederationMode =
   "disabled";
 
 /**
+ * Why a messaging write was refused without an acknowledgement on record.
+ * Electron IPC keeps only an error's message, so the message is the contract:
+ * recognize it with `isMessagingAcknowledgmentRequired`.
+ */
+export const MESSAGING_ACKNOWLEDGMENT_REQUIRED_MESSAGE =
+  "Review and acknowledge the messaging safety principles in Settings → Messaging before enabling a provider or saving messaging credentials.";
+
+/** Whether a rejected write can go ahead once the operator acknowledges. */
+export function isMessagingAcknowledgmentRequired(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.endsWith(MESSAGING_ACKNOWLEDGMENT_REQUIRED_MESSAGE);
+}
+
+/**
  * Persisted record that the operator acknowledged the messaging-safety
  * preamble in the first-run wizard. Audit-trail oriented: timestamp + the
  * provider keys the operator chose to set up. `null` means the preamble
@@ -1319,6 +1333,12 @@ export type DesktopGeneralSettingsSnapshot = {
    * the one exception: whether a finished turn earns one last move to the top.
    */
   attentionPromoteOnTurnEnd: DesktopSettingsValue<boolean>;
+  /**
+   * Show a notice, until it is closed or its thread is opened, when a thread
+   * that others wait on asks the operator for something. The request itself
+   * always stays on its thread and in Attention.
+   */
+  operatorRequestNotices: DesktopSettingsValue<boolean>;
   /**
    * Gather every pinned thread into one Pinned group, in the operator's own
    * pin order, above the Updated and Created lists. Off keeps both lenses
@@ -1801,6 +1821,8 @@ export type DesktopFederationSettingsSnapshot = {
   directConnections: DesktopSettingsValue<boolean>;
   /** `[federation] pwrdrvr_connect_route`: when a client tries PwrDrvr Connect. */
   pwrdrvrConnectRoute: DesktopSettingsValue<DesktopPwrDrvrConnectRoute>;
+  /** `[federation] pwrdrvr_connect_phones`: approved iPhones may use PwrDrvr Connect, without Cloudflare. */
+  pwrdrvrConnectPhones: DesktopSettingsValue<boolean>;
   /** `[federation] vpn_preference`: whether native QUIC links rank split-tunnel VPN paths below (`avoid`) or above (`prefer`) direct WAN. */
   vpnPreference: DesktopSettingsValue<DesktopFederationVpnPreference>;
   /**
@@ -1830,6 +1852,8 @@ export type DesktopFederationSettingsSnapshot = {
   /** Federation and local resource checkout tools for agents. Defaults to on. */
   resourceCheckoutsEnabled: DesktopSettingsValue<boolean>;
   allowRemoteShells: DesktopSettingsValue<boolean>;
+  sharePhoneCapacity: DesktopSettingsValue<boolean>;
+  sharePhoneConnection: DesktopSettingsValue<boolean>;
   allowPortForwarding: DesktopSettingsValue<boolean>;
   allowFilePush: DesktopSettingsValue<boolean>;
   allowFilePull: DesktopSettingsValue<boolean>;
@@ -2074,7 +2098,8 @@ export type DesktopSettingsSnapshot = {
    * pattern: "above" (default, edited files render above the composer)
    * or "sidebar" (the content only shows in its context-rail tab).
    * `launchpadConnectionsDock` is the same idea for the new-thread
-   * connection cards: "launchpad" (default) or "sidebar".
+   * connection cards: "launchpad" (default) or "sidebar". `threadPortsDock`
+   * is where a thread's Ports control sits: "header" (default) or "sidebar".
    */
   ui: {
     sidebarHidden: DesktopSettingsValue<boolean>;
@@ -2087,6 +2112,7 @@ export type DesktopSettingsSnapshot = {
     editedFilesDock: DesktopSettingsValue<string>;
     actionRunsDock: DesktopSettingsValue<string>;
     launchpadConnectionsDock: DesktopSettingsValue<string>;
+    threadPortsDock: DesktopSettingsValue<string>;
   };
   federation: DesktopFederationSettingsSnapshot;
   messaging: {
@@ -2450,6 +2476,7 @@ export type DesktopSettingsConfigPatch = {
   general?: {
     confirmQuitWithInProgressThreads?: boolean;
     attentionPromoteOnTurnEnd?: boolean;
+    operatorRequestNotices?: boolean;
     pinnedThreadsOnTop?: boolean;
     autoFixReviews?: boolean;
     passSetupVariablesToAgents?: boolean;
@@ -2598,6 +2625,7 @@ export type DesktopSettingsConfigPatch = {
     editedFilesDock?: string;
     actionRunsDock?: string;
     launchpadConnectionsDock?: string;
+    threadPortsDock?: string;
     logs?: Partial<DesktopLogsViewerPreferences>;
   };
   federation?: {
@@ -2605,6 +2633,7 @@ export type DesktopSettingsConfigPatch = {
     protocolMode?: DesktopFederationProtocolMode;
     directConnections?: boolean;
     pwrdrvrConnectRoute?: DesktopPwrDrvrConnectRoute;
+    pwrdrvrConnectPhones?: boolean;
     vpnPreference?: DesktopFederationVpnPreference;
     /** `full` is the default, so it deletes `member_role`. */
     memberRole?: FederationPeerRole;
@@ -2615,6 +2644,8 @@ export type DesktopSettingsConfigPatch = {
     compressionEnabled?: boolean;
     resourceCheckoutsEnabled?: boolean;
     allowRemoteShells?: boolean;
+    sharePhoneCapacity?: boolean;
+    sharePhoneConnection?: boolean;
     allowPortForwarding?: boolean;
     allowFilePush?: boolean;
     allowFilePull?: boolean;
@@ -3612,11 +3643,16 @@ export type SaveMarkdownCopyRequest = {
 
 export type ReadMarkdownFileRequest = {
   path: string;
+  /** Automatic inline reads require an owning thread and bounded HTML. */
+  inlineVisualization?: boolean;
+  visualizationMessageId?: string;
+  visualizationTurnId?: string;
   federationTarget?: FederationTarget;
   thread?: { backend: AppServerBackendKind; threadId: string };
 };
 
 export type ReadMarkdownFileResponse = {
+  visualizationSource?: "saved" | "current";
   path: string;
   content?: string;
   error?: string;

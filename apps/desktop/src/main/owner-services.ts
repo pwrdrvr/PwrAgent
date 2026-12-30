@@ -1,4 +1,5 @@
 import { ownerCapabilities, subscribeLocalTranscript } from "./app-server/owner-capabilities";
+import { KnowledgeService } from "./knowledge/knowledge-service";
 import { embeddingAgentTool } from "./agent-tools/pwragent-embeddings-tool";
 import { createOwnerEmbeddingRuntime } from "./embeddings/embedding-runtime";
 import { installManagedEmbeddingArtifacts, managedEmbeddingDirectory, readManagedEmbeddingArtifacts } from "./embeddings/managed-embedding-artifacts";
@@ -12,13 +13,13 @@ import { factoryOpenPrAuthority, resolveEffectiveProjectWorkflow } from "@pwrage
 import { createFactoryRemoteDispatch } from "./factory/factory-peer-dispatch";
 import { createFactoryDispatchHost } from "./factory/factory-dispatch-host";
 import { createFactoryHeldWork, factoryProjectKeysHere } from "./factory/factory-held-work";
-import { createDesktopFactoryFleet } from "./factory/factory-fleet-wiring";
+import { createDesktopFactoryFleet, placementAvailability } from "./factory/factory-fleet-wiring";
 import { createFactoryFleetCommands } from "./factory/factory-fleet-command";
 import type { FactoryDispatchOwner } from "@pwragent/owner-core/factory-dispatch-owner";
 import type { FactoryFleetOwner } from "@pwragent/owner-core/factory-fleet-owner";
 import { wireFactoryWorktreePool } from "./factory/factory-worktree-pool-owner";
 import { factoryPoolBranchName } from "./factory/factory-worktree-pool-git";
-import { factoryFleetSpendLimit, isSharedFactoryProject } from "@pwragent/owner-core/factory-fleet";
+import { isSharedFactoryProject } from "@pwragent/owner-core/factory-fleet";
 import { FactoryProfileOwner } from "@pwragent/owner-core/factory-profile-owner";
 import { factoryAdmissionSubject } from "@pwragent/owner-core/factory-admission";
 import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
@@ -30,6 +31,7 @@ import { factoryDispatchThread, resolveFactoryDispatchBackend } from "./factory/
 import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { createOwnerFactoryAutopilot } from "./factory/factory-autopilot-runtime";
+import { factorySettingsLimits, readOwnerFactoryCost } from "./factory/factory-cost";
 import {
   createFactoryDeliveryLoopRuntime,
   type FactoryDeliveryLoopRuntime,
@@ -111,6 +113,7 @@ import {
 import { createFactoryLinkedThreadReader } from "./factory/factory-linked-threads";
 import { setLocalThreadSettled } from "./app-server/thread-settle-service";
 import { setSettledThreadsReleaser } from "./app-server/settled-thread-release";
+import { setOperatorRequestScope } from "./app-server/thread-dependency-operator-requests";
 import { setLocalThreadSnooze } from "./app-server/thread-snooze-service";
 import { desktopThreadPullRequestMergeDeps } from "./pr-status/desktop-thread-pull-request-merge";
 import { mergeThreadPullRequest } from "./pr-status/thread-pull-request-merge";
@@ -198,6 +201,7 @@ import {
   flushOpenAIDecisionsUsage,
   getOpenAIDecisionsRail,
   recordOpenAIDecisionsAttemptsUsage,
+  recordSystemOneDecisionUsage,
 } from "./openai-decisions/openai-decisions-runtime";
 import { readDecisionProvidersReadiness } from "./openai-decisions/decision-provider-targets";
 import { readyDecisionProviders } from "@pwragent/shared/decision-models";
@@ -585,6 +589,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
             // delivery needs federation to hydrate and route those events.
             disposeOwnerRendererEvents();
             await disposeManagedConnect();
+            appServerService?.stopPeerOperatorRequests();
             await disposeDesktopFederationRuntime();
             // Release the profile lease only after the listener is down: a
             // replacement that acquired while the old socket was still bound
@@ -672,6 +677,11 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   const { embeddings, mcp: mcpEmbeddings } = createOwnerEmbeddingRuntime(
     settings, isRunning, undefined, managedEmbeddings?.connection,
   );
+  const knowledge = new KnowledgeService(undefined, mcpEmbeddings, () => {
+    if (!isRunning() || bootMode !== "active-profile") throw Error("Knowledge requires an active owner.");
+    registry.assertOwnerAdmission();
+  });
+  if (bootMode === "active-profile") registry.setKnowledgeService(knowledge);
   registry.setEmbeddingAgentTool(() => embeddingAgentTool(
     mcpEmbeddings,
     async (caller) => Boolean(caller.turnId) && await registry.resolveAgentCallerExecutionMode(caller) === "full-access",
@@ -994,6 +1004,9 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     await factoryAutopilotLandingRef?.handleTransition(transition);
     await factoryAutopilotPostMergeRef?.handleTransition(transition);
   };
+  const readSpendingLimits = (projectKey: string, repositoryKey?: string) => factorySettingsLimits(
+    getDesktopConfigStore().read("factory"), projectKey, federationRuntime.localFederationInstanceId() ?? "", repositoryKey,
+  );
   const factoryAutopilot = factoryOperator ? createOwnerFactoryAutopilot({
     leaseHeld: factoryLeaseHeld,
     profileOwner: factoryProfileOwner,
@@ -1017,22 +1030,11 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     readGuardsBatch: async (lookups) => evaluateProjectAutopilotGuardsBatch(lookups),
     resolveLinkedThreads: linkedThreads.readSnapshot,
     resolveLinkedThreadRefs: linkedThreads.readRefs,
-    readRunSpendUsd: (run) => {
-      const threadRefs = [
-        run.threads.spec,
-        run.threads.builder,
-        run.threads.verifier,
-        run.threads.reviewer,
-        run.threads.steward,
-        run.linkedThread?.threadRef,
-      ].filter((ref): ref is string => Boolean(ref));
-      const parsedThreads = threadRefs
-        .map((ref) => parseThreadUrl(ref))
-        .filter((parsed): parsed is { backend: AppServerBackendKind; threadId: string } =>
-          Boolean(parsed?.backend && parsed.threadId));
-      if (parsedThreads.length === 0) return undefined;
-      return getDesktopOverlayStore().readThreadsSpendUsd?.(parsedThreads);
-    },
+    readCost: readOwnerFactoryCost,
+    readThreadEstimateUsd: (thread) => getDesktopOverlayStore().readThreadsSpendUsd?.([thread]) ?? 0,
+    readSpendingAuthority: readSpendingLimits,
+    resolveFleetRepositoryKey: async (projectKey) => Object.keys(getDesktopConfigStore().read("factory").fleet ?? {}).length
+      ? await service.resolveCanonicalRepositoryKeyForProject(projectKey).catch(() => undefined) : undefined,
     snoozeThread: async ({ threadRef, snoozedUntil }) => {
       const parsed = parseThreadUrl(threadRef);
       if (!parsed?.backend || !parsed.threadId) {
@@ -1524,6 +1526,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           settings,
           preference: run.policy.review.tier1Provider,
           recordUsage: recordOpenAIDecisionsAttemptsUsage,
+          recordSystemOneUsage: recordSystemOneDecisionUsage,
         });
         return await runTwoTierReviewTriage({
           engine: factoryAutopilot.engine,
@@ -1824,7 +1827,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     federation: federationRuntime,
     config: getDesktopConfigStore(),
     settings: getDesktopSettingsService(),
-    spend: { used: (projectKey, day) => createFactoryLaunchSpendStorage().used(projectKey, day) },
+    usedTodayUsd: (projectKey) => readOwnerFactoryCost(projectKey).usedUsd,
     workHolders: createFactoryWorkHolderStorage(),
     placedWork: async (repositoryKeys) => await heldWork.placedWork(repositoryKeys),
     localLabel: () => getDesktopConfigStore().read("federation").instanceLabel?.trim()
@@ -1855,9 +1858,16 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     leaseHeld: factoryLeaseHeld,
     store: createFactoryLaunchSpendStorage(),
     readSetup: readLaunchSetup,
-    currentLimitUsd: (projectKey) => factoryFleetSpendLimit(
-      getDesktopConfigStore().read("factory"), { projectKey }, federationRuntime.localFederationInstanceId() ?? "",
-    ),
+    usedTodayUsd: (projectKey, now) => readOwnerFactoryCost(projectKey, now).usedUsd,
+    currentLimitUsd: (projectKey) => {
+      const { setupUsd = Infinity, machineUsd = Infinity, fleetUsd = Infinity } = readSpendingLimits(projectKey);
+      return Math.min(setupUsd, machineUsd, fleetUsd);
+    },
+    currentExplicitLimitUsd: (projectKey) => {
+      const { machineUsd = Infinity, fleetUsd = Infinity } = readSpendingLimits(projectKey);
+      const lowest = Math.min(machineUsd, fleetUsd);
+      return Number.isFinite(lowest) ? lowest : undefined;
+    },
     primaryRepository: async projectKey => {
       const project = await registeredFactoryProject(projectKey);
       if (!project) return;
@@ -1894,6 +1904,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   }).conditionalMerge;
   const launch = createFactoryLaunchOwner({
     registry,
+    react: request => service.mutateThreadReactions(request),
     evidenceDir: path.join(resolveActiveProfileDir(), "state", "factory-launch"),
     authority: launchAuthority,
     readSetup: readLaunchSetup,
@@ -1905,11 +1916,14 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   });
   ownerSubscriptions.add(service.installFactoryLaunchRecovery({
     readAutomation: launchAuthority.readAutomation,
+    readRecoveryHolds: launchAuthority.readRecoveryHolds,
     reserveSpend: launchAuthority.reserveSpend,
     classify: createRecoveryClassifier(decisionHandler, settings, launchAuthority.reserveSpend),
     verify: launch.verifyRecovery,
     push: input => pushFactoryLaunchHead(input),
   }));
+  registry.factoryUxAccepted = launch.uxAccepted;
+  ownerSubscriptions.add(() => { registry.factoryUxAccepted = undefined; });
   service.installFactoryLaunchOwner(launch.scheduler);
   const researchEnabled = () => getDesktopSettingsService().resolveResearchEnabled?.() === true;
   const readReadyDecisionProviders = async () =>
@@ -2150,6 +2164,8 @@ wireOwnerRendererEvents();
   getDesktopBackendRegistry().setMessagingAgentToolService(messagingRuntime);
   if (bootMode === "active-profile") registry.setMessagingWorkingUpdatesSettings(settings);
   wireOwnerMessagingServices(messagingRuntime);
+  // Quitting releases the messaging lease before the runtime has stopped.
+  ownerSubscriptions.add(() => messagingRuntime.endStartRetries());
   if (host.updates.subscribeToNotices && bootMode === "active-profile") {
     ownerSubscriptions.add(wireMessagingAppUpdates({ host, registry, messagingRuntime,
       subscribe: host.updates.subscribeToNotices, readMachine: () => config.read("federation").instanceLabel }));
@@ -2164,6 +2180,7 @@ wireOwnerRendererEvents();
       existingDatabase: hadExistingAppStateDatabase(),
       onboardingCompleted: getDesktopConfigStore().read("onboarding").completed === true,
       diagnosticCaptureRetentionHours: readDiagnosticRetentionHours(),
+      toolWarningPercent: config.read("general").settings.toolOutputAlerts?.repeatedLargeOutputMinimumPercent,
       discover: async () => {
         // Discovery is normally started after the main window appears. This
         // earlier consumer must start it and await only Codex readiness.
@@ -2530,7 +2547,7 @@ wireOwnerRendererEvents();
       },
       probeLocalLoadStatus: async () => factoryPeerLoad(await collectFederationLoadStatus()),
       readLocalAvailability: () => factoryFleet.localAvailability(),
-      readPeerAvailability: async (instanceId) => await factoryFleet.peerAvailability(instanceId),
+      peerAvailabilityFor: placementAvailability(factoryFleet),
       projectMembers: (repositoryKey) => factoryFleet.projectMembers(repositoryKey),
       localEnrolled: () => factoryFleet.localEnrolled(),
       ...(resourceCheckouts ? {
@@ -2866,7 +2883,7 @@ wireOwnerRendererEvents();
   if (bootMode === "active-profile") void getManagedConnect().run({ action: "restore" });
   const outpost: OutpostOwner = federationRuntime;
   return {
-    isRunning, registry, service, config, settings, embeddings, managedEmbeddings, federationRuntime: outpost, messagingRuntime,
+    isRunning, registry, service, config, settings, embeddings, knowledge, managedEmbeddings, federationRuntime: outpost, messagingRuntime,
     mcpGateway, scheduledActions, automations, leaseManager, federationLease, messagingLease,
     queues, resourceCheckouts, factoryAdmission, factoryBranchReview, factoryScaling,
     factoryPublication: factoryCommands?.factoryPublication,
@@ -2981,6 +2998,7 @@ export async function disposeAppServerOwnerServices(): Promise<void> {
   disposeOwnerRendererEvents();
   setNavigationDetailPendingWakesProjector(undefined);
   setSettledThreadsReleaser(undefined);
+  setOperatorRequestScope(undefined);
   unsubscribeSettledPeerCatchUp?.();
   unsubscribeSettledPeerCatchUp = undefined;
   setBundledGitLfsAdvisory(undefined);
@@ -3201,6 +3219,7 @@ export function wireAppServerOwnerServices(): void {
   getDesktopBackendRegistry().setForgePrToolHandler(
     async (operation, args, context) => await appServerService.runForgePrToolForAgent(operation, args, context),
     async (operation, args, context) => await appServerService.prepareForgePrToolForAgent(operation, args, context),
+    (request, signal) => appServerService.readAttachedReview(request, signal),
   );
   getDesktopBackendRegistry().setForgeToolPolicyResolver(
     () => getDesktopSettingsService().resolveForgeAgentToolPolicy(),
@@ -3266,6 +3285,7 @@ export function wireAppServerOwnerServices(): void {
     await appServerService.manageThreadDependenciesForPeer(request, requesterInstanceId, provenance));
   setNavigationDetailPendingWakesProjector(async (thread, activePrWatches) =>
     await appServerService.listThreadPendingWakes(thread, 0, activePrWatches));
+  setOperatorRequestScope(() => appServerService?.operatorRequestScope?.());
   setSettledThreadsReleaser(async (threads) => await appServerService.releaseSettledThreads(threads));
   unsubscribeSettledPeerCatchUp?.();
   unsubscribeSettledPeerCatchUp = federationRuntime.onPeerStatusChanged((instanceId, status) => {
@@ -3273,6 +3293,9 @@ export function wireAppServerOwnerServices(): void {
       void appServerService.catchUpPeerTurns(instanceId);
       void appServerService.catchUpPeerWaitsOnSettledThreads(instanceId);
       void appServerService.catchUpPeerPrerequisiteNotices(instanceId);
+      void appServerService.catchUpPeerOperatorRequests?.(instanceId).catch((error: unknown) => {
+        mainLog.warn("Continue After requests not read after peer connected", { error: String(error), instanceId });
+      });
       void appServerService.syncRefineryAssignmentsToPeer(instanceId);
       void activeFactoryFleet?.syncPeer(instanceId).catch((error: unknown) => {
         mainLog.warn("Factory project sync failed after peer reconnect", {
@@ -3288,12 +3311,20 @@ export function wireAppServerOwnerServices(): void {
           });
         });
       }
+    } else if (status === "revoked") {
+      void appServerService.forgetPeerOperatorRequests?.(instanceId).catch((error: unknown) => {
+        mainLog.warn("Continue After requests not cleared after peer was revoked", { error: String(error), instanceId });
+      });
     }
   });
   ownerSubscriptions.add(observeFactoryRevisions(
     onFactoryWorkflowRevision,
     listener => getDesktopConfigStore().subscribe(["factory"], listener),
-    kind => federationRuntime.factoryRevision(kind),
+    kind => {
+      federationRuntime.factoryRevision(kind);
+      // Tracking and setup decide whether Auto-fix is held, so open windows re-list it.
+      if (kind === "policies") appServerService.refreshPrAutoFixStates();
+    },
   ));
   const heldWork = factoryHeldWork(appServerService, () => federationRuntime.knownLocalInstanceId());
   let factoryDispatchHost: ReturnType<typeof createFactoryDispatchHost> | undefined;
@@ -3317,6 +3348,7 @@ export function wireAppServerOwnerServices(): void {
   findHeldFactoryThread = async (repositoryKey, workItemKey) => await dispatchHost().heldThread(repositoryKey, workItemKey);
   ownerSubscriptions.add(() => { findHeldFactoryThread = undefined; });
   federationRuntime.setFactoryPeerHandler({
+    syncPeer: async (instanceId) => { await activeFactoryFleet?.syncPeer(instanceId); },
     readPeerStatus: async (request, callerId) => await requireFactoryFleet().status(request, callerId),
     configurePeer: async (request, callerId) => await requireFactoryFleet().configure(request, callerId),
     dispatchPeerThread: async (request, callerId) => await dispatchHost().handle(callerId, request),

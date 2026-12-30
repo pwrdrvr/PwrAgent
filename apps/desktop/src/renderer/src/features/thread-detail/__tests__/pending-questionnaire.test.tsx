@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createQuestionnaireState, type PendingQuestionnaireState } from "../questionnaire";
+import { createQuestionnaireState, type PendingQuestionnaireState } from "@pwragent/shared/questionnaire";
 import { PendingQuestionnaire, PREVIEW_HOVER_SWITCH_MS } from "../PendingQuestionnaire";
 
 afterEach(() => {

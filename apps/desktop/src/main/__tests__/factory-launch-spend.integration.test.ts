@@ -137,8 +137,29 @@ it("refuses a charge when the fleet share drops while the setup is being read", 
     () => shareUsd,
   );
   try {
-    await expect(ledger.reserveSpend(call)).rejects.toThrow(/budget/);
+    await expect(ledger.reserveSpend(call)).rejects.toThrow(/more than the daily limit/);
     await ledger.reserveSpend({ ...call, maxUsd: 0.2 });
+  } finally {
+    db.close();
+  }
+});
+
+it("returns only the unsent subscription slot and never reopens its claim or raises the turn ceiling", async () => {
+  const db = openInMemoryStateDb();
+  try {
+    const store = new SqliteFactoryLaunchSpendStore(db);
+    const ledger = factoryLaunchSpend(store, async () => ({
+      spendUsd: 1, planDigest: call.planDigest, unlimitedCoding: true,
+    }), () => 0);
+    const reserve = (claimId: string) => ledger.reserveSpend({ ...call, unlimitedCoding: true, claimId });
+    const { returnUnsentSlot } = await reserve("unsent");
+    if (!returnUnsentSlot) throw new Error("Missing reservation");
+    returnUnsentSlot();
+    expect(returnUnsentSlot).toThrow(/changed/);
+    await expect(reserve("unsent")).rejects.toThrow(/already claimed/);
+    for (let i = 0; i < 8; i++) await reserve("sent-" + i);
+    await expect(reserve("excess")).rejects.toThrow(/turn limit/);
+    expect(store.charges(projectKey, 0, 0).turns).toHaveLength(8);
   } finally {
     db.close();
   }

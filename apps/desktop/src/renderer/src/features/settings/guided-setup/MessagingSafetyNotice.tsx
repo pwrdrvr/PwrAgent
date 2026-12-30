@@ -39,10 +39,14 @@ export function MessagingSafetyNotice(props: {
   // the screen with a stale non-zero nonce does NOT replay the flash.
   const [flashKey, setFlashKey] = useState(0);
   const lastFlashNonce = useRef(props.flashNonce);
+  const acknowledgmentRef = useRef<HTMLLabelElement>(null);
   useEffect(() => {
     if (props.flashNonce !== lastFlashNonce.current) {
       lastFlashNonce.current = props.flashNonce;
       setFlashKey((key) => key + 1);
+      // In a short window the box sits below the fold, where the ring would
+      // play unseen. jsdom has no scrollIntoView.
+      acknowledgmentRef.current?.scrollIntoView?.({ block: "nearest" });
     }
   }, [props.flashNonce]);
 
@@ -78,6 +82,7 @@ export function MessagingSafetyNotice(props: {
         </li>
       </ul>
       <label
+        ref={acknowledgmentRef}
         className={`guided-setup__safety-ack${props.acknowledged ? " is-checked" : ""}`}
       >
         <input

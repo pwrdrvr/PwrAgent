@@ -72,32 +72,48 @@ type WorktreeWorkingStateProbeOptions = AcceptedPushedCommitOptions & {
 
 type BranchDiffStat = { files: number; additions: number; deletions: number };
 
-const BRANCH_DIFF_MEMO_MAX_ENTRIES = 512;
+type CommitPairEntry<T> = { value: T } | { pending: Promise<T | undefined> };
 
 /**
- * Committed branch diffs by `<merge-base>..<head>` commit ids. A diff of two
- * commits never changes, so a refresh of a branch whose base and head have
- * not moved reruns no `git diff`, however large the branch. Commit ids name
- * their content, so one memo serves every worktree. Least recently used
- * entries leave first.
+ * A comparison is immutable once it succeeds, but a missing object or
+ * failed Git process is local to the checkout that attempted it. Join an
+ * in-flight read first. On a miss each waiter may try its own checkout once.
  */
-export class BranchDiffMemo {
-  private readonly entries = new Map<string, BranchDiffStat>();
+class CommitPairMemo<T> {
+  private readonly entries = new Map<string, CommitPairEntry<T>>();
 
-  constructor(private readonly maxEntries = BRANCH_DIFF_MEMO_MAX_ENTRIES) {}
+  constructor(private readonly maxEntries = 512) {}
 
-  get(key: string): BranchDiffStat | undefined {
-    const value = this.entries.get(key);
-    if (value) {
-      this.entries.delete(key);
-      this.entries.set(key, value);
+  async read(key: string, probe: () => Promise<T | undefined>): Promise<T | undefined> {
+    const existing = this.entries.get(key);
+    if (existing) {
+      this.remember(key, existing);
+      if ("value" in existing) return existing.value;
+      const shared = await existing.pending;
+      if (shared !== undefined) return shared;
+      // Another retry may have succeeded while this particular probe failed.
+      const winner = this.entries.get(key);
+      if (winner && "value" in winner) return winner.value;
     }
-    return value;
+
+    // Multiple waiters can retry the same failed read. Register the retry
+    // for new arrivals, and let any success win over an overlapping miss.
+    const pending = probe().catch(() => undefined);
+    const entry = { pending };
+    this.remember(key, entry);
+    const result = await pending;
+    if (result !== undefined) {
+      this.remember(key, { value: result });
+      return result;
+    }
+    const current = this.entries.get(key);
+    if (current === entry) this.entries.delete(key);
+    return current && "value" in current ? current.value : undefined;
   }
 
-  set(key: string, value: BranchDiffStat): void {
+  private remember(key: string, entry: CommitPairEntry<T>): void {
     this.entries.delete(key);
-    this.entries.set(key, value);
+    this.entries.set(key, entry);
     if (this.entries.size > this.maxEntries) {
       const oldest = this.entries.keys().next().value;
       if (oldest !== undefined) this.entries.delete(oldest);
@@ -105,53 +121,37 @@ export class BranchDiffMemo {
   }
 }
 
+export class BranchDiffMemo extends CommitPairMemo<BranchDiffStat> {}
+
 type PrBaseDrift = { baseSha: string; headSha: string; behind: number; ahead: number };
 
-/** One comparison per immutable provider base/head pair across worktrees and overlapping refreshes. */
 export class PrBaseDriftMemo {
-  private readonly entries = new Map<string, Promise<PrBaseDrift | undefined>>();
-  private readonly missExpiresAt = new Map<string, number>();
+  private readonly shared: CommitPairMemo<PrBaseDrift>;
+  private readonly local: GitReadCache<PrBaseDrift | undefined>;
 
-  constructor(private readonly maxEntries = 512) {}
-
-  read(baseSha: string, headSha: string, probe: () => Promise<PrBaseDrift | undefined>): Promise<PrBaseDrift | undefined> {
-    const key = `${baseSha}:${headSha}`;
-    const existing = this.entries.get(key);
-    const missExpiresAt = this.missExpiresAt.get(key);
-    if (existing && (missExpiresAt === undefined || missExpiresAt > Date.now())) {
-      this.entries.delete(key);
-      this.entries.set(key, existing);
-      return existing;
-    }
-    this.entries.delete(key);
-    this.missExpiresAt.delete(key);
-    const pending = probe().then((result) => {
-      // A missing object may arrive after a fetch. Bound repeat probes, but
-      // allow a later refresh (or explicit invalidation) to try again.
-      if (!result && this.entries.get(key) === pending) {
-        this.missExpiresAt.set(key, Date.now() + PR_BASE_DRIFT_MISS_TTL_MS);
-      }
-      return result;
-    }, () => {
-      if (this.entries.get(key) === pending) {
-        this.missExpiresAt.set(key, Date.now() + PR_BASE_DRIFT_MISS_TTL_MS);
-      }
-      return undefined;
+  constructor(maxEntries = 512) {
+    this.shared = new CommitPairMemo(maxEntries);
+    this.local = new GitReadCache({
+      ttlMs: PR_BASE_DRIFT_MISS_TTL_MS,
+      groupBy: worktreeCacheGroup,
+      maxEntries,
     });
-    this.entries.set(key, pending);
-    if (this.entries.size > this.maxEntries) {
-      const oldest = this.entries.keys().next().value;
-      if (oldest !== undefined) {
-        this.entries.delete(oldest);
-        this.missExpiresAt.delete(oldest);
-      }
-    }
-    return pending;
   }
 
-  clearMisses(): void {
-    for (const key of this.missExpiresAt.keys()) this.entries.delete(key);
-    this.missExpiresAt.clear();
+  read(
+    worktreePath: string,
+    baseSha: string,
+    headSha: string,
+    probe: () => Promise<PrBaseDrift | undefined>,
+  ): Promise<PrBaseDrift | undefined> {
+    const key = `${baseSha}:${headSha}`;
+    // Check shared successes before the checkout's short-lived misses.
+    return this.shared.read(key, () => this.local.read(`${worktreePath}\0${key}`, () =>
+      probe().catch(() => undefined)));
+  }
+
+  clearMisses(worktreePath: string): void {
+    this.local.invalidateGroup(worktreePath);
   }
 }
 
@@ -199,6 +199,7 @@ type BaseBranchRefState = {
   baseBehindCommitCount?: number;
   baseAheadCommitCount?: number;
   symref?: string;
+  upstream?: string;
 };
 
 type ParsedBranchRef =
@@ -207,7 +208,7 @@ type ParsedBranchRef =
 
 type RemoteMatcher = {
   remotes: GitRemote[];
-  remoteNamesByDescLength: string[];
+  remoteNames: ReadonlySet<string>;
   hasSlashRemote: boolean;
   repoByRemoteName: Map<string, GitHubRepoRef>;
 };
@@ -252,6 +253,11 @@ function normalizeOpenPrBaseHints(
   return [...byKey.entries()]
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([, hint]) => hint);
+}
+
+function worktreeCacheGroup(key: string): string {
+  const separator = key.indexOf("\0");
+  return separator < 0 ? key : key.slice(0, separator);
 }
 
 function buildWorkingStateCacheKey(
@@ -340,12 +346,10 @@ async function readBranchDiff(
   memo: BranchDiffMemo | undefined,
 ): Promise<BranchDiffStat | undefined> {
   const key = `${baseCommit}..${headCommit}`;
-  const known = memo?.get(key);
-  if (known) return known;
   // --numstat, not --shortstat: Git translates the shortstat sentence.
   // Renames on and textconv off whatever the user's config says, as a
   // forge counts a PR's lines.
-  const output = await runGitNoLocks([
+  const probe = () => runGitNoLocks([
     "diff",
     "--numstat",
     "--find-renames",
@@ -353,11 +357,8 @@ async function readBranchDiff(
     "--no-ext-diff",
     baseCommit,
     headCommit,
-  ]).catch(() => undefined);
-  if (output === undefined) return undefined;
-  const stat = parseNumstat(output);
-  memo?.set(key, stat);
-  return stat;
+  ]).then(parseNumstat);
+  return memo ? memo.read(key, probe) : probe().catch(() => undefined);
 }
 
 function parseGitCount(value: string | undefined): number {
@@ -374,7 +375,7 @@ function parseGitLines(output: string | undefined): string[] {
 
 function parseBaseBranchRefStates(output: string | undefined): BaseBranchRefState[] {
   return parseGitLines(output).flatMap((line) => {
-    const [rawRef, baseTipCommit, rawAheadBehind, rawSymref] = line.split("\0");
+    const [rawRef, baseTipCommit, rawAheadBehind, rawSymref, rawUpstream] = line.split("\0");
     const ref = rawRef?.trim();
     if (!ref) {
       return [];
@@ -395,6 +396,7 @@ function parseBaseBranchRefStates(output: string | undefined): BaseBranchRefStat
           }
         : {}),
       ...(symref ? { symref } : {}),
+      ...(rawUpstream ? { upstream: rawUpstream } : {}),
     }];
   });
 }
@@ -424,8 +426,7 @@ function buildRemoteMatcher(remotesOutput: string): RemoteMatcher {
       remoteNames.add(line);
     }
   }
-  const remoteNamesByDescLength = [...remoteNames].sort((left, right) => right.length - left.length);
-  const hasSlashRemote = remoteNamesByDescLength.some((name) => name.includes("/"));
+  const hasSlashRemote = [...remoteNames].some((name) => name.includes("/"));
   const repoByRemoteName = new Map<string, GitHubRepoRef>();
   for (const { name, repo } of readGitHubFetchRemotes(remotes)) {
     if (!repoByRemoteName.has(name)) {
@@ -448,7 +449,7 @@ function buildRemoteMatcher(remotesOutput: string): RemoteMatcher {
     }
     repoByRemoteName.set(name, parsed);
   }
-  return { remotes, remoteNamesByDescLength, hasSlashRemote, repoByRemoteName };
+  return { remotes, remoteNames, hasSlashRemote, repoByRemoteName };
 }
 
 function parseBranchRef(refName: string, matcher: RemoteMatcher): ParsedBranchRef | undefined {
@@ -462,15 +463,17 @@ function parseBranchRef(refName: string, matcher: RemoteMatcher): ParsedBranchRe
     if (!rest) {
       return undefined;
     }
+    let slash = rest.indexOf("/");
     if (matcher.hasSlashRemote) {
-      for (const name of matcher.remoteNamesByDescLength) {
-        if (rest.startsWith(`${name}/`)) {
-          const branch = rest.slice(name.length + 1);
-          return branch ? { kind: "remote", remote: name, branch } : undefined;
+      // Prefer the longest configured remote. Check only prefixes of this
+      // ref, independent of the number of other remotes in the checkout.
+      for (let end = rest.lastIndexOf("/"); end > slash; end = rest.lastIndexOf("/", end - 1)) {
+        if (matcher.remoteNames.has(rest.slice(0, end))) {
+          slash = end;
+          break;
         }
       }
     }
-    const slash = rest.indexOf("/");
     if (slash <= 0 || slash === rest.length - 1) {
       return undefined;
     }
@@ -483,9 +486,15 @@ function parseBranchRef(refName: string, matcher: RemoteMatcher): ParsedBranchRe
   return undefined;
 }
 
+function isConventionalDefaultBranch(branch: string): boolean {
+  return /^(main|master|develop|development|trunk)$/.test(branch);
+}
+
+// A prefix makes a branch a possible comparison target for other work.
+// It cannot tell us whether this checkout itself has a base.
 function isLikelyBaseBranchName(branch: string): boolean {
   return (
-    /^(main|master|develop|development|trunk)$/.test(branch) ||
+    isConventionalDefaultBranch(branch) ||
     /^(release|releases|stable|support|maintenance)\//.test(branch)
   );
 }
@@ -533,6 +542,7 @@ function addBaseBranchCandidate(
   sourceRank: number,
   refStates: ReadonlyMap<string, BaseBranchRefState>,
   matcher: RemoteMatcher,
+  currentBranch?: string,
 ): boolean {
   const refName = ref?.trim() ?? "";
   if (!refName) {
@@ -544,8 +554,19 @@ function addBaseBranchCandidate(
     ?? refStates.get(`refs/remotes/${refName}`);
   const canonicalRef = refState?.ref ?? refName;
   const parsed = parseBranchRef(canonicalRef, matcher);
-  if (parsed?.branch === "HEAD") {
-    return false;
+  if (parsed?.branch === "HEAD") return false;
+  if (currentBranch && parsed?.branch === currentBranch) {
+    // A same-name branch on another fork can be the explicitly configured
+    // base. Only discard the local branch and its own tracking ref.
+    if (parsed.kind === "local") return false;
+    const upstream = refStates.get(`refs/heads/${currentBranch}`)?.upstream;
+    if (canonicalRef === upstream) return false;
+    // Without tracking metadata, only infer self-comparison for an
+    // identical origin tip. A different tip is a meaningful explicit base.
+    if (!upstream && parsed.remote === "origin"
+      && refState?.baseAheadCommitCount === 0 && refState.baseBehindCommitCount === 0) {
+      return false;
+    }
   }
   const label = formatBaseBranchLabel(canonicalRef, parsed);
   if (!label || label === "HEAD" || seenRefs.has(canonicalRef)) {
@@ -594,15 +615,19 @@ function compareBaseStates(
   return left.ref.localeCompare(right.ref);
 }
 
-function remoteMatchesRepositoryKey(
-  repo: GitHubRepoRef | undefined,
-  targetRepositoryKey: string,
-): boolean {
-  if (!repo) {
-    return false;
+// Match a hint against both the configured name and any rename the forge
+// has already reported. Build this index only for a checkout with hints.
+function indexRemotesByRepository(matcher: RemoteMatcher): Map<string, string[]> {
+  const byRepository = new Map<string, string[]>();
+  for (const [name, repo] of matcher.repoByRemoteName) {
+    const keys = new Set([repositoryKey(repo), repositoryKey(forgeRepositoryName(repo))]);
+    for (const key of keys) {
+      const names = byRepository.get(key) ?? [];
+      names.push(name);
+      byRepository.set(key, names);
+    }
   }
-  return repositoryKey(repo) === targetRepositoryKey
-    || repositoryKey(forgeRepositoryName(repo)) === targetRepositoryKey;
+  return byRepository;
 }
 
 async function resolveWorktreeBaseState(
@@ -628,7 +653,7 @@ async function resolveWorktreeBaseState(
   const currentBranch = rawCurrentBranch && rawCurrentBranch !== "HEAD"
     ? rawCurrentBranch
     : undefined;
-  if (currentBranch && isLikelyBaseBranchName(currentBranch)) {
+  if (currentBranch && isConventionalDefaultBranch(currentBranch)) {
     return undefined;
   }
 
@@ -648,14 +673,16 @@ async function resolveWorktreeBaseState(
       "refs/heads",
       "refs/remotes",
       "--sort=-committerdate",
-      "--format=%(refname)%00%(objectname)%00%(ahead-behind:HEAD)%00%(symref)",
+      // Keep the ranking, merge-base and diff on the same commits even
+      // when a reset or fetch moves a ref between Git processes.
+      `--format=%(refname)%00%(objectname)%00%(ahead-behind:${headCommit})%00%(symref)%00%(upstream)`,
     ]).catch(() =>
       runGitNoLocks([
         "for-each-ref",
         "refs/heads",
         "refs/remotes",
         "--sort=-committerdate",
-        "--format=%(refname)",
+        "--format=%(refname)%00%(objectname)%00%00%(symref)%00%(upstream)",
       ]).catch(() => ""),
     ),
     remotes,
@@ -686,21 +713,19 @@ async function resolveWorktreeBaseState(
 
   const candidates: BaseBranchCandidate[] = [];
   const seenRefs = new Set<string>();
-  addBaseBranchCandidate(candidates, seenRefs, configuredBase, 0, refStateByRef, matcher);
+  addBaseBranchCandidate(candidates, seenRefs, configuredBase, 0, refStateByRef, matcher, currentBranch);
 
   if (currentBranch && openPrBaseHints?.length) {
+    let remotesByRepository: Map<string, string[]> | undefined;
     for (const hint of normalizeOpenPrBaseHints(openPrBaseHints)) {
       if (hint.headRefName !== currentBranch || hint.baseRefName === currentBranch) {
         continue;
       }
-      let matchedRemoteName = false;
+      remotesByRepository ??= indexRemotesByRepository(matcher);
+      const matchingRemotes = remotesByRepository.get(hint.repositoryKey);
+      if (!matchingRemotes) continue;
       let matchedRemoteRef = false;
-      for (const remoteName of matcher.remoteNamesByDescLength) {
-        const repo = matcher.repoByRemoteName.get(remoteName);
-        if (!remoteMatchesRepositoryKey(repo, hint.repositoryKey)) {
-          continue;
-        }
-        matchedRemoteName = true;
+      for (const remoteName of matchingRemotes) {
         const remoteRef = `refs/remotes/${remoteName}/${hint.baseRefName}`;
         if (refStateByRef.has(remoteRef)) {
           addBaseBranchCandidate(candidates, seenRefs, remoteRef, 5, refStateByRef, matcher);
@@ -711,7 +736,7 @@ async function resolveWorktreeBaseState(
       // base whose remote ref has not been fetched. Falling back for `main`
       // when `upstream/main` is unfetched would promote stale local `main`
       // (which usually tracks `origin/main`) ahead of `origin/main`.
-      if (matchedRemoteName && !matchedRemoteRef && !isLikelyBaseBranchName(hint.baseRefName)) {
+      if (!matchedRemoteRef && !isLikelyBaseBranchName(hint.baseRefName)) {
         const localRef = `refs/heads/${hint.baseRefName}`;
         if (refStateByRef.has(localRef)) {
           addBaseBranchCandidate(candidates, seenRefs, localRef, 6, refStateByRef, matcher);
@@ -780,7 +805,7 @@ async function resolveWorktreeBaseState(
       // and for a configured base that is not a branch ref. Current Git
       // versions keep candidate evaluation in the single for-each-ref walk.
       baseCommit = (
-        await runGitNoLocks(["merge-base", "HEAD", candidate.ref]).catch(() => "")
+        await runGitNoLocks(["merge-base", headCommit, baseTipCommit]).catch(() => "")
       ).trim();
       if (!baseCommit) {
         continue;
@@ -789,9 +814,9 @@ async function resolveWorktreeBaseState(
         runGitNoLocks([
           "rev-list",
           "--count",
-          `${baseCommit}..${candidate.ref}`,
+          `${baseCommit}..${baseTipCommit}`,
         ]).catch(() => ""),
-        runGitNoLocks(["rev-list", "--count", `${baseCommit}..HEAD`]).catch(
+        runGitNoLocks(["rev-list", "--count", `${baseCommit}..${headCommit}`]).catch(
           () => "",
         ),
       ]);
@@ -869,7 +894,7 @@ async function resolveWorktreeBaseState(
     // only fall back through remaining ranked candidates if the winner is
     // disconnected from HEAD.
     const winnerBaseCommit = (
-      await runGitNoLocks(["merge-base", "HEAD", best.ref]).catch(() => "")
+      await runGitNoLocks(["merge-base", headCommit, best.baseTipCommit]).catch(() => "")
     ).trim();
     if (winnerBaseCommit) {
       best = { ...best, baseCommit: winnerBaseCommit };
@@ -885,7 +910,7 @@ async function resolveWorktreeBaseState(
         }
         attempts += 1;
         const baseCommit = (
-          await runGitNoLocks(["merge-base", "HEAD", candidate.ref]).catch(
+          await runGitNoLocks(["merge-base", headCommit, candidate.baseTipCommit]).catch(
             () => "",
           )
         ).trim();
@@ -1575,7 +1600,7 @@ export async function probeWorktreeWorkingState(
       "rev-list",
       "--ignore-missing",
       "--count",
-      "HEAD",
+      headCommit ?? "HEAD",
       "--not",
       "--remotes",
     ];
@@ -1622,7 +1647,7 @@ export async function probeWorktreeWorkingState(
           : undefined;
       };
       comparisons[index] = await (options.prBaseDriftMemo
-        ? options.prBaseDriftMemo.read(baseSha, headSha, probe)
+        ? options.prBaseDriftMemo.read(worktreePath, baseSha, headSha, probe)
         : probe());
     }
   };
@@ -1690,7 +1715,7 @@ export class GitWorkingStateService {
   private readonly prBaseDriftMemo = new PrBaseDriftMemo();
 
   constructor(options: GitWorkingStateServiceOptions = {}) {
-    this.cache = new GitReadCache({ ttlMs: options.cacheTtlMs ?? 3_000 });
+    this.cache = new GitReadCache({ ttlMs: options.cacheTtlMs ?? 3_000, groupBy: worktreeCacheGroup });
     this.concurrency = options.concurrency ?? 4;
     this.maxUnread = Math.max(options.maxUnread ?? 8, this.concurrency);
     this.gitEnv = options.gitEnv;
@@ -1749,8 +1774,8 @@ export class GitWorkingStateService {
   invalidate(worktreePath?: string): void {
     const key = worktreePath?.trim();
     if (key) {
-      this.cache.invalidateWhere((cached) => cached === key || cached.startsWith(`${key}\0`));
-      this.prBaseDriftMemo.clearMisses();
+      this.cache.invalidateGroup(key);
+      this.prBaseDriftMemo.clearMisses(key);
     }
   }
 

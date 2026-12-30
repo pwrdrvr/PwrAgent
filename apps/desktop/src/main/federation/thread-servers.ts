@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { readdir, readFile, readlink } from "node:fs/promises";
+import { uptime } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { ServiceThread, ThreadServer } from "@pwragent/shared/contracts/federation-services";
@@ -18,6 +19,17 @@ const PROBE_TIMEOUT_MS = 5000;
 const PROBE_MAX_BYTES = 32 * 1024 * 1024;
 const STOP_WAIT_MS = 5000;
 const MAX_ANCESTORS = 32;
+/** A test or a helper is gone by now. What still runs is worth listing. */
+export const SHORT_LIVED_MS = 60_000;
+/** The ports macOS and Windows pick from when a process asks for any free one. */
+const DYNAMIC_PORTS: PortRange = [49_152, 65_535];
+/** Linux counts a process's start in ticks of this rate, on every architecture we ship. */
+const LINUX_TICKS_PER_SECOND = 100;
+/** Windows counts 100 ns steps from 1601. */
+const WINDOWS_EPOCH_MS = 11_644_473_600_000;
+
+/** First and last port, both included. */
+export type PortRange = readonly [first: number, last: number];
 
 /** `started` is set where the list of listeners already tells it: Windows. */
 export type Listener = { pid: number; port: number; command: string; started?: string };
@@ -32,8 +44,15 @@ export type ServerProbe = {
    * signal goes to whatever holds the ID just after the scan that proved it.
    */
   end?(pid: number, started: string): Promise<void>;
+  /** When `started` was, on this machine's clock. */
+  startedAt?(started: string): number | undefined;
+  /** The ports this machine hands out, where they differ from `DYNAMIC_PORTS`. */
+  dynamicPorts?(): Promise<PortRange>;
 };
-type FoundServer = ThreadServer & { pid: number; started: string; marks: readonly string[] };
+type KnownProcess = { started: string; marks: readonly string[]; ancestors: readonly number[] };
+type ServerProcess = { pid: number; started: string };
+/** `workers` hold the same socket, and are listed as this one server. */
+type FoundServer = ThreadServer & ServerProcess & { marks: readonly string[]; ancestors: readonly number[]; workers: ServerProcess[] };
 
 const threadMark = ({ backend, threadId }: ServiceThread): string => `${backend}:${threadId}`;
 
@@ -70,6 +89,14 @@ export function owningMarks(pid: number, processes: ReadonlyMap<number, ProcessR
   return marks;
 }
 
+/** The processes above `pid`, nearest first. Windows tells none. */
+function ancestorsOf(pid: number, processes: ReadonlyMap<number, ProcessRow>): number[] {
+  const above: number[] = [];
+  let row = processes.get(pid);
+  while (row && above.length < MAX_ANCESTORS && (row = processes.get(row.ppid))) above.push(row.pid);
+  return above;
+}
+
 /** `lsof -F pcn`: a process's `p` and `c` lines come before the `n` line of each of its sockets. */
 export function parseLsof(output: string): Listener[] {
   const found = new Map<string, Listener>();
@@ -101,7 +128,21 @@ export function parsePs(output: string): Map<number, ProcessRow> {
   return rows;
 }
 
+const time = (value: number): number | undefined => Number.isFinite(value) ? value : undefined;
+/** `lstart` in the C locale, such as `Wed Dec 23 09:01:02 2026`, in local time. */
+export const macStartedAt = (started: string): number | undefined => time(Date.parse(started));
+export const linuxStartedAt = (started: string, bootedAt: number): number | undefined =>
+  time(bootedAt + Number(started) / LINUX_TICKS_PER_SECOND * 1000);
+export const windowsStartedAt = (started: string): number | undefined => time(Number(started) / 10_000 - WINDOWS_EPOCH_MS);
+
+/** `/proc/sys/net/ipv4/ip_local_port_range`, which an administrator may change. */
+export function parsePortRange(output: string): PortRange {
+  const [first, last] = output.trim().split(/\s+/u).map(Number);
+  return first && last && first <= last ? [first, last] : DYNAMIC_PORTS;
+}
+
 const macProbe: ServerProbe = {
+  startedAt: macStartedAt,
   async listeners() {
     // Node raises the descriptor limit, and lsof closes each possible one first.
     const { stdout } = await run("/bin/sh", ["-c", "ulimit -n 256; exec /usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -Fpcn"],
@@ -152,6 +193,8 @@ function linuxProbe(): ServerProbe {
   }
   return {
     processes,
+    startedAt: (started) => linuxStartedAt(started, Date.now() - uptime() * 1000),
+    dynamicPorts: async () => parsePortRange(await text("/proc/sys/net/ipv4/ip_local_port_range")),
     async listeners() {
       const [v4, v6, rows] = await Promise.all([text("/proc/net/tcp"), text("/proc/net/tcp6"), processes()]);
       const ports = new Map([...parseProcNetTcp(v4), ...parseProcNetTcp(v6)]);
@@ -206,6 +249,7 @@ export function windowsProbe(helper: (...args: string[]) => Promise<string>): Se
   return {
     listeners: async () => (latest = parseWindowsServers(await helper("--thread-servers", ...WINDOWS_VARIABLES))).listeners,
     processes: async () => latest?.processes ?? new Map<number, ProcessRow>(),
+    startedAt: windowsStartedAt,
     end: async (pid, started) => {
       await helper("--end-process", String(pid), started).catch((cause: unknown) => {
         throw new Error("Windows did not let PwrAgent stop this server. Stop it in its terminal, or ask the agent.", { cause });
@@ -242,7 +286,8 @@ export class ThreadServers {
   /** The scan that everyone who asks for proof during this one will share. */
   private proof?: Promise<FoundServer[]>;
   /** Owners of the processes listening now, so a repeated scan needs no process table. */
-  private known = new Map<number, { started: string; marks: readonly string[] }>();
+  private known = new Map<number, KnownProcess>();
+  private dynamicPorts?: PortRange;
 
   constructor(private readonly options: {
     probe?: ServerProbe;
@@ -261,7 +306,10 @@ export class ThreadServers {
     const now = this.now();
     const servers = scanned && scanned.at <= now && now - scanned.at < THREAD_SERVER_SCAN_MS ? scanned.servers
       : await this.scan() ?? this.scanned?.servers ?? [];
-    return this.owned(servers, thread).map(({ serverId, port, command }) => ({ serverId, port, command }));
+    // Judged per answer, not per scan, so a server that stays up loses the mark on time.
+    return this.owned(servers, thread).map((server) => ({
+      serverId: server.serverId, port: server.port, command: server.command, ...(this.shortLived(server) && { shortLived: true as const }),
+    }));
   }
 
   /** Whether the thread runs a server on `port` now. */
@@ -270,36 +318,68 @@ export class ThreadServers {
     return this.owned(await this.verify().catch(() => []), thread).some((server) => server.port === port);
   }
 
-  /** Ends one server. A fresh scan proves the process is still the one that was listed. */
+  /**
+   * Ends one server, and is done only when nothing of it holds the port. A
+   * fresh scan proves each process is still the one that was listed.
+   */
   async stop(thread: ServiceThread, serverId: string, port: number, recheck?: () => void): Promise<void> {
-    const find = async () => this.owned(await this.verify(), thread).find((entry) => entry.serverId === serverId && entry.port === port);
-    const server = await find();
+    const server = this.owned(await this.verify(), thread).find((entry) => entry.serverId === serverId && entry.port === port);
     if (!server) throw new Error(`This thread no longer runs a server on port ${port}.`);
-    recheck?.();
+    const alive = this.options.alive ?? isProcessIdAlive;
+    const end = async (processes: readonly ServerProcess[]) => {
+      recheck?.();
+      for (const process of processes) await this.end(process);
+      const deadline = performance.now() + (this.options.stopWaitMs ?? STOP_WAIT_MS);
+      while (processes.some(({ pid }) => alive(pid)) && performance.now() < deadline) {
+        await new Promise<void>((resolve) => { setTimeout(resolve, 50); });
+      }
+    };
+    const known = [server, ...server.workers];
+    // A server may stop listening and take longer to exit.
+    const listening = async (): Promise<ServerProcess[]> => {
+      try {
+        return (await this.verify())
+          .filter((entry) => entry.port === port && (entry.serverId === serverId || entry.ancestors.includes(server.pid)))
+          .flatMap((entry) => [entry, ...entry.workers]);
+      } catch (error) {
+        if (known.some(({ pid }) => alive(pid))) throw error;
+        // They exited, which needs no scan to prove. The row goes with them.
+        if (this.scanned) this.scanned.servers = this.scanned.servers.filter(({ pid }) => !known.some((entry) => entry.pid === pid));
+        return [];
+      }
+    };
+    await end([server]);
+    let left = await listening();
+    // Most servers end their workers. One that only exits leaves them holding its port.
+    if (left.length && !left.some(({ pid }) => pid === server.pid)) {
+      await end(left);
+      left = await listening();
+    }
+    if (left.length) throw new Error(`The server on port ${port} did not stop. Stop it in its terminal, or ask the agent.`);
+  }
+
+  private async end({ pid, started }: ServerProcess): Promise<void> {
     try {
-      if (this.options.signal) this.options.signal(server.pid);
-      else if (this.probe?.end) await this.probe.end(server.pid, server.started);
-      else process.kill(server.pid, "SIGTERM");
+      if (this.options.signal) this.options.signal(pid);
+      else if (this.probe?.end) await this.probe.end(pid, started);
+      else process.kill(pid, "SIGTERM");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
     }
-    const alive = this.options.alive ?? isProcessIdAlive;
-    const deadline = performance.now() + (this.options.stopWaitMs ?? STOP_WAIT_MS);
-    while (alive(server.pid) && performance.now() < deadline) await new Promise<void>((resolve) => { setTimeout(resolve, 50); });
-    // A server may stop listening and take longer to exit.
-    const still = await find().catch((error: unknown) => {
-      if (alive(server.pid)) throw error;
-      // It exited, which needs no scan to prove. Its row goes with it.
-      if (this.scanned) this.scanned.servers = this.scanned.servers.filter(({ pid }) => pid !== server.pid);
-      return undefined;
-    });
-    if (still) throw new Error(`The server on port ${port} did not stop. Stop it in its terminal, or ask the agent.`);
   }
 
   private owned(servers: readonly FoundServer[], thread: ServiceThread): FoundServer[] {
     const mark = threadMark(thread);
     const blocked = this.options.blockedPorts?.() ?? [];
     return servers.filter((server) => server.marks.includes(mark) && !blocked.includes(server.port));
+  }
+
+  /** Tests and helpers take whatever port is free. A server someone will open names its own, or stays up. */
+  private shortLived({ port, started }: FoundServer): boolean {
+    const [first, last] = this.dynamicPorts ?? DYNAMIC_PORTS;
+    const startedAt = this.probe?.startedAt?.(started);
+    // A start in the future is a clock that moved, which says nothing about age.
+    return port >= first && port <= last && startedAt !== undefined && Math.abs(this.now() - startedAt) < SHORT_LIVED_MS;
   }
 
   private scan(verify = false): Promise<FoundServer[] | undefined> {
@@ -327,7 +407,8 @@ export class ThreadServers {
     if (!probe) return [];
     try {
       const listeners = (await probe.listeners()).filter(({ port }) => port >= SERVICE_MIN_PORT);
-      const known = new Map<number, { started: string; marks: readonly string[] }>();
+      this.dynamicPorts ??= await probe.dynamicPorts?.();
+      const known = new Map<number, KnownProcess>();
       // Windows soon gives a free process ID to another process.
       const unfamiliar = ({ pid, started }: Listener) =>
         !this.known.has(pid) || (started !== undefined && started !== this.known.get(pid)!.started);
@@ -338,14 +419,25 @@ export class ThreadServers {
         // An owner found once stays: its shell may have exited since.
         if (before && before.started === started) known.set(pid, before);
         else if (processes && started !== undefined) {
-          known.set(pid, { started, marks: owningMarks(pid, processes, this.options.self ?? process.pid) });
-        } else known.set(pid, { started: "", marks: [] });
+          known.set(pid, {
+            started, marks: owningMarks(pid, processes, this.options.self ?? process.pid), ancestors: ancestorsOf(pid, processes),
+          });
+        } else known.set(pid, { started: "", marks: [], ancestors: [] });
       }
       this.known = known;
-      const servers = listeners.flatMap((listener) => {
-        const { started, marks } = known.get(listener.pid)!;
-        return marks.length ? [{ ...listener, started, serverId: `${listener.pid}:${started}`, marks }] : [];
-      }).sort((left, right) => left.port - right.port);
+      const found = new Map(listeners.flatMap((listener) => {
+        const { started, marks, ancestors } = known.get(listener.pid)!;
+        const server: FoundServer = { ...listener, started, serverId: `${listener.pid}:${started}`, marks, ancestors, workers: [] };
+        return marks.length ? [[`${listener.pid}:${listener.port}`, server] as const] : [];
+      }));
+      const servers: FoundServer[] = [];
+      for (const server of found.values()) {
+        // A server's workers inherit its socket, so they are that one server. The last match is the topmost.
+        const top = server.ancestors.flatMap((pid) => found.get(`${pid}:${server.port}`) ?? []).at(-1);
+        if (top) top.workers.push(server);
+        else servers.push(server);
+      }
+      servers.sort((left, right) => left.port - right.port);
       this.scanned = { at: this.now(), servers };
       return servers;
     } catch (error) {

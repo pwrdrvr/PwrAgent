@@ -5,6 +5,7 @@ import { fields, type Session } from "@pwragent/federation/pwf3-transport/sessio
 import { WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { linkStreams, validatePwf3Request, type LinkOpen, type LinkStreams } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { ServiceLinkRefusal } from "./federation-services";
 import { boundedText } from "./connect-inventory";
 
 /** One opened port. Each `connect` is a new TCP connection to it. */
@@ -34,12 +35,14 @@ type Stream = {
   held: boolean;
   /** This side asked the phone for one. */
   holding: boolean;
-  told: boolean;
   ended: boolean;
   failed: boolean;
 };
 type Link = {
   owner: string | undefined; target: PhoneLinkTarget; streams: Map<number, Stream>;
+  /** Includes pending connections, even if the phone has already reset them. */
+  slots: Set<Stream>;
+  onAbort: () => void;
   wake?: () => void; pulling: boolean; usedAt: number; last: number;
 };
 
@@ -138,15 +141,23 @@ export class ConnectLinks {
         target.close();
         throw new LinkRefusal(E.ERR_SCOPE_DENIED);
       }
+      // A route or lease can expire while the open result is in flight.
+      try { target.check(); }
+      catch (error) {
+        target.close();
+        throw error;
+      }
       const id = this.next = this.next % 0xffffffff + 1;
       let links = this.links.get(session);
-      if (!links) {
-        this.links.set(session, links = new Map());
-        session.signal.addEventListener("abort", () => this.closed(session), { once: true });
-      }
-      links.set(id, { owner, target, streams: new Map(), pulling: false, usedAt: Date.now(), last: 0 });
+      if (!links) this.links.set(session, links = new Map());
+      const onAbort = () => this.close(session, id);
+      session.signal.addEventListener("abort", onAbort, { once: true });
+      links.set(id, { owner, target, streams: new Map(), slots: new Set(), onAbort, pulling: false, usedAt: Date.now(), last: 0 });
       this.timer ??= setInterval(() => this.reap(), 5000).unref();
       return id;
+    } catch (error) {
+      if (!(error instanceof ServiceLinkRefusal)) throw error;
+      throw new LinkRefusal(E.ERR_SCOPE_DENIED, this.port.allows(session, owner) ? error.message : "");
     } finally {
       const left = this.opening.get(session)! - 1;
       if (left) this.opening.set(session, left);
@@ -173,7 +184,7 @@ export class ConnectLinks {
         // Numbers only grow, so a late change to a finished stream starts nothing.
         if (item.stream <= link.last || item.reset) continue;
         link.last = item.stream;
-        stream = { id: item.stream, early: [], held: false, holding: false, told: false, ended: false, failed: false };
+        stream = { id: item.stream, early: [], held: false, holding: false, ended: false, failed: false };
         link.streams.set(item.stream, stream);
         if (link.streams.size > MAX_STREAMS) stream.failed = true;
       }
@@ -186,6 +197,7 @@ export class ConnectLinks {
       else if (item.data || item.end) stream.early.push(item);
       if ((stream.live?.socket.writableLength ?? stream.early.length * CHUNK_BYTES) > MAX_QUEUED_BYTES) stream.failed = true;
     }
+    // A later reset in this batch can cancel a stream waiting for the same slot.
     this.admit(link);
     link.wake?.();
   }
@@ -197,14 +209,11 @@ export class ConnectLinks {
 
   /** Connect waiting streams, oldest first, while the owner has room. */
   private admit(link: Link): void {
-    const { streams, target } = link;
-    let live = 0;
-    for (const stream of streams.values()) if (stream.told) live++;
+    const { streams, slots, target } = link;
     for (const stream of streams.values()) {
-      if (live >= MAX_LIVE) return;
-      if (stream.told || stream.failed) continue;
-      stream.told = true;
-      live++;
+      if (slots.size >= MAX_LIVE) return;
+      if (slots.has(stream) || stream.failed) continue;
+      slots.add(stream);
       void target.connect().then((connected) => {
         if (streams.get(stream.id) !== stream || stream.failed) return connected.close();
         const { socket } = connected;
@@ -223,6 +232,12 @@ export class ConnectLinks {
       }).catch(() => {
         stream.failed = true;
         link.wake?.();
+      }).finally(() => {
+        if (stream.live) return;
+        slots.delete(stream);
+        // collect batches failures. A reset already removed its stream, so
+        // nothing else will refill that slot when the pending dial settles.
+        if (!streams.has(stream.id)) this.admit(link);
       });
     }
   }
@@ -230,6 +245,7 @@ export class ConnectLinks {
   /** Read what fits in one reply, starting after the stream that was served last. */
   private collect(link: Link): Item[] {
     const items: Item[] = [];
+    const before = link.streams.size;
     let room = REPLY_BYTES;
     for (const stream of [...link.streams.values()]) {
       if (items.length >= MAX_STREAMS) break;
@@ -265,6 +281,7 @@ export class ConnectLinks {
       if (item.data || item.end || item.hold !== undefined) items.push(item);
       if (stream.ended && (socket.writableFinished || socket.destroyed)) this.drop(link, stream);
     }
+    if (link.streams.size < before) this.admit(link);
     return items;
   }
 
@@ -285,8 +302,10 @@ export class ConnectLinks {
   private drop(link: Link, stream: Stream): void {
     link.streams.delete(stream.id);
     stream.failed = true;
-    stream.live?.close();
-    this.admit(link);
+    if (stream.live) {
+      stream.live.close();
+      link.slots.delete(stream);
+    }
   }
 
   private close(session: Session, id: number): void {
@@ -294,12 +313,14 @@ export class ConnectLinks {
     const link = links?.get(id);
     if (!link) return;
     links!.delete(id);
+    session.signal.removeEventListener("abort", link.onAbort);
     if (!links!.size) this.links.delete(session);
     for (const stream of link.streams.values()) {
       stream.failed = true;
       stream.live?.close();
     }
     link.streams.clear();
+    link.slots.clear();
     link.target.close();
     link.wake?.();
     if (!this.links.size) {

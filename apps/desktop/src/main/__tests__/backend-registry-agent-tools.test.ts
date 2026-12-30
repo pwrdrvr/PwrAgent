@@ -11,9 +11,11 @@ import {
   createKimiAcpRegistry,
   callRegistryMcpTool,
   emitCompletedTurn,
+  emitStartedTurn,
   discoverCodexBackendForTest,
 } from "./helpers/backend-registry-fixture";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
+import { buildCapabilities } from "../app-server/thread-model-options";
 import { getOwnerHostServices, installOwnerHostServices } from "../owner-host";
 import { createOutpostRuntimePolicy } from "../owner-runtime-policy";
 import fc from "fast-check";
@@ -1023,6 +1025,38 @@ describe("DesktopBackendRegistry", () => {
       .resolves.toEqual({ backend: "codex", threadId: "gone" });
   });
 
+  // The row it leaves in the sender's transcript can belong to a turn that is
+  // over, and only an event tells a reader that kept that turn.
+  it("reports a message to another thread that could not be sent", async () => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start"] },
+      startTurnError: new Error("The provider is offline"),
+      threads: ["parent-thread", "target-thread"].map(id => ({ id, title: id, titleSource: "explicit", source: "codex", linkedDirectories: [] })),
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+    });
+    const receipts: string[] = [];
+    registry.onEvent(({ notification }) => {
+      if (notification.method !== "item/completed" || notification.params.threadId !== "parent-thread") return;
+      const { turnId, item } = notification.params as { turnId?: string; item: { text?: string } };
+      receipts.push(`${turnId}: ${item.text}`);
+    });
+    await registry.publishLocalEvent({ backend: "codex", notification: {
+      method: "turn/started", params: { threadId: "parent-thread", turnId: "turn-1", turn: { id: "turn-1" } },
+    } });
+    const response = await codexClient.emitRequest({
+      method: "item/tool/call",
+      params: {
+        threadId: "parent-thread", turnId: "turn-1", callId: "call-1", requestId: "call-1",
+        namespace: "pwragent", tool: "send_message_to_thread",
+        arguments: { backend: "codex", threadId: "target-thread", prompt: "Please pick up the CI failure." },
+      },
+    } as AppServerPendingRequestNotification);
+    expect(response).toMatchObject({ success: false });
+    expect(receipts).toEqual([expect.stringMatching(/^turn-1: .*target-thread/s)]);
+  });
+
   it("sends a follow-up prompt to another thread from an active turn", async () => {
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["turn/start"] },
@@ -1971,6 +2005,237 @@ describe("DesktopBackendRegistry", () => {
     expect(codexClient.startTurnCallCount).toBe(1);
 
     await registry.close();
+  });
+
+  it.each([
+    { methods: [], codex: true, other: false },
+    { methods: ["turn/start"], codex: false, other: false },
+    { methods: ["turn/interrupt"], codex: true, other: true },
+  ])("infers interruption only for Codex without discovery ($methods)", ({ methods, codex, other }) => {
+    expect(buildCapabilities(methods, "codex").interruptTurn).toBe(codex);
+    expect(buildCapabilities(methods, "claude").interruptTurn).toBe(other);
+  });
+
+  it.each([
+    { discovery: "omitted", initializeResult: {}, terminal: "interrupted" },
+    { discovery: "empty", initializeResult: { methods: [] }, terminal: "turn/cancelled" },
+    { discovery: "empty", initializeResult: { methods: [] }, terminal: "cancelled" },
+  ])("stops only the matching Codex turn with pending requests and $discovery methods ($terminal)", async ({ initializeResult, terminal }) => {
+    const backend = "codex";
+    const target = { threadId: "worker", turnId: "current" };
+    const caller = { threadId: "coordinator", turnId: "calling" };
+    const codexClient = new MockBackendClient({
+      initializeResult,
+      interruptEndsTurn: terminal === "interrupted",
+      threads: [{ id: target.threadId, title: "Worker", titleSource: "fallback", source: backend, linkedDirectories: [] }],
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock({ executionMode: "default" }),
+      threadTitleGenerationService: null,
+    });
+    onTestFinished(() => registry.close());
+    await discoverCodexBackendForTest(registry);
+    for (const { threadId, turnId } of [caller, target]) {
+      await emitStartedTurn(registry, backend, threadId, turnId);
+    }
+    const approval = codexClient.emitRequest({
+      method: "item/commandExecution/requestApproval",
+      params: { ...target, itemId: "command", requestId: "approval", command: "pwd" },
+    });
+    const elicitation = codexClient.emitRequest({
+      method: "mcpServer/elicitation/request",
+      params: {
+        ...target, requestId: "question", serverName: "fixture", mode: "url",
+        message: "Continue?", url: "https://example.invalid/", elicitationId: "fixture-question",
+      },
+    });
+    const answers = Promise.allSettled([approval, elicitation]);
+    await waitForCondition(() => registry.listPendingServerRequests().length === 2);
+    const stop = (threadId: string, expectedTurnId: string) => callRegistryMcpTool({
+      registry, backend, ...caller, tool: "stop_thread",
+      args: { backend, threadId, expectedTurnId, requestId: `stop-${expectedTurnId}`, includeRemote: false },
+    });
+    // The provider's started turn is the oracle, even while input is pending.
+    await expect(stop(caller.threadId, caller.turnId)).resolves.toMatchObject({
+      isError: true, structuredContent: { code: "forbidden" },
+    });
+    expect.soft(await stop(target.threadId, "previous")).toMatchObject({
+      isError: true,
+      structuredContent: {
+        code: "stale_target",
+        data: { activeTurnId: target.turnId, expectedTurnId: "previous" },
+      },
+    });
+    expect(codexClient.interruptTurnCallCount).toBe(0);
+    expect(registry.listPendingServerRequests()).toHaveLength(2);
+
+    await expect(stop(target.threadId, target.turnId)).resolves.toMatchObject({
+      structuredContent: { backend, ...target, disposition: "interrupted" },
+    });
+    expect(codexClient.interruptTurnCallCount).toBe(1);
+    expect(codexClient.lastInterruptTurnParams).toMatchObject(target);
+    if (terminal !== "interrupted") {
+      // The RPC can return before the provider confirms cancellation.
+      expect(registry.listPendingServerRequests()).toHaveLength(2);
+      // A rejected retry or stale composer Stop must not undo a stop already
+      // accepted for this turn. The composer goes directly through IPC.
+      const interrupt = vi.spyOn(codexClient, "interruptTurn").mockRejectedValue(new Error("stale turn"));
+      for (const turnId of [target.turnId, "previous"]) {
+        await expect(registry.interruptTurn({ backend, threadId: target.threadId, turnId })).rejects.toThrow("stale turn");
+        expect(interrupt).toHaveBeenLastCalledWith(expect.objectContaining({ threadId: target.threadId, turnId }));
+      }
+      expect(registry.listPendingServerRequests()).toHaveLength(2);
+      await codexClient.emit(terminal === "turn/cancelled" ? {
+        method: "turn/cancelled",
+        params: { ...target, turn: { id: target.turnId, status: "cancelled" } },
+      } : {
+        method: "turn/completed",
+        params: { ...target, turn: { id: target.turnId, status: "cancelled", output: [] } },
+      });
+    }
+    expect(registry.getActiveTurnForThread({ backend, ...target })).toBeUndefined();
+    expect(registry.getActiveTurnForThread({ backend, ...caller })).toMatchObject(caller);
+    expect(registry.listPendingServerRequests()).toHaveLength(0);
+    expect(await answers).toMatchObject([
+      { status: "fulfilled", value: { decision: "cancel" } },
+      { status: "fulfilled", value: { action: "cancel" } },
+    ]);
+    await emitCompletedTurn(registry, backend, caller.threadId, caller.turnId);
+  });
+
+  const codexApprovals = [
+    { method: "item/commandExecution/requestApproval", response: { decision: "cancel" } },
+    { method: "item/fileChange/requestApproval", response: { decision: "cancel" } },
+    { method: "item/permissions/requestApproval", response: { permissions: {}, scope: "turn" } },
+  ] as const;
+  it.each(codexApprovals)("clears $method from idle get_thread_status after composer Stop following an MCP cancel", async ({ method, response }) => {
+    const worker = { backend: "codex", threadId: "worker" } as const;
+    const target = { threadId: worker.threadId, turnId: "current" };
+    const codexClient = new MockBackendClient({
+      interruptEndsTurn: true,
+      threads: [{ id: target.threadId, title: "Worker", titleSource: "fallback", source: worker.backend, linkedDirectories: [] }],
+      replay: {
+        threadStatus: "idle", entries: [], messages: [],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+      },
+    });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    onTestFinished(() => registry.close());
+    await discoverCodexBackendForTest(registry);
+    await emitStartedTurn(registry, worker.backend, target.threadId, target.turnId);
+    const prompt = codexClient.emitRequest({
+      method: "mcpServer/elicitation/request",
+      params: {
+        ...target, requestId: "question", serverName: "fixture", mode: "url",
+        message: "Continue?", url: "https://example.invalid/", elicitationId: "fixture-question",
+      },
+    });
+    await waitForCondition(() => Boolean(registry.getPendingRequestForThread(worker)));
+    await registry.submitServerRequest({
+      ...worker, turnId: target.turnId, requestId: "question",
+      response: { action: "cancel", content: null, _meta: null },
+    });
+    await expect(prompt).resolves.toMatchObject({ action: "cancel" });
+    expect(codexClient.interruptTurnCallCount).toBe(0);
+    expect(registry.getActiveTurnForThread(worker)).toMatchObject(target);
+
+    const approval = Promise.allSettled([codexClient.emitRequest({
+      method,
+      params: { ...target, itemId: "item", requestId: "approval" },
+    })]);
+    await waitForCondition(() => Boolean(registry.getPendingRequestForThread(worker)));
+    await registry.interruptTurn({ ...worker, turnId: target.turnId });
+    const status = await registryModules(registry).threadInspectionTools.handleThreadInspectionRequest({
+      operation: "get_thread_status",
+      context: { backend: "codex", threadId: "coordinator" },
+      args: { ...worker, includeRemote: false },
+    });
+    expect(status).toMatchObject({ ok: true, data: { thread: { status: "idle" } } });
+    expect(status).not.toHaveProperty("data.thread.pendingApprovals");
+    expect(status).not.toHaveProperty("data.thread.pendingApprovalGuidance");
+    expect(await approval).toEqual([{ status: "fulfilled", value: response }]);
+  });
+
+  it.each([
+    { stop: undefined, status: "interrupted" },
+    { stop: "previous", status: "interrupted" },
+    { stop: "current", status: "completed" },
+  ] as const)("retains answerable approvals without a matching confirmed stop ($stop, $status)", async ({ stop, status }) => {
+    const codexClient = new MockBackendClient({});
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    onTestFinished(() => registry.close());
+    const target = { threadId: "worker", turnId: "current" };
+    const worker = { backend: "codex", threadId: target.threadId } as const;
+    if (stop === "previous") {
+      await emitStartedTurn(registry, worker.backend, target.threadId, stop);
+      await registry.interruptTurn({ ...worker, turnId: stop });
+      await emitCompletedTurn(registry, worker.backend, target.threadId, stop);
+    }
+    await emitStartedTurn(registry, worker.backend, target.threadId, target.turnId);
+    const approvals = Promise.allSettled(codexApprovals.map(({ method }) => codexClient.emitRequest({
+      method, params: { ...target, requestId: method, itemId: method },
+    })));
+    await waitForCondition(() => registry.listPendingServerRequests().length === codexApprovals.length);
+    if (stop === target.turnId) await registry.interruptTurn({ ...worker, turnId: stop });
+    await codexClient.emit({
+      method: "turn/completed",
+      params: { ...target, turn: { id: target.turnId, status, output: [] } },
+    });
+    if (status === "completed") {
+      // The first terminal consumed the stop. A late cancellation must not
+      // turn a completed turn's surviving request into a cancelled one.
+      await codexClient.emit({
+        method: "turn/cancelled",
+        params: { ...target, turn: { id: target.turnId, status: "cancelled" } },
+      });
+    }
+    expect(registry.listPendingServerRequests()).toHaveLength(codexApprovals.length);
+    for (const { method, response } of codexApprovals) {
+      await registry.submitServerRequest({ ...worker, turnId: target.turnId, requestId: method, response });
+    }
+    expect(await approvals).toEqual(codexApprovals.map(({ response }) => ({ status: "fulfilled", value: response })));
+  });
+
+  it.each([false, true])("reports an inferred Codex stop rejected by the provider and keeps the approval answerable (later interruption: %s)", async (laterInterruption) => {
+    const backend = "codex";
+    const caller = { threadId: "coordinator", turnId: "calling" };
+    const target = { threadId: "worker", turnId: "current" };
+    const codexClient = new MockBackendClient({
+      initializeResult: {},
+      threads: [{ id: target.threadId, title: "Worker", titleSource: "fallback", source: backend, linkedDirectories: [] }],
+    });
+    const message = "Unsupported method turn/interrupt";
+    const interrupt = vi.spyOn(codexClient, "interruptTurn").mockRejectedValueOnce(new Error(message));
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    onTestFinished(() => registry.close());
+    await discoverCodexBackendForTest(registry);
+    for (const { threadId, turnId } of [caller, target]) {
+      await emitStartedTurn(registry, backend, threadId, turnId);
+    }
+    const approval = codexClient.emitRequest({
+      method: "item/commandExecution/requestApproval",
+      params: { ...target, itemId: "command", requestId: "approval", command: "pwd" },
+    });
+    await waitForCondition(() => Boolean(registry.getPendingRequestForThread({ backend, ...target })));
+    await expect(callRegistryMcpTool({
+      registry, backend, ...caller, tool: "stop_thread",
+      args: { backend, threadId: target.threadId, expectedTurnId: target.turnId, requestId: "stop", includeRemote: false },
+    })).resolves.toMatchObject({ isError: true, structuredContent: { code: "unsupported_capability", message } });
+    expect(interrupt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(target));
+    expect(registry.getActiveTurnForThread({ backend, ...target })).toMatchObject(target);
+    if (laterInterruption) {
+      // A rejected RPC must not claim an interruption from another source.
+      await codexClient.emit({
+        method: "turn/completed",
+        params: { ...target, turn: { id: target.turnId, status: "interrupted", output: [] } },
+      });
+    }
+    expect(registry.getPendingRequestForThread({ backend, ...target })?.params.requestId).toBe("approval");
+    await registry.submitServerRequest({ backend, ...target, requestId: "approval", response: { decision: "decline" } });
+    await expect(approval).resolves.toEqual({ decision: "decline" });
+    if (!laterInterruption) await emitCompletedTurn(registry, backend, target.threadId, target.turnId);
+    await emitCompletedTurn(registry, backend, caller.threadId, caller.turnId);
   });
 
   it("reports a local backend turn-control capability denial", async () => {
@@ -5041,6 +5306,13 @@ describe("agent tool access ceiling", () => {
       };
 
       await expect(registry.submitTurn({
+        backend: "codex",
+        threadId: "target-thread",
+        input: [{ type: "text", text: "Run this as Full Access." }],
+        messageOrigin: peerOrigin,
+        executionMode: "full-access",
+      })).rejects.toThrow(/more access than the target thread has \(Default Access\)/);
+      await expect(registry.submitTurnIfIdle({
         backend: "codex",
         threadId: "target-thread",
         input: [{ type: "text", text: "Run this as Full Access." }],

@@ -127,6 +127,8 @@ type PageOffer = {
 export class FederationNavigationPageDeltas {
   private readonly requesters = new NavigationBaselineCache<RequesterBaselines>(8 * 1024 * 1024, 128);
 
+  constructor(private readonly options: { shiftedPinContinuations?: boolean } = {}) {}
+
   encode(
     requester: string, connection: object, request: FederationNavigationPageRequest, page: NavigationQueryPage,
   ): FederationNavigationPageResult {
@@ -142,19 +144,37 @@ export class FederationNavigationPageDeltas {
   ): PageOffer {
     // Cursors change with every generation. Only after the authorized read
     // validates one can its actual offset identify a prior continuation.
-    const key = ownerPageKey(requester, request, request.cursor ? page.rangeStart : undefined);
+    const offset = request.cursor ? page.rangeStart : undefined;
+    const key = ownerPageKey(requester, request, offset);
     const kind = collection(page);
-    const scope = JSON.stringify([page.ownerEpoch, page.queryKey, page.rangeStart ?? 0, kind]);
     const pins = request.readReason === "pins" && request.query.kind === "group-members";
-    const held = this.requesters.get(requester)?.get(key, pins).filter(prior =>
+    const scopeAt = (start: number) => JSON.stringify([page.ownerEpoch, page.queryKey, start, kind]);
+    const scope = scopeAt(page.rangeStart ?? 0);
+    const cache = this.requesters.get(requester);
+    const held = cache?.get(key, pins).filter(prior =>
       prior.scope === scope && prior.connection.deref() === connection) ?? [];
-    const confirmed = held.find(prior => prior.token === request.ownerPageBase);
+    let confirmed = held.find(prior => prior.token === request.ownerPageBase);
+    // A byte-limited continuation can move by a row. For PWF3 pins the
+    // opaque token includes its original offset for one bounded lookup.
+    // Only compare fingerprints there, never use it to advance a cursor.
+    const movable = this.options.shiftedPinContinuations && pins && offset !== undefined && offset > 0;
+    if (movable && !confirmed && request.ownerPageBase) {
+      const start = Number(/^([1-9]\d{0,9}):/.exec(request.ownerPageBase)?.[1]);
+      if (start < offset + page.entries.length && start + NAVIGATION_QUERY_MAX_PAGE_ROWS > offset && start !== offset) {
+        const previous = ownerPageKey(requester, request, start);
+        const priorScope = scopeAt(start);
+        confirmed = cache?.get(previous, true).find(prior =>
+          start + prior.hashes.length > offset && prior.token === request.ownerPageBase
+          && prior.scope === priorScope && prior.connection.deref() === connection);
+      }
+    }
     const current = navigationPageFingerprints(page);
     const metadataHash = navigationMetadataHash(page);
     // A token names only reusable rows, order and dependencies. Repeated reads
     // of the same content must not charge another copy or displace a live token.
     const offered = held.find(prior => matchesPage(prior, current, metadataHash))
-      ?? { ...current, metadataHash, token: randomUUID(), scope, connection: new WeakRef(connection) };
+      ?? { ...current, metadataHash, token: movable ? `${offset}:${randomUUID()}` : randomUUID(),
+        scope, connection: new WeakRef(connection) };
     const { token } = offered;
     let result: FederationNavigationRangePage = { ...page, ownerPagePatch: { token } };
     let range: PageOffer["range"];
@@ -186,7 +206,7 @@ export class FederationNavigationPageDeltas {
     const older: OwnerBaseline[] = [];
     const overlapping = held[0] !== confirmed && held.find(prior => prior !== offered && prior !== confirmed);
     if (overlapping) older.push(overlapping);
-    if (confirmed && confirmed !== offered) older.push(confirmed);
+    if (confirmed && confirmed !== offered && confirmed.scope === scope) older.push(confirmed);
     return { result, bytes, range, commit: () => {
       const pages = this.requesters.get(requester) ?? new RequesterBaselines();
       const retained = pages.set(key, pins, offered, older);
@@ -357,7 +377,11 @@ export function hasNavigationPageRows(page: NavigationQueryPage): boolean {
     && (page.modelGroups === undefined || Array.isArray(page.modelGroups));
 }
 
-type ViewerBase = { token?: string; page: NavigationQueryPage; codecBytes?: number; rowBytes?: number[] };
+type ViewerBase = {
+  token?: string; page: NavigationQueryPage; codecBytes?: number; rowBytes?: number[];
+  /** Start derived from the current group's preceding pages, even when the retained page moved. */
+  pinStart?: number;
+};
 
 /** Resolve against the immutable offers from this request, never newly expanded pages. */
 export function expandRangePage(
@@ -424,7 +448,8 @@ export function expandOwnerPage(
     return lens ? admitLens(page, lens.header, lens.rows) : page;
   }
   if (!baseline || patch.base !== baseline.token || page.ownerEpoch !== baseline.page.ownerEpoch
-    || page.queryKey !== baseline.page.queryKey || (page.rangeStart ?? 0) !== (baseline.page.rangeStart ?? 0)) return undefined;
+    || page.queryKey !== baseline.page.queryKey
+    || (page.rangeStart ?? 0) !== (baseline.pinStart ?? baseline.page.rangeStart ?? 0)) return undefined;
   // RangeUnchanged omits the Page total_hint. For the identical snapshot
   // retain the exact prior admission (including its optional fields).
   if (lens && patch.length === undefined && baseline.rowBytes && baseline.codecBytes

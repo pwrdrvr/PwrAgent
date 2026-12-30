@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ConnectClient } from "@pwragent/federation/pwr-connect/client";
+import { ConnectError } from "@pwragent/federation/pwr-connect/errors";
 import type { PwrDrvrConnectAccount } from "../federation/cloudflare-setup-storage";
 import { generateFederationIdentityKeyPair } from "../federation/federation-identity";
 import { PwrDrvrConnect, type PwrDrvrConnectHost } from "../federation/pwrdrvr-connect";
@@ -194,6 +195,50 @@ it("signs out while the service is away and the key store is slow", async () => 
     void done.catch(() => undefined);
   } finally {
     process.off("unhandledRejection", unhandled);
+  }
+});
+
+it.each([
+  [4409, "replaced", false],
+  [4400, "failed", false],
+  [1006, "waiting", true],
+] as const)("offers the gateway a retry only for recoverable presence after close %i", async (closeCode, state, retry) => {
+  const world = new World();
+  vi.stubGlobal("fetch", world.fetch);
+  const { connect, attach } = world.process();
+  await connect.signIn();
+  vi.mocked(ConnectClient.prototype.openSocket).mockRejectedValueOnce(new ConnectError("closed", { closeCode }));
+  await attach();
+  try {
+    await tick(0);
+    expect((await connect.status()).presence).toBe(state);
+    expect(connect.available).toBe(retry);
+  } finally {
+    connect.detach();
+  }
+});
+
+it.each([-60_000, 60_000])("bounds the initial Connect wait by elapsed time across a %i ms clock correction", async jump => {
+  const world = new World();
+  vi.stubGlobal("fetch", world.fetch);
+  const { connect, attach } = world.process();
+  await connect.signIn();
+  // Hold the opening handshake beyond the dial's ten-second grace period.
+  vi.mocked(ConnectClient.prototype.openSocket).mockImplementationOnce(() => new Promise(() => {}));
+  await attach();
+  try {
+    await tick(0);
+    expect((await connect.status()).presence).toBe("connecting");
+    const outcome = vi.fn();
+    void connect.dial("absent", vi.fn(), new AbortController().signal).catch(outcome);
+    await tick(100);
+    vi.setSystemTime(Date.now() + jump);
+    await tick(9800);
+    expect(outcome).not.toHaveBeenCalled();
+    await tick(100);
+    expect(outcome).toHaveBeenCalledOnce();
+  } finally {
+    connect.detach();
   }
 });
 

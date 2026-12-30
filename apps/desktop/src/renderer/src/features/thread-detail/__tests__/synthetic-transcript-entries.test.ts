@@ -3,6 +3,7 @@ import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized
 import { injectMessagingBindingTransitions } from "../messaging-binding-transition-entries";
 import { injectPermissionTransitions } from "../permission-transition-entries";
 import { injectQuestionnaireActivities } from "../questionnaire-activity-entries";
+import { injectRewindMarkers } from "../rewind-marker-entries";
 import { injectTurnFailures } from "../turn-failure-entries";
 
 // The shape of a real coordinator thread. Rows carry timestamps from different
@@ -177,5 +178,51 @@ describe("synthetic transcript rows", () => {
       "acknowledged",
       "live-turn-usage-turn-b",
     ]);
+  });
+
+  it("drops historical rewind and failure markers that predate a bounded history window", () => {
+    const windowEntries: AppServerThreadEntry[] = [
+      {
+        type: "message",
+        id: "latest-user",
+        role: "user",
+        text: "how many commits since 1.6.47?",
+        createdAt: 5_000,
+      },
+      {
+        type: "message",
+        id: "latest-assistant",
+        role: "assistant",
+        text: "Checking origin/main.",
+        createdAt: 6_000,
+      },
+    ];
+    const withRewinds = injectRewindMarkers(
+      windowEntries,
+      [
+        { id: "ancient", occurredAt: 1_000, removedTurnCount: 1 },
+        { id: "in-window", occurredAt: 5_500, removedTurnCount: 2 },
+      ],
+      { hasUnloadedHistory: true },
+    );
+    expect(withRewinds.map((entry) => entry.id)).toEqual([
+      "latest-user",
+      "rewind-marker:in-window",
+      "latest-assistant",
+    ]);
+
+    const withFailures = injectTurnFailures(
+      windowEntries,
+      [{ id: "old-fail", turnId: "old-turn", error: "old", occurredAt: 1_000 }],
+      { hasUnloadedHistory: true },
+    );
+    expect(withFailures).toBe(windowEntries);
+
+    // Empty pre-load entries never render historical markers while loading.
+    expect(
+      injectRewindMarkers([], [{ id: "ancient", occurredAt: 1_000, removedTurnCount: 1 }], {
+        hasUnloadedHistory: true,
+      }),
+    ).toEqual([]);
   });
 });

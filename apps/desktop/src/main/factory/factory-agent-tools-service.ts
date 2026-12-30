@@ -1,3 +1,4 @@
+import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
 import type { FactoryDeliveryLoopCommand, FactoryDeliveryLoopSnapshot, FactoryWorktreePoolSnapshot } from "@pwragent/shared/factory-delivery-loop";
 import { buildPullRequestStatusKey, isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { FACTORY_TODO_FOCUS_UNAVAILABLE } from "@pwragent/shared/contracts/factory-tools";
@@ -24,6 +25,10 @@ import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/threa
 import type { FactoryPolicy, FactoryPrMergeableState, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import type { FactoryFleetSnapshot } from "@pwragent/shared/factory-fleet";
 import type { FactoryLocalItem } from "@pwragent/shared/factory-workflow";
+import {
+  factoryBudgetOutlook, factoryDailyTurnsNote,
+  type FactoryCodingBudgetMode, type FactoryDayBudget,
+} from "@pwragent/shared/factory-budget";
 import { sensitiveKind, type FactoryRiskAssessment, type LandingRisk } from "@pwragent/shared/factory-landing-risk";
 import {
   classifyFactoryQueueBucket,
@@ -52,6 +57,7 @@ import type {
 } from "@pwragent/shared/factory-projection";
 import type { FactoryReviewCoverageSummary } from "@pwragent/shared/factory-review-coverage";
 import { evaluateImmediateFactoryMergeGate } from "@pwragent/owner-core/factory-conditional-merge";
+import { factoryDayBudget } from "@pwragent/owner-core/factory-day-cost";
 import { evaluateSeats, matchAlwaysHumanPaths } from "@pwragent/owner-core/factory-policy";
 import {
   evaluateReviewCoverageDeterministic,
@@ -59,7 +65,8 @@ import {
 } from "@pwragent/owner-core/factory-review-coverage";
 import type { FactoryAutopilotGuardState } from "@pwragent/owner-core/factory-autopilot-engine";
 import {
-  allFactoryWorkflows, FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE, normalizeWorkflowSteps, raisesFactoryOpenPrAuthority,
+  allFactoryWorkflows, BUILTIN_PR_LATE_WORKFLOW_ID, FACTORY_OPEN_PR_AUTHORITY_OPERATOR_MESSAGE, factoryLaunchTurnsPerBranch, factoryLocalHold,
+  factoryReceiptStaleReason, normalizeWorkflowSteps, raisesFactoryOpenPrAuthority,
   resolveFactoryProjectAutomation, resolvePromptSnippet,
   type FactoryProjectSkill, type FactoryProjectWorkflowAssignment, type FactoryWorkflowLibrarySnapshot,
 } from "@pwragent/shared/factory-workflow";
@@ -236,8 +243,27 @@ export async function handleFactoryProjectSetup(
     const snapshot = explainProjectDispatch(env, projectSetupSnapshot(projectKey, {
       ...env, localOnly: environment?.localOnly ?? githubStatus?.hasGithubOrigin === false,
     }, project));
+    // The same reading as the cap, divided by what one coding turn reserves.
+    const isPrLate = snapshot.workflow.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+      && snapshot.workflow.prMode === "late";
+    const turnMaxUsd = isPrLate && snapshot.automation.spendUsd > 0
+      ? snapshot.automation.turnMaxUsd
+      : undefined;
+    const budget = env.costToday && factoryBudgetOutlook(
+      factoryDayBudget(env.costToday, snapshot.dailyLimits ?? []),
+      turnMaxUsd,
+      isPrLate && snapshot.codingBudget ? {
+        codingBudgetMode: snapshot.codingBudget.mode,
+        codingBudgetHoldReason: snapshot.codingBudget.holdReason,
+      } : undefined,
+    );
+    const turnsNote = factoryDailyTurnsNote(
+      snapshot.automation.spendUsd, turnMaxUsd, factoryLaunchTurnsPerBranch(snapshot.workflow),
+      isPrLate && snapshot.codingBudget?.effectiveUnlimited ? "unlimited" : "capped",
+    );
     return { ok: true, data: {
       ...snapshot,
+      ...(budget ? { budget: turnsNote ? { ...budget, turnsNote } : budget } : {}),
       modelChoices: env.modelChoices?.(),
       status: snapshot.ownership.complete && !worktreePoolWarning ? "complete" : "partial",
       setupRoute: { authorizedAgent: authorized, canConfigure: authorized && snapshot.ownership.complete && snapshot.tracked, guidance: route },
@@ -454,9 +480,17 @@ export async function handleFactoryProjectSetup(
 
 export interface FactoryAgentToolsDeps extends FactoryRiskPorts {
   assessRisk?: ReturnType<typeof createFactoryRiskAssessor>;
+  portfolio?: (request: PwrAgentFactoryRequest<"read_factory_portfolio" | "manage_factory_portfolio">) => Promise<PwrAgentFactoryResponse>;
   projectSetup?: FactoryProjectSetupPorts;
   listProjects: () => Promise<FactoryProjectOption[]>;
   readLocalItems?: (projectKey: string) => Promise<FactoryLocalItem[]>;
+  /** Today's cost against the limit in force, and the confirmed maximum one coding turn reserves. Reads only. */
+  readBudget?: (projectKey: string) => Promise<{
+    budget: FactoryDayBudget;
+    turnMaxUsd?: number;
+    codingBudgetMode?: FactoryCodingBudgetMode;
+    codingBudgetHoldReason?: string;
+  } | undefined>;
   readProject: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
   readFocus: () => { focus: OperatorFocusSnapshot; receivedAt: number } | undefined;
   sendUiCommand: (command: FactoryUiCommandInput) => Promise<PwrAgentFactoryResponse<FocusFactoryItemToolData> | undefined>;
@@ -1131,6 +1165,16 @@ export function createFactoryAgentToolsHandler(
         : Promise.resolve(undefined),
       deps.readLocalItems?.(active.key),
     ]);
+    // The budget explains holds. It names its limits from the policy just read, and a failed read must not hide the board.
+    const budgetRead = await deps.readBudget?.(active.key).catch(() => undefined);
+    const budget = budgetRead && factoryBudgetOutlook(
+      budgetRead.budget,
+      budgetRead.turnMaxUsd,
+      budgetRead.codingBudgetMode ? {
+        codingBudgetMode: budgetRead.codingBudgetMode,
+        codingBudgetHoldReason: budgetRead.codingBudgetHoldReason,
+      } : undefined,
+    );
     const runs = deps.listAutopilotRuns ? deps.listAutopilotRuns(active.key) : [];
     const runByPr = new Map<number, FactoryRun>();
     for (const run of runs) {
@@ -1289,11 +1333,39 @@ export function createFactoryAgentToolsHandler(
     }
 
     const prePr: Array<Record<string, unknown>> = [];
+    let queueHeldCount = 0;
     for (const item of locals?.slice(0, limit) ?? []) {
       const { disposition } = item;
+      const next = disposition.nextStep;
+      // A budget-held review repair round intentionally retains `run.running` (giving `next.status === "running"`),
+      // so gate on actual active execution rather than `next.status`.
+      const activeExecution = item.agentRunning
+        || item.review?.status === "running"
+        || item.git?.rebaseInProgress === true
+        || Boolean(item.run?.running?.manualActionId);
+      const hold = next && !activeExecution ? factoryLocalHold(item.run, now) : undefined;
+      if (hold) queueHeldCount += 1;
+      const rerun = next?.stale ? factoryReceiptStaleReason(item.run?.done.findLast((receipt) => receipt.stepId === next.step.id), {
+        headOid: item.headOid, baseOid: item.git.baseTipCommit, policyKey: item.policyKey,
+      }) : undefined;
+      // Only PR Late's coding steps reserve from the daily budget.
+      const reserves = next && item.prMode === "late" && item.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID
+        && (next.step.kind === "prompt" || next.step.kind === "review") ? budget?.nextReservationUsd : undefined;
       const summary = {
         key: item.key, threadRef: item.threadRef, title: item.title, branch: item.branch,
         headSha: item.headOid, reason: disposition.reasonLine, agentRunning: item.agentRunning,
+        // The step that starts next. A hold names the step it refused, which can be a later one.
+        ...(next ? { nextStep: {
+          id: next.step.id, label: next.step.label, status: next.status,
+          ...(next.subLabel ? { detail: next.subLabel } : {}),
+          ...(rerun ? { rerunBecause: rerun } : {}),
+          ...(reserves !== undefined ? { reservesUsd: reserves } : {}),
+        } } : {}),
+        ...(hold ? { hold: {
+          ...(hold.stepLabel ? { step: hold.stepLabel } : {}),
+          until: new Date(hold.until).toISOString(),
+          ...(hold.reason ? { reason: hold.reason } : {}),
+        } } : {}),
       };
       const needsYou = disposition.lane === "needs_you";
       lanes[needsYou ? "Needs you" : item.agentRunning ? "Agents working" : "Waiting"]!.push(summary);
@@ -1322,6 +1394,7 @@ export function createFactoryAgentToolsHandler(
         needsReviewCount: queueNeedsReviewCount,
         draftReadyCount: queueDraftReadyCount,
         backgroundCount: queueBackgroundCount,
+        heldCount: queueHeldCount,
       },
     };
 
@@ -1342,7 +1415,7 @@ export function createFactoryAgentToolsHandler(
     const backlogTodos = args.includeBacklog === false
       ? undefined
       : openTodos
-          .filter((t) => t.action?.type === "start_thread")
+          .filter((t) => t.action?.type === "start_thread" && !isDreamingBuilderKey(t.key))
           .slice(0, MAX_LISTED_TODOS)
           .map((t) => ({
             id: t.id,
@@ -1365,6 +1438,7 @@ export function createFactoryAgentToolsHandler(
         pullRequestCount: projection.pullRequests.length,
         truncated: projection.truncated || projection.pullRequests.length > limit || (locals?.length ?? 0) > limit,
         localItemCount: locals?.length ?? 0,
+        ...(budget ? { budget } : {}),
         queue,
         lanes,
         ...(decisionTodos !== undefined ? { todos: decisionTodos } : {}),
@@ -1787,6 +1861,11 @@ export function createFactoryAgentToolsHandler(
       return { ok: false, error: { code: decision.code, message: decision.reason } };
     }
 
+    // Coverage can remain visible during a writer turn. As with assessment
+    // and conditional merge, wait for the writer's final evidence.
+    if (built.pr?.localState?.agentRunning) {
+      return { ok: false, error: { code: "policy_blocked", message: "Wait for the active PR turn to finish before merging." } };
+    }
     const merged = await deps.mergePullRequest({
       projectKey: project.key,
       repository: built.repository,
@@ -1939,6 +2018,10 @@ export function createFactoryAgentToolsHandler(
   return async (request: PwrAgentFactoryRequest): Promise<PwrAgentFactoryResponse> => {
     try {
       switch (request.operation) {
+        case "read_factory_portfolio":
+        case "manage_factory_portfolio":
+          if (!deps.portfolio) return { ok: false, error: { code: "provider_unavailable", message: "Factory groups need a local owner." } };
+          return await deps.portfolio(request);
         case "read_factory_project_setup":
         case "configure_factory_project_workflow":
           if (!deps.projectSetup) return { ok: false, error: { code: "provider_unavailable", message: "Factory setup requires an active owner profile." } };

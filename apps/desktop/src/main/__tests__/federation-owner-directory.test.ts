@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { FederationPeerSummary, FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
+import { Pwf3CoreFeature, Pwf3PeerRole } from "@pwragent/shared/contracts/pwf3";
+import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { readDelta } from "@pwragent/federation/pwf3-navigation/directory";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { bindApplication } from "../federation/pwf3-application";
@@ -151,6 +153,8 @@ function viewer() {
     router, localInstanceId: "viewer_one", gatewayInstanceId: "gateway_one",
     store: () => ({ getPeer: () => undefined, listPeers: () => [] }),
   }) as unknown as {
+    connectBridge: DesktopFederationRuntime["connectBridge"];
+    reconcileRemotePeerDirectory(options: { changedIds: Set<string>; disconnectReason: string }): void;
     retireDirectoryBinding(id: string): void;
     retireRelayedRoute(id: string): void;
     disconnectRelayedPeer(peer: string): void;
@@ -163,6 +167,41 @@ function viewer() {
     targetInstanceId: "viewer_one", createdAt: 1, id: "event" };
   return { router, runtime, header };
 }
+
+it("retires a phone reader and pending probe even when the preferred desktop route wins throughout", async () => {
+  const { router, runtime } = viewer();
+  router.registerConnection({ peerId: "gateway_two", wireVersion: 3, peerDirectoryPaging: true,
+    peerDirectoryDelta: true, capabilities: ["gateway_relay"], sendEnvelope() {} });
+  const bridge = runtime.connectBridge;
+  const entries = runtime.remotePeerDirectoriesBySource;
+  const row = { id: "owner_one", label: "Owner", role: "client", status: "connected", capabilities: [] };
+  const change = (other: boolean) => {
+    if (other) entries.set("gateway_two", new Map([[row.id, row]]));
+    else entries.delete("gateway_two");
+    runtime.reconcileRemotePeerDirectory({ changedIds: new Set([row.id]), disconnectReason: "test" });
+  };
+  entries.set("gateway_one", new Map([[row.id, row]]));
+  change(false);
+  const session = (peer: string) => ({
+    peer, localId: "viewer_one", authenticatedConnectIngress: peer.startsWith("device-"),
+    receiveScopes: 7n, peerReceiveScopes: 7n, role: Pwf3PeerRole.dual, peerRole: Pwf3PeerRole.dual,
+    profiles: new Map([[1, 5], [13, 23]]), features: Pwf3CoreFeature.CORE_NATIVE,
+    refresh() {}, onConnectNarrowed() {}, signal: new AbortController().signal,
+  }) as unknown as Session;
+  const phone = session("device-" + "a".repeat(43));
+  bridge.phone(phone);
+  bridge.setSiblingRoute(() => entries.size === 1
+    ? { via: "gateway_one", revision: "same", version: 23, grant: 7 } : undefined);
+  bridge.peer(session("gateway_one"), () => 7, async () => { throw Error("Unexpected read"); },
+    async () => ({ ok: true, value: tuple(7) }));
+  expect(await bridge.discover(phone, row.id)).toBe(true);
+  const pending = bridge.discover(phone, row.id);
+  change(true);
+  change(false);
+  expect(await pending).toBe(false);
+  expect(bridge.summaryReader(phone, row.id)).toBeUndefined();
+  expect(await bridge.discover(phone, row.id)).toBe(true);
+});
 
 it("retires a same-hop compatibility binding once when only the owner revision changes", () => {
   const { runtime } = viewer();

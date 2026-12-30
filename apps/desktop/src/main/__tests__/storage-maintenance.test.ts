@@ -100,6 +100,7 @@ it.each([
     alert_id,backend,thread_id,kind,severity,tool_name,first_observed_at,last_observed_at,invocation_count,
     total_output_chars,estimated_output_tokens,message,suggested_prompt,created_at,updated_at
   ) VALUES ('alert',?,?,'kind','warning','tool',0,0,1,0,0,'message','prompt',0,0)`, false],
+  ["turn summaries", "INSERT INTO thread_tool_turn_summaries VALUES (?,?,'t','[]','[]')", false],
   ["analysis", `INSERT INTO thread_tool_analysis (
     backend,thread_id,analyzer_version,analyzed_at,completeness,entry_count,invocation_count,missing_output_count,page_count
   ) VALUES (?,?,'v1',0,'complete',0,0,0,0)`, false],

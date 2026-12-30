@@ -1,0 +1,80 @@
+import {
+  historyDisplaySlot, validWindowReply, type WindowClaim, type WindowPiece, type WindowReply, type WindowRequest,
+} from "@pwragent/shared/contracts/pwf3-history-window";
+import type { ReplayCursor } from "@pwragent/shared/contracts/pwf3-registry";
+import { tailDigest } from "./history-tail";
+import type { IndexedTailPage, IndexedTailRow } from "./history-tail-index";
+
+type Message = Extract<IndexedTailRow, { type: "message" }>;
+
+// The viewer may have only the unfinished prefix of a growing piece. Do
+// not accept an identity, length, or digest of some other piece as proof.
+function retained(row: Message, digest: string, claim?: WindowClaim): number {
+  if (!claim || claim.bytes > row.bytes) return 0;
+  if (claim.bytes === row.bytes) return claim.digest === digest ? row.bytes : 0;
+  const bytes = Buffer.from(row.text);
+  if ((bytes[claim.bytes] & 0xc0) === 0x80) return 0;
+  return tailDigest(bytes.toString("utf8", 0, claim.bytes)) === claim.digest ? claim.bytes : 0;
+}
+
+function describe(row: IndexedTailRow, head: boolean, includeSummary: boolean): WindowPiece {
+  const { id, turnId, rootTurnId, status, createdAt } = row;
+  const identity = { id, turnId, ...(rootTurnId && { rootTurnId }), ...(status && { status }),
+    ...(createdAt !== undefined && { createdAt }) };
+  if (row.type === "deferred") {
+    return {
+      type: row.type, ...identity, kind: row.kind, count: row.count,
+      ...(includeSummary && row.summary && { summary: row.summary }),
+    };
+  }
+  // Scope is authenticated outside this descriptor. No provider handle,
+  // filesystem path, session or credential ever becomes a cache key.
+  const key = tailDigest(JSON.stringify([turnId, rootTurnId, id, row.role, row.start]));
+  return {
+    type: row.type, ...identity, role: row.role, ...(row.phase && { phase: row.phase }),
+    ...(row.attachments && { attachments: row.attachments }), ...(row.origin && { origin: row.origin }),
+    key, digest: row.bodyDigest ?? tailDigest(row.text), bytes: row.bytes, trailingBytes: row.trailingBytes,
+    ...(row.start && { partial: true as const }),
+    ...(head && row.start && row.liveEnd && !row.trailingBytes && { liveEnd: row.liveEnd }),
+  };
+}
+
+export function projectHistoryWindow(request: WindowRequest, page: Pick<IndexedTailPage, "entries" | "before">,
+  live?: { snapshot: ReplayCursor; working?: boolean }): WindowReply {
+  const claims = new Map(request.coverage?.map(item => [item.key, item]));
+  const saved = request.coverage?.some(item => item.display);
+  const includeSummary = request.summaries === true;
+  const entries = page.entries.map(row => describe(row, !request.before && !request.at, includeSummary));
+  // The live cursor can advance without any visible change, and the
+  // provider can edit rows without advancing the live cursor at all.
+  const membership = tailDigest(JSON.stringify([!!page.before, live?.working, entries]));
+  if (request.cursorOnly && live) return { kind: "replace", membership, entries: [], ...live };
+  let kept = false, sent = false;
+  for (const [i, item] of entries.entries()) {
+    const row = page.entries[i]!;
+    if (row.type !== "message" || item.type !== "message") continue;
+    const claim = claims.get(item.key);
+    let reuse = claim?.display ? 0 : retained(row, item.digest, claim);
+    if (saved && !row.trailingBytes && reuse < row.bytes) {
+      const slot = tailDigest(historyDisplaySlot(item.id, item.role));
+      const hint = claims.get(slot);
+      const length = hint?.display ? retained(row, item.digest, hint) : 0;
+      if (length > reuse) {
+        item.savedKey = slot;
+        reuse = length;
+      }
+    }
+    if (reuse) {
+      item.kept = reuse;
+      kept = true;
+    }
+    if (reuse < row.bytes) {
+      item.body = reuse ? Buffer.from(row.text).toString("utf8", reuse) : row.text;
+      sent = true;
+    }
+  }
+  const kind = !sent && membership === request.known ? "unchanged" : kept ? "delta" : "replace";
+  const reply = { kind, membership, entries, ...live, ...(page.before && { before: page.before }) } satisfies WindowReply;
+  if (!validWindowReply(request, reply)) throw new RangeError("Invalid owner history window");
+  return reply;
+}

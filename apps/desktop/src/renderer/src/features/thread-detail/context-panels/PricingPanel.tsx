@@ -1453,6 +1453,10 @@ function formatPricingProviderLabel(provider: string): string {
       return "Local";
     case "openai":
       return "OpenAI";
+    case "openai_decisions":
+      return "OpenAI Decisions";
+    case "typesafe_jev":
+      return "TypeSafe Jev";
     case "qwen":
       return "Qwen";
     case "xai":

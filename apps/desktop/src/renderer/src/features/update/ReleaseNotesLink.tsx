@@ -2,9 +2,10 @@
 // published GitHub release page.
 //
 // Every update surface renders it (the banner's live and offer cards, the
-// settled outcome notice, Settings -> Updates' slot matrix and
-// status line, Settings -> About) and they share this component rather than
-// each writing their own control, for the same reason they share
+// Updates tray's PwrAgent row, the settled outcome notice, Settings ->
+// Updates' slot matrix and status line, Settings -> About) and they share
+// this component rather than each writing their own control, for the same
+// reason they share
 // `updateProgressCopy`: the wording and the behavior must not drift. Only
 // the skin differs, which is what `className` is for.
 //
@@ -17,7 +18,7 @@
 //   - Semantically it performs an action — hand a URL to the OS browser —
 //     rather than navigating this document. `window.open` is the only thing
 //     that ever opens it, exactly as `openExternalUrl` (PR chips),
-//     `GrokCliUpdateNotice` (managed Grok release pages), and every other
+//     `GrokUpdateSource` (xAI's download page), and every other
 //     renderer-side external open in this app already do.
 //   - It does not depend on the guard to be correct. Settings -> About's two
 //     `<a target="_blank">` rows do; they predate this and are not worth

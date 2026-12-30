@@ -466,3 +466,12 @@ it.each([64, 128, 256])("indexes %i owner models once per grouped setup inspecti
   expect(state.commits).toEqual([]);
   expect(reads).toBeLessThanOrEqual(4 * count);
 });
+
+it("never combines partial harness catalogs into a runnable audit proposal", async () => {
+  const { ports, engine } = fixture();
+  ports.skills = async () => ({ codex: ["model-based-bug-hunt"], claude: ["dst-state-machine-audit", "pwragent-scaling-audit"] });
+  const plan = await engine.plan(projectKey);
+  expect(plan.prerequisites.some(entry => entry.grant === "semi_auto" && entry.reason.includes("harness"))).toBe(true);
+  expect(plan.info?.some(entry => entry.value.includes("codex") && entry.value.includes("missing"))).toBe(true);
+  expect(plan.info?.some(entry => entry.value.includes("claude") && entry.value.includes("model-based-bug-hunt"))).toBe(true);
+});

@@ -63,7 +63,7 @@ type GithubMergeOptions = {
   thread?: ThreadPullRequestMergeTarget;
   assertCanMerge?: (url: string) => void;
   /** Run after stack/queue preflight, immediately before an automated write. */
-  beforeConditionalMerge?: (url: string) => Promise<void>;
+  beforeConditionalMerge?: (url: string, queue?: boolean) => Promise<void>;
   checkStackOrder?: boolean;
   /** Optional exact commit SHA required at merge time (enforced via `--match-head-commit` / API `sha`). */
   expectedHeadSha?: string;
@@ -137,6 +137,15 @@ export function ghServerErrorStatus(message: string): string | undefined {
   return match[2] ? `${match[1]} ${match[2]}` : match[1];
 }
 
+/**
+ * Whether gh lost its connection rather than got an answer: Go words every
+ * failed request as `Post "https://…": reason`, and gh a failed lookup as
+ * "error connecting to". GitHub may already have acted on the request.
+ */
+export function isGhTransportFailure(line: string): boolean {
+  return /\b(?:Get|Head|Post|Put|Patch|Delete) "https?:\/\/[^"\s]+": \S/.test(line) || /^error connecting to \S/i.test(line);
+}
+
 /** Drops an HTML response body gh appended to a failure line. */
 export function withoutHtmlBody(message: string): string {
   return message.replace(/\s*body:\s*"\s*<[\s\S]*$/i, "");
@@ -170,6 +179,16 @@ async function withinDeadline<T>(promise: Promise<T>, ms: number): Promise<T | u
   }
 }
 const fetcherLog = getMainLogger("pwragent:pr-fetcher");
+
+/** A provider failure in a read a merge waits on: the operator's first question is whether the merge went through. */
+async function beforeMerge<T>(read: Promise<T>): Promise<T> {
+  try {
+    return await read;
+  } catch (error) {
+    if (!(error instanceof ForgeReadError) || error.code !== "provider_error") throw error;
+    throw Object.assign(new ForgeReadError(error.code, `${error.message} Nothing was merged.`), { cause: error });
+  }
+}
 
 /** Default re-probe cadence for `gh --version`. */
 const DEFAULT_GH_AVAILABLE_CACHE_TTL_MS = 60_000;
@@ -602,7 +621,8 @@ export class GithubPrFetcher {
     const serverError = ghServerErrorStatus(firstLine);
     const unsettled = serverError
       ? `GitHub returned ${serverError} while merging ${label}`
-      : err.killed ? killed : undefined;
+      : err.killed ? killed
+        : isGhTransportFailure(firstLine) ? `The connection to GitHub was lost while merging ${label}` : undefined;
     if (unsettled) {
       // One read through the client PR status polls with; no other route.
       const ref = parsePrRefFromUrl(reference.url);
@@ -637,7 +657,7 @@ export class GithubPrFetcher {
     const transport = stackTransport;
     return async (route) => {
       if (read) return await read(repository, { path: endpoint + route }, signal);
-      if (transport) return await transport.requestGithubForOperatorMergePreflight(repository, { path: endpoint + route }, signal);
+      if (transport) return await beforeMerge(transport.requestGithubForOperatorMergePreflight(repository, { path: endpoint + route }, signal));
       const response = await run(["api", "--hostname", reference.provider, endpoint + route]);
       return JSON.parse(response.stdout);
     };
@@ -671,9 +691,9 @@ export class GithubPrFetcher {
         return (await stackRead(repository, { graphql: true, path: "", body: { query, variables } }, signal) as { data?: unknown }).data;
       }
       if (transport) {
-        return (await transport.requestGithubForOperatorMergePreflight(repository, {
+        return (await beforeMerge(transport.requestGithubForOperatorMergePreflight(repository, {
           graphql: true, path: "", body: { query, variables },
-        }, signal) as { data?: unknown }).data;
+        }, signal)) as { data?: unknown }).data;
       }
       try {
         const response = await run(["api", "graphql", "--hostname", reference.provider, "-f", `query=${query}`,
@@ -729,7 +749,7 @@ export class GithubPrFetcher {
       throw new ForgeReadError("head_changed", "The pull request head changed while checking stack order. Read it again before merging.");
     }
     const result = await runGithubQueueMerge(gate, async (query, variables) => {
-      if (beforeConditionalMerge) await beforeConditionalMerge(reference.url);
+      if (beforeConditionalMerge) await beforeConditionalMerge(reference.url, true);
       return graphql(query, [
         "-f", `id=${variables.id}`, ...(variables.head ? ["-f", `head=${variables.head}`] : []),
       ]);

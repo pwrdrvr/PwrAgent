@@ -301,19 +301,21 @@ describe("DesktopSettingsService", () => {
     fs.writeFileSync(configPath, '[federation]\nmode = "client"\n');
     const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
     const read = async () => {
-      const { directConnections, pwrdrvrConnectRoute, vpnPreference } = (await service.readSettingsProjection()).federation;
-      return { directConnections, pwrdrvrConnectRoute, vpnPreference };
+      const { directConnections, pwrdrvrConnectPhones, pwrdrvrConnectRoute, vpnPreference } = (await service.readSettingsProjection()).federation;
+      return { directConnections, pwrdrvrConnectPhones, pwrdrvrConnectRoute, vpnPreference };
     };
     expect(await read()).toEqual({
       directConnections: { value: false, source: "default" },
+      pwrdrvrConnectPhones: { value: false, source: "default" },
       pwrdrvrConnectRoute: { value: "fallback", source: "default" },
       vpnPreference: { value: "avoid", source: "default" },
     });
     await service.writeConfigPatchTargeted({
-      federation: { directConnections: true, pwrdrvrConnectRoute: "first", vpnPreference: "prefer" },
+      federation: { directConnections: true, pwrdrvrConnectPhones: true, pwrdrvrConnectRoute: "first", vpnPreference: "prefer" },
     });
     expect(await read()).toEqual({
       directConnections: { value: true, source: "config" },
+      pwrdrvrConnectPhones: { value: true, source: "config" },
       pwrdrvrConnectRoute: { value: "first", source: "config" },
       vpnPreference: { value: "prefer", source: "config" },
     });
@@ -3701,6 +3703,17 @@ describe("DesktopSettingsService", () => {
     });
   });
 
+  it("shows operator request notices by default and persists the opt-out", async () => {
+    const configPath = path.join(createTempRoot(), "config.toml");
+    const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+
+    expect((await service.readSettingsProjection()).general.operatorRequestNotices).toEqual({ value: true, source: "default" });
+    await service.writeConfigPatchTargeted({ general: { operatorRequestNotices: false } });
+
+    expect(fs.readFileSync(configPath, "utf8")).toContain("operator_request_notices = false");
+    expect((await service.readSettingsProjection()).general.operatorRequestNotices).toEqual({ value: false, source: "config" });
+  });
+
   it("starts reviews with Auto-fix on by default and persists the opt-out", async () => {
     const root = createTempRoot();
     const configPath = path.join(root, "config.toml");
@@ -6551,6 +6564,31 @@ describe("DesktopSettingsService", () => {
     expect(retiredConfig).toContain("# existing profile");
     expect(retiredConfig).not.toMatch(/\[experimental\]\nresource_checkouts_enabled/);
     await check();
+  });
+
+  it("defaults both phone placement reports off and changes each without creating a Factory plan", async () => {
+    const configPath = path.join(createTempRoot(), "config.toml");
+    const open = () => new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    const service = open();
+    expect((await service.readSettingsProjection()).federation).toMatchObject({
+      sharePhoneCapacity: { value: false, source: "default" },
+      sharePhoneConnection: { value: false, source: "default" },
+    });
+    for (const [key, value, capacity, network] of [
+      ["sharePhoneCapacity", true, true, false],
+      ["sharePhoneConnection", true, true, true],
+      ["sharePhoneCapacity", false, false, true],
+      ["sharePhoneConnection", false, false, false],
+    ] as const) {
+      await service.writeConfigPatchTargeted({ federation: { [key]: value } });
+      const reopened = open();
+      expect(reopened.readSavedFactoryAvailability()).toBeUndefined();
+      for (const profile of [service, reopened]) {
+        const current = profile.readFederationConfig();
+        expect(current.sharePhoneCapacity === true).toBe(capacity);
+        expect(current.sharePhoneConnection === true).toBe(network);
+      }
+    }
   });
 
   it("persists the Federation resource checkout preference", async () => {

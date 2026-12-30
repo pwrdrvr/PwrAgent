@@ -48,11 +48,13 @@ export type PwrAgentFederatedThreadInspectionRequest = {
   backend: AppServerBackendKind;
   threadId: string;
   instanceId?: FederationInstanceId;
+} & ({ kind: "metadata" } | {
+  kind?: "history";
   before?: string;
   limit: number;
   includeTurns: boolean;
   includeAccounting?: boolean;
-};
+});
 
 export type PwrAgentFederatedThreadInspectionResult = {
   instanceId: FederationInstanceId;
@@ -62,9 +64,11 @@ export type PwrAgentFederatedThreadInspectionResult = {
   archived?: boolean;
   /** Enriched owner navigation row when the thread is active and available. */
   summary?: NavigationThreadSummary;
-  read: AppServerReadThreadResponse;
   evaluation?: ThreadReadResult["evaluation"];
-};
+} & (
+  | { read: AppServerReadThreadResponse; metadata?: never }
+  | { read?: never; metadata: Pick<AppServerReadThreadResponse, "threadStatus" | "lastError"> }
+);
 
 export type PwrAgentFederatedThreadInspectionHandler = (
   request: PwrAgentFederatedThreadInspectionRequest,
@@ -158,6 +162,8 @@ export function buildPwrAgentThreadToolRouter(
  * pwragent_threads one. */
 export const PWRAGENT_ONLY_THREAD_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionOperationName> = new Set([
   "export_thread_message",
+  "list_pending_thread_messages",
+  "handle_pending_thread_messages",
   "detach_thread_pull_request",
   "manage_thread_reactions",
   "manage_thread_dependencies",
@@ -178,6 +184,8 @@ export const PWRAGENT_ONLY_THREAD_OPERATIONS: ReadonlySet<PwrAgentThreadInspecti
  */
 const TURN_SCOPED_THREAD_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionOperationName> = new Set([
   "read_thread",
+  "list_pending_thread_messages",
+  "handle_pending_thread_messages",
   "manage_thread_reactions",
   "mutate_thread",
   "mutate_threads",
@@ -199,7 +207,7 @@ export function buildPwrAgentThreadToolDefinitions(
     namespace: options.namespace ?? PWRAGENT_TOOL_NAMESPACE,
     name: operation,
     // PR status checks refresh stored PR associations. Dependency tools can write.
-    annotations: { readOnlyHint: ["search_threads", "read_thread", "get_thread_status", "scan_thread_maintenance"].includes(operation) },
+    annotations: { readOnlyHint: ["search_threads", "read_thread", "get_thread_status", "list_pending_thread_messages", "scan_thread_maintenance"].includes(operation) },
     description: descriptionForOperation(operation),
     inputSchema: inputSchemaForOperation(operation),
     deferLoading: false,
@@ -262,8 +270,12 @@ function descriptionForOperation(
       return "Read summaries or verbatim=true for exact text. Continue with itemId=id, textCursor if present and textOffset=nextTextOffset. Repeat peer instanceId. Parse JSON text for read.status, read.lastError and read.lastAssistantMessage. Check turn.error. Token Miser may condense results. includeEvaluation adds bounded aggregate pricing. Quote threadLink or messageLink verbatim. Save via export_thread_message.";
     case "export_thread_message":
       return "Save a full UTF-8 message in your workspace without returning the text. Use read_thread with verbatim=true, includeEntries=false and maxCharsPerEntry=200. Pass read.messages[].id as messageId and its messageSha256. Repeat instanceId, before and limit.";
+    case "list_pending_thread_messages":
+      return "Inspect this turn's inbound agent queue in FIFO order. Read exact text, sender, attachments, queueEntryId and blockers. Page with afterQueueEntryId or continue one message with queueEntryId and textOffset. Use handle_pending_thread_messages for selected reports.";
+    case "handle_pending_thread_messages":
+      return "Handle selected inbound reports in this running turn. Pass 1–20 queueEntryIds from list_pending_thread_messages. accept returns them here in FIFO order without a later turn. dismiss removes already handled reports. A stale or blocked selection changes nothing.";
     case "get_thread_status":
-      return "Read thread status, directories, repo groups, PRs, automation, pending handoffs, moves and approvals. On a local target, thread.pendingMessages lists your replaceable queueEntryIds in order. Check thread.lastError and its turnId for failures or refusals even when idle. Follow pendingApprovalGuidance and prAutomation.guidance. Omit backend and threadId for the current thread. Pass instanceId for a known peer. Reading this status does not start or convert an Auto-fix repair turn. autoFixActive only reports whether the inspected thread owns automatic monitoring. Monitoring ownership does not mean another agent is repairing the PR. The current turn is a repair turn only when PwrAgent started it with an Auto-fix PR event. During such a turn, continue only the reported repair and ignore unrelated prior context unless the user added it. When autoFixActive is true without such an event, avoid duplicate polling and follow the returned guidance. When it is false, do not assume PwrAgent will dispatch a repair turn.";
+      return "Read status, PRs, automation and approvals. Local thread.pendingMessages lists your outgoing queueEntryIds. For inbound reports use list_pending_thread_messages. Check thread.lastError and turnId even when idle. Follow pendingApprovalGuidance and prAutomation.guidance. Omit backend and threadId for the current thread. Pass instanceId for peers. Reading this status does not start or convert an Auto-fix repair turn. autoFixActive only reports whether the inspected thread owns automatic monitoring. Monitoring ownership does not mean another agent is repairing the PR. The current turn is a repair turn only when PwrAgent started it with an Auto-fix PR event. During such a turn, continue only the reported repair and ignore unrelated prior context unless the user added it. When autoFixActive is true without such an event, avoid duplicate polling and follow the returned guidance. When it is false, do not assume PwrAgent will dispatch a repair turn.";
     case "attach_thread_pull_request":
       return "Attach a pull request reference to a PwrAgent thread. Omit backend and threadId for the current thread. Use this when automatic branch discovery cannot find the PR. Pass a URL, a full provider identity, or a number for one inferable repository.";
     case "detach_thread_pull_request":
@@ -631,6 +643,27 @@ function inputSchemaForOperation(
               "Maximum candidate rows to return. Defaults to 10 for a query and 100 when query is omitted.",
           },
         },
+      };
+    case "list_pending_thread_messages":
+      return {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          limit: { type: "integer", minimum: 1, maximum: 20 },
+          afterQueueEntryId: { type: "string", description: "Use nextAfterQueueEntryId from the last page." },
+          queueEntryId: { type: "string", description: "Read just this waiting report." },
+          textOffset: { type: "integer", minimum: 0, description: "Use nextTextOffset with the same queueEntryId." },
+        },
+      };
+    case "handle_pending_thread_messages":
+      return {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          action: { type: "string", enum: ["accept", "dismiss"] },
+          queueEntryIds: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 20, uniqueItems: true },
+        },
+        required: ["action", "queueEntryIds"],
       };
     case "get_thread_status":
       return {

@@ -74,6 +74,7 @@ export const UNSEARCHED_COMPONENTS = {
   DomainChoice: "Cloudflare shows the domain picker only during account discovery.",
   DirectConnectionsSettings: "Shown only where Dormer is installed, which search does not know.",
   EnvironmentEditor: "Edits one environment; it opens from that environment's row, not from a route.",
+  LocalCommandFields: "Only shown when adding or editing a local command. Search targets the managed connections section.",
   ScriptFields: "Part of the environment editor above.",
 };
 

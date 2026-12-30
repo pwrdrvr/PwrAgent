@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { FederationFilePullReader, FILE_PULL_MAX_BYTES, FILE_PULL_MARKDOWN_METHOD, resolveFilePullThread } from "../federation/federation-file-pull";
 
+import { captureVisualizations } from "../visualization-snapshots";
 import { FederationRouter } from "../federation/federation-router";
 import { FederationRpcEndpoint } from "../federation/federation-rpc";
 
@@ -30,6 +31,52 @@ describe("Federation file pull", () => {
     reader = new FederationFilePullReader({ permissions: () => permissions, resolveThread });
   });
   afterEach(async () => { await rm(root, { recursive: true, force: true }); });
+
+  it("replays the first completed bytes by message after cleanup and rechecks current permission", async () => {
+    vi.stubEnv("PWRAGENT_HOME", path.join(root, "profile"));
+    try {
+      const chart = path.join(directory, "same.html");
+      const query = (id: string) => ({
+        thread: identity, visualizationPath: chart, visualizationMessageId: id, visualizationTurnId: "turn",
+      });
+      for (const [messageId, version] of [["a", "first"], ["b", "second"], ["a", "replayed"]] as const) {
+        await writeFile(chart, version);
+        await captureVisualizations({
+          owner: { backend: "codex", threadId: identity.threadId }, messageId, turnId: "turn",
+          text: "::visualize" + JSON.stringify({ path: chart }),
+        }, resolveThread, {});
+      }
+      await expect(reader.readMarkdown(query("a"))).resolves.toMatchObject({ content: "first" });
+      await rm(directory, { recursive: true });
+      const fresh = new FederationFilePullReader({ permissions: () => permissions, resolveThread });
+      await expect(fresh.readMarkdown(query("b"))).resolves.toMatchObject({ content: "second" });
+      await expect(fresh.readMarkdown(query("c"))).rejects.toThrow();
+      await expect(fresh.readMarkdown({ ...query("a"), visualizationTurnId: "other" })).rejects.toThrow();
+      permissions.filePull = false;
+      await expect(fresh.readMarkdown(query("a"))).rejects.toThrow(/disabled/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("limits visualization pulls to thread-owned HTML even with wider file access", async () => {
+    permissions.filePullOutsideThreadDirectories = true;
+    const read = (visualizationPath: string) => reader.readMarkdown({ visualizationPath, thread: identity });
+    const chart = path.join(directory, "chart.html");
+    const alias = path.join(directory, "alias.html");
+    const outside = path.join(root, "other.html");
+    await writeFile(chart, "<p>chart</p>");
+    await writeFile(outside, "other");
+    await symlink(path.join(directory, "report.md"), alias);
+    await expect(read(chart)).resolves.toMatchObject({ content: "<p>chart</p>" });
+    await expect(read(alias)).rejects.toThrow(/HTML/);
+    await expect(read(outside)).rejects.toThrow(/outside/);
+    await writeFile(chart, Buffer.alloc(1024 * 1024 + 1));
+    await expect(read(chart)).rejects.toThrow(/1 MiB/);
+    await expect(pull(chart)).resolves.toHaveProperty("content");
+    permissions.filePull = false;
+    await expect(read(chart)).rejects.toThrow(/disabled/);
+  });
 
   it("reads an owner-resolved thread file without writing a copy", async () => {
     expect(await pull(path.join(directory, "report.md"))).toEqual({ path: path.join(directory, "report.md"), content: "# Owner report\n" });

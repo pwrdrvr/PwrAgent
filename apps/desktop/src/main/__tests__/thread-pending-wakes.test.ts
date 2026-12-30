@@ -235,6 +235,14 @@ describe("buildThreadPendingWakes", () => {
     ]);
   });
 
+  it("carries why the project holds repairs this thread owns, and still offers Turn Off", async () => {
+    const hold = "PR Late recovery held in observe mode.";
+    const list = await buildThreadPendingWakes(readers({
+      autoFix: async () => [{ backend: "claude", threadId: "waiting", prKey: "github/acme/widgets#1", state: "active", hold }],
+    }), THREAD);
+    expect(list.wakes).toEqual([expect.objectContaining({ kind: "pr_auto_fix", state: "active", hold, stop: "turn_off" })]);
+  });
+
   it("offers no Turn Off while another thread owns the PR's repairs", async () => {
     const list = await buildThreadPendingWakes(readers({
       autoFix: async () => [{

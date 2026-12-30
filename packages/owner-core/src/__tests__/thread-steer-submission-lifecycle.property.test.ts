@@ -34,6 +34,20 @@ it.each(["restart", "review auto-fix"] as const)("holds an auto-compaction steer
   expect(trace).toEqual([]);
 });
 
+it.each(["restart", "review"] as const)("a %s gate racing a claimed steer must restore the original, never enqueue a copy", async gate => {
+  const submission = new ThreadSteerSubmissionLifecycle({
+    assertUnlocked: async () => undefined,
+    isQueueDispatch: () => true,
+    isRestartGateClosed: () => gate === "restart",
+    isReviewAutoFixActive: () => gate === "review",
+    queue: async () => { throw new Error("duplicate"); },
+    prepareInput: async () => [],
+  });
+  await expect(submission.submit({
+    backend: "codex", threadId: "receiver", expectedTurnId: "live", requestId: "queued", input: [],
+  }, { kind: "agent" })).rejects.toThrow("Dispatch suspended");
+});
+
 // Oracle: gates admit no provider work; the selected provider owns the result.
 // A rejected send forgets its prepared context. An accepted send keeps it and
 // runs retention before causal completion, with no inference of active turns.

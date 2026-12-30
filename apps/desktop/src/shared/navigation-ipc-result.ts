@@ -8,9 +8,13 @@ import type {
   NavigationSelectedDetailRequest,
   NavigationSelectedDetailResponse,
 } from "@pwragent/shared/contracts/navigation";
+import type { AppServerReadThreadRequest, AppServerReadThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
 import type { OwnerNavigationRequest } from "./owner-request";
 import { retainedPageBudgetDetail } from "@pwragent/shared/contracts/pwf3-domain";
 import { WireErrorCode as Code, wireRetryable, type Pwf3IpcResult, type WireError } from "@pwragent/shared/contracts/pwf3";
+
+/** Keep successful transcript pages flat for existing IPC readers. */
+export type ThreadReadIpcResult = AppServerReadThreadResponse | Extract<Pwf3IpcResult<never>, { ok: false }>;
 
 /** Expected offline/cancelled navigation state crosses IPC as data so Electron does not log a handler stack. */
 export type NavigationReadFailure = {
@@ -146,5 +150,18 @@ export function navigationBridgeReads(
     getNavigationLaunchpadConfig: directRead(navigationResults.getNavigationLaunchpadConfig),
     getNavigationSelectedDetail: directRead(navigationResults.getNavigationSelectedDetail),
     getNavigationQueueProjection: directRead(navigationResults.getNavigationQueueProjection),
+  };
+}
+
+/** A transcript uses its own IPC channel, but crosses the same context bridge. */
+export function withTranscriptRead(
+  navigation: ReturnType<typeof navigationBridgeReads>,
+  readThread: (request: AppServerReadThreadRequest) => Promise<ThreadReadIpcResult>,
+) {
+  return {
+    ...navigation,
+    navigationResults: { ...navigation.navigationResults, readThread },
+    readThread: async (request: AppServerReadThreadRequest) =>
+      unwrapNavigationRead<AppServerReadThreadResponse>(await readThread(request)),
   };
 }

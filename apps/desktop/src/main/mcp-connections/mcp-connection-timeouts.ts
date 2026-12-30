@@ -55,6 +55,16 @@ export const MCP_CONNECTION_PROBE_TIMEOUT_MS = 8_000;
 
 // One end-to-end discovery budget: registration, initialize, and every page.
 export const MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS = 60_000;
+// When a search fans out across multiple selected connections (no explicit
+// connectionId), bound each connection so one dead or hung server does not
+// stall healthy results for the entire 60-second search budget. Targeted
+// single-connection searches keep the full 60-second budget.
+export const MCP_GATEWAY_MULTI_SEARCH_CONNECTION_TIMEOUT_MS = 20_000;
+// Maximum in-memory catalog freshness for servers that do not advertise
+// `capabilities.tools.listChanged`. Servers with `listChanged: true` stay
+// fresh on their live session until invalidated by `notifications/tools/list_changed`,
+// session close, disconnect, reauthorization, or generation/consent changes.
+export const MCP_GATEWAY_CATALOG_TTL_MS = 60_000;
 export const MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS = MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS;
 // The skills index is optional, so it never spends the bridge's startup
 // budget: at most this long, and at most half of what remains.

@@ -207,3 +207,15 @@ it.each<Session>(["closed", "retained"])("inspects the catalog and running work 
   // Identity reads stay linear in threads: one for a closed session, and one more per Claude model for a live one.
   expect(more.session - many.session).toBe(200 * (session === "closed" ? 1 : 3));
 });
+
+it("does not recommend a paid alternative to an unlimited subscription route", () => {
+  const f = world({
+    ...base, sessions: ["retained"], models: { ...base.models, review: "opus", fallback: "gpt-main" },
+  });
+  f.setup.codingBudget = { mode: "unlimited", effectiveUnlimited: false, holdReason: "Paid usage" };
+  f.setup.automation.codingBudgetMode = "unlimited";
+  delete f.setup.automation.turnMaxUsd;
+  f.backends[0]!.account!.type = "apiKey";
+  const hold = factoryThreadDispatchHold(f.setup, f.owner, f.backends, 100, f.threads[0]!, "review");
+  expect(hold).toMatchObject({ alternatives: [], alternativeCount: 0 });
+});

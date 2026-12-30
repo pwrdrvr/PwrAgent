@@ -31,6 +31,7 @@ import { FORGE_PR_READ_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
 import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
 import { CiReadCache, mergeCiVerdict } from "./ci-read-cache";
 import { builtinScripts } from "./builtin-scripts";
+import { previousDreamingSchedule } from "./dreaming-scripts";
 import { scriptWorkbench } from "./script-workbench";
 import { compileScript } from "./script-worker";
 import type { ScriptJournal } from "../workflows/workflow-script-journal";
@@ -298,7 +299,9 @@ export class ScriptService {
 
   async automate(record: AutomationRecord, signal: AbortSignal) {
     const { root, project, access } = await this.location(record);
-    const script = this.registry.get(record.scriptSlug, root, { scope: record.scriptScope }, access);
+    const current = this.registry.get(record.scriptSlug, root, { scope: record.scriptScope }, access);
+    const script = current.scope === "builtin" && current.manifest.slug === "dreaming"
+      && record.scriptRevision === previousDreamingSchedule.revision ? previousDreamingSchedule : current;
     if (record.scriptRevision !== script.revision) throw new Error("Rebind the changed script");
     // Keep the published manifest intact for revision quarantine.
     return this.execute(script, project, record, scriptObject(record.scriptInput ?? {}),

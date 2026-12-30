@@ -1,3 +1,4 @@
+import { isDreamingBuilderKey } from "./dreaming-builder";
 import { isDaybreak, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
@@ -13,6 +14,7 @@ import { selectedCodexSpeed } from "@pwragent/shared/codex-speed";
 import { THREAD_ENVIRONMENT_NONE } from "@pwragent/shared/contracts/agent";
 import {
   THREAD_TODO_PLACEMENT_LOCK_MESSAGES,
+  isThreadTodoScratch,
   resolveThreadTodoModelSettings,
   threadTodoActionProject,
 } from "@pwragent/shared/contracts/thread-todos";
@@ -66,8 +68,12 @@ type ModelSelection = ReturnType<typeof resolveThreadTodoModelSettings>;
 
 type EnvironmentState =
   | { status: "loading" }
-  | { status: "ready"; response: ListThreadTodoDispatchEnvironmentsResponse }
+  | { status: "ready"; response: ListThreadTodoDispatchEnvironmentsResponse; checking?: boolean; checkError?: string }
   | { status: "error"; message: string };
+
+function missingProjectMessage(machine: string, project?: string): string {
+  return `${machine} has no available checkout for ${project ?? "this project"}. Check the folder or choose another project.`;
+}
 
 /** What a start-thread card will start with, and the setters its chips call. */
 export type TodoDispatchTarget = {
@@ -93,7 +99,7 @@ export type TodoDispatchTarget = {
   workMode: ThreadTodoWorkMode;
   workModeChanged: boolean;
   placement: TodoDispatchPlacement;
-  environment: EnvironmentState & { selected?: string; changed: boolean };
+  environment: EnvironmentState & { selected?: string; changed: boolean; refresh?: () => void };
   setMachine: (key: string) => void;
   clearUnavailableProgram?: () => void;
   program?: CyberAccessProgram;
@@ -158,9 +164,10 @@ export function useTodoDispatchTarget(params: {
     ...(params.localMachine ? { local: params.localMachine } : {}),
   });
   const project = threadTodoActionProject(todo);
+  const builder = isDreamingBuilderKey(todo.key);
   const director = action?.directorDestination;
-  const fixedPeer = director && !director.isLocal ? director : undefined;
-  const chosen = machines.find((entry) => entry.available && (fixedPeer
+  const fixedPeer = !builder && director && !director.isLocal ? director : undefined;
+  const chosen = builder ? undefined : machines.find((entry) => entry.available && (fixedPeer
     ? entry.key === fixedPeer.instanceId || entry.instanceId === fixedPeer.instanceId
     : entry.key === choices.machine));
   const machine = fixedPeer ? chosen ?? {
@@ -173,7 +180,7 @@ export function useTodoDispatchTarget(params: {
     placementSibling: false,
     access: false,
   } : !director && chosen && (chosen.key === owner.key || project) ? chosen : owner;
-  const offeredMachines = director ? [machine] : machines;
+  const offeredMachines = director || builder ? [machine] : machines;
   const onOwner = machine.key === owner.key;
   const machineKeyForCatalog = canConfigureStart ? machine.key : owner.key;
   const machineBackends = useTodoMachineBackends(machineKeyForCatalog);
@@ -218,7 +225,8 @@ export function useTodoDispatchTarget(params: {
   const speed = speedChoice ? { ...speedChoice, changed: speedChoice.speed !== speedDefault?.speed } : undefined;
 
   const defaultWorkMode: ThreadTodoWorkMode = action?.workMode ?? "local";
-  const workMode = choices.workMode ?? defaultWorkMode;
+  const scratch = isThreadTodoScratch(onOwner ? todo.targetProject : project);
+  const workMode = builder ? "worktree" : scratch ? "local" : choices.workMode ?? defaultWorkMode;
 
   const placement = todoDispatchPlacement({
     todo, ...(choices.placement ? { picked: choices.placement } : {}), onOwner,
@@ -226,12 +234,14 @@ export function useTodoDispatchTarget(params: {
   });
 
   const legacy = !owner.dispatchTarget;
-  const environmentState = useDispatchEnvironments({ todo, machine, onOwner, enabled: canConfigureStart && !legacy });
+  const [refresh, setRefresh] = useState(0);
+  const environmentState = useDispatchEnvironments({ todo, machine, onOwner, refresh, enabled: canConfigureStart && !legacy });
   const environmentDefault = environmentState.status === "ready"
     ? environmentState.response.defaultEnvironmentId ?? THREAD_ENVIRONMENT_NONE
     : undefined;
   const environmentChoice = choices.environments?.[machine.key];
-  const environmentSelected = environmentState.status === "ready" && environmentState.response.projectFound
+  const environmentSelected = scratch ? THREAD_ENVIRONMENT_NONE
+    : environmentState.status === "ready" && environmentState.response.projectFound
     ? environmentChoice !== undefined
       && (environmentChoice === THREAD_ENVIRONMENT_NONE
         || environmentState.response.environments.some((entry) => entry.id === environmentChoice))
@@ -241,9 +251,10 @@ export function useTodoDispatchTarget(params: {
 
   const missingProject = (!onOwner || director) && environmentState.status === "ready" && !environmentState.response.projectFound;
   const canLoadBackends = context.api?.listBackends !== undefined;
-  const startBlockedReason = programNotice ?? (fixedPeer && !chosen ? `${fixedPeer.instanceLabel} is unavailable.`
+  const startBlockedReason = programNotice ?? (builder && director ? "Review the destination on the owning Agent."
+    : fixedPeer && !chosen ? `${fixedPeer.instanceLabel} is unavailable.`
     : missingProject
-      ? `${machine.label} has no project named ${project?.label ?? "like this one"}.`
+      ? missingProjectMessage(machine.label, project?.label)
     : legacy || onOwner ? undefined
     : !model && machineBackendsError
       ? `Providers on ${machine.label} could not be loaded: ${machineBackendsError}`
@@ -309,6 +320,7 @@ export function useTodoDispatchTarget(params: {
     placement,
     environment: {
       ...environmentState,
+      ...(missingProject ? { refresh: () => setRefresh(value => value + 1) } : {}),
       ...(environmentSelected ? { selected: environmentSelected } : {}),
       changed: environmentSelected !== undefined && environmentSelected !== environmentDefault,
     },
@@ -418,7 +430,7 @@ function useDispatchAccess(params: {
         ? `${providerLabel}'s own access modes can only be chosen on ${params.owner.label}, the card's machine.`
         : `Update PwrAgent on ${params.machine.label} to choose access here.`
     : undefined;
-  const editable = stored !== undefined && lockedReason === undefined && setAccess !== undefined
+  const editable = !isDreamingBuilderKey(todo.key) && stored !== undefined && lockedReason === undefined && setAccess !== undefined
     && resolved.options.length > 0;
   const pendingHere = pending?.todoId === todo.id && pending.updatedAt === todo.updatedAt;
   return {
@@ -465,13 +477,15 @@ function useDispatchEnvironments(params: {
   machine: TodoDispatchMachine;
   onOwner: boolean;
   enabled: boolean;
+  refresh: number;
 }): EnvironmentState {
   const { todo, machine, onOwner, enabled } = params;
   const api = useTodoDispatchContext().api;
   const [state, setState] = useState<{ key: string; value: EnvironmentState }>();
-  const key = `${todo.id}\u0000${machine.key}`;
   const project = threadTodoActionProject(todo);
   const projectKey = project ? JSON.stringify(project) : "";
+  const key = JSON.stringify([todo.id, machine.key, projectKey]);
+  const { refresh } = params;
   const fixedProjectKey = todo.action?.type === "start_thread" && todo.action.directorDestination ? project?.key : undefined;
   useEffect(() => {
     if (!enabled) return;
@@ -490,15 +504,22 @@ function useDispatchEnvironments(params: {
       return;
     }
     let cancelled = false;
-    setState({ key, value: { status: "loading" } });
+    // A failed checkout check is authoritative until the same destination
+    // confirms recovery. Refreshing its environments cannot unblock Start.
+    const missing = (current: typeof state) => current?.key === key && current.value.status === "ready"
+      && !current.value.response.projectFound ? current.value.response : undefined;
+    setState(current => {
+      const response = missing(current);
+      return { key, value: response ? { status: "ready", response, checking: true } : { status: "loading" } };
+    });
     const read = async (): Promise<ListThreadTodoDispatchEnvironmentsResponse> => {
       if (onOwner) return await list({ id: todo.id });
       const federationTarget = machine.key === LOCAL_DISPATCH_MACHINE
         ? { scope: "local" as const }
         : { scope: "remote" as const, instanceId: machine.key };
       if (fixedProjectKey) return await list({ projectKey: fixedProjectKey, federationTarget });
-      // The owner knows which repository the card's project clones; the
-      // other machine may file its copy under another name.
+      if (isThreadTodoScratch(cardProject)) return await list({ project: cardProject, federationTarget });
+      // Ask the owner for repository identity. The destination's copy may have another name.
       const owner = await list({ id: todo.id, repositoryOnly: true }).catch(() => undefined);
       return await list({
         project: {
@@ -515,11 +536,15 @@ function useDispatchEnvironments(params: {
       })
       .catch((error: unknown) => {
         if (!cancelled) {
-          setState({ key, value: { status: "error", message: error instanceof Error ? error.message : String(error) } });
+          const message = error instanceof Error ? error.message : String(error);
+          setState(current => {
+            const response = missing(current);
+            return { key, value: response ? { status: "ready", response, checkError: message } : { status: "error", message } };
+          });
         }
       });
     return () => { cancelled = true; };
-  }, [api, enabled, fixedProjectKey, key, machine.key, machine.label, machine.dispatchTarget, onOwner, projectKey, todo.id]);
+  }, [api, enabled, fixedProjectKey, key, machine.key, machine.label, machine.dispatchTarget, onOwner, projectKey, refresh, todo.id]);
   return state?.key === key ? state.value : { status: "loading" };
 }
 
@@ -563,7 +588,8 @@ export function TodoDispatchFacts(props: {
     };
   });
 
-  const localLabel = target.onOwner
+  const scratch = isThreadTodoScratch(target.onOwner ? todo.targetProject : project);
+  const localLabel = scratch ? "New Scratch folder" : target.onOwner
     ? todo.targetProject ? `${todo.targetProject.label}'s directory` : "This thread's directory"
     : `${projectLabel} checkout`;
   const whereEntries: TodoFactMenuEntry[] = [
@@ -612,7 +638,7 @@ export function TodoDispatchFacts(props: {
   const environmentTooltip = environment.status === "error"
     ? `Environments could not be read on ${machineName}: ${environment.message} The start uses that machine's default.`
     : environment.status === "ready" && !environment.response.projectFound
-      ? `${machineName} has no project named ${project?.label ?? "like this one"}.`
+      ? missingProjectMessage(machineName, project?.label)
       : undefined;
 
   const speed = target.speed;
@@ -719,13 +745,13 @@ export function TodoDispatchFacts(props: {
     </span>
   );
   const whereValue = target.workMode === "worktree" ? "New worktree" : localLabel;
-  const where = target.legacy ? whereValue : (
+  const where = target.legacy || isDreamingBuilderKey(todo.key) ? whereValue : (
     <TodoFactMenu
       label="Where the new thread works"
       value={whereValue}
       entries={whereEntries}
       changed={target.workModeChanged}
-      disabled={props.disabled}
+      disabled={props.disabled || scratch}
       testId="todo-dispatch-where"
       {...(compact
         ? { icon: target.workMode === "worktree" ? WorktreeIcon : FolderIcon, tooltip: `Where: ${whereValue}` }
@@ -772,7 +798,7 @@ export function TodoDispatchFacts(props: {
         : placementTooltip ? { tooltip: placementTooltip } : {})}
     />
   );
-  const env = target.legacy ? null : (
+  const env = target.legacy || scratch ? null : (
     <TodoFactMenu
       label="Environment for the new thread"
       value={environmentValue}
@@ -869,10 +895,15 @@ export function TodoDispatchFacts(props: {
       <span className="todo-dispatch-chips__static-label">{accessValue}</span>
     </span>
   ) : accessValue;
-  const blockedNote = !target.onOwner && environment.status === "ready" && !environment.response.projectFound
+  const blockedNote = environment.status === "ready" && environment.refresh
     ? (
         <p className="todo-model-picker__provenance" role="status" data-testid="todo-dispatch-blocked-note">
-          {`${machineName} has no project named ${project?.label ?? "like this one"}.`}
+          {missingProjectMessage(machineName, project?.label)}{" "}
+          {environment.checkError && <span>{environment.checkError} </span>}
+          <button type="button" className="button button--ghost thread-todo-card__button"
+            disabled={props.disabled || environment.checking} onClick={environment.refresh}>
+            {environment.checking ? "Checking…" : "Check again"}
+          </button>
         </p>
       )
     : !target.onOwner && !target.model && target.backendsError

@@ -3,8 +3,10 @@ import { ConnectClient, connectOrigin } from "@pwragent/federation/pwr-connect/c
 import type { DeviceRole, Join } from "@pwragent/federation/pwr-connect/contract";
 import { ConnectError } from "@pwragent/federation/pwr-connect/errors";
 import { DeviceKey, vouch } from "@pwragent/federation/pwr-connect/key";
+import { vouchedPhone } from "@pwragent/federation/pwr-connect/phone";
 import { ConnectPresence, type PresenceState } from "@pwragent/federation/pwr-connect/presence";
 import { capability, ConnectRendezvous } from "@pwragent/federation/pwr-connect/rendezvous";
+import type { QuicOptions } from "@pwragent/federation/pwf3-quic/upgrade";
 import type { RelayLink } from "@pwragent/federation/pwf3-transport/shared-relay";
 import type { PwrDrvrConnectNotice, PwrDrvrConnectStatus } from "@pwragent/shared/contracts/federation-direct-connections";
 import type { PwrDrvrConnectAccount } from "./cloudflare-setup-storage";
@@ -13,8 +15,9 @@ import type { PwrDrvrConnectAccount } from "./cloudflare-setup-storage";
  * PwrDrvr Connect: the shared sign-in and rendezvous service. It is not
  * "PwrAgent Connect", which is the phone setup in connect-service.ts.
  *
- * It only adds a route between computers that are already paired. Nothing here
- * can pair a computer or widen what a peer may do.
+ * It only adds a route between computers that are already paired, and from an
+ * iPhone that is already approved. Nothing here can pair a device or widen what
+ * one may do.
  */
 
 /** A test service. Making it the default of a release is the operator's decision. */
@@ -24,6 +27,18 @@ export const PWRDRVR_CONNECT_ENDPOINT = "pwrdrvr-connect://gateway";
 const stunServers = [{ urls: ["stun:stun.cloudflare.com:3478"] }];
 // A start or a wake opens the socket and dials at the same moment.
 const onlineMs = 10_000;
+const describeMs = 60_000;
+
+/** PwrAgent Connect's phone gateway, while it accepts phones on this route. */
+export interface PhoneIngress {
+  /** Names the gateway in the directory. The phone looks for it. */
+  tag: string;
+  /** Approved phone keys, now. */
+  keys: () => readonly string[];
+  /** Keys that were approved once. Their handshake ends with the removal, and nothing is granted. */
+  removed?: () => readonly string[];
+  answer: (key: string, join: Join, signal: AbortSignal, quic?: QuicOptions) => Promise<RelayLink>;
+}
 
 /** The part of the Federation runtime that is running now. */
 export interface PwrDrvrConnectHost {
@@ -35,6 +50,8 @@ export interface PwrDrvrConnectHost {
   /** Peers in either direction, to show which computers are paired. */
   paired: () => ReadonlySet<string>;
   answer: (join: Join, signal: AbortSignal) => Promise<RelayLink>;
+  /** Only while the operator lets approved phones use this route. */
+  phones?: () => PhoneIngress | undefined;
   /** A dial can work now. */
   online: () => void;
 }
@@ -58,6 +75,10 @@ interface SigningIn {
 }
 
 interface Active {
+  /** Tells the service again what this computer offers, if that changed. */
+  describe: () => void;
+  /** Leaves no such attempt waiting. */
+  stop: () => void;
   client: ConnectClient;
   presence: ConnectPresence;
   rendezvous: ConnectRendezvous<RelayLink>;
@@ -152,6 +173,7 @@ export class PwrDrvrConnect {
     const { active } = this;
     this.active = undefined;
     this.computers = [];
+    active?.stop();
     active?.presence.stop();
     active?.rendezvous.close();
   }
@@ -160,7 +182,40 @@ export class PwrDrvrConnect {
     const { client, host } = this;
     if (!client?.login || !host || this.active) return;
     const { workspace } = client.login;
-    let enrolled = false;
+    // What the service was last told about the phone route. A change enrolls again.
+    let told: { tag?: string } | undefined;
+    let telling: Promise<void> | undefined;
+    let again: ReturnType<typeof setTimeout> | undefined;
+    const tell = async () => {
+      // The gateway can open or change while the service is being told.
+      for (;;) {
+        const tag = host.phones?.()?.tag;
+        if (told && (told.tag === tag || this.active !== active)) return;
+        await client.enroll({
+          name: host.name, platform: platforms[process.platform] ?? process.platform, roles: host.roles,
+          visibility: "private", capabilities: tag ? [capability, tag] : [capability],
+          identity: vouch(host.identityPrivateKeyPem, client.key.id, { origin: client.origin, workspace: workspace.id }),
+        });
+        told = { tag };
+      }
+    };
+    const enrolled = () => {
+      const next = telling ? telling.then(tell) : tell();
+      const settled = next.catch(() => undefined).then(() => { if (telling === settled) telling = undefined; });
+      telling = settled;
+      return next;
+    };
+    const describe = () => {
+      clearTimeout(again);
+      // Until the first enrollment, the socket's own attempts do this.
+      if (!told || this.active !== active) return;
+      enrolled().catch(error => {
+        this.deps.log?.("PwrDrvr Connect could not be told about the phone route", { code: codeOf(error) });
+        // Phones cannot find this computer until the service knows.
+        clearTimeout(again);
+        if (this.active === active) again = setTimeout(describe, error instanceof ConnectError && error.retryAfterMs || describeMs);
+      });
+    };
     const presence: ConnectPresence = new ConnectPresence({
       client: {
         key: client.key,
@@ -169,14 +224,7 @@ export class PwrDrvrConnect {
         session: id => client.session(id), end: id => client.end(id),
         // Enrolling shares the socket's retries.
         openSocket: async (path, protocol, signal) => {
-          if (!enrolled) {
-            await client.enroll({
-              name: host.name, platform: platforms[process.platform] ?? process.platform, roles: host.roles,
-              visibility: "private", capabilities: [capability],
-              identity: vouch(host.identityPrivateKeyPem, client.key.id, { origin: client.origin, workspace: workspace.id }),
-            });
-            enrolled = true;
-          }
+          await enrolled();
           return client.openSocket(path, protocol, signal);
         },
       },
@@ -193,11 +241,28 @@ export class PwrDrvrConnect {
     });
     const rendezvous = new ConnectRendezvous<RelayLink>({
       api: client, presence, trusted: host.trusted, answer: host.answer,
+      phones: {
+        admit: session => {
+          const scope = { origin: client.origin, workspace: workspace.id };
+          const phones = host.phones?.();
+          return phones && vouchedPhone(session, [...phones.keys(), ...phones.removed?.() ?? []], scope);
+        },
+        answer: async (key, join, signal) => {
+          const phones = host.phones?.();
+          if (!phones) throw new ConnectError("closed");
+          return phones.answer(key, join, signal);
+        },
+      },
       failed: code => this.deps.log?.("PwrDrvr Connect offer was not answered", { code }),
     });
-    const active: Active = { client, presence, rendezvous };
+    const active: Active = { client, presence, rendezvous, describe, stop: () => clearTimeout(again) };
     this.active = active;
     presence.start();
+  }
+
+  /** The phone gateway opened, closed or has another key. */
+  phonesChanged() {
+    this.active?.describe();
   }
 
   private moved(active: Active, state: PresenceState) {
@@ -304,7 +369,8 @@ export class PwrDrvrConnect {
 
   /** Whether this route can be tried. */
   get available() {
-    return this.active !== undefined;
+    const state = this.active?.presence.state;
+    return state === "connecting" || state === "online" || state === "waiting";
   }
 
   /** For links that start over a direct WebSocket. Contacts Cloudflare only while signed in. */
@@ -340,8 +406,8 @@ export class PwrDrvrConnect {
 
 /** Waits while the first connection is under way, but not through an outage. */
 async function online(presence: ConnectPresence, signal: AbortSignal) {
-  const until = Date.now() + onlineMs;
-  while (presence.state === "connecting" && Date.now() < until) {
+  const until = performance.now() + onlineMs;
+  while (presence.state === "connecting" && performance.now() < until) {
     signal.throwIfAborted();
     await new Promise(resolve => setTimeout(resolve, 100));
   }

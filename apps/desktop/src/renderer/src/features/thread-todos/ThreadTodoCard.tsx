@@ -1,3 +1,4 @@
+import { isDreamingBuilderKey } from "./dreaming-builder";
 import { mergeHoldingDependencies, useThreadDependencyList } from "../thread-dependencies/useThreadDependencyList";
 import { conditionName } from "../thread-dependencies/dependency-labels";
 import { getDesktopApi } from "../../lib/desktop-api";
@@ -480,6 +481,7 @@ function TrackedReviewCard(props: ThreadTodoCardProps) {
           <ReviewAutoFixLine
             run={autoFixRun?.phase === "failed" && autoFixRun.at === answeredFailureAt ? undefined : autoFixRun}
             openCount={review.status === "open" ? openItems.length : 0}
+            nextStep={todo.reviewId ? autoFix.status?.nextSteps?.[todo.reviewId] : undefined}
           />
         ) : null}
         {review?.couldNotRun ? (
@@ -525,7 +527,7 @@ function TrackedReviewCard(props: ThreadTodoCardProps) {
                           type="button"
                           className="review-todo__chip"
                           aria-pressed={isSelected}
-                          aria-label={`Select finding: ${item.title}`}
+                          aria-label={`${isSelected ? "Selected" : "Select"} finding: ${item.title}`}
                           onClick={() => toggleSelected(item.id)}
                         >
                           {isSelected ? "Selected" : "Select"}
@@ -742,12 +744,14 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
     setLocalMessageChoices((current) => ({ ...current, ...update }));
   };
   const action = todo.action;
+  const dreamingBuilder = isDreamingBuilderKey(todo.key);
   const canStartFromMessage = !todo.federationTarget
     || props.instances?.some((instance) => instance.instanceId === todo.federationTarget?.instanceId && instance.startFromMessage) === true;
   const startNewThread = action?.type === "send_message" && messageChoices.dispatchMode === "new_thread";
   const startRequiresUpdate = startNewThread && !canStartFromMessage;
+  const pinned = action?.type === "start_thread" && Boolean(action.directorDestination);
   const sendingMessage = action?.type === "send_message" && !startNewThread
-    || action?.type === "start_thread" && messageChoices.dispatchMode === "message";
+    || action?.type === "start_thread" && !pinned && !dreamingBuilder && messageChoices.dispatchMode === "message";
   const startsThread = !sendingMessage && (action?.type === "start_thread" || startNewThread);
   const [localPick, setLocalPick] = useState<ThreadTodoModelSettings>();
   const selection = resolveThreadTodoModelSettings({
@@ -771,8 +775,9 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
   // The destination offers neither the card's access nor a fallback, or the
   // chosen machine cannot start this card (missing project or no provider):
   // hold Start until the operator fixes it or picks another machine.
+  const missingBuilderAccess = dreamingBuilder && action?.type === "start_thread" && !action.executionMode;
   const dispatchBlocksStart = startsThread && (
-    target.startBlockedReason !== undefined
+    missingBuilderAccess || target.startBlockedReason !== undefined
     || target.access?.resolved.status === "refused"
     || target.access?.pending === true
   );
@@ -839,7 +844,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
         ? mergeQueue.kind === "merge_train" ? "Adding to merge train…" : "Adding to queue…"
         : "Merging…"
     : action?.type === "add_forge_hands_off_rule" ? "Adding rule…"
-    : action?.type === "mark_dependency_done" ? "Marking done…"
+    : action?.type === "mark_dependency_done" ? "Releasing wait…"
     : "Starting…";
   const progress = threadTodoItemProgress(todo);
   const prerequisites = threadTodoPrerequisites(todo);
@@ -912,6 +917,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
         startNewThread,
       },
       (allowOpenItems) => {
+        if (missingBuilderAccess) return;
         if (sendingMessage && (!messageTarget || !canSendMessage)) return;
         // Freeze the attempted settings too: a failed start's Retry uses them
         // even if another card changes the thread's memory in the meantime.
@@ -1234,22 +1240,22 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
           </>
         );
       case "mark_dependency_done":
-        // No quiet "Done": beside Mark done it would read as marking the wait
-        // done. The header's Dismiss hides the card.
+        // It resumes the waiting thread without what was asked, so it is never
+        // the primary action, and no quiet "Done" sits beside it. The
+        // header's Dismiss hides the card.
         return (
           <button
             type="button"
-            className="button button--primary thread-todo-card__button"
+            className="button button--secondary thread-todo-card__button"
             onClick={() => props.onRun(todo, resolveOptions(false))}
           >
-            <CheckIcon size={12} />
-            {todo.error ? "Retry" : "Mark done"}
+            {todo.error ? "Retry" : "Release wait"}
           </button>
         );
       case "start_thread":
       case "send_message": {
         const entries: TodoSplitMenuEntry[] = [];
-        if (todo.ownerKind !== "project" && canSendMessage && dispatch.api?.getNavigationQueryPage) {
+        if (!pinned && !dreamingBuilder && todo.ownerKind !== "project" && canSendMessage && dispatch.api?.getNavigationQueryPage) {
           entries.push({
             kind: "item", id: "message", label: "Send to thread…", checked: sendingMessage,
             onSelect: () => chooseMessage({ dispatchMode: "message" }),
@@ -1261,7 +1267,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
             onSelect: () => chooseMessage({ dispatchMode: "new_thread" }),
           });
         }
-        const doHere = todo.ownerKind === "project" ? undefined : props.onDoHere;
+        const doHere = dreamingBuilder || todo.ownerKind === "project" ? undefined : props.onDoHere;
         const runHere = doHere ? () => completeCard(
           { question: "Send it here anyway?", label: "Do it here", requiresHandler: "do_here" },
           (allowOpenItems) => void doHere(todo, resolveOptions(allowOpenItems)),
@@ -1356,12 +1362,13 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
           // A review or a merge is fixed to the card's own thread and repository.
           <TodoProjectPicker
             todo={todo}
-            menu={threadTodoProjectIsChoosable(todo) ? props.projectMenu : undefined}
+            menu={!dreamingBuilder && threadTodoProjectIsChoosable(todo) ? props.projectMenu : undefined}
             disabled={running}
           />
         )}
       />
 
+      {missingBuilderAccess && <p role="alert">Access not set. Run Dreaming again to refresh this proposal.</p>}
       {ciTitle || todo.detail || progress || prerequisites.length > 0 || hasFacts || prompt || todo.error
         || action?.type === "start_thread" ? (
         <div
@@ -1488,7 +1495,7 @@ function ActionThreadTodoCard(props: ThreadTodoCardProps) {
                   className="thread-todo-card__more"
                   aria-expanded={promptExpanded}
                   aria-controls={promptId}
-                  aria-label={promptExpanded ? "Collapse proposed prompt" : "Show the whole proposed prompt"}
+                  aria-label={promptExpanded ? "Show less of the proposed prompt" : "Show prompt in full"}
                   onClick={() => setPromptExpanded((current) => !current)}
                 >
                   {promptExpanded ? <ChevronUpIcon size={11} /> : <ChevronDownIcon size={11} />}

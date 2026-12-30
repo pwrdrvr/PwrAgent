@@ -57,6 +57,21 @@ export interface Schema<T = unknown> {
 }
 export type Infer<S> = S extends Schema<infer T> ? T : never;
 
+// Resolve a projection once when declaring a binding. A spelling change
+// fails type checking and a key change follows the very same record as parse.
+export function recordKeys<T, K extends keyof T & string>(schema: Schema<T>, ...names: K[]): Readonly<Record<K, number>> {
+  let record = schema.describe();
+  while (record.kind === "refine") record = record.type;
+  if (record.kind !== "record") throw TypeError("expected record");
+  const keys = {} as Record<K, number>;
+  for (const name of names) {
+    const field = record.fields.find(field => field.name === name);
+    if (!field) throw RangeError("missing field " + name);
+    keys[name] = field.key;
+  }
+  return keys;
+}
+
 export function serializeSchema(schema: Schema): string {
   return JSON.stringify(schema.describe());
 }
@@ -69,9 +84,13 @@ export function decodeValue<T>(schema: Schema<T>, value: unknown): T {
   return schema.parse(value, "decode", []).value;
 }
 
-// Fields the current projection left out, or undefined while encoding strictly.
-// Parsing is synchronous, so one slot covers a whole nested value.
-let omitted: Set<string> | undefined;
+// Parsing is synchronous. Strict encoding and all decoding leave this unset.
+// Count registered fields during the parse. A single omitted parent can hide
+// an entire valid subtree with many local extensions.
+function projection() {
+  return { kept: 0, dropped: new Set<string>() };
+}
+let projecting: ReturnType<typeof projection> | undefined;
 
 function fieldPath(path: Path) {
   return path.filter(part => typeof part === "string").join(".");
@@ -92,13 +111,13 @@ export function projectValue<T>(schema: Schema<T>, value: unknown): Parsed<T> & 
   } catch (error) {
     if (!(error instanceof SchemaError)) throw error;
   }
-  const outer = omitted;
-  const dropped = new Set<string>();
-  omitted = dropped;
+  const outer = projecting;
+  const trial = projection();
+  projecting = trial;
   try {
-    return { ...schema.parse(value, "encode", []), dropped: [...dropped] };
+    return { ...schema.parse(value, "encode", []), dropped: [...trial.dropped] };
   } finally {
-    omitted = outer;
+    projecting = outer;
   }
 }
 
@@ -310,14 +329,14 @@ export function struct<S extends Shape>(
       } else if (local) {
         for (const key of Object.keys(local)) {
           if (Object.hasOwn(shape, key)) continue;
-          if (!omitted) fail("unknown", [...path, key], "registered field");
-          if (local[key] !== undefined) omitted.add(fieldPath([...path, key]));
+          if (!projecting) fail("unknown", [...path, key], "registered field");
+          if (local[key] !== undefined) projecting.dropped.add(fieldPath([...path, key]));
         }
       } else return fail("type", path, "record");
       const value: Record<string, unknown> = {};
       const wire = new Map<number, DetCbor>();
       for (const { name, key, schema } of fields) {
-        if (source ? !source.has(key) : !Object.hasOwn(local!, name) || (omitted && local![name] === undefined)) {
+        if (source ? !source.has(key) : !Object.hasOwn(local!, name) || (projecting && local![name] === undefined)) {
           if (schema.optional) continue;
           return fail("missing", [...path, name], "required field");
         }
@@ -325,6 +344,7 @@ export function struct<S extends Shape>(
         value[name] = parsed.value;
         wire.set(key, parsed.wire);
       }
+      if (projecting) projecting.kept += wire.size;
       // Every required field passed its own parser and only declared keys were copied.
       return { value: value as Fields<S>, wire };
     },
@@ -350,27 +370,34 @@ export function union<T extends readonly Schema[]>(...variants: T): Schema<Infer
       // the one that keeps the most. An exact match leaves out nothing. A field
       // that another variant registers, but whose value it refused, is not
       // drift: leaving it out would send a different answer.
-      const outer = omitted;
-      let closest: { parsed: Parsed<Infer<T[number]>>; dropped: Set<string> } | undefined;
+      const outer = projecting;
+      let closest: { parsed: Parsed<Infer<T[number]>>; kept: number; dropped: Set<string> } | undefined;
       const refused: { error: SchemaError; dropped: Set<string> }[] = [];
       try {
         for (const schema of variants) {
-          const dropped = outer && new Set<string>();
-          omitted = dropped;
+          const trial = outer && projection();
+          projecting = trial;
           try {
             const parsed = schema.parse(input, mode, path) as Parsed<Infer<T[number]>>;
-            if (!dropped?.size) return parsed;
-            if (!closest || dropped.size < closest.dropped.size) closest = { parsed, dropped };
+            if (!trial) return parsed;
+            if (!trial.dropped.size) {
+              if (outer) outer.kept += trial.kept;
+              return parsed;
+            }
+            if (!closest || trial.kept > closest.kept
+              || (trial.kept === closest.kept && trial.dropped.size < closest.dropped.size)) {
+              closest = { parsed, ...trial };
+            }
           } catch (error) {
             if (!(error instanceof SchemaError)) throw error;
-            if (dropped) refused.push({ error, dropped });
+            if (trial) refused.push({ error, dropped: trial.dropped });
             if (!best || error.path.length > best.path.length) best = error;
           }
         }
       } finally {
-        omitted = outer;
+        projecting = outer;
       }
-      if (closest) {
+      if (closest && outer) {
         const { dropped } = closest;
         for (const { error, dropped: local } of refused) {
           // The refused value sits in a field that was left out, at any depth.
@@ -385,7 +412,8 @@ export function union<T extends readonly Schema[]>(...variants: T): Schema<Infer
             if ((!at || name.startsWith(at + ".")) && !local.has(name)) throw error;
           }
         }
-        for (const name of dropped) outer?.add(name);
+        outer.kept += closest.kept;
+        for (const name of dropped) outer.dropped.add(name);
         return closest.parsed;
       }
       throw best ?? new SchemaError("tag", path, "union variant");

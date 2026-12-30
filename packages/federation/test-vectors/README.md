@@ -27,6 +27,21 @@ CONNECT v9 adds the `connect.image` family (`check` and `put`), the optional `co
 
 CONNECT v10 adds no operation. It adds the optional `launch` field to the PROJECT_DIRS roots scope, and lets a phone use six `thread.create` input fields that exist since v1.6.32. The compatibility test removes that field and finds the published signatures.
 
+CONNECT v11 adds the `connect.inbox` family, and an optional `inbox` field to the dashboard coverage and to the metadata of the `connect-owner` page. The vectors predate all of them.
+
+CONNECT v12 adds no operation. It adds the optional `joinRunning` field (key 25, previously named `connectSteer`) to `turn.start` and the optional `working` field to `thread.history`. Both suffixes are removed for the historical comparison. [The steering test](../../../apps/desktop/src/main/__tests__/connect-steer.property.test.ts) runs the phone's request through the owner's inbox and queue, and [the page tests](../../../scripts/connect-ios.test.mjs) check that neither field reaches a computer on v11. Desktop peers that negotiate core bit 13 also use key 25 with the same digest. The client and owner check the native grants independently. The [turn binding oracle](../../../apps/desktop/src/main/__tests__/connect-turn-binding.oracle.test.ts) pins the original CONNECT bytes.
+
+CONNECT v13 adds the `get` variant of `connect.image` and the optional `pictures` field of `thread.history`. The compatibility test removes that field and finds the published signatures.
+
+CONNECT v14 adds no operation. It adds the optional `activity` and `steps` fields to `thread.history`, which the same test removes. [The activity test](../../../apps/desktop/src/main/__tests__/connect-activity.property.test.ts) interleaves reads, pushed text and a provider whose history lags.
+CONNECT v15 adds the `connect.voice` family: `status`, `start`, `pull`, `push` and `end`. Its five signatures are pinned with the extensions. No desktop link carries them.
+
+CONNECT v16 adds no operation. It adds the optional `reopen` field to `todo.resolve`, which the compatibility test removes. [The reopen test](../../../apps/desktop/src/main/__tests__/connect-reopen.property.test.ts) runs it against the owner's to-do service, on the gateway and behind it, and against v15 on either.
+
+CONNECT v20 selects separate read-only THREAD_TODOS feeds by ID. Both `connect-factory` and `connect-dreaming` require NAVIGATION v5 and mask 3. Only the latter adds scoped scan and adoption data. The [gateway test](../../../apps/desktop/src/main/__tests__/connect-dreaming.oracle.test.ts) covers local and routed reads, v18 and v19 peers and replay of a reviewed repair. The ordinary to-do feed and commands retain their previous shapes.
+
+CONNECT v18 adds no operation. It adds the optional `stages` field to the `command.receipt` lookup for `thread.create` and to its receipt, which the compatibility test removes there and where `events.subscribe` and `queue.lookup` nest them. [The page test](../../../scripts/connect-ios-images.test.mjs) runs it on the gateway and behind it, and against v17 behind it.
+
 ## Executable examples
 
 The [application JSON](../../shared/src/contracts/pwf3-golden-vectors.json) holds 39 valid and 13 invalid or denied examples. Vitest checks the production TypeScript encoder, the shared schema codec, the desktop history projection and two Python producers. The application Python script constructs integer maps and expected errors from fixed inputs, including dispatch hash inputs, independently of JSON field order and the live registry. Swift decodes the same bytes, maps the expected names to explicit positions and checks the negative rules against their positive controls. Run Swift separately on a Swift host. The iOS application uses a TypeScript client behind a Swift shell. The standalone reader does not exercise that app.

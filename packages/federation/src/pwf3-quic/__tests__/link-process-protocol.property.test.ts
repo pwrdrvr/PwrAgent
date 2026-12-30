@@ -59,6 +59,14 @@ describe("link-process protocol & framing properties", () => {
     );
   });
 
+  it("assigns bulk the lowest priority on the five independent QUIC streams", () => {
+    const start = buildStartMessage({ role: "dial" }, {
+      certPkcs8: "cert", peerPin: "pin", supportsVpnPreference: false,
+    });
+    expect(start.streams).toBe(5);
+    expect(start.streamPriorities).toEqual([40, 30, 20, 25, 0]);
+  });
+
   it("matches reference newline splitting across arbitrary chunk boundaries", () => {
     const lineArb = fc.string({ minLength: 0, maxLength: 64 }).filter(s => !s.includes("\n"));
     const splitPointsArb = fc.array(fc.integer({ min: 0, max: 256 }), { maxLength: 32 });

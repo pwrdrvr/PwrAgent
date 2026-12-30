@@ -1,3 +1,4 @@
+import { memoryActionReceipts } from "./helpers/connect-receipts";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
@@ -15,7 +16,7 @@ import {
 } from "../../../../../packages/federation/relay/viewer";
 import { phoneOptions } from "@pwragent/federation/pwf3-transport/connect-host";
 import { Session } from "@pwragent/federation/pwf3-transport/session";
-import { opaqueConnectProjectKey, type ConnectBackendChoice, type ConnectTodoPort } from "../federation/connect-actions";
+import { ConnectActions, opaqueConnectProjectKey, type ConnectBackendChoice, type ConnectTodoPort } from "../federation/connect-actions";
 import { ConnectReads } from "../federation/connect-reads";
 import { ThreadTodoError, ThreadTodoService } from "../thread-todos/thread-todo-service";
 
@@ -129,6 +130,28 @@ async function connectPair(options: {
   };
 }
 
+/** Hold the retry at the real command boundary, before its synchronous admission decision. */
+function gateRetryAdmission(requestId: string) {
+  const arrived = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const admitted = Promise.withResolvers<void>();
+  const command = ConnectActions.prototype.command;
+  let calls = 0;
+  const spy = vi.spyOn(ConnectActions.prototype, "command").mockImplementation(async function (this: ConnectActions, ...args) {
+    if (args[1] && args[2].get(3) === requestId && ++calls === 2) {
+      arrived.resolve();
+      await release.promise;
+      // command selects inFlight or a durable receipt before returning its promise.
+      // Observe that decision without waiting for the shared action to finish.
+      const result = command.apply(this, args);
+      admitted.resolve();
+      return result;
+    }
+    return command.apply(this, args);
+  });
+  return { arrived: arrived.promise, admitted: admitted.promise, release: release.resolve, restore: () => spy.mockRestore() };
+}
+
 function makeFixture(overrides: {
   backends?: ConnectBackendChoice[];
   threads?: Array<{ id: string; source: "codex" | "claude"; title: string; updatedAt: number }>;
@@ -176,7 +199,8 @@ function makeFixture(overrides: {
       { id: "codex", label: "Codex", defaultModel: "gpt-5.4" },
       { id: "claude", label: "Claude Code" },
     ],
-    createThread: createdCalls,
+    actionReceipts: memoryActionReceipts().actionReceipts,
+    prepareThread: async request => () => createdCalls(request),
     todos: todosPort,
     index: async () => ({
       threads: overrides.threads ?? [
@@ -561,7 +585,7 @@ describe("Connect v5 thread creation and to-do cards", () => {
     ), { numRuns: 20 });
   });
 
-  it("DST: coalesced in-flight retries preserve exact ThreadTodoError codes and survive first-stream disconnect", async () => {
+  it.each(["in flight", "after retirement"] as const)("DST: a retry admitted %s preserves the conflict code with one action", async schedule => {
     const todo: ThreadTodo = {
       id: "todo-race",
       backend: "codex",
@@ -574,32 +598,55 @@ describe("Connect v5 thread creation and to-do cards", () => {
       action: { type: "start_review" },
     };
 
-    // Case 1: coalesced retry during a failing in-flight command receives the exact ERR_CONFLICT + detail.
+    const reqId = randomUUID();
+    const retry = gateRetryAdmission(reqId);
+    const started = Promise.withResolvers<void>();
     const gateFail = Promise.withResolvers<void>();
     const runAction = vi.fn(async () => {
+      started.resolve();
       await gateFail.promise;
       throw new ThreadTodoError("conflict", "Card already updated");
     });
     const { reads: failReads } = makeFixture({ todos: [todo], runAction });
     const conn1 = await connectPair({ reads: failReads, scopes: 15n });
     try {
-      const reqId = randomUUID();
       const req = await todoActionDispatch(conn1.hostId, { id: "thread-1", backend: "codex" }, reqId, Date.now(), "todo-race", 5000, "start_review");
-      const p1 = conn1.viewer.read("command.dispatch", req);
-      await vi.waitFor(() => expect(runAction).toHaveBeenCalledTimes(1));
-      const p2 = conn1.viewer.read("command.dispatch", req);
-      await new Promise(resolve => setTimeout(resolve, 10));
+      const p1 = conn1.viewer.read("command.dispatch", req).catch((error: unknown) => error);
+      await started.promise;
+      const p2 = conn1.viewer.read("command.dispatch", req).catch((error: unknown) => error);
+      await retry.arrived;
+      if (schedule === "after retirement") {
+        // Pin the reported race: p2 started, but p1 fails and retires before p2 is admitted.
+        // At c51d95c0 this ran the action twice; durable refusal replay must keep it at one.
+        gateFail.resolve();
+        await expect(p1).resolves.toMatchObject({ code: WireErrorCode.ERR_CONFLICT, detail: "Card already updated" });
+      }
+      retry.release();
+      await retry.admitted;
       gateFail.resolve();
-      await expect(p1).rejects.toMatchObject({ code: WireErrorCode.ERR_CONFLICT, detail: "Card already updated" });
-      await expect(p2).rejects.toMatchObject({ code: WireErrorCode.ERR_CONFLICT, detail: "Card already updated" });
+      await expect(p1).resolves.toMatchObject({ code: WireErrorCode.ERR_CONFLICT, detail: "Card already updated" });
+      const error = await p2;
+      expect(error).toBeInstanceOf(ReadError);
+      expect(error).toMatchObject({ code: WireErrorCode.ERR_CONFLICT });
       expect(runAction).toHaveBeenCalledTimes(1);
+      // Live coalescing keeps the original detail. Durable refusal replay stores only the typed code.
+      if (schedule === "in flight") expect(error).toMatchObject({ detail: "Card already updated" });
+      else expect(error).toMatchObject({ detail: undefined });
     } finally {
+      retry.release();
+      gateFail.resolve();
       conn1.close();
+      retry.restore();
     }
+  });
 
-    // Case 2: first stream disconnects mid-create while second stream retries same requestId -> single creation.
+  it("DST: a coalesced create retry survives first-stream disconnect", async () => {
+    const reqId = randomUUID();
+    const retry = gateRetryAdmission(reqId);
+    const started = Promise.withResolvers<void>();
     const gateCreate = Promise.withResolvers<void>();
     const createThread = vi.fn(async () => {
+      started.resolve();
       await gateCreate.promise;
       return { threadId: "created-once", backend: "codex" as const, executionMode: "default" as const };
     });
@@ -609,13 +656,14 @@ describe("Connect v5 thread creation and to-do cards", () => {
     const cA = await connectPair({ reads: createReads, scopes: 15n, host: sharedHost, device: sharedDevice });
     const cB = await connectPair({ reads: createReads, scopes: 15n, host: sharedHost, device: sharedDevice });
     try {
-      const reqId = randomUUID();
-      const reqA = await createThreadDispatch(cA.hostId, reqId, 1700000000000, "codex", "scratch");
-      const reqB = await createThreadDispatch(cB.hostId, reqId, 1700000000000, "codex", "scratch");
+      const reqA = await createThreadDispatch(cA.hostId, reqId, Date.now(), "codex", "scratch");
+      const reqB = await createThreadDispatch(cB.hostId, reqId, Date.now(), "codex", "scratch");
       const pA = cA.viewer.read("command.dispatch", reqA).catch(() => "aborted");
-      // Wait for request A to enter createThread before retrying on connection B and dropping A.
-      await vi.waitFor(() => expect(createThread).toHaveBeenCalledTimes(1));
+      await started.promise;
       const pB = cB.viewer.read("command.dispatch", reqB);
+      await retry.arrived;
+      retry.release();
+      await retry.admitted;
       cA.close();
       gateCreate.resolve();
       const [resA, resB] = await Promise.all([pA, pB]);
@@ -623,8 +671,11 @@ describe("Connect v5 thread creation and to-do cards", () => {
       expect((resB.get(9) as Map<number, unknown>).get(1)).toBe("created-once");
       expect(createThread).toHaveBeenCalledTimes(1);
     } finally {
+      retry.release();
+      gateCreate.resolve();
       cA.close();
       cB.close();
+      retry.restore();
     }
   });
 

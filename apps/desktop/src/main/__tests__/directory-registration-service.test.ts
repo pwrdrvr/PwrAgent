@@ -102,6 +102,27 @@ function statFile(): Promise<{ isDirectory: () => boolean }> {
 }
 
 describe("registerDirectoryFromDisk", () => {
+  it.each([
+    { currentBranch: "main", syncState: "untracked" as const },
+    null,
+  ])("returns the status read while registering a folder: %s", async (gitStatus) => {
+    const ensure = buildEnsureSpy();
+    const baseEnsure = ensure.getMockImplementation()!;
+    ensure.mockImplementation(async (request) => ({
+      ...await baseEnsure(request),
+      gitStatus,
+      gitStatusFetchedAt: 123,
+    }));
+    const result = await registerDirectoryFromDisk({ path: "/tmp/sample" }, {
+      ensureDirectoryLaunchpad: ensure,
+      statPath: statDir,
+      runGit: async () => { throw new Error("not a repository"); },
+    });
+    assertOk(result);
+    expect(result).toHaveProperty("gitStatus", gitStatus);
+    expect(result).toHaveProperty("gitStatusFetchedAt", 123);
+  });
+
   it("seeds a launchpad and returns canonical metadata for a git repo", async () => {
     const ensure = buildEnsureSpy();
     const runGit = vi.fn<

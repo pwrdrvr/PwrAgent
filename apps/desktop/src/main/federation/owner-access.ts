@@ -86,7 +86,7 @@ export type FactoryFleetFederation = Port<
 > & Remote<"readFactoryPeerStatus" | "configureFactoryPeer">;
 /** What a coordinator may ask one owner while handing it an item. */
 export type FactoryDispatchRemote = Pick<FederationRemoteBackendClient,
-  "readThread" | "startThread" | "startTurn" | "readFactoryPeerLocalItems" | "dispatchFactoryPeerThread">;
+  "readThreadMetadata" | "startThread" | "startTurn" | "readFactoryPeerLocalItems" | "dispatchFactoryPeerThread">;
 
 export type MessagingOwner = Port<
   "consumeMessagingFile" | "knownLocalInstanceId" | "localFederationInstanceId"
@@ -272,9 +272,10 @@ export type MaintenanceOwner = Port<
 export const getMaintenanceOwner = (): MaintenanceOwner => getDesktopFederationRuntime();
 
 export type ConnectOwner = Port<
-  "connectBridge" | "connectGateway" | "connectedPeerTargets" | "getDurableTurnRequest"
+  "connectBridge" | "connectGateway" | "connectedPeerTargets" | "phoneResources" | "phoneOperations" | "getDurableTurnRequest"
   | "localFederationDisplayName" | "localFederationInstanceId" | "onPeerLabelsChanged"
-  | "onRemoteBackendEvent" | "openPhoneLink" | "phoneOmissions" | "setEventSubscriptions" | "submitDurableTurnRequest"
+  | "onRemoteBackendEvent" | "openPhoneLink" | "phoneOmissions" | "setEventSubscriptions" | "setPhoneIngress"
+  | "submitDurableTurnRequest"
 >;
 export const getConnectOwner = (): ConnectOwner => getDesktopFederationRuntime();
 
@@ -294,7 +295,10 @@ export type ThreadToolsOwner = Port<
   | "readFederationTelemetry" | "remoteNavigationLaunchpadConfig"
   | "remoteNavigationQueryPage" | "remoteNavigationSelectedDetail"
   | "requireThreadFileRoute" | "threadServices"
-> & Remote<keyof ThreadToolBackend> & { localBackend(): ThreadToolBackend };
+> & Remote<keyof ThreadToolBackend | "readThreadMetadata"> & {
+  localBackend(): ThreadToolBackend;
+  shutdown?: Pick<DesktopFederationRuntime["shutdown"], "localNotice">;
+};
 export const getThreadToolsOwner = (): ThreadToolsOwner => getDesktopFederationRuntime();
 
 export function threadCommands(target: FederationTarget | undefined,

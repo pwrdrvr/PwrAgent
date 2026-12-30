@@ -27,6 +27,7 @@ import {
   LocalCommandFields,
   LocalCommandTestResult,
   emptyLocalCommandDraft,
+  eventDiscoveryMessage,
   localCommandDraftFromCommandLine,
   localCommandDraftFromParsedStdio,
   localCommandDraftReady,
@@ -396,7 +397,8 @@ export function McpAddServerCard(props: {
   githubAvailable: boolean;
   request: McpAddRequest;
   /** Called after a connection is created. The page reloads, reveals it and starts its sign-in. */
-  onAdded: (connection: McpConnectionStatus) => Promise<void>;
+  /** `notice` is what the form learned that closing it would hide. */
+  onAdded: (connection: McpConnectionStatus, notice?: string) => Promise<void>;
   /** Called after a batch add created at least one connection. */
   onBatchAdded: (added: McpConnectionStatus[]) => Promise<void>;
   onOpenGithub: (prefill: string | GithubSetupPrefill) => void;
@@ -814,10 +816,10 @@ export function McpAddServerCard(props: {
     return true;
   };
 
-  const finishAdded = async (connection: McpConnectionStatus) => {
+  const finishAdded = async (connection: McpConnectionStatus, notice?: string) => {
     reset();
     setOpen(false);
-    await props.onAdded(connection);
+    await props.onAdded(connection, notice);
   };
 
   const submitRemote = async () => {
@@ -956,7 +958,11 @@ export function McpAddServerCard(props: {
     }
   };
 
-  const createLocal = async (fallbackName?: string, expectedSubmitSeq?: number) => {
+  const createLocal = async (
+    fallbackName?: string,
+    expectedSubmitSeq?: number,
+    tested?: Extract<TestMcpStdioConnectionResponse, { ok: true }>,
+  ) => {
     const api = props.desktopApi?.createMcpConnection;
     if (!api) {
       setError("Adding MCP connections is unavailable in this build.");
@@ -977,7 +983,11 @@ export function McpAddServerCard(props: {
       const response = await api({ displayName, stdio: localCommandLaunchInput(localDraft) });
       if (submitSeq !== submitSeqRef.current) return;
       setPending(undefined);
-      await finishAdded(response.connection);
+      const events = tested?.eventDiscovery;
+      await finishAdded(response.connection, !events ? undefined
+        : events === "available"
+          ? `${displayName} was added with MCP Events.`
+          : `${displayName} was added. ${eventDiscoveryMessage(events)}`);
     } catch (caught) {
       if (submitSeq !== submitSeqRef.current) return;
       setPending(undefined);
@@ -1000,7 +1010,7 @@ export function McpAddServerCard(props: {
       tested.serverName,
       name,
     );
-    await createLocal(derived, submitSeq);
+    await createLocal(derived, submitSeq, tested);
   };
 
   const submitBatch = async () => {

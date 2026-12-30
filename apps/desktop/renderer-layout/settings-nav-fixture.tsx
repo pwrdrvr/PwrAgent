@@ -55,7 +55,8 @@ if (baseSnapshot && params.get("gateway") === "off") {
 const directScenario = params.get("direct");
 if (baseSnapshot && directScenario) {
   const { federation } = baseSnapshot;
-  federation.mode = { value: "client", source: "config" };
+  federation.mode = { value: directScenario === "phones" ? "gateway" : "client", source: "config" };
+  if (directScenario === "phones") federation.pwrdrvrConnectPhones = { value: true, source: "config" };
   if (directScenario !== "v3off") federation.protocolMode = { value: "auto", source: "config" };
   if (!["old", "v3off", "off"].includes(directScenario)) federation.directConnections = { value: true, source: "config" };
 }
@@ -274,7 +275,11 @@ async function connectScenario(request: CloudflareSetupRequest): Promise<Cloudfl
   };
   const invite = { url: "https://studio.example.test/pair#synthetic-invite", nonce: "nonce-1", expires: Date.now() + 300_000 };
   const status: Record<string, CloudflareSetupStatus> = {
-    published: { ...gateway, connect: phones },
+    published: { ...gateway, connect: { ...phones,
+      relayGateway: "pwr_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      devices: phones.devices!.map(device => ({ ...device, key: device.key.padEnd(43, "A") })),
+      omitted: [{ label: "Office", reason: "relayed" }],
+    } },
     invite: { ...gateway, connected: true, connect: inviteDismissed ? phones : { ...phones, invite } },
     candidate: { ...gateway, connect: { ...phones, invite: { ...invite, candidate: { key: "a9b8c7d6e5f4", code: "482 913" } } } },
     failing: {
@@ -340,6 +345,7 @@ function directConnections(state: string): FederationDirectConnectionsStatus {
     wait: { ...signedOut, account: "signing_in" },
     failed: { ...signedOut, notice: "sign_in_expired" },
     in: { ...signedIn, presence: "online" },
+    phones: { ...signedIn, presence: "online" },
     offline: { ...signedIn, presence: "waiting" },
     revoked: { ...signedOut, notice: "device_revoked" },
   };

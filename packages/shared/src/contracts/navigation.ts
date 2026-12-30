@@ -182,6 +182,8 @@ export type NavigationThreadSummary = AppServerThreadSummary & {
    * dev server). The row shows a quiet mark; the thread is not working.
    */
   hasAgentCommands?: boolean;
+  /** Earliest live Antigravity timer. Never carries the wake prompt. */
+  scheduledReturn?: { at?: number; recurring: boolean; waiting: boolean };
   inbox: ThreadInboxState;
   /**
    * Normalized host/owner/repository identity resolved from the thread's
@@ -264,11 +266,13 @@ export type NavigationThreadSummary = AppServerThreadSummary & {
    */
   dependencyReview?: true;
   /**
-   * An active Continue After wait on this thread has a `marked_done`
-   * prerequisite whose thread holds it on the operator (`blockedOn:
-   * "operator"`): nothing moves until the operator acts or marks it done.
-   * Set by the owner on navigation rows; absent from owners that predate
-   * it. Like a held message, it makes the thread an Attention member.
+   * This thread asks the operator to act, and Continue After waits are
+   * blocked until then: it holds a `marked_done` wait on it with `blockedOn:
+   * "operator"`. The waiting thread wears it instead when the prerequisite
+   * cannot show the request (`threadDependencyRequestShownOnPrerequisite`),
+   * and always from owners that predate requests. Set by the owner on
+   * navigation rows; absent from owners that predate holds. Like a held
+   * message, it makes the thread an Attention member.
    */
   dependencyBlocked?: true;
   /**
@@ -1003,7 +1007,7 @@ export const DEFAULT_NAVIGATION_BROWSE_MODE: NavigationBrowseMode = "inbox";
  * - `delivery`: a Continue After delivery needs the operator's review
  *   (`dependencyReview`). Like `held`, such threads are Attention members
  *   even once read. Shown in the card only when non-zero.
- * - `blocked`: a Continue After prerequisite is held on the operator
+ * - `blocked`: asks the operator to act while other threads wait
  *   (`dependencyBlocked`). Like `held`, such threads are Attention members
  *   even once read. Shown in the card only when non-zero.
  * - `waiting`: has an active Continue After registration
@@ -1181,7 +1185,7 @@ export function isNavigationQueuedTurnHeld(
 
 /**
  * The thread waits on the operator outside a turn: a held message, a
- * Continue After delivery to review, or a prerequisite held on the operator.
+ * Continue After delivery to review, or a request other threads wait on.
  * Any makes it an Attention member, even once read and through Snooze, as
  * an approval does.
  */
@@ -2221,6 +2225,8 @@ export type NavigationDirectorySummary = {
   needsAttentionCount: number;
   latestUpdatedAt?: number;
   gitStatus?: NavigationDirectoryGitStatus;
+  /** Owner sample time, independent of the index page's observation. */
+  gitStatusFetchedAt?: number;
   launchpad?: NavigationLaunchpadDraft;
   /**
    * User-curated position in the pinned section of the Directories
@@ -3009,6 +3015,7 @@ export type NavigationRow = {
   hasBackgroundTasks?: boolean;
   /** Owner-projected commands that outlived their turn without waking the agent. */
   hasAgentCommands?: boolean;
+  scheduledReturn?: NavigationThreadSummary["scheduledReturn"];
   inbox: ThreadInboxState;
   projectKey?: string;
   checkoutProject?: NavigationCheckoutProject;
@@ -3038,7 +3045,7 @@ export type NavigationRow = {
   dependencyWaiting?: true;
   /** A Continue After delivery needs the operator's review. Absent from older owners. */
   dependencyReview?: true;
-  /** A Continue After prerequisite is held on the operator. Absent from older owners. */
+  /** Asks the operator to act while other threads wait. Absent from older owners. */
   dependencyBlocked?: true;
   parentThreadId?: ThreadIdentifier;
   parentThreadBackend?: AppServerBackendKind;
@@ -3192,6 +3199,8 @@ export type NavigationDirectoryRow = {
    * owner that does not report a thread's project.
    */
   peerProject?: NavigationPeerProject;
+  /** Time of the cached Git sample on the owning machine. */
+  gitStatusFetchedAt?: number;
   gitStatus?: {
     currentBranch?: string;
     defaultBranch?: string;
@@ -3706,6 +3715,7 @@ export type NavigationLaunchpadConfigResponse = {
   directoryKey?: string;
   launchpad?: NavigationLaunchpadConfiguration;
   directoryGitStatus?: NavigationDirectoryGitStatus;
+  gitStatusFetchedAt?: number;
   unchanged?: boolean;
 };
 

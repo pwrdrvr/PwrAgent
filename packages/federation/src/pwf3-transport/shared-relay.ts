@@ -2,6 +2,7 @@ import WebSocket from "ws";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { Pin } from "../pwf3-crypto/index";
 import type { IceServer } from "../pwf3-quic/link-process";
+import { acceptPipe, RecordPipe, type PipeOutcome } from "../pwf3-quic/record-pipe";
 import { acceptUpgrades, dialUpgrade, offersUpgrade, type QuicOptions, type Upgraded } from "../pwf3-quic/upgrade";
 import { Session, type Options } from "./session";
 
@@ -15,7 +16,9 @@ const sessionProtocol = "pwrconnect.session.v1";
 const ticketPrefix = "pwrconnect-ticket.";
 const recordLimit = 65559;
 // Both directions share the service's rate, and going over it ends the session.
-// Each side stays below half of the rate and below half of the burst.
+// Each side stays below half of the rate and below half of the burst. The burst
+// is two seconds' worth and never less than two frames, so the one record that
+// a side may always send fits at any rate.
 const rateShare = 0.45;
 const burstSeconds = 0.75;
 const keepaliveMs = 30000;
@@ -47,6 +50,14 @@ export interface RelayOptions extends Options {
   /** Native QUIC for this link. The service's ICE servers are added to it. */
   quic?: QuicOptions;
   observeQuic?: Parameters<typeof acceptUpgrades>[4];
+  /**
+   * Native QUIC for a phone. It moves only the records of the one session, where
+   * `quic` replaces the session. Used by the side that answers.
+   */
+  pipe?: QuicOptions;
+  observePipe?: (outcome: PipeOutcome) => void;
+  /** The session ended, also one that never became ready. */
+  closed?: (session: Session) => void;
   /** Pin changes must reach a live session, whichever carrier it uses. */
   subscribePins: (refresh: () => void) => () => void;
 }
@@ -111,14 +122,17 @@ export class RelaySilence {
 
 /** Resolves once both devices are present and the peer is authenticated. */
 export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortSignal, waitMs = 30000): Promise<RelayLink> {
-  const { pin, observeQuic, subscribePins, ...sessionOptions } = options;
-  const quic = options.quic && { ...options.quic, iceServers: [...options.quic.iceServers ?? [], ...join.iceServers] };
+  const { pin, observeQuic, observePipe, closed, subscribePins, ...sessionOptions } = options;
+  const served = (own: QuicOptions | undefined) => own && { ...own, iceServers: [...own.iceServers ?? [], ...join.iceServers] };
+  const quic = served(options.quic), direct = pin ? undefined : served(options.pipe);
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
     const url = new URL(join.url);
     const local = url.hostname === "127.0.0.1" || url.hostname === "[::1]";
     if (url.protocol !== "wss:" && !(local && url.protocol === "ws:")) throw new RelayError("unavailable");
     if (!join.relay || join.relay.maxFrameBytes < recordLimit) throw new RelayError("unavailable");
+    // Nothing could be sent after the first burst, and no wait for it would end.
+    if (!(join.relay.bytesPerSecond > 0)) throw new RelayError("unavailable");
     const pace = new RelayPace(join.relay.bytesPerSecond);
     const socket = new WebSocket(url, [sessionProtocol, ticketPrefix + join.ticket], {
       perMessageDeflate: false, maxPayload: join.relay.maxFrameBytes, followRedirects: false, handshakeTimeout: 10000,
@@ -126,6 +140,7 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
       closeTimeout: 2000,
     } as WebSocket.ClientOptions);
     let session: Session | undefined;
+    let pipe: RecordPipe | undefined;
     let reason: RelayEnd | undefined;
     let settle!: (reason: RelayEnd) => void;
     const ended = new Promise<RelayEnd>(done => { settle = done; });
@@ -157,6 +172,8 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
       for (const pending of timers) clearTimeout(pending);
       signal.removeEventListener("abort", stop);
       session?.close();
+      if (session) closed?.(session);
+      pipe?.close();
       for (const next of moved) next.close();
       reject(new RelayError(cause));
       settle(cause);
@@ -204,20 +221,33 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
       silence.hear();
       socket.resume();
     };
+    const write = (bytes: Uint8Array, done: () => void) => {
+      const send = () => {
+        if (reason) return;
+        socket.send(bytes, { binary: true }, error => error ? finish("lost") : done());
+      };
+      const wait = pace.take(bytes.length);
+      if (wait) later(send, wait);
+      else send();
+    };
     const begin = () => {
+      pipe = direct && new RecordPipe({
+        first: true,
+        relay: write, receive: record => session!.receive(record, true),
+        broken: () => session!.close(E.ERR_PEER_DISCONNECTED),
+      });
       session = new Session({
         relayed: true,
-        write(bytes, done) {
-          const send = () => {
-            if (reason) return;
-            socket.send(bytes, { binary: true }, error => error ? finish("lost") : done());
-          };
-          const wait = pace.take(bytes.length);
-          if (wait) later(send, wait);
-          else send();
+        write: (bytes, done) => pipe ? pipe.write(bytes, done) : write(bytes, done),
+        pause() {
+          pipe?.pause();
+          // Only a close can still arrive there after a move.
+          if (!pipe?.arrived) socket.pause();
         },
-        pause: () => socket.pause(),
-        resume: read,
+        resume() {
+          read();
+          pipe?.resume();
+        },
         close(code) {
           if (reason) return;
           // A closed session never resumes, but the service can still revoke.
@@ -231,12 +261,13 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
           else if (!moved.size) later(() => { if (!moved.size) stop(); }, switchMs);
         },
       }, {
-        ...sessionOptions, features: offersUpgrade(options.features, quic),
+        ...sessionOptions, features: offersUpgrade(options.features, quic ?? direct),
         ready(active) {
           clearTimeout(timer);
           if (pin) active.freeze();
           options.ready?.(active);
           if (!pin && quic) acceptUpgrades(active, follow, quic, stopping.signal, observeQuic);
+          else if (pipe && direct) acceptPipe(active, pipe, direct, AbortSignal.any([stopping.signal, active.signal]), observePipe);
           resolve(link(active));
         },
       }, pin);
@@ -247,6 +278,7 @@ export function openRelay(join: RelayJoin, options: RelayOptions, signal: AbortS
       if (reason || !Buffer.isBuffer(data)) return;
       if (binary) {
         if (data.length === closeBytes) session?.close();
+        else if (pipe) pipe.frame(data);
         else if (session) session.receive(data, true);
         return;
       }

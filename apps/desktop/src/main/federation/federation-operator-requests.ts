@@ -160,7 +160,8 @@ export class FederatedOperatorRequestService {
 
 // Never infer support from a saved migration or a routed directory entry.
 // Questions and approvals are independently authorized and independently split.
-async function readParts<T extends object>(query: QueueRead, read: (request: QueueRead) => Promise<QueueReply<T>>,
+/** Reads every named thread, in as many requests as the owner needs to answer. */
+export async function readParts<T extends object>(query: QueueRead, read: (request: QueueRead) => Promise<QueueReply<T>>,
   onFailure?: (error: unknown) => void): Promise<T[]> {
   const rest = query.batchThreads;
   try {

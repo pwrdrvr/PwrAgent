@@ -127,7 +127,7 @@ export class DurableTurnRequestService {
       ? ALLOWED_DURABLE_STEER_KEYS
       : ALLOWED_DURABLE_TURN_KEYS;
     if (Object.keys(request).some((key) => !allowed.has(key))
-      || ("delivery" in request && request.delivery !== undefined && request.delivery !== "new_turn")
+      || ("delivery" in request && request.delivery !== undefined && request.delivery !== "new_turn" && request.delivery !== "steer")
       || ("reviewFix" in request && request.reviewFix !== undefined && typeof request.reviewFix !== "boolean")
       || ("clientUserMessageId" in request && request.clientUserMessageId !== undefined
         && (typeof request.clientUserMessageId !== "string" || !request.clientUserMessageId || request.clientUserMessageId.length > 512))) this.fail("request_invalid");
@@ -220,7 +220,8 @@ export class DurableTurnRequestService {
     try {
       const response = operation === "steerTurn"
         ? await this.options.steer!({ ...(request as DurableSteerPayload), requestId: admitted.queueEntryId }, this.originalScope(scope))
-        : await this.options.dispatch({ ...(request as DurableTurnPayload), delivery: "new_turn", queueEntryId: admitted.queueEntryId }, scope);
+        : await this.options.dispatch({ ...(request as DurableTurnPayload),
+          delivery: (request as DurableTurnPayload).delivery ?? "new_turn", queueEntryId: admitted.queueEntryId }, scope);
       // Control error text may contain provider/private details. Keep only its code.
       const sanitized = "ok" in response && !response.ok
         ? { ...response, error: { code: response.error.code, message: `Steering could not be proved: ${response.error.code}.` } }
@@ -308,7 +309,7 @@ export class DurableTurnRequestService {
     turnId?: string;
     terminalStatus?: string;
   }): void {
-    if (!["started", "terminal", "failed", "cancelled"].includes(event.status)) return;
+    if (!["started", "terminal", "failed", "blocked", "cancelled"].includes(event.status)) return;
     // Queue availability (idle/notLoaded/unknown) is not a turn outcome.
     const outcome = event.status === "cancelled" || event.terminalStatus === "turn/cancelled" ? "cancelled"
       : event.terminalStatus === "turn/failed" ? "failed"
@@ -327,8 +328,9 @@ export class DurableTurnRequestService {
         this.write(row.scope, { ...receipt, state: "dispatched", updatedAt: this.now(), result: {
           backend: event.backend, threadId: event.threadId, queueEntryId: event.queueEntryId, turnId: event.turnId, queueStatus: "started",
         } });
-      } else if (event.status === "failed") {
-        // A submission failure is not proof that the provider rejected it.
+      } else if (event.status === "failed" || event.status === "blocked") {
+        // A submission failure is not proof that the provider rejected it. A
+        // blocked entry failed too, but stays queued until someone retries it.
         if (receipt.state !== "dispatched" && receipt.state !== "uncertain") {
           this.write(row.scope, { ...receipt, state: "uncertain", updatedAt: this.now() });
         }

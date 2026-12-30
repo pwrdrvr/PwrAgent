@@ -6,12 +6,16 @@ import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadSubAgentSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
+import { buildTokenMiserSavingsSummary } from "@pwragent/shared/token-miser-savings-summary";
 import type { RegistryContext } from "../app-server/registry-context";
 import { ThreadUsageLedger, type ThreadUsageLedgerHost } from "../app-server/thread-usage-ledger";
 import { indexTokenMiserCachedReplays, indexTokenMiserPricingLines } from "../app-server/token-miser-ledger-index";
 import { formatTaskMonitorNumber, formatTaskMonitorTokenCount } from "../app-server/thread-usage-math";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
+import {
+  eligibleStorageThreads, fenceStorageRetention, observeStorageArchive, STORAGE_GRACE_MS, storageDetailSlices,
+} from "../state/storage-maintenance";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { SqliteTokenMiserStorage } from "../storage/token-miser-storage-sqlite";
 import { TokenMiserStore } from "../token-miser/token-miser-store";
@@ -58,7 +62,7 @@ function fixture(database?: StateDb, tokenMiserStore?: TokenMiserStore) {
     ...registryContextStandIn(),
     stores: { usage: store, subAgents: store, toolAccounting: store }, lifecycle: { closed: false },
     emit: async () => {},
-  } as unknown as RegistryContext, {} as never, () => ({
+  } as unknown as RegistryContext, { managedReviewService: {} } as never, () => ({
     runtimeInstanceId: "fixture-owner", registrySessionId: "fixture-session", invalidateThreadListCache: () => {},
     tokenMiserStore,
   }) as unknown as ThreadUsageLedgerHost);
@@ -151,6 +155,202 @@ async function checkOverlappingFlushes(retrievedCharacters: number, failFirst: b
 }
 
 describe("Token Miser persistence work budgets", () => {
+  it.each(["during", "after"] as const)(
+    "does not requeue a gate when live pricing arrives %s the terminal save",
+    ownLedgerTest(async (timing) => {
+      const { db, store, ledger, internals } = fixture();
+      const entry = gate(1);
+      const entered = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<ThreadUsageLineRecord[]>();
+      vi.spyOn(store, "readTokenMiserGatePricingLines").mockImplementationOnce(() => {
+        entered.resolve();
+        return reply.promise;
+      });
+      ledger.rememberPendingTokenMiserInterception(entry);
+      const publishing = ledger.publishLiveTokenMiserLedgerEntryInOrder(entry);
+      if (timing === "during") {
+        // Terminal usage has drained. Finish the live read before the card write.
+        const getMany = store.getThreadSubAgents.bind(store);
+        vi.spyOn(store, "getThreadSubAgents").mockImplementationOnce(async (params) => {
+          reply.resolve([]);
+          await publishing;
+          return getMany(params);
+        });
+      }
+      try {
+        await entered.promise;
+        await ledger.flushPendingTokenMiserLedger({ threadId: THREAD });
+        reply.resolve([]);
+        await publishing;
+        expect(await store.listThreadSubAgents({ backend: "codex", threadId: THREAD })).toHaveLength(1);
+        expect({
+          cards: internals.liveTokenMiserSubAgents.size,
+          lines: internals.liveTokenMiserUsageLines.size,
+          buffered: ledger.pendingLiveThreadUsageLineRecords.size,
+        }).toEqual({ cards: 0, lines: 0, buffered: 0 });
+      } finally {
+        reply.resolve([]);
+        await publishing;
+        await ledger.flushLiveThreadUsageLines({ force: true });
+        db.close();
+      }
+    }),
+  );
+
+  it.each(["read", "card write", "usage write", "notification"] as const)(
+    "recovers overlapping helper usage exactly once across a failed terminal %s",
+    ownLedgerTest(async (failure) => {
+      vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+      const temp = createTempStateDb("pwragent-gate-retry-");
+      const { db, store, ledger } = fixture(StateDb.open(temp.dbPath));
+      const entry = gate(1);
+      const error = new Error("terminal failure");
+      const entered = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<ThreadUsageLineRecord[]>();
+      vi.spyOn(store, "readTokenMiserGatePricingLines").mockImplementationOnce(() => {
+        entered.resolve();
+        return reply.promise;
+      });
+      ledger.rememberPendingTokenMiserInterception(entry);
+      const publishing = ledger.publishLiveTokenMiserLedgerEntryInOrder(entry);
+      const getMany = store.getThreadSubAgents.bind(store);
+      vi.spyOn(store, "getThreadSubAgents").mockImplementationOnce(async (params) => {
+        // Finish live pricing after the initial usage drain and before persistence.
+        reply.resolve([]);
+        await publishing;
+        if (failure === "read") throw error;
+        if (failure === "card write") vi.spyOn(store, "upsertThreadSubAgents").mockRejectedValueOnce(error);
+        if (failure === "usage write") vi.spyOn(store, "upsertThreadUsageLines").mockRejectedValueOnce(error);
+        if (failure === "notification") vi.mocked(ledger.emitThreadPricingUpdated).mockRejectedValueOnce(error);
+        return getMany(params);
+      });
+      try {
+        await entered.promise;
+        await expect(ledger.flushPendingTokenMiserLedger({ threadId: THREAD })).rejects.toBe(error);
+        const durable = failure === "notification";
+        expect(ledger.pendingLiveThreadUsageLineRecords.size).toBe(durable ? 0 : 1);
+        const { writes } = await measureSqliteWrites(async () => {
+          await ledger.flushLiveThreadUsageLines({ force: true });
+          await ledger.flushLiveThreadUsageLines({ force: true });
+        });
+        expectSqliteWriteBudget({
+          scenario: durable ? "token-miser-helper-already-saved" : "token-miser-helper-retry",
+          note: "Two forced drains after terminal failure with one overlapping helper. Only an unsaved charge needs a retry.",
+          writes,
+        });
+        expect(ledger.pendingLiveThreadUsageLineRecords.size).toBe(0);
+        const usage = await store.readThreadPricing({ backend: "codex", threadId: THREAD });
+        expect(usage.lines).toMatchObject([{ sourceItemId: "system:token-miser:gate-1", totalTokens: 1_100 }]);
+      } finally {
+        reply.resolve([]);
+        await publishing;
+        await ledger.flushLiveThreadUsageLines({ force: true });
+        db.close();
+        removeTempStateDbDir(temp.tempDir);
+      }
+    }),
+  );
+
+  it("prices a burst of gates without walking the growing pending usage buffer per card", ownLedgerTest(async () => {
+    const { db, ledger } = fixture();
+    const pending = ledger.pendingLiveThreadUsageLineRecords;
+    const scans = vi.spyOn(pending, "values");
+    try {
+      for (let i = 0; i < 16; i++) {
+        const entry = gate(i);
+        ledger.rememberPendingTokenMiserInterception(entry);
+        await ledger.publishLiveTokenMiserLedgerEntryInOrder(entry);
+      }
+      expect(pending.size).toBe(16);
+      expect(scans).not.toHaveBeenCalled();
+    } finally {
+      await ledger.flushLiveThreadUsageLines({ force: true });
+      db.close();
+    }
+  }));
+
+  it("uses the pending parent model only for the matching backend and turn", ownLedgerTest(async () => {
+    const { db, ledger, internals } = fixture();
+    const entry = gate(1);
+    const parent = line(0, { usageTurnId: entry.turnId, model: "gpt-5.4" });
+    const readModel = async () => {
+      await ledger.publishLiveTokenMiserLedgerEntryInOrder(entry);
+      return internals.liveTokenMiserSubAgents.get(THREAD)?.get("system:token-miser:gate-1")
+        ?.tokenMiserAccounting?.originalModel;
+    };
+    try {
+      ledger.setPendingLiveThreadUsageLine("peer", {
+        backend: "acp:antigravity", line: { ...parent, backend: "acp:antigravity", usageLineId: "peer" }, observationSequence: 1,
+      });
+      expect(await readModel()).toBe(entry.parentModel);
+      ledger.setPendingLiveThreadUsageLine(parent.usageLineId, { backend: "codex", line: parent, observationSequence: 2 });
+      expect(await readModel()).toBe(parent.model);
+      ledger.setPendingLiveThreadUsageLine(parent.usageLineId, {
+        backend: "codex", line: { ...parent, usageTurnId: "another-turn" }, observationSequence: 3,
+      });
+      expect(await readModel()).toBe(entry.parentModel);
+    } finally {
+      await ledger.flushLiveThreadUsageLines({ force: true });
+      db.close();
+    }
+  }));
+
+  it("restores completed gates and pricing without process ownership or archived objects", ownLedgerTest(async () => {
+    const temp = createTempStateDb("pwragent-archived-gates-");
+    const thread = { backend: "codex" as const, threadId: THREAD };
+    let db = StateDb.open(temp.dbPath);
+    try {
+      const { internals, store } = fixture(db);
+      const storage = new SqliteTokenMiserStorage<TokenMiserObjectMetadata, TokenMiserCodeModeObservation>(db);
+      const entries = [gate(1), gate(2), { ...gate(3), helperUsage: undefined, disposition: "passed_through" as const }];
+      for (const entry of entries) storage.writeMetadata(entry);
+      await internals.persistTokenMiserLedgerEntries(entries);
+      const cards = await store.listThreadSubAgents(thread);
+      expect(cards).toHaveLength(3);
+      for (const card of cards) {
+        expect(card).toMatchObject({ status: "success", completedAt: card.createdAt });
+        expect(card).not.toHaveProperty("ownerRuntimeInstanceId");
+        expect(card).not.toHaveProperty("ownerRegistrySessionId");
+      }
+
+      // A previous version's card can coexist without a rewrite on restore.
+      const legacy = { ...cards[0]!, ownerRuntimeInstanceId: "old-owner", ownerRegistrySessionId: "old-session" };
+      await store.upsertThreadSubAgents({ ...thread, subAgents: [legacy] });
+      const revision = await store.readThreadSubAgentRevision(thread);
+      await internals.persistTokenMiserLedgerEntries(entries);
+      expect(await store.readThreadSubAgentRevision(thread)).toEqual(revision);
+      const page = { ...thread, lens: "token-miser" as const, visibleSince: 0, offset: 0, limit: 10 };
+      const before = await store.listThreadSubAgentLensPage(page);
+      expect(before).toHaveLength(3);
+      expect(before).toContainEqual(legacy);
+      const savings = buildTokenMiserSavingsSummary({ gateAccountings: before.map(card => card.tokenMiserAccounting) });
+      expect(savings).toBeDefined();
+      const usage = (await store.readThreadPricing(thread)).lines;
+      expect(usage).toHaveLength(2);
+
+      observeStorageArchive(db.raw, thread.backend, THREAD, true, AT + 10);
+      expect(eligibleStorageThreads(db.raw, [thread], AT + 10 + STORAGE_GRACE_MS)).toEqual([thread]);
+      db.raw.transaction(() => {
+        fenceStorageRetention(db.raw, thread);
+        for (const slice of storageDetailSlices(db.raw, thread)) slice.run();
+      })();
+      expect(db.raw.prepare("SELECT count(*) FROM token_miser_objects").pluck().get()).toBe(0);
+      db.close();
+      db = StateDb.open(temp.dbPath);
+      observeStorageArchive(db.raw, thread.backend, THREAD, false);
+      const restored = new SqliteOverlayStore(db);
+      expect(await restored.reconcileOrphanedThreadSubAgents({
+        currentRuntimeInstanceId: "new-owner", currentRegistrySessionId: "new-session",
+        liveRuntimeInstanceIds: ["new-owner", "peer"], sessionStartedAt: AT + 2 * STORAGE_GRACE_MS,
+      })).toMatchObject({ repairedSubAgents: 0, skippedOwnerlessWithOtherRuntimes: 0 });
+      expect(await restored.listThreadSubAgentLensPage(page)).toEqual(before);
+      expect((await restored.readThreadPricing(thread)).lines).toEqual(usage);
+      expect(await restored.readThreadSubAgentRevision(thread)).toEqual(revision);
+      const gateTotals = await restored.readThreadTokenMiserGateTotals(thread);
+      expect(buildTokenMiserSavingsSummary({ gateTotals })).toEqual(savings);
+    } finally { db.close(); removeTempStateDbDir(temp.tempDir); }
+  }));
+
   it.each(["local", "peer"] as const)(
     "keeps SQLite replay live through one failed legacy import and picks up a later %s import",
     ownLedgerTest(async (importer) => {

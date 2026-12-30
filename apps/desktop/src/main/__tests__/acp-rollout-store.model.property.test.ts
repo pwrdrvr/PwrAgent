@@ -21,6 +21,8 @@ import {
  *   returns the file as it was when the read began.
  * - The replay drawn from the store equals the one the agent's own frames
  *   give, uncut.
+ * - A passive read includes the writer's unflushed chunk without changing
+ *   the file or the order of the next update.
  *
  * Oracles: a fresh parse of the file, and a normalizer fed the frames.
  */
@@ -33,6 +35,7 @@ type Operation =
   | { kind: "chunk"; text: string }
   | { kind: "readSync" }
   | { kind: "readAsync" }
+  | { kind: "readPassive" }
   | { kind: "readAsyncDuringAppend"; edit: Edit };
 
 const line = fc.constantFrom("a", "b", "", "x y", "é😀");
@@ -67,6 +70,7 @@ const operation: fc.Arbitrary<Operation> = fc.oneof(
   fc.record({ kind: fc.constant("chunk" as const), text: word }),
   fc.constant({ kind: "readSync" as const }),
   fc.constant({ kind: "readAsync" as const }),
+  fc.constant({ kind: "readPassive" as const }),
   fc.record({ kind: fc.constant("readAsyncDuringAppend" as const), edit }),
 );
 
@@ -149,6 +153,11 @@ async function replay(operations: Operation[]): Promise<void> {
       } else if (op.kind === "readAsync") {
         const records = await store.readUpdatesAsync({ backendId, sessionId });
         expect({ step, records }).toEqual({ step, records: parseFile(rolloutPath) });
+      } else if (op.kind === "readPassive") {
+        const before = fs.statSync(rolloutPath, { throwIfNoEntry: false, bigint: true });
+        const source = await store.passiveSource({ backendId, sessionId }, new AbortController().signal);
+        expect({ step, replay: source?.replay() }).toEqual({ step, replay: oracle.replay() });
+        expect(fs.statSync(rolloutPath, { throwIfNoEntry: false, bigint: true })?.mtimeNs).toBe(before?.mtimeNs);
       } else {
         const reading = store.readUpdatesAsync({ backendId, sessionId });
         // The read flushed buffered text and took its stat before returning.
@@ -168,6 +177,15 @@ async function replay(operations: Operation[]): Promise<void> {
 
 describe("ACP rollout store reads and replay across writers", () => {
   const smallEdit: Edit = { oldLines: [], newLines: [], crlf: false, newFile: false };
+
+  it("retains a pending answer across passive reads and a second writer's edit", async () => {
+    await replay([
+      { kind: "prompt", text: "ask" }, { kind: "readPassive" },
+      { kind: "chunk", text: "answer" }, { kind: "readPassive" },
+      { kind: "legacyEdit", edit: smallEdit }, { kind: "readPassive" },
+      { kind: "prompt", text: "follow up" }, { kind: "readPassive" },
+    ]);
+  });
 
   // Shrunk counterexample: an async read that read to the end of the file
   // returned an edit appended after the read began.

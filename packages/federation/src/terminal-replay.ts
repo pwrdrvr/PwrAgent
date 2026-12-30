@@ -1,9 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { TerminalControlTail } from "./terminal-control-tail";
 import { appendTerminalFrameRestoreSequences } from "./terminal-frame-restore";
-import headless from "@xterm/headless";
+import { terminalParser } from "./terminal-parser";
 import serialize from "@xterm/addon-serialize";
-import unicode11 from "@xterm/addon-unicode11";
 import type { Terminal } from "@xterm/headless";
 import type { TerminalSnapshot } from "./terminal-types";
 import { clampTerminalColumns, clampTerminalRows } from "./pty-resize";
@@ -89,17 +88,7 @@ export class TerminalReplay {
   whenDrained(): Promise<void> { return this.queue; }
 
   constructor(cols: number, rows: number) {
-    // These packages ship CommonJS. Default imports also work in the externalized
-    // production ESM bundle; named imports only worked through Vitest's loader.
-    this.terminal = new headless.Terminal({
-      cols: clampTerminalColumns(cols),
-      rows: clampTerminalRows(rows),
-      scrollback: 2_000,
-      allowProposedApi: true,
-    });
-    this.terminal.loadAddon(this.serializer);
-    this.terminal.loadAddon(new unicode11.Unicode11Addon());
-    this.terminal.unicode.activeVersion = "11";
+    this.terminal = terminalParser(cols, rows, this.serializer);
   }
 
   append(data: string, timestamp = Date.now()): TerminalOutputFrame {

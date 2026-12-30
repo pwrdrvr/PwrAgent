@@ -46,6 +46,7 @@ import {
   navigationFallbackAnchor, navigationIdentitiesEqual, navigationIdentityKey, navigationPageContainsIdentity,
   navigationLoadedRows, navigationPagePredates, navigationReadWasBusy, navigationRetainedRange, retainUnprovenNavigationRows, type NavigationPageState,
 } from "./navigation-query-state";
+import { directoryGitReadOrder } from "./navigation-directory-git";
 
 // Changes to one owner's threads or checkouts. A PR status can affect a local thread
 // through its forge identity and therefore does not belong in this set.
@@ -55,7 +56,7 @@ const OWNER_ROW_CHANGES = new Set([
   "thread/pin/added", "thread/pin/removed", "thread/pin/reordered", "thread/subthreadsCollapsed/updated", "thread/subthreadOrder/updated",
   "thread/settled/updated", "thread/snooze/updated", "thread/operatorRequests/changed",
   "thread/status/changed", "thread/subAgents/updated", "thread/name/updated", "thread/modelSettings/updated",
-  "thread/backgroundTasks/updated", "thread/turnQueue/updated", "navigation/thread/seen", "federation/peerStatus/changed",
+  "thread/backgroundTasks/updated", "thread/sessionWakes/updated", "thread/turnQueue/updated", "navigation/thread/seen", "federation/peerStatus/changed",
   "turn/started", "turn/completed", "turn/failed", "turn/cancelled", "navigation/directoryGitStatus/updated",
   "navigation/threadDirectories/updated",
 ]);
@@ -94,6 +95,8 @@ export type NavigationWindowResource = {
   restoredFromCache?: boolean;
   /** Latest publication extends a previously accepted immutable owner generation. */
   extendedFromCursor?: boolean;
+  /** Start of the read that supplied the current directory descriptors. */
+  directoryGitOrder?: number;
   /** Sanitized diagnostic trigger that produced the latest accepted page. */
   lastAcceptedTrigger?: string;
 };
@@ -746,6 +749,7 @@ export class NavigationWindowQueries {
     resource: Resource,
     { state, ownerProof }: RetainableState,
     extendedFromCursor: boolean,
+    directoryGitOrder: number,
     lastAcceptedTrigger?: string,
   ): void {
     const previousValue = resource.value;
@@ -757,6 +761,7 @@ export class NavigationWindowQueries {
       state,
       restoredFromCache: false,
       extendedFromCursor,
+      directoryGitOrder: extendedFromCursor ? previousValue.directoryGitOrder : directoryGitOrder,
       ...(lastAcceptedTrigger ? { lastAcceptedTrigger } : {}),
     };
     observeNavigationPageAcceptance(previousValue, nextValue);
@@ -2015,6 +2020,7 @@ export class NavigationWindowQueries {
     const resuming = resource.resumeExpansion === true;
     const budget = resuming ? resource.resumeBudget : undefined;
     if (budget) budget.until ??= Date.now() + MAX_LOAD_MORE_MS;
+    const directoryGitOrder = directoryGitReadOrder();
     let started = beginNavigationPageRead(resource.value.state);
     resource.value = { ...resource.value, state: started, loading: true };
     if (publishLoading) this.publish();
@@ -2048,7 +2054,7 @@ export class NavigationWindowQueries {
           const presentation = retainUnprovenNavigationRows(before, next.state);
           if (presentation !== next.state) next = { state: presentation };
         }
-        this.acceptState(resource, next, Boolean(cursor), acceptedTrigger);
+        this.acceptState(resource, next, Boolean(cursor), directoryGitOrder, acceptedTrigger);
         const page = resource.value.state.page;
         // A reveal can find a newly started root at offset zero. Keep that
         // page following the head when later starts move the revealed row down.

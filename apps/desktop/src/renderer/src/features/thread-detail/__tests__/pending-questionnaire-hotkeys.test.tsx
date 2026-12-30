@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PendingQuestionnaire } from "../PendingQuestionnaire";
-import type { PendingQuestionnaireOption, PendingQuestionnaireState } from "../questionnaire";
+import type { PendingQuestionnaireOption, PendingQuestionnaireState } from "@pwragent/shared/questionnaire";
 
 afterEach(() => {
   cleanup();

@@ -1166,9 +1166,12 @@ vi.mock("electron", () => ({
 }));
 
 vi.mock("../shell/window-channels", () => ({
+  isFactoryWindowWebContents: (sender: { id?: number }) => sender?.id === 47,
   isLocalAutomationsWindowWebContents: (sender: { id?: number }) => sender?.id === 46,
   isLocalMainWindowWebContents: (sender: { id?: number } | undefined) => sender?.id === 44,
-  federationTargetForChannelSubscriber: () => undefined,
+  federationTargetForChannelSubscriber: (sender?: { id?: number }) => sender?.id === 999
+    ? { scope: "remote", instanceId: "window_owner" }
+    : undefined,
   subscribersForChannel: vi.fn(() => [
     {
       isDestroyed: () => false,
@@ -1506,6 +1509,24 @@ describe("app server ipc", () => {
     }
   });
 
+  it("retries failed messaging starts when a window reports the network is back", async () => {
+    registerAppServerIpcHandlers();
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const { NAVIGATION_PROBE_PR_POLLING_AFTER_RECONNECT_CHANNEL } = await import("../../shared/ipc");
+    const messaging = await import("../messaging/messaging-runtime");
+    const retry = vi.spyOn(messaging.initializeDesktopMessagingRuntime(), "retryFailedStartsNow");
+    const probe = vi.spyOn(appServerService, "probePullRequestPollingAfterReconnect").mockResolvedValue();
+    try {
+      await handlers.get(NAVIGATION_PROBE_PR_POLLING_AFTER_RECONNECT_CHANNEL)!({}, undefined);
+      expect(retry).toHaveBeenCalledOnce();
+      expect(probe).toHaveBeenCalledOnce();
+    } finally {
+      retry.mockRestore();
+      probe.mockRestore();
+      messaging.resetDesktopMessagingRuntimeForTests();
+    }
+  });
+
   it("binds collection.read to the federation window's owner", async () => {
     registerAppServerIpcHandlers();
     const request = { collection_id: Pwf3CollectionId.THREAD_LIST, scope_params: null, page_limit: 12 };
@@ -1559,6 +1580,45 @@ describe("app server ipc", () => {
     const after = await read(before.collection_rev);
     expect(after.metadata).toEqual(tuple("auto", "plan"));
     expect(after.collection_rev).not.toEqual(before.collection_rev);
+  });
+
+  it("keeps every Dreaming operation in the local operator frame, including unscoped requests", async () => {
+    const { DREAMING_CHANNEL, DREAMING_SCHEDULE_CHANNEL } = await import("../../shared/ipc");
+    const { appServerService } = await import("../shell/ipc/app-server");
+    registerAppServerIpcHandlers();
+    const dreaming = handlers.get(DREAMING_CHANNEL)!;
+    const schedules = handlers.get(DREAMING_SCHEDULE_CHANNEL)!;
+    const read = vi.spyOn(appServerService, "dreaming").mockResolvedValue({ evaluations: [] });
+    const sender = { id: 44, mainFrame: {} };
+    const frame = { sender, senderFrame: sender.mainFrame };
+    const actor = { backend: "codex", threadId: "local" };
+    try {
+      for (const event of [
+        { ...frame, sender: { ...sender, id: 999 } },
+        { ...frame, senderFrame: {} },
+      ]) {
+        for (const request of [
+          { action: "status" }, { action: "preview" }, { action: "preview", projectKey: "directory:/repo" },
+          { action: "run", actor }, { action: "run", actor, targetProjectKey: "directory:/repo" },
+          { action: "track", actor, todoId: "one" }, { action: "test", actor, todoId: "two" },
+        ]) {
+          await expect(async () => await dreaming(event, request)).rejects.toThrow("local operator");
+        }
+        for (const action of [undefined, "list"]) {
+          await expect(async () => await schedules(event, action)).rejects.toThrow("local operator");
+        }
+      }
+      expect(read).not.toHaveBeenCalled();
+      await expect(dreaming(frame, { action: "status" })).resolves.toEqual({ evaluations: [] });
+      expect(read).toHaveBeenCalledExactlyOnceWith({ action: "status" }, "operator");
+      await expect(dreaming({ ...frame, sender: { ...sender, id: 47 } }, { action: "preview" }))
+        .resolves.toEqual({ evaluations: [] });
+      const pending = dreaming(frame, { action: "preview" });
+      sender.mainFrame = {};
+      await expect(pending).rejects.toThrow("window changed");
+    } finally {
+      read.mockRestore();
+    }
   });
 
   it("allows Factory commands only from the local main frame", async () => {
@@ -10149,6 +10209,27 @@ describe("app server ipc", () => {
     expect(remoteCall.federationTarget).toBeUndefined();
   });
 
+  it("keeps typed owner read refusals intact without classifying a provider message as a wire code", async () => {
+    const { APP_SERVER_READ_THREAD_CHANNEL } = await import("../../shared/ipc");
+    const owner = federationMock.remoteBackend.readThread.mockReset();
+    registerAppServerIpcHandlers();
+    const read = () => handlers.get(APP_SERVER_READ_THREAD_CHANNEL)!({}, {
+      backend: "codex", threadId: "busy", viewOnly: true,
+      federationTarget: { scope: "remote", instanceId: "peer-1" },
+    });
+    for (const code of [WireErrorCode.ERR_OVERLOADED_BUSY, WireErrorCode.ERR_CONFLICT,
+      WireErrorCode.ERR_DEADLINE_EXCEEDED, WireErrorCode.ERR_CURSOR_EXPIRED, WireErrorCode.ERR_SCOPE_DENIED]) {
+      const message = "Owner read failed";
+      owner.mockRejectedValueOnce(Object.assign(new Error(message), { code, instanceId: "peer-1", retry_after_ms: 17 }));
+      await expect(read()).resolves.toEqual({
+        ok: false, instanceId: "peer-1", error: { code, message, retryable: wireRetryable[code], retry_after_ms: 17 },
+      });
+    }
+    owner.mockRejectedValueOnce(new Error("PWF3 request failed (1025)"));
+    await expect(read()).rejects.toThrow("PWF3 request failed (1025)");
+    expect(owner).toHaveBeenCalledTimes(6);
+  });
+
   it("revalidates a local display page against the viewer's known revision", async () => {
     const { APP_SERVER_READ_THREAD_CHANNEL } = await import("../../shared/ipc");
     const page = {
@@ -15207,6 +15288,105 @@ describe("app server ipc", () => {
     });
   });
 
+  it.each(["secondary", "settled"])("invalidates stack display without publishing a %s PR over peer status", async (kind) => {
+    const { appServerService: service } = await import("../shell/ipc/app-server");
+    const { forgetGithubForgeStacks, recordGithubForgeStack } = await import("../stacks/github-forge-stacks");
+    const pr = githubPr({ org: "fixture", repo: "peer-only", number: 17, state: "pending",
+      url: "https://github.com/fixture/peer-only/pull/17", explicitlyAttached: true });
+    const key = "codex:peer-only";
+    const prKey = buildPullRequestStatusKey(pr);
+    try {
+      if (kind === "settled") service["settledNavigationThreadKeys"].add(key);
+      service["setThreadPrAttachment"](key, {
+        backend: "codex", primaryRepoKey: kind === "settled" ? "github.com/fixture/peer-only" : "github.com/fixture/other", prs: [pr],
+      });
+      service["rememberPrStatuses"]([pr], 1, "seed");
+      expect(service.isPullRequestLocallyMonitored(prKey)).toBe(false);
+      publishLocalEvent.mockClear();
+      recordGithubForgeStack({ repository: "github.com:fixture/peer-only", number: 20, trunk: "main",
+        layers: [17, 18].map((number) => ({ number, branch: String(number), open: true, merged: false })) });
+      expect(service.getCachedPrStatus(prKey)?.pr.githubStack?.position).toBe(1);
+      expect(publishLocalEvent.mock.calls.map(([event]) => (event as AgentEvent).notification.method))
+        .toEqual(["navigation/invalidated"]);
+    } finally {
+      service["settledNavigationThreadKeys"].delete(key);
+      service["setThreadPrAttachment"](key, undefined);
+      service["prStatusRegistry"].delete(prKey);
+      forgetGithubForgeStacks();
+    }
+  });
+
+  it("updates an old-name attachment when the canonical repository reports its stack", async () => {
+    const { appServerService: service } = await import("../shell/ipc/app-server");
+    const { forgetGithubForgeStacks, recordGithubForgeStack } = await import("../stacks/github-forge-stacks");
+    const old = githubPr({ org: "fixture", repo: "old-stack", number: 17, state: "pending",
+      url: "https://github.com/fixture/old-stack/pull/17", explicitlyAttached: true, linkedDirectoryPaths: ["/repo"] });
+    const current = githubPr({ org: "fixture", repo: "new-stack", number: 17, state: "passing",
+      url: "https://github.com/fixture/new-stack/pull/17" });
+    const key = "codex:old-stack";
+    try {
+      service["setThreadPrAttachment"](key, { backend: "codex", primaryRepoKey: "github.com/fixture/old-stack", prs: [old] });
+      service["learnPullRequestRepository"](old.url, current);
+      service["rememberPrStatuses"]([current], 1, "poll");
+      publishLocalEvent.mockClear();
+      recordGithubForgeStack({ repository: "github.com:fixture/new-stack", number: 20, trunk: "main",
+        layers: [17, 18].map((number) => ({ number, branch: String(number), open: true, merged: false })) });
+      expect(service["attachedPrsByThreadKey"].get(key)?.prs).toMatchObject([{
+        url: current.url, state: "passing", githubStack: { position: 1 }, explicitlyAttached: true, linkedDirectoryPaths: ["/repo"],
+      }]);
+      expect(publishLocalEvent).toHaveBeenCalledWith(expect.objectContaining({
+        navigationPullRequestKeyAliases: [buildPullRequestStatusKey(old)],
+        notification: expect.objectContaining({ method: "pullRequest/status/updated" }),
+      }));
+    } finally {
+      service["setThreadPrAttachment"](key, undefined);
+      service["prStatusRegistry"].delete(buildPullRequestStatusKey(current));
+      forgetGithubForgeStacks();
+    }
+  });
+
+  it("one stack read updates all registered members and survives late and missing PR fields", async () => {
+    const { appServerService: service } = await import("../shell/ipc/app-server");
+    const { forgetGithubForgeStacks, parseGithubForgeStack, recordGithubForgeStack } = await import("../stacks/github-forge-stacks");
+    const repo = "stack-observation";
+    const prs = [253, 254, 256, 257, 258].map((number) => githubPr({
+      org: "fixture", repo, number, state: "passing", url: `https://github.com/fixture/${repo}/pull/${number}`,
+    }));
+    const places = prs.map((_, index) => ({ number: 255, position: index + 1, size: prs.length }));
+    const observe = (rows: PrSummary[], timestamp: number) => service["rememberPrStatuses"](rows, timestamp, "poll");
+    const positions = () => service["canonicalizePrs"](prs).map((pr) => pr.githubStack);
+    const discovery = vi.spyOn(service["githubForgeStackDiscovery"], "observe").mockReturnValue(undefined);
+    const record = (members: PrSummary[]) => recordGithubForgeStack(parseGithubForgeStack(
+      { host: "github.com", owner: "fixture", repo }, 255, {
+        base: { ref: "main" }, pull_requests: members.map(({ number }) => ({ number, state: "open", head: { ref: String(number) } })),
+      })!);
+    try {
+      for (const pr of prs) {
+        service["setThreadPrAttachment"](`codex:${pr.number}`, { backend: "codex", primaryRepoKey: `github.com/fixture/${repo}`, prs: [pr] });
+      }
+      observe(prs.slice(0, 4), 10);
+      publishLocalEvent.mockClear();
+      record(prs);
+      expect(positions()).toEqual(places);
+      expect(service["prStatusRegistry"].get(buildPullRequestStatusKey(prs[1]!))?.fetchedAt).toBe(10);
+      expect(publishLocalEvent.mock.calls.flatMap(([event]) => {
+        const notification = (event as AgentEvent).notification;
+        return notification.method === "pullRequest/status/updated" ? [(notification.params.pr as PrSummary).githubStack] : [];
+      })).toEqual(places.slice(0, 4));
+      observe(prs, 20);
+      expect(positions()).toEqual(places);
+      record(prs.slice(1));
+      expect(positions()).toEqual([undefined, ...places.slice(1).map((place, index) => ({ ...place, size: 4, position: index + 1 }))]);
+    } finally {
+      for (const pr of prs) {
+        service["setThreadPrAttachment"](`codex:${pr.number}`, undefined);
+        service["prStatusRegistry"].delete(buildPullRequestStatusKey(pr));
+      }
+      discovery.mockRestore();
+      forgetGithubForgeStacks();
+    }
+  });
+
   it("publishes a base-only update for an open native stack PR once", async () => {
     const { appServerService: service } = await import("../shell/ipc/app-server");
     const { measureSqliteWrites } = await import("../state/sqlite-write-metrics");
@@ -17381,6 +17561,39 @@ describe("app server ipc", () => {
       .rejects.toMatchObject({ code: "not_found" });
   });
 
+  it("reads checks for one commit without enumerating other threads' PRs", async () => {
+    const { appServerService: service } = await import("../shell/ipc/app-server");
+    const headSha = "c".repeat(40);
+    const pr = githubPr({ number: 944, org: "pwrdrvr", repo: "PwrAgent", headSha, state: "passing",
+      url: "https://github.com/pwrdrvr/PwrAgent/pull/944" });
+    listThreads.mockResolvedValue([{ id: "thread-1", source: "codex", title: "Fixture", linkedDirectories: [], updatedAt: 2000 }] as never);
+    getThreadOverlayState.mockResolvedValue({ backend: "codex", threadId: "thread-1", executionMode: "default", prs: [pr] });
+    registerAppServerIpcHandlers();
+    const local = setForgeReadHandlers.mock.calls.at(-1)?.[0];
+    const context = { backend: "codex", threadId: "thread-1", transport: "mcp" };
+    const cached = service["prStatusRegistryLoaded"];
+    const scan = vi.spyOn(service["prStatusRegistry"], "values");
+    const ci = vi.spyOn(service.getForgeCiClient(), "execute").mockResolvedValue({ headSha, checks: [] });
+    try {
+      readPrStatusCache.mockClear();
+      for (const loaded of [false, true]) {
+        service["prStatusRegistryLoaded"] = loaded;
+        expect(await local("get_commit_checks", { headSha }, context)).toMatchObject({ headSha, checks: [] });
+      }
+      expect(ci).toHaveBeenCalledTimes(2);
+      expect([readPrStatusCache.mock.calls.length, scan.mock.calls.length]).toEqual([0, 0]);
+      // A cache lookup still reports status from the canonical registry.
+      service["prStatusRegistryLoaded"] = false;
+      await local("get_forge_status", {}, context);
+      expect(readPrStatusCache).toHaveBeenCalledOnce();
+      expect(scan).toHaveBeenCalledOnce();
+    } finally {
+      service["prStatusRegistryLoaded"] = cached;
+      scan.mockRestore();
+      ci.mockRestore();
+    }
+  });
+
   it("forge tool cache reads and explicit refresh never publish transitions, attach PRs or write status", async () => {
     const cachedPr = githubPr({ number: 944, org: "pwrdrvr", repo: "PwrAgent", state: "failing", url: "https://github.com/pwrdrvr/PwrAgent/pull/944" });
     const fetchedAt = Date.now() - 90_000;
@@ -17406,6 +17619,65 @@ describe("app server ipc", () => {
     expect(publishLocalEvent).not.toHaveBeenCalled();
     // The status registry remains scheduler-owned even after an explicit read.
     expect(await local("get_forge_status", {}, context)).toMatchObject({ source: "cache", observations: [{ pr: { state: "failing" } }] });
+  });
+
+  it("never pairs a live forge observation with a merge verdict for the cached head", async () => {
+    const { getDesktopAppServerService } = await import("../app-server/desktop-app-server-service");
+    const { PrReviewOfferCoordinator } = await import("../pr-status/pr-review-offer-coordinator");
+    const thread = { backend: "codex" as const, threadId: "thread-1" };
+    const cached = githubPr({ number: 944, org: "example", repo: "project", state: "passing",
+      url: "https://github.com/example/project/pull/944", headSha: "a".repeat(40) });
+    const live = { ...cached, headSha: "b".repeat(40) };
+    const key = buildPullRequestStatusKey(cached);
+    listThreads.mockResolvedValue([{ id: thread.threadId, source: thread.backend, title: "Fixture", linkedDirectories: [], updatedAt: 2000 }] as never);
+    getThreadOverlayState.mockResolvedValue({ ...thread, executionMode: "default", prs: [cached] });
+    registerAppServerIpcHandlers();
+    const service = getDesktopAppServerService();
+    const original = service["prReviewOfferCoordinator"];
+    const coordinator = new PrReviewOfferCoordinator({
+      getPr: () => cached,
+      ownerThread: async () => thread,
+      threadPrKeys: () => [key],
+      directories: () => [],
+      identity: {
+        gitProcessCount: 0, readReviewedBranchHead: vi.fn(), changeIdentity: vi.fn(), resolveTargetTip: vi.fn(),
+      },
+      recordFixedThrough: vi.fn(),
+      cards: { findByDependency: vi.fn(), findOpenByKey: vi.fn(), reconcileOffer: vi.fn() },
+      listReviews: () => [{ ...thread, id: "review", sourceKey: "managed-review:1", title: "Code review",
+        status: "handled", createdAt: 1, updatedAt: 1, items: [],
+        context: { workspacePath: "/fixture", headCommit: cached.headSha, pullRequest: cached } }],
+    });
+    const owner = vi.spyOn(service as unknown as { prReviewOfferOwner: () => Promise<typeof thread> }, "prReviewOfferOwner");
+    const refresh = vi.spyOn(service, "refreshThreadPullRequests");
+    try {
+      service["prReviewOfferCoordinator"] = coordinator;
+      service["prStatusRegistry"].set(key, { pr: cached, fetchedAt: 1 });
+      service["setThreadPrAttachment"](buildThreadIdentityKey(thread.backend, thread.threadId), {
+        backend: thread.backend, prs: [cached], primaryRepoKey: "github.com/example/project",
+      });
+      owner.mockResolvedValue(thread);
+      const local = setForgeReadHandlers.mock.calls.at(-1)?.[0];
+      const context = { ...thread, transport: "mcp" };
+      const ready = { reviewReadiness: [{ readiness: "ready_to_merge", headSha: cached.headSha, reviewId: "review" }] };
+      expect(await service.getThreadPullRequestAutomationStatus(thread)).toMatchObject(ready);
+      expect(await local("get_forge_status", {}, context)).toMatchObject({ prAutomation: ready });
+      fetchPullRequestByUrl.mockResolvedValueOnce(live);
+      const refreshed = await local("get_forge_status", { refresh: true, url: live.url }, context);
+      const changed = { reviewReadiness: [{ readiness: "status_changed", headSha: live.headSha, reviewed: false }] };
+      expect(refreshed).toMatchObject({ observations: [{ pr: live }], prAutomation: changed });
+      refresh.mockResolvedValueOnce({ ...thread, provider: "github.com", ghAvailable: true, prs: [live] });
+      expect(await service.checkThreadPullRequestStatusForTool(thread)).toMatchObject({
+        data: { pullRequestStatus: { prs: [live], prAutomation: changed } },
+      });
+      expect(await service.getThreadPullRequestAutomationStatus(thread)).toMatchObject(ready);
+    } finally {
+      refresh.mockRestore();
+      owner.mockRestore();
+      service["prReviewOfferCoordinator"] = original;
+      service["setThreadPrAttachment"](buildThreadIdentityKey(thread.backend, thread.threadId), undefined);
+      service["prStatusRegistry"].delete(key);
+    }
   });
 
   it.each([false, true])("forge branch refresh preserves whether GitHub answered (%s)", async (answered) => {

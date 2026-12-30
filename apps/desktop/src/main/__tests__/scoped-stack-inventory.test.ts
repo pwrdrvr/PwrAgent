@@ -1,6 +1,8 @@
 import { flushAsync, waitForCondition } from "./helpers/backend-registry-fixture";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { DEFAULT_FORGE_AGENT_TOOL_POLICY } from "@pwragent/shared/contracts/forge-agent-tools";
 import { buildThreadIdentityKey, buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import type { ThreadPullRequestWatchSummary } from "@pwragent/shared/contracts/thread-tools";
 import { disposeDesktopBackendRegistry, initializeDesktopBackendRegistry } from "../app-server/backend-registry";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
@@ -11,7 +13,10 @@ import { readNavigationStackLayers } from "../app-server/navigation-query-source
 import { CodexAppServerClient } from "../codex-app-server/desktop-client";
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
+import { readReviewPage } from "../federation/pwf3-git-review";
+import { GitlabPrToolClient } from "../pr-status/gitlab-pr-tool-client";
 import * as gitRemote from "../pr-status/git-remote";
+import * as settings from "../settings/desktop-settings-singleton";
 import { getDesktopStackReader } from "../stacks/stack-reader";
 import * as appState from "../state/app-state";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
@@ -510,6 +515,99 @@ it("attributes a cold selected stack detail's archive walk to the display", asyn
     event.stage === "provider-rpc" && event.phase === "start" && event.page
     && event.caller === "selected-stack-detail:archived-metadata");
   expect(archived).toHaveLength(48);
+});
+
+// Use the real registry, policy gate, service and provider projections. Only
+// the provider transports and this owner's exact Codex reads are controlled.
+async function attachedReview(lab = false, others = 750) {
+  const { registry, overlay, client, pages, transport } = await fixture(others + 1);
+  const head = "a".repeat(40), base = "b".repeat(40);
+  const url = lab ? "https://gitlab.com/fixture/project/-/merge_requests/17" : pr.url;
+  if (lab) await overlay.setThreadPullRequests({ ...target, prs: [{ ...pr, provider: "gitlab.com", url }] });
+  vi.spyOn(client, "hasAppServerProcess").mockReturnValue(true);
+  transport.rows = { active: [{ id: target.threadId, cwd }], archived: [] };
+  const exact = vi.spyOn(client, "readThreadSummary");
+  const membership = vi.spyOn(client, "readArchivedThreadMembership").mockImplementation(async (ids, _, scoped) => {
+    expect([Array.from(ids), scoped]).toEqual([[target.threadId], true]);
+    return { threadIds: new Set<string>(), coveredThreadIds: ids, isCurrent: () => true };
+  });
+  const inventory = vi.spyOn(registry, "listThreads");
+  const remotes = vi.spyOn(gitRemote, "readForgeRepositoryRemotes").mockResolvedValue([]);
+  vi.spyOn(settings, "getDesktopSettingsService").mockReturnValue({ isForgeEnabled: () => true } as never);
+  registry.setForgeReadHandlers((...args) => appServerService.readForgeForTool(...args), vi.fn());
+  registry.setForgePrToolHandler((...args) => appServerService.runForgePrToolForAgent(...args), undefined,
+    (...args) => appServerService.readAttachedReview(...args));
+  const raw: { url: unknown } = { url };
+  const provider = vi.fn((path: string) => {
+    if (path.includes("/comments?") || path.includes("/notes?")) return [];
+    if (lab) return { iid: 17, web_url: raw.url, source_branch: "topic", target_branch: "main", sha: head, diff_refs: { base_sha: base } };
+    return { number: 17, html_url: raw.url, head: { ref: "topic", sha: head }, base: { ref: "main", sha: base } };
+  });
+  const ci = appServerService.getForgeCiClient();
+  vi.spyOn(ci, "requestGithub").mockImplementation(async (_repo, request) => provider(request.path));
+  appServerService["gitlabPrToolClient"] = new GitlabPrToolClient({
+    gitlab: { readApi: async <T>(_host: string, path: string) => provider(path) as T, writeApi: vi.fn(), uploadProjectFile: vi.fn() },
+  });
+  const checks = vi.spyOn(ci, "execute").mockResolvedValue({ headSha: head, checks: [], statuses: [], page: 1,
+    repository: { provider: "github", host: "github.com", owner: "fixture", repo: "project" }, source: "provider", fetchedAt: 1 });
+  const read = (section: "comments" | "checks" = "comments") => readReviewPage(registry, "owner", target, {
+    section, target: { thread: target, url, head, base, owner: "owner", sourceBranch: "topic", targetBranch: "main" },
+  }, { signal: new AbortController().signal });
+  return { read, raw, url, provider, checks, exact, membership, inventory, remotes, pages, registry, overlay };
+}
+
+it("scopes a review page to its exact attachment without walking the backend or its remotes", async () => {
+  const f = await attachedReview();
+  for (const section of ["comments", "checks"] as const) {
+    await expect(f.read(section)).resolves.toMatchObject({ section, rows: [] });
+  }
+  expect(f.provider).toHaveBeenCalledTimes(5);
+  expect(f.checks).toHaveBeenCalledOnce();
+  expect(f.exact).toHaveBeenCalledTimes(4);
+  expect(f.membership).toHaveBeenCalledTimes(4);
+  expect(f.inventory).not.toHaveBeenCalled();
+  expect(f.remotes).not.toHaveBeenCalled();
+  expect(f.pages).toEqual({ active: 0, workers: 0, archive: 0 });
+});
+
+it("rechecks tool access for each read and the exact attachment after reading checks", async () => {
+  const f = await attachedReview(false, 1);
+  const policy = structuredClone(DEFAULT_FORGE_AGENT_TOOL_POLICY);
+  f.registry.setForgeToolPolicyResolver(() => policy);
+  const provider = f.provider.getMockImplementation()!;
+  f.provider.mockImplementationOnce(path => {
+    policy.access.read = "off";
+    return provider(path);
+  });
+  await expect(f.read("checks")).rejects.toMatchObject({ code: E.ERR_SCOPE_DENIED });
+  expect(f.checks).not.toHaveBeenCalled();
+  policy.access.read = "allow";
+  const checks = f.checks.getMockImplementation()!;
+  f.checks.mockImplementationOnce(async (...args) => {
+    await f.overlay.setThreadPullRequests({ ...target, prs: [] });
+    return checks(...args);
+  });
+  await expect(f.read("checks")).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  expect(f.checks).toHaveBeenCalledOnce();
+  expect(f.membership).toHaveBeenCalledTimes(3);
+  expect(f.inventory).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("never treats a generated display URL as proof of the live review (GitLab %s)", async lab => {
+  const f = await attachedReview(lab, 1);
+  await expect(f.read()).resolves.toMatchObject({ section: "comments" });
+  const projection = f.provider.getMockImplementation()!;
+  f.provider.mockImplementationOnce(projection).mockImplementationOnce(path => {
+    f.raw.url = undefined;
+    return projection(path);
+  });
+  await expect(f.read()).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  for (const value of [undefined, "invalid", f.url.replace("https://", "https://other."), f.url.replace("fixture", "redirect")]) {
+    f.provider.mockClear();
+    f.raw.url = value;
+    await expect(f.read()).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+    expect(f.provider).toHaveBeenCalledTimes(1);
+  }
 });
 
 it("resolves an active list_stacks caller without an archive display read", async () => {

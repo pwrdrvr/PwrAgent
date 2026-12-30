@@ -1,24 +1,18 @@
-import { createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import * as fc from "fast-check";
 import { expect, it, onTestFinished, vi } from "vitest";
 import * as cbor from "@pwragent/federation/pwf3/cbor";
 import { type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import * as nativeRpc from "@pwragent/federation/pwf3-transport/native-rpc";
-import { fields, Session } from "@pwragent/federation/pwf3-transport/session";
-import { type CommandReceiptStore } from "@pwragent/owner-core/pwf3-command-receipts";
+import { fields } from "@pwragent/federation/pwf3-transport/session";
+import { commandHash, type CommandReceiptStore, type StoredCommand } from "@pwragent/owner-core/pwf3-command-receipts";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
-import { PeerRole, type DomainRead } from "@pwragent/shared/contracts/pwf3-registry";
+import type { Dispatch, DomainRead } from "@pwragent/shared/contracts/pwf3-registry";
 import type { ReadUsageActivityResponse } from "@pwragent/shared/contracts/usage-activity";
 import type { ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import { DomainDispatcher, type OwnerCommands, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
-import { DomainCommandRpc, type DomainServer } from "../federation/pwf3-domain-command-rpc";
+import type { DomainCommandRpc, DomainServer } from "../federation/pwf3-domain-command-rpc";
 import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
-
-function identity(id: string) {
-  const { privateKey } = generateKeyPairSync("ed25519");
-  const key = createPublicKey(privateKey).export({ type: "spki", format: "der" }).subarray(-32);
-  return { id, key, scopes: 8191n, sign: (bytes: Uint8Array) => sign(null, bytes, privateKey) };
-}
+import { activeQuery, connectScheduled, createOwnerServer, route, type ScheduledLink, usageQuery } from "./helpers/pwf3-domain-link";
 
 function makeLine(index: number): ThreadUsageLineRecord {
   const ts = 1_798_000_000_000 + index * 1000;
@@ -67,171 +61,127 @@ function makeReport(rowCount: number): ReadUsageActivityResponse {
   };
 }
 
-interface ScheduledLink {
-  rpc: DomainCommandRpc;
-  sending: Session;
-  receiving: Session;
-  frames: Pwf3Frame[];
-  pauseDelivery: (paused: boolean) => void;
-  narrowRemote: (scopes: bigint) => void;
-  close: (code?: E) => void;
-}
-
-/**
- * Connect two real PWF3 Sessions over an in-memory link whose record writes
- * are scheduled by `fc.scheduler`, so fast-check deterministically explores
- * arbitrary interleavings of chunk writes, WINDOW_UPDATE credits, RPC_CANCEL,
- * GRANT_RENEW, concurrent reads, and mid-stream disconnects.
- */
-async function connectScheduled(
-  scheduler: fc.Scheduler,
-  clock: ReturnType<typeof createSimulatedClock>,
-  from: string,
-  server: DomainServer,
-  options: {
-    scopes?: bigint;
-    zstd?: boolean;
-    onViewerReplyFrame?: (frame: Pwf3Frame) => void;
-  } = {},
-): Promise<ScheduledLink> {
-  const a = identity(from);
-  const b = identity(server.local);
-  const scopes = options.scopes ?? 8191n;
-  const features = options.zstd === false ? 0x1a8n : 0x1a9n;
-  const ready = Promise.withResolvers<void>();
-  const sessionOpts = { features, profiles: new Map([[1, 1], [2, 5], [3, 1]]), scopes, now: clock.now };
-  const frames: Pwf3Frame[] = [];
-  let paused = false;
-  const heldWrites: Array<() => void> = [];
-
-  const makePort = (remote: () => Session, label: string, pauseable = false) => {
-    // WebSocket/TCP records arrive in FIFO order per direction; scheduling each
-    // delivery lets fc.scheduler arbitrarily interleave directions, links, and faults.
-    const fifo: Array<{ copy: Buffer; done: () => void }> = [];
-    return {
-      pause() {},
-      resume() {},
-      close() {},
-      write(bytes: Buffer, done: () => void) {
-        const entry = { copy: Buffer.from(bytes), done };
-        const scheduleNext = () => {
-          fifo.push(entry);
-          void scheduler.schedule(Promise.resolve(), label).then(() => {
-            const next = fifo.shift();
-            if (!next) return;
-            remote().receive(next.copy);
-            next.done();
-          });
-        };
-        if (pauseable && paused) heldWrites.push(scheduleNext);
-        else scheduleNext();
-      },
-    };
-  };
-
-  const receiving: Session = new Session(makePort(() => sending, `${server.local}->${from}`, true), {
-    ...sessionOpts,
-    identity: b,
-    pins: () => [a],
-    role: server.local === "owner" ? PeerRole.owner : PeerRole.gateway,
-    async handle(frame, signal) {
-      await inbound.handle(frame, signal, server);
-    },
-  });
-
-  const sending: Session = new Session(makePort(() => receiving, `${from}->${server.local}`), {
-    ...sessionOpts,
-    identity: a,
-    pins: () => [b],
-    ready: () => ready.resolve(),
-    role: from === "viewer" ? PeerRole.client : PeerRole.gateway,
-    async handle(frame, signal) {
-      if (frame.lane === 2 && frame.frameType !== 1) {
-        frames.push(frame);
-        options.onViewerReplyFrame?.(frame);
-      }
-      await rpc.handle(frame, signal, { local: from, authenticate: () => undefined });
-    },
-  }, b);
-
-  let id = 0;
-  const rpc = new DomainCommandRpc(sending, () => ++id);
-  const inbound = new DomainCommandRpc(receiving, () => ++id);
-  const cleanup = () => {
-    rpc.close();
-    inbound.close();
-    sending.close();
-    receiving.close();
-  };
-  onTestFinished(cleanup);
-
-  let handshakeDone = false;
-  void ready.promise.then(() => { handshakeDone = true; });
-  await drainSchedulerUntil(scheduler, () => handshakeDone, 200);
-
-  return {
-    rpc,
-    sending,
-    receiving,
-    frames,
-    pauseDelivery(next: boolean) {
-      paused = next;
-      if (!next) {
-        for (const run of heldWrites.splice(0)) run();
-      }
-    },
-    narrowRemote(nextScopes: bigint) {
-      a.scopes = nextScopes;
-      receiving.refresh();
-    },
-    close(code: E = E.ERR_PEER_DISCONNECTED) {
-      sending.close(code);
-      rpc.close();
-    },
-  };
-}
-
-function createOwnerServer(queries: Partial<OwnerQueries>) {
-  const store: CommandReceiptStore = {
-    transaction: run => run(),
-    read: () => undefined,
-    readLegacy: () => undefined,
-    writeLegacy() { throw new Error("unused"); },
-    snapshot: () => ({ epoch: 1n, seq: 1n }),
-    advance: () => ({ epoch: 1n, seq: 2n }),
-    write: () => undefined,
-    pruneExpired: () => undefined,
-  };
-  const owner = new DomainDispatcher("owner", store, queries as OwnerQueries, {} as OwnerCommands);
-  const policy = { grants: 8191n, role: PeerRole.client as PeerRole };
-  const server: DomainServer = {
-    local: "owner",
-    owner,
-    authenticate(session, hop) {
-      if (session.peer === "viewer") return { ...policy, authenticatedOrigin: "viewer" };
-      if (session.peer === "gateway") {
-        if (hop?.path[0] !== "viewer") return;
-        return { ...policy, authenticatedOrigin: "viewer" };
-      }
-    },
-  };
-  return { server, policy };
-}
-
-const route = { target: "owner", path: ["viewer"], effectiveScopeMask: 8191n };
-const usageQuery = (id: number): DomainRead => ({
-  tag: "usage.activity",
-  selector: { thread: { backend: "codex", threadId: `owner-${id}` }, window: { from: 1, to: 1000 } },
-});
-const activeQuery: DomainRead = { tag: "turn.active", selector: { backend: "codex", threadId: "t" } };
-
 type FaultKind = "none" | "cancel" | "revoke_policy" | "narrow_grant" | "disconnect" | "clock_jump";
 
-it("DST: interleaved direct and routed chunked reads obey oracle, frame bounds, and fault semantics under arbitrary scheduling", async () => {
-  const smallReport = makeReport(4);
-  const mediumReport = makeReport(600);
-  const largeReport = makeReport(1300);
+const smallReport = makeReport(4);
+const mediumReport = makeReport(600);
+const largeReport = makeReport(1300);
 
+async function checkConcurrentReads(
+  scheduler: fc.Scheduler,
+  routed: boolean,
+  zstd: boolean,
+  fault: FaultKind,
+  triggerChunk: number,
+  clockDelta: number,
+): Promise<void> {
+  const clock = createSimulatedClock();
+  try {
+    const { server, policy } = createOwnerServer({
+      usageActivity: async (selector) => ({
+        items: [],
+        report: selector.thread.threadId.endsWith("-small") ? smallReport
+          : selector.thread.threadId.endsWith("-large") ? largeReport : mediumReport,
+      }),
+      turnActive: async () => ({ turnId: "active-turn" }),
+    });
+
+    const abort = new AbortController();
+    let seenChunks = 0;
+    let faultFired = false;
+    const ref: { first?: ScheduledLink } = {};
+    const onViewerReplyFrame = (frame: Pwf3Frame) => {
+      if (frame.frameType !== 5 || faultFired) return;
+      seenChunks++;
+      if (seenChunks < triggerChunk) return;
+      faultFired = true;
+      if (fault === "cancel") abort.abort();
+      else if (fault === "revoke_policy") policy.grants = 0n;
+      else if (fault === "narrow_grant") ref.first?.narrowRemote(0n);
+      else if (fault === "disconnect") ref.first?.close(E.ERR_PEER_DISCONNECTED);
+      else if (fault === "clock_jump") clock.jump(clockDelta);
+    };
+
+    const last = await connectScheduled(scheduler, clock, routed ? "gateway" : "viewer", server, {
+      zstd,
+      ...(routed ? {} : { onViewerReplyFrame }),
+    });
+    const first = routed
+      ? await connectScheduled(scheduler, clock, "viewer", { ...server, local: "gateway", next: () => last.rpc }, {
+          zstd,
+          onViewerReplyFrame,
+        })
+      : last;
+    ref.first = first;
+
+    const hop = routed ? route : undefined;
+    let settled = false;
+    let bigRes: Awaited<ReturnType<DomainCommandRpc["read"]>> | undefined;
+    let smallRes: Awaited<ReturnType<DomainCommandRpc["read"]>> | undefined;
+    let activeRes: Awaited<ReturnType<DomainCommandRpc["read"]>> | undefined;
+
+    const runAll = async () => {
+      const [b, s, a] = await Promise.all([
+        first.rpc.read(
+          { tag: "usage.activity", selector: { thread: { backend: "codex", threadId: "owner-large" }, window: { from: 1, to: 1000 } } },
+          30_000,
+          abort.signal,
+          hop,
+        ),
+        first.rpc.read(
+          { tag: "usage.activity", selector: { thread: { backend: "codex", threadId: "owner-small" }, window: { from: 1, to: 1000 } } },
+          30_000,
+          new AbortController().signal,
+          hop,
+        ),
+        first.rpc.read(activeQuery, 30_000, new AbortController().signal, hop),
+      ]);
+      bigRes = b;
+      smallRes = s;
+      activeRes = a;
+      settled = true;
+    };
+
+    const donePromise = runAll();
+    await drainSchedulerUntil(scheduler, () => settled, 2500);
+    await donePromise;
+
+    // Universal invariant 1: every Lane 2 wire frame stays <= 256 KiB.
+    for (const frame of [...first.frames, ...last.frames]) {
+      expect(frame.payload.length).toBeLessThanOrEqual(256 * 1024);
+    }
+
+    // Universal invariant 2: without destructive faults (including clock jumps),
+    // every concurrent read matches the owner oracle identically.
+    if (fault === "none" || fault === "clock_jump" || fault === "cancel") {
+      if (fault === "cancel") {
+        expect(seenChunks).toBe(triggerChunk);
+        expect(bigRes).toMatchObject({ ok: false, error: { code: E.ERR_CANCELLED } });
+      } else {
+        expect(bigRes).toEqual({ ok: true, value: { items: [], report: largeReport } });
+      }
+      expect(smallRes).toEqual({ ok: true, value: { items: [], report: smallReport } });
+      expect(activeRes).toEqual({ ok: true, value: { turnId: "active-turn" } });
+    } else {
+      // Under a destructive fault, bigRes must either complete with the exact oracle
+      // (if it finished before the fault landed) or fail cleanly with the expected wire error.
+      if (bigRes!.ok) {
+        expect(bigRes!.value).toEqual({ items: [], report: largeReport });
+      } else if (fault === "revoke_policy" || fault === "narrow_grant") {
+        expect(bigRes!.error.code).toBe(E.ERR_SCOPE_DENIED);
+      } else if (fault === "disconnect") {
+        expect(bigRes!.error.code).toBe(E.ERR_PEER_DISCONNECTED);
+      }
+    }
+
+    first.close();
+    if (routed) last.close();
+  } finally {
+    clock.restore();
+  }
+}
+
+it("DST: interleaved direct and routed chunked reads obey oracle, frame bounds, and fault semantics under arbitrary scheduling", async () => {
   await fc.assert(
     fc.asyncProperty(
       fc.scheduler(),
@@ -240,112 +190,68 @@ it("DST: interleaved direct and routed chunked reads obey oracle, frame bounds, 
       fc.constantFrom<FaultKind>("none", "cancel", "revoke_policy", "narrow_grant", "disconnect", "clock_jump"),
       fc.integer({ min: 1, max: 3 }),
       fc.integer({ min: -60_000, max: 60_000 }),
-      async (scheduler, routed, zstd, fault, triggerChunk, clockDelta) => {
-        const clock = createSimulatedClock();
-        try {
-          const { server, policy } = createOwnerServer({
-            usageActivity: async (selector) => ({
-              items: [],
-              report: selector.thread.threadId.endsWith("-small") ? smallReport
-                : selector.thread.threadId.endsWith("-large") ? largeReport : mediumReport,
-            }),
-            turnActive: async () => ({ turnId: "active-turn" }),
-          });
-
-          const abort = new AbortController();
-          let seenChunks = 0;
-          let faultFired = false;
-          const ref: { first?: ScheduledLink } = {};
-          const onViewerReplyFrame = (frame: Pwf3Frame) => {
-            if (frame.frameType !== 5 || faultFired) return;
-            seenChunks++;
-            if (seenChunks < triggerChunk) return;
-            faultFired = true;
-            if (fault === "cancel") abort.abort();
-            else if (fault === "revoke_policy") policy.grants = 0n;
-            else if (fault === "narrow_grant") ref.first?.narrowRemote(0n);
-            else if (fault === "disconnect") ref.first?.close(E.ERR_PEER_DISCONNECTED);
-            else if (fault === "clock_jump") clock.jump(clockDelta);
-          };
-
-          const last = await connectScheduled(scheduler, clock, routed ? "gateway" : "viewer", server, {
-            zstd,
-            ...(routed ? {} : { onViewerReplyFrame }),
-          });
-          const first = routed
-            ? await connectScheduled(scheduler, clock, "viewer", { ...server, local: "gateway", next: () => last.rpc }, {
-                zstd,
-                onViewerReplyFrame,
-              })
-            : last;
-          ref.first = first;
-
-          const hop = routed ? route : undefined;
-          let settled = false;
-          let bigRes: Awaited<ReturnType<DomainCommandRpc["read"]>> | undefined;
-          let smallRes: Awaited<ReturnType<DomainCommandRpc["read"]>> | undefined;
-          let activeRes: Awaited<ReturnType<DomainCommandRpc["read"]>> | undefined;
-
-          const runAll = async () => {
-            const [b, s, a] = await Promise.all([
-              first.rpc.read(
-                { tag: "usage.activity", selector: { thread: { backend: "codex", threadId: "owner-large" }, window: { from: 1, to: 1000 } } },
-                30_000,
-                abort.signal,
-                hop,
-              ),
-              first.rpc.read(
-                { tag: "usage.activity", selector: { thread: { backend: "codex", threadId: "owner-small" }, window: { from: 1, to: 1000 } } },
-                30_000,
-                new AbortController().signal,
-                hop,
-              ),
-              first.rpc.read(activeQuery, 30_000, new AbortController().signal, hop),
-            ]);
-            bigRes = b;
-            smallRes = s;
-            activeRes = a;
-            settled = true;
-          };
-
-          const donePromise = runAll();
-          await drainSchedulerUntil(scheduler, () => settled, 2500);
-          await donePromise;
-
-          // Universal invariant 1: every Lane 2 wire frame stays <= 256 KiB.
-          for (const frame of [...first.frames, ...last.frames]) {
-            expect(frame.payload.length).toBeLessThanOrEqual(256 * 1024);
-          }
-
-          // Universal invariant 2: without destructive faults (including clock jumps),
-          // every concurrent read matches the owner oracle identically.
-          if (fault === "none" || fault === "clock_jump") {
-            expect(bigRes).toEqual({ ok: true, value: { items: [], report: largeReport } });
-            expect(smallRes).toEqual({ ok: true, value: { items: [], report: smallReport } });
-            expect(activeRes).toEqual({ ok: true, value: { turnId: "active-turn" } });
-          } else {
-            // Under a destructive fault, bigRes must either complete with the exact oracle
-            // (if it finished before the fault landed) or fail cleanly with the expected wire error.
-            if (bigRes!.ok) {
-              expect(bigRes!.value).toEqual({ items: [], report: largeReport });
-            } else if (fault === "cancel") {
-              expect(bigRes!.error.code).toBe(E.ERR_CANCELLED);
-            } else if (fault === "revoke_policy" || fault === "narrow_grant") {
-              expect(bigRes!.error.code).toBe(E.ERR_SCOPE_DENIED);
-            } else if (fault === "disconnect") {
-              expect(bigRes!.error.code).toBe(E.ERR_PEER_DISCONNECTED);
-            }
-          }
-
-          first.close();
-          if (routed) last.close();
-        } finally {
-          clock.restore();
-        }
-      },
+      checkConcurrentReads,
     ),
     { numRuns: dstRunCount(6) },
   );
+});
+
+it("a wall-clock jump does not spend the deadline of a read queued at the gateway", async () => {
+  // Shrunk from seed 1707856275, path "4:4:5". Delivery is in order, except that
+  // task 15, a gateway->owner write, lands after task 21. The next forwarded read
+  // waits behind that write when the clock jumps 29,998 ms of its 30,000 ms budget.
+  const late = 15;
+  const order = Array.from({ length: 1000 }, (_, index) => index + 1).filter(task => task !== late);
+  order.splice(order.indexOf(21) + 1, 0, late);
+  await checkConcurrentReads(fc.schedulerFor(order), true, true, "clock_jump", 2, 29_998);
+});
+
+it.each([
+  { routed: false, wallDelta: 60_000 },
+  { routed: false, wallDelta: -60_000 },
+  { routed: true, wallDelta: 60_000 },
+  { routed: true, wallDelta: -60_000 },
+])("a wall-clock jump during admission does not expire a command (routed $routed, $wallDelta ms)", async ({ routed, wallDelta }) => {
+  const clock = createSimulatedClock();
+  onTestFinished(() => clock.restore());
+  const scheduler = fc.sample(fc.scheduler(), 1)[0]!;
+  const rows = new Map<string, StoredCommand>();
+  const store: CommandReceiptStore = {
+    transaction: run => run(),
+    read: key => rows.get(key),
+    readLegacy: () => undefined,
+    writeLegacy() { throw new Error("unused"); },
+    snapshot: () => ({ epoch: 1n, seq: 1n }),
+    advance: () => ({ epoch: 1n, seq: 2n }),
+    write: (key, row) => { rows.set(key, row); },
+    pruneExpired: () => undefined,
+  };
+  const threadRename = vi.fn(async () => ({ state: "completed" as const, outcome: "completed" as const }));
+  const owner = new DomainDispatcher("owner", store, {} as OwnerQueries, { threadRename } as unknown as OwnerCommands);
+  const dispatch = owner.dispatch.bind(owner);
+  owner.dispatch = (request, context) => {
+    // Dispatch yields to hash the payload, then checks the caller's deadline.
+    const pending = dispatch(request, context);
+    clock.jump(wallDelta);
+    return pending;
+  };
+  const server: DomainServer = { ...createOwnerServer({}).server, owner };
+  const last = await connectScheduled(scheduler, clock, routed ? "gateway" : "viewer", server);
+  const first = routed
+    ? await connectScheduled(scheduler, clock, "viewer", { ...server, local: "gateway", next: () => last.rpc })
+    : last;
+
+  const command: Dispatch = {
+    tag: "thread.rename", owner: "owner", requestId: "rename-1", target: { backend: "codex", threadId: "t" },
+    createdAtMs: BigInt(clock.now()), typedInput: { title: "New" }, payloadHash: new Uint8Array(32),
+  };
+  command.payloadHash = await commandHash(command, cbor.encodeCbor);
+  let done = false;
+  const reply = first.rpc.dispatch(command, 30_000, new AbortController().signal, routed ? route : undefined)
+    .finally(() => { done = true; });
+  await drainSchedulerUntil(scheduler, () => done, 500);
+  expect(await reply).toMatchObject({ ok: true, value: { state: "completed", outcome: "completed" } });
+  expect(threadRename).toHaveBeenCalledOnce();
 });
 
 it("scaling probe: oversized domain.read encodes full payload once (O(1) encodes) and chunks linearly across n, 2n, 4n (direct and routed)", async () => {
@@ -379,6 +285,7 @@ it("scaling probe: oversized domain.read encodes full payload once (O(1) encodes
         }
       });
       const streamedEncodeSpy = vi.spyOn(cbor, "encodeStreamedCbor");
+      const streamedDecodeSpy = vi.spyOn(cbor, "decodeStreamedCbor");
       const encodeNativeSpy = vi.spyOn(nativeRpc, "encodeNativeResponse");
 
       let done = false;
@@ -390,13 +297,20 @@ it("scaling probe: oversized domain.read encodes full payload once (O(1) encodes
       await drainSchedulerUntil(scheduler, () => done, 4000);
       await p;
       const streamedEncodes = streamedEncodeSpy.mock.calls.length;
+      const decodedBytes = streamedDecodeSpy.mock.calls.map(([bytes]) => bytes.length);
       const nativeEncodes = encodeNativeSpy.mock.calls.length;
       encodeCborSpy.mockRestore();
       streamedEncodeSpy.mockRestore();
+      streamedDecodeSpy.mockRestore();
       encodeNativeSpy.mockRestore();
 
       expect(res).toEqual({ ok: true, value: { items: [], report } });
       const streamFrames = first.frames.filter(f => f.frameType === 5);
+      // Reassemble once at each receiving peer. A relay forwards the same bytes.
+      const manifest = cbor.decodeCbor(first.frames.at(-1)!.payload);
+      if (!manifest.ok || !(manifest.value instanceof Map)) throw new Error("Missing domain.read manifest");
+      const bytes = manifest.value.get(2);
+      expect(decodedBytes).toEqual(routed ? [bytes, bytes] : [bytes]);
       const maxFrameBytes = Math.max(...first.frames.map(f => f.payload.length));
       counts.push({ n, streamFrames: streamFrames.length, maxFrameBytes, cborThrows, streamedEncodes, nativeEncodes });
       first.close();

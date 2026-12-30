@@ -45,6 +45,7 @@ import {
   type FactoryProjectSkillCatalogEntry,
   type FactoryProjectSkillsResponse,
   type FactorySkillOriginKind,
+  type FactoryStoppedTurn,
   type FactoryWorkflowLibrarySnapshot,
   type FactoryWorkflowRun,
   type FactoryWorkflowStep,
@@ -216,12 +217,17 @@ export async function collectFactoryProjectSkills(
     projectKey,
     configuredHarnesses,
     skills: dedupeProjectSkills(entries, configuredHarnesses),
+    auditCatalog: Object.fromEntries(backendResults.map(({ harness, list }) => [
+      harness, list.filter(skill => skill.enabled !== false && (!skill.mentionOnly || skill.path)).map(skill => skill.name),
+    ])),
   };
 }
 
 export interface FactoryLocalItemsPorts {
   listThreads: () => Promise<readonly NavigationThreadSummary[]> | readonly NavigationThreadSummary[];
   hasActiveTurn: (identity: { backend: AppServerBackendKind; threadId: string }) => boolean;
+  /** The owner's last observation, unless the operator accepted that turn. Never reads the thread. */
+  stoppedTurn?: (identity: { backend: AppServerBackendKind; threadId: string }) => FactoryStoppedTurn | undefined;
   isLiveReviewRunning: (identity: { backend: AppServerBackendKind; threadId: string }) => boolean;
   iterateThreadReviews: (identity: { backend: AppServerBackendKind; threadId: string }) => Iterable<ThreadReview>;
   readWorkflowRun: (backend: AppServerBackendKind, threadId: string) => FactoryWorkflowRun | undefined;
@@ -801,9 +807,14 @@ export function resolveFactoryLaunchPlan(
   }) : effectiveWorkflow.steps;
   // Bind the saved attestation, resolved snippet text, automation, workspace
   // and branch names. The scheduler also checks live plan attestation on use.
+  // The daily limit and coding budget mode bound later turns, and the ledger reads them live.
+  // They say nothing about finished work, so changing them must not discard paid reviews.
+  const { excludedThreadRefs: _excluded, spendUsd: _spendUsd, turnMaxUsd: _turnMaxUsd, codingBudgetMode: _codingBudgetMode, ...automation } =
+    library.assignments[projectKey]?.automation ?? {};
   const policyKey = late ? createHash("sha256").update(JSON.stringify([
     "pr-late-v2", projectKey, worktreePath, branch, baseBranch,
-    library.assignments[projectKey], factoryWorkflowPolicyKey({ ...effectiveWorkflow, steps }),
+    library.assignments[projectKey] && { ...library.assignments[projectKey], automation },
+    factoryWorkflowPolicyKey({ ...effectiveWorkflow, steps }),
   ])).digest("hex") : undefined;
   return { steps, policyKey };
 }
@@ -1127,6 +1138,7 @@ export async function collectFactoryLocalItems(
       now,
       run,
       continuation,
+      ...(late && !isRemote && review.status !== "running" ? { stoppedTurn: ports.stoppedTurn?.(identity) } : {}),
     });
 
     const threadRef = buildThreadUrl({

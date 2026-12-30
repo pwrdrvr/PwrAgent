@@ -554,6 +554,15 @@ export class ScheduledThreadActionService {
       ...request.review,
       todo: current.review?.todo,
       messagingSource: current.review?.messagingSource,
+      // Another machine never sees this choice, so its edits omit it. Keep it
+      // for the same reviewer; another one follows the thread.
+      cyberAccessProgram: request.review.cyberAccessProgram
+        ?? (request.review.reviewBackend === current.review?.reviewBackend && request.review.model === current.review?.model
+          ? current.review?.cyberAccessProgram
+          : undefined),
+      // Another machine never sees the next step either. It belongs to the
+      // thread, so it stays whichever reviewer the edit picks.
+      continuation: request.review.continuation ?? current.review?.continuation,
     } };
     const candidate = {
       ...current,
@@ -797,12 +806,14 @@ export class ScheduledThreadActionService {
           delivery: action.review.delivery ?? "inline",
           runMode: action.review.runMode,
           afterReview: action.review.afterReview,
+          continuation: action.review.continuation,
           cwd: action.review.cwd,
           reviewBackend: action.review.reviewBackend,
           model: action.review.model,
           reasoningEffort: action.review.reasoningEffort,
           serviceTier: action.review.serviceTier,
           fastMode: action.review.fastMode,
+          cyberAccessProgram: action.review.cyberAccessProgram,
         }, true);
         const updated = response.status === "started"
           ? this.markReviewStarted(

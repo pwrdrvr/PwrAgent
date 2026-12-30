@@ -1621,6 +1621,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   dreaming?: (request: import("@pwragent/shared/automation-savings").DreamingRequest) =>
     Promise<import("@pwragent/shared/automation-savings").DreamingResult>;
   readDreamingSchedule?: () => Promise<import("@pwragent/shared/automation-savings").DreamingSchedule | undefined>;
+  readDreamingSchedules?: () => Promise<import("@pwragent/shared/automation-savings").DreamingSchedules>;
   readAutomationSavings?: (request: import("@pwragent/shared/automation-savings").SavingsRequest) =>
     Promise<import("@pwragent/shared/automation-savings").AutomationSavingsSummary>;
   readUsageActivity?: (request: ReadUsageActivityRequest) => Promise<ReadUsageActivityResponse>;
@@ -1814,7 +1815,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   openAutomationsWindow?: (destination?: import("../../../shared/automations-window").AutomationsDestination) => Promise<void>;
   openAutomationsLink?: (link: import("../../../shared/automations-window").AutomationsLink) => Promise<void>;
   onAutomationsDestination?: (callback: (destination: import("../../../shared/automations-window").AutomationsDestination) => void) => () => void;
-  openFactoryWindow?: () => Promise<void>;
+  openFactoryWindow?: (destination?: "dreaming") => Promise<void>;
+  onFactoryDreamingLink?: (select: () => void) => () => void;
   /**
    * Factory window: open a Settings section in the main window. `{ tracker,
    * returnState }` connects that tracker, holding Factory's place so Settings
@@ -1848,6 +1850,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   listFactoryProjectSkills?: (request: FactoryListProjectSkillsRequestPayload) => Promise<FactoryProjectSkillsResponse>;
   factoryProjectSetup?: (request: FactoryProjectSetupRequest) => Promise<FactoryProjectSetupSnapshot>;
   readFactoryWorkflowLibrary?: () => Promise<FactoryWorkflowLibrarySnapshot>;
+  readFactoryPortfolios?: () => Promise<import("@pwragent/shared/factory-portfolio").DreamingPortfolios>;
   saveFactoryWorkflowLibrary?: (library: FactoryWorkflowLibrarySnapshot) => Promise<FactoryWorkflowLibrarySnapshot>;
   readFactoryFederationPolicies?: (
     request: import("@pwragent/shared/factory-refinery").FactoryReadFederationPoliciesRequest,
@@ -2987,6 +2990,7 @@ function withExpandedTransportData(api: DesktopApi): DesktopApi {
         ? Reflect.get(results, key) : Reflect.get(api, key);
       if (typeof value !== "function") return value;
       if (key === "getNavigationQueryPage") return filledNavigationRead(value as NavigationPageRead);
+      if (key === "readThread" && results && Object.hasOwn(results, key)) return rendererNavigationRead(value as BridgeRead);
       if (key === "getNavigationLaunchpadConfig" || key === "getNavigationSelectedDetail"
         || key === "getNavigationQueueProjection") return rendererNavigationRead(value as BridgeRead);
       return value;

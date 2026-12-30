@@ -6,7 +6,7 @@ import {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { type SteerTurnRequest } from "@pwragent/shared/contracts/agent";
 import type { ThreadSteeringSubmission } from "./thread-steering-lifecycle";
-import { ThreadTurnQueueDispatchDeferred } from "./thread-turn-queue";
+import { ThreadTurnQueueDispatchBusy, ThreadTurnQueueDispatchDeferred } from "./thread-turn-queue";
 
 type ProviderSteerResult = { threadId: string; turnId: string };
 
@@ -19,11 +19,12 @@ export type PreparedAcpSteer = {
 export type PreparedCodexSteer = {
   submit(): Promise<ProviderSteerResult>;
   retain(result: ProviderSteerResult): Promise<void>;
+  recordCompactTurn?(): void;
   forget(): void;
 };
 
 export type PreparedCodexSteerPorts = Pick<PreparedCodexSteer, "submit">
-  & Partial<Pick<PreparedCodexSteer, "retain" | "forget">>;
+  & Partial<Pick<PreparedCodexSteer, "retain" | "forget" | "recordCompactTurn">>;
 
 /** A FIFO dispatch must restore its existing members instead of enqueueing a copy. */
 export class CompactTurnSteerDeferred extends Error {
@@ -34,7 +35,6 @@ export class CompactTurnSteerDeferred extends Error {
 
 export interface ThreadSteerSubmissionHost {
   isSteerTargetCompacting?(request: SteerTurnRequest): boolean;
-  recordCompactTurn?(request: SteerTurnRequest): void;
   isQueueDispatch?(request: SteerTurnRequest): boolean;
   assertUnlocked(request: SteerTurnRequest): Promise<void>;
   isRestartGateClosed(): boolean;
@@ -131,7 +131,7 @@ export class ThreadSteerSubmissionLifecycle {
       if (error instanceof CompactTurnSteerDeferred) return this.deferCompactSteer(request, origin);
       // The provider can learn the turn kind before the owner sees its events.
       if (error instanceof Error && /^(?:json-rpc error \(-32600\): )?cannot steer a compact turn(?:$|:)/i.test(error.message)) {
-        this.host.recordCompactTurn?.(request);
+        prepared.recordCompactTurn?.();
         return this.deferCompactSteer(request, origin);
       }
       throw error;
@@ -153,6 +153,7 @@ export class ThreadSteerSubmissionLifecycle {
       return { response: { backend: request.backend, threadId: request.threadId, turnId: request.expectedTurnId,
         disposition: "held" } };
     }
+    if (this.host.isQueueDispatch?.(request)) throw new ThreadTurnQueueDispatchBusy("Dispatch suspended");
     if (!this.host.queue) throw new Error("This host cannot defer steering");
     const entry = await this.host.queue(request, origin, origin?.kind === "messaging" ? "messaging" : "manual", compact);
     return { response: { backend: request.backend, threadId: request.threadId, turnId: request.expectedTurnId,

@@ -19,6 +19,8 @@ export type PrReviewReadiness =
   | "ci_pending"
   | "ci_failing"
   | "ci_untested"
+  | "coverage_pending"
+  | "status_changed"
   | "needs_review"
   | "findings_open"
   | "stack_parent_open"
@@ -178,7 +180,7 @@ export type OpenPrOffer = {
   headSha?: string;
 };
 
-export type PrOfferRetireReason = "superseded" | "reviewed" | "review_running" | "stale" | "closed" | "never_merge" | "no_permission" | "not_offered";
+export type PrOfferRetireReason = "superseded" | "reviewed" | "review_running" | "stale" | "uncovered" | "closed" | "never_merge" | "no_permission" | "not_offered";
 
 export type PrOfferPlan = {
   retire?: { cardId: string; reason: PrOfferRetireReason };
@@ -265,6 +267,7 @@ export const PR_OFFER_RETIRE_RESULTS: Record<PrOfferRetireReason, string> = {
   superseded: "Replaced by a newer offer",
   reviewed: "Reviewed",
   review_running: "Withdrawn: a review is already running for this head",
+  uncovered: "Withdrawn: the review does not cover this head",
   stale: "Withdrawn: the head changed since this was offered",
   closed: "The pull request closed",
   never_merge: "Withdrawn: this project never merges its pull requests",
@@ -296,8 +299,14 @@ export function describePrReviewReadiness(params: {
   noMergePermission?: boolean;
 }): string {
   const name = `#${params.prNumber}`;
-  if (params.neverMergeProject !== undefined) return describeNeverMergeReadiness(name, params);
-  if (params.noMergePermission) return describeNoMergePermissionReadiness(name, params);
+  const waiting = params.readiness === "status_changed"
+    ? `${name}'s status differs from the background monitor. Wait for the next update.`
+    : params.readiness === "coverage_pending"
+      ? `PwrAgent is checking review coverage for ${name}. Wait for the result.`
+      : undefined;
+  if (params.neverMergeProject !== undefined) return describeNeverMergeReadiness(name, params, waiting);
+  if (params.noMergePermission) return describeNoMergePermissionReadiness(name, params, waiting);
+  if (waiting) return waiting;
   const at = params.headSha ? ` at ${params.headSha.slice(0, 7)}` : "";
   if (params.readiness === "closed") return `${name} is closed.`;
   if (params.readiness === "stack_parent_open") return `${name} is waiting for its lower stack layers to merge and its base to be trunk.`;
@@ -327,12 +336,14 @@ function describeNeverMergeReadiness(
     neverMergeProject?: string;
     mergeBranches?: readonly string[];
   },
+  waiting?: string,
 ): string {
   const at = params.headSha ? ` at ${params.headSha.slice(0, 7)}` : "";
   const rule = params.mergeBranches?.length
     ? `merges only pull requests into ${formatProjectMergeBranches(params.mergeBranches)}`
     : "never merges its pull requests";
   const never = `${params.neverMergeProject} ${rule}, so do not merge ${name}, offer a merge, or raise a merge card.`;
+  if (waiting) return `${waiting} ${never}`;
   if (params.readiness === "closed") return `${name} is closed.`;
   if (params.readiness === "stack_parent_open") {
     return `${name} is waiting for its lower stack layers to merge and its base to be trunk. ${never}`;
@@ -356,9 +367,11 @@ function describeNoMergePermissionReadiness(
     reviewed: boolean;
     openFindings?: number;
   },
+  waiting?: string,
 ): string {
   const at = params.headSha ? ` at ${params.headSha.slice(0, 7)}` : "";
   const noPerm = `You do not have permission to merge ${name}, so do not merge ${name}, offer a merge, or raise a merge card.`;
+  if (waiting) return `${waiting} ${noPerm}`;
   if (params.readiness === "closed") return `${name} is closed.`;
   if (params.readiness === "stack_parent_open") {
     return `${name} is waiting for its lower stack layers to merge and its base to be trunk. ${noPerm}`;

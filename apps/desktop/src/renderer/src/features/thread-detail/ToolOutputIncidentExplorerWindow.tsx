@@ -2959,6 +2959,7 @@ function countLaterTripsInTurn(
   invocations: ThreadToolInvocationRecord[],
   selected: ThreadToolInvocationRecord,
 ): number {
+  if (selected.laterTripCount !== undefined) return selected.laterTripCount;
   /* A full-history analyze pass can stamp several of a turn's calls with the
      same millisecond, so "later" falls back to persisted order rather than
      dropping every tie and understating the replay count. */

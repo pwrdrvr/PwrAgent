@@ -28,7 +28,7 @@ import {
   type ElicitationRoute,
 } from "./mcp-elicitation-relay.js";
 import { mcpTypes } from "./mcp-sdk.js";
-import { MCP_SKILLS_EXTENSION, MCP_SKILLS_METHODS } from "./mcp-skills-relay.js";
+import { MCP_SKILLS_EXTENSION, mcpSkillsMethods } from "./mcp-skills-relay.js";
 import { z } from "zod";
 
 type BridgeDescription = {
@@ -115,27 +115,29 @@ async function main(): Promise<void> {
   if (description.tools) {
     let firstCatalogDeadlineAt: number | undefined = startupDeadlineAt;
     // Upstream cursors can be deterministic across concurrent catalog reads.
-    // Give each continuation its own opaque token and original read deadline.
-    const continuations = new Map<string, { upstreamCursor: string; deadlineAt: number }>();
+    // Keep the originating read's identity and deadline across the local
+    // RPC hop. The upstream server sees only its own opaque cursor.
+    const continuations = new Map<string, { upstreamCursor: string; deadlineAt: number; discoveryId: string }>();
     server.setRequestHandler(ListToolsRequestSchema, async (request, extra) => {
       const cursor = request.params?.cursor;
-      const continuation = cursor ? continuations.get(cursor) : undefined;
-      if (cursor && (!continuation || continuation.deadlineAt <= Date.now())) {
+      const continuation = cursor !== undefined ? continuations.get(cursor) : undefined;
+      if (cursor !== undefined && (!continuation || continuation.deadlineAt <= Date.now())) {
         continuations.delete(cursor);
         throw new Error("MCP catalog cursor expired. Restart discovery.");
       }
-      const deadlineAt = (cursor ? continuation?.deadlineAt : firstCatalogDeadlineAt)
+      const deadlineAt = (cursor !== undefined ? continuation?.deadlineAt : firstCatalogDeadlineAt)
         ?? Date.now() + MCP_CONNECTION_TOOL_LIST_TIMEOUT_MS;
       firstCatalogDeadlineAt = undefined;
-      if (cursor) continuations.delete(cursor);
+      if (cursor !== undefined) continuations.delete(cursor);
       const params = continuation ? { ...request.params, cursor: continuation.upstreamCursor } : request.params;
-      const result = await rpc.request("tools/list", params, extra.signal, deadlineAt) as { nextCursor?: string };
+      const discoveryId = continuation?.discoveryId ?? randomUUID();
+      const result = await rpc.request("tools/list", params, extra.signal, deadlineAt, discoveryId) as { nextCursor?: string };
       // Bound abandoned cursor chains without storing catalog contents.
       for (const [key, read] of continuations) if (read.deadlineAt <= Date.now()) continuations.delete(key);
-      if (result.nextCursor) {
+      if (typeof result.nextCursor === "string") {
         if (continuations.size >= 20) throw new Error("Too many incomplete MCP catalog reads. Restart discovery.");
         const nextCursor = randomUUID();
-        continuations.set(nextCursor, { upstreamCursor: result.nextCursor, deadlineAt });
+        continuations.set(nextCursor, { upstreamCursor: result.nextCursor, deadlineAt, discoveryId });
         return { ...result, nextCursor } as never;
       }
       return result as never;
@@ -209,7 +211,7 @@ async function main(): Promise<void> {
   if (description.skills) {
     // The SDK's request union has no skills methods. Parameters and results
     // pass through whole; the owner checks the server offered skills.
-    for (const method of MCP_SKILLS_METHODS) {
+    for (const method of mcpSkillsMethods(description.capabilities)) {
       server.setRequestHandler(RequestSchema.extend({ method: z.literal(method) }), async (request, extra) =>
         await rpc.request(method, request.params, extra.signal) as never,
       );

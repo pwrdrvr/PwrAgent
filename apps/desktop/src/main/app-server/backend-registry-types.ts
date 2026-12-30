@@ -243,6 +243,7 @@ export type BackendClient = {
   shouldDeferArchivedThreadMetadataRefresh?: CodexAppServerClient["shouldDeferArchivedThreadMetadataRefresh"];
   scheduleArchivedThreadMetadataRefresh?: CodexAppServerClient["scheduleArchivedThreadMetadataRefresh"];
   checkPinnedNavigationArchiveDisplay?: CodexAppServerClient["checkPinnedNavigationArchiveDisplay"];
+  checkThreadLinkArchiveDisplay?: CodexAppServerClient["checkThreadLinkArchiveDisplay"];
   listThreads(
     params?: {
       archived?: boolean;
@@ -364,7 +365,8 @@ export type BackendClient = {
     before?: string;
     limit?: number;
   }): Promise<AppServerReadThreadResponse["replay"]>;
-  readThreadSummary?(threadId: string): Promise<AppServerThreadSummary>;
+  readHistoryTail?: CodexAppServerClient["readHistoryTail"];
+  readThreadSummary?(threadId: string, options?: { ifRunning?: boolean }): Promise<AppServerThreadSummary>;
   readThreadName?(threadId: string): Promise<string | undefined>;
   readThreadActivity?(params: { threadId: string; turnId: string; entryId: string; itemIds?: string[] }): Promise<AppServerThreadActivityEntry>;
   readThreadToolInvocation?(params: { threadId: string; turnId: string; itemId: string }): Promise<AppServerThreadActivityDetail[]>;
@@ -957,6 +959,8 @@ export type ReviewSubAgentRecord = {
   latestUsage?: TaskMonitorUsageSnapshot;
   mode: "managed" | "native";
   model?: string;
+  /** Last model named by the provider for this review, independent of the requested alias. */
+  reportedModel?: string;
   reasoningEffort?: string;
   /** Backend owning the thread being reviewed. */
   parentBackend: AppServerBackendKind;
@@ -988,7 +992,6 @@ export type AgentAntigravityReviewAccess = {
 };
 
 export type PendingReviewStartRecord = {
-  continuation?: string;
   agentRequestKey?: string;
   agentAntigravityAccess?: AgentAntigravityReviewAccess;
   turnAttribution?: ReturnType<typeof delegatedTurnAttribution>;
@@ -1362,6 +1365,7 @@ export type BackendRegistryMcpConnectionService =
       | "createConnection"
       | "probeConnection"
       | "requestGatewayToolOperation"
+      | "observeGatewaySelection"
       | "closeThreadSessions"
       | "readThreadSessionStates"
       | "reconnectThreadConnection"
@@ -1586,6 +1590,8 @@ export type BackendRegistryOverlayStoreLike = OverlayStoreLike & Partial<Pick<Ow
     | "markThreadToolInvocationsNoisy"
     | "setThreadSpendAlertPending"
     | "persistThreadToolInvocationBoundary"
+    | "observeToolCompletion"
+    | "finishToolTurn"
     | "upsertThreadToolInvocations"
     | "upsertThreadSubAgents"
     | "upsertThreadUsageLines"

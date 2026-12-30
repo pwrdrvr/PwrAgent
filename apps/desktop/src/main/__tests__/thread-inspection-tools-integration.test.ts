@@ -1121,8 +1121,7 @@ describe("DesktopBackendRegistry", () => {
     expect(federatedInspection).toHaveBeenCalledWith({
       backend: "codex",
       threadId: "remote-thread",
-      limit: 0,
-      includeTurns: false,
+      kind: "metadata",
     });
 
     await registry.close();

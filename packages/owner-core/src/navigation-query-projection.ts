@@ -125,6 +125,8 @@ export type NavigationQueryMaterialization = {
 export type NavigationQueryIndex = {
   /** Exact stack detail, stored once per owner inventory. */
   stacks?: StackSummary[];
+  /** Extra stacks visible through attached PRs without layer ownership, before preview limits. */
+  displayStackKeys?: Record<string, string[]>;
   localInstanceId?: string;
   coverage?: NavigationQueryCoverage;
   directories: NavigationDirectorySummary[];
@@ -1635,6 +1637,7 @@ function projectNavigationRow(params: {
     ...(thread.threadStatus ? { threadStatus: thread.threadStatus } : {}),
     ...(thread.hasActiveSubAgent ? { hasActiveSubAgent: true } : {}),
     ...(thread.hasBackgroundTasks ? { hasBackgroundTasks: true } : {}),
+    ...(thread.scheduledReturn ? { scheduledReturn: thread.scheduledReturn } : {}),
     ...(thread.hasAgentCommands ? { hasAgentCommands: true } : {}),
     inbox: thread.inbox,
     ...(thread.projectKey ? { projectKey: thread.projectKey } : {}),
@@ -1995,6 +1998,7 @@ function buildDirectoryRows(params: {
         ? { peerProject: directory.peerProject }
         : {}),
       ...(gitStatus ? { gitStatus } : {}),
+      ...(gitStatus && directory.gitStatusFetchedAt !== undefined ? { gitStatusFetchedAt: directory.gitStatusFetchedAt } : {}),
       launchpadPresent: Boolean(directory.launchpad),
       ...(directory.launchpad?.backend ? { launchpadBackend: directory.launchpad.backend } : {}),
     };

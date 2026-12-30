@@ -29,9 +29,49 @@ records the follow-up measurement on an isolated profile.
   is reconsidered at a later eligible startup.
 - Retention preserves thread restoration metadata, relationships, worktree
   snapshots, settings, drafts, usage/accounting, search and routing records.
-  Only local tool invocation/alert/analysis records and Codex Token Miser
-  objects/observations are eligible for optional history deletion. Existing
-  expiry policies continue to apply independently.
+  The optional history sweep covers local tool invocation, alert and analysis
+  records, Token Miser objects for the archived backend, and Codex Code Mode
+  observations. Token Miser ownership follows the recorded backend, then the
+  capture backend, with Codex as the legacy default. A conflicting thread ID
+  or a helper charge without a matching usage line prevents object deletion.
+  Existing expiry policies continue to apply independently.
+
+## Live collection
+
+Routine tool starts, streamed output and completions no longer populate
+`thread_tool_invocations`. Live detectors keep counters and a bounded polling
+window in memory. Polling samples reset on restart. The incident explorer
+still retains flagged cases and alerts. Explicit **Analyze history** scans
+still populate inspection records on request. The removed experimental
+tracking preference has no effect on any of these paths.
+
+## One-time retirement of routine tool history
+
+The first admitted database maintenance run after the writer change retires
+obsolete routine calls from older versions. This runs in the startup worker
+on the existing size and time schedule. It applies to active and archived
+threads independently of the archived-history checkbox. Rollout-only runs
+skip it. A successful pass, including one with no eligible calls, records
+`legacyToolHistoryRetired` in the existing maintenance record. Subsequent
+runs skip the scan even when previously recent calls age past seven days.
+
+Only completed or failed live calls below both the current and default warning
+thresholds are candidates. Keep truncated, noisy and explicit findings.
+Keep entire turns with recent activity (seven days), incomplete items,
+ambiguous item IDs, alerts, legacy replay gates or existing turn summaries.
+Keep explicitly analyzed threads. For mixed turns, save the later-call counts
+for survivors using the same timestamp and invocation-ID ordering as the
+incident reader. Historical replay summaries precede live procedure summaries
+so they do not displace recent Dreaming evidence.
+
+The worker checks for other live owners under the SQLite writer lock and
+requires free space for three database images before processing history.
+The one-time transaction includes selection, replay counts, deletion, the
+receipt and incremental reclamation of newly freed pages. This intentionally
+exceeds the recurring sweep's slice limits to avoid re-writing pages over
+many transactions. Interruption rolls the transaction back. Once committed,
+the normal checkpoint path can finish a pending shrink without repeating
+the migration. No persisted candidate list or per-batch heartbeat is needed.
 
 ## Eligibility and ownership
 
@@ -68,6 +108,29 @@ For providers without archive timestamps, continuity depends on observed
 lifecycle events. An external unarchive/rearchive entirely while PwrAgent is
 offline cannot be reconstructed from an unchanged timestamp-free archive
 listing. The UI therefore explicitly describes the first-confirmation rule.
+
+## Archived Token Miser cards
+
+Removing a settled Token Miser object leaves its completed card in
+`thread_sub_agents`. The monitor ID links the card to the usage line and
+`parentTurnId` groups it under the parent turn. Pricing uses the card's
+`tokenMiserAccounting` and the totals maintained by SQLite triggers when
+the original object is gone. Even an unpriced card contributes to the gate
+count. The restored Sub-agents panel uses the task, message, helper identity,
+model, usage, timing and completion fields.
+
+Token Miser creates each card already complete. Orphan recovery only checks
+unfinished work, so new gate cards omit the process and registry owner IDs.
+Older cards keep those IDs until the ledger needs to replace the card for
+an accounting or parent-turn change. There is no archive-time rewrite.
+
+On a disposable copy, 53,236 successful cards on 1,108 threads had archive
+receipts at least seven days old and no matching object. Of those cards,
+52,967 carried pricing data. Stripping both owner IDs reduced the JSON by
+7.06 MiB but wrote 106.3 MiB of WAL and freed zero pages. Even inserting
+the smaller cards into a fresh copy of the table in rowid order saved only
+60 pages of 4 KiB each. The experiment used stored receipts to measure the
+cohort. They do not replace fresh archive discovery for actual cleanup.
 
 ## Work and disk bounds
 

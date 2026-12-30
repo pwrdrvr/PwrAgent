@@ -10,6 +10,7 @@ import {
 } from "@pwragent/shared/pending-request-response";
 import { isSecretFieldLabel, isSecretFieldName } from "@pwragent/shared/secret-field-names";
 import {
+  MCP_CANCEL_REQUEST_LABEL,
   mcpElicitationPurpose,
   normalizeMcpElicitationMode,
 } from "@pwragent/shared/mcp-elicitation-purpose";
@@ -300,7 +301,7 @@ function buildDecisions(
       },
       {
         id: "approval:mcp:cancel",
-        label: "Cancel turn",
+        label: MCP_CANCEL_REQUEST_LABEL,
         decision: "cancel" as const,
         style: "secondary" as const,
         fallbackText: textResponseKey ? `cancel ${textResponseKey}` : "cancel",

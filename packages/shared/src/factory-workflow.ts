@@ -5,6 +5,18 @@ import type { FactoryAutopilotMode } from "./factory-autopilot";
 import type { FactoryPostMergeContinuationProjection } from "./factory-continuation";
 import { isPendingTurnId } from "./turn-placeholder";
 import { classifyFactoryChangedFileGroup } from "./factory-proof";
+import {
+  FACTORY_CODING_BUDGET_MODES,
+  factoryDailyLimitRefusalReason,
+  resolveFactoryCodingBudgetMode,
+  type FactoryCodingBudgetMode,
+  type FactoryDailyLimitRefusal,
+} from "./factory-budget";
+export {
+  FACTORY_CODING_BUDGET_MODES,
+  resolveFactoryCodingBudgetMode,
+  type FactoryCodingBudgetMode,
+};
 
 export const FACTORY_WORKFLOW_STEP_KINDS = [
   "commit",
@@ -48,6 +60,10 @@ export const MAX_FACTORY_PROMPT_TEXT_LENGTH = 16_000;
 export const DEFAULT_FACTORY_REVIEW_FIX_ROUNDS = 2;
 
 export interface FactoryWorkflowStep {
+  /** PR Late investigation policy. "off" is an explicit operator exemption, never UX evidence. */
+  uxReview?: "auto" | "required" | "off";
+  /** Operator-selected catalog names, in model, simulation, scaling order. */
+  auditSkills?: [string, string, string];
   /** Stable identifier within a workflow; workflow runs key step records on this id. */
   id: string;
   kind: FactoryWorkflowStepKind;
@@ -123,6 +139,11 @@ export interface FactoryProjectAutomation extends FactoryModelSelection {
   jevMaxUsd?: number;
   /** Operator-attested upper bound per coding turn, including retries. */
   turnMaxUsd?: number;
+  /**
+   * Optional explicit operator opt-in (`"unlimited"`) to disable the Factory dollar budget
+   * for eligible subscription-covered coding turns. Defaults to `"capped"` when omitted.
+   */
+  codingBudgetMode?: FactoryCodingBudgetMode;
 }
 
 export function resolveFactoryProjectAutomation(assignment?: FactoryProjectWorkflowAssignment): FactoryProjectAutomation {
@@ -149,6 +170,90 @@ export const FACTORY_LAUNCH_REQUEST_CEILINGS = {
   threadsPerProjectDay: 24, turnsPerThreadDay: 8, decisionsPerThreadDay: 8,
 } as const;
 
+/** Why Factory itself paused a held thread. An operator's own pause has no reason to repeat. */
+export function factoryHoldReason(run?: Pick<FactoryWorkflowRun, "log">): string | undefined {
+  return factoryHoldNote(run)?.detail;
+}
+
+/** The note Factory wrote when it held a thread. It names the step that was refused, which the plan may have left since. */
+function factoryHoldNote(run?: Pick<FactoryWorkflowRun, "log">): FactoryWorkflowLogEntry | undefined {
+  const note = run?.log?.findLast((entry) => entry.event === "note");
+  return note?.stepLabel === "Autopilot" ? undefined : note;
+}
+
+/** A hold in force on a thread. `stepLabel` is the step Factory refused, absent for an operator's own pause. */
+export interface FactoryLocalHold {
+  until: number;
+  stepId?: string;
+  stepLabel?: string;
+  reason?: string;
+}
+
+/**
+ * A hold's reason for display. It is led by the step that was refused once the
+ * plan has moved to another, so a reader never takes it for that step's refusal.
+ */
+export function factoryHeldStepReason(hold: FactoryLocalHold | undefined, nextStepId: string | undefined): string | undefined {
+  if (!hold?.reason) return undefined;
+  return hold.stepLabel && hold.stepId !== nextStepId ? `${hold.stepLabel} was held: ${hold.reason}` : hold.reason;
+}
+
+/**
+ * Why a PR Late receipt no longer covers the branch, so its step runs again.
+ * Undefined when it still does, or when there is no receipt.
+ */
+export function factoryReceiptStaleReason(
+  receipt: Pick<FactoryWorkflowCompletedStep, "headOid" | "baseOid" | "policyKey"> | undefined,
+  current: { headOid?: string; baseOid?: string; policyKey?: string },
+): string | undefined {
+  if (!receipt) return undefined;
+  if (receipt.policyKey && current.policyKey && receipt.policyKey !== current.policyKey) {
+    return "The workflow or its settings changed since this step passed.";
+  }
+  if (receipt.baseOid && current.baseOid && receipt.baseOid !== current.baseOid) {
+    return "The base branch moved since this step passed.";
+  }
+  if (current.headOid && receipt.headOid !== current.headOid) return "The branch has new commits since this step passed.";
+  return undefined;
+}
+
+export function factoryLocalHold(run: Pick<FactoryWorkflowRun, "log" | "heldUntil"> | undefined, now: number): FactoryLocalHold | undefined {
+  if (!run?.heldUntil || run.heldUntil <= now) return undefined;
+  const note = factoryHoldNote(run);
+  return {
+    until: run.heldUntil,
+    ...(note ? { stepId: note.stepId, stepLabel: note.stepLabel } : {}),
+    ...(note?.detail ? { reason: note.detail } : {}),
+  };
+}
+
+/** Nothing was charged or sent. The same request can be admitted once `until` starts a new UTC day. */
+export class FactoryDailyLimitReached extends Error {
+  readonly until: number;
+  /** A higher daily limit admits the request today. `turn` alone exceeds the whole limit, so waiting never helps. */
+  readonly dollars?: "spent" | "turn";
+  /** Set when a limit other than Project setup's applies, so raising that one changes nothing. */
+  readonly limitNote?: string;
+  /** The amounts that were compared. Set with `dollars` by the ledger. */
+  readonly refusal?: FactoryDailyLimitRefusal;
+  constructor(message: string, until: number, dollars?: "spent" | "turn", limitNote?: string, refusal?: FactoryDailyLimitRefusal) {
+    super(message);
+    this.until = until;
+    this.dollars = dollars;
+    this.limitNote = limitNote;
+    this.refusal = refusal;
+  }
+}
+
+/** `then` finishes the advice for a surface that needs one more action after the limit is raised. */
+export function factoryDailyLimitReason({ message, dollars, limitNote, refusal }: FactoryDailyLimitReached, then = ""): string {
+  const never = dollars === "turn";
+  if (dollars && refusal) return factoryDailyLimitRefusalReason(refusal, !never, then);
+  if (dollars && limitNote) return message + "." + (never ? "" : " Continues after 00:00 UTC.") + " " + limitNote;
+  return message + "." + (never ? "" : " Continues after 00:00 UTC.")
+    + (dollars ? ` ${never ? "R" : "To continue sooner, r"}aise the daily limit in Project setup${then}.` : "");
+}
+
 /** Why a selected coding model cannot dispatch now, and which advertised models could.
  * Explanation only. It never grants authority or changes an approved model. */
 export interface FactoryDispatchHold {
@@ -173,11 +278,31 @@ export interface FactoryProjectDispatchHold extends FactoryDispatchHold {
   threads: number;
 }
 
+export interface FactorySubscriptionCodingPlanSummary {
+  /** Every ineligible role has verified identity and billing policy, but lacks included quota. */
+  quotaOnly?: true;
+  eligible: boolean;
+  reason?: string;
+  coveredPlans?: string[];
+  disclosures?: string[];
+}
+
+export interface FactoryCodingBudgetState {
+  /** Requested/saved project option (`"capped"` default or `"unlimited"` opt-in). */
+  mode: FactoryCodingBudgetMode;
+  /** True only when subscription unlimited coding is attested, eligible, and not blocked by an explicit higher-level dollar cap or pause. */
+  effectiveUnlimited: boolean;
+  /** Why `mode === "unlimited"` is currently held and cannot bypass the dollar budget. */
+  holdReason?: string;
+}
+
 export interface FactoryProjectSetupSnapshot {
   requestCeilings?: typeof FACTORY_LAUNCH_REQUEST_CEILINGS;
   localPolicy?: import("./factory-autopilot").FactoryLocalProjectPolicy;
   effectiveMode: FactoryAutopilotMode;
-  plan: { digest: string; summaries: string[]; holds: string[] };
+  plan: { digest: string; summaries: string[]; holds: string[]; subscriptionCoding?: FactorySubscriptionCodingPlanSummary };
+  /** Effective coding budget evaluation for this setup snapshot. */
+  codingBudget?: FactoryCodingBudgetState;
   /** Present on operator and Agent readback only. Schedulers decide from the authority itself. */
   dispatchHolds?: FactoryProjectDispatchHold[];
   /** Present only while the saved approval matches the current model and account. */
@@ -197,6 +322,8 @@ export interface FactoryProjectSetupSnapshot {
   eligibleThreadRefs: string[];
   assignment: FactoryProjectWorkflowAssignment;
   automation: FactoryProjectAutomation;
+  /** Every daily limit. `automation.spendUsd` is the lowest. */
+  dailyLimits?: import("./factory-budget").FactoryDailyLimit[];
   openPrAuthority: FactoryOpenPrAuthority;
   workflow: ResolvedProjectWorkflow;
   profileWorkflow: ResolvedProjectWorkflow;
@@ -254,11 +381,23 @@ export interface FactoryVerificationEvidence {
   signature: string;
 }
 
+export interface FactoryLaunchUxEvidence {
+  childThreadId: string;
+  designTurnId: string;
+  designHeadOid: string;
+  reviewTurnId: string;
+  reviewHeadOid: string;
+}
+
 export interface FactoryWorkflowCompletedStep {
   stepId: string;
   headOid: string;
   baseOid?: string;
   patchIds?: string[];
+  /** Original paid evidence. Never use this range to approve or publish. */
+  sourceRange?: { headOid: string; baseOid: string };
+  auditClaimId?: string;
+  ux?: FactoryLaunchUxEvidence;
   /** Hash of the effective owner policy, never prompt text. */
   policyKey?: string;
   /** Independent review verified through this commit, including signed repairs. */
@@ -283,6 +422,10 @@ export function hasFactoryTurnReceipt(threadId: string, receipt: FactoryWorkflow
 }
 
 export interface FactoryWorkflowRunningStep {
+  /** The next provider effect awaits verified subscription quota on this same claim. */
+  quotaHold?: string;
+  /** Paid turn is durable and awaits same-child confirmation, never a new dispatch. */
+  uxHold?: string;
   stepId: string;
   startedAt: number;
   turnId?: string;
@@ -319,6 +462,8 @@ export interface FactoryWorkflowLogEntry {
     model: string;
     reasoningEffort?: string;
     reservedUsd: number;
+    /** True when admitted under subscription unlimited coding mode (no dollar reservation). */
+    unlimitedCoding?: boolean;
   };
   at: number;
   stepId: string;
@@ -384,6 +529,18 @@ export interface FactoryLocalDisposition {
   auto: boolean;
   nextStep?: FactoryPlannedStep;
   pausedAfter?: FactoryPlannedStep;
+  /** Set instead of `auto` while this turn keeps Factory from starting or finishing `nextStep`. Owner machine only. */
+  stoppedTurn?: FactoryStoppedTurn;
+}
+
+/** A thread's latest turn, when it didn't complete. Derived from the turn, so a later completed one clears it. */
+export interface FactoryStoppedTurn {
+  turnId: string;
+  status: "interrupted" | "cancelled" | "failed";
+}
+
+export function isStoppedTurnStatus(status: string | undefined): status is FactoryStoppedTurn["status"] {
+  return status === "interrupted" || status === "cancelled" || status === "failed";
 }
 
 export interface FactoryLocalReviewState {
@@ -489,6 +646,8 @@ export interface FactoryProjectSkill {
 }
 
 export interface FactoryProjectSkillsResponse {
+  /** Enabled, mentionable skills actually reported by each harness, before repository deduplication. */
+  auditCatalog?: Record<string, string[]>;
   projectKey: string;
   configuredHarnesses: string[];
   skills: FactoryProjectSkill[];
@@ -586,7 +745,17 @@ export const FACTORY_PR_LATE_SKILLS = [
   "model-based-bug-hunt", "ge-deterministic-simulation-testing", "ge-scaling-audit",
 ] as const;
 
-export const FACTORY_PR_LATE_INVESTIGATION_PROMPT = "Use `model-based-bug-hunt`, `ge-deterministic-simulation-testing` and `ge-scaling-audit` on this branch’s changes. Find and fix problems before publication. Test the rules against an independent model, replay credible async failures, and measure growing work at matched sizes where applicable. Record why any technique does not apply. Reproduce failures before fixing them, keep small named regressions, and commit signed fixes locally. Do not push or open a PR.";
+export const FACTORY_REPO_AUDITS = ["model-based-bug-hunt", "dst-state-machine-audit", "pwragent-scaling-audit"] as const;
+
+export function factoryAuditSkills(available: readonly string[], override?: FactoryWorkflowStep["auditSkills"]) {
+  const names = new Set(available);
+  return override ?? FACTORY_REPO_AUDITS.map((name, index) => names.has(name) ? name : FACTORY_PR_LATE_SKILLS[index]!);
+}
+
+export const FACTORY_UX_TITLE = "Factory UX design";
+export const FACTORY_UX_PLANNING = 'Before UI or workflow work, request operator authority for a Claude handoff_task titled "Factory UX design" (model opus[1m], high, same_workspace, subthread, environment none). Ask for design ending with FACTORY_UX_DESIGN <full HEAD>. Wait for completion before editing. Resume that child after implementation to review and confirm all fixes, ending with FACTORY_UX_CLEAR <full HEAD> only when clear.';
+
+export const FACTORY_PR_LATE_INVESTIGATION_PROMPT = "Use the three selected project audits on this branch’s changes. Find and fix problems before publication. Test the rules against an independent model, replay credible async failures, and measure growing work at matched sizes where applicable. Record why any technique does not apply. Reproduce failures before fixing them, keep small named regressions, and commit signed fixes locally. Do not push or open a PR.";
 
 export const BUILTIN_FACTORY_WORKFLOWS: readonly FactoryWorkflow[] = [
   {
@@ -685,7 +854,19 @@ export function factoryWorkflowPolicyKey(workflow: FactoryWorkflow | ResolvedPro
   return JSON.stringify([id, revision, workflow.steps.map((step) => [
     step.id, step.kind, step.label, step.badge, step.gate, isStepEnabled(step),
     step.when, step.text, step.snippetId, step.autoCommitIdleMin, step.resolveFindings, step.fixRounds, step.draft,
+    ...(step.uxReview || step.auditSkills ? [step.uxReview, step.auditSkills] : []),
   ])]);
+}
+
+/**
+ * Coding turns one PR Late branch reserves before its PR: its review and each
+ * prompt that always runs. Repairs add more. Zero for every other workflow,
+ * whose steps reserve nothing.
+ */
+export function factoryLaunchTurnsPerBranch(workflow: Pick<ResolvedProjectWorkflow, "workflowId" | "steps">): number {
+  if (workflow.workflowId !== BUILTIN_PR_LATE_WORKFLOW_ID) return 0;
+  return partitionWorkflowStepsByPhase(workflow.steps).prePr.filter((step) =>
+    isStepEnabled(step) && (step.kind === "review" || (step.kind === "prompt" && step.when !== "logic"))).length;
 }
 
 /** Migrate saved overrides in memory. Mandatory gates retain their stable receipt ids. */
@@ -705,6 +886,8 @@ export function normalizeFactoryPrLateSteps(steps: readonly FactoryWorkflowStep[
       step.badge = custom.badge;
       if (custom.gate === "pause") step.gate = "pause";
       if (step.kind === "prompt") {
+        if (custom.uxReview) step.uxReview = custom.uxReview;
+        if (custom.auditSkills) step.auditSkills = [...custom.auditSkills];
         if (custom.snippetId) {
           step.snippetId = custom.snippetId;
           // The owner binds the resolved text to this step before planning.
@@ -1248,7 +1431,7 @@ export function deriveLocalPrePrPlan(
           subLabel = "0 open";
         } else if (thread.review.status === "running" || run?.running?.stepId === step.id) {
           status = "running";
-          subLabel = "Reviewing";
+          subLabel = run?.running?.uxHold ?? "Reviewing";
         } else if (thread.review.status === "open" && thread.review.open > 0) {
           // The launch adapter owns per-review repair counts. The summary counts unrelated reviews too.
           const outOfRounds = step.resolveFindings === false || (!late && thread.review.rounds >= maxRounds);
@@ -1304,7 +1487,7 @@ export function deriveLocalPrePrPlan(
           subLabel = badgeLabel ?? "Passed";
         } else if (run?.running?.stepId === step.id) {
           status = "running";
-          subLabel = "Running";
+          subLabel = run.running.uxHold ?? "Running";
         } else if (failureApplies && failed.stepId === step.id && (!head || normalizedOid(failed.headOid) === head)) {
           status = "blocked";
           blockedReason = failed.reason;
@@ -1559,8 +1742,10 @@ export function disposeLocalThread(params: {
   now?: number;
   run?: FactoryWorkflowRun;
   continuation?: FactoryPostMergeContinuationProjection;
+  /** Only for a workflow whose steps wait for the thread's last turn to complete. */
+  stoppedTurn?: FactoryStoppedTurn;
 }): FactoryLocalDisposition {
-  const { plan, autopilotMode, headOid, agentRunning, idleSinceAt, run, continuation } = params;
+  const { plan, autopilotMode, headOid, agentRunning, idleSinceAt, run, continuation, stoppedTurn } = params;
   const now = params.now ?? Date.now();
   const nextStep = plan.find((entry) => entry.status === "current" || entry.status === "running" || entry.status === "blocked");
 
@@ -1615,6 +1800,42 @@ export function disposeLocalThread(params: {
     };
   }
 
+  const isSemiAuto = autopilotMode === "semi_auto" || autopilotMode === "enforce";
+  const isHeld = Boolean(run?.heldUntil && run.heldUntil > now);
+
+  function waitForTurn({ turnId, status }: FactoryStoppedTurn, next: FactoryPlannedStep): FactoryLocalDisposition {
+    const failed = status === "failed";
+    return {
+      lane: "needs_you",
+      reasonRank: 2,
+      pill: failed ? "Turn failed" : "Turn stopped",
+      pillKind: "decision",
+      reasonLine: `${next.step.label} · The last turn in this thread ${failed ? "failed" : "was stopped"}, so Factory is waiting`,
+      auto: false,
+      nextStep: next,
+      stoppedTurn: { turnId, status },
+    };
+  }
+  // A claimed step also waits, because its result can start a repair. Its own stopped turn is a failure instead.
+  if (stoppedTurn && isSemiAuto && !isHeld && !agentRunning && run?.running?.claim && run.running.turnId !== stoppedTurn.turnId) {
+    return waitForTurn(stoppedTurn, nextStep);
+  }
+
+  if (run?.running?.quotaHold && !agentRunning && !isHeld) {
+    return {
+      lane: "needs_you", reasonRank: 2, pill: "Plan quota", pillKind: "decision",
+      reasonLine: run.running.quotaHold, auto: false, nextStep,
+    };
+  }
+
+  // A finished paid turn waiting on the design child is not still coding.
+  if (run?.running?.uxHold && !agentRunning && !isHeld) {
+    return {
+      lane: "needs_you", reasonRank: 2, pill: "UX review", pillKind: "decision",
+      reasonLine: run.running.uxHold, auto: false, nextStep,
+    };
+  }
+
   // 1. Running step (or active agent turn) stays in Pre-PR background.
   if (nextStep.status === "running" || agentRunning) {
     const pill = nextStep.status === "running" ? runningPillForStep(nextStep.step) : "Agent working";
@@ -1646,9 +1867,6 @@ export function disposeLocalThread(params: {
       nextStep,
     };
   }
-
-  const isSemiAuto = autopilotMode === "semi_auto" || autopilotMode === "enforce";
-  const isHeld = Boolean(run?.heldUntil && run.heldUntil > now);
 
   // 3. Require consent for the current range before starting another step.
   const pausedAfter = isSemiAuto && !isHeld ? pendingWorkflowPause(plan, nextStep, run, headOid) : undefined;
@@ -1682,6 +1900,7 @@ export function disposeLocalThread(params: {
       canAuto = true;
     }
 
+    if (canAuto && stoppedTurn && step.kind !== "commit") return waitForTurn(stoppedTurn, nextStep);
     if (canAuto) {
       return {
         lane: "pre_pr",
@@ -1697,12 +1916,20 @@ export function disposeLocalThread(params: {
 
   // 5. Waiting on operator.
   const pill = decisionPillForStep(nextStep.step);
+  // Without its reason, a waiting branch looks like one Factory ignored.
+  const hold = factoryLocalHold(run, now);
+  // The reason belongs to the step that was refused. New commits or a newer base can
+  // send the plan back to an earlier step, which must not be shown as the one refused.
+  const held = factoryHeldStepReason(hold, nextStep.step.id);
   return {
     lane: "needs_you",
     reasonRank: 2,
     pill,
     pillKind: "decision",
-    reasonLine: nextStep.subLabel ? `${nextStep.step.label} · ${nextStep.subLabel}` : `Next: ${nextStep.step.label}`,
+    reasonLine: held && held !== hold?.reason
+      ? `${nextStep.step.label} is next${nextStep.subLabel ? ` (${nextStep.subLabel})` : ""} · ${held}`
+      : held ? `${nextStep.step.label} · ${held}`
+        : nextStep.subLabel ? `${nextStep.step.label} · ${nextStep.subLabel}` : `Next: ${nextStep.step.label}`,
     auto: false,
     nextStep,
   };

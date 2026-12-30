@@ -9,8 +9,9 @@ import { stripVTControlCharacters } from "node:util";
 import { randomBytes } from "node:crypto";
 import { basename, join, relative, sep } from "node:path";
 import { readCodexEnvironmentActionRuns } from "@pwragent/shared/codex-environment-action-runs";
+import { threadTodoMessageOriginFromUnknown } from "@pwragent/shared/contracts/thread-todos";
 import { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
-import { CommandError, type CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
+import { CommandError, wallDeadline, type CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { CallMcpAppToolRequest, ReadMcpAppRequest } from "@pwragent/shared/contracts/agent";
 import { mcpConnectionsForPeer, type McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import type { NavigationLaunchpadAgent } from "@pwragent/shared/contracts/navigation";
@@ -71,7 +72,8 @@ type Lifecycle = QueryResult<"admin.update">["typedState"];
 // and CommandReceipts records uncertainty. Never send a wire envelope to a
 // service or attach a requester's signal to admitted work.
 export interface DesktopPlatformServices extends DesktopServices {
-  ownerState?: (topic: "identity" | "shutdown") => QueryResult<"owner.watch">["typedState"];
+  ownerState?: (topic: "identity" | "shutdown" | "star_map", after?: string) =>
+    QueryResult<"owner.watch">["typedState"] | Promise<QueryResult<"owner.watch">["typedState"]>;
   work?: ReturnType<typeof import("./pwf3-owner-work").ownerWork>;
   // State ports return only local, viewer-authorized rows. The connection
   // lifetime outlives individual RPCs, and ends all of its replay producers.
@@ -185,6 +187,7 @@ export interface DesktopPlatformServices extends DesktopServices {
     readForge?(input: NonNullable<Selector<"git.forge">["forgeRead"]>, caller: Read):
       Promise<NonNullable<QueryResult<"git.forge">["forgeReply"]>>;
     pulls(projectKey: string, caller: Read): List<Pr>;
+    review?(input: Selector<"git.review">, caller: Read): Promise<QueryResult<"git.review">>;
     preflight(pull: Selector<"git.preflight">, caller: Read): Promise<QueryResult<"git.preflight">>;
     heldWakes: BackendOperation<"listProjectHeldWakeups">;
     drift: BackendOperation<"checkThreadBranchDrift">;
@@ -201,6 +204,8 @@ export interface DesktopPlatformServices extends DesktopServices {
     watch: BackendOperation<"manageThreadPrWatchesV1">;
     automation: BackendOperation<"setProjectForgeAutomation">;
     resolveWake: BackendOperation<"resolveProjectHeldWakeups">;
+    merge(request: Infer<(typeof commands)["git.merge"]["target"]> & Input<"git.merge">,
+      caller: Write): Promise<Result<"git.merge">>;
     squashMerge(request: Infer<(typeof commands)["git.squashMerge"]["target"]> & Input<"git.squashMerge">,
       caller: Write): Promise<Result<"git.squashMerge"> | undefined>;
     expectBranch: BackendOperation<"updateThreadExpectedBranch">;
@@ -406,7 +411,7 @@ async function terminalSnapshot(d: DesktopPlatformServices, viewer: string, sess
   const outputSeq = BigInt(seq);
   const { screen, clipped } = terminalScreen(data, pendingEscape);
   return {
-    session: omitUndefinedFields({ sessionId, lease, columns: cols, rows, outputSeq, cwd: result.cwd,
+    session: omitUndefinedFields({ sessionId, lease, columns: cols, rows, thread: result.thread, outputSeq, cwd: result.cwd,
       shell: result.shell, foregroundCommand: result.foregroundCommand, status: result.status }),
     screen, reset: last !== outputSeq, timestamp, truncated: clipped || truncated, ...(pendingEscape !== undefined && { pendingEscape }),
   };
@@ -706,6 +711,7 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     gitForge: async (s, c) => s.forgeRead
       ? { items: [], forgeReply: await git.readForge?.(s.forgeRead, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED) }
       : page([...await git.pulls(s.projectKey, c)], s),
+    gitReview: (s, c) => git.review?.(s, c) ?? reject(E.ERR_PROFILE_UNSUPPORTED),
     gitPreflight: (s, c) => git.preflight(s, c),
     async gitHeldWakes(s) {
       const result = await git.heldWakes({ directoryKey: s.projectKey });
@@ -732,6 +738,7 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       return { items: [], worktreeCommits: omitUndefinedFields(worktreeCommits) };
     },
     async gitDiff(s, c) {
+      if ("selected" in s) reject(E.ERR_PROFILE_UNSUPPORTED);
       if (!s.unpublished) return page([...await git.diff(s.dirId, s.base, s.head, c)], s);
       const { thread, ...bounds } = s.unpublished;
       const worktreeDiff = await git.patch({ ...local(thread), worktreePath: s.dirId, commitSha: s.head, path: s.base, ...bounds });
@@ -779,7 +786,7 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     async factoryItems(s, c) {
       if (!s.peerQuery) return page((await factory.items(s.projectKey, c)).filter(i => i.projectKey === s.projectKey), s);
       if (s.projectKey !== "fleet" || s.cursor || s.limit) reject(E.ERR_INVALID_REQUEST);
-      const result = await factory.peerItems?.(s.peerQuery, { signal: c.signal, deadlineAt: c.deadlineAt })
+      const result = await factory.peerItems?.(s.peerQuery, { signal: c.signal, deadlineAt: wallDeadline(c) })
         ?? reject(E.ERR_PROFILE_UNSUPPORTED);
       const requested = new Set(s.peerQuery.repositoryKeys
         .map(key => normalizeCanonicalRepositoryKey(key))
@@ -792,7 +799,7 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     async factoryPrStates(s, c) {
       if (!s.peerQuery) return page([...await factory.pulls(s.projectKey, c)], s);
       if (s.projectKey !== "fleet" || s.cursor || s.limit) reject(E.ERR_INVALID_REQUEST);
-      const result = await factory.peerPulls?.(s.peerQuery, { signal: c.signal, deadlineAt: c.deadlineAt })
+      const result = await factory.peerPulls?.(s.peerQuery, { signal: c.signal, deadlineAt: wallDeadline(c) })
         ?? reject(E.ERR_PROFILE_UNSUPPORTED);
       const requested = new Set(s.peerQuery.pullRequests.map(pr => String(pr.number)));
       if (Object.keys(result.states).some(key => !requested.has(key))) reject();
@@ -801,7 +808,7 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
     async factoryPolicies(s, c) {
       if (s.repositories) {
         if (s.fleet || s.cursor || s.limit || s.projectKey !== "fleet") reject(E.ERR_INVALID_REQUEST);
-        const peerPolicies = await factory.peerPolicies({ repositoryKeys: s.repositories }, { signal: c.signal, deadlineAt: c.deadlineAt });
+        const peerPolicies = await factory.peerPolicies({ repositoryKeys: s.repositories }, { signal: c.signal, deadlineAt: wallDeadline(c) });
         const requested = new Set(s.repositories
           .map(key => normalizeCanonicalRepositoryKey(key))
           .filter((key): key is string => Boolean(key)));
@@ -871,8 +878,9 @@ function readsFor(d: DesktopPlatformServices): PlatformReads {
       const authorityReply = await d.checkout.authority.query(c.authenticatedOrigin, s.authorityQuery);
       return { items: [], authorityReply };
     },
-    ownerWatch: (scope, c) => capture({ topic: "owner", scope }, c, async () => {
-      const { interest } = scope;
+    ownerWatch: ({ owner, interest, after }, c) => capture({ topic: "owner", scope: { owner, interest } }, c, async () => {
+      if (interest === "star_map") return await d.ownerState?.(interest, after) ?? { interest };
+      if (after) reject();
       if (interest === "identity" || interest === "shutdown") {
         return d.ownerState?.(interest) ?? reject(E.ERR_PROFILE_UNSUPPORTED);
       }
@@ -1325,14 +1333,22 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       const detachedDirectory = omitUndefinedFields(await workspace.detach({ ...local(t), directory: i.detachment }));
       return { ...completed, result: { revision: revision(detachedDirectory), detachedDirectory } };
     },
-    async launchpadMaterialize({ dirId }, { resources, messageOrigin, ...settings }, c, w) {
+    async launchpadMaterialize({ dirId }, { resources, messageOrigin, pwragentOrigin, ...settings }, c, w) {
       const caller = { ...c, ...w };
       const resolve = d.launchpadInput?.bind(d);
       if (!c.threadAuthority || (resources?.length && !resolve)) return failed;
+      const origin = authenticateMessageOrigin({ messageOrigin, sourceInstanceId: c.authenticatedOrigin });
+      // On this non-delegated command the card is the RFC's operator
+      // attribution. It can be valid without a source on the sending machine.
+      const card = messageOrigin?.kind === "agent" && !c.callerNamespace
+        && !messageOrigin.causalMessagingSource && !messageOrigin.causalMessagingAmbiguous
+        ? threadTodoMessageOriginFromUnknown(messageOrigin.threadTodo) : undefined;
+      const approved = card && origin ? { ...origin, threadTodo: card, operatorApproved: true as const } : origin;
       // Register the operation before resolving its single-use attachments.
       const created = await workspace.materialize({
         ...settings, dirId,
-        ...(messageOrigin && { messageOrigin: authenticateMessageOrigin({ messageOrigin, sourceInstanceId: c.authenticatedOrigin }) }),
+        ...(pwragentOrigin ? { messageOrigin: { kind: "pwragent" as const } }
+          : approved && { messageOrigin: approved }),
         ...(resources?.length && resolve && { resolveInput: () => resolve(caller, dirId, settings.input ?? "", resources) }),
       }, caller);
       if (!created) return failed;
@@ -1374,6 +1390,8 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
     async gitWatch(t, i) {
       if (!("gitThread" in t) || !("watchCommand" in i)) return failed;
       const watchResult = omitUndefinedFields(await git.watch({ ...local(t.gitThread), ...i.watchCommand }));
+      // The v2 result has no key for this. `prAutomation.guidance` states the same reason.
+      if (watchResult.ok && watchResult.watch) delete watchResult.watch.prAutomation.autoFixHold;
       return { ...completed, result: { revision: revision(watchResult), watchResult } };
     },
     async gitAutomation(t, i) {
@@ -1385,6 +1403,9 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       if (!("resolutions" in i)) return failed;
       const { results } = omitUndefinedFields(await git.resolveWake({ directoryKey: t.projectKey, resolutions: i.resolutions }));
       return { ...completed, result: { revision: revision(results), results } };
+    },
+    async gitMerge(t, i, c, w) {
+      return { ...completed, result: await git.merge({ ...t, ...i }, { ...c, ...w }) };
     },
     async gitSquashMerge(t, i, c, w) {
       const result = await git.squashMerge({ ...t, ...i }, { ...c, ...w });
@@ -1541,21 +1562,21 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       }
       const request = i.factoryAction;
       if (t.projectKey !== request.projectKey) return failed;
-      const factoryReply = omitUndefinedFields(await factory.advance(request, { deadlineAt: c.deadlineAt }));
+      const factoryReply = omitUndefinedFields(await factory.advance(request, { deadlineAt: wallDeadline(c) }));
       return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
     async factoryPr(t, i, c) {
       if (!("factoryAction" in i)) return failed;
       const request = i.factoryAction;
       if (t.projectKey !== request.projectKey) return failed;
-      const factoryReply = omitUndefinedFields(await factory.open(request, { deadlineAt: c.deadlineAt }));
+      const factoryReply = omitUndefinedFields(await factory.open(request, { deadlineAt: wallDeadline(c) }));
       return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
     async factoryContinuation(t, i, c) {
       if (!("factoryAction" in i)) return failed;
       const request = i.factoryAction;
       if (!same(t, request)) return failed;
-      const factoryReply = omitUndefinedFields(await factory.control(request, { deadlineAt: c.deadlineAt }));
+      const factoryReply = omitUndefinedFields(await factory.control(request, { deadlineAt: wallDeadline(c) }));
       return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
     async factoryAutopilot(t, i, c, w) {
@@ -1567,14 +1588,14 @@ function writesFor(d: DesktopPlatformServices): PlatformWrites {
       }
       const request = i.factoryAction;
       if (t.projectKey !== request.repositoryKey) return failed;
-      const factoryReply = omitUndefinedFields(await factory.setMode(request, { deadlineAt: c.deadlineAt }));
+      const factoryReply = omitUndefinedFields(await factory.setMode(request, { deadlineAt: wallDeadline(c) }));
       return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
     async factoryRefinery(t, i, c) {
       if (!("factoryAction" in i)) return failed;
       const request = i.factoryAction;
       if (t.projectKey !== request.assignment.repositoryKey) return failed;
-      const factoryReply = omitUndefinedFields(await factory.sync(request, { deadlineAt: c.deadlineAt }));
+      const factoryReply = omitUndefinedFields(await factory.sync(request, { deadlineAt: wallDeadline(c) }));
       return { ...completed, result: { revision: revision(factoryReply), factoryReply } };
     },
     async researchWork(t, i, c, w) {

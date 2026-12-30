@@ -6,6 +6,7 @@ import type {
   FederatedSearchPeerFailure,
   FederationBuildInfo,
   FederationCapability,
+  FederationConnectionPath,
   FederationConnectionState,
   FederationHostInfo,
   FederationInstanceId,
@@ -107,6 +108,10 @@ export type FederationInstanceDescriptor = {
    * underlying load — dedupe by machineId when aggregating.
    */
   load?: FederationLoadStatus;
+  /** Gateway-observed carrier path when unambiguous. Never identifies Wi-Fi or Ethernet. */
+  connection?: FederationConnectionPath;
+  /** Current owner quit notice, when present. Absence does not promise availability. */
+  shutdown?: "scheduled" | "exiting";
   unavailableReason?: string;
   /**
    * Local instance only: whether this instance is contained and why. When
@@ -529,6 +534,10 @@ export type FederationTelemetryWindowSummary = {
 };
 
 export type Pwf3TelemetryCounterSnapshot = {
+  /** Process totals. Older hosts do not expose stage counts. */
+  history?: Record<string, number>;
+  /** Owner attempts and elapsed microseconds, independent of request lifetimes. */
+  historyTiming?: Record<string, number>;
   selections: Record<string, number>;
   emissions: Record<string, number>;
   profiles: Record<string, number>;
@@ -594,6 +603,8 @@ export type GetFederationTelemetryResult = {
     lastErrorStatus?: number;
     /** Failed attempts since the last delivered export; 0 when healthy. */
     consecutiveFailures?: number;
+    /** Items rejected by the collector in HTTP 200 OTLP partialSuccess replies. */
+    partialRejections?: number;
   };
   peers: FederationTelemetryPeerSummary[];
   peersTruncated: boolean;

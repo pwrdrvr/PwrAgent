@@ -77,6 +77,18 @@ import {
 } from "./rewind-marker-entries";
 import { TranscriptRewindMarker } from "./TranscriptRewindMarker";
 import type { TurnForkControl } from "./thread-fork-from-turn";
+import {
+  canNestedAncestorScrollUp,
+  INITIAL_REMOTE_TOP_BUMP_STATE,
+  REMOTE_TOP_BUMP_ARM_WINDOW_MS,
+  REMOTE_TOP_BUMP_EDGE_PX,
+  stepRemoteTopBumpWheel,
+  type RemoteTopBumpState,
+} from "./remote-top-bump";
+import {
+  resolveSyntheticWindowStartAt,
+  type SyntheticTranscriptWindowOptions,
+} from "./synthetic-transcript-entries";
 import { injectTurnFailures } from "./turn-failure-entries";
 import {
   buildWorkPhaseGroupToggleDescriptors,
@@ -99,6 +111,7 @@ import {
   isSidebarResizing,
   subscribeSidebarResizing,
 } from "../../lib/sidebar-resize-signal";
+import { ScheduledReturn } from "./ScheduledReturn";
 import { ThinkingScanner } from "./ThinkingScanner";
 import { agentCommandPreview } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus, ThreadViewportState } from "../../lib/useThreadSessionState";
@@ -153,10 +166,11 @@ import {
   registerTranscriptBottomGlueDetacher,
 } from "./transcript-scroll-fit";
 import { TranscriptError } from "./TranscriptError";
+import type { TranscriptReadFailure } from "../../lib/transcript-read-failure";
 import { TranscriptLoadingState } from "./TranscriptLoadingState";
 import { formatBackendLabel } from "../../lib/backend-label";
-import type { PendingQuestionnaireState } from "./questionnaire";
-import type { McpApprovalPersistence, PendingMcpInteractionState } from "./mcp-elicitation";
+import type { PendingQuestionnaireState } from "@pwragent/shared/questionnaire";
+import type { McpApprovalPersistence, PendingMcpInteractionState } from "@pwragent/shared/mcp-elicitation";
 import {
   ACTIVE_WORK_GROUP_THRESHOLD_MS,
   asyncQuestionsOfEntry,
@@ -231,7 +245,7 @@ type TranscriptListProps = {
   > & Partial<Pick<DesktopApi, "readMcpApp" | "callMcpAppTool" | "readAppMetadata" | "approveGuardianDeniedAction" | "normalizeImageForUpload" | "platform" | "openSubAgentTranscriptWindow">>;
   directoryPaths?: string[];
   entries: AppServerThreadEntry[];
-  error?: string;
+  error?: string | TranscriptReadFailure;
   expandedActivityIds?: string[];
   /** Opened group ids, plus `<id>:collapsed` for folded default-open groups. */
   expandedWorkPhaseGroupIds?: string[];
@@ -248,6 +262,7 @@ type TranscriptListProps = {
   loadingKey?: string;
   /** Re-reads the transcript when a cold open has stalled. */
   onRetryLoad?: () => void | Promise<void>;
+  onLoadDetails?: () => Promise<void>;
   loadingMore: boolean;
   linkedTurnId?: string;
   linkedMessageId?: string;
@@ -641,6 +656,12 @@ export function TranscriptList(props: TranscriptListProps) {
   const pendingAssistantPreview = usePendingMarkdownPreview(props.threadId, props.pendingAssistantMessage);
   const pendingPosition = usePendingMessagePosition(pendingAssistantPreview, props.parentThreadBackend, props.threadId);
   const skills = props.skills ?? EMPTY_SKILLS;
+  const scheduledReturn = props.prContextThread?.scheduledReturn;
+  const peerStatus = props.prContextThread?.federation?.peerStatus;
+  const waitingForTimer = scheduledReturn?.waiting && (!peerStatus || peerStatus === "connected")
+    && (!props.pendingStatusText || props.pendingStatusText === "Thinking")
+    && !props.pendingRequest && !props.pendingUserInput && !props.pendingMcpInteraction;
+  const showPendingLine = Boolean(waitingForTimer || props.pendingStatusText || props.runningTurnUsageText);
   const agentCommandsStatus = props.pendingStatusText
     ? undefined
     : props.agentCommandsStatus;
@@ -738,9 +759,17 @@ export function TranscriptList(props: TranscriptListProps) {
     props.onExpandedWorkPhaseGroupIdsChange;
   const onExpandedActivityIdsChange = props.onExpandedActivityIdsChange;
   const [renderNow, setRenderNow] = useState(() => Date.now());
-  const canLoadOlder = Boolean(
+  // Underflow, deep links and scroll events must not silently retry a
+  // refused page or clear the failure before the operator can act.
+  const canLoadOlder = typeof props.error !== "object" && Boolean(
     props.pagination?.supportsPagination && props.pagination.hasPreviousPage
   );
+  // True whenever earlier transcript history is not yet in `props.entries`
+  // (either older pages exist or initial history is still loading / failed).
+  // Historical SQLite augmentation rows predating the loaded slice stay hidden
+  // until that portion of the thread is loaded.
+  const hasUnloadedHistory = Boolean(props.pagination?.hasPreviousPage)
+    || (props.entries.length === 0 && (props.loading || Boolean(props.error)));
   const loading = props.loading;
   const loadingMore = props.loadingMore;
   // A workflow receipt identifies a turn, not a transcript entry. Resolve
@@ -752,12 +781,40 @@ export function TranscriptList(props: TranscriptListProps) {
   const linkedMessageRequestKey = props.linkedMessageRequestKey;
   const onLinkedMessageHandled = props.onLinkedMessageHandled;
   const onLoadOlder = props.onLoadOlder;
+  // Short replies can underfill the viewport indefinitely. Leave network
+  // gaps explicit (arming on top-edge upward scroll bump, loading on a second
+  // bump or click), while retaining the normal expansion of local rows.
+  const windowedHistory = props.pagination?.window;
+  const explicitGap = !!windowedHistory && !props.pagination?.localHiddenCount;
+  const remoteTopBumpRef = useRef<RemoteTopBumpState>(INITIAL_REMOTE_TOP_BUMP_STATE);
+  const remoteTopBumpTimerRef = useRef<number | undefined>(undefined);
+  const [remoteTopBumpArmed, setRemoteTopBumpArmed] = useState(false);
+  const clearRemoteTopBumpTimer = useCallback(() => {
+    if (remoteTopBumpTimerRef.current !== undefined) {
+      window.clearTimeout(remoteTopBumpTimerRef.current);
+      remoteTopBumpTimerRef.current = undefined;
+    }
+  }, []);
+  const resetRemoteTopBump = useCallback(() => {
+    clearRemoteTopBumpTimer();
+    remoteTopBumpRef.current = INITIAL_REMOTE_TOP_BUMP_STATE;
+    setRemoteTopBumpArmed(false);
+  }, [clearRemoteTopBumpTimer]);
   useEffect(() => {
     olderPageRequestGenerationRef.current += 1;
     olderPageRequestPendingRef.current = false;
     lastUnderflowHistoryRequestRef.current = undefined;
     latestHydrationPendingRef.current = false;
-  }, [props.threadId]);
+    resetRemoteTopBump();
+  }, [props.threadId, resetRemoteTopBump]);
+  useEffect(() => {
+    if (!explicitGap || !canLoadOlder || loading || loadingMore) {
+      resetRemoteTopBump();
+    }
+  }, [canLoadOlder, explicitGap, loading, loadingMore, resetRemoteTopBump]);
+  useEffect(() => () => {
+    clearRemoteTopBumpTimer();
+  }, [clearRemoteTopBumpTimer]);
   useEffect(() => {
     if (!loadingMore) {
       // The parent can cancel an older-page read by starting a fresher thread
@@ -809,7 +866,7 @@ export function TranscriptList(props: TranscriptListProps) {
     return true;
   }, [canRequestOlderPage, onLoadOlder]);
   const requestOlderPageIfUnderflowing = useCallback(() => {
-    if (!canRequestOlderPage()) {
+    if (explicitGap || !canRequestOlderPage()) {
       return;
     }
     const container = scrollContainerRef.current;
@@ -834,6 +891,7 @@ export function TranscriptList(props: TranscriptListProps) {
     }
   }, [
     canRequestOlderPage,
+    explicitGap,
     props.pagination?.previousCursor,
     props.entries,
     props.threadId,
@@ -850,8 +908,7 @@ export function TranscriptList(props: TranscriptListProps) {
       props.pendingRequest ||
       props.pendingMcpInteraction ||
       props.pendingUserInput ||
-      props.pendingStatusText ||
-      props.runningTurnUsageText ||
+      showPendingLine ||
       agentCommandsStatus
   );
   const pendingRequestActions = useMemo(
@@ -1001,35 +1058,52 @@ export function TranscriptList(props: TranscriptListProps) {
     ])) {
       insertPendingEntry(entries, pendingEntry);
     }
+    // When earlier history is still unloaded and no entries are present yet,
+    // skip SQLite augmentation rows so old metadata never flashes over the
+    // loading or error state.
+    if (hasUnloadedHistory && entries.length === 0) {
+      return entries;
+    }
+    const syntheticWindow: SyntheticTranscriptWindowOptions | undefined = hasUnloadedHistory
+      ? {
+          hasUnloadedHistory: true,
+          prependAnchorId: props.prependAnchorId,
+          windowStartAt: resolveSyntheticWindowStartAt(entries, props.prependAnchorId),
+        }
+      : undefined;
     // Pending rows (a pending total included) and synthetic rows (transitions,
-    // questionnaires, turn failures, launched child threads) are placed by
-    // time. A row of a turn placed after that turn's total would leave the
-    // total mid-turn, so the rendered list ends with each total back at the
-    // end of its turn.
+    // questionnaires, turn failures, rewinds, launched child threads) are
+    // placed by time. A row of a turn placed after that turn's total would
+    // leave the total mid-turn, so the rendered list ends with each total back
+    // at the end of its turn.
     return anchorTurnUsageEntries(
       injectPreparedLaunchedThreads(
         injectRewindMarkers(
           injectTurnFailures(
             injectQuestionnaireActivities(
               injectMessagingBindingTransitions(
-                injectPermissionTransitions(entries, props.permissionTransitions),
+                injectPermissionTransitions(entries, props.permissionTransitions, syntheticWindow),
                 props.messagingBindingTransitions,
+                syntheticWindow,
               ),
               props.questionnaireActivities,
+              syntheticWindow,
             ),
             props.turnFailures,
+            syntheticWindow,
           ),
           props.rewinds,
+          syntheticWindow,
         ),
         preparedLaunched.syntheticEntries,
         {
-          hasPreviousPage: canLoadOlder,
+          hasPreviousPage: hasUnloadedHistory,
           prependAnchorId: props.prependAnchorId,
         },
       ),
     );
   }, [
-    canLoadOlder,
+    hasUnloadedHistory,
     preparedLaunched.syntheticEntries,
     replayOnly,
     replay.anchored,
@@ -1180,7 +1254,7 @@ export function TranscriptList(props: TranscriptListProps) {
   [pendingPosition, transcriptRenderItems]);
   const visibleItemCount =
     transcriptEntries.length +
-    (props.pendingStatusText || props.runningTurnUsageText ? 1 : 0) +
+    (showPendingLine ? 1 : 0) +
     (agentCommandsStatus ? 1 : 0) +
     (props.pendingRequest ? 1 : 0) +
     (props.pendingMcpInteraction ? 1 : 0) +
@@ -2027,12 +2101,12 @@ export function TranscriptList(props: TranscriptListProps) {
     const { cursors } = turnLookup.current;
     const hidden = props.pagination?.localHiddenCount;
     const cursor = hidden ? "local:" + hidden : props.pagination?.previousCursor && "server:" + props.pagination.previousCursor;
-    if (!canLoadOlder || !cursor || cursors.size >= 5 || cursors.has(cursor)) {
+    if (explicitGap || !canLoadOlder || !cursor || cursors.size >= 5 || cursors.has(cursor)) {
       if (!olderPageRequestPendingRef.current) setTurnMiss(turnRequest);
       return;
     }
     if (requestOlderPage()) cursors.add(cursor);
-  }, [turnRequest, linkedMessageId, loading, loadingMore, canLoadOlder, props.pagination?.previousCursor,
+  }, [turnRequest, linkedMessageId, loading, loadingMore, canLoadOlder, explicitGap, props.pagination?.previousCursor,
     props.pagination?.localHiddenCount,
     requestOlderPage, olderPageRequestSettledKey]);
 
@@ -2070,6 +2144,7 @@ export function TranscriptList(props: TranscriptListProps) {
     }
     if (
       props.pagination?.hasPreviousPage
+      && !explicitGap
       && !loading
       && !loadingMore
     ) {
@@ -2092,6 +2167,7 @@ export function TranscriptList(props: TranscriptListProps) {
     loading,
     loadingMore,
     onLinkedMessageHandled,
+    explicitGap,
     props.pagination?.hasPreviousPage,
     props.pagination?.previousCursor,
     readingAnchor,
@@ -2191,6 +2267,7 @@ export function TranscriptList(props: TranscriptListProps) {
     props.pendingMcpInteraction,
     props.pendingUserInput,
     props.pendingStatusText,
+    waitingForTimer,
     props.prependAnchorId,
     props.runningTurnUsageText,
     props.restoredViewport,
@@ -2226,7 +2303,10 @@ export function TranscriptList(props: TranscriptListProps) {
       syncScrollState,
     };
   }, [requestOlderPageIfUnderflowing, scrollToBottom, syncScrollState]);
-  const hasScrollContainer = hasTranscriptContent || hasPendingContent;
+  const hasRemoteHistoryGap = Boolean(
+    windowedHistory && (canLoadOlder || (windowedHistory.deferred && props.onLoadDetails)),
+  );
+  const hasScrollContainer = hasTranscriptContent || hasPendingContent || hasRemoteHistoryGap;
 
   useEffect(() => {
     const content = scrollContentRef.current;
@@ -2374,7 +2454,7 @@ export function TranscriptList(props: TranscriptListProps) {
     return <TranscriptError desktopApi={props.desktopApi} text={props.error} />;
   }
 
-  if (!hasTranscriptContent && !hasPendingContent) {
+  if (!hasTranscriptContent && !hasPendingContent && !hasRemoteHistoryGap) {
     return (
       <TranscriptPlaceholderFrame>
         <p className="transcript-empty">No thread history yet.</p>
@@ -2448,9 +2528,40 @@ export function TranscriptList(props: TranscriptListProps) {
         onWheel={(event) => {
           if (event.deltaY < 0) {
             disableBottomGlue();
-            if (canRequestOlderPage() && event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
+          }
+          if (explicitGap) {
+            const step = stepRemoteTopBumpWheel(remoteTopBumpRef.current, {
+              deltaY: event.deltaY,
+              deltaX: event.deltaX,
+              ctrlKey: event.ctrlKey,
+              scrollTop: event.currentTarget.scrollTop,
+              nestedCanScrollUp: canNestedAncestorScrollUp(event.target, event.currentTarget),
+              canLoadOlder: canRequestOlderPage(),
+              now: Date.now(),
+            });
+            remoteTopBumpRef.current = step.state;
+            if (step.triggerLoadOlder) {
+              clearRemoteTopBumpTimer();
+              setRemoteTopBumpArmed(false);
               requestOlderPage();
+            } else if (step.armed) {
+              setRemoteTopBumpArmed(true);
+              clearRemoteTopBumpTimer();
+              remoteTopBumpTimerRef.current = window.setTimeout(() => {
+                remoteTopBumpTimerRef.current = undefined;
+                remoteTopBumpRef.current = INITIAL_REMOTE_TOP_BUMP_STATE;
+                setRemoteTopBumpArmed(false);
+              }, REMOTE_TOP_BUMP_ARM_WINDOW_MS);
+            } else if (step.state.phase === "idle") {
+              clearRemoteTopBumpTimer();
+              setRemoteTopBumpArmed(false);
             }
+          } else if (
+            event.deltaY < 0
+            && canRequestOlderPage()
+            && event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX
+          ) {
+            requestOlderPage();
           }
         }}
         onScroll={(event) => {
@@ -2462,11 +2573,67 @@ export function TranscriptList(props: TranscriptListProps) {
           }
           if (!isGluedToBottomRef.current) readingAnchor.restore(event.currentTarget);
           syncScrollState({ fromScrollEvent: true });
-          if (canRequestOlderPage() && event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
+          if (
+            explicitGap
+            && event.currentTarget.scrollTop > REMOTE_TOP_BUMP_EDGE_PX
+            && remoteTopBumpRef.current.phase !== "idle"
+          ) {
+            resetRemoteTopBump();
+          }
+          if (!explicitGap && canRequestOlderPage() && event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
             requestOlderPage();
           }
         }}
       >
+        {windowedHistory && (canLoadOlder || (windowedHistory.deferred && props.onLoadDetails)) && (
+          <div
+            className="transcript-list__gaps"
+            data-bump-armed={remoteTopBumpArmed ? "true" : undefined}
+            role="listitem"
+          >
+            {canLoadOlder && (
+              <button
+                className={
+                  remoteTopBumpArmed
+                    ? "transcript-list__gap-action transcript-list__gap-action--armed"
+                    : "transcript-list__gap-action"
+                }
+                type="button"
+                disabled={loading || loadingMore}
+                title="Scroll up twice at the top or click to load earlier history"
+                onClick={() => {
+                  resetRemoteTopBump();
+                  disableBottomGlue();
+                  scrollContainerRef.current?.focus({ preventScroll: true });
+                  requestOlderPage();
+                }}
+              >
+                {loadingMore
+                  ? "Loading earlier…"
+                  : remoteTopBumpArmed
+                    ? "Scroll up again to load earlier"
+                    : "Load earlier"}
+              </button>
+            )}
+            {canLoadOlder && windowedHistory.deferred && props.onLoadDetails && (
+              <span className="transcript-list__gap-separator" aria-hidden="true">·</span>
+            )}
+            {windowedHistory.deferred && props.onLoadDetails && (
+              <button
+                className="transcript-list__gap-action"
+                type="button"
+                disabled={loading || loadingMore}
+                title="Read recent turns with activities and attachments"
+                onClick={() => {
+                  scrollContainerRef.current?.focus({ preventScroll: true });
+                  void props.onLoadDetails?.();
+                }}
+              >
+                Load details
+              </button>
+            )}
+          </div>
+        )}
         {/*
           role="presentation" on the inner scroll wrapper removes it
           from the accessibility tree, letting the role="listitem"
@@ -2486,7 +2653,7 @@ export function TranscriptList(props: TranscriptListProps) {
           glued={isGluedToBottomRef}
           onWindowCommit={onWindowCommit}
         >
-          {props.pendingStatusText || props.runningTurnUsageText ? (
+          {showPendingLine ? (
             /*
               The thinking line is a live region (role="status"), and
               role="status" is not a permitted owned child of the
@@ -2532,8 +2699,12 @@ export function TranscriptList(props: TranscriptListProps) {
                   }`}
                   role="status"
                 >
-                  {props.pendingStatusText ? <ThinkingScanner /> : null}
-                  {props.pendingStatusText ? <span>{props.pendingStatusText}</span> : null}
+                  {waitingForTimer ? <ScheduledReturn schedule={scheduledReturn} /> : props.pendingStatusText ? (
+                    <>
+                      <ThinkingScanner />
+                      <span>{props.pendingStatusText}</span>
+                    </>
+                  ) : null}
                   {props.runningTurnUsageText ? (
                     <span className="transcript-list__pending-usage">
                       {props.runningTurnUsageText}

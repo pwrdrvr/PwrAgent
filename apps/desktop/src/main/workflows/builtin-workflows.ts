@@ -1,7 +1,7 @@
 import type { WorkflowGraph, WorkflowNode } from "@pwragent/shared/workflow-graph";
 
 import { conflictGraph } from "./merge-conflict-graph";
-import { dreamingWorkflow } from "./dreaming-workflow";
+import { dreamingWorkflow, dreamingWorkflowV1 } from "./dreaming-workflow";
 import { prEventWorkflows } from "./pr-event-workflows";
 
 function turn(id: string, role: string, vars: Record<string, string> = {}): WorkflowNode {
@@ -89,4 +89,4 @@ const delivery: WorkflowGraph = {
   ],
 };
 
-export const builtinWorkflows = [ready, triage, delivery, dreamingWorkflow, conflictGraph, ...prEventWorkflows];
+export const builtinWorkflows = [ready, triage, delivery, dreamingWorkflow, dreamingWorkflowV1, conflictGraph, ...prEventWorkflows];

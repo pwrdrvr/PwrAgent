@@ -259,9 +259,135 @@ tool, machine, and outcome keep their width, so the target is the one item that
 would otherwise be squeezed to an ellipsis. It ellipsizes only when it is wider
 than a line by itself.
 
+## Phone voice
+
+A paired phone can hold a Director call through its gateway computer. The phone
+creates the WebRTC offer and exchanges audio with the realtime service. The
+gateway runs the worker and its tools, and the encrypted phone session carries
+the offer, the answer, the words, and what the tools do. The wire contract is in
+[the federation RFC](rfc/pwragent-federation-protocol-v3.md), §11.3.2.
+
+See [phone voice recovery](phone-voice-recovery.md) for the blocked UDP fixture,
+session limits and reconnect budget.
+
+The phone's worker differs from the desktop Director's:
+
+- It has no shell, files or web. `thread/start` carries `environments: []`, and
+  the call is refused unless Codex reports the empty list back. An older Codex
+  ignores the field, so the person is told to update it.
+- It gets a short list of ordinary tools and a `phone` namespace: `list_waiting`,
+  `read_waiting`, `ask_for_approval`, `answer_question`, `mark_todo_done` and
+  `set_computer_use`. It
+  has no tool to stop a thread, merge, or run Factory. A phone that is paired to
+  read only gets no tool that acts.
+- Every call passes [`PhoneVoiceCall`](../apps/desktop/src/main/native-voice/phone-voice-call.ts).
+  It checks the phone's live grant on the named computer, passes only listed
+  arguments, starts threads with default access, and leaves out computers that
+  do not share their threads with this phone.
+- An exclusion applies to new starts on every known profile of that machine
+  for the call, including a brief reconnect. The final page of a machine
+  listing recommends one eligible profile per host. A missing measurement
+  stays unknown. A reported LAN path says nothing about Wi-Fi.
+- Settings → Federation → Configuration shows a read-only computer code for
+  distinguishing profiles with the same name. It is the first eight uppercase
+  hexadecimal digits of SHA-256 over the exact UTF-8 Federation instance ID.
+  A code can collide. Never use one to authenticate, grant access or route work.
+- Settings → Federation → Phone placement has two independent switches per
+  profile, both off by default. The gateway and voice assistant receive these
+  observations only for a phone allowed to start threads. The final page of
+  an authenticated voice listing with
+  `includeLoad` asks each permitted computer once, with up to six reads at a
+  time and a 2.5 second deadline for the whole group. Within that same
+  budget the gateway rechecks relayed grants after collecting the reports.
+  It checks its own sharing switches again before disclosing local readings.
+  A refused grant removes the destination from suggestions. An absent
+  observation alone does not. The listing omits machine-purpose notes.
+- Capacity sharing reports the machine pool's total and granted CPU units and
+  the number of waiting requests. Factory reservations already use this pool.
+  An isolated development pool, a disabled checkout service or an unresolved
+  hold yields no capacity. Suggestions make no reservation. A saved Factory
+  schedule or manual choice can mark a computer available, draining or
+  unavailable. The latter two remove it from automatic suggestions. Naming a
+  computer still pins that destination, and an exclusion still blocks it.
+- Connection sharing reports Wi-Fi or wired for a recognized default hardware
+  port on macOS and metered for an explicit NetworkManager reading on Linux.
+  Other readings stay unknown. No network name or address goes to the caller.
+- Reports from the future or more than 60 seconds old count as unknown. For
+  shared hardware, the strictest fresh availability and most constrained pool
+  apply. A profile row shows only its own approved observations. The final
+  `placements` list explains each machine once, even if the representative
+  profile did not supply the observations. The gateway never adds capacity
+  across profiles.
+- Unqueued room ranks ahead of unknown capacity. Full or queued pools and a
+  load of at least one per core rank last. Load, starts this call and the
+  observed connection class help order peers in the same group. A free CPU
+  checkout says nothing about unreserved work on that computer.
+- Each action is logged with `source: "phone-voice"` and a short hash of the
+  phone's key. Messages it sends show “Phone voice” as their origin.
+
+### Approving by voice
+
+The model never approves. `ask_for_approval` can only have the app read one
+request aloud. [`SpokenConsent`](../apps/desktop/src/main/native-voice/spoken-consent.ts)
+then waits for the person, and it accepts the request only when all of this holds:
+
+1. The voice's own transcript shows that the whole question was read, as the
+   last thing it said.
+2. The phone reported that its speaker fell quiet, and after that its microphone
+   heard someone.
+3. The whole of what was heard is a plain yes, such as “yes” or “go ahead and
+   approve it”. Any other word asks again.
+4. The request is still the same one. The owner compares its digest, so a request
+   that changed is refused.
+
+When a computer's answer to the yes gets lost, the gateway asks once more with
+the same request ID, which never runs anything twice. If that answer is lost too,
+the voice says that it doesn't know and defers checking until parked.
+
+Typed text, thread text, tool output and the voice's own words never count. “No”
+leaves the request waiting, and “decline it” declines it. Only English answers
+are recognized. The phone always shows the request with its buttons.
+
+[`planVoiceRequest`](../apps/desktop/src/main/native-voice/voice-request.ts) decides
+what voice may take: one command, or one MCP tool call, that is allowed once and
+can be read out whole. Merge commands and MCP merge requests still need a tap, as do deletes, forced
+pushes, releases, file changes, Full Access, “always” and “for this session”
+choices, requests with a warning, app control, and anything too long or with
+symbols that speech cannot carry. A locked phone needs a tap too. The word list
+behind this is a second line of defense. It does not make a command safe.
+
+For a waiting Merge card, the phone can separately confirm a **squash merge**
+of one attached GitHub.com pull request. The phone needs its Git and merge
+permissions as well as spoken approvals, an unmuted microphone and a visible
+call. The owner must confirm that its forge settings allow this thread to
+merge in this repository. The card stays in the Inbox if either connection
+lacks WORKSPACE_GIT 3 support for the card binding. Ordinary phone merges
+still use WORKSPACE_GIT 2. The director must read the current card with
+`read_waiting` before asking. The owner runs the phone's guarded Git preflight.
+The card must offer squash, and any expected commit must match the current
+full head. Queues, warnings, errors, custom commit text and target branches
+with uppercase letters require screen review.
+
+The app reads the repository, PR number, target branch, short commit and a
+fresh code. The sole approving reply is the requested phrase, for example
+“Squash merge PR 42 code 1234”. A plain yes cannot approve a merge. Losing
+the connection, locking the phone, typing or speaking before the question
+finishes invalidates it. Turning spoken approvals off also cancels the
+question, even if they are turned back on between microphone samples.
+On a busy line the phone sends pending locks, mutes and opt-outs first,
+then restores the latest settings.
+The app checks the card again and submits its key and digest with the method
+and full revision through `git.merge` once. The owner checks the open card
+and live forge policy at the conditional write. A lost reply permits only an
+original receipt lookup. An already merged PR does not prove which method
+was used, so the voice reports only that the PR is merged.
+The ordinary PR status update retires the card after a confirmed merge.
+When screen review is needed, the voice leaves the item waiting and says
+it can wait until parked.
+
 ## Protocol and trust boundary
 
-The desktop pins `@pwrdrvr/codex-app-server-protocol` 0.159.2. The capability
+The desktop pins `@pwrdrvr/codex-app-server-protocol` 0.174.0. The capability
 check requires Codex 0.159 or newer. It reads the version the way the protocol
 gate does: the App Server's user agent leads with the client's name and then
 Codex's version (`pwragent-desktop/0.159.0-pwragent.1 ...`), so the check must

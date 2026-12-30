@@ -1370,7 +1370,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const gatewayConnections = mcpConnectionService;
   if (gatewayConnections?.requestGatewayToolOperation) {
     mcpGatewayTools = new McpGatewayToolService({
-      connections: { requestGatewayToolOperation: (params) => gatewayConnections.requestGatewayToolOperation!(params) },
+      connections: {
+        requestGatewayToolOperation: (params) => gatewayConnections.requestGatewayToolOperation!(params),
+        observeGatewaySelection: (id, key) => gatewayConnections.observeGatewaySelection?.(id, key),
+      },
       selectedConnections: async (context) => {
         if (!ports.isLiveDynamicToolCall(context.backend, context)) {
           if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
@@ -1511,6 +1514,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               threadTodoHandler: ports.threadTodoHandler,
               fileOutlineTool: ports.fileOutlineTool,
               terminalOutputHandler: ports.terminalOutputHandler,
+              knowledgeTools: ports.knowledgeTools,
               embeddingAgentTool: ports.embeddingAgentTool,
               openAIDecisionsHandler: ports.openAIDecisionsHandler,
               factoryHandler: ports.factoryHandler,
@@ -2152,6 +2156,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     prepareInput: (entry) => ports.prepareQueuedTurnInput(entry),
     canSteerThread: (entry) => !ports.stoppingRunningTurnsForShutdown
       && !ports.threadHasBlockingWorkspaceMove(entry)
+      && !(entry.backend === "codex" && entry.messageOrigin?.kind === "agent" && ports.getPendingRequestForThread(entry))
       && ports.getActiveTurnForThread(entry) !== undefined
       && !ports.isActiveTurnCompacting(entry)
       && ports.findReviewForParentTurn({
@@ -2188,6 +2193,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         } catch (error) {
           if (isRetryableQueuedSteerError(error)) {
             const current = ports.getActiveTurnForThread(entry);
+            // The release wake may have raced the outstanding RPC and found
+            // this dispatch still claimed. Retry only a known non-acceptance.
+            if (entry.backend === "codex" && error instanceof CompactTurnSteerDeferred
+              && !ports.isActiveTurnCompacting(entry)) return "retry";
             return current?.turnId !== active.turnId ? "retry" : undefined;
           }
           throw error;
@@ -2237,6 +2246,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           buildThreadIdentityKey(turn.backend, turn.threadId),
         );
         managedReviewService.rebindDeferredReviewStartsForStartedTurn(turn);
+        if (turn.backend === "codex") threadTurnQueue.scheduleThreadDrain(turn);
       }),
     );
     ports.unsubscribers.push(
@@ -2392,12 +2402,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         // the registry did; a getter keeps a missing method missing.
         get readThreadToolAccounting() { return overlayStore.readThreadToolAccounting?.bind(overlayStore); },
         get readTokenMiserLegacyReplayCounts() { return overlayStore.readTokenMiserLegacyReplayCounts?.bind(overlayStore); },
+        get observeToolCompletion() { return overlayStore.observeToolCompletion?.bind(overlayStore); },
+        get finishToolTurn() { return overlayStore.finishToolTurn?.bind(overlayStore); },
         get persistThreadToolInvocationBoundary() { return overlayStore.persistThreadToolInvocationBoundary?.bind(overlayStore); },
         get markThreadToolInvocationsNoisy() { return overlayStore.markThreadToolInvocationsNoisy?.bind(overlayStore); },
         get setThreadSpendAlertPending() { return overlayStore.setThreadSpendAlertPending?.bind(overlayStore); },
         claimMonitorJobSuggestion: (...args) => overlayStore.claimMonitorJobSuggestion(...args),
         get markThreadToolInvocationNoisy() { return overlayStore.markThreadToolInvocationNoisy?.bind(overlayStore); },
-        get readRecentThreadToolInvocations() { return overlayStore.readRecentThreadToolInvocations?.bind(overlayStore); },
         get upsertThreadToolInvocation() { return overlayStore.upsertThreadToolInvocation?.bind(overlayStore); },
         get upsertThreadToolInvocations() { return overlayStore.upsertThreadToolInvocations?.bind(overlayStore); },
         get upsertThreadToolInvocationAlert() { return overlayStore.upsertThreadToolInvocationAlert?.bind(overlayStore); },

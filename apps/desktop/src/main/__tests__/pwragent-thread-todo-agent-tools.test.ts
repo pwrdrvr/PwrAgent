@@ -111,7 +111,10 @@ async function reviewTodoRuntime(
   const federation = vi.fn(async () => ({
     ok: true as const, data: {
       instanceId: "studio", instanceLabel: "Studio", isLocal: false, complete: true,
-      projects: [{ key: "directory:/studio", label: "Studio project", path: "/studio", kind: "directory" as const, backend: "codex" as const, hasLaunchpad: true }],
+      backends: [{ backend: "claude" as const, label: "Claude", models: ["studio-model"],
+        modelOptions: [{ id: "studio-model", reasoningEfforts: ["high", "medium"] }] }],
+      projects: [{ key: "directory:/studio", label: "Studio project", path: "/studio", kind: "directory" as const, backend: "codex" as const, hasLaunchpad: true },
+        { key: "workspace:/scratch", kind: "workspace" as const, label: "Scratch", path: "/scratch", hasLaunchpad: true }],
     },
   }));
   setThreadTodoMergeOfferGate(mergeOfferGate);
@@ -879,14 +882,57 @@ describe("thread to-do tool dispatch", () => {
   });
 });
 
-it("lets only the live Director turn propose higher access without dispatching the task", async () => {
+it.each(["directory", "workspace"] as const)("lets a thread propose an exact remote %s without launching it", async kind => {
+  const runtime = await reviewTodoRuntime("/sample", [], new PullRequestRepositoryAliases(), true);
+  const project = kind === "workspace" ? "workspace:/scratch" : "directory:/studio";
+  const args = {
+    title: "Start echo", instanceId: "studio", project,
+    action: { type: "start_thread", prompt: "Run the helper.", executionMode: "full-access", workMode: "local" },
+  };
+  await expect(runtime.dispatchAdd(args, CONTEXT)).resolves.toMatchObject({ ok: true });
+  expect(runtime.federation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    operation: "list_instance_projects", args: { instanceId: "studio", projectKey: project },
+  }));
+  expect(runtime.openCards()).toEqual([expect.objectContaining({
+    threadId: CONTEXT.threadId, status: "open", targetProject: expect.objectContaining({ key: project }),
+    action: expect.objectContaining({ directorDestination: expect.objectContaining({ instanceId: "studio" }),
+      prompt: "Run the helper.", executionMode: "full-access", placement: "top_level" }),
+  })]);
+});
+
+it("settles pinned effort edits against the named machine's model", async () => {
+  const runtime = await reviewTodoRuntime("/sample", [], new PullRequestRepositoryAliases(), true);
+  const args = {
+    key: "helper", title: "Start echo", instanceId: "studio", project: "directory:/studio",
+    action: { type: "start_thread", prompt: "Start echo", backend: "claude", model: "studio-model" },
+  };
+  await expect(runtime.dispatchAdd(args, CONTEXT)).resolves.toMatchObject({ ok: true });
+  const update = tool("update_todo", runtime.handler());
+  await expect(update.dispatch({ key: "helper", reasoningEffort: "medium" }, CONTEXT)).resolves.toMatchObject({ ok: true });
+  await expect(update.dispatch({ key: "helper", reasoningEffort: "low" }, CONTEXT)).resolves.toMatchObject({ ok: false });
+  expect(runtime.openCards()).toMatchObject([{ action: { backend: "claude", model: "studio-model", reasoningEffort: "medium" } }]);
+});
+
+it("never redirects a reviewed machine-specific card by reusing its key", async () => {
+  const runtime = await reviewTodoRuntime("/sample", [], new PullRequestRepositoryAliases(), true);
+  const args = {
+    key: "helper", title: "Start echo", instanceId: "studio", project: "workspace:/scratch",
+    action: { type: "start_thread", prompt: "Start echo", executionMode: "full-access" },
+  };
+  await expect(runtime.dispatchAdd(args, CONTEXT)).resolves.toMatchObject({ ok: true });
+  await expect(runtime.dispatchAdd({ ...args, title: "Revised" }, CONTEXT)).resolves.toMatchObject({ ok: true });
+  await expect(runtime.dispatchAdd({ ...args, project: "directory:/studio" }, CONTEXT)).resolves.toMatchObject({ ok: false });
+  expect(runtime.openCards()).toMatchObject([{ title: "Revised", targetProject: { key: args.project } }]);
+});
+
+it("requires a live Director turn for a private worker to propose higher access without dispatching the task", async () => {
   const runtime = await reviewTodoRuntime("/sample", [], new PullRequestRepositoryAliases(), true);
   const args = {
     title: "Run the requested task", instanceId: "studio", project: "directory:/studio",
     action: { type: "start_thread", prompt: "Run the requested task.", executionMode: "full-access" },
   };
   const director: AgentToolCallContext = { ...CONTEXT, threadId: "private-worker", turnId: "active-turn" };
-  await expect(runtime.dispatchAdd(args, CONTEXT)).resolves.toMatchObject({ ok: false });
+  await expect(runtime.dispatchAdd({ ...args, project: undefined }, CONTEXT)).resolves.toMatchObject({ ok: false });
   await expect(runtime.dispatchAdd(args, { ...director, turnId: "ended" })).resolves.toMatchObject({ ok: false });
   await expect(runtime.dispatchAdd({ ...args, action: { ...args.action, executionMode: "default" } }, director))
     .resolves.toMatchObject({ ok: false });

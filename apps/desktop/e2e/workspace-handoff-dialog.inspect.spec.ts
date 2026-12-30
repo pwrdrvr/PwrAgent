@@ -21,7 +21,7 @@ test("opens the local-to-worktree handoff dialog until Electron is closed manual
   });
 
   try {
-    await app.window.getByRole("button", { name: "Local handoff thread" }).click();
+    await app.window.getByRole("button", { name: "Local handoff thread", exact: true }).click();
 
     await chooseComposerWorkspaceAction(app.window, "Handoff to New Worktree");
 

@@ -8,7 +8,7 @@ import type {
   OperatorFocusSnapshot,
 } from "@pwragent/shared/contracts/star-map-tools";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
-import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { threadTodoActionProject, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import type { FactoryContinuationControlAction } from "@pwragent/shared/factory-continuation";
 import type {
   FactoryFederationRepositoryPolicySummary,
@@ -115,6 +115,7 @@ import {
   useFactoryNarrowWidth,
 } from "./FactoryActionBar";
 import { FactoryActionReceipt, useFactoryActionReceipts } from "./FactoryActionReceipt";
+import { factoryTitlebarSpend } from "./FactoryBudgetSummary";
 import { FactoryAttemptHistory } from "./FactoryAuthoritySummary";
 import { FactoryFirstWork } from "./FactoryFirstWork";
 import { FactoryBacklogView } from "./FactoryBacklogView";
@@ -166,6 +167,11 @@ import { FactoryModalSheet, FactoryShortcutsSheet, FactorySlideover } from "./Fa
 import { useStaleTodoKeepActiveIds } from "../thread-todos/stale-todo-keep-active";
 import { FactoryTimelineView } from "./FactoryTimelineView";
 import { FactoryBoardBar } from "./FactoryBoardBar";
+import {
+  dreamingScope, dreamingScanLabel, latestDreamingScan, newerFailure, readScheduleInventory,
+  type DreamingScan, type ScopedSchedule,
+} from "./factory-dreaming";
+import { FactoryDreaming } from "./FactoryDreaming";
 import { FactoryViewBar } from "./FactoryViewBar";
 import {
   factoryRows,
@@ -326,6 +332,20 @@ export function FactoryWindow() {
     projectName: string;
     onOpen: () => void;
   } | undefined>(undefined);
+  const [dreamingLink, setDreamingLink] = useState(0);
+  const [emptyDreaming, setEmptyDreaming] = useState(false);
+  const returnToProjects = useRef(false);
+  const firstRunButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!emptyDreaming && returnToProjects.current) {
+      firstRunButton.current?.focus();
+      returnToProjects.current = false;
+    }
+  }, [emptyDreaming]);
+  useEffect(() => api?.onFactoryDreamingLink?.(() => {
+    setDreamingLink(value => value + 1);
+    setEmptyDreaming(true);
+  }), [api]);
   const [overlay, setOverlay] = useState<FactoryOverlay>(null);
   const [autopilotTargetProjectKey, setAutopilotTargetProjectKey] = useState<string | undefined>(undefined);
   const [factoryFocus, setFactoryFocus] = useState<OperatorFocusSnapshot>(() => ({
@@ -545,7 +565,7 @@ export function FactoryWindow() {
               <div className="factory-titlebar-status">
                 {anyAutopilotActive && titlebarSnapshot ? (
                   <span className="factory-titlebar-spend" data-testid="factory-titlebar-spend">
-                    Today ${titlebarSnapshot.todaySpendUsd.toFixed(2)} of ${titlebarSnapshot.dailySpendCapUsd.toFixed(0)}
+                    {factoryTitlebarSpend(titlebarSnapshot)}
                   </span>
                 ) : null}
                 {titlebarSetup ? (
@@ -590,6 +610,7 @@ export function FactoryWindow() {
           <p className="factory-initial" role="status">Factory is unavailable in this window.</p>
         ) : projects?.length ? (
           <FactoryWorkspace
+            dreamingLink={dreamingLink}
             projects={registeredProjects}
             pickerProjects={projects}
             read={api.readFactoryProject}
@@ -621,7 +642,18 @@ export function FactoryWindow() {
             onRegisterCommandRunner={registerBoardCommandRunner}
           />
         ) : projects || listError ? (
-          <FirstRun listError={listError} listing={listing} adding={adding} onRetry={refreshProjects} />
+          <>
+            {emptyDreaming ? <>
+              <div className="factory-dream__line factory-dream__first">
+                <button type="button" className="button button--secondary factory-btn--sm" onClick={() => { returnToProjects.current = true; setEmptyDreaming(false); }}>Back to projects</button>
+                <div className="factory-segmented" role="tablist" aria-label="Factory views">
+                  <button type="button" role="tab" aria-selected="true" ref={focusFirstRunTab}>Dreaming</button>
+                </div>
+              </div>
+              <FactoryDreaming api={api} projects={registeredProjects} current={registeredProjects} active />
+            </> : <FirstRun listError={listError} listing={listing} adding={adding} onRetry={refreshProjects}
+              dreamingRef={firstRunButton} onDreaming={() => setEmptyDreaming(true)} />}
+          </>
         ) : (
           <p className="factory-initial" role="status">Loading registered projects…</p>
         )}
@@ -695,7 +727,11 @@ function useAddProject(onAdded: (key: string) => void): AddProjectState | undefi
   return pick && register ? { add: () => addPath(), addPath, busy, error } : undefined;
 }
 
-function FirstRun(props: { listError: boolean; listing: boolean; adding?: AddProjectState; onRetry: () => void }) {
+function focusFirstRunTab(tab: HTMLButtonElement | null) {
+  tab?.focus();
+}
+
+function FirstRun(props: { dreamingRef: RefObject<HTMLButtonElement | null>; onDreaming: () => void; listError: boolean; listing: boolean; adding?: AddProjectState; onRetry: () => void }) {
   return (
     <div className="factory-initial factory-first-run">
       <h1>Track a repository to start</h1>
@@ -707,6 +743,8 @@ function FirstRun(props: { listError: boolean; listing: boolean; adding?: AddPro
             {props.adding.busy ? "Adding…" : "Add a project…"}
           </button>
         ) : null}
+        <button type="button" className="button button--secondary" ref={props.dreamingRef}
+          onClick={props.onDreaming}>Dreaming</button>
         {props.listError ? (
           <button className="button button--secondary" type="button" onClick={props.onRetry} disabled={props.listing}>
             Try again
@@ -721,6 +759,7 @@ function FirstRun(props: { listError: boolean; listing: boolean; adding?: AddPro
 const INVENTORY_RETURN_REFRESH_MS = 15 * 60_000;
 
 function FactoryWorkspace(props: {
+  dreamingLink: number;
   projects: FactoryProjectOption[];
   pickerProjects: FactoryProjectOption[];
   read: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
@@ -752,10 +791,18 @@ function FactoryWorkspace(props: {
   onFactoryFocusChange: (snapshot: OperatorFocusSnapshot) => void;
   onRegisterCommandRunner: (runner: ((command: FactoryUiCommand) => Promise<FactoryUiCommandResult>) | null) => void;
 }) {
+  const [dreamingCard, setDreamingCard] = useState<(Pick<ThreadTodo, "id" | "backend" | "threadId"> & { projectKey?: string })>();
+  const openDreaming = (card?: ThreadTodo) => {
+    setDreamingCard(card && { id: card.id, backend: card.backend, threadId: card.threadId,
+      projectKey: threadTodoActionProject(card)?.key });
+    handleSelectHomeView("dreaming");
+  };
   const api = useDesktopApi();
   const initialPrefs = useMemo(() => readFactoryViewPreferences(), []);
 
   const [homeView, setHomeView] = useState<FactoryHomeView>(initialPrefs.homeView);
+  const [visitedDreaming, setVisitedDreaming] = useState(homeView === "dreaming");
+  const [dreamingBadge, setDreamingBadge] = useState<string>();
   const homeViewRef = useRef<FactoryHomeView>(homeView);
   homeViewRef.current = homeView;
   const [boardViewMode, setBoardViewMode] = useState<FactoryViewMode>(initialPrefs.viewMode);
@@ -2029,6 +2076,40 @@ function FactoryWorkspace(props: {
     [backlogTodos, scopedDeliveryLoopSnapshots],
   );
   const backlogCount = backlogStaleness.active.length + deliveryLoopOpenCount;
+  const initialDreamingScope = useMemo(() => dreamingScope(props.projects, scopeFilter), [props.projects, scopeFilter]);
+  const scopeIdentity = JSON.stringify([scopeFilter, initialDreamingScope]);
+  const [savedScan, setSavedScan] = useState<{
+    scope: string; receipt?: DreamingScan; failed?: boolean; schedules?: ScopedSchedule[];
+  }>();
+  // Read only saved status and its bounded schedule inventory before visiting. A burst of
+  // to-do events coalesces, and a stale request cannot replace a new scope.
+  useEffect(() => {
+    if (visitedDreaming || initialDreamingScope === undefined || !api?.dreaming) return;
+    let active = true;
+    let revision = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const read = async () => {
+      const ticket = ++revision;
+      try {
+        const status = await api.dreaming!({ action: "status" });
+        if (!active || revision !== ticket) return;
+        const receipt = latestDreamingScan(status, initialDreamingScope || undefined);
+        const inventory = receipt && await readScheduleInventory(api).catch(() => undefined);
+        if (active && revision === ticket) setSavedScan({ scope: scopeIdentity, receipt, schedules: inventory?.schedules,
+          failed: receipt && newerFailure(receipt, status.last) });
+      } catch {
+        if (active && revision === ticket) setSavedScan(last => last && { ...last, failed: true });
+      }
+    };
+    void read();
+    const unsubscribe = api.onThreadTodosChanged?.(() => {
+      clearTimeout(timer);
+      timer = setTimeout(() => void read(), 300);
+    });
+    return () => { active = false; clearTimeout(timer); unsubscribe?.(); };
+  }, [api, initialDreamingScope, scopeIdentity, visitedDreaming]);
+  const savedBadge = !visitedDreaming && savedScan?.scope === scopeIdentity && savedScan.receipt
+    ? dreamingScanLabel(savedScan.receipt, Date.now(), savedScan.failed, savedScan.schedules) : undefined;
 
   const receiptCandidates = useMemo<FactoryReceiptMatchCandidate[]>(() => (
     scopedQueueItems.map((item) => ({
@@ -3050,7 +3131,9 @@ function FactoryWorkspace(props: {
     const previous = prevShownNarrowPaneRef.current;
     prevShownNarrowPaneRef.current = shownNarrowPane;
     const split = splitRef.current;
-    if (!split || shownNarrowPane === undefined || previous === shownNarrowPane) return;
+    // A sheet may have just removed its focused control (for example,
+    // Mark live). A resize must not pull focus into the Queue behind it.
+    if (props.overlay || !split || shownNarrowPane === undefined || previous === shownNarrowPane) return;
     const rail = split.querySelector<HTMLElement>("[data-testid='factory-queue-rail']");
     const active = document.activeElement;
     const focusLost = !active || active === document.body;
@@ -3070,7 +3153,7 @@ function FactoryWorkspace(props: {
       ? origin
       : selectedRow;
     target?.focus({ preventScroll: true });
-  }, [activeQueueItem, shownNarrowPane]);
+  }, [activeQueueItem, props.overlay, shownNarrowPane]);
 
   const handleSelectScope = useCallback((nextScope: "all" | string) => {
     const picked = props.pickerProjects.find((p) => p.key === nextScope);
@@ -3332,6 +3415,8 @@ function FactoryWorkspace(props: {
   }, [closingPrId, patchRuntime, props.autopilot, scheduleAutoAdvance, showToast]);
 
   const handleSelectHomeView = useCallback((nextView: FactoryHomeView) => {
+    if (nextView === "dreaming") setVisitedDreaming(true);
+    else setDreamingCard(undefined);
     if (nextView !== "queue") setShowQuiet(false);
     // Choosing Queue, even from inside a narrow decision, shows the Queue.
     else setNarrowPane("list");
@@ -3362,6 +3447,13 @@ function FactoryWorkspace(props: {
   // place, so the restore closes it through the guarded close path.
   const restoreOverlayRef = useRef({ overlay: props.overlay, closeOverlay: props.closeOverlay });
   restoreOverlayRef.current = { overlay: props.overlay, closeOverlay: props.closeOverlay };
+  const handledDreamingLink = useRef(0);
+  useEffect(() => {
+    if (props.dreamingLink <= handledDreamingLink.current || props.overlay) return;
+    handledDreamingLink.current = props.dreamingLink;
+    handleSelectHomeView("dreaming");
+  }, [handleSelectHomeView, props.dreamingLink, props.overlay]);
+
   const applySettingsRestoreRef = useRef((_place: FactoryReturnState) => {});
   applySettingsRestoreRef.current = (place) => {
     if (restoreOverlayRef.current.overlay !== null) restoreOverlayRef.current.closeOverlay();
@@ -3409,7 +3501,7 @@ function FactoryWorkspace(props: {
       showToast("Settings are unavailable in this window.");
       return;
     }
-    const returnState: FactoryReturnState = { projectKey: place.projectKey, view: homeViewRef.current };
+    const returnState: FactoryReturnState = { projectKey: place.projectKey, view: homeViewRef.current === "dreaming" ? "backlog" : homeViewRef.current };
     if (place.step) returnState.step = place.step;
     if (place.projectLabel) returnState.projectLabel = place.projectLabel;
     void openTrackerSettings({ tracker, returnState }).catch(() => showToast("Couldn't open Settings."));
@@ -3611,7 +3703,7 @@ function FactoryWorkspace(props: {
 
   // Operator focus + Director Voice command runner wiring.
   const currentVoiceMode = props.overlay === "policy" || props.overlay === "brief" || props.overlay === "prepare"
-    ? props.overlay : homeView;
+    ? props.overlay : homeView === "dreaming" ? "backlog" : homeView;
   const currentRepoSlug = singleProject?.origin
     ? `${singleProject.origin.owner}/${singleProject.origin.repository}`
     : primaryProjectOriginRepo;
@@ -3660,7 +3752,7 @@ function FactoryWorkspace(props: {
   }, [mergedRuntimeById, partition.background.length, partition.needs, partition.ready, snoozeClockNow]);
   const voiceQueueRows = useMemo(() => selectableRail.map((item) => item.row), [selectableRail]);
   const focusSnapshot = useMemo(
-    () => buildFactoryFocusSnapshot({
+    () => homeView === "dreaming" && !props.overlay ? { view: "factory" as const } : buildFactoryFocusSnapshot({
       projectKey: singleProject?.key ?? primaryProjectKey,
       repository: currentRepoSlug,
       mode: currentVoiceMode,
@@ -3669,7 +3761,7 @@ function FactoryWorkspace(props: {
       queueRows: voiceQueueRows,
       queueSummary: voiceQueueSummary,
     }),
-    [activeDrawerItem, currentRepoSlug, currentVoiceMode, primaryProjectKey, singleProject?.key, voiceQueueRows, voiceQueueSummary],
+    [activeDrawerItem, homeView, props.overlay, currentRepoSlug, currentVoiceMode, primaryProjectKey, singleProject?.key, voiceQueueRows, voiceQueueSummary],
   );
   useEffect(() => {
     props.onFactoryFocusChange(focusSnapshot);
@@ -4315,6 +4407,7 @@ function FactoryWorkspace(props: {
           onSelectHomeView={handleSelectHomeView}
           queueCount={openQueueCount}
           backlogCount={backlogCount}
+          dreamingCount={dreamingBadge ?? savedBadge}
           onOpenBrief={canStart && props.submit && briefProject ? () => openBriefForProject() : undefined}
           observedAt={oldestObservedAt}
           readHealth={readHealth.health}
@@ -5095,7 +5188,7 @@ function FactoryWorkspace(props: {
                 ) : null}
               </div>
             </div>
-          ) : (
+          ) : homeView === "backlog" ? (
             <FactoryBacklogView
               scope={activeScope}
               selectedProjectKeys={activeSelectedKeys ?? undefined}
@@ -5136,6 +5229,7 @@ function FactoryWorkspace(props: {
               }}
               onDeliveryLoopCommand={props.deliveryLoop ? deliveryLoopState.runCommandResult : undefined}
               desktopApi={api ?? undefined}
+              onOpenDreaming={openDreaming}
               onPromoteToBrief={canStart && props.submit ? handlePromoteBacklogToBrief : undefined}
               onOpenThread={(ref) => void props.openThread(ref)}
               onTodosRefresh={federationTodos.sharedTodos.refresh}
@@ -5176,7 +5270,10 @@ function FactoryWorkspace(props: {
                 props.openPolicyOverlay(key);
               }}
             />
-          )}
+          ) : null}
+          {visitedDreaming && api && <FactoryDreaming pickerProjects={props.pickerProjects} scopeIdentity={scopeIdentity} api={api} projects={props.projects}
+            active={homeView === "dreaming"} initialScope={initialDreamingScope} onCount={setDreamingBadge}
+            current={scopedProjects} focusCard={dreamingCard} backends={backendCatalogs.local} failures={projectReadErrors} />}
         </div>
 
         {/* Overlays */}

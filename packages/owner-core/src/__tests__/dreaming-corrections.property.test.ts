@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { clusterCorrections, correctionSignals, correctionRule, sensitive } from "../dreaming-corrections";
+import { clusterCorrections, correctionReport, correctionSignals, correctionRule, sensitive } from "../dreaming-corrections";
 import { studyWindow } from "../dreaming-study";
 
 const now = studyWindow * 2;
@@ -22,6 +22,36 @@ it("requires two threads, counts distinct evidence monotonically and suppresses 
     expect(clusterCorrections([...rows, signal("more")], now)[0]).toMatchObject({ key: first.key, runs: count + 1 });
     expect(clusterCorrections(rows, now, () => new Set([first.key]))).toEqual([]);
   }));
+});
+
+it("joins only registered evidence, independent of replay order and duplicates", () => {
+  fc.assert(fc.property(fc.array(fc.integer({ min: 0, max: 12 }), { maxLength: 24 }), ids => {
+    const rows = ids.map(id => ({ ...signal("t" + id), project: "p" + id, repo: true }));
+    const enrolled = new Set(ids.filter(id => id % 2 === 0).map(id => "p" + id));
+    const forward = correctionReport(rows, now, enrolled, () => []);
+    expect(correctionReport([...rows, ...rows].reverse(), now, enrolled, () => [])).toEqual(forward);
+    if (enrolled.size < 2) expect(forward.corrections).toEqual([]);
+    else expect(forward.corrections).toMatchObject([{ repo: false, projectCount: enrolled.size, runs: enrolled.size,
+      projectRuns: Array(Math.min(enrolled.size, 6)).fill(1) }]);
+  }));
+});
+
+it("counts distinct inputs per shared project without publishing project names", () => {
+  const rows = ["a", "b", "c"].map(thread => ({ ...signal(thread), project: thread === "a" ? "private-A" : "private-B" }));
+  const enrolled = new Set(rows.map(r => r.project));
+  for (const input of [rows, [...rows, ...rows].reverse()]) {
+    const { corrections } = correctionReport(input, now, enrolled, () => []);
+    expect(corrections).toMatchObject([{ runs: 3, projectCount: 2, projectRuns: [2, 1] }]);
+    expect(JSON.stringify(corrections)).not.toContain("private-");
+  }
+});
+
+it("counts only corrections in the headline and reports declined findings separately", () => {
+  const rows = [signal("a"), signal("b"), { ...signal("c"), kind: "declined" as const }];
+  const report = correctionReport(rows, now, new Set(), keys => [
+    { key: keys[0]!, status: "adopted", at: now - 1, todoId: "parent" },
+  ]);
+  expect(report.recurrences[0]?.summary).toMatch(/^2 corrections in 7 days .*1 declined finding after adoption$/);
 });
 
 it("rejects stale, future, cross-project and same-thread evidence", () => {
@@ -90,4 +120,62 @@ it("keeps a negative instruction distinct and canonicalizes equivalent redirects
   expect(a).toEqual({ policy: "require", action: "use", subject: "pnpm instead of npm" });
   expect(correctionRule("Actually, use pnpm rather than npm.")).toEqual(a);
   expect(correctionRule("Don't use pnpm.")).toEqual({ policy: "forbid", action: "use", subject: "pnpm" });
+});
+
+it("uses one generation per adoption, independent of source order, changing counts and duplicate deliveries", () => {
+  const key = clusterCorrections([signal("a"), signal("b")], now)[0]!.key;
+  const outcome = { key, at: now - 5, todoId: "adopted", status: "adopted" };
+  const reads = [
+    { project: "local", times: [now - 10, now] },
+    { project: "local", times: [now - 9, now - 8] },
+    { project: "outside", times: [now - 20, now] },
+  ];
+  const samples = (ids: number[], history = outcome) => correctionReport([
+    { ...signal("a"), at: now - 5, id: "old" },
+    ...ids.map(id => ({ ...signal("a"), id: String(id) })),
+  ], now, new Set(), () => [history], reads).recurrences;
+  const generation = samples([0])[0]!.key;
+  fc.assert(fc.property(fc.array(fc.integer({ min: 0, max: 16 }), { minLength: 1, maxLength: 48 }), ids => {
+    const matches = samples(ids);
+    expect(matches).toEqual(samples([...ids, ...ids].reverse()));
+    expect(matches).toMatchObject([{ key: generation, runs: new Set(ids).size }]);
+    expect(matches[0]!.summary).toContain("Before 1 correction / 2 threads read");
+    expect(matches[0]!.summary).toContain(" / 1 thread read");
+    expect(matches[0]!.citations).toEqual([{ backend: "codex", threadId: "a" }]);
+  }), { numRuns: 20 });
+  expect(samples([1], { ...outcome, status: "dismissed" })).toEqual([]);
+  expect(samples([1], { ...outcome, status: "drafted" })).toEqual([]);
+  expect(samples([1], { ...outcome, at: now })).toEqual([]);
+  expect(samples([1], { ...outcome, todoId: "second" })[0]?.key).not.toBe(generation);
+});
+
+it("keeps a shared adoption in one scope and separates declined findings from thread reads", () => {
+  const projects = new Set(["/private/library", "/private/app"]);
+  const rows = [...projects].map((project, i) => ({ ...signal("t" + i), project }));
+  const root = correctionReport(rows, now, projects, () => []).corrections[0]!;
+  const history = { key: root.key, status: "adopted", at: now - studyWindow - 1, todoId: "first" };
+  const result = correctionReport([...rows, { ...rows[0]!, id: "r", kind: "declined" }], now, projects, () => [history],
+    [...projects, "elsewhere"].map(project => ({ project, times: [now, now] })));
+  expect(result.corrections).toEqual([]);
+  expect(result.recurrences).toHaveLength(1);
+  const [repeat] = result.recurrences;
+  expect(repeat?.summary).toContain("baseline unavailable");
+  expect(repeat?.summary).toContain("After 2 corrections / 2 threads read");
+  expect(repeat?.summary).toContain("2 projects");
+  expect(repeat?.summary).toContain("A 2, B 1");
+  expect(JSON.stringify(result)).not.toContain("private");
+});
+
+it("excludes locally settled and suppressed projects from shared reads even without current signals", () => {
+  const projects = new Set(["app", "lib", "quiet", "newer"]);
+  const rows = [...projects].map(project => ({ ...signal(project), project }));
+  const root = correctionReport(rows, now, projects, () => []).corrections[0]!;
+  const outcomes = [{ key: root.key, status: "adopted", at: now - 5, todoId: "shared" },
+    ...rows.slice(2).map(row => ({
+      key: clusterCorrections([row, { ...row, threadId: "other" }], now)[0]!.key,
+      status: row.project === "quiet" ? "dismissed" : "adopted", at: now - 2, todoId: row.project,
+    }))];
+  const result = correctionReport(rows.slice(0, 2), now, projects, keys => outcomes.filter(o => keys.includes(o.key)),
+    [...projects].map(project => ({ project, times: [now, now] })));
+  expect(result.recurrences[0]?.summary).toContain("After 2 corrections / 2 threads read");
 });

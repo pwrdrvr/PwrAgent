@@ -15,7 +15,7 @@ import type { BoatApiRequest } from "../mcp-connections/boat-api";
 import { BoatTools } from "../mcp-connections/boat-tools";
 import { mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type {
   AppServerMcpElicitationRequestNotification,
   AppServerPendingRequestNotification,
@@ -33,11 +33,12 @@ import { createTempStateDb } from "./sqlite-test-utils";
 import { attachSqliteWriteMetrics, isSqliteWriteMetricsEnabled, measureSqliteWrites } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
+import { MCP_GATEWAY_CATALOG_TTL_MS } from "../mcp-connections/mcp-connection-timeouts";
 import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registry";
 import type { AcpBackendAdapter } from "../app-server/acp-backend-adapter";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
 import type { McpGatewayInvocation, McpGatewayTool } from "../mcp-connections/mcp-gateway-catalog";
-import { buildMcpElicitationResponse, createMcpElicitationState, readMcpApprovalPersistence } from "../../renderer/src/features/thread-detail/mcp-elicitation";
+import { buildMcpElicitationResponse, createMcpElicitationState, readMcpApprovalPersistence } from "@pwragent/shared/mcp-elicitation";
 import { nativeCodexMcpApprovalFixture } from "./fixtures/native-codex-mcp-approval";
 
 type McpApprovalEvent = Pick<AgentEvent, "backend"> & { notification: AppServerMcpElicitationRequestNotification };
@@ -574,6 +575,10 @@ describe("backend MCP gateway dispatch", () => {
     });
     brokers.push(broker);
     let idType = "string";
+    let nowOffset = 0;
+    const realNow = Date.now;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + nowOffset);
+    onTestFinished(() => clock.mockRestore());
     const callTool = vi.fn(async () => ({ content: [{ type: "text", text: "fixture result" }] }));
     Object.assign(broker, { connectUpstreamClient: async () => ({
       client: { listTools: async () => ({ tools: [{ name: "lookup", ...(readOnly ? { annotations: { readOnlyHint: true } } : {}), inputSchema: {
@@ -590,7 +595,16 @@ describe("backend MCP gateway dispatch", () => {
       return { connectionId: tool.connectionId, toolName: tool.toolName, schemaRevision: tool.schemaRevision,
         arguments: { id: idType === "string" ? "fixture" : 1 } };
     };
-    return { broker, readArgs, callTool, changeSchema: (type: string) => { idType = type; } };
+    return {
+      broker,
+      readArgs,
+      callTool,
+      changeSchema: (type: string) => {
+        idType = type;
+        // Advance past the non-listChanged catalog TTL so subsequent reads revalidate upstream.
+        nowOffset += MCP_GATEWAY_CATALOG_TTL_MS + 1;
+      },
+    };
   }
 
   async function discoveredCall(call: Awaited<ReturnType<typeof createMonitor>>) {

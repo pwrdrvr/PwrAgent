@@ -5,8 +5,17 @@ import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf
 import type { Dispatch, Lookup, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import type { DurableRequestReceipt } from "../durable-turn-request-storage";
 import {
-  CommandReceipts, commandHash, type CommandProgress, type CommandReceiptStore, type CommandWork, type ReplyDrift, type StoredCommand,
+  CommandError, CommandReceipts, commandHash, type CommandProgress, type CommandReceiptStore, type CommandWork, type ReplyDrift, type StoredCommand,
 } from "../pwf3-command-receipts";
+
+it("identifies a failed PWF3 read even after IPC drops the numeric field", () => {
+  for (const code of [E.ERR_CONFLICT, E.ERR_CURSOR_EXPIRED, E.ERR_DEADLINE_EXCEEDED, E.ERR_OVERLOADED_BUSY]) {
+    const error = new CommandError(code);
+    expect(error.code).toBe(code);
+    expect(error.message).toBe(`PWF3 request failed (${code})`);
+    expect(new CommandError(code, "Owner changed").message).toBe("Owner changed");
+  }
+});
 
 const caller = { authenticatedOrigin: "phone", callerNamespace: "phone:device-key", grants: 7n };
 const target = { backend: "codex", threadId: "t" };
@@ -88,6 +97,53 @@ function fixture(crashAfter?: Receipt["state"], onReplyDrift?: (tag: Receipt["ta
 }
 
 const dispatched = async () => ({ state: "dispatched" } as const);
+
+it("requires the authenticated command owner and every explicit phone target to agree before journal lookup", () => {
+  const { engine } = fixture();
+  const addresses = ["owner", "pairing", "other"];
+  for (const callerNamespace of [undefined, "delegated"]) {
+    const actor = { authenticatedOrigin: "phone:one", pairedCommandHost: "pairing", callerNamespace, grants: 79n };
+    for (const owner of addresses) {
+      const base = { owner, requestId: "missing", callerScope: callerNamespace };
+      const check = (key: Lookup, expected: string) => {
+        const allowed = key.owner === expected && (!("owner" in key.target) || key.target.owner === expected);
+        expect(() => engine.lookup(actor, key)).toThrow(new CommandError(allowed ? E.ERR_RESOURCE_NOT_FOUND : E.ERR_SCOPE_DENIED));
+      };
+      const direct = callerNamespace === undefined ? "pairing" : "owner";
+      for (const address of addresses) {
+        check({ ...base, tag: "pty.open", target: { owner: address } }, direct);
+        check({ ...base, tag: "operator.respond", target: {
+          owner: address, operatorAction: "decide", thread: target, itemKind: "request",
+        } }, direct);
+        check({ ...base, tag: "operator.respond", target: { owner: address, operatorAction: "dismiss" } }, "owner");
+      }
+      for (const tag of ["pty.detach", "pty.reattach", "pty.close", "pty.resize", "pty.rename"] as const) {
+        check({ ...base, tag, target: { sessionId: "shell" } }, tag === "pty.resize" || tag === "pty.rename" ? "owner" : direct);
+      }
+    }
+  }
+});
+
+it("keeps the desktop journal key while binding only a direct Git merge to its pairing host", async () => {
+  const { engine, rows } = fixture();
+  const phone = { authenticatedOrigin: "phone:one", pairedCommandHost: "pairing", grants: 55n };
+  const key = { tag: "git.merge", owner: "pairing", requestId: "id", target: { gitThread: target, url: "https://example.org/pr/1" } } as const;
+  const input = { ...key, createdAtMs: 100n, payloadHash: new Uint8Array(32), typedInput: {
+    method: "squash", expected: { head: "a", base: "b", sourceBranch: "work", targetBranch: "main", queue: false },
+  } } satisfies Dispatch;
+  const payloadHash = await commandHash(input, encode);
+  const result = await engine.dispatch(phone, { ...input, payloadHash }, dispatched);
+  expect(result).toMatchObject({ owner: "pairing", payloadHash });
+  expect([...rows.keys()].map(id => JSON.parse(id)[0])).toEqual(["owner"]);
+  expect(engine.lookup(phone, key)).toEqual(result);
+  expect(() => engine.lookup({ ...phone, pairedCommandHost: "other" }, { ...key, owner: "other" }))
+    .toThrow(new CommandError(E.ERR_CONFLICT));
+  expect(() => engine.lookup(phone, { ...key, owner: "owner" })).toThrow(new CommandError(E.ERR_SCOPE_DENIED));
+  expect(() => engine.lookup(phone, { tag: "turn.queue", owner: "pairing", requestId: "id", target }))
+    .toThrow(new CommandError(E.ERR_SCOPE_DENIED));
+  expect(() => engine.lookup({ ...phone, callerNamespace: "routed" }, { ...key, callerScope: "routed" }))
+    .toThrow(new CommandError(E.ERR_SCOPE_DENIED));
+});
 
 it("resumes only an unclaimed admission with its original work ID across two owners", async () => {
   const f = fixture("accepted");
@@ -485,4 +541,26 @@ it("never fails, repeats or misreports a creation while retries and restarts rac
   await fc.assert(fc.asyncProperty(fc.scheduler(), fc.constantFrom(...Object.keys(replies) as (keyof typeof replies)[]), fc.boolean(),
     fc.array(fc.constantFrom<LaunchStep>("dispatch", "lookup", "restart", "step"), { maxLength: 12, size: "max" }), replayLaunch),
   { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
+
+it("publishes a start queue identity only after the owner confirms enqueue, including crash recovery", async () => {
+  const f = fixture("accepted");
+  const request: Dispatch = { ...await command(), tag: "turn.start", typedInput: { input: "join", joinRunning: true, queuePolicy: "queue" } };
+  request.payloadHash = await commandHash(request, encode);
+  const key = { ...lookup, tag: "turn.start" as const };
+  const enqueue = vi.fn(async (_work: CommandWork) => ({ state: "accepted" } as const));
+  await expect(f.engine.dispatch(caller, request, enqueue)).rejects.toThrow("crash after commit");
+  expect(enqueue).not.toHaveBeenCalled();
+  const reopened = f.restart();
+  const saved = [...f.rows.values()][0]!;
+  expect(f.events[0]?.queueEntryId).toBeUndefined();
+  // A previous binary wrote its internal work ID on initial acceptance.
+  saved.receipt.queueEntryId = saved.workId;
+  const admission = reopened.lookup(caller, key);
+  expect(admission.state).toBe("accepted");
+  expect(admission.queueEntryId).toBeUndefined();
+  const queued = await reopened.dispatch(caller, request, enqueue);
+  expect(enqueue).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ workId: saved.workId }), request);
+  expect(queued).toMatchObject({ state: "accepted", queueEntryId: saved.workId });
+  expect(reopened.lookup(caller, key).queueEntryId).toBe(saved.workId);
 });

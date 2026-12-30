@@ -111,7 +111,7 @@ export const FACTORY_REVIEW_COVERAGE_REASON_MAX_CHARS = 280;
  * Bump when the evaluator's rules, prompt, or inputs change so cached
  * verdicts from an earlier evaluator are not reused.
  */
-export const FACTORY_REVIEW_COVERAGE_EVALUATOR_VERSION = 1;
+export const FACTORY_REVIEW_COVERAGE_EVALUATOR_VERSION = 2;
 
 export interface FactoryReviewCoverageSummary {
   mode: FactoryReviewCoverageMode;

@@ -29,6 +29,7 @@ type LedgerInternals = {
   liveTokenMiserSubAgents: Map<string, Map<string, ThreadSubAgentSummary>>;
   pendingTokenMiserInterceptions: Map<string, TokenMiserObjectMetadata>;
   bufferLiveThreadUsageLine(pending: PendingLiveThreadUsageLine): void;
+  requeueFailedToolInvocationDelta(invocation: ThreadToolInvocationRecord): void;
   bufferStreamedToolInvocationDelta(invocation: ThreadToolInvocationRecord): {
     current: ThreadToolInvocationRecord;
     previousOutputChars: number;
@@ -231,13 +232,7 @@ describe("ThreadUsageLedger", () => {
     }), { numRuns: 300 });
   });
 
-  /**
-   * Streamed command output coalesces per invocation: a flush writes each
-   * invocation once, and across flushes, some failing, the written output
-   * adds up to exactly what streamed. A failed write goes back into the
-   * window ahead of anything that streamed since.
-   */
-  it("writes every streamed output delta exactly once, one write per invocation per flush", async () => {
+  it("counts streams in memory and flushes only failed incident writes, once per invocation", async () => {
     vi.useFakeTimers();
     const command = fc.oneof(
       fc.record({ kind: fc.constant("stream" as const), id: fc.integer({ min: 0, max: 2 }), chars: fc.integer({ min: 1, max: 50 }), lines: fc.integer({ min: 0, max: 3 }) }),
@@ -260,6 +255,8 @@ describe("ThreadUsageLedger", () => {
         expect(previousOutputChars).toBe(total.chars);
         streamed.set(id, { chars: total.chars + step.chars, lines: total.lines + step.lines });
         expect(current.outputChars).toBe(total.chars + step.chars);
+        // Only failed incident deltas may enter the retry queue.
+        internals.requeueFailedToolInvocationDelta({ ...outputDelta(id, step.chars, step.lines), noisy: true });
       };
       const { ledger, internals } = createLedger({ stores: { toolAccounting: {
         upsertThreadToolInvocation: async ({ invocation }: { invocation: ThreadToolInvocationRecord }) => {

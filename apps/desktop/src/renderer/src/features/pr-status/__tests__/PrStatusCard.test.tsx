@@ -125,6 +125,10 @@ describe("PrStatusCard", () => {
     expect(text(container, ".pr-status-card__row-value")).toBe("handled elsewhere");
     expect(container.querySelector(".pr-status-card__row-detail")).toBeNull();
 
+    container = renderBlocked({ reason: "held", detail: "PR Late recovery held in observe mode." });
+    expect(text(container, ".pr-status-card__row-value")).toBe("held");
+    expect(container.querySelector(".pr-status-card__row-detail")?.textContent).toBe("PR Late recovery held in observe mode.");
+
     container = renderBlocked({ reason: "paused" });
     expect(text(container, ".pr-status-card__row-value")).toBe("paused");
     expect(container.querySelector(".pr-status-card__row-detail")).toBeNull();

@@ -666,6 +666,18 @@ export function createCodexAppServerGenerationPool(
   };
 
   const dispatch = async (method: Method, threadId: string | undefined, args: unknown[]): Promise<unknown> => {
+    if (method === "readHistoryTail" && threadId) {
+      // route() may migrate a quiet thread. An observation must not acquire
+      // ownership, release a subscription or delay a legitimate handoff.
+      const observedEpoch = epoch;
+      const source = () => owners.get(threadId) ?? current;
+      const generation = source();
+      const usable = () => observedEpoch === epoch && source() === generation
+        && generation.state !== "retired" && generation.state !== "exited";
+      if (!usable()) return { kind: "unavailable", reason: "offline" };
+      const result = await invoke(generation.client, method, args);
+      return usable() ? result : { kind: "unavailable", reason: "changed" };
+    }
     if (NEW_WORK.has(method)) await beforeNewWork();
     const generation = route(threadId);
     return await run(generation, threadId, method, args);

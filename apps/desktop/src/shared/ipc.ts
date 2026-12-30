@@ -1104,6 +1104,8 @@ export const DIAGNOSTICS_CAPTURE_HEAP_SNAPSHOT_CHANNEL =
   "diagnostics:capture-heap-snapshot";
 export const DIAGNOSTICS_HEAP_SNAPSHOT_CAPTURED_EVENT_CHANNEL =
   "diagnostics:heap-snapshot-captured";
+export const DIAGNOSTICS_PENDING_HEAP_SNAPSHOT_CHANNEL =
+  "diagnostics:pending-heap-snapshot";
 export const DIAGNOSTICS_CODEX_PROTOCOL_CAPTURE_STATUS_CHANNEL =
   "diagnostics:codex-protocol-capture-status";
 export const DIAGNOSTICS_START_CODEX_PROTOCOL_CAPTURE_CHANNEL =
@@ -1230,6 +1232,7 @@ export const FACTORY_READY_PR_CHANNEL = "factory:markFactoryPullRequestReady";
 export const FACTORY_PROJECTS_BATCH_CHANNEL = "factory:readFactoryProjectsBatch";
 export const FACTORY_REMOTE_PR_SEARCH_CHANNEL = "factory:searchRemotePullRequests";
 export const FACTORY_PROJECT_READ_CHANNEL = "factory:readProject";
+export const FACTORY_SELECT_DREAMING_CHANNEL = "factory:selectDreaming";
 export const FACTORY_OPEN_WINDOW_CHANNEL = "factory:openWindow";
 /**
  * Factory window → main: open a Settings section in the main window. A tracker
@@ -1302,6 +1305,7 @@ export const FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL = "factory:controlThrea
 export const FACTORY_LIST_PROJECT_SKILLS_CHANNEL = "factory:listProjectSkills";
 export const FACTORY_PROJECT_SETUP_CHANNEL = "factory:projectSetup";
 export const FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL = "factory:readWorkflowLibrary";
+export const FACTORY_READ_PORTFOLIOS_CHANNEL = "factory:readPortfolios";
 export const FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL = "factory:saveWorkflowLibrary";
 export const FACTORY_READ_FEDERATION_POLICIES_CHANNEL = "factory:readFederationPolicies";
 export const FACTORY_SET_PEER_AUTOPILOT_MODE_CHANNEL = "factory:setPeerAutopilotMode";

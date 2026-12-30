@@ -80,6 +80,7 @@ import { relativePinRanks } from "./relative-pin-order";
 import { managedChildKeyFromParent, ThreadSubAgentTable } from "./thread-sub-agents";
 import { managedKeysFromLegacyProjection, prepareScopedManagedMembership } from "./thread-managed-membership";
 import { ThreadDependencyStore } from "./thread-dependency-store";
+import { ToolTurnEvidence } from "./tool-turn-evidence";
 import { readTokenMiserLegacyReplayCounts } from "./token-miser-legacy-replays";
 import { prepareSubthreadGroup } from "./subthread-group-sqlite";
 import { ThreadUsageActivityTable } from "./thread-usage-activities";
@@ -5485,6 +5486,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }
 
   private upsertThreadToolInvocationSync(params: {
+    incidentOnly?: boolean;
     invocation: ThreadToolInvocationRecord;
   }): ThreadToolInvocationRecord {
     const invocation = normalizeThreadToolInvocation(params.invocation);
@@ -5523,6 +5525,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           output_truncated,
           output_state,
           source,
+          incident_only,
           noisy,
           noisy_reason,
           suggested_prompt
@@ -5554,6 +5557,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           @outputTruncated,
           @outputState,
           @source,
+          @incidentOnly,
           @noisy,
           @noisyReason,
           @suggestedPrompt
@@ -5589,11 +5593,12 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           output_truncated = excluded.output_truncated,
           output_state = excluded.output_state,
           source = excluded.source,
+          incident_only = MAX(thread_tool_invocations.incident_only, excluded.incident_only),
           noisy = excluded.noisy,
           noisy_reason = excluded.noisy_reason,
           suggested_prompt = excluded.suggested_prompt`,
       )
-      .run(toThreadToolInvocationRowParams(merged));
+      .run({ ...toThreadToolInvocationRowParams(merged), incidentOnly: params.incidentOnly ? 1 : 0 });
 
     return merged;
   }
@@ -5723,7 +5728,18 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return alert;
   }
 
+  private readonly toolTurnEvidence = new ToolTurnEvidence();
+
+  observeToolCompletion(row: ThreadToolInvocationRecord, incident: boolean) {
+    this.toolTurnEvidence.observe(row, incident);
+  }
+
+  finishToolTurn(backend: string, threadId: string, turnId: string) {
+    this.toolTurnEvidence.finish(this.stateDb.raw, backend, threadId, turnId);
+  }
+
   async persistThreadToolInvocationBoundary(params: {
+    evidence?: ThreadToolInvocationRecord[];
     alerts: ThreadToolInvocationAlert[];
     invocation: ThreadToolInvocationRecord;
     noisyInvocationIds?: string[];
@@ -5731,7 +5747,11 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }): Promise<ThreadToolInvocationRecord> {
     let stored: ThreadToolInvocationRecord | undefined;
     this.stateDb.raw.transaction(() => {
+      for (const invocation of params.evidence ?? []) {
+        this.upsertThreadToolInvocationSync({ invocation, incidentOnly: true });
+      }
       stored = this.upsertThreadToolInvocationSync({
+        incidentOnly: true,
         invocation: params.invocation,
       });
       if (
@@ -5750,6 +5770,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     if (!stored) {
       throw new Error("Tool invocation boundary transaction did not run");
     }
+    this.toolTurnEvidence.retain(stored);
+    for (const row of params.evidence ?? []) this.toolTurnEvidence.retain(row);
     return stored;
   }
 
@@ -5822,7 +5844,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return {
       ...(analysisRow ? { analysis: threadToolAnalysisFromRow(analysisRow) } : {}),
       alerts: alertRows.map(threadToolInvocationAlertFromRow),
-      invocations: invocationRows.map(threadToolInvocationFromRow),
+      invocations: this.toolTurnEvidence.decorate(
+        this.stateDb.raw, params.backend, params.threadId, invocationRows.map(threadToolInvocationFromRow),
+      ),
       summaries: summaryRows.map(threadToolInvocationSummaryFromRow),
     };
   }
@@ -6810,6 +6834,42 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       }
     }
     return Math.round((totalMicros / 1_000_000) * 10_000) / 10_000;
+  }
+
+  /**
+   * List-price micros of turns that started since `sinceMs`, oldest first, by
+   * `backend:threadId`. Subagent usage rolls up to its parent thread. Each
+   * usage line counts once, for its own thread when both are requested. A turn
+   * belongs to the time it started, even when its usage arrives later.
+   */
+  readThreadsUsageSince(
+    threads: readonly { backend: AppServerBackendKind; threadId: string }[], sinceMs: number,
+  ): Map<string, { at: number; micros: number }[]> {
+    const usage = new Map<string, { at: number; micros: number }[]>();
+    const counted = new Set<string>();
+    const columns = `SELECT line.usage_line_id AS id, line.total_cost_micros AS micros,
+      COALESCE(turn.started_at, line.created_at) AS at FROM thread_usage_lines line`;
+    const started = `LEFT JOIN thread_usage_turns turn ON turn.usage_turn_id = line.usage_turn_id`;
+    const priced = `line.created_at >= ? AND line.status != 'superseded' AND line.price_status = 'priced'
+      AND line.currency = 'USD' AND COALESCE(turn.started_at, line.created_at) >= ?`;
+    const own = this.stateDb.raw.prepare(`${columns} INDEXED BY idx_thread_usage_lines_read_thread ${started}
+      WHERE line.backend = ? AND line.thread_id = ? AND ${priced}`);
+    const children = this.stateDb.raw.prepare(`${columns} INDEXED BY idx_thread_usage_lines_read_parent ${started}
+      WHERE line.backend = ? AND line.parent_thread_id = ? AND ${priced}`);
+    for (const statement of [own, children]) {
+      for (const { backend, threadId } of threads) {
+        const key = `${backend}:${threadId}`;
+        for (const { id, at, micros } of statement.all(backend, threadId, sinceMs, sinceMs) as { id: string; at: number; micros: number }[]) {
+          if (counted.has(id)) continue;
+          counted.add(id);
+          const turns = usage.get(key);
+          if (turns) turns.push({ at, micros });
+          else usage.set(key, [{ at, micros }]);
+        }
+      }
+    }
+    for (const turns of usage.values()) turns.sort((a, b) => a.at - b.at);
+    return usage;
   }
 
   /**
@@ -11101,6 +11161,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
 
   async refundThreadPrAutoDispatch(params: {
     conflictFailure?: string;
+    releaseWorkspace?: boolean;
     backend: ThreadOverlayState["backend"];
     budgetConfig: PrAutoDispatchBudgetConfig;
     threadId: string;
@@ -11139,6 +11200,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         ...record,
         pending,
         ...(params.conflictFailure ? { conflictFailure: params.conflictFailure } : {}),
+        ...(params.releaseWorkspace ? { conflictWorkspace: undefined } : {}),
       });
       this.stateDb.raw
         .prepare(
@@ -16886,6 +16948,7 @@ export type OverlayStoreLike = Pick<
   readLocalThreadAttachmentsForPr?: SqliteOverlayStore["readLocalThreadAttachmentsForPr"];
   listLocalThreadPullRequestAttachments?: SqliteOverlayStore["listLocalThreadPullRequestAttachments"];
   readThreadsSpendUsd?: SqliteOverlayStore["readThreadsSpendUsd"];
+  readThreadsUsageSince?: SqliteOverlayStore["readThreadsUsageSince"];
   markThreadsSeen?: SqliteOverlayStore["markThreadsSeen"];
   setThreadsPin?: SqliteOverlayStore["setThreadsPin"];
   setThreadsLock?: SqliteOverlayStore["setThreadsLock"];

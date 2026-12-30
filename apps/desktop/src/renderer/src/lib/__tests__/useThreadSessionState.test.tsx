@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { buildProviderResponseBlockEntry } from "@pwragent/shared/provider-response-block";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
@@ -852,6 +853,44 @@ describe("useThreadSessionState", () => {
       expect(result.current.entries.map((entry) => entry.createdAt)).toEqual([1_000, 10_801_000]);
       expect(result.current.response?.replay.messages.map((message) => message.createdAt)).toEqual([1_000, 10_801_000]);
     });
+  });
+
+  it("treats two windows of a single turn as separate reads with explicit holes", async () => {
+    const target = { scope: "remote" as const, instanceId: "owner" };
+    const thread: NavigationThreadSummary = {
+      ...buildThread({ id: "thread-1", updatedAt: 100 }),
+      federation: { instanceLabel: "Owner", ref: { backend: "codex", threadId: "thread-1", target } },
+    };
+    function page(id: string, createdAt: number) {
+      const result = readThreadResponse({
+        entries: [{ ...messageEntry({ id, createdAt, text: id }), turn: { id: "one-turn", status: "completed" } }],
+        hasPreviousPage: true, previousCursor: "pwf3:window:" + id,
+      });
+      result.replay.pagination.window = { membership: id, deferred: id === "new", fragments: [] };
+      return result;
+    }
+    const readThread = vi.fn()
+      .mockResolvedValueOnce(page("new", 301))
+      .mockResolvedValueOnce(page("older", 102))
+      .mockResolvedValueOnce(page("jump", 600))
+      .mockResolvedValueOnce(readThreadResponse({ entries: [messageEntry({ id: "full", createdAt: 601, text: "full" })],
+        hasPreviousPage: false }));
+    const desktopApi: DesktopApi = { onAgentEvent: () => () => undefined, readThread };
+    const { result } = renderHook(() => useThreadSessionState({ desktopApi, thread }));
+    await waitForThreadHydration(result);
+    expect(readThread.mock.calls[0]?.[0].display.deferActivityDetails).toBe(true);
+    expect(readThread).toHaveBeenCalledTimes(1);
+    await act(async () => { await result.current.loadOlder(); });
+    expect(result.current.entries.map(e => e.id)).toEqual(["older", "new"]);
+    expect(readThread.mock.calls[1]?.[0].before).toBe("pwf3:window:new");
+    expect(result.current.response?.replay.pagination.window?.deferred).toBe(true);
+    await act(async () => { await result.current.reload(); });
+    expect(result.current.entries.map(e => e.id)).toEqual(["jump"]);
+    expect(result.current.response?.replay.pagination.previousCursor).toBe("pwf3:window:jump");
+    await act(async () => { await result.current.loadDetails(); });
+    expect(readThread.mock.calls[3]?.[0].display.deferActivityDetails).toBeUndefined();
+    expect(result.current.entries.map(e => e.id)).toEqual(["full"]);
+    expect(readThread).toHaveBeenCalledTimes(4);
   });
 
   it("preserves loaded older transcript pages across limited refreshes", async () => {
@@ -10176,6 +10215,103 @@ describe("useThreadSessionState", () => {
     });
   });
 
+  it.each(["latest", "details", "older", "expired"] as const)(
+    "retries only the failed %s transcript operation for the current remote owner",
+    async (operation) => {
+      const target = { scope: "remote" as const, instanceId: "owner" };
+      const thread: NavigationThreadSummary = {
+        ...buildThread({ id: "thread-1", updatedAt: 1_000 }),
+        federation: { ref: { backend: "codex", target, threadId: "thread-1" }, instanceLabel: "M4", capabilities: ["thread_detail"] },
+      };
+      const page = (id: string, cursor?: string) => readThreadResponse({
+        entries: [messageEntry({ id, createdAt: id === "old" ? 500 : 1000, text: id })],
+        hasPreviousPage: !!cursor, previousCursor: cursor,
+      });
+      const code = operation === "expired" ? WireErrorCode.ERR_CURSOR_EXPIRED : WireErrorCode.ERR_OVERLOADED_BUSY;
+      // A misleading printable message must never choose a retry path.
+      const failure = Object.assign(new Error("PWF3 request failed (1025)"), { code });
+      const readThread = vi.fn();
+      if (operation !== "latest") readThread.mockResolvedValueOnce({ ...page("current", "c1"), replayRevision: "old" });
+      if (operation === "expired") readThread.mockResolvedValueOnce(page("old", "c2"));
+      readThread.mockRejectedValueOnce(failure).mockResolvedValue(page("recovered", "c3"));
+      const desktopApi: DesktopApi = { onAgentEvent: () => () => undefined, readThread };
+      const { result, rerender } = renderHook(({ suspended }) =>
+        useThreadSessionState({ desktopApi, thread, suspended }), { initialProps: { suspended: false } });
+      if (operation !== "latest") {
+        await waitForThreadHydration(result);
+        if (operation === "expired") await act(() => result.current.loadOlder());
+        await act(() => operation === "details" ? result.current.loadDetails() : result.current.loadOlder());
+      }
+      await waitFor(() => expect(result.current.error).toBe(failure.message));
+      const before = readThread.mock.calls.length;
+      const failedRequest = readThread.mock.lastCall![0];
+      if (operation !== "latest") expect(transcriptLabels(result.current.entries)).toContain("message:current");
+      rerender({ suspended: false });
+      const retry = result.current.readFailure?.retry;
+      expect(retry).toBeTypeOf("function");
+      expect(readThread).toHaveBeenCalledTimes(before);
+      await act(async () => { await Promise.all([retry!(), retry!()]); });
+      expect(readThread).toHaveBeenCalledTimes(before + 1);
+      const sent = readThread.mock.lastCall![0];
+      expect(sent).toMatchObject({ threadId: thread.id, federationTarget: target });
+      if (operation === "expired") {
+        expect(failedRequest.before).toBe("c2");
+        expect(sent.before).toBeUndefined();
+        expect(sent.knownRevision).toBe("");
+        expect(result.current.response?.replay.pagination.previousCursor).toBe("c3");
+      } else {
+        expect(sent).toEqual(failedRequest);
+      }
+      expect(result.current.error).toBeUndefined();
+      expect(result.current.readFailure).toBeUndefined();
+      expect(transcriptLabels(result.current.entries)).toContain("message:recovered");
+      await act(() => retry!());
+      expect(readThread).toHaveBeenCalledTimes(before + 1);
+    },
+  );
+
+  it("retires a read retry during a remote health check, including the previous button", async () => {
+    const thread: NavigationThreadSummary = {
+      ...buildThread({ id: "thread-1", updatedAt: 1_000 }),
+      federation: {
+        ref: { backend: "codex", target: { scope: "remote", instanceId: "peer" }, threadId: "thread-1" },
+        instanceLabel: "Studio", capabilities: ["thread_detail"],
+      },
+    };
+    const readThread = vi.fn().mockRejectedValue(new Error("Command receipt unavailable"));
+    const desktopApi: DesktopApi = { onAgentEvent: () => () => undefined, readThread };
+    const { result, rerender } = renderHook(({ suspended }) => useThreadSessionState({ desktopApi, thread, suspended }),
+      { initialProps: { suspended: false } });
+    await waitFor(() => expect(result.current.error).toBeDefined());
+    const retry = result.current.readFailure?.retry;
+    expect(retry).toBeTypeOf("function");
+    rerender({ suspended: true });
+    expect(result.current.readFailure?.retry).toBeUndefined();
+    await act(() => retry!());
+    expect(readThread).toHaveBeenCalledTimes(1);
+  });
+
+  it("retires a read retry on selection of the same thread id at a different owner", async () => {
+    const remote = (instanceId: string): NavigationThreadSummary => ({
+      ...buildThread({ id: "thread-1", updatedAt: 1_000 }),
+      federation: {
+        ref: { backend: "codex", target: { scope: "remote", instanceId }, threadId: "thread-1" },
+        instanceLabel: instanceId, capabilities: ["thread_detail"],
+      },
+    });
+    const readThread = vi.fn().mockRejectedValue(new Error("Command receipt unavailable"));
+    const desktopApi: DesktopApi = { onAgentEvent: () => () => undefined, readThread };
+    const { result, rerender } = renderHook(({ thread }) => useThreadSessionState({ desktopApi, thread }),
+      { initialProps: { thread: remote("original") } });
+    await waitFor(() => expect(result.current.error).toBeDefined());
+    const retry = result.current.readFailure?.retry;
+    expect(retry).toBeTypeOf("function");
+    rerender({ thread: remote("other") });
+    await waitFor(() => expect(result.current.error).toBeDefined());
+    await act(() => retry!());
+    expect(readThread.mock.calls.map(([request]) => request.federationTarget.instanceId)).toEqual(["original", "other"]);
+  });
+
   it("surfaces a failed transcript read once per thread version", async () => {
     const readThread = vi.fn(async () => {
       throw new Error(
@@ -16007,7 +16143,10 @@ describe("useThreadSessionState", () => {
     });
   });
 
-  it("carries the review's frozen workspace and pull request onto the entry", async () => {
+  it.each([
+    { baseBranch: "origin/main" },
+    { reviewedTree: "d".repeat(40) },
+  ])("carries the review's frozen workspace and pull request onto the entry (%o)", async (scope) => {
     let agentEventHandler:
       | Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0]
       | undefined;
@@ -16061,7 +16200,7 @@ describe("useThreadSessionState", () => {
                   workspacePath: "/Users/dev/pwrdrvr/PwrAgent",
                   projectLabel: "PwrAgent",
                   gitBranch: "fix/dock-icon",
-                  baseBranch: "origin/main",
+                  ...scope,
                   pullRequest: {
                     provider: "github.com",
                     org: "pwrdrvr",
@@ -16087,7 +16226,7 @@ describe("useThreadSessionState", () => {
         workspacePath: "/Users/dev/pwrdrvr/PwrAgent",
         projectLabel: "PwrAgent",
         gitBranch: "fix/dock-icon",
-        baseBranch: "origin/main",
+        ...scope,
         pullRequest: {
           number: 1918,
           baseRefName: "main",

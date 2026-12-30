@@ -22,6 +22,8 @@ import {
   type OpenAIDecisionsAttemptsUsage,
   type OpenAIDecisionsServiceOptions,
   type OpenAIDecisionsUsageRecorder,
+  type SystemOneDecisionUsageRecord,
+  type SystemOneDecisionUsageRecorder,
 } from "./openai-decisions-service";
 
 const openAIDecisionsLog = getMainLogger("pwragent:openai-decisions");
@@ -29,6 +31,7 @@ const openAIDecisionsLog = getMainLogger("pwragent:openai-decisions");
 let flushPendingUsage: (() => Promise<void>) | undefined;
 let flushUsageOnly: (() => Promise<void>) | undefined;
 let recordExternalUsage: OpenAIDecisionsUsageRecorder | undefined;
+let recordExternalSystemOneUsage: SystemOneDecisionUsageRecorder | undefined;
 
 /**
  * What the thread's Decisions tab and Settings → AI Providers → Decisions
@@ -89,10 +92,19 @@ export function recordOpenAIDecisionsAttemptsUsage(params: OpenAIDecisionsAttemp
   recordExternalUsage?.(params);
 }
 
+/**
+ * Records TypeSafe Jev System One HTTP usage from internal host callers (such as
+ * Factory Tier-1 review triage) through this owner's shared usage batcher when initialized.
+ */
+export function recordSystemOneDecisionUsage(params: SystemOneDecisionUsageRecord): void {
+  recordExternalSystemOneUsage?.(params);
+}
+
 export function disposeOpenAIDecisionsRuntime(): void {
   flushPendingUsage = undefined;
   flushUsageOnly = undefined;
   recordExternalUsage = undefined;
+  recordExternalSystemOneUsage = undefined;
   rail = undefined;
 }
 
@@ -210,6 +222,7 @@ export function createOpenAIDecisionsAgentToolsHandler(params: {
   flushPendingUsage = async () => await service.close();
   flushUsageOnly = async () => await service.flushUsage();
   recordExternalUsage = (usageParams) => service.recordAttemptsUsage(usageParams);
+  recordExternalSystemOneUsage = (usageParams) => service.recordSystemOneUsage(usageParams);
   rail = {
     railSnapshot: async (caller) => await service.railSnapshot(caller),
     railActiveBatches: (caller) => service.railActiveBatches(caller),

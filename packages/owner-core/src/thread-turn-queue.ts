@@ -42,6 +42,8 @@ export type ThreadTurnQueueEntry = {
   interruptTurnId?: string;
   /** An operator edit leaves attribution intact but retires the sender's edit rights. */
   operatorEdited?: true;
+  /** Owner-verified files represented by a text manifest in this exact input. */
+  verifiedAttachments?: { name: string; sizeBytes: number; sha256: string }[];
   agentMessages?: QueuedAgentMessage[];
   agentMessageOrigins?: AppServerThreadMessageOrigin[];
   input: AppServerTurnInputItem[];
@@ -707,6 +709,7 @@ export class ThreadTurnQueue {
   private holdRevision = 0;
   private readonly dispatchSuspensions = new Map<string, number>();
   private readonly mutationTails = new Map<string, Promise<void>>();
+  private readonly pendingSteerDrains = new Set<symbol>();
   private readonly drainTimers = new Map<string, ReturnType<typeof setImmediate>>();
   private closed = false;
 
@@ -850,6 +853,7 @@ export class ThreadTurnQueue {
     this.dispatchGuards.clear();
     for (const timer of this.drainTimers.values()) clearImmediate(timer);
     this.drainTimers.clear();
+    this.pendingSteerDrains.clear();
     for (const [key, info] of this.preAdmittedSlots) {
       this.releasePreAdmittedSlot(key, info);
     }
@@ -1326,6 +1330,84 @@ export class ThreadTurnQueue {
     };
   }
 
+  /** Only individual agent reports are visible. Other rows still occupy
+   * positions and fence the selection, including operator-paused work. */
+  *inboundAgentMessages(target: Pick<ThreadTurnQueueEntry, "backend" | "threadId">) {
+    const key = this.keyFor(target);
+    const queue = this.queuedEntries.get(key)?.entries ?? [];
+    const blockerFor = this.queueBlockers(queue);
+    const firstSize = queue.length ? this.firstDeliverySize(queue, 0) : 0;
+    let barrier: string | undefined;
+    let skipped = 0;
+    for (const [index, entry] of queue.entries()) {
+      if (skipsComposerPosition(entry)) skipped++;
+      const origin = entry.messageOrigin;
+      if (origin?.kind !== "agent" || !origin.sourceThread || entry.operatorEdited || origin.operatorApproved
+        || entry.agentMessages || entry.agentMessageOrigins || origin.deliveredMessages || origin.threadTodo
+        || origin.reviewAutoFix || origin.prAutomation || origin.messaging || entry.reviewFix || entry.projectHold
+        || entry.restartContinuation || entry.automationRunId || origin.dependencyId || origin.systemReason
+        || origin.causalMessagingSource || origin.causalMessagingAmbiguous || this.dispatchGuards.has(entry.id)) {
+        barrier ??= "protected_entry";
+        continue;
+      }
+      const queueBlocker = blockerFor(entry, index);
+      barrier ??= queueBlocker
+        ?? (index >= firstSize ? "earlier_turn" : undefined)
+        ?? (!isCombinableEntry(entry) || TURN_SETTING_FIELDS.some(field => entry[field] !== undefined)
+          ? "separate_turn" : undefined)
+        ?? (this.closed || this.options.isAdmissionHeld?.() || this.isQuotaHeld(entry)
+          || !this.options.canSteerThread?.(entry) ? "dispatch_unavailable" : undefined);
+      yield {
+        entry, sender: origin.sourceThread, position: index + 1,
+        ...(skipped && !entry.paused ? { sendPosition: index + 1 - skipped } : {}),
+        ...(queueBlocker ? { queueBlocker } : {}),
+        ...(barrier ? { blockedBy: barrier } : {}),
+      };
+    }
+  }
+
+  /** The tool result itself delivers the selection. Revalidate the live head,
+   * retire any checkpoint, then claim every member before an observer runs. */
+  async handleInboundAgentMessages(
+    target: { backend: AppServerBackendKind; threadId: string; turnId: string },
+    action: "accept" | "dismiss",
+    ids: ReadonlySet<string>,
+    retireCheckpoint: (ids: readonly string[]) => void,
+  ): Promise<boolean> {
+    const key = this.keyFor(target);
+    const fifo = this.queuedEntries.get(key);
+    if (!fifo || !ids.size || ids.size > COMBINED_DELIVERY_MAX_MESSAGES) return false;
+    const selected: ThreadTurnQueueEntry[] = [];
+    const positions: number[] = [];
+    for (const { entry, position, blockedBy } of this.inboundAgentMessages(target)) {
+      if (blockedBy) break;
+      if (ids.has(entry.id)) {
+        selected.push(entry);
+        positions.push(position - 1);
+      }
+    }
+    if (selected.length !== ids.size) return false;
+    retireCheckpoint(selected.map(entry => entry.id));
+    const resume = this.suspendDispatch(target);
+    try {
+      for (const index of positions.reverse()) fifo.remove(index, 1);
+      if (!fifo.entries.length) this.queuedEntries.delete(key);
+      for (const entry of selected) {
+        this.heldAdmissionReasons.delete(entry.id);
+        if (action === "accept") this.rememberAdmittedEntry({ entryId: entry.id, turnId: target.turnId });
+        this.options.providerConcurrency?.cancelWait(entry.id);
+      }
+      // A publication error after retirement must not suppress the tool
+      // result. The recipient would lose the only copy of accepted input.
+      await this.emitForMembers(selected, entry => action === "accept"
+        ? { type: "started", entry, turnId: target.turnId }
+        : { type: "cancelled", entry, reason: "Already handled by the receiving thread." }).catch(() => undefined);
+      return true;
+    } finally {
+      resume();
+    }
+  }
+
   /** Recovery is keyed by the sending thread, never its transient turn or tool call. */
   pendingAgentMessages(
     target: Pick<ThreadTurnQueueEntry, "backend" | "threadId">,
@@ -1569,7 +1651,7 @@ export class ThreadTurnQueue {
       const current = queue[index];
       if (!current) return undefined;
       // The title named the input being replaced.
-      const { title: _staleTitle, ...rest } = current;
+      const { title: _staleTitle, verifiedAttachments: _staleFiles, ...rest } = current;
       const updated = {
         ...rest,
         input,
@@ -1600,6 +1682,7 @@ export class ThreadTurnQueue {
     sender: NonNullable<AppServerThreadMessageOrigin["sourceThread"]>,
     origin?: AppServerThreadMessageOrigin,
     beforeRetire?: (replacement: ThreadTurnQueueEntry) => void,
+    verifiedAttachments?: ThreadTurnQueueEntry["verifiedAttachments"],
   ): Promise<ThreadTurnQueueEntry | undefined> {
     const found = this.findQueuedEntry(entryId);
     if (!found) return undefined;
@@ -1623,6 +1706,7 @@ export class ThreadTurnQueue {
         id: `thread-turn:${randomUUID()}`,
         createdAt: this.now(),
         input: structuredClone(input),
+        verifiedAttachments,
         messageOrigin: structuredClone(origin ?? entry.messageOrigin),
       };
       // Transfer an existing checkpoint before retiring its identity. A
@@ -1917,7 +2001,15 @@ export class ThreadTurnQueue {
     backend: AppServerBackendKind;
     threadId: ThreadIdentifier;
   }): void {
-    this.scheduleDrain(this.keyFor(params));
+    const key = this.keyFor(params);
+    const admission = this.admissions.get(key);
+    // The entire FIFO may be claimed. Coalesce external wakes on this attempt
+    // until we know whether its members need restoring.
+    if (admission?.phase === "starting" && admission.kind === "steer") {
+      this.pendingSteerDrains.add(admission.attempt);
+      return;
+    }
+    if (this.queuedEntries.get(key)?.entries.length) this.scheduleDrain(key);
   }
 
   async releaseThread(params: ThreadTurnQueueReleaseParams): Promise<void> {
@@ -2238,8 +2330,9 @@ export class ThreadTurnQueue {
           await this.emitForMembers(deliveryMembers, (member) => ({ type: "started", entry: member, turnId: result.turnId }));
           return "started";
         } finally {
+          const requested = this.pendingSteerDrains.delete(attempt);
           this.applyAdmission(key, { type: "settle", attempt });
-          if (delivered || !(this.options.isThreadActive?.(next) ?? false)) this.scheduleDrain(key);
+          if (delivered || requested || !(this.options.isThreadActive?.(next) ?? false)) this.scheduleDrain(key);
         }
       }
       await this.startEntry(next, { deferFailureEvent: true, members });

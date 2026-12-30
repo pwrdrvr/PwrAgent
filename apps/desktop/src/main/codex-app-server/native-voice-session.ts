@@ -17,9 +17,16 @@ export type DirectorVoiceBackend = NativeVoiceBackend & {
   abandonRequests: () => void;
 };
 
+/** Where a Director call gets its worker, for an owner that is not a window here. */
+export type DirectorVoiceSource = {
+  acquire: (emit: (event: NativeVoiceEventPayload) => void) => Promise<DirectorVoiceBackend>;
+  prompt: string;
+};
+
 type Session = {
   owner: number;
   request: NativeVoiceStart;
+  source?: DirectorVoiceSource;
   emit: (event: NativeVoiceEvent) => void;
   backend?: NativeVoiceBackend;
   director?: DirectorVoiceBackend;
@@ -51,9 +58,9 @@ export class NativeVoiceSessionManager {
     private readonly acquireDirector?: (emit: (event: NativeVoiceEventPayload) => void) => Promise<DirectorVoiceBackend>,
   ) {}
 
-  start(owner: number, request: NativeVoiceStart, emit: Session["emit"]): Promise<void> {
+  start(owner: number, request: NativeVoiceStart, emit: Session["emit"], source?: DirectorVoiceSource): Promise<void> {
     if (this.session) return Promise.reject(new Error("A voice session is already open. Stop it before starting another."));
-    const session: Session = { owner, request, emit, off: [], cancelled: false, start: Promise.resolve() };
+    const session: Session = { owner, request, source, emit, off: [], cancelled: false, start: Promise.resolve() };
     this.session = session;
     session.start = this.establish(session);
     return session.start;
@@ -63,8 +70,9 @@ export class NativeVoiceSessionManager {
     try {
       const mode = session.request.mode ?? "thread";
       if (session.request.mode === "director") {
-        if (!this.acquireDirector) throw new Error("Director voice is unavailable.");
-        session.director = await this.acquireDirector((event) => this.emit(session, event));
+        const acquire = session.source?.acquire ?? this.acquireDirector;
+        if (!acquire) throw new Error("Director voice is unavailable.");
+        session.director = await acquire((event) => this.emit(session, event));
         session.backend = session.director;
         session.threadId = session.director.threadId;
         if (session.ownerGone) session.director.abandonRequests();
@@ -98,7 +106,7 @@ export class NativeVoiceSessionManager {
         // The Voice manager's progress messages can be spoken as a second acknowledgment.
         ...(mode === "director" ? { realtimeStartInstructions: DIRECTOR_BACKEND_INSTRUCTIONS } : {}),
         flushTranscriptTailOnSessionEnd: false,
-        prompt: NATIVE_VOICE_PROMPTS[mode],
+        prompt: session.source?.prompt ?? NATIVE_VOICE_PROMPTS[mode],
         includeStartupContext: mode === "thread",
       });
       session.established = true;
@@ -285,6 +293,22 @@ export class NativeVoiceSessionManager {
     } catch (error) {
       log.warn("camera cue appendText failed", route);
       throw error;
+    }
+  }
+
+  /**
+   * Have the live voice say a sentence. A service without that call gets it as
+   * context. Neither is certain to be said, so the caller reads the transcript.
+   */
+  async speak(owner: number, sessionId: string, text: string): Promise<void> {
+    const session = this.session;
+    const backend = session?.backend;
+    if (!session || !backend || !this.allowsCameraSession(owner, sessionId)) throw new Error("No voice session is open.");
+    try {
+      if (!backend.speak) throw new Error("No speech call.");
+      await backend.speak(text);
+    } catch {
+      await backend.text(session.threadId!, `[Say this now, word for word] ${text}`, "developer");
     }
   }
 

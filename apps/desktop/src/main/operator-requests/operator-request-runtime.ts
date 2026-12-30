@@ -63,6 +63,12 @@ function queueService(request: FederationOperatorQueueRead): OperatorRequestServ
   return service;
 }
 
+/** Everything this computer's threads wait on the operator for, without the seen marks. */
+export function readLocalOperatorQueue() {
+  const current = queueService({});
+  return { serverRequests: current.listPending({}), questions: current.listQuestions() };
+}
+
 export const localOperatorQuestionOperations = {
   reply: async (request: SubmitThreadReplyRequest): Promise<SubmitThreadReplyResponse> => {
     localService(request);

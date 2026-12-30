@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
+import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
 import { network } from "./helpers/pwf3-desktop-network";
 
 const thread = { backend: "codex", threadId: "t" } as const;
@@ -23,6 +24,11 @@ async function remoteThread(routed: boolean, initial: ThreadExecutionMode) {
   let row = initial;
   let ran: ThreadExecutionMode | undefined;
   let sent = 0;
+  // Use the owner's current access even when the viewer has a stale row.
+  owner.desktop.registry.assertAgentMessageWithinThreadAccess = async request => {
+    const refusal = checkAgentAccessRequest(access, request, "target");
+    if (refusal) throw new Error(refusal.message);
+  };
   const run = (request: { executionMode?: ThreadExecutionMode } | undefined) => {
     access = request?.executionMode ?? access;
     ran = access;
@@ -111,12 +117,16 @@ it.each([false, true])("runs every reply at the owner's current access and leave
   ), { numRuns: Number(process.env.MBT_RUNS ?? 3) });
 }, process.env.MBT_RUNS ? 600_000 : undefined);
 
-it.each([false, true])("still refuses an agent's request for Full Access and any raw policy (routed %s)", async routed => {
-  const { backend, submitTurn } = await remoteThread(routed, "default");
+it.each([false, true])("checks an agent's Full Access request against the current target and refuses unattributed raw policies (routed %s)", async routed => {
+  const { backend, submitTurn, change } = await remoteThread(routed, "default");
   const messageOrigin = { kind: "agent" as const, sourceThread: { backend: "codex" as const, threadId: "source" } };
+  const request = { ...thread, input, executionMode: "full-access" as const, messageOrigin };
   const refused = { code: E.ERR_SCOPE_DENIED };
-  await expect(backend.startTurn({ ...thread, input, executionMode: "full-access", messageOrigin })).rejects.toMatchObject(refused);
+  await expect(backend.startTurn(request)).rejects.toMatchObject(refused);
   await expect(backend.startTurn({ ...thread, input, sandbox: "danger-full-access" })).rejects.toMatchObject(refused);
   await expect(backend.startTurn({ ...thread, input, approvalPolicy: "never" })).rejects.toMatchObject(refused);
   expect(submitTurn).not.toHaveBeenCalled();
+  change("full-access");
+  await expect(backend.startTurn(request)).resolves.toMatchObject({ queueStatus: "started" });
+  expect(submitTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ executionMode: "full-access" }), "agent");
 });

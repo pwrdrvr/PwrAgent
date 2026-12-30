@@ -115,3 +115,36 @@ it.each(workspacePageVectors)("round-trips $kind workspace field $key", ({ kind,
     expect(counts instanceof Map && counts.get(15)).toEqual(new Map([[2, 0], [12, 3]]));
   }
 });
+
+it("requires a negotiated mounted page and a matching, bounded slot list for workspace reuse", () => {
+  const tag = "navigation.workspace";
+  const op = getPwf3Operation("domain.read", tag)!;
+  const selector = {
+    pageIdentity: true, consumer: "main-sidebar", readReason: "pins", pageSize: 3,
+    query: { kind: "group-members", roots: [{ backend: "codex", threadId: "root" }] },
+  };
+  const request = (fields: object) => encodeValue(op.requestSchema, { tag, selector: { ...selector, ...fields } });
+  const offer = request({ ownerPageBase: "held" });
+  const gate = (version: number, wire: DetCbor) => authorizePwf3Operation(PeerRole.client, {
+    coreFeatureBits: CORE_NATIVE, profiles: new Map([[1, 2], [2, version]]),
+  }, 1n, "domain.read", wire);
+  expect(gate(17, request({}))).toBeUndefined();
+  expect(gate(17, request({ ownerPageBase: "" }))).toBe(E.ERR_PROFILE_UNSUPPORTED);
+  expect(gate(18, offer)).toBeUndefined();
+  expect(() => request({ ownerPageBase: "", readReason: "demand" })).toThrow(SchemaError);
+  expect(() => request({ ownerPageBase: "", query: { ...selector.query, membershipOnly: true } })).toThrow(SchemaError);
+
+  const page = {
+    revision: "r", ownerEpoch: "e", threads: [], directories: [],
+    identity: { countsRevision: "c", queryKey: "q", complete: true },
+  };
+  const patch = (slots: unknown[], base = "held") => ({ ...page, ownerPagePatch: { token: "new", delta: { base, slots } } });
+  const schema = op.resolve(offer).responseSchema;
+  const valid = patch([[1, "a"], [0, "b"]]);
+  const wire = encodeValue(schema, valid);
+  expect(decodeValue(schema, wire)).toEqual(valid);
+  expect(() => decodeValue(op.resolve(request({})).responseSchema, wire)).toThrow(SchemaError);
+  for (const bad of [patch([0], "other"), patch([1, 1]), patch([0, -1]), patch([0, 1, 2, 3]), patch([100])]) {
+    expect(() => encodeValue(schema, bad)).toThrow(SchemaError);
+  }
+});

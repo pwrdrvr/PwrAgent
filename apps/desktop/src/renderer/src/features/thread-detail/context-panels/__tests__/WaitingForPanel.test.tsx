@@ -138,6 +138,18 @@ describe("WaitingForPanel", () => {
     expect(within(running).getAllByText(/Ends if PwrAgent quits\./)).toHaveLength(2);
   });
 
+  it("attributes live timers to Antigravity and leaves cancellation with the provider", () => {
+    const timer: ThreadPendingWake = {
+      kind: "backend_wake", key: "backend_wake:timer", wakesAt: at(16, 40), createdBy: "agent", durable: false,
+      wake: { id: "timer", origin: "antigravity_schedule", schedule: "", recurring: false, prompt: "Check build" },
+    };
+    render(<WaitingForPanel thread={thread} controller={controller(ready([timer]))} now={NOW} />);
+    const group = within(screen.getByRole("group", { name: "Scheduled" }));
+    expect(group.getByRole("button", { name: "Antigravity check-in around 4:40 PM" })).toBeInTheDocument();
+    expect(group.getByText(/Ask Antigravity to cancel/)).toBeInTheDocument();
+    expect(group.queryByText(/Claude/)).toBeNull();
+  });
+
   it("lists Claude's own wake-ups under Scheduled, says only Claude can cancel them, and offers no stop", () => {
     render(<WaitingForPanel thread={thread} controller={controller(ready([WAKES[0]!, ...CLAUDE_WAKES]))} now={NOW} />);
 
@@ -440,6 +452,17 @@ describe("WaitingForPanel", () => {
       fireEvent.click(screen.getByRole("button", { name: "Turn Off: Auto-fix idle" }));
     });
     expect(turnOff).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives the project's reason instead of promising a repair turn it holds", () => {
+    const held: ThreadPendingWake = {
+      kind: "pr_auto_fix", key: "pr_auto_fix:github/acme/widgets#3204", prKey: "github/acme/widgets#3204",
+      prNumber: 3204, state: "active", hold: "PR Late recovery held in observe mode.", durable: true, stop: "turn_off",
+    };
+    render(<WaitingForPanel thread={thread} controller={controller(ready([held], []))} now={NOW} onTurnOffAutoFix={vi.fn()} />);
+    expect(screen.getByRole("button", { name: "Auto-fix held" })).toBeInTheDocument();
+    expect(screen.getByText("PR Late recovery held in observe mode.")).toBeInTheDocument();
+    expect(screen.queryByText("Starts a repair turn when a new push fails CI.")).toBeNull();
   });
 
   it("counts only live wakes and lists an ended PR after the open ones", () => {

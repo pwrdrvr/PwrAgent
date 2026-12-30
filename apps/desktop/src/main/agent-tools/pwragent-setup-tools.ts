@@ -27,6 +27,7 @@ const preferences = {
     dailyUsd: { type: "number", exclusiveMinimum: 0 },
     decisionMaxUsd: { type: "number", exclusiveMinimum: 0 },
     turnMaxUsd: { type: "number", minimum: 0 },
+    codingBudgetMode: { type: "string", enum: ["capped", "unlimited"] },
     semiAuto: { type: "boolean" }, autoMergeLow: { type: "boolean" },
   },
 };
@@ -42,7 +43,7 @@ const operations = {
 
 const allows: Record<FactorySetupGrant, string> = {
   model_plan: "Save the reviewed role models and options. Changing the plan clears prior cost guarantees",
-  coding_turns: "Confirm the maximum cost per coding turn, including retries and fallback",
+  coding_turns: "Confirm the maximum cost per coding turn, or disable the Factory dollar budget for eligible subscription coding turns",
   track_project: "Track this project in Factory",
   pr_late: "Use PR Late for eligible linked branches",
   route_jev: "Use Jev for project recovery and risk classifications",

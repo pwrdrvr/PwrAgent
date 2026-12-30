@@ -95,7 +95,7 @@ export function sortAndFilterFactoryScopeProjects(params: {
 }
 
 /** The views in tab order. */
-const FACTORY_HOME_VIEWS: readonly FactoryHomeView[] = ["queue", "board", "backlog"];
+const FACTORY_HOME_VIEWS: readonly FactoryHomeView[] = ["queue", "board", "backlog", "dreaming"];
 
 export interface FactoryViewBarProps {
   scope: "all" | string;
@@ -128,6 +128,7 @@ export interface FactoryViewBarProps {
   onSelectHomeView: (next: FactoryHomeView) => void;
   queueCount: number;
   backlogCount: number;
+  dreamingCount?: string;
   onOpenBrief?: () => void;
   observedAt?: number;
   readHealth?: FactoryReadHealth;
@@ -175,6 +176,7 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
     onSelectHomeView,
     queueCount,
     backlogCount,
+    dreamingCount,
     onOpenBrief,
     observedAt,
     readHealth,
@@ -732,6 +734,23 @@ export function FactoryViewBar(props: FactoryViewBarProps) {
         >
           Backlog{" "}
           <span className="factory-segmented__count">{backlogCount}</span>
+        </button>
+        <button
+          ref={(element) => { viewTabRefs.current.dreaming = element; }}
+          type="button"
+          role="tab"
+          id="factory-dreaming-tab"
+          aria-label={!dreamingCount || dreamingCount === "–" ? "Dreaming, review count unknown"
+            : dreamingCount === "Old" ? "Dreaming, scan out of date, no open reviews in that scan"
+            : dreamingCount === "Partial" ? "Dreaming, partial scan, no open reviews in that scan"
+            : "Dreaming, " + dreamingCount.split(/[+ ]/)[0] + (dreamingCount.includes("+") ? " or more" : "")
+              + " to review" + (dreamingCount.endsWith("old") ? ", scan out of date" : "")}
+          aria-selected={homeView === "dreaming"}
+          tabIndex={homeView === "dreaming" ? 0 : -1}
+          onClick={() => onSelectHomeView("dreaming")}
+        >
+          Dreaming{" "}
+          <span className="factory-segmented__count">{dreamingCount ?? "–"}</span>
         </button>
       </div>
 

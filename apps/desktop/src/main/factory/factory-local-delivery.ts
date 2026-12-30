@@ -12,9 +12,12 @@ const gitEnv = () => ({
   GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1",
 });
 
-export const localDeliveryGit: ThreadGitRunner = async (cwd, args, options) => (
+export const rawDeliveryGit: ThreadGitRunner = async (cwd, args, options) => (
   await runGitCommand(cwd, args, { env: gitEnv(), timeout: options?.timeoutMs ?? 10_000, maxBuffer: 1024 * 1024 })
-).stdout.trim();
+).stdout;
+
+export const localDeliveryGit: ThreadGitRunner = async (cwd, args, options) =>
+  (await rawDeliveryGit(cwd, args, options)).trim();
 
 export async function readFactoryLocalBaseRef(git: ThreadGitRunner, projectPath: string): Promise<string | undefined> {
   const exists = (ref: string) => git(projectPath, ["show-ref", "--verify", "--quiet", ref]).then(() => true, () => false);

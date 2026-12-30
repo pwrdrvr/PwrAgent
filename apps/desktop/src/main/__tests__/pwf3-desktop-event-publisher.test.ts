@@ -383,6 +383,32 @@ it.each([0, 1, 2, 3])("sends all the text of a turn whose start is reported afte
   publisher.dispose();
 });
 
+// A follower rereads a row that changed in an earlier turn while the running
+// turn continues. The running turn then ends without a second reset.
+it.each([
+  ["a tool row", { id: "call", type: "mcpToolCall", status: "completed" }, "turn/completed", 1],
+  ["a tool row, then another turn", { id: "call", type: "mcpToolCall", status: "completed" }, "turn/started", 1],
+  ["a delivery receipt", { id: "correspondence:1", type: "agentMessage", text: "Failed to send",
+    origin: { kind: "pwragent", systemReason: "thread-correspondence" } }, "turn/completed", 1],
+  ["text", { id: "answer", type: "agentMessage", text: "late" }, "turn/completed", 0],
+] as const)("resets during the running turn when an earlier turn completes %s", async (_, item, method, resets) => {
+  const { publisher, watch, signal } = fixture();
+  const feed = publisher.thread("a", thread, signal);
+  const { backend, threadId } = thread;
+  const send = (notification: object) => publisher.agent("a", { backend, notification } as AgentEvent);
+  send({ method: "turn/started", params: { threadId, turnId: "new", turn: { id: "new" } } });
+  const running = await watch("a", "thread", thread, feed.cursor());
+  send({ method: "item/completed", params: { threadId, turnId: "old", item } });
+  await new Promise(resolve => setImmediate(resolve));
+  expect(running.reasons()).toHaveLength(resets);
+  const ending = await watch("a", "thread", thread, feed.cursor());
+  const id = method === "turn/started" ? "next" : "new";
+  send({ method, params: { threadId, turnId: id, turn: { id, status: "completed" } } });
+  await new Promise(resolve => setImmediate(resolve));
+  expect(ending.reasons()).toEqual([]);
+  publisher.dispose();
+});
+
 type Late = "text" | "start" | "end";
 type AdmittedTurn = { end: "turn/completed" | "turn/failed" | "turn/cancelled"; pieces: number; started: number; late: Late[]; refused?: boolean };
 
@@ -1253,5 +1279,95 @@ it("keeps a streaming answer readable after earlier completions fill the live wi
       .toEqual({ a: done.length, b: done.length, c: streaming.length });
   } finally {
     publisher.dispose();
+  }
+});
+
+it("holds one cut across a slow provider, then invalidates once without waiting for another item", async () => {
+  vi.useFakeTimers();
+  const { publisher, watch, signal } = fixture();
+  try {
+    const feed = publisher.thread("a", thread, signal, "live");
+    let id = 0;
+    const tool = () => publisher.agent("a", { backend: "codex", notification: {
+      method: "item/completed", params: { threadId: thread.threadId, turnId: "live",
+        item: { id: String(++id), type: "commandExecution", command: "cmd", status: "completed" } },
+    } });
+    tool();
+    tool();
+    const start = feed.cursor();
+    const viewer = await watch("a", "thread", thread, start);
+    const first = feed.finishRead("live")!;
+    const second = feed.finishRead("live")!;
+    for (let i = 0; i < 16; i++) {
+      vi.advanceTimersByTime(101);
+      tool();
+    }
+    expect(feed.cursor()).toEqual(start);
+    first.release();
+    second.release();
+    vi.advanceTimersByTime(749);
+    expect(viewer.types()).toEqual([SUB_ACK]);
+    vi.advanceTimersByTime(1);
+    expect(viewer.types()).toEqual([SUB_ACK, SUB_RESET]);
+    const reset = feed.cursor();
+    expect(reset.epoch).not.toBe(start.epoch);
+    vi.advanceTimersByTime(5000);
+    expect(feed.cursor()).toEqual(reset);
+  } finally {
+    publisher.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it("does not carry an unfinished reader's hold past a turn boundary", () => {
+  const { publisher, signal } = fixture();
+  try {
+    const feed = publisher.thread("a", thread, signal, "old");
+    const finish = feed.finishRead("old")!;
+    const emit = (method: string, params: object) => publisher.agent("a", { backend: thread.backend,
+      notification: { method, params: { threadId: thread.threadId, ...params } } } as AgentEvent);
+    emit("item/completed", { turnId: "old", item: { id: "first", type: "commandExecution" } });
+    const initial = feed.cursor();
+    emit("turn/completed", { turnId: "old", turn: { id: "old", status: "completed", output: [] } });
+    expect(feed.cursor().epoch).not.toBe(initial.epoch);
+    expect(feed.finishRead("old")).toBeUndefined();
+    emit("turn/started", { turn: { id: "next" } });
+    const next = feed.cursor();
+    emit("item/completed", { turnId: "next", item: { id: "second", type: "commandExecution" } });
+    expect(feed.cursor().epoch).not.toBe(next.epoch);
+    const after = feed.cursor();
+    finish.release();
+    expect(feed.cursor()).toEqual(after);
+  } finally {
+    publisher.dispose();
+  }
+});
+
+it("keeps followers moving when later reads continuously overlap an older cut", () => {
+  vi.useFakeTimers();
+  const { publisher, signal } = fixture();
+  try {
+    const feed = publisher.thread("a", thread, signal, "live");
+    const initial = feed.cursor();
+    let release = feed.finishRead("live")!;
+    for (let i = 0; i < 12; i++) {
+      publisher.agent("a", { backend: "codex", notification: {
+        method: "item/completed", params: { threadId: thread.threadId, turnId: "live",
+          item: { id: String(i), type: "commandExecution", command: "cmd", status: "completed" } },
+      } });
+      vi.advanceTimersByTime(250);
+      const later = feed.finishRead("live")!;
+      expect(release.epoch).toBe(feed.cursor().epoch);
+      release.release();
+      release = later;
+    }
+    expect(feed.cursor().epoch).not.toBe(initial.epoch);
+    const beforeLast = feed.cursor();
+    release.release();
+    vi.advanceTimersByTime(750);
+    expect(feed.cursor().epoch).not.toBe(beforeLast.epoch);
+  } finally {
+    publisher.dispose();
+    vi.useRealTimers();
   }
 });

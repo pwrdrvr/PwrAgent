@@ -2,7 +2,7 @@ import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { PWF3_MAGIC, WireErrorCode } from "../packages/shared/src/contracts/pwf3";
-import { createThreadDispatch, inventory, openViewer, transcriptItems, tuple } from "../packages/federation/relay/viewer";
+import { createThreadDispatch, inventory, lookupTurn, openViewer, transcriptItems, tuple } from "../packages/federation/relay/viewer";
 import { ConnectBridge } from "../packages/federation/src/pwf3-transport/connect-bridge";
 import { ConnectReads } from "../apps/desktop/src/main/federation/connect-reads";
 import { phoneOptions } from "../packages/federation/src/pwf3-transport/connect-host";
@@ -36,7 +36,7 @@ function message(lane, type, ...values) {
   return Buffer.concat([header, payload]);
 }
 
-async function handshake(grantReduced, navigation = 4) {
+async function handshake(grantReduced, navigation = 4, git) {
   const host = identity(randomUUID()), device = identity("device");
   const sent = [];
   const closed = vi.fn(), changed = vi.fn(), disconnected = vi.fn();
@@ -53,17 +53,25 @@ async function handshake(grantReduced, navigation = 4) {
     provisioned: true, protocol: 3 }, { socket, key: device.key, sign: async data => device.sign(data) },
     new AbortController().signal, changed, disconnected, grantReduced);
   const init = decodeClientInit(await take());
-  expect(init.features).toBe(0x120n);
+  expect(init.features).toBe(0x51a0n);
+  expect(init.profiles.get(2)).toBe(2);
+  expect(init.profiles.get(5)).toBe(4);
+  expect(init.profiles.get(10)).toBe(1);
   expect(init.profiles.get(1)).toBe(5);
   expect(init.profiles.get(3)).toBe(1);
   // Every view of a paired computer offers CONNECT. A thread view that did not
   // told the reader to update a current computer to open its localhost links.
-  expect(init.profiles.get(13)).toBe(10);
+  expect(init.profiles.get(13)).toBe(21);
   expect(init.pq).toBeUndefined();
-  const server = respond(host, init, { ...init, profiles: new Map([[1, navigation], [2, 1]]) });
+  // Default to the original navigation and thread dialect. A Git owner can
+  // select an earlier Git revision independently of the viewer's offer.
+  const selected = git
+    ? { features: 0x4120n, scopes: 55n, profiles: new Map([[1, navigation], [2, 1], [5, git], [13, 17]]) }
+    : { features: 0x120n, scopes: 15n, profiles: new Map([[1, navigation], [2, 1]]) };
+  const server = respond(host, init, { ...init, ...selected });
   deliver(encodeServerAccept(server.reply));
   const session = server.complete({ finish: decodeClientFinish(await take()).auth,
-    pins: [{ id: "device-" + device.key.toString("base64url"), key: device.key, scopes: 7n }] });
+    pins: [{ id: "device-" + device.key.toString("base64url"), key: device.key, scopes: git ? 55n : 7n }] });
   const rx = new RecordCipher(session.c2s, "receive"), tx = new RecordCipher(session.s2c, "send");
   session.zeroize();
   expect(rx.receive(await take())).toEqual(message(1, 11, 1, 0));
@@ -251,6 +259,59 @@ it.each([true, false])("shares one encrypted wake probe and bounds silent handof
   }
 });
 
+// In a dead zone a link dies without a word from iOS or from the socket.
+it.each([true, false])("asks after 30 seconds without a word, and lets a dead link go (alive=%s)", async alive => {
+  vi.useFakeTimers({ toFake: ["performance"] });
+  // The clocks have to be fake before the session starts to listen.
+  const timers = [];
+  vi.stubGlobal("setTimeout", (fn, ms) => ms >= 1000 ? timers.push({ fn, at: performance.now() + ms }) : setImmediate(fn));
+  vi.stubGlobal("clearTimeout", id => { if (typeof id === "number" && timers[id - 1]) timers[id - 1].fn = undefined; });
+  const pass = ms => {
+    const end = performance.now() + ms;
+    for (;;) {
+      const [next] = timers.filter(timer => timer.fn && timer.at <= end).toSorted((a, b) => a.at - b.at);
+      if (!next) break;
+      vi.advanceTimersByTime(next.at - performance.now());
+      const { fn } = next;
+      next.fn = undefined;
+      fn();
+    }
+    vi.advanceTimersByTime(end - performance.now());
+  };
+  try {
+    const { send, opening, take, closed, rx, sent } = await handshake();
+    send(message(1, 11, 2, 7));
+    const viewer = await opening;
+    const word = async n => {
+      send(message(1, 3, n));
+      expect(rx.receive(await take())).toEqual(message(1, 4, n));
+    };
+    // What a live computer sends every 20 seconds keeps the phone quiet.
+    for (let n = 1; n < 5; n++) {
+      pass(20000);
+      expect(sent).toHaveLength(0);
+      await word(n);
+    }
+    pass(29999);
+    expect(sent).toHaveLength(0);
+    pass(1);
+    const asked = Buffer.from(rx.receive(await take()));
+    expect([asked[5], asked[7]]).toEqual([1, 3]);
+    if (alive) {
+      // A PONG returns what the PING said.
+      asked[7] = 4;
+      send(asked);
+      await word(9);
+    }
+    pass(5000);
+    expect(closed).toHaveBeenCalledTimes(alive ? 0 : 1);
+    viewer.close();
+  } finally {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
+
 it.each(["alive", "silent", WireErrorCode.ERR_SCOPE_DENIED, WireErrorCode.ERR_AUTH_FAILED, WireErrorCode.ERR_PEER_REVOKED])("shares a probe after concurrent phone read deadlines (%s)", async state => {
   const { send, opening, take, closed, rx, sent, disconnected } = await handshake();
   send(message(1, 11, 2, 7));
@@ -336,6 +397,26 @@ it("gives command.dispatch a 30s deadline and cancels the RPC without closing th
   }
 });
 
+it("gives up on a slow receipt lookup without closing the session", async () => {
+  const { send, opening, take, closed } = await handshake(undefined, 5);
+  send(message(1, 11, 2, 15));
+  const viewer = await opening;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    // The thread list asks on the link that everything else of this computer uses.
+    const result = lookupTurn({ owner: "owner", requestId: randomUUID(), target: { threadId: "thread", backend: "codex" } },
+      new Uint8Array(32))(viewer)
+      .catch(error => error);
+    await take();
+    await vi.advanceTimersByTimeAsync(15050);
+    expect(closed).not.toHaveBeenCalled();
+    expect(await result).toMatchObject({ code: WireErrorCode.ERR_DEADLINE_EXCEEDED, retryable: true });
+  } finally {
+    vi.useRealTimers();
+    viewer.close();
+  }
+});
+
 it.each([
   ["pull", tuple("pull", 1)],
   ["push", tuple("push", 1, [tuple(1, new Uint8Array(32768))])],
@@ -353,6 +434,20 @@ it.each([
     expect(closed).not.toHaveBeenCalled();
   } finally {
     vi.useRealTimers();
+    viewer.close();
+  }
+});
+
+it.each([1, 2, 3, 4])("uses the owner's selected WORKSPACE_GIT v%i for ordinary Git operations", async git => {
+  const { send, opening } = await handshake(undefined, 5, git);
+  send(message(1, 11, 2, 55));
+  const viewer = await opening;
+  try {
+    expect(viewer.scopes).toBe(55);
+    expect([viewer.gitVersion, viewer.connect]).toEqual([git, 17]);
+    // Git read (16) and merge (32) remain available from v2 onward.
+    expect(viewer.services).toBe(git >= 2 ? 48 : 0);
+  } finally {
     viewer.close();
   }
 });
@@ -440,13 +535,14 @@ it("allows successive subsets and closes on regrant", async () => {
   try {
     peer.send(frame(1, 10, 7)); // Repeating the current grant is not a reduction.
     let seq = 0;
-    for (const grant of [5, 1, 0, 1]) {
+    for (const grant of [3, 1, 0, 1]) {
       peer.send(frame(1, 10, grant));
       peer.send(update(seq++));
     }
     await vi.waitFor(() => expect(peer.closed).toHaveBeenCalled());
-    expect(peer.changed).toHaveBeenCalledTimes(3);
-    expect(grants).toEqual([5, 1, 0]);
+    // Only the first subset still lets this device read the transcript.
+    expect(peer.changed).toHaveBeenCalledTimes(1);
+    expect(grants).toEqual([3, 1, 0]);
   } finally { peer.close(); }
 });
 
@@ -579,6 +675,8 @@ const unit = fc.oneof(
   fc.record({ kind: fc.constant("boundary") }),
   fc.record({ kind: fc.constant("item"), role: fc.constantFrom("user", "assistant", "tool"), text: fc.constantFrom("a", "λ", "😀", " ok") }),
   fc.record({ kind: fc.constant("more"), text: fc.constantFrom("b", "é", "😀") }),
+  // A steer can join the page before the answer beside it is complete.
+  fc.record({ kind: fc.constant("earlier"), text: fc.constantFrom("c", "語"), pick: fc.nat() }),
 );
 const stream = fc.record({
   units: fc.array(unit, { minLength: 1, maxLength: 16 }),
@@ -590,11 +688,11 @@ async function replayFeed({ units, sizes, fault }) {
   const bytes = text => new TextEncoder().encode(text).length;
   // The owner's stream as feed events and the changes each one implies.
   const events = [], expected = [];
-  let turn, turns = 0, items = 0, lengths = new Map(), last;
+  let turn, turns = 0, items = 0, last;
+  const lengths = new Map(), shown = [];
   for (const step of units) {
     if (step.kind === "turn" || !turn) {
       turn = "t" + ++turns;
-      lengths = new Map();
       last = undefined;
       events.push({ event: tuple(turn, []), change: [turn, true] });
       if (step.kind === "turn") continue;
@@ -603,13 +701,15 @@ async function replayFeed({ units, sizes, fault }) {
       events.push({ event: tuple(turn, []), change: [turn, false] });
     } else if (step.kind === "item" || !last) {
       const id = "i" + ++items, role = step.role ?? "assistant", text = step.text;
-      last = { id, role };
+      last = { id, role, turn };
+      shown.push(last);
       lengths.set(id, bytes(text));
       events.push({ event: tuple(turn, [tuple(id, role, text, "message", 0)]), change: [id, role, text, true] });
     } else {
-      const offset = lengths.get(last.id);
-      lengths.set(last.id, offset + bytes(step.text));
-      events.push({ event: tuple(turn, [tuple(last.id, last.role, step.text, "message", offset)]), change: [last.id, last.role, step.text, false] });
+      const grown = step.kind === "earlier" ? shown[step.pick % shown.length] : last;
+      const offset = lengths.get(grown.id);
+      lengths.set(grown.id, offset + bytes(step.text));
+      events.push({ event: tuple(grown.turn, [tuple(grown.id, grown.role, step.text, "message", offset)]), change: [grown.id, grown.role, step.text, false] });
     }
   }
   // An older turn, gap or resend follows the valid stream, keeping it
@@ -660,6 +760,12 @@ async function replayFeed({ units, sizes, fault }) {
       .toEqual({ cancels: Number(failed), changed: Number(failed) });
   } finally { peer.close(); }
 }
+
+it("lets a message grow after a later one joined the page", () => replayFeed({
+  units: [{ kind: "item", role: "assistant", text: "a" }, { kind: "turn" }, { kind: "item", role: "user", text: "a" },
+    { kind: "earlier", text: "語", pick: 0 }, { kind: "more", text: "b" }],
+  sizes: Array(16).fill(1), fault: undefined,
+}));
 
 it("applies exactly the owner's stream up to the first fault and retires the binding once", async () => {
   await fc.assert(fc.asyncProperty(stream, replayFeed), { numRuns: Number(process.env.MBT_RUNS ?? 5) });

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { performance } from "node:perf_hooks";
 import { compactAntigravityRollouts } from "../acp/acp-rollout-compaction.js";
 import { getMainLogger } from "../log.js";
+import { retireLegacyToolHistory } from "./legacy-tool-history.js";
 import { StateDb } from "./state-db.js";
 import {
   claimStorageMaintenance, compactStorage, createStorageArchiveGraceReader, eligibleStorageThreads, fenceStorageRetention,
@@ -12,6 +13,7 @@ import type { StorageMaintenanceStatus } from "../../shared/storage-maintenance.
 
 type Request = {
   dbPath: string; hostPid?: number; database?: boolean; rolloutRoot?: string;
+  toolWarningPercent?: number;
   historyEnabled: boolean; archived: StorageThreadIdentity[]; active: StorageThreadIdentity[];
 };
 const storageLog = getMainLogger("pwragent:storage-maintenance");
@@ -81,6 +83,22 @@ async function run(request: Request): Promise<void> {
         send({ phase: "complete", afterBytes: databaseBeforeBytes + rolloutAfterBytes });
         return;
       }
+    }
+    // A database migration, independent of the recurring archive preference.
+    // Rollout-only runs never enter this path.
+    if (admitted.database && !readStorageMaintenance(db).legacyToolHistoryRetired) {
+      send({ phase: "cleanup" });
+      const result = retireLegacyToolHistory(db, {
+        hostPid: request.hostPid ?? process.ppid, now: Date.now(), warningPercent: request.toolWarningPercent,
+      });
+      if (result === "busy" || result === "low-disk") {
+        updateRecord({ ownerPid: undefined });
+        send({ phase: "deferred", message: result === "busy"
+          ? "Another process is using this profile. Storage optimization will wait."
+          : "There is not enough free space to retire old tool history safely. PwrAgent will try again later." });
+        return;
+      }
+      storageLog.info("Retired legacy routine tool history", { removed: result });
     }
     const activeKeys = new Set(request.active.map((id) => JSON.stringify([id.backend, id.threadId])));
     const archivedThreads = request.archived.filter((id) => !activeKeys.has(JSON.stringify([id.backend, id.threadId])));

@@ -364,6 +364,44 @@ it("pairs an unlinked iPhone on a ready gateway with one click and no account to
     .toEqual(["connect-gateway", "connect-pair"]);
 });
 
+it("copies one read-only public grant per device, even with an open invitation", async () => {
+  const relayGateway = "pwr_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const devices = [{ key: "A".repeat(43), send: true }, { key: "B".repeat(43), send: false }];
+  const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({ ...linked,
+    connect: { linked: true, state: "online", hostname: "gateway.example.com", relayGateway, devices,
+      omitted: [{ label: "Studio", reason: "relayed" }],
+      invite: { url: "pwragent-mobile://pair?secret", nonce: "test-nonce", expires: Date.now() + 300_000 } },
+  }));
+  const copyText = vi.fn(async (_value: string) => {});
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure, copyText } as DesktopApi} />);
+  await screen.findByRole("button", { name: "Copy pairing link" });
+  for (const { key } of devices) {
+    fireEvent.click(screen.getByRole("button", { name: "Copy relay grant for iPhone " + key.slice(0, 8) }));
+  }
+  expect(copyText.mock.calls).toEqual(devices.map(({ key }) => [JSON.stringify(relayGateway + "/device-" + key + "/read")]));
+  await waitFor(() => expect(screen.getAllByRole("button", { name: "Copied" })).toHaveLength(2));
+  expect(screen.getByText("phone_relay_grants = [ … ]")).toBeVisible();
+});
+
+it("reports a failed copy without exposing the phone key in the button", async () => {
+  const key = "A".repeat(43);
+  const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({ ...linked,
+    connect: { linked: true, state: "failed", relayGateway: "gateway", devices: [{ key, send: false }] },
+  }));
+  const writeText = vi.fn(async () => { throw new Error("Unavailable"); });
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  try {
+    render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Copy relay grant for iPhone AAAAAAAA" }));
+    expect(await screen.findByRole("button", { name: "Copy failed" })).toBeVisible();
+    expect(document.body.textContent).not.toContain(key);
+  } finally {
+    if (original) Object.defineProperty(navigator, "clipboard", original);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  }
+});
+
 it("names each computer missing from iPhones once, with its own remedy", async () => {
   const reasons = ["protocol", "relayed", "update", "access", "read-only"] as const;
   await fc.assert(fc.asyncProperty(fc.uniqueArray(fc.record({
@@ -372,7 +410,7 @@ it("names each computer missing from iPhones once, with its own remedy", async (
     const configure = vi.fn(async (): Promise<CloudflareSetupStatus> => ({ ...linked,
       connect: { linked: true, state: "online", hostname: "gateway.example.com", devices: [phone], omitted } }));
     const { unmount } = render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
-    await screen.findByText(/also opens threads on your other connected computers/);
+    await screen.findByText(/also opens threads on your directly connected computers/);
     const group = screen.queryByRole("group", { name: "Computers missing from iPhones" });
     if (omitted.length) {
       const lines = [...group!.querySelectorAll("li")];
@@ -385,4 +423,50 @@ it("names each computer missing from iPhones once, with its own remedy", async (
     } else expect(group).toBeNull();
     unmount();
   }), { numRuns: 5 });
+});
+
+it("can take a phone away while a check runs", async () => {
+  const check = Promise.withResolvers<void>();
+  let devices = [phone];
+  const connect = () => ({ ...linked, connect: { linked: true as const, state: "failed" as const, hostname: "gateway.example.com", devices } });
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (request.action === "connect-retry") await check.promise;
+    if (request.action === "connect-revoke") devices = [];
+    return connect();
+  });
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Retry Connect" }));
+  expect(screen.getByRole("button", { name: "Retry Connect" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: /Revoke/ }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: /Revoke/ })).not.toBeInTheDocument());
+  // The check goes on.
+  expect(screen.getByRole("button", { name: "Retry Connect" })).toBeDisabled();
+  check.resolve();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Retry Connect" })).toBeEnabled());
+});
+
+it("edits attachments only for the chosen sending phone and allows withdrawal during a route check", async () => {
+  const readOnly = { key: "B".repeat(43), send: false };
+  const check = Promise.withResolvers<void>();
+  let enabled = false;
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (request.action === "connect-retry") await check.promise;
+    if (request.action === "connect-permission") enabled = request.allow;
+    return { ...linked, connect: { linked: true, state: enabled ? "failed" : "online",
+      devices: [{ ...phone, ...(enabled && { permissions: ["attachments" as const] }) }, readOnly] } };
+  });
+  render(<ConnectSetup api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  const attachments = await screen.findByRole("checkbox", { name: /Attach files.*AAAAAAAA/ });
+  expect(screen.getAllByRole("checkbox", { name: /Attach files/ })).toHaveLength(1);
+  expect(attachments).not.toBeChecked();
+  fireEvent.click(attachments);
+  fireEvent.click(await screen.findByRole("button", { name: "Retry Connect" }));
+  expect(attachments).toBeChecked();
+  expect(attachments).toBeEnabled();
+  fireEvent.click(attachments);
+  await waitFor(() => expect(attachments).not.toBeChecked());
+  check.resolve();
+  await waitFor(() => expect(attachments).toBeEnabled());
+  expect(configure.mock.calls.map(([call]) => call).filter(call => call.action === "connect-permission"))
+    .toEqual([true, false].map(allow => ({ action: "connect-permission", permission: "attachments", key: phone.key, allow })));
 });

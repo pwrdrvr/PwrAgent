@@ -15,7 +15,7 @@ import {
 } from "@pwragent/shared/contracts/mcp-connections";
 import { pathIsExecutable, resolveCommandOnPath } from "../settings/command-discovery";
 import { terminateOwnedProcessTree, type OwnedChildProcess } from "../process-tree";
-import { loadedMcpTypes, mcpSharedStdio } from "./mcp-sdk";
+import { isMcpError, loadedMcpTypes, mcpSharedStdio } from "./mcp-sdk";
 import {
   describeOversizedMcpMessage,
   McpStdioFrameReader,
@@ -80,6 +80,7 @@ export class McpStdioLaunchError extends Error {
 }
 
 export type NormalizedStdioInput = {
+  mcpEvents?: boolean;
   command: string;
   args: string[];
   cwd?: string;
@@ -142,7 +143,7 @@ export function normalizeStdioLaunchInput(input: unknown): NormalizedStdioInput 
     if (!secret && text === undefined) invalid(`${name} needs a value.`);
     return { name, secret, ...(text === undefined ? {} : { value: text }) };
   });
-  return { command, args: [...args], ...(cwd ? { cwd } : {}), env };
+  return { command, args: [...args], ...(cwd ? { cwd } : {}), env, ...(value.mcpEvents === true ? { mcpEvents: true } : {}) };
 }
 
 /**
@@ -582,6 +583,13 @@ function requestKey(id: string | number): string {
   return `${typeof id}:${id}`;
 }
 
+/** Whether a running server replied with an error. The SDK reports a closed
+ * pipe the same way, under a code servers also use for their own errors. */
+function answeredWithError(error: unknown): boolean {
+  return isMcpError(error)
+    && !(error.code === loadedMcpTypes().ErrorCode.ConnectionClosed && error.message.endsWith("Connection closed"));
+}
+
 /** Describe why a server stopped before or during the MCP handshake. */
 export function describeStdioStartFailure(params: {
   error: unknown;
@@ -589,6 +597,10 @@ export function describeStdioStartFailure(params: {
   displayName: string;
   command: string;
   timedOut: boolean;
+  /** The connection's MCP Events switch. Omit where the operator has none. */
+  mcpEvents?: boolean;
+  /** The handshake succeeded, so a later request is what failed. */
+  connected?: boolean;
 }): McpStdioLaunchError {
   if (params.error instanceof McpStdioLaunchError) return params.error;
   const code = (params.error as NodeJS.ErrnoException | undefined)?.code;
@@ -618,6 +630,20 @@ export function describeStdioStartFailure(params: {
     return new McpStdioLaunchError(
       "no_handshake",
       `${params.displayName} started but did not answer as an MCP server. Check that it speaks MCP over stdio; some servers need a flag such as --stdio.`,
+      output,
+    );
+  }
+  if (answeredWithError(params.error)) {
+    // Fixed sentences: the server's own error text never reaches an agent.
+    const advice = params.mcpEvents === undefined ? ""
+      : params.mcpEvents
+        ? " If it was still installing or starting, test again. It may also need an MCP version PwrAgent does not support."
+        : " If it needs MCP 2026-07-28, turn on MCP Events for this connection in Settings.";
+    return new McpStdioLaunchError(
+      "no_handshake",
+      params.connected
+        ? `${params.displayName} connected, but its tools could not be read.`
+        : `${params.displayName} started but did not accept the MCP handshake.${advice}`,
       output,
     );
   }

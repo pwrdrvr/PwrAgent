@@ -26,7 +26,7 @@ import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federati
 import {
   createThreadTodoRunners,
   raiseThreadTodoPlan,
-  resolveDirectorTodoProject,
+  resolveExactTodoProject,
   setThreadTodoProject,
   type ThreadTodoRunnerRegistry,
 } from "../thread-todos/thread-todo-runtime";
@@ -82,6 +82,16 @@ function fakeRegistry(source: HandoffSourceSettings) {
 }
 
 describe("thread to-do Start thread", () => {
+  it("creates a fresh Scratch directory instead of running in the shared projects root", async () => {
+    const { registry, runners } = fakeRegistry(FULL_ACCESS_SOL);
+    const project = { key: "workspace:/projects", label: "Scratch", path: "/projects" };
+    await runners.startThread({
+      sourceBackend: "codex", sourceThreadId: "source", cwd: project.path, project,
+      crossProject: true, todo: CARD, action: { type: "start_thread", prompt: "Go" },
+    });
+    expect(registry.startThread.mock.calls[0]![0]).not.toHaveProperty("cwd");
+  });
+
   it("gives every run its own starting row, titled without the whole prompt", async () => {
     // A list retires a start's id once it ends. A retried card that reused
     // its card id drew no row while its worktree and setup ran again.
@@ -305,8 +315,8 @@ describe("thread to-do Start thread on a peer that names the project differently
       federation,
       ...(params.listProjects ? { listProjects: params.listProjects } : {}),
     });
-    const run = () => runners.startThreadOnInstance!({
-      instanceId: "win", sourceBackend: "codex", sourceThreadId: "source-thread", project: card,
+    const run = (project = card) => runners.startThreadOnInstance!({
+      instanceId: "win", sourceBackend: "codex", sourceThreadId: "source-thread", project,
       crossProject: false, todo: CARD, action: { type: "start_thread", prompt: "Go" },
     });
     const created = () => federation.mock.calls
@@ -314,6 +324,15 @@ describe("thread to-do Start thread on a peer that names the project differently
       .find((request) => request.operation === "create_instance_thread");
     return { run, created };
   }
+
+  it("selects the peer Scratch row even beside a real repository named Scratch", async () => {
+    const { run, created } = setup({ peer: [
+      { key: "directory:/repo", label: "Scratch", path: "/repo", kind: "directory", hasLaunchpad: true },
+      { key: "workspace:/remote", label: "Scratch", path: "/remote", kind: "workspace", hasLaunchpad: true },
+    ] });
+    await run({ key: "workspace:/local", label: "Scratch", path: "/local" });
+    expect(created()?.args).toMatchObject({ projectKey: "workspace:/remote", workMode: "local", environment: "none" });
+  });
 
   it("starts in the peer's checkout of the same origin, not its same-named folder", async () => {
     const { run, created } = setup({ listProjects: async () => local });
@@ -484,7 +503,7 @@ describe("thread to-do project menu", () => {
           await expect(picked).rejects.toThrow(type === "add_forge_hands_off_rule"
             ? "A hands-off rule card adds the rule to its own thread's project."
             : type === "mark_dependency_done"
-            ? "A Waiting on you card marks its own thread's wait done."
+            ? "A Waiting on you card releases its own thread's wait."
             : "A review or merge card runs in its own thread's project.");
           expect(fake.todos.update).not.toHaveBeenCalled();
         } else {
@@ -551,6 +570,29 @@ describe("chosen dispatch backend", () => {
 });
 
 describe("dispatch access mode compatibility", () => {
+  it.each([true, false])("requires the provider to honor Default Access only for a claimed Dreaming repair (claimed=%s)", async (claimed) => {
+    const { registry } = fakeRegistry({ executionMode: "full-access" });
+    const project = { key: "directory:/repo", label: "App", path: "/repo", kind: "directory" as const, hasLaunchpad: true };
+    const runners = createThreadTodoRunners({
+      registry: registry as unknown as ThreadTodoRunnerRegistry,
+      listProjects: async () => [project],
+    });
+    const claimBuilder = vi.fn();
+    await runners.startThread({
+      sourceBackend: "acp:kimi", sourceThreadId: "source", cwd: project.path, project, crossProject: false,
+      todo: CARD, action: { type: "start_thread", prompt: "Fix it", workMode: "worktree", executionMode: "default" },
+      ...(claimed ? { claimBuilder } : {}),
+    });
+    const start = registry.startThread.mock.calls[0]![0];
+    expect(start).toMatchObject({ backend: "acp:kimi", executionMode: "default", requiredWorkMode: "worktree" });
+    if (claimed) {
+      expect(claimBuilder).toHaveBeenCalledWith(project);
+      expect(start).toHaveProperty("rejectExecutionModePromotion", true);
+    } else {
+      expect(start).not.toHaveProperty("rejectExecutionModePromotion");
+    }
+  });
+
   it.each(["codex", "claude"] as const)("starts on ACP Default Access when inheriting %s Auto", async (sourceBackend) => {
     const { registry, runners } = fakeRegistry({ ...FULL_ACCESS_SOL, executionMode: "auto" });
     await runners.startThread({ sourceBackend, sourceThreadId: "source", crossProject: false,
@@ -1373,6 +1415,71 @@ describe("thread to-do peer start access resolution", () => {
   });
 });
 
+it("retains the real raising thread for a machine-specific start from an ordinary agent", async () => {
+  const { registry } = fakeRegistry(FULL_ACCESS_SOL);
+  const project = { key: "workspace:/projects", label: "Scratch", path: "/projects" };
+  const destination = { instanceId: "studio", instanceLabel: "Studio", isLocal: false };
+  const federation = vi.fn<PwrAgentFederationHandler>()
+    .mockResolvedValueOnce({ ok: true, data: { ...destination, complete: true,
+      projects: [{ ...project, kind: "workspace", hasLaunchpad: true }] } })
+    .mockResolvedValueOnce({ ok: true, data: { ...destination, backend: "codex", threadId: "child",
+      executionMode: "full-access", workMode: "local", groupingMode: "none", message: "Started" } });
+  const origin = vi.fn(() => federation);
+  const runners = createThreadTodoRunners({
+    registry: registry as unknown as ThreadTodoRunnerRegistry, federation, federationWithOrigin: origin,
+  });
+  await runners.startThreadOnInstance!({
+    instanceId: "studio", sourceBackend: "codex", sourceThreadId: "raising", project, crossProject: true, todo: CARD,
+    action: { type: "start_thread", prompt: "Start echo", executionMode: "full-access", directorDestination: destination },
+  });
+  expect(origin).toHaveBeenCalledWith(expect.objectContaining({
+    threadTodo: CARD, sourceThread: expect.objectContaining({ threadId: "raising" }),
+  }), undefined);
+  expect(federation).toHaveBeenLastCalledWith(expect.objectContaining({ operation: "create_instance_thread",
+    args: expect.objectContaining({ instanceId: "studio", projectKey: project.key, executionMode: "full-access", workMode: "local" }),
+  }));
+});
+
+it("refuses a pinned local checkout deleted after preview before starting the backend", async () => {
+  const { registry } = fakeRegistry(FULL_ACCESS_SOL);
+  const root = await mkdtemp(path.join(os.tmpdir(), "missing-card-"));
+  await rm(root, { recursive: true });
+  const project = { key: "directory:" + root, label: "Repo", path: root };
+  const runners = createThreadTodoRunners({
+    registry: registry as unknown as ThreadTodoRunnerRegistry,
+    listProjects: async () => [{ ...project, kind: "directory" }],
+    isLocalInstance: instance => instance === "local",
+  });
+  await expect(runners.startThread({
+    sourceBackend: "codex", sourceThreadId: "source", crossProject: true, project, todo: CARD,
+    action: { type: "start_thread", prompt: "Go", directorDestination: {
+      instanceId: "local", instanceLabel: "Here", isLocal: true,
+    } },
+  })).rejects.toThrow(/checkout/);
+  expect(registry.startThread).not.toHaveBeenCalled();
+});
+
+it("rejects replacement of the pinned origin even when a secondary remote still matches", async () => {
+  const destination = { instanceId: "studio", instanceLabel: "Studio", isLocal: false };
+  const row = { key: "directory:/repo", path: "/repo", kind: "directory" as const, label: "Repo", hasLaunchpad: false,
+    repositoryKey: "github.com/example/original", repositoryKeys: ["github.com/example/upstream"] };
+  const page = (repositoryKey: string) => ({ ok: true as const, data: {
+    ...destination, complete: true, projects: [{ ...row, repositoryKey }],
+  } });
+  const federation = vi.fn<PwrAgentFederationHandler>().mockResolvedValueOnce(page(row.repositoryKey))
+    .mockResolvedValueOnce(page("github.com/example/replacement"));
+  const context = { backend: "codex" as const, threadId: "source" };
+  const { project } = await resolveExactTodoProject(federation, context, "studio", row.key);
+  expect(project).toMatchObject({ repositoryKey: row.repositoryKey, repositoryKeys: row.repositoryKeys });
+  const { registry } = fakeRegistry(FULL_ACCESS_SOL);
+  const runners = createThreadTodoRunners({ registry: registry as unknown as ThreadTodoRunnerRegistry, federation });
+  await expect(runners.startThreadOnInstance!({
+    instanceId: "studio", sourceBackend: "codex", sourceThreadId: "source", project, crossProject: true, todo: CARD,
+    action: { type: "start_thread", prompt: "Go", directorDestination: destination },
+  })).rejects.toThrow(/repository/);
+  expect(federation).toHaveBeenCalledTimes(2);
+});
+
 it("resolves Director proposals with a point lookup on the exact instance", async () => {
   const destination = { instanceId: "studio", instanceLabel: "Studio", isLocal: false };
   const first = { key: "directory:/other", label: "Shared name", path: "/other", kind: "directory" as const, hasLaunchpad: false };
@@ -1380,7 +1487,7 @@ it("resolves Director proposals with a point lookup on the exact instance", asyn
   const federation = vi.fn<PwrAgentFederationHandler>()
     .mockResolvedValueOnce({ ok: true, data: { ...destination, projects: [project], complete: true } });
   const context = { backend: "codex" as const, threadId: "private-director", turnId: "active" };
-  await expect(resolveDirectorTodoProject(federation, context, "studio", project.key)).resolves.toMatchObject({
+  await expect(resolveExactTodoProject(federation, context, "studio", project.key)).resolves.toMatchObject({
     project: { key: project.key, label: project.label, path: project.path }, destination,
   });
   expect(federation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
@@ -1389,7 +1496,7 @@ it("resolves Director proposals with a point lookup on the exact instance", asyn
   federation.mockResolvedValueOnce({
     ok: true, data: { ...destination, instanceId: "different-machine", projects: [project], complete: true },
   });
-  await expect(resolveDirectorTodoProject(federation, context, "studio", project.key)).rejects.toThrow("unavailable");
+  await expect(resolveExactTodoProject(federation, context, "studio", project.key)).rejects.toThrow("unavailable");
 });
 
 async function dispatchDirectorCard(pages: number, targetPage: number, wrongInstance = false, unexpectedlyLocal = false) {
@@ -1479,4 +1586,36 @@ it("uses one lookup regardless of where the requested Director project sits in t
       });
     },
   ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
+
+it("rechecks the registered builder project after preflight and claims immediately before isolated dispatch", async () => {
+  const { registry } = fakeRegistry(FULL_ACCESS_SOL);
+  const project = { key: "directory:/project", label: "Project", path: "/project", kind: "directory" as const };
+  const listProjects = vi.fn(async () => [project]);
+  const runners = createThreadTodoRunners({ registry: registry as unknown as ThreadTodoRunnerRegistry, listProjects });
+  const claimBuilder = vi.fn((row?: ThreadTodoProjectCandidate) => {
+    if (!row) throw new Error("Project disappeared");
+  });
+  const run = (admit?: () => Promise<void>) => runners.startThread({
+    sourceBackend: "codex", sourceThreadId: "source", cwd: project.path, project, crossProject: false,
+    todo: CARD, action: { type: "start_thread", workMode: "worktree", executionMode: "default", prompt: "Fix" },
+    claimBuilder,
+    ...(admit && { phoneStart: { admit, check() {}, ref: {
+      gateway: "gateway", device: "phone", source: "owner", destination: "owner", token: "nonce", operation: "start",
+    } } }),
+  });
+  registry.readBackendModelOptions.mockRejectedValueOnce(new Error("Model unavailable"));
+  await expect(run()).rejects.toThrow(/Model unavailable/);
+  // Losing phone admission after project preparation must leave the desktop claim available.
+  await expect(run(async () => { throw new Error("Locked"); })).rejects.toThrow("phone can no longer start");
+  expect(claimBuilder).not.toHaveBeenCalled();
+  listProjects.mockResolvedValueOnce([]);
+  await expect(run()).rejects.toThrow(/Project disappeared/);
+  expect(registry.startThread).not.toHaveBeenCalled();
+  await run();
+  expect(claimBuilder).toHaveBeenLastCalledWith(project);
+  expect(claimBuilder.mock.invocationCallOrder[1]).toBeLessThan(registry.startThread.mock.invocationCallOrder[0]!);
+  expect(registry.startThread).toHaveBeenCalledWith(expect.objectContaining({
+    cwd: project.path, workMode: "worktree", requiredWorkMode: "worktree", executionMode: "default",
+  }));
 });

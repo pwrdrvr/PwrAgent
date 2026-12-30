@@ -1,6 +1,6 @@
 import { parseArtifactSlashCommand } from "@pwragent/shared/artifact-review";
 import { useAccessReset } from "./CyberAccess";
-import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import { cyberProgramStanding, isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, reviewCyberProgram, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { useTokenMiserComposerConsent } from "./useTokenMiserComposerConsent";
 import { codexAudioAttachmentLabel } from "@pwragent/shared/codex-audio";
 import { transcriptImagePreviewUrl } from "@pwragent/shared/transcript-image-sources";
@@ -193,6 +193,7 @@ import type {
   AppServerCollaborationModeRequest,
   CodexMcpInventoryDetail,
   ModelSettingsRecent,
+  ReviewerSettings,
   RenderComposerPdfPreviewResponse,
   ReviewAfterAction,
   ReviewRunMode,
@@ -288,6 +289,7 @@ import {
 import { AppIcon } from "../../components/AppIcon";
 import { InstanceChip, InstanceGlyph } from "../federation/InstanceGlyph";
 import { AgentThreadChip } from "../navigation/AgentThreadChip";
+import { JumpPaletteRowTime } from "../navigation/JumpPaletteThreadRow";
 import { isOutdatedOwnerError } from "../workspace-recovery/MissingWorktreeCard";
 import { resolveLifecycleState } from "../pr-status/pr-chip-state";
 import { filterAtReferenceCandidates } from "../../lib/instance-references";
@@ -302,6 +304,7 @@ import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../l
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
 import { prefersClaudeCodeReview, resolveReviewRunMode } from "../../lib/review-run-mode";
 import { ReviewAutoFixSwitch } from "./ReviewAutoFixSwitch";
+import { REVIEW_NEXT_STEP_OPEN_FINDINGS, ReviewNextStepField, suggestsPullRequest } from "./ReviewNextStepField";
 import {
   orderReviewPullRequests,
   ReviewPullRequestPicker,
@@ -1159,11 +1162,13 @@ type QueuedTurnDraft = {
   fileAttachments: ComposerFileAttachment[];
   scheduledSendAt?: number;
   reviewCommand?: {
-    reviewer?: ModelSettingsRecent;
+    reviewer?: ReviewerSettings;
     cwd?: string;
     displayText: string;
     runMode?: ReviewRunMode;
     afterReview?: ReviewAfterAction;
+    continuation?: string;
+    codeReviewLevel?: ClaudeCodeReviewLevel;
     target: AppServerReviewTarget;
   };
   text: string;
@@ -1244,7 +1249,7 @@ type ReviewConfigState = {
    * panel's state so it clears whenever the panel closes: a reviewer override
    * applies to one review, never to the thread.
    */
-  reviewer?: ModelSettingsRecent;
+  reviewer?: ReviewerSettings;
   /** One-shot to-do review request id that opened this panel, kept after the prop clears. */
   reviewRequestId?: number;
   reviewTodo?: ScheduledThreadReviewPayload["todo"];
@@ -1258,6 +1263,8 @@ type ReviewConfigState = {
    * for this one review.
    */
   waitAfterReview?: boolean;
+  /** What the thread does after this review, as typed. */
+  nextStep?: string;
   target?: ReviewTargetChoice;
   workspaceCwd?: string;
 };
@@ -1549,13 +1556,15 @@ function claudeCodeReviewCommands(params: {
  */
 function resolveReviewerSelection(params: {
   backends?: BackendSummary[];
-  override?: ModelSettingsRecent;
+  override?: ReviewerSettings;
   reviewerBackends: BackendSummary[];
   threadBackend?: AppServerBackendKind;
+  threadCyberProgram?: CyberAccessProgram;
   threadModel?: string;
   threadReasoningEffort?: string;
 }): {
   backend?: AppServerBackendKind;
+  cyberAccessProgram?: CyberAccessProgram;
   fallback: boolean;
   model?: ModelOption;
   reasoningEffort?: string;
@@ -1589,6 +1598,15 @@ function resolveReviewerSelection(params: {
     : fallbackSummary ? undefined : params.threadReasoningEffort;
   return {
     backend: backendKind,
+    // The owner applies the same rule to a review that names no program.
+    cyberAccessProgram: backendKind === "codex"
+      ? reviewCyberProgram({
+          chosen: params.override?.cyberAccessProgram,
+          threadProgram: params.threadBackend === "codex" ? params.threadCyberProgram : undefined,
+          sameModel: !params.override?.model || params.override.model === params.threadModel,
+          model,
+        })
+      : undefined,
     fallback: Boolean(fallbackSummary),
     model,
     reasoningEffort: getReasoningEffortValue(summary, model, requestedReasoning),
@@ -1747,7 +1765,11 @@ function createReviewConfig(params: {
   thread?: NavigationThreadSummary;
   reviewCommand?: {
     cwd?: string;
+    runMode?: ReviewRunMode;
     afterReview?: ReviewAfterAction;
+    continuation?: string;
+    codeReviewLevel?: ClaudeCodeReviewLevel;
+    reviewer?: ReviewerSettings;
     target: AppServerReviewTarget;
   };
 }): ReviewConfigState {
@@ -1758,11 +1780,15 @@ function createReviewConfig(params: {
     branchSource: "auto",
     commit: "",
     customInstructions: "",
-    runMode: "codex-sub-agent",
-    // A review rebuilt from its command keeps the choice it was queued with.
+    // A review rebuilt from its command keeps the choices it was queued with.
+    runMode: params.reviewCommand?.runMode ?? "codex-sub-agent",
+    ...(params.reviewCommand?.runMode ? { runModeChosen: true } : {}),
+    ...(params.reviewCommand?.reviewer ? { reviewer: params.reviewCommand.reviewer } : {}),
+    ...(params.reviewCommand?.codeReviewLevel ? { codeReviewLevel: params.reviewCommand.codeReviewLevel } : {}),
     ...(params.reviewCommand?.afterReview
       ? { waitAfterReview: params.reviewCommand.afterReview === "wait" }
       : {}),
+    ...(params.reviewCommand?.continuation ? { nextStep: params.reviewCommand.continuation } : {}),
     target: "baseBranch",
     workspaceCwd: params.reviewCommand?.cwd ?? (
       preferredWorkspaceCwd ??
@@ -2018,7 +2044,8 @@ function buildConfiguredReviewCommand(
 
 function formatDraftPreview(draft: QueuedTurnDraft): string {
   if (draft.reviewCommand) {
-    return draft.reviewCommand.displayText;
+    const { displayText, continuation } = draft.reviewCommand;
+    return continuation ? `${displayText}, then: ${continuation}` : displayText;
   }
 
   const text = draft.text.trim();
@@ -6960,10 +6987,15 @@ function useComposerController(props: ComposerProps) {
   // Together needs an owner that takes a combined target.
   const reviewPullRequestSetSupported =
     reviewThreadOwnerSummary?.capabilities.reviewPullRequestSet === true;
+  // Only the machine that owns the thread can take a next step: Federation
+  // does not carry it.
+  const reviewNextStepSupported = Boolean(props.thread)
+    && (reviewThreadFederationTarget ?? rendererFederationTarget)?.scope !== "remote";
   const reviewPullRequestsTogether = reviewPullRequestBatch
     && reviewPullRequestSetSupported
     && selectedReviewPullRequests.length <= PULL_REQUEST_SET_MAX
     && reviewConfig?.pullRequestsTogether === true;
+  const reviewSeparateBatch = reviewPullRequestBatch && !reviewPullRequestsTogether;
   /**
    * Together runs on the PwrAgent Sub Agent, or as Claude Code's command. A
    * reviewer that runs neither reviews the checked pull requests separately,
@@ -8050,9 +8082,10 @@ function useComposerController(props: ComposerProps) {
     displayText: string;
     runMode?: ReviewRunMode;
     afterReview?: ReviewAfterAction;
+    continuation?: string;
     codeReviewLevel?: ClaudeCodeReviewLevel;
     target: AppServerReviewTarget;
-    reviewer?: ModelSettingsRecent;
+    reviewer?: ReviewerSettings;
   }, options?: {
     queueClaimed?: boolean;
     queued?: QueuedTurnDraft;
@@ -8116,7 +8149,7 @@ function useComposerController(props: ComposerProps) {
       : reviewerResolved ? reviewCommand.reviewer : reviewConfig?.reviewer;
     // A thread whose provider cannot review sends the row's default reviewer;
     // omitting it would ask the thread's own provider to review.
-    const submittedReviewer =
+    const submittedReviewer: ReviewerSettings | undefined =
       pickedReviewer
       ?? (!reviewerResolved && reviewerSelection.fallback && reviewerSelection.backend
         ? { backend: reviewerSelection.backend }
@@ -8129,6 +8162,8 @@ function useComposerController(props: ComposerProps) {
     const submittedReasoningEffort = reviewerResolved
       ? reviewCommand.reviewer?.reasoningEffort
       : reviewerSelection.reasoningEffort;
+    // Only a choice made for this review is sent; the owner inherits the rest.
+    const submittedCyberProgram = submittedReviewer?.cyberAccessProgram;
     const hookDecision = options?.queued || options?.tokenMiserDecisionMade
       ? undefined : confirmTokenMiserSend({
         kind: "review",
@@ -8226,6 +8261,7 @@ function useComposerController(props: ComposerProps) {
         delivery: "inline",
         ...(reviewCommand.runMode ? { runMode: reviewCommand.runMode } : {}),
         ...(reviewCommand.afterReview ? { afterReview: reviewCommand.afterReview } : {}),
+        ...(reviewCommand.continuation ? { continuation: reviewCommand.continuation } : {}),
         ...(reviewCommand.cwd ? { cwd: reviewCommand.cwd } : {}),
         ...(claudeCodeReview
           ? reviewCommand.codeReviewLevel ? { reasoningEffort: reviewCommand.codeReviewLevel } : {}
@@ -8236,6 +8272,7 @@ function useComposerController(props: ComposerProps) {
               ...(submittedReasoningEffort
                 ? { reasoningEffort: submittedReasoningEffort }
                 : {}),
+              ...(submittedCyberProgram ? { cyberAccessProgram: submittedCyberProgram } : {}),
             }
           : {
               ...(selectedModelOption?.id
@@ -8717,6 +8754,7 @@ function useComposerController(props: ComposerProps) {
       reviewerChosen: Boolean(config?.reviewer),
       reviewerBackend: reviewerSelection.backend,
       reviewerSummary: reviewerSelection.summary,
+      cyberAccessProgram: reviewerSelection.cyberAccessProgram,
       thread: props.thread,
       workspaceCwd: config?.workspaceCwd,
     }) : reviewRunModeDecision;
@@ -8744,6 +8782,10 @@ function useComposerController(props: ComposerProps) {
               ? "wait" as const
               : "auto-fix" as const,
           }
+        : {}),
+      // Each of several separate reviews would run the step again.
+      ...(reviewNextStepSupported && config?.nextStep?.trim() && !(pullRequestBatch && !pullRequestsTogether)
+        ? { continuation: config.nextStep.trim() }
         : {}),
     };
     if (pullRequestBatch && !pullRequestsTogether) {
@@ -8933,7 +8975,8 @@ function useComposerController(props: ComposerProps) {
   const handleReviewConfigKeyDown = (
     event: ReactKeyboardEvent<HTMLFieldSetElement>,
   ): void => {
-    if (event.key !== "Escape") {
+    // Escape closes an input method's candidates before it closes the panel.
+    if (event.key !== "Escape" || event.nativeEvent.isComposing || event.keyCode === 229) {
       return;
     }
     const targetElement =
@@ -9715,9 +9758,10 @@ function useComposerController(props: ComposerProps) {
       displayText: string;
       runMode?: ReviewRunMode;
       afterReview?: ReviewAfterAction;
+      continuation?: string;
       codeReviewLevel?: ClaudeCodeReviewLevel;
       target: AppServerReviewTarget;
-      reviewer?: ModelSettingsRecent;
+      reviewer?: ReviewerSettings;
     },
     options?: { scheduledSendAt?: number; batchContinuation?: boolean },
   ): Promise<true | string> | undefined => {
@@ -9731,6 +9775,7 @@ function useComposerController(props: ComposerProps) {
               backend: reviewerSelection.backend,
               model: reviewerSelection.model?.id,
               reasoningEffort: reviewerSelection.reasoningEffort,
+              cyberAccessProgram: reviewConfig?.reviewer?.cyberAccessProgram,
             }
           : undefined);
       enqueueQueuedTurnInScope(composerScopeKey, {
@@ -9801,6 +9846,7 @@ function useComposerController(props: ComposerProps) {
           delivery: "inline",
           ...(reviewCommand.runMode ? { runMode: reviewCommand.runMode } : {}),
           ...(reviewCommand.afterReview ? { afterReview: reviewCommand.afterReview } : {}),
+          ...(reviewCommand.continuation ? { continuation: reviewCommand.continuation } : {}),
           cwd: reviewCommand.cwd,
           // Carry the picked reviewer through the queue so releasing it later
           // does not silently fall back to the thread's own provider. Claude
@@ -9813,6 +9859,9 @@ function useComposerController(props: ComposerProps) {
                 reviewBackend: reviewerSelection.backend,
                 model: reviewerSelection.model?.id,
                 reasoningEffort: reviewerSelection.reasoningEffort,
+                ...(submittedReviewConfig?.reviewer?.cyberAccessProgram
+                  ? { cyberAccessProgram: submittedReviewConfig.reviewer.cyberAccessProgram }
+                  : {}),
               }
             : {
                 model: submittedThread.model,
@@ -9857,6 +9906,7 @@ function useComposerController(props: ComposerProps) {
               backend: response.action.review.reviewBackend,
               model: response.action.review.model,
               reasoningEffort: response.action.review.reasoningEffort,
+              cyberAccessProgram: response.action.review.cyberAccessProgram,
             } } : {}),
           },
         });
@@ -12590,7 +12640,6 @@ function useComposerController(props: ComposerProps) {
     subthreadParentTitle,
     scheduledSendOptions,
     sendButtonDisabled,
-    cyberBlocked,
     cyberBlocksSubmit,
     scheduleButtonDisabled,
     scheduleAffordanceVisible,
@@ -12667,10 +12716,10 @@ function useComposerController(props: ComposerProps) {
     environmentSetupRetryId,
     composerErrorEntries,
   } = useComposerPresentation();
-  useComposerAccessReset();
+  const accessHold = useComposerAccessReset();
 
   function useComposerAccessReset() {
-    useAccessReset(
+    return useAccessReset(
       props.launchpad?.directoryKey ?? (props.thread ? threadSummaryIdentityKey(props.thread) : ""),
       selectedModelOption,
       (backend?.kind ?? props.thread?.source ?? props.launchpad?.backend) === "codex" && !isRetiredDaybreakAlias(currentSettings?.model)
@@ -12899,6 +12948,7 @@ function useComposerController(props: ComposerProps) {
       override: reviewConfig?.reviewer,
       reviewerBackends: reviewerOverridesSupported ? reviewerBackendOptions : [],
       threadBackend: props.thread?.source,
+      threadCyberProgram: currentSettings?.cyberAccessProgram,
       threadModel: selectedModelOption?.id,
       threadReasoningEffort: supportsReasoning ? selectedReasoningEffort : undefined,
     });
@@ -12922,6 +12972,7 @@ function useComposerController(props: ComposerProps) {
           reviewerChosen: Boolean(reviewConfig?.reviewer),
           reviewerBackend: reviewerSelection.backend,
           reviewerSummary: reviewerSelection.summary,
+          cyberAccessProgram: reviewerSelection.cyberAccessProgram,
           thread: props.thread,
           workspaceCwd: reviewConfig?.workspaceCwd,
         })
@@ -13010,7 +13061,7 @@ function useComposerController(props: ComposerProps) {
       : -1;
 
     const patchReviewer = (
-      build: (current: ModelSettingsRecent | undefined) => ModelSettingsRecent | undefined,
+      build: (current: ReviewerSettings | undefined) => ReviewerSettings | undefined,
     ): void => {
       setReviewConfig((current) => {
         const base =
@@ -13098,7 +13149,7 @@ function useComposerController(props: ComposerProps) {
     const cyberBlocked = (backend?.kind ?? props.thread?.source ?? props.launchpad?.backend) === "codex" && (
       isRetiredDaybreakAlias(currentSettings?.model)
       || (currentSettings?.cyberAccessProgram !== undefined
-        && !modelCyberPrograms(selectedModelOption).includes(currentSettings.cyberAccessProgram))
+        && cyberProgramStanding(currentSettings.cyberAccessProgram, selectedModelOption) === "denied")
     );
     // Only recognized commands that dispatch no chat turn can bypass admission.
     // Unknown slash-prefixed text still goes to the model.
@@ -14308,7 +14359,6 @@ function useComposerController(props: ComposerProps) {
       subthreadParentTitle,
       scheduledSendOptions,
       sendButtonDisabled,
-      cyberBlocked,
       cyberBlocksSubmit,
       scheduleButtonDisabled,
       scheduleAffordanceVisible,
@@ -14419,18 +14469,7 @@ function useComposerController(props: ComposerProps) {
             event.currentTarget.closest(".composer")?.querySelector<HTMLButtonElement>("#composer-model")?.click();
           }}>Choose model</button>
         </div>
-      ) : cyberBlocked ? (
-        !backend?.launchpadOptions?.models ? <span role="status">Loading models…</span> : (
-          <div className="composer__queued composer__queued--unavailable" role="status">
-            <span>Couldn’t confirm saved model settings.</span>
-            {props.launchpad || props.onSetThreadModelSettings ? (
-              <button className="composer__secondary-action" type="button" onClick={resetCyberAccess}>
-                Use default settings
-              </button>
-            ) : null}
-          </div>
-        )
-      ) : <ComposerUnavailableModelRow
+      ) : accessHold.notice ?? <ComposerUnavailableModelRow
         model={
           props.thread
           && !props.launchpad
@@ -14930,6 +14969,14 @@ function useComposerController(props: ComposerProps) {
                       ) {
                         draftStore.pushDraft(queuedScopeKey, currentDraft);
                       }
+                      // The panel is another thread's now, and `/review` text
+                      // cannot carry the step, so it waits as its own draft.
+                      if (queued.reviewCommand?.continuation) {
+                        draftStore.pushDraft(queuedScopeKey, {
+                          draft: queued.reviewCommand.continuation,
+                          imageAttachments: [], fileAttachments: [], skillTokens: [],
+                        });
+                      }
                       saveComposerDraftSnapshot(queuedScopeKey, {
                         draft: editable.text,
                         editorDocument: undefined,
@@ -14943,11 +14990,21 @@ function useComposerController(props: ComposerProps) {
                     if (hasComposerDraftSnapshotContent(currentDraft)) {
                       draftStore.pushDraft(queuedScopeKey, currentDraft);
                     }
-                    setComposerDraftFromCanonical(editable.text);
                     setImageAttachments(editable.imageAttachments);
                     setFileAttachments(editable.fileAttachments);
                     setScheduledDraftSendAt(scheduledSendAt);
                     setScheduleArmed(true);
+                    // `/review` text cannot say what follows the review.
+                    if (queued.reviewCommand?.continuation) {
+                      setReviewConfig(createReviewConfig({
+                        directory: props.directory,
+                        reviewCommand: queued.reviewCommand,
+                        thread: props.thread,
+                      }));
+                      updateVisibleDraft("/review");
+                      return;
+                    }
+                    setComposerDraftFromCanonical(editable.text);
                     requestAnimationFrame(() => inputRef.current?.focus());
                   };
                   if (!backendOwned) {
@@ -15701,6 +15758,23 @@ function useComposerController(props: ComposerProps) {
               }}
             />
           ) : null}
+          {reviewNextStepSupported ? (
+            <ReviewNextStepField
+              value={reviewConfig?.nextStep ?? ""}
+              autoFix={reviewAutoFixSupported && reviewAutoFixChecked && !reviewPullRequestBatch}
+              disabled={reviewSeparateBatch}
+              suggestPullRequest={reviewConfig?.target !== "pullRequest" && suggestsPullRequest(props.thread?.prs)}
+              onChange={(nextStep) => {
+                setReviewConfig((current) => ({
+                  ...(current ?? createReviewConfig({ directory: props.directory, thread: props.thread })),
+                  nextStep,
+                }));
+              }}
+              onSubmit={() => {
+                if (!reviewStartDisabled) void submitConfiguredReviewComposer();
+              }}
+            />
+          ) : null}
           <div className="composer__review-action-buttons">
             <button
               type="button"
@@ -15731,9 +15805,17 @@ function useComposerController(props: ComposerProps) {
           <p className="composer__review-note">
             {reviewPullRequestsTogether
               ? "Auto-fix is off for a combined review: its findings belong to different branches, and this checkout is on at most one of them."
-              : "Auto-fix is off while several pull requests are selected: fixes land in this one checkout, which is on at most one of their branches."}
+              : reviewNextStepSupported
+                ? "Auto-fix and the next step are off while several pull requests are selected: fixes land in this one checkout, which is on at most one of their branches."
+                : "Auto-fix is off while several pull requests are selected: fixes land in this one checkout, which is on at most one of their branches."}
           </p>
         ) : null}
+        {reviewNextStepSupported
+          && reviewConfig?.nextStep?.trim()
+          && !reviewSeparateBatch
+          && (!reviewAutoFixSupported || !reviewAutoFixChecked || reviewPullRequestBatch) ? (
+            <p aria-hidden="true" className="composer__review-note">{REVIEW_NEXT_STEP_OPEN_FINDINGS}</p>
+          ) : null}
         {reviewAutoFixSupported
           && reviewAutoFixChecked
           && !reviewPullRequestBatch
@@ -16137,11 +16219,13 @@ function useComposerController(props: ComposerProps) {
                           query={hashReferenceTrigger?.query.trim() ?? ""}
                         />
                       </span>
-                      {thread.agent ? <AgentThreadChip /> : (
-                        <span className="composer__autocomplete-source">
-                          Thread
-                        </span>
-                      )}
+                      {thread.agent ? <AgentThreadChip /> : null}
+                      {thread.updatedAt ? (
+                        <JumpPaletteRowTime
+                          className="composer__autocomplete-time"
+                          timestamp={thread.updatedAt}
+                        />
+                      ) : null}
                     </span>
                     <span className="composer__autocomplete-meta composer__autocomplete-meta--thread">
                       {thread.federation?.ref.target.scope === "remote" ? (
@@ -16299,9 +16383,36 @@ function useComposerController(props: ComposerProps) {
         onChange: (value) => {
           patchReviewer((current) => {
             const backend = current?.backend ?? reviewerBackend;
-            return backend ? { backend, model: value } : current;
+            const program = current?.cyberAccessProgram;
+            return backend ? {
+              backend,
+              model: value,
+              ...(program && modelCyberPrograms(findModelOption(reviewerModelOptions, value)).includes(program)
+                ? { cyberAccessProgram: program }
+                : {}),
+            } : current;
           });
         },
+        showCyberAvailability: reviewerBackend === "codex",
+        // Another machine takes no choice for one review, so its reviews keep
+        // the thread's access.
+        ...(reviewerBackend === "codex" && reviewerAuthorityKey === "local" ? {
+          cyber: {
+            scope: "review" as const,
+            program: reviewerSelection.cyberAccessProgram,
+            onSelect: (cyberAccessProgram: CyberAccessProgram, value?: string) => {
+              const model = value ?? reviewerSelection.model?.id;
+              const reasoningEffort = model === reviewerSelection.model?.id
+                ? reviewerSelection.reasoningEffort : undefined;
+              patchReviewer(() => ({
+                backend: "codex",
+                ...(model ? { model } : {}),
+                ...(reasoningEffort ? { reasoningEffort } : {}),
+                cyberAccessProgram,
+              }));
+            },
+          },
+        } : {}),
       },
       ...(stops.length > 0 || hasModelDefault ? {
         effort: {
@@ -16320,6 +16431,7 @@ function useComposerController(props: ComposerProps) {
                   ? { model: reviewerSelection.model.id }
                   : {}),
                 reasoningEffort,
+                ...(current?.cyberAccessProgram ? { cyberAccessProgram: current.cyberAccessProgram } : {}),
               };
             });
           },
@@ -16567,7 +16679,7 @@ function useComposerController(props: ComposerProps) {
       const codex = row.recent.backend === "codex";
       const base = value === providerValue ? {} : providerChangePatch(value) ?? {};
       const program = value === providerValue ? currentSettings?.cyberAccessProgram : undefined;
-      const keepAccess = isDaybreak(program) && modelCyberPrograms(row.model).includes(program);
+      const keepAccess = isDaybreak(program) && cyberProgramStanding(program, row.model) !== "denied";
       if (isDaybreak(program) && !keepAccess) picker.showUndo();
       // The row names its model, so an agent's catalog refresh keeps it
       // rather than adopting that agent's default.

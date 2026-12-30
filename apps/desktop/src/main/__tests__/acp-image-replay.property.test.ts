@@ -50,6 +50,134 @@ describe("ACP user image session/load replay properties", () => {
     }), { numRuns: 8 });
   });
 
+  it("resynchronizes untimestamped timestamps across swapped steers, omitted prompts, and unrecorded duplicates", () => {
+    fc.assert(fc.property(
+      fc.array(fc.record({
+        mode: fc.constantFrom("normal", "split", "omitted", "swappedSteer"),
+      }), { minLength: 3, maxLength: 14, size: "max" }),
+      fc.integer({ min: 0, max: 13 }),
+      (turns, unrecordedSlot) => {
+        const normalizer = new AcpSessionReplayNormalizer({ antigravity: true });
+        const outcomes = new Map<string, AcpReplayTurnOutcome>();
+        const prompts: AcpReplayPromptIdentity[] = [];
+        const expectedReplyTurns: Array<{ turnId: string; receivedAt: number }> = [];
+        const replaySteps: Array<() => void> = [];
+        const baseAt = 1_795_600_000_000;
+        const reloadAt = 1_798_554_033_000;
+        let clock = reloadAt;
+        const apply = (sessionUpdate: string, text: string) => normalizer.apply({
+          sessionId: "replay-resync",
+          receivedAt: clock++,
+          update: { sessionUpdate, content: { type: "text", text } },
+        });
+
+        let timeCursor = baseAt;
+        const trailingDuplicateText = "Continue";
+        for (const [index, { mode }] of turns.entries()) {
+          const turnId = `turn-${index}`;
+          const promptAt = timeCursor;
+          timeCursor += 10_000;
+          const promptText = `Prompt ${index}\nDetails ${index}`;
+          prompts.push({
+            turnId,
+            receivedAt: promptAt,
+            textDigest: acpReplayPromptTextDigest(promptText),
+          });
+          outcomes.set(turnId, { status: "completed", completedAt: promptAt + 5_000 });
+          if (mode === "swappedSteer") {
+            const steerAt = promptAt + 2_000;
+            const steerText = `Steer ${index}`;
+            prompts.push({
+              turnId,
+              steerMessageId: `user:${turnId}:steer:1`,
+              receivedAt: steerAt,
+              textDigest: acpReplayPromptTextDigest(steerText),
+            });
+            expectedReplyTurns.push({ turnId, receivedAt: promptAt });
+            replaySteps.push(() => {
+              // Provider replays steer before its parent prompt (e.g., 400 error turn).
+              apply("user_message_chunk", steerText);
+              apply("user_message_chunk", promptText);
+              apply("agent_message_chunk", `Reply ${index}`);
+            });
+          } else if (mode === "omitted") {
+            // Recorded as completed locally, but absent from provider session/load.
+          } else if (mode === "split") {
+            expectedReplyTurns.push({ turnId, receivedAt: promptAt });
+            replaySteps.push(() => {
+              apply("user_message_chunk", `Prompt ${index}`);
+              apply("user_message_chunk", `Details ${index}`);
+              apply("agent_message_chunk", `Reply ${index}`);
+            });
+          } else {
+            expectedReplyTurns.push({ turnId, receivedAt: promptAt });
+            replaySteps.push(() => {
+              apply("user_message_chunk", promptText);
+              apply("agent_message_chunk", `Reply ${index}`);
+            });
+          }
+        }
+        // Append a far-future duplicate prompt (> local resync window away
+        // from the injected unrecorded copy) to ensure an unrecorded duplicate
+        // cannot jump the cursor across intervening turns.
+        const unrecordedInjectCount = replaySteps.length;
+        for (let extra = 0; extra < 12; extra += 1) {
+          const turnId = `tail-${extra}`;
+          const promptAt = timeCursor;
+          timeCursor += 10_000;
+          const text = extra === 10 ? trailingDuplicateText : `Tail prompt ${extra}`;
+          prompts.push({
+            turnId,
+            receivedAt: promptAt,
+            textDigest: acpReplayPromptTextDigest(text),
+          });
+          outcomes.set(turnId, { status: "completed", completedAt: promptAt + 5_000 });
+          expectedReplyTurns.push({ turnId, receivedAt: promptAt });
+          replaySteps.push(() => {
+            apply("user_message_chunk", text);
+            apply("agent_message_chunk", `Tail reply ${extra}`);
+          });
+        }
+
+        normalizer.beginProviderPromptReplay(prompts, true, outcomes);
+        const injectAt = unrecordedInjectCount > 0 ? unrecordedSlot % unrecordedInjectCount : 0;
+        for (let stepIndex = 0; stepIndex < replaySteps.length; stepIndex += 1) {
+          if (stepIndex === injectAt) {
+            apply("user_message_chunk", trailingDuplicateText);
+            apply("agent_message_chunk", "Unrecorded reply");
+          }
+          replaySteps[stepIndex]!();
+        }
+        normalizer.endProviderPromptReplay(undefined);
+
+        const assistantReplies = normalizer.replay().entries.filter(
+          (entry) => entry.type === "message" && entry.role === "assistant" && entry.text !== "Unrecorded reply",
+        );
+        expect(assistantReplies).toHaveLength(expectedReplyTurns.length);
+        // No surviving reply may ever fall back to the reload wall-clock time.
+        for (const reply of assistantReplies) {
+          expect(reply.createdAt).toBeLessThan(reloadAt);
+        }
+        // Every tail turn after at most one distant-resync confirmation turn
+        // (and tail-0 itself when the trailing omission run is <= 4) must bind
+        // to its exact recorded turn ID and timestamp.
+        let trailingOmissions = 0;
+        for (let i = turns.length - 1; i >= 0 && turns[i]!.mode === "omitted"; i -= 1) {
+          trailingOmissions += 1;
+        }
+        const checkedTailCount = trailingOmissions > 4 ? 11 : 12;
+        const tailReplies = assistantReplies.slice(-checkedTailCount);
+        const expectedTail = expectedReplyTurns.slice(-checkedTailCount);
+        expect(tailReplies.map((entry) => entry.turn?.id)).toEqual(
+          expectedTail.map(({ turnId }) => turnId),
+        );
+        for (const [index, reply] of tailReplies.entries()) {
+          expect(reply.createdAt).toBe(expectedTail[index]!.receivedAt);
+        }
+      },
+    ), { numRuns: 15 });
+  });
+
   it("reattaches saved image parts and suppresses split filename chunks across arbitrary session/load sequences", () => {
     const safeWord = fc.constantFrom("Continue", "Check this", "Try again", "Fix it");
     const safeFile = fc.stringMatching(/^[A-Za-z][A-Za-z0-9_-]{1,14}\.png$/);

@@ -5,7 +5,6 @@ import {
   type FactoryFleetOwnerPorts,
   type FactoryFleetPeerRead,
 } from "@pwragent/owner-core/factory-fleet-owner";
-import { FACTORY_FEDERATION_V3_CAPABILITY } from "@pwragent/shared/factory-fleet";
 import { BUILTIN_PR_EARLY_WORKFLOW_ID } from "@pwragent/shared/factory-workflow";
 import type { getDesktopAppServerService } from "../app-server/desktop-app-server-service";
 import type { FactoryFleetFederation } from "../federation/owner-access";
@@ -14,6 +13,8 @@ import type { DesktopSettingsService } from "../settings/desktop-settings-servic
 import { factorySettingsRevision } from "../settings/factory-project-automation";
 import {
   FactoryPeerUnsupportedError,
+  type FactoryPlacementPeerInfo,
+  canReadFactoryPlan,
   classifyFactoryPeerFailure,
 } from "./factory-federation-placement";
 import { parseFactoryPeerConfigureResponse, parseFactoryPeerStatusResponse } from "./factory-federation-peer";
@@ -33,7 +34,7 @@ export interface DesktopFactoryFleetDeps {
   federation: FactoryFleetFederation;
   config: Pick<DesktopConfigStore, "read">;
   settings: Pick<DesktopSettingsService, "writeConfigPatchTargeted">;
-  spend: { used(projectKey: string, day: number): number };
+  usedTodayUsd: (projectKey: string) => number;
   workHolders: FactoryFleetOwnerPorts["workHolders"];
   placedWork: FactoryFleetOwnerPorts["placedWork"];
   localLabel(): string;
@@ -44,10 +45,27 @@ export interface DesktopFactoryFleetDeps {
   onError(message: string, error: unknown): void;
 }
 
+function listedPeer(peer: FactoryPlacementPeerInfo): ReturnType<FactoryFleetOwnerPorts["peers"]>[number] {
+  return {
+    instanceId: peer.instanceId,
+    label: peer.label,
+    ...(peer.machineId ? { machineId: peer.machineId } : {}),
+    isContainedOutpost: peer.effectiveRole === "contained",
+    unavailable: peer.status !== "connected"
+      ? { reach: "disconnected", detail: "This machine is not connected." }
+      : !canReadFactoryPlan(peer)
+        ? classifyFactoryPeerFailure(new FactoryPeerUnsupportedError())
+        : undefined,
+  };
+}
+
+export function placementAvailability(fleet: FactoryFleetOwner) {
+  return (peers: readonly FactoryPlacementPeerInfo[]) => fleet.placementAvailability(peers.map(listedPeer));
+}
+
 export function createDesktopFactoryFleet(deps: DesktopFactoryFleetDeps): FactoryFleetOwner {
   const { service, federation, config } = deps;
   const localInstanceId = () => federation.knownLocalInstanceId();
-  const usedUsd = (projectKey: string) => deps.spend.used(projectKey, Math.floor(deps.now() / 86_400_000)) / 1_000_000;
 
   const settings = createFactoryFleetSettings({
     limitUsd: (projectKey) => factoryFleetSpendLimit(config.read("factory"), { projectKey }, localInstanceId() ?? ""),
@@ -93,14 +111,7 @@ export function createDesktopFactoryFleet(deps: DesktopFactoryFleetDeps): Factor
   async function readPeer(
     instanceId: string, request: Parameters<FactoryFleetOwnerPorts["readPeer"]>[1],
   ): Promise<FactoryFleetPeerRead> {
-    const peer = federation.listFactoryPlacementPeers().find((entry) => entry.instanceId === instanceId);
-    if (peer?.status !== "connected") {
-      return { reach: "disconnected", detail: "This machine is not connected." };
-    }
     try {
-      if (peer.capabilities.length && !peer.capabilities.includes(FACTORY_FEDERATION_V3_CAPABILITY)) {
-        throw new FactoryPeerUnsupportedError();
-      }
       const backend = federation.remoteBackend({ scope: "remote", instanceId });
       if (!backend.readFactoryPeerStatus) throw new FactoryPeerUnsupportedError();
       const answer = await backend.readFactoryPeerStatus(request);
@@ -135,7 +146,7 @@ export function createDesktopFactoryFleet(deps: DesktopFactoryFleetDeps): Factor
       await deps.settings.writeConfigPatchTargeted({ factory: patch });
     },
     findCheckout,
-    usedUsd,
+    usedUsd: deps.usedTodayUsd,
     ...settings,
     readAuthority: evaluateAuthority,
     coordinatorRefusal: async (repositoryKey, coordinatorId, epoch) => await factoryCoordinatorRefusal({
@@ -144,12 +155,7 @@ export function createDesktopFactoryFleet(deps: DesktopFactoryFleetDeps): Factor
       evaluateAuthority,
     }, repositoryKey, coordinatorId, epoch),
     conditions: () => readFactoryHostConditions(deps.now(), deps.isOnBattery),
-    peers: () => federation.listFactoryPlacementPeers().map((peer) => ({
-      instanceId: peer.instanceId,
-      label: peer.label,
-      ...(peer.machineId ? { machineId: peer.machineId } : {}),
-      isContainedOutpost: peer.effectiveRole === "contained",
-    })),
+    peers: () => federation.listFactoryPlacementPeers().map(listedPeer),
     repositoryHosts: (repositoryKey) => service.factoryRepositoryHosts(repositoryKey),
     readPeer,
     async configurePeer(instanceId, request) {

@@ -106,6 +106,21 @@ describe("ForgeToolBridge", () => {
   });
 
   describe("policy gate", () => {
+    it("keeps spoken merge confirmation subject to the owner's approve and merge policy", async () => {
+      const policy = structuredClone(DEFAULT_FORGE_AGENT_TOOL_POLICY);
+      const { bridge } = createBridge({ handlers: { forgeToolPolicyResolver: () => policy } });
+      const check = await bridge.prepareOperatorPullRequestPolicy(callContext.threadId, repository, "codex", "approve_merge");
+      for (const level of ["ask", "auto", "allow"] as const) {
+        policy.access.approve_merge = level;
+        expect(check).not.toThrow();
+      }
+      policy.rules = [{ repository: "github.com/fixture/project", agent: { backend: "codex" }, access: { approve_merge: "off" } }];
+      expect(check).toThrow("does not permit merging");
+      policy.rules = [];
+      policy.enabled = false;
+      expect(check).toThrow("does not permit merging");
+    });
+
     it("keeps PR Late bound to the implementing backend for both standing and one-off authority", async () => {
       const policy = structuredClone(DEFAULT_FORGE_AGENT_TOOL_POLICY);
       policy.access.pull_requests = "allow";

@@ -13,7 +13,7 @@ import { isLoopbackHost } from "../../lib/loopback-host";
 import { openExternalUrl } from "../../lib/open-external-url";
 import { ipcErrorMessage } from "../../lib/open-path-failure";
 import { useEventCallback } from "../../lib/useEventCallback";
-import "./thread-services.css";
+import "./thread-links.css";
 
 /** Opens a link the thread shows; without a provider, in this machine's browser. */
 const OpenThreadLink = createContext<(url: string) => void>(openExternalUrl);
@@ -114,13 +114,13 @@ export function useThreadLinks({ api, backend, threadId, instanceId, ownerLabel 
   let notice: ReactNode = null;
   if (state?.error) {
     notice = (
-      <div className="thread-services thread-link-notice" role="alert">
+      <div className="thread-link-notice" role="alert">
         <span className="thread-link-notice__text">
           <b>Could not open {port ? `port ${port}` : "this link"} on {owner}.</b> {state.error}
         </span>
         <button
           type="button"
-          className="thread-services__link tooltip-target"
+          className="thread-link-notice__action tooltip-target"
           data-tooltip="Open the link as written, on this machine."
           onClick={() => {
             openExternalUrl(state.url);
@@ -129,14 +129,14 @@ export function useThreadLinks({ api, backend, threadId, instanceId, ownerLabel 
         >
           Open Here Anyway
         </button>
-        <button type="button" className="thread-services__link" onClick={() => setState(undefined)}>
+        <button type="button" className="thread-link-notice__action" onClick={() => setState(undefined)}>
           Dismiss
         </button>
       </div>
     );
   } else if (state && slow) {
     notice = (
-      <div className="thread-services thread-link-notice" role="status">
+      <div className="thread-link-notice" role="status">
         <span className="thread-link-notice__text">
           Forwarding {port ? `port ${port}` : "this link"} from {owner}…
         </span>

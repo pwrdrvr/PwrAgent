@@ -120,6 +120,7 @@ it.each([false, true])("preserves owner PR identity, automation and stale merge 
   const set = vi.fn(async () => toggle);
   const policy = { fallback: "merge", remembered: "squash", neverMergeProject: "app", mergeBranches: ["main"] };
   const pr = { provider: "github.com", org: "p", repo: "r", number: 8, headSha: "a", baseSha: "b",
+    headRefName: "feature", baseRefName: "main", allowedMergeMethods: ["squash"],
     viewerCanMerge: true, checkState: "passing", mergeState: "mergeable", lifecycleState: "open" };
   const refresh = vi.fn(async () => ({ ...thread, provider: "github.com", prs: [pr] }));
   const merge = vi.fn(async () => ({ ok: true, summary: "Queued #8", queued: true }));
@@ -484,6 +485,29 @@ it.each([false, true])("refuses extended edits before an older owner can apply a
   expect(legacy).not.toHaveBeenCalled();
 });
 
+it.each([
+  { routed: false, version: 12 }, { routed: true, version: 12 },
+  { routed: false, version: 13 }, { routed: true, version: 13 },
+])("negotiates Boat denials after deselection on THREADS_CORE v$version (routed $routed)", async ({ routed, version }) => {
+  const { owner, viewer, gateway, backend, legacy } = await network(routed, false, undefined, undefined, version === 12 ? 12 : undefined);
+  for (const node of [owner, viewer, gateway]) node?.caps.push("thread_mcp_connections");
+  const thread = { backend: "codex", threadId: "worker" } as const;
+  const prior = { providerServersEnabled: true, appliesAt: "next_turn", agentInventoryAvailable: true, connections: [] };
+  const report = {
+    ...thread, ...prior,
+    authorizationFailures: [
+      { connectionId: "builtin:boat", displayName: "Boat", route: "native", reason: "not_selected", session: "ready" },
+      { connectionId: "builtin:boat", displayName: "Boat", route: "gateway", reason: "not_selected", session: "not_started" },
+    ],
+  };
+  Object.assign(owner.desktop.registry, { describeThreadMcpConnections: async () => report });
+  expect(await backend.describeThreadMcpConnections(thread)).toEqual(version >= 13 ? report : { ...thread, ...prior });
+  // A v5-v12 viewer asks for details without opting into the new field.
+  const legacyRead = await backend.readDesktop({ tag: "mcp.describe", selector: { thread, mcpDetails: true } });
+  expect(legacyRead.mcpReport).toEqual(prior);
+  expect(legacy).not.toHaveBeenCalled();
+});
+
 it.each([false, true])("keeps owner MCP state, redaction and invocation data (routed %s)", async routed => {
   const { owner, viewer, gateway, backend, legacy } = await network(routed);
   for (const node of [owner, viewer, gateway]) node?.caps.push("thread_mcp_connections");
@@ -622,9 +646,14 @@ it.each([false, true])("returns only owner-observed application, capture, load a
   };
   const platforms = [{ platform: "slack", health: "degraded", changedAt: 24, degradationReasons: [
     { key: "warning", kind: "rate-limited", startedAt: 20, expiresAt: 85, retryAfterMs: 45 },
+  ] }, { platform: "telegram", health: "errored", changedAt: 25, degradationReasons: [
+    { key: "start", kind: "reconnecting", startedAt: 20, attemptCount: 3 },
   ] }];
+  // The planned time stays on the owner: no released viewer has a key for it.
+  const observed = structuredClone(platforms);
+  Object.assign(observed[1].degradationReasons[0], { nextAttemptAt: 60 });
   Object.assign(owner.desktop.admin!, { readApplications: async () => snapshot, getLoadStatus: async () => load });
-  Object.assign(owner.desktop, { messagingPlatforms: async () => platforms });
+  Object.assign(owner.desktop, { messagingPlatforms: async () => observed });
   Object.assign(owner.desktop.backend, { readPwrSnapConnectionStatus: async () => capture });
   expect(await backend.getLoadStatus()).toEqual(load);
   expect(await backend.readApplications()).toEqual(snapshot);
@@ -794,6 +823,7 @@ it.each([false, true])("rechecks forge freshness and owner merge holds before su
   const url = "https://github.com/p/r/pull/8";
   const request = { ...thread, url, method: "squash" } as const;
   const pr = { provider: "github.com", org: "p", repo: "r", number: 8, headSha: "a", baseSha: "b",
+    headRefName: "feature", baseRefName: "main", allowedMergeMethods: ["squash"],
     viewerCanMerge: true, checkState: "passing", mergeState: "mergeable", lifecycleState: "open" };
   const snapshot = { ...thread, provider: "github.com", prs: [pr], ghAvailable: true };
   const refresh = vi.fn(async (): Promise<object> => snapshot);
@@ -823,7 +853,7 @@ it.each([false, true])("rechecks forge freshness and owner merge holds before su
 });
 
 it.each([false, true])("supports squash, merge, rebase, and permitted bypassChecks over PWF3 v11 (routed %s)", async routed => {
-  const { backend, owner, viewer, gateway, legacy } = await network(routed);
+  const { backend, owner, viewer, gateway, legacy } = await network(routed, false, undefined, undefined, 11, false, true, { side: "owner", git: 1 });
   for (const node of [owner, viewer, gateway]) node?.caps.push("thread_git_actions_v1", "thread_pull_request_merge_v1");
   const thread = { backend: "codex", threadId: "t" } as const;
   const url = "https://github.com/p/r/pull/12";
@@ -874,7 +904,7 @@ it.each([false, true])("supports squash, merge, rebase, and permitted bypassChec
 });
 
 it("refuses merge/rebase/bypassChecks cleanly against THREADS_CORE v10 owners while keeping squash working", async () => {
-  const { backend, owner, viewer, legacy } = await network(false, false, undefined, undefined, 10, false, true);
+  const { backend, owner, viewer, legacy } = await network(false, false, undefined, undefined, 10, false, true, { side: "owner", git: 1 });
   for (const node of [owner, viewer]) node.caps.push("thread_pull_request_merge_v1");
   const thread = { backend: "codex", threadId: "t" } as const;
   const url = "https://github.com/p/r/pull/15";

@@ -54,6 +54,11 @@ import {
 import { stateDbPathForHomeRoot } from "./fixtures/readme-state-seeding";
 import { retryTransientRpcCall } from "./fixtures/transient-rpc-poll";
 import {
+  APP_UPDATE_STATUS_EVENT_CHANNEL,
+  CODEX_USER_UPDATE_EVENT_CHANNEL,
+  CODEX_USER_UPDATE_READ_CHANNEL,
+} from "../src/shared/ipc";
+import {
   PR_WATCH_AUDIT_UNWATCHED_PR,
   PR_WATCH_AUDIT_WATCHED_PR,
   seedPrWatchAuditState,
@@ -1298,6 +1303,59 @@ registerSharedAudit({
       .toContainText("Check the nightly benchmark");
     // Scan the window because the dialog is portalled outside the bell's subtree.
     await scan(window, "agent notices bell and Notifications list");
+  },
+});
+
+registerSharedAudit({
+  key: "updates-tray",
+  title: "Updates tray rows, a failed update and the Updates list have no violations",
+  launch: (appearance) => launchAuditApp({ ...appearance, env: NO_FORGE_ACCESS }),
+  exercise: async ({ window, electronApp }, scan) => {
+    // The palette switches write settings, and the row can read its state again
+    // then. Answer that read with the state just sent, so no row reverts.
+    const send = async (channel: string, payload: unknown, readChannel?: string) =>
+      await retryTransientRpcCall(() => electronApp.evaluate(({ BrowserWindow, ipcMain }, event) => {
+        if (event.readChannel) {
+          ipcMain.removeHandler(event.readChannel);
+          ipcMain.handle(event.readChannel, () => event.payload);
+        }
+        BrowserWindow.getAllWindows()[0]!.webContents.send(event.channel, event.payload);
+      }, { channel, payload, readChannel }));
+    const offer = {
+      installedVersion: "0.144.0", latestVersion: "0.150.0", installer: "homebrew",
+      upgradeCommand: "brew upgrade codex", canRunUpdate: true,
+    };
+    const sendCodex = async (state: Record<string, unknown>) =>
+      await send(CODEX_USER_UPDATE_EVENT_CHANNEL, { offerId: "audit", offer, ...state }, CODEX_USER_UPDATE_READ_CHANNEL);
+    await expect(window.locator(".thread-row-shell").first()).toBeVisible();
+    await send(APP_UPDATE_STATUS_EVENT_CHANNEL, { status: "downloaded", version: "420.0.0" });
+    await sendCodex({});
+
+    const tray = window.getByTestId("updates-tray");
+    // The runner's own Grok or Antigravity could add a row; these two always show.
+    await expect(tray.locator(".updates-tray__names")).toContainText("PwrAgent, Codex");
+    await settleSidebarPointer(window);
+    await scan(window, "Updates tray closed");
+
+    await tray.locator(".updates-tray__toggle").click();
+    await expect(tray.locator("[data-update-item='codex']")).toContainText("You have 0.144.0");
+    await settleSidebarPointer(window);
+    await scan(window, "Updates tray open");
+
+    await sendCodex({
+      run: {
+        id: 1, phase: "failed", failedPhase: "updating", installer: "homebrew", fromVersion: "0.144.0",
+        targetVersion: "0.150.0", error: "The update exited with code 1.", startedAt: 1, updatedAt: 2,
+      },
+    });
+    await expect(tray.getByRole("button", { name: "Try again to update Codex" })).toBeVisible();
+    await scan(window, "Updates tray with a failed update");
+
+    await window.getByRole("button", { name: "Hide sidebar" }).click();
+    await window.getByTestId("updates-button").click();
+    await expect(window.getByRole("dialog", { name: "Updates", exact: true })).toContainText("The update exited with code 1.");
+    await window.mouse.move(0, 0);
+    await scan(window, "Updates list with the sidebar hidden");
   },
 });
 

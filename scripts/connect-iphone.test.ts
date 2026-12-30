@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, request as httpsRequest } from "node:https";
 import { createServer as createOrigin } from "node:http";
 import { createRequire } from "node:module";
@@ -165,7 +165,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         checkoutProject: { label: "Mobile", key: "mobile" }, summary: "The preview is ready. Which screen should we check first?",
       }] };
     },
-    read: async () => ({ replay: { messages, pagination: { hasPreviousPage: false } } }),
+    read: async () => ({ replay: { messages, entries: messages.map(message => ({ ...message, type: "message" })), pagination: { hasPreviousPage: false } } }),
     replies: {
       ownerId: () => id,
       submit: async (scope, submission, digest) => {
@@ -247,8 +247,10 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       ],
       approvalRequestThreadKeys: new Set([buildThreadIdentityKey("codex", "a")]),
     }),
-    read: async () => ({ replay: { messages: [{ id: "0", role: "assistant", text: "Read-only office thread.\n\nThe preview is ready in [the change](https://github.com/example/catalog/pull/24)\n\nRelated issue: https://github.com/example/catalog/issues/9" }],
-      pagination: { hasPreviousPage: false } } }),
+    read: async () => {
+      const message = { id: "0", role: "assistant", text: "Read-only office thread.\n\nThe preview is ready in [the change](https://github.com/example/catalog/pull/24)\n\nRelated issue: https://github.com/example/catalog/issues/9" };
+      return { replay: { messages: [message], entries: [{ ...message, type: "message" }], pagination: { hasPreviousPage: false } } };
+    },
   });
   const office = createConnectRoute({
     connected: new ConnectBridge().phone, dashboard: true,
@@ -359,6 +361,9 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         return;
       }
       if (event === "switch-owner") {
+        // The thread shares Studio's dashboard socket. Drop it so the real
+        // reconnect consumes the short-lived grant before Office pairs.
+        drop();
         void rotationStarted.promise.then(() => socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
         return;
       }
@@ -430,7 +435,7 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   assert.equal(origins, 0);
   const app = join(dir, "ios");
   mkdirSync(app);
-  for (const name of ["Web", "PwrAgent.swift", "LinkPage.swift", "Info.plist", "PwrAgent.xcodeproj", "Signing.xcconfig"]) {
+  for (const name of ["Web", ...readdirSync("apps/ios").filter(name => name.endsWith(".swift")), "Info.plist", "PwrAgent.xcodeproj", "Signing.xcconfig", "bundle-client.sh"]) {
     cpSync(resolve("apps/ios", name), join(app, name), { recursive: true });
   }
   cpSync("apps/desktop/build/icon.icon", join(dir, "desktop/build/icon.icon"), { recursive: true });
@@ -615,11 +620,13 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
               return;
             }
             paired = true;
-            const gate = new RealSocket("${endpoint}/test/switch-owner");
-            gate.onclose = () => window.pairPhone("pwragent-mobile://pair?${secondParams}");
-            // Opening a thread starts a new connection. Dashboard refresh
-            // now keeps the authenticated socket and cannot trigger rotation.
+            capturing = true;
             q(".thread").click();
+            const gate = new RealSocket("${endpoint}/test/switch-owner");
+            gate.onclose = () => {
+              window.pairPhone("pwragent-mobile://pair?${secondParams}");
+              capturing = false;
+            };
             return;
           }
           const rows = [...document.querySelectorAll(".thread")];
@@ -689,7 +696,8 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
         }
         if (inDetail && !window.forgeDone && q("#detail-main article")?.textContent.includes("Read-only office")) {
           const chip = q("#detail-main button.forge-chip");
-          if (!chip || chip.getBoundingClientRect().height < 44 || !q("#detail-main a.forge-chip")) return notify("error/forge-links");
+          // A chip in a line is as tall as its words. The room around it takes the finger too.
+          if (!chip || parseFloat(getComputedStyle(chip, "::after").height) < 30 || !q("#detail-main a.forge-chip")) return notify("error/forge-links");
           if (!q("dialog.forge-sheet")) {
             capturing = true;
             const gate = new RealSocket("${endpoint}/test/forge-links");
@@ -719,7 +727,8 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
           return;
         }
         const editor = q("#composer textarea");
-        if (sent && q("#detail-status").textContent.includes("Offline") && !q("#detail-main article")) notify("revoked");
+        // The computer said so itself. A lost link would keep the thread on the screen.
+        if (sent && q("#detail-status").textContent.includes("removed access") && !q("#detail-main article")) notify("revoked");
         if (q("footer").hidden || q("footer").classList.contains("read-only")) return;
         if (step === 0 && q("#detail-main article")) {
           if (q("#detail-main article small").textContent !== "Automation") return notify("error/message-origin");

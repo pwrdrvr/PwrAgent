@@ -1,14 +1,16 @@
 import { failure } from "@pwragent/federation/pwf3/cbor";
 import { encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
-import { body } from "@pwragent/federation/pwf3-navigation/wire";
+import { body, record, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { ConnectBridge } from "@pwragent/federation/pwf3-transport/connect-bridge";
 import { connectCallVersion } from "@pwragent/federation/pwf3-transport/connect-route";
 import { decodeNativeRequest, decodeNativeResponse } from "@pwragent/federation/pwf3-transport/native-rpc";
 import { NativeSubscriptionServer } from "@pwragent/federation/pwf3-transport/native-subscriptions-server";
 import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
-import { WireErrorCode as E, wireRetryable, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
-import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
-import { route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
+import { Pwf3ConnectVersion, WireErrorCode as E, wireRetryable, type DetCbor, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
+import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { isResourceMethod, phoneService, route as routeSchema } from "@pwragent/shared/contracts/pwf3-registry";
+import { phoneGit, phoneMerge, phoneTerminal } from "@pwragent/shared/contracts/pwf3-phone";
+import type { ConnectOperations } from "./connect-operations";
 import { deviceCallerNamespace } from "./pwf3-thread-authority";
 
 // Slots are separate from the local reads and counted per owner. A stalled
@@ -24,10 +26,15 @@ export class ConnectRelay {
   private readonly servers = new Map<Session, NativeSubscriptionServer>();
   private readonly active = new Map<string, number>();
 
-  constructor(private readonly port: { local(): string; threads: ConnectBridge["ownerThreads"] }) {}
+  constructor(private readonly port: {
+    local(): string; threads: ConnectBridge["ownerThreads"]; listed?: ConnectBridge["listed"];
+    resources?(): import("./pwf3-resource-rpc").ResourceRpc | undefined;
+    operations?(): ConnectOperations | undefined;
+  }) {}
 
-  private live(phone: Session, owner: string) {
+  private live(phone: Session, owner: string, voice = false) {
     phone.refresh();
+    if (!voice && this.port.listed && !this.port.listed(phone, owner)) return "offline";
     return this.port.threads(phone, owner);
   }
 
@@ -45,8 +52,18 @@ export class ConnectRelay {
       payload: result.ok ? fields(result.value) : encodeWireError({ ...result.error, retryable: wireRetryable[result.error.code] }) });
   }
 
+  /** One call for this phone that starts here, such as from its voice call. It passes every check of a call the phone sent. */
+  request(phone: Session, owner: string, method: string, params: DetCbor, signal: AbortSignal, budget: number) {
+    const required = phoneService(method, params) === phoneMerge ? phoneMerge
+      : method === "command.dispatch" || method === "command.receipt"
+      || (params instanceof Map && params.get(1) === "decide") ? 15n : 3n;
+    if (!phone.peer) return Promise.resolve(failure(E.ERR_SCOPE_DENIED));
+    const route = encodeValue(routeSchema, { destination: owner, path: [phone.peer], effectiveScopeMask: required });
+    return this.forward(new Map<number, DetCbor>([[1, method], [2, budget], [3, params], [5, route]]), signal, phone, performance.now(), true);
+  }
+
   private async forward(envelope: ReturnType<typeof body>, signal: AbortSignal, phone: Session,
-    started: number): Promise<Pwf3IpcResult<DetCbor>> {
+    started: number, voice = false): Promise<Pwf3IpcResult<DetCbor>> {
     const method = envelope.get(1);
     const params = envelope.get(3)!;
     const version = connectCallVersion(method, params);
@@ -63,10 +80,15 @@ export class ConnectRelay {
     }
     const call = decodeNativeRequest(phone, "incoming", method, params, envelope.get(5));
     if (!call.ok) return call;
-    const owner = this.live(phone, route.destination);
+    const owner = this.live(phone, route.destination, voice);
     if (owner === "offline") return failure(E.ERR_PEER_OFFLINE);
     // An older owner refuses what its build does not serve to phones.
     if (owner === "denied" || owner.version < version) return failure(E.ERR_SCOPE_DENIED);
+    // Only the gateway sees the versions on both legs. Preserve old phones
+    // reaching new owners and new phones reaching old owners.
+    if (method === "connect.inbox" && record(params).get(1) === "decide" && owner.version >= Pwf3ConnectVersion.viewer) {
+      return failure(E.ERR_PROFILE_UNSUPPORTED);
+    }
     const required = call.value.operation.requiredGrantScopes;
     const mask = BigInt(owner.grant) & route.effectiveScopeMask & phone.receiveScopes;
     if ((mask & required) !== required) return failure(E.ERR_SCOPE_DENIED);
@@ -77,21 +99,58 @@ export class ConnectRelay {
     if (active >= maxRelayed) return failure(E.ERR_OVERLOADED_BUSY);
     this.active.set(destination, active + 1);
     try {
-      const reply = await owner.call(method, params, budget, signal, {
-        destination: route.destination, path: [phone.peer!, local], effectiveScopeMask: mask, delegatedCaller: caller,
-      });
+      let currentGrant = owner.currentGrant;
+      const currentOwner = () => {
+        phone.refresh();
+        const grant = currentGrant?.();
+        if (grant !== undefined) {
+          if ((grant & 3) !== 3 || (BigInt(grant) & phone.receiveScopes & required) !== required) return E.ERR_SCOPE_DENIED;
+          return;
+        }
+        const live = this.live(phone, destination, voice);
+        if (live === "offline" || (typeof live !== "string" && live.session !== owner.session)) return E.ERR_PEER_DISCONNECTED;
+        if (live === "denied" || (BigInt(live.grant) & phone.receiveScopes & required) !== required) return E.ERR_SCOPE_DENIED;
+        currentGrant = live.currentGrant;
+      };
+      if (method === "relay.pty") {
+        const operations = this.port.operations?.();
+        if (!operations) return failure(E.ERR_PROFILE_UNSUPPORTED);
+        const binding = operations.relay(phone, Number(record(params).get(1)), caller, owner.session, () => !currentOwner());
+        let bound = false;
+        try {
+          const result = await owner.call(method, tuple(binding.id), budget, AbortSignal.any([signal, binding.signal]), {
+            destination, path: [phone.peer!, local], effectiveScopeMask: mask, delegatedCaller: caller,
+          });
+          const stale = currentOwner();
+          if (stale || signal.aborted || binding.signal.aborted) return failure(stale ?? E.ERR_CANCELLED);
+          if (!result.ok) return result;
+          if (record(result.value).get(1) !== binding.id) return failure(E.ERR_PROTOCOL_VIOLATION);
+          bound = true;
+          return result;
+        } finally {
+          if (!bound) binding.stop();
+        }
+      }
+      const reply: Pwf3IpcResult<DetCbor> = isResourceMethod(method)
+        ? await this.port.resources?.()?.forwardPhone(phone, owner.session, call.value, {
+          target: destination, path: [phone.peer!], effectiveScopeMask: mask, delegatedCaller: caller,
+        }, signal, budget, () => {
+          const code = currentOwner();
+          if (code) throw Object.assign(new Error("Owner link changed"), { code });
+        }) ?? failure(E.ERR_PROFILE_UNSUPPORTED)
+        : await owner.call(method, params, budget, signal, {
+          destination, path: [phone.peer!, local], effectiveScopeMask: mask, delegatedCaller: caller,
+        });
       // The link or a grant can change while the owner works. A
       // stale authorization delivers nothing, including a refusal's detail.
-      const current = this.live(phone, route.destination);
-      if (current === "offline") return failure(E.ERR_PEER_DISCONNECTED);
-      if (current === "denied" || (BigInt(current.grant) & phone.receiveScopes & required) !== required) return failure(E.ERR_SCOPE_DENIED);
-      // A replaced link cannot vouch for an answer from the previous one.
-      if (current.session !== owner.session) return failure(E.ERR_PEER_DISCONNECTED);
+      const stale = currentOwner();
+      if (stale && owner.via && method === "command.dispatch") return failure(E.ERR_PEER_DISCONNECTED);
+      if (stale) return failure(owner.via && stale === E.ERR_SCOPE_DENIED ? E.ERR_PEER_OFFLINE : stale);
       if (!reply.ok) {
         const { code, message } = reply.error;
         // An authorized owner explains why it refused an action.
         const refusal = failure(code);
-        return message === undefined || (method !== "command.dispatch" && method !== "connect.image") ? refusal : { ok: false, error: { ...refusal.error, message } };
+        return message === undefined || (method !== "command.dispatch" && method !== "connect.image" && method !== "connect.inbox") ? refusal : { ok: false, error: { ...refusal.error, message } };
       }
       // The link checked this against the same contract. Check it again as
       // this phone negotiated it before passing it on unchanged.
@@ -115,8 +174,9 @@ export class ConnectRelay {
         localId: local,
         authorize: (session, path, { owner, topic }) => {
           if (session !== phone || path.length !== 1 || path[0] !== phone.peer) return;
-          const target = topic === "thread" && owner !== local ? this.live(phone, owner) : "denied";
-          return { caller, grants: target === "denied" ? 0n : target === "offline" ? 3n : BigInt(target.grant) & 3n };
+          const required = topic === "terminal" ? phoneTerminal : topic === "git" ? phoneGit : topic === "thread" ? 3n : 0n;
+          const target = required && owner !== local ? this.live(phone, owner) : "denied";
+          return { caller, grants: target === "denied" ? 0n : target === "offline" ? 3n : BigInt(target.grant) & required };
         },
         routes: owner => {
           const target = this.live(phone, owner);

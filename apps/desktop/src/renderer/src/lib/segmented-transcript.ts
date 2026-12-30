@@ -354,7 +354,8 @@ function retainTranscriptPage(params: TranscriptHistoryPageInput, position: "old
     oldestPage,
     newestPromptPage,
     oldestPromptPage,
-    pagination: position === "newer" && params.history ? params.history.pagination : params.page.replay.pagination,
+    pagination: position === "newer" && params.history ? params.history.pagination
+      : includeDeferredDetails(params.page.replay.pagination, params.history?.pagination),
   };
 }
 
@@ -1229,6 +1230,13 @@ export function createTranscriptReviewPresentation(params: {
   });
 }
 
+// The oldest page owns the gap. A newer page can still have a deferred
+// image or activity. Carry one bit rather than flattening loaded pages.
+function includeDeferredDetails(older: LoadedTranscriptHistory["pagination"], newer?: LoadedTranscriptHistory["pagination"]) {
+  return older.window && !older.window.deferred && newer?.window?.deferred
+    ? { ...older, window: { ...older.window, deferred: true } } : older;
+}
+
 export function combineTranscriptResponse(params: {
   history: LoadedTranscriptHistory | undefined;
   index: TranscriptHistoryIndex | undefined;
@@ -1251,7 +1259,7 @@ export function combineTranscriptResponse(params: {
         params.index,
         params.response.replay.messages,
       ),
-      pagination: params.history.pagination,
+      pagination: includeDeferredDetails(params.history.pagination, params.response.replay.pagination),
     },
   };
 }

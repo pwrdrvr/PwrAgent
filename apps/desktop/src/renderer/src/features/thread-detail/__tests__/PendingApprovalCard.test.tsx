@@ -10,7 +10,7 @@ import {
   buildPendingRequestApprovalContext,
   type PendingRequestAction,
 } from "@pwragent/shared/pending-request-response";
-import * as pendingApprovalModel from "../pending-approval-model";
+import * as pendingApprovalModel from "@pwragent/shared/pending-approval-model";
 import { PendingApprovalCard } from "../PendingApprovalCard";
 import { TranscriptList } from "../TranscriptList";
 

@@ -774,6 +774,21 @@ export class ThreadMcpConnections {
       }
     }
     const sessions = await service?.readThreadSessionStates?.(request.threadId, request.backend);
+    // A stale bridge can be denied precisely because its connection is no
+    // longer selected. Report these failures without changing the selection.
+    const authorizationFailures: NonNullable<DescribeThreadMcpConnectionsResponse["authorizationFailures"]> = [];
+    for (const [connectionId, observation] of Object.entries(sessions ?? {})) {
+      for (const route of observation.denied ?? []) {
+        if (viaGateway && route === "native") continue;
+        authorizationFailures.push({
+          connectionId,
+          displayName: byId.get(connectionId)?.displayName ?? connectionId,
+          route,
+          reason: "not_selected",
+          session: observation[route],
+        });
+      }
+    }
     const connections: ThreadMcpConnectionReport[] = selection.connectionIds
       .map((connectionId) => {
         const status = byId.get(connectionId);
@@ -790,7 +805,10 @@ export class ThreadMcpConnections {
           state: ended && status?.state === "ready" ? "temporarily_unavailable" : status?.state ?? "disconnected",
           configured: status?.configured ?? false,
           enabled: status?.enabled ?? false,
-          ...(sessionStates ? { sessions: viaGateway ? { ...sessionStates, native: "not_started" } : sessionStates } : {}),
+          ...(sessionStates ? { sessions: {
+            native: viaGateway ? "not_started" : sessionStates.native,
+            gateway: sessionStates.gateway,
+          } } : {}),
           ...(toolCount === undefined ? {} : { toolCount }),
         } satisfies ThreadMcpConnectionReport;
       });
@@ -799,6 +817,7 @@ export class ThreadMcpConnections {
       backend: request.backend,
       threadId: request.threadId,
       connections,
+      ...(authorizationFailures.length ? { authorizationFailures } : {}),
       providerServersEnabled: selection.providerServersEnabled,
       appliesAt: viaGateway ? "next_turn" : mcpSelectionApplyTiming(request.backend),
       ...(viaGateway ? { managedConnectionsViaGateway: true } : {}),

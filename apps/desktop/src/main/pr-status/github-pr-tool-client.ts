@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { discoverGhCommands } from "../settings/gh-discovery";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
-import { githubForgeStackRepository, githubForgeStacksIn, parseGithubForgeStack, recordGithubForgeStack } from "../stacks/github-forge-stacks";
+import { beginGithubForgeStackRead, githubForgeStackRepository, githubForgeStacksIn, parseGithubForgeStack } from "../stacks/github-forge-stacks";
 import { assertStackMergeBaseUnchanged, checkGithubStackMerge, githubStackLayersAboveNote, recheckDetachedMergeBase, type GithubNativeStack } from "../stacks/stack-merge-guard";
 import { GITHUB_ASYNC_MERGE_REQUIRED, runGithubAsyncMerge } from "./github-async-merge";
 import { redactForgeLog, type ForgeCiClient } from "./forge-ci-client";
@@ -23,7 +23,7 @@ import { isMergeQueueRepository, mentionsMergeQueue, noteMergeQueueRepository } 
 import { resolveArtifactType, type ForgeAttachment, type ForgePrToolArgs, type ForgePrToolOperation } from "./forge-pr-tool-contract";
 import {
   ARTIFACT_ATTACHMENT_EXTENSIONS, BODY_READ_MAX_CHARS, COMMENT_READ_MAX_CHARS, UNTRUSTED, forgeWebUrl, num, pageArtifactBody, pageUnifiedDiff, payloadItems, payloadObject, positive, readValidatedArtifactBodyFile, readValidatedAttachment, str, untrusted, validateForgeAttachments,
-  type ForgePrToolContext, type Payload,
+  verifyReviewUrl, type ForgePrToolContext, type Payload,
 } from "./forge-pr-tool-shared";
 
 const execFileAsync = promisify(execFile);
@@ -327,12 +327,16 @@ export class GithubPrToolClient {
       delta: readonly number[],
       verifyBeforeRetry: string,
     ): Promise<{ created: true | null; confirmed: NonNullable<ReturnType<typeof confirmedGithubStackEndingWith>> }> => {
+      const record = beginGithubForgeStackRead();
       let addFailure: ForgeReadError | undefined;
       let addedCreated: true | null = true;
       try {
         const addedResponse = await call("POST", `/stacks/${stackNumber}/add`, { pull_requests: delta });
         const confirmedAdded = confirmedGithubStackEndingWith(r, addedResponse, delta);
-        if (confirmedAdded) return { created: true, confirmed: confirmedAdded };
+        if (confirmedAdded) {
+          record(confirmedAdded.parsed);
+          return { created: true, confirmed: confirmedAdded };
+        }
       } catch (error) {
         if (!(error instanceof ForgeReadError)) throw error;
         if (error.code === "forbidden" || error.code === "unauthenticated") {
@@ -348,7 +352,10 @@ export class GithubPrToolClient {
       const fetched = await call("GET", `/stacks/${stackNumber}`).catch(() => undefined);
       ctx.signal?.throwIfAborted();
       const confirmedFetched = confirmedGithubStackEndingWith(r, fetched, delta);
-      if (confirmedFetched) return { created: addedCreated, confirmed: confirmedFetched };
+      if (confirmedFetched) {
+        record(confirmedFetched.parsed);
+        return { created: addedCreated, confirmed: confirmedFetched };
+      }
       throw addFailure ?? new ForgeReadError("invalid_response", verifyBeforeRetry);
     };
 
@@ -359,6 +366,9 @@ export class GithubPrToolClient {
       action: "created" | "added" | "existing";
       confirmed: NonNullable<ReturnType<typeof confirmedGithubStack>>;
     }> => {
+      // A readback confirms this registration. It must not supersede a
+      // newer extension that finished while the original receipt was pending.
+      const record = beginGithubForgeStackRead();
       const pullUrl = `${repositoryUrl(r)}/pull/${requested[0]}`;
       const verifyBeforeRetry = `GitHub did not confirm the requested stack membership. Check the PR on GitHub for the native stack before retrying. ${pullUrl}`;
       let failure: ForgeReadError | undefined;
@@ -366,7 +376,10 @@ export class GithubPrToolClient {
       try {
         const response = await call("POST", "/stacks", { pull_requests: requested });
         const stack = confirmedGithubStack(r, response, requested);
-        if (stack) return { created: true, action: "created", confirmed: stack };
+        if (stack) {
+          record(stack.parsed);
+          return { created: true, action: "created", confirmed: stack };
+        }
       } catch (error) {
         if (!(error instanceof ForgeReadError)) throw error;
         if (error.code === "forbidden" || error.code === "unauthenticated") {
@@ -389,7 +402,10 @@ export class GithubPrToolClient {
       ctx.signal?.throwIfAborted();
       for (const candidate of existing) {
         const exact = confirmedGithubStack(r, candidate, requested);
-        if (exact) return { created, action: created === null ? "created" : "existing", confirmed: exact };
+        if (exact) {
+          record(exact.parsed);
+          return { created, action: created === null ? "created" : "existing", confirmed: exact };
+        }
         if (created === false && candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
           const candidateNumber = num((candidate as Payload).number);
           const candidateOpen = (candidate as Payload).open === true;
@@ -410,7 +426,6 @@ export class GithubPrToolClient {
 
     if (operation === "create_pull_request_stack") {
       const registered = await registerOrExtendGithubStack(args.pullRequests!);
-      recordGithubForgeStack(registered.confirmed.parsed);
       return done({
         created: registered.created,
         action: registered.action,
@@ -462,6 +477,7 @@ export class GithubPrToolClient {
     };
     const readPullRequest = async (number: number, withBody: boolean) => {
       const p = object(await call("GET", `/pulls/${number}`, undefined, { conditional: operation === "get_pull_request" }));
+      verifyReviewUrl(ctx, p.html_url);
       const base = p.base && typeof p.base === "object" ? p.base as Payload : undefined;
       const baseRepo = base?.repo && typeof base.repo === "object" ? base.repo as Payload : undefined;
       const head = p.head && typeof p.head === "object" ? p.head as Payload : undefined;
@@ -686,7 +702,6 @@ export class GithubPrToolClient {
             const delta = [...chainTopDown].reverse();
             try {
               const added = await addToExistingGithubStack(cachedStack.number, delta, verifyBeforeRetry);
-              recordGithubForgeStack(added.confirmed.parsed);
               return {
                 githubStack: {
                   number: added.confirmed.number,
@@ -721,7 +736,6 @@ export class GithubPrToolClient {
         if (parentStackNumber !== undefined) {
           const delta = [...chainTopDown].reverse();
           const added = await addToExistingGithubStack(parentStackNumber, delta, verifyBeforeRetry);
-          recordGithubForgeStack(added.confirmed.parsed);
           return {
             githubStack: {
               number: added.confirmed.number,
@@ -734,7 +748,6 @@ export class GithubPrToolClient {
         if (chainTopDown.length < 2) return {};
         const requested = [...chainTopDown].reverse();
         const registered = await registerOrExtendGithubStack(requested);
-        recordGithubForgeStack(registered.confirmed.parsed);
         return {
           githubStack: {
             number: registered.confirmed.number,

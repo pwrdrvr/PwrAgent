@@ -87,6 +87,7 @@ function setup(options: {
   backendsTarget?: FederationTarget;
   /** Mounted copies of the card, as the stack and the To-dos panel both show it. */
   copies?: number;
+  offerProjects?: boolean;
   onDoHere?: (todo: ThreadTodo) => void;
   /** What this machine's owner search answers; filtered by title. */
   ownerRows?: NavigationThreadSummary[];
@@ -131,6 +132,7 @@ function setup(options: {
       {visible ? Array.from({ length: options.copies ?? 1 }, (_, index) => (
         <ThreadTodoCard key={index} todo={value} running={false} now={0} onRun={onRun} onResolve={vi.fn()}
           onStartReview={vi.fn()} onSetItemChecked={vi.fn()}
+          projectMenu={options.offerProjects ? { list: vi.fn(), set: vi.fn() } : undefined}
           {...(options.onDoHere ? { onDoHere: options.onDoHere } : {})}
           instances={options.instances ?? [WIN]} localMachine={MAC} />
       )) : null}
@@ -197,7 +199,7 @@ describe("to-do dispatch target", () => {
     expect(onRun).not.toHaveBeenCalled();
     expect(api.getNavigationQueryPage).toHaveBeenCalledWith(
       expect.objectContaining({ inventory: "owner", query: { kind: "search", text: "42" } }), expect.any(String));
-    fireEvent.click(screen.getByRole("button", { name: "Show the whole proposed prompt" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show prompt in full" }));
     expect(screen.getByRole("region", { name: "Proposed prompt" }).textContent).toContain("Run the focused suite");
     fireEvent.click(screen.getByRole("button", { name: "Send request" }));
     expect(onRun).toHaveBeenCalledWith(card, { messageTarget: {
@@ -747,6 +749,49 @@ describe("to-do card access", () => {
     await act(async () => { chooseAccessPanelStop(panel, value); });
   };
 
+  it("never lets a builder inherit an Agent’s Full Access implicitly", async () => {
+    setup({ todo: { ...card, key: "dream-build-" + "a".repeat(64),
+      dispatchDefaults: { thread, threadExecutionMode: "full-access" } } });
+    await settle();
+    expect(startButton().disabled).toBe(true);
+    expect(screen.getByRole("alert").textContent).toContain("Access not set");
+  });
+
+  it("discards a previous peer selection when a handoff becomes owner-only", async () => {
+    const { onRun, tree, rerender } = setup();
+    await settle();
+    await choose("Machine for the new thread", "win-lab / dev");
+    await settle();
+    const builder: ThreadTodo = {
+      ...card, key: "dream-build-" + "e".repeat(64),
+      action: { type: "start_thread", prompt: "Verify", workMode: "worktree", executionMode: "default" },
+    };
+    rerender(tree(builder));
+    await settle();
+    expect(screen.queryByRole("button", { name: /^Machine for the new thread/ })).toBeNull();
+    fireEvent.click(startButton());
+    expect(onRun).toHaveBeenCalledTimes(1);
+    expect(onRun.mock.calls[0]?.[1]).not.toHaveProperty("startOnInstanceId");
+  });
+
+  it.each([false, true])("only ordinary handoffs allow redirecting a fix or editing its access (builder %s)", async builder => {
+    const { onRun } = setup({
+      todo: { ...card, dispatchDefaults: { thread, threadExecutionMode: "auto" }, key: builder ? "dream-build-" + "a".repeat(64) : "handoff",
+        action: { type: "start_thread", prompt: "Verify a change", workMode: "worktree", executionMode: "default" } },
+      local: [{ ...claude, executionModes: modes("default", "auto") }],
+      onDoHere: vi.fn(), offerProjects: true,
+    });
+    await settle();
+    const editable = !builder;
+    expect(Boolean(screen.queryByRole("button", { name: /Change project/ }))).toBe(editable);
+    expect(accessChip().getAttribute("aria-haspopup") === "dialog").toBe(editable);
+    expect(Boolean(screen.queryByTestId("todo-dispatch-where"))).toBe(editable);
+    fireEvent.click(screen.getByRole("button", { name: "Handoff options" }));
+    expect(Boolean(screen.queryByRole("menuitem", { name: "Do it here" }))).toBe(editable);
+    expect(Boolean(screen.queryByRole("menuitemradio", { name: "Send to thread…" }))).toBe(editable);
+    expect(onRun).not.toHaveBeenCalled();
+  });
+
   it("shows the inherited access and offers only the provider's available modes", async () => {
     setup({
       todo: { ...card, dispatchDefaults: { thread, threadExecutionMode: "auto" } },
@@ -845,6 +890,65 @@ describe("to-do card access", () => {
     expect(accessChip().getAttribute("aria-label")).toBe("Access for the new thread: Full Access");
     expect(openAccess().textContent).toContain("Starting the thread asks you to confirm it.");
   });
+});
+
+it("rechecks a restored checkout without moving the card or launching it", async () => {
+  const { api, onRun } = setup();
+  await settle();
+  api.listThreadTodoDispatchEnvironments.mockResolvedValueOnce(ENVIRONMENTS.owner!)
+    .mockResolvedValueOnce({ projectFound: false, environments: [], defaultSource: "none" });
+  await choose("Machine for the new thread", "win-lab / dev");
+  await settle();
+  const start = () => screen.getByRole("button", { name: "Start thread" }) as HTMLButtonElement;
+  expect(start().disabled).toBe(true);
+  expect(screen.getByTestId("todo-dispatch-blocked-note").textContent).toContain("no available checkout");
+  const retry = () => screen.getByRole("button", { name: "Check again" });
+  const pending = Promise.withResolvers<ListThreadTodoDispatchEnvironmentsResponse>();
+  api.listThreadTodoDispatchEnvironments.mockResolvedValueOnce(ENVIRONMENTS.owner!)
+    .mockReturnValueOnce(pending.promise);
+  fireEvent.click(retry());
+  await settle();
+  expect(start().disabled).toBe(true);
+  await act(async () => { pending.reject(new Error("Studio disconnected")); });
+  await settle();
+  expect(start().disabled).toBe(true);
+  expect(retry().classList.contains("button")).toBe(true);
+  fireEvent.click(retry());
+  await settle();
+  expect(start().disabled).toBe(false);
+  expect(onRun).not.toHaveBeenCalled();
+  fireEvent.click(start());
+  expect(onRun.mock.calls.at(-1)?.[1]).toMatchObject({ startOnInstanceId: "win", environment: "win-ci" });
+});
+
+it("keeps the chosen machine and shows a fresh Scratch folder when the operator changes projects", async () => {
+  const { tree, rerender, onRun, api } = setup();
+  await settle();
+  await choose("Machine for the new thread", "win-lab / dev");
+  await settle();
+  await choose("Where the new thread works", "New worktree");
+  api.listThreadTodoDispatchEnvironments.mockClear();
+  const scratch = { ...card, targetProject: { key: "workspace:/here", label: "Scratch", path: "/here" } };
+  rerender(tree(scratch));
+  await settle();
+  expect(api.listThreadTodoDispatchEnvironments.mock.calls.map(([request]) => request)).toEqual([
+    { project: scratch.targetProject, federationTarget: { scope: "remote", instanceId: "win" } },
+  ]);
+  expect(chip("Where the new thread works").textContent).toBe("New Scratch folder");
+  fireEvent.click(screen.getByRole("button", { name: "Start thread" }));
+  expect(onRun.mock.calls.at(-1)?.[1]).toMatchObject({ startOnInstanceId: "win", workMode: "local", environment: "none" });
+});
+
+it("offers no message override for an ordinary pinned start", async () => {
+  setup({ todo: { ...card, targetProject: ATLAS, action: {
+    type: "start_thread", prompt: "Go", directorDestination: {
+      instanceId: WIN.instanceId, instanceLabel: WIN.label, isLocal: false,
+    },
+  } } });
+  await settle();
+  fireEvent.click(screen.getByRole("button", { name: "Handoff options" }));
+  expect(screen.getByText("Handled elsewhere")).toBeTruthy();
+  expect(screen.queryByText("Send to thread…")).toBeNull();
 });
 
 it("shows the saved Director destination and starts on that machine without a picker change", async () => {

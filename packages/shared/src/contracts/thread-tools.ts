@@ -54,6 +54,8 @@ export const PWRAGENT_THREAD_INSPECTION_OPERATION_NAMES = [
   "search_threads",
   "read_thread",
   "export_thread_message",
+  "list_pending_thread_messages",
+  "handle_pending_thread_messages",
   "get_thread_status",
   "attach_thread_pull_request",
   "detach_thread_pull_request",
@@ -125,6 +127,20 @@ export type SearchThreadsToolArgs = {
   contentMode?: ThreadSearchContentMode;
   semanticMode?: ThreadSearchSemanticMode;
   limit?: number;
+};
+
+export type PendingThreadMessage = import("./agent").QueueReceipt & {
+  queueEntryId: string;
+  position: number;
+  createdAt: number;
+  delivery: "steer" | "new_turn";
+  sender: NonNullable<import("./normalized-app-server").AppServerThreadMessageOrigin["sourceThread"]>;
+  text: string;
+  textOffset: number;
+  nextTextOffset?: number;
+  attachments: Array<{ type: string; name?: string; sizeBytes?: number; sha256?: string }>;
+  attachmentCount: number;
+  blockedBy?: string;
 };
 
 export type GetThreadStatusToolArgs = {
@@ -681,6 +697,13 @@ export type ThreadPullRequestAutomationStatus = {
   autoFixEnabled: boolean;
   /** Monitoring ownership for this thread. This does not identify the current turn as an Auto-fix repair turn. */
   autoFixActive: boolean;
+  /**
+   * Why the thread's Factory policy keeps a new failure from starting a repair,
+   * though `autoFixActive` says this thread owns the monitoring. Stack and
+   * hands-off blockers are per PR and stay in `guidance`. A federated watch
+   * result leaves this out; its `guidance` carries the reason.
+   */
+  autoFixHold?: string;
   autoFixPending?: ThreadPrAutoDispatchPending;
   watches?: ThreadPullRequestWatchSummary[];
   /**
@@ -1311,6 +1334,16 @@ export type PwrAgentThreadInspectionToolArgsByOperation = {
   read_thread: ReadThreadToolArgs;
   export_thread_message: ExportThreadMessageToolArgs;
   get_thread_status: GetThreadStatusToolArgs;
+  list_pending_thread_messages: {
+    limit?: number;
+    afterQueueEntryId?: string;
+    queueEntryId?: string;
+    textOffset?: number;
+  };
+  handle_pending_thread_messages: {
+    action: "accept" | "dismiss";
+    queueEntryIds: string[];
+  };
   attach_thread_pull_request: AttachThreadPullRequestToolArgs;
   detach_thread_pull_request: DetachThreadPullRequestToolArgs;
   check_thread_pull_request_status: CheckThreadPullRequestStatusToolArgs;
@@ -1357,6 +1390,14 @@ export type PwrAgentThreadInspectionResponse =
             notifications: import("./scheduled-thread-actions").NotifyOperatorToolResult;
           }
         | { memory: import("./agent-memory").AgentMemoryResult }
+        | {
+            messages: PendingThreadMessage[];
+            dispatchInFlight?: boolean;
+            nextAfterQueueEntryId?: string;
+            accepted?: string[];
+            dismissed?: string[];
+            guidance: string;
+          }
         | {
             threads: ThreadInspectionSummary[];
             totalCount: number;

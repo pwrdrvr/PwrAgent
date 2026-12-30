@@ -12,7 +12,9 @@ import { join } from "node:path";
 import { createConnection, createServer } from "node:net";
 import { Pwf3CollectionId, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import { defaultFactoryAvailabilityPlan } from "@pwragent/shared/factory-availability";
 import { ThreadOrigins } from "../federation/pwf3-thread-origins";
+import { Pwf3NavigationBridge } from "../federation/pwf3-navigation-bridge";
 import type { bindApplication } from "../federation/pwf3-application";
 import http from "node:http";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -272,7 +274,7 @@ it.each(["unset", "legacy", "force_legacy", "auto", "experimental_v3", "unencryp
   },
 );
 
-const upgradeCases = ["enroll once", "restart during enroll", "restart during migration", "restart after close",
+const upgradeCases = ["pre-fleet migration", "enroll once", "restart during enroll", "restart during migration", "restart after close",
   "gateway first", "client first", "changed signing identity", "migration timeout", "migration refused", "gateway key changed after override", "SSH fallback", "Cloudflare fallback", "OAuth", "mTLS",
   "secure invite", "missing primary", "unreachable primary", "certificate has expired", "bad certificate",
   "new shell permission", "disconnect during a read", "mixed routes", "missing route", "handshake closed"] as const;
@@ -321,6 +323,8 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
       publishRemotePtyStreamEvent(envelope: { method: string }, peer: string): boolean;
       retryHandoffNow: DesktopFederationRuntime["retryHandoffNow"];
       threadServices: DesktopFederationRuntime["threadServices"];
+      listFactoryPlacementPeers: DesktopFederationRuntime["listFactoryPlacementPeers"];
+      setFactoryPeerHandler: DesktopFederationRuntime["setFactoryPeerHandler"];
       remoteBackend: DesktopFederationRuntime["remoteBackend"];
       remotePty: DesktopFederationRuntime["remotePty"];
       onRemotePtyEvent: DesktopFederationRuntime["onRemotePtyEvent"];
@@ -557,6 +561,85 @@ it.each(upgradeCases)("honors the authenticated migration decision with %s", asy
     }
     await vi.waitFor(() => expect(client.pwf3Session?.peer, client.lastConnectionError).toBe("gateway_one"), { timeout: 4000 });
     expect(viewer.getMeta("federation_gateway_pwf3_migration"), client.lastConnectionError).toBeTruthy();
+    if (first === "pre-fleet migration") {
+      // A pinned migration can predate fleet v3. Its full Factory grant still
+      // admits queue and ownership reads. Reconnecting must discover support
+      // without rewriting the saved capability list or changing grants.
+      await client.stop();
+      const key = "federation_gateway_pwf3_migration";
+      const saved = JSON.parse(viewer.getMeta(key)!) as { capabilities: string[] };
+      expect(saved.capabilities).toContain("factory_federation_v2");
+      saved.capabilities = saved.capabilities.filter(cap => cap !== "factory_federation_v3");
+      const before = JSON.stringify(saved);
+      viewer.setMeta(key, before);
+      const repositoryKeys = ["github.com/pwrdrvr/pwragent"];
+      const facts = { instanceId: "client_one", instanceLabel: "M2", sampledAt: 1,
+        availability: { plan: defaultFactoryAvailabilityPlan() }, projects: [] };
+      const readPeerStatus = vi.fn(async () => facts);
+      const unused = async (): Promise<never> => { throw new Error("Unexpected Factory action"); };
+      const query = { repositoryKeys, includeSettings: true };
+      const gatewayStatus = vi.fn(async () => ({ ...facts, instanceId: "gateway_one" }));
+      gateway.setFactoryPeerHandler({
+        readPeerStatus: gatewayStatus, readPeerLocalItems: unused, readPeerPrStates: unused,
+        advanceLocalStep: unused, openLocalPullRequest: unused,
+      });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        client = runtime("client_one", new FederationStore(viewer));
+        const syncPeer = vi.fn(async (instanceId: string) => {
+          const remote = client.remoteBackend({ scope: "remote", instanceId });
+          await remote.readFactoryPeerStatus(query);
+        });
+        client.setFactoryPeerHandler({
+          syncPeer,
+          readPeerLocalItems: async () => ({ items: [], deliveryOwnership: { [repositoryKeys[0]!]: [] } }),
+          readPeerStatus, readPeerPrStates: unused, advanceLocalStep: unused, openLocalPullRequest: unused,
+          configurePeer: async () => ({ ok: false, reason: "not_enrolled", detail: "Operator approval required." }),
+          dispatchPeerThread: async () => ({ status: "refused", reason: "not_coordinator", detail: "No lease." }),
+        });
+        // Hold directory publication while the gateway starts its reconnect read.
+        const waiting = new Set<Pwf3NavigationBridge>();
+        const seed = vi.spyOn(Pwf3NavigationBridge.prototype, "directoryReady")
+          .mockImplementation(function (this: Pwf3NavigationBridge) { waiting.add(this); });
+        let earlyRead: Promise<unknown>;
+        const target = { scope: "remote", instanceId: "client_one" } as const;
+        try {
+          await client.startAfterLeaseAcquired("client", configure(false));
+          earlyRead = expect.soft(gateway.remoteBackend(target).readFactoryPeerStatus(query)).resolves.toEqual(facts);
+          await vi.waitFor(() => expect(waiting.has(gateway.application.navigation("client_one")!)).toBe(true));
+          expect(syncPeer).not.toHaveBeenCalled();
+        } finally {
+          seed.mockRestore();
+          for (const bridge of waiting) bridge.directoryReady();
+        }
+        await earlyRead;
+        const navigation = client.application.navigation("gateway_one")!;
+        const peer = gateway.remoteBackend(target);
+        await vi.waitFor(() => expect(navigation.directory?.peers.get("gateway_one")?.desktop?.capabilities)
+          .toContain("factory_federation_v3"));
+        expect(syncPeer).toHaveBeenCalledExactlyOnceWith("gateway_one");
+        await syncPeer.mock.results[0]!.value;
+        expect(gatewayStatus).toHaveBeenCalledTimes(attempt + 1);
+        await expect(peer.readFactoryPeerLocalItems({ repositoryKeys, deliveryOwnership: true }))
+          .resolves.toEqual({ items: [], deliveryOwnership: { [repositoryKeys[0]!]: [] } });
+        await expect(peer.readFactoryPeerStatus(query)).resolves.toEqual(facts);
+        expect(readPeerStatus).toHaveBeenLastCalledWith(query, "gateway_one");
+        const { revision, updatedAt: _, ...plan } = facts.availability.plan;
+        await expect(peer.configureFactoryPeer({ operation: "availability", expectedRevision: revision, plan }))
+          .resolves.toMatchObject({ ok: false, reason: "not_enrolled" });
+        await expect(peer.dispatchFactoryPeerThread({ operation: "settle", dispatchKey: "item" }))
+          .resolves.toMatchObject({ status: "refused", reason: "not_coordinator" });
+        const advertised = () => client.listFactoryPlacementPeers().find(p => p.instanceId === "gateway_one")?.capabilities;
+        expect(advertised()).toContain("factory_federation_v3");
+        navigation.retireDirectory();
+        expect(advertised()).not.toContain("factory_federation_v3");
+        await expect(peer.readFactoryPeerStatus(query)).rejects.toMatchObject({ code: WireErrorCode.ERR_SCOPE_DENIED });
+        expect(readPeerStatus).toHaveBeenCalledTimes(2 * (attempt + 1));
+        expect(syncPeer).toHaveBeenCalledTimes(1);
+        expect(viewer.getMeta(key)).toBe(before);
+        await client.stop();
+      }
+      return;
+    }
     if (first === "gateway key changed after override") {
       const saved = viewer.getMeta("federation_gateway_pwf3_migration");
       await client.stop();

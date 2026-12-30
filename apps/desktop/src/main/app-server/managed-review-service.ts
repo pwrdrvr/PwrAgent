@@ -1,3 +1,4 @@
+import { isDaybreak, reviewCyberProgram, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import {
   PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
   formatProviderAutomationRestrictionReason,
@@ -793,7 +794,6 @@ export class ManagedReviewService {
     turnAttribution?: ReturnType<typeof delegatedTurnAttribution>,
     agentAntigravityAccess?: AgentAntigravityReviewAccess,
     pinnedBranchReview?: PinnedManagedBranchReview,
-    continuation?: string,
     launch?: FactoryReviewLaunch,
   ): Promise<StartReviewResponse> {
     this.host().assertThreadOwnership();
@@ -826,7 +826,7 @@ export class ManagedReviewService {
       // PR Late owns its bounded Auto-fix across restarts. Never arm a second
       // repair loop in the generic in-memory dispatcher for the same review.
       launch || params.messagingSource || params.runMode === "claude-code-review" ? "wait" : params.afterReview,
-      continuation,
+      params.continuation?.trim() || undefined,
     );
     try {
       const response = params.runMode === "claude-code-review"
@@ -1022,6 +1022,18 @@ export class ManagedReviewService {
             threadId: params.threadId,
           })
         : undefined;
+      // Codex's review/start has no access program, so a Daybreak review needs
+      // the managed reviewer's own turn. Only a review that names both is
+      // refused: a queued review can start after its thread turned Daybreak on.
+      const cyberAccessProgram = pinnedBranchReview
+        ? undefined
+        : await this.resolveReviewCyberProgram(params, reviewBackend, overlay);
+      if (isDaybreak(cyberAccessProgram) && !managedMode) {
+        if (params.runMode && params.cyberAccessProgram) {
+          throw new Error("Codex Sub Agent reviews cannot use Daybreak. Select PwrAgent Sub Agent, or turn Daybreak off for this review.");
+        }
+        managedMode = true;
+      }
       if (reviewBackend === "codex" && !pinnedBranchReview) {
         const threadOverride = params.backend === "codex" ? overlay?.tokenMiserEnabled : undefined;
         legacyTokenMiserEnabled = this.host().resolveTokenMiserEnabledForOverride(threadOverride);
@@ -1143,6 +1155,7 @@ export class ManagedReviewService {
                   : overlay?.fastMode,
             }
           : {};
+      if (managedMode && cyberAccessProgram) requestedModelSettings.cyberAccessProgram = cyberAccessProgram;
       modelSettings = hasExplicitModelSettings(requestedModelSettings)
         ? await this.resolveReviewModelSettings(
             reviewBackend,
@@ -1338,16 +1351,21 @@ export class ManagedReviewService {
     } else if (acpReviewReservationKey) {
       this.host().reservedAcpStartThreadKeys.delete(acpReviewReservationKey);
     }
+    // Native review/start inherits the thread settings when no override was
+    // sent. Freeze them on this attempt without issuing a settings update.
+    // A managed child can use a different provider or its own defaults.
+    // Resolution can intentionally clear effort for a non-reasoning model.
+    const { model, reasoningEffort } = managedMode || hasExplicitModelSettings(params)
+      ? modelSettings
+      : overlay ?? {};
     const reviewSubAgentRecord: ReviewSubAgentRecord = {
       backend: reviewBackend,
       ...(checkoutRoot ? { checkoutRoot } : {}),
       createdAt: Date.now(),
       displayText: reviewTaskLabel(params.target),
       ...(modelSettings.fastMode !== undefined ? { fastMode: modelSettings.fastMode } : {}),
-      ...(modelSettings.model ? { model: modelSettings.model } : {}),
-      ...(modelSettings.reasoningEffort
-        ? { reasoningEffort: modelSettings.reasoningEffort }
-        : {}),
+      ...(model ? { model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       mode: managedMode ? "managed" : "native",
       ...(reviewContext ? { context: reviewContext } : {}),
       parentBackend: params.backend,
@@ -1419,11 +1437,13 @@ export class ManagedReviewService {
     // An explicitly picked reviewer applies to this review only. Persisting it
     // would repoint the whole thread — one Grok review would leave the thread
     // answering as Grok afterwards.
-    if (!launch && !reviewerOverridden && hasExplicitModelSettings(modelSettings)) {
+    // Cyber access is always this review's own; only the operator changes the thread's.
+    const { cyberAccessProgram: _reviewAccess, ...threadSettings } = modelSettings;
+    if (!launch && !reviewerOverridden && hasExplicitModelSettings(threadSettings)) {
       await this.context.stores.threads.setThreadModelSettings({
         backend: params.backend,
         threadId: result.threadId,
-        ...modelSettings,
+        ...threadSettings,
       });
     }
 
@@ -2008,7 +2028,6 @@ export class ManagedReviewService {
   }
 
   private scheduleReviewStart(params: {
-    continuation?: string;
     agentRequestKey?: string;
     agentAntigravityAccess?: AgentAntigravityReviewAccess;
     turnAttribution?: ReturnType<typeof delegatedTurnAttribution>;
@@ -2028,7 +2047,6 @@ export class ManagedReviewService {
 
     const now = Date.now();
     const pending: PendingReviewStartRecord = {
-      ...(params.continuation ? { continuation: params.continuation } : {}),
       ...(params.agentRequestKey ? { agentRequestKey: params.agentRequestKey } : {}),
       ...(params.agentAntigravityAccess ? { agentAntigravityAccess: params.agentAntigravityAccess } : {}),
       ...(params.turnAttribution ? { turnAttribution: params.turnAttribution } : {}),
@@ -2241,8 +2259,6 @@ export class ManagedReviewService {
               true,
               starting.turnAttribution,
               starting.agentAntigravityAccess,
-              undefined,
-              starting.continuation,
             );
           } catch (error) {
             if (error instanceof ThreadAlreadyActiveError) {
@@ -2397,6 +2413,30 @@ export class ManagedReviewService {
         error: error instanceof Error ? error.message : String(error),
       });
     }
+  }
+
+  private async resolveReviewCyberProgram(
+    request: Pick<StartReviewRequest, "backend" | "cyberAccessProgram" | "model">,
+    reviewBackend: AppServerBackendKind,
+    overlay: ThreadOverlayState | undefined,
+  ): Promise<CyberAccessProgram | undefined> {
+    const chosen = request.cyberAccessProgram;
+    const threadProgram = overlay?.cyberAccessProgram;
+    if (chosen || request.backend !== "codex" || reviewBackend !== "codex" || !threadProgram) return chosen;
+    const requested = request.model ?? overlay.model;
+    const sameModel = requested === overlay.model;
+    if (sameModel && isDaybreak(threadProgram)) return threadProgram;
+    const catalog = await this.host().readCodexDefaultModelsOnce("review-start").catch((error: unknown) => {
+      if (isDaybreak(threadProgram)) throw error;
+      return [];
+    });
+    const models = buildLaunchpadOptions("codex", catalog, { allowFallbackModels: false })?.models ?? [];
+    const id = requested && resolveModelOptionReference(models, requested).id;
+    return reviewCyberProgram({
+      threadProgram,
+      sameModel,
+      model: models.find((option) => requested ? option.id === id : option.current),
+    });
   }
 
   private async resolveReviewModelSettings(
@@ -3373,6 +3413,7 @@ export class ManagedReviewService {
         cwd,
         runMode: requestedRunMode,
         afterReview,
+        continuation,
         reviewBackend: requestedReviewBackend,
         model: requestedModel,
         reasoningEffort: requestedReasoningEffort,
@@ -3679,6 +3720,7 @@ export class ManagedReviewService {
           target,
           runMode,
           ...(afterReview ? { afterReview } : {}),
+          ...(continuation ? { continuation } : {}),
           delivery: "inline",
           ...(origin?.causalMessagingSource ? { messagingSource: origin.causalMessagingSource } : {}),
           ...(includeReviewBackend ? { reviewBackend } : {}),
@@ -3708,7 +3750,7 @@ export class ManagedReviewService {
       if (isAlreadyReviewed(prepared.target)) {
         return this.agentReviewRefused("already_reviewed");
       }
-      if (request.args.continuation && evaluateDesktopProviderAutomationPolicy({
+      if (continuation && evaluateDesktopProviderAutomationPolicy({
         provider: backend, callerOrigin: "automation",
       }).decision === "require_human_dispatch") {
         return threadOrchestrationFailure(
@@ -3724,7 +3766,6 @@ export class ManagedReviewService {
       if (claimRefusal) return this.agentReviewRefused(claimRefusal);
       const pending = this.scheduleReviewStart({
         agentRequestKey: requestKey,
-        continuation: request.args.continuation,
         agentAntigravityAccess,
         invokingTurnId,
         turnAttribution: ancestry,
@@ -3768,6 +3809,7 @@ export class ManagedReviewService {
       reviewBackend,
       runMode,
       afterReview,
+      continuation,
       model,
       reasoningEffort,
       serviceTier,
@@ -3785,7 +3827,7 @@ export class ManagedReviewService {
         backend: pending.backend,
         threadId: pending.threadId,
         pendingReviewId: pending.pendingReviewId,
-        ...(pending.continuation ? { continuation: pending.continuation } : {}),
+        ...(continuation ? { continuation } : {}),
         status: "scheduled",
         target,
         ...(runMode ? { runMode } : {}),
@@ -3798,7 +3840,7 @@ export class ManagedReviewService {
         ...(cwd ? { cwd } : {}),
         invokingTurnId: pending.invokingTurnId,
         createdAt: pending.createdAt,
-        message: pending.continuation
+        message: continuation
           ? `Review scheduled${providerDiffers && providerName ? ` on ${providerName}` : ""}. End this turn. PwrAgent will resume this thread after the review and any requested Auto-fix succeed. Do not schedule a follow-up.`
           : providerDiffers && providerName
             ? `Review scheduled to run on ${providerName}. Stop work and let this turn complete; PwrAgent will start the review automatically.`

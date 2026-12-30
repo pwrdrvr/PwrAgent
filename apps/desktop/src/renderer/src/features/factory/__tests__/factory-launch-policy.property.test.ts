@@ -22,15 +22,21 @@ it("opens the exact managed review when the turn has no ordinary message", async
 });
 
 it("never inherits a cost guarantee across a role change, including a fallback change", () => {
-  fc.assert(fc.property(fc.constantFrom(...(["decision", "investigation", "repair", "review", "fallback"] as const)), fc.nat(200), (role, bound) => {
-    const automation = { ...resolveFactoryProjectAutomation(), jevMaxUsd: 0, turnMaxUsd: bound };
-    const changed = changeLaunchModel({
-      tracked: true, daily: "3", turn: String(bound), jev: "0", ready: false, steps: [], automation, attest: true,
-    }, role, "another");
-    expect([changed.turn, changed.jev, changed.attest]).toEqual(["", "", false]);
-    expect(changed.automation.turnMaxUsd).toBeUndefined();
-    expect(changed.automation.jevMaxUsd).toBeUndefined();
-  }));
+  fc.assert(fc.property(
+    fc.constantFrom(...(["decision", "investigation", "repair", "review", "fallback"] as const)),
+    fc.nat(200),
+    fc.constantFrom("capped" as const, "unlimited" as const),
+    (role, bound, codingBudgetMode) => {
+      const automation = { ...resolveFactoryProjectAutomation(), jevMaxUsd: 0, turnMaxUsd: bound, codingBudgetMode };
+      const changed = changeLaunchModel({
+        tracked: true, daily: "3", turn: String(bound), codingBudgetMode, jev: "0", ready: false, steps: [], automation, attest: true,
+      }, role, "another");
+      expect([changed.turn, changed.jev, changed.attest, changed.codingBudgetMode]).toEqual(["", "", false, "capped"]);
+      expect(changed.automation.turnMaxUsd).toBeUndefined();
+      expect(changed.automation.jevMaxUsd).toBeUndefined();
+      expect(changed.automation.codingBudgetMode).toBeUndefined();
+    },
+  ));
 });
 
 it("uses one indexed pass and lists each owner reference once even when peers repeat rows", () => {

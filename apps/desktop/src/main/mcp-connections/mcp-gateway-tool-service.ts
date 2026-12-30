@@ -9,6 +9,7 @@ import {
   MCP_CONNECTION_TOOL_MAX_TOTAL_TIMEOUT_MS,
   MCP_CONNECTION_TOOL_TIMEOUT_MS,
   MCP_DISCOVERY_RESPONSE_GRACE_MS,
+  MCP_GATEWAY_MULTI_SEARCH_CONNECTION_TIMEOUT_MS,
   MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS,
   progressExtendedTimeout,
 } from "./mcp-connection-timeouts";
@@ -48,7 +49,8 @@ export type McpGatewaySearchResult = {
 };
 
 export type McpGatewayToolServiceOptions = {
-  connections: Pick<McpConnectionGatewayService, "requestGatewayToolOperation">;
+  connections: Pick<McpConnectionGatewayService, "requestGatewayToolOperation">
+    & Partial<Pick<McpConnectionGatewayService, "observeGatewaySelection">>;
   /** Must check active turn, actor permissions and the latest saved selection. */
   selectedConnections: (context: AgentToolCallContext) => Promise<string[]>;
   /** Trusted host identity, never supplied by tool arguments. */
@@ -201,7 +203,7 @@ export class McpGatewayToolService {
     }
     const resultBudget = includeLargeSchema ? MAX_ACP_GATEWAY_PAYLOAD_BYTES : MAX_SEARCH_RESULT_BYTES;
     return await this.run(context, MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS, async (signal, deadlineAt) => {
-      const selected = await this.options.selectedConnections(context);
+      const selected = await this.readSelection(args.connectionId, context, signal);
       if (args.connectionId && !selected.includes(args.connectionId)) throw new Error("This connection is not selected for the calling thread.");
       const ids = args.connectionId ? [args.connectionId] : [...new Set(selected)];
       if (ids.length > 64) throw new Error("Specify a connectionId when searching more than 64 selected connections.");
@@ -222,16 +224,43 @@ export class McpGatewayToolService {
         : context.backend === "claude"
           ? { listTool: "ListMcpResourcesTool" as const, readTool: "ReadMcpResourceTool" as const }
           : undefined;
+      const perConnectionTimeoutMs = !args.connectionId && ids.length > 1
+        ? MCP_GATEWAY_MULTI_SEARCH_CONNECTION_TIMEOUT_MS
+        : MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS;
+      const boundPerConnection = perConnectionTimeoutMs < MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS;
       // Bounded fan-out; one slow server must not consume every socket.
       let next = 0;
       await Promise.all(Array.from({ length: Math.min(4, ids.length) }, async () => {
         while (next < ids.length) {
           const connectionId = ids[next++];
+          let connectionTimer: ReturnType<typeof setTimeout> | undefined;
           try {
             await this.requireSelected(connectionId, context, signal);
+            const now = Date.now();
+            const connectionDeadlineAt = boundPerConnection
+              ? Math.min(deadlineAt, now + perConnectionTimeoutMs)
+              : deadlineAt;
+            let connectionSignal = signal;
+            if (boundPerConnection) {
+              const remainingMs = Math.max(0, connectionDeadlineAt - now);
+              const cappedByMultiSearch = now + perConnectionTimeoutMs <= deadlineAt;
+              const controller = new AbortController();
+              const timeoutMs = Math.max(1, remainingMs + MCP_DISCOVERY_RESPONSE_GRACE_MS);
+              connectionTimer = setTimeout(() => {
+                controller.abort(new DOMException(
+                  cappedByMultiSearch
+                    ? `Discovery timed out after ${Math.round(perConnectionTimeoutMs / 1_000)}s during multi-connection search. Specify connectionId to search with the full timeout.`
+                    : "Discovery deadline expired during search.",
+                  "TimeoutError",
+                ));
+              }, timeoutMs);
+              connectionTimer.unref();
+              connectionSignal = AbortSignal.any([signal, controller.signal]);
+            }
             const listed = await this.options.connections.requestGatewayToolOperation({
-              connectionId, scopeKey: this.scopeKey(context), operation: "gateway/tools/list", signal, deadlineAt,
-              onSignInRequired: this.signInElicitation(connectionId, context, signal),
+              connectionId, scopeKey: this.scopeKey(context), operation: "gateway/tools/list",
+              signal: connectionSignal, deadlineAt: connectionDeadlineAt,
+              onSignInRequired: this.signInElicitation(connectionId, context, connectionSignal),
               // A skill is a resource, so only a backend with a resource reader asks.
               ...(resourceTools || readsContext ? { skills: true } : {}),
               ...(readsContext ? { contextOnToolListError: true } : {}),
@@ -263,10 +292,12 @@ export class McpGatewayToolService {
           } catch (error) {
             signal.throwIfAborted();
             unavailable.push({ connectionId, message: (error instanceof Error ? error.message : String(error)).slice(0, 180) });
+          } finally {
+            clearTimeout(connectionTimer);
           }
         }
       }));
-      const current = new Set(await this.options.selectedConnections(context));
+      const current = new Set(await this.readSelection(args.connectionId, context, signal));
       signal.throwIfAborted();
       const terms = args.query.toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter(Boolean);
       const scoreText = (text: string): number => {
@@ -518,9 +549,18 @@ export class McpGatewayToolService {
     return this.options.scopeKey?.(context) ?? JSON.stringify(["gateway", context.backend, context.threadId]);
   }
 
+  private async readSelection(id: string | undefined, context: AgentToolCallContext, signal: AbortSignal) {
+    // Pin the binding before the async host check. A rejected request never
+    // reaches the broker, and a general search does not target omitted tools.
+    const denied = id && this.options.connections.observeGatewaySelection?.(id, this.scopeKey(context));
+    const selected = await this.options.selectedConnections(context);
+    if (id && denied && !signal.aborted && !selected.includes(id)) await denied();
+    return selected;
+  }
+
   private async requireSelected(id: string, context: AgentToolCallContext, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
-    if (!(await this.options.selectedConnections(context)).includes(id)) {
+    if (!(await this.readSelection(id, context, signal)).includes(id)) {
       if (context.recheckScriptAccess) throw new ScriptToolError("CAPABILITY_DENIED");
       throw new Error("This connection is no longer selected for the calling thread.");
     }

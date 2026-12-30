@@ -1,29 +1,72 @@
-// A successful handshake alone says nothing about a flapping route. Count
-// stability from the first applied snapshot and never reset it on updates.
-export class RetrySchedule {
-  private failures = 0;
-  private liveSince?: number;
-
-  applied() {
-    this.liveSince ??= Date.now();
-  }
-
-  failed() {
-    if (this.liveSince !== undefined && Date.now() - this.liveSince >= 10000) this.failures = 0;
-    this.liveSince = undefined;
-    const ceiling = Math.min(30000, 1000 * 2 ** Math.min(this.failures, 5));
-    this.failures++;
-    return Math.floor(ceiling * (1 + Math.random()) / 2);
-  }
-}
-
 type Route = {
   state: string;
   issue?: string;
   viewer?: { dashboard: boolean; checkLiveness(): void };
   reconnect?: () => void;
+  /** Dial again after a refusal. Only coming back to the app asks for that. */
+  retry?: () => void;
+  /** Give up the connection, and dial again only when told to. */
+  drop?: () => void;
   load?: () => Promise<void>;
+  wakeRead?: (manual?: boolean) => boolean;
 };
+
+/** One delayed read. A new network can shorten our wait, never the owner's. */
+export class ReadRetry {
+  private timer?: ReturnType<typeof setTimeout>;
+  private failures = 0;
+  private due = 0;
+  private earliest = 0;
+  private read?: () => void;
+
+  get pending() { return this.read !== undefined; }
+  get waitingForOwner() { return this.pending && performance.now() < this.earliest; }
+
+  clear() {
+    clearTimeout(this.timer);
+    this.read = undefined;
+  }
+
+  reset() {
+    this.clear();
+    this.failures = 0;
+  }
+
+  private arm(delay: number) {
+    clearTimeout(this.timer);
+    this.due = performance.now() + delay;
+    this.timer = setTimeout(() => {
+      const read = this.read;
+      this.read = undefined;
+      read?.();
+    }, Math.min(0x7fffffff, delay));
+  }
+
+  schedule(read: () => void, hint = 0, initial = 2000) {
+    // An expired continuation can also request a head retry. Coalescing
+    // the work must preserve the owner's wait on the first request.
+    const now = performance.now();
+    this.earliest = Math.max(this.pending ? this.earliest : 0, now + hint);
+    this.read = read;
+    this.arm(Math.max(this.earliest - now, Math.min(30000, initial * 2 ** Math.min(5, this.failures++))));
+  }
+
+  wake = (manual = false) => {
+    if (!this.read) return false;
+    this.failures = 0;
+    const now = performance.now();
+    const delay = Math.max(this.earliest - now, manual ? 0 : 1000);
+    if (manual && !delay) {
+      const read = this.read;
+      this.clear();
+      read();
+    } else if (now + delay < this.due) this.arm(delay);
+    return true;
+  };
+}
+
+/** How long a hidden app keeps its connections. Its content stays either way. */
+export const hiddenGrace = 5000;
 
 // One outstanding recheck per dashboard. A read returning a head is not
 // enough: the owner settles after the associated range and feed are ready.
@@ -57,6 +100,7 @@ export class DashboardRecheck {
     for (const observer of this.observers) observer(true);
     for (const route of this.waiting) {
       if (route.reconnect) route.reconnect();
+      else if (route.wakeRead?.(true)) continue;
       // A failed private page can leave an issue while still catching up.
       // Otherwise a connecting route already has a read under way.
       else if (route.state === "Live" || route.issue) void route.load?.();
@@ -110,7 +154,7 @@ export class DashboardSupervisor {
   }
 
   private drain() {
-    while (!this.signal.aborted && !document.hidden && this.running < 4 && this.pending.length) {
+    while (this.pending.length && this.running < 4 && !this.signal.aborted && !document.hidden) {
       const dial = this.pending.shift()!;
       this.running++;
       void dial().finally(() => {
@@ -127,7 +171,7 @@ export class DashboardSupervisor {
     if (elapsed >= 0 && elapsed < 500) {
       // The first PONG may predate the final path change. Check once
       // more at the end of the window without repeating offline retries.
-      if (this.trailingProbe === undefined && this.routes.some(route => route.state === "Live")) {
+      if (this.trailingProbe === undefined && this.routes.some(route => route.viewer)) {
         this.trailingProbe = setTimeout(() => {
           this.trailingProbe = undefined;
           if (!document.hidden && this.hiddenAt === undefined) this.probeLive(Date.now());
@@ -139,13 +183,17 @@ export class DashboardSupervisor {
     this.trailingProbe = undefined;
     this.lastWake = now;
     this.probeLive(now);
-    for (const route of this.routes) if (route.state === "Offline") route.reconnect?.();
+    for (const route of this.routes) {
+      if (route.state === "Offline") route.reconnect?.();
+      else route.wakeRead?.();
+    }
     this.drain();
   };
 
   private probeLive(now: number) {
     for (const route of this.routes) {
-      if (route.state === "Live" && route.viewer) {
+      // A link can die while its first list is still loading.
+      if (route.viewer) {
         this.probes.set(route, now);
         route.viewer.checkLiveness();
       }
@@ -162,30 +210,29 @@ export class DashboardSupervisor {
     return elapsed >= 0 && elapsed <= 4000;
   }
 
-  // Only an established, read-only dashboard can survive a short absence.
-  // Recheck elapsed time on return because WebKit may suspend JS timers.
-  hide(expire: () => void) {
-    if (this.hiddenAt !== undefined) return true;
-    const route = this.routes[0];
-    if (this.routes.length !== 1 || route?.state !== "Live" || !route.viewer?.dashboard) return false;
+  /** Keep every connection for a short absence. Then drop them and wait. */
+  hide() {
+    if (this.hiddenAt !== undefined) return;
     this.hiddenAt = Date.now();
-    this.suspend = setTimeout(expire, 5000);
-    return true;
+    this.suspend = setTimeout(this.drop, hiddenGrace);
   }
 
+  private drop = () => { for (const route of this.routes) route.drop?.(); };
+
+  // Recheck elapsed time on return because WebKit may suspend JS timers. A
+  // socket from before a longer absence can look open and be dead.
   resume() {
-    if (this.hiddenAt === undefined) {
-      // Interactive sign-in preserves the dashboard without arming hide().
-      // Retry timers can still have enqueued work while WebKit was hidden.
-      this.drain();
-      return;
+    if (this.hiddenAt !== undefined) {
+      const elapsed = Date.now() - this.hiddenAt;
+      clearTimeout(this.suspend);
+      if (elapsed < 0 || elapsed >= hiddenGrace) this.drop();
+      this.hiddenAt = undefined;
+      this.lastWake = -Infinity;
+      this.wake();
+      for (const route of this.routes) route.retry?.();
     }
-    const elapsed = Date.now() - this.hiddenAt;
-    clearTimeout(this.suspend);
-    if (elapsed < 0 || elapsed >= 5000) return false;
-    this.hiddenAt = undefined;
-    this.lastWake = -Infinity;
-    this.wake();
-    return true;
+    // Interactive sign-in hides the page without arming hide(). Retry timers
+    // can still have enqueued work while WebKit was hidden.
+    this.drain();
   }
 }

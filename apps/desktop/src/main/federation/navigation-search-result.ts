@@ -73,6 +73,7 @@ export const NAVIGATION_SEARCH_RESULT_POLICY = {
   hasActiveSubAgent: "strip",
   hasBackgroundTasks: "strip",
   hasAgentCommands: "strip",
+  scheduledReturn: "strip",
   inbox: "project",
   primaryGitRepository: "strip",
   prAutoDispatchEnabled: "strip",

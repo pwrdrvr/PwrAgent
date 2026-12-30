@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { operatorWaitMatchesFilter, threadTodoMatchesFilter } from "../thread-todo-filters";
-import type { OperatorWait } from "../../operator-requests/operator-waits";
+import type { OperatorWait } from "@pwragent/shared/operator-waits";
 
 const todo: ThreadTodo = { id: "todo", backend: "codex", threadId: "thread", kind: "review", status: "open", title: "Start a review", createdAt: 1, updatedAt: 1 };
 const wait: OperatorWait = { key: "wait", kind: "question", backend: "codex", threadId: "thread", threadKey: "codex:thread", title: "Choose a branch", createdAt: 1 };

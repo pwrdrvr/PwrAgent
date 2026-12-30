@@ -1689,6 +1689,44 @@ describe("observeTooltipAnchor native geometry", () => {
     target.remove();
   });
 
+  it("checks the live chip when a WebSocket observation arrives after the QUIC tooltip refresh", () => {
+    const callbacks: IntersectionObserverCallback[] = [];
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(callback: IntersectionObserverCallback) { callbacks.push(callback); }
+      observe(): void {}
+      disconnect(): void {}
+    });
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation(callback => frames.push(callback));
+    const target = document.createElement("span");
+    document.body.append(target);
+    const refreshed = { ...baseline, right: 270 };
+    let live = rect(refreshed);
+    const relocated: boolean[] = [];
+    const stop = observeTooltipAnchor(target, baseline, () => null, (observed = live) => {
+      relocated.push(!anchorRectsMatch(observed, refreshed));
+    });
+    const deliverOldBox = () => callbacks[0]!([{
+      target, boundingClientRect: rect(baseline), intersectionRatio: 0.9,
+    } as unknown as IntersectionObserverEntry], {} as IntersectionObserver);
+    try {
+      stop.updateBaseline(refreshed);
+      deliverOldBox();
+      expect(relocated).toEqual([false]);
+      // A real move before the next frame still dismisses the tooltip.
+      live = rect(baseline);
+      deliverOldBox();
+      expect(relocated).toEqual([false, true]);
+      frames[0]!(0);
+      deliverOldBox();
+      expect(relocated).toEqual([false, true]);
+      expect(callbacks).toHaveLength(2);
+    } finally {
+      stop();
+      target.remove();
+    }
+  });
+
   it("ignores floating-point roundoff and still detects a 1/64-pixel move", () => {
     expect(anchorRectsMatch({ ...baseline, top: 100 + 1e-13 }, baseline)).toBe(true);
     expect(anchorRectsMatch({ ...baseline, left: 200 + 1 / 64 }, baseline)).toBe(false);
@@ -1734,5 +1772,225 @@ describe("observeTooltipAnchor native geometry", () => {
       if (previousPlatform === undefined) delete document.documentElement.dataset.platform;
       else document.documentElement.dataset.platform = previousPlatform;
     }
+  });
+
+  it("mounts no anchor observers and causes no owner re-renders while a hover delay waits or cancels on scroll", () => {
+    vi.useFakeTimers();
+    let resizeConstructions = 0;
+    let intersectionConstructions = 0;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor() { resizeConstructions += 1; }
+      observe(): void {}
+      disconnect(): void {}
+    });
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor() { intersectionConstructions += 1; }
+      observe(): void {}
+      disconnect(): void {}
+    });
+    let renders = 0;
+    function DelayProbe() {
+      renders += 1;
+      const tooltip = useViewportTooltip({
+        className: "pr-status-card",
+        interactive: { onPointerEnter: () => {}, onPointerLeave: () => {} },
+      });
+      return (
+        <div data-testid="lane">
+          <button
+            type="button"
+            onMouseEnter={(event) => tooltip.showAfterDelay(event.currentTarget, "Row card")}
+          >
+            Row
+          </button>
+          {tooltip.tooltipNode}
+        </div>
+      );
+    }
+    render(<DelayProbe />);
+    const lane = screen.getByTestId("lane");
+    const button = screen.getByRole("button", { name: "Row" });
+    let top = 120;
+    button.getBoundingClientRect = () => rectangle({ left: 20, top, width: 160, height: 32 });
+    lane.getBoundingClientRect = () => rectangle({ width: 300, height: 400 });
+
+    const rendersAfterMount = renders;
+    fireEvent.mouseMove(button, { clientX: 60, clientY: 130 });
+    fireEvent.mouseEnter(button);
+    // Scroll moves the button out from under the stationary pointer, cancelling the delay.
+    top = 40;
+    fireEvent.scroll(lane);
+    act(() => vi.advanceTimersByTime(TOOLTIP_HOVER_DELAY_MS * 2));
+
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    expect(renders).toBe(rendersAfterMount);
+    expect(resizeConstructions).toBe(0);
+    expect(intersectionConstructions).toBe(0);
+  });
+
+  it("follows a held trigger across scroll steps without re-rendering its owner or recreating observers", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom("pointer" as const, "focus" as const),
+        fc.array(fc.integer({ min: 1, max: 6 }), { minLength: 2, maxLength: 6 }),
+        (heldBy, deltas) => {
+          mockAnchorRectangleFromLayout();
+          let resizeConstructions = 0;
+          let resizeDisconnects = 0;
+          vi.stubGlobal("ResizeObserver", class {
+            constructor() { resizeConstructions += 1; }
+            observe(): void {}
+            disconnect(): void { resizeDisconnects += 1; }
+          });
+          vi.stubGlobal("IntersectionObserver", class {
+            observe(): void {}
+            disconnect(): void {}
+          });
+          let renders = 0;
+          function FollowProbe() {
+            renders += 1;
+            const tooltip = useViewportTooltip({
+              className: "pinned-card",
+              interactive: { onPointerEnter: () => {}, onPointerLeave: () => {} },
+            });
+            return (
+              <div data-testid="lane">
+                <button
+                  type="button"
+                  onClick={(event) => tooltip.show(event.currentTarget, "Stack")}
+                >
+                  Stack
+                </button>
+                {tooltip.tooltipNode}
+              </div>
+            );
+          }
+          render(<FollowProbe />);
+          try {
+            const lane = screen.getByTestId("lane");
+            const anchor = screen.getByRole("button", { name: "Stack" });
+            lane.style.overflowY = "hidden";
+            let anchorTop = 100;
+            anchor.getBoundingClientRect = () => rectangle({ left: 20, top: anchorTop, width: 160, height: 60 });
+            lane.getBoundingClientRect = () => rectangle({ width: 300, height: 400 });
+
+            fireEvent.click(anchor);
+            if (heldBy === "focus") {
+              act(() => anchor.focus());
+            } else {
+              fireEvent.mouseMove(anchor, { clientX: 50, clientY: 155 });
+            }
+            const card = screen.getByRole("tooltip");
+            const initialTop = Number.parseFloat(card.style.top);
+            const rendersBeforeScroll = renders;
+            const resizesBeforeScroll = resizeConstructions;
+            const disconnectsBeforeScroll = resizeDisconnects;
+
+            let moved = 0;
+            for (const delta of deltas) {
+              moved += delta;
+              anchorTop = 100 + moved;
+              fireEvent.scroll(lane);
+              expect(card.style.top).toBe(`${initialTop + moved}px`);
+            }
+
+            expect(renders).toBe(rendersBeforeScroll);
+            expect(resizeConstructions).toBe(resizesBeforeScroll);
+            expect(resizeDisconnects).toBe(disconnectsBeforeScroll);
+          } finally {
+            cleanup();
+            vi.restoreAllMocks();
+            vi.unstubAllGlobals();
+          }
+        },
+      ),
+      { numRuns: 5 },
+    );
+  });
+
+  it("caches clipping ancestors across scrolls and invalidates on ancestor overflow change", async () => {
+    mockAnchorRectangleFromLayout();
+    let computedStyleCalls = 0;
+    const origGetComputedStyle = window.getComputedStyle.bind(window);
+    vi.spyOn(window, "getComputedStyle").mockImplementation((el) => {
+      computedStyleCalls += 1;
+      return origGetComputedStyle(el);
+    });
+
+    function DeepLaneFixture() {
+      const tooltip = useViewportTooltip({
+        className: "pinned-card",
+        interactive: { onPointerEnter: () => {}, onPointerLeave: () => {} },
+      });
+      return (
+        <div data-testid="lane" style={{ overflowY: "auto" }}>
+          <div data-testid="inner-clip">
+            <div>
+              <div>
+                <div>
+                  <button
+                    type="button"
+                    onClick={(event) => tooltip.show(event.currentTarget, "Stack")}
+                  >
+                    Stack
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+          {tooltip.tooltipNode}
+        </div>
+      );
+    }
+
+    render(<DeepLaneFixture />);
+    const lane = screen.getByTestId("lane");
+    const innerClip = screen.getByTestId("inner-clip");
+    const anchor = screen.getByRole("button", { name: "Stack" });
+    let anchorTop = 120;
+    anchor.getBoundingClientRect = () => rectangle({ left: 20, top: anchorTop, width: 140, height: 32 });
+    lane.getBoundingClientRect = () => rectangle({ width: 300, height: 600 });
+    innerClip.getBoundingClientRect = () => rectangle({ left: 0, top: 0, width: 300, height: 100 });
+
+    fireEvent.click(anchor);
+    act(() => anchor.focus());
+    expect(screen.getByRole("tooltip")).toBeInTheDocument();
+
+    // First scroll populates the clipping-ancestor cache; the next 39 scrolls
+    // make zero additional `getComputedStyle` calls (O(1) per scroll).
+    computedStyleCalls = 0;
+    anchorTop = 122;
+    fireEvent.scroll(lane);
+    const callsAfterFirstScroll = computedStyleCalls;
+    expect(callsAfterFirstScroll).toBeGreaterThan(0);
+
+    for (let step = 2; step <= 40; step += 1) {
+      anchorTop = 120 + step * 2;
+      fireEvent.scroll(lane);
+    }
+    expect(computedStyleCalls).toBe(callsAfterFirstScroll);
+    expect(screen.getByRole("tooltip")).toBeInTheDocument();
+
+    // Mutating an ancestor's overflow style invalidates the cache so a newly
+    // clipping ancestor hides the out-of-bounds anchor on the next scroll.
+    act(() => {
+      innerClip.style.overflowY = "hidden";
+    });
+    await act(async () => {});
+    anchorTop = 210;
+    fireEvent.scroll(lane);
+    expect(computedStyleCalls).toBeGreaterThan(callsAfterFirstScroll);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  });
+
+  it("places a tooltip without looping when getBoundingClientRect omits right and bottom", () => {
+    render(<TooltipFixture />);
+    const button = screen.getByRole("button");
+    button.getBoundingClientRect = () => ({ left: 40, top: 80, width: 120, height: 28 } as DOMRect);
+
+    fireEvent.mouseEnter(button);
+    const tooltip = screen.getByRole("tooltip");
+    expect(Number.isFinite(Number.parseFloat(tooltip.style.left))).toBe(true);
+    expect(Number.isFinite(Number.parseFloat(tooltip.style.top))).toBe(true);
   });
 });

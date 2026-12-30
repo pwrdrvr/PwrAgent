@@ -11,6 +11,7 @@ import type {
 } from "../../../shared/heap-snapshot";
 import { getMainLogger } from "../../log";
 import { HEAP_CAPTURE_COMPLETION_FILE } from "../../diagnostics/diagnostic-capture-retention";
+import { writeHeapSnapshotFile, writeRendererHeapSnapshot } from "./heap-snapshot-file";
 
 const logger = getMainLogger("pwragent:heap-snapshot");
 
@@ -28,18 +29,9 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function statBytes(filePath: string): Promise<number> {
-  try {
-    return (await fs.stat(filePath)).size;
-  } catch {
-    return 0;
-  }
-}
-
 export type CaptureHeapSnapshotOptions = CaptureHeapSnapshotRequest & {
   outputRoot: string;
-  /** The window that asked; omit to capture main only. */
-  target?: HeapSnapshotTarget;
+  /** The window that asked. Required for renderer capture. */
   webContents?: WebContents;
   createdAt?: Date;
   sessionId?: string;
@@ -65,45 +57,19 @@ export async function captureHeapSnapshot(
   await fs.mkdir(options.outputRoot, { recursive: true });
   await fs.mkdir(sessionDirectory);
 
-  if (target === "main" || target === "both") {
-    const filename = "main.heapsnapshot";
+  for (const process of ["main", "renderer"] as const) {
+    if (target !== "both" && target !== process) continue;
+    const filename = `${process}.heapsnapshot`;
     const filePath = path.join(sessionDirectory, filename);
     try {
-      // Synchronous and stop-the-world; that is the only API V8 gives us for
-      // the main process, and a manual capture is an explicit operator action.
-      v8.writeHeapSnapshot(filePath);
-      artifacts.push({
-        process: "main",
-        filename,
-        path: filePath,
-        bytes: await statBytes(filePath),
-      });
+      const bytes = process === "main"
+        ? await writeHeapSnapshotFile(filePath, (staging) => { v8.writeHeapSnapshot(staging); })
+        : await writeRendererHeapSnapshot(options.webContents, filePath);
+      artifacts.push({ process, filename, path: filePath, bytes });
     } catch (error) {
-      errors.push(`main: ${errorMessage(error)}`);
-      logger.warn("main-heap-snapshot-failed", { error: errorMessage(error) });
-    }
-  }
-
-  if (target === "renderer" || target === "both") {
-    const filename = "renderer.heapsnapshot";
-    const filePath = path.join(sessionDirectory, filename);
-    if (!options.webContents || options.webContents.isDestroyed()) {
-      errors.push("renderer: no live window to capture");
-    } else {
-      try {
-        await options.webContents.takeHeapSnapshot(filePath);
-        artifacts.push({
-          process: "renderer",
-          filename,
-          path: filePath,
-          bytes: await statBytes(filePath),
-        });
-      } catch (error) {
-        errors.push(`renderer: ${errorMessage(error)}`);
-        logger.warn("renderer-heap-snapshot-failed", {
-          error: errorMessage(error),
-        });
-      }
+      const message = errorMessage(error);
+      errors.push(`${process}: ${message}`);
+      logger.warn(`${process}-heap-snapshot-failed`, { error: message });
     }
   }
 
@@ -114,7 +80,7 @@ export async function captureHeapSnapshot(
     artifacts,
     errors,
   };
-  if (errors.length === 0 && artifacts.every(({ bytes }) => bytes > 0)) {
+  if (errors.length === 0 && artifacts.length > 0) {
     // Publish only after every requested snapshot has finished. Previous
     // versions left no durable way to distinguish a partial manual capture.
     await fs.writeFile(path.join(sessionDirectory, HEAP_CAPTURE_COMPLETION_FILE), JSON.stringify({

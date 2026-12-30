@@ -88,6 +88,43 @@ describe("Star Map review setup Auto-fix", () => {
     expect(onSubmit).toHaveBeenLastCalledWith(expect.objectContaining({ afterReview: "auto-fix" }));
   });
 
+  it("sends the next step with Enter, but not while an input method is composing", () => {
+    const onSubmit = vi.fn();
+    const onCancel = vi.fn();
+    render(<div className="star-map-chat-card"><StarMapReviewSetup busy={false} backend={backend(true)} directories={[]}
+      nextStepSupported onCancel={onCancel} onSubmit={onSubmit} submitting={false} thread={thread} /></div>);
+    // Enter on the suggestion fills the field instead of starting the review.
+    fireEvent.keyDown(screen.getByRole("button", { name: "Use next step: Make a PR" }), { key: "Enter" });
+    expect(onSubmit).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Use next step: Make a PR" }));
+    const field = screen.getByRole("textbox", { name: "Then, after the review" });
+    expect(field).toHaveValue("Make a PR");
+    expect(field).toHaveFocus();
+    fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(field, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(field, { key: "Enter", shiftKey: true });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      afterReview: "auto-fix", continuation: "Make a PR",
+    }));
+  });
+
+  it.each([
+    [undefined, false], ["open", false], ["merged", true], ["closed", true],
+  ] as const)("suggests a PR beside one that is %s: %s", (lifecycleState, suggested) => {
+    render(<StarMapReviewSetup busy={false} backend={backend(true)} directories={[]} nextStepSupported
+      onCancel={vi.fn()} onSubmit={vi.fn()} submitting={false}
+      thread={{ ...thread, prs: [{ url: "https://github.com/example/repo/pull/7", number: 7, lifecycleState }] } as NavigationThreadSummary} />);
+    expect(Boolean(screen.queryByRole("button", { name: "Use next step: Make a PR" }))).toBe(suggested);
+  });
+
+  it("offers no next step on a thread another machine owns", () => {
+    renderSetup(true);
+    expect(screen.queryByRole("textbox", { name: "Then, after the review" })).not.toBeInTheDocument();
+  });
+
   it("offers no switch and sends no choice to an owner without the capability", () => {
     const onSubmit = renderSetup(false);
     expect(screen.queryByRole("switch", { name: "Auto-fix findings" })).not.toBeInTheDocument();

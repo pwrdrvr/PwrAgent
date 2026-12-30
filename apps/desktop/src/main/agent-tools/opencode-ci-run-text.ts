@@ -10,6 +10,7 @@ const PR_AUTOMATION_SUMMARY = {
   autoFixAllowed: "boolean",
   autoFixEnabled: "boolean",
   autoFixActive: "boolean",
+  autoFixHold: 512,
   autoFixPending: null,
   watches: null,
   reviewReadiness: null,

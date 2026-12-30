@@ -85,20 +85,25 @@ describe("native bridge catalog continuations", () => {
     expect(order.slice(0, 2)).toEqual(["attach", "describe"]);
   });
 
-  it("isolates overlapping reads with identical upstream cursors and out-of-order responses", async () => {
+  it.each(["same-upstream-cursor", ""])("isolates overlapping reads with upstream cursor %j and out-of-order responses", async (cursor) => {
     const releases: Array<() => void> = [];
     const gates = [0, 1].map(() => new Promise<void>((resolve) => { releases.push(resolve); }));
     const initialDeadlines: number[] = [];
     const continuationDeadlines: number[] = [];
-    bridge.request.mockImplementation(async (operation: string, params?: { cursor?: string }, _signal?: AbortSignal, deadlineAt?: number) => {
+    const reads = new Map<number, string>();
+    bridge.request.mockImplementation(async (
+      operation: string, params?: { cursor?: string }, _signal?: AbortSignal, deadlineAt?: number, discoveryId?: string,
+    ) => {
       if (operation === "describe") return { tools: true };
-      if (!params?.cursor) {
+      if (params?.cursor === undefined) {
         const index = initialDeadlines.length;
         initialDeadlines.push(deadlineAt!);
+        if (discoveryId) reads.set(deadlineAt!, discoveryId);
         await gates[index];
-        return { tools: [], nextCursor: "same-upstream-cursor" };
+        return { tools: [], nextCursor: cursor };
       }
-      expect(params.cursor).toBe("same-upstream-cursor");
+      expect(params.cursor).toBe(cursor);
+      expect(discoveryId).toBe(reads.get(deadlineAt!));
       continuationDeadlines.push(deadlineAt!);
       return tail;
     });
@@ -115,6 +120,7 @@ describe("native bridge catalog continuations", () => {
       const firstPage = await first;
       expect(firstPage.nextCursor).toBeDefined();
       expect(secondPage.nextCursor).toBeDefined();
+      expect(firstPage.nextCursor).not.toBe(secondPage.nextCursor);
       now += 10_000;
       await expect(Promise.all([
         client.listTools({ cursor: firstPage.nextCursor }),
@@ -122,6 +128,7 @@ describe("native bridge catalog continuations", () => {
       ])).resolves.toEqual([tail, tail]);
       expect(initialDeadlines).toEqual([1_060_000, 1_065_000]);
       expect(continuationDeadlines).toEqual(initialDeadlines);
+      expect(new Set(reads.values()).size).toBe(2);
     } finally {
       for (const release of releases) release();
     }
@@ -446,6 +453,17 @@ describe("native bridge skills", () => {
     expect(bridge.request).toHaveBeenCalledWith("skills/list", { cursor: "page-1" }, expect.any(AbortSignal));
     expect(bridge.request).toHaveBeenCalledWith("skills/get", { uri: page.skills[0].uri }, expect.any(AbortSignal));
     expect(bridge.request).toHaveBeenCalledWith("resources/directory/read", { uri: "skill://fixture.dev/triage/" }, expect.any(AbortSignal));
+  });
+
+  it("keeps skills readable when the server excludes directory reads", async () => {
+    bridge.request.mockImplementation(async (operation: string) => operation === "describe"
+      ? { skills: true, resources: true, capabilities: { resources: {}, extensions: { [SKILLS]: { directoryRead: false } } } }
+      : { skills: [] });
+    const client = await openBridge();
+    expect(await listSkills(client)).toMatchObject({ skills: [] });
+    await expect(client.request({ method: "resources/directory/read", params: { uri: "skill://fixture/" } } as never, ResultSchema))
+      .rejects.toMatchObject({ code: -32601 });
+    expect(bridge.request).not.toHaveBeenCalledWith("resources/directory/read", expect.anything(), expect.anything());
   });
 
   it("offers no skills for a server without them, and never asks the owner", async () => {

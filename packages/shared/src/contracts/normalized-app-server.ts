@@ -700,14 +700,14 @@ export type AppServerBackgroundTask = {
 
 /**
  * A turn a backend scheduled in its own session and will start by itself:
- * Claude Code's dynamic /loop wake-up (`ScheduleWakeup`) or a session cron
+ * Antigravity's schedule, Claude Code's dynamic /loop wake-up (`ScheduleWakeup`) or a session cron
  * (`CronCreate`). It lives in the backend's process and ends with it, and
  * only the backend's agent can cancel it.
  */
 export type AppServerBackendWake = {
   /** The backend's own id for the wake. */
   id: string;
-  origin: "loop_wakeup" | "cron";
+  origin: "loop_wakeup" | "cron" | "antigravity_schedule";
   /** 5-field cron in the owner's local time. Empty until the backend reports it. */
   schedule: string;
   /** The backend's own wording for a recurring schedule, such as `every 5 minutes`. */
@@ -1477,6 +1477,14 @@ export type AppServerThreadReplayPagination = {
   supportsPagination: boolean;
   hasPreviousPage: boolean;
   previousCursor?: string;
+  /** A bounded remote view. Only full replay supplies detailed rows and media. */
+  window?: {
+    membership: string;
+    deferred: boolean;
+    /** Local handles for checking individual messages without moving the live page. */
+    points?: { id: string; turnId: string; cursor: string }[];
+    fragments: { id: string; turnId: string; bytes: number; trailingBytes: number; partial: boolean }[];
+  };
 };
 
 export type AppServerThreadReplay = {
@@ -2283,6 +2291,8 @@ export type ThreadToolInvocationRecord = {
   outputTruncated: boolean;
   outputState?: ThreadToolInvocationOutputState;
   source?: ThreadToolInvocationSource;
+  /** Distinct later completions, including calls omitted from incident history. */
+  laterTripCount?: number;
   noisy: boolean;
   noisyReason?: string;
   suggestedPrompt?: string;
@@ -3324,6 +3334,11 @@ export type AppServerNotification =
       params: AppServerThreadTurnRecoveryStatus;
     }
   | {
+      /** Sent when the owner stores a finished turn's usage row, which its transcript shows. */
+      method: "thread/usageActivity/recorded";
+      params: { threadId: string; turnId?: string };
+    }
+  | {
       method: "thread/pricing/updated";
       params: {
         /** Owner listeners may receive changed turn lines. Viewers refetch their selected display. */
@@ -3768,7 +3783,10 @@ export type AppServerNotification =
       method: "thread/sessionWakes/updated";
       params: {
         threadId: string;
-        wakes: AppServerBackendWake[];
+        /** Omitted for an invalidation. Read pending wakes on demand. */
+        wakes?: AppServerBackendWake[];
+        /** The owner's compact scheduled return also changed, including a clear. */
+        navigationChanged?: boolean;
       };
     }
   | {

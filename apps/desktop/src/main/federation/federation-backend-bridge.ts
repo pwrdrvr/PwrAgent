@@ -12,6 +12,7 @@ import { assertPortableTurnInput, createOwnerThreadCommands } from "@pwragent/ow
 import type { EngineResolver, TurnEngine } from "./federation-coordinator";
 import { FederationCoordinator, type FederationProtocolEngine } from "./federation-coordinator";
 import { singleFlightRpcKey, legacyTurnContext, registerLegacyThreads, type EnvelopeAuthority } from "./legacy-thread-engine";
+import { readNativeThreadMetadata } from "./native-thread-metadata";
 import type { CommandTag, Dispatch, DomainRead, Lookup, Receipt } from "@pwragent/shared/contracts/pwf3-registry";
 import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
@@ -100,6 +101,7 @@ import {
 export { authenticateMessageOrigin } from "@pwragent/federation/federation-message-origin";
 import { ForgeReadError, type ForgeReadRequest } from "../pr-status/forge-tool-contract";
 import { THREAD_PR_WATCHES_UNSUPPORTED_MESSAGE } from "../pr-status/thread-pr-watches-federation";
+import type { ThreadMergeOptions } from "../pr-status/thread-pull-request-merge";
 import {
   THREAD_PULL_REQUEST_MERGE_FORBIDDEN_MESSAGE,
   THREAD_PULL_REQUEST_MERGE_UNSUPPORTED_MESSAGE,
@@ -1345,7 +1347,7 @@ export type FederationBackendOperations = NavigationBackendOperations & DirectBa
   ): Promise<ReadThreadPullRequestMergeResponse>;
   mergeThreadPullRequestV1?(
     request: unknown,
-    rpcOptions?: FederationRpcRequestOptions & { expectedHeadSha?: string },
+    rpcOptions?: FederationRpcRequestOptions & ThreadMergeOptions,
   ): Promise<FederationMergeThreadPullRequestResultV1>;
   /**
    * Optional on owner adapters so a viewer of an older owner receives
@@ -2831,6 +2833,7 @@ export type DesktopCommand = {
 }[Exclude<CommandTag, `outpost.${string}`>];
 
 export interface DesktopDomainClient {
+  sessionSignal?: AbortSignal;
   peer?: string;
   navigation?: import("./pwf3-desktop-navigation").Reader;
   workspacePage?(request: FederationNavigationPageRequest, options?: FederationRpcRequestOptions): Promise<FederationNavigationPageResult>;
@@ -2880,6 +2883,7 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
     private readonly desktop?: () => DesktopDomainClient | undefined,
     private readonly preferred?: EngineResolver,
     private readonly pendingThreadReads = new Map<string, Promise<AppServerReadThreadResponse>>(),
+    private readonly captureInspectionRoute?: () => () => boolean,
   ) {
     super(rpc);
   }
@@ -2917,6 +2921,11 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
     const client = this.desktop?.();
     if (!client) throw new Error("This operation requires PWF3.");
     return client;
+  }
+
+  async readThreadMetadata(request: { backend: AppServerBackendKind; threadId: string; instanceId: string },
+    options?: FederationRpcRequestOptions) {
+    return readNativeThreadMetadata(this.desktop, request, options, this.captureInspectionRoute?.());
   }
 
   async readDesktop<Q extends DomainRead>(query: Q, signal?: AbortSignal) {
@@ -4010,10 +4019,12 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
     request: MaterializeDirectoryLaunchpadRequest,
     options?: MaterializeDirectoryLaunchpadOptions,
   ): Promise<MaterializeDirectoryLaunchpadResponse> {
+    if (options?.voiceStart) throw new Error("Update the destination before starting by phone.");
     const qualified = request.input && this.qualifyThreadLinks(request.input);
     const input = qualified && this.prepareTurnInput
       ? await this.prepareTurnInput(qualified)
       : qualified;
+    if (options?.beforeDispatch) await options.beforeDispatch();
     return await this.rpc.request<MaterializeDirectoryLaunchpadResponse>({
       method: FEDERATION_BACKEND_METHODS.materializeDirectoryLaunchpad,
       timeoutMs: null,

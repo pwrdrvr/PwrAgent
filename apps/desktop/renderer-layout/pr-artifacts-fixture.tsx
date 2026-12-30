@@ -4,6 +4,7 @@ import type { AppServerThreadReviewEntry } from "@pwragent/shared/contracts/norm
 import { PullRequestsPanel } from "../src/renderer/src/features/thread-detail/context-panels/PullRequestsPanel";
 import { TranscriptReview } from "../src/renderer/src/features/thread-detail/TranscriptReview";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
+import { FederationDisplayLabelsProvider } from "../src/renderer/src/lib/federation-display-label";
 import {
   checkInteractiveHitTests,
   checkNoHorizontalOverflow,
@@ -15,6 +16,8 @@ export type PrArtifactsFixtureConfig = {
   theme: "dark" | "light";
   listOutcome?: "ok" | "error";
   publishOutcome?: "ok" | "error";
+  /** This machine's Federation short name; publishing asks about it when set. */
+  machineName?: string;
 };
 
 declare global {
@@ -200,7 +203,26 @@ window.prArtifactsFixture = {
         }}
       >
         <main className="pr-artifacts-workbench__review" style={{ minWidth: 0 }}>
-          <TranscriptReview desktopApi={desktopApi} entry={FIXTURE_REVIEW_ENTRY} />
+          <FederationDisplayLabelsProvider
+            health={config.machineName
+              ? {
+                  enabled: true,
+                  role: "gateway",
+                  status: "listening",
+                  instanceId: "fixture-instance",
+                  localLabel: "Fixture-Workstation",
+                  localShortLabel: config.machineName,
+                  peers: [],
+                }
+              : undefined}
+          >
+            <TranscriptReview
+              desktopApi={desktopApi}
+              directoryPaths={[FIXTURE_REVIEW_ENTRY.context!.workspacePath]}
+              entry={FIXTURE_REVIEW_ENTRY}
+              fileViewerContext={{ key: FIXTURE_THREAD.id, title: FIXTURE_THREAD.title }}
+            />
+          </FederationDisplayLabelsProvider>
         </main>
         <aside
           aria-label="Pull requests rail"

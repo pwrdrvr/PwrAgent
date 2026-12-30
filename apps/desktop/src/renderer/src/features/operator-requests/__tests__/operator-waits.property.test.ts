@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { truncate } from "../operator-waits";
+import { truncate } from "@pwragent/shared/operator-waits";
 import {
   displayTextAround,
   expectEndCut,

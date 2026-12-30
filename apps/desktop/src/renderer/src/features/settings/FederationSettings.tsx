@@ -110,6 +110,21 @@ function FederationReach() {
   </div>;
 }
 
+/** Display hint only. Pairing and routing use their own identities. */
+function ComputerCode({ instanceId }: { instanceId?: string }) {
+  const [code, setCode] = useState("");
+  useEffect(() => {
+    if (!instanceId || !globalThis.crypto?.subtle) return;
+    let active = true;
+    const bytes = new TextEncoder().encode(instanceId);
+    void globalThis.crypto.subtle.digest("SHA-256", bytes).then(digest => {
+      if (active) setCode(Array.from(new Uint8Array(digest, 0, 4), byte => byte.toString(16).padStart(2, "0")).join("").toUpperCase());
+    }).catch(() => { /* Leave unavailable. Never substitute the raw ID. */ });
+    return () => { active = false; };
+  }, [instanceId]);
+  return <input className="settings-input" aria-label="Computer code" value={code} placeholder="Not available" readOnly />;
+}
+
 function ShowConnectCode({ className }: { className: string }) {
   const focus = useFocusSettingsSection();
   return <button type="button" className={className} onClick={() => focus?.("connect")}>Show code</button>;
@@ -1372,6 +1387,12 @@ export function FederationSettings(props: FederationSettingsProps) {
           />
           <SettingsField
             layout="trailing"
+            label="Computer code"
+            sub="Tells apart computers with the same name. Each profile has its own code. It can’t be used to connect or pair."
+            control={<ComputerCode key={effectiveHealth.instanceId} instanceId={effectiveHealth.instanceId} />}
+          />
+          <SettingsField
+            layout="trailing"
             label="Instance name"
             sub="Shown to peers instead of the raw instance id. Defaults to this machine's hostname."
             control={
@@ -1688,6 +1709,34 @@ export function FederationSettings(props: FederationSettingsProps) {
             help="Turning this off blocks new agent reservations. Threads can still check status, release their holds, and cancel queued requests. The Resources window stays available. New threads and runtimes with tool refresh pick up changes on their next turn."
             source={sourceBadge(federation.resourceCheckoutsEnabled)}
             onChange={(resourceCheckoutsEnabled) => props.onWriteConfig({ federation: { resourceCheckoutsEnabled } })}
+          />
+        </div>
+      </SettingsSection>
+
+      <SettingsSection
+        sectionId="phone-placement"
+        title="Phone placement"
+        description="Share details with the gateway and its voice assistant when a paired phone can start threads on this profile."
+      >
+        <div className="settings-fields">
+          <ToggleField
+            checked={federation.sharePhoneCapacity.value}
+            disabled={props.saving}
+            label="Share capacity and availability"
+            sub={federation.resourceCheckoutsEnabled.value
+              ? "Share CPU checkout totals, queue size and current availability from your saved Factory plan."
+              : "Share current Factory availability. Turn on resource checkout tools to include CPU totals."}
+            help="Draining or unavailable computers are skipped for automatic placement. Suggestions reserve nothing. Checkout holders, purposes, schedules and notes stay private."
+            source={sourceBadge(federation.sharePhoneCapacity)}
+            onChange={(sharePhoneCapacity) => props.onWriteConfig({ federation: { sharePhoneCapacity } })}
+          />
+          <ToggleField
+            checked={federation.sharePhoneConnection.value}
+            disabled={props.saving}
+            label="Share connection type"
+            sub="Report wired or Wi-Fi on macOS, or metered on Linux when known. Network names and addresses stay private."
+            source={sourceBadge(federation.sharePhoneConnection)}
+            onChange={(sharePhoneConnection) => props.onWriteConfig({ federation: { sharePhoneConnection } })}
           />
         </div>
       </SettingsSection>

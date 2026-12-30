@@ -2,7 +2,14 @@
 DEVELOPMENT_TEAM = T44CNHC4UH
 PRODUCT_BUNDLE_IDENTIFIER = com.pwrdrvr.pwragent.mobile
 
+// Direct QUIC connections need a library whose source is not public yet, so a
+// build has them only when it asks. See "Direct connections" in README.md.
+PWRAGENT_DIRECT_QUIC = NO
 #include? "Signing.local.xcconfig"
+PWRAGENT_DIRECT_CONDITION_YES = PWRAGENT_DIRECT
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) $(PWRAGENT_DIRECT_CONDITION_$(PWRAGENT_DIRECT_QUIC))
+SWIFT_INCLUDE_PATHS = $(inherited) $(SRCROOT)/link/include
+LIBRARY_SEARCH_PATHS = $(inherited) $(BUILT_PRODUCTS_DIR)
 
 // Simulator tests also work in a fresh checkout without Apple credentials.
 PRODUCT_BUNDLE_IDENTIFIER[sdk=iphonesimulator*] = org.example.PwrAgent.Simulator

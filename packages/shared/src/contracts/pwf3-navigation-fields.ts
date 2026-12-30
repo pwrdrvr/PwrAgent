@@ -2,7 +2,7 @@ import {
   array, bool, decodeValue, encodeValue, enumeration as one, literal, optional as opt, refine, struct as row,
   text, u32, u53, type Infer, type Schema,
 } from "./pwf3-schema";
-import type { DetCbor } from "./pwf3";
+import { PWF3_SCHEDULED_RETURN_VERSION, type DetCbor } from "./pwf3";
 import type { AppServerBackendKind } from "./normalized-app-server";
 
 const id = text(512, 1);
@@ -121,26 +121,47 @@ export const summaryFields = {
   gitWorkingState: opt(gitWorkingState), gitWorkingStateFetchedAt: opt(u53),
   homeProject: opt(homeProject), prs: opt(array(pullRequest, 64)),
 };
+// Append to each final shape. Inserting into summaryFields would renumber
+// every later key on existing links.
+export const scheduledReturn = opt(row({ at: opt(u53), recurring: bool, waiting: bool }));
+
+export function compatibleScheduledReturn<T>(schema: Schema<T>): Schema<T> {
+  return {
+    describe: () => schema.describe(),
+    parse(input, mode, path) {
+      if (mode === "encode" && encodingThreadsVersion !== undefined
+        && encodingThreadsVersion < PWF3_SCHEDULED_RETURN_VERSION
+        && input && typeof input === "object" && "scheduledReturn" in input) {
+        const { scheduledReturn: _return, ...compatible } = input;
+        return schema.parse(compatible, mode, path);
+      }
+      return schema.parse(input, mode, path);
+    },
+  };
+}
+
 export const entryFields = {
   ...summaryFields, rowRevision: id, linkedDirectoriesTruncated: opt(bool), ordinaryChildCount: u32,
   viewerChildCount: opt(u32), settledChildCount: opt(u32), snoozedChildCount: opt(u32),
   nativeSubAgentGroupPresent: bool, reactionsTruncated: opt(bool), prCount: opt(u32), prsTruncated: opt(bool),
-  messagingBindingsTruncated: opt(bool), needsInput: opt(bool), queueCount: u32, queueState: one("unknown", "ready"),
+  messagingBindingsTruncated: opt(bool), needsInput: opt(bool), queueCount: u32, queueState: one("unknown", "ready"), scheduledReturn,
 };
 export const desktopEntry = row({
-  fields: row(entryFields), orderKey: path, siblingOrder: opt(u53), attentionRank: opt(u53),
+  fields: compatibleScheduledReturn(row(entryFields)), orderKey: path, siblingOrder: opt(u53), attentionRank: opt(u53),
   parent: opt(identity), directoryAncestors: opt(array(identity, 64)),
 });
 
-/** Strip THREADS_CORE v11 pullRequest keys (36-37) from an encoded desktopEntry for <= v10 links. */
-export function stripV11PullRequestFromDesktopEntry(entry: DetCbor): DetCbor {
+/** Re-encode cached rows only when the receiving link needs a downgrade. */
+export function compatibleDesktopEntry(entry: DetCbor, version: number): DetCbor {
   const decoded = decodeValue(desktopEntry, entry);
-  if (!decoded.fields.prs?.some(pr => pr.mergeProtectionBlocked !== undefined || pr.viewerCanMergeAsAdmin !== undefined)) {
+  if (!(version < PWF3_SCHEDULED_RETURN_VERSION && decoded.fields.scheduledReturn)
+    && !(version < PULL_REQUEST_V11_THREADS_VERSION
+      && decoded.fields.prs?.some(pr => pr.mergeProtectionBlocked !== undefined || pr.viewerCanMergeAsAdmin !== undefined))) {
     return entry;
   }
-  return withPullRequestThreadsVersion(PULL_REQUEST_V11_THREADS_VERSION - 1, () => encodeValue(desktopEntry, decoded));
+  return withPullRequestThreadsVersion(version, () => encodeValue(desktopEntry, decoded));
 }
-export const selectedSummary = row({ title: label, ...summaryFields });
+export const selectedSummary = compatibleScheduledReturn(row({ title: label, ...summaryFields, scheduledReturn }));
 const facet = row({ emoji: text(128), count: u32 });
 export const lensMetadata = row({
   counts: row({

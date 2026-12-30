@@ -1,4 +1,5 @@
 import { open, type FileHandle } from "node:fs/promises";
+import { selectTail, tailCandidate, type TailRequest, type TailResult } from "@pwragent/owner-core/history-tail";
 import type { Stats } from "node:fs";
 import type {
   AppServerReadThreadRequest,
@@ -275,6 +276,42 @@ export class ClaudeTranscriptHistory {
     for (const id of failed ?? []) {
       if (this.reviews.has(id)) this.pendingReviewIds.add(id);
     }
+  }
+
+  // Seek raw row IDs in the existing ordered store. A collapsed activity or
+  // checklist is a locator here. Grouping and expanding it belongs to detail.
+  tail(request: TailRequest, pending: readonly string[], live: (id: string) => AppServerThreadEntry | undefined,
+    settle: (row: AppServerThreadEntry) => AppServerThreadEntry): TailResult {
+    const extra: AppServerThreadEntry[] = [];
+    for (const id of pending) {
+      if (this.positionById.has(id)) continue;
+      const entry = live(id);
+      if (!entry) return { kind: "unavailable", reason: "changed" };
+      extra.push(entry);
+    }
+    const rowAt = (i: number) => i < this.rows.length ? this.rows[i]! : extra[i - this.rows.length]!;
+    const resume = request.at?.id ?? request.before?.partial?.id;
+    const anchor = resume ?? request.before?.beforeItem;
+    let end = this.rows.length + extra.length;
+    if (anchor !== undefined) {
+      let position = this.positionById.get(anchor);
+      if (position === undefined) {
+        const offset = extra.findIndex(entry => entry.id === anchor);
+        if (offset < 0) return { kind: "unavailable", reason: "changed" };
+        position = this.rows.length + offset;
+      }
+      end = position + (resume ? 1 : 0);
+    }
+    return selectTail(request, {
+      source: "indexed", length: end,
+      at: i => {
+        const row = rowAt(end - 1 - i);
+        const latest = live(row.id);
+        if (latest && latest.turn?.id !== row.turn?.id) return undefined;
+        return tailCandidate(latest ?? settle(this.settle(row)));
+      },
+      before: i => i >= end ? undefined : i === 0 ? request.before : { beforeItem: rowAt(end - i).id },
+    });
   }
 
   page(request: PageRequest, live: ReadonlyMap<string, AppServerThreadEntry>): RawPage | undefined {

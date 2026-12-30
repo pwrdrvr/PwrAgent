@@ -24,17 +24,18 @@ function held(error?: string): ThreadTodo {
 }
 
 describe("Waiting on you card", () => {
-  it("marks the wait done only on Mark done, and Dismiss only hides the card", () => {
+  it("releases the wait only on Release wait, and Dismiss only hides the card", () => {
     const onRun = vi.fn();
     const onResolve = vi.fn();
     render(<ThreadTodoCard todo={held()} running={false} now={0}
       onRun={onRun} onStartReview={vi.fn()} onResolve={onResolve} onSetItemChecked={vi.fn()} />);
-    // No generic "Done", which would read as marking the wait done.
+    // No generic "Done" or "Mark done": neither does what was asked.
+    expect(screen.queryByRole("button", { name: "Mark done" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Done" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Dismiss to-do: Sidebar fix is waiting on you" }));
     expect(onResolve).toHaveBeenCalledWith(expect.objectContaining({ id: "held" }), "dismissed");
     expect(onRun).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Mark done" }));
+    fireEvent.click(screen.getByRole("button", { name: "Release wait" }));
     expect(onRun).toHaveBeenCalledTimes(1);
     expect(onRun.mock.calls[0]?.[0]).toMatchObject({ id: "held" });
   });
@@ -45,9 +46,9 @@ describe("Waiting on you card", () => {
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 
-  it("says it is marking done while the mark runs", () => {
+  it("says it is releasing the wait while the mark runs", () => {
     render(<ThreadTodoCard todo={held()} running now={0}
       onRun={vi.fn()} onStartReview={vi.fn()} onResolve={vi.fn()} onSetItemChecked={vi.fn()} />);
-    expect(screen.getByRole("status")).toHaveTextContent("Marking done…");
+    expect(screen.getByRole("status")).toHaveTextContent("Releasing wait…");
   });
 });

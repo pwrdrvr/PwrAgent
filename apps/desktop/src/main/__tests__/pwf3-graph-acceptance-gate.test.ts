@@ -87,10 +87,12 @@ function sample(session: Session) {
   const pending = session["pending"];
   return {
     active: feeds["published"].size + feeds["watched"].size,
-    backpressure: pending < 2 * MiB || session["paused"],
+    backpressure: pending - session["pendingBulk"] < 2 * MiB || session["paused"],
     retained: pending + mux["lanes"].reduce((sum, lane) => sum + lane.bytes, 0),
     queue: Math.max(...mux["lanes"].map(lane => lane.bytes)),
-    stream: Math.max(0, ...mux.credit["streams"].values()),
+    stream: Math.max(0, ...[...mux.credit["streams"]].map(([key, bytes]) =>
+      key.startsWith("5/") && mux.credit.bulkAvailable !== undefined ? 0 : bytes)),
+    bulk: mux.credit.bulkAvailable ?? 0,
     outstanding: 4 * MiB - mux.credit.available,
   };
 }
@@ -104,7 +106,7 @@ class Trace {
   readonly laneBytes = new Map<string, number>();
   private readonly forwarding = new Map<string, Hop>();
   readonly raw = new Map<string, number>();
-  readonly firstChunk = Promise.withResolvers<void>();
+  readonly drainUpload = Promise.withResolvers<void>();
   bytes = 0;
   peak = 0;
   active = 0;
@@ -127,7 +129,7 @@ class Trace {
     let active = 0;
     for (const session of this.sessions) {
       const s = sample(session);
-      if (!s.backpressure || s.queue > 4 * MiB || s.stream > 512 * KiB || s.outstanding > 4 * MiB) this.errors.push("credit/queue");
+      if (!s.backpressure || s.queue > 4 * MiB || s.stream > 512 * KiB || s.bulk < 0 || s.outstanding > 4 * MiB) this.errors.push("credit/queue");
       retained += s.retained;
       active += s.active;
     }
@@ -209,7 +211,6 @@ class Trace {
       if (chunk.readBigUInt64BE() !== BigInt(offset)
         || !chunk.subarray(8).equals(this.upload.subarray(offset, offset + chunk.length - 8))) this.errors.push("raw bytes");
       this.raw.set(to, offset + chunk.length - 8);
-      if (to === "G1" && offset === 0) this.firstChunk.resolve();
     }
   }
 
@@ -270,7 +271,7 @@ function endpoint(id: NodeId, root: string, trace: Trace, services?: Pick<Federa
       snapshot: log.current, typedState: { dirId, path: "/repo", headShaShort: head, gitFlags: 1,
         ahead: 1, behind: 0, branchCount: 1, commitCount: 2, gitRev: revision },
     }),
-    gitDiff: async ({ base }) => ({ items: base === "large"
+    gitDiff: async selection => ({ items: "base" in selection && selection.base === "large"
       ? Array.from({ length: 3 }, (_, i) => ({ path: String(i), patch: "+".repeat(30000) }))
       : [{ path: "file", patch: "+" + head }] }),
     ptySnapshot: async () => ({ session: shell, screen: Buffer.alloc(0), reset: false }),
@@ -372,6 +373,9 @@ async function graph(services?: Pick<FederationServices, "openRaw">) {
       ...here.carrier, identity: here.identity, role: roles[here.id], scopes: pin.scopes, receiveScopes: pin.scopes,
       pins: () => [pin],
       async handle(frame, abort, link) {
+        if (trace.upload && here.id === "A" && frame.lane === 5 && frame.frameType === 2) {
+          await trace.drainUpload.promise;
+        }
         if (!abort.aborted && !link.signal.aborted) await here.carrier.handle(frame, abort, link);
       },
       ready(link) {
@@ -1016,7 +1020,7 @@ async function busyOwner({ g1, b, trace }: Graph) {
       b.emit(rounds + 1, Buffer.from(value));
       const status = ok(await domain.read({ tag: "git.status", selector: { dirId: "dir" } }, budget, signal));
       const diff = ok(await domain.read({ tag: "git.diff", selector: { dirId: "dir", base: "base", head: value } }, budget, signal));
-      if (statusHead(status) !== value || diff.items[0]?.patch !== "+" + value) throw new Error("B Git mismatch");
+      if (!("items" in diff) || statusHead(status) !== value || diff.items[0]?.patch !== "+" + value) throw new Error("B Git mismatch");
       rounds++;
       await delay(5);
     }
@@ -1039,6 +1043,7 @@ async function features({ a, phone }: Graph, { domain, send }: Client) {
   const status = () => domain.read({ tag: "git.status", selector: { dirId: "dir" } }, budget, signal);
   const head = statusHead(ok(await status()))!;
   const diff = ok(await domain.read({ tag: "git.diff", selector: { dirId: "dir", base: "base", head } }, budget, signal));
+  if (!("items" in diff)) throw Error("Expected directory diff");
   expect(diff.items).toEqual([{ path: "file", patch: "+head" }]);
   const squash = (expectedHead: string) => send({
     tag: "git.squashMerge", target: { repository: "repo", pr: 1 }, typedInput: { expectedBase: "base", expectedHead, strategy: "squash" },
@@ -1062,7 +1067,9 @@ async function features({ a, phone }: Graph, { domain, send }: Client) {
 }
 
 async function transfer({ phone, a, trace }: Graph, { domain, view }: Client, viaG2 = false) {
-  const bytes = Buffer.alloc(2 * MiB, 0xff);
+  // Hold consumption at the owner until foreground traffic completes.
+  // A fast loopback upload otherwise races the RPC on an idle host.
+  const bytes = Buffer.alloc(8 * MiB, 0xff);
   bytes.writeUInt32BE(123);
   const { resources } = phone.app;
   const { ref } = await resources.prepare("A", { direction: "upload", target, purpose: "threadFile",
@@ -1074,15 +1081,17 @@ async function transfer({ phone, a, trace }: Graph, { domain, view }: Client, vi
   const prior = phone.output.mock.calls.length;
   let statusReceived = 0;
   const concurrent = async () => {
-    await trace.firstChunk.promise;
+    const windowBytes = 24 * (256 * KiB - 24);
+    await until(() => trace.raw.get("A") === windowBytes, "full bulk window at owner");
     a.log.append(event("upload"));
     for (let i = 0; i < 16; i++) a.emit(10 + i, Buffer.alloc(32 * KiB, i));
     ok(await domain.read({ tag: "git.status", selector: { dirId: "dir" } }, budget, signal));
     // Only completion of this specific RPC proves foreground progress.
     statusReceived = trace.frames.length;
     await until(() => phone.output.mock.calls.length === prior + 16 && view.cursor?.seq === a.log.current.seq, "foreground lanes");
+    expect(trace.raw.get("A")).toBe(windowBytes);
   };
-  await Promise.all([upload, concurrent()]);
+  await Promise.all([upload, concurrent().finally(trace.drainUpload.resolve)]);
   trace.upload = undefined;
   const hops = viaG2 ? ["G1", "G2", "A"] : ["G1", "A"];
   expect(trace.raw).toEqual(new Map(hops.map(hop => [hop, bytes.length])));
@@ -1301,6 +1310,7 @@ it("keeps cancellation readable across five stalled TCP relays", async () => {
     const diff = ok(await net.phone.app.domain("A")!.read({
       tag: "git.diff", selector: { dirId: "dir", base: "large", head: "head" },
     }, budget, signal));
+    if (!("items" in diff)) throw Error("Expected directory diff");
     expect(diff.items).toHaveLength(3);
     await until(() => viewer["pending"] === 31 * 64 * KiB, "ordinary response consumed");
     expect(viewer["paused"]).toBe(false);

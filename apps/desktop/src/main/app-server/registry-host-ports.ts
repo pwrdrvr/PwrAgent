@@ -71,6 +71,8 @@ export type RegistryThreadSearchOrigin = {
  * callers and the local Outpost CLI's `show` can.
  */
 export type RegistryReadThreadRequest = AppServerReadThreadRequest & {
+  /** Connect reads message text, never command output or desktop display rows. */
+  connectMessages?: true;
   /** Host-side attribution for a transcript search read. */
   searchOrigin?: RegistryThreadSearchOrigin;
   /**
@@ -215,6 +217,7 @@ export interface RegistryHostPorts {
     backend: AcpBackendId;
     cwd?: string;
     executionMode: ThreadExecutionMode;
+    rejectExecutionModePromotion?: true;
     title?: string;
     titleSource?: AppServerThreadTitleSource;
     promptPlaceholderTitle?: true;
@@ -340,7 +343,7 @@ export interface RegistryHostPorts {
     reviewFix?: boolean;
     automationRunId?: string;
     messageOrigin?: AppServerThreadMessageOrigin;
-    delivery?: "new_turn";
+    delivery?: "new_turn" | "steer";
     boundedStart?: BoundedDurableTurnStart;
     factoryBuilderIsolation?: typeof FACTORY_BUILDER_ISOLATION;
   }, turnInputSource?: TurnInputSource): Promise<ThreadTurnQueueSubmissionResult>;

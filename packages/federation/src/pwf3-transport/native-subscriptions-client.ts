@@ -1,6 +1,6 @@
 import { Pwf3FrameType, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import {
-  replayCursor, replayDecision, reset, resolvePwf3Stream, selectTranscript,
+  replayCursor, replayDecision, reset, resolvePwf3Stream, selectTranscript, validatePwf3Response,
   type SubscriptionInterestPolicy, type ThreadKey,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue, encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
@@ -24,6 +24,9 @@ export interface SubscriptionView<S, T> extends SubscriptionTarget {
   reinstalled?(previous: S, current: S): void;
   apply(state: S, batch: Batch<T>): S;
   acknowledged?(): void;
+  /** The ACK describes a replay target. A snapshot may be displayed once
+   * the reducer has committed the complete prefix through that target. */
+  caughtUp?(): void;
   failed(error: unknown): void;
 }
 
@@ -81,12 +84,31 @@ export class NativeSubscriptionClient<S, T> {
         destination: owner, path: [this.view.caller], effectiveScopeMask: session.peerReceiveScopes,
       };
       let stream: ReturnType<typeof resolvePwf3Stream> | undefined;
+      let replayThrough: bigint | undefined;
+      const checkReplay = () => {
+        if (replayThrough !== undefined && this.applied!.cursor.seq >= replayThrough && !signal.aborted) {
+          replayThrough = undefined;
+          this.view.caughtUp?.();
+        }
+      };
       watchSubscription(session, {
         topic, scope, resume: this.applied.cursor, ...(route && { route }),
       }, signal, (type, fields, params) => {
         if (signal.aborted) return;
         if (type === SUB_ACK) {
+          if (this.view.caughtUp) {
+            const method = subscriptionMethod(topic);
+            const { current } = validatePwf3Response(method, params, fields, session.features) as { current: ReplayCursor };
+            const cursor = this.applied!.cursor;
+            if (current.epoch !== cursor.epoch || current.seq < cursor.seq) {
+              this.suspend();
+              this.view.failed(E.ERR_CURSOR_EXPIRED);
+              return;
+            }
+            replayThrough = current.seq;
+          }
           this.view.acknowledged?.();
+          checkReplay();
           return;
         }
         let reason: number = E.ERR_CURSOR_EXPIRED;
@@ -107,6 +129,7 @@ export class NativeSubscriptionClient<S, T> {
               if (!signal.aborted) {
                 this.applied = { state, cursor };
                 recoveringInvalid = false;
+                checkReplay();
               }
               return;
             }

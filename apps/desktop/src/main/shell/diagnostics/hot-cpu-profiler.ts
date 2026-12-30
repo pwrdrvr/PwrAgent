@@ -12,6 +12,7 @@ import type {
 } from "../../../shared/hot-cpu-profile";
 import type { HotCpuProfileConfig } from "../../diagnostics/hot-cpu-profile-config";
 import type { HotCpuProfileSession } from "../../diagnostics/hot-cpu-profile-session";
+import { RendererHeapMemoryLimitError } from "./heap-snapshot-file";
 import type { AppCpuEstimate, AppMetricsReading } from "./app-metrics";
 import { HotCpuRuleEvaluator, isCpuSampleInterval, type CpuInterval } from "../../diagnostics/hot-cpu-rule-evaluator";
 import type { ChromiumTrace, TraceCapture } from "../../diagnostics/chromium-trace";
@@ -1096,6 +1097,23 @@ export class HotCpuProfiler {
         },
       });
     } catch (error) {
+      // A preflight skip uses an attempt but leaves no incomplete file for
+      // retention to protect. The finally block still enforces the limit.
+      if (error instanceof RendererHeapMemoryLimitError) {
+        await this.session.appendEvent({
+          capturedAt: this.now().toISOString(),
+          type: "heap-snapshot-skipped",
+          detail: {
+            index,
+            phase,
+            reason: "memory-limit",
+            workingSetKiB: error.workingSetKiB,
+            snapshotNumber,
+            limit: this.config.heapSnapshotLimit,
+          },
+        });
+        return;
+      }
       await this.session.appendEvent({
         capturedAt: this.now().toISOString(),
         type: "heap-snapshot-failed",

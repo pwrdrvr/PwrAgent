@@ -9,7 +9,7 @@ import { ThreadDependencyCoordinator } from "../app-server/thread-dependency-coo
 import { MemoryThreadDependencyStore } from "./helpers/memory-thread-dependency-store";
 import {
   PEER_ACTIVE_TIMEOUT_MS, THREAD_DEPENDENCIES_UNSUPPORTED_MESSAGE, THREAD_DEPENDENCY_HOLDS_UNSUPPORTED_MESSAGE,
-  appendPeerDependents, collectPeerActiveDependencies,
+  appendPeerDependents, collectPeerActiveDependencies, readPeerActiveDependencies,
   manageRemoteThreadDependencies, markPeerWaitsOnSettledThreadsDone, qualifyPeerDependentOwners, readFederationThreadDependenciesRequest,
   readFederationThreadDependencyProvenance, THREAD_DEPENDENCY_PROVENANCE_UNSUPPORTED_MESSAGE,
   collectUntoldPeerNoticeWaits, recordPeerNotices, untoldPeerNoticeWaits,
@@ -229,6 +229,30 @@ describe("Continue After across machines", () => {
       await vi.advanceTimersByTimeAsync(PEER_ACTIVE_TIMEOUT_MS);
       expect((await listed).map((entry) => entry.dependency.id)).toEqual(["lab-wait"]);
     } finally { vi.useRealTimers(); }
+  });
+
+  it("lists a silent peer's waits as last seen, and an answering peer's as they are", async () => {
+    const capabilities: FederationCapability[] = ["thread_dependencies_v1", "turn_control"];
+    const { value } = runtime([
+      { target: lab, capabilities, answer: async () => ({ dependencies: [wait("lab-now", "mac")] }) },
+      { target: win, capabilities, answer: async () => { throw new Error("timed out"); } },
+    ]);
+    const seen = [{ dependency: wait("lab-before", "mac"), owner: lab }, { dependency: wait("win-before", "mac"), owner: win }];
+    const lastSeen = (answered: ReadonlySet<string>) => seen.filter(({ owner }) => !answered.has(owner.instanceId));
+    expect((await collectPeerActiveDependencies(value, undefined, lastSeen)).map(({ dependency }) => dependency.id)).toEqual(["lab-now", "win-before"]);
+    const listed = await appendPeerDependents({ dependencies: [] }, { backend: "codex", threadId: "prereq" }, "mac", value, lastSeen);
+    expect(listed.peerDependents?.map(({ dependency }) => dependency.id)).toEqual(["lab-now", "win-before"]);
+  });
+
+  it("asks a peer once more when one reading gets no answer", async () => {
+    let asked = 0;
+    const { value } = runtime([{ target: lab, capabilities: ["thread_dependencies_v1", "turn_control"], answer: async () => {
+      asked += 1;
+      if (asked === 1) throw new Error("timed out");
+      return { dependencies: [wait("lab-wait", "mac")] };
+    } }]);
+    expect((await readPeerActiveDependencies(value, lab.instanceId))?.map(({ id }) => id)).toEqual(["lab-wait"]);
+    expect(asked).toBe(2);
   });
 
   it("shows a viewer its own waits on a peer's thread, relayed by the owner", async () => {

@@ -22,10 +22,11 @@ import type {
 import type { ProviderConcurrencyWaitState } from "@pwragent/shared/provider-automation-policy";
 import type {
   AppServerCollaborationModeRequest,
-  ModelSettingsRecent,
+  ReviewerSettings,
   ReviewAfterAction,
   ReviewRunMode,
 } from "@pwragent/shared/contracts/agent";
+import type { ClaudeCodeReviewLevel } from "@pwragent/shared/review-command";
 import type { ComposerSkillToken } from "./ComposerInputTypes";
 import {
   createComposerErrorDismissalRegistry,
@@ -106,6 +107,8 @@ export type ComposerQueuedTurnSnapshot = {
     displayText: string;
     runMode?: ReviewRunMode;
     afterReview?: ReviewAfterAction;
+    continuation?: string;
+    codeReviewLevel?: ClaudeCodeReviewLevel;
     target: AppServerReviewTarget;
     /**
      * Reviewer picked when the review was queued. Carried here because a
@@ -113,7 +116,7 @@ export type ComposerQueuedTurnSnapshot = {
      * released client-side; without it that release would silently fall back
      * to the thread's own provider.
      */
-    reviewer?: ModelSettingsRecent;
+    reviewer?: ReviewerSettings;
   };
 };
 

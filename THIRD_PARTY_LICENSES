@@ -1053,12 +1053,21 @@ Apache-2.0
 - @discordjs/util@1.2.0 | https://github.com/discordjs/discord.js
 - @discordjs/ws@1.2.3 | https://github.com/discordjs/discord.js
 - @line/bot-sdk@11.5.0 | https://github.com/line/line-bot-sdk-nodejs
-- @sigstore/bundle@5.0.0 | https://github.com/sigstore/sigstore-js
-- @sigstore/core@4.0.1 | https://github.com/sigstore/sigstore-js
-- @sigstore/protobuf-specs@0.5.1 | https://github.com/sigstore/protobuf-specs
-- @sigstore/sign@5.0.0 | https://github.com/sigstore/sigstore-js
-- @sigstore/tuf@5.0.0 | https://github.com/sigstore/sigstore-js
-- @sigstore/verify@4.1.2 | https://github.com/sigstore/sigstore-js
+- @opentelemetry/api@1.10.0 | open-telemetry/opentelemetry-js
+- @opentelemetry/core@3.2.0 | open-telemetry/opentelemetry-js
+- @opentelemetry/otlp-exporter-base@0.303.0 | open-telemetry/opentelemetry-js
+- @opentelemetry/otlp-transformer@0.303.0 | open-telemetry/opentelemetry-js
+- @opentelemetry/resources@3.2.0 | open-telemetry/opentelemetry-js
+- @opentelemetry/sdk-logs@3.2.0 | https://github.com/open-telemetry/opentelemetry-js
+- @opentelemetry/sdk-metrics@3.2.0 | open-telemetry/opentelemetry-js
+- @opentelemetry/sdk-trace@3.2.0 | open-telemetry/opentelemetry-js
+- @opentelemetry/semantic-conventions@1.45.0 | open-telemetry/opentelemetry-js
+- @sigstore/bundle@5.0.1 | https://github.com/sigstore/sigstore-js
+- @sigstore/core@4.0.2 | https://github.com/sigstore/sigstore-js
+- @sigstore/protobuf-specs@0.5.2 | https://github.com/sigstore/protobuf-specs
+- @sigstore/sign@5.1.3 | https://github.com/sigstore/sigstore-js
+- @sigstore/tuf@5.0.2 | https://github.com/sigstore/sigstore-js
+- @sigstore/verify@4.1.5 | https://github.com/sigstore/sigstore-js
 - b4a@1.9.0 | https://github.com/holepunchto/b4a
 - bare-events@2.9.2 | https://github.com/holepunchto/bare-events
 - bare-fs@4.8.1 | https://github.com/holepunchto/bare-fs
@@ -1071,7 +1080,7 @@ Apache-2.0
 - pdfjs-dist@6.5.438 | https://github.com/mozilla/pdf.js
 - reflect-metadata@0.2.2 | https://github.com/rbuckton/reflect-metadata
 - remend@1.5.1 | https://github.com/vercel/streamdown
-- sigstore@5.0.0 | https://github.com/sigstore/sigstore-js
+- sigstore@5.0.3 | https://github.com/sigstore/sigstore-js
 - text-decoder@1.2.7 | https://github.com/holepunchto/text-decoder
 - typescript@6.0.3 | https://github.com/microsoft/TypeScript
 
@@ -1080,12 +1089,13 @@ BlueOak-1.0.0
 - @isaacs/nonrecursive-glob-match@1.1.0 | https://www.npmjs.com/package/@isaacs%2Fnonrecursive-glob-match
 - glob@14.0.6 | https://github.com/isaacs/node-glob
 - lru-cache@11.5.3 | https://github.com/isaacs/node-lru-cache
+- lru-cache@11.6.0 | https://github.com/isaacs/node-lru-cache
 - minimatch@11.0.10 | https://github.com/isaacs/minimatch
 - minipass@7.1.3 | https://github.com/isaacs/minipass
 - minipass-flush@1.0.7 | https://github.com/isaacs/minipass-flush
 - path-scurry@3.0.0 | https://github.com/isaacs/path-scurry
 - sax@1.6.1 | https://github.com/isaacs/sax-js
-- tar@8.0.4 | https://github.com/isaacs/node-tar
+- tar@8.1.12 | https://github.com/isaacs/node-tar
 
 BSD-2-Clause
 ~~~~~~~~~~~~
@@ -1123,7 +1133,7 @@ ISC
 - @npmcli/fs@6.0.0 | https://github.com/npm/fs
 - @npmcli/redact@5.0.0 | https://github.com/npm/redact
 - @ungap/structured-clone@1.3.0 | https://github.com/ungap/structured-clone
-- cacache@21.0.1 | https://github.com/npm/cacache
+- cacache@21.0.2 | https://github.com/npm/cacache
 - d3@7.9.0 | https://github.com/d3/d3
 - d3-array@3.2.4 | https://github.com/d3/d3-array
 - d3-axis@3.0.0 | https://github.com/d3/d3-axis
@@ -1162,7 +1172,7 @@ ISC
 - internmap@1.0.1 | https://github.com/mbostock/internmap
 - internmap@2.0.3 | https://github.com/mbostock/internmap
 - isexe@2.0.0 | https://github.com/isaacs/isexe
-- make-fetch-happen@16.0.1 | https://github.com/npm/make-fetch-happen
+- make-fetch-happen@16.0.2 | https://github.com/npm/make-fetch-happen
 - minipass@3.3.6 | https://github.com/isaacs/minipass
 - minipass-collect@2.0.1 | https://github.com/isaacs/minipass-collect
 - minipass-pipeline@1.2.4 | https://www.npmjs.com/package/minipass-pipeline
@@ -1184,7 +1194,7 @@ ISC
 
 MIT
 ~~~
-- @ai-markdown/engine@3.12.0 | https://github.com/ai-markdown/ai-markdown
+- @ai-markdown/engine@3.13.0 | https://github.com/ai-markdown/ai-markdown
 - @ai-markdown/hast-util-from-parse5@8.0.5 | ai-markdown/hast-util-from-parse5
 - @ai-markdown/hast-util-raw@9.1.3 | ai-markdown/hast-util-raw
 - @ai-markdown/rehype-katex@1.0.0 | https://github.com/ai-markdown/ai-markdown
@@ -1257,11 +1267,11 @@ MIT
 - @sapphire/async-queue@1.5.5 | https://github.com/sapphiredev/utilities
 - @sapphire/shapeshift@4.0.0 | https://github.com/sapphiredev/shapeshift
 - @sapphire/snowflake@3.5.5 | https://github.com/sapphiredev/utilities
-- @shikijs/core@4.6.1 | https://github.com/shikijs/shiki
-- @shikijs/engine-javascript@4.6.1 | https://github.com/shikijs/shiki
-- @shikijs/langs@4.6.1 | https://github.com/shikijs/shiki
-- @shikijs/primitive@4.6.1 | https://github.com/shikijs/shiki
-- @shikijs/types@4.6.1 | https://github.com/shikijs/shiki
+- @shikijs/core@4.7.0 | https://github.com/shikijs/shiki
+- @shikijs/engine-javascript@4.7.0 | https://github.com/shikijs/shiki
+- @shikijs/langs@4.7.0 | https://github.com/shikijs/shiki
+- @shikijs/primitive@4.7.0 | https://github.com/shikijs/shiki
+- @shikijs/types@4.7.0 | https://github.com/shikijs/shiki
 - @shikijs/vscode-textmate@10.1.0 | https://github.com/shikijs/vscode-textmate
 - @shutterstock/p-map-iterable@1.2.0 | https://github.com/shutterstock/p-map-iterable
 - @sindresorhus/is@4.6.0 | sindresorhus/is
@@ -1301,7 +1311,7 @@ MIT
 - @tiptap/starter-kit@3.35.3 | https://github.com/ueberdosis/tiptap
 - @tiptap/suggestion@3.35.3 | https://github.com/ueberdosis/tiptap
 - @tufjs/canonical-json@2.0.0 | https://github.com/theupdateframework/tuf-js
-- @tufjs/models@5.0.0 | https://github.com/theupdateframework/tuf-js
+- @tufjs/models@5.0.3 | https://github.com/theupdateframework/tuf-js
 - @types/d3@7.4.3 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/d3-array@3.2.2 | https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/d3-axis@3.0.6 | https://github.com/DefinitelyTyped/DefinitelyTyped
@@ -1359,7 +1369,7 @@ MIT
 - @xterm/addon-serialize@0.15.0-beta.334 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-serialize
 - @xterm/addon-unicode11@0.10.0-beta.334 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-unicode11
 - @xterm/addon-web-links@0.13.0-beta.331 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-web-links
-- @xterm/addon-webgl@0.20.0-beta.330 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-webgl
+- @xterm/addon-webgl@0.20.0-beta.333 | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-webgl
 - @xterm/headless@6.1.0-beta.335 | https://github.com/xtermjs/xterm.js
 - @xterm/xterm@6.1.0-beta.340 | https://github.com/xtermjs/xterm.js
 - abort-controller@3.0.0 | https://github.com/mysticatea/abort-controller
@@ -1605,7 +1615,6 @@ MIT
 - minipass-fetch@6.0.0 | https://github.com/npm/minipass-fetch
 - minizlib@3.1.0 | https://github.com/isaacs/minizlib
 - ms@2.1.3 | vercel/ms
-- negotiator@1.0.0 | jshttp/negotiator
 - negotiator@1.1.0 | jshttp/negotiator
 - nlcst-to-string@4.0.0 | syntax-tree/nlcst-to-string
 - node-addon-api@7.1.1 | https://github.com/nodejs/node-addon-api
@@ -1648,12 +1657,12 @@ MIT
 - prosemirror-history@1.5.3 | https://code.haverbeke.berlin/prosemirror/prosemirror-history
 - prosemirror-inputrules@1.5.1 | https://github.com/prosemirror/prosemirror-inputrules
 - prosemirror-keymap@1.2.3 | https://github.com/prosemirror/prosemirror-keymap
-- prosemirror-model@1.25.9 | https://code.haverbeke.berlin/prosemirror/prosemirror-model
+- prosemirror-model@1.25.13 | https://code.haverbeke.berlin/prosemirror/prosemirror-model
 - prosemirror-schema-list@1.5.1 | https://github.com/prosemirror/prosemirror-schema-list
 - prosemirror-state@1.4.4 | https://github.com/prosemirror/prosemirror-state
 - prosemirror-tables@1.8.5 | https://github.com/ProseMirror/prosemirror-tables
-- prosemirror-transform@1.12.2 | https://code.haverbeke.berlin/prosemirror/prosemirror-transform
-- prosemirror-view@1.42.3 | https://code.haverbeke.berlin/prosemirror/prosemirror-view
+- prosemirror-transform@1.13.0 | https://code.haverbeke.berlin/prosemirror/prosemirror-transform
+- prosemirror-view@1.44.4 | https://code.haverbeke.berlin/prosemirror/prosemirror-view
 - proxy-addr@2.0.8 | jshttp/proxy-addr
 - proxy-agent-negotiate@1.1.0 | https://github.com/TooTallNate/proxy-agents
 - quickjs-emscripten-core@0.32.0 | https://github.com/justjake/quickjs-emscripten
@@ -1728,7 +1737,7 @@ MIT
 - ts-dedent@2.3.0 | https://github.com/tamino-martinius/node-ts-dedent
 - ts-mixer@6.0.4 | https://github.com/tannerntannern/ts-mixer
 - tsyringe@4.10.0 | https://github.com/Microsoft/tsyringe
-- tuf-js@6.0.0 | https://github.com/theupdateframework/tuf-js
+- tuf-js@6.0.3 | https://github.com/theupdateframework/tuf-js
 - type-is@2.1.0 | jshttp/type-is
 - undici@6.29.1 | https://github.com/nodejs/undici
 - undici@8.14.1 | https://github.com/nodejs/undici
@@ -1762,7 +1771,7 @@ MIT
 - w3c-keyname@2.2.8 | https://github.com/marijnh/w3c-keyname
 - web-namespaces@2.0.1 | wooorm/web-namespaces
 - whatwg-url@5.0.0 | jsdom/whatwg-url
-- ws@8.23.0 | https://github.com/websockets/ws
+- ws@8.23.4 | https://github.com/websockets/ws
 - zod@4.6.7 | https://github.com/colinhacks/zod
 - zwitch@2.0.4 | wooorm/zwitch
 
@@ -1994,13 +2003,13 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
-@ai-markdown/engine@3.12.0 (MIT)
+@ai-markdown/engine@3.13.0 (MIT)
 --------------------------------
 
 Applies to:
-- @ai-markdown/engine@3.12.0 (MIT)
+- @ai-markdown/engine@3.13.0 (MIT)
 
-Representative file: @ai-markdown/engine@3.12.0/LICENSE
+Representative file: @ai-markdown/engine@3.13.0/LICENSE
 
 MIT License
 
@@ -2305,6 +2314,15 @@ SOFTWARE.
 
 Applies to:
 - @chevrotain/types@11.1.2 (Apache-2.0)
+- @opentelemetry/api@1.10.0 (Apache-2.0)
+- @opentelemetry/core@3.2.0 (Apache-2.0)
+- @opentelemetry/otlp-exporter-base@0.303.0 (Apache-2.0)
+- @opentelemetry/otlp-transformer@0.303.0 (Apache-2.0)
+- @opentelemetry/resources@3.2.0 (Apache-2.0)
+- @opentelemetry/sdk-logs@3.2.0 (Apache-2.0)
+- @opentelemetry/sdk-metrics@3.2.0 (Apache-2.0)
+- @opentelemetry/sdk-trace@3.2.0 (Apache-2.0)
+- @opentelemetry/semantic-conventions@1.45.0 (Apache-2.0)
 - b4a@1.9.0 (Apache-2.0)
 - bare-events@2.9.2 (Apache-2.0)
 - bare-fs@4.8.1 (Apache-2.0)
@@ -4112,11 +4130,12 @@ SOFTWARE.
 Applies to:
 - @isaacs/nonrecursive-glob-match@1.1.0 (BlueOak-1.0.0)
 - lru-cache@11.5.3 (BlueOak-1.0.0)
+- lru-cache@11.6.0 (BlueOak-1.0.0)
 - minipass@7.1.3 (BlueOak-1.0.0)
 - minipass-flush@1.0.7 (BlueOak-1.0.0)
 - path-scurry@3.0.0 (BlueOak-1.0.0)
 - sax@1.6.1 (BlueOak-1.0.0)
-- tar@8.0.4 (BlueOak-1.0.0)
+- tar@8.1.12 (BlueOak-1.0.0)
 
 Representative file: @isaacs/nonrecursive-glob-match@1.1.0/LICENSE.md
 
@@ -5222,17 +5241,17 @@ WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
 
-@shikijs/core@4.6.1 (MIT)
+@shikijs/core@4.7.0 (MIT)
 -------------------------
 
 Applies to:
-- @shikijs/core@4.6.1 (MIT)
-- @shikijs/engine-javascript@4.6.1 (MIT)
-- @shikijs/langs@4.6.1 (MIT)
-- @shikijs/primitive@4.6.1 (MIT)
-- @shikijs/types@4.6.1 (MIT)
+- @shikijs/core@4.7.0 (MIT)
+- @shikijs/engine-javascript@4.7.0 (MIT)
+- @shikijs/langs@4.7.0 (MIT)
+- @shikijs/primitive@4.7.0 (MIT)
+- @shikijs/types@4.7.0 (MIT)
 
-Representative file: @shikijs/core@4.6.1/LICENSE
+Representative file: @shikijs/core@4.7.0/LICENSE
 
 MIT License
 
@@ -5317,18 +5336,18 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-@sigstore/bundle@5.0.0 (Apache-2.0)
+@sigstore/bundle@5.0.1 (Apache-2.0)
 -----------------------------------
 
 Applies to:
-- @sigstore/bundle@5.0.0 (Apache-2.0)
-- @sigstore/core@4.0.1 (Apache-2.0)
-- @sigstore/protobuf-specs@0.5.1 (Apache-2.0)
-- @sigstore/sign@5.0.0 (Apache-2.0)
-- @sigstore/tuf@5.0.0 (Apache-2.0)
-- sigstore@5.0.0 (Apache-2.0)
+- @sigstore/bundle@5.0.1 (Apache-2.0)
+- @sigstore/core@4.0.2 (Apache-2.0)
+- @sigstore/protobuf-specs@0.5.2 (Apache-2.0)
+- @sigstore/sign@5.1.3 (Apache-2.0)
+- @sigstore/tuf@5.0.2 (Apache-2.0)
+- sigstore@5.0.3 (Apache-2.0)
 
-Representative file: @sigstore/bundle@5.0.0/LICENSE
+Representative file: @sigstore/bundle@5.0.1/LICENSE
 
 Apache License
                            Version 2.0, January 2004
@@ -5532,15 +5551,15 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
-@sigstore/verify@4.1.2 (Apache-2.0)
+@sigstore/verify@4.1.5 (Apache-2.0)
 -----------------------------------
 
 Applies to:
-- @sigstore/verify@4.1.2 (Apache-2.0)
+- @sigstore/verify@4.1.5 (Apache-2.0)
 
-Representative file: @sigstore/verify@4.1.2/package metadata
+Representative file: @sigstore/verify@4.1.5/package metadata
 
-No license text file was found in the installed package for @sigstore/verify@4.1.2.
+No license text file was found in the installed package for @sigstore/verify@4.1.5.
 The package declares license: Apache-2.0.
 
 @sindresorhus/is@4.6.0 (MIT)
@@ -5694,8 +5713,8 @@ SOFTWARE.
 
 Applies to:
 - @tufjs/canonical-json@2.0.0 (MIT)
-- @tufjs/models@5.0.0 (MIT)
-- tuf-js@6.0.0 (MIT)
+- @tufjs/models@5.0.3 (MIT)
+- tuf-js@6.0.3 (MIT)
 
 Representative file: @tufjs/canonical-json@2.0.0/LICENSE
 
@@ -6008,13 +6027,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-@xterm/addon-webgl@0.20.0-beta.330 (MIT)
+@xterm/addon-webgl@0.20.0-beta.333 (MIT)
 ----------------------------------------
 
 Applies to:
-- @xterm/addon-webgl@0.20.0-beta.330 (MIT)
+- @xterm/addon-webgl@0.20.0-beta.333 (MIT)
 
-Representative file: @xterm/addon-webgl@0.20.0-beta.330/LICENSE
+Representative file: @xterm/addon-webgl@0.20.0-beta.333/LICENSE
 
 Copyright (c) 2018, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 
@@ -6959,13 +6978,13 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-cacache@21.0.1 (ISC)
+cacache@21.0.2 (ISC)
 --------------------
 
 Applies to:
-- cacache@21.0.1 (ISC)
+- cacache@21.0.2 (ISC)
 
-Representative file: cacache@21.0.1/LICENSE.md
+Representative file: cacache@21.0.2/LICENSE.md
 
 ISC License
 
@@ -10844,13 +10863,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-make-fetch-happen@16.0.1 (ISC)
+make-fetch-happen@16.0.2 (ISC)
 ------------------------------
 
 Applies to:
-- make-fetch-happen@16.0.1 (ISC)
+- make-fetch-happen@16.0.2 (ISC)
 
-Representative file: make-fetch-happen@16.0.1/LICENSE
+Representative file: make-fetch-happen@16.0.2/LICENSE
 
 ISC License
 
@@ -11559,14 +11578,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-negotiator@1.0.0 (MIT)
+negotiator@1.1.0 (MIT)
 ----------------------
 
 Applies to:
-- negotiator@1.0.0 (MIT)
 - negotiator@1.1.0 (MIT)
 
-Representative file: negotiator@1.0.0/LICENSE
+Representative file: negotiator@1.1.0/LICENSE
 
 (The MIT License)
 
@@ -12537,11 +12555,11 @@ Applies to:
 - prosemirror-history@1.5.3 (MIT)
 - prosemirror-inputrules@1.5.1 (MIT)
 - prosemirror-keymap@1.2.3 (MIT)
-- prosemirror-model@1.25.9 (MIT)
+- prosemirror-model@1.25.13 (MIT)
 - prosemirror-schema-list@1.5.1 (MIT)
 - prosemirror-state@1.4.4 (MIT)
-- prosemirror-transform@1.12.2 (MIT)
-- prosemirror-view@1.42.3 (MIT)
+- prosemirror-transform@1.13.0 (MIT)
+- prosemirror-view@1.44.4 (MIT)
 
 Representative file: prosemirror-commands@1.7.2/LICENSE
 
@@ -14345,13 +14363,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-ws@8.23.0 (MIT)
+ws@8.23.4 (MIT)
 ---------------
 
 Applies to:
-- ws@8.23.0 (MIT)
+- ws@8.23.4 (MIT)
 
-Representative file: ws@8.23.0/LICENSE
+Representative file: ws@8.23.4/LICENSE
 
 Copyright (c) 2011 Einar Otto Stangvik <einaros@gmail.com>
 Copyright (c) 2013 Arnout Kazemier and contributors

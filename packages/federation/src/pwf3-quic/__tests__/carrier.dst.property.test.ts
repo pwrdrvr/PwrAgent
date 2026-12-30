@@ -1,5 +1,7 @@
 import { createPublicKey, generateKeyPairSync, randomBytes, sign } from "node:crypto";
-import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { authorizePwf3Operation } from "@pwragent/shared/contracts/pwf3-registry";
+import { tuple } from "../../pwf3-navigation/wire";
+import { Pwf3PeerRole, pwf3ProfileOffers, Pwf3CoreFeature, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { decodeHello, encodeHello, initiateExporter, respondExporter } from "../../pwf3-crypto/exporter-auth";
@@ -101,6 +103,64 @@ it("binds every negotiated field and direction to the proof", () => {
   expect(() => other.accept(ack)).toThrow();
 });
 
+// The old releases are literal peer offers. The oracle enumerates the shared
+// prefix of each profile independently and knows nothing about the registry.
+const releases = [
+  [17, 3, 12, 1], [18, 3, 14, 1], [17, 4, 15, 1], [19, 4, 16, 1], [19, 4, 17, 2], [19, 4, 18, 2], [20, 4, 18, 2], [21, 4, 18, 2],
+  [21, 4, 18, 3], [22, 4, 18, 3],
+] as const;
+
+async function reconnect(sequence: readonly number[], pick: (bound: number) => number) {
+  for (const [step, index] of sequence.entries()) {
+    const [threads, tcp, connect, git] = releases[index]!;
+    const peer = new Map([[1, 2], [2, threads], [5, git], [11, tcp], [13, connect]]);
+    const current = pwf3ProfileOffers("desktop");
+    const [left, right] = step % 2 ? [peer, current] : [current, peer];
+    const expected = new Map<number, number>();
+    for (const [id, ceiling] of [[1, 2], [2, 22], [5, 3], [11, 4], [13, 18]]) {
+      for (let v = 1; v <= ceiling && v <= peer.get(id)!; v++) expected.set(id, v);
+    }
+    const grant = step % 2 ? 1n : 129n | 259n;
+    const { network, client, server } = await established({
+      pick, viewer: { profiles: left }, host: { profiles: right }, pins: () => [{ ...viewer, scopes: grant }],
+    });
+    try {
+      expect(network.traffic.writes).toBe(6);
+      for (const session of [client, server]) {
+        expect(session.profiles).toEqual(expected);
+        expect(session.scopes).toBe(grant);
+        const check = (method: string, request: DetCbor) => authorizePwf3Operation(Pwf3PeerRole.client, {
+          profiles: session.profiles!, coreFeatureBits: session.features,
+        }, session.scopes, method, request);
+        const preview = tuple("download", "preview", tuple("thread", tuple("thread", "codex")), tuple("/chart.html"));
+        expect(check("resource.prepare", preview)).toBe(grant === 1n ? 514 : undefined);
+        expect(check("resource.prepare", preview.set(4, tuple().set(8, "/chart.html"))))
+          .toBe(threads < 21 ? 771 : grant === 1n ? 514 : undefined);
+        expect(check("resource.prepare", preview.set(4, tuple().set(8, "/chart.html").set(9, "message"))))
+          .toBe(threads < 22 ? 771 : grant === 1n ? 514 : undefined);
+        const selector = tuple(tuple("group-members", [tuple("root", "codex")]), "main-sidebar", undefined, "pins", 3);
+        expect(check("domain.read", tuple("navigation.workspace", selector.set(10, true).set(11, ""))))
+          .toBe(threads >= 18 ? undefined : 771);
+        expect(check("command.receipt", tuple("tcp.declareLink", "x", "x", tuple("x", "x", true))))
+          .toBe(tcp < 4 ? 771 : grant === 1n ? 514 : undefined);
+      }
+    } finally {
+      client.close();
+      server.close();
+    }
+  }
+}
+
+it("renegotiates independent profiles after an upgrade, rollback and reconnect", () =>
+  reconnect([0, 1, 3, 5, 6, 7, 8, 7, 6, 5, 4, 2, 0], bound => bound - 1));
+
+it("selects the common prefix and current grant despite fragmented carrier flights", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.array(fc.integer({ min: 0, max: releases.length - 1 }), { minLength: 2, maxLength: 4, size: "max" }),
+    fc.infiniteStream(fc.nat()), (sequence, choices) => reconnect(sequence, bound => choices.next().value % bound),
+  ), { numRuns: Number(process.env.MBT_RUNS ?? 3) });
+});
+
 type Step = "terminal" | "exit" | "bulk" | "rpc";
 
 it("keeps each terminal ordered through reset while RPC and bulk lanes reorder", async () => {
@@ -165,6 +225,39 @@ it("answers an RPC while bulk data is lost", async () => {
   expect(replies).toEqual([id]);
   client.close();
   server.close();
+});
+
+it("serves RPC and terminal input while an entire negotiated bulk window waits for disk", async () => {
+  const features = base().features | Pwf3CoreFeature.CORE_BULK_WINDOW;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const seen: number[] = [];
+  const { network, client, server } = await established({
+    host: { features, handle: async (frame, _signal, session) => {
+      if (frame.lane === 5) return gate;
+      if (frame.lane === 4) seen.push(4);
+      if (frame.lane === 2) session.send({ lane: 2, frameType: 2, streamId: frame.streamId, flags: 0, payload: fields(1) });
+    } },
+    viewer: { features, handle: async frame => { if (frame.lane === 2) seen.push(2); } },
+  });
+  try {
+    for (let i = 0; i < 32; i++) {
+      await client.sendStream({ lane: 5, frameType: 2, streamId: 5, flags: 0, payload: Buffer.alloc(262144 - 16, i) });
+    }
+    await network.drain();
+    expect(client["mux"].credit.bulkAvailable).toBe(0);
+    client.request(client.allocateRpcId(), "navigation.read", 60000, chunk, client.signal);
+    client.send({ lane: 4, frameType: 1, streamId: 1, flags: 0, payload: Buffer.alloc(9) });
+    await network.drain();
+    expect(seen.sort()).toEqual([2, 4]);
+    release();
+    await network.drain();
+    expect(client["mux"].credit.bulkAvailable).toBe(8 * 1024 * 1024);
+  } finally {
+    release();
+    client.close();
+    server.close();
+  }
 });
 
 it("applies a grant change after the data sent under the old grant", async () => {

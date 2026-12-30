@@ -223,6 +223,7 @@ const ISOLATED_FIELD_CASES: IsolatedCase[] = [
   { name: "ui.editedFilesDock=bottom", patch: { ui: { editedFilesDock: "bottom" } }, read: (c) => c.ui?.editedFilesDock, expected: "bottom" },
   { name: "ui.actionRunsDock=bottom", patch: { ui: { actionRunsDock: "bottom" } }, read: (c) => c.ui?.actionRunsDock, expected: "bottom" },
   { name: "ui.launchpadConnectionsDock=bottom", patch: { ui: { launchpadConnectionsDock: "bottom" } }, read: (c) => c.ui?.launchpadConnectionsDock, expected: "bottom" },
+  { name: "ui.threadPortsDock=bottom", patch: { ui: { threadPortsDock: "bottom" } }, read: (c) => c.ui?.threadPortsDock, expected: "bottom" },
   { name: "ui.logs.wrap=false", patch: { ui: { logs: { wrap: false } } }, read: (c) => c.ui?.logs?.wrap, expected: false },
   { name: "ui.logs.searchMode=highlight", patch: { ui: { logs: { searchMode: "highlight" } } }, read: (c) => c.ui?.logs?.searchMode, expected: "highlight" },
   { name: "ui.logs.contextLines=5", patch: { ui: { logs: { contextLines: 5 } } }, read: (c) => c.ui?.logs?.contextLines, expected: 5 },
@@ -251,6 +252,7 @@ const ISOLATED_FIELD_CASES: IsolatedCase[] = [
   { name: "federation.advertisedEndpoints", patch: { federation: { advertisedEndpoints: ["wss://adv1.example.com"] } }, read: (c) => c.federation?.advertisedEndpoints, expected: ["wss://adv1.example.com"] },
   { name: "federation.directConnections=true", patch: { federation: { directConnections: true } }, read: (c) => c.federation?.directConnections, expected: true },
   { name: "federation.pwrdrvrConnectRoute=first", patch: { federation: { pwrdrvrConnectRoute: "first" } }, read: (c) => c.federation?.pwrdrvrConnectRoute, expected: "first" },
+  { name: "federation.pwrdrvrConnectPhones=true", patch: { federation: { pwrdrvrConnectPhones: true } }, read: (c) => c.federation?.pwrdrvrConnectPhones, expected: true },
   { name: "federation.vpnPreference=prefer", patch: { federation: { vpnPreference: "prefer" } }, read: (c) => c.federation?.vpnPreference, expected: "prefer" },
   { name: "federation.vpnPreference=avoid", patch: { federation: { vpnPreference: "avoid" } }, read: (c) => c.federation?.vpnPreference, expected: "avoid" },
   { name: "federation.cloudflareEndpoint", patch: { federation: { cloudflareEndpoint: "https://cf.example.com" } }, read: (c) => c.federation?.cloudflareEndpoint, expected: "https://cf.example.com" },
@@ -567,6 +569,7 @@ describe("desktop config round-trip audit", () => {
       'remote_project_roots = ["/srv/repos"]',
       'native_thread_manage_peers = ["peer-1"]',
       'native_peer_admins = ["peer-2"]',
+      'phone_relay_grants = ["gateway/device-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/read"]',
       'quic_link_path = "/opt/pwr-link"',
       'pwrdrvr_connect_origin = "http://127.0.0.1:8790"',
       'remote_project_manager_ids = ["mgr-1"]',
@@ -580,6 +583,7 @@ describe("desktop config round-trip audit", () => {
     expect(parsed.federation?.remoteProjectRoots).toEqual(["/srv/repos"]);
     expect(parsed.federation?.nativeThreadManagePeers).toEqual(["peer-1"]);
     expect(parsed.federation?.nativePeerAdmins).toEqual(["peer-2"]);
+    expect(parsed.federation?.phoneRelayGrants).toEqual(["gateway/device-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/read"]);
     expect(parsed.federation?.quicLinkPath).toBe("/opt/pwr-link");
     expect(parsed.federation?.pwrdrvrConnectOrigin).toBe("http://127.0.0.1:8790");
     expect(parsed.federation?.remoteProjectManagerIds).toEqual(["mgr-1"]);

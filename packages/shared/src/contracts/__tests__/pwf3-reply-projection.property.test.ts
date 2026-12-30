@@ -111,6 +111,28 @@ describe("owner replies", () => {
       .toMatchObject({ value: { kind: "a", id: "1", note: "n" }, dropped: ["local"] });
   });
 
+  // git.preflight has an older form with just the policy. Skipping the
+  // proposal once costs fewer *paths* than ignoring two extra leaf fields.
+  it("retains a registered subtree even when every level contains local metadata", () => {
+    const policy = struct({ method: literal("squash") });
+    const limited = struct({ policy });
+    const proposal = struct({ expected: struct({ head: text(8, 1) }) });
+    const full = struct({ policy, proposal });
+    const clean = { policy: { method: "squash" }, proposal: { expected: { head: "a" } } };
+    const drift = (head: unknown) => ({
+      policy: { ...clean.policy, local: true },
+      proposal: { expected: { head, local: true }, local: true },
+    });
+    for (const schema of [union(limited, full), union(full, limited)]) {
+      const reply = projectValue(schema, drift("a"));
+      expect(reply.value).toEqual(clean);
+      expect(reply.wire).toEqual(strict(full, clean)?.wire);
+      expect(reply.dropped.sort()).toEqual(["policy.local", "proposal.expected.local", "proposal.local"]);
+      expect(() => projectValue(schema, drift(-1))).toThrow(SchemaError);
+      expect(projectValue(schema, { policy: { method: "squash", local: 1 } }).value).toEqual({ policy: clean.policy });
+    }
+  });
+
   // Found by corrupting every registered leaf of every reply: a checkout status
   // with one bad value matched the variant that holds only a receipt.
   it("never leaves out a registered field because its value is invalid", () => {

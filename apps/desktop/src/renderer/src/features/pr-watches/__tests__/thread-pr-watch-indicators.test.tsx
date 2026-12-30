@@ -145,6 +145,9 @@ describe("resolvePrChipWatch", () => {
     };
     expect(resolvePrChipWatch(summarizeThreadPrWatches([], [elsewhere]).get("codex:consumer"), pr, REPOSITORY))
       .toEqual({ autoFixBlocked: { reason: "handled_by_other_thread", threadTitle: "Owns the repairs" } });
+    const held: ThreadPrAutoFixState = { ...paused, state: "active", hold: "PR Late recovery held in observe mode." };
+    expect(resolvePrChipWatch(summarizeThreadPrWatches([], [held]).get("codex:consumer"), pr, REPOSITORY))
+      .toEqual({ autoFixBlocked: { reason: "held", detail: "PR Late recovery held in observe mode." } });
     const active: ThreadPrAutoFixState = { ...paused, state: "active" };
     expect(resolvePrChipWatch(summarizeThreadPrWatches([], [active]).get("codex:consumer"), pr, REPOSITORY))
       .toEqual({ autoFix: true });

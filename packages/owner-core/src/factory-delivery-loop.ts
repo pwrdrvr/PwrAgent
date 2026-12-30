@@ -1075,10 +1075,10 @@ export interface FactoryDeliveryLoopStore {
    */
   saveIssuesBatch(projectKey: string, issues: readonly FactoryDeliveryLoopIssueInput[]): number;
   /**
-   * Removes persisted issues for `projectKey` that are no longer in `keepIssueIds`.
+   * Removes only the tracker issues observed before sync and retired by that read.
    * Performs zero SQLite commits when no rows need removal.
    */
-  pruneIssuesNotIn?(projectKey: string, keepIssueIds: readonly string[]): number;
+  pruneIssues?(projectKey: string, retiredIssueIds: readonly string[]): number;
 }
 
 interface DeliveryLoopDecisionDraft {

@@ -5,7 +5,7 @@ import {
   array, bool, enumeration as one, integer, literal, optional as opt, pair, refine, SchemaError,
   struct as row, text, u32, u53, union, type Schema,
 } from "./pwf3-schema";
-import { backend, directory, mergeQueue, pullRequest, summaryFields } from "./pwf3-navigation-fields";
+import { backend, directory, mergeQueue, pullRequest, summaryFields, scheduledReturn, compatibleScheduledReturn } from "./pwf3-navigation-fields";
 
 const id = text(1024, 1);
 const label = text(4096);
@@ -205,6 +205,7 @@ export const configurationFields = {
   }), 1024)),
   activeSubAgents: opt(array(row(activeCard), 32)), activeSubAgentsIncomplete: opt(yes), activeSubAgentsMoreInPanel: opt(yes),
   messagingBindings: opt(array(row({ ...binding, connectionId: opt(id), activeAt: opt(u53) }), 1024)),
+  scheduledReturn,
 };
 
 const unsettled = one("stack operation in flight", "merging", "repair in progress", "merge conflict", "needs sync",
@@ -283,14 +284,23 @@ const pageValues = row({
 export const selectionRequest = row({
   includeWorkspaceConfiguration: opt(bool), workspaceDirectoryScope: opt(one("primary", "all")),
   probeWorkingStates: opt(bool), knownRevision: opt(id), collection: opt(row({ name: collectionName, cursor: opt(id) })),
+  inspection: opt(yes),
 });
 export const selection = row({
   identity: one("present", "archived", "unresolved", "deleted", "denied"), readiness: one("ready", "failed"),
-  revision: id, unchanged: opt(yes), configuration: opt(row(configurationFields)),
+  revision: id, unchanged: opt(yes), configuration: opt(compatibleScheduledReturn(row(configurationFields))),
   collections: opt(array(row({ name: one(...historyNames), revision: id, count: u32 }), historyNames.length)),
   workspaceDirectories: opt(array(workspace, 100)), workspaceDirectoriesIncomplete: opt(yes),
   collectionPage: opt(refine(row({
     name: collectionName, revision: id, complete: bool, nextCursor: opt(id), values: pageValues,
   }), "one matching collection and continuation", p =>
     Object.keys(p.values).length === 1 && Object.hasOwn(p.values, p.name) && p.complete === !p.nextCursor)),
+  // Only on explicit metadata reads. Never transmit the pending prompt or a failure log.
+  inspection: opt(row({
+    pending: bool,
+    lastError: opt(row({
+      turnId: id, message: text(16384), occurredAt: opt(u53), errorCode: opt(union(label, signed)),
+      codexErrorInfo: opt(label), httpStatusCode: opt(u32),
+    })),
+  })),
 });

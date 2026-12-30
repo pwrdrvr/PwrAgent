@@ -94,6 +94,8 @@ const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   thread_dependency_turns_v1: "",
   // Recording why a wait is held rides on thread_dependencies_v1 and turn_control.
   thread_dependency_holds_v1: "",
+  // Showing a hold on its own thread is the owner's display, not a remote action.
+  thread_dependency_requests_v1: "",
   project_forge_automation: "pause project forge activity",
   thread_pull_request_auto_fix_v1: "switch Auto-fix for one pull request",
   thread_research: "view and control Research runs",

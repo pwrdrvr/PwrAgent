@@ -506,24 +506,30 @@ describe("Tangerine Terminal theme contract", () => {
         ".thread-row__time-lane > .thread-row__time,\n.thread-row__time-lane > .thread-row__overflow-button",
       ),
     ).toMatch(/grid-area:\s*1 \/ 1;/);
-    // At rest the hover controls must have zero area, not merely zero
-    // opacity: axe's target-size rule measures invisible controls, and a
-    // border left on a zero-width chip is a 2px target.
-    expect(extractRuleBody(css, ".thread-row__pin-button")).toMatch(
-      /width:\s*0;[\s\S]*border-width:\s*0;/,
+    // The hover-only controls stay out of flow at their full >= 24px WCAG
+    // 2.5.8 target size so hovering rows during sidebar scroll only fades
+    // opacity and never animates or toggles layout properties (`width`,
+    // `margin-right`, `border-width`).
+    const pinButtonRule = extractRuleBody(css, ".thread-row__pin-button");
+    expect(pinButtonRule).toMatch(/position:\s*absolute;/);
+    expect(pinButtonRule).toMatch(/width:\s*24px;/);
+    expect(pinButtonRule).not.toMatch(/transition:[^;]*(?:width|margin)/);
+    const addReactionRule = extractRuleBody(
+      css,
+      ".thread-row__actions .thread-row__chip--add-reaction",
     );
+    expect(addReactionRule).toMatch(/position:\s*absolute;/);
+    expect(addReactionRule).toMatch(/width:\s*30px;/);
+    expect(addReactionRule).not.toMatch(/transition:[^;]*(?:width|margin)/);
+    expect(extractRuleBody(css, ".thread-row__pin-lane")).toMatch(/position:\s*relative;/);
     expect(
-      extractRuleBody(css, ".thread-row__actions .thread-row__chip.thread-row__chip--add-reaction"),
-    ).toMatch(/border-width:\s*0;/);
-    // The hover controls grow from zero width; caught mid-growth they are
-    // under 24px. Reduced motion (which the a11y gate emulates) must drop
-    // the size transition so they open at full size.
-    const reducedMotionGrowth = css.match(
-      /@media \(prefers-reduced-motion: reduce\) \{\s*\.thread-row__actions \.thread-row__chip--add-reaction,\s*\.thread-row__pin-button \{([^}]*)\}/,
-    )?.[1];
-    expect(reducedMotionGrowth).toBeDefined();
-    expect(reducedMotionGrowth).toMatch(/transition-property:/);
-    expect(reducedMotionGrowth).not.toMatch(/width|margin/);
+      extractRuleBody(
+        css,
+        ".thread-row__actions--with-add-reaction::before,\n.thread-row__actions--with-pin-button::before",
+      ),
+    ).toMatch(/opacity:\s*0;/);
+    expect(extractRuleBody(css, ".path-copy-target:hover")).not.toMatch(/filter:/);
+    expect(extractRuleBody(css, ".turn-outline__tick")).not.toMatch(/transition:[^;]*width/);
     // The 24px controls give their overhang back at every title notch, so
     // revealing them never changes the card's height.
     expect(extractRuleBody(css, ".thread-row__actions")).toMatch(
@@ -892,6 +898,9 @@ describe("Tangerine Terminal theme contract", () => {
       // band's own surface token.
       "rail-band-gap",
       "rail-band-fade-color",
+      // The Updates tray's and popover's edge fades, defined on each scroller
+      // and set only from that surface's own theme tokens.
+      "updates-fade-color",
       // A queued message row's surface, defined on `.composer__queued--message`
       // so the hover actions' fade matches each row tone. Every value it
       // resolves to is a theme token.
@@ -1264,7 +1273,10 @@ describe("Tangerine Terminal theme contract", () => {
     const noticeRule = extractRuleBody(css, ".app-notice-toast");
     const contentRule = extractRuleBody(css, ".app-notice-toast__content");
     expect(noticeRule).toContain("width: fit-content;");
-    expect(noticeRule).toContain("max-height: min(360px, calc(100vh - 96px));");
+    // The lift clears the Updates tray, so a raised card has less room.
+    expect(noticeRule).toContain(
+      "max-height: min(360px, calc(100vh - 96px - var(--app-toast-stack-lift, 0px)));",
+    );
     expect(noticeRule).not.toContain("height: min(208px");
     expect(css).not.toContain('.app-notice-toast[data-navigable="true"] {');
     expect(contentRule).toContain("min-height: 0;");
@@ -2047,14 +2059,17 @@ describe("Tangerine Terminal theme contract", () => {
 
   it("anchors both toast stack edges to the properties the placement hook reads", () => {
     // `useToastStackPlacement` works out where the stack would sit on the
-    // other edge from `--app-toast-stack-edge` and `--chrome-band-h`. A
+    // other edge from `--app-toast-stack-edge`, `--chrome-band-h` and the
+    // `--app-toast-stack-lift` that `useToastStackLift` writes inline. A
     // renamed property reads as 0 there, and jsdom lays nothing out to
     // notice. The top edge stays under the chrome band, because macOS draws
     // the traffic lights inside the window's top-left.
     const toastStackRule = extractRuleBody(css, ".app-toast-stack");
     expect(toastStackRule).toContain("--app-toast-stack-edge: 16px;");
     expect(toastStackRule).toContain("left: var(--app-toast-stack-edge);");
-    expect(toastStackRule).toContain("bottom: var(--app-toast-stack-edge);");
+    expect(toastStackRule).toContain(
+      "bottom: calc(var(--app-toast-stack-edge) + var(--app-toast-stack-lift, 0px));",
+    );
     const topRule = extractRuleBody(css, '.app-toast-stack[data-placement="top"]');
     expect(topRule).toContain(
       "top: calc(var(--chrome-band-h) + var(--app-toast-stack-edge));",

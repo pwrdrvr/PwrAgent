@@ -1,6 +1,6 @@
 import { incomingRoute, outgoingRoute, type CollectionRoute } from "@pwragent/federation/pwf3-navigation/rpc";
 import { body, uint } from "@pwragent/federation/pwf3-navigation/wire";
-import { failure } from "@pwragent/federation/pwf3/cbor";
+import { CborSizeError, failure } from "@pwragent/federation/pwf3/cbor";
 import { decodeWireError, encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import {
   authorizeNative, decodeNativeRequest, decodeNativeResponse, encodeNativeRequest, encodeNativeResponse,
@@ -18,6 +18,8 @@ import {
 } from "../app-server/pwf3-search-projection";
 import { reportDropped } from "../app-server/pwf3-reply-drift";
 import { remainingBudget, validPath } from "./pwf3-stream-relay";
+import { countHistory } from "./pwf3-telemetry";
+import { windowBounds, type WindowRequest, type WindowReply } from "@pwragent/shared/contracts/pwf3-history-window";
 
 import type { OwnerSearchRequest, OwnerSearchHit, OwnerSearchSummary } from "@pwragent/shared/contracts/pwf3-registry";
 
@@ -26,6 +28,7 @@ type RankedResult = Pwf3IpcResult<OwnerSearchSummary>;
 type HistoryResult = Pwf3IpcResult<HistoryWindow>;
 export interface HistorySearchOwner {
   history: Pick<HistoryProjection, "read">;
+  window?(request: WindowRequest, signal: AbortSignal): Promise<Pwf3IpcResult<WindowReply>>;
   search: ReturnType<typeof searchProjection>;
   threads?(request: OwnerSearchRequest, signal: AbortSignal, consume: ConsumeThread): Promise<RankedResult>;
 }
@@ -45,7 +48,7 @@ export interface HistorySearchRelay {
 }
 
 export function supportsHistorySearch(method: string) {
-  return method === "thread.history" || method === "search.content" || method === "search.threads";
+  return method === "thread.history" || method === "thread.window" || method === "search.content" || method === "search.threads";
 }
 
 function errorCode(error: unknown) {
@@ -72,6 +75,12 @@ export class HistorySearchRpc {
 
   close() {
     for (const rpc of this.pending.values()) rpc.stop(this.session.closeCode ?? E.ERR_PEER_DISCONNECTED);
+  }
+
+  window(request: WindowRequest, budget: number, signal: AbortSignal, route?: CollectionRoute): Promise<Pwf3IpcResult<WindowReply>> {
+    const call = encodeNativeRequest(this.session, "thread.window", request);
+    if (!call.ok) return Promise.resolve(call);
+    return this.call(call.value, budget, signal, route, wire => decodeNativeResponse(call.value, wire));
   }
 
   read(request: HistoryRequest, budget: number, signal: AbortSignal, route?: CollectionRoute): Promise<HistoryResult> {
@@ -233,10 +242,25 @@ export class HistorySearchRpc {
     } catch (error) {
       result = failure(errorCode(error));
     }
-    if (!signal.aborted) this.session.send({
-      lane: 2, streamId: frame.streamId, flags: 0, frameType: result.ok ? 2 : 3,
-      payload: result.ok ? fields(result.value) : encodeWireError(result.error),
-    });
+    if (signal.aborted) return true;
+    let payload: Buffer;
+    try {
+      payload = result.ok ? fields(result.value) : encodeWireError(result.error);
+      if (result.ok && method === "thread.window" && decoded.ok
+        && payload.length + 256 > windowBounds((decoded.value.request as WindowRequest).screen).record) {
+        countHistory("tooLarge.response");
+        result = failure(E.ERR_ITEM_TOO_LARGE);
+        payload = encodeWireError(result.error);
+      }
+    } catch (error) {
+      // Encoding runs before send. An aggregate that exceeded the response
+      // budget has published no bytes and can still fail just this RPC.
+      if (!result.ok || !(error instanceof CborSizeError)) throw error;
+      if (method === "thread.history" || method === "thread.window") countHistory("tooLarge.response");
+      result = failure(E.ERR_ITEM_TOO_LARGE);
+      payload = encodeWireError(result.error);
+    }
+    this.session.send({ lane: 2, streamId: frame.streamId, flags: 0, frameType: result.ok ? 2 : 3, payload });
     return true;
   }
 
@@ -280,8 +304,12 @@ export class HistorySearchRpc {
     const remaining = remainingBudget(started, budget);
     if (!remaining) return failure(E.ERR_DEADLINE_EXCEEDED);
     if (!owner && !next) return failure(E.ERR_PROFILE_UNSUPPORTED);
-    let result: HistoryResult | SearchResult | RankedResult;
-    if (call.method === "thread.history") {
+    let result: HistoryResult | SearchResult | RankedResult | Pwf3IpcResult<WindowReply>;
+    if (call.method === "thread.window") {
+      const request = call.request as WindowRequest;
+      result = next ? await next.window(request, remaining, active, onward)
+        : await owner!.window?.(request, active) ?? failure(E.ERR_PROFILE_UNSUPPORTED);
+    } else if (call.method === "thread.history") {
       const request = call.request as HistoryRequest;
       result = next ? await next.read(request, remaining, active, onward) : await owner!.history.read(request, active);
     } else {
@@ -338,7 +366,10 @@ export async function fillHistoryTurn(page: HistoryWindow, turn: HistoryWindow["
     if (turns.length !== 1 || !inside || inside.turnId !== turn.turnId || !inside.items.length) return failure(E.ERR_INVALID_REQUEST);
     for (const item of inside.items) {
       bytes += 128 + (item.entry?.length ?? 0) + (typeof item.content === "string" ? 2 * item.content.length : 256);
-      if (bytes > 32 * 1024 * 1024) return failure(E.ERR_ITEM_TOO_LARGE);
+      if (bytes > 32 * 1024 * 1024) {
+        countHistory("tooLarge.gap");
+        return failure(E.ERR_ITEM_TOO_LARGE);
+      }
     }
     items.push(...inside.items);
     cursor = fill.value.gapCursor;

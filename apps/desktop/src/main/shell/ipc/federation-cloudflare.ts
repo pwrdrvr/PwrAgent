@@ -242,6 +242,17 @@ export function registerCloudflareSetupIpc(): void {
       await getManagedConnect().run(request);
       return connectStatus();
     }
+    // Also outside the latch, which a check can hold for a minute and a repair
+    // for as long as its sign-in waits. A lost phone stays connected through
+    // PwrDrvr Connect meanwhile, so its removal must not wait for either.
+    if (request.action === "connect-revoke" || request.action === "connect-unlink"
+      || (request.action === "connect-permission" && request.allow === false)) {
+      if (!_event.sender || isFederationWindowWebContents(_event.sender)) throw new Error("Manage phones from a local window.");
+      // A repair ends by opening the phone route, which would link this computer again.
+      if (request.action === "connect-unlink") authorization?.abort();
+      await getManagedConnect().run(request);
+      return connectStatus();
+    }
     // Outside the latch: it exists to release a sign-in that holds it.
     if (request.action === "cancel-sign-in") {
       getCloudflareAccessSignIn().cancel();
@@ -275,13 +286,13 @@ export function registerCloudflareSetupIpc(): void {
     try {
       switch (request.action) {
         case "connect-gateway":
-        case "connect-unlink":
         case "connect-retry":
         case "connect-pair":
         case "connect-approve":
-        case "connect-revoke":
+        case "connect-permission":
           if (!_event.sender || isFederationWindowWebContents(_event.sender)) throw new Error("Manage phones from a local window.");
-          if (request.action === "connect-pair" || request.action === "connect-approve") setup.requirePhonePairingAllowed();
+          if (request.action === "connect-pair" || request.action === "connect-approve"
+            || request.action === "connect-permission") setup.requirePhonePairingAllowed();
           await getManagedConnect().run(request);
           return connectStatus();
         // One click from a phone that cannot reach this Mac: sign in only when

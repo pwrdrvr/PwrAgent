@@ -7,10 +7,12 @@ import { observeWorkflowCondition } from "../workflows/workflow-evidence";
 import type { WorkflowForgeEvent } from "@pwragent/shared/workflow-setup";
 import type { ForgeDelivery } from "../workflows/forge-delivery";
 import { WorkflowService } from "../workflows/workflow-service";
+import { portfolioStorage, readDreamingPortfolios } from "../factory/factory-portfolio";
+import { createFactoryStoppedTurns, type FactoryLaunchSelection } from "../factory/factory-stopped-turns";
 import { createFactoryLaunchRecovery, type FactoryRecoveryOwnerPorts } from "../factory-launch-recovery";
+import { createFactoryRecoveryAdmission, type FactoryThreadHold } from "../factory/factory-recovery-admission";
 import { createRecoveryCi } from "../factory-recovery-ci";
 import { recoveryWorktree } from "../factory-recovery-owner";
-import { createFactoryLaunchSpendStorage } from "../storage/factory-admission-storage";
 import { createFactoryRecoveryStorage } from "../storage/factory-recovery-storage";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
 import { allowsForgeRepair, forgeObserverOrder, forgeProviderBlock, readForgeRouting } from "./forge-routing";
@@ -67,7 +69,7 @@ import type {
   PublishReviewArtifactRequest,
   PublishReviewArtifactResponse,
 } from "@pwragent/shared/contracts/pull-request-artifacts";
-import { ForgePrToolService, type ForgePrToolScope } from "../pr-status/forge-pr-tool-service";
+import { ForgePrToolService, type AttachedReviewRead, type ForgePrToolScope } from "../pr-status/forge-pr-tool-service";
 import { guardFactoryLaunchCreatePullRequest, guardFactoryLaunchLocalPr, prepareFactoryLaunchCreate } from "../factory-launch-ingress";
 import type { FactoryLaunchPublicationPorts } from "../factory-launch-publish";
 import type { ForgePrToolPreflightResult } from "../agent-tools/pwragent-forge-pr-agent-tools";
@@ -77,6 +79,8 @@ import { ForgeReadError, repositoryKey as forgeRepositoryKey, type ForgeReadArgs
 import { createScopedSshResolver, readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
 import { isGitLaunchCircuitOpenError } from "../git-info/git-launch-circuit-breaker";
 import {
+  factoryRecoveryAssignment,
+  factoryRecoveryHold,
   hasFactoryAutomaticWorkflowGrant,
   hasFactoryLaunchGrant,
   isFactoryProjectTracked,
@@ -87,10 +91,11 @@ import { classifyFactoryPeerFailure } from "../factory/factory-federation-placem
 import {
   checkedPeerInventory,
   describeFactoryPeerInventoryError,
+  factoryOwnershipPeers,
   holdAbsentMemberBranches,
   isNonOwnedFactoryBranch,
 } from "../factory/factory-setup-inventory";
-import { factorySpentTodayUsd } from "../factory/factory-launch-spend";
+import { readOwnerFactoryCost } from "../factory/factory-cost";
 import { factoryFleetMembers } from "@pwragent/owner-core/factory-fleet";
 import { factoryProjectDispatchHolds } from "../factory/factory-dispatch-readiness";
 import { factorySetupModelCatalog, operatorProjectSetup, type FactorySetupEnvironment, type FactorySetupOrigin } from "../factory/factory-project-setup";
@@ -130,6 +135,7 @@ import {
   selectReviewCoverageAnchor,
   summarizePostReviewTurns,
   type FactoryReviewCoverageEvaluationRequest,
+  type ReviewCoverageThreadRef,
 } from "../factory/factory-review-coverage-runtime";
 import { recordOpenAIDecisionsAttemptsUsage } from "../openai-decisions/openai-decisions-runtime";
 import {
@@ -231,12 +237,11 @@ import {
   BUILTIN_PR_LATE_WORKFLOW_ID,
   type FactoryAdvanceLocalStepRequestPayload,
   factoryOpenPrAuthority,
-  resolveFactoryProjectAutomation,
   resolveEffectiveProjectWorkflow,
+  resolveFactoryProjectAutomation,
   type FactoryAdvanceLocalStepResultPayload,
   type FactoryProjectSetupRequest,
   type FactoryProjectSetupSnapshot,
-  type FactoryWorkflowStep,
   type FactoryListProjectSkillsRequestPayload,
   type FactoryLocalItem,
   type FactoryOpenLocalPrRequestPayload,
@@ -252,9 +257,8 @@ import { prGitSubprocessCaller, type StackCheckoutSource } from "../diagnostics/
 import { getDesktopStackReader, StackReadObservation, stackMemberships, type StackReader, type StackThreadActivity } from "../stacks/stack-reader";
 import {
   GithubForgeStackDiscovery,
-  githubForgeStackRepository,
-  parseGithubForgeStack,
-  recordGithubForgeStack,
+  onGithubForgeStackRecorded,
+  withGithubForgeStack,
   type GithubForgeStack,
 } from "../stacks/github-forge-stacks";
 import type {
@@ -357,7 +361,7 @@ import {
   summarizeProjectHeldWakeup,
   type ProjectForgeAutomationResolution,
 } from "../app-server/project-forge-automation-index";
-import { getThreadTodoService, readProjectMergeMethodPreference, readThreadTodoPlacement, setThreadTodoMergeOfferGate } from "../thread-todos/thread-todo-runtime";
+import { getThreadTodoService, listThreadTodoProjectCandidates, readProjectMergeMethodPreference, readThreadTodoPlacement, setThreadTodoMergeOfferGate } from "../thread-todos/thread-todo-runtime";
 import type { ThreadTodoService } from "../thread-todos/thread-todo-service";
 import {
   buildTerminalPullRequestObservation,
@@ -365,7 +369,8 @@ import {
   type TerminalPullRequestLifecycle,
   type TerminalPullRequestObservation,
 } from "../thread-todos/terminal-pr-merge-todos";
-import { dependencyHoldCardPrefix, dependencyHoldCards } from "./thread-dependency-hold-cards";
+import { OperatorRequestOwner } from "./thread-dependency-operator-request-owner";
+import type { OperatorRequestScope } from "./thread-dependency-operator-requests";
 import { archiveCandidateProtectionReason } from "../app-server/thread-archive-sweeper";
 import { threadArtifactDirectory } from "../app-server/thread-assets";
 import { readFederatedThreadFamilyPricing } from "../app-server/thread-family-pricing";
@@ -787,6 +792,7 @@ import { PrPollingScheduler } from "../pr-status/pr-polling-scheduler";
 import { TranscriptPrSubscriptions } from "../pr-status/transcript-pr-subscriptions";
 import { TranscriptForgeReferences } from "../pr-status/transcript-forge-references";
 import { createForgeReferenceFetchers } from "../pr-status/forge-reference-fetchers";
+import { NAVIGATION_STACK_MEMBERSHIP_UPDATED_METHOD } from "@pwragent/shared/navigation-query-events";
 import { PrThreadIndex } from "../pr-status/pr-thread-index";
 import type { PrPollTarget } from "../pr-status/pr-polling-scheduler";
 import { PrPollingFocusTracker } from "../pr-status/pr-polling-focus";
@@ -801,7 +807,7 @@ import {
 import {
   PrActivityJournal,
   describePrCheck,
-  describePrRepairDecision,
+  describePrRepairOutcome,
   prCheckTone,
   prRepairDecisionTone,
 } from "../pr-status/pr-activity";
@@ -1779,20 +1785,16 @@ class DesktopAppServerService {
   /** Reads a GitHub stack's members when the poll shows they may have changed; see the module. */
   private readonly githubForgeStackDiscovery = new GithubForgeStackDiscovery({
     read: async (repository, path) => await this.getForgeCiClient().requestGithub(repository, { path }),
-    learned: (stack) => this.publishGithubForgeStackLearned(stack),
   });
+  private readonly stopStackUpdates = onGithubForgeStackRecorded((stack, previous) =>
+    this.publishGithubForgeStackLearned(stack, previous));
   /** Issue and stack chips' status; PR links stay with `transcriptPrSubscriptions`. */
   private readonly transcriptForgeReferences = new TranscriptForgeReferences({
     fetchers: createForgeReferenceFetchers({
       requestGithub: async (repository, request) => await this.getForgeCiClient().requestGithub(repository, request),
       readGitlab: async (repository, endpoint) => await this.getForgeCiClient().readGitlab(repository, endpoint),
       isAllowed: (identity) => getForgeHostRegistry().isTranscriptHostAllowed(identity.forge, identity.host),
-      onGithubStack: (identity, raw) => {
-        const stack = parseGithubForgeStack(identity, identity.number, raw);
-        if (!stack) return;
-        recordGithubForgeStack(stack);
-        this.publishGithubForgeStackLearned(stack);
-      },
+      readStackMembers: (repository, number) => this.githubForgeStackDiscovery.readMembers(repository, number),
     }),
     // A number learned to be an issue or a stack leaves the PR poll at once.
     onKindsLearned: (identities) => {
@@ -1900,6 +1902,22 @@ class DesktopAppServerService {
   private readonly sentPeerNotices = new SentPeerNotices();
   /** Local threads a peer's wait may name, so unrelated turn ends list no peers. */
   private readonly peerNamedThreads = new PeerNamedThreads();
+  /** Requests that waits here and on peers make of the operator. */
+  private readonly operatorRequests = new OperatorRequestOwner({
+    runtime: getThreadOwner,
+    localInstanceId: () => getThreadOwner().knownLocalInstanceId(),
+    active: () => this.getThreadDependencyCoordinator().active(),
+    current: ({ backend, threadId, id }) => createThreadDependencyStorage().get(backend, threadId, id),
+    todos: getThreadTodoService,
+    placement: (dependency) => readThreadTodoPlacement(getDesktopBackendRegistry(), dependency),
+    publish: async ({ backend, threadId, dependencyId }) => {
+      if (!isAppServerBackendKind(backend)) return;
+      await getDesktopBackendRegistry().publishLocalEvent({
+        backend, notification: { method: "thread/dependencies/updated", params: { threadId, dependencyId } },
+      });
+    },
+    warn: (message, details) => appServerLog.warn(message, details),
+  });
   /** Checks CI runs that Continue After waits on; armed only while one waits. */
   private localFilePoller: LocalFilePoller | undefined;
   private resourceCheckoutPoller: LocalFilePoller | undefined;
@@ -1927,6 +1945,8 @@ class DesktopAppServerService {
   private autoFixEligibilityChanged = false;
   private readonly autoFixPlacementNotifications = new Set<string>();
   private readonly primaryPrThreadsByKey = new PrThreadIndex();
+  /** Includes secondary and settled attachments for display, never for polling authority. */
+  private readonly attachedThreadsByPrKey = new PrThreadIndex();
   // Explicit attachments are candidates for status ownership only. They
   // must never confer primary auto-dispatch or merge eligibility.
   private readonly explicitGithubThreadsByKey = new PrThreadIndex();
@@ -2307,6 +2327,21 @@ class DesktopAppServerService {
       threadId: request.threadId,
       activity: request.activity,
     });
+    if (response.persisted) {
+      const turnId = request.activity.turn?.id;
+      try {
+        await getDesktopBackendRegistry().publishLocalEvent({
+          backend: request.backend,
+          federationLocalOnly: true,
+          notification: { method: "thread/usageActivity/recorded", params: { threadId: request.threadId, ...(turnId && { turnId }) } },
+        });
+      } catch (error) {
+        // The row is stored, so the caller must not see a failed write.
+        appServerLog.warn("could not report a stored usage activity", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
     return {
       backend: request.backend,
       threadId: request.threadId,
@@ -3197,7 +3232,8 @@ class DesktopAppServerService {
     const { stacks } = await this.stackReader.read(threadsWithWorkingState.filter(isActive), this.knownStackPullRequests(), undefined,
       (key) => this.stackThreadActivity(key), new StackReadObservation({}, { source: "owner-navigation" }));
     if (replaceThreadPrAttachments) this.publishedStacks = stacks;
-    const memberships = stackMemberships(stacks);
+    const memberships = stackMemberships(stacks, new Map(threadsWithWorkingState.filter(isActive)
+      .map((thread) => [buildThreadIdentityKey(thread.source, thread.id), thread.prs ?? []])));
     const threadsWithStacks = threadsWithWorkingState.map((thread) => {
       const stacks = memberships.get(buildThreadIdentityKey(thread.source, thread.id));
       return stacks ? { ...thread, stacks } : thread;
@@ -3574,11 +3610,13 @@ class DesktopAppServerService {
     const identity = parseThreadIdentityKey(threadKey);
     // An in-flight lookup can finish after archive removed the subscription.
     if (attachment && identity && getDesktopBackendRegistry().getThreadInfo(identity)?.archived === true) attachment = undefined;
+    const statusKey = (pr: PrSummary) => this.prRepositoryAliases.canonicalizeKey(getPrStatusKey(pr));
+    this.attachedThreadsByPrKey.set(threadKey, (attachment?.prs ?? []).map(statusKey));
     this.primaryPrThreadsByKey.set(threadKey, (this.settledNavigationThreadKeys.has(threadKey) ? [] : attachment?.prs ?? [])
       .filter((pr) => this.matchesPrimaryRepository(pr, attachment?.primaryRepoKey))
-      .map((pr) => getPrStatusKey(this.prRepositoryAliases.canonicalize(pr))));
+      .map(statusKey));
     this.explicitGithubThreadsByKey.set(threadKey, (attachment?.prs ?? [])
-      .filter(isExplicitGithubAttachment).map(getPrStatusKey));
+      .filter(isExplicitGithubAttachment).map(statusKey));
     if (attachment) this.attachedPrsByThreadKey.set(threadKey, attachment);
     else this.attachedPrsByThreadKey.delete(threadKey);
   }
@@ -3978,22 +4016,27 @@ class DesktopAppServerService {
     return prs.some((pr) => getPrStatusKey(pr) === this.prRepositoryAliases.canonicalizeKey(params.prKey));
   }
 
-  private applyPrStatusToAttachments(pr: PrSummary): void {
-    const prKey = getPrStatusKey(pr);
-    for (const [threadKey, attachment] of this.attachedPrsByThreadKey) {
-      let changed = false;
-      const prs = attachment.prs.map((candidate) => {
-        if (getPrStatusKey(candidate) !== prKey) return candidate;
-        changed = true;
-        return normalizePrSummary({
+  private applyPrStatusesToAttachments(prs: readonly PrSummary[]): void {
+    const updates = new Map<string, PrSummary>();
+    const threads = new Set<string>();
+    for (const pr of prs) {
+      const key = this.prRepositoryAliases.canonicalizeKey(getPrStatusKey(pr));
+      const status = this.prStatusRegistry.get(key)?.pr ?? this.prRepositoryAliases.canonicalize(pr);
+      updates.set(key, status);
+      for (const thread of this.attachedThreadsByPrKey.get(key) ?? []) threads.add(thread);
+    }
+    for (const thread of threads) {
+      const attachment = this.attachedPrsByThreadKey.get(thread);
+      if (!attachment) continue;
+      const rows = attachment.prs.map((candidate) => {
+        const pr = updates.get(this.prRepositoryAliases.canonicalizeKey(getPrStatusKey(candidate)));
+        return pr ? normalizePrSummary({
           ...pr,
           linkedDirectoryPaths: candidate.linkedDirectoryPaths,
           ...pullRequestAttachmentIntent(candidate),
-        });
+        }) : candidate;
       });
-      if (changed) {
-        this.attachedPrsByThreadKey.set(threadKey, { ...attachment, prs });
-      }
+      this.attachedPrsByThreadKey.set(thread, { ...attachment, prs: rows });
     }
   }
 
@@ -4520,6 +4563,10 @@ class DesktopAppServerService {
         projectOf: thread => this.workflowProject(thread),
         automation: project => getProjectForgeAutomationIndex().get("directory:" + project),
         active: this.canUseAutomaticPrAttachment,
+        hold: async thread => {
+          await this.refreshRecoveryHold(thread);
+          return this.recoveryHold(thread);
+        },
         current: (key, owner) => {
           const current = this.prStatusRegistry.get(key);
           if (current) return current.pr;
@@ -4543,9 +4590,9 @@ class DesktopAppServerService {
     return this.workflows.runConflict(input, settings, event);
   }
 
-  async dreaming(request: import("@pwragent/shared/automation-savings").DreamingRequest) {
+  async dreaming(request: import("@pwragent/shared/automation-savings").DreamingRequest, viewer?: "operator") {
     if (!this.workflows) throw new Error("Dreaming requires an active profile.");
-    return this.workflows.dreaming(request, id => createThreadTodoStorage().get(id));
+    return this.workflows.dreaming(request, id => createThreadTodoStorage().get(id), viewer);
   }
 
   private startWorkflows() {
@@ -4553,6 +4600,9 @@ class DesktopAppServerService {
     const canonicalize = (url: string) => this.prRepositoryAliases.canonicalizeUrl(url);
     const registry = getDesktopBackendRegistry();
     registry.assignedAgents = new DesktopAssignedAgents(registry);
+    void registry.reconcileRoleKnowledge().catch(() => {
+      appServerLog.warn("Could not finish retired role knowledge cleanup. Will retry on owner restart.");
+    });
     void registry.assignedAgents.recoverPendingDeliveries().catch(() => undefined);
     this.workflows = new WorkflowService(getDesktopBackendRegistry(), (actor, node) =>
       observeWorkflowCondition(actor, node,
@@ -4567,7 +4617,7 @@ class DesktopAppServerService {
       return Boolean(key && !registry.resolvePausedThreadProject(actor)
         && getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
         && hasFactoryAutomaticWorkflowGrant(key, getExistingDesktopConfigStore()?.read("factory")));
-    }, canonicalize);
+    }, canonicalize, undefined, undefined, listThreadTodoProjectCandidates);
     const automations = getDesktopAutomationService();
     const schedules = this.workflows.schedules;
     this.workflows.start({
@@ -5118,7 +5168,14 @@ class DesktopAppServerService {
       config: store.read("factory"), localOnly: !origin, repositoryKey,
       jevModel: bindings?.jev?.model,
       decisionRevision: (model) => model && decision(model)?.model === model ? decision(model)?.accountRevision : undefined,
-      ...factorySetupModelCatalog((summaries?.backends ?? []).filter((entry) => entry.available), [bindings?.jev, bindings?.openai]),
+      ...factorySetupModelCatalog(
+        (summaries?.backends ?? [])
+          .filter((entry) => entry.available)
+          .map((entry) => entry.kind === "claude"
+            ? { ...entry, claudeExtraUsage: getDesktopBackendRegistry().factoryClaudeExtraUsage?.() }
+            : entry),
+        [bindings?.jev, bindings?.openai],
+      ),
       ...(summaries ? {
         // Dispatch also reads unavailable providers. One of them can make a model ID ambiguous.
         dispatchHolds: (setup: FactoryProjectSetupSnapshot) =>
@@ -5133,7 +5190,7 @@ class DesktopAppServerService {
     return {
       ...env,
       githubEnabled: getDesktopSettingsService().isForgeEnabled("github"),
-      spentTodayUsd: factorySpentTodayUsd(createFactoryLaunchSpendStorage(), projectKey, Date.now()),
+      costToday: readOwnerFactoryCost(projectKey),
       recoveryEnabled: this.isPrAutoDispatchAvailable() && projectAllowsAutoFixKind(rules, "ci-failure")
         && projectAllowsAutoFixKind(rules, "merge-conflict")
         && !findHandsOffMatch(rules, { org: origin?.owner ?? "", repo: origin?.repo ?? "", labels: [] }),
@@ -5161,6 +5218,11 @@ class DesktopAppServerService {
       environment: (key, origin) => this.readFactorySetupEnvironment(key, origin),
       saveAssignment: (...args) => this.saveFactorySetupAssignment(...args),
     }, request);
+  }
+
+  async readFactoryPortfolios() {
+    if (getAppStateMode() !== "active-profile") throw new Error("Open Factory on the active profile owner.");
+    return readDreamingPortfolios(portfolioStorage(), listThreadTodoProjectCandidates);
   }
 
   async readFactoryWorkflowLibrary(): Promise<FactoryWorkflowLibrarySnapshot> {
@@ -5194,7 +5256,8 @@ class DesktopAppServerService {
         listBackendSkills: async (backend, cwd) => {
           if (!registry) return [];
           const response = await registry.listSkills({ backend, cwd, cwds: [cwd], catalog: "skills" });
-          return response.data.flatMap((entry) => entry.skills ?? []);
+          const rows = response.data.filter(entry => !entry.cwd || entry.cwd === cwd);
+          return rows.some(entry => entry.errors?.length) ? [] : rows.flatMap(entry => entry.skills ?? []);
         },
       },
       projectKey,
@@ -5239,6 +5302,7 @@ class DesktopAppServerService {
       return {
         ...thread,
         ...(includeFactoryTurnCwd ? { factoryTurnCwd, gitBranch: expected } : {}),
+        ...(overlay?.handoffOrigin ? { handoffOrigin: overlay.handoffOrigin } : {}),
         ...(overlay?.settledAt !== undefined ? { settledAt: overlay.settledAt } : {}),
         ...(overlay?.snoozedUntil !== undefined ? { snoozedUntil: overlay.snoozedUntil } : {}),
         ...(overlay?.lock !== undefined ? { lock: overlay.lock } : {}),
@@ -5291,10 +5355,9 @@ class DesktopAppServerService {
     const federation = existingThreadOwner();
     const connectedBefore = federation?.connectedPeerTargets() ?? [];
     const connectedBeforeIds = new Set(connectedBefore.map((peer) => peer.target.instanceId));
-    const peers = connectedBefore.filter((peer) =>
-      peer.capabilities.includes(FACTORY_FEDERATION_CAPABILITY) && peer.capabilities.includes("thread_navigation"));
+    // Reconnection alone cannot clear cached branch or PR holds without a fresh inventory.
+    const { eligible: peers, skippedIds: unavailablePeerIds, notice } = factoryOwnershipPeers(repositoryKey ? connectedBefore : []);
     const answeredPeerIds = new Set<string>();
-    const failedPeerIds = new Set<string>();
     const peerRows = federation && repositoryKey
       ? await Promise.all(peers.map(async (peer) => {
         const backend = federation.remoteBackend(peer.target);
@@ -5313,7 +5376,7 @@ class DesktopAppServerService {
           };
         });
       }).map((pending, index) => pending.catch((error: unknown) => {
-        failedPeerIds.add(peers[index]!.target.instanceId);
+        unavailablePeerIds.add(peers[index]!.target.instanceId);
         if (!warnings) throw error;
         warnings.push(describeFactoryPeerInventoryError(peers[index]!.label, error));
         return [];
@@ -5328,12 +5391,13 @@ class DesktopAppServerService {
       const stillConnected = Boolean(
         connectedAfterIds && connectedBeforeIds.has(target.instanceId) && connectedAfterIds.has(target.instanceId),
       );
-      if (!stillConnected || failedPeerIds.has(target.instanceId)) {
+      if (!stillConnected || unavailablePeerIds.has(target.instanceId)) {
         return [{
           ...thread,
           ...(thread.threadStatus === "active" ? { threadStatus: undefined } : {}),
           ...(thread.hasActiveSubAgent ? { hasActiveSubAgent: false } : {}),
           ...(thread.hasBackgroundTasks ? { hasBackgroundTasks: false } : {}),
+          ...(thread.scheduledReturn ? { scheduledReturn: undefined } : {}),
           federation: {
             ...thread.federation!,
             peerStatus: "disconnected" as const,
@@ -5349,7 +5413,7 @@ class DesktopAppServerService {
     });
     const rows = [...visible, ...peerRows.flat()];
     const held = holdAbsentMemberBranches(rows, setup?.members ?? [], {
-      suppressNoticeInstanceIds: failedPeerIds,
+      suppressNoticeInstanceIds: unavailablePeerIds,
       preserveAdoptionAllowed: !setup,
     });
     if (!setup) {
@@ -5360,6 +5424,7 @@ class DesktopAppServerService {
     }
     if (held.unverified) setup.warnings.push(...held.unverifiedReasons);
     setup.notices.push(...held.notices);
+    if (notice) setup.notices.push(notice);
     if (setup.heldThreads) Object.assign(setup.heldThreads, held.heldThreads);
     return held.rows;
   }
@@ -5475,6 +5540,7 @@ class DesktopAppServerService {
           return this.canonicalizePrs(this.attachedPrsByThreadKey.get(key)?.prs ?? thread.prs ?? []);
         },
         hasActiveTurn: (identity) => registry?.getActiveTurnForThread(identity) !== undefined,
+        stoppedTurn: (identity) => this.factoryStoppedTurns.waiting(buildThreadIdentityKey(identity.backend, identity.threadId)),
         isLiveReviewRunning: (identity) => {
           if (!registry) return false;
           for (const live of registry.reviewsInProgress()) {
@@ -5551,8 +5617,14 @@ class DesktopAppServerService {
       repoKeyByProjectKey: matched,
     });
     const truncated = allItems.length > FACTORY_PEER_LOCAL_ITEMS_LIMIT;
+    // Only this machine can start the step. Peers get the reason in the row's text.
+    const items = (truncated ? allItems.slice(0, FACTORY_PEER_LOCAL_ITEMS_LIMIT) : allItems).map((item) => {
+      if (!item.disposition.stoppedTurn) return item;
+      const { stoppedTurn: _ownerOnly, ...disposition } = item.disposition;
+      return { ...item, disposition };
+    });
     return {
-      items: truncated ? allItems.slice(0, FACTORY_PEER_LOCAL_ITEMS_LIMIT) : allItems,
+      items,
       ...(truncated ? { truncated: true } : {}),
     };
   }
@@ -6271,6 +6343,8 @@ class DesktopAppServerService {
       },
       ready: (item, setup, reservation) => this.factoryLaunchReady(item, setup, reservation),
       ownsClaim: () => this.factoryLaunchLeaseHeld(),
+      acceptStoppedTurn: ({ backend, threadId }, turnId) =>
+        this.factoryStoppedTurns.accept(buildThreadIdentityKey(backend, threadId), turnId),
       confirm: (item, selected, reservation) => this.confirmFactoryLaunch(item, selected, reservation),
       failed: (error) => logDebug("Factory launch observation failed", { error: String(error) }),
     });
@@ -6308,9 +6382,11 @@ class DesktopAppServerService {
       && (reservation ? reservation.ownsReservation() : !registry.stackThreadActive(item) && !registry.threadSettleBusy(item));
   }
 
+  private readonly factoryStoppedTurns = createFactoryStoppedTurns();
+
   private async confirmFactoryLaunch(
     item: FactoryLocalItem,
-    selected: { step: FactoryWorkflowStep; resume: boolean; reconcileOnly: boolean },
+    selected: FactoryLaunchSelection,
     reservation?: FactoryLaunchReservation,
   ) {
     const registry = getDesktopBackendRegistry();
@@ -6325,15 +6401,13 @@ class DesktopAppServerService {
     const own = threads.filter((thread) => thread.threadRef === item.threadRef);
     const owner = own[0];
     const replay = selected.resume && selected.step.kind === "open_pr";
-    // A failed implementing turn can close its own claim, never a different
-    // turn's claim or a verification/publication attempt on the same branch.
-    const failedTurn = selected.resume && !selected.reconcileOnly
-      && (selected.step.kind === "prompt" || selected.step.kind === "review")
-      && activity?.latestTurnId && activity.latestTurnId === item.run?.running?.turnId
-      && (activity.latestStatus === "failed" || activity.latestStatus === "cancelled" || activity.latestStatus === "interrupted")
-      ? { status: "blocked" as const, reason: `Factory turn ${activity.latestTurnId} ${activity.latestStatus}.` }
-      : undefined;
+    // A reservation proves that its owner holds the thread, so it needs no turn history.
+    const turn = reservation ? undefined
+      : this.factoryStoppedTurns.decide(buildThreadIdentityKey(backend, threadId), item.run, selected, activity);
+    const uxChild = this.factoryLaunchOwner?.uxChildRef?.(item);
     const otherPublisher = threads.some((thread) => thread.threadRef !== item.threadRef
+      && !(thread.threadRef === uxChild && thread.status === "idle" && !thread.pullRequests.length
+        && thread.worktreePath === item.worktreePath && thread.branches.includes(item.branch!))
       && (thread.pullRequests.some((pr) => pr.headBranch === item.branch
           || owner?.pullRequests.some((mine) => mine.number === pr.number))
         || (thread.branches.includes(item.branch!)
@@ -6348,8 +6422,7 @@ class DesktopAppServerService {
       || normalizeWorktreePathForComparison(cwd) !== normalizeWorktreePathForComparison(item.worktreePath)
       || normalizeWorktreePathForComparison(owner.worktreePath) !== normalizeWorktreePathForComparison(cwd)
       || !owner.branches.includes(item.branch) || otherPublisher || (!replay && owner.pullRequests.length)
-      || locked || (reservation ? !reservation.ownsReservation()
-        : !activity || activity.working || (!selected.reconcileOnly && !failedTurn && activity.latestStatus !== "completed"))) {
+      || locked || !(reservation ? reservation.ownsReservation() : turn?.ready)) {
       throw new Error("Factory could not confirm a single idle owner on the intended branch.");
     }
     const { host, owner: org, repo, remoteName } = project.origin;
@@ -6358,7 +6431,7 @@ class DesktopAppServerService {
     if ((overlay?.snoozedUntil ?? 0) > Date.now()) throw new Error("The Factory thread is snoozed.");
     const attached = this.attachedPrsByThreadKey.get(buildThreadIdentityKey(backend, threadId))?.prs ?? overlay?.prs ?? [];
     assertFactoryLaunchUnpublished(item, `${host}/${org}/${repo}`, this.canonicalizePrs(attached), replay);
-    if (failedTurn) return failedTurn;
+    if (turn?.failed) return turn.failed;
     if (!selected.reconcileOnly && (selected.step.kind === "verify" || selected.step.kind === "open_pr")) {
       const live = registry.reviewsInProgress();
       for (const review of live) {
@@ -6387,7 +6460,7 @@ class DesktopAppServerService {
     if (items.some((item) => item.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID && item.prMode === "late"
       && !item.peer && !item.agentRunning && (!item.ownerProjectKey || item.ownerProjectKey === item.projectKey)
       && (item.run?.heldUntil ?? 0) <= now && (item.snoozedUntil ?? 0) <= now
-      && (item.disposition.auto || item.run?.running?.claim)
+      && (item.disposition.auto || item.disposition.stoppedTurn || item.run?.running?.claim)
       && hasFactoryLaunchGrant(item.projectKey, config, item.threadRef, exclusions))) this.factoryLaunchScheduler?.request();
     const item = items.find((candidate) => {
       const step = candidate.disposition.nextStep?.step;
@@ -7338,6 +7411,9 @@ class DesktopAppServerService {
       },
       isArchived: (identity) => registry?.getThreadInfo(identity)?.archived === true,
       hasActiveTurn: (identity) => registry?.getActiveTurnForThread(identity) !== undefined,
+      activeTurnId: (identity) => registry?.getActiveTurnForThread(identity)?.turnId,
+      isObserver: (prKey, key) => this.isFactoryPrObserver(prKey, key, registry),
+      repairActive: async (identity) => await registry?.stackRepairActive?.(identity) ?? true,
       liveReviews: () => {
         if (!registry) return [];
         const live: FactoryLiveReviewRef[] = [];
@@ -7461,31 +7537,57 @@ class DesktopAppServerService {
     });
   }
 
-  /**
-   * The PR's attached threads, so Factory and the PR offer coordinator ask
-   * about the same turns under the same cache key. The cursor changes when
-   * one of them finishes a turn, so a model verdict is re-asked only after
-   * new post-review turns.
-   */
+  // A merge watch can explicitly attach a PR to a coordinator on a
+  // different branch. Keep branch-discovered links, possible authors and
+  // unknown placements conservative. A card alone says nothing about work.
+  private isFactoryPrObserver(
+    prKey: string,
+    key: string,
+    registry: ReturnType<typeof getDesktopBackendRegistry> | undefined,
+  ): boolean {
+    const canonical = this.prRepositoryAliases.canonicalizeKey(prKey);
+    if (!this.explicitGithubThreadsByKey.get(canonical)?.has(key)) return false;
+    const pr = this.prStatusRegistry.get(canonical)?.pr;
+    const identity = parseThreadIdentityKey(key);
+    const thread = identity && registry?.getCachedThreadSummary(identity);
+    const branch = thread?.observedGitBranch?.trim();
+    if (!branch || !pr?.headRefName || branch === "HEAD") return false;
+    return branch !== pr.headRefName && thread?.gitBranch !== pr.headRefName
+      && (!pr.headSha || thread?.gitWorkingState?.headCommit !== pr.headSha)
+      && !thread?.gitWorkingState?.upstreamBranch?.endsWith("/" + pr.headRefName);
+  }
+
+  /** All readers use the same writer list. Timestamps only refresh the read. */
   private reviewCoverageThreads(
     prKey: string,
     fallback: ReadonlyArray<{ backend: AppServerBackendKind; threadId: string }>,
-  ): { threads: Array<{ backend: AppServerBackendKind; threadId: string }>; turnCursor?: string } {
+  ): { threads: ReviewCoverageThreadRef[]; turnCursor?: string } {
     const keys = [...(this.primaryPrThreadsByKey.get(this.prRepositoryAliases.canonicalizeKey(prKey)) ?? [])].sort();
-    const linked = keys.slice(0, 8).flatMap((key) => {
-      const identity = parseThreadIdentityKey(key);
-      return identity ? [{ backend: identity.backend, threadId: identity.threadId }] : [];
-    });
-    const threads = linked.length ? linked : [...fallback];
     let registry: ReturnType<typeof getDesktopBackendRegistry> | undefined;
     try {
       registry = getDesktopBackendRegistry();
     } catch {
       registry = undefined;
     }
-    let cursor = 0;
-    for (const thread of threads) cursor = Math.max(cursor, registry?.getCachedThreadSummary(thread)?.updatedAt ?? 0);
-    return { threads, ...(cursor > 0 ? { turnCursor: String(cursor) } : {}) };
+    // A watcher can also have repaired this PR. Prefer writers within the
+    // read budget, then include PR-specific automation from other branches.
+    const writers: ReviewCoverageThreadRef[] = [];
+    const watchers: ReviewCoverageThreadRef[] = [];
+    for (const key of keys) {
+      const identity = parseThreadIdentityKey(key);
+      if (!identity) continue;
+      const ref = { backend: identity.backend, threadId: identity.threadId };
+      if (this.isFactoryPrObserver(prKey, key, registry)) {
+        watchers.push({ ...ref, observerPrKey: prKey });
+      } else {
+        writers.push(ref);
+      }
+      if (writers.length === 4) break;
+    }
+    const threads = keys.length ? [...writers, ...watchers].slice(0, 4) : fallback.slice(0, 4);
+    // A max timestamp misses a turn on any less recently updated thread.
+    const cursors = threads.map((thread) => registry?.getCachedThreadSummary(thread)?.updatedAt ?? 0);
+    return { threads, turnCursor: JSON.stringify(cursors) };
   }
 
   /**
@@ -7516,19 +7618,36 @@ class DesktopAppServerService {
         settings: getDesktopSettingsService(),
         recordUsage: recordOpenAIDecisionsAttemptsUsage,
       }),
-      readPostReviewTurns: async ({ threads, since, limit }) => {
+      readPostReviewTurns: async ({ threads, reviewId, since, limit }) => {
         const registry = getDesktopBackendRegistry();
         const turns = await Promise.all(threads.slice(0, 4).map(async (thread) => {
-          const response = await registry.readThread({
-            backend: thread.backend,
-            threadId: thread.threadId,
-            includeTurns: true,
-            limit,
-            viewOnly: true,
-            countsAsActivity: false,
-            allowProviderWake: false,
-          }).catch(() => undefined);
-          return response ? summarizePostReviewTurns(response.replay.messages, since, limit) : [];
+          const observer = thread.observerPrKey ? { prKey: thread.observerPrKey, reviewId } : undefined;
+          const history: ReturnType<typeof summarizePostReviewTurns> = [];
+          const seen = new Set<string>();
+          let before: string | undefined;
+          // A page of status messages must not evict a fix. Stop at the
+          // review boundary, the substantive limit or the protocol budget.
+          for (let page = 0; page < 4; page++) {
+            const { replay } = await registry.readThread({
+              backend: thread.backend,
+              threadId: thread.threadId,
+              includeTurns: true,
+              limit: limit * 2,
+              ...(before ? { before } : {}),
+              viewOnly: true,
+              countsAsActivity: false,
+              allowProviderWake: false,
+            });
+            history.unshift(...summarizePostReviewTurns(replay.messages, since, limit - history.length, observer));
+            if (history.length >= limit || !replay.pagination?.hasPreviousPage
+              || replay.messages.some((message) => message.createdAt !== undefined && message.createdAt < since)) {
+              return history;
+            }
+            before = replay.pagination.previousCursor;
+            if (!before || seen.has(before)) break;
+            seen.add(before);
+          }
+          throw new Error("Incomplete post-review history");
         }));
         return turns.flat().slice(-limit);
       },
@@ -9141,6 +9260,24 @@ class DesktopAppServerService {
     return this.workflowReads.read(url);
   }
 
+  /** The owner has already selected one exact attachment. Its repository
+   * alone is in scope, even if other threads share the same working tree. */
+  async readAttachedReview(request: AttachedReviewRead, signal: AbortSignal): Promise<unknown> {
+    signal.throwIfAborted();
+    const { attachment, backend, threadId } = request;
+    if (request.operation !== "get_commit_checks" && request.args.number !== attachment.number) {
+      throw new ForgeReadError("permission_denied", "The requested review is not attached.");
+    }
+    const scope: ForgePrToolScope = {
+      attached: [attachment], expectedReviewUrl: attachment.url, remotes: [], directories: [], privateRoots: [],
+    };
+    const tool = this.forgePrToolService();
+    const result = request.operation === "get_commit_checks"
+      ? await this.getForgeCiClient().execute(request.operation, tool.resolveRepository(request.args, scope), request.args, signal)
+      : await tool.execute(request.operation, request.args, scope, signal);
+    return { ...(result as Record<string, unknown>), backend, threadId };
+  }
+
   /** The calling thread's repositories, PRs, branch and directories. */
   private async forgePrToolScope(context: AgentToolCallContext): Promise<ForgePrToolScope> {
     const scope = await this.resolveForgeThreadScope(context.backend, context.threadId);
@@ -9867,9 +10004,9 @@ class DesktopAppServerService {
     const threadId = thread.id;
     // Snapshot reads must not call rememberPrStatuses: it publishes transitions.
     const observations = new Map<string, { pr: PrSummary; fetchedAt: number }>();
-    // Explicit provider reads never consume cached observations. In
-    // particular, checking one attached review must not scan every PR.
-    if (!args.refresh) {
+    // Only a cached status lookup consumes observations. A single commit
+    // check goes straight to the selected provider even without refresh.
+    if (operation === "get_forge_status" && !args.refresh) {
       const persisted = this.prStatusRegistryLoaded ? [] : Object.values(await this.getOverlayStore().readPrStatusCache());
       for (const entry of [...attached.map((pr) => ({ pr, fetchedAt: overlay?.prsFetchedAt ?? 0 })), ...persisted, ...this.prStatusRegistry.values()]) {
         const key = getPrStatusKey(entry.pr);
@@ -9929,7 +10066,12 @@ class DesktopAppServerService {
       branch: thread.observedGitBranch ?? thread.gitBranch,
       artifactDirectory: threadArtifactDirectory({ backend, threadId }),
     }, context.signal);
-    const prAutomation = await this.getThreadPullRequestAutomationStatus({ backend, threadId }, { backend: context.backend, threadId: context.threadId });
+    const snapshots = operation === "get_forge_status"
+      ? (result as { observations: Array<{ pr: PrSummary }> }).observations.map(({ pr }) => pr)
+      : undefined;
+    const prAutomation = await this.getThreadPullRequestAutomationStatus(
+      { backend, threadId }, { backend: context.backend, threadId: context.threadId }, "selected-stack", snapshots,
+    );
     return { ...(result as Record<string, unknown>), backend, threadId, prAutomation };
   }
 
@@ -10005,6 +10147,8 @@ class DesktopAppServerService {
         threadId,
       },
       context,
+      "selected-stack",
+      response.prs,
     );
 
     return {
@@ -10473,7 +10617,9 @@ class DesktopAppServerService {
       backend: args.backend,
       threadId,
     }, undefined, "pr-watch");
+    // A held failure starts no repair turn, so the watch has to wake for it.
     const failureCoveredByAutoFix = prAutomation.autoFixActive
+      && !prAutomation.autoFixHold
       && ciEvents.includes("failure");
     if (isTerminalPullRequest(pr)) {
       // A merged or closed PR has nothing left to watch. Report it now, with
@@ -11077,6 +11223,7 @@ class DesktopAppServerService {
       if (!winners.has(candidate.prKey)) winners.set(candidate.prKey, candidate);
     }
     const selected = thread ? candidates.filter((candidate) => candidate.backend === thread.backend && candidate.threadId === thread.threadId) : candidates;
+    const holds = this.showRecoveryHolds();
     return selected.map((candidate): ThreadPrAutoFixState => {
       const lifecycle = this.prStatusRegistry.get(candidate.prKey)?.pr.lifecycleState;
       const base = {
@@ -11089,7 +11236,8 @@ class DesktopAppServerService {
       if (this.prAutoDispatchBudgetPaused) return { ...base, state: "paused" };
       const winner = winners.get(candidate.prKey)!;
       if (winner.backend === candidate.backend && winner.threadId === candidate.threadId) {
-        return { ...base, state: "active" };
+        const hold = holds(candidate);
+        return { ...base, state: "active", ...(hold ? { hold } : {}) };
       }
       const title = getDesktopBackendRegistry().getCachedThreadSummary({
         backend: winner.backend,
@@ -11149,6 +11297,7 @@ class DesktopAppServerService {
     },
     context?: PwrAgentThreadInspectionContext,
     stackCheckoutSource: "selected-stack" | "pr-watch" = "selected-stack",
+    snapshots?: readonly PrSummary[],
   ): Promise<ThreadPullRequestAutomationStatus> {
     const overlay = await this.getOverlayStore().getThreadOverlayState(params);
     const autoFixEnabled = overlay?.prAutoDispatchEnabled === true;
@@ -11187,6 +11336,17 @@ class DesktopAppServerService {
     const watches = await this.getOverlayStore().listActiveThreadPrStatusWatches(
       params,
     );
+    // Owning the monitoring is not enough: the scheduler refuses every repair
+    // under a Factory hold, so the status must not promise one.
+    if (autoFixActive) await this.refreshRecoveryHold(params);
+    const autoFixHold = autoFixActive ? this.recoveryHold(params) : undefined;
+    const factoryHoldGuidance = autoFixHold
+      ? `Auto-fix PR monitoring is ${waitingForPr ? "armed" : "active"} ${isInvokingThread ? "for this thread" : "for the inspected thread"}, but PwrAgent will not start a repair turn for a CI failure or merge conflict here. ${autoFixHold} This hold comes from Factory${forgeProject ? ` in ${forgeProject.label}` : ""}, not from another agent's repair. Do not poll CI or create a monitor in its place. Use watch_thread_pull_request to be woken by the next CI result. Tell the operator, who can change it in the project's Factory setup.`
+      : undefined;
+    const factoryRecovery = autoFixActive && !autoFixHold ? this.recoveryAssignment(params) : undefined;
+    const factoryRecoveryGuidance = factoryRecovery
+      ? ` Factory's PR Late recovery takes new failures in this project under its saved limits.${factoryRecovery.assignment.automation?.repairAuthority === "auto_push" ? "" : " Its repair authority is Ask, so recovery stops for the operator instead of pushing a fix."}${this.ownsLaunchRecovery(factoryRecovery.project) ? "" : " This PwrAgent instance does not own Factory now, so a repair retries every 30 seconds until it does."}`
+      : "";
     const baseGuidance = autoFixActive && waitingForPr
       ? "Auto-fix PR monitoring is armed. This is monitoring state, not a repair-turn event. This primary workspace has no linked PR yet; PwrAgent will begin monitoring when one is linked. Do not poll CI or create a monitor thread after a PR is linked."
       : autoFixActive
@@ -11233,11 +11393,12 @@ class DesktopAppServerService {
       `Auto-fix is switched off for ${pr.org}/${pr.repo}#${pr.number} in this thread, so PwrAgent will not start a repair turn for it here. Do not poll its CI or create a monitor in its place; the operator can switch it back on in the thread's Pull requests panel or the composer's Auto-fix menu.`);
     const everyPrSwitchedOff = primaryPrs.length > 0
       && primaryPrs.every((pr) => pr.autoFixOff === true || handsOffUrls.has(pr.url));
-    const reviewReadiness = (await this.readPrReviewReadiness(params, primaryPrs))
+    const assessments = (await this.readPrReviewReadiness(params, primaryPrs, snapshots))
       .filter((entry) => !handsOffUrls.has(entry.prUrl));
+    const reviewReadiness = assessments.map(({ coveragePending: _pending, ...entry }) => entry);
     const neverMerge = forgeProject && projectNeverMerges(forgeProject.automation) ? forgeProject.label : undefined;
     const mergeBranches = projectMergeBranches(forgeProject?.automation);
-    const readinessGuidance = reviewReadiness
+    const readinessGuidance = assessments
       .filter((entry) => entry.readiness !== "closed")
       .map((entry) => {
         const matchedPr = primaryPrs.find((pr) => pr.url === entry.prUrl);
@@ -11248,7 +11409,7 @@ class DesktopAppServerService {
         );
         return describePrReviewReadiness({
           prNumber: entry.prNumber,
-          readiness: entry.readiness as Parameters<typeof describePrReviewReadiness>[0]["readiness"],
+          readiness: entry.coveragePending ? "coverage_pending" : entry.readiness as Parameters<typeof describePrReviewReadiness>[0]["readiness"],
           ...(entry.headSha ? { headSha: entry.headSha } : {}),
           reviewed: entry.reviewed,
           ...(entry.openFindings !== undefined ? { openFindings: entry.openFindings } : {}),
@@ -11259,9 +11420,10 @@ class DesktopAppServerService {
       });
     const automationGuidance = autoFixEnabled && forgeProject && projectBlocksAutoFix
       ? `Auto-fix PR is saved for this thread, but it is in ${forgeProject.label}, where ${forgeProject.automation.paused ? "forge activity is paused" : "Auto-fix is turned off in Forge Automation"}. PwrAgent will not start a repair turn. Do not poll CI or create a monitor in its place. Tell the operator, who can change it from the project menu: Forge Automation.`
+      : factoryHoldGuidance ? factoryHoldGuidance
       : autoFixActive && forgeProject && (projectSkipsMergeConflicts || projectSkipsCiFailures)
         ? `${baseGuidance} ${forgeProject.label} skips ${projectSkippedKind} in Forge Automation, so PwrAgent will not start a repair turn for ${projectSkippedKind}.`
-        : baseGuidance;
+        : `${baseGuidance}${factoryRecoveryGuidance}`;
     // Readiness lines name the project only for PRs this thread owns offers
     // for; any other thread in a never-merge project still hears it, unless
     // every PR it shows targets a branch the project still merges into.
@@ -11273,7 +11435,8 @@ class DesktopAppServerService {
     const stackGuidance = await this.threadStackGuidance(primaryPrs, stackCheckoutSource);
     const stackLines = stackGuidance.map(({ text }) => text);
     const guidance = (stackGuidance.some(({ held }) => held)
-      ? [...stackLines, ...handsOffGuidance, ...switchedOffGuidance, ...neverMergeGuidance]
+      // Settling the stack would not lift a Factory hold, so name both.
+      ? [...stackLines, ...(factoryHoldGuidance ? [factoryHoldGuidance] : []), ...handsOffGuidance, ...switchedOffGuidance, ...neverMergeGuidance]
       : [
         ...stackLines,
         ...handsOffGuidance,
@@ -11287,6 +11450,7 @@ class DesktopAppServerService {
       autoFixAllowed: this.prAutoDispatchAllowed,
       autoFixEnabled,
       autoFixActive,
+      ...(autoFixHold ? { autoFixHold } : {}),
       ...(overlay?.prAutoDispatchPending
         ? { autoFixPending: overlay.prAutoDispatchPending }
         : {}),
@@ -11561,6 +11725,7 @@ class DesktopAppServerService {
     } = {},
   ): PrStatusObservations {
     const accepted: PrSummary[] = [];
+    const stackObservations: PrSummary[] = [];
     const changed: PrSummary[] = [];
     const cacheChanged: PrSummary[] = [];
     const stackBaseChanged: PrSummary[] = [];
@@ -11578,7 +11743,10 @@ class DesktopAppServerService {
         staleKeys.push(key);
         continue;
       }
-      const pr = stabilizeGithubPrMergeState(current?.pr, normalized);
+      // Inspect the original hint for changes in size or order even while
+      // serving the last complete list. Rejected stale polls cannot refresh it.
+      stackObservations.push(normalized);
+      const pr = withGithubForgeStack(stabilizeGithubPrMergeState(current?.pr, normalized));
       const summaryChanged = !current || !prSummariesEqual([current.pr], [pr]);
       if (summaryChanged || pr.baseSha !== current.pr.baseSha) {
         const transition = computePrStatusTransition(current?.pr, pr);
@@ -11617,9 +11785,9 @@ class DesktopAppServerService {
         pr,
         fetchedAt: prFetchedAt,
       });
-      this.applyPrStatusToAttachments(pr);
       accepted.push(pr);
     }
+    this.applyPrStatusesToAttachments(accepted);
     if (terminal) {
       void this.threadDependencyCoordinator?.handleTerminalPrObservations(terminal)
         .catch((error: unknown) => appServerLog.warn("thread dependency evaluation failed", { error: String(error) }));
@@ -11629,7 +11797,7 @@ class DesktopAppServerService {
     if (!options.deferTerminalTodoDismissal) {
       this.dismissTerminalPullRequestTodos(transcriptPrs);
     }
-    this.githubForgeStackDiscovery.observe(prs);
+    this.githubForgeStackDiscovery.observe(stackObservations);
     if (staleKeys.length > 0) {
       // Losing to a newer registry entry is ordinary bookkeeping: cache loads
       // and overlay seeds observe at timestamp 0, so every known PR reports one.
@@ -11800,7 +11968,7 @@ class DesktopAppServerService {
   private matchingPrStatus(pr: PrSummary): PrStatusRegistryEntry | undefined {
     const key = this.prRepositoryAliases.canonicalizeKey(getPrStatusKey(pr));
     const current = this.prStatusRegistry.get(key);
-    return current && prSummariesEqual([current.pr], [stripPrLinkedDirectoryPaths(pr)]) ? current : undefined;
+    return current && prSummariesEqual([current.pr], [withGithubForgeStack(stripPrLinkedDirectoryPaths(pr))]) ? current : undefined;
   }
 
   private async writePrStatusesToCache(
@@ -11841,7 +12009,7 @@ class DesktopAppServerService {
             linkedDirectoryPaths: normalized.linkedDirectoryPaths,
             ...pullRequestAttachmentIntent(normalized),
           })
-        : normalized;
+        : withGithubForgeStack(normalized);
       const existingIndex = indexes.get(key);
       if (existingIndex === undefined) {
         indexes.set(key, merged.length);
@@ -12174,19 +12342,52 @@ class DesktopAppServerService {
    * A GitHub stack's member list arrived. Its members' rows project the stack
    * from it, so tell the windows showing them to read their stacks again.
    */
-  private publishGithubForgeStackLearned(stack: GithubForgeStack): void {
+  private publishGithubForgeStackLearned(stack: GithubForgeStack, previous?: GithubForgeStack): void {
+    // Stack keys use host:owner/repo, status keys use host/owner/repo.
+    const separator = stack.repository.lastIndexOf(":");
+    const repository = stack.repository.slice(0, separator) + "/" + stack.repository.slice(separator + 1);
     const members = new Set(stack.layers.map((layer) => layer.number));
+    for (const layer of previous?.layers ?? []) members.add(layer.number);
     const byBackend = new Map<AppServerBackendKind, PrSummary[]>();
-    for (const pr of this.knownStackPullRequests()) {
-      if (!members.has(pr.number)
-        || githubForgeStackRepository({ host: pr.provider, owner: pr.org, repo: pr.repo }) !== stack.repository) continue;
-      for (const threadKey of this.findThreadKeysForPrKey(getPrStatusKey(pr))) {
-        const backend = parseThreadIdentityKey(threadKey)?.backend;
-        if (!backend) continue;
+    const invalidate = new Set<AppServerBackendKind>();
+    const updates: PrSummary[] = [];
+    for (const number of members) {
+      const key = `${repository}#${number}`;
+      const entry = this.prStatusRegistry.get(key);
+      if (!entry) continue;
+      const pr = withGithubForgeStack(entry.pr);
+      // Membership is independent of checks, freshness and lifecycle. Install
+      // every position before any subscriber can read the registry.
+      if (pr !== entry.pr) {
+        this.prStatusRegistry.set(key, { ...entry, pr });
+        updates.push(pr);
+      }
+      const backends = new Set<AppServerBackendKind>();
+      for (const threadKey of this.attachedThreadsByPrKey.get(key) ?? []) {
+        const backend = this.attachedPrsByThreadKey.get(threadKey)?.backend;
+        if (backend) backends.add(backend);
+      }
+      const monitored = this.isPullRequestLocallyMonitored(key);
+      for (const backend of backends) {
+        if (!monitored) {
+          invalidate.add(backend);
+          continue;
+        }
         const prs = byBackend.get(backend) ?? [];
-        if (!prs.includes(pr)) prs.push(pr);
+        prs.push(pr);
         byBackend.set(backend, prs);
       }
+    }
+    this.applyPrStatusesToAttachments(updates);
+    // A status event replaces matching peer chips too. Invalidate only the
+    // stack projection when the peer owns status, once per affected backend.
+    for (const backend of invalidate) {
+      void getDesktopBackendRegistry().publishLocalEvent({
+        backend,
+        notification: { method: "navigation/invalidated", params: { sourceMethod: NAVIGATION_STACK_MEMBERSHIP_UPDATED_METHOD } },
+      }).catch((error: unknown) => appServerLog.warn("could not invalidate stack membership", {
+        stack: stack.number, error: String(error),
+      }));
     }
     for (const [backend, prs] of byBackend) {
       void this.publishPullRequestStatusUpdates({ backend, prs }).catch((error: unknown) =>
@@ -12631,12 +12832,17 @@ class DesktopAppServerService {
     }
     if (pauseStateChanged) {
       // Auto-fix rows read "paused" from the PR watch list.
-      void this.publishPrAutoFixStatesChanged().catch((error: unknown) => {
-        appServerLog.warn("failed to publish Auto-fix state change", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
+      this.refreshPrAutoFixStates();
     }
+  }
+
+  /** The repair budget or a project's Factory policy changed what Auto-fix does. */
+  refreshPrAutoFixStates(): void {
+    void this.publishPrAutoFixStatesChanged().catch((error: unknown) => {
+      appServerLog.warn("failed to publish Auto-fix state change", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   private broadcastPrAutoDispatchBudgetStatus(
@@ -13274,6 +13480,7 @@ class DesktopAppServerService {
   ): Promise<void> {
     await this.refreshPrAutoDispatchBudgetSafetyStop();
     const coordinator = this.getPrAutoDispatchCoordinator();
+    await this.refreshRecoveryHolds(prs);
     for (const pr of prs) {
       const prKey = getPrStatusKey(pr);
       const prObservedAt = fetchedAtByKey?.get(prKey) ?? observedAt;
@@ -13291,16 +13498,21 @@ class DesktopAppServerService {
       const recoveryProject = winner && this.recoveryProject(winner);
       const recoveryWinner = recoveryProject && recovery && this.isPrAutoDispatchAvailable()
         && !isTerminalPullRequest(pr) && this.ownsLaunchRecovery(recoveryProject);
+      // Only the owner can offer a waiting head again. `recoveryHold` then says whether its setup allows that now.
+      const waitOver = Boolean(recoveryWinner && receipt?.wait && recovery.resumable(pr, recoveryProject));
       if (receipt && recovery && this.backgroundPrPollingEnabled) {
         const owner = parseThreadUrl(receipt.threadRef);
-        if (owner?.backend && owner.threadId && this.recoveryProject({ backend: owner.backend, threadId: owner.threadId }) === receipt.projectKey) {
+        // A claim outlives the setting that admitted it, so follow the thread's
+        // project rather than its current recovery assignment.
+        if (owner?.backend && owner.threadId && this.threadForgeDirectoryKey({ backend: owner.backend, threadId: owner.threadId }) === receipt.projectKey) {
           void recovery.observe({
             backend: owner.backend, threadId: owner.threadId, pr, projectKey: receipt.projectKey,
             threadRef: receipt.threadRef, canAdmit: async () => false,
           }).catch(() => appServerLog.warn("Could not reconcile PR Late recovery", { prKey }));
         }
       }
-      const outcomes = threadKeys.length > 0 && (!receipt || !getPrAutoDispatchEventKinds(pr).length)
+      if (winner && recoveryWinner && (!receipt || waitOver) && getPrAutoDispatchEventKinds(pr).length) await this.refreshRecoveryHold(winner);
+      const outcomes = threadKeys.length > 0 && (!receipt || waitOver || !getPrAutoDispatchEventKinds(pr).length)
         ? await coordinator.handleStatusSnapshot({
             pr,
             threadKeys,
@@ -13324,7 +13536,7 @@ class DesktopAppServerService {
         const reason = outcome.status === "gate-off"
           ? budgetBlocked ? "Repair blocked: budget paused"
             : !this.backgroundPrPollingEnabled ? "Background polling is off" : "Auto-fix is disabled globally"
-          : outcome.stackHold ?? describePrRepairDecision(outcome.status);
+          : describePrRepairOutcome(outcome);
         this.prActivity.record({
           category: budgetBlocked ? "budget" : "repair",
           source: "Auto-fix",
@@ -15290,7 +15502,7 @@ class DesktopAppServerService {
   }
 
   /**
-   * A Waiting on you card's Mark done: the operator marks the held
+   * A Waiting on you card's Release wait: the operator marks the held
    * prerequisite done on this thread's own wait. The coordinator refuses one
    * that is no longer open, and the card keeps that error.
    */
@@ -15303,32 +15515,27 @@ class DesktopAppServerService {
     await this.manageLocalThreadDependencies({
       action: "mark_done", backend: request.backend, threadId: request.threadId,
       dependencyId: request.dependencyId, conditionIndex: request.conditionIndex,
-      note: "Marked done from its Waiting on you card", brief: true,
+      note: "Released by the operator from its Waiting on you card", brief: true,
     }, undefined, "operator");
-    return { summary: "Marked done" };
+    return { summary: "Wait released" };
   }
 
-  /**
-   * Raises a Waiting on you card for each prerequisite this wait holds on the
-   * operator, and withdraws the wait's other open ones. A card is a courtesy
-   * on top of the wait, so a failure is logged and never stops the wait.
-   */
-  private async syncDependencyHoldCards(dependency: ThreadDependency): Promise<void> {
-    try {
-      const desired = dependencyHoldCards(dependency);
-      const todos = getThreadTodoService();
-      // Only a card still to raise needs the thread's workspace.
-      const placement = desired.some((card) => !todos.findByDependency(card.dependencyId))
-        ? await readThreadTodoPlacement(getDesktopBackendRegistry(), dependency).catch(() => ({}))
-        : {};
-      todos.syncDependencyHoldCards({
-        backend: dependency.backend, threadId: dependency.threadId,
-        dependencyPrefix: dependencyHoldCardPrefix(dependency.id),
-        desired: desired.map((card) => ({ ...card, ...placement })),
-      });
-    } catch (error) {
-      appServerLog.warn("Continue After hold card sync failed", { threadId: dependency.threadId, error: String(error) });
-    }
+  /** What navigation rows read about peers; see `thread-dependency-operator-requests.ts`. */
+  operatorRequestScope(): OperatorRequestScope {
+    return this.operatorRequests.scope();
+  }
+
+  async catchUpPeerOperatorRequests(instanceId: string): Promise<void> {
+    if (getAppStateMode()) await this.operatorRequests.peerConnected(instanceId);
+  }
+
+  /** Call before the federation runtime goes away; it ends before this service does. */
+  stopPeerOperatorRequests(): void {
+    this.operatorRequests.stop();
+  }
+
+  async forgetPeerOperatorRequests(instanceId: string): Promise<void> {
+    if (getAppStateMode()) await this.operatorRequests.peerRevoked(instanceId);
   }
 
   /**
@@ -15659,6 +15866,7 @@ class DesktopAppServerService {
       ...(refreshed.gitStatus !== undefined
         ? { gitStatus: refreshed.gitStatus }
         : {}),
+      ...(refreshed.gitStatusFetchedAt !== undefined ? { gitStatusFetchedAt: refreshed.gitStatusFetchedAt } : {}),
       ...preferredBackendFallback(request.preferredBackend, response.defaults.backend),
     };
   }
@@ -16108,6 +16316,8 @@ class DesktopAppServerService {
   }
 
   async close(): Promise<void> {
+    this.stopPeerOperatorRequests();
+    this.stopStackUpdates();
     this.preparePrPollingShutdown();
     this.workflows?.stop();
     if (this.workflows) getDesktopBackendRegistry().assignedAgents?.stop();
@@ -16178,6 +16388,7 @@ class DesktopAppServerService {
     this.autoFixPlacementNotifications.clear();
     this.prDiscoveryAccessByThreadKey.clear();
     this.primaryPrThreadsByKey.clear();
+    this.attachedThreadsByPrKey.clear();
     this.explicitGithubThreadsByKey.clear();
     this.secondaryMergeWaits = undefined;
     this.publishedPrimaryGitRepositoriesByThreadKey.clear();
@@ -16323,22 +16534,54 @@ class DesktopAppServerService {
   }
 
   private launchRecovery?: ReturnType<typeof createFactoryLaunchRecovery>;
+  private recoveryAdmission?: ReturnType<typeof createFactoryRecoveryAdmission>;
 
   private ownsLaunchRecovery(projectKey: string) {
     return getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
       && hasFactoryAutomaticWorkflowGrant(projectKey, getExistingDesktopConfigStore()?.read("factory"));
   }
 
-  installFactoryLaunchRecovery(ports: FactoryRecoveryOwnerPorts) {
+  installFactoryLaunchRecovery({ readRecoveryHolds, ...ports }: FactoryRecoveryOwnerPorts & {
+    readRecoveryHolds(this: void, projectKey: string): Promise<FactoryThreadHold | undefined>;
+  }) {
     const registry = getDesktopBackendRegistry();
+    const failed = (error: unknown) => appServerLog.warn("Could not read Factory setup for PR Late recovery", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    const admission = createFactoryRecoveryAdmission({
+      read: readRecoveryHolds,
+      owns: (projectKey) => Boolean(this.ownsLaunchRecovery(projectKey)),
+      settings: () => getExistingDesktopConfigStore()?.read("factory"),
+      changed: (threadRefs) => {
+        const threads = threadRefs.flatMap((threadRef) => {
+          const thread = parseThreadUrl(threadRef);
+          return thread?.backend && thread.threadId ? [{ backend: thread.backend, threadId: thread.threadId }] : [];
+        });
+        void this.publishPrWatchesUpdated(threads, { ciWatchMarksChanged: false }).catch((error: unknown) => {
+          appServerLog.warn("failed to publish a Factory hold change", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      },
+      failed,
+    });
     const engine = createFactoryLaunchRecovery({
       ...ports, ...recoveryWorktree(registry),
       store: createFactoryRecoveryStorage(),
       ci: createRecoveryCi(this.getForgeCiClient()),
       now: Date.now,
+      costs: (projectKey) => resolveFactoryProjectAutomation(
+        getExistingDesktopConfigStore()?.read("factory")?.workflowLibrary?.assignments[projectKey]),
       readAutomation: async (projectKey, threadRef) => {
-        const current = await ports.readAutomation(projectKey, threadRef);
+        // A failed read refuses this repair without spending its head. The
+        // refresh below reports it, and the next poll can try again.
+        const current = await ports.readAutomation(projectKey, threadRef).catch((error: unknown) => {
+          failed(error);
+          return undefined;
+        });
         if (this.launchRecovery !== engine || !this.ownsLaunchRecovery(projectKey)) return;
+        // Learn the reason now, so the refund stops instead of retrying into the same refusal.
+        if (!current) await admission.refresh(projectKey, true);
         return current;
       },
       conflict: input => this.runMergeConflictWorkflow(input),
@@ -16358,16 +16601,19 @@ class DesktopAppServerService {
       },
     });
     this.launchRecovery = engine;
-    return () => { if (this.launchRecovery === engine) this.launchRecovery = undefined; };
+    this.recoveryAdmission = admission;
+    return () => {
+      if (this.launchRecovery !== engine) return;
+      this.launchRecovery = undefined;
+      this.recoveryAdmission = undefined;
+    };
   }
 
   private recoveryAssignment(owner: ForgeDelivery["context"]["owner"]) {
     const project = this.threadForgeDirectoryKey(owner);
     if (!project) return;
-    const assignment = getExistingDesktopConfigStore()?.read("factory")?.workflowLibrary?.assignments[project];
-    if (assignment && (assignment.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID || "automation" in assignment)) {
-      return { project, assignment };
-    }
+    const assignment = factoryRecoveryAssignment(project, getExistingDesktopConfigStore()?.read("factory"));
+    return assignment && { project, assignment };
   }
 
   private recoveryProject(owner: ForgeDelivery["context"]["owner"]) {
@@ -16375,12 +16621,65 @@ class DesktopAppServerService {
   }
 
   private recoveryHold(owner: ForgeDelivery["context"]["owner"]) {
-    const selected = this.recoveryAssignment(owner);
-    if (!selected) return;
-    const policy = resolveFactoryProjectAutomation(selected.assignment);
-    if (policy.mode !== "live") return "PR Late recovery held in observe mode.";
-    if (policy.paused) return "PR Late recovery held while automation is paused.";
-    if (policy.excludedThreadRefs.includes(buildThreadUrl(owner))) return "PR Late recovery held for an excluded thread.";
+    const project = this.threadForgeDirectoryKey(owner);
+    return project ? this.projectRecoveryHold(project, this.recoveryAdmission?.holds(project))(owner) : undefined;
+  }
+
+  /** Why PR Late recovery holds each of a project's threads. `live` is what the owner's setup last said. */
+  private projectRecoveryHold(project: string, live: FactoryThreadHold | undefined) {
+    const factory = getExistingDesktopConfigStore()?.read("factory");
+    const recovers = Boolean(factoryRecoveryAssignment(project, factory));
+    return (owner: ForgeDelivery["context"]["owner"]) => {
+      const threadRef = buildThreadUrl(owner);
+      const saved = factoryRecoveryHold(project, factory, threadRef);
+      if (saved || !recovers) return saved;
+      // The saved policy allows recovery. The owner's live setup can still
+      // refuse it. Another process owning Factory is temporary, so that
+      // retries instead.
+      const hold = live?.(threadRef);
+      return hold && `PR Late recovery held. ${hold}`;
+    };
+  }
+
+  /** `recoveryHold` for a window's list. Each project's settings and ownership are read once. */
+  private showRecoveryHolds() {
+    const projects = new Map<string, ReturnType<typeof this.projectRecoveryHold>>();
+    return (owner: ForgeDelivery["context"]["owner"]) => {
+      const project = this.threadForgeDirectoryKey(owner);
+      if (!project) return;
+      let hold = projects.get(project);
+      if (!hold) projects.set(project, hold = this.projectRecoveryHold(project, this.recoveryAdmission?.show(project)));
+      return hold(owner);
+    };
+  }
+
+  /** The thread's project, when only the owner's live setup can say whether recovery would take it. */
+  private liveRecoveryProject(owner: ForgeDelivery["context"]["owner"]) {
+    const project = this.recoveryProject(owner);
+    return project && !factoryRecoveryHold(project, getExistingDesktopConfigStore()?.read("factory"), buildThreadUrl(owner))
+      ? project : undefined;
+  }
+
+  /** Bring `recoveryHold` up to date. At most one setup read a minute per project. */
+  private async refreshRecoveryHold(owner: ForgeDelivery["context"]["owner"]) {
+    const project = this.liveRecoveryProject(owner);
+    if (project) await this.recoveryAdmission?.refresh(project);
+  }
+
+  /** One poll's setup reads, together: reads that overlap share one listing of threads and peers. */
+  private async refreshRecoveryHolds(prs: PrSummary[]) {
+    const { recoveryAdmission } = this;
+    if (!recoveryAdmission || !this.isPrAutoDispatchAvailable()) return;
+    const projects = new Set<string>();
+    for (const pr of prs) {
+      if (!getPrAutoDispatchEventKinds(pr).length || this.launchRecovery?.receipt(pr)) continue;
+      for (const threadKey of this.primaryPrThreadsByKey.get(getPrStatusKey(pr)) ?? []) {
+        const owner = parseThreadIdentityKey(threadKey);
+        const project = owner && this.liveRecoveryProject(owner);
+        if (project) projects.add(project);
+      }
+    }
+    await Promise.all([...projects].map(async (project) => await recoveryAdmission.refresh(project)));
   }
 
   private recoveryRoute(owner: ForgeDelivery["context"]["owner"], pr: PrSummary) {
@@ -16390,7 +16689,7 @@ class DesktopAppServerService {
     const prKey = getPrStatusKey(pr);
     if (!projectKey && !receipt) return;
     return async (canAdmit: () => Promise<boolean>, claimWorkspace: () => Promise<boolean>) => {
-      if (receipt) return "PR Late already claimed this head.";
+      if (receipt && !receipt.wait) return "PR Late already claimed this head.";
       if (!projectKey) return;
       const hold = this.recoveryHold(owner);
       if (hold) return hold;
@@ -16403,6 +16702,7 @@ class DesktopAppServerService {
           && this.prStatusRegistry.get(prKey)?.pr.baseRefName === pr.baseRefName,
       };
       const result = await recovery.handle(event);
+      if (result?.wait) return { waiting: "PR Late recovery is waiting for its daily limit. Repair refunded." };
       return result && "PR Late recovery · " + result.phase;
     };
   }
@@ -16453,6 +16753,7 @@ class DesktopAppServerService {
           const match = this.prHandsOff(identity, pr);
           return match ? describeHandsOffMatch(match) : this.recoveryHold(identity);
         },
+        refreshHandsOff: async (identity) => await this.refreshRecoveryHold(identity),
         providerAutomationBlockedReason: forgeProviderBlock,
         refreshPendingPrs: async (pending) =>
           await this.refreshPendingPrAutoDispatches(pending),
@@ -16669,12 +16970,14 @@ class DesktopAppServerService {
       recordFixedThrough: (reviewId, commit, settledAt) => {
         reviews.recordFixedThrough(reviewId, commit, settledAt);
       },
-      substantialCoverage: async (thread, pr, review) => {
+      substantialCoverage: async (thread, pr, review, reviewedTreeMatches, listener) => {
         const anchor = selectReviewCoverageAnchor([review]);
         if (!anchor || !pr.headSha) return false;
         const prKey = getPrStatusKey(pr);
         const projectDir = this.prReviewOfferDirectories(thread, pr)[0];
-        const coverage = await this.factoryReviewCoverage().evaluate({
+        const runtime = this.factoryReviewCoverage();
+        if (reviewedTreeMatches) return await runtime.coverageMode(projectDir) !== "exact_head";
+        const coverage = await runtime.evaluate({
           prKey,
           ...(projectDir ? { projectDir } : {}),
           currentHead: pr.headSha,
@@ -16685,19 +16988,20 @@ class DesktopAppServerService {
           // which leaves the PR's cards alone, and lands as a re-evaluation.
           agentRunning: false,
           waitUntil: Date.now(),
-          onSettledKey: "pr-review-offer",
-          onSettled: () => this.prReviewOfferCoordinator?.reevaluate([prKey]),
+          ...listener,
           ...this.reviewCoverageThreads(prKey, [thread]),
         });
         if (coverage.judgedBy === "pending") return "pending";
+        if (coverage.reasonCode === "diff_unavailable" || coverage.reasonCode === "decision_model_unavailable"
+          || coverage.reasonCode === "decision_model_pending") return "unavailable";
         return coverage.verdict === "covered";
       },
       cards: todos,
       identity: new PrChangeIdentityReader(),
       log: (message, fields) => appServerLog.debug(message, fields),
     });
-    const unsubscribeReviews = reviews.addChangeListener((review) => {
-      coordinator.handleReviewChanged(review);
+    const unsubscribeReviews = reviews.addChangeListener((review, previousStatus) => {
+      coordinator.handleReviewChanged(review, previousStatus);
     });
     const unsubscribeLiveReviews = registry.onLiveReviewChanged((context) => coordinator.handleLiveReviewChanged(context));
     setThreadTodoMergeOfferGate(async (thread, pullRequest) =>
@@ -16770,15 +17074,20 @@ class DesktopAppServerService {
   private async readPrReviewReadiness(
     thread: PrReviewOfferThread,
     prs: PrSummary[],
-  ): Promise<ThreadPullRequestReviewReadiness[]> {
+    snapshots?: readonly PrSummary[],
+  ): Promise<Array<ThreadPullRequestReviewReadiness & { coveragePending?: boolean }>> {
     const coordinator = this.prReviewOfferCoordinator;
     if (!coordinator) return [];
-    const readiness: ThreadPullRequestReviewReadiness[] = [];
+    const readiness: Array<ThreadPullRequestReviewReadiness & { coveragePending?: boolean }> = [];
     for (const pr of prs.slice(0, 3)) {
       const prKey = getPrStatusKey(pr);
       const owner = await this.prReviewOfferOwner(prKey);
       if (owner?.backend !== thread.backend || owner.threadId !== thread.threadId) continue;
-      const assessment = await coordinator.assess(thread, prKey, { coverage: true })
+      // A forge snapshot is read-only. Never pair it with a different
+      // head's review or publish it as a polling transition.
+      const observed = snapshots?.find((candidate) => getPrStatusKey(candidate) === prKey);
+      const snapshot = observed && stabilizeGithubPrMergeState(this.prStatusRegistry.get(prKey)?.pr, observed);
+      const assessment = await coordinator.assess(thread, prKey, { coverage: true, snapshot })
         .catch(() => undefined);
       if (!assessment) continue;
       readiness.push({
@@ -16787,6 +17096,7 @@ class DesktopAppServerService {
         readiness: assessment.readiness,
         ...(assessment.headSha ? { headSha: assessment.headSha } : {}),
         reviewed: assessment.headCovered,
+        ...(assessment.coveragePending ? { coveragePending: true } : {}),
         ...(assessment.reviewId ? { reviewId: assessment.reviewId } : {}),
         ...(assessment.openFindings !== undefined ? { openFindings: assessment.openFindings } : {}),
       });
@@ -16919,6 +17229,7 @@ class DesktopAppServerService {
   private getThreadDependencyCoordinator(): ThreadDependencyCoordinator {
     if (!this.threadDependencyCoordinator) {
       const store = createThreadDependencyStorage();
+      this.operatorRequests.seed(store.active());
       this.threadDependencyCoordinator = new ThreadDependencyCoordinator({
         store,
         coalesceWindowMs: DEFAULT_DEPENDENCY_COALESCE_WINDOW_MS,
@@ -17019,7 +17330,9 @@ class DesktopAppServerService {
             this.syncResourceCheckoutChecks(dependency.status === "waiting" ? 0 : undefined);
           }
           // A hold on the operator raises its card; a lifted hold, a mark or an ended wait withdraws it.
-          if (dependency.conditions.some((condition) => condition.when === "marked_done")) await this.syncDependencyHoldCards(dependency);
+          if (dependency.conditions.some((condition) => condition.when === "marked_done")) {
+            await this.operatorRequests.dependencyChanged(dependency);
+          }
           // Prerequisite threads list their dependents, so they refresh too.
           const targets = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
           for (const target of [dependency, ...dependency.conditions.filter(isThreadDependencyLocalThreadCondition)]) {
@@ -17632,7 +17945,8 @@ class DesktopAppServerService {
     // Before a profile's state opens there is nothing to list, not an error.
     if (!getAppStateMode()) return { dependencies: [] };
     const dependencies = this.getThreadDependencyCoordinator().active();
-    const peerActive = await collectPeerActiveDependencies(getThreadOwner());
+    const peerActive = await collectPeerActiveDependencies(getThreadOwner(), undefined,
+      this.operatorRequests.lastSeen);
     return peerActive.length ? { dependencies, peerActive } : { dependencies };
   }
 
@@ -17686,11 +18000,17 @@ class DesktopAppServerService {
         ...provenance,
         ...(source ? { causalMessagingSource: { ...source, instanceId: source.instanceId ?? runtime.localFederationInstanceId() } } : {}),
       }, actor);
+      if (owned.action === "hold" || owned.action === "mark_done") {
+        // The wait may name a thread here; read what its owner says now.
+        invalidatePeerActiveDependencies(runtime, federationTarget.instanceId);
+        void this.operatorRequests.refresh(federationTarget.instanceId);
+      }
       return isAgent ? compactAgentDependencyResponse(remoteResponse, remoteOwned) : remoteResponse;
     }
     const response = await this.manageLocalThreadDependencies(owned, provenance, actor);
     if (owned.action !== "list") return response;
-    const withPeers = await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime);
+    const withPeers = await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime,
+      this.operatorRequests.lastSeen);
     if ((owned.brief === true || isAgent) && withPeers.peerDependents?.length) {
       return {
         ...withPeers,
@@ -17757,7 +18077,8 @@ class DesktopAppServerService {
     }
     if (owned.action === "read_turn") return await this.readDependencyTurnForPeer(owned);
     if (owned.action === "check_notices") {
-      // The requester just registered a wait naming this thread. Its listing
+      // The requester just registered a wait naming this thread, or a hold on
+      // the operator there changed. Its listing
       // is read fresh, and the check runs after this answer: a notice is a
       // turn start, longer than the peer waits for a reply.
       if (!requesterInstanceId || !getAppStateMode() || typeof owned.backend !== "string" || !isAppServerBackendKind(owned.backend)
@@ -17765,6 +18086,7 @@ class DesktopAppServerService {
       invalidatePeerActiveDependencies(getThreadOwner(), requesterInstanceId);
       const thread = { backend: owned.backend, threadId: owned.threadId.trim() };
       this.peerNamedThreads.note(thread);
+      void this.operatorRequests.refresh(requesterInstanceId);
       void this.getThreadDependencyCoordinator().checkPrerequisiteNotices(thread)
         .catch((error) => appServerLog.warn("prerequisite notice check failed", { error: String(error) }));
       return { dependencies: [] };
@@ -17775,7 +18097,8 @@ class DesktopAppServerService {
     // thread; the requester names its own as local.
     const runtime = getThreadOwner();
     const localInstanceId = (await runtime.health().catch(() => undefined))?.instanceId;
-    return await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime);
+    return await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime,
+      this.operatorRequests.lastSeen);
   }
 
   private async manageLocalThreadDependencies(request: ManageThreadDependenciesRequest,
@@ -17967,6 +18290,7 @@ class DesktopAppServerService {
   }
 
   async handlePeerEventForDependencies(event: AgentEvent): Promise<void> {
+    this.operatorRequests.handlePeerEvent(event);
     const hint = remoteTurnHint(event);
     if (hint) await this.catchUpPeerTurns(hint.instanceId, hint.selection);
   }
@@ -18000,6 +18324,9 @@ class DesktopAppServerService {
         // Repeated notifications must not move an older turn ahead of a newer one.
         if (!this.dependencyTerminals.has(key) || this.latestDependencyTerminal.get(thread)?.id === turnId) {
           this.latestDependencyTerminal.set(thread, terminal);
+          if (this.factoryLaunchOwner) {
+            this.factoryStoppedTurns.observe(thread, turnId ?? undefined, status);
+          }
         }
         this.dependencyTerminals.set(key, { thread, turn: terminal });
         if (this.dependencyTerminals.size > 512) {

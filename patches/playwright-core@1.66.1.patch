@@ -1,0 +1,60 @@
+diff --git a/lib/coreBundle.js b/lib/coreBundle.js
+index cd5de244e6eab5f89c904f92904d8c87a4591fb9..a485a8aeae05634b12e99e494bdfc815fc048bcb 100644
+--- a/lib/coreBundle.js
++++ b/lib/coreBundle.js
+@@ -10453,13 +10453,16 @@ async function launchProcess(options) {
+     stdio
+   };
+   const spawnedProcess = childProcess.spawn(options.command, options.args || [], spawnOptions);
++  const diagnostics = globalThis[Symbol.for("pwragent.playwrightShutdownDiagnostics")]?.launched(spawnedProcess, gracefullyClose);
+   const cleanup = async () => {
++    diagnostics?.stage("temporary-directories");
+     options.log(`[pid=${spawnedProcess.pid || "N/A"}] starting temporary directories cleanup`);
+     const errors = await removeFolders(options.tempDirectories);
+     for (let i = 0; i < options.tempDirectories.length; ++i) {
+       if (errors[i])
+         options.log(`[pid=${spawnedProcess.pid || "N/A"}] exception while removing ${options.tempDirectories[i]}: ${errors[i]}`);
+     }
++    diagnostics?.stage("cleaned");
+     options.log(`[pid=${spawnedProcess.pid || "N/A"}] finished temporary directories cleanup`);
+   };
+   spawnedProcess.on("error", () => {
+@@ -10508,16 +10511,21 @@ async function launchProcess(options) {
+   killSet.add(killProcessAndCleanup);
+   let gracefullyClosing = false;
+   async function gracefullyClose() {
++    diagnostics?.stage("graceful-close");
+     if (gracefullyClosing) {
+       options.log(`[pid=${spawnedProcess.pid}] <forcefully close>`);
+       killProcess();
++      diagnostics?.stage("wait-for-process-close-and-cleanup");
+       await waitForCleanup;
+       return;
+     }
+     gracefullyClosing = true;
+     options.log(`[pid=${spawnedProcess.pid}] <gracefully close start>`);
++    diagnostics?.stage("attempt-to-gracefully-close");
+     await options.attemptToGracefullyClose().catch(() => killProcess());
++    diagnostics?.stage("wait-for-process-close-and-cleanup");
+     await waitForCleanup;
++    diagnostics?.stage("graceful-close-completed");
+     options.log(`[pid=${spawnedProcess.pid}] <gracefully close end>`);
+   }
+   function killProcess() {
+@@ -10549,6 +10557,7 @@ async function launchProcess(options) {
+         options.log(`[pid=${spawnedProcess.pid || "N/A"}] exception while removing ${dir}: ${e}`);
+       }
+     }
++    diagnostics?.stage("cleaned");
+     options.log(`[pid=${spawnedProcess.pid || "N/A"}] finished temporary directories cleanup`);
+   }
+   function killAndWait() {
+@@ -46997,7 +47006,7 @@ var init_electron = __esm({
+           electronArguments.unshift("-r", libPath("server", "electron", "loader.js"));
+         }
+         let shell = false;
+-        if (process.platform === "win32") {
++        if (process.platform === "win32" && /\.(cmd|bat)$/i.test(command)) {
+           shell = true;
+           command = [command, ...electronArguments].map((arg2) => `"${escapeDoubleQuotes(arg2)}"`).join(" ");
+           electronArguments = [];

@@ -153,6 +153,8 @@ function buildScenarioData(scenario: TailscaleFixtureScenario): {
       compressionEnabled: { value: true, source: "default" },
       resourceCheckoutsEnabled: { value: true, source: "default" },
       allowRemoteShells: { value: true, source: "default" },
+      sharePhoneCapacity: { value: false, source: "default" },
+      sharePhoneConnection: { value: false, source: "default" },
       allowPortForwarding: { value: false, source: "default" },
       allowFilePush: { value: false, source: "default" },
       allowFilePull: { value: false, source: "default" },
@@ -524,6 +526,7 @@ window.tailscaleAuditFixture = {
     const peerId =
       "pwr_22222222-2222-4222-8222-222222222222" as FederationHealthStatus["peers"][number]["id"];
     const health: FederationHealthStatus = {
+      instanceId: config.scenario === "ready" ? "00000000-0000-4000-8000-000000000001" : undefined,
       enabled: config.scenario !== "pairing-host-route",
       role:
         config.scenario === "client" || config.scenario === "pairing-join" || unreachable || diagnosticsClient

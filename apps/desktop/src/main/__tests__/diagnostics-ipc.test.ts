@@ -79,6 +79,35 @@ describe("diagnostics ipc", () => {
     expect(rearm).toHaveBeenCalledExactlyOnceWith(request.sessionDirectoryName, request.profileFilename);
   });
 
+  it("keeps a partial capture for the recovering window until its listener acknowledges it", async () => {
+    const { registerDiagnosticsIpcHandlers } = await import("../shell/ipc/diagnostics");
+    const { DIAGNOSTICS_CAPTURE_HEAP_SNAPSHOT_CHANNEL } = await import("../../shared/ipc");
+    const sender = { id: 11, isDestroyed: () => false, isCrashed: () => true, send: vi.fn() };
+    const other = { id: 12, isDestroyed: () => false, isCrashed: () => false, send: vi.fn() };
+    const result = {
+      capturedAt: "2026-12-27T12:13:42.000Z",
+      artifacts: [{ process: "main", bytes: 10 }],
+      errors: ["renderer: crashed"],
+    };
+    isLocalMainWindowWebContents.mockReturnValue(true);
+    subscribersForChannel.mockReturnValue([sender, other]);
+    captureHeapSnapshot.mockResolvedValueOnce(result);
+    registerDiagnosticsIpcHandlers();
+    handlers.get(DIAGNOSTICS_CAPTURE_HEAP_SNAPSHOT_CHANNEL)!({ sender });
+    await vi.waitFor(() => expect(other.send).toHaveBeenCalledTimes(1));
+    expect(sender.send).not.toHaveBeenCalled();
+    sender.isCrashed = () => false;
+    const pending = handlers.get("diagnostics:pending-heap-snapshot")!;
+    expect(pending({ sender: other })).toBeUndefined();
+    isLocalMainWindowWebContents.mockReturnValueOnce(false);
+    expect(pending({ sender })).toBeUndefined();
+    expect(pending({ sender })).toEqual(result);
+    pending({ sender }, "older capture");
+    expect(pending({ sender })).toEqual(result);
+    pending({ sender }, result.capturedAt);
+    expect(pending({ sender })).toBeUndefined();
+  });
+
   it("broadcasts heap snapshot capture results only to non-destroyed local windows and never to remote viewers", async () => {
     const { registerDiagnosticsIpcHandlers } = await import("../shell/ipc/diagnostics");
     const { registerFederationWindowWebContents } = await import("../shell/federation-window-registry");
@@ -98,7 +127,7 @@ describe("diagnostics ipc", () => {
     const localSend = vi.fn();
     const destroyedSend = vi.fn();
     const viewerSend = vi.fn();
-    const localWc = { id: 7001, isDestroyed: () => false, send: localSend, once: vi.fn() };
+    const localWc = { id: 7001, isDestroyed: () => false, isCrashed: () => false, send: localSend, once: vi.fn() };
     const destroyedWc = { id: 7002, isDestroyed: () => true, send: destroyedSend, once: vi.fn() };
     const viewerWc = { id: 7003, isDestroyed: () => false, send: viewerSend, once: vi.fn() };
     const unregisterViewer = registerFederationWindowWebContents(7003, {
@@ -198,7 +227,7 @@ describe("diagnostics ipc", () => {
     } = await import("../../shared/rendering-diagnostics");
 
     const localSend = vi.fn();
-    const localWc = { id: 7101, isDestroyed: () => false, send: localSend, once: vi.fn() };
+    const localWc = { id: 7101, isDestroyed: () => false, isCrashed: () => false, send: localSend, once: vi.fn() };
     const viewerWc = { id: 7102, isDestroyed: () => false, send: vi.fn(), once: vi.fn() };
     const unregisterViewer = registerFederationWindowWebContents(7102, {
       scope: "remote",

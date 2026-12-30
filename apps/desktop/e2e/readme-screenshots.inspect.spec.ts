@@ -164,12 +164,14 @@ test("recents-hero — populated Recents lens", async () => {
     // threads — the hero shot only works once the list has rendered.
     await expect(
       app.window.getByRole("button", {
-        name: /Migrate auth from JWT to session cookies/i,
+        name: "Migrate auth from JWT to session cookies",
+        exact: true,
       }),
     ).toBeVisible();
     await expect(
       app.window.getByRole("button", {
-        name: /Wire ship-changelog window/i,
+        name: "Wire ship-changelog window",
+        exact: true,
       }),
     ).toBeVisible();
 
@@ -177,9 +179,9 @@ test("recents-hero — populated Recents lens", async () => {
     // transcript rather than an empty welcome state.
     await app.window
       .getByRole("button", {
-        name: /Migrate auth from JWT to session cookies/i,
+        name: "Migrate auth from JWT to session cookies",
+        exact: true,
       })
-      .first()
       .click();
     await expect(
       app.window.getByRole("heading", {
@@ -214,7 +216,8 @@ test("closed-by-default — Messaging Activity rejecting unauthorized inbound", 
     // Wait for the main shell so we know the schema has been migrated.
     await expect(
       app.window.getByRole("button", {
-        name: /Migrate auth from JWT to session cookies/i,
+        name: "Migrate auth from JWT to session cookies",
+        exact: true,
       }),
     ).toBeVisible();
 
@@ -692,7 +695,8 @@ test("bound-thread — thread row + detail with messenger chip", async () => {
     // driver is bootstrapped only after main has initialized).
     await expect(
       app.window.getByRole("button", {
-        name: /Migrate auth from JWT to session cookies/i,
+        name: "Migrate auth from JWT to session cookies",
+        exact: true,
       }),
     ).toBeVisible();
 
@@ -710,16 +714,17 @@ test("bound-thread — thread row + detail with messenger chip", async () => {
     await app.window.reload();
     await expect(
       app.window.getByRole("button", {
-        name: /Migrate auth from JWT to session cookies/i,
+        name: "Migrate auth from JWT to session cookies",
+        exact: true,
       }),
     ).toBeVisible();
 
     // Select the primary thread so the detail pane is in view.
     await app.window
       .getByRole("button", {
-        name: /Migrate auth from JWT to session cookies/i,
+        name: "Migrate auth from JWT to session cookies",
+        exact: true,
       })
-      .first()
       .click();
     await expect(
       app.window.getByRole("heading", {

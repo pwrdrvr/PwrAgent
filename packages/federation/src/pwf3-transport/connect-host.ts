@@ -1,5 +1,7 @@
-import { Pwf3PeerRole } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CoreFeature, Pwf3PeerRole, pwf3ProfileOffers } from "@pwragent/shared/contracts/pwf3";
 import { createServer, type IncomingMessage } from "node:http";
+import { isResourceMethod } from "@pwragent/shared/contracts/pwf3-registry";
+import { phoneExtras } from "@pwragent/shared/contracts/pwf3-phone";
 import type { Duplex } from "node:stream";
 import { Socket } from "node:net";
 import { once } from "node:events";
@@ -68,26 +70,32 @@ export type ConnectHostOptions = {
   };
   handle: Options["handle"];
   dashboard?: boolean;
+  historyWindow?: boolean;
+  services?: boolean;
   connected?: (session: Session) => void;
   closed?: (session: Session) => void;
   signal: AbortSignal;
   refreshMs?: number;
 };
 
-export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"], verifiedAccess = false): Options {
-  const profiles = new Map([[1, options.local ? 5 : 3], [2, 1]]);
-  if (options.local) profiles.set(3, 1);
-  const verifiedConnectIngress = verifiedAccess && !!options.local;
+/** `verified`: this carrier passed the Access check, or the PwrDrvr Connect check in `phone-relay.ts`. */
+export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"], verified = false): Options {
+  const verifiedConnectIngress = verified && !!options.local;
   const dashboard = verifiedConnectIngress && !!options.dashboard;
-  if (dashboard) profiles.set(13, 10);
+  const window = dashboard && options.historyWindow;
+  const services = dashboard && options.services;
+  const profiles = pwf3ProfileOffers(services ? "services" : dashboard ? "gateway" : options.local ? "local" : "relay");
   return {
     // Only the verified dashboard ingress can name another owner.
-    identity: options.identity, role: dashboard ? Pwf3PeerRole.dual : Pwf3PeerRole.owner, features: 0x120n, profiles, scopes: options.local ? 15n : 3n,
-    supportsNative: method => method === "collection.read" || method === "thread.history"
+    identity: options.identity, role: dashboard ? Pwf3PeerRole.dual : Pwf3PeerRole.owner, profiles, scopes: services ? 15n | phoneExtras : options.local ? 15n : 3n,
+    features: Pwf3CoreFeature.CORE_NATIVE | Pwf3CoreFeature.CORE_RPC_CANCEL | (window ? Pwf3CoreFeature.CORE_HISTORY_WINDOW : 0n)
+      | (services ? Pwf3CoreFeature.CORE_PHONE_OPERATIONS | Pwf3CoreFeature.CORE_STREAM_RELAY : 0n),
+    supportsNative: method => method === "collection.read" || method === "thread.history" || (!!window && method === "thread.window")
       || method === "events.subscribe" || method === "thread.subscribe"
       || (!!options.local && (method === "command.dispatch" || method === "command.receipt"))
-      || (dashboard && (method === "connect.link" || method === "connect.image")),
-    pins, verifiedConnectIngress,
+      || (!!services && (isResourceMethod(method) || method === "domain.read" || method === "relay.pty"))
+      || (dashboard && (method === "connect.link" || method === "connect.image" || method === "connect.inbox" || method === "connect.voice")),
+    pins, verifiedConnectIngress, directionalStreams: !!services,
     ready: !dashboard ? options.connected : session => {
       enableSubscriptionRouting(session);
       options.connected?.(session);
@@ -97,7 +105,12 @@ export function phoneOptions(options: ConnectHostOptions, pins: Options["pins"],
     async handle(frame, abort, active) {
       active.refresh();
       abort.throwIfAborted();
-      if (frame.route || !(frame.lane === 3 || (frame.lane === 2 && frame.frameType === 1))) return active.close();
+      const bulk = services && frame.lane === 5 && frame.frameType !== 1 && frame.streamId >= 0x40000000
+        && !!(active.features & Pwf3CoreFeature.CORE_PHONE_OPERATIONS);
+      const terminal = services && frame.lane === 4 && frame.streamId >= 0x40000000
+        && (frame.frameType === 1 || frame.frameType === 2 || frame.frameType === 6)
+        && !!(active.features & Pwf3CoreFeature.CORE_PHONE_OPERATIONS) && !!(active.features & Pwf3CoreFeature.CORE_STREAM_RELAY);
+      if (frame.route || !(bulk || terminal || frame.lane === 3 || (frame.lane === 2 && frame.frameType === 1))) return active.close();
       await options.handle(frame, abort, active);
     },
   };
@@ -155,6 +168,8 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
       socket.end("HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\n\r\n");
       return;
     }
+    // An upgrade that arrives to pair may not outlast that pairing.
+    const pairing = !!options.local?.pairing();
     const authorize = async () => {
       if (access) {
         const jwt = request.headers["cf-access-jwt-assertion"];
@@ -165,7 +180,9 @@ export function createConnectRoute(options: ConnectHostOptions, access?: Access)
         }
       }
       await update();
-      if (stopped || signal.aborted || (!pins().length && !options.local?.pairing()) || sessions.size >= 16 || socket.destroyed) return socket.destroy();
+      // Behind Access, the last iPhone to be removed still learns that it was.
+      const expected = pins().length || options.local?.pairing() || options.local && access && !pairing;
+      if (stopped || signal.aborted || !expected || sessions.size >= 16 || socket.destroyed) return socket.destroy();
       socket.setTimeout(0);
       sockets.handleUpgrade(request, socket, head, ws => {
         // Set this only after Access verification.

@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import type { WebSocket, WebSocketServer as SocketServer } from "ws";
+import { memoryActionReceipts } from "../apps/desktop/src/main/__tests__/helpers/connect-receipts";
 import { ConnectReads } from "../apps/desktop/src/main/federation/connect-reads";
 import { Pwf3IdentityKeyStore } from "../apps/desktop/src/main/federation/pwf3-identity-key-store";
 import { ConnectBridge } from "../packages/federation/src/pwf3-transport/connect-bridge";
@@ -53,13 +54,18 @@ test("a native Paste reaches a new thread and a reply, and a draft survives a re
     launch: async () => ({ workspace: "local", providers: new Map([["codex", "sees"], ["claude", "blind"]].map(([kind, model]) => [kind, {
       models: [{ id: model, label: model === "sees" ? "Sees images" : "Reads text", effort: "high", efforts: ["low", "high"], speeds: ["standard", "fast"] }],
       more: 0, model, speed: "standard", access: ["default", "auto", "full-access"], opens: "default" }])) }),
-    createThread: async ({ title, choice }: { title?: string; choice?: object }) => {
+    actionReceipts: memoryActionReceipts().actionReceipts,
+    prepareThread: async ({ title, choice }: { title?: string; choice?: object }) => async () => {
       choices.push(choice);
       threads.push({ id: "new", title: title || "New thread" });
       return { backend: "codex", threadId: "new", executionMode: "default" };
     },
     todos: { list: () => [] },
-    read: async () => ({ replay: { messages, pagination: { hasPreviousPage: false } } }),
+    read: async () => ({ replay: { messages, entries: messages.map(message => ({ ...message, type: "message" })), pagination: { hasPreviousPage: false } } }),
+    pictures: {
+      describe: async (_thread: unknown, list: unknown) => list,
+      read: async (_thread: unknown, path: string) => ({ mediaType: path.endsWith(".png") ? "image/png" : "image/jpeg", bytes: readFileSync(path) }),
+    },
     images: {
       refusal: async ({ model }: { model?: string }) => model === "blind" ? "Text only can’t read images." : undefined,
       stage: async (bytes: Buffer, type: string) => {
@@ -75,7 +81,7 @@ test("a native Paste reaches a new thread and a reply, and a draft survives a re
         const paths = request.input.flatMap(item => item.type === "localImage" ? item.path! : []);
         const text = request.input.find(item => item.type === "text")?.text ?? "";
         turns.push({ thread: request.threadId, text, images: paths });
-        messages.push({ id: clientRequest.id, role: "user", text, parts: paths.map(() => ({ type: "image" })) },
+        messages.push({ id: clientRequest.id, role: "user", text, parts: paths.map(url => ({ type: "image", url })) },
           { id: clientRequest.id + "-answer", role: "assistant", text: "The header is 8 pt taller in the second screen." });
         const receipt = { version: 1, id: clientRequest.id, ownerInstanceId: id, backend: "codex", threadId: request.threadId,
           payloadHash: clientRequest.payloadHash, nativePayloadHash: digest, state: "dispatched", acceptedAt: 1, updatedAt: 2,
@@ -118,7 +124,7 @@ test("a native Paste reaches a new thread and a reply, and a draft survives a re
 
   const app = join(dir, "ios");
   mkdirSync(app);
-  for (const name of ["Web", "PwrAgent.swift", "Access.swift", "LinkPage.swift", "Photos.swift", "Info.plist", "PwrAgent.xcodeproj", "Signing.xcconfig"]) {
+  for (const name of ["Web", ...readdirSync("apps/ios").filter(name => name.endsWith(".swift")), "Info.plist", "PwrAgent.xcodeproj", "Signing.xcconfig", "bundle-client.sh"]) {
     cpSync(resolve("apps/ios", name), join(app, name), { recursive: true });
   }
   cpSync("apps/desktop/build/icon.icon", join(dir, "desktop/build/icon.icon"), { recursive: true });
@@ -308,7 +314,7 @@ enum TestPicture {
         const form = "#new-thread-form";
         await until("New", () => !q("#new-thread").hidden);
         q("#new-thread").click();
-        const field = await until("providers", () => q('[aria-label="Model"]')?.value === '["codex","sees"]' && q(form + " textarea"));
+        const field = await until("providers", () => q(".model-pill:enabled .name") && q(form + " textarea"));
         await shot("opens");
         await picker("picker");
         // WebKit gives a page the first and the last. Swift has all three.
@@ -323,18 +329,36 @@ enum TestPicture {
           select.value = value;
           select.dispatchEvent(new Event("change"));
         };
-        pick("Model", '["claude","blind"]');
+        // The picker is this app's own sheet over the other one.
+        const run = async (provider, name, setting) => {
+          if (!q(".model-sheet[open]")) q(".model-pill").click();
+          await until("the model picker", () => q(".model-sheet[open]"));
+          q('.model-tabs [data-tab="' + provider + '"]')?.click();
+          const row = all(".model-row").find(row => row.dataset.model === JSON.stringify([provider, name]));
+          if (row.getAttribute("aria-pressed") !== "true") row.click();
+          for (const value of setting ?? []) q('.model-foot input[value="' + value + '"]').click();
+          if (setting) {
+            await sleep(500);
+            const sheet = q(".model-sheet").getBoundingClientRect();
+            for (const node of [q(".model-foot"), ...all(".choices label")]) {
+              const rect = node.getBoundingClientRect(), at = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+              if (!node.contains(at) || rect.bottom > sheet.bottom || rect.right > innerWidth) throw Error("Covered " + node.textContent);
+            }
+            await tell("shot-model-picker");
+          }
+          if (q(".model-sheet[open]")) q(".model-sheet .sheet-done").click();
+          await until("the model picker to close", () => !q(".model-sheet[open]"));
+        };
+        await run("claude", "blind");
         await until("refusal", () => q(form + " .shots-note").textContent.includes("can’t read images"));
         await shot("refused");
-        pick("Model", '["codex","sees"]');
-        pick("Reasoning", "low");
-        pick("Speed", "fast");
+        await run("codex", "sees", ["low", "fast"]);
         pick("Project", all('[aria-label="Project"] option').find(option => option.text === "Mobile").value);
         pick("Workspace", "worktree");
         await until("ready again", () => !q(form + " .start").disabled);
         await shot("chosen");
         q(form + " .start").click();
-        await until("the sent message", () => q("#detail-main article.user")?.textContent.includes("3 images") && q("#receipt").textContent === "Sent");
+        await until("the sent message", () => all("#detail-main article.user .pictures img").filter(image => image.naturalWidth).length === 3 && q("#receipt").textContent === "Sent");
         await shot("sent");
         const editor = q("#composer textarea");
         editor.focus();
@@ -353,7 +377,7 @@ enum TestPicture {
         await sleep(1500);
       }
       async function second() {
-        (await until("the thread", () => q("#main button.thread"))).click();
+        // The app opens in the thread that it was left in.
         await until("the saved draft", () => all("#composer .shot").length === 8 && !q("#composer .shot.waiting"));
         if (q("#composer textarea").value !== "And these.") throw Error("Lost the text");
         await shot("restored");

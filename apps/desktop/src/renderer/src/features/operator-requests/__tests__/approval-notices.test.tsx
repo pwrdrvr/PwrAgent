@@ -8,14 +8,14 @@ import type { OperatorServerRequest } from "@pwragent/shared/contracts/operator-
 import { threadTodoThreadKey, type ThreadTodo, type ThreadTodoCiApproval } from "@pwragent/shared/contracts/thread-todos";
 import { AppNoticeStack } from "../../notifications/AppNoticeStack";
 import type { AppNoticeToastNotice } from "../../notifications/AppNoticeToast";
-import { APPROVAL_STILL_OPEN_MESSAGE } from "../approval-choices";
+import { APPROVAL_STILL_OPEN_MESSAGE } from "@pwragent/shared/approval-choices";
 import {
   APPROVAL_NOTICE_HIDE_LABEL,
   approvalNoticeId,
   buildApprovalNotices,
   useApprovalNotices,
 } from "../approval-notices";
-import { buildOperatorWaits, type OperatorWait } from "../operator-waits";
+import { buildOperatorWaits, type OperatorWait } from "@pwragent/shared/operator-waits";
 
 afterEach(cleanup);
 
@@ -518,7 +518,7 @@ describe("answering from an approval notice", () => {
       "Allow this tool for this conversation",
       "Always allow",
       "Decline",
-      "Cancel turn",
+      "Cancel request",
     ]);
 
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Allow this tool for this conversation" }));

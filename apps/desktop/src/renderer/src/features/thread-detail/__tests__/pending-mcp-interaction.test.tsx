@@ -8,7 +8,7 @@ import {
   buildMcpElicitationResponse,
   createMcpElicitationState,
   type PendingMcpInteractionState,
-} from "../mcp-elicitation";
+} from "@pwragent/shared/mcp-elicitation";
 import {
   FORGE_APPROVAL_MERGE_METHOD_CHOICE_META_KEY,
   FORGE_APPROVAL_MERGE_METHODS_META_KEY,
@@ -343,7 +343,7 @@ describe("PendingMcpInteraction", () => {
     // The persistent grant first, alone; the primary grant last.
     expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual([
       "Always allow",
-      "Cancel turn",
+      "Cancel request",
       "Decline",
       "Allow this conversation",
     ]);
@@ -378,7 +378,7 @@ describe("PendingMcpInteraction", () => {
     render(<PendingMcpInteraction state={state} onChange={vi.fn()} onSubmit={onSubmit} />);
 
     fireEvent.click(screen.getByRole("button", { name: "Decline" }));
-    fireEvent.click(screen.getByRole("button", { name: "Cancel turn" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel request" }));
 
     expect(onSubmit.mock.calls.map((call) => call[1])).toEqual(["decline", "cancel"]);
     expect(openExternalUrl).not.toHaveBeenCalled();

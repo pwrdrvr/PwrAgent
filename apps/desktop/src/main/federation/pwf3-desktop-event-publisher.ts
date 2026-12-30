@@ -18,9 +18,13 @@ import { encodeValue, type Infer } from "@pwragent/shared/contracts/pwf3-schema"
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import type { QueryResult } from "../app-server/pwf3-domain-dispatch";
 import { historySegments, type HistorySnapshot, type HistoryWindow } from "../app-server/pwf3-history-projection";
+import type { TailRow } from "@pwragent/owner-core/history-tail";
 import { getMainLogger } from "../log";
 import type { OwnerQueueEvents } from "../owner-queue-services";
 import type { FederationPtyExitParams } from "./federation-pty-service";
+import { starMapIntakeEvent } from "./pwf3-star-map-feed";
+import { SubAgentActivityFeed } from "./pwf3-sub-agent-activity-feed";
+import { ThreadListFeed } from "./pwf3-thread-list-feed";
 
 type Collection = typeof Id.THREAD_LIST | typeof Id.PROJECT_DIRS | typeof Id.THREAD_TODOS;
 type CollectionScope<K extends Collection> = {
@@ -35,6 +39,7 @@ type Terminal = { sessionId: string; lease: string };
 type Research = QueryResult<"research.readItem">;
 type Inbox = "operator" | "notifications";
 export type ChangeTarget =
+  | { topic: "git"; scope: { thread: ThreadKey; owner: string; selected: true }; path: string }
   | { topic: "owner"; scope: { owner: string; interest: OwnerEvent["interest"] } }
   | { topic: "shutdown" | "update"; scope: { owner: string } }
   | { topic: Inbox; scope: { owner: string }; thread?: ThreadKey }
@@ -63,6 +68,8 @@ interface Options {
   authorized: (viewer: string, target: Target) => boolean;
   /** Coalescing window for non-terminal mid-turn SUB_RESET rotations (default 750ms; 0 disables). */
   midTurnRotateCoalesceMs?: number;
+  /** The first viewer opened this interest, or its last one left. */
+  interestWatched?: (interest: OwnerEvent["interest"], watched: boolean) => void;
 }
 
 function key(viewer: string, target: Target) {
@@ -78,17 +85,20 @@ function key(viewer: string, target: Target) {
 // threads or even other projections of the same collection on publication.
 export function createDesktopEventPublisher({
   owner, server, authorized, registry, queueEvents, transcripts = registry && new OwnerTranscripts(registry),
-  midTurnRotateCoalesceMs = 750,
+  midTurnRotateCoalesceMs = 750, interestWatched,
 }: Options) {
   type Capture = {
     lifetime: AbortSignal;
     stopped: AbortController;
     users: number;
     opened: boolean;
+    gitPath?: string;
+    expire?: ReturnType<typeof setTimeout>;
     cursor(): ReplayCursor;
   };
   type Feed = { capture?: Capture; deny(): void; close(): void; emit(value: unknown): void };
   const feeds = new Map<string, Feed>();
+  let gitFeeds = 0;
   let disposed = false;
 
   const checkoutScopes = new Map<string, number>();
@@ -96,14 +106,19 @@ export function createDesktopEventPublisher({
   const interests = new Map<string, Map<string, Set<Feed>>>();
   function index(topic: string, viewer: string, feed: Feed) {
     let viewers = interests.get(topic);
-    if (!viewers) interests.set(topic, viewers = new Map());
+    if (!viewers) {
+      interests.set(topic, viewers = new Map());
+      if (topic.startsWith("owner:")) interestWatched?.(topic.slice(6) as OwnerEvent["interest"], true);
+    }
     let bucket = viewers.get(viewer);
     if (!bucket) viewers.set(viewer, bucket = new Set());
     bucket.add(feed);
     return () => {
       bucket.delete(feed);
       if (!bucket.size) viewers.delete(viewer);
-      if (!viewers.size) interests.delete(topic);
+      if (!viewers.size && interests.delete(topic) && topic.startsWith("owner:")) {
+        interestWatched?.(topic.slice(6) as OwnerEvent["interest"], false);
+      }
     };
   }
   function threadKey(domain: string, t: ThreadKey) {
@@ -115,6 +130,7 @@ export function createDesktopEventPublisher({
   function dependency(target: Target) {
     if (target.topic === "owner") return "owner:" + target.scope.interest;
     if (target.topic === "thread") return threadKey("thread", target.scope);
+    if (target.topic === "git") return threadKey("git", target.scope.thread);
     if (target.topic === "operator" || target.topic === "notifications"
       || target.topic === "shutdown" || target.topic === "update") return target.topic;
     if (target.topic === "factory") return changeKey(target.topic, target.scope.projectKey);
@@ -145,7 +161,12 @@ export function createDesktopEventPublisher({
         const capture = feed.capture;
         if (capture && !abort.aborted) {
           capture.users++;
-          abort.addEventListener("abort", () => { capture.users--; }, { once: true });
+          clearTimeout(capture.expire);
+          abort.addEventListener("abort", () => {
+            // The owner rebuilds its index for this watch alone, so it ends
+            // with its last viewer instead of waiting for one to resume.
+            if (!--capture.users && (target.topic === "git" || (target.topic === "owner" && target.scope.interest === "directory_set"))) close();
+          }, { once: true });
         }
         return source.follow(after, abort, ack, deliver, expired);
       },
@@ -159,6 +180,10 @@ export function createDesktopEventPublisher({
       signal.removeEventListener("abort", close);
       onClose?.();
       if (unindex) unindex();
+      if (unindexPath) {
+        unindexPath();
+        gitFeeds--;
+      }
       if (target.topic === "thread") transcripts?.forget(target.scope.backend, target.scope.threadId);
       if (target.topic === "factory") {
         const { projectKey } = target.scope;
@@ -174,6 +199,7 @@ export function createDesktopEventPublisher({
       }
       feeds.delete(id);
       if (feed.capture) {
+        clearTimeout(feed.capture.expire);
         const group = captures.get(viewer);
         group?.delete(id);
         if (!group?.size) captures.delete(viewer);
@@ -206,6 +232,8 @@ export function createDesktopEventPublisher({
     }
     feeds.set(id, feed);
     const unindex = topic && index(topic, viewer, feed);
+    const unindexPath = target.topic === "git" ? index("git:" + target.path, viewer, feed) : undefined;
+    if (unindexPath) gitFeeds++;
     signal.addEventListener("abort", close, { once: true });
     return { close, cursor: () => source.current };
   }
@@ -219,6 +247,7 @@ export function createDesktopEventPublisher({
     let ended: string | undefined;
     let lastMidTurnRotateAt: number | undefined;
     let pendingMidTurnRotate = false;
+    let finishing: { readers: number; completions: number; published: boolean; epoch: bigint } | undefined;
     let pendingMidTurnTimer: ReturnType<typeof setTimeout> | undefined;
     let closed = false;
     const admitted = "pending:" + scope.threadId;
@@ -228,6 +257,7 @@ export function createDesktopEventPublisher({
         pendingMidTurnTimer = undefined;
       }
       pendingMidTurnRotate = false;
+      finishing = undefined;
     }
     function rotateImmediate() {
       clearPendingMidTurnRotate();
@@ -250,25 +280,63 @@ export function createDesktopEventPublisher({
         return;
       }
       pendingMidTurnRotate = true;
-      if (pendingMidTurnTimer === undefined) {
-        const delay = Math.max(1, midTurnRotateCoalesceMs - elapsed);
-        pendingMidTurnTimer = setTimeout(() => {
-          pendingMidTurnTimer = undefined;
-          if (closed || disposed || signal.aborted || !pendingMidTurnRotate) return;
-          pendingMidTurnRotate = false;
-          lastMidTurnRotateAt = Date.now();
-          log.rotate();
-        }, delay);
-      }
+      if (pendingMidTurnTimer === undefined) scheduleRotation(midTurnRotateCoalesceMs - elapsed);
+    }
+    function scheduleRotation(delay: number) {
+      pendingMidTurnTimer = setTimeout(() => {
+        pendingMidTurnTimer = undefined;
+        if (closed || disposed || signal.aborted || !pendingMidTurnRotate) return;
+        const group = finishing;
+        if (group && !group.published) return;
+        pendingMidTurnRotate = false;
+        lastMidTurnRotateAt = Date.now();
+        log.rotate();
+        // Later readers cannot postpone this refresh indefinitely. Only
+        // this scheduled rotation can carry a still-running cut across it.
+        if (group && group === finishing) {
+          group.epoch = log.current.epoch;
+          group.published = false;
+          if (!group.readers) finishing = undefined;
+        }
+      }, Math.max(1, delay));
+    }
+    // A read that already lost one race gets one provider cut. Completions
+    // still update the journal and text offsets. Coalesce the invalidation
+    // *after* that cut so followers must fetch the remaining tool rows.
+    // A replacement, rewind or turn end still invalidates synchronously.
+    function finishRead(turn: string) {
+      if (closed || disposed || signal.aborted || ended === turn) return;
+      // The registry may have admitted this writer before turn/started.
+      active ??= turn;
+      if (active !== turn) return;
+      const group = finishing ??= { readers: 0, completions: 0, published: false, epoch: log.current.epoch };
+      const before = group.completions;
+      group.readers++;
+      return {
+        get epoch() { return group.epoch; },
+        release() {
+          if (finishing !== group || closed || disposed || signal.aborted) return;
+          group.readers--;
+          if (before !== group.completions) pendingMidTurnRotate = true;
+          if (!pendingMidTurnRotate) {
+            if (!group.readers) finishing = undefined;
+            return;
+          }
+          if (group.published) return;
+          group.published = true;
+          if (pendingMidTurnTimer !== undefined) clearTimeout(pendingMidTurnTimer);
+          scheduleRotation(midTurnRotateCoalesceMs);
+        },
+      };
     }
     function start(turnId: string) {
-      const hadPendingMidTurnRotate = pendingMidTurnRotate;
+      const rotate = pendingMidTurnRotate;
       clearPendingMidTurnRotate();
       lastMidTurnRotateAt = undefined;
       active = turnId;
       window.clear(true);
       streamed = createHash("sha256");
-      if (hadPendingMidTurnRotate) log.rotate();
+      if (rotate) log.rotate();
       log.append({ turnId, items: [], ...(lifecycle && { status: "inProgress" as const }) });
     }
     // The owner records a provider's start before it reports it. The turn's
@@ -311,8 +379,10 @@ export function createDesktopEventPublisher({
         case "turn/started": {
           const { turn } = notification.params;
           if (!turn || typeof turn !== "object" || !("id" in turn) || typeof turn.id !== "string") return reset();
-          // A short turn can end before its start is reported.
-          if (turn.id === ended || (active === turn.id && streamed)) return;
+          // A short turn can end before its start is reported. A feed that
+          // joined mid-turn can also have committed offsets without a hash
+          // of the whole turn. Never rewind them on a delayed start.
+          if (turn.id === ended || (active === turn.id && (streamed || window.hasCommittedOffsets))) return;
           start(turn.id);
           return;
         }
@@ -334,7 +404,14 @@ export function createDesktopEventPublisher({
         case "item/completed": {
           const { item, turnId } = notification.params;
           arrived(turnId ?? undefined);
-          if (active && turnId && turnId !== active) return;
+          if (active && turnId && turnId !== active) {
+            // A row of an earlier turn changed, so followers reread it. Repeated
+            // text of a turn that is over changes nothing, but a row the owner
+            // wrote itself, such as a delivery receipt, has a new status.
+            if (!item || typeof item !== "object" || !("type" in item) || item.type !== "agentMessage"
+              || ("origin" in item && item.origin)) rotateMidTurn();
+            return;
+          }
           // A full item can establish a missing prefix even while the
           // provider is behind. Never substitute a tool's output for text.
           if (!item || typeof item !== "object" || !("id" in item) || typeof item.id !== "string") return reset();
@@ -354,6 +431,11 @@ export function createDesktopEventPublisher({
             return;
           }
           window.complete(item.id, text);
+          if (finishing && active && active === turnId) {
+            finishing.completions++;
+            pendingMidTurnRotate = true;
+            return;
+          }
           if (text !== undefined) return rotateImmediate();
           return rotateMidTurn();
         }
@@ -412,15 +494,26 @@ export function createDesktopEventPublisher({
       closed = true;
       clearPendingMidTurnRotate();
     });
+    function writer(turnId?: string) {
+      const dirty = transcripts?.stream.pendingText(scope.backend, scope.threadId);
+      const liveTurnId = turnId && turnId !== ended ? turnId : undefined;
+      active ??= dirty?.turnId ?? liveTurnId;
+      // Text that waits to replace the placeholder is not committed yet.
+      const current = replaces(dirty?.turnId) ? dirty?.turnId : active;
+      return { current, pending: dirty?.turnId && dirty.turnId !== current ? undefined : dirty };
+    }
     return {
       ...registration,
-      capture(view: HistorySnapshot, turnId?: string) {
-        const dirty = transcripts?.stream.pendingText(scope.backend, scope.threadId);
-        const liveTurnId = turnId && turnId !== ended ? turnId : undefined;
-        active ??= dirty?.turnId ?? liveTurnId;
-        // Text that waits to replace the placeholder is not committed yet.
-        const current = replaces(dirty?.turnId) ? dirty?.turnId : active;
-        return window.capture(view, log.current, current, dirty?.turnId && dirty.turnId !== current ? undefined : dirty);
+      finishRead,
+      join(rows: readonly TailRow[], turnId?: string) {
+        const { current, pending } = writer(turnId);
+        const snapshot = log.current;
+        return { entries: current ? window.join(rows, current, pending) : rows, snapshot, working: !!current,
+          cut: String(snapshot.epoch) + "/" + snapshot.seq };
+      },
+      capture(view: HistorySnapshot, turnId?: string, provisional = false) {
+        const { current, pending } = writer(turnId);
+        return window.capture(view, log.current, current, pending, provisional);
       },
     };
   }
@@ -451,10 +544,13 @@ export function createDesktopEventPublisher({
   function changes(viewer: string, target: ChangeTarget, signal: AbortSignal, explicit = true) {
     type Marker = OwnerEvent | SubscriptionChange[keyof SubscriptionChange] | Infer<typeof lifecycle>;
     const log = new ReplayLog<Marker, null>(null, () => null, 64);
-    const visible = (event: Marker) => !("thread" in event) || !event.thread
+    const visible = (event: Marker) => target.topic === "git"
+      ? "thread" in event && event.thread?.backend === target.scope.thread.backend && event.thread?.threadId === target.scope.thread.threadId
+      : !("thread" in event) || !event.thread
       || ((target.topic === "operator" || target.topic === "notifications")
         && authorized(viewer, { ...target, thread: event.thread }));
-    const registered = install<Marker, Marker>(viewer, target, signal, log, event => {
+    const registered = install<Marker, Marker>(viewer, target, signal, log, value => {
+      const event: Marker = target.topic === "git" ? { owner, kind: "updated", thread: target.scope.thread } : value;
       if (!visible(event)) return;
       // Validate before committing a cursor, including while disconnected.
       const schema = target.topic === "owner" ? ownerEvent : target.topic === "shutdown" || target.topic === "update" ? lifecycle : subscriptionChanges[target.topic];
@@ -483,7 +579,7 @@ export function createDesktopEventPublisher({
       feed?.deny();
       throw new CommandError(E.ERR_SCOPE_DENIED);
     }
-    if (feed?.capture && feed.capture.lifetime !== lifetime) {
+    if (feed?.capture && (feed.capture.lifetime !== lifetime || (target.topic === "git" && feed.capture.gitPath !== target.path))) {
       feed.close();
       feed = undefined;
     }
@@ -496,6 +592,7 @@ export function createDesktopEventPublisher({
       }
       changes(viewer, target, lifetime, false);
       feed = feeds.get(id)!;
+      if (target.topic === "git") feed.capture!.gitPath = target.path;
     }
     const handle = feed.capture;
     if (!handle) throw new CommandError(E.ERR_CONFLICT);
@@ -521,14 +618,27 @@ export function createDesktopEventPublisher({
       }
       const typedState = structuredClone(state);
       const after = handle.cursor();
-      if (feeds.get(id) !== feed || snapshot.epoch !== after.epoch || snapshot.seq !== after.seq) {
+      // Git publishes only invalidations. Retain the pre-read cursor so a
+      // racing change is replayed and forces one more read before display.
+      // A projection with actual deltas still requires a stable snapshot.
+      if (feeds.get(id) !== feed || snapshot.epoch !== after.epoch || (target.topic !== "git" && snapshot.seq !== after.seq)) {
         throw new CommandError(E.ERR_CURSOR_EXPIRED);
       }
       handle.opened = true;
       return { typedState, snapshot };
     } finally {
       stop.removeEventListener("abort", cancel);
-      if (!--handle.users && !handle.opened) feed.close();
+      if (!--handle.users) {
+        if (!handle.opened) feed.close();
+        else if (target.topic === "git") {
+          // Bound the read-to-subscribe gap even for viewers that disappear
+          // on a surviving gateway connection before sending SUB_OPEN.
+          clearTimeout(handle.expire);
+          const pending = feed;
+          handle.expire = setTimeout(() => { if (!handle.users) pending.close(); }, 15000);
+          handle.expire.unref?.();
+        }
+      }
     }
   }
 
@@ -554,8 +664,42 @@ export function createDesktopEventPublisher({
     publish(viewer, changeKey("checkout", resourceId), { owner, resourceId, kind });
   }
 
+  const threadList = new ThreadListFeed(marker => publish(undefined, "owner:thread_list", marker), () => interests.has("owner:thread_list"));
+
+  const subAgents = new SubAgentActivityFeed(marker => publish(undefined, "owner:sub_agent_activity", marker),
+    () => interests.has("owner:sub_agent_activity"));
+
+  // Coalesce the producer before visiting its observers. A worktree event
+  // never walks the thread list, network or other checkout subscriptions.
+  const dirty = new Set<string>();
+  function invalidate(topic: string) {
+    if (!interests.has(topic) || dirty.has(topic)) return;
+    dirty.add(topic);
+    queueMicrotask(() => {
+      if (dirty.delete(topic) && !disposed) publish(undefined, topic, undefined);
+    });
+  }
+  function gitChanged({ backend, federationTarget, federationLocalOnly, notification }: AgentEvent) {
+    if (!gitFeeds || federationTarget || federationLocalOnly) return;
+    const { method, params } = notification;
+    if (method === "navigation/threadGitWorkingState/updated" && typeof params.worktreePath === "string") {
+      invalidate("git:" + params.worktreePath);
+    }
+    if (method === "navigation/threadDirectories/updated" && Array.isArray(params.threadIds)) {
+      for (const threadId of params.threadIds) if (typeof threadId === "string") invalidate(threadKey("git", { backend, threadId }));
+    }
+    if (method === "thread/pullRequests/updated" || method === "turn/completed" || method === "turn/failed"
+      || method === "turn/cancelled") {
+      if (typeof params.threadId === "string") invalidate(threadKey("git", { backend, threadId: params.threadId }));
+    }
+  }
+
   function agent(event: AgentEvent, viewer?: string) {
     if (event.federationLocalOnly || event.federationTarget) return;
+    threadList.push(event);
+    subAgents.push(event);
+    const intake = starMapIntakeEvent(event);
+    if (intake) return publish(viewer, "owner:star_map", intake);
     const { method, params } = event.notification;
     if (method === "thread/scheduledAction/updated"
       || method === "navigation/invalidated" && params.sourceMethod === "thread/scheduledAction/updated") {
@@ -593,6 +737,7 @@ export function createDesktopEventPublisher({
       return;
     }
     if (method === "navigation/directorySet/changed" || method === "navigation/directory/removed") {
+      if (method === "navigation/directorySet/changed") publish(viewer, "owner:directory_set", { interest: "directory_set" });
       notify("roots");
       return;
     }
@@ -641,6 +786,7 @@ export function createDesktopEventPublisher({
 
   return {
     thread,
+    gitChanged,
     transcript(viewer: string, scope: ThreadKey, turn: HistoryWindow["turns"][number]) {
       publishThread(viewer, scope, turn);
     },
@@ -753,6 +899,8 @@ export function createDesktopEventPublisher({
     dispose() {
       if (disposed) return;
       disposed = true;
+      threadList.dispose();
+      subAgents.dispose();
       queueEvents?.off("operatorRequestsChanged", queueChanged);
       unsubscribe?.();
       for (const feed of feeds.values()) feed.close();

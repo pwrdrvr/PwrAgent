@@ -307,6 +307,61 @@ describe("DesktopMessagingRuntime", () => {
     expect(() => runtime.listPairingRequests({ connectionId: idB })).toThrow(/unavailable/);
   });
 
+  it("reconnects a named Telegram connection until it is removed", async () => {
+    await prepareRuntimeStore();
+    const storage = await import("../storage/desktop-messaging-storage");
+    const openConnectionStorage = storage.openMessagingConnectionStorage;
+    const connections: Array<ReturnType<typeof openConnectionStorage>> = [];
+    const openFixture = vi.spyOn(storage, "openMessagingConnectionStorage").mockImplementation((id) => {
+      const connection = openConnectionStorage(id);
+      connections.push(connection);
+      return connection;
+    });
+    disposeConnectionFixtures.push(() => {
+      openFixture.mockRestore();
+      for (const connection of connections) connection.close();
+    });
+    const { DesktopMessagingRuntime: Runtime } = await import("../messaging/messaging-runtime");
+    const id = `mc_${"c".repeat(32)}`;
+    let offline = true;
+    const start = vi.fn(async () => {
+      if (offline) throw Object.assign(new Error("fetch failed"), { cause: { code: "ENOTFOUND" } });
+    });
+    const config = {
+      telegramConnections: [{
+        channel: "telegram" as const, botToken: "1:fixture", configuredConnectionId: id,
+        expectedBotAccountId: "111", authorizedActorIds: [],
+      }],
+    };
+    const runtime = trackRuntime(new Runtime({
+      adapterFactory: ({ config: { telegram } }) => telegram
+        ? [createAdapter("telegram", { readVerifiedBotAccountId: () => "111", start })]
+        : [],
+      backendBridge: createBackendBridge(),
+      config,
+    }));
+    vi.useFakeTimers();
+    try {
+      await runtime.start();
+      expect(runtime.getTelegramConnectionHealth(id)?.health).toBe("errored");
+      offline = false;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(runtime.getTelegramConnectionHealth(id)?.health).toBe("enabled");
+
+      offline = true;
+      const changed = { ...config.telegramConnections[0], botToken: "2:fixture" };
+      await runtime.applyConfig({ telegramConnections: [changed] });
+      expect(runtime.getTelegramConnectionHealth(id)?.health).toBe("errored");
+      const attempts = start.mock.calls.length;
+      await runtime.applyConfig({ telegramConnections: [] });
+      runtime.retryFailedStartsNow();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(start).toHaveBeenCalledTimes(attempts);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("rehydrates exact Telegram bindings and callbacks while the legacy database sees only singleton rows", async () => {
     await prepareRuntimeStore();
     const { openMessagingConnectionStorage } = await import("../storage/desktop-messaging-storage");

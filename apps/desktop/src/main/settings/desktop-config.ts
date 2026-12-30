@@ -290,6 +290,7 @@ export type DesktopSettingsConfig = {
   general?: {
     confirmQuitWithInProgressThreads?: boolean;
     attentionPromoteOnTurnEnd?: boolean;
+    operatorRequestNotices?: boolean;
     pinnedThreadsOnTop?: boolean;
     autoFixReviews?: boolean;
     passSetupVariablesToAgents?: boolean;
@@ -408,6 +409,7 @@ export type DesktopSettingsConfig = {
     editedFilesDock?: string;
     actionRunsDock?: string;
     launchpadConnectionsDock?: string;
+    threadPortsDock?: string;
     logs?: Partial<DesktopLogsViewerPreferences>;
   };
   federation?: {
@@ -419,6 +421,8 @@ export type DesktopSettingsConfig = {
     directConnections?: boolean;
     /** Whether PwrDrvr Connect is tried after or before the configured endpoints. */
     pwrdrvrConnectRoute?: DesktopPwrDrvrConnectRoute;
+    /** `pwrdrvr_connect_phones`: approved iPhones may arrive over PwrDrvr Connect, without Cloudflare. */
+    pwrdrvrConnectPhones?: boolean;
     /** Whether native QUIC links rank split-tunnel VPN paths below (`avoid`) or above (`prefer`) direct WAN. */
     vpnPreference?: DesktopFederationVpnPreference;
     /** Another Connect service, for development. */
@@ -436,6 +440,8 @@ export type DesktopSettingsConfig = {
     compressionEnabled?: boolean;
     resourceCheckoutsEnabled?: boolean;
     allowRemoteShells?: boolean;
+    sharePhoneCapacity?: boolean;
+    sharePhoneConnection?: boolean;
     allowPortForwarding?: boolean;
     allowFilePush?: boolean;
     allowFilePull?: boolean;
@@ -443,6 +449,7 @@ export type DesktopSettingsConfig = {
     filePushDirectory?: string;
     remoteProjectRoots?: string[];
     nativeThreadManagePeers?: string[];
+    phoneRelayGrants?: string[];
     nativePeerAdmins?: string[];
     remoteProjectManagerIds?: string[];
     publicUrl?: string;
@@ -844,6 +851,12 @@ export function applyDesktopSettingsPatch(
   patch: DesktopSettingsConfigPatch,
   options?: {
     omitUnacknowledgedProviderEnables?: boolean;
+    /**
+     * Providers whose credential this profile already holds. Turning one back
+     * on resumes a connection that was paused, so it needs no new
+     * acknowledgement. The saved file must agree that it was switched off.
+     */
+    connectedProviders?: ReadonlySet<string>;
     appVersion?: string;
     guard?: DesktopConfigWriteGuard;
   },
@@ -869,7 +882,9 @@ export function applyDesktopSettingsPatch(
     && edit.path[0] === "messaging"
     && edit.path[2] === "enabled"
     && edit.value === true
-    && tables[`messaging.${edit.path[1]}`]?.enabled !== true,
+    && tables[`messaging.${edit.path[1]}`]?.enabled !== true
+    && !(tables[`messaging.${edit.path[1]}`]?.enabled === false
+      && options?.connectedProviders?.has(edit.path[1])),
   );
   let next = applyTomlEdits(source, edits);
   let savedTablesCache: TomlTables | undefined;
@@ -1267,6 +1282,12 @@ export function desktopSettingsPatchToEdits(
     set(
       ["general", "attention_promote_on_turn_end"],
       patch.general.attentionPromoteOnTurnEnd,
+    );
+  }
+  if (patch.general?.operatorRequestNotices !== undefined) {
+    set(
+      ["general", "operator_request_notices"],
+      patch.general.operatorRequestNotices,
     );
   }
   if (patch.general?.pinnedThreadsOnTop !== undefined) {
@@ -1921,6 +1942,13 @@ export function desktopSettingsPatchToEdits(
       set(["ui", "launchpad_connections_dock"], patch.ui.launchpadConnectionsDock);
     }
   }
+  if (patch.ui?.threadPortsDock !== undefined) {
+    if (patch.ui.threadPortsDock === "header") {
+      edits.push({ op: "delete", path: ["ui", "thread_ports_dock"] });
+    } else {
+      set(["ui", "thread_ports_dock"], patch.ui.threadPortsDock);
+    }
+  }
   // Help → Logs viewer prefs: same delete-on-default rule, in [ui.logs].
   const logsPatch = patch.ui?.logs;
   if (logsPatch) {
@@ -2013,6 +2041,12 @@ export function desktopSettingsPatchToEdits(
     } else {
       set(["federation", "listen_host"], patch.federation.listenHost);
     }
+  }
+  if (patch.federation?.sharePhoneCapacity !== undefined) {
+    set(["federation", "share_phone_capacity"], patch.federation.sharePhoneCapacity);
+  }
+  if (patch.federation?.sharePhoneConnection !== undefined) {
+    set(["federation", "share_phone_connection"], patch.federation.sharePhoneConnection);
   }
   if (patch.federation?.allowPortForwarding !== undefined) {
     set(["federation", "allow_port_forwarding"], patch.federation.allowPortForwarding);
@@ -2129,6 +2163,9 @@ export function desktopSettingsPatchToEdits(
   }
   if (patch.federation?.pwrdrvrConnectRoute !== undefined) {
     set(["federation", "pwrdrvr_connect_route"], patch.federation.pwrdrvrConnectRoute);
+  }
+  if (patch.federation?.pwrdrvrConnectPhones !== undefined) {
+    set(["federation", "pwrdrvr_connect_phones"], patch.federation.pwrdrvrConnectPhones);
   }
   if (patch.federation?.vpnPreference !== undefined) {
     set(["federation", "vpn_preference"], patch.federation.vpnPreference);
@@ -3159,6 +3196,7 @@ function normalizeDesktopConfig(
       attentionPromoteOnTurnEnd: readBoolean(
         general?.attention_promote_on_turn_end,
       ),
+      operatorRequestNotices: readBoolean(general?.operator_request_notices),
       pinnedThreadsOnTop: readBoolean(general?.pinned_threads_on_top),
       autoFixReviews: readBoolean(general?.auto_fix_reviews),
       passSetupVariablesToAgents: readBoolean(
@@ -3376,6 +3414,7 @@ function normalizeDesktopConfig(
       editedFilesDock: readString(ui?.edited_files_dock),
       actionRunsDock: readString(ui?.action_runs_dock),
       launchpadConnectionsDock: readString(ui?.launchpad_connections_dock),
+      threadPortsDock: readString(ui?.thread_ports_dock),
       logs: readLogsViewerConfig(uiLogs),
     },
     federation: {
@@ -3385,6 +3424,7 @@ function normalizeDesktopConfig(
       directConnections: readBoolean(federation?.direct_connections),
       pwrdrvrConnectRoute: isDesktopPwrDrvrConnectRoute(federation?.pwrdrvr_connect_route)
         ? federation.pwrdrvr_connect_route : undefined,
+      pwrdrvrConnectPhones: readBoolean(federation?.pwrdrvr_connect_phones),
       vpnPreference: isDesktopFederationVpnPreference(federation?.vpn_preference)
         ? federation.vpn_preference : undefined,
       pwrdrvrConnectOrigin: readString(federation?.pwrdrvr_connect_origin),
@@ -3397,6 +3437,8 @@ function normalizeDesktopConfig(
       resourceCheckoutsEnabled: readBoolean(federation?.[FEDERATION_RESOURCE_CHECKOUTS[1]])
         ?? readBoolean(experimental?.[LEGACY_EXPERIMENTAL_RESOURCE_CHECKOUTS[1]]),
       allowRemoteShells: readBoolean(federation?.allow_remote_shells),
+      sharePhoneCapacity: readBoolean(federation?.share_phone_capacity),
+      sharePhoneConnection: readBoolean(federation?.share_phone_connection),
       allowPortForwarding: readBoolean(federation?.allow_port_forwarding),
       allowFilePush: readBoolean(federation?.allow_file_push),
       allowFilePull: readBoolean(federation?.allow_file_pull),
@@ -3404,6 +3446,7 @@ function normalizeDesktopConfig(
       filePushDirectory: readString(federation?.file_push_directory),
       remoteProjectRoots: readStringArray(federation?.remote_project_roots),
       nativeThreadManagePeers: readStringArray(federation?.native_thread_manage_peers),
+      phoneRelayGrants: readStringArray(federation?.phone_relay_grants),
       nativePeerAdmins: readStringArray(federation?.native_peer_admins),
       remoteProjectManagerIds: readStringArray(federation?.remote_project_manager_ids),
       publicUrl: readString(federation?.public_url),
@@ -3979,6 +4022,7 @@ const GENERAL_CONFIG_PRUNERS: FieldPruner<
 > = {
   confirmQuitWithInProgressThreads: keepDefined,
   attentionPromoteOnTurnEnd: keepDefined,
+  operatorRequestNotices: keepDefined,
   pinnedThreadsOnTop: keepDefined,
   autoFixReviews: keepDefined,
   passSetupVariablesToAgents: keepDefined,

@@ -68,19 +68,25 @@ function begin() {
     const nonce = randomBytes(32);
     const waiting = new Map();
     const arrived = new Map();
+    let up = false;
+    setTimeout(() => { if (!up) finish("no-path"); }, 2000);
     const server = createServer(socket => socket.once("readable", () => {
       const index = socket.read(1)[0];
+      // As in the real program, this side is up only once the dialer is.
+      if (!up) {
+        up = true;
+        online(exporter(nonce), (index, take) => {
+          const socket = arrived.get(index);
+          if (socket) take(socket);
+          else waiting.set(index, take);
+        });
+      }
       const take = waiting.get(index);
       if (take) take(socket);
       else arrived.set(index, socket);
     }));
     server.listen(0, "127.0.0.1", () => {
       say({ type: "signal", payload: b64(JSON.stringify({ port: server.address().port, nonce: b64(nonce) })) });
-      online(exporter(nonce), (index, take) => {
-        const socket = arrived.get(index);
-        if (socket) take(socket);
-        else waiting.set(index, take);
-      });
     });
   } else {
     remote = ({ port, nonce }) => online(exporter(Buffer.from(nonce, "base64url")), (index, take) => {
@@ -97,6 +103,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   if (message.type === "start") {
     if (recordStart) writeFileSync(recordStart, JSON.stringify(message));
     if (has("no-vpn-preference") && Object.hasOwn(message, "vpnPreference")) return finish("protocol");
+    if (message.streamPriorities.length !== message.streams) return finish("protocol");
     start = message;
     begin();
   } else if (message.type === "signal") remote?.(JSON.parse(Buffer.from(message.payload, "base64url")));

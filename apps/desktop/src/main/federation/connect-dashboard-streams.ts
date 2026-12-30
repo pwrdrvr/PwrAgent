@@ -6,7 +6,7 @@ import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { eventFields, subscriptionReset, type SubscriptionOpen } from "@pwragent/federation/pwf3-transport/subscriptions";
 import { WireErrorCode as E, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import { validatePwf3Request, type DashboardChange } from "@pwragent/shared/contracts/pwf3-registry";
-import { removable, sameAccess, type Binding, type ConnectDashboard } from "./connect-dashboard";
+import { removable, sameAccess, sameAuthority, type Binding, type ConnectDashboard } from "./connect-dashboard";
 import { DashboardHistory } from "./connect-dashboard-history";
 
 type View = {
@@ -59,7 +59,8 @@ export class DashboardStreams {
     if (!added.length && next.size === this.interested.size) return;
     this.interested = next;
     gateway.setEventSubscriptions(this.consumer, [...next].map(sourceInstanceId => ({
-      sourceInstanceId, eventClasses: ["navigation"], threadSelection: { kind: "all" },
+      // A card changes no thread row, so its feed has to say so itself.
+      sourceInstanceId, eventClasses: ["navigation", "todo_feed"], threadSelection: { kind: "all" },
     })));
     // A change may have raced the snapshot and the start of demand.
     // Check each new source once through the coalesced, authorized read path.
@@ -119,7 +120,7 @@ export class DashboardStreams {
   private settle(view: View, phone = view.phone) {
     const prior = view.binding;
     const now = phone ? this.aggregate.binding(phone) : this.aggregate.retained(view.device, prior);
-    if (!now || now.local !== prior.local || now.grants !== prior.grants || now.profile !== prior.profile) {
+    if (!now || !sameAuthority(now, prior)) {
       this.drop(view, true);
       return false;
     }
@@ -127,7 +128,8 @@ export class DashboardStreams {
     const departed = [...prior.owners].filter(([id, link]) => now.owners.get(id) !== link).map(([id]) => id);
     for (const id of departed) view.changed.delete(id);
     for (const [id, link] of now.owners) if (prior.owners.get(id) !== link) view.changed.add(id);
-    if (departed.length ? !this.evict(view, departed) : !sameAccess(prior.access, now.access) && !this.amend(view)) return false;
+    const amended = prior.partial !== now.partial || !sameAccess(prior.access, now.access);
+    if (departed.length ? !this.evict(view, departed) : amended && !this.amend(view)) return false;
     this.schedule(view);
     return true;
   }

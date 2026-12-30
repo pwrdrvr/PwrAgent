@@ -568,7 +568,7 @@ export function TroubleshootingSettings(props: {
           <SettingsField
             layout="trailing"
             label="Capture heap snapshot"
-            sub="Snapshot both processes right now, without waiting for a CPU spike. Use the delay to stage the scenario first."
+            sub="Capture main first, then the renderer. Snapshots can briefly freeze the app and sharply increase memory use. A large renderer may be skipped."
             control={
               <div className="settings-hot-cpu-capture">
                 <button

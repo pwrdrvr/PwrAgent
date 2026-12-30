@@ -1,22 +1,26 @@
 /// <reference types="node" />
 
+import { NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS, NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS } from "../../navigation-query-events";
+import { THREAD_LIST_NOTICE_LIMITS } from "../pwf3-registry";
+import { SETTLE_DIRECTORY_UNPINNED_MAX_THREADS } from "../thread-settle";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { TextDecoder } from "node:util";
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { PWF3_CORE_FEATURE_MASK, WireErrorCode as E, type DetCbor } from "../pwf3";
+import { PWF3_CONNECT_DESKTOP_VERSION, PWF3_CONNECT_PHONE_VERSION, PWF3_CORE_FEATURE_MASK, Pwf3CoreFeature, WireErrorCode as E, type DetCbor } from "../pwf3";
 import {
   array, bytes, decodeCanonical, decodeValue, encodeCanonical, encodeValue, integer, optional,
   recursive, SchemaError, serializeSchema, struct, text, u32, u64, type CanonicalCodec,
-  type Descriptor, type Infer,
+  type Infer,
 } from "../pwf3-schema";
 import {
   authorizePwf3Operation, checkNegotiation, collections, commands, compactRow, CORE_NATIVE,
-  getPwf3Operation, history, PeerRole, ProfileId, pwf3Operations, queries, replayDecision,
+  getPwf3Operation, history, latestHistoryWindow, PeerRole, ProfileId, pwf3Operations, queries, replayDecision,
   selectTranscript, sessionRole, validatePwf3Request, validatePwf3Response, validatePwf3StreamItem, wireError,
 } from "../pwf3-registry";
 import { goldenJson, hex, vectors } from "../pwf3-vectors";
+import { sample } from "./pwf3-minimal-request";
 import fixture from "../pwf3-golden-vectors.json";
 
 // Independent fixture oracle. Keep shared a leaf even in tests. This decoder
@@ -97,7 +101,8 @@ const examples = vectors(codec, sha256);
 const fromHex = (s: string) => Uint8Array.from(Buffer.from(s, "hex"));
 const support = {
   coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map(Object.values(ProfileId).map(k =>
-    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? 10 : k === ProfileId.THREADS_CORE ? 11 : k === ProfileId.REALTIME_TCP || k === ProfileId.MESSAGING ? 3 : 2])),
+    [k, k === ProfileId.NAVIGATION ? 4 : k === ProfileId.CONNECT ? PWF3_CONNECT_PHONE_VERSION
+      : k === ProfileId.WORKSPACE_GIT ? 4 : k === ProfileId.THREADS_CORE ? 11 : k === ProfileId.REALTIME_TCP || k === ProfileId.MESSAGING ? 3 : 2])),
 };
 const client = PeerRole.client;
 
@@ -142,6 +147,57 @@ function wire(name: string): Map<number, DetCbor> {
   if (!(result instanceof Map)) throw Error(name);
   return result;
 }
+
+it.each([15, 17])("gates the inspection marker independently of THREADS_CORE %i", version => {
+  // Frozen wire requests, independent of the current encoder and schema.
+  const profiles = new Map([[ProfileId.THREADS_CORE, version]]);
+  const old = { profiles, coreFeatureBits: 0x7ffn };
+  const current = { profiles, coreFeatureBits: 0xfffn };
+  const check = (session: typeof old, hex: string, scopes = 3n) => {
+    const decoded = codec.decodeCbor(fromHex(hex));
+    if (!decoded.ok) throw Error("Invalid fixture");
+    return authorizePwf3Operation(client, session, scopes, "thread.describe", decoded.value);
+  };
+  for (const request of ["a201a20161740265636f64657802f5", "a301a20161740265636f64657802f503a0"]) {
+    expect(check(old, request, 1n)).toBeUndefined();
+    expect(check(current, request, 1n)).toBeUndefined();
+  }
+  const marker = "a301a20161740265636f64657802f503a106f5";
+  expect(check(old, "a301a20161740265636f64657802f503a107f5")).toBe(E.ERR_INVALID_REQUEST);
+  expect(check(old, marker)).toBe(E.ERR_PROFILE_UNSUPPORTED);
+  expect(check(current, marker)).toBeUndefined();
+  expect(check(current, marker, 1n)).toBe(E.ERR_SCOPE_DENIED);
+});
+
+it.each([0xffffffffn, 0x100000000n])("rechecks receipt capacity after file.push route changes at %s bytes", length => {
+  const ref = { purpose: "filePush", length, transferId: "transfer", owner: "owner", lifetime: 60000n,
+    digest: Buffer.alloc(32), name: "file.bin", mediaType: "application/octet-stream" };
+  const legacy = { ...support, coreFeatureBits: support.coreFeatureBits & ~Pwf3CoreFeature.CORE_BULK_WINDOW };
+  for (const [method, request] of [
+    ["resource.open", { ref, direction: "upload", streamId: 1, verifiedOffset: 1n, prefixDigest: Buffer.alloc(32) }],
+    ["resource.status", { ref }],
+    ["resource.commit", { ref }],
+    ["command.dispatch", { tag: "file.push", owner: ref.owner, target: { owner: ref.owner }, typedInput: { ref },
+      requestId: "request", createdAtMs: 1n, payloadHash: Buffer.alloc(32) }],
+    ["resource.abort", { ref, release: true }],
+  ] as const) {
+    const params = encodeValue(getPwf3Operation(method)!.requestSchema, request);
+    const expected = length > 0xffffffffn && method !== "resource.abort" ? E.ERR_PROFILE_UNSUPPORTED : undefined;
+    expect.soft(authorizePwf3Operation(client, legacy, 512n, method, params), method).toBe(expected);
+    expect(authorizePwf3Operation(client, support, 512n, method, params), method).toBeUndefined();
+  }
+});
+
+it("round-trips large file.push results while handoff.import retains its u32 limit", () => {
+  const schema = commands["file.push"].result;
+  for (const sizeBytes of [0xffffffff, 2 ** 32, 2 ** 32 + 12345]) {
+    const result = { path: "/Downloads/item.bin", sizeBytes, sha256: "0".repeat(64) };
+    expect(decodeValue(schema, encodeValue(schema, result))).toEqual(result);
+    const handoff = () => encodeValue(commands["handoff.import"].input, { handoffId: "transfer", file: result });
+    if (sizeBytes <= 0xffffffff) expect(handoff).not.toThrow();
+    else expect(handoff).toThrow();
+  }
+});
 
 it("binds the dispatch to the same receipt, including the hash and the exact target", () => {
   const dispatch = wire("command.dispatch.turn.start");
@@ -420,40 +476,18 @@ it("accounts for each backend name once, including four retired handlers", () =>
   }
 });
 
-// Exercise every declared request through the same dispatch and authorization
-// path. Construct minimal values from descriptors, independently of the parser.
-function sample(d: Descriptor): DetCbor {
-  switch (d.kind) {
-    case "enum": return d.values[0];
-    case "integer": return d.min;
-    case "bigint": return BigInt(d.min);
-    case "text": return "x".repeat(d.min);
-    case "bytes": return new Uint8Array(d.min);
-    case "boolean": return false;
-    case "array": return Array.from({ length: d.min }, () => sample(d.item));
-    case "map": return new Map();
-    case "pair": return [sample(d.first), sample(d.second)];
-    case "union": return sample(d.variants[0]);
-    case "tagged": return sample(d.cases[0][1]);
-    case "ref":
-      if (d.name === "decimal") return "1";
-      throw new Error(d.name);
-    case "refine":
-      // Both destinations are optional fields, and exactly one is present.
-      if (d.name === "one destination" && d.type.kind === "record") {
-        return new Map([[1, sample(d.type.fields[0].type)], [2, sample(d.type.fields[1].type)]]);
-      }
-      return d.name === "backend" ? "codex" : sample(d.type);
-    case "record": {
-      const entries = new Map<number, DetCbor>();
-      for (const field of d.fields) {
-        if (!field.optional) entries.set(field.key, sample(field.type));
-      }
-      return entries;
-    }
-    default: throw Error(d.kind);
+it("keeps MCP details on THREADS_CORE v5 and requires v13 for authorization failures", () => {
+  const operation = getPwf3Operation("domain.read", "mcp.describe")!;
+  const thread = { backend: "codex", threadId: "worker" };
+  for (const diagnostics of [false, true]) {
+    const wire = encodeValue(operation.requestSchema, {
+      tag: "mcp.describe", selector: { thread, mcpDetails: true, ...(diagnostics && { mcpAuthorizationFailures: true }) },
+    });
+    expect(operation.resolve(wire)).toMatchObject({
+      profileId: ProfileId.THREADS_CORE, profileVersion: diagnostics ? 13 : 5,
+    });
   }
-}
+});
 
 it("admits every registered variant, then denies missing profiles, grants and client responders", () => {
   expect(new Set(Object.values(ProfileId)).size).toBe(13);
@@ -467,15 +501,29 @@ it("admits every registered variant, then denies missing profiles, grants and cl
     const resolved = op.resolve(wire);
     const responder = resolved.allowedResponderRoles[0];
     const grant = resolved.requiredGrantScopes;
+    const gatewayRead = op.method === "connect.placement" || op.method === "connect.phoneGrant";
     const authorize = (profiles: ReadonlyMap<number, number>, mask: bigint, to: PeerRole) =>
-      authorizePwf3Operation(client, { ...support, profiles, authenticatedConnectIngress: op.variant === "dashboard" || op.method.startsWith("connect.") },
+      authorizePwf3Operation(op.method === "connect.admitStart" ? PeerRole.owner : gatewayRead ? PeerRole.gateway : client,
+        { ...support, profiles, authenticatedConnectIngress: op.variant === "dashboard" || op.requiresConnectIngress },
         mask, op.method, wire, to);
-    expect(authorize(support.profiles, grant, responder), key).toBeUndefined();
-    expect(authorize(support.profiles, 0n, responder), key).toBe(E.ERR_SCOPE_DENIED);
-    expect(authorize(support.profiles, grant, client), key).toBe(E.ERR_SCOPE_DENIED);
+    const desktopOnly = gatewayRead || op.method === "connect.admitStart" || op.method === "connect.checkStart";
+    const offered = desktopOnly ? new Map(support.profiles).set(ProfileId.CONNECT, PWF3_CONNECT_DESKTOP_VERSION) : support.profiles;
+    if (gatewayRead) {
+      expect(authorizePwf3Operation(client, { ...support, profiles: offered, authenticatedConnectIngress: true },
+        grant, op.method, wire, responder)).toBe(E.ERR_SCOPE_DENIED);
+    }
+    if (desktopOnly) expect(authorize(support.profiles, grant, responder), key).toBe(E.ERR_PROFILE_UNSUPPORTED);
+    expect(authorize(offered, grant, responder), key).toBeUndefined();
+    expect(authorize(offered, 0n, responder), key).toBe(E.ERR_SCOPE_DENIED);
+    expect(authorize(offered, grant, client), key).toBe(E.ERR_SCOPE_DENIED);
     const missing = new Map(support.profiles);
     missing.delete(resolved.profileId);
     expect(authorize(missing, grant, responder), key).toBe(E.ERR_PROFILE_UNSUPPORTED);
+    if (op.method === "connect.voice") {
+      const older = new Map(support.profiles).set(ProfileId.CONNECT, resolved.profileVersion - 1);
+      expect(authorize(older, grant, responder), key).toBe(E.ERR_PROFILE_UNSUPPORTED);
+      expect(authorizePwf3Operation(client, support, grant, op.method, wire, responder), key).toBe(E.ERR_SCOPE_DENIED);
+    }
     for (const [id, version] of resolved.additionalProfiles) {
       const narrow = new Map(support.profiles);
       narrow.set(id, version - 1);
@@ -490,7 +538,7 @@ it("admits every registered variant, then denies missing profiles, grants and cl
       expect(authorizePwf3Operation(client, support, grant, op.method, unknown, responder), key).toBe(E.ERR_INVALID_REQUEST);
     }
     wire.set(999, 0);
-    expect(authorize(support.profiles, grant, responder), key).toBe(E.ERR_INVALID_REQUEST);
+    expect(authorize(offered, grant, responder), key).toBe(E.ERR_INVALID_REQUEST);
   }
   for (const code of Object.values(E)) {
     const retryable = [260, 516, 769, 770, 772, 1025, 1030, 1281, 1282, 1283].includes(code);
@@ -721,6 +769,74 @@ it("refuses the Full Access marker below THREADS_CORE v6", () => {
   }
 });
 
+it("requires THREADS_CORE v15 for a PwrAgent launch and rejects competing origins", () => {
+  const operation = getPwf3Operation("command.dispatch", "launchpad.materialize")!;
+  function authorize(version: number, typedInput: object) {
+    const request = encodeValue(operation.requestSchema, {
+      owner: "owner", requestId: "r", createdAtMs: 1n, payloadHash: new Uint8Array(32),
+      tag: "launchpad.materialize", target: { dirId: "dir" }, typedInput,
+    });
+    return authorizePwf3Operation(PeerRole.client, { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, version]]) },
+      8191n, "command.dispatch", request);
+  }
+  expect(authorize(14, {})).toBeUndefined();
+  expect(authorize(14, { pwragentOrigin: true })).toBe(E.ERR_PROFILE_UNSUPPORTED);
+  expect(authorize(15, { pwragentOrigin: true })).toBeUndefined();
+  expect(authorize(15, { pwragentOrigin: true, messageOrigin: { kind: "agent" } })).toBe(E.ERR_INVALID_REQUEST);
+});
+
+it("answers an earlier-turn revision only for a latest desktop page on THREADS_CORE v16", () => {
+  const operation = getPwf3Operation("thread.history")!;
+  const thread = { backend: "claude", threadId: "t" };
+  const encode = (fields: object) => encodeValue(operation.requestSchema, { thread, limit: 1, ...fields });
+  const authorize = (version: number, fields: object) => authorizePwf3Operation(PeerRole.client,
+    { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, version]]) }, 8191n, "thread.history", encode(fields));
+  const asked = { desktop: true, earlierRevision: true };
+  expect(authorize(15, { desktop: true })).toBeUndefined();
+  expect(authorize(15, asked)).toBe(E.ERR_PROFILE_UNSUPPORTED);
+  expect(authorize(16, asked)).toBeUndefined();
+  for (const fields of [{ earlierRevision: true }, { ...asked, working: true }, { ...asked, beforeTurnId: "a" }, { ...asked, gapCursor: new Uint8Array(24) }]) {
+    expect(() => encode(fields)).toThrow();
+  }
+  const snapshot = { epoch: 1n, seq: 4n };
+  const answer = encodeValue(latestHistoryWindow, { turns: [], snapshot, earlierRevision: { epoch: 1n, seq: 2n } });
+  expect(validatePwf3Response("thread.history", encode(asked), answer)).toMatchObject({ earlierRevision: { epoch: 1n, seq: 2n } });
+  expect(() => validatePwf3Response("thread.history", encode({ desktop: true }), answer)).toThrow();
+});
+
+it("requires REALTIME_TCP v4 and the TCP grant for opted-in link refusals", () => {
+  const thread = { backend: "codex", threadId: "t" };
+  const lookup = { owner: "owner", requestId: "r", tag: "tcp.declareLink", target: { ...thread, refusalReason: true } };
+  const receipt = getPwf3Operation("command.receipt", lookup.tag)!;
+  const payloadHash = new Uint8Array(32);
+  const dispatch = encodeValue(getPwf3Operation("command.dispatch", lookup.tag)!.requestSchema, {
+    ...lookup, createdAtMs: 1n, payloadHash, typedInput: { protocol: "http", host: "localhost", port: 4500 },
+  });
+  const subscription = encodeValue(getPwf3Operation("events.subscribe", "command")!.requestSchema, {
+    subId: 1, topic: "command", scope: lookup, resume: { epoch: 1n, seq: 1n },
+  });
+  for (const [method, wire] of [
+    ["command.dispatch", dispatch], ["command.receipt", encodeValue(receipt.requestSchema, lookup)], ["events.subscribe", subscription],
+  ] as const) {
+    const authorize = (version: number, grants: bigint, threads = 5) => authorizePwf3Operation(PeerRole.dual, {
+      coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, threads], [11, version]]),
+    }, grants, method, wire);
+    expect(authorize(3, 128n)).toBe(E.ERR_PROFILE_UNSUPPORTED);
+    expect(authorize(4, 128n, 4)).toBe(E.ERR_PROFILE_UNSUPPORTED);
+    expect(authorize(4, 7n)).toBe(E.ERR_SCOPE_DENIED);
+    expect(authorize(4, 128n)).toBeUndefined();
+  }
+  const failure = {
+    ...lookup, payloadHash, acceptedAtMs: 1n, updatedAtMs: 2n, expiresAtMs: 10n, snapshot: { epoch: 1n, seq: 2n },
+    state: "completed", outcome: "failed", result: { refusalReason: "port_unmentioned" },
+  };
+  expect(decodeValue(receipt.responseSchema, encodeValue(receipt.responseSchema, failure))).toEqual(failure);
+  for (const invalid of [
+    { ...failure, target: thread }, { ...failure, outcome: "completed" }, { ...failure, outcome: "cancelled" },
+    { ...failure, result: { refusalReason: "owner exception" } },
+  ]) expect(() => encodeValue(receipt.responseSchema, invalid)).toThrow(SchemaError);
+});
+
 it("gates queued contact refusal reasons on THREADS_CORE v10 and messaging scope", () => {
   const base = { owner: "owner", requestId: "r", createdAtMs: 1n, payloadHash: new Uint8Array(32) };
   const target = { backend: "codex", threadId: "t", refusalReason: true as const };
@@ -792,13 +908,18 @@ it("gates queued contact refusal reasons on THREADS_CORE v10 and messaging scope
   expect(() => validatePwf3Response("command.receipt", withoutOptInLookup, wireWithoutOptIn)).toThrow(SchemaError);
 });
 
-it("refuses thread_dependencies owner watch below THREADS_CORE v9 while preserving v5 interests", () => {
+it("refuses each later owner watch below its THREADS_CORE version while preserving v5 interests", () => {
   const watchRead = getPwf3Operation("domain.read", "owner.watch")!;
   const watchSub = getPwf3Operation("events.subscribe", "owner")!;
   for (const [version, interest, expected] of [
     [5, "scheduled_actions", undefined],
     [8, "thread_dependencies", E.ERR_PROFILE_UNSUPPORTED],
     [9, "thread_dependencies", undefined],
+    [16, "thread_list", E.ERR_PROFILE_UNSUPPORTED],
+    [17, "thread_list", undefined],
+    ...(["directory_set", "sub_agent_activity", "star_map"] as const).flatMap(interest => [
+      [16, interest, E.ERR_PROFILE_UNSUPPORTED], [17, interest, undefined],
+    ] as const),
   ] as const) {
     const negotiated = { coreFeatureBits: PWF3_CORE_FEATURE_MASK, profiles: new Map([[2, version]]) };
     const readReq = encodeValue(watchRead.requestSchema, { tag: "owner.watch", selector: { owner: "owner", interest } });
@@ -808,4 +929,10 @@ it("refuses thread_dependencies owner watch below THREADS_CORE v9 while preservi
     });
     expect(authorizePwf3Operation(PeerRole.client, negotiated, 8191n, "events.subscribe", subReq)).toBe(expected);
   }
+});
+
+it("bounds a thread-list notice as its producers do", () => {
+  expect(THREAD_LIST_NOTICE_LIMITS).toEqual({
+    directoryKeys: NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS, rows: NAVIGATION_SIDEBAR_ENRICHMENT_MAX_ROWS, threadIds: SETTLE_DIRECTORY_UNPINNED_MAX_THREADS,
+  });
 });

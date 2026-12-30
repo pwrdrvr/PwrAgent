@@ -1,6 +1,8 @@
 import { getMainLogger } from "../log";
 
 export type GitReadRequest = {
+  /** Folder registration has just verified this path on disk. */
+  validatedDirectory?: boolean;
   userAction?: boolean;
   selected?: boolean;
   caller?: string;
@@ -52,6 +54,7 @@ export class GitReadCache<T> {
   private readonly entries = new Map<string, Entry<T>>();
   private readonly pending = new Map<string, Promise<T>>();
   private readonly now: () => number;
+  private readonly keysByGroup = new Map<string, Set<string>>();
 
   constructor(private readonly options: {
     ttlMs: number;
@@ -59,6 +62,7 @@ export class GitReadCache<T> {
     now?: () => number;
     budget?: GitUserRefreshBudget;
     maxEntries?: number;
+    groupBy?: (key: string) => string;
   }) {
     this.now = options.now ?? (() => performance.now());
   }
@@ -72,6 +76,14 @@ export class GitReadCache<T> {
   /** Join an existing read without admitting a new load. */
   readExisting(key: string): Promise<T> | undefined {
     return this.pending.get(key) ?? this.readCompleted(key);
+  }
+
+  /** Discard just the contradicted observation, leaving any newer load intact. */
+  discardValue(key: string, value: T): void {
+    const entry = this.entries.get(key);
+    if (!entry || entry.failed || entry.value !== value) return;
+    this.entries.delete(key);
+    if (!this.pending.has(key)) this.unindex(key);
   }
 
   /** Serve the last observation immediately and coalesce any refresh in the background. */
@@ -88,6 +100,7 @@ export class GitReadCache<T> {
     const now = this.now();
     const expiresAt = observedAt + (this.options.ttlFor?.(value, key) ?? this.options.ttlMs);
     if (expiresAt <= now || this.pending.has(key) || (this.entries.get(key)?.expiresAt ?? -Infinity) > now) return;
+    this.index(key);
     this.remember(key, { failed: false, value, expiresAt });
   }
 
@@ -126,17 +139,39 @@ export class GitReadCache<T> {
       }
       throw error;
     }).finally(() => {
-      if (this.pending.get(key) === result) this.pending.delete(key);
+      if (this.pending.get(key) === result) {
+        this.pending.delete(key);
+        if (!this.entries.has(key)) this.unindex(key);
+      }
     });
+    this.index(key);
     this.pending.set(key, result);
     return result;
+  }
+
+  private index(key: string): void {
+    if (!this.options.groupBy) return;
+    const group = this.options.groupBy(key);
+    const keys = this.keysByGroup.get(group) ?? new Set<string>();
+    keys.add(key);
+    this.keysByGroup.set(group, keys);
+  }
+
+  private unindex(key: string): void {
+    if (!this.options.groupBy) return;
+    const group = this.options.groupBy(key);
+    const keys = this.keysByGroup.get(group);
+    if (keys?.delete(key) && !keys.size) this.keysByGroup.delete(group);
   }
 
   private remember(key: string, entry: Entry<T>): void {
     this.entries.delete(key);
     this.entries.set(key, entry);
     if (this.entries.size > (this.options.maxEntries ?? 4_096)) {
-      this.entries.delete(this.entries.keys().next().value!);
+      const oldest = this.entries.keys().next().value!;
+      this.entries.delete(oldest);
+      // A refresh can still be pending when its previous value ages out.
+      if (!this.pending.has(oldest)) this.unindex(oldest);
     }
   }
 
@@ -144,11 +179,12 @@ export class GitReadCache<T> {
   invalidate(key: string): void {
     this.entries.delete(key);
     this.pending.delete(key);
+    this.unindex(key);
   }
 
-  invalidateWhere(matches: (key: string) => boolean): void {
-    for (const key of new Set([...this.entries.keys(), ...this.pending.keys()])) {
-      if (matches(key)) this.invalidate(key);
-    }
+  invalidateGroup(group: string): void {
+    const keys = this.keysByGroup.get(group);
+    if (!keys) return;
+    for (const key of keys) this.invalidate(key);
   }
 }

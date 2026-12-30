@@ -12,6 +12,14 @@ import type {
 
 export type ThreadTodoResult = Pick<ThreadTodo, "result" | "startedThread">;
 
+/** Private evidence from an owner workflow, never from add_todo arguments. */
+export type DreamingReviewDelivery = {
+  runId: string;
+  projectKey?: string;
+  root?: string;
+  citations?: Pick<ThreadTodo, "backend" | "threadId">[];
+};
+
 export type InsertThreadTodoRecord = {
   id: string;
   backend: AppServerBackendKind;
@@ -26,6 +34,7 @@ export type InsertThreadTodoRecord = {
   targetProject?: ThreadTodoProject;
   items?: ThreadTodoItem[];
   dependencyId?: string;
+  dreamingReview?: DreamingReviewDelivery;
   now: number;
 };
 
@@ -45,6 +54,10 @@ export type ReplaceThreadTodoContentRecord = {
 
 /** Thread cards and dispatch preferences without host database handles. */
 export interface ThreadTodoStorage {
+  /** Atomically reserve the exact owner-generated repair across processes. */
+  registerBuilder?(actor: Pick<ThreadTodo, "backend" | "threadId">, card: Record<string, unknown>, evidence: unknown): void;
+  hasDreamingSuccessor?(todo: ThreadTodo): boolean;
+  claimDreamingBuilder?(todo: ThreadTodo): boolean;
   transaction<T>(work: () => T): T;
   insert(record: InsertThreadTodoRecord): ThreadTodo;
   replaceContent(record: ReplaceThreadTodoContentRecord): ThreadTodo;

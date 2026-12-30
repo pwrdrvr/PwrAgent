@@ -1,13 +1,15 @@
 import { HistoryProjection } from "../app-server/pwf3-history-projection";
 import { expect, it, vi } from "vitest";
-import type { AppServerReadThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerReadThreadResponse, AppServerThreadActivityEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { decodeCbor, encodeCbor, revision } from "@pwragent/federation/pwf3/cbor";
 import { vectors } from "@pwragent/shared/contracts/pwf3-vectors";
+import { desktopEntry } from "@pwragent/shared/contracts/pwf3-history-entry";
 import { historyWindow } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { searchProjection } from "../app-server/pwf3-search-projection";
 import { createDesktopHistoryAdapter } from "../federation/pwf3-desktop-history-adapter";
+import { decodeEntry, entrySegments } from "../federation/pwf3-history-entry";
 
 const thread = { backend: "codex", threadId: "allowed" } as const;
 const project = { kind: "project", projectKey: "project" } as const;
@@ -401,6 +403,20 @@ it("keeps a small latest window readable across an oversized boundary", async ()
     .toMatchObject({ ok: false, error: { code: E.ERR_ITEM_TOO_LARGE } });
 });
 
+it("keeps ordinary labels inline and round-trips 300 short labels that overflow a single header", () => {
+  const activity: AppServerThreadActivityEntry = {
+    type: "activity", id: "tool", turn: { id: "prior" }, summary: "tool",
+    details: Array.from({ length: 300 }, (_, i) => ({ id: String(i), kind: "command", label: "x".repeat(1000) })),
+  };
+  const small = { ...activity, details: activity.details.slice(0, 1) };
+  const inline = encodeCbor(encodeValue(desktopEntry, small));
+  expect(Buffer.from(entrySegments(small)[0]!.entry!).subarray(4)).toEqual(inline);
+  const pieces = entrySegments(activity);
+  expect(Buffer.from(pieces[0]!.entry!).readUInt32BE()).toBeLessThanOrEqual(256 * 1024);
+  expect(pieces.every(piece => piece.entry!.length <= 32768)).toBe(true);
+  expect(decodeEntry("prior", pieces)).toEqual(activity);
+});
+
 it("emits the cross-language desktop window, keeping message text outside its entry header", async () => {
   const { capture, readThread, cursor } = setup();
   Object.assign(cursor, { epoch: 7n, seq: 9n });
@@ -411,4 +427,35 @@ it("emits the cross-language desktop window, keeping message text outside its en
   if (!result.ok) throw new Error("history read failed");
   const example = vectors({ encodeCbor, decodeCbor }, revision).find(v => v.name === "thread.history.window")!;
   expect(encodeCbor(encodeValue(historyWindow, result.value))).toEqual(encodeCbor(encodeValue(example.schema, example.expected)));
+});
+
+it("keeps a small live read available when only a wider sibling exceeds the budget", async () => {
+  const page = response("latest");
+  page.replay.entries.unshift({ type: "message", id: "huge", turn: { id: "prior" }, role: "user",
+    text: "x".repeat(16 * 1024 * 1024) });
+  const readThread = vi.fn(async () => page);
+  const owner = createDesktopHistoryAdapter({
+    registry: { readThread, getActiveTurnForThread: () => ({ ...thread, turnId: "latest" }) },
+    cursor: () => ({ epoch: 1n, seq: 0n }), visible: () => true,
+  })("viewer")!;
+  const history = new HistoryProjection(owner.capture);
+  const [small, wide] = await Promise.all([1, 2].map(limit => history.read({ thread, limit, desktop: true }, signal)));
+  expect(small).toMatchObject({ ok: true, value: { turns: [{ turnId: "latest" }] } });
+  expect(wide).toMatchObject({ ok: false, error: { code: E.ERR_ITEM_TOO_LARGE } });
+  expect(readThread.mock.calls.length).toBeLessThanOrEqual(2);
+});
+
+it("drops withdrawn demand before choosing the shared live depth", async () => {
+  const readThread = vi.fn(async (_: { limit?: number }) => response("latest"));
+  const owner = createDesktopHistoryAdapter({
+    registry: { readThread, getActiveTurnForThread: () => ({ ...thread, turnId: "latest" }) },
+    cursor: () => ({ epoch: 1n, seq: 0n }), visible: () => true,
+  })("viewer")!;
+  const abort = new AbortController();
+  const abandoned = owner.capture(thread, abort.signal, 150, { desktop: true });
+  const small = owner.capture(thread, signal, 1, { desktop: true });
+  abort.abort();
+  await expect(abandoned).rejects.toBe(abort.signal.reason);
+  expect((await small)?.length).toBe(1);
+  expect(readThread.mock.calls.map(([request]) => request.limit)).toEqual([2]);
 });

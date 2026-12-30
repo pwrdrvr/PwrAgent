@@ -44,6 +44,7 @@ import type {
   MessagingPlatformHealth,
   MessagingPlatformStatus,
   MessagingPlatformStatusEvent,
+  MessagingReconnectingDegradationReason,
   MessagingToolUpdateMode,
 } from "@pwragent/shared/contracts/messaging";
 import type { FederationEventSubscription } from "@pwragent/shared/contracts/federation";
@@ -90,10 +91,13 @@ import {
   assertMessagingInboundReceipt,
   extractMessagingPairingToken,
   isMessagingPairingCommand,
+  isTransientMessagingConnectionError,
   MESSAGING_PAIRING_COMMAND,
   MESSAGING_PAIRING_TOKEN_PATTERN,
+  messagingConnectionRetryAfterMs,
 } from "@pwragent/messaging-interface";
 import { getMainLogger } from "../log";
+import { AdapterStartRetries, type AdapterStartRetry } from "./adapter-start-retries";
 import { getDesktopMessagingStore } from "./desktop-messaging-store";
 import {
   type DesktopMessagingConfigLoadOptions,
@@ -332,6 +336,8 @@ type RejectedInboundRoute = {
 };
 
 type PendingAdapterStart = {
+  // Started by the runtime itself, so newer settings may replace it at once.
+  background: boolean;
   // This object is the attempt identity, not just a cancellation callback.
   // A late finally may remove only this channel's matching registration.
   cancel(reason: string): void;
@@ -381,6 +387,7 @@ const ADAPTER_VALIDATION_ACTIVITY_SUMMARY = {
   "webhook-authentication": "Rejected webhook with invalid authentication",
 } satisfies Record<MessagingAdapterValidationRejection["reason"], string>;
 const DEFAULT_ADAPTER_START_TIMEOUT_MS = 90_000;
+const BACKGROUND_START_REPLACED = "Newer messaging settings replaced this start.";
 const FAILED_START_STOP_TIMEOUT_MS = 3_000;
 // How long a new start waits for an earlier adapter of the same platform to
 // finish shutting down before it gives up and retries once that is done.
@@ -573,6 +580,18 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
   // one a replaced controller may hand its work to. Set before the new
   // controller rehydrates monitors, so that work never waits on it.
   private readonly liveAdapters = new Map<MessagingChannelKind, DesktopMessagingAdapter>();
+  // Platforms waiting to start again after the network or the provider was
+  // unavailable. Every settings change, stop and quit clears it.
+  private readonly startRetries = new AdapterStartRetries(
+    (channel, retry) => this.retryStart(channel, retry),
+  );
+  // What the last applied settings asked for. A later start of one platform
+  // uses this rather than loading settings again, which would lose a
+  // session-only override.
+  private appliedConfig?: DesktopMessagingConfig;
+  // Settings waiting on the lifecycle queue. They start every platform
+  // themselves, so a start of the runtime's own steps aside for them.
+  private queuedConfigApplies = 0;
   private readonly liveAdapterWaiters = new Map<MessagingChannelKind, Set<() => void>>();
   private readonly rateLimitCarryovers = new Map<
     MessagingChannelKind,
@@ -725,10 +744,14 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     const reason = "Messaging was stopped while adapter startup was still pending.";
     this.pendingAdapterStopReason = reason;
     this.cancelPendingAdapterStarts(reason);
+    this.startRetries.cancelAll();
     this.connectionConfigRevision++;
     this.pendingAllowStart = false;
     this.desiredConnections.clear();
-    for (const runtime of this.namedConnections.values()) runtime.cancelPendingAdapterStarts(reason);
+    for (const runtime of this.namedConnections.values()) {
+      runtime.cancelPendingAdapterStarts(reason);
+      runtime.startRetries.cancelAll();
+    }
     await this.enqueueLifecycle(async () => {
       await this.stopNow(options);
     });
@@ -856,6 +879,8 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
   private async stopNow(
     options: { preserveStartupFailures?: boolean } = {},
   ): Promise<void> {
+    this.startRetries.cancelAll();
+    this.appliedConfig = undefined;
     if (this.namedConnections.size > 0) {
       await Promise.all([...this.namedConnections.values()].map((runtime) => runtime.stop()));
       this.namedConnections.clear();
@@ -869,7 +894,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     this.previewScopesChangedUnsubscribe = undefined;
     if (!this.started) {
       if (!options.preserveStartupFailures) {
-        this.clearRetainedStartupFailures();
+        this.suspendPlatforms();
       }
       return;
     }
@@ -901,7 +926,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       });
     }
     if (!options.preserveStartupFailures) {
-      this.clearRetainedStartupFailures();
+      this.suspendPlatforms();
     }
   }
 
@@ -912,7 +937,10 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     this.connectionConfigRevision++;
     this.updateDesiredConnections(config);
     this.updatePendingAdapterStartIntent(config);
+    this.cancelBackgroundAdapterStarts();
+    this.queuedConfigApplies += 1;
     await this.enqueueLifecycle(async () => {
+      this.queuedConfigApplies -= 1;
       await this.applyConfigWithFailureStatus(config, options);
     });
   }
@@ -927,7 +955,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     try {
       await this.applyConfigNow(config, options);
       await this.applyNamedConnections(config, options);
-      this.clearStartupFailuresForDisabledPlatforms(config);
+      this.suspendPlatforms(config);
     } catch (error) {
       // Config application can reject after adapters have already reported
       // enabled (for example, a post-start federation subscription sync).
@@ -944,21 +972,24 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     }
   }
 
-  private clearRetainedStartupFailures(): void {
-    for (const [platform, status] of this.platformStatuses) {
-      if (!status.startupFailure) continue;
-      this.setPlatformHealth(platform, "suspended");
-    }
-  }
-
-  private clearStartupFailuresForDisabledPlatforms(
-    config: DesktopMessagingConfig,
-  ): void {
-    const configuredPlatforms = new Set<MessagingChannelKind>(
+  /**
+   * Report platforms as off: all of them, or those `config` leaves switched
+   * off. A failed start leaves no running adapter behind, so stopping adapters
+   * alone would keep its last error on a platform the operator has turned off.
+   */
+  private suspendPlatforms(config?: DesktopMessagingConfig): void {
+    const configured = config && new Set<MessagingChannelKind>(
       configuredMessagingProviderIds(config),
     );
     for (const [platform, status] of this.platformStatuses) {
-      if (!status.startupFailure || configuredPlatforms.has(platform)) continue;
+      if (configured?.has(platform)) continue;
+      // Settings say nothing about a channel only the adapter factory knows.
+      // Its own start and stop report its health.
+      if (configured && !status.startupFailure
+        && !CONFIGURABLE_MESSAGING_CHANNELS.some((channel) => channel === platform)) {
+        continue;
+      }
+      if (status.health === "suspended" && !status.startupFailure) continue;
       this.setPlatformHealth(platform, "suspended");
     }
   }
@@ -979,6 +1010,9 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       this.started = true;
       this.subscribeBackendEvents();
     }
+    // Every configured platform that is not running starts below.
+    this.startRetries.cancelAll();
+    this.appliedConfig = config;
 
     const store = this.bindingStore();
     const configuredAdapters = await this.options.adapterFactory({
@@ -1972,6 +2006,16 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     }
   }
 
+  /**
+   * Stop waiting for a start the runtime made by itself. It can hang until the
+   * start deadline, and settings the operator just saved must not wait for it.
+   */
+  private cancelBackgroundAdapterStarts(): void {
+    for (const pending of this.pendingAdapterStarts.values()) {
+      if (pending.background) pending.cancel(BACKGROUND_START_REPLACED);
+    }
+  }
+
   private updatePendingAdapterStartIntent(
     config: DesktopMessagingConfig,
   ): void {
@@ -1980,6 +2024,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
         "Messaging was disabled while adapter startup was still pending.";
       this.pendingAdapterStopReason = reason;
       this.cancelPendingAdapterStarts(reason);
+      this.startRetries.cancelAll();
       return;
     }
 
@@ -1992,6 +2037,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       const reason = `${channel} was disabled while adapter startup was still pending.`;
       this.pendingAdapterStartCancellationReasons.set(channel, reason);
       this.pendingAdapterStarts.get(channel)?.cancel(reason);
+      this.startRetries.cancel(channel);
     }
   }
 
@@ -2070,6 +2116,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     adapter: DesktopMessagingAdapter;
     config: DesktopMessagingConfig;
     store: MessagingStoreLike;
+    background?: boolean;
   }): Promise<AdapterStartOutcome> {
     const { adapter, config, store } = params;
     const connection = this.options.connection;
@@ -2323,7 +2370,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
         const endUpdateBlockingWork = beginUpdateBlockingWork();
         try { await handleInbound(event); }
         finally { endUpdateBlockingWork(); }
-      });
+      }, params.background === true);
       if (connection && (!connection.isRegistered() || adapter.readVerifiedBotAccountId?.() !== connection.accountId)) {
         throw new Error("Telegram did not verify the configured bot identity.");
       }
@@ -2354,13 +2401,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
           reason: error.message,
         });
       } else {
-        messagingLog.error(`${adapter.channel}: failed to start adapter`, {
-          channel: adapter.channel,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        this.setPlatformHealth(adapter.channel, "errored", {
-          reason: error instanceof Error ? error.message : String(error),
-        });
+        this.reportStartFailure(adapter.channel, error);
       }
       if (!(error instanceof AdapterStartCancelledError && !error.startInvoked)) {
         await this.stopAdapterAfterFailedStart(adapter);
@@ -2368,6 +2409,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       return cancelled ? "cancelled" : "failed";
     }
 
+    this.startRetries.cancel(adapter.channel);
     this.markAdapterLive(adapter);
     const unsubscribeRuntimeError = adapter.onRuntimeError?.((reason) => {
       messagingLog.warn(`${adapter.channel}: adapter runtime error`, {
@@ -2421,6 +2463,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
   private async startAdapterWithDeadline(
     adapter: DesktopMessagingAdapter,
     listener: (event: MessagingInboundEvent) => Promise<void>,
+    background: boolean,
   ): Promise<void> {
     const timeoutMs = Math.max(
       1,
@@ -2436,11 +2479,13 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       };
     });
     const pending: PendingAdapterStart = {
+      background,
       cancel: (reason) => cancel?.(reason),
     };
     this.pendingAdapterStarts.set(adapter.channel, pending);
     const queuedCancellationReason = this.pendingAdapterStopReason
-      ?? this.pendingAdapterStartCancellationReasons.get(adapter.channel);
+      ?? this.pendingAdapterStartCancellationReasons.get(adapter.channel)
+      ?? (background && this.queuedConfigApplies > 0 ? BACKGROUND_START_REPLACED : undefined);
     if (queuedCancellationReason) {
       this.pendingAdapterStarts.delete(adapter.channel);
       throw new AdapterStartCancelledError(queuedCancellationReason, false);
@@ -2605,18 +2650,116 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     void teardown.then(async () => {
       this.startsAwaitingTeardown.delete(channel);
       if (!this.started) return;
-      await this.enqueueLifecycle(async () => {
-        if (!this.started || this.runningAdapters.has(channel)) return;
-        const revision = this.connectionConfigRevision;
-        const config = await this.loadConfigForLifecycle();
-        if (!this.started || revision !== this.connectionConfigRevision) return;
-        await this.applyConfigWithFailureStatus(config);
-      });
+      await this.enqueueLifecycle(() => this.startPlatformNow(channel));
     }).catch((error: unknown) => {
       messagingLog.warn(`${channel}: start after the previous adapter shut down failed`, {
         channel,
         error: error instanceof Error ? error.message : String(error),
       });
+    });
+  }
+
+  /**
+   * Try platforms that wait to reconnect right away. Call it when the network
+   * may be back; it does nothing for a platform that is running, switched off,
+   * or down for a reason time does not fix.
+   */
+  retryFailedStartsNow(): void {
+    this.startRetries.retryNow();
+    for (const runtime of this.namedConnections.values()) runtime.retryFailedStartsNow();
+  }
+
+  /** The app is quitting: no platform may connect by itself any more. */
+  endStartRetries(): void {
+    this.startRetries.close();
+    for (const runtime of this.namedConnections.values()) runtime.endStartRetries();
+  }
+
+  private retryStart(channel: MessagingChannelKind, retry: AdapterStartRetry): void {
+    void this.enqueueLifecycle(async () => {
+      if (!this.startRetries.isCurrent(channel, retry)) return;
+      try {
+        await this.startPlatformNow(channel, () => this.startRetries.isCurrent(channel, retry));
+      } catch (error) {
+        // The start never reached the adapter. Keep trying: nothing else would.
+        if (this.startRetries.isCurrent(channel, retry)) {
+          this.reportStartFailure(channel, error, { retry: true });
+        }
+      }
+    }).catch((error: unknown) => {
+      messagingLog.warn(`${channel}: reconnect attempt failed`, {
+        channel,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  }
+
+  /**
+   * Start one platform with the settings already applied. Runs on the
+   * lifecycle queue. Other platforms are left alone, so one waiting for the
+   * network never restarts one whose credential was rejected.
+   */
+  private async startPlatformNow(
+    channel: MessagingChannelKind,
+    isWanted: () => boolean = () => true,
+  ): Promise<void> {
+    const config = this.appliedConfig;
+    const connection = this.options.connection;
+    const canStart = () => this.started && !this.runningAdapters.has(channel)
+      && !this.startRetries.closed && this.queuedConfigApplies === 0
+      && (!connection || connection.isRegistered()) && isWanted();
+    if (!config || !canStart()) return;
+    const store = this.bindingStore();
+    const adapters = await this.options.adapterFactory({ config, store });
+    const adapter = adapters.findLast((candidate) => candidate.channel === channel);
+    if (!adapter || !canStart()) return;
+    const outcome = await this.startRunningAdapter({ adapter, config, store, background: true });
+    this.syncRunningAdapterLists();
+    if (outcome !== "started") return;
+    try {
+      await this.syncFederationEventSubscriptions();
+    } catch (error) {
+      messagingLog.warn("federation event subscription sync failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /** Report a start that failed, and plan the next one if waiting can help. */
+  private reportStartFailure(
+    channel: MessagingChannelKind,
+    error: unknown,
+    options: { retry?: boolean } = {},
+  ): void {
+    const reason = error instanceof Error ? error.message : String(error);
+    const canRetry = options.retry === true
+      || error instanceof AdapterStartTimeoutError
+      || isTransientMessagingConnectionError(error);
+    const retry = canRetry
+      ? this.startRetries.schedule(channel, messagingConnectionRetryAfterMs(error))
+      : undefined;
+    if (!retry) this.startRetries.cancel(channel);
+    const details = {
+      channel,
+      error: reason,
+      ...(retry ? { attempt: retry.attempt, retryInMs: retry.nextAttemptAt - Date.now() } : {}),
+    };
+    // An outage repeats this for as long as it lasts; one error is enough.
+    if (retry && retry.attempt > 1) {
+      messagingLog.warn(`${channel}: still unable to start adapter`, details);
+    } else {
+      messagingLog.error(`${channel}: failed to start adapter`, details);
+    }
+    this.setPlatformHealth(channel, "errored", {
+      reason,
+      reconnecting: retry && {
+        kind: "reconnecting",
+        key: degradationKey(channel, "reconnecting", "start"),
+        attemptCount: retry.attempt,
+        lastFailureReason: clipStatusText(reason),
+        nextAttemptAt: retry.nextAttemptAt,
+        startedAt: retry.failingSince,
+      },
     });
   }
 
@@ -3127,6 +3270,8 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     options: {
       credentialMetadata?: MessagingCredentialMetadata;
       reason?: string;
+      /** Set on `errored` while the runtime will start the platform again. */
+      reconnecting?: MessagingReconnectingDegradationReason;
       startupFailure?: boolean;
     } = {},
   ): void {
@@ -3143,6 +3288,9 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     } else if (health !== "enabled") {
       this.platformCredentialMetadata.delete(platform);
     }
+    // The wait it reports ends with the next attempt, whatever comes of it.
+    this.platformDegradationReasons.get(platform)
+      ?.delete(degradationKey(platform, "reconnecting", "start"));
     const credentialMetadata = this.platformCredentialMetadata.get(platform);
     const {
       account: _previousAccount,
@@ -3155,6 +3303,10 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       } else {
         this.clearExpiredDegradationReasons(platform);
       }
+    }
+    if (options.reconnecting) {
+      this.platformDegradationReasonsFor(platform)
+        .set(options.reconnecting.key, options.reconnecting);
     }
     const degradationReasons = this.currentDegradationReasons(platform);
     const effectiveHealth =

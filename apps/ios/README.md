@@ -39,6 +39,26 @@ compare the code on the computer. Forks should use their own identity and
 branding. See Apple's [bundle ID guidance](https://developer.apple.com/documentation/bundleresources/information-property-list/cfbundleidentifier)
 and [Xcode configuration files](https://developer.apple.com/documentation/xcode/adding-a-build-configuration-file-to-your-project).
 
+### Direct connections
+
+Over PwrDrvr Connect the app can move from the relay to a direct QUIC link. That
+needs [`link/`](link/), a small Rust library over `pwr-link`. The source of
+`pwr-link` is in a repository that is not public yet, so a build has it only when
+it asks:
+
+1. Install [rustup](https://rustup.rs). It fetches the pinned toolchain and iPhone
+   targets by itself.
+2. Check that `git ls-remote ssh://git@github.com/pwrdrvr/dormer.git` answers.
+3. Add `PWRAGENT_DIRECT_QUIC = YES` to `Signing.local.xcconfig`, or pass it to
+   `xcodebuild`.
+
+Every other build says nothing about direct links and stays on the relay.
+
+The app then has the notices of about 90 libraries in `DirectLinkLicenses.txt`. Run
+`link/notices.sh` after a change of `Cargo.lock`. One of them, `foldhash`, is under
+Zlib, which is not on this repository's [licence list](../../docs/third-party-license-notices.md#changing-the-allowlist).
+PwrDrvr LLC has to approve it before such a build goes to anyone else.
+
 ## Pair a phone
 
 1. Open [PwrAgent.xcodeproj](PwrAgent.xcodeproj) in Xcode. Select the PwrAgent
@@ -95,8 +115,8 @@ Attention is a separate lens. The owner supplies membership, request kind,
 unread and pinned flags, and a bounded summary of up to eight attached
 reviews per thread. Filters and Reviews cover loaded pages only. Star a
 thread to include it in the phone’s Watched filter. Switching tabs, opening
-a thread or returning from the background keeps list positions and filters
-in memory. The thread key includes the pinned computer, backend and thread
+a thread, returning from the background or starting the app again keeps list
+positions and filters. The thread key includes the pinned computer, backend and thread
 ID. From each paired computer on CONNECT v3 or later, the phone requests
 one recent dashboard from that gateway. Each authorized owner contributes
 its own summaries over an authenticated link. The gateway can read the
@@ -120,6 +140,13 @@ action once. After any failure, trying again repeats the same request.
 To-dos of each computer refresh when one of its own threads changes, after an
 action and when Attention opens, with at least five seconds between reads.
 
+A link to another thread shows that thread’s title. Tap it for a card with the
+thread’s state, project, computer, summary and reviews. Hold it, or tap **Open
+thread** on the card, to open the thread at the message the link names if that is
+among the newest messages. **Back** returns to where you were reading. A link that
+names no computer means the computer that wrote it. When this iPhone cannot reach
+the thread, the card says why.
+
 On CONNECT v8, tap a `localhost` or `127.0.0.1` link in a thread to open the page
 from the computer that runs the thread. This needs **Read and send**, and **Allow
 port forwarding** on that computer. The thread must show the link or run the
@@ -128,19 +155,71 @@ app for long enough to disconnect, and the page stops. When a page cannot open,
 the phone says why. Ports below 1024 do not open.
 
 **New** opens one small composer. Its title names the project and the computer,
-and is how to change them. The words under the message are the model, reasoning
-level, speed, access, workspace and environment; tap one to change it. They open on
-what New Chat on that computer last used, Full Access included. The computer
+and is how to change them. One pill under the message holds the model, reasoning
+level and speed. Below it are the access, workspace and environment; tap one to
+change it. They open on
+what New Chat on that computer last used, Full Access included. Switching computers
+keeps your explicit provider settings and checks them against the destination.
+An unanswered Start keeps its exact choices for retry on that computer.
+If the destination lacks the selected reasoning level or speed, tap
+**Reset unavailable settings** to use its defaults for those choices.
+Projects, worktrees and environments belong to each computer. The computer
 checks each choice again at Start. If one is gone, the sheet says so and waits for
 another; it never picks one for you.
 
+The pill opens the model picker. **Recent** lists up to six settings that threads
+started with from this iPhone, on any paired computer, and leaves out those that the
+selected computer does not offer. Tap one to use its model, level and speed as they
+are. Each provider has its own tab, and a longer list has a search field. After you
+tap a model the picker stays open, so you can set its level and speed at the bottom.
+Recents are kept in the device Keychain with each computer's drafts, and forgetting
+the computer removes them. Recents from the computer's own New Chat are not shown.
+
 A project with environments in `.codex/environments` shows **Environment**, and its
 setup runs in the new thread’s workspace before the first message goes out. That can
-take minutes. You can close the sheet or lock the iPhone; the thread opens once it is
-ready and you are back at the list. If setup fails, the thread opens with your
-message unsent and the reason. An environment’s action does not start by itself; run
+take minutes, so the sheet makes way for the thread’s page as soon as the computer has
+accepted it. The page shows your message, how long it has taken and, from a computer on
+CONNECT v18, each step: the worktree, the setup and the agent. Stay, and the page
+becomes the thread and sends the message. Leave, and nothing opens by itself: the start
+has a row at the top of every list and a ring over any other thread, in the place of
+Refresh. Both lead back to it. When it has started, the message is sent and a notice
+offers to open it. What you write on the page meanwhile is kept as your next draft.
+You can lock the iPhone, and iOS can end the app: the next start of the app asks for
+the same thread again. If setup fails, the thread opens with your message unsent and
+the reason, or its row says so until you open it. If no thread could be started, the
+page says why, and **Change and try again** brings back the sheet as it was. An
+environment’s action does not start by itself; run
 it from the computer. On a computer older than CONNECT v10 the sheet offers
 its providers, starts threads on its defaults, and says that it needs an update.
+
+On CONNECT v11 **Inbox** lists what waits for you on every connected computer:
+approvals, app requests, questions and to-dos, whatever thread they belong to.
+The newest comes first, by when its computer opened it. Later activity in the
+thread moves nothing. Tap **Newest first** to turn the order around, or choose one
+project. A project is its repository, so its clones and worktrees on every
+computer count as one, and another repository with the same name does not.
+
+Open **Inbox → Dreaming** to compare computers or select a single computer and project. **Refresh** reads saved results. The phone refresh time is separate from each computer’s last scan. Only reviews still open from that exact scan count toward its total. A partial result can omit work the phone cannot see. A profile scan can span projects even when the repair targets a single project.
+
+**To review** lists proposed repairs before corrections and guidance. A missing price means cost was unmeasured. **Review repair** opens the whole to-do. Check the project, computer, prompt, provider and access before confirming **Start repair** in a new worktree. Use Back to return to Dreaming. Read-only phones can inspect the card. Both links require CONNECT v20, NAVIGATION v5 and THREAD_TODOS. Older computers keep their existing Inbox and Attention actions.
+
+**In progress** shows started fixes awaiting adoption. Choose **Open fix thread** to inspect the work or a recent setup failure on that computer. After adopting a fix, choose **Mark live** on its owner's desktop. **Measured change** compares recorded samples. For failure rates, a lower percentage of turns with failures, errors or retries is better. Run scans and manage **Schedules** on the owner’s desktop. **Factory** shows holds and recent steps on visible workflows.
+
+Tap an item to read all of it: the command, the changes, the questions, or the whole
+prompt a to-do starts. Then answer it there. The phone sends what you read along
+with your answer, so a computer refuses an answer to a request that changed. The
+computer that has the thread decides and acts. A **Waiting on you** item is a request
+from a thread that another thread waits on. Read it here and reply in its thread.
+Releasing the wait instead is done on a computer. Leaving the app keeps the item
+open and what you filled in, in memory only. So does going back to the list, or
+to the item's thread. An answer stays only with the question it was given to, and
+the phone says when the request changed meanwhile. Secrets are never kept.
+
+The list never passes a computer over in silence. It names each one that is offline,
+did not answer, does not let this iPhone in, or needs an update, and says nothing
+waits only when every computer said so. A computer that takes no answers over
+Federation says that approvals wait there without showing them. Inbox reads a
+computer when that computer’s inbox changes, and only while the list is open.
 
 On CONNECT v9 paste images into a reply or into the first message of a new
 thread, or tap the photo button beside the message and choose from the iPhone’s own
@@ -151,7 +230,83 @@ button. Nothing leaves the iPhone until you send. The phone turns each image
 upright, removes its metadata, and makes it at most as large as a provider reads.
 The result is a PNG or a JPEG of up to 5 MB. A model that cannot read images is refused before a
 thread starts or a message goes out, and the draft stays. Closing the sheet keeps an unsent new
-thread until the app quits, and **Clear** empties it. A sent message shows how many images it has.
+thread until the app quits, and **Clear** empties it.
+
+On CONNECT v13 the images of a message show in the thread, and an image that an
+answer embeds shows in its place in the text. Each one loads shortly before it
+scrolls into view, as a smaller copy where that saves enough. Tap it for the full
+size, then tap or pinch to zoom. Reading the thread is enough to see them. A
+computer on an older build still shows how many images a message has.
+
+On CONNECT v15 tap the microphone over the list, or at the top of a thread, to talk.
+The call runs on a paired computer that is signed in to Codex, and sound goes from
+the iPhone to the voice service. Ask what needs your attention, and the threads it
+names appear on the screen to tap. It can open a thread, read where it stands, reply,
+steer, start a thread, answer an agent’s question and close a to-do. It can do only
+what this iPhone’s pairing allows on each computer.
+
+The voice cannot approve anything itself. It reads one request out, and then your own
+“yes” approves exactly that request. A request that cannot be read out whole, that
+could be hard to undo, or that allows more than one action needs a tap. The request is on the
+screen with the same buttons as in Inbox. A tap always works.
+
+The page says **Microphone is on** only while it is. Hide the call and a strip keeps
+its state and **End call** above every page. The call goes on while the iPhone is
+locked or another app is in front, and it keeps the screen from locking by itself.
+A locked iPhone cannot approve by voice or open a thread. It also cannot sign in again, so
+a call whose connection breaks then ends. A phone call or Siri turns the microphone
+off until it is over. A muted or interrupted call ends 30 seconds after its last
+answer, and a silent one after five minutes.
+
+Each WebRTC disconnect gets up to 15 seconds to heal. A failed peer ends that
+wait immediately. The control line can reconnect to the same call for up to
+20 seconds. Before signaling recovery, the phone waits for replay to finish
+and the computer to confirm the call is still live. An older computer may take
+another eight quiet seconds to confirm. When audio fails, the app can start
+one new call per minute on the same computer while in front. It tries to open the line up to three
+times within 20 seconds (at 0, 2 and 12 seconds if failures are immediate),
+before sending a single start. Mute carries over. Old
+words stay on the screen only. If an action or question was outstanding, check
+the result before asking again. An unconfirmed tap blocks automatic replacement
+even if the spoken question has closed. Leave a dropped call alone until parked.
+
+With the call's audio context running, two falling tones signal a break, two
+rising tones signal the same call returning, and three rising tones signal a
+new call with no earlier conversation. iOS can silence these cues. A tone
+doesn't confirm that a request went through.
+
+### Finishing a voice call
+
+With CONNECT v19 at both ends, say “end the call”, “hang up”, or “after this,
+let’s end the call”. Goodbye alone does nothing. Speak again while the
+summary is being prepared or spoken to stay on the line. Ending leaves work running and unanswered
+approvals in Inbox. With an older phone or computer, wait until parked
+before tapping **End call**.
+
+The coordinator can call tools only before it gives the live voice its final
+answer. Its last tool, `phone.end_call`, returns the one summary to read and
+sends the phone a `closing` event tied to the numbered user transcript.
+The phone sends the usual `end` after playback. Both peers must understand
+the `startPlayback` offer. A legacy `start` always keeps manual hang-up,
+even if a development build advertises the same CONNECT version.
+
+The phone matches the WebRTC output transcript and buffer start and stop by
+response ID. While waiting for the gateway, it keeps evidence for up to four
+responses and the last unmatched assistant transcript in memory for up to
+35 seconds. Replaying an earlier “Goodbye” cannot erase newer audio. The
+phone excludes playback already accounted for by a previous assistant turn.
+Only the finished user request and its matching `closing` authorize ending.
+If speech interrupts early output, the phone cancels a delayed closing
+that matches the interrupted response's words. An audio interruption also
+cancels a request delivered while paused.
+A server stop only means the server drained its buffer. The
+phone also waits for audio on the incoming stream and a quiet interval that
+includes the output route's reported latency. If that evidence never comes,
+the phone ends 35 seconds after arming. A single short chime marks completion
+on the existing audio context when available and uninterrupted. The phone
+never activates a route to play the chime. A control-line break during the
+summary does not trigger a redial. Speaking again cancels the ending and
+allows recovery to resume.
 
 When a computer connects or disconnects, only its rows come and go. The rest
 of the list stays on screen. This needs CONNECT v6 on both the phone and the
@@ -176,7 +331,31 @@ and detail show the owner's observation time in the phone's local time zone.
 The phone keeps up to 100 observations per owner while browsing the dashboard.
 Use Check now to verify again. A failed check can show the prior observation.
 Older owners and unchecked list entries show Last check unknown. Browsing
-the list never polls individual reviews.
+the list never polls individual reviews. An open review stays open. It checks
+again when its pull request changes or the computer reconnects, and a merge
+that waits for you is on it.
+
+On WORKSPACE_GIT 4 and CONNECT 21, Git read permission adds individual
+checks, comments, reviews, discussions and diff pages. Each page comes
+from the attached review on its original computer. Refresh the review if
+the branch or commit changed. Pages stay in memory only while reading.
+
+With the additional merge permission, choose **Check merge options**, pick
+one allowed method, check the owner, repository, branches and full revisions,
+then confirm with Face ID, Touch ID or the device passcode. Queues and
+trains that control the method stay on the owner. The phone saves up to 16
+unresolved receipt identities per pairing in the device-only Keychain.
+Reopening the original review checks its receipt. If the thread disappeared
+or the review moved, open **Reviews → Pending merges** and choose **Check
+merge receipt**. The phone checks only the selected request on its original
+owner and thread.
+
+While work is in progress, keep the receipt. If the owner has no receipt
+or finished without confirming the outcome, choose **Verify current review**.
+If the original target is unavailable, check the forge directly. Forgetting
+a receipt stops tracking that request. It neither resends nor cancels the
+merge, which may still take effect. Forgetting the pairing removes all its
+pending receipt identities.
 
 On NAVIGATION v5 owners with send access, the phone can start new threads
 (in Scratch or any owner-listed local project) from the dock or Projects
@@ -184,50 +363,228 @@ drawer, and view and act on open PwrAgent To-do cards (Start review, Merge
 PR with confirmation, Approve GitHub Actions deployment gates, Start thread
 with Full Access confirmation, Send message, checklist steps, and Dismiss)
 in Attention and inside each thread. Read-only phones can inspect open to-dos
-without executing actions.
+without executing actions. Attention lists threads that need you before to-dos.
+
+A thread shows what it waits for above its messages: each approval or question
+is one tap from the thread, and answering it comes back to the thread. Its
+to-dos are one line until you open them. A merge card says how its pull request
+stands. What an action did shows at the bottom of whatever screen you are on.
+**Undo** is there for six seconds after a Dismiss, with a bar for what is left. The
+bar stops while VoiceOver or a finger is on it, under a sheet and while the app is
+away, and moves in four steps with Reduce Motion. A second Dismiss goes on top, says
+how many wait, and the earlier Undo comes back for at least four seconds after it. The
+computer takes back only that dismissal, and says why if it cannot. This needs
+CONNECT v16 on the paired computer and on the one with the to-do. Without it there is
+no Undo.
+A card keeps its question, its error and its command when the list draws again,
+and a repeated command carries the same ID, so it runs at most once.
+
+Leaving a thread right after Send, or a new thread before its first message is
+out, with photos or without, still sends the message over the dashboard's connection. A thread with an
+unsent reply is marked **Draft** in the list.
+
+A line above the composer says whether the open thread is working, idle, waiting
+for you or failed, and when it was last updated. It comes from the open thread
+and from its row in the live list, so it stays hidden until the thread's computer
+answers, and disappears when that computer is away. A snoozed or settled thread
+shows only the time while no turn runs, because its row does not say whether other
+work does.
 
 The active screen refreshes on owner
 invalidations, including renames and rewinds. A scrolled transcript requires
 a refresh before sending when the owner reports changes. Updates arrive at
 turn and item boundaries, without token streaming or background push. Paged
-replay returns message text. It omits terminal access, tools, attachments,
-workspace transfers, steering and approvals.
+replay returns message text. Approvals are in Inbox. Terminal access and
+file transfers have separate pairing grants and do not ride transcript reads.
+
+On a verified CONNECT 17 route with Terminal access, the selected thread
+shows **Terminal**. Nothing starts just from viewing a thread. The sheet
+lists that phone's shells for the exact owner and thread. **New shell**
+starts one on the owner. **Detach** or **Done** lets go of its stream.
+**End** asks for confirmation. The phone neither offers a terminal service
+nor sends a shell path. The owner's remote shell policy still applies.
+
+The keyboard sends input immediately. Ctrl applies to the next character.
+Paste accepts one line without control characters. A backgrounded sheet
+releases the stream. On return it can resume the same session during the
+owner's grace period. A dropped connection cannot replay keystrokes or
+start another shell. Phone screens stay in memory only.
 A phone can save 32 computers. Initial dashboard connections and reconnects
 share four dial slots. Each owner allows up to 16 devices. Opening a thread
 pushes over the mounted dashboard while dashboard subscriptions stay live
-underneath. Backgrounding a detail view closes its sessions.
+underneath.
 
-A live single-gateway dashboard keeps its connection for a background
-absence shorter than five seconds. On return or a network path change,
+Threads and lists that the phone has read stay on it, in SQLite. They open at
+once, without a connection, at the message you left. The line under a thread's
+title says whether you see a saved copy, what the computer has now, or a thread
+that is working. New messages come in below. A lost connection deletes nothing.
+**Forget** and the end of read access do. See
+[Saved threads](../../docs/ios-saved-threads.md) for the rules and limits.
+
+Every connection lasts through a background absence shorter than five seconds.
+On return or a network path change,
 the phone tests the encrypted session with one outstanding PING. A missing
 PONG closes the session after three seconds. The first reconnect after a
 path change can run immediately. Other transient failures use exponential
 backoff with jitter, capped at 30 seconds. Ten seconds of stable service
-reset the delay. The supervisor never submits a reply. Choose **Filters**
+reset the delay. So does a new network, unless the computer answered on it. The
+gateway says something at least every 20 seconds. After 30 seconds without a
+word the phone asks with a PING, because a dead zone ends a link without telling
+anybody. The supervisor never submits a reply. Choose **Filters**
 then **Recheck dashboard** to bypass the local delay. Requests share a result
 until the refreshed range is applied, the attempt fails or the view closes.
 
-Closing a session drops its authority immediately. Retained rows expire
-after 90 seconds unless
-revalidated by a fresh read or an authorized resume. A refusal, identity
-mismatch or loss of read permission removes affected rows immediately. A
-transport close alone can also mean revocation, so the phone treats retained
-rows as stale and requires a live authorized session to open or send. Failed
+When both ways are set up, the phone tries Cloudflare first and starts
+PwrDrvr Connect beside it as soon as Cloudflare fails or asks for a sign-in, and
+after 2.5 seconds in any case. The first that opens is used and the other is
+closed. Both end at the same handshake with the paired key and give the same
+rights. A Cloudflare address that failed goes second for five minutes. After
+failures of the Connect service itself the phone leaves it alone for 15 seconds,
+and for up to two minutes when they go on. A new network, **Recheck dashboard**
+and a return after five seconds end these waits, and a try that began on the
+last network starts again. A computer that refuses is asked again after 15
+seconds, a minute and then every five minutes: one that is starting refuses
+until its phone gateway is open.
+
+The service allows 120 offers an hour and then refuses for the rest of that
+hour. Each connection is one offer, and the list and an open thread have one
+each. Swift keeps a budget for all computers and views: 60 at once, and one more
+every 72 seconds. Nothing resets it, and it is saved for when iOS ends the app, so
+a bumpy ride costs short waits and not the rest of the hour. A session does not move from the relay to Cloudflare. It stays until it ends.
+
+A reply that lost its answer is never sent again by the phone. It asks for that
+reply's receipt over whichever way is up, and holds the next one in the thread
+until the computer has answered for the first.
+
+Closing a session drops its authority immediately. Its rows stay as a saved
+copy, and the phone requires a live authorized session to send. A refusal, identity
+mismatch or loss of read permission removes affected rows immediately, on
+screen and in storage. Failed
 pages retry automatically with backoff. For an expired page or new activity,
 refresh the affected computer to reload the browsed range. The phone replaces
 those pages together only after they all load.
 
-An approved sender can submit one pending text reply per computer, up to
-16 KiB. The phone stores an ID and pending reply in the device Keychain before
-transmission. The computer validates the pinned device, grant and local thread,
+A late dashboard page does not by itself close the session shared with an
+open thread. The page retries after a second, doubling the wait up to
+30 seconds with jitter. A lost connection resumes the feed and checks
+whether the partially read range still belongs to that revision. A thread
+retries a timed-out title or history page separately, starting at two
+seconds. A network change shortens local waits to at most a second.
+**Recheck dashboard** skips the dashboard's local wait. Both respect a
+longer wait requested by the owner. Refresh taps during the same read
+share its result.
+
+An approved sender can submit replies with up to 16 KiB of text. The phone
+stores each ID and pending reply in the device Keychain before transmission.
+It takes another reply in the same thread once the computer confirms every
+earlier one there as queued. Each keeps its own receipt, and the computer keeps
+their order. A reply whose delivery is unknown or failed blocks that thread's
+composer until it is resolved. A lost connection, a computer that goes away and
+an access change each end a queued answer, so the phone asks again before it
+sends more. An app version from before this change cannot open a pairing that
+holds two replies for one thread. It keeps them, and shows a storage error until
+the app is updated again. Pending replies for a pairing share 128 KiB including
+metadata. If a new reply would exceed that limit, the draft stays unsent. The
+dashboard then lists every thread that holds replies, queued ones too, until one
+of them starts or is resolved.
+The computer validates the pinned device, grant and local thread,
 constructs the turn itself and uses its durable request ledger. Only a confirmed
 queue result shows **Queued on computer**. On ambiguous delivery, use **Check
 delivery**. The phone checks the original receipt after reconnect and never
-resubmits automatically. **Resolve** lets you copy the original text or restore
-it to an empty draft before clearing the receipt. Check the thread before
+resubmits automatically. The dashboard asks the same way, after each refresh
+and on return from a thread. It releases the receipts of replies that arrived
+and says nothing about those the computer queued, also when that computer is slow
+or away later. It lists the rest as **Reply
+not confirmed**, or says that the turn failed, by machine and thread, and a tap
+opens that thread. It asks about those again by itself, at most a minute apart.
+**Resolve** stays available there while a check runs or the computer is away.
+A thread opened again while its reply is still being sent says **Sending…** and
+offers it once that ends.
+Only the matching composer waits for resolution. **Resolve** lets
+you copy the original text or restore
+it to an empty draft before clearing the receipt. A reply that the computer
+queued can only be copied, because it can still run. Check the thread before
 sending another copy. Clearing the receipt cannot cancel work on the computer.
+While a thread is working, the composer offers **Steer** and **Queue**. Steer
+is selected first and puts the reply into the running turn at its next step.
+Queue holds it for a turn of its own. A steer sent after a queued reply waits
+behind it. If the turn ends first, or the provider
+cannot steer, a steered reply starts or waits for the next turn. Both choices
+need CONNECT v12 on the phone, the thread's computer and any gateway between
+them. Without it the phone queues every reply.
+
+A thread shows the day and time where a conversation resumes after an hour or
+on another day, and the time below each group of messages. While a turn runs,
+the line above the composer counts its time, the latest steps stand below the
+newest message, and thinking and answers appear as the computer writes them.
+Afterwards one line says how long the turn worked and how many steps it took.
+Tap it to load the steps with their commands and output. This needs CONNECT v14
+on the phone, the thread's computer and any gateway between them. With an older
+computer the thread shows its messages only.
+
 Unsubmitted drafts and watches stay in a separate per-computer entry in
 the unlocked-device-only Keychain. Forgetting the computer clears them.
+
+### Settings
+
+Open **Filters**, then **Settings**. Each paired computer has a page of
+its own. It says only what the phone knows:
+
+- **Connection**: whether there is an authenticated session now and since when,
+  the route that carries it at this moment (**Cloudflare**, **Connect relay** or
+  **Direct QUIC**, there with whether it goes over the same network), the
+  address, and the last problem with what to do about it. **Reconnect**
+  drops the session and dials again.
+- **Cloudflare Access**: the team, whether this iPhone keeps a sign-in and when
+  you made it. Without a session the page says **Saved**, not Signed in,
+  because only Cloudflare knows whether it still holds. The phone cannot show
+  when it ends for the same reason. **Sign out** deletes the saved sign-in and
+  keeps the pairing, drafts and pending replies.
+- **What this iPhone may do**: what the computer granted. To change it, choose
+  **Revoke** for this iPhone’s ID on the computer and pair again.
+- **Other computers through it**: which ones the gateway reaches, and which need
+  an update for a phone feature. Computers do not tell the phone their app version.
+- **Forget** lists what it deletes before it does.
+
+**PwrDrvr Connect** signs this iPhone in to an account that your computers can
+use too. When Cloudflare Access has signed the phone out, or cannot be reached,
+the phone then goes through that service's relay. The computer has to be signed
+in to the same account and have **Settings → Experimental → Direct connections →
+iPhones without Cloudflare** on. Signing in pairs nothing and gives no access by itself: the
+computer still asks for the key that it approved, and grants what it granted
+before. [What this changes for you](../../docs/federation-quic-carrier.md#iphones-without-cloudflare)
+is in plain words. **Sign out** ends these connections and leaves the
+pairing and the Cloudflare sign-in alone.
+
+**Saved threads** says how many threads are on the phone and how much space they take,
+or that it could not read them. **Delete saved threads** asks first. It deletes what
+is saved from every computer, and keeps pairings, sign-ins, drafts and stars. See
+[Saved threads](../../docs/ios-saved-threads.md).
+
+**Copy diagnostics** copies the states, addresses, versions and last problems.
+It never holds a key, a token, a message or a draft.
+
+For a parked test, copy diagnostics during a call and again after a break.
+Record the network and lock state separately. The computer's **Route** is for
+app data. The **Voice call** section shows its own control socket, the selected
+WebRTC audio pair's candidate types and protocols, round-trip time, inbound
+jitter and cumulative packet counts. WebRTC samples are up to five seconds
+apart while running. Missing measurements stay unknown. An automatic replacement
+also includes the previous call's snapshot at disconnect. The last iOS session
+port types observed during capture don't prove which microphone WebKit used.
+Share just the voice section for audio troubleshooting. The rest includes
+computer names and addresses.
+
+Preferences are kept in the app’s user defaults, which updates keep. Without a
+saved choice, everything behaves as it did before Settings had them. They cover the
+computer, model and access that a new thread starts on, Steer or Queue, what Return
+does, a tab to open on instead of where you left off, text size, and where web links open. Full Access is not
+offered as a default.
+
+**Source commit** is written into the client by [bundle-client.sh](bundle-client.sh)
+at build time, with “with local changes” when the sources differed from it.
+The script’s output is declared to Xcode, so that every change of the client
+also signs the app again.
 
 The images of an unsent or unconfirmed reply are files in the app's private
 storage. iOS encrypts them while the iPhone is locked and leaves them out of
@@ -249,7 +606,28 @@ against the saved identities and its expiration time.
   authorization code with S256 PKCE, random state and a temporary loopback
   callback. The browser dismissal link carries no code. Keychain stores the
   host-bound grant. Swift refreshes it before reconnecting and supplies the
-  bearer on the WebSocket upgrade. WebKit never receives the tokens.
+  bearer on the WebSocket upgrade. WebKit never receives the tokens. Swift asks
+  iOS for time to finish a refresh when the app leaves the screen, because the
+  answer holds the only copy of the next refresh token. If the answer is lost on
+  the network all the same, Cloudflare can ask for a new sign-in. PwrDrvr
+  Connect does not depend on it.
+* Through PwrDrvr Connect, the phone signs in by authorization code with S256
+  PKCE and a DPoP key ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)). The
+  browser returns by the app's own scheme, which iOS hands to that one sign-in.
+  The DPoP key, the refresh token and the pairing keys stay in the Keychain on
+  this device. The access token stays in Swift's memory. WebKit never receives
+  any of them, only whether somebody is signed in, the workspace's name and
+  since when. The approved phone key signs the phone's Connect device in each
+  offer. Swift builds those bytes itself, so the page cannot have others signed.
+  The refresh token does not change when it is used, so an answer that is lost on
+  a weak network does not end the sign-in.
+* The Connect address is fixed in the app. Its default service is marked for
+  testing. Only a Debug build in a Simulator takes another one, on 127.0.0.1.
+* A direct link carries the same encrypted records as the relay, below the same
+  session, so it can grant nothing. Its setup messages hold this iPhone's
+  addresses and go only to the paired computer, inside the session. iOS asks for
+  the local network at the first one. Without it the app still looks for a path
+  over the internet, and otherwise stays on the relay.
 * The gateway requires the configured hostname, a loopback connection from
   cloudflared and a signed Access assertion for its team and application
   audience. Only `pwragent-fed.v3` is accepted on `/v3/fed/ws`. The phone sends
@@ -295,8 +673,10 @@ against the saved identities and its expiration time.
 * On a verified direct connection with CONNECT v3 the phone follows the
   gateway dashboard from the last applied epoch and sequence. It stages
   replay up to the acknowledged target before replacing the visible head.
-  A new head invalidates old continuations and the phone repairs the range
-  it had loaded. An expired cursor starts a fresh read. A refusal purges
+  A new head shows at once and invalidates old continuations. The rows below
+  it stay while the phone repairs the range it had loaded, and it waits longer
+  each time another change interrupts that. An expired cursor starts a fresh
+  read. A refusal purges
   the projection. The phone never replays a send during this process.
 * `connect.link` carries the TCP connections of one localhost page. The computer
   that runs the thread decides which port may open, exactly as for a desktop
@@ -317,6 +697,9 @@ against the saved identities and its expiration time.
   has the limits. The page reads the clipboard only from your own Paste. WebKit
   hands over no HEIC image, so during that Paste the page asks Swift whether the
   clipboard holds more images, and takes JPEGs of them all if it does.
+  It also reads the images of a message, by a name that only their computer can
+  make. The phone never sends a path. Their bytes stay in the page's memory until
+  you leave the thread.
 * Upgrade the owner and phone together. The shared endpoint uses the saved
   device pins and Access identity. An older phone requires an app update.
   There is no protocol downgrade.
@@ -324,7 +707,11 @@ against the saved identities and its expiration time.
   at eight. Records are bounded at 65,559 bytes and RPC payloads at 256 KiB.
   The phone bounds queues and socket backlog, times out the handshake after
   15 seconds and requests after ten. Reconnection reauthenticates and reloads
-  the active view. Oversized pages may fail. There is no offline transcript cache.
+  the active view. Oversized pages may fail.
+* Saved threads are readable text on the phone while it is unlocked. iOS encrypts the
+  file while the iPhone is locked, and backups leave it out. A computer that removed
+  the phone while it was away says so at its next connection, and the phone then deletes
+  its copy. A phone that never connects again keeps it for up to 30 days.
 
 ## Comparison and verification
 
@@ -366,9 +753,15 @@ The simulator and CA are deleted. Live Managed OAuth, physical-device behavior
 and public edge performance still need verification. A previous public test
 used the retired tunnel without Access and cannot verify this flow.
 
-`node scripts/ios-new-thread-geometry.mjs` measures the New thread sheet in headless
+`node scripts/ios-new-thread-geometry.mjs` measures the New thread sheet and the page of a thread that is starting in headless
 Chromium at iPhone sizes and saves screenshots. The page is the real one; only the
-computers are made up.
+computers are made up. Add `--webkit` to measure in Playwright's WebKit, which is
+closer to the iPhone and finds overflow that Chromium does not.
+
+`node scripts/ios-workflow-geometry.mjs` does the same for every other workflow:
+the lists, a thread, its to-dos, an approval, questions, a review and a merge, with
+larger text, a narrow phone and an open keyboard. It also takes `--webkit`, and
+`--source` measures an older page to compare.
 
 `scripts/connect-iphone-images.test.ts` runs the same way. It fills the
 Simulator's clipboard, sends UIKit's Paste action to the app and checks the
@@ -378,6 +771,40 @@ is a local one, without Cloudflare Access. It also opens the system
 photo picker, and hands the app photos as that picker would. It cannot tap inside
 the picker, which is another process. It cannot cover the **Allow Paste**
 prompt, the keyboard's **Paste from Screenshots** suggestion or a physical iPhone.
+
+`scripts/connect-iphone-saved.test.ts` runs the same way. It reads a thread, freezes the
+app as iOS does when it suspends one, kills the page's process, ends the app and starts it
+again without a network. Each time it checks the thread, the message in view, the draft and
+what came in below, then the file on disk and that a removed iPhone deletes it. Set
+`PHONE_SOURCE` to another checkout's `apps/ios` to time that build.
+It cannot cover a locked iPhone, a real suspension or a mobile network.
+
+`scripts/connect-iphone-settings.test.ts` runs the same way. It chooses
+preferences, restarts the app and checks that they hold, reads the version from
+the installed app and the copied diagnostics from the clipboard, and signs out of a
+made-up sign-in in the real Keychain. It cannot cover a real Cloudflare sign-in.
+`node scripts/ios-settings-geometry.mjs`, also with `--webkit`, measures
+Settings in 25 states and saves screenshots.
+
+`scripts/ios-connect.test.mjs` builds `Connect.swift` for this Mac and runs it
+with the desktop's own Connect client, phone route and page client. The service is
+a local fake that checks proofs and tokens. It covers sign-in, a removed device,
+a wrong clock, a locked Keychain, revocation, and opens, closes and sign-outs in
+random order, and numbered records both ways while a direct link comes up, fails
+or is lost. The link is a stand-in over TCP. With `PWRAGENT_LINK` set to a folder
+that has `libpwragent_link.a` for this Mac (`cargo build --release` in `link/`) and
+`PWR_LINK_BIN` to the desktop's `pwr-link`, it is QUIC on both ends. `cargo test`
+in `link/` checks the library alone. CI has no access to `pwr-link` and runs none
+of this. `scripts/connect-iphone-relay.test.ts` runs like the other Simulator
+tests, with the real app: no Cloudflare sign-in, a sign-in to Connect in Settings,
+a thread, a cold start, a reply whose answer is lost with the relay, twelve seconds
+in the background and a revocation. Only the browser step is replaced.
+`scripts/connect-ios-recovery.dst.property.test.mjs` runs the whole page over a
+network that fails in generated ways, with `MBT_RUNS` for more of them. Both Connect tests
+also run against the real service: start `pnpm run connect:dev` in a PwrApps
+checkout and set `PWRAPPS_CHECKOUT` to its path. With `PWR_LINK_BIN` the Simulator
+test also moves the open thread to QUIC, on this Mac's loopback. They cannot cover the system's
+sign-in sheet, a mobile network or a physical iPhone.
 
 The owner storage test measured three
 commits and 24,752 WAL bytes for one submission, one retry and two lookups.

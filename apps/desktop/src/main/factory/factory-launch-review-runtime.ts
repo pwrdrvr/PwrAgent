@@ -11,6 +11,7 @@ import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { getThreadReviewService } from "../thread-reviews/thread-review-runtime";
 import { createFactoryLaunchReview } from "./factory-launch-review";
 import type { FactoryLaunchSpend, LaunchReviewPorts } from "./factory-launch-review-ports";
+import { equivalentLaunchChange, launchFork } from "./factory-launch-change";
 import { localDeliveryGit } from "./factory-local-delivery";
 
 function identity({ backend, threadId }: FactoryLaunchInput) {
@@ -54,6 +55,7 @@ export const verifyLaunchSignatures: LaunchReviewPorts["verifySignedRange"] = as
 
 export function createOwnerFactoryLaunchReview(
   registry: DesktopBackendRegistry, evidenceDir: string, spend: FactoryLaunchSpend,
+  activity?: Pick<LaunchReviewPorts, "mark" | "clear" | "ux">,
 ) {
   async function guard(input: FactoryLaunchInput, reservation?: FactoryLaunchReservation) {
     if (await registry.resolveThreadWorkspaceCwd(input.backend, input.threadId) !== input.worktreePath) {
@@ -63,11 +65,22 @@ export function createOwnerFactoryLaunchReview(
     else await input.authorize();
   }
   return createFactoryLaunchReview({
-    evidenceDir, ...spend, inspect: inspectLaunchReview, verifySignedRange: verifyLaunchSignatures,
+    evidenceDir, ...spend, ...activity, inspect: inspectLaunchReview, verifySignedRange: verifyLaunchSignatures,
+    mergeBase: input => launchFork(input.worktreePath, input),
+    async equivalent(input, source) {
+      if (!await equivalentLaunchChange(input, source)) return false;
+      if (input.headOid !== source.headOid) {
+        const fork = await launchFork(input.worktreePath, input);
+        const commits = await localDeliveryGit(input.worktreePath, ["rev-list", "--reverse", fork + ".." + input.headOid]);
+        await verifyLaunchSignatures(input, fork, input.headOid, commits.split("\n"));
+      }
+      return true;
+    },
     select(input, role, authorize) {
       return selectFactoryCoding({
         ...input, projectKey: input.ownerProjectKey, role, threadRef: input.item.threadRef,
         stepKind: input.step.kind === "review" ? "review" : "prompt",
+        unlimitedCoding: input.codingBudget?.effectiveUnlimited === true,
       }, registry, () => registry.turnRouting?.storage?.list() ?? [], Date.now, authorize);
     },
     async listSkills(input) {

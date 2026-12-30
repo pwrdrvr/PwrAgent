@@ -1,63 +1,31 @@
-import { Pwf3CollectionId as Id, Pwf3PeerRole, Pwf3ProfileId as Profile, type DetCbor } from "@pwragent/shared/contracts/pwf3";
-import type { NativeRoute } from "./native-rpc";
+import {
+  PWF3_CONNECT_NAVIGATION_VERSION, Pwf3CollectionId as Id, Pwf3ConnectVersion, Pwf3PeerRole, Pwf3ProfileId as Profile, type DetCbor,
+} from "@pwragent/shared/contracts/pwf3";
+import { connectCallVersion, historyKeys, route as routeSchema, turnKeys } from "@pwragent/shared/contracts/pwf3-registry";
+import { phoneExtras, phoneOperations } from "@pwragent/shared/contracts/pwf3-phone";
+import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import type { Session } from "./session";
 
-// §11.3.2 carries a phone's typed calls to another owner behind its gateway.
-// CONNECT v5 added threads. v6 changed only the phone's dashboard. v7 adds
-// to-dos, launch targets, new threads and live review checks.
-export const connectActionsVersion = 7;
-// v8 adds connect.link between the phone and its own gateway. No owner leg
-// changes, so desktop links stay on v7.
-export const connectLinkVersion = 8;
-// v9 carries the images of a message, to any owner, and counts them in a
-// thread's history. An owner on an older build says so before anything is sent.
-export const connectImageVersion = 9;
-// v10 adds what a new thread can run with: each provider's models and settings
-// in the launch targets, and the choices in the request. It changes no older
-// call, so an owner without it still starts threads on its defaults.
-export const connectLaunchVersion = 10;
-/** The input fields of a new thread that carry a choice. Anything up to the title is older. */
-export const launchFields = {
-  executionMode: 5, serviceTier: 6, reasoningEffort: 7, fastMode: 8, workMode: 14, environment: 22,
-} as const;
-/** A thread that started although its environment's setup failed says so here. */
-export const createdSetupFailureField = 7;
-export const lastPlainLaunchField = 4;
-/** Where a turn's input names its images, and a history read asks for them. */
-export const turnImagesField = 23, historyImagesField = 6;
-// The phone projections these reads use. A desktop link negotiates an older
-// NAVIGATION profile for its own reads, so CONNECT v7 implies this contract.
-export const connectNavigationVersion = 5;
+export {
+  activityField, createdSetupFailureField, lastPlainLaunchField, launchFields, lookupStagesField, receiptStagesField,
+  stepsField, todoReopenField, workingField,
+} from "@pwragent/shared/contracts/pwf3-registry";
+export { connectCallVersion };
+export const {
+  actions: connectActionsVersion, link: connectLinkVersion, images: connectImageVersion,
+  launch: connectLaunchVersion, inbox: connectInboxVersion, steer: connectSteerVersion,
+  pictures: connectPictureVersion, activity: connectActivityVersion, voice: connectVoiceVersion, reopen: connectReopenVersion,
+  starts: connectStartsVersion,
+} = Pwf3ConnectVersion;
+export const connectNavigationVersion = PWF3_CONNECT_NAVIGATION_VERSION;
+export const { joinRunning: turnSteerField, connectImages: turnImagesField } = turnKeys;
+export const {
+  working: historyWorkingField, images: historyImagesField, pictures: historyPicturesField,
+  activity: historyActivityField, steps: historyStepsField,
+} = historyKeys;
 const manage = 8n, operate = 7n;
 /** A phone identity from Connect pairing. Any other route follows §11.3. */
 export const connectDevice = /^device-[A-Za-z0-9_-]{43}$/;
-
-const actions = new Set<DetCbor | undefined>([
-  "thread.create", "todo.action", "todo.resolve", "todo.check", "todo.deploy",
-]);
-
-/** The CONNECT version that lets a phone send this call to another owner. */
-export function connectCallVersion(method: unknown, params: DetCbor | undefined) {
-  if (method === "thread.history") return params instanceof Map && params.has(historyImagesField) ? connectImageVersion : 5;
-  if (method === "connect.image") return connectImageVersion;
-  if (!(params instanceof Map)) return;
-  const tag = params.get(1);
-  if (method === "command.dispatch" || method === "command.receipt") {
-    const input = params.get(7);
-    if (tag === "turn.start") return input instanceof Map && input.has(turnImagesField) ? connectImageVersion : 5;
-    if (tag === "thread.create" && input instanceof Map
-      && [...input.keys()].some(key => Number(key) > lastPlainLaunchField)) return connectLaunchVersion;
-    return actions.has(tag) ? connectActionsVersion : undefined;
-  }
-  const scope = params.get(2);
-  if (method !== "collection.read" || !(scope instanceof Map)) return;
-  const kind = scope.get(1);
-  if (tag === Id.PROJECT_DIRS && kind === "roots" && scope.has(2)) return connectLaunchVersion;
-  return (tag === Id.PROJECT_DIRS && kind === "roots")
-    || (tag === Id.THREAD_TODOS && (kind === "thread" || (kind === "feed" && scope.get(2) === "connect")))
-    || (tag === Id.THREAD_LIST && kind === "exact" && scope.get(2) === "summary" && scope.has(4))
-    ? connectActionsVersion : undefined;
-}
 
 function gateway(role: Pwf3PeerRole | undefined) {
   return role === Pwf3PeerRole.gateway || role === Pwf3PeerRole.dual;
@@ -74,34 +42,67 @@ function owner(role: Pwf3PeerRole | undefined) {
  */
 export function connectGrants(link: bigint) {
   const shared = link & operate;
-  return shared === operate ? operate | manage : shared;
+  return shared === operate ? operate | manage | (link & phoneExtras) : shared;
 }
 
 /** The link scopes that a phone's call depends on, for admission and revocation. */
 export function connectLinkScopes(required: bigint) {
-  return required & manage ? operate : required;
+  return required & manage ? operate | (required & ~manage) : required;
 }
 
 /**
  * Resolve one leg of a phone's routed call from v7 on. Returns nothing for any other
  * route, which then follows the ordinary §11.3 rules.
  */
-export function connectLeg(session: Session, incoming: boolean, method: string, params: DetCbor, route: NativeRoute) {
+export function connectLeg(session: Session, incoming: boolean, method: string, params: DetCbor, wireRoute: DetCbor) {
   const { profiles, role, peerRole, peer, localId } = session;
+  const scope = method === "collection.read" && params instanceof Map && params.get(1) === Id.THREAD_LIST ? params.get(2) : undefined;
+  const inventory = scope instanceof Map && scope.get(1) === "connect-owner" ? scope : undefined;
+  const version = inventory ? Pwf3ConnectVersion.phoneRelay : connectCallVersion(method, params) ?? 0;
+  const basic = version === Pwf3ConnectVersion.threads;
+  if ((!basic && version < connectActionsVersion) || (profiles?.get(Profile.CONNECT) ?? 0) < version) return;
+  const route = decodeValue(routeSchema, wireRoute);
   const [device, sender] = route.path;
-  const version = connectCallVersion(method, params) ?? 0;
-  if (version < connectActionsVersion || (profiles?.get(Profile.CONNECT) ?? 0) < version
-    || !device || !connectDevice.test(device)) return;
+  if (!device || !connectDevice.test(device)) return;
   if (route.path.length === 1) {
+    if (basic || inventory || method === "connect.phoneGrant") return;
     // The phone names itself on its own verified socket, and nobody else.
     if (!incoming || !session.authenticatedConnectIngress || device !== peer || peerRole !== Pwf3PeerRole.client
       || route.delegatedCaller !== undefined || (profiles!.get(Profile.NAVIGATION) ?? 0) < connectNavigationVersion) return;
-    return { kind: "phone" as const, version, grants: session.receiveScopes & route.effectiveScopeMask };
+    const grants = session.receiveScopes & route.effectiveScopeMask;
+    return { kind: "phone" as const, version,
+      grants: (grants & 15n) | phoneOperations(grants, session.features, profiles) };
   }
   const [from, to] = incoming ? [peer, localId] : [localId, peer];
   const [caller, responder] = incoming ? [peerRole, role] : [role, peerRole];
-  if (route.path.length !== 2 || sender !== from || route.destination !== to || !gateway(caller) || !owner(responder)
-    || route.delegatedCaller !== "phone:" + device) return;
+  if (!gateway(caller) || route.delegatedCaller !== "phone:" + device) return;
+  const sibling = route.path.length === 3 || route.destination !== to;
+  if (sibling) {
+    if ((profiles?.get(Profile.CONNECT) ?? 0) < Pwf3ConnectVersion.phoneRelay || !from || !to
+      || route.path.at(-1) !== from || new Set(route.path).size !== route.path.length
+      || route.path.includes(to) || route.path.includes(route.destination)
+      || (route.destination === to ? route.path.length !== 3 || !owner(responder)
+        : route.path.length !== 2 || !gateway(responder))) return;
+    if (inventory && (inventory.get(3) !== route.destination || !(inventory.get(4) instanceof Uint8Array)
+      || "device-" + Buffer.from(inventory.get(4) as Uint8Array).toString("base64url") !== device)) return;
+    if (method === "collection.read" && !inventory && !(params instanceof Map
+      && (params.get(1) === Id.PROJECT_DIRS || params.get(1) === Id.THREAD_TODOS))) return;
+    if (method === "command.dispatch" && params instanceof Map && params.get(1) === "todo.action") {
+      const input = params.get(7);
+      if (!(input instanceof Map) || !(input.get(3) === "send_message"
+        || (input.get(3) === "start_thread" && input.get(5) instanceof Map))) return;
+    }
+    // No terminal, Git, review, file transfer or operator decision delegation.
+    if (method !== "connect.phoneGrant" && method !== "connect.checkStart" && method !== "connect.placement" && method !== "collection.read"
+      && method !== "thread.history" && method !== "thread.window"
+      && !(method === "connect.inbox" && params instanceof Map && ["list", "item"].includes(String(params.get(1))))
+      && !((method === "command.dispatch" || method === "command.receipt") && params instanceof Map
+        && params.get(2) === route.destination && ["thread.create", "turn.start", "todo.action", "todo.resolve"].includes(String(params.get(1))))) return;
+    const grants = connectGrants(session.receiveScopes & session.peerReceiveScopes) & route.effectiveScopeMask & 15n;
+    return { kind: "owner" as const, version: Math.max(version, Pwf3ConnectVersion.phoneRelay), grants };
+  }
+  if (basic || inventory || method === "connect.phoneGrant" || route.path.length !== 2 || sender !== from || !owner(responder)) return;
+  const grants = connectGrants(session.receiveScopes & session.peerReceiveScopes) & route.effectiveScopeMask;
   return { kind: "owner" as const, version,
-    grants: connectGrants(session.receiveScopes & session.peerReceiveScopes) & route.effectiveScopeMask };
+    grants: (grants & 15n) | phoneOperations(grants, session.features, profiles) };
 }

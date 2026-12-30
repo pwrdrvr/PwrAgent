@@ -1,6 +1,6 @@
 import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { AppServerBackendKind, AppServerReviewContext } from "@pwragent/shared/contracts/normalized-app-server";
-import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import { isAutomaticCleanReview, type ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { ThreadTodo, ThreadTodoAction } from "@pwragent/shared/contracts/thread-todos";
 import { hasActivePrReview, reviewPullRequestSnapshots } from "./active-pr-review";
 import type { PrChangeIdentitySource } from "./pr-change-identity";
@@ -89,10 +89,16 @@ export type PrReviewOfferPorts = {
    * the same evaluator Factory merge readiness uses, so thread PR chips and
    * the Factory board agree. Absent, only the reviewed change counts.
    * "pending" means a Decision Model answer is still running: the PR's offer
-   * cards stay as they are, and the port re-evaluates the PR (`reevaluate`)
-   * once the answer lands, so no reconcile ever waits on a model.
+   * cards stay as they are. Offer evaluations supply a wakeup in their
+   * original mode. A judgment started by a status read wakes recovery only.
    */
-  substantialCoverage?(thread: PrReviewOfferThread, pr: PrSummary, review: ThreadReview): Promise<boolean | "pending">;
+  substantialCoverage?(
+    thread: PrReviewOfferThread,
+    pr: PrSummary,
+    review: ThreadReview,
+    reviewedTreeMatches: boolean,
+    listener: { onSettledKey: string; onSettled: () => void },
+  ): Promise<boolean | "pending" | "unavailable">;
   cards: PrOfferCardPort;
   identity: PrChangeIdentitySource;
   log?: (message: string, fields: Record<string, unknown>) => void;
@@ -102,7 +108,7 @@ export type PrReviewOfferPorts = {
 const MAX_REVIEWS_CONSIDERED = 8;
 const MAX_TRACKED_CHILDREN = 128;
 const MAX_TRACKED_LOWERS = 32;
-const UNCOVERED_STACK_RECHECK_MS = 5 * 60_000;
+const OBSERVATION_RECHECK_MS = 5 * 60_000;
 
 /** The fields that can move a PR's readiness. Title and others cannot. */
 const READINESS_FIELDS = [
@@ -135,6 +141,12 @@ export type PrReviewAssessment = {
   headContentId?: string;
 };
 
+/** Evidence used only for snapshot validation and automatic card recovery. */
+type CoverageEvidence = {
+  baseDependent?: boolean;
+  nonCoverage?: "confirmed" | "unavailable";
+};
+
 export type PrReviewOfferEvaluation = {
   readiness: PrReviewReadiness;
   reviewId?: string;
@@ -155,11 +167,12 @@ export class PrReviewOfferCoordinator {
   private readonly inFlight = new Map<string, { again: boolean; recoveryOnly: boolean; done: Promise<void> }>();
   private readonly pending = new Set<Promise<void>>();
   private readonly reviewReads = new Map<string, Set<{ changed: boolean }>>();
+  private readonly settling = new Map<string, number>();
   private readonly lowerKeysByChild = new Map<string, string[]>();
   private readonly childKeysByLower = new Map<string, Set<string>>();
   private readonly lowerChanges = new Map<string, number>();
   private lowerChangeSequence = 0;
-  private readonly evaluated = new Map<string, { checkedAt: number; blocked: boolean; waitingForSettlement?: boolean }>();
+  private readonly evaluated = new Map<string, { checkedAt: number; blocked: boolean; retryCoverage?: boolean; waitingForSettlement?: boolean }>();
   private observationReconciliationPending = false;
   private lastObservedCandidate: string | undefined;
   private closed = false;
@@ -197,7 +210,9 @@ export class PrReviewOfferCoordinator {
     const candidate = [...keys.slice(offset), ...keys.slice(0, offset)].find((key) => {
       const previous = this.evaluated.get(key);
       if (!previous) return true;
-      if (!previous.blocked || now - previous.checkedAt < UNCOVERED_STACK_RECHECK_MS) return false;
+      if (now - previous.checkedAt < OBSERVATION_RECHECK_MS) return false;
+      if (previous.retryCoverage) return true;
+      if (!previous.blocked) return false;
       const lowers = this.lowerKeysByChild.get(key);
       return previous.waitingForSettlement || !lowers?.length || lowers.some((lower) => !this.ports.isLowerPolled?.(lower));
     });
@@ -281,8 +296,34 @@ export class PrReviewOfferCoordinator {
     }
   }
 
+  /** Keep the read registered through the last asynchronous check, including
+   * stack evidence. Only a change to this PR can force another attempt. */
+  private async readCurrent<T>(prKey: string, read: (pr: PrSummary) => Promise<T>): Promise<T | undefined> {
+    const ticket = { changed: false };
+    const reads = this.reviewReads.get(prKey) ?? new Set();
+    reads.add(ticket);
+    this.reviewReads.set(prKey, reads);
+    try {
+      while (!this.closed) {
+        ticket.changed = false;
+        const pr = this.ports.getPr(prKey);
+        if (!pr) return undefined;
+        const result = await read(pr);
+        const latest = this.ports.getPr(prKey);
+        if (!latest || this.closed) return undefined;
+        // The base tip matters to a delta in flight. After a retry against
+        // the new tip, a base-only move needs no separate poll transition.
+        if (!ticket.changed && pr.baseSha === latest.baseSha && sameReadinessInputs(pr, latest)) return result;
+      }
+      return undefined;
+    } finally {
+      reads.delete(ticket);
+      if (!reads.size) this.reviewReads.delete(prKey);
+    }
+  }
+
   /** A review on a thread was recorded, settled, or reopened. */
-  handleReviewChanged(review: ThreadReview): void {
+  handleReviewChanged(review: ThreadReview, previousStatus?: ThreadReview["status"]): void {
     if (this.closed) return;
     const thread = { backend: review.backend, threadId: review.threadId };
     const prKeys = this.ports.threadPrKeys(thread).filter((prKey) => {
@@ -291,17 +332,30 @@ export class PrReviewOfferCoordinator {
     });
     if (prKeys.length === 0) return;
     this.invalidateReviewReads(prKeys);
+    const capture = review.status !== "open" && previousStatus !== review.status
+      && review.resolution !== undefined && !isAutomaticCleanReview(review)
+      && (review.fixedThroughAt === undefined || review.fixedThroughAt < review.resolution.at);
+    if (capture) this.settling.set(review.id, (this.settling.get(review.id) ?? 0) + 1);
     this.track((async () => {
       // The PR's owner may be another thread on the same PR, such as the
       // parent of the sub-thread the review ran in.
       const owners: Array<{ owner: PrReviewOfferThread; prKey: string }> = [];
-      for (const prKey of prKeys) {
-        const owner = await this.ports.ownerThread(prKey);
-        if (owner) owners.push({ owner, prKey });
+      try {
+        for (const prKey of prKeys) {
+          const owner = await this.ports.ownerThread(prKey);
+          if (owner) owners.push({ owner, prKey });
+        }
+        if (owners.length && capture) await this.captureFixedThrough(review);
+      } finally {
+        if (capture) {
+          const remaining = this.settling.get(review.id)! - 1;
+          if (remaining) this.settling.set(review.id, remaining);
+          else this.settling.delete(review.id);
+          // The fixed-through write itself emits no review event.
+          this.invalidateReviewReads(prKeys);
+        }
+        for (const { owner, prKey } of owners) this.schedule(owner, prKey);
       }
-      if (owners.length === 0) return;
-      await this.captureFixedThrough(review);
-      for (const { owner, prKey } of owners) this.schedule(owner, prKey);
     })());
   }
 
@@ -340,10 +394,9 @@ export class PrReviewOfferCoordinator {
     const key = JSON.stringify([thread.backend, thread.threadId, prKey]);
     const running = this.inFlight.get(key);
     if (running) {
-      if (!recoveryOnly) {
-        running.recoveryOnly = false;
-        running.again = true;
-      }
+      // A model answer can land before the pending pass returns.
+      if (!recoveryOnly || running.recoveryOnly) running.again = true;
+      if (!recoveryOnly) running.recoveryOnly = false;
       return running.done;
     }
     const entry = { again: false, recoveryOnly, done: Promise.resolve() };
@@ -397,29 +450,17 @@ export class PrReviewOfferCoordinator {
     const withdrawable = open?.kind === "review"
       || (open?.kind === "merge" && open.headSha === pr.headSha);
     const lowerSequence = this.lowerChangeSequence;
-    const read = { changed: false };
-    const reads = this.reviewReads.get(prKey) ?? new Set();
-    reads.add(read);
-    this.reviewReads.set(prKey, reads);
-    let assessment;
-    try {
-      do {
-        read.changed = false;
-        // Restart recovery also needs the change ID when the offer is closed.
-        assessment = await this.assessPr(thread, pr, withdrawable, !recoveryOnly || !open);
-      } while (read.changed && !this.closed);
-    } finally {
-      reads.delete(read);
-      if (!reads.size) this.reviewReads.delete(prKey);
-    }
+    // Restart recovery also needs the change ID when the offer is closed.
+    const assessment = await this.readCurrent(prKey, (current) =>
+      this.assessPr(thread, current, withdrawable, !recoveryOnly || !open, recoveryOnly));
     const latest = this.ports.getPr(prKey);
-    if (this.closed || !latest || latest.headSha !== pr.headSha || latest.baseRefName !== pr.baseRefName
-      || (latest.viewerCanMerge === false) !== (pr.viewerCanMerge === false)
-      || prGateReadiness(latest) !== prGateReadiness(pr)) return undefined;
+    if (!assessment || this.closed || !latest || !sameReadinessInputs(pr, latest)) return undefined;
     if (!assessment.retryOnObservation || assessment.stackHold) {
       this.evaluated.delete(prKey);
       this.evaluated.set(prKey, { checkedAt: this.ports.now?.() ?? Date.now(),
-        blocked: assessment.readiness === "stack_parent_open", waitingForSettlement: !!assessment.stackHold });
+        blocked: assessment.readiness === "stack_parent_open", waitingForSettlement: !!assessment.stackHold,
+        retryCoverage: recoveryOnly && open?.kind === "merge" && open.headSha === pr.headSha && assessment.nonCoverage === "unavailable",
+      });
       if (this.evaluated.size > MAX_TRACKED_CHILDREN) this.evaluated.delete(this.evaluated.keys().next().value!);
     } else {
       this.evaluated.delete(prKey);
@@ -452,9 +493,13 @@ export class PrReviewOfferCoordinator {
       ...(pr.headSha ? { headSha: pr.headSha } : {}),
       ...(headContentId ? { headContentId } : {}),
     });
-    const desired = (((neverMerge || noMergePermission) && offer?.kind === "merge") || (reviewInProgress && offer?.kind === "review"))
+    // Recovery may retire a disproven automatic merge, never replace it.
+    // Missing reviews or unavailable evidence alone prove nothing.
+    const staleMerge = recoveryOnly && open?.kind === "merge" && open.headSha === pr.headSha
+      && !reviewInProgress && assessment.nonCoverage === "confirmed" && standing === "needs_review";
+    const desired = (staleMerge || ((neverMerge || noMergePermission) && offer?.kind === "merge") || (reviewInProgress && offer?.kind === "review"))
       ? undefined : offer;
-    if (recoveryOnly && standing !== "ready_to_merge" && !withdrawMerge
+    if (recoveryOnly && !staleMerge && standing !== "ready_to_merge" && !withdrawMerge
       && !(reviewInProgress && open?.kind === "review")) {
       // Recovery can reopen the exact suppressed card, but may not create a
       // first review offer or recover one withdrawn for a different reason.
@@ -464,6 +509,8 @@ export class PrReviewOfferCoordinator {
     }
     const plan = readiness !== "closed" && withdrawMerge && open
       ? { retire: { cardId: open.cardId, reason: neverMerge ? "never_merge" as const : "no_permission" as const }, raise: desired }
+      : staleMerge && open
+      ? { retire: { cardId: open.cardId, reason: "uncovered" as const }, raise: undefined }
       : assessment.stackHold && open
       ? { retire: { cardId: open.cardId, reason: "stale" as const }, raise: undefined } : planPrOffer({
       open,
@@ -511,10 +558,21 @@ export class PrReviewOfferCoordinator {
   async assess(
     thread: PrReviewOfferThread,
     prKey: string,
-    options: { coverage?: boolean } = {},
+    options: { coverage?: boolean; snapshot?: PrSummary } = {},
   ): Promise<PrReviewAssessment | undefined> {
-    const pr = this.ports.getPr(prKey);
-    return pr ? await this.assessPr(thread, pr, options.coverage === true, false) : undefined;
+    return await this.readCurrent<PrReviewAssessment>(prKey, async (pr) => {
+      const snapshot = options.snapshot;
+      if (snapshot && !sameReadinessInputs(snapshot, pr)) {
+        return { readiness: "status_changed", headSha: snapshot.headSha, headCovered: false };
+      }
+      const assessment = await this.assessPr(thread, pr, options.coverage === true, false);
+      // An exact commit needs no delta. Other evidence was evaluated
+      // against the registry's base and cannot speak for a different tip.
+      if (snapshot && snapshot.baseSha !== pr.baseSha && assessment.baseDependent) {
+        return { readiness: "status_changed", headSha: snapshot.headSha, headCovered: false };
+      }
+      return assessment;
+    });
   }
 
   /**
@@ -523,8 +581,12 @@ export class PrReviewOfferCoordinator {
    * whatever CI says. Unknown and closed PRs are not refused.
    */
   async mergeOfferRefusal(thread: PrReviewOfferThread, prKey: string): Promise<string | undefined> {
-    const pr = this.ports.getPr(prKey);
-    if (!pr) return undefined;
+    if (!this.ports.getPr(prKey)) return undefined;
+    const result = await this.readCurrent(prKey, async (pr) => ({ refusal: await this.checkMergeOffer(thread, pr) }));
+    return result ? result.refusal : "PR status became unavailable. Check it again before raising a merge card.";
+  }
+
+  private async checkMergeOffer(thread: PrReviewOfferThread, pr: PrSummary): Promise<string | undefined> {
     const neverMerge = this.ports.neverMergeRefusal?.(thread, pr);
     if (neverMerge) return `${neverMerge} This card was not raised.`;
     if (pr.viewerCanMerge === false) {
@@ -543,7 +605,7 @@ export class PrReviewOfferCoordinator {
     }
     return `${describePrReviewReadiness({
       prNumber: pr.number,
-      readiness: assessment.readiness,
+      readiness: assessment.coveragePending ? "coverage_pending" : assessment.readiness,
       headSha: assessment.headSha,
       reviewed: assessment.headCovered,
       ...(assessment.openFindings !== undefined ? { openFindings: assessment.openFindings } : {}),
@@ -560,7 +622,8 @@ export class PrReviewOfferCoordinator {
     pr: PrSummary,
     coverageWhileWaiting: boolean,
     forOffer: boolean,
-  ): Promise<PrReviewAssessment & { lowerKeys?: string[]; retryOnObservation?: boolean; stackHold?: string }> {
+    recoveryOnly = true,
+  ): Promise<PrReviewAssessment & CoverageEvidence & { lowerKeys?: string[]; retryOnObservation?: boolean; stackHold?: string }> {
     const gate = prGateReadiness(pr);
     const head = pr.headSha;
     const hold = gate !== "closed" && await this.ports.stackHold?.(pr);
@@ -572,20 +635,23 @@ export class PrReviewOfferCoordinator {
     if (gate && (!coverageWhileWaiting || !head || gate === "closed" || gate === "no_head")) {
       return { readiness: gate, ...(head ? { headSha: head } : {}), headCovered: false };
     }
-    const coverage = await this.reviewCoverage(thread, pr, forOffer && !gate);
+    const coverage = await this.reviewCoverage(thread, pr, forOffer && !gate, recoveryOnly);
     // The review side holds while CI runs, so the merge-card gate still sees
     // open findings then.
     const standing = deriveReviewStanding(coverage.reviews);
     const stack = !gate && standing.readiness === "ready_to_merge"
       ? await this.ports.stackMergeEvidence?.(thread, pr) : undefined;
+    const pending = coverage.pending && standing.readiness === "needs_review";
     return {
-      readiness: stack?.blocked ? "stack_parent_open" : gate ?? standing.readiness,
+      readiness: stack?.blocked ? "stack_parent_open" : gate ?? (pending ? "coverage_pending" : standing.readiness),
       ...(stack ? { lowerKeys: stack.lowerKeys } : {}),
       ...(stack?.retryOnObservation ? { retryOnObservation: true } : {}),
       standing: standing.readiness,
       headSha: head!,
       headCovered: coverage.reviews.some((review) => review.coversHead),
-      ...(coverage.pending && !coverage.reviews.some((review) => review.coversHead) ? { coveragePending: true } : {}),
+      ...(pending ? { coveragePending: true } : {}),
+      ...(coverage.baseDependent ? { baseDependent: true } : {}),
+      ...(coverage.nonCoverage ? { nonCoverage: coverage.nonCoverage } : {}),
       ...(standing.reviewId ? { reviewId: standing.reviewId } : {}),
       ...(standing.openFindings !== undefined ? { openFindings: standing.openFindings } : {}),
       ...(coverage.headContentId ? { headContentId: coverage.headContentId } : {}),
@@ -601,7 +667,8 @@ export class PrReviewOfferCoordinator {
     thread: PrReviewOfferThread,
     pr: PrSummary,
     keyUncoveredHead: boolean,
-  ): Promise<{ reviews: PrReviewCoverage[]; headContentId?: string; pending?: boolean }> {
+    recoveryOnly: boolean,
+  ): Promise<CoverageEvidence & { reviews: PrReviewCoverage[]; headContentId?: string; pending?: boolean }> {
     const head = pr.headSha!.toLowerCase();
     const reviews = this.ports.listReviews(thread, pr)
       // A review that never ran covers nothing, even after it is dismissed.
@@ -643,20 +710,43 @@ export class PrReviewOfferCoordinator {
       return headContentId;
     };
     const coverage: PrReviewCoverage[] = [];
-    let substantialChecked = false;
     let pending = false;
-    for (const review of reviews) {
+    let nonCoverage: CoverageEvidence["nonCoverage"];
+    let baseDependent = false;
+    // Match Factory's anchor order. A pending or negative answer, or new
+    // findings on a moved head, cannot fall through to an older approval.
+    let candidates = reviews;
+    if (this.ports.substantialCoverage) {
+      const eligible = reviews.filter((review) => review.status !== "dismissed");
+      // Dismissal settles a completed review on its exact commit only.
+      const exact = reviews.filter((review) =>
+        review.context?.headCommit?.toLowerCase() === head || review.fixedThroughCommit?.toLowerCase() === head);
+      const anchor = exact.find((review) => openFindingCount(review) > 0) ?? exact[0] ?? eligible[0];
+      candidates = anchor ? [anchor] : [];
+    }
+    for (const review of candidates) {
       const reviewed = review.context!.headCommit!;
+      // The previous settlement's marker can still be stored while Git
+      // captures its replacement. Neither it nor a delta from it is proof.
+      if (this.settling.has(review.id) && review.fixedThroughCommit && review.status !== "open"
+        && reviewed.toLowerCase() !== head) {
+        pending = true;
+        break;
+      }
       const covered = [reviewed, review.fixedThroughCommit]
         .filter((sha): sha is string => Boolean(sha))
         .map((sha) => sha.toLowerCase());
       // A review of uncommitted changes also covers the working tree it read.
       const subjects: Array<{ sha: string; tree?: string }> = [
         ...(review.context?.reviewedTree ? [{ sha: reviewed, tree: review.context.reviewedTree }] : []),
-        ...covered.map((sha) => ({ sha })),
+        // The shared evaluator owns commit equivalence, including strict
+        // mode. Only the uncommitted working tree needs separate identity.
+        ...(this.ports.substantialCoverage ? [] : covered.map((sha) => ({ sha }))),
       ];
-      let coversHead = covered.includes(head);
-      if (!coversHead) {
+      const exactHead = covered.includes(head);
+      baseDependent = !exactHead;
+      let coversHead = exactHead;
+      if (!coversHead && subjects.length) {
         const current = await headChange();
         if (current) {
           for (const subject of subjects) {
@@ -667,17 +757,25 @@ export class PrReviewOfferCoordinator {
           }
         }
       }
-      // Only the newest settled review is asked about substantial coverage.
+      // Even an identical working tree must pass the exact-head policy.
       if (
-        !coversHead
-        && !substantialChecked
+        !exactHead
         && review.status === "handled"
         && openFindingCount(review) === 0
         && this.ports.substantialCoverage
       ) {
-        substantialChecked = true;
-        const substantial = await this.ports.substantialCoverage(thread, pr, review).catch(() => false);
+        const prKey = buildPullRequestStatusKey(pr);
+        const listener = {
+          onSettledKey: recoveryOnly ? "pr-review-recovery" : "pr-review-offer",
+          onSettled: () => {
+            if (!this.closed) this.track(this.reconcile([prKey], recoveryOnly));
+          },
+        };
+        const substantial = await this.ports.substantialCoverage(thread, pr, review, coversHead, listener)
+          .catch(() => "unavailable");
         pending = substantial === "pending";
+        if (substantial === "unavailable") nonCoverage = "unavailable";
+        if (substantial === false) nonCoverage = "confirmed";
         coversHead = substantial === true;
       }
       coverage.push({
@@ -692,8 +790,10 @@ export class PrReviewOfferCoordinator {
     }
     // A review offer is keyed by change, so a rebase does not ask again.
     const anyCovers = coverage.some((entry) => entry.coversHead);
-    if (!anyCovers && keyUncoveredHead) await headChange();
-    return { reviews: coverage, ...(headContentId ? { headContentId } : {}), ...(pending ? { pending: true } : {}) };
+    if (!anyCovers && reviews.some((review) => this.settling.has(review.id))) pending = true;
+    if (!anyCovers && !pending && keyUncoveredHead) await headChange();
+    return { reviews: coverage, ...(headContentId ? { headContentId } : {}), ...(pending ? { pending: true } : {}),
+      ...(baseDependent ? { baseDependent: true } : {}), ...(nonCoverage ? { nonCoverage } : {}) };
   }
 
   /**
@@ -717,6 +817,14 @@ export class PrReviewOfferCoordinator {
     if (!head) return;
     this.ports.recordFixedThrough(review.id, head, settledAt);
   }
+}
+
+/** Fields used to match the review, compute its delta and apply the forge gates. */
+function sameReadinessInputs(pr: PrSummary, latest: PrSummary): boolean {
+  return latest.headSha === pr.headSha && latest.headRefName === pr.headRefName
+    && latest.baseRefName === pr.baseRefName
+    && (latest.viewerCanMerge === false) === (pr.viewerCanMerge === false)
+    && prGateReadiness(latest) === prGateReadiness(pr);
 }
 
 /** Findings still waiting. An open review with no structured findings counts as one. */

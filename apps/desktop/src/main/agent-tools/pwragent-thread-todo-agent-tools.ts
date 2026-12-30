@@ -848,7 +848,7 @@ function descriptionForOperation(operation: PwrAgentThreadTodoOperationName): st
         "Use update_todo to change some fields of a card you already raised.",
         CLAIM_GUIDANCE,
         "Pass project when the work is for another project, and raise one card per project.",
-        "For the exact project, pass a projectKey from list_instance_projects for this machine.",
+        "For a start_thread card on a specific machine, pass instanceId and project together. Use the exact project key from list_instance_projects on that machine, including its Scratch workspace key for a fresh folder.",
       ].join(" ");
     case "update_todo":
       return [
@@ -928,9 +928,9 @@ function inputSchemaForOperation(
           key: {
             type: "string",
             description:
-              "Stable identifier. Adding with the key of an open card updates that card in place.",
+              "Stable identifier. Adding with the key of an open card updates it in place. Use a new key to change a fixed machine or project.",
           },
-          instanceId: { type: "string", description: "Director access proposals only. Pass the exact machine from list_instance_projects." },
+          instanceId: { type: "string", description: "start_thread only. Propose this exact machine and its project key for the operator to launch. Omit to let the operator pick a machine." },
           project: {
             type: "string",
             description:
@@ -997,7 +997,7 @@ function inputSchemaForOperation(
                 type: "string",
                 enum: [...EXECUTION_MODES],
                 description:
-                  "start_thread only: the new thread's permissions: default is Default Access, auto is Auto, and full-access is Full Access. Omit to use this thread's.",
+                  "start_thread only: the new thread's permissions: default is Default Access, auto is Auto, and full-access is Full Access. Omit to use this thread's mode on an ordinary card. Machine-specific proposals default to Default Access.",
               },
               workMode: {
                 type: "string",

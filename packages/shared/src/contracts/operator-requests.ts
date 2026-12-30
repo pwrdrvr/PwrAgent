@@ -114,6 +114,19 @@ export function operatorQuestionItemKey(
   return projectOperatorItemKey(`question:${backend}:${threadId}:${messageId}`, target);
 }
 
+/**
+ * A thread asks for something another thread waits on (Continue After). The
+ * viewer derives these from every owner's waits, so the mark is the
+ * viewer's: it is kept here whichever machine the thread runs on. `heldAt`
+ * makes asking again a new item.
+ */
+export function operatorDependencyRequestItemKey(
+  thread: { backend: AppServerBackendKind; threadId: string; instanceId?: string },
+  heldAt: number,
+): string {
+  return `dependency-request:${thread.instanceId ?? ""}:${thread.backend}:${thread.threadId}:${heldAt}`;
+}
+
 export function operatorTodoItemKey(todoId: string): string {
   const remote = /^remote-todo:([^:]+):(.+)$/.exec(todoId);
   return remote

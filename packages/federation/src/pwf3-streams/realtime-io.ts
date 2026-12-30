@@ -1,3 +1,4 @@
+import { dimension, resizePayload } from "./terminal-size";
 import { decodeCbor } from "../pwf3/cbor";
 import type { Pwf3Frame } from "../pwf3/codec";
 import { protocol, unwrap } from "../pwf3-transport/mux";
@@ -11,16 +12,8 @@ function frame(streamId: number, frameType: number, payload: Uint8Array): Pwf3Fr
   return { lane: 4, streamId, frameType, payload, flags: 0 };
 }
 
-function dimension(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 65535;
-}
-
 export function resize(streamId: number, cols: number, rows: number) {
-  if (!dimension(cols) || !dimension(rows)) throw protocol;
-  const payload = Buffer.alloc(4);
-  payload.writeUInt16BE(cols);
-  payload.writeUInt16BE(rows, 2);
-  return frame(streamId, 2, payload);
+  return frame(streamId, 2, resizePayload(cols, rows));
 }
 
 export function tcpOpen(streamId: number, target: string, port: number) {

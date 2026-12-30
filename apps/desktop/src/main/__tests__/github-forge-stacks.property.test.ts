@@ -13,7 +13,9 @@ import {
   parseGithubForgeStack,
   readGithubForgeStack,
   recordGithubForgeStack,
+  withGithubForgeStack,
 } from "../stacks/github-forge-stacks";
+import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 /**
  * A stack made on github.com has no `gh stack` catalog. PwrAgent learns its
@@ -236,4 +238,120 @@ it("holds each layer behind the first incomplete native stack prerequisite as ev
       }));
     }
   }));
+});
+
+it("a poll started before another reader learned a new layer cannot roll that stack back", async () => {
+  const answer = Promise.withResolvers<unknown>();
+  const discovery = new GithubForgeStackDiscovery({ read: () => answer.promise, learned: () => {} });
+  const open = { state: "open", merged: false, retargeted: false };
+  discovery.observe([summary(100, { number: 4402, position: 1, size: 2 })]);
+  recordGithubForgeStack(parseGithubForgeStack(REPOSITORY, 4402, body([open, open, open]))!);
+  answer.resolve(body([open, open]));
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(readGithubForgeStack(KEY, 4402)?.layers).toHaveLength(3);
+});
+
+it("rejects duplicate members instead of assigning one PR two positions", () => {
+  const open = { state: "open", merged: false, retargeted: false };
+  const raw = body([open, open]);
+  raw.pull_requests[1]!.number = 100;
+  expect(parseGithubForgeStack(REPOSITORY, 4402, raw)).toBeUndefined();
+});
+
+it("overlapping transcript reads, partial polls and a newer complete list agree after delivery", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.integer({ min: 2, max: 10 }), fc.boolean(), fc.boolean(),
+    async (scheduler, size, fails, transcriptFirst) => {
+      forgetGithubForgeStacks();
+      const clock = createSimulatedClock();
+      try {
+        const open = { state: "open", merged: false, retargeted: false };
+        const initial = body(Array.from({ length: size }, () => open));
+        const latest = body(Array.from({ length: size + 1 }, () => open));
+        latest.pull_requests.reverse();
+        const poll = initial.pull_requests.map(({ number }, i) => summary(number, { number: 4402, size, position: i + 1 }));
+        let requests = 0;
+        const discovery = new GithubForgeStackDiscovery({
+          now: clock.now,
+          read: async () => {
+            requests++;
+            await scheduler.schedule(Promise.resolve(), "stack response");
+            if (fails) throw new Error("unavailable");
+            return initial;
+          },
+        });
+        if (!transcriptFirst) discovery.observe(poll);
+        const transcript = discovery.readMembers({ ...REPOSITORY, provider: "github" }, 4402).catch(() => undefined);
+        discovery.observe(poll);
+        const mutation = scheduler.schedule(Promise.resolve(), "stack changed").then(() => {
+          recordGithubForgeStack(parseGithubForgeStack(REPOSITORY, 4402, latest)!);
+        });
+        const repeat = scheduler.schedule(Promise.resolve(), "redelivery").then(() => {
+          clock.advance(1_000);
+          discovery.observe(poll);
+        });
+        let done = false;
+        const settled = Promise.all([mutation, repeat, transcript]).then(() => { done = true; });
+        await drainSchedulerUntil(scheduler, () => done);
+        await settled;
+        expect(requests).toBe(1);
+        for (const [i, { number }] of latest.pull_requests.entries()) {
+          const pr = summary(number, { number: 4402, size, position: 1 }, i % 2 ? {} : { githubStack: undefined });
+          expect(withGithubForgeStack(pr).githubStack).toEqual({ number: 4402, size: size + 1, position: i + 1 });
+        }
+      } finally {
+        clock.restore();
+      }
+    }), { numRuns: dstRunCount(10) });
+});
+
+it("reuses a freshly recorded tool answer until the open-stack refresh interval", async () => {
+  const clock = createSimulatedClock();
+  try {
+    const open = { state: "open", merged: false, retargeted: false };
+    const raw = body([open, open]);
+    recordGithubForgeStack(parseGithubForgeStack(REPOSITORY, 4402, raw)!);
+    let requests = 0;
+    const discovery = new GithubForgeStackDiscovery({
+      now: clock.now,
+      read: async () => { requests++; return raw; },
+    });
+    const member = summary(100, { number: 4402, position: 1, size: 2 });
+    discovery.observe([member]);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(requests).toBe(0);
+    clock.advance(600_000);
+    discovery.observe([{ ...member, githubStack: undefined }]);
+    expect(requests).toBe(1);
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    clock.restore();
+  }
+});
+
+it("checks a fully closed stack in linear work after expiry", () => {
+  const size = 20;
+  let visits = 0;
+  const stack = parseGithubForgeStack(REPOSITORY, 4402, body(Array.from({ length: size }, () =>
+    ({ state: "closed", merged: true, retargeted: false }))))!;
+  const prs = stack.layers.map(({ number }, index) =>
+    summary(number, { number: 4402, size, position: index + 1 }, { lifecycleState: "merged" }));
+  for (const layer of stack.layers) {
+    Object.defineProperty(layer, "open", { get() { visits++; return false; } });
+  }
+  recordGithubForgeStack(stack, 0);
+  const discovery = new GithubForgeStackDiscovery({ now: () => 600_000, read: async () => undefined });
+  discovery.observe(prs);
+  expect(visits).toBeLessThanOrEqual(2 * size);
+});
+
+it("a late merge preflight cannot erase a layer registered after the read started", async () => {
+  const { assertGithubNativeStackMergeAllowed } = await import("../stacks/stack-merge-guard");
+  const open = { state: "open", merged: false, retargeted: false };
+  const response = Promise.withResolvers<unknown>();
+  const preflight = assertGithubNativeStackMergeAllowed(100, { stack: { number: 4402, position: 1, size: 2 } },
+    () => response.promise, undefined, { repository: { ...REPOSITORY, provider: "github" }, readLayers: true });
+  recordGithubForgeStack(parseGithubForgeStack(REPOSITORY, 4402, body([open, open, open]))!);
+  response.resolve(body([open, open]));
+  await preflight;
+  expect(readGithubForgeStack(KEY, 4402)?.layers.map((layer) => layer.number)).toEqual([100, 101, 102]);
 });

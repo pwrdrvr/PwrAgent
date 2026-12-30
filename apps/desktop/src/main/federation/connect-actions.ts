@@ -2,13 +2,23 @@ import { createHash } from "node:crypto";
 import { hostId } from "@pwragent/federation/connect";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
 import type { Read } from "@pwragent/federation/pwf3-navigation/rpc";
-import { createdSetupFailureField, lastPlainLaunchField, launchFields } from "@pwragent/federation/pwf3-transport/connect-route";
+import { lookupStagesField, receiptStagesField, todoReopenField } from "@pwragent/federation/pwf3-transport/connect-route";
+import { commandIdentity } from "@pwragent/federation/pwf3-client/commands";
 import { record, string, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { findLocalNavigationThread, type NavigationQueryIndex as Inventory } from "@pwragent/owner-core/navigation-query-projection";
+import { actionIdentity, connectActionTags, connectLifetimeMs, type ConnectActionReceipts, type ConnectActionRequest } from "@pwragent/owner-core/connect-action-receipts";
+import { CommandError, type CommandWork, type ConnectRefusal } from "@pwragent/owner-core/pwf3-command-receipts";
+import { isDreamingBuilderKey } from "@pwragent/shared/automation-savings";
+import {
+  commandSchemas, commands, dispatchHashInput, dispatchKeys, lookupKeys, validatePwf3Request, type Dispatch, type Receipt,
+} from "@pwragent/shared/contracts/pwf3-registry";
+import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { commandHandlers } from "../app-server/pwf3-domain-dispatch";
 import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
 import { isAppServerBackendKind, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import type { ThreadStartupStage } from "@pwragent/shared/contracts/agent";
 import type { AppServerBackendKind, ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
-import { Pwf3CollectionId as Id, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId as Id, Pwf3PeerRole, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import {
   forgeMergeMethods,
   settleMergeMethod,
@@ -23,7 +33,10 @@ import { FALLBACK_PROJECT_UNAVAILABLE_LABEL, sanitizeProjectDisplayName } from "
 import { createCollectionService, projectCollection } from "../app-server/pwf3-collection-service";
 import { prSummariesEqual } from "../app-server/thread-pull-request-summaries";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
+import { dreamingFeed, phoneRepeat, type PhoneDreaming } from "./connect-dreaming";
+import { factoryFeed } from "./connect-factory";
 import { boundedText, threadRow } from "./connect-inventory";
+import type { ConnectInboxPort } from "./connect-inbox";
 import {
   launchRow, maxEnvironmentBytes,
   type ConnectLaunchOptions, type ConnectLaunchRequest, type ConnectProjectEnvironments,
@@ -85,6 +98,7 @@ export interface ConnectTodoPort {
     threadId: string;
     revision: number;
     actionId: string;
+    phoneStart?: import("./connect-start-admission").PhoneStart;
     start?: {
       model: string;
       promptHash: Uint8Array;
@@ -96,8 +110,9 @@ export interface ConnectTodoPort {
     id: string;
     backend: AppServerBackendKind;
     threadId: string;
+    /** The version that the phone saw. To reopen a card, the one that its dismissal made. */
     revision: number;
-    status: "done" | "dismissed";
+    status: "done" | "dismissed" | "open";
   }): Promise<{ updatedAt: number }>;
   check(request: {
     id: string;
@@ -116,6 +131,14 @@ export interface ConnectTodoPort {
   }): Promise<{ updatedAt: number; result?: string }>;
 }
 
+/** Runs the prepared start. */
+export type ConnectThreadStart = (() => Promise<{
+  backend: AppServerBackendKind; threadId: string; executionMode: ThreadExecutionMode; setupFailure?: ConnectSetupFailure;
+}>) & {
+  /** Only a start that has a worktree or a setup to make first: the steps it has begun. */
+  stages?: () => readonly ThreadStartupStage[];
+};
+
 /** This computer's own to-dos, launch targets and forge status. */
 export interface ConnectActionsPort {
   index(signal: AbortSignal): Promise<Inventory>;
@@ -126,7 +149,9 @@ export interface ConnectActionsPort {
   launch?(): Promise<ConnectLaunchTargets>;
   /** The environments of each project that has some. One that is slow to read is left out. */
   environments?(projects: readonly { key: string; path: string }[]): Promise<ReadonlyMap<string, ConnectProjectEnvironments>>;
-  createThread?(request: {
+  actionReceipts?(): ConnectActionReceipts;
+  /** Resolve settings without effects. Only the durable claimant invokes the returned start. */
+  prepareThread?(request: {
     backend: AppServerBackendKind;
     projectKey?: string;
     projectLabel?: string;
@@ -135,61 +160,117 @@ export interface ConnectActionsPort {
     title?: string;
     /** A v10 phone's settings. Absent, the thread starts on this computer's defaults. */
     choice?: ConnectLaunchChoice;
-  }): Promise<{ backend: AppServerBackendKind; threadId: string; executionMode: ThreadExecutionMode; setupFailure?: ConnectSetupFailure }>;
+  }): Promise<ConnectThreadStart>;
+  startsThroughViewer?(): boolean;
+  dreaming?(cards: readonly ThreadTodo[]): PhoneDreaming;
+  factoryRuns?(): readonly import("@pwragent/shared/factory-workflow").FactoryWorkflowRun[];
   todos?: ConnectTodoPort;
+  /** Requests, questions and cards that wait on the operator (CONNECT v11). */
+  inbox?: ConnectInboxPort;
 }
 
-const actionTags = ["thread.create", "todo.action", "todo.resolve", "todo.check", "todo.deploy"] as const;
-export type ConnectActionTag = typeof actionTags[number];
+export type ConnectActionTag = typeof connectActionTags[number];
 export function isConnectAction(tag: unknown): tag is ConnectActionTag {
-  return (actionTags as readonly unknown[]).includes(tag);
+  return (connectActionTags as readonly unknown[]).includes(tag);
 }
 
-const launchInputs = new Set<number>(Object.values(launchFields));
+type CreateInput = Extract<Dispatch, { tag: "thread.create" }>["typedInput"];
+const launchOptions = new Set<string>([
+  "backend", "projectKey", "model", "title", "executionMode", "serviceTier", "reasoningEffort",
+  "fastMode", "workMode", "codexEnvironmentRuntime",
+] satisfies (keyof CreateInput)[]);
 
-/** The settings in a v10 request. An older phone sends none. */
-function launchChoice(input: ReturnType<typeof record>): ConnectLaunchChoice | undefined {
-  if (![...launchInputs].some(field => input.has(field))) return;
-  const text = (field: number) => input.has(field) ? string(input.get(field)) : undefined;
-  const fastMode = input.get(launchFields.fastMode);
-  // An environment is an ID and nothing else. Its commands come from the project's own files.
-  const environment = input.has(launchFields.environment) ? record(input.get(launchFields.environment)) : undefined;
-  if (environment && (environment.get(3) !== "local" || [...environment.keys()].some(key => key !== 1 && key !== 3))) {
+/** Resolve an opaque project at the owner. A remote environment only selects its ID. */
+function launchChoice(input: CreateInput): ConnectLaunchChoice | undefined {
+  if (Object.keys(input).some(key => !launchOptions.has(key))) throw refusal(E.ERR_SCOPE_DENIED);
+  const { executionMode, serviceTier, reasoningEffort, fastMode, workMode, codexEnvironmentRuntime: environment } = input;
+  if ([executionMode, serviceTier, reasoningEffort, fastMode, workMode, environment].every(v => v === undefined)) return;
+  if (environment && (environment.executionTarget !== "local"
+    || Object.keys(environment).some(key => key !== "environmentId" && key !== "executionTarget"))) {
     throw refusal(E.ERR_INVALID_REQUEST);
   }
-  if (fastMode !== undefined && typeof fastMode !== "boolean") throw refusal(E.ERR_INVALID_REQUEST);
-  return {
-    executionMode: text(launchFields.executionMode) as ThreadExecutionMode | undefined,
-    serviceTier: text(launchFields.serviceTier),
-    reasoningEffort: text(launchFields.reasoningEffort),
-    fastMode,
-    workMode: text(launchFields.workMode) as ConnectLaunchChoice["workMode"],
-    ...(environment ? { environment: environment.has(1) ? string(environment.get(1)) : null } : {}),
-  };
+  return { executionMode, serviceTier, reasoningEffort, fastMode, workMode,
+    ...(environment && { environment: environment.environmentId ?? null }) };
 }
 
-const maxReceipts = 128;
-const maxReceiptCallers = 64;
-/** A start that takes longer is answered as still running. The phone then asks for its receipt. */
+/**
+ * A start that takes longer is answered as still running. The phone then asks
+ * for its receipt. One with a worktree or a setup is answered once accepted.
+ */
 export const startAnswerMs = 5_000;
-const maxStarting = 8;
+const maxActions = 8;
+const preparationMs = 30_000;
 
-type CachedCommand = {
-  hash: Buffer;
-  snapshot: Map<number, DetCbor>;
-  refused?: undefined;
-} | {
-  /** A start that failed, for a phone that stopped waiting before it did. */
-  hash: Buffer;
-  refused: unknown;
-};
+// Never let a storage failure become a validation refusal. The phone may
+// discard its request ID when a provider rejects the launch settings.
+function receiptOperation<T>(run: () => T): T {
+  try {
+    return run();
+  } catch (error) {
+    if (error instanceof CommandError) throw error;
+    throw refusal(E.ERR_STORAGE_IO);
+  }
+}
+
+// The to-do schema limits this label to 1024 bytes. Buffer.write stops
+// before a partial UTF-8 sequence, including for four-byte scalars.
+function setupLabel(message: string) {
+  const bytes = Buffer.alloc(1024);
+  const length = bytes.write(boundedText(message, 500));
+  return bytes.toString("utf8", 0, length);
+}
+
+function unconfirmed() {
+  return Object.assign(new Error("This computer couldn’t confirm the outcome. Check it before trying a new request."),
+    { wireCode: E.ERR_INTERNAL });
+}
+
+function recovered(receipt: Receipt) {
+  // The phone treats a successful to-do response as proof of completion.
+  if (receipt.state !== "completed" || !receipt.result) throw unconfirmed();
+  return record(encodeValue(commandSchemas(receipt.tag).receipt, receipt)) as Map<number, DetCbor>;
+}
+
+type ActionPage = Map<number, DetCbor>;
 
 type RunningCommand = {
+  target: Buffer;
   hash: Buffer;
-  promise: Promise<Map<number, DetCbor>>;
+  readonly claimed: boolean;
+  wait: () => Promise<ActionPage | undefined>;
   /** What to answer while a new thread is still starting. */
-  running?: () => Map<number, DetCbor>;
+  running?: (stages?: boolean) => ActionPage;
 };
+
+/** Share a deadline across overlapping dispatches. Only one listener on the
+ * owner operation survives a progress reply, however many phones retry. */
+function launchWait(completion: Promise<ActionPage>, slow: Promise<void>) {
+  let announced = false;
+  let pending: PromiseWithResolvers<ActionPage | undefined> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const finish = (page?: ActionPage) => {
+    clearTimeout(timer);
+    pending?.resolve(page);
+    pending = undefined;
+  };
+  void slow.then(() => {
+    announced = true;
+    finish();
+  });
+  void completion.then(finish, error => {
+    clearTimeout(timer);
+    pending?.reject(error);
+    pending = undefined;
+  });
+  return () => {
+    if (announced) return Promise.resolve(undefined);
+    if (!pending) {
+      pending = Promise.withResolvers<ActionPage | undefined>();
+      timer = setTimeout(finish, startAnswerMs);
+    }
+    return pending.promise;
+  };
+}
 
 const TODO_PRIORITY: Record<string, number> = {
   start_review: 1,
@@ -274,7 +355,7 @@ function formatTodoAction(todo: ThreadTodo, todos: ConnectTodoPort) {
       : undefined;
     const executionMode = threadTodoSeenExecutionMode(action);
     const nativeMode = threadTodoSeenNativeAccessMode(action);
-    return tuple("start_thread", "Start thread", undefined, undefined,
+    return tuple("start_thread", isDreamingBuilderKey(todo.key) ? "Start repair" : "Start thread", undefined, undefined,
       preview, promptHash,
       action.backend ?? todo.dispatchDefaults?.thread.backend,
       action.title ? boundedText(action.title, 160) : undefined,
@@ -287,7 +368,7 @@ function formatTodoAction(todo: ThreadTodo, todos: ConnectTodoPort) {
       action.target.title ? boundedText(action.target.title, 160) : undefined);
   }
   if (action.type === "mark_dependency_done") {
-    return tuple("mark_dependency_done", "Mark done");
+    return tuple("mark_dependency_done", "Release wait");
   }
   if (action.type === "add_forge_hands_off_rule") {
     return tuple("add_forge_hands_off_rule", "Add rule", boundedText(action.repository, 240));
@@ -295,14 +376,17 @@ function formatTodoAction(todo: ThreadTodo, todos: ConnectTodoPort) {
   return undefined;
 }
 
-function todoRow(todo: ThreadTodo, thread: NavigationThreadSummary, todos: ConnectTodoPort) {
-  const projectLabel = sanitizeProjectDisplayName(todo.targetProject?.label, { projectKey: todo.targetProject?.key })
-    ?? sanitizeProjectDisplayName(todo.sourceProject?.label, { projectKey: todo.sourceProject?.key });
+/** One card as a phone lists it. Its prompt is a preview; CONNECT v11 reads the whole one. */
+export function connectTodoRow(todo: ThreadTodo, thread: NavigationThreadSummary, todos: ConnectTodoPort) {
+  const project = todo.targetProject ?? todo.sourceProject;
+  const projectLabel = sanitizeProjectDisplayName(project?.label, { projectKey: project?.key });
   const action = formatTodoAction(todo, todos);
   const githubOnlyNote = !action && todo.ciApprovals?.length
     ? ["Review on GitHub:", ...todo.ciApprovals.slice(0, 2).map(e => e.url)].join(" ")
     : undefined;
-  const detailText = [todo.detail, githubOnlyNote].filter(Boolean).join("\n") || undefined;
+  const repeat = phoneRepeat(todo);
+  const detailText = repeat ? repeat.detail + "\nRead the adopted rule on the owning computer before marking Done. Dismiss stops reminders for this repeat."
+    : [todo.detail, githubOnlyNote].filter(Boolean).join("\n") || undefined;
   const steps = todo.items?.length
     ? todo.items.slice(0, 32).map(step => tuple(step.id, boundedText(step.text, 300), step.checked, step.prerequisite || undefined))
     : undefined;
@@ -312,7 +396,7 @@ function todoRow(todo: ThreadTodo, thread: NavigationThreadSummary, todos: Conne
     todo.threadId,
     thread.title ? boundedText(thread.title, 160) : undefined,
     projectLabel ? boundedText(projectLabel, 100) : undefined,
-    boundedText(todo.title, 200),
+    boundedText(repeat?.title ?? todo.title, 200),
     detailText ? boundedText(detailText, 1000) : undefined,
     todo.kind,
     BigInt(todo.updatedAt),
@@ -337,12 +421,16 @@ function buildLocalThreadLookup(index: Inventory): (backend: string, threadId: s
   };
 }
 
+function todoRefusal(error: ThreadTodoError): ConnectRefusal {
+  return error.code === "conflict" ? E.ERR_CONFLICT
+    : error.code === "not_found" ? E.ERR_RESOURCE_NOT_FOUND : E.ERR_INVALID_REQUEST;
+}
+
 /** What a caller learns when an action fails. The message is for its operator. */
 export function actionRefusal(error: unknown): { code: E; message?: string } {
   const message = error instanceof Error ? boundedText(error.message, 240) : undefined;
   if (error instanceof ThreadTodoError) {
-    return { message, code: error.code === "conflict" ? E.ERR_CONFLICT
-      : error.code === "not_found" ? E.ERR_RESOURCE_NOT_FOUND : E.ERR_INVALID_REQUEST };
+    return { message, code: todoRefusal(error) };
   }
   if (error instanceof Error && "wireCode" in error && typeof error.wireCode === "number") {
     return { code: error.wireCode as E, message };
@@ -366,36 +454,37 @@ function parseTodoRevisionMs(value: unknown): number | undefined {
   return Number.isSafeInteger(ms) && ms >= 0 ? ms : undefined;
 }
 
-function makeReceiptSnapshot(params: {
+function startingSnapshot(params: {
   requestId: string;
   localId: string;
   hash: Buffer;
   tag: string;
   target: ReadonlyMap<number, DetCbor>;
-  result?: Map<number, DetCbor>;
   acceptedAt: number;
-  updatedAt: number;
-  running?: boolean;
+  /** The steps, for a phone that asked. */
+  stages?: readonly ThreadStartupStage[];
 }) {
-  // A clock can go back while a start runs.
-  const updatedAt = Math.max(params.acceptedAt, params.updatedAt);
   const snapshot = tuple(
     params.requestId,
     params.localId,
     params.hash,
-    params.running ? "dispatching" : "completed",
+    "dispatching",
     params.acceptedAt,
-    updatedAt,
-    updatedAt + 3600_000,
+    // The answer's own time dates the step that is still running.
+    params.stages ? Math.min(Math.max(params.acceptedAt, Date.now()), params.acceptedAt + connectLifetimeMs) : params.acceptedAt,
+    params.acceptedAt + connectLifetimeMs,
     undefined,
-    params.result,
-    params.running ? undefined : "completed",
+    undefined,
+    undefined,
     params.tag,
     params.target,
   );
-  const epoch = createHash("sha256").update(encodeCbor(snapshot)).digest().readBigUInt64BE();
-  snapshot.set(13, tuple(epoch, 0n));
-  return snapshot;
+  const at = (ms: number) => Math.max(0, Math.round(ms));
+  const steps = new Map(params.stages && [[receiptStagesField, params.stages.map(({ id, startedAt, endedAt, outcome }) =>
+    tuple(id, at(startedAt), endedAt === undefined ? undefined : at(endedAt), outcome))]]);
+  const epoch = createHash("sha256").update(encodeCbor(new Map([...snapshot, ...steps]))).digest().readBigUInt64BE();
+  // The keys of a record go up, so the steps come after the snapshot.
+  return new Map([...snapshot, [13, tuple(epoch, 0n)] as const, ...steps]);
 }
 
 type Collection = Parameters<Read>[0];
@@ -407,14 +496,17 @@ type Collection = Parameters<Read>[0];
 export class ConnectActions {
   private readonly verifying = new Map<string, { pr: PrSummary; result: Promise<Observation | undefined> }>();
   private readonly collections = createCollectionService();
-  // Bounded per caller. A busy phone never evicts another one's receipts,
-  // which would let that phone's retry run a second time.
-  private readonly receipts = new Map<string, Map<string, CachedCommand>>();
+  // Only pre-admission diagnostics. Losing one cannot authorize a second effect.
+  private readonly refused = new Map<string, { hash: Buffer; error: unknown; expires: number }>();
+  // A phone following a slow start still needs its live diagnostic. Only
+  // the durable receipt can establish completion or authorize this lookup.
+  private readonly setupMessages = new Map<string, { threadId: string; message: string; expires: bigint }>();
   private readonly inFlight = new Map<string, RunningCommand>();
 
   /** An action reports the thread it changed, or nothing for the whole list. */
   constructor(private readonly port: ConnectActionsPort,
-    private readonly changed: (backend?: string, threadId?: string) => void) {}
+    private readonly changed: (backend?: string, threadId?: string) => void,
+    private readonly monotonic = () => performance.now()) {}
 
   private async inventory(signal: AbortSignal) {
     const index = await this.port.index(signal);
@@ -519,6 +611,44 @@ export class ConnectActions {
     if (!(scope instanceof Map) || !this.port.todos) return failure(E.ERR_SCOPE_DENIED);
     const index = await this.inventory(abort);
     let list: readonly ThreadTodo[];
+    const dreaming = scope.get(1) === "feed" && scope.get(2) === "connect-dreaming";
+    if (dreaming || scope.get(1) === "feed" && scope.get(2) === "connect-factory") {
+      if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
+      // The normal feed enriches every card with provider defaults. Only
+      // the reviewed Inbox item needs those settings here.
+      const cards = this.port.inbox?.todos() ?? await this.port.todos.list();
+      abort.throwIfAborted();
+      if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
+      if (dreaming && !this.port.dreaming) return failure(E.ERR_SCOPE_DENIED);
+      const running = (id: string) => !!this.port.todos?.isRunning?.(id);
+      const now = Date.now(), viewerOnly = this.port.startsThroughViewer?.();
+      const factory = factoryFeed(index, dreaming ? [] : cards,
+        this.port.factoryRuns?.() ?? [], running, opaqueConnectProjectKey, now, viewerOnly);
+      const feed: import("@pwragent/shared/contracts/pwf3-registry").ConnectDreamingRow[] = dreaming
+        ? [...dreamingFeed(index, cards, this.port.dreaming!(cards), running, opaqueConnectProjectKey, now, viewerOnly), ...factory]
+        : factory;
+      // Prefer proposals and holds ahead of recent thread activity. Leave room
+      // for the collection envelope even for multibyte titles and checklists.
+      const rows: DetCbor[] = [];
+      let budget = 180 * 1024;
+      for (const entry of feed) {
+        const row = tuple(entry.kind, entry.title, entry.projectKey, entry.project, entry.updatedAt,
+          entry.detail, entry.todoId, entry.state, entry.steps, entry.until,
+          entry.scope, entry.source, entry.count, entry.coverage,
+          entry.child && tuple(entry.child.threadId, entry.child.backend), entry.scanScopes);
+        budget -= encodeCbor(row).length;
+        if (budget < 0 || rows.length === 100) break;
+        rows.push(row);
+      }
+      const snapshot = projectCollection(rows, 1n, undefined, { scope, metadata: tuple(feed.length) });
+      if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
+      return this.collections.read("connect:" + caller.receipts, request, {
+        ...deniedSources,
+        [Id.THREAD_TODOS]: () => ({
+          ...snapshot, epoch: Buffer.from(snapshot.revision).readBigUInt64BE(), seq: 0n,
+        }),
+      }, page, true);
+    }
     if (scope.get(1) === "feed" && scope.get(2) === "connect") {
       list = await this.port.todos.list();
     } else {
@@ -549,7 +679,7 @@ export class ConnectActions {
       if (pa !== pb) return pa - pb;
       return b.item.updatedAt - a.item.updatedAt || a.item.id.localeCompare(b.item.id);
     });
-    const rows = openTodos.slice(0, 100).map(({ item, thread }) => todoRow(item, thread, this.port.todos!));
+    const rows = openTodos.slice(0, 100).map(({ item, thread }) => connectTodoRow(item, thread, this.port.todos!));
     const snapshot = projectCollection(rows, 1n);
     abort.throwIfAborted();
     if (!caller.allows(3n)) return failure(E.ERR_SCOPE_DENIED);
@@ -592,83 +722,106 @@ export class ConnectActions {
     }, page, true);
   }
 
-  private remember(caller: string, key: string, entry: CachedCommand) {
-    const receipts = this.receipts.get(caller) ?? new Map<string, CachedCommand>();
-    // Keep the callers in order of use, and drop the least recent one.
-    this.receipts.delete(caller);
-    this.receipts.set(caller, receipts);
-    receipts.set(key, entry);
-    if (receipts.size > maxReceipts) receipts.delete(receipts.keys().next().value!);
-    if (this.receipts.size > maxReceiptCallers) this.receipts.delete(this.receipts.keys().next().value!);
-  }
-
   /** Run one action at most once per request ID, or look up its receipt. */
   async command(tag: ConnectActionTag, dispatch: boolean, args: ReturnType<typeof record>, caller: ConnectCaller) {
-    if (!caller.allows(15n) || args.get(2) !== caller.owner || args.has(dispatch ? 8 : 5)
-      || (tag === "thread.create" ? !this.port.createThread || !this.port.backends : !this.port.todos)) {
+    if (!this.port.actionReceipts || !caller.allows(15n)
+      || (tag === "thread.create" ? !this.port.prepareThread || !this.port.backends : !this.port.todos)) {
       throw refusal(E.ERR_SCOPE_DENIED);
     }
-    const requestId = string(args.get(3));
+    const command = dispatch ? validatePwf3Request("command.dispatch", args) : undefined;
+    const identity = command ? commandIdentity(command) : validatePwf3Request("command.receipt", args);
+    if (identity.tag !== tag || identity.callerScope !== undefined || identity.owner !== caller.owner) throw refusal(E.ERR_SCOPE_DENIED);
+    const request: ConnectActionRequest = identity;
+    const { requestId } = request;
     if (!hostId.test(requestId)) throw refusal(E.ERR_INVALID_REQUEST);
-    const target = record(args.get(dispatch ? 6 : 4));
-    // The receipt namespace covers every authority that attested the phone.
-    const cacheKey = `${caller.receipts}:${tag}:${requestId}`;
-    const existing = this.receipts.get(caller.receipts)?.get(cacheKey);
+    const target = record(args.get((dispatch ? dispatchKeys : lookupKeys).target));
+    const cacheKey = actionIdentity(caller.receipts, request);
+    const receipts = receiptOperation(() => this.port.actionReceipts!());
     const pending = this.inFlight.get(cacheKey);
-    if (!dispatch) {
-      if (pending?.running) return pending.running();
-      if (!existing) throw refusal(E.ERR_RESOURCE_NOT_FOUND);
-      if (!("snapshot" in existing)) throw existing.refused;
-      return existing.snapshot;
+    const targetBytes = Buffer.from(encodeCbor(target));
+    const failed = this.refused.get(cacheKey);
+    // Until this handler claims the request, another handler can win with
+    // different input or a different target. Its receipt takes precedence.
+    if (!command) {
+      const existing = pending?.running && pending.claimed
+        ? undefined : receiptOperation(() => receipts.lookup(cacheKey, request));
+      if (existing) {
+        const setup = this.setupMessages.get(cacheKey);
+        if (existing.tag === "thread.create" && existing.result?.codexEnvironmentStartupFailure && setup
+          && setup.expires === existing.expiresAtMs && setup.threadId === existing.result.threadId) {
+          const result = existing.result;
+          return recovered({ ...existing, result: { ...result,
+            codexEnvironmentStartupFailure: { ...existing.result.codexEnvironmentStartupFailure, message: setup.message },
+          } });
+        }
+        return recovered(existing);
+      }
+      if (pending && !pending.target.equals(targetBytes)) throw refusal(E.ERR_CONFLICT);
+      if (pending?.running) return pending.running(args.has(lookupStagesField));
+      if (failed && failed.expires > Date.now()) throw failed.error;
+      throw refusal(E.ERR_RESOURCE_NOT_FOUND);
     }
-    const createdAt = args.get(4);
-    const hash = args.get(5);
-    const input = record(args.get(7));
-    const digest = createHash("sha256").update(encodeCbor(tuple(tag, caller.owner,
-      undefined, undefined, undefined, target, input))).digest();
-    if (!(hash instanceof Uint8Array) || !digest.equals(hash)
-      || typeof createdAt !== "number" || !Number.isSafeInteger(createdAt)) {
-      throw refusal(E.ERR_INVALID_REQUEST);
-    }
-    const known = pending ?? existing;
-    if (known && !known.hash.equals(digest)) throw refusal(E.ERR_CONFLICT);
-    if (pending) return this.answer(pending);
-    // A start that failed made no thread, so the same request may try again.
-    if (existing && "snapshot" in existing) return existing.snapshot;
+    const createdAt = Number(command.createdAtMs);
+    const input = record(args.get(dispatchKeys.typedInput));
+    const digest = createHash("sha256").update(encodeCbor(dispatchHashInput(command))).digest();
+    if (!digest.equals(command.payloadHash) || !Number.isSafeInteger(createdAt)) throw refusal(E.ERR_INVALID_REQUEST);
+    const lookup = () => receiptOperation(() => receipts.lookup(cacheKey, request, digest));
+    const existing = pending?.claimed ? undefined : lookup();
+    if (existing) return recovered(existing);
+    if (pending && !pending.hash.equals(digest)) throw refusal(E.ERR_CONFLICT);
+    if (pending) return this.answer(pending, caller, lookup);
+    if (failed && failed.expires > Date.now() && !failed.hash.equals(digest)) throw refusal(E.ERR_CONFLICT);
     // A phone that chooses its settings also follows a slow start's receipt.
-    const follows = tag === "thread.create" && [...launchInputs].some(field => input.has(field));
-    if (follows && [...this.inFlight.values()].filter(({ running }) => running).length >= maxStarting) {
-      throw Object.assign(new Error(`This computer is already starting ${maxStarting} threads. Try again when one is ready.`),
+    const choice = command.tag === "thread.create" ? launchChoice(command.typedInput) : undefined;
+    const follows = choice !== undefined;
+    if (this.inFlight.size >= maxActions) {
+      if (!follows) throw refusal(E.ERR_OVERLOADED_BUSY);
+      throw Object.assign(new Error("This computer is busy with other actions. Try again shortly."),
         { wireCode: E.ERR_OVERLOADED_BUSY });
     }
 
     // Decouple accepted in-flight mutation from the first stream's abort signal
     // so an idempotent retry coalesced onto `inFlight` still settles cleanly.
-    const opSignal = AbortSignal.timeout(30_000);
+    const budget = command.tag === "todo.action" && command.typedInput.voiceStart ? 120_000 : preparationMs;
+    const deadline = this.monotonic() + budget;
+    const controller = new AbortController();
+    const opSignal = controller.signal;
+    const timeout = Promise.withResolvers<never>();
+    const timer = setTimeout(() => {
+      const error = refusal(E.ERR_DEADLINE_EXCEEDED);
+      timeout.reject(error);
+      controller.abort(error);
+    }, budget);
     const acceptedAt = Date.now();
+    let following = false;
+    let attemptedClaim = false;
+    let work: CommandWork | undefined;
+    let terminalRefusal: ThreadTodoError | undefined;
+    let stages: ConnectThreadStart["stages"];
+    const slow = Promise.withResolvers<void>();
+    const claim = () => {
+      if (opSignal.aborted || this.monotonic() >= deadline) throw refusal(E.ERR_DEADLINE_EXCEEDED);
+      if (!caller.allows(15n)) throw refusal(E.ERR_SCOPE_DENIED);
+      // From this point only the durable claim governs the effect. Its
+      // completion can take longer than the preparation deadline.
+      clearTimeout(timer);
+      attemptedClaim = true;
+      const admission = receiptOperation(() => receipts.claim(cacheKey, request, digest, createdAt, acceptedAt));
+      if (admission.prior) return recovered(admission.prior);
+      work = admission.work;
+    };
+    const complete = (result: Map<number, DetCbor>) => recovered(receipts.complete(work!, { result }));
     const execute = async (): Promise<Map<number, DetCbor>> => {
-      if (tag === "thread.create") {
-        // Target must be this exact owner. Input may only specify backend,
-        // projectKey (or "scratch"), model, optional title, and from v10 the
-        // launch settings that `admitLaunch` checks. Never cwd.
-        if (target.size !== 1 || target.get(1) !== caller.owner) {
-          throw Object.assign(new Error("Owner target mismatch"), { wireCode: E.ERR_SCOPE_DENIED });
-        }
-        for (const key of input.keys()) {
-          if ((key < 1 || key > lastPlainLaunchField) && !launchInputs.has(key)) {
-            throw Object.assign(new Error("Disallowed thread creation option"), { wireCode: E.ERR_SCOPE_DENIED });
-          }
-        }
-        const backendRaw = string(input.get(1));
+      if (command.tag === "thread.create") {
+        if (command.target.owner !== caller.owner) throw refusal(E.ERR_SCOPE_DENIED);
+        const { backend: backendRaw, projectKey: projectKeyRaw } = command.typedInput;
         const availableBackends = await this.port.backends!();
         opSignal.throwIfAborted();
         if (!isAppServerBackendKind(backendRaw) || !availableBackends.some(b => b.id === backendRaw)) {
           throw Object.assign(new Error("Selected provider is unavailable on this computer."), { wireCode: E.ERR_INVALID_REQUEST });
         }
-        const projectKeyRaw = input.has(2) ? string(input.get(2)) : undefined;
-        const model = input.has(3) ? string(input.get(3)).trim() || undefined : undefined;
-        const title = input.has(4) ? string(input.get(4)).trim().slice(0, 200) || undefined : undefined;
-        const choice = launchChoice(input);
+        const model = command.typedInput.model?.trim() || undefined;
+        const title = boundedText(command.typedInput.title?.trim() ?? "", 200) || undefined;
         const worktree = choice?.workMode === "worktree";
         let cwd: string | undefined;
         let project: { key: string; label?: string } | undefined;
@@ -691,7 +844,7 @@ export class ConnectActions {
         if (!caller.allows(15n)) {
           throw Object.assign(new Error("Send permission revoked"), { wireCode: E.ERR_SCOPE_DENIED });
         }
-        const created = await this.port.createThread!({
+        const start = await this.port.prepareThread!({
           backend: backendRaw,
           projectKey: project?.key,
           projectLabel: project?.label,
@@ -700,15 +853,41 @@ export class ConnectActions {
           title,
           ...(choice ? { choice } : {}),
         });
-        this.changed();
-        const result = tuple(created.threadId, created.backend, created.executionMode);
-        if (created.setupFailure) {
-          const { message, phase, worktreeCleanupAvailable } = created.setupFailure;
-          result.set(createdSetupFailureField, tuple(boundedText(message, 500) || "Setup failed.", phase, worktreeCleanupAvailable));
+        const prior = claim();
+        if (prior) return prior;
+        if (start.stages) {
+          stages = start.stages;
+          slow.resolve();
         }
-        return makeReceiptSnapshot({
-          requestId, localId: caller.owner, hash: digest, tag, target, result, acceptedAt, updatedAt: Date.now(),
-        });
+        // Use the same typed owner handler as native peers with only the prepared
+        // creation port installed. Retain the principal's original durable claim.
+        const progress = await commandHandlers["thread.create"]({
+          async threadCreate(_target, _input, context) {
+            context.recheck?.();
+            const { threadId, backend, executionMode, setupFailure } = await start();
+            return { state: "completed", outcome: "completed", result: {
+              threadId, backend, executionMode,
+              ...(setupFailure && { codexEnvironmentStartupFailure: {
+                ...setupFailure, message: boundedText(setupFailure.message, 500) || "Setup failed.",
+              } }),
+            } };
+          },
+        }, command, {
+          authenticatedOrigin: caller.origin ?? caller.receipts, callerNamespace: caller.receipts,
+          grants: 15n, role: Pwf3PeerRole.client,
+          recheck() { if (!caller.allows(15n)) throw refusal(E.ERR_SCOPE_DENIED); },
+        }, work!);
+        this.changed();
+        const created = progress.result;
+        if (!created || progress.state !== "completed" || progress.outcome !== "completed") throw unconfirmed();
+        const result = encodeValue(commands["thread.create"].result, created);
+        const receipt = receipts.complete(work!, { result });
+        if (following && created.codexEnvironmentStartupFailure) {
+          this.setupMessages.set(cacheKey, { threadId: created.threadId,
+            message: created.codexEnvironmentStartupFailure.message, expires: receipt.expiresAtMs });
+          if (this.setupMessages.size > 128) this.setupMessages.delete(this.setupMessages.keys().next().value!);
+        }
+        return recovered(receipt);
       }
 
       // All to-do commands must bind a verified local thread scope.
@@ -732,9 +911,28 @@ export class ConnectActions {
         throw Object.assign(new Error("Invalid card revision"), { wireCode: E.ERR_INVALID_REQUEST });
       }
       const todos = this.port.todos!;
+      const run = async <T>(operation: () => Promise<T>) => {
+        try {
+          return await operation();
+        } catch (error) {
+          if (error instanceof ThreadTodoError) {
+            receipts.complete(work!, { refused: todoRefusal(error) });
+            terminalRefusal = error;
+          }
+          throw error;
+        }
+      };
       let result: Map<number, DetCbor>;
       if (tag === "todo.resolve") {
-        const res = await todos.resolve({ id: itemId, backend: backendRaw, threadId, revision, status: "dismissed" });
+        const reopen = input.get(todoReopenField);
+        if (reopen !== undefined && reopen !== true) {
+          throw Object.assign(new Error("Invalid to-do change"), { wireCode: E.ERR_INVALID_REQUEST });
+        }
+        const prior = claim();
+        if (prior) return prior;
+        const res = await run(() => todos.resolve({
+          id: itemId, backend: backendRaw, threadId, revision, status: reopen ? "open" : "dismissed",
+        }));
         result = tuple(todoRevisionBytes(res.updatedAt));
       } else if (tag === "todo.check") {
         const sep = itemId.indexOf(":");
@@ -744,11 +942,15 @@ export class ConnectActions {
         }
         const todoId = itemId.slice(0, sep);
         const stepId = itemId.slice(sep + 1);
-        const res = await todos.check({ id: todoId, stepId, backend: backendRaw, threadId, revision, checked });
+        const prior = claim();
+        if (prior) return prior;
+        const res = await run(() => todos.check({ id: todoId, stepId, backend: backendRaw, threadId, revision, checked }));
         result = tuple(todoRevisionBytes(res.updatedAt));
       } else if (tag === "todo.deploy") {
         const url = string(input.get(3));
-        const res = await todos.approveCi({ id: itemId, backend: backendRaw, threadId, revision, url });
+        const prior = claim();
+        if (prior) return prior;
+        const res = await run(() => todos.approveCi({ id: itemId, backend: backendRaw, threadId, revision, url }));
         result = tuple(todoRevisionBytes(res.updatedAt));
       } else {
         const actionId = string(input.get(3));
@@ -773,48 +975,81 @@ export class ConnectActions {
             nativeAccessMode: startRec.has(5) ? string(startRec.get(5)) : "none",
           };
         }
-        const res = await todos.runAction({ id: itemId, backend: backendRaw, threadId, revision, actionId, start });
+        const ref = command.tag === "todo.action" && command.typedInput.voiceStart;
+        const phoneStart = ref && caller.bindStart?.(ref);
+        if (ref && (!phoneStart || ref.operation !== requestId || !start || start.executionMode !== "default"
+          || start.nativeAccessMode !== "none")) throw refusal(E.ERR_SCOPE_DENIED);
+        const prior = claim();
+        if (prior) return prior;
+        const res = await run(() => todos.runAction({ id: itemId, backend: backendRaw, threadId, revision, actionId, start,
+          ...(phoneStart && { phoneStart }) }));
         const started = res.startedThread ? tuple(
           res.startedThread.backend,
           res.startedThread.threadId,
           res.startedThread.instanceId,
           res.startedThread.instanceLabel ? boundedText(res.startedThread.instanceLabel, 120) : undefined,
-          res.startedThread.setupFailure ? boundedText(res.startedThread.setupFailure, 500) : undefined,
+          res.startedThread.setupFailure ? setupLabel(res.startedThread.setupFailure) : undefined,
         ) : undefined;
         result = tuple(todoRevisionBytes(res.updatedAt), started, res.result ? boundedText(res.result, 1000) : undefined);
       }
       this.changed(backendRaw, threadId);
-      return makeReceiptSnapshot({
-        requestId, localId: caller.owner, hash: digest, tag, target, result, acceptedAt, updatedAt: Date.now(),
-      });
+      return complete(result);
     };
 
-    // The outcome is kept here, not by whoever waits: the phone may be gone.
+    this.refused.delete(cacheKey);
+    const completion = Promise.race([execute(), timeout.promise]).catch((error: unknown) => {
+      if (work && (!terminalRefusal || error !== terminalRefusal)) throw unconfirmed();
+      if (!attemptedClaim) {
+        // A competing handler may have won while this one was preparing.
+        if (!caller.allows(15n)) throw refusal(E.ERR_SCOPE_DENIED);
+        const prior = lookup();
+        if (prior) return recovered(prior);
+      }
+      if (follows && !work) {
+        this.refused.set(cacheKey, { hash: digest, error, expires: acceptedAt + connectLifetimeMs });
+        if (this.refused.size > 128) this.refused.delete(this.refused.keys().next().value!);
+      }
+      throw error;
+    }).finally(() => {
+      clearTimeout(timer);
+      this.inFlight.delete(cacheKey);
+    });
     const job: RunningCommand = {
-      hash: digest,
-      promise: execute().then(snapshot => {
-        this.remember(caller.receipts, cacheKey, { hash: digest, snapshot });
-        return snapshot;
-      }, (refused: unknown) => {
-        if (follows) this.remember(caller.receipts, cacheKey, { hash: digest, refused });
-        throw refused;
-      }).finally(() => this.inFlight.delete(cacheKey)),
-      ...(follows ? { running: () => makeReceiptSnapshot({
-        requestId, localId: caller.owner, hash: digest, tag, target, acceptedAt,
-        updatedAt: Date.now(), running: true,
-      }) } : {}),
+      hash: digest, target: targetBytes,
+      get claimed() { return work !== undefined; },
+      wait: follows ? launchWait(completion, slow.promise) : () => completion,
+      ...(follows ? { running: (ask = false) => {
+        following = true;
+        return startingSnapshot({ requestId, localId: caller.owner, hash: digest, tag, target, acceptedAt,
+          ...(ask && { stages: stages?.() ?? [] }) });
+      } } : {}),
     };
     this.inFlight.set(cacheKey, job);
-    return this.answer(job);
+    return this.answer(job, caller, lookup);
   }
 
   /** The result, or for a new thread that takes a while, that it is still starting. */
-  private answer(job: RunningCommand): Promise<Map<number, DetCbor>> {
-    const { promise, running } = job;
-    if (!running) return promise;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => resolve(running()), startAnswerMs);
-      void promise.then(resolve, reject).finally(() => clearTimeout(timer));
+  private async answer(job: RunningCommand, caller: ConnectCaller, lookup: () => Receipt | undefined) {
+    const result = await job.wait().catch((error: unknown) => {
+      // Once claimed, loss of the caller's grant cannot prove there was no effect.
+      if (!caller.allows(15n)) throw job.claimed ? unconfirmed() : refusal(E.ERR_SCOPE_DENIED);
+      // A replacement session can still read the winner when the session
+      // that began preparation has disconnected. Never inherit its grant.
+      if (!job.claimed && refusalCode(error) === E.ERR_SCOPE_DENIED) {
+        const prior = lookup();
+        if (prior) return recovered(prior);
+      }
+      throw error;
     });
+    if (!caller.allows(15n)) {
+      if (result || job.claimed) throw unconfirmed();
+      throw refusal(E.ERR_SCOPE_DENIED);
+    }
+    if (result) return result;
+    if (!job.claimed) {
+      const prior = lookup();
+      if (prior) return recovered(prior);
+    }
+    return job.running!();
   }
 }

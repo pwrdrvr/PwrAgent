@@ -1,10 +1,13 @@
-import { createAppMetricsReader } from "../shell/diagnostics/app-metrics";
+import * as appMetrics from "../shell/diagnostics/app-metrics";
 import { migrateHotCpuCaptureRules } from "@pwragent/shared/hot-cpu-rules";
 import type { HotCpuRuleMatch } from "../../shared/hot-cpu-profile";
+import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createTemporaryTestDirectory } from "../shell/testing/test-harness";
-import type { ProcessMetric } from "electron";
+import type { ProcessMetric, WebContents } from "electron";
+import { writeRendererHeapSnapshot } from "../shell/diagnostics/heap-snapshot-file";
+import { pruneDiagnosticCaptures } from "../diagnostics/diagnostic-capture-retention";
 import { resolveHotCpuProfileConfig } from "../diagnostics/hot-cpu-profile-config";
 import { ChromiumTrace, ChromiumTraceExportError } from "../diagnostics/chromium-trace";
 import { createHotCpuProfileSession } from "../diagnostics/hot-cpu-profile-session";
@@ -1250,7 +1253,7 @@ describe("HotCpuProfiler", () => {
     });
     if (!created.ok) throw new Error(created.message);
     const { target } = createTarget();
-    const getAppMetrics = createAppMetricsReader(() => [{
+    const getAppMetrics = appMetrics.createAppMetricsReader(() => [{
       ...createMetric(80),
       cpu: { percentCPUUsage: 80, idleWakeupsPerSecond: 0 },
     }], Date.now);
@@ -1436,6 +1439,74 @@ describe("HotCpuProfiler", () => {
       ]),
     );
   });
+
+  it.each(["memory-limit", "write-failure"] as const)(
+    "expires only complete hot CPU profiles after a heap %s",
+    async (outcome) => {
+      const workspace = await createTemporaryTestDirectory();
+      cleanups.push(workspace.cleanup);
+      const config = createEnabledConfig(workspace.path, {
+        PWRAGENT_HOT_CPU_PROFILING_HEAP_SNAPSHOT: "1",
+        PWRAGENT_HOT_CPU_PROFILING_HEAP_SNAPSHOT_LIMIT: "1",
+      });
+      const created = await createHotCpuProfileSession({
+        config,
+        versions: { appVersion: "test", electronVersion: "test", chromeVersion: "test", nodeVersion: "test" },
+      });
+      if (!created.ok) throw created.cause;
+      const { target } = createTarget();
+      const skipped = outcome === "memory-limit";
+      const metric = createMetric(0);
+      if (skipped) metric.memory.workingSetSize = 3 * 1024 * 1024;
+      const reading = vi.spyOn(appMetrics, "readAppMetrics").mockReturnValue({
+        metrics: [metric], capturedAtMs: 0, cpuEstimates: new Map(),
+      });
+      onTestFinished(() => { reading.mockRestore(); });
+      const nativeWrite = vi.fn(async () => { throw new Error("out of memory during write"); });
+      const contents = Object.assign(new EventEmitter(), {
+        ...target, isCrashed: () => false, takeHeapSnapshot: nativeWrite,
+      });
+      target.takeHeapSnapshot.mockImplementation(async (filePath) => {
+        await writeRendererHeapSnapshot(contents as unknown as WebContents, filePath);
+      });
+      const metrics = [createMetric(0, 100), createMetric(4, 101.5), createMetric(4, 103)];
+      const written = deferred();
+      const limitReached = vi.fn();
+      const startedAt = Date.now();
+      let tick = 0;
+      vi.useFakeTimers();
+      const profiler = createProfiler({
+        config, target, session: created.session,
+        getAppMetrics: () => [metrics.shift() ?? createMetric(0)],
+        now: () => new Date(startedAt + tick++ * 2_000),
+        logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        onHeapSnapshotLimitReached: limitReached,
+        onProfileWritten: () => written.resolve(),
+      });
+      await profiler.start();
+      for (const sample of [1, 2, 3]) {
+        await vi.advanceTimersByTimeAsync(sample === 1 ? config.startDelayMs : config.intervalMs);
+        await samplesOf(profiler).waitForCount(sample);
+      }
+      await vi.advanceTimersByTimeAsync(config.profileDurationMs);
+      await written.promise;
+      await profiler.stop("test-complete");
+      vi.useRealTimers();
+
+      expect(target.takeHeapSnapshot).toHaveBeenCalledOnce();
+      expect(limitReached).toHaveBeenCalledOnce();
+      const events = (await fs.readFile(created.session.eventsPath, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(nativeWrite).toHaveBeenCalledTimes(skipped ? 0 : 1);
+      expect.soft(events).toContainEqual(expect.objectContaining({
+        type: skipped ? "heap-snapshot-skipped" : "heap-snapshot-failed",
+        detail: expect.objectContaining({ phase: "start", ...(skipped ? { reason: "memory-limit" } : {}) }),
+      }));
+      expect(await pruneDiagnosticCaptures(config.outputRoot, 1, startedAt + 86_400_000)).toBe(skipped ? 1 : 0);
+    },
+  );
 
   it("captures bounded heap snapshots around a hot CPU profile", async () => {
     const workspace = await createTemporaryTestDirectory();

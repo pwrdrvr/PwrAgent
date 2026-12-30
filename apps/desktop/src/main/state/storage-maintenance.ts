@@ -27,6 +27,7 @@ export function readStorageMaintenance(db: Database.Database): StorageMaintenanc
       antigravityRolloutsCompactionAttemptedAt: Number.isFinite(value.antigravityRolloutsCompactionAttemptedAt)
         ? value.antigravityRolloutsCompactionAttemptedAt : undefined,
       antigravityRolloutsCompacted: value.antigravityRolloutsCompacted === true ? true : undefined,
+      legacyToolHistoryRetired: value.legacyToolHistoryRetired === true ? true : undefined,
     };
   } catch { return {}; }
 }
@@ -173,6 +174,25 @@ export function observeStorageArchive(db: Database.Database, backend: string, th
   }
 }
 
+// Metadata predating backend attribution belongs to Codex. A peer can update
+// the payload without replacing the original indexed thread_id. Require both
+// identities to agree and never settle a charge against another provider.
+const REMOVABLE_GATE = `(
+  CASE WHEN json_valid(gate.payload) THEN
+    COALESCE(json_extract(gate.payload, '$.backend'), json_extract(gate.payload, '$.captureBackend'), 'codex') = @backend
+    AND COALESCE(json_extract(gate.payload, '$.threadId'), gate.thread_id) = gate.thread_id
+    AND (
+      json_type(gate.payload, '$.helperUsage.tokenUsage') IS NOT 'object'
+      OR EXISTS (SELECT 1 FROM thread_usage_lines AS line
+        WHERE line.backend=@backend AND line.thread_id=gate.thread_id AND line.status!='superseded'
+          AND line.source_item_id='system:token-miser:' || gate.object_id)
+      OR EXISTS (SELECT 1 FROM thread_usage_lines AS line
+        WHERE line.backend=@backend AND line.parent_thread_id=gate.thread_id AND line.status!='superseded'
+          AND line.source_item_id='system:token-miser:' || gate.object_id)
+    )
+  ELSE @backend='codex' END
+)`;
+
 export function eligibleStorageThreads(db: Database.Database, archived: StorageThreadIdentity[], now: number): StorageThreadIdentity[] {
   // Archive receipts preserve the grace period, not a permanent cleanup queue.
   // Probe the detail indexes without loading payloads; completed archives drop
@@ -184,19 +204,10 @@ export function eligibleStorageThreads(db: Database.Database, archived: StorageT
       AND (
         EXISTS (SELECT 1 FROM thread_tool_invocation_alerts WHERE backend=@backend AND thread_id=@threadId)
         OR EXISTS (SELECT 1 FROM thread_tool_invocations WHERE backend=@backend AND thread_id=@threadId)
+        OR EXISTS (SELECT 1 FROM thread_tool_turn_summaries WHERE backend=@backend AND thread_id=@threadId)
         OR EXISTS (SELECT 1 FROM thread_tool_analysis WHERE backend=@backend AND thread_id=@threadId)
-        OR (@backend='codex' AND (
-          EXISTS (SELECT 1 FROM token_miser_objects AS gate WHERE gate.thread_id=@threadId AND (
-            CASE WHEN json_valid(gate.payload) THEN json_type(gate.payload, '$.helperUsage.tokenUsage') IS NOT 'object' ELSE 1 END
-            OR EXISTS (SELECT 1 FROM thread_usage_lines AS line
-              WHERE line.backend='codex' AND line.thread_id=gate.thread_id AND line.status!='superseded'
-                AND line.source_item_id='system:token-miser:' || gate.object_id)
-            OR EXISTS (SELECT 1 FROM thread_usage_lines AS line
-              WHERE line.backend='codex' AND line.parent_thread_id=gate.thread_id AND line.status!='superseded'
-                AND line.source_item_id='system:token-miser:' || gate.object_id)
-          ))
-          OR EXISTS (SELECT 1 FROM token_miser_observations WHERE thread_id=@threadId)
-        ))
+        OR (@backend='codex' AND EXISTS (SELECT 1 FROM token_miser_observations WHERE thread_id=@threadId))
+        OR EXISTS (SELECT 1 FROM token_miser_objects AS gate WHERE gate.thread_id=@threadId AND ` + REMOVABLE_GATE + `)
       )`);
   return archived.filter((identity) => lookup.get({ backend: identity.backend, threadId: identity.threadId, cutoff: now - STORAGE_GRACE_MS }) !== undefined);
 }
@@ -210,7 +221,7 @@ type StorageDetailSlice = {
   run(limit?: number): { changes: number; more: boolean };
 };
 
-export function createTokenMiserGateSlice(db: Database.Database, threadId: string): StorageDetailSlice {
+export function createTokenMiserGateSlice(db: Database.Database, threadId: string, backend = "codex"): StorageDetailSlice {
   type Candidate = { rowid: number; created_at: number };
   const first = db.prepare(`SELECT rowid, created_at FROM token_miser_objects
     WHERE thread_id=? ORDER BY created_at, rowid LIMIT ?`);
@@ -224,14 +235,8 @@ export function createTokenMiserGateSlice(db: Database.Database, threadId: strin
       + length(CAST(gate.object_id AS BLOB))
       + length(CAST(gate.thread_id AS BLOB))
       + length(CAST(gate.payload AS BLOB)) AS bytes,
-    CASE WHEN json_valid(gate.payload) THEN json_type(gate.payload, '$.helperUsage.tokenUsage') IS NOT 'object' ELSE 1 END
-      OR EXISTS (SELECT 1 FROM thread_usage_lines AS line
-        WHERE line.backend='codex' AND line.thread_id=gate.thread_id AND line.status!='superseded'
-          AND line.source_item_id='system:token-miser:' || gate.object_id)
-      OR EXISTS (SELECT 1 FROM thread_usage_lines AS line
-        WHERE line.backend='codex' AND line.parent_thread_id=gate.thread_id AND line.status!='superseded'
-          AND line.source_item_id='system:token-miser:' || gate.object_id) AS removable
-    FROM json_each(?) AS requested
+    ` + REMOVABLE_GATE + ` AS removable
+    FROM json_each(@requested) AS requested
     CROSS JOIN token_miser_objects AS gate ON gate.rowid=requested.value`);
   const remove = db.prepare("DELETE FROM token_miser_objects WHERE rowid IN (SELECT value FROM json_each(?))");
   let after: Candidate | undefined;
@@ -243,7 +248,7 @@ export function createTokenMiserGateSlice(db: Database.Database, threadId: strin
       if (after && candidates.length < limit) {
         candidates.push(...later.all(threadId, after.created_at, limit - candidates.length) as Candidate[]);
       }
-      const rows = inspect.all(JSON.stringify(candidates.map((row) => row.rowid))) as Array<{
+      const rows = inspect.all({ backend, requested: JSON.stringify(candidates.map((row) => row.rowid)) }) as Array<{
         rowid: number; removable: number; bytes: number;
       }>;
       const byId = new Map(rows.map((row) => [row.rowid, row]));
@@ -328,6 +333,18 @@ export function storageDetailSlices(db: Database.Database, identity: StorageThre
     },
     {
       codexOnly: false,
+      sql: `DELETE FROM thread_tool_turn_summaries WHERE rowid IN (
+        SELECT rowid FROM (
+          SELECT rowid, SUM(bytes) OVER (ORDER BY rowid) AS total_bytes FROM (
+            SELECT rowid, 192 + length(CAST(backend AS BLOB)) + length(CAST(thread_id AS BLOB))
+              + length(CAST(turn_id AS BLOB)) + length(CAST(replays AS BLOB)) + length(CAST(procedures AS BLOB)) AS bytes
+            FROM thread_tool_turn_summaries WHERE backend=? AND thread_id=? LIMIT ?
+          ) WHERE bytes <= 262144
+        ) WHERE total_bytes <= 262144
+      )`,
+    },
+    {
+      codexOnly: false,
       sql: `DELETE FROM thread_tool_analysis WHERE rowid IN (
         SELECT rowid FROM (
           SELECT rowid, SUM(bytes) OVER (ORDER BY rowid) AS total_bytes FROM (
@@ -366,6 +383,6 @@ export function storageDetailSlices(db: Database.Database, identity: StorageThre
       return { changes, more: changes > 0 };
     } };
   });
-  if (identity.backend === "codex") slices.push(createTokenMiserGateSlice(db, identity.threadId));
+  slices.push(createTokenMiserGateSlice(db, identity.threadId, identity.backend));
   return slices;
 }

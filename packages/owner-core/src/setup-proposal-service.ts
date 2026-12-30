@@ -401,11 +401,15 @@ export function createSetupProposalService(ports: SetupPorts): {
     const grants = [...approvableSetupGrants(p.plan), ...offeredSetupGrants(p.plan)].filter(grant =>
       input.grants.includes(grant) && !p.plan.prerequisites.some(blocker => blocker.grant === grant));
     if (!grants.length && (p.plan.requiredGrants.length || setupNeedsInput(p.plan))) throw new SetupDecisionRefused("Select at least one unblocked grant.");
-    const { dailyUsd, decisionMaxUsd, turnMaxUsd } = input.spending ?? {};
-    const spending = dailyUsd === undefined && decisionMaxUsd === undefined && turnMaxUsd === undefined ? undefined : {
-      ...(turnMaxUsd === undefined ? {} : { turnMaxUsd }),
-      ...(dailyUsd === undefined ? {} : { dailyUsd }), ...(decisionMaxUsd === undefined ? {} : { decisionMaxUsd }),
-    };
+    const { dailyUsd, decisionMaxUsd, turnMaxUsd, codingBudgetMode } = input.spending ?? {};
+    const spending = dailyUsd === undefined && decisionMaxUsd === undefined && turnMaxUsd === undefined && codingBudgetMode === undefined
+      ? undefined
+      : {
+        ...(turnMaxUsd === undefined ? {} : { turnMaxUsd }),
+        ...(codingBudgetMode === undefined ? {} : { codingBudgetMode }),
+        ...(dailyUsd === undefined ? {} : { dailyUsd }),
+        ...(decisionMaxUsd === undefined ? {} : { decisionMaxUsd }),
+      };
     // Refuse before claiming the proposal, so a mistyped amount leaves it open.
     const problem = setupSpendingError(p.plan, grants, spending);
     if (problem) throw new SetupDecisionRefused(problem);

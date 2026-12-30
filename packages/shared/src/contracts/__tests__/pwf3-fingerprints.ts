@@ -19,7 +19,7 @@ export function fingerprints(operations: readonly Operation[], portable = false)
       // Strip only the negotiated tail for the historical comparison.
       // The unmodified descriptor is independently pinned in extensions.
       const tail = ["tcp.declareLink", "tcp.stopServer", "todo.change", "operator.respond", "research.apply", "notifications.change",
-        "messaging.unbind", "setup.decide"];
+        "messaging.unbind", "setup.decide", "git.merge"];
       if (key === "events.subscribe/command" && value?.kind === "tagged" && value.name === "tag"
         && tail.every((tag, i) => value.cases.at(i - tail.length)?.[0] === tag)) {
         return { ...value, cases: value.cases.slice(0, -tail.length) };
@@ -30,11 +30,31 @@ export function fingerprints(operations: readonly Operation[], portable = false)
       })) {
         return { ...value, variants: value.variants.slice(0, -tail.length) };
       }
+      if (key === "resource.prepare" && value?.kind === "union" && value.variants.length === 4
+        && value.variants[3].fields?.length === 3 && value.variants[3].fields[0].name === "visualizationPath"
+        && value.variants[3].fields[1].key === 9 && value.variants[3].fields[2].key === 10
+        && value.variants[3].fields[0].key === 8) {
+        return { ...value, variants: value.variants.slice(0, -1) };
+      }
+      // Keep the published u32 arm of file.push receipts, including nested events.
+      if ((key === "command.dispatch/file.push" || key === "command.receipt/file.push" || key === "events.subscribe/command")
+        && value?.kind === "union" && value.variants.length === 2
+        && value.variants[1].kind === "integer" && value.variants[1].min === 2 ** 32
+        && value.variants[1].max === Number.MAX_SAFE_INTEGER) return value.variants[0];
       // Checkout v2 adds a disjoint second result for the authority's
       // queued, rejected and granted outcomes. Pin the entire original arm.
       if (value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "authorityOutcome"
         && (key.includes("/checkout.") || key === "events.subscribe/command")) return value.variants[0];
+      if ((key === "domain.read/git.workingState" || key === "domain.read/git.diff" || key === "events.subscribe/git")
+        && value?.kind === "union" && value.variants.length === 2) {
+        const fields = value.variants[1].fields;
+        if (fields?.[1]?.name === "selected" || fields?.[0]?.name === "workspace" || fields?.[0]?.name === "patch"
+          || (key === "events.subscribe/git" && fields?.[2]?.name === "thread")) return value.variants[0];
+      }
+      if (key === "domain.read/git.preflight" && value?.kind === "union"
+        && (value.variants[1]?.type?.fields?.[0]?.name === "gitThread"
+          || (value.variants.length === 3 && value.variants[2]?.fields?.[1]?.name === "proposal"))) return value.variants[0];
       if ((key.includes("/git.") || key === "events.subscribe/command") && value?.kind === "union"
         && value.variants.length === 2 && ["scheduledCount", "gitThread", "gitPolicy", "gitMerge", "gitAction", "gitResult", "fingerprint", "watchCommand", "automation", "resolutions"].includes(
           value.variants[1].fields?.[0]?.name,
@@ -54,6 +74,9 @@ export function fingerprints(operations: readonly Operation[], portable = false)
         && value.variants[1].fields?.[0]?.name === "dependencyMutation") return value.variants[0];
       if (key === "command.dispatch/turn.control" && value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "operation") return value.variants[0];
+      if ((key === "command.dispatch/tcp.declareLink" || key === "command.receipt/tcp.declareLink")
+        && value?.kind === "union" && value.variants.length === 2
+        && value.variants[1].fields?.[0]?.name === "refusalReason") return value.variants[0];
       if ((key === "command.dispatch/turn.start" || key === "command.receipt/turn.start" || key === "events.subscribe/command")
         && value?.kind === "union" && value.variants.length === 2
         && value.variants[1].fields?.[0]?.name === "refusalReason") return value.variants[0];
@@ -69,6 +92,10 @@ export function fingerprints(operations: readonly Operation[], portable = false)
 // Filtering fields, never renumbering them, also catches insertions that
 // displaced existing keys. The unfiltered signature pins each new type.
 const optionalSuffixes = new Map([
+  ["command.dispatch/tcp.declareLink", ["refusalReason/3"]],
+  ["command.receipt/tcp.declareLink", ["refusalReason/3"]],
+  ["command.dispatch/file.push", []],
+  ["command.receipt/file.push", []],
   ["collection.read/12", ["dependencySelection/3"]],
   ["command.dispatch/admin.peerPolicy", ["assignedRole/4", "sequence/5"]],
   ["command.dispatch/admin.membership", ["declaredRole/3", "assignedRole/2"]],
@@ -76,20 +103,26 @@ const optionalSuffixes = new Map([
   ["command.dispatch/dependency.write", ["dependencyReply/2"]],
   ["command.receipt/dependency.write", ["dependencyReply/2"]],
   // Subscriptions embed the THREAD_LIST descriptor, but only one-shot reads can use knownRange.
-  ["collection.read/1", ["projectPicker/4", "archiveLookup/4", "headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37", "knownRange/9"]],
-  ["events.subscribe/collection", ["projectPicker/4", "archiveLookup/4", "dependencySelection/3", "inspect/4", "inspection/10", "scheduleSelection/3", "action/6", "headCommit/19", "launch/2", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37", "knownRange/9"]],
+  ["collection.read/1", ["projectPicker/4", "archiveLookup/4", "headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37", "knownRange/9", "scheduledReturn/69"]],
+  ["events.subscribe/collection", ["projectPicker/4", "archiveLookup/4", "dependencySelection/3", "inspect/4", "inspection/10", "scheduleSelection/3", "action/6", "headCommit/19", "launch/2", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37", "knownRange/9", "scheduledReturn/69"]],
   ["collection.read/10", ["scheduleSelection/3", "action/6"]],
   ["command.dispatch/schedule.upsert", ["scheduleWrite/5"]],
   ["collection.read/6", ["inspect/4", "inspection/10"]],
   ["collection.read/13", ["desktop/6"]],
   ["directory", ["desktop/6"]],
-  ["command.dispatch/turn.start", ["durableFiles/4", "refusalReason/5", "durableFiles/22", "connectImages/23", "messagingOrigin/24", "causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
+  ["command.dispatch/turn.start", ["durableFiles/4", "refusalReason/5", "durableFiles/22", "connectImages/23", "messagingOrigin/24", "joinRunning/25", "causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
+  ["command.dispatch/todo.action", ["voiceStart/5"]],
+  ["command.dispatch/todo.resolve", ["reopen/3"]],
+  ["command.dispatch/thread.create", ["stages/14"]],
+  ["command.receipt/thread.create", ["stages/6", "stages/14"]],
+  ["domain.read/queue.lookup", ["stages/14"]],
   ["command.dispatch/turn.steer", ["messagingOrigin/9", "causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
   ["command.dispatch/turn.queue", ["causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
   ["command.dispatch/queue.edit", ["causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
   ["command.receipt/turn.start", ["durableFiles/4", "refusalReason/5"]],
   ["domain.read/git.status", ["directoryRefresh/2"]],
   ["domain.read/git.pullRequests", ["refreshIntent/4", "pullRefresh/3"]],
+  ["events.subscribe/git", []],
   ["domain.read/git.workingState", ["refreshTrigger/4", "scheduled/3"]],
   ["domain.read/git.forge", ["forgeRead/4", "forgeReply/3"]],
   ["domain.read/git.commits", ["unpublished/4", "worktreeCommits/3"]],
@@ -103,11 +136,12 @@ const optionalSuffixes = new Map([
   ["command.receipt/git.resolveWake", ["results/2"]],
   ["command.dispatch/git.detach", ["provider/3", "detached/2"]],
   ["command.receipt/git.detach", ["detached/2"]],
+  ["domain.read/tcp.servers", ["shortLived/3", "shortLived/4"]],
   ["domain.read/navigation.launchpad", ["configuration/3", "configuration/7"]],
   ["domain.read/launchpad.status", ["creationStatus/2"]],
   ["command.dispatch/launchpad.ensure", ["ensure/1", "ensured/2"]],
   ["command.receipt/launchpad.ensure", ["ensured/2"]],
-  ["command.dispatch/launchpad.materialize", ["fullAccess/31", "causalMessagingSource/4", "causalMessagingAmbiguous/5"]],
+  ["command.dispatch/launchpad.materialize", ["fullAccess/31", "causalMessagingSource/4", "causalMessagingAmbiguous/5", "pwragentOrigin/20", "voiceStart/21"]],
   ["command.dispatch/handoff.send", ["fullAccess/8"]],
   ["command.dispatch/launchpad.manage", ["creationStatus/2"]],
   ["command.receipt/launchpad.manage", ["creationStatus/2"]],
@@ -150,6 +184,7 @@ const optionalSuffixes = new Map([
   ["command.dispatch/git.remove", []],
   ["command.receipt/git.remove", []],
   ["domain.read/git.preflight", []],
+  ["command.dispatch/git.merge", ["voiceCard/4"]],
   ["command.dispatch/git.autoDispatch", ["autoFix/2"]],
   ["command.receipt/git.autoDispatch", ["autoFix/2"]],
   ["command.dispatch/git.cancelDispatch", ["cancellation/2"]],
@@ -184,8 +219,8 @@ const optionalSuffixes = new Map([
   ["domain.read/admin.hostPolicy", ["facts/1", "facts/3"]],
   ["domain.read/tcp.services", ["thread/3", "declarations/4", "declarations/3"]],
   ["domain.read/thread.admission", ["ownerAdmission/3", "admissionState/4"]],
-  ["domain.read/navigation.workspace", ["states/3", "git/4", "threadGitStates/16", "pageIdentity/10", "identity/11", "directoryFields/9", "backends/17", "providers/18", "headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37"]],
-  ["domain.read/search.metadata", ["threadFilter/8", "jump/9", "rankedMetadata/10", "jumpResults/4", "matches/5", "headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37"]],
+  ["domain.read/navigation.workspace", ["states/3", "git/4", "threadGitStates/16", "pageIdentity/10", "identity/11", "directoryFields/9", "backends/17", "providers/18", "headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37", "ownerPageBase/11", "ownerPagePatch/12", "scheduledReturn/69"]],
+  ["domain.read/search.metadata", ["threadFilter/8", "jump/9", "rankedMetadata/10", "jumpResults/4", "matches/5", "headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37", "scheduledReturn/69"]],
   ["command.dispatch/directory.remove", ["placementInput/2", "placementResult/2"]],
   ["command.receipt/directory.remove", ["placementResult/2"]],
   ["command.dispatch/directory.archive", ["placementInput/2", "placementResult/2"]],
@@ -264,7 +299,7 @@ const optionalSuffixes = new Map([
   ["domain.read/files.recent", ["references/4", "recentFiles/3"]],
   ["domain.read/mcp.connections", ["mcpDetails/3", "connectionPage/3"]],
   ["domain.read/mcp.threadConnections", ["mcpDetails/4", "mcpSelection/3"]],
-  ["domain.read/mcp.describe", ["mcpDetails/4", "mcpReport/3"]],
+  ["domain.read/mcp.describe", ["mcpDetails/4", "mcpAuthorizationFailures/5", "mcpReport/3"]],
   ["domain.read/mcp.servers", ["mcpDetails/4", "mcpInventory/3"]],
   ["domain.read/mcp.app", ["invocation/2", "mcpDocument/3"]],
   ["command.dispatch/mcp.configure", ["mcpOptions/2", "mcpSelection/2"]],
@@ -323,7 +358,7 @@ const optionalSuffixes = new Map([
   ["command.receipt/outpost.modelSync", ["sync/2"]],
   ["command.dispatch/outpost.update", ["details/2", "installation/2"]],
   ["command.receipt/outpost.update", ["installation/2"]],
-  ["events.subscribe/command", ["viewer/2", "assignedRole/2", "dependencyReply/2", "durableFiles/4", "refusalReason/5", "reply/2", "sync/2", "installation/2", "placementResult/2",
+  ["events.subscribe/command", ["stages/6", "stages/14", "viewer/2", "assignedRole/2", "dependencyReply/2", "durableFiles/4", "refusalReason/5", "reply/2", "sync/2", "installation/2", "placementResult/2",
     "reviewResult/2", "recoveryResult/2", "compactResult/2", "rewindResult/2", "undoneAt/2", "designationResult/2", "memoryVersion/2", "mcpSelection/2", "toolReply/2", "queueResult/2", "dispatched/2", "configured/2",
     "trustResult/2", "assignments/2", "entries/2", "intakeResult/2",
     "controlResult/2", "stoppedAt/2", "dismissedCount/2", "modeResult/2", "queuedMode/2",
@@ -331,11 +366,11 @@ const optionalSuffixes = new Map([
     "ensured/2", "creationStatus/2", "attachedDirectory/2", "detachedDirectory/2",
     "terminated/2", "watchResult/2", "configured/2", "results/2", "detached/2",
     "autoFix/2", "cancellation/2", "acceptance/2", "environmentResult/2", "runtimeResult/2", "modelResult/2", "answered/2", "approved/2"]],
-  ["events.subscribe/dashboard", ["access/3", "name/4", "version/5"]],
+  ["events.subscribe/dashboard", ["access/3", "name/4", "version/5", "inbox/6"]],
   ["thread.subscribe/thread", ["status/4"]],
-  ["thread.describe", ["headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37"]],
+  ["thread.describe", ["inspection/6", "inspection/10", "headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37", "scheduledReturn/56", "scheduledReturn/86"]],
   ["search.threads", ["headCommit/19", "mergeProtectionBlocked/36", "viewerCanMergeAsAdmin/37"]],
   ["resource.prepare", ["preview/5", "offset/6", "maxBytes/7", "media/3"]],
-  ["thread.history", ["desktop/5", "images/6"]],
+  ["thread.history", ["desktop/5", "images/6", "working/7", "earlierRevision/8", "pictures/9", "activity/10", "steps/11"]],
   ["collection.read/2", ["launch/2"]],
 ]);

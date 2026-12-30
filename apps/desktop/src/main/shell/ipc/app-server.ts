@@ -5,6 +5,7 @@ import type { FactoryAdmission } from "@pwragent/owner-core/factory-admission";
 import { LiveCollections } from "../../app-server/pwf3-live-collections";
 import { localAttentionOrder } from "../../app-server/pwf3-attention-order";
 import { readPwf3Selection, readPwf3DetailPage, readPwf3DirectoryGitStatus, readPwf3Queue, readPwf3QueueGeneration, readPwf3QueueMode, readPwf3Scheduled } from "../../app-server/pwf3-owner-projections";
+import { getDesktopMessagingRuntime } from "../../messaging/messaging-runtime";
 import { localThreadTodoOperations } from "../../thread-todos/thread-todo-operations";
 import { describeThreadIpc, readCollectionIpc, readRemoteCollectionIpc } from "../../app-server/pwf3-collection-ipc";
 import { NavigationWindowPageDeltas } from "../../app-server/navigation-window-page-deltas";
@@ -58,7 +59,7 @@ import {
 } from "../../app-server/thread-pending-wakes";
 import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../../../shared/ipc";
 import { readAutomationSavings } from "../../automation-savings/summary";
-import { readDreamingSchedule } from "../../storage/desktop-automation-savings";
+import { readDreamingSchedule, readDreamingSchedules } from "../../storage/desktop-automation-savings";
 import { AUTOMATION_SAVINGS_CHANNEL, WORKFLOW_CHANNEL, DREAMING_CHANNEL, DREAMING_SCHEDULE_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL } from "../../../shared/ipc";
 import { THREAD_FAMILY_PRICING_READ_CHANNEL } from "../../../shared/ipc";
 import {
@@ -84,7 +85,7 @@ import type {
 
 import { listingDiagnostics, listingRequestFields } from "../../diagnostics/listing-diagnostics";
 
-import { navigationIpcFailure } from "../../../shared/navigation-ipc-result";
+import { navigationIpcFailure, typedNavigationCode, type ThreadReadIpcResult } from "../../../shared/navigation-ipc-result";
 import { WireErrorCode, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { NavigationAttentionViewLeases } from "../../app-server/navigation-attention-view-leases";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
@@ -106,7 +107,6 @@ import {
   type PersistThreadUsageActivityRequest,
   type PersistThreadUsageActivityResponse,
   type AppServerReadThreadRequest,
-  type AppServerReadThreadResponse,
   type GetThreadFileDiffRequest,
   type GetThreadFileDiffResponse,
   type HandoffThreadWorkspaceRequest,
@@ -288,7 +288,7 @@ import { NAVIGATION_UNDO_THREAD_PLACEMENT_CHANNEL } from "../../../shared/ipc";
 import { APP_SERVER_LIST_SKILLS_CHANNEL, APP_SERVER_GET_PR_ACTIVITY_CHANNEL, APP_SERVER_GET_PR_AUTO_DISPATCH_BUDGET_STATUS_CHANNEL, APP_SERVER_RESUME_PR_AUTO_DISPATCH_BUDGET_CHANNEL, APP_SERVER_GET_CODEX_RESTART_STATUS_CHANNEL, APP_SERVER_RESTART_CODEX_CHANNEL, APP_SERVER_GET_THREAD_ARCHIVE_SWEEP_STATUS_CHANNEL, APP_SERVER_RUN_THREAD_ARCHIVE_SWEEP_CHANNEL, APP_SERVER_GET_AUTOMATIC_ARCHIVE_RETIRED_NOTICE_CHANNEL, APP_SERVER_DISMISS_AUTOMATIC_ARCHIVE_RETIRED_NOTICE_CHANNEL, BUNDLED_GIT_LFS_ADVISORY_ACK_CHANNEL, BUNDLED_GIT_LFS_ADVISORY_EVENT_CHANNEL, GITHUB_PR_AUTHENTICATION_FAILURE_ACK_CHANNEL, GITHUB_PR_AUTHENTICATION_FAILURE_EVENT_CHANNEL, APP_SERVER_LIST_THREADS_CHANNEL, THREAD_SEARCH_CHANNEL, THREAD_SEARCH_PROGRESS_CHANNEL, THREAD_SEARCH_CANCEL_CHANNEL, APP_SERVER_ARCHIVE_THREAD_CHANNEL, APP_SERVER_ARCHIVE_WORKTREE_CHANNEL, APP_SERVER_HANDOFF_THREAD_WORKSPACE_CHANNEL, APP_SERVER_MOVE_THREAD_TO_MAIN_CHECKOUT_CHANNEL, APP_SERVER_READ_THREAD_WORKTREE_LOCK_CHANNEL, APP_SERVER_REMOVE_LOCKED_THREAD_WORKTREES_CHANNEL, APP_SERVER_RECREATE_THREAD_WORKTREE_CHANNEL, APP_SERVER_PERSIST_THREAD_USAGE_ACTIVITY_CHANNEL, APP_SERVER_RESOLVE_MISSING_CODEX_THREADS_CHANNEL, APP_SERVER_RESTORE_THREAD_CHANNEL, APP_SERVER_RESTORE_WORKTREE_CHANNEL, APP_SERVER_RENAME_THREAD_CHANNEL, APP_SERVER_READ_THREAD_CHANNEL, APP_SERVER_INSPECT_TOKEN_MISER_OUTPUT_CHANNEL, APP_SERVER_ANALYZE_THREAD_TOOL_HISTORY_CHANNEL, APP_SERVER_GET_THREAD_FILE_DIFF_CHANNEL, THREAD_MIGRATION_LIST_SOURCES_CHANNEL, THREAD_MIGRATION_LIST_SOURCE_THREADS_CHANNEL, THREAD_MIGRATION_RETRY_CHANNEL, THREAD_MIGRATION_START_CHANNEL, NAVIGATION_GET_GH_STATUS_CHANNEL, NAVIGATION_GET_GLAB_STATUS_CHANNEL, NAVIGATION_REFRESH_DIRECTORY_GIT_STATUSES_CHANNEL, NAVIGATION_REFRESH_THREAD_GIT_WORKING_STATE_CHANNEL, NAVIGATION_RESOLVE_EDIT_COMMIT_STATES_CHANNEL, NAVIGATION_LIST_WORKTREE_OTHER_CHANGES_CHANNEL, NAVIGATION_GET_WORKTREE_OTHER_CHANGE_DIFF_CHANNEL, NAVIGATION_LIST_WORKTREE_UNPUBLISHED_COMMITS_CHANNEL, NAVIGATION_GET_WORKTREE_UNPUBLISHED_COMMIT_DIFF_CHANNEL, NAVIGATION_READ_WORKTREE_IMAGE_CHANNEL, FEDERATION_JUMP_SEARCH_CHANNEL, FEDERATION_JUMP_SEARCH_PROGRESS_CHANNEL, NAVIGATION_ADD_REMOTE_THREAD_PIN_CHANNEL, NAVIGATION_ATTACH_DIRECTORY_TO_THREAD_CHANNEL, NAVIGATION_DETACH_DIRECTORY_FROM_THREAD_CHANNEL, NAVIGATION_REMOVE_REMOTE_THREAD_PIN_CHANNEL, NAVIGATION_HAS_REMOTE_THREAD_PIN_CHANNEL, NAVIGATION_SET_REMOTE_THREAD_LOCAL_PIN_CHANNEL, NAVIGATION_DETACH_THREAD_PR_CHANNEL, NAVIGATION_PROBE_PR_POLLING_AFTER_RECONNECT_CHANNEL, NAVIGATION_REFRESH_THREAD_PRS_CHANNEL, NAVIGATION_SET_PR_POLLING_FOCUS_CHANNEL, TRANSCRIPT_SET_PULL_REQUESTS_CHANNEL, TRANSCRIPT_PULL_REQUEST_STATUSES_CHANNEL, TRANSCRIPT_SET_FORGE_REFERENCES_CHANNEL, TRANSCRIPT_FORGE_REFERENCE_STATUSES_CHANNEL, NAVIGATION_REORDER_DIRECTORY_PINS_CHANNEL, NAVIGATION_REORDER_THREAD_PINS_CHANNEL, NAVIGATION_MARK_THREAD_SEEN_CHANNEL, NAVIGATION_SET_SUBTHREADS_COLLAPSED_CHANNEL, NAVIGATION_SET_DIRECTORY_PIN_CHANNEL, NAVIGATION_SET_DIRECTORY_THREADS_COLLAPSED_CHANNEL, NAVIGATION_SET_PROJECT_FORGE_AUTOMATION_CHANNEL, NAVIGATION_LIST_PROJECT_HELD_WAKEUPS_CHANNEL, NAVIGATION_RESOLVE_PROJECT_HELD_WAKEUPS_CHANNEL, NAVIGATION_SET_THREAD_PARENT_CHANNEL, NAVIGATION_SET_THREAD_AGENT_CHANNEL, NAVIGATION_SET_THREAD_TOKEN_MISER_CHANNEL, NAVIGATION_SET_THREAD_MONITOR_JOB_SUGGESTIONS_CHANNEL, NAVIGATION_SET_THREAD_JOB_MONITOR_CREATION_CHANNEL, NAVIGATION_SET_THREAD_PIN_CHANNEL, NAVIGATION_SET_THREAD_SETTLED_CHANNEL, NAVIGATION_SETTLE_DIRECTORY_UNPINNED_CHANNEL, NAVIGATION_SET_THREAD_SNOOZE_CHANNEL, NAVIGATION_SET_THREAD_REACTION_CHANNEL, NAVIGATION_SET_THREAD_LOCK_CHANNEL, NAVIGATION_SET_THREAD_CHECKOUT_HIBERNATION_CHANNEL, NAVIGATION_RECENT_THREAD_LOCK_NOTES_CHANNEL, NAVIGATION_REMEMBER_THREAD_LOCK_NOTE_CHANNEL, NAVIGATION_FORGET_THREAD_LOCK_NOTE_CHANNEL, NAVIGATION_SET_THREAD_TOOL_INCIDENT_NOTICE_CHANNEL, NAVIGATION_PENDING_THREAD_SPEND_ALERTS_CHANNEL, NAVIGATION_ACKNOWLEDGE_THREAD_SPEND_ALERT_CHANNEL, NAVIGATION_CONTINUE_THREAD_ENVIRONMENT_STARTUP_CHANNEL, NAVIGATION_ACKNOWLEDGE_THREAD_ENVIRONMENT_FAILURE_CHANNEL, NAVIGATION_SET_ELIGIBLE_THREADS_PR_AUTO_DISPATCH_CHANNEL, NAVIGATION_ENSURE_DIRECTORY_LAUNCHPAD_CHANNEL, NAVIGATION_LIST_MODEL_SETTINGS_RECENTS_CHANNEL, NAVIGATION_LIST_RECENT_FILE_REFERENCES_CHANNEL, NAVIGATION_PICK_DIRECTORY_FROM_DISK_CHANNEL, NAVIGATION_PICK_FILE_FROM_DISK_CHANNEL, NAVIGATION_PICK_REFERENCE_FROM_DISK_CHANNEL, NAVIGATION_INSPECT_PDF_REFERENCE_PATHS_CHANNEL, NAVIGATION_RENDER_COMPOSER_PDF_PREVIEW_CHANNEL, NAVIGATION_READ_TRANSCRIPT_AUDIO_CHANNEL, NAVIGATION_RENDER_TRANSCRIPT_PDF_COVER_CHANNEL, NAVIGATION_OPEN_TRANSCRIPT_PDF_CHANNEL, NAVIGATION_READ_TRANSCRIPT_PDF_CHANNEL, NAVIGATION_RECORD_MODEL_SETTINGS_RECENT_CHANNEL, NAVIGATION_RECORD_RECENT_FILE_REFERENCES_CHANNEL, NAVIGATION_REGISTER_DIRECTORY_FROM_DISK_CHANNEL, NAVIGATION_RESET_DIRECTORY_LAUNCHPAD_CHANNEL, NAVIGATION_SET_BROWSE_MODE_CHANNEL, NAVIGATION_SET_RESUME_STATE_CHANNEL, NAVIGATION_SET_PINNED_GROUP_COLLAPSED_CHANNEL, OWNER_REQUEST_CHANNEL, NAVIGATION_QUERY_RELEASE_CHANNEL, NAVIGATION_ATTENTION_VIEW_RELEASE_CHANNEL, NAVIGATION_REMOVE_DIRECTORY_CHANNEL, NAVIGATION_MARK_DIRECTORY_SEEN_CHANNEL, NAVIGATION_SNAPSHOT_CHANNEL, NAVIGATION_UPDATE_SUBTHREAD_ORDER_CHANNEL, NAVIGATION_UPDATE_DIRECTORY_LAUNCHPAD_CHANNEL } from "../../../shared/ipc";
 import { SCRIPT_WORKBENCH_CHANNEL } from "../../../shared/ipc";
 import { isLocalAutomationsWindowWebContents, isLocalMainWindowWebContents, subscribersForChannel } from "../window-channels";
-import { registerFactoryIpcHandlers, disposeFactoryIpcHandlers } from "./factory-ipc";
+import { registerFactoryIpcHandlers, disposeFactoryIpcHandlers, isLocalFactoryOperator } from "./factory-ipc";
 import { registerThreadMaintenanceIpc, unregisterThreadMaintenanceIpc } from "./thread-maintenance-ipc";
 import { registerWorktreeReflinkIpc, unregisterWorktreeReflinkIpc } from "./worktree-reflink-ipc";
 import { registerProjectForgeLinksIpc, unregisterProjectForgeLinksIpc } from "./project-forge-links-ipc";
@@ -771,15 +771,22 @@ export function registerAppServerIpcHandlers(
     async (
       _event,
       request: AppServerReadThreadRequest
-    ): Promise<AppServerReadThreadResponse> => {
-      return await timeStartupProfileOperation({
-        type: "ipc-main:readThread",
-        detail: {
-          backend: request.backend,
-          threadId: request.threadId,
-        },
-        operation: async () => await appServerService.readThread(request),
-      });
+    ): Promise<ThreadReadIpcResult> => {
+      try {
+        return await timeStartupProfileOperation({
+          type: "ipc-main:readThread",
+          detail: {
+            backend: request.backend,
+            threadId: request.threadId,
+          },
+          operation: async () => await appServerService.readThread(request),
+        });
+      } catch (error) {
+        // Electron drops custom Error fields. Preserve a remote owner's
+        // refusal through both bridges, without guessing from the message.
+        if (request.federationTarget?.scope !== "remote" || typedNavigationCode(error) === undefined) throw error;
+        return navigationIpcFailure(error);
+      }
     }
   );
   ipcMain.removeHandler(WORKFLOW_CHANNEL);
@@ -789,11 +796,21 @@ export function registerAppServerIpcHandlers(
     }
     return appServerService.workflow(request);
   });
+  const localDreaming = async <T>(event: IpcMainInvokeEvent, read: () => T) => {
+    const frame = event.senderFrame;
+    if (!isLocalFactoryOperator(event)) throw new Error("Open Dreaming in the local operator window.");
+    const result = await read();
+    if (frame !== event.senderFrame || !isLocalFactoryOperator(event)) throw new Error("Dreaming window changed.");
+    return result;
+  };
   ipcMain.removeHandler(DREAMING_CHANNEL);
-  ipcMain.handle(DREAMING_CHANNEL, (_event, request: import("@pwragent/shared/automation-savings").DreamingRequest) =>
-    appServerService.dreaming(request));
+  ipcMain.handle(DREAMING_CHANNEL, (event, request: import("@pwragent/shared/automation-savings").DreamingRequest) => {
+    return localDreaming(event, () => appServerService.dreaming(request, "operator"));
+  });
   ipcMain.removeHandler(DREAMING_SCHEDULE_CHANNEL);
-  ipcMain.handle(DREAMING_SCHEDULE_CHANNEL, () => readDreamingSchedule());
+  ipcMain.handle(DREAMING_SCHEDULE_CHANNEL, (event, action?: unknown) => {
+    return localDreaming(event, () => action === "list" ? readDreamingSchedules() : readDreamingSchedule());
+  });
   ipcMain.removeHandler(AUTOMATION_SAVINGS_CHANNEL);
   ipcMain.handle(AUTOMATION_SAVINGS_CHANNEL, (_event, request: unknown) => readAutomationSavings(request));
   ipcMain.removeHandler(USAGE_ACTIVITY_READ_CHANNEL);
@@ -1626,6 +1643,8 @@ export function registerAppServerIpcHandlers(
   ipcMain.handle(
     NAVIGATION_PROBE_PR_POLLING_AFTER_RECONNECT_CHANNEL,
     async (): Promise<void> => {
+      // The renderer's `online` event is the app's one network-return signal.
+      getDesktopMessagingRuntime().retryFailedStartsNow();
       await appServerService.probePullRequestPollingAfterReconnect();
     },
   );

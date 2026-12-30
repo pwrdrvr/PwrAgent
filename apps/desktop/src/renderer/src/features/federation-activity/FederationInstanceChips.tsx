@@ -12,6 +12,8 @@ import { CelestialIcon } from "../../icons";
 import { InstanceGlyph } from "../federation/InstanceGlyph";
 import { formatTrafficBytes } from "./format-traffic-bytes";
 import {
+  federationCarrierTag,
+  federationRttLabel,
   federationTransportDetail,
   federationTransportTag,
   federationTransportTone,
@@ -97,9 +99,11 @@ export function federationChipFaceLabel(chip: FederationInstanceChipModel): stri
   return chip.profileName ? `${chip.host} / ${chip.profileName}` : chip.host;
 }
 
-/** The words on a chip's route badge. */
+/** The words on a chip's route badge: the route, then what carries it when this instance holds the link. */
 export function federationChipRoute(chip: FederationInstanceChipModel): string | undefined {
-  return chip.transport === "Via gateway" && chip.viaHost ? `Via ${chip.viaHost}` : chip.transport;
+  if (chip.transport === "Via gateway" && chip.viaHost) return `Via ${chip.viaHost}`;
+  const carrier = chip.connection && federationCarrierTag(chip.connection);
+  return chip.transport && carrier ? `${chip.transport} · ${carrier}` : chip.transport;
 }
 
 /**
@@ -115,8 +119,10 @@ export function federationChipName(chip: FederationInstanceChipModel): string {
 
 function connectionLine(connection: FederationActiveConnection): string | undefined {
   if (connection.direction === "outgoing") {
-    return isPwrDrvrConnectEndpoint(connection.endpoint) ? "Found through PwrDrvr Connect"
-      : connection.endpoint ?? "Endpoint unavailable";
+    if (isPwrDrvrConnectEndpoint(connection.endpoint)) return "Found through PwrDrvr Connect";
+    // A session on another carrier left the socket this URL opened.
+    if (connection.path && connection.endpoint) return `Found through ${connection.endpoint}`;
+    return connection.endpoint ?? "Endpoint unavailable";
   }
   if (connection.via === "cloudflare-tunnel") {
     return connection.reportedClientAddress
@@ -133,7 +139,12 @@ export function federationChipTooltip(
   minute: FederationActivitySeries["windows"]["1m"] | undefined,
   action?: string,
 ): string {
-  const head = [chip.label, federationChipRoute(chip) ?? "Offline", chip.connection?.direction].filter(Boolean).join(" · ");
+  const head = [
+    chip.label,
+    federationChipRoute(chip) ?? "Offline",
+    chip.connection && federationRttLabel(chip.connection),
+    chip.connection?.direction,
+  ].filter(Boolean).join(" · ");
   return [
     head,
     chip.transport ? federationTransportDetail(chip.transport) : undefined,
@@ -148,7 +159,8 @@ export function FederationRouteBadge({ transport, label = transport }: {
   transport: FederationTransportTag;
   label?: string;
 }) {
-  return <span className={`federation-route federation-route--${federationTransportTone(transport)}`}>
+  const via = transport === "Via gateway" ? " federation-route--via" : "";
+  return <span className={`federation-route federation-route--${federationTransportTone(transport)}${via}`}>
     <span aria-hidden="true" className="federation-route__dot" />
     <span className="federation-route__label">{label}</span>
   </span>;

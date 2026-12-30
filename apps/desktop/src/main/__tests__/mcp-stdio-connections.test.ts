@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { connect, createServer, type Socket } from "node:net";
 import os from "node:os";
@@ -45,8 +46,10 @@ if (mode === "exit") {
   process.exit(3);
 }
 let calls = 0;
+let firstTail;
+let skillsPage = 0;
 let buffer = "";
-const send = (message) => process.stdout.write(JSON.stringify(message) + "\n");
+const send = (...messages) => process.stdout.write(messages.map((message) => JSON.stringify(message) + "\n").join(""));
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
   buffer += chunk;
@@ -59,6 +62,126 @@ process.stdin.on("data", (chunk) => {
 });
 process.stdin.on("end", () => process.exit(0));
 function handle(message) {
+  if (mode.startsWith("modern")) {
+    fs.appendFileSync(path.join(pidDir, "wire"), message.method + "\n");
+    const meta = message.params?._meta;
+    const extensions = meta?.["io.modelcontextprotocol/clientCapabilities"]?.extensions;
+    const result = (body, ...notifications) => send(...notifications, { jsonrpc: "2.0", id: message.id, result: { resultType: "complete", ...body } });
+    const fail = () => send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "Unexpected " + message.method } });
+    if (meta?.["io.modelcontextprotocol/protocolVersion"] !== "2026-07-28"
+      || !meta["io.modelcontextprotocol/clientInfo"]?.name || !extensions?.["io.modelcontextprotocol/events"]
+      || !extensions["io.modelcontextprotocol/skills"]) return fail();
+    const uri = "skill://sauromek-play/SKILL.md";
+    const skill = { uri, frontmatter: { name: "sauromek-play", description: "Play." },
+      resources: [{ uri, digest: "sha256:" + "a".repeat(64), size: 5 }] };
+    switch (message.method) {
+      case "server/discover": return result({
+        supportedVersions: ["2026-07-28"],
+        capabilities: { tools: {}, resources: {}, extensions: {
+          ...(mode === "modern-no-events" ? {} : { "io.modelcontextprotocol/events": {} }),
+          "io.modelcontextprotocol/skills": { directoryRead: true },
+        } },
+        _meta: { "io.modelcontextprotocol/serverInfo": { name: "modern", version: "1" } },
+      });
+      case "skills/list":
+        if (mode === "modern-repeat") {
+          if (message.params.cursor === undefined) skillsPage = 0;
+          else if (message.params.cursor !== "page") return fail();
+          const name = ["one", "two", "three"][skillsPage++];
+          return result({ skills: [{ uri: "skill://guide/" + name + "/SKILL.md", frontmatter: { name } }],
+            ...(skillsPage < 3 ? { nextCursor: "page" } : {}) });
+        }
+        if (mode === "modern-changing") {
+          return message.params.cursor === ""
+            ? result({ skills: [{ uri: "github://org/repo/skills/turn/SKILL.md", frontmatter: { name: "turn" } }] })
+            : result({ skills: [skill], nextCursor: "" });
+        }
+        return result({ skills: [skill], ttlMs: 0, cacheScope: "private" });
+      case "skills/get": return result({ skill, ttlMs: 0, cacheScope: "private" });
+      case "resources/read": return result({ contents: [{ uri, text: "Play." }] });
+      case "tools/list": {
+        const inputSchema = { type: "object" };
+        if (mode === "modern-tool-pages" || mode === "modern-endless") {
+          const cursors = [undefined, "", "", "same", "same"];
+          const page = calls++;
+          if (mode === "modern-tool-pages" && message.params.cursor !== cursors[page]) return fail();
+          const tools = page === 2 ? [] : [{ name: "look_" + page, inputSchema }];
+          return result({ tools, nextCursor: mode === "modern-endless" ? "" : cursors[page + 1] });
+        }
+        if (mode.startsWith("modern-overlap")) {
+          if (message.params.cursor === undefined) return result({ tools: [], nextCursor: "same" });
+          if (message.params.cursor !== "same") return fail();
+          if (++calls > 2) return result({ tools: [] });
+          // The older read ends here. The newer read reuses "same" for
+          // one more page, so either reply order can expose a stale commit.
+          const tail = (type) => result({ tools: [{ name: "read", inputSchema, outputSchema: { type } }],
+            ...(type === "string" ? { nextCursor: "same" } : {}) });
+          if (!firstTail) {
+            firstTail = () => tail("integer");
+            return;
+          }
+          if (mode === "modern-overlap-old-first") firstTail();
+          tail("string");
+          if (mode === "modern-overlap-new-first") firstTail();
+          return;
+        }
+        if (mode === "modern-malformed") {
+          return result({ tools: [calls++ === 0
+            ? { name: "read", inputSchema, outputSchema: { type: "integer" } }
+            : { name: "malformed" }] });
+        }
+        if (mode === "modern-broken-ref") {
+          return result({ tools: [{ name: "write", inputSchema, outputSchema: { $ref: "#/$defs/missing" } },
+            { name: "read", inputSchema }] });
+        }
+        if (mode === "modern-changing") {
+          if (message.params.cursor === "") return result({ tools: [{ name: "last", inputSchema }], ttlMs: 60000 });
+          return result({ tools: [{ name: "look_" + (++calls), inputSchema }], nextCursor: "", ttlMs: calls === 1 ? 0 : 60000 });
+        }
+        if (mode === "modern-booleans") {
+          const schema = { type: "object", properties: { anything: true, forbidden: false } };
+          return result({ tools: [{ name: "choice", inputSchema: schema, outputSchema: schema }] });
+        }
+        if (mode === "modern-tuples") {
+          if (message.params.cursor === "end") return result({ tools: [] });
+          return result({ tools: [{ name: "tuple", inputSchema, outputSchema: {
+            type: "array", prefixItems: [{ type: "integer" }], items: false,
+          } }], nextCursor: "end" });
+        }
+        const tools = [{ name: "look", inputSchema }];
+        if (mode !== "modern") tools.push({ name: "ticks", inputSchema, outputSchema: { type: "array", items: { type: "integer" } } });
+        if (mode === "modern-no-events") tools.push({ name: "pwragent_events_list", inputSchema, outputSchema: {
+          $defs: { info: { type: "object", required: ["tick"] } }, anyOf: [{ $ref: "#/$defs/info" }, { type: "null" }],
+        } });
+        return result({ tools });
+      }
+      case "tools/call": {
+        if (message.params.name === "read") return result({ structuredContent: message.params.arguments.value });
+        if (message.params.name === "write") return result({ structuredContent: { written: true } });
+        if (message.params.name === "choice") return result({ structuredContent: message.params.arguments });
+        if (message.params.name === "tuple") return result({ structuredContent: message.params.arguments.values });
+        if (message.params.arguments?.broken) return result({ isError: true, structuredContent: { reason: "paused" },
+          content: [{ type: "text", text: "Game paused" }] });
+        if (message.params.name === "ticks") return result({ structuredContent: [0, 42], content: [{ type: "text", text: "Ticks" }] });
+        if (mode === "modern-no-events") return result({ structuredContent: ++calls === 1 ? { tick: 42 } : null });
+        return result({ content: [{ type: "text", text: message.params.name }] });
+      }
+      case "events/list": return result({ events: [{ name: "game_event", description: "News", delivery: ["poll", "push"],
+        inputSchema: { type: "object" }, payloadSchema: { type: "object" } }], nextCursor: "page2" });
+      case "events/poll": {
+        const { name, cursor } = message.params;
+        if (name !== "game_event" || ![null, "mark", "after-gap"].includes(cursor)) return fail();
+        if (cursor === "mark") return result({ events: [], cursor: "after-gap", truncated: true, hasMore: true, nextPollMs: 0 });
+        // Exercise progress and completion arriving together in one stdout write.
+        const progress = meta.progressToken === undefined ? [] : [{ jsonrpc: "2.0", method: "notifications/progress",
+          params: { progressToken: meta.progressToken, progress: 1, total: 2 } }];
+        return result({ events: cursor === null ? [] : [{ name, eventId: "a", timestamp: "2026-12-01T00:00:00.123Z",
+          data: { tick: 42, message: "Landing" } }], cursor: cursor === null ? "mark" : "next",
+          truncated: false, hasMore: false, nextPollMs: 500 }, ...progress);
+      }
+      default: return fail();
+    }
+  }
   if (mode === "silent" || message.id === undefined) return;
   if (message.method === "initialize") {
     send({ jsonrpc: "2.0", id: message.id, result: {
@@ -288,6 +411,255 @@ afterEach(async () => {
 });
 
 describe.skipIf(process.platform === "win32")("local command MCP connections", () => {
+  it.each(["old-first", "new-first"])("keeps the newer list's validator with identical cursors and %s tail replies", async (order) => {
+    const fixture = makeFixture();
+    const { service } = createService(fixture);
+    const mode = "modern-overlap-" + order;
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: mode, secret: false }]), mcpEvents: true };
+    const { id } = await service.createConnection({ displayName: "Overlap", stdio });
+    const { rpc } = await bridgeFor(service, id, "overlap");
+    const list = (read: string, cursor?: string) => rpc.request("tools/list", { cursor }, undefined, undefined, read);
+    const first = randomUUID();
+    const second = randomUUID();
+    expect(await list(first)).toMatchObject({ nextCursor: "same" });
+    expect(await list(second)).toMatchObject({ nextCursor: "same" });
+    const older = list(first, "same");
+    // The fixture identifies the first tail by arrival, then holds its reply.
+    await waitFor(() => fs.readFileSync(path.join(fixture.pidDir, "wire"), "utf8").split("tools/list").length === 4, "first tail");
+    const newer = list(second, "same");
+    const [, current] = await Promise.all([older, newer]);
+    expect(current).toMatchObject({ nextCursor: "same" });
+    expect(await list(second, "same")).not.toHaveProperty("nextCursor");
+    const call = (value: unknown) => rpc.request("tools/call", { name: "read", arguments: { value } });
+    expect(await call("current")).toMatchObject({ structuredContent: { value: "current" } });
+    await expect(call(42)).rejects.toThrow(/output schema/i);
+  });
+
+  it("retains the previous validator after the SDK rejects a malformed refresh", async () => {
+    const fixture = makeFixture();
+    const { service } = createService(fixture);
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: "modern-malformed", secret: false }]), mcpEvents: true };
+    const { id } = await service.createConnection({ displayName: "Refresh", stdio });
+    const { rpc } = await bridgeFor(service, id, "refresh");
+    await rpc.request("tools/list");
+    await expect(rpc.request("tools/list")).rejects.toThrow();
+    await expect(rpc.request("tools/call", { name: "read", arguments: { value: "invalid" } })).rejects.toThrow(/output schema/i);
+  });
+
+  it("blocks a write with an unusable output schema before dispatch and keeps its siblings usable", async () => {
+    const fixture = makeFixture();
+    const { service } = createService(fixture);
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: "modern-broken-ref", secret: false }]), mcpEvents: true };
+    const { id } = await service.createConnection({ displayName: "Invalid reference", stdio });
+    const { rpc } = await bridgeFor(service, id, "broken-ref");
+    await rpc.request("tools/list");
+    await expect(rpc.request("tools/call", { name: "write" })).rejects.toThrow(/output schema/i);
+    expect(fs.readFileSync(path.join(fixture.pidDir, "wire"), "utf8")).not.toContain("tools/call");
+    expect(await rpc.request("tools/call", { name: "read", arguments: { value: 7 } })).toMatchObject({ structuredContent: { value: 7 } });
+  });
+
+  it("indexes and counts every skill when different pages reuse the same cursor", async () => {
+    const fixture = makeFixture();
+    const { service } = createService(fixture);
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: "modern-repeat", secret: false }]), mcpEvents: true };
+    const { id } = await service.createConnection({ displayName: "Guides", stdio });
+    const { rpc } = await bridgeFor(service, id, "skill-pages");
+    const described = await rpc.request("describe") as { instructions?: string };
+    const inventory = await service.listConnectionTools({ connectionId: id, refresh: true });
+    expect({ lines: described.instructions?.split("\n").slice(1), count: inventory.skillCount }).toEqual({
+      lines: ["one", "two", "three"].map((name) => `- ${name} (skill://guide/${name}/SKILL.md)`),
+      count: 3,
+    });
+  });
+
+  it.each(["modern-outputs", "modern-no-events"])("keeps array tools and their siblings usable through the SDK in %s", async (mode) => {
+    const fixture = makeFixture();
+    const { service } = createService(fixture);
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: mode, secret: false }]), mcpEvents: true };
+    const { id } = await service.createConnection({ displayName: "Game", stdio });
+    const { rpc } = await bridgeFor(service, id, mode);
+    expect(await rpc.request("tools/list")).toMatchObject({
+      tools: [
+        { name: "look" },
+        { name: "ticks", outputSchema: {
+          type: "object", required: ["value"], properties: { value: { type: "array", items: { type: "integer" } } },
+        } },
+        { name: "pwragent_events_list" },
+        ...(mode === "modern-no-events" ? [] : [{ name: "pwragent_events_poll" }]),
+      ],
+    });
+    expect(await rpc.request("tools/call", { name: "ticks" })).toMatchObject({
+      structuredContent: { value: [0, 42] }, content: [{ text: "Ticks" }],
+    });
+    if (mode === "modern-no-events") {
+      // Without the extension, even a colliding name is an ordinary tool.
+      const params = { name: "pwragent_events_list" };
+      expect(await rpc.request("tools/call", params)).toMatchObject({ structuredContent: { tick: 42 } });
+      expect(await rpc.request("tools/call", params)).toMatchObject({ structuredContent: { value: null } });
+    }
+  });
+
+  it("retains boolean subschemas in both directions without losing the rest of the catalog", async () => {
+    const fixture = makeFixture();
+    const { service } = createService(fixture);
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: "modern-booleans", secret: false }]), mcpEvents: true };
+    const { id } = await service.createConnection({ displayName: "Choices", stdio });
+    const { rpc } = await bridgeFor(service, id, "booleans");
+    const schema = { type: "object", properties: { anything: {}, forbidden: { not: {} } } };
+    expect(await rpc.request("tools/list")).toMatchObject({
+      tools: [{ name: "choice", inputSchema: schema, outputSchema: schema },
+        { name: "pwragent_events_list" }, { name: "pwragent_events_poll" }],
+    });
+    const call = (args: Record<string, unknown>) => rpc.request("tools/call", { name: "choice", arguments: args });
+    expect(await call({ anything: null })).toMatchObject({ structuredContent: { anything: null } });
+    await expect(call({ forbidden: 1 })).rejects.toThrow(/output schema/i);
+  });
+
+  it.each([false, true])("validates 2020-12 outputs against the declaring page (read next page: %s)", async (readNextPage) => {
+    const fixture = makeFixture();
+    const { service } = createService(fixture);
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: "modern-tuples", secret: false }]), mcpEvents: true };
+    const { id } = await service.createConnection({ displayName: "Tuples", stdio });
+    const { rpc } = await bridgeFor(service, id, "tuples");
+    const call = (values: unknown[]) => rpc.request("tools/call", { name: "tuple", arguments: { values } });
+    await rpc.request("tools/list");
+    if (readNextPage) await rpc.request("tools/list", { cursor: "end" });
+    expect(await call([1])).toMatchObject({ structuredContent: { value: [1] } });
+    await expect(call([1, 2])).rejects.toThrow(/output schema/i);
+    await expect(call(["bad"])).rejects.toThrow(/output schema/i);
+  });
+
+  it("preserves a structured tool error even when it differs from the success schema", async () => {
+    const fixture = makeFixture();
+    const { service } = createService(fixture);
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: "modern-outputs", secret: false }]), mcpEvents: true };
+    const { id } = await service.createConnection({ displayName: "Game", stdio });
+    const { rpc } = await bridgeFor(service, id, "errors");
+    await rpc.request("tools/list");
+    expect(await rpc.request("tools/call", { name: "ticks", arguments: { broken: true } })).toMatchObject({
+      isError: true, structuredContent: { reason: "paused" }, content: [{ text: "Game paused" }],
+    });
+  });
+
+  it("counts, inventories and searches every tool when pages reuse opaque cursors", async () => {
+    const fixture = makeFixture();
+    let id = "";
+    const { service } = createService(fixture, { readGatewaySelection: async () => [id] });
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: "modern-tool-pages", secret: false }]), mcpEvents: true };
+    const expected = ["look_0", "look_1", "look_3", "look_4", "pwragent_events_list", "pwragent_events_poll"];
+    expect.soft(await service.testStdioConnection({ stdio })).toMatchObject({ ok: true, toolCount: expected.length });
+    id = (await service.createConnection({ displayName: "Game", stdio })).id;
+    await expect.soft(service.listConnectionTools({ connectionId: id })).resolves.toMatchObject({
+      tools: expected, scriptPins: expected.map((toolName) => ({ toolName })),
+    });
+    await expect(service.requestGatewayToolOperation({
+      connectionId: id, scopeKey: JSON.stringify(["gateway", "codex", "pages"]),
+      operation: "gateway/tools/list", signal: new AbortController().signal,
+    })).resolves.toMatchObject(expected.map((toolName) => ({ toolName })));
+  });
+
+  it("does not report a partial Settings count when every tool page has a continuation", async () => {
+    const fixture = makeFixture();
+    const { service } = createService(fixture);
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: "modern-endless", secret: false }]), mcpEvents: true };
+    expect(await service.testStdioConnection({ stdio })).toMatchObject({
+      ok: false, problem: "no_handshake", message: expect.stringContaining("20 pages"),
+    });
+    expect(fs.readFileSync(path.join(fixture.pidDir, "wire"), "utf8").match(/tools\/list/g)).toHaveLength(20);
+  });
+
+  it("follows an empty cursor, refreshes when the first page expires and reuses fresh pages", async () => {
+    const fixture = makeFixture();
+    let id = "";
+    const { service } = createService(fixture, { readGatewaySelection: async () => [id] });
+    const stdio = { ...launch(fixture, [{ name: "FIXTURE_MODE", value: "modern-changing", secret: false }]), mcpEvents: true };
+    expect(await service.testStdioConnection({ stdio })).toMatchObject({ ok: true, toolCount: 4 });
+    id = (await service.createConnection({ displayName: "Game", stdio })).id;
+    const { rpc } = await bridgeFor(service, id, "pages");
+    expect(await rpc.request("describe")).toMatchObject({
+      instructions: expect.stringContaining("github://org/repo/skills/turn/SKILL.md"),
+    });
+    const scopeKey = JSON.stringify(["gateway", "codex", "modern-changing"]);
+    for (const version of [1, 2, 2]) {
+      const tools = await service.requestGatewayToolOperation({
+        connectionId: id, scopeKey, operation: "gateway/tools/list", signal: new AbortController().signal,
+      }) as McpGatewayTool[];
+      expect(tools.map((tool) => tool.toolName)).toEqual(["look_" + version, "last", "pwragent_events_list", "pwragent_events_poll"]);
+    }
+  });
+
+  it("negotiates modern stdio only on opt-in and reads Events through both tool routes on demand", async () => {
+    const fixture = makeFixture();
+    let id = "";
+    const { service, registry } = createService(fixture, { readGatewaySelection: async () => [id] });
+    const base = launch(fixture, [{ name: "FIXTURE_MODE", value: "modern", secret: false }]);
+    const stdio = { ...base, mcpEvents: true };
+    const wire = () => fs.readFileSync(path.join(fixture.pidDir, "wire"), "utf8").trim().split("\n");
+    expect(await service.testStdioConnection({ stdio: base })).toMatchObject({
+      ok: false, problem: "no_handshake", message: expect.stringContaining("turn on MCP Events"),
+    });
+    expect(wire()).toEqual(["initialize"]);
+    expect(await service.testStdioConnection({ stdio })).toMatchObject({
+      ok: true, serverName: "modern", toolCount: 3, eventDiscovery: "available",
+    });
+    id = (await service.createConnection({ displayName: "Game", stdio })).id;
+    expect(registry.get(id)?.stdio?.mcpEvents).toBe(true);
+    const { rpc } = await bridgeFor(service, id, "modern");
+    const uri = "skill://sauromek-play/SKILL.md";
+    expect(await rpc.request("describe")).toMatchObject({ skills: true, instructions: expect.stringContaining(uri) });
+    expect(await rpc.request("skills/get", { uri })).toMatchObject({
+      skill: { resources: [{ uri, digest: "sha256:" + "a".repeat(64), size: 5 }] }, ttlMs: 0, cacheScope: "private",
+    });
+    expect(await rpc.request("resources/read", { uri })).toMatchObject({ contents: [{ uri, text: "Play." }] });
+    expect(await rpc.request("tools/list")).toMatchObject({
+      tools: [{ name: "look" }, { name: "pwragent_events_list" }, { name: "pwragent_events_poll" }],
+    });
+    expect(await rpc.request("tools/call", { name: "look" })).toMatchObject({ content: [{ text: "look" }] });
+    expect(wire().filter((method) => method.startsWith("events/"))).toEqual([]);
+    expect(await rpc.request("tools/call", { name: "pwragent_events_list", arguments: {} }))
+      .toMatchObject({ structuredContent: { events: [{ name: "game_event", delivery: ["poll", "push"] }], nextCursor: "page2" } });
+    const name = "pwragent_events_poll";
+    const onProgress = vi.fn();
+    expect(await rpc.request(
+      "tools/call", { name, arguments: { name: "game_event", cursor: null } },
+      undefined, undefined, undefined, undefined, undefined, onProgress,
+    )).toMatchObject({ structuredContent: { events: [], cursor: "mark" } });
+    expect(onProgress).toHaveBeenCalledWith({ progress: 1, total: 2 });
+    const caller = { backend: "codex", threadId: "modern", turnId: "turn", callId: "call", transport: "codex_dynamic_tool" } as const;
+    const gateway = new McpGatewayToolService({
+      connections: service, selectedConnections: async () => [id], approve: async () => true,
+    });
+    const found = await gateway.search({ query: name }, caller);
+    const tool = found.tools.find((entry) => entry.toolName === name)!;
+    await expect(rpc.request("tools/call", { name, arguments: { name: "game_event", maxEvents: 500 } }))
+      .rejects.toThrow("maxEvents must be an integer from 1 to 100");
+    const skipped = await gateway.call({ ...tool, arguments: { name: "game_event", cursor: "mark", maxEvents: 1 } }, caller);
+    expect(skipped.result.structuredContent).toMatchObject({
+      events: [], cursor: "after-gap", truncated: true, hasMore: true, nextPollMs: 0,
+    });
+    expect(wire().filter((method) => method.startsWith("events/"))).toEqual(["events/list", "events/poll", "events/poll"]);
+    const { result } = await gateway.call({
+      ...tool, arguments: { name: "game_event", cursor: skipped.result.structuredContent!.cursor, maxEvents: 1 },
+    }, { ...caller, callId: "repoll" });
+    expect(result.structuredContent).toMatchObject({
+      cursor: "next", truncated: false, hasMore: false, nextPollMs: 500,
+      events: [{ eventId: "a", timestamp: "2026-12-01T00:00:00.123Z", data: { tick: 42, message: "Landing" } }],
+    });
+    expect(wire().filter((method) => method === "events/poll")).toHaveLength(3);
+    expect(wire().slice(1)).not.toContain("initialize");
+    expect(wire()).not.toContain("notifications/initialized");
+    await service.updateConnection({ connectionId: id, stdio: base });
+    expect(registry.get(id)?.stdio?.mcpEvents).toBeUndefined();
+  });
+
+  it("reports legacy fallback without adding event tools", async () => {
+    const fixture = makeFixture();
+    const { service } = createService(fixture);
+    expect(await service.testStdioConnection({ stdio: { ...launch(fixture), mcpEvents: true } })).toMatchObject({
+      ok: true, serverName: "fixture-files", toolCount: 2, eventDiscovery: "legacy",
+    });
+  });
+
   it("discovers a direct server's skill route without forwarding its instructions or invoking tools", async () => {
     const fixture = makeFixture();
     let id = "";

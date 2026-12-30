@@ -4,7 +4,10 @@ import type {
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadPermissionTransition } from "@pwragent/shared/contracts/navigation";
-import { insertSyntheticEntriesByTime } from "./synthetic-transcript-entries";
+import {
+  insertSyntheticEntriesByTime,
+  type SyntheticTranscriptWindowOptions,
+} from "./synthetic-transcript-entries";
 
 /**
  * Synthetic activity entries built from `permissionTransitionLog` are
@@ -84,12 +87,13 @@ export function buildPermissionTransitionActivityEntries(
 export function injectPermissionTransitions(
   entries: AppServerThreadEntry[],
   transitions: ThreadPermissionTransition[] | undefined,
+  options?: SyntheticTranscriptWindowOptions,
 ): AppServerThreadEntry[] {
   const synthetic = buildPermissionTransitionActivityEntries(transitions);
   if (synthetic.length === 0) {
     return entries;
   }
-  return insertSyntheticEntriesByTime(entries, synthetic);
+  return insertSyntheticEntriesByTime(entries, synthetic, options);
 }
 
 export function isPermissionTransitionEntry(

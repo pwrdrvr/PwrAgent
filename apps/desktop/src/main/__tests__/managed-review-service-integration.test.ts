@@ -1129,18 +1129,10 @@ describe("DesktopBackendRegistry", () => {
       itemId: "managed-review:cmd-1",
     });
 
-    // Streamed accounting is coalesced, so nothing is written on the hot path.
+    // Neither the original nor the mirrored update enters routine history.
     expect(upsertThreadToolInvocation).not.toHaveBeenCalled();
-
     await registry.close();
-
-    // The forwarded copy is a view of activity the child already recorded.
-    // Running it back through the pipeline would bill the same command twice,
-    // so the flush writes the child's row and only the child's row.
-    expect(upsertThreadToolInvocation).toHaveBeenCalledTimes(1);
-    expect(upsertThreadToolInvocation.mock.calls[0]?.[0]).toMatchObject({
-      invocation: { threadId: "managed-review-child" },
-    });
+    expect(upsertThreadToolInvocation).not.toHaveBeenCalled();
   });
 
   it("never mirrors the review sub-agent's own prose onto the reviewed thread", async () => {
@@ -1302,9 +1294,10 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
-  it("enriches default-model managed review cards from durable usage", async () => {
+  it.each([undefined, "configured-alias"])("keeps the reported model across a token-only update and replay (configured: %s)", async (configured) => {
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["thread/start", "turn/start"] },
+      models: [{ id: "configured-alias", label: "Configured", current: true, supportsReasoning: true }],
       startThreadResult: { threadId: "managed-review-child" },
     });
     const overlayStore = createOverlayStoreMock({
@@ -1323,12 +1316,14 @@ describe("DesktopBackendRegistry", () => {
 
     const response = await registry.startReview({
       runMode: "pwragent-sub-agent",
+      model: configured,
+      reasoningEffort: configured ? "high" : undefined,
       backend: "codex",
       threadId: "thread-parent",
       target: { type: "baseBranch", branch: "main" },
       delivery: "inline",
     });
-    expect(codexClient.lastStartThreadParams?.model).toBeUndefined();
+    expect(codexClient.lastStartThreadParams?.model).toBe(configured);
 
     await codexClient.emit({
       method: "thread/tokenUsage/updated",
@@ -1367,16 +1362,27 @@ describe("DesktopBackendRegistry", () => {
       },
     });
 
+    await codexClient.emit({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: response.reviewThreadId,
+        turnId: response.turnId,
+        tokenUsage: { total: { inputTokens: 1_200, outputTokens: 100 } },
+      },
+    });
     const overlay = await overlayStore.getThreadOverlayState({
       backend: "codex",
       threadId: "thread-parent",
     });
+    expect(overlay?.subAgents?.[0]?.monitorUsage?.tokenUsage.outputTokens).toBe(100);
     expect(overlay?.subAgents?.[0]?.monitorUsage?.model).toBe("gpt-5.5");
+    const settings = configured ? { reasoningEffort: "high" } : {};
+    const reported = { backend: "codex", model: "gpt-5.5", ...settings };
     expect(
       overlay?.managedReviewEntries?.map((entry) => entry.reviewer),
     ).toEqual([
-      { backend: "codex" },
-      { backend: "codex" },
+      { backend: "codex", model: configured, ...settings },
+      reported,
     ]);
 
     const hydrated = await registry.readThread({
@@ -1387,10 +1393,7 @@ describe("DesktopBackendRegistry", () => {
       hydrated.replay.entries
         .filter((entry) => entry.type === "review")
         .map((entry) => entry.reviewer),
-    ).toEqual([
-      { backend: "codex", model: "gpt-5.5" },
-      { backend: "codex", model: "gpt-5.5" },
-    ]);
+    ).toEqual([reported, reported]);
 
     await registry.close();
   });
@@ -2492,7 +2495,7 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
-  it("persists native review provenance on the existing sub-agent write", async () => {
+  it.each([undefined, "no-reasoning"])("persists only the effective native settings (override: %s)", async (override) => {
     const context: AppServerReviewContext = {
       workspacePath: "/repo",
       projectLabel: "PwrAgent",
@@ -2510,23 +2513,41 @@ describe("DesktopBackendRegistry", () => {
     };
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["turn/start", "review/start"] },
+      models: [{ id: "no-reasoning", label: "No reasoning", current: true, supportsReasoning: false }],
       startReviewResult: {
         threadId: "thread-1",
         reviewThreadId: "thread-1",
         turnId: "turn-review-1",
       },
     });
-    const overlayStore = createOverlayStoreMock();
+    const overlayStore = createOverlayStoreMock({
+      overlays: {
+        "codex:thread-1": {
+          backend: "codex",
+          threadId: "thread-1",
+          executionMode: "default",
+          extraLinkedDirectories: [],
+          model: "gpt-5.6-sol",
+          reasoningEffort: "high",
+        },
+      },
+    });
     const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
     vi.spyOn(registryModules(registry).managedReviewService, "resolveReviewContext").mockResolvedValue(context);
 
     await registry.startReview({
       backend: "codex",
       threadId: "thread-1",
+      model: override,
       target: { type: "baseBranch", branch: "origin/main" },
       delivery: "inline",
     });
 
+    // Capture the inherited settings without turning them into review overrides.
+    expect(codexClient.lastStartReviewParams?.model).toBe(override);
+    expect(codexClient.lastStartReviewParams?.reasoningEffort).toBeUndefined();
+    const card = (await overlayStore.getThreadOverlayState({ backend: "codex", threadId: "thread-1" }))?.subAgents?.[0];
+    expect(card?.preferredReasoningEffort).toBe(override ? undefined : "high");
     await expect(
       overlayStore.getThreadOverlayState({
         backend: "codex",
@@ -2536,6 +2557,7 @@ describe("DesktopBackendRegistry", () => {
       subAgents: [
         expect.objectContaining({
           monitorId: "review:turn-review-1",
+          preferredModel: override ?? "gpt-5.6-sol",
           reviewContext: context,
         }),
       ],

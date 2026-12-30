@@ -48,6 +48,7 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
       return { backend, threadId, turnId };
     });
     const host = {
+      purgeRoleKnowledge: vi.fn(async () => {}),
       buildAgentMessageOrigin: async () => ({ kind: "agent", sourceThread: {
         backend: actor.backend, threadId: actor.threadId, turnId: actor.turnId, title: "Project",
       } }),
@@ -246,9 +247,11 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
     expect.soft(expired.root.children.find((node) => node.threadRef.threadId === "slow"))
       .toMatchObject({ phase: "failed", error: "The step reached its time limit." });
     expect.soft(expired.failed).toBe(1);
+    const removedRoleId = store.get("lead")!.id;
     await measure("assigned-delete", "Forget role, retaining lineage and thread restrictions", async () => {
       expect((await call("assigned_agent_delete", { slug: "lead", scope: "profile" })).structuredContent).toEqual({ deleted: true });
     });
+    expect(host.purgeRoleKnowledge).toHaveBeenCalledWith(removedRoleId);
     const persona = { ...role, scope: "project", mode: "isolated", projectKey: "directory:demo" };
     expect((await call("assigned_agent_upsert", persona)).isError).toBeFalsy();
     expect((await call("assigned_agent_get", { slug: "lead" })).structuredContent).toMatchObject(persona);

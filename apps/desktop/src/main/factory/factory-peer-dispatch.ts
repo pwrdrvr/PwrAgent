@@ -44,21 +44,21 @@ export function createFactoryRemoteDispatch(deps: FactoryRemoteDispatchDeps): Di
       reusedOwningThread: true,
     });
 
+    let assertReplacementCurrent: (() => void) | undefined;
     if (existing) {
-      try {
-        const read = await remote.readThread({
-          ...existing,
-          includeTurns: false,
-          limit: 0,
-          countsAsActivity: false,
-          allowProviderWake: false,
-        });
-        const status = read.threadStatus ?? read.replay.threadStatus ?? "unknown";
-        if (status === "active" || read.pendingRequest) {
+      // Only an explicit owner answer can permit replacement. A failed native
+      // read (even one whose diagnostic mentions a missing thread) is terminal.
+      const read = await remote.readThreadMetadata({ ...existing, instanceId });
+      if (!read.thread || read.archived) {
+        assertReplacementCurrent = read.assertCurrent;
+        existing = undefined;
+      } else try {
+        if (read.thread.threadStatus === "active" || read.pending) {
           throw new Error(
             `Owning remote thread '${existingThreadId}' already has an active turn; skipping duplicate dispatch and worktree creation.`,
           );
         }
+        if (read.thread.threadStatus !== "idle") throw new Error("Cannot verify that the owning remote thread is idle.");
         if (adopted) {
           const inventory = await remote.readFactoryPeerLocalItems?.(
             { repositoryKeys: [repositoryKey], deliveryOwnership: true }, { deadlineAt: now() + 8_000 },
@@ -71,6 +71,7 @@ export function createFactoryRemoteDispatch(deps: FactoryRemoteDispatchDeps): Di
           });
           if (!verified) throw new Error("Cannot verify the adopted thread's remote Factory checkout.");
         }
+        read.assertCurrent();
         if (!keyed) {
           deps.requireLease();
           // An older owner cannot answer about a key. A repeat lands in this same thread and
@@ -92,6 +93,7 @@ export function createFactoryRemoteDispatch(deps: FactoryRemoteDispatchDeps): Di
     }
 
     const backend = existing?.backend ?? await deps.resolveNewBackend(localProjectKey);
+    assertReplacementCurrent?.();
     if (keyed) {
       deps.requireLease();
       input.beforeEffect();

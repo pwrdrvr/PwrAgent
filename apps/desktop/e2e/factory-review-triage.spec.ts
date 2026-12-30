@@ -451,8 +451,12 @@ async function serveReviewTriageBoard(electronApp: ElectronApplication) {
             policy: currentPolicy,
             policyWarnings: [],
             runs,
-            todaySpendUsd: 0.362,
+            todaySpendUsd: 35.362,
             dailySpendCapUsd: 40,
+            budget: {
+              day: "2026-12-26", spentUsd: 0.362, heldUsd: 35, usedUsd: 35.362, limitUsd: 40, remainingUsd: 4.638,
+              limits: [{ source: "setup", usd: 500 }, { source: "repository", usd: 40 }],
+            },
             activeRunCount: runs.length,
             maxConcurrentRuns: 3,
             observeSummary: {
@@ -535,6 +539,12 @@ test("renders two-tier review triage in Evidence & CI and explicit-save Review p
     const autopilotPanel = factory.getByTestId("factory-local-autopilot");
     await expect(autopilotPanel).toBeVisible();
     await expect(autopilotPanel.locator("select")).toHaveCount(0);
+
+    // The title bar and the panel show one budget, with reservations apart from spending.
+    await expect(factory.getByTestId("factory-titlebar-spend")).toHaveText("Today $0.36 + $35.00 held of $40");
+    const budget = autopilotPanel.getByTestId("factory-budget-summary");
+    await expect(budget).toContainText("$40.00 per day · $0.36 spent · $35.00 held · $4.64 left");
+    await expect(budget).toContainText("Project setup allows $500.00, but repository policy stops at $40.00.");
 
     await autopilotPanel.getByRole("combobox", { name: "Review policy" }).click();
     await factory.getByRole("option", { name: "Managed review on every PR" }).click();

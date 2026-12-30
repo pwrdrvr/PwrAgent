@@ -1,9 +1,9 @@
 import {
   DURABLE_TURN_REQUEST_RETENTION_MS, durableFederationCallerScope,
 } from "@pwragent/shared/contracts/durable-turn-requests";
-import { WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CoreFeature, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import {
-  commands, commandSchemas, dispatchHashInput, getPwf3Operation, type Dispatch, type Lookup, type Receipt, type ReplayCursor,
+  commands, commandSchemas, dispatchHashInput, getPwf3Operation, staleDispatchMs, type Dispatch, type Lookup, type Receipt, type ReplayCursor,
 } from "@pwragent/shared/contracts/pwf3-registry";
 import { encodeValue, projectValue, SchemaError, type Schema } from "@pwragent/shared/contracts/pwf3-schema";
 import type { DurableRequestReceipt } from "./durable-turn-request-storage";
@@ -11,9 +11,17 @@ import type { DurableRequestReceipt } from "./durable-turn-request-storage";
 export interface CommandCaller {
   authenticatedOrigin: string;
   callerNamespace?: string;
+  /** Verified local Connect host, never a value from a command or a route. */
+  readonly pairedCommandHost?: string;
   grants: bigint;
-  readonly deadlineAt?: number;
+  /** On the performance.now() clock, so a wall-clock change cannot expire live work. */
+  readonly monotonicDeadline?: number;
   readonly signal?: AbortSignal;
+}
+
+/** The same deadline as a wall-clock time, for services that take an absolute `deadlineAt`. Convert at the call. */
+export function wallDeadline({ monotonicDeadline }: Pick<CommandCaller, "monotonicDeadline">) {
+  return monotonicDeadline === undefined ? undefined : Math.floor(Date.now() + monotonicDeadline - performance.now());
 }
 
 export interface CommandWork {
@@ -28,7 +36,11 @@ export type CommandProgress<R = Receipt["result"]> = { result?: R } & (
   | { state: "completed"; outcome: NonNullable<Receipt["outcome"]> }
 );
 
+export type ConnectRefusal = typeof E.ERR_CONFLICT | typeof E.ERR_RESOURCE_NOT_FOUND | typeof E.ERR_INVALID_REQUEST;
+
 export interface StoredCommand {
+  /** Local-only terminal outcome. Never persist the operator-facing error text. */
+  connectRefusal?: ConnectRefusal;
   receipt: Receipt;
   workId: string;
   requiredGrants: bigint;
@@ -66,7 +78,7 @@ function equal(a: Uint8Array, b: Uint8Array) {
 }
 
 export class CommandError extends Error {
-  constructor(readonly code: E, message = "Command receipt unavailable") {
+  constructor(readonly code: E, message = `PWF3 request failed (${code})`) {
     super(message);
   }
 }
@@ -92,15 +104,30 @@ export function hasTransientResult(tag: Receipt["tag"]) {
 }
 
 type Command = Dispatch | Lookup;
-const staleDispatchMs = 5n * 60_000n;
 
-/**
- * The owner's work ended without an outcome, so no later read can add one. An
- * uncertain receipt that only went stale can still be completed by its work.
- */
-export function endedUncertain({ state, acceptedAtMs, updatedAtMs }: Pick<Receipt, "state" | "acceptedAtMs" | "updatedAtMs">) {
-  return state === "uncertain" && updatedAtMs - acceptedAtMs < staleDispatchMs;
+/** A direct phone addresses its pairing host. Keep that owner in the hashed
+ * payload and receipt, but keep the native journal keyed by the desktop. */
+export function commandWireOwner(owner: string, caller: CommandCaller, request: Command) {
+  if (caller.callerNamespace !== undefined || !caller.pairedCommandHost) return owner;
+  return request.tag === "git.merge"
+    || (request.tag === "operator.respond" && request.target.operatorAction === "decide")
+    || request.tag === "pty.open" || request.tag === "pty.detach" || request.tag === "pty.reattach" || request.tag === "pty.close"
+    ? caller.pairedCommandHost : owner;
 }
+
+export function matchCommand(encode: Encode, request: Command, prior: Receipt, hash?: Uint8Array) {
+  const target = commandSchemas(request.tag).lookup;
+  const bytes = (value: Command | Receipt) => encode(encodeValue(target, {
+    tag: request.tag, owner: value.owner, requestId: value.requestId, target: value.target,
+  }));
+  if (prior.tag !== request.tag || !equal(bytes(request), bytes(prior))
+    || (hash && !equal(hash, prior.payloadHash))
+    || ("payloadHash" in request && !equal(request.payloadHash, prior.payloadHash))) {
+    throw new CommandError(E.ERR_CONFLICT);
+  }
+}
+
+export { endedUncertain } from "@pwragent/shared/contracts/pwf3-registry";
 
 type Run = (work: CommandWork, request: Dispatch) => Promise<CommandProgress>;
 
@@ -143,23 +170,13 @@ export class CommandReceipts {
 
   private identity(caller: CommandCaller, request: Command) {
     const { authenticatedOrigin, callerNamespace } = caller;
-    if (!authenticatedOrigin || request.owner !== this.owner || request.callerScope !== callerNamespace
-      || ("owner" in request.target && request.target.owner !== this.owner)) {
+    const wireOwner = commandWireOwner(this.owner, caller, request);
+    if (!authenticatedOrigin || request.owner !== wireOwner || request.callerScope !== callerNamespace
+      || ("owner" in request.target && request.target.owner !== wireOwner)) {
       throw new CommandError(E.ERR_SCOPE_DENIED);
     }
     const scope = durableFederationCallerScope(authenticatedOrigin, callerNamespace);
     return { scope, key: JSON.stringify([this.owner, scope, request.requestId]) };
-  }
-
-  private match(request: Command, prior: Receipt) {
-    const target = commandSchemas(request.tag).lookup;
-    const bytes = (value: Command | Receipt) => this.encode(encodeValue(target, {
-      tag: request.tag, owner: value.owner, requestId: value.requestId, target: value.target,
-    }));
-    if (prior.tag !== request.tag || !equal(bytes(request), bytes(prior))
-      || ("payloadHash" in request && !equal(request.payloadHash, prior.payloadHash))) {
-      throw new CommandError(E.ERR_CONFLICT);
-    }
   }
 
   private existing(key: string, scope: string, request: Command, now: bigint, grants: bigint, hash?: Uint8Array) {
@@ -168,8 +185,7 @@ export class CommandReceipts {
       // A Lookup has no typedInput. Recover additional grants (for example
       // attachments) from admission without persisting sensitive inputs.
       if (saved.requiredGrants & ~grants) throw new CommandError(E.ERR_SCOPE_DENIED);
-      this.match(request, saved.receipt);
-      if (hash && !equal(hash, saved.receipt.payloadHash)) throw new CommandError(E.ERR_CONFLICT);
+      matchCommand(this.encode, request, saved.receipt, hash);
       const prior = saved.receipt;
       if (prior.state === "dispatching" && now - prior.updatedAtMs >= staleDispatchMs
         && !(prior.tag === "todo.action" && this.pending.has(saved.workId))) {
@@ -192,7 +208,7 @@ export class CommandReceipts {
       // prove the submitted native body. Only a Lookup may read this row.
       if (hash) throw new CommandError(E.ERR_CONFLICT);
       const receipt = legacyReceipt(row, this.store.snapshot(key, row));
-      this.match(request, receipt);
+      matchCommand(this.encode, request, receipt);
       if (row.state === "dispatching" && now - BigInt(row.updatedAt) >= staleDispatchMs) {
         const stale = { ...row, state: "uncertain" as const, updatedAt: Number(now) };
         const event = legacyReceipt(stale, this.store.advance(key));
@@ -208,7 +224,14 @@ export class CommandReceipts {
     return this.store.transaction(() => {
       const prior = this.existing(key, scope, request, BigInt(this.now()), caller.grants);
       if (!prior) throw new CommandError(E.ERR_RESOURCE_NOT_FOUND);
-      return prior.receipt;
+      const { receipt, saved } = prior;
+      // Earlier builds exposed the reserved work ID while the operation
+      // was still unclaimed. It is not evidence of queue insertion.
+      if (receipt.tag === "turn.start" && receipt.state === "accepted" && saved && !saved.queued && !receipt.result) {
+        const { queueEntryId: _reservation, ...unclaimed } = receipt;
+        return unclaimed;
+      }
+      return receipt;
     });
   }
 
@@ -216,7 +239,10 @@ export class CommandReceipts {
     const request = structuredClone(input);
     const { key, scope } = this.identity(caller, request);
     const wire = encodeValue(commandSchemas(request.tag).dispatch, request);
-    const { requiredGrantScopes } = getPwf3Operation("command.dispatch", request.tag)!.resolve(wire);
+    // Ingress has already checked negotiation. Retain all native grants,
+    // including the blob grant on a join, for subsequent receipt lookups.
+    const { requiredGrantScopes } = getPwf3Operation("command.dispatch", request.tag)!.resolve(wire, undefined,
+      Pwf3CoreFeature.CORE_NATIVE | Pwf3CoreFeature.CORE_JOIN_RUNNING);
     if (requiredGrantScopes & ~caller.grants) throw new CommandError(E.ERR_SCOPE_DENIED);
     const hash = await commandHash(request, this.encode);
     const admission = this.store.transaction(() => {
@@ -228,7 +254,7 @@ export class CommandReceipts {
         // Join only the durable work incarnation that is still dispatching.
         if (saved && prior.state === "dispatching") return { prior: this.pending.get(saved.workId) ?? prior };
         if (!saved || prior.state !== "accepted" || saved.queued || prior.result) return { prior };
-        return { work: { key, workId: saved.workId, queueEntryId: prior.queueEntryId } };
+        return { work: { key, workId: saved.workId, queueEntryId: prior.tag === "turn.start" ? saved.workId : prior.queueEntryId } };
       }
       if (!equal(hash, request.payloadHash)) throw new CommandError(E.ERR_INVALID_REQUEST);
       const created = request.createdAtMs < now ? request.createdAtMs : now;
@@ -250,13 +276,13 @@ export class CommandReceipts {
       // Hashing yields to the caller. Check its lifetime at the last point
       // before a fresh admission. Previously accepted work belongs to the owner.
       if (caller.signal?.aborted) throw new CommandError(E.ERR_CANCELLED);
-      if (caller.deadlineAt !== undefined && caller.deadlineAt <= this.now()) {
+      if (caller.monotonicDeadline !== undefined && caller.monotonicDeadline <= performance.now()) {
         throw new CommandError(E.ERR_DEADLINE_EXCEEDED);
       }
       this.save(work, requiredGrantScopes, {
         tag, target, owner, requestId, payloadHash: hash, state: "accepted",
         acceptedAtMs: now, updatedAtMs: now, expiresAtMs,
-        ...(queued ? { queueEntryId: workId } : {}),
+        ...(queued && tag !== "turn.start" ? { queueEntryId: workId } : {}),
         snapshot: this.store.advance(key, now),
       } as Receipt);
       return { work, nextPruneAt: expiresAtMs < nextPruneAt ? expiresAtMs : nextPruneAt };
@@ -290,6 +316,7 @@ export class CommandReceipts {
       }
       this.save(work, saved.requiredGrants, {
         ...prior, state: "dispatching", updatedAtMs: now > prior.updatedAtMs ? now : prior.updatedAtMs,
+        ...(prior.tag === "turn.start" && { queueEntryId: work.workId }),
         snapshot: this.store.advance(work.key),
       });
     });

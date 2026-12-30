@@ -467,6 +467,8 @@ export type McpStdioEnvironmentEntry = {
  * `args` as its argv, so nothing in either is expanded or reparsed.
  */
 export type McpStdioLaunch = {
+  /** Probe modern MCP and expose advertised Events as explicit tools. */
+  mcpEvents?: boolean;
   /** Absolute path, resolved when the operator tested or saved it. */
   command: string;
   args: string[];
@@ -487,6 +489,7 @@ export type McpStdioEnvironmentInput = {
 
 /** A local command as the Settings form submits it. */
 export type McpStdioLaunchInput = {
+  mcpEvents?: boolean;
   /** A program name, resolved on the login-shell PATH, or a full path. */
   command: string;
   args: string[];
@@ -1848,7 +1851,7 @@ export type McpStdioTestProblem =
   | "spawn_failed"
   /** It started and exited before answering the MCP handshake. */
   | "exited"
-  /** It kept running but never answered as an MCP server. */
+  /** It kept running but did not complete MCP setup: no answer, or an error. */
   | "no_handshake"
   /** The managed gateway is off, so PwrAgent starts no servers. */
   | "gateway_off";
@@ -1860,6 +1863,8 @@ export type TestMcpStdioConnectionResponse =
       command: string;
       serverName?: string;
       serverVersion?: string;
+      /** Only present when the local command test opted into discovery. */
+      eventDiscovery?: "legacy" | "unavailable" | "available";
       toolCount: number;
       elapsedMs: number;
     }
@@ -2042,6 +2047,17 @@ export type DescribeThreadMcpConnectionsResponse = {
   backend: AppServerBackendKind;
   threadId: string;
   connections: ThreadMcpConnectionReport[];
+  /**
+   * Local denials on current bridges, separate from account and transport
+   * health. A bridge can still call after its connection left the selection.
+   */
+  authorizationFailures?: Array<{
+    connectionId: McpConnectionId;
+    displayName: string;
+    route: keyof McpThreadSessionStates;
+    reason: "not_selected";
+    session: McpThreadSessionState;
+  }>;
   providerServersEnabled: boolean;
   appliesAt: McpSelectionApplyTiming;
   /** This ACP session received live tool search for managed connections. */

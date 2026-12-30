@@ -1,4 +1,4 @@
-import { isRetiredDaybreakAlias, modelCyberPrograms } from "@pwragent/shared/codex-daybreak";
+import { cyberProgramLabel, cyberProgramStanding, isRetiredDaybreakAlias } from "@pwragent/shared/codex-daybreak";
 import { acpRuntimeModeIsFullAccess, findAcpMirroredModeConfigOption } from "@pwragent/shared/acp-permission-mode";
 import { CODEX_GOAL_METHODS } from "@pwragent/shared/contracts/thread-goal";
 import {
@@ -312,7 +312,56 @@ export function acpRuntimeModeDefaultsFromCapabilities(
   return Object.keys(state).length > 1 ? state : undefined;
 }
 
-export function sanitizeAcpRuntimeForExecutionMode(params: {
+function listedModeMirror(mode: string | undefined, capabilities: BackendAcpRuntimeCapabilities | undefined) {
+  const option = findAcpMirroredModeConfigOption(capabilities);
+  return mode && option?.values.some(value => value.value === mode) ? option : undefined;
+}
+
+/** Admission and the session writer must agree on the value of a mirrored
+ * option. A mode missing from its menu goes through session/set_mode and
+ * does not replace the config value. Independent permissions never mirror. */
+export function resolveAcpModeSelection(
+  runtime: BackendAcpSessionRuntimeState | undefined,
+  capabilities: BackendAcpRuntimeCapabilities | undefined,
+) {
+  if (!runtime?.currentModeId) return { runtime, mirrored: false };
+  const mode = runtime.currentModeId;
+  const option = listedModeMirror(mode, capabilities);
+  if (!option) {
+    return { runtime, mirrored: false };
+  }
+  return {
+    runtime: { ...runtime, configValues: { ...runtime.configValues, [option.id]: mode } },
+    mirrored: true,
+  };
+}
+
+export function resolveAcpLaunchRuntime(params: {
+  backend: AppServerBackendKind;
+  executionMode: ThreadExecutionMode;
+  runtime?: BackendAcpSessionRuntimeState;
+  runtimeCapabilities?: BackendAcpRuntimeCapabilities;
+}): BackendAcpSessionRuntimeState | undefined {
+  return resolveAcpModeSelection(sanitizeAcpRuntimeForExecutionMode(params), params.runtimeCapabilities).runtime;
+}
+
+/** The cached mirror only predicts how the mode will be written. The live
+ * session may offer a different option, or only session/set_mode. */
+export function acpRuntimeForSessionStart(params: {
+  backend: AppServerBackendKind;
+  executionMode: ThreadExecutionMode;
+  runtime?: BackendAcpSessionRuntimeState;
+  runtimeCapabilities?: BackendAcpRuntimeCapabilities;
+}): BackendAcpSessionRuntimeState | undefined {
+  const runtime = sanitizeAcpRuntimeForExecutionMode(params);
+  const mirror = listedModeMirror(runtime?.currentModeId, params.runtimeCapabilities);
+  if (!mirror || runtime?.configValues?.[mirror.id] === undefined) return runtime;
+  const configValues = { ...runtime.configValues };
+  delete configValues[mirror.id];
+  return { ...runtime, configValues };
+}
+
+function sanitizeAcpRuntimeForExecutionMode(params: {
   backend: AppServerBackendKind;
   executionMode: ThreadExecutionMode;
   runtime?: BackendAcpSessionRuntimeState;
@@ -398,7 +447,8 @@ export function buildCapabilities(
     reviewPullRequestSet: true,
     reviewCodexSubAgent,
     reviewRunner,
-    interruptTurn: supported.has("turn/interrupt"),
+    // Stock Codex supports turn/interrupt even when initialize omits methods.
+    interruptTurn: supported.has("turn/interrupt") || assumeCodexAppServerSurface,
     steerTurn: backend === "codex" || supported.has("turn/steer"),
     transcriptPagination: false,
     toolUse: false,
@@ -845,9 +895,11 @@ export function resolveModelSettingsFromOptions(
   }
   const namedModel = findOfferedModelOption(models, settings.model);
   const selectedModel = namedModel ?? defaultModelOption(backend, { ...options, models });
-  const programs = modelCyberPrograms(selectedModel);
-  if (program !== undefined && ((settings.model && !namedModel) || !programs.includes(program))) {
-    throw new Error("The selected Cyber access option is unavailable for this account and model. Choose a supported model or change Cyber access.");
+  // Codex authorizes the turn itself, so only a refusal it has already given
+  // stops here. A catalog without an answer passes the saved choice through.
+  if (program !== undefined && ((settings.model && !namedModel) || cyberProgramStanding(program, selectedModel) === "denied")) {
+    const model = selectedModel && namedModel ? selectedModel.label ?? selectedModel.id : settings.model ?? "this model";
+    throw new Error(`Cyber access option ${cyberProgramLabel(program)} is unavailable for ${model} on this account. Turn it off in the model picker, or choose another model.`);
   }
   const supportsReasoning = Boolean(selectedModel?.supportsReasoning);
   const rememberedReasoningEffort = selectedModel

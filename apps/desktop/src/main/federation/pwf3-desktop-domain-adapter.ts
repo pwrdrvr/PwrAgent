@@ -10,7 +10,7 @@ import { resolveTurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import { revision as wireRevision } from "@pwragent/federation/pwf3/cbor";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { projectWorkspaceGitSummary } from "@pwragent/owner-core/pwf3-domain-projections";
-import { CommandError, type CommandProgress, type CommandReceiptStore, type CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
+import { CommandError, commandWireOwner, type CommandProgress, type CommandReceiptStore, type CommandWork } from "@pwragent/owner-core/pwf3-command-receipts";
 import type { FederationCapability, FederationLoadStatus } from "@pwragent/shared/contracts/federation";
 import { navigationWorkingStatePath } from "@pwragent/shared/navigation-query-events";
 import { resolveLandedPullRequest } from "@pwragent/shared/landed-pull-request";
@@ -31,8 +31,8 @@ import {
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { projectCodexEnvironmentRuntimeForWire, projectCreatedThread } from "../app-server/pwf3-owner-projections";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
-import { commandHandlers, DomainDispatcher, type OwnerCommands, type OwnerContext, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
-import type { FederationServices } from "./federation-services";
+import { commandHandlers, DomainDispatcher, startOwnedThread, type OwnerCommands, type OwnerContext, type OwnerQueries } from "../app-server/pwf3-domain-dispatch";
+import { type FederationServices, ServiceLinkRefusal } from "./federation-services";
 import { SERVICE_LEASE_MS } from "./federation-service-socket";
 import type { FederationPtyService } from "./federation-pty-service";
 import type { RemoteProjectService } from "./remote-project-service";
@@ -68,6 +68,7 @@ const queryBindings = {
   "files.recent": ["filesRecent", "file_pull"],
   "files.browse": ["filesBrowse", "file_pull"],
   "git.forge": ["gitForge", "thread_navigation"],
+  "git.review": ["gitReview", "thread_navigation"],
   "git.preflight": ["gitPreflight", "thread_navigation"],
   "git.heldWakes": ["gitHeldWakes", "thread_navigation"],
   "git.drift": ["gitDrift", "thread_navigation"],
@@ -219,6 +220,7 @@ const commandBindings = {
   "git.watch": ["gitWatch", "thread_pr_watch_control_v1"],
   "git.automation": ["gitAutomation", "project_forge_automation"],
   "git.resolveWake": ["gitResolveWake", "thread_git_actions_v1"],
+  "git.merge": ["gitMerge", "thread_pull_request_merge_v1"],
   "git.squashMerge": ["gitSquashMerge", "thread_pull_request_merge_v1"],
   "git.expectedBranch": ["gitExpectedBranch", "thread_git_actions_v1"],
   "git.retainDrift": ["gitRetainDrift", "thread_git_actions_v1"],
@@ -309,7 +311,7 @@ type Registry = Pick<DesktopBackendRegistry,
   | "setThreadJobMonitorCreation" | "setThreadTokenMiser" | "setThreadModelSettings" | "interruptTurn"
   | "runCodexEnvironmentAction" | "setCodexThreadEnvironment" | "undoThreadRewind"
   | "onEvent" | "unsnoozeThreadAndAncestorsOnOperatorReply" | "submitTurn" | "submitTurnIfIdle" | "steerTurn"
-  | "resolveNextTurnExecutionMode" | "resolveTurnExecutionMode">;
+  | "resolveNextTurnExecutionMode" | "resolveTurnExecutionMode" | "assertAgentMessageWithinThreadAccess">;
 
 type Request = DomainRead | Dispatch | Lookup;
 type Policy = {
@@ -328,6 +330,7 @@ export type DesktopDomainOptions = Policy & {
   // Supply SqliteCommandReceiptStore from the profile's storage adapter.
   store: CommandReceiptStore;
   registry?: Registry;
+  launchDirectoryExists?: (path: string) => Promise<boolean>;
   admissionState?: OwnerQueries["threadAdmission"];
   listProviders?: import("./federation-backend-bridge").FederationBackendOperations["listBackends"];
   admitSteer?: import("./federation-backend-bridge").FederationBackendOperations["steerTurn"];
@@ -345,6 +348,10 @@ export type DesktopDomainOptions = Policy & {
   messagingPlatforms?: () => Promise<MessagingPlatformStatus[]>;
   factoryProjects?: (viewer: string, request?: import("@pwragent/shared/factory-projection").FactoryPeerProjectsRequest) => Promise<FactoryPeerProjectsResponse>;
   // An immutable, viewer-filtered navigation observation and its owner cursor.
+  workspaceGit?: {
+    working(thread: ThreadKey, context: Parameters<OwnerQueries["gitWorkingState"]>[1]): ReturnType<OwnerQueries["gitWorkingState"]>;
+    patch(thread: ThreadKey, revision: Uint8Array, context: Parameters<OwnerQueries["gitDiff"]>[1]): ReturnType<OwnerQueries["gitDiff"]>;
+  };
   gitRefresh?: Partial<Pick<import("./federation-backend-bridge").FederationBackendOperations,
     "refreshDirectoryGitStatuses" | "refreshThreadGitWorkingState" | "refreshThreadPullRequests">>;
   inventory?(viewer: string, signal: AbortSignal): Promise<{
@@ -474,6 +481,8 @@ function registryReads(registry: Registry, { admissionState: admission, listProv
       if (selector.mcpDetails) {
         const { backend, threadId, ...report } = await registry.describeThreadMcpConnections(local(selector.thread));
         if (backend !== selector.thread.backend || threadId !== selector.thread.threadId) deny();
+        // Older viewers reject unknown record keys, even optional ones.
+        if (!selector.mcpAuthorizationFailures) delete report.authorizationFailures;
         return { items: [], mcpReport: omitUndefinedFields(report) };
       }
       const { connections } = await registry.describeThreadMcpConnections(local(selector.thread));
@@ -493,7 +502,7 @@ function registryReads(registry: Registry, { admissionState: admission, listProv
   };
 }
 
-function truncateUtf8(value: string, maxBytes: number): string {
+export function truncateUtf8(value: string, maxBytes: number): string {
   if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
   let bytes = 0;
   let end = 0;
@@ -584,6 +593,18 @@ function queueProgress(registry: Registry, update: DomainDispatcher["receipts"][
 
 // Desktop services can explicitly set optional fields to undefined. Wire
 // structs require omission, and must still reject undeclared fields.
+/**
+ * The wire has no key for the planned time, and a viewer on an older build
+ * would refuse the whole reply over one. It still reads "Reconnecting".
+ */
+function withoutNextAttempt(status: MessagingPlatformStatus): MessagingPlatformStatus {
+  return {
+    ...status,
+    degradationReasons: status.degradationReasons?.map((reason) =>
+      reason.kind === "reconnecting" ? { ...reason, nextAttemptAt: undefined } : reason),
+  };
+}
+
 export function omitUndefinedFields<T extends object>(result: T): T {
   const copy = structuredClone(result);
   function omit(value: object) {
@@ -601,7 +622,7 @@ export function nativeTurnContext(owner: string, caller: OwnerContext,
   const principal = caller.authenticatedOrigin;
   return {
     owner, principal, route: caller.route ?? [principal], delegatedNamespace: caller.callerNamespace,
-    ...(!executing && { deadlineAt: caller.deadlineAt, signal: caller.signal }),
+    ...(!executing && { monotonicDeadline: caller.monotonicDeadline, signal: caller.signal }),
     current() {
       const live = caller.currentAccess?.();
       if (!live) return;
@@ -650,11 +671,12 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
         if (cwd && cwd !== project.path) return failed;
         cwd = project.path;
       }
-      if (!options.recordCreation || !context.threadAuthority) return failed;
-      const created = await registry.startThread({ ...settings, backend, cwd, directoryKey: projectKey, rejectExecutionModePromotion: true });
-      const result = { backend: created.backend, threadId: created.threadId };
-      options.recordCreation(context.threadAuthority, result);
-      if (title !== undefined) await registry.renameThread({ ...result, name: title });
+      const { threadAuthority } = context;
+      if (!options.recordCreation || !threadAuthority) return failed;
+      const recordCreation = options.recordCreation.bind(options);
+      const created = await startOwnedThread(registry, { ...settings, backend, cwd, directoryKey: projectKey }, {
+        title, recheck: () => context.recheck?.(), created({ backend, threadId }) { recordCreation(threadAuthority, { backend, threadId }); },
+      });
       return { ...completed, result: omitUndefinedFields(projectCreatedThread("thread.create", created)) };
     },
     async threadFork(thread, { turnId, title, projectKey, ...settings }, context) {
@@ -743,9 +765,10 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
         }
       };
       const { queuePolicy, input: _text, resources: _refs, messageOrigin: claimed, messagingOrigin, mountCreatedThreads: _mount,
-        acpRuntime, clearDeveloperInstructions, collaborationMode, ...rest } = message;
+        acpRuntime, clearDeveloperInstructions, collaborationMode, joinRunning, ...rest } = message;
       const settings = {
         ...rest,
+        ...(joinRunning && { delivery: "steer" as const }),
         ...(collaborationMode && { collaborationMode: clearDeveloperInstructions ? {
           mode: collaborationMode.mode, settings: { ...collaborationMode.settings, developerInstructions: null },
         } : collaborationMode }),
@@ -834,7 +857,8 @@ function registryWrites(registry: Registry, options: DesktopDomainOptions,
           ...target, messageOrigin, input: request.input, origin, queueEntryId: work.workId,
         }, turnInputSource));
         return queued.status === "queued"
-          ? { state: "accepted", result: { turnId: "", disposition: "queued", queueEntryId: queued.entry.id } }
+          // The queue ID is the provisional turn identity, as in local queue admission.
+          ? { state: "accepted", result: { turnId: queued.entry.id, disposition: "queued", queueEntryId: queued.entry.id } }
           : { state: "dispatched", result: { turnId: queued.turnId, disposition: "started" } };
       }
     },
@@ -874,6 +898,7 @@ function bindGit(options: DesktopDomainOptions, reads: Partial<OwnerQueries>) {
     return { typedState: summary(directory), snapshot };
   };
   reads.gitWorkingState = async (selector, context) => {
+    if ("selected" in selector) return options.workspaceGit?.working(selector.thread, context) ?? deny(E.ERR_PROFILE_UNSUPPORTED);
     if (selector.refreshTrigger) {
       if (!options.gitRefresh?.refreshThreadGitWorkingState) deny(E.ERR_PROFILE_UNSUPPORTED);
       const { scheduled } = await options.gitRefresh.refreshThreadGitWorkingState({
@@ -964,11 +989,11 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
   const leases = new Map<string, {
     viewer: string; thread: ReturnType<typeof local>; serviceId: string; port: number; expiresAtMs: bigint;
   }>();
-  async function* visible(viewer: string, signal?: AbortSignal) {
+  async function* visible(viewer: string, signal?: AbortSignal, serviceId?: string) {
     for (const key of tcp.threads(viewer)) {
       signal?.throwIfAborted();
       const thread = local(key);
-      for (const service of await services.list(thread)) yield { thread, service };
+      for (const service of await services.list(thread, serviceId)) yield { thread, service };
     }
   }
   function ownedLease(viewer: string, serviceId: string, input: Parameters<OwnerCommands["tcpRenew"]>[1], cleanup = false) {
@@ -983,10 +1008,12 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
   }
   // Discovery includes undeclared listeners. The owner verifies process
   // ownership independently of the advertised service index.
-  reads.tcpServers = async (target, { signal }) => {
+  reads.tcpServers = async (selector, { signal }) => {
     signal.throwIfAborted();
-    const servers = await services.listServers?.(local(target)) ?? unsupported();
-    return { servers: servers.slice(0, 64).map(({ serverId, port, command }) => ({ serverId, port, command })) };
+    const servers = await services.listServers?.(local(selector)) ?? unsupported();
+    return { servers: servers.slice(0, 64).map(({ serverId, port, command, shortLived }) => ({
+      serverId, port, command, ...(selector.shortLived && shortLived && { shortLived }),
+    })) };
   };
   writes.tcpStopServer = async (target, { serverId, port }, caller) => {
     if (!services.stopServer) return unsupported();
@@ -1017,11 +1044,20 @@ function bindTcp(tcp: NonNullable<DesktopDomainOptions["tcp"]>, reads: Partial<O
     return page(items, selector);
   };
   writes.tcpDeclareLink = async (target, endpoint, caller) => {
-    const result = await services.declareLink?.({ ...local(target), ...endpoint }, caller.recheck) ?? unsupported();
-    return { ...completed, result };
+    try {
+      const result = await services.declareLink?.({ ...local(target), ...endpoint }, caller.recheck) ?? unsupported();
+      return { ...completed, result };
+    } catch (error) {
+      if (!(error instanceof ServiceLinkRefusal)) throw error;
+      // Access can change while checking the thread. Never disclose its evidence after revocation.
+      if (!target.refusalReason) return failed;
+      try { caller.recheck?.(); }
+      catch { return failed; }
+      return { ...failed, result: { refusalReason: error.reason } };
+    }
   };
   writes.tcpLease = async ({ serviceId }, { port, requestedExpiry }, { authenticatedOrigin: viewer, recheck }) => {
-    for await (const { service, thread } of visible(viewer)) {
+    for await (const { service, thread } of visible(viewer, undefined, serviceId)) {
       if (service.serviceId !== serviceId || service.port !== port) continue;
       const now = BigInt(Date.now());
       for (const [id, lease] of leases) if (lease.expiresAtMs <= now) leases.delete(id);
@@ -1125,9 +1161,12 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   const target = read ? request.selector : request.target;
   const viewerAdmin = viewerDesktopAdminPolicy(request);
   const mask = request.tag === "operator.respond" && request.target.operatorAction === "markSeen" ? 3n
+    : request.tag === "operator.respond" && request.target.operatorAction === "decide" ? 7n
     : viewerAdmin ? viewerAdmin.mask
     : read ? queries[request.tag].mask : commands[request.tag].mask;
   const capability = request.tag === "operator.queue" && request.selector.kind === "listDismissed" ? "operator_questions"
+    : request.tag === "operator.respond" && request.target.operatorAction === "decide"
+      ? request.target.itemKind === "question" ? "operator_questions" : "pending_request_control"
     : request.tag === "operator.respond" && request.target.operatorAction === "dismiss" ? "operator_questions"
     : request.tag === "thread.admission" && request.selector.ownerAdmission ? "messaging_route"
     : request.tag === "search.metadata" && request.selector.jump ? "thread_navigation"
@@ -1137,9 +1176,10 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
   if (context.currentAccess && !live) deny();
   if (live) context = { ...context, grants: context.grants & live.grants, threadAuthority: live.threadAuthority };
   const caps = live?.caps ?? options.capabilities(viewer);
-  if (("owner" in request && request.owner !== options.owner)
+  const wireOwner = read ? options.owner : commandWireOwner(options.owner, context, request);
+  if (("owner" in request && request.owner !== wireOwner)
     || !viewer || viewer === options.owner || (mask & ~context.grants)
-    || ("owner" in target && target.owner !== options.owner)
+    || ("owner" in target && target.owner !== wireOwner)
     || !caps.includes(capability) || !options.authorize(context, request, caps)) deny();
   if (request.tag === "thread.admission" && request.selector.ownerAdmission && !(context.grants & 2048n)) deny();
   if (request.tag === "thread.backends" && request.selector.providerQuery
@@ -1185,7 +1225,7 @@ function check(options: DesktopDomainOptions, context: OwnerContext, request: Re
       threads: context.threadAuthority, origin: options.origin,
       // A durable admission transfers completion to the owner. Revalidate
       // authority before the effect, but a disconnected waiter cannot undo it.
-      ...(!executing && { signal: context.signal, deadlineAt: context.deadlineAt }),
+      ...(!executing && { signal: context.signal, monotonicDeadline: context.monotonicDeadline }),
     };
     const thread = local(request.target);
     if (!executing) {
@@ -1369,7 +1409,7 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
   if (options.messagingPlatforms) {
     const platforms = options.messagingPlatforms;
     reads.messagingPlatforms = async selector => selector.observation
-      ? { items: [], platforms: omitUndefinedFields(await platforms()) }
+      ? { items: [], platforms: omitUndefinedFields((await platforms()).map(withoutNextAttempt)) }
       : page((await platforms()).map(({ platform, health, changedAt }) => ({
         id: platform, status: health, revision: revision([platform, health, changedAt]),
       })), selector);
@@ -1391,6 +1431,10 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
   const ownsLease = options.tcp && bindTcp(options.tcp, reads, writes);
   if (options.pty) bindPty(options.pty, writes);
   Object.assign(reads, options.reads);
+  const compare = reads.gitDiff;
+  reads.gitDiff = async (selector, context) => "selected" in selector
+    ? options.workspaceGit?.patch(selector.thread, selector.revision, context) ?? deny(E.ERR_PROFILE_UNSUPPORTED)
+    : compare?.(selector, context) ?? unsupported();
   Object.assign(writes, options.writes);
   const handlers = Object.fromEntries(Object.values(queryBindings).map(([method]) =>
     [method, reads[method] ?? unsupported])) as OwnerQueries;
@@ -1413,6 +1457,19 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
       if (!writes[commandBindings[request.tag][0]]) unsupported();
       if ((request.tag === "thread.create" || request.tag === "thread.fork" || request.tag === "handoff.import")
         && (!options.recordCreation || !context.threadAuthority)) unsupported();
+      if (request.tag === "launchpad.materialize" && options.launchDirectoryExists) {
+        const draft = request.typedInput.launchpad;
+        // The index can outlive a checkout. Only the owner can check its
+        // path. Scratch creates a workspace during launch and needs no copy.
+        if (draft?.directoryKind === "directory" && draft.directoryPath
+          && !await options.launchDirectoryExists(draft.directoryPath)) {
+          // Missing receipt throws ERR_RESOURCE_NOT_FOUND before admission.
+          // If already admitted, dispatch still compares the original hash
+          // and returns its receipt even when the folder has since moved.
+          const { owner, tag, target, requestId } = request;
+          this.receipts.lookup(context, { owner, tag, target, requestId });
+        }
+      }
       if (request.tag === "file.push" && (request.typedInput.ref.owner !== options.owner
         || request.typedInput.ref.purpose !== "filePush")) deny();
       if (request.tag === "turn.steer" && !options.writes?.turnSteer) {
@@ -1430,6 +1487,19 @@ export function createDesktopDomainAdapter(options: DesktopDomainOptions): Domai
           provider: backend, callerOrigin: request.tag === "turn.start" && request.typedInput.boundedStart
               ? "factory" : resolveDurableFederationCallerOrigin({ callerScope: context.callerNamespace }),
         });
+      }
+      if (request.tag === "turn.start" && request.typedInput.messageOrigin?.kind === "agent") {
+        const { executionMode, sandbox, approvalPolicy, messageOrigin } = request.typedInput;
+        if (executionMode !== undefined || sandbox !== undefined || approvalPolicy !== undefined) {
+          if (!options.registry) unsupported();
+          try {
+            await options.registry.assertAgentMessageWithinThreadAccess({
+              ...local(request.target), messageOrigin, executionMode, sandbox, approvalPolicy,
+            });
+          } catch {
+            deny();
+          }
+        }
       }
       if (request.tag === "turn.start" && request.typedInput.messagingOrigin && !request.typedInput.messagingOrigin.fullAccess) {
         // The peer decides whether a contact may use Full Access, from the

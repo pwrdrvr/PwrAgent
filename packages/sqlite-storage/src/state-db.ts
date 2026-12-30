@@ -19,6 +19,7 @@ import { ensureAppUpdateNoticeSchema } from "./app-update-notice-store";
 import { RESEARCH_SCHEMA, ensureResearchProjections } from "./research-store";
 import { FACTORY_AUTOPILOT_SCHEMA } from "./factory-autopilot-store";
 import { FACTORY_WORKTREE_POOL_SCHEMA } from "./factory-worktree-pool-store";
+import { FACTORY_PORTFOLIO_SCHEMA } from "./factory-portfolio-store";
 import { FACTORY_DELIVERY_LOOP_SCHEMA } from "./factory-delivery-loop-store";
 import { FACTORY_DISPATCH_SCHEMA } from "./factory-dispatch-store";
 import { FACTORY_WORK_ITEM_DAG_SCHEMA } from "./factory-work-item-dag-store";
@@ -1393,6 +1394,7 @@ CREATE TABLE IF NOT EXISTS thread_tool_invocations (
   output_truncated          INTEGER NOT NULL,
   output_state              TEXT,
   source                    TEXT NOT NULL DEFAULT 'live',
+  incident_only             INTEGER NOT NULL DEFAULT 0,
   noisy                     INTEGER NOT NULL,
   noisy_reason              TEXT,
   suggested_prompt          TEXT
@@ -3358,10 +3360,12 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
         day INTEGER NOT NULL,
         reserved INTEGER NOT NULL CHECK (reserved >= 0),
         actual INTEGER CHECK (actual >= 0),
+        reserved_at INTEGER,
         PRIMARY KEY (project, claim)
       ) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS factory_launch_overrun ON factory_launch_spend(project, plan)
         WHERE actual > reserved;
+      CREATE INDEX IF NOT EXISTS factory_launch_spend_day ON factory_launch_spend(project, day);
       CREATE TABLE IF NOT EXISTS factory_thread_continuations (
         thread_key TEXT PRIMARY KEY,
         backend TEXT NOT NULL,
@@ -3373,6 +3377,10 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
         updated_at INTEGER NOT NULL
       );
     `);
+    // Rows written before this column have only their UTC day.
+    if (!tableColumnExists(db, "factory_launch_spend", "reserved_at")) {
+      db.exec("ALTER TABLE factory_launch_spend ADD COLUMN reserved_at INTEGER");
+    }
     if (!tableColumnExists(db, "factory_publications", "creation_state")) {
       db.exec(`ALTER TABLE factory_publications ADD COLUMN creation_state TEXT NOT NULL DEFAULT 'none'
         CHECK (creation_state IN ('none', 'pending', 'returned', 'fenced', 'refused'))`);
@@ -3387,6 +3395,7 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     db.exec(THREAD_REVIEW_SCHEMA);
     db.exec(FACTORY_AUTOPILOT_SCHEMA);
     db.exec(FACTORY_DELIVERY_LOOP_SCHEMA);
+    db.exec(FACTORY_PORTFOLIO_SCHEMA);
     db.exec(FACTORY_DISPATCH_SCHEMA);
     db.exec(FACTORY_WORKTREE_POOL_SCHEMA);
     db.exec(FACTORY_WORK_ITEM_DAG_SCHEMA);
@@ -3429,6 +3438,9 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     db.exec("CREATE INDEX IF NOT EXISTS assigned_waiter_caller ON assigned_waiters(caller)");
     if (!tableColumnExists(db, "factory_workflow_runs", "turn_ids_json")) {
       db.exec("ALTER TABLE factory_workflow_runs ADD COLUMN turn_ids_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!tableColumnExists(db, "thread_todos", "dreaming_review_json")) {
+      db.exec("ALTER TABLE thread_todos ADD COLUMN dreaming_review_json TEXT");
     }
     db.exec(AUTOMATION_SAVINGS_SCHEMA);
     if (!tableColumnExists(db, "automation_savings", "cache_saved")) {
@@ -3518,6 +3530,9 @@ function ensureThreadToolIncidentExplorerSchema(
   }
   if (!invocationColumns.has("source")) {
     db.exec("ALTER TABLE thread_tool_invocations ADD COLUMN source TEXT NOT NULL DEFAULT 'live'");
+  }
+  if (!invocationColumns.has("incident_only")) {
+    db.exec("ALTER TABLE thread_tool_invocations ADD COLUMN incident_only INTEGER NOT NULL DEFAULT 0");
   }
   if (!invocationColumns.has("suggested_prompt")) {
     db.exec("ALTER TABLE thread_tool_invocations ADD COLUMN suggested_prompt TEXT");
@@ -5078,6 +5093,7 @@ function tableColumnExists(
     | "automation_pruned_run_costs"
     | "automation_runs"
     | "automations"
+    | "factory_launch_spend"
     | "factory_publications"
     | "factory_standing_jobs"
     | "factory_workflow_runs"
@@ -5198,6 +5214,7 @@ function readTableInfo(
     | "automation_pruned_run_costs"
     | "automation_runs"
     | "automations"
+    | "factory_launch_spend"
     | "factory_publications"
     | "factory_standing_jobs"
     | "factory_workflow_runs"
@@ -5245,6 +5262,8 @@ function readTableInfo(
       }>;
     case "automations":
       return db.prepare("PRAGMA table_info(automations)").all() as Array<{ name: string }>;
+    case "factory_launch_spend":
+      return db.prepare("PRAGMA table_info(factory_launch_spend)").all() as Array<{ name: string }>;
     case "factory_publications":
       return db.prepare("PRAGMA table_info(factory_publications)").all() as Array<{ name: string }>;
     case "factory_standing_jobs":

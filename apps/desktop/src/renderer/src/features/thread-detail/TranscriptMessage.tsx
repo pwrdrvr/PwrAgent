@@ -92,6 +92,8 @@ import { RailStatusChip, type RailChipTone } from "./context-panels/RailStatusCh
 import { subAgentTone } from "./context-panels/subagent-format";
 import { parseVoiceRequest } from "./voice-request";
 import { asyncQuestionsOfEntry } from "./transcript-render-items";
+import { InlineVisualization } from "./InlineVisualization";
+import { MAX_VISUALIZATION_FRAMES, visualizationCopyText, visualizationLines, type VisualizationReference } from "./visualization-reference";
 
 type TranscriptMessageProps = {
   applications?: DesktopApplicationsSnapshot;
@@ -316,15 +318,28 @@ function TranscriptMessageContent(props: TranscriptMessageProps & { isPendingStr
   // Text pasted from Linear is the operator's own, so only user messages
   // are laid out as an issue.
   const linearPaste = props.message.role === "user";
+  const visualizations = props.message.role === "assistant" && !props.message.origin;
+  const stream = assistantTextStream(props.message);
+  const streaming = Boolean(props.isPendingStream || stream);
   const messageSegments = useMemo(
-    () => groupMessageParts(stripParts).flatMap((segment): MessagePartSegment[] => {
-      // An issue renders as one piece; a table split would cut its wrapper.
-      const layout = linearPaste && segment.type === "text"
-        ? parseLinearPaste(segment.part.text)
-        : undefined;
-      return layout ? [{ type: "linear", layout }] : splitMarkdownTableSegment(segment);
-    }),
-    [linearPaste, stripParts],
+    () => {
+      let frames = 0;
+      return groupMessageParts(stripParts).flatMap((segment): MessagePartSegment[] => {
+        // An issue renders as one piece; a table split would cut its wrapper.
+        const layout = linearPaste && segment.type === "text"
+          ? parseLinearPaste(segment.part.text)
+          : undefined;
+        if (layout) return [{ type: "linear", layout }];
+        const blocks = splitMarkdownTableSegment(segment, visualizations, streaming, stream);
+        for (const block of blocks) {
+          if (block.type === "visualization" && block.reference.kind === "file" && ++frames > MAX_VISUALIZATION_FRAMES) {
+            block.reference = { kind: "limit" };
+          }
+        }
+        return blocks;
+      });
+    },
+    [linearPaste, stripParts, stream, streaming, visualizations],
   );
   const [monitorExpanded, setMonitorExpanded] = useTranscriptDisclosure(`monitor:${props.message.id}`);
   const [voiceContextExpanded, setVoiceContextExpanded] = useTranscriptDisclosure(`voice:${props.message.id}`);
@@ -1086,7 +1101,9 @@ function TranscriptMessageContent(props: TranscriptMessageProps & { isPendingStr
         const text = (
           <div className="transcript-message__text">
             {renderMessageSegment({
-              stream: assistantTextStream(props.message),
+              stream,
+              message: props.message,
+              streaming,
               segment,
               index,
               applications: props.applications,
@@ -1214,6 +1231,7 @@ function useSegmentReveal() {
 }
 
 export type MessagePartSegment =
+  | { type: "visualization"; reference: VisualizationReference }
   | { type: "linear"; layout: LinearPasteLayout }
   | { type: "text"; part: AppServerThreadTextPart }
   | { type: "table"; text: string; wide: boolean }
@@ -1263,7 +1281,9 @@ function groupMessageParts(parts: AppServerThreadMessagePart[]): MessagePartSegm
   return segments;
 }
 
-function splitMarkdownTableSegment(segment: MessagePartSegment): MessagePartSegment[] {
+function splitMarkdownTableSegment(
+  segment: MessagePartSegment, visualizations: boolean, streaming: boolean, stream?: AssistantTextStream,
+): MessagePartSegment[] {
   if (segment.type !== "text") {
     return [segment];
   }
@@ -1272,14 +1292,15 @@ function splitMarkdownTableSegment(segment: MessagePartSegment): MessagePartSegm
   // would, so a pipe table without a delimiter row stays text there.
   const text = inferPipeTables(segment.part.text);
   const lines = text.split("\n");
-  const blocks = splitMarkdownTableBlocksFromLines(lines);
+  const placements = visualizations ? visualizationLines(text, lines, streaming, stream) : undefined;
+  const blocks = splitMarkdownTableBlocksFromLines(lines, placements);
   if (blocks.length === 1 && blocks[0]?.type === "text") {
     return text === segment.part.text
       ? [segment]
       : [{ type: "text", part: { ...segment.part, text } }];
   }
 
-  const references = text.includes("]:") && blocks.some((block) => block.type === "table" && block.wide)
+  const references = text.includes("]:") && (placements?.size || blocks.some((block) => block.type === "table" && block.wide))
     ? markdownReferenceDefinitionsByUse(text)
     : undefined;
   const segments: MessagePartSegment[] = [];
@@ -1301,6 +1322,12 @@ function splitMarkdownTableSegment(segment: MessagePartSegment): MessagePartSegm
   };
 
   for (const block of blocks) {
+    if (block.type === "visualization") {
+      flushPendingText(block.line - 1);
+      segments.push({ type: "visualization", reference: block.reference });
+      firstLine = block.line + 1;
+      continue;
+    }
     if (block.type === "table" && block.wide) {
       flushPendingText(block.firstLine - 1);
       segments.push({
@@ -1323,10 +1350,14 @@ function splitMarkdownTableSegment(segment: MessagePartSegment): MessagePartSegm
 const MARKDOWN_FENCE_PATTERN = /^\s{0,3}(```+|~~~+)/;
 
 type MarkdownBlock =
+  | { type: "visualization"; reference: VisualizationReference; line: number; text: ""; onlyReferenceDefinitions: false }
   | { type: "text"; text: string; onlyReferenceDefinitions: boolean }
   | { type: "table"; text: string; wide: boolean; onlyReferenceDefinitions: false; firstLine: number; lastLine: number };
 
-export function splitMarkdownTableBlocksFromLines(lines: readonly string[]): MarkdownBlock[] {
+export function splitMarkdownTableBlocksFromLines(
+  lines: readonly string[],
+  placements?: ReadonlyMap<number, VisualizationReference>,
+): MarkdownBlock[] {
   const blocks: MarkdownBlock[] = [];
   let textBuffer: string[] = [];
   let inFence = false;
@@ -1347,6 +1378,13 @@ export function splitMarkdownTableBlocksFromLines(lines: readonly string[]): Mar
 
   while (index < lines.length) {
     const line = lines[index] ?? "";
+    const reference = placements?.get(index);
+    if (reference) {
+      flushText();
+      blocks.push({ type: "visualization", reference, line: index + 1, text: "", onlyReferenceDefinitions: false });
+      index += 1;
+      continue;
+    }
     const fence = line.match(MARKDOWN_FENCE_PATTERN);
     if (fence) {
       const marker = fence[1]?.[0];
@@ -1378,7 +1416,7 @@ export function splitMarkdownTableBlocksFromLines(lines: readonly string[]): Mar
       ];
       let longestRowLength = line.length;
       index += 2;
-      while (index < lines.length && isMarkdownTableRow(lines[index] ?? "")) {
+      while (index < lines.length && !placements?.has(index) && isMarkdownTableRow(lines[index] ?? "")) {
         const rowLine = lines[index] ?? "";
         tableLines.push(rowLine);
         if (rowLine.length > longestRowLength) {
@@ -1574,6 +1612,8 @@ function isOnlyMarkdownReferenceDefinitionLines(lines: readonly string[]): boole
 }
 
 function renderMessageSegment(params: {
+  message?: AppServerThreadMessageEntry;
+  streaming?: boolean;
   stream?: AssistantTextStream;
   applications?: DesktopApplicationsSnapshot;
   desktopApi?: Pick<
@@ -1598,6 +1638,18 @@ function renderMessageSegment(params: {
   skills: AppServerSkillSummary[];
   threadLinkSource?: ThreadLinkSource;
 }): ReactNode {
+  if (params.segment.type === "visualization") {
+    return (
+      <InlineVisualization
+        reference={params.segment.reference}
+        messageId={params.message?.id}
+        turnId={params.message?.turn?.id}
+        streaming={params.streaming}
+        context={params.fileViewerContext}
+        reader={params.desktopApi?.readMarkdownFile}
+      />
+    );
+  }
   if (params.segment.type === "images") {
     const imageSegment = params.segment;
 
@@ -1802,8 +1854,10 @@ function sameMinute(left: number, right: number | undefined): boolean {
 function renderMessageButtons(params: {
   desktopApi?: Pick<DesktopApi, "copyText" | "copyRichText">;
   rewind?: MessageRewindControl;
+  message: AppServerThreadMessageEntry;
   text: string;
 }): ReactNode {
+  const copy = () => params.message.role === "assistant" ? visualizationCopyText(params.text) : params.text;
   return (
     <>
       {params.rewind ? renderRewindButton(params.rewind) : null}
@@ -1812,9 +1866,9 @@ function renderMessageButtons(params: {
           className="transcript-copy-button--message"
           copiedLabel="Copied message"
           desktopApi={params.desktopApi}
-          html={() => renderMarkdownToClipboardHtml(params.text)}
+          html={() => renderMarkdownToClipboardHtml(copy())}
           label="Copy message"
-          text={params.text}
+          text={copy}
         />
       ) : null}
     </>

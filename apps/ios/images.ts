@@ -1,12 +1,19 @@
 import { maxConnectImageBytes, maxConnectImages, type ConnectImageType } from "../../packages/shared/src/contracts/pwf3-registry";
 
-/** What the draft remembers about an image. Its bytes are a file on this iPhone. */
-export type StoredImage = { id: string; type: ConnectImageType; size: number; digest: string };
+/** Keep the existing photo records readable. The local vault stores only
+ * UUID-addressed bytes. A picked name is never a path in that vault. */
+export type StoredAttachment = { id: string; size: number; digest: string } & (
+  { type: ConnectImageType; name?: undefined } | { type: "application/octet-stream"; name: string }
+);
+export function attachmentCount(items: readonly StoredAttachment[]) {
+  if (!items.some(item => item.name)) return counted(items.length);
+  return items.length === 1 ? "1 file" : items.length + " attachments";
+}
 
 type Shot = {
   id: string;
   /** Absent while the image is being read. */
-  stored?: StoredImage;
+  stored?: StoredAttachment;
   bytes?: Uint8Array<ArrayBuffer>;
   url?: string;
   /** Its bytes are also a file on this iPhone. */
@@ -94,12 +101,12 @@ export class DraftImages {
   private readonly pasting = new Map<object, string>();
   /** Why something was left out, until the next change. */
   problem = "";
+  /** Best-effort surrender of a stage for a removed draft entry. */
+  removed?: (id: string) => void;
   /** Redraws whatever shows this draft now. */
   changed = () => {};
 
-  constructor(private store?: ImageStore, stored: readonly StoredImage[] = []) {
-    this.shots = stored.map(image => ({ id: image.id, stored: image }));
-  }
+  constructor(private store?: ImageStore) {}
 
   get count() { return this.shots.length; }
   /** Whether the person has put anything here, even if it has not arrived yet. */
@@ -119,28 +126,45 @@ export class DraftImages {
   /** Add files after what is there. Reads them one at a time. */
   add(files: readonly Blob[]) {
     const images = files.filter(({ type }) => type.startsWith("image/"));
-    const taken = images.slice(0, Math.max(0, maxConnectImages - this.shots.length));
-    const over = images.length - taken.length;
+    this.append(images, files.length - images.length);
+  }
+
+  /** Only an explicit file selection can add a non-image. Never take
+   * another clipboard representation as an arbitrary upload. */
+  addFiles(files: readonly File[]) {
+    this.append(files, 0);
+  }
+
+  private append(files: readonly (Blob & { name?: string })[], omitted: number) {
+    const taken = files.slice(0, Math.max(0, maxConnectImages - this.shots.length));
+    const over = files.length - taken.length;
     this.problem = over ? over + " not added. " + maxConnectImages + " is the most."
-      : images.length < files.length ? (files.length - images.length === 1 ? "That file isn’t an image" : "Some files aren’t images") : "";
+      : omitted ? (omitted === 1 ? "That file isn’t an image" : "Some files aren’t images") : "";
     for (const file of taken) {
       const shot: Shot = { id: crypto.randomUUID() };
       this.shots.push(shot);
       const held = () => this.shots.includes(shot);
       this.working = this.working.then(async () => {
         if (!held()) return;
+        const photo = file.type.startsWith("image/");
         try {
-          const blob = await prepare(file);
+          if (!photo && (!file.size || file.size > maxConnectImageBytes)) throw new TooLarge();
+          const blob = photo ? await prepare(file) : file;
           const bytes = new Uint8Array(await blob.arrayBuffer());
-          const stored = { id: shot.id, type: blob.type as ConnectImageType, size: bytes.length, digest: await imageDigest(bytes) };
+          const meta = { id: shot.id, size: bytes.length, digest: await imageDigest(bytes) };
+          const stored: StoredAttachment = photo ? { ...meta, type: blob.type as ConnectImageType }
+            : { ...meta, type: "application/octet-stream", name: file.name?.split(/[\\/]/).at(-1)?.trim().slice(0, 160) || "file" };
           if (!held()) return;
           await this.store?.write(shot.id, bytes);
           if (!held()) return;
-          Object.assign(shot, { stored, bytes, filed: !!this.store, url: URL.createObjectURL(blob) });
+          Object.assign(shot, { stored, bytes, filed: !!this.store, url: photo ? URL.createObjectURL(blob) : undefined });
         } catch (error) {
           if (!held()) return;
           this.shots.splice(this.shots.indexOf(shot), 1);
-          this.problem = error instanceof TooLarge ? "An image is over 5 MB and was left out" : "An image couldn’t be read and was left out";
+          this.problem = photo
+            ? error instanceof TooLarge ? "An image is over 5 MB and was left out" : "An image couldn’t be read and was left out"
+            : !file.size ? "An empty file was left out" : error instanceof TooLarge
+              ? "A file is over 5 MB and was left out" : "A file couldn’t be read and was left out";
         }
         this.update();
       });
@@ -176,20 +200,40 @@ export class DraftImages {
     if (at < 0) return;
     const [shot] = this.shots.splice(at, 1);
     if (shot!.url) URL.revokeObjectURL(shot!.url);
+    this.removed?.(id);
     this.problem = "";
     this.update();
   }
 
   clear() {
     this.pasting.clear();
-    for (const { url } of this.shots.splice(0)) if (url) URL.revokeObjectURL(url);
+    for (const { id, url } of this.shots.splice(0)) {
+      if (url) URL.revokeObjectURL(url);
+      this.removed?.(id);
+    }
     this.problem = "";
     this.update();
   }
 
+  /**
+   * Take what an earlier run of the app saved, before anything added since. A
+   * composer can hold this draft already. This saves nothing: the other drafts
+   * may not be read yet, and saving now would leave them out.
+   */
+  reopen(images: readonly StoredAttachment[]) {
+    const known = new Set(this.ids);
+    const before: Shot[] = [];
+    for (const stored of images) if (!known.has(stored.id)) {
+      known.add(stored.id);
+      before.push({ id: stored.id, stored });
+    }
+    this.shots.unshift(...before);
+    this.update(false);
+  }
+
   /** Bring back an unsent message's images. Their files are still here. */
-  restore(images: readonly StoredImage[]) {
-    this.shots.push(...images.map(image => ({ id: image.id, stored: image })));
+  restore(images: readonly StoredAttachment[]) {
+    this.reopen(images);
     this.update();
     void this.load();
   }
@@ -208,11 +252,12 @@ export class DraftImages {
         if (!this.shots.includes(shot)) continue;
         if (bytes === null) this.say(UNREAD);
         else if (bytes?.length === shot.stored!.size) {
-          Object.assign(shot, { bytes, filed: true, url: URL.createObjectURL(new Blob([bytes], { type: shot.stored!.type })) });
+          Object.assign(shot, { bytes, filed: true, url: shot.stored!.name ? undefined :
+            URL.createObjectURL(new Blob([bytes], { type: shot.stored!.type })) });
           this.update(false);
         } else {
           this.shots.splice(this.shots.indexOf(shot), 1);
-          this.problem = "An image is no longer on this iPhone";
+          this.problem = shot.stored!.name ? "A file is no longer on this iPhone" : "An image is no longer on this iPhone";
           this.update();
         }
       }
@@ -221,6 +266,8 @@ export class DraftImages {
 
   /** Hand a new thread's images to its first reply, and keep them there. */
   keep(store: ImageStore) {
+    // Each computer has its own files, and these can come from another's.
+    if (this.store) for (const shot of this.shots) if (shot.bytes) shot.filed = false;
     this.store = store;
     return this.saved();
   }
@@ -284,10 +331,10 @@ export function icon(viewBox: string, path: string, style = "") {
 }
 
 /** The count a sent message shows. The pictures stay on the computer. */
-export function imageCount(count: number) {
+export function imageCount(count: number, label = counted(count)) {
   const node = document.createElement("span");
   node.className = "image-count";
-  node.append(icon("0 0 16 16", "M2.5 4A1.5 1.5 0 0 1 4 2.5h8A1.5 1.5 0 0 1 13.5 4v8a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 12zM3 11.5l3.2-3.2 2.3 2.3 1.6-1.6 3 3M10.5 5.8v.1"), counted(count));
+  node.append(icon("0 0 16 16", "M2.5 4A1.5 1.5 0 0 1 4 2.5h8A1.5 1.5 0 0 1 13.5 4v8a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 12zM3 11.5l3.2-3.2 2.3 2.3 1.6-1.6 3 3M10.5 5.8v.1"), label);
   return node;
 }
 
@@ -299,6 +346,38 @@ export function photosButton() {
   button.setAttribute("aria-label", "Add photos");
   button.append(icon("0 0 24 24", "M6 4.5h12a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3v-9a3 3 0 0 1 3-3zM10.1 9.8a1.6 1.6 0 1 1-3.2 0 1.6 1.6 0 0 1 3.2 0zM4 17l4.8-4.6 3.6 3.4 2.8-2.6 5 4.6"));
   return button;
+}
+
+/** WebKit hands back only user-chosen files. A result from a picker left
+ * open on an older screen cannot populate a different thread's draft. */
+export function filePicker() {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.hidden = input.multiple = true;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "add-photos add-files";
+  button.setAttribute("aria-label", "Attach files");
+  button.append(icon("0 0 24 24", "M20 11 11 20a6 6 0 0 1-8.5-8.5L12 2a4 4 0 0 1 5.7 5.7L8.4 17a2 2 0 0 1-2.8-2.8L14 6"));
+  button.hidden = true;
+  return {
+    input, button,
+    draw(allowed: boolean, locked: boolean) {
+      button.hidden = !allowed;
+      button.disabled = !allowed || locked;
+    },
+    bind(draft: DraftImages, active: () => boolean) {
+      button.onclick = () => {
+        if (button.disabled || !active()) return;
+        input.value = "";
+        input.onchange = () => {
+          if (active() && !button.disabled && input.files?.length) draft.addFiles([...input.files]);
+          input.value = "";
+        };
+        input.click();
+      };
+    },
+  };
 }
 
 export type Strip = { list: HTMLUListElement; note: HTMLElement; field: HTMLTextAreaElement; photos: HTMLButtonElement };
@@ -317,9 +396,21 @@ export function drawImages({ list, note, field, photos }: Strip, images: DraftIm
     }
     const label = i + 1 + " of " + shots.length;
     item.className = "shot" + (shot.bytes ? "" : " waiting");
-    const image = item.querySelector("img")!;
-    image.alt = "Image " + label + (shot.bytes ? "" : ", not ready yet");
-    if (shot.url && image.getAttribute("src") !== shot.url) image.src = shot.url;
+    const name = shot.stored?.name;
+    const image = item.querySelector("img");
+    const kind = name ? "file " + name + ", " : "image ";
+    if (name) {
+      image?.remove();
+      item.classList.add("shot-file");
+      if (!item.querySelector("span")) {
+        const file = document.createElement("span");
+        file.textContent = name;
+        item.prepend(file);
+      }
+    } else if (image) {
+      image.alt = "Image " + label + (shot.bytes ? "" : ", not ready yet");
+      if (shot.url && image.getAttribute("src") !== shot.url) image.src = shot.url;
+    }
     const sending = shot.sent !== undefined;
     let bar = item.querySelector("progress");
     if (!sending) bar?.remove();
@@ -327,7 +418,7 @@ export function drawImages({ list, note, field, photos }: Strip, images: DraftIm
       if (!bar) item.append(bar = document.createElement("progress"));
       bar.max = 1;
       bar.value = shot.sent!;
-      bar.setAttribute("aria-label", "Sending image " + label);
+      bar.setAttribute("aria-label", "Sending " + kind + label);
     }
     let remove = item.querySelector("button");
     if (locked) remove?.remove();
@@ -337,7 +428,7 @@ export function drawImages({ list, note, field, photos }: Strip, images: DraftIm
         remove.type = "button";
         remove.append(icon("0 0 10 10", "m1 1 8 8M9 1 1 9"));
       }
-      remove.setAttribute("aria-label", "Remove image " + label);
+      remove.setAttribute("aria-label", "Remove " + kind + label);
       remove.onclick = () => {
         images!.remove(shot.id);
         const left = list.querySelectorAll<HTMLElement>(".shot button");
@@ -351,7 +442,8 @@ export function drawImages({ list, note, field, photos }: Strip, images: DraftIm
   list.hidden = !shots.length;
   photos.disabled = locked || !images || !!images.converting;
   const problem = images?.problem ?? "";
-  const text = blocked || [shots.length ? counted(shots.length) : "", images?.converting ?? problem].filter(Boolean).join(" · ");
+  const count = shots.length && images ? images.waiting ? counted(shots.length) : attachmentCount(images.stored) : "";
+  const text = blocked || [count, images?.converting ?? problem].filter(Boolean).join(" · ");
   if (note.textContent !== text) note.textContent = text;
   note.className = "shots-note" + (blocked || problem ? " fail" : "");
 }

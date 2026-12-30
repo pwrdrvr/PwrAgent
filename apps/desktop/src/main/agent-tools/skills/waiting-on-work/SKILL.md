@@ -176,7 +176,8 @@ or the waiting thread and the operator see only "not marked done". Send
 saying what you wait for, at most 500 characters. Add `blockedOn:
 "operator"` when only the operator can unblock it, such as starting a
 review you may not start, approving access, or making a decision. PwrAgent
-then shows the operator. A later hold replaces the earlier one, so update it
+then shows the note on your thread as a request to the operator, so write
+what they must do. A later hold replaces the earlier one, so update it
 when the reason changes. A hold never satisfies the wait; `mark_done` ends
 it when the work is finished.
 

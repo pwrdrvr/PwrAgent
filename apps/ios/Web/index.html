@@ -9,6 +9,7 @@
   <script defer src="client.js"></script>
 </head>
 <body>
+  <div id="voice-strip" role="region" aria-label="Voice call" hidden></div>
   <div id="base">
     <nav><strong id="title" role="heading" aria-level="1">PwrAgent</strong></nav>
     <button id="status" type="button" aria-haspopup="dialog">Opening your computers…</button>
@@ -19,11 +20,13 @@
     <button id="clear-view" hidden></button>
     <div id="page-update" role="status"></div>
     <main id="main"></main>
+    <button id="talk" data-talk type="button" aria-label="Talk to PwrAgent" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg></button>
     <div id="dock" role="navigation" aria-label="Work" hidden>
       <button id="projects" aria-haspopup="dialog"><svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="3"/><path d="M9 3v18M5 8h1M5 12h1M5 16h1"/></svg>Projects</button>
       <div id="tabs" role="group" aria-label="Lenses">
         <button data-tab="Threads"><svg viewBox="0 0 24 24"><path d="M2 4h13v10H8l-4 3v-3H2zM15 8h7v12l-4-3h-7v-3"/></svg>Threads</button>
         <button id="attention" data-tab="Attention"><svg viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h12"/></svg>Attention</button>
+        <button id="inbox" data-tab="Inbox"><svg viewBox="0 0 24 24"><path d="M3 13 6 4h12l3 9v7H3zM3 13h5l1.5 3h5L16 13h5"/></svg>Inbox</button>
         <button data-tab="Reviews"><svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="18" cy="19" r="2"/><circle cx="6" cy="19" r="2"/><path d="M6 7v10m12 0V9q0-4-4-4h-3m3-3-3 3 3 3"/></svg>Reviews</button>
       </div>
       <button id="search"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>Search</button>
@@ -32,19 +35,37 @@
     </div>
   </div>
   <section id="detail" hidden aria-labelledby="detail-title">
-    <nav><button id="back" hidden>Back</button><strong id="detail-title" role="heading" aria-level="1"></strong><button id="watch" hidden aria-label="Watch on this iPhone">☆</button><button id="refresh" hidden aria-label="Refresh">↻</button></nav>
-    <aside id="detail-status" role="status"></aside>
+    <nav><button id="back" hidden>Back</button><strong id="detail-title" role="heading" aria-level="1"></strong><button id="talk-thread" data-talk type="button" aria-label="Talk to PwrAgent" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg></button><button id="watch" hidden aria-label="Watch on this iPhone">☆</button><button id="refresh" hidden aria-label="Refresh">↻</button><button id="starting" type="button" hidden></button></nav>
+    <div id="thread-context">
+      <div id="detail-status" role="status"></div>
+      <button id="thread-git" type="button" aria-haspopup="dialog" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="5" cy="4" r="2"/><circle cx="5" cy="16" r="2"/><circle cx="15" cy="5" r="2"/><path d="M5 6v8m10-7c0 5-10 2-10 7"/></svg>Git</button>
+      <button id="thread-terminal" type="button" aria-haspopup="dialog" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m3 5 5 5-5 5M10 15h7"/></svg>Terminal</button>
+    </div>
     <div id="detail-todos" hidden></div>
     <div class="stage">
       <div id="detail-main"></div>
       <button id="latest" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3.5 8.5 8 13l4.5-4.5"/></svg><span>Latest</span></button>
     </div>
+    <p id="turn-state" hidden><strong role="status"></strong><span></span></p>
     <div id="receipt" role="status"></div>
     <footer hidden>
-      <div id="composer"><ul id="shots" class="shots" aria-label="Images in this message" hidden></ul><p id="shots-note" class="shots-note" role="status"></p><button id="photos" class="add-photos" type="button" aria-label="Add photos"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="3"/><circle cx="8.5" cy="9.8" r="1.6"/><path d="m4 17 4.8-4.6 3.6 3.4 2.8-2.6 5 4.6"/></svg></button><textarea rows="1" placeholder="Message" aria-label="Message"></textarea><button id="send" aria-label="Send" aria-disabled="true" aria-describedby="receipt"><span class="dot"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></span></button></div>
+      <fieldset id="delivery" aria-describedby="delivery-note" hidden><legend class="visually-hidden">While this thread works</legend><label><input type="radio" name="delivery" value="steer" checked><span>Steer</span></label><label><input type="radio" name="delivery" value="queue"><span>Queue</span></label><p id="delivery-note"></p></fieldset>
+      <div id="composer"><ul id="shots" class="shots" aria-label="Attachments in this message" hidden></ul><p id="shots-note" class="shots-note" role="status"></p><button id="photos" class="add-photos" type="button" aria-label="Add photos"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="3"/><circle cx="8.5" cy="9.8" r="1.6"/><path d="m4 17 4.8-4.6 3.6 3.4 2.8-2.6 5 4.6"/></svg></button><textarea rows="1" placeholder="Message" aria-label="Message"></textarea><button id="send" aria-label="Send" aria-disabled="true" aria-describedby="receipt"><span class="dot"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></span></button></div>
       <p id="read-only"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span>Read only</span></p>
     </footer>
   </section>
+  <div id="said" role="status"></div>
+  <dialog id="voice" aria-labelledby="voice-state">
+    <div class="voice-top"><button data-part="hide" type="button" aria-label="Hide the call"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg></button><small data-part="computer"></small></div>
+    <div class="voice-now">
+      <span class="voice-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg></span>
+      <h1 id="voice-state" data-part="state" tabindex="-1" aria-live="polite"></h1>
+      <p data-part="detail" role="status"></p>
+      <p data-part="microphone" class="voice-microphone"></p>
+    </div>
+    <div data-part="feed" class="voice-feed"></div>
+    <div data-part="controls" class="voice-controls"></div>
+  </dialog>
   <dialog id="filter-sheet" tabindex="-1" aria-labelledby="filter-title">
     <div class="sheet-grabber" aria-hidden="true"></div>
     <div class="row"><strong id="filter-title">Filters</strong><button id="close-filters" class="sheet-done">Done</button></div>

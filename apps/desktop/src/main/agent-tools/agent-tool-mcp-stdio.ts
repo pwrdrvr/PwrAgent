@@ -28,13 +28,33 @@ async function forward(request, line, controller) {
       && (["search_mcp_tools", "call_mcp_tool", "read_mcp_context"].includes(request.params?.name)
         || (request.params?.name === ${JSON.stringify(CALL_PWRAGENT_TOOL)}
           && request.params?.arguments?.toolName === ${JSON.stringify(HANDOFF_TASK)}));
+    const meta = request.params?._meta;
+    const version = meta?.["io.modelcontextprotocol/protocolVersion"];
+    // A pre-initialize request needs its own modern metadata. Forward its
+    // method even if the metadata is missing so the server can reject it.
+    const modern = (!protocolVersion && Object.hasOwn(request, "id") && request.method !== "initialize")
+      || request.method === "server/discover" || version !== undefined
+      || meta?.["io.modelcontextprotocol/clientCapabilities"] !== undefined;
+    const routing = {};
+    if (modern) {
+      if (typeof version === "string") routing["mcp-protocol-version"] = version;
+      routing["mcp-method"] = request.method;
+      const name = request.method === "resources/read" ? request.params?.uri
+        : request.method === "tools/call" || request.method === "prompts/get" ? request.params?.name : undefined;
+      if (typeof name === "string") {
+        // The sentinel carries arbitrary UTF-8, including literal sentinels.
+        routing["mcp-name"] = "=?base64?" + Buffer.from(name, "utf8").toString("base64") + "?=";
+      }
+    } else {
+      if (sessionId) routing["mcp-session-id"] = sessionId;
+      if (protocolVersion) routing["mcp-protocol-version"] = protocolVersion;
+    }
     const response = await new Promise((resolve, reject) => {
       http.request(url, {
         method: "POST",
         headers: {
           authorization, "content-type": "application/json", accept: "application/json, text/event-stream",
-          ...(sessionId ? { "mcp-session-id": sessionId } : {}),
-          ...(protocolVersion ? { "mcp-protocol-version": protocolVersion } : {}),
+          ...routing,
         },
         signal: approvalAwareCall ? controller.signal : AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
       }, resolve).on("error", reject).end(line);
@@ -44,6 +64,15 @@ async function forward(request, line, controller) {
       return;
     }
     if (response.statusCode !== 200) {
+      if (modern && (response.statusCode === 400 || response.statusCode === 404)
+        && response.headers["content-type"]?.includes("application/json")) {
+        const payload = await json(response);
+        if (payload?.jsonrpc === "2.0" && payload.id === request.id && payload.error) {
+          write(payload);
+          return;
+        }
+        throw new Error("Invalid MCP protocol error");
+      }
       response.resume();
       throw new Error("PwrAgent endpoint refused request");
     }

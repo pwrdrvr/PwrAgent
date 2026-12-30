@@ -3,11 +3,16 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import type { ResolvedThreadLink } from "../../lib/thread-links";
 import { AppNoticeToast, type AppNoticeToastNotice } from "./AppNoticeToast";
 import { useToastStackPlacement } from "./toast-stack-placement";
+import { useToastStackLift, type ToastStackFloor } from "./useToastStackLift";
 
 export function AppNoticeStack(props: {
   children?: ReactNode;
   desktopApi?: Pick<DesktopApi, "copyText">;
   durableNotices: readonly AppNoticeToastNotice[];
+  /** The sidebar's Updates tray, which the stack sits above. */
+  floor?: ToastStackFloor;
+  /** A layer covers the sidebar, and the tray with it. */
+  floorCovered?: boolean;
   onDismissDurable: (id: string) => void;
   onOpenThread?: (link: ResolvedThreadLink) => void;
   onSuppressSkillQuestionsWarning?: () => Promise<boolean>;
@@ -24,6 +29,7 @@ export function AppNoticeStack(props: {
   const durableToastRef = useRef<HTMLElement>(null);
   const stackRef = useRef<HTMLDivElement>(null);
   const placement = useToastStackPlacement(stackRef);
+  useToastStackLift(stackRef, props.floor, props.floorCovered === true);
   const durableNotices = props.durableNotices;
   const activeIndex = Math.max(
     0,

@@ -422,6 +422,8 @@ function readWatchRows(watch: PrChipWatch | undefined, now: number): PrWatchRow[
     rows.push({ label: "Auto-fix", value: "paused", muted: true, autoFix: true });
   } else if (watch.autoFixBlocked?.reason === "switched_off") {
     rows.push({ label: "Auto-fix", value: "off for this PR", muted: true, autoFix: true });
+  } else if (watch.autoFixBlocked?.reason === "held") {
+    rows.push({ label: "Auto-fix", value: "held", muted: true, detail: watch.autoFixBlocked.detail, autoFix: true });
   } else if (watch.autoFixBlocked?.reason === "hands_off") {
     rows.push({
       label: "Auto-fix",

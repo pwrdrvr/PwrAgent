@@ -79,18 +79,23 @@ export const Pwf3CoreFeature = {
   CORE_STREAM_RELAY: 128n,
   CORE_NATIVE: 256n,
   CORE_CARRIER_UPGRADE: 512n,
+  // Independent Lane 5 credit and safe-integer file.push result sizes.
+  CORE_BULK_WINDOW: 1024n,
+  // Optional thread.describe inspection request and corresponding owner evidence.
+  CORE_THREAD_INSPECTION: 2048n,
+  // Optional bounded text viewport, independent of full replay support.
+  CORE_HISTORY_WINDOW: 4096n,
+  // Native use of the existing join-at-admission choice on computer links.
+  CORE_JOIN_RUNNING: 8192n,
+  /** Optional viewer operations with explicit phone permissions on both legs. */
+  CORE_PHONE_OPERATIONS: 16384n,
 } as const;
-export const PWF3_CORE_FEATURE_MASK = 1023n;
+export const PWF3_CORE_FEATURE_MASK = 32767n;
 export type Pwf3CoreFeature = typeof Pwf3CoreFeature[keyof typeof Pwf3CoreFeature];
 
 export const Pwf3PeerRole = { client: 1, owner: 2, gateway: 3, dual: 4 } as const;
 export type Pwf3PeerRole = typeof Pwf3PeerRole[keyof typeof Pwf3PeerRole];
-export const Pwf3ProfileId = {
-  NAVIGATION: 1, THREADS_CORE: 2, THREAD_TODOS: 3, THREAD_DEPENDENCIES: 4,
-  WORKSPACE_GIT: 5, SCHEDULED_ACTIONS: 6, MESSAGING: 7, FACTORY: 8,
-  RESEARCH: 9, REALTIME_PTY: 10, REALTIME_TCP: 11, RESOURCE_CHECKOUTS: 12, CONNECT: 13,
-} as const;
-export type Pwf3ProfileId = typeof Pwf3ProfileId[keyof typeof Pwf3ProfileId];
+export * from "./pwf3-profiles";
 
 export const Pwf3GrantScope = {
   SCOPE_NAV_READ: 1n,
@@ -197,8 +202,6 @@ export type Pwf3IpcResult<T> =
 
 export type DetCbor = null | boolean | string | number | bigint | Uint8Array
   | readonly DetCbor[] | ReadonlyMap<number, DetCbor>;
-
-export const PWF3_LENS_RANGE_VERSION = 12;
 
 export interface CollectionRead {
   collection_id: Pwf3CollectionId;

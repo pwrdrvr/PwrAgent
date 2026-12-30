@@ -5,7 +5,7 @@ import { setDesktopOverlayStoreForTests, resetDesktopOverlayStoreForTests } from
 import { SqliteThreadReviewStorage } from "../storage/thread-review-storage-sqlite";
 import { ThreadReviewService } from "../thread-reviews/thread-review-service";
 import * as runtime from "../thread-reviews/thread-review-runtime";
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { parseTurnRoutingRule } from "@pwragent/shared/turn-routing";
@@ -22,23 +22,8 @@ import { StateDb } from "../state/state-db";
 import { getReviewAutoFixArming } from "../thread-reviews/review-auto-fix";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { MockBackendClient } from "./helpers/backend-registry-fixture";
-import { runIsolatedGitSync } from "./helpers/isolated-git";
+import { checkout } from "./helpers/factory-launch-checkout";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
-
-function checkout(directory: string) {
-  const cwd = join(realpathSync(directory), "repo");
-  mkdirSync(cwd);
-  const git = (...args: string[]) => runIsolatedGitSync(cwd, args).trim();
-  git("init", "-b", "topic");
-  git("config", "user.name", "Factory Test");
-  git("config", "user.email", "fixture@example.invalid");
-  git("commit", "--allow-empty", "-m", "base");
-  const baseOid = git("rev-parse", "HEAD");
-  writeFileSync(join(cwd, "test.txt"), "topic");
-  git("add", "test.txt");
-  git("commit", "-m", "topic");
-  return { cwd, git, baseOid, headOid: git("rev-parse", "HEAD") };
-}
 
 it("runs a real managed child on the pinned branch and charges only the existing owner admission budget", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
@@ -50,7 +35,8 @@ it("runs a real managed child on the pinned branch and charges only the existing
   const model = "gpt-5.5";
   const codexClient = new MockBackendClient({
     initializeResult: { methods: ["thread/start", "turn/start", "review/start", "thread/resume"] },
-    models: [{ id: model, label: "GPT-5.5", current: true, supportsReasoning: true }],
+    models: [{ id: model, label: "GPT-5.5", current: true, supportsReasoning: true,
+      availableAccessPrograms: { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" } }],
     threads: [{ id: thread.threadId, source: thread.backend, title: "Test", titleSource: "explicit",
       linkedDirectories: [{ id: cwd, kind: "local", label: "Repo", path: cwd }] }],
     startThreadResult: { threadId: "independent" },
@@ -64,10 +50,14 @@ it("runs a real managed child on the pinned branch and charges only the existing
     target: { type: "baseBranch" as const, branch: baseOid },
   };
   try {
+    await overlayStore.setThreadModelSettings({ ...thread, model, cyberAccessProgram: "daybreakBlue" });
     const { result, writes } = await measureSqliteWrites(async () => registry.startFactoryLaunchReview(request, launch));
     expect(result).toMatchObject({ ...thread, reviewThreadId: "independent" });
     expect(codexClient.lastStartThreadParams).toMatchObject({ cwd, model, ephemeral: true });
-    expect(codexClient.lastStartTurnParams).toMatchObject({ threadId: "independent", cwd, model });
+    // The review reads the same code as the thread's own Daybreak turns.
+    expect(codexClient.lastStartTurnParams).toMatchObject({
+      threadId: "independent", cwd, model, cyberAccessProgram: "daybreakBlue",
+    });
     expect(JSON.stringify(codexClient.lastStartTurnParams?.input)).toContain(baseOid);
     expect(getReviewAutoFixArming().armedTurnIds(thread)).toEqual([]);
     expect(launch.authorize).toHaveBeenCalledTimes(3);

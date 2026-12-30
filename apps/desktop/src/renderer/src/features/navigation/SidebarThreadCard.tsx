@@ -73,6 +73,7 @@ import {
 import { PROJECT_CARD_HOVER_DELAY_MS } from "./ProjectHeaderCard";
 import type { ThreadCardOpenTarget } from "./thread-card-open-targets";
 import type { ThreadCardSettleButtonState } from "./thread-card-settle";
+import { useThreadCheckIn } from "./use-thread-check-in";
 
 /** Settle / Unsettle / Wake split button and inline Snooze choices on the card. */
 export type SidebarThreadCardSettleAction = {
@@ -205,7 +206,16 @@ export const SidebarThreadCardHost = forwardRef<
       bridge: true,
     },
   });
-  const { getElement, hide, show, showAfterDelay, tooltipId, update, visible } = tooltip;
+  const {
+    cancelPendingDelay,
+    getElement,
+    hide,
+    show,
+    showAfterDelay,
+    tooltipId,
+    update,
+    visible,
+  } = tooltip;
   // Another card taking over also ends a wait on the host's own timer.
   bridgeCardRef.current.hide = () => {
     cancelSwap();
@@ -228,8 +238,10 @@ export const SidebarThreadCardHost = forwardRef<
     fact?: ThreadInfoFact;
     arrivals: number;
   }>({ arrivals: 0 });
+  // Authoritative latest pointed chip. Updated without calling `setPointed`
+  // while no card is visible so scrolling across rows commits nothing, then
+  // read directly when a card opens.
   const pointedRef = useRef(pointed);
-  pointedRef.current = pointed;
   // The row whose card is up (or about to be): its own chips are on the way
   // to the card, so crossing one keeps this card (`HoverCardBridge.holds`).
   const heldRowRef = useRef<HTMLElement | null>(null);
@@ -249,6 +261,7 @@ export const SidebarThreadCardHost = forwardRef<
     window.clearTimeout(swapTimerRef.current);
     swapTimerRef.current = undefined;
     waitListenersRef.current?.();
+    cancelPendingDelay();
   };
   useEffect(() => {
     if (visible) return;
@@ -262,7 +275,12 @@ export const SidebarThreadCardHost = forwardRef<
     swapTimerRef.current = undefined;
     waitListenersRef.current?.();
     // A card opened again (by keyboard, say) marks nothing until pointed at.
-    setPointed((current) => current.fact === undefined ? current : { arrivals: current.arrivals });
+    const current = pointedRef.current;
+    if (current.fact !== undefined) {
+      const cleared = { arrivals: current.arrivals };
+      pointedRef.current = cleared;
+      setPointed(cleared);
+    }
   }, [visible]);
   useEffect(() => () => {
     window.clearTimeout(swapTimerRef.current);
@@ -346,21 +364,25 @@ export const SidebarThreadCardHost = forwardRef<
       // Nor does a row the pointer crosses while the card's menu is open.
       if (isNativeDragInteractionActive() || menuRef.current) return;
       cancelSwap();
-      const node = content(threadKey, target);
-      if (!node) return;
+      if (!optionsRef.current.readThread(threadKey)) return;
       const card = bridgeCardRef.current;
       // Focus opens at once; a pointer waits as long as the bridge says, so a
       // row crossed on the way to another sidebar card never takes it, and
       // neither does a row the pointer only slides across.
       const wait = sidebarPrCardBridge.enterTrigger(card, target, PROJECT_CARD_HOVER_DELAY_MS);
-      const aboutRow = (): void => {
-        setShown({ threadKey, row: target });
+      const trackRow = (): void => {
         shownRowRef.current = target;
         heldRowRef.current = target.closest(ROW_SELECTOR) ?? target;
         crossingRowRef.current = null;
       };
+      const commitRow = (): void => {
+        trackRow();
+        setShown({ threadKey, row: target });
+      };
       if (!delayed || wait === 0) {
-        aboutRow();
+        const node = content(threadKey, target);
+        if (!node) return;
+        commitRow();
         show(target, node);
         return;
       }
@@ -373,11 +395,23 @@ export const SidebarThreadCardHost = forwardRef<
           }
           if (!readHeldTriggerRect(target)) return;
           cancelSwap();
-          const next = target.isConnected ? content(threadKey, target) : null;
-          if (!next) return;
-          aboutRow();
-          show(target, next);
-          sidebarPrCardBridge.keep(card);
+          // Re-arm on a delay instead of mounting synchronously inside scroll:
+          // continuous scrolling across rows mounts no intermediate cards, while
+          // a scroll that settles with the pointer still on this row opens it.
+          // Do not overwrite `shownRowRef` until the new card actually mounts
+          // (the previous card may still be finishing its leave grace).
+          heldRowRef.current = target.closest(ROW_SELECTOR) ?? target;
+          crossingRowRef.current = null;
+          sidebarPrCardBridge.delaying(card);
+          pendingRef.current = true;
+          showAfterDelay(target, () => {
+            const next = target.isConnected ? content(threadKey, target) : null;
+            if (next) {
+              commitRow();
+              sidebarPrCardBridge.takeOver(card);
+            }
+            return next;
+          }, wait);
         };
         window.addEventListener("scroll", onScroll, true);
         waitListenersRef.current = () => {
@@ -390,7 +424,7 @@ export const SidebarThreadCardHost = forwardRef<
           const next = target.isConnected ? content(threadKey, target) : null;
           // Render state lags a card that took over this frame; the bridge does not.
           if (!next || !visibleRef.current || !sidebarPrCardBridge.isShowing(card)) return;
-          aboutRow();
+          commitRow();
           show(target, next);
           sidebarPrCardBridge.keep(card);
         }, wait);
@@ -402,7 +436,7 @@ export const SidebarThreadCardHost = forwardRef<
         // which leaving, a press, Escape, a scroll, or the window losing
         // focus or size cancels, and ask again when it ends. The row takes the card only once the pointer stops or turns
         // away, however slowly it crosses.
-        aboutRow();
+        trackRow();
         sidebarPrCardBridge.delaying(card);
         pendingRef.current = true;
         const stop = (): void => {
@@ -440,6 +474,7 @@ export const SidebarThreadCardHost = forwardRef<
             pendingRef.current = false;
             const next = target.isConnected ? content(threadKey, target) : null;
             if (!next) return;
+            commitRow();
             sidebarPrCardBridge.takeOver(card);
             show(target, next);
           }, ms);
@@ -447,14 +482,17 @@ export const SidebarThreadCardHost = forwardRef<
         approach(wait);
         return;
       }
-      aboutRow();
+      trackRow();
       // The tooltip's own delay, so a press, scroll or Escape cancels it; a
       // chip's card shown meanwhile cancels it through the bridge.
       sidebarPrCardBridge.delaying(bridgeCardRef.current);
       pendingRef.current = true;
       showAfterDelay(target, () => {
-        const node = content(threadKey, target);
-        if (node) sidebarPrCardBridge.takeOver(bridgeCardRef.current);
+        const node = target.isConnected ? content(threadKey, target) : null;
+        if (node) {
+          commitRow();
+          sidebarPrCardBridge.takeOver(bridgeCardRef.current);
+        }
         return node;
       }, wait);
     };
@@ -485,9 +523,13 @@ export const SidebarThreadCardHost = forwardRef<
       },
       getElement,
       point: (row, fact) => {
-        setPointed((current) => current.row === row && current.fact === fact
-          ? current
-          : { row, fact, arrivals: current.arrivals + 1 });
+        const current = pointedRef.current;
+        if (current.row === row && current.fact === fact) return;
+        const next = { row, fact, arrivals: current.arrivals + 1 };
+        pointedRef.current = next;
+        if (visibleRef.current) {
+          setPointed(next);
+        }
       },
       cancelPending: () => {
         cancelSwap();
@@ -497,7 +539,7 @@ export const SidebarThreadCardHost = forwardRef<
       },
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [getElement, hide, show, showAfterDelay]);
+  }, [cancelPendingDelay, getElement, hide, show, showAfterDelay]);
 
   return <>{tooltip.tooltipNode}</>;
 });
@@ -769,6 +811,7 @@ function SidebarThreadCardContent(props: {
   const dependencies = useThreadDependencyIndicatorsContext();
   const dependency = readThreadDependencyIndicator(dependencies, thread);
   const manageContinueAfter = dependencies?.open;
+  const checkIn = useThreadCheckIn(thread);
   const info: ThreadInfo = { facts: threadInfoFacts(thread), factsState: "ready", cost };
   const now = props.snoozeClockNow ?? Date.now();
   const settled = thread.settledAt !== undefined;
@@ -784,7 +827,7 @@ function SidebarThreadCardContent(props: {
         ...(settled ? { settled: true } : {}),
         ...(snoozed ? { snoozed: true } : {}),
         ...(todos ? { todos } : {}),
-        ...threadInfoMarkFacts(thread, { dependency, now }),
+        ...threadInfoMarkFacts(thread, { dependency, checkIn, now }),
       }}
       pointedFact={props.pointedFact}
       pointedPulse={props.pointedPulse}

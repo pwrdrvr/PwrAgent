@@ -24,7 +24,7 @@ function previewApi() {
         };
       }),
     },
-    navigate: (url: string) => act(() => navigate?.({ url })),
+    navigate: (url: string, frameName = document.querySelector("iframe")!.name) => act(() => navigate?.({ url, frameName })),
   };
 }
 
@@ -50,7 +50,7 @@ describe("HtmlFilePreview", () => {
 
     const element = await frame();
     expect(element.getAttribute("sandbox")).toBe("");
-    expect(element.getAttribute("name")).toBe("pwragent-html-preview");
+    expect(element.getAttribute("name")).toMatch(/^pwragent-html-preview:/);
     expect(element.getAttribute("srcdoc")).toContain(PNG_URL);
     expect(element.getAttribute("srcdoc")).not.toContain("example.com");
     expect(api.readHtmlPreviewAssets).toHaveBeenCalledWith({
@@ -160,6 +160,8 @@ describe("HtmlFilePreview", () => {
     );
     await frame();
 
+    navigate("https://example.com/other", "pwragent-html-preview:other");
+    expect(screen.queryByText("https://example.com/other")).toBeNull();
     navigate("https://example.com/docs");
     expect(screen.getByText("Open this link in your browser?")).toBeInTheDocument();
     expect(screen.getByText("https://example.com/docs")).toBeInTheDocument();

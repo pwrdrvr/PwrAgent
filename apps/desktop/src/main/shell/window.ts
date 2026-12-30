@@ -38,6 +38,7 @@ import { ChromiumTrace } from "../diagnostics/chromium-trace";
 import { chromiumTraceProcessor } from "../diagnostics/chromium-trace-processor";
 import { startChromiumTraceFilterProcess } from "./diagnostics/chromium-trace-filter-process";
 import { createChromiumTraceSession } from "./diagnostics/chromium-trace-session";
+import { writeRendererHeapSnapshot } from "./diagnostics/heap-snapshot-file";
 import { HotCpuProfiler } from "./diagnostics/hot-cpu-profiler";
 import type { HotCpuRearmableCapture } from "../../shared/hot-cpu-profile";
 import { resolveAppBuildMetadata } from "./app-build-metadata";
@@ -256,8 +257,9 @@ export function applyWindowSecurityHardening(window: BrowserWindow): void {
       return;
     }
     event.preventDefault();
-    if (frameName(event) === HTML_PREVIEW_FRAME_NAME) {
-      const payload: HtmlPreviewNavigationEvent = { url: event.url };
+    const name = frameName(event);
+    if (name?.startsWith(HTML_PREVIEW_FRAME_NAME + ":") && name.length <= 80) {
+      const payload: HtmlPreviewNavigationEvent = { frameName: name, url: event.url };
       window.webContents.send(HTML_PREVIEW_NAVIGATION_CHANNEL, payload);
       return;
     }
@@ -645,6 +647,10 @@ export function createMainWindow(options?: {
   let hotCpuProfilerGeneration = 0;
   let hotCpuProfilerSyncQueue: Promise<void> = Promise.resolve();
 
+  const takeRendererHeapSnapshot = async (filePath: string): Promise<void> => {
+    await writeRendererHeapSnapshot(webContents, filePath);
+  };
+
   const createTargetHotCpuProfiler = async (
     hotCpuConfig: EnabledHotCpuConfig,
     target: "main" | "renderer",
@@ -713,7 +719,7 @@ export function createMainWindow(options?: {
         getOSProcessId: () => webContents.getOSProcessId(),
         isDestroyed: () => webContents.isDestroyed(),
         isDevToolsOpened: () => webContents.isDevToolsOpened(),
-        takeHeapSnapshot: (filePath) => webContents.takeHeapSnapshot(filePath),
+        takeHeapSnapshot: takeRendererHeapSnapshot,
         readDiagnostics: () => readRendererListingDiagnostics(webContents, getListingsAtStop?.()),
         setListingDiagnosticsEnabled: (enabled) => setRendererListingDiagnosticsEnabled(webContents, enabled),
       },
@@ -928,7 +934,13 @@ export function createMainWindow(options?: {
     await mainMonitor.start();
 
     const rendererMonitor = new RendererHeapMonitor({
-      target: webContents,
+      target: {
+        // The window can close while the main monitor starts. Defer native
+        // access so shutdown can still collect and stop both monitors.
+        get debugger() { return webContents.debugger; },
+        isDestroyed: () => webContents.isDestroyed(),
+        takeHeapSnapshot: takeRendererHeapSnapshot,
+      },
       session: created.session,
       config: heapConfig,
     });

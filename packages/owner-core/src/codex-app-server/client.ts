@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { isCyberAccessProgram, isDaybreak, isRetiredDaybreakAlias, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import { cyberProgramLabel, isCyberAccessProgram, isDaybreak, isRetiredDaybreakAlias, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { ReplayConversationMessages } from "./replay-conversation-messages";
 import { callMcpAppTool, readMcpAppDocument, readMcpAppRegistration, resolveMcpAppItem } from "./mcp-app";
 import type { ReadMcpAppRequest, CallMcpAppToolRequest } from "@pwragent/shared/contracts/agent";
@@ -28,7 +28,7 @@ import type {
   ThreadGoalGetParams,
   ThreadGoalSetParams,
 } from "@pwrdrvr/codex-app-server-protocol/v2";
-import type { ThreadRealtimeStartParams, ThreadRealtimeAppendTextParams } from "@pwrdrvr/codex-app-server-protocol/v2";
+import type { ThreadRealtimeStartParams, ThreadRealtimeAppendSpeechParams, ThreadRealtimeAppendTextParams } from "@pwrdrvr/codex-app-server-protocol/v2";
 import type {
   ListBackgroundTerminalsResponse,
   CodexBackgroundTerminal,
@@ -61,6 +61,15 @@ import {
   type CodexSilentWatchdogState,
 } from "./app-server-silent-watchdog";
 import { mkdir } from "node:fs/promises";
+import {
+  checkTailBounds,
+  compactWindowSummary,
+  selectTail,
+  tailCandidate,
+  tailPieceBytes,
+  type TailRequest,
+  type TailResult,
+} from "../history-tail";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -4278,6 +4287,100 @@ function formatCommandLabel(command: string | undefined): string {
   return formatSharedCommandLabel(command);
 }
 
+/**
+ * Extracts a bounded one-line summary for a non-message Codex item during
+ * `readHistoryTailPage` without reading command output, diff bodies, or
+ * reasoning content.
+ */
+function codexTailDeferredSummary(item: Record<string, unknown>): string | undefined {
+  const type = typeof item.type === "string" ? item.type.toLowerCase() : "";
+  if (type === "commandexecution") {
+    const rawCommand = pickString(item, ["command"]);
+    const unwrapped = rawCommand ? unwrapAutomaticTokenMiserCommand(rawCommand) : undefined;
+    const command = unwrapped ?? rawCommand;
+    const actions = unwrapped !== undefined
+      ? []
+      : Array.isArray(item.commandActions)
+        ? item.commandActions
+            .map((entry) => asRecord(entry))
+            .filter((entry): entry is Record<string, unknown> => entry !== null)
+        : [];
+    const first = actions[0];
+    if (first) {
+      const actionType = pickString(first, ["type"]);
+      const actionPath = pickString(first, ["path"]);
+      const actionQuery = pickString(first, ["query"]);
+      if (actionType === "read" && actionPath) {
+        return compactWindowSummary(`Read ${path.basename(actionPath) || actionPath}`);
+      }
+      if (actionType === "search") {
+        return compactWindowSummary(formatSearchCommandActionLabel({ path: actionPath, query: actionQuery }));
+      }
+      if (actionType === "listFiles") {
+        return compactWindowSummary(actionPath ? `Listed ${path.basename(actionPath) || actionPath}` : "Listed files");
+      }
+      const actionName = pickString(first, ["name"]);
+      if (actionName) {
+        return compactWindowSummary(actionName);
+      }
+    }
+    return command ? compactWindowSummary(formatCommandLabel(command)) : undefined;
+  }
+  if (type === "filechange") {
+    const changes = Array.isArray(item.changes)
+      ? item.changes
+          .map((entry) => asRecord(entry))
+          .filter((entry): entry is Record<string, unknown> => entry !== null)
+      : [];
+    const paths = changes
+      .map((change) => pickString(change, ["path"]))
+      .filter((entry): entry is string => Boolean(entry));
+    if (paths.length === 1) {
+      return compactWindowSummary(`Edited ${path.basename(paths[0]!) || paths[0]!}`);
+    }
+    if (paths.length > 1) {
+      const firstBase = path.basename(paths[0]!) || paths[0]!;
+      return compactWindowSummary(`Edited ${firstBase} (+${paths.length - 1} more)`);
+    }
+    return undefined;
+  }
+  if (type === "mcptoolcall") {
+    const title = pickString(item, ["toolTitle"]);
+    if (title) return compactWindowSummary(title);
+    const server = pickString(item, ["connectorName", "server"]);
+    const tool = pickString(item, ["tool", "toolName"]);
+    if (server && tool) return compactWindowSummary(`${server}/${tool}`);
+    return tool ? compactWindowSummary(tool) : undefined;
+  }
+  if (type === "websearch") {
+    const query = pickString(item, ["query"]) ?? pickString(asRecord(item.action) ?? {}, ["query"]);
+    return compactWindowSummary(query ? `Searched web: ${query}` : "Web search");
+  }
+  if (type === "reasoning") {
+    if (Array.isArray(item.summary)) {
+      const firstSummary = item.summary.find((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+      if (firstSummary) return compactWindowSummary(firstSummary);
+    }
+    return undefined;
+  }
+  if (type === "plan") {
+    const text = pickString(item, ["text"]);
+    if (!text) return undefined;
+    for (const line of text.split(/\r?\n/u)) {
+      const trimmed = line.trim();
+      if (trimmed) return compactWindowSummary(trimmed);
+    }
+    return undefined;
+  }
+  if (type === "enteredreviewmode" || type === "exitedreviewmode") {
+    return compactWindowSummary(pickString(item, ["review"]));
+  }
+  if (type === "contextcompaction") {
+    return "Compacted context";
+  }
+  return undefined;
+}
+
 function stripShellWrapper(command: string | undefined): string | undefined {
   if (!command) {
     return undefined;
@@ -8488,6 +8591,12 @@ function buildTurnStartPayload(params: {
   collaborationFallbackModel?: string;
   collaborationFallbackReasoningEffort?: string;
 }, compatibility: CodexProtocolCompatibility): CodexTurnStartPayload {
+  // A saved program goes out even when the catalog has no answer for it, so
+  // a Codex that would silently drop it must refuse the turn here.
+  if (isDaybreak(params.cyberAccessProgram) && !compatibility.supportsCyberAccessProgram) {
+    const label = cyberProgramLabel(params.cyberAccessProgram);
+    throw new Error(`This Codex version cannot run ${label}. Update Codex, or turn ${label} off in the model picker.`);
+  }
   const base: CodexTurnStartPayload = {
     threadId: params.threadId,
     input: params.input,
@@ -9002,6 +9111,11 @@ type NativeVoiceCatalogProof = {
   defaultModeRequestUserInput?: boolean;
 };
 
+/** Codex did not confirm that a tools-only voice worker has no access to this machine. */
+export class DirectorWorkerIsolationError extends Error {
+  constructor() { super("Update Codex on this computer. This version can’t limit a voice call to PwrAgent’s own tools."); }
+}
+
 type DirectorWorkerHandlers = {
   notify: (notification: AppServerNotification) => void;
   request: (request: AppServerPendingRequestNotification) => Promise<unknown>;
@@ -9096,6 +9210,11 @@ export class CodexAppServerClient {
   private readonly archivedThreadMetadataScheduledByFilter = new Set<string>();
   private readonly archivedMetadataFailures = new Map<string, number>();
   private pinnedArchiveActiveIds?: { generation: number; ids: ReadonlySet<string> };
+  private linkArchiveCheck?: {
+    ids: Set<string>;
+    dispatched: boolean;
+    checkedAt?: number;
+  };
   private pinnedArchiveDisplayCheck?: {
     ids: ReadonlySet<string>;
     checkedAt?: number;
@@ -10844,7 +10963,10 @@ export class CodexAppServerClient {
     params: Pick<Parameters<CodexAppServerClient["startThread"]>[0],
       "cwd" | "model" | "reasoningEffort" | "serviceTier"
       | "approvalPolicy" | "approvalsReviewer" | "sandbox" | "dynamicTools"
-      | "defaultModeRequestUserInput" | "developerInstructions">,
+      | "defaultModeRequestUserInput" | "developerInstructions"> & {
+        /** No shell, files or web: the worker can only call `dynamicTools`. */
+        toolsOnly?: boolean;
+      },
     handlers: DirectorWorkerHandlers,
   ) {
     await this.ensureInitialized();
@@ -10855,19 +10977,23 @@ export class CodexAppServerClient {
     const servers = await this.readConfiguredMcpServerNames({ cwd: params.cwd });
     if (!connected()) throw new Error("Voice backend disconnected.");
     const worker = { ...handlers, unloaded: false };
+    const { toolsOnly, ...startParams } = params;
     const result = await this.startHelperThread({
       client: this.connection,
       methods: ["thread/start"],
       payloads: [buildThreadStartPayload({
-        ...params,
+        ...startParams,
+        ...(toolsOnly ? { environments: [] } : {}),
         ephemeral: true,
         config: buildCodexHelperConfig({
           thread_unload_delay_secs: 0,
           project_doc_max_bytes: 0,
+          ...(toolsOnly ? { web_search: "disabled" } : {}),
           ...(params.reasoningEffort ? { model_reasoning_effort: params.reasoningEffort } : {}),
           features: {
             multi_agent: false, multi_agent_v2: false, enable_fanout: false,
             apps: false, plugins: false, memories: false,
+            ...(toolsOnly ? { image_generation: false, standalone_web_search: false } : {}),
           },
         }, servers),
       }, this.getProtocolCompatibility())],
@@ -10929,6 +11055,11 @@ export class CodexAppServerClient {
       await retire();
       throw new Error("Codex did not confirm an ephemeral Director voice worker.");
     }
+    // An older Codex ignores the empty list and gives the worker this machine.
+    if (toolsOnly && !(Array.isArray(thread.environments) && thread.environments.length === 0)) {
+      await retire();
+      throw new DirectorWorkerIsolationError();
+    }
     return {
       threadId,
       start: async (params: ThreadRealtimeStartParams) => {
@@ -10944,6 +11075,10 @@ export class CodexAppServerClient {
       },
       text: async (_threadId: string, text: string, role: ThreadRealtimeAppendTextParams["role"] = "user") => {
         await request("thread/realtime/appendText", { threadId, text, role } satisfies ThreadRealtimeAppendTextParams, 10_000);
+      },
+      /** Asks the live voice to say this. It may use other words, so read its transcript. */
+      speak: async (text: string) => {
+        await request("thread/realtime/appendSpeech", { threadId, text } satisfies ThreadRealtimeAppendSpeechParams, 10_000);
       },
       onEvent: (listener: (event: NativeVoiceNotification) => void) => this.onRealtimeEvent(listener, threadId),
       onDisconnect: (listener: () => void) => {
@@ -11580,6 +11715,7 @@ export class CodexAppServerClient {
       this.archivedThreadMetadataByFilter.clear();
       this.archivedThreadMetadataScheduledByFilter.clear();
       this.archivedMetadataFailures.clear();
+      this.linkArchiveCheck = undefined;
       this.pinnedArchiveDisplayCheck = undefined;
       if (typeof scope !== "object") return;
       // Complete active additions can hide a restore. Discard the old archive
@@ -11705,18 +11841,20 @@ export class CodexAppServerClient {
   /** Positive messaging archive membership from the same indexed listing as
    * navigation, optionally restricted to one page of specific candidates.
    * A superseded observation returns undefined so the owner can retry it. */
-  async readArchivedThreadMembership(candidates: ReadonlySet<string>, diagnostics: JsonRpcObserverDiagnostics): Promise<{
+  async readArchivedThreadMembership(candidates: ReadonlySet<string>, diagnostics: JsonRpcObserverDiagnostics, scopedOnly = false): Promise<{
     threadIds: ReadonlySet<string>;
     coveredThreadIds?: ReadonlySet<string>;
     isCurrent: () => boolean;
   } | undefined> {
     return await this.host.listingDiagnostics.trace("provider", {
       provider: "codex", caller: diagnostics.callerReason, archived: true,
-    }, () => this.loadArchivedThreadMembership(candidates, diagnostics));
+    }, () => this.loadArchivedThreadMembership(candidates, diagnostics, scopedOnly));
   }
 
-  private async loadArchivedThreadMembership(candidates: ReadonlySet<string>, diagnostics: JsonRpcObserverDiagnostics) {
-    await this.ensureInitialized();
+  private async loadArchivedThreadMembership(candidates: ReadonlySet<string>, diagnostics: JsonRpcObserverDiagnostics, scopedOnly: boolean) {
+    if (scopedOnly) {
+      if (!this.initialized || !this.hasAppServerProcess()) return undefined;
+    } else await this.ensureInitialized();
     const server = this.serverGeneration;
     const generation = this.archivedThreadListingGeneration;
     const isCurrent = () => this.initialized && !this.pendingCloses && !this.retired
@@ -11726,12 +11864,12 @@ export class CodexAppServerClient {
     // A compatible display that already owns the full inventory can supply
     // the same evidence. The scoped answer must never populate display metadata.
     if (candidates.size > 0 && candidates.size <= CODEX_THREAD_DISCOVERY_PAGE_SIZE
-      && !this.pendingThreadInventories.has(this.threadInventoryKey(params))
+      && (scopedOnly || !this.pendingThreadInventories.has(this.threadInventoryKey(params)))
       && supportsCodexThreadListIdFilter(this.initializeResult?.userAgent)) {
       const threadIds = await this.tryReadArchivedMembershipPage(candidates, diagnostics);
       if (threadIds && isCurrent()) return { threadIds, coveredThreadIds: candidates, isCurrent };
     }
-    if (!isCurrent()) return undefined;
+    if (scopedOnly || !isCurrent()) return undefined;
     const inventory = await this.readThreadInventory(params, diagnostics).catch((error) => {
       if (isCurrent()) throw error;
       return undefined;
@@ -11950,6 +12088,66 @@ export class CodexAppServerClient {
       || this.isArchivedThreadMetadataFresh(this.archivedMetadataFailures.get(key));
   }
 
+  /** Only same-ID archive metadata can enrich a passive link. Batch one
+   * page of encounters, then use the ordinary shared refresh for a wider
+   * request. Never certify the full display cache from this negative. */
+  checkThreadLinkArchiveDisplay(
+    id: string,
+    diagnostics: JsonRpcObserverDiagnostics,
+    supersededMembershipRead?: Promise<unknown>,
+  ): boolean {
+    if (this.shouldDeferArchivedThreadMetadataRefresh()) return true;
+    if (!this.initialized || this.pendingCloses || this.retired || this.isAuthenticationRequired()
+      || !supportsCodexThreadListIdFilter(this.initializeResult?.userAgent)
+      || this.archivedThreadMetadataByFilter.get("")?.rows.has(id)) return false;
+    const joinInventory = () => {
+      if (!this.pendingThreadInventories.has(this.threadInventoryKey({ archived: true }))) return false;
+      this.startArchivedThreadMetadataRefresh(undefined, diagnostics);
+      return true;
+    };
+    if (joinInventory()) return true;
+    const previous = this.linkArchiveCheck;
+    if (previous && this.isArchivedThreadMetadataFresh(previous.checkedAt)) return previous.ids.has(id);
+    if (previous && previous.checkedAt === undefined) {
+      if (!previous.ids.has(id)) {
+        if (previous.dispatched || previous.ids.size >= CODEX_THREAD_DISCOVERY_PAGE_SIZE) return false;
+        previous.ids.add(id);
+      }
+      return true;
+    }
+    const check: NonNullable<typeof this.linkArchiveCheck> = { ids: new Set([id]), dispatched: false };
+    this.linkArchiveCheck = check;
+    const server = this.serverGeneration;
+    setTimeout(() => {
+      if (this.linkArchiveCheck !== check) return;
+      // An explicit listing can also start between admission and dispatch.
+      if (this.serverGeneration !== server || !this.initialized || this.pendingCloses || this.retired
+        || this.isAuthenticationRequired() || this.shouldDeferArchivedThreadMetadataRefresh() || joinInventory()) {
+        this.linkArchiveCheck = undefined;
+        return;
+      }
+      check.dispatched = true;
+      const finish = (overlap?: ReadonlySet<string>) => {
+        if (this.linkArchiveCheck !== check) return;
+        if (server !== this.serverGeneration || this.isAuthenticationRequired()) {
+          this.linkArchiveCheck = undefined;
+        } else if (overlap?.size === 0) {
+          check.checkedAt = Date.now();
+        } else {
+          // Archive mutations clear linkArchiveCheck. An active-only turn
+          // can evict the original registry observation without cancelling
+          // this generation's display demand.
+          this.linkArchiveCheck = undefined;
+          this.scheduleArchivedThreadMetadataRefresh(undefined, diagnostics, supersededMembershipRead);
+        }
+      };
+      void withCodexRequestActivity({ countsAsActivity: false }, () => this.readArchivedThreadMembership(check.ids, {
+        ...diagnostics, callerReason: `${diagnostics.callerReason}:link-archive-display-check`,
+      }, true)).then((reply) => finish(reply?.isCurrent() ? reply.threadIds : undefined), () => finish());
+    }, 0);
+    return true;
+  }
+
   /** A negative scoped check can avoid display work for these active IDs.
    * Keep it separate from the full display cache and archive authority. */
   checkPinnedNavigationArchiveDisplay(
@@ -12048,20 +12246,25 @@ export class CodexAppServerClient {
       this.archivedThreadMetadataScheduledByFilter.delete(cacheKey);
       if (serverGeneration !== this.serverGeneration || !this.initialized || this.pendingCloses > 0 || this.retired) return;
       if (this.isArchivedThreadMetadataFresh(this.archivedThreadMetadataByFilter.get(cacheKey)?.refreshedAt)) return;
-      void withCodexRequestActivity({ countsAsActivity: false }, () =>
-        this.refreshArchivedThreadMetadata(filter, diagnostics)).catch((error) => {
-        if (generation !== this.archivedThreadListingGeneration) return;
-        this.host.logger.warn("archived thread metadata refresh failed", {
-          error: error instanceof Error ? error.message : String(error),
-          filter: filter?.trim() || null,
-        });
-      });
+      this.startArchivedThreadMetadataRefresh(filter, diagnostics);
     }, 0);
     // Let reconciliation start a current walk before the display's timer.
     // The display can join that walk or use the cache if it already finished.
     if (supersededMembershipRead) void supersededMembershipRead.then(enqueue, enqueue);
     else enqueue();
     return true;
+  }
+
+  private startArchivedThreadMetadataRefresh(filter?: string, diagnostics?: JsonRpcObserverDiagnostics): void {
+    const generation = this.archivedThreadListingGeneration;
+    void withCodexRequestActivity({ countsAsActivity: false }, () =>
+      this.refreshArchivedThreadMetadata(filter, diagnostics)).catch((error) => {
+      if (generation !== this.archivedThreadListingGeneration) return;
+      this.host.logger.warn("archived thread metadata refresh failed", {
+        error: error instanceof Error ? error.message : String(error),
+        filter: filter?.trim() || null,
+      });
+    });
   }
 
   private async refreshArchivedThreadMetadata(
@@ -13069,8 +13272,12 @@ export class CodexAppServerClient {
     return typeof result.thread.name === "string" ? result.thread.name : undefined;
   }
 
-  async readThreadSummary(threadId: string): Promise<AppServerThreadSummary> {
-    await this.ensureInitialized();
+  async readThreadSummary(threadId: string, options?: { ifRunning?: boolean }): Promise<AppServerThreadSummary> {
+    if (options?.ifRunning) {
+      if (!this.initialized || !this.hasAppServerProcess() || this.isAuthenticationRequired()) {
+        throw new Error("Codex is unavailable for inspection.");
+      }
+    } else await this.ensureInitialized();
     const result = await requestWithThreadMetadataReadRetry(async () =>
       await this.connection.request("thread/read", { threadId, includeTurns: false },
         this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS),
@@ -13323,6 +13530,134 @@ export class CodexAppServerClient {
     await this.ensureInitialized();
     return await this.connection.request("thread/read", params,
       this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS) as CodexThreadReadResponse;
+  }
+
+  /** A passive display read. Never initialize, resume a thread or walk a second page. */
+  async readHistoryTail(request: TailRequest): Promise<TailResult> {
+    checkTailBounds(request);
+    try {
+      return await this.readHistoryTailPage(request);
+    } catch (error) {
+      request.signal.throwIfAborted();
+      // A paginated historyMode does not imply item access. In particular
+      // ephemeral Codex sessions explicitly refuse even the metadata page.
+      if (isMethodUnavailableError(error, "thread/turns/list") || isMethodUnavailableError(error, "thread/items/list")
+        || /ephemeral threads do not support thread\/turns\/list|unknown field.*deferOutput|deferOutput.*not supported/i.test(String(error))) {
+        return { kind: "unavailable", reason: "unsupported" };
+      }
+      if (isUnmaterializedThreadError(error)) return { kind: "unavailable", reason: "offline" };
+      throw error;
+    }
+  }
+
+  private async readHistoryTailPage(request: TailRequest): Promise<TailResult> {
+    const { threadId, signal, before } = request;
+    const generation = this.serverGeneration;
+    const running = () => this.initialized && !this.pendingCloses && this.hasAppServerProcess()
+      && generation === this.serverGeneration && !this.isAuthenticationRequired();
+    if (!running()) return { kind: "unavailable", reason: "offline" };
+    if (this.lifecycleBarrier) return { kind: "unavailable", reason: "busy" };
+    if (this.threadsAwaitingFirstTurn.has(threadId)) {
+      // A local thread/start can precede the first materialized turn. Just
+      // like readThread, use its result without asking Codex to create
+      // history. Forks with inherited turns never enter this set.
+      const thread = asRecord(asRecord(this.pendingFirstTurnThreadResults.get(threadId))?.thread);
+      if (thread?.id !== threadId || thread.ephemeral === true
+        || (thread.turns !== undefined && (!Array.isArray(thread.turns) || thread.turns.length))) {
+        return { kind: "unavailable", reason: "unsupported" };
+      }
+      if (before || request.at) return { kind: "unavailable", reason: "changed" };
+      return selectTail(request, { source: "items", length: 0, at: () => undefined, before: () => undefined });
+    }
+    if (!this.getProtocolCompatibility().supportsDeferredCommandOutput) return { kind: "unavailable", reason: "unsupported" };
+    const deadline = performance.now() + Math.min(30000, this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+    const timeout = () => Math.max(1, Math.ceil(deadline - performance.now()));
+    const turns = await this.connection.request("thread/turns/list", {
+      threadId, ...(before?.page && { cursor: before.page }), limit: 1, sortDirection: "desc", itemsView: "notLoaded",
+    } satisfies CodexThreadTurnsListParams, timeout()) as CodexThreadTurnsListResponse;
+    signal.throwIfAborted();
+    if (!Array.isArray(turns?.data) || turns.data.length > 1 || (turns.data.length && !turns.data[0])
+      || (turns.nextCursor != null && (typeof turns.nextCursor !== "string" || !turns.nextCursor))) {
+      return { kind: "unavailable", reason: "unsupported" };
+    }
+    const turn = turns.data[0];
+    if (!running() || (before?.turnId && turn?.id !== before.turnId)
+      || (turns.nextCursor && turns.nextCursor === before?.page)) return { kind: "unavailable", reason: "changed" };
+    const older = turns.nextCursor ? { page: turns.nextCursor } : undefined;
+    if (!turn) return selectTail(request, { source: "items", length: 0, at: () => { throw new RangeError(); }, before: () => older });
+    if (typeof turn.id !== "string" || !turn.id || turn.id.length > 512
+      || turn.itemsView !== "notLoaded" || !Array.isArray(turn.items) || turn.items.length) {
+      return { kind: "unavailable", reason: "unsupported" };
+    }
+    if (this.lifecycleBarrier || performance.now() >= deadline) return { kind: "unavailable", reason: "busy" };
+    const cursor = before?.beforeItem ? { type: "item" as const, itemId: before.beforeItem } : before?.items;
+    const page = await this.connection.request("thread/items/list", {
+      threadId, turnId: turn.id, ...(cursor && { cursor }), limit: request.items, sortDirection: "desc",
+      deferOutput: { commandExecution: true },
+    } satisfies CodexThreadItemsListParams, timeout()) as CodexThreadItemsListResponse;
+    signal.throwIfAborted();
+    if (!running() || (page?.nextCursor && page.nextCursor === cursor)) return { kind: "unavailable", reason: "changed" };
+    if (!Array.isArray(page?.data) || page.data.length > request.items
+      || (page.nextCursor != null && (typeof page.nextCursor !== "string" || !page.nextCursor))
+      || page.data.some(row => row?.turnId !== turn.id || typeof row.item?.id !== "string" || !row.item.id
+        || row.item.id.length > 512 || row.item.id === before?.beforeItem || typeof row.item.type !== "string")) {
+      return { kind: "unavailable", reason: "unsupported" };
+    }
+    const position = { ...(before?.page && { page: before.page }), turnId: turn.id };
+    return selectTail(request, {
+      source: "items", length: page.data.length,
+      before(i) {
+        if (i === page.data.length) return page.nextCursor ? { ...position, items: page.nextCursor } : older;
+        // Re-seek from the preceding item if the byte cap landed inside
+        // this provider page. The next cursor would skip unselected items.
+        return i ? { ...position, beforeItem: page.data[i - 1]!.item.id } : { ...before, ...position };
+      },
+      at(i) {
+        const record = page.data[i]!;
+        const item = record.item;
+        const identity = { id: item.id, turnId: turn.id, status: normalizeTurnStatus(turn.status),
+          ...(turn.rootTurnId && { rootTurnId: turn.rootTurnId }) };
+        // No output, tool result, image data or reasoning is needed for a
+        // locator. Never pass those payloads through the full normalizer.
+        if (item.type === "agentMessage" && typeof item.text === "string") {
+          // Avoid walking unrelated provider extensions. Apply moderation
+          // before choosing a piece, including a complete replacement.
+          const displayed = presentCodexAgentMessage({ type: item.type, text: item.text, moderation: item.moderation });
+          const text = typeof displayed.text === "string" ? displayed.text.trim() : "";
+          if (text && !isReviewActionText(text)) {
+            return { ...identity, type: "message", role: "assistant", text,
+              phase: normalizeAgentMessagePhase(item.phase ?? undefined),
+              ...(record.startedAtMs != null && { createdAt: record.startedAtMs }) };
+          }
+          return { ...identity, type: "deferred", kind: "message", count: 1 };
+        }
+        if (item.type === "userMessage" && Array.isArray(item.content) && item.content.length <= 32
+          && item.content.every(part => part?.type === "text" && typeof part.text === "string")
+          && item.content.reduce((sum, part) => sum + (part.type === "text" ? part.text.length : 0), 0) <= tailPieceBytes) {
+          // Preserve the same suppression and input presentation as replay.
+          const entry = extractThreadReplayFromReadResult({
+            thread: { id: threadId, turns: [{ ...turn, items: [{ ...item, ...codexItemTimes(item, record) }] }] },
+          }, { threadId }).entries[0];
+          if (entry?.type === "message") return tailCandidate(entry);
+        }
+        const summary = codexTailDeferredSummary(item);
+        return {
+          ...identity,
+          type: "deferred",
+          kind: item.type === "userMessage"
+            ? "message"
+            : item.type === "reasoning"
+              ? "reasoning"
+              : item.type === "plan"
+                ? "plan"
+                : item.type === "enteredReviewMode" || item.type === "exitedReviewMode"
+                  ? "review"
+                  : "activity",
+          count: 1,
+          ...(summary && { summary }),
+        };
+      },
+    });
   }
 
   async readThread(params: {

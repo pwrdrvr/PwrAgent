@@ -214,6 +214,12 @@ export const FEDERATION_CAPABILITIES = [
    */
   "thread_dependency_holds_v1",
   /**
+   * The owner shows a hold on the operator on the prerequisite thread it
+   * keeps, and takes `check_notices` when a peer's hold on one changes. For
+   * an owner without it the waiting thread keeps the request.
+   */
+  "thread_dependency_requests_v1",
+  /**
    * Owner-local Research runs, Harness reads/imports/execution, and live
    * `thread/research/changed` notifications. The owner stays the only writer
    * and keeps all Harness secrets local.
@@ -395,7 +401,9 @@ export type FederationEventSubscription = {
 export type FederationEventSubscriptionConsumer =
   | "star_map"
   | "thread_view"
-  | "queue_projection";
+  | "queue_projection"
+  /** The To-dos list of every computer. It brings no agent event to the window; see `rendererWantsRemoteEvent`. */
+  | "action_inbox";
 
 export type SetFederationEventSubscriptionsRequest = {
   consumer?: FederationEventSubscriptionConsumer;
@@ -1063,6 +1071,11 @@ export type FederationActiveConnection = {
    * It outranks every address here, which only describe the first socket.
    */
   path?: FederationConnectionPath;
+  /**
+   * What carries the session now, as the session itself reports it. Absent
+   * when no live session can say; never derived from `endpoint`.
+   */
+  carrier?: "websocket" | "quic";
   /** Active transport protocol for this connection when known (`pwf3` or `legacy`). */
   protocol?: "pwf3" | "legacy";
   /** Negotiated PWF3 core features on this connection when `protocol === "pwf3"`. */
