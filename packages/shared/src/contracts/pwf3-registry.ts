@@ -23,7 +23,7 @@ import { activityDetail, approvalEvidence, decimal, messageOriginMessaging } fro
 import { CELESTIAL_ICON_IDS } from "./celestial";
 import { fleetConfiguration, fleetConfigured, fleetDispatch, fleetDispatched, fleetRequest, fleetStatus } from "./pwf3-factory-fleet";
 import {
-  Pwf3ConnectVersion as Connect, Pwf3PeerRole, Pwf3ProfileId, PWF3_CONNECT_NAVIGATION_VERSION,
+  Pwf3ConnectVersion as Connect, Pwf3PeerRole, Pwf3ProfileId, pwf3ProfileHistory, PWF3_CONNECT_NAVIGATION_VERSION,
   Pwf3CollectionId as Id, Pwf3CoreFeature as Feature, Pwf3GrantScope, PWF3_CORE_FEATURE_MASK, PWF3_LENS_RANGE_VERSION,
   PWF3_EARLIER_TURNS_VERSION, PWF3_LAUNCH_ORIGIN_VERSION, PWF3_MCP_AUTHORIZATION_FAILURES_VERSION, PWF3_SHORT_LIVED_SERVERS_VERSION,
   PWF3_VISUALIZATION_PREVIEW_VERSION,
@@ -3393,6 +3393,21 @@ function buildRegistry() {
     profileVersion: Connect.placement, phoneRoute: { cases: [{ version: Connect.placement }] },
     requiresConnectOwner: true, allowedCallerRoles: gateways, coreFeatureBits: Feature.CORE_PHONE_OPERATIONS,
   });
+  const catalog = { profileVersion: Connect.computers, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client] };
+  const computer = row({
+    owner: peer, name: opt(units(64)), access: one(3, 7, 15), version: integer(Connect.threads, Connect.factoryFeed),
+    code: refine(text(8, 8), "computer display code", value => /^[0-9A-F]{8}$/.test(value)), images: bool,
+  });
+  register("connect.computers", ProfileId.CONNECT, 3n,
+    refine(row({ tag: lit("scan"), revision: opt(revision), cursor: opt(revision) }), "paired catalog continuation",
+      request => !!request.revision === !!request.cursor),
+    refine(row({ revision, computers: array(computer, 16), next: opt(revision) }), "distinct computers",
+      page => new Set(page.computers.map(entry => entry.owner)).size === page.computers.length),
+    { ...catalog, variant: "scan" });
+  register("connect.computers", ProfileId.CONNECT, 3n,
+    row({ tag: lit("threads"), revision, owner: peer, cursor: opt(revision) }),
+    row({ revision, threads: array(inventoryLinkRow, 25), next: opt(revision) }),
+    { ...catalog, variant: "threads" });
   // Direct only, like connect.link. A phone that can only read may still talk.
   // The gateway checks this phone's grant again for everything the voice does.
   for (const [tag, [request, response]] of Object.entries(voiceCalls)) {
@@ -3685,6 +3700,10 @@ export function resolvePwf3Stream(method: string, request: DetCbor, features: bi
   return { operation: op, validate };
 }
 
+// A gateway-only offer can be numerically higher than desktop-only work
+// skipped on this leg. Check the resolved variant, including command tails.
+const desktopConnect = new Set<number>(pwf3ProfileHistory.CONNECT.filter(([, leg]) => leg === "desktop").map(([v]) => v));
+
 export function authorizePwf3Operation(
   role: PeerRole, support: OperationSupport & { authenticatedConnectIngress?: boolean },
   grants: bigint, method: string, request: DetCbor,
@@ -3702,6 +3721,9 @@ export function authorizePwf3Operation(
   }
   if (!op.allowedCallerRoles.includes(role) || !op.allowedResponderRoles.includes(responder)) return E.ERR_SCOPE_DENIED;
   if (op.requiresConnectIngress && !support.authenticatedConnectIngress) return E.ERR_SCOPE_DENIED;
+  if (support.authenticatedConnectIngress
+    && ((op.profileId === ProfileId.CONNECT && desktopConnect.has(op.profileVersion))
+      || op.additionalProfiles.some(([key, v]) => key === ProfileId.CONNECT && desktopConnect.has(v)))) return E.ERR_PROFILE_UNSUPPORTED;
   if ((op.coreFeatureBits & ~support.coreFeatureBits)
     || !((support.profiles.get(op.profileId) ?? 0) >= op.profileVersion)
     || op.additionalProfiles.some(([key, version]) => !((support.profiles.get(key) ?? 0) >= version))) {

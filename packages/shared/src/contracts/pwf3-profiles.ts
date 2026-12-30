@@ -7,7 +7,7 @@ export type Pwf3ProfileId = typeof Pwf3ProfileId[keyof typeof Pwf3ProfileId];
 
 export const Pwf3ConnectVersion = {
   threads: 5, actions: 7, link: 8, images: 9, launch: 10, inbox: 11, steer: 12, pictures: 13, activity: 14, voice: 15, reopen: 16,
-  viewer: 17, starts: 18, voiceEnding: 19, factoryFeed: 20, review: 21, admission: 22, phoneRelay: 23, placement: 24,
+  viewer: 17, starts: 18, voiceEnding: 19, factoryFeed: 20, review: 21, admission: 22, phoneRelay: 23, placement: 24, computers: 25,
 } as const;
 export const PWF3_CONNECT_NAVIGATION_VERSION = 5;
 export const PWF3_GIT_WORKSPACE_VERSION = 2;
@@ -119,6 +119,7 @@ export const pwf3ProfileHistory = {
     [C.admission, "desktop", "voiceStart"],
     [C.phoneRelay, "desktop", "phoneRelay"],
     [C.placement, "desktop", "placement"],
+    [C.computers, "gateway", "computerCatalog"],
   ],
 } as const satisfies Record<keyof typeof Pwf3ProfileId, readonly Revision[]>;
 
@@ -131,7 +132,7 @@ const routed = [
   "discardLegacyCircuit", "dashboard", "knownRevision", "phoneManage", "phoneThreads", "phoneActions", "images", "launch",
   "inbox", "steer", "pictures", "pictureDownload", "activity", "steps", "reopen", "phoneOperations", "stagedStarts", "factoryFeed", "phoneReview",
 ];
-const gateway = [...local, ...routed, "partialCoverage", "preview", "voice", "voiceEnding"];
+const gateway = [...local, ...routed, "partialCoverage", "preview", "voice", "voiceEnding", "computerCatalog"];
 export const pwf3Implementations: Record<Leg, readonly string[]> = {
   viewer, relay, local, gateway,
   services: [...gateway, "resources", "git", "selectedWorkspace", "mergeProposal", "voiceMergeCard", "attachedReview", "pty"],

@@ -139,7 +139,13 @@ function startCases(marked: boolean): Witness[] {
       reply: tuple(detail, new Uint8Array(32), undefined, tuple(cardRow, [], "Audit", new Uint8Array(32), marked ? new Uint8Array(32) : undefined)) },
   ];
 }
+const catalog = { ...phone, floor: 25, change: "computerCatalog", method: "connect.computers" };
+const scan = new Uint8Array(16).fill(1), selected = new Uint8Array(16).fill(2), next = new Uint8Array(16).fill(3);
 const witnesses: Witness[] = [
+  { ...catalog, request: tuple("scan"), reply: tuple(scan, [], next) },
+  { ...catalog, request: tuple("scan", scan, next), reply: tuple(scan, [tuple("owner", "Office", 7, 16, "ABCDEF12", false)]) },
+  { ...catalog, request: tuple("threads", new Uint8Array(16), "x"), reply: tuple(selected, [], next) },
+  { ...catalog, request: tuple("threads", selected, "owner", next), reply: tuple(selected, []) },
   { change: "phoneRelay", profile: 13, floor: 23, grant: 3n, method: "connect.phoneGrant", request: tuple(), reply: tuple(15) },
   ...startCases(false), ...startCases(true),
   { ...admission, method: "connect.admitStart", request: minimalReference, reply: false, grant: 7n },
@@ -237,8 +243,25 @@ function probe(w: Witness) {
   };
   validatePwf3Request(method, request);
   expect(gate(floor - 1)).toBe(w.plain ? undefined : 771);
-  expect(gate(floor)).toBeUndefined();
-  expect(gate(floor, grant >> 1n)).toBe(514);
+  if (ingress && w.change === "voiceStart" && !w.plain) {
+    // These variants are for a gateway acting on a desktop link. Even
+    // negotiating that exact numeric floor cannot give them to a phone.
+    expect(gate(floor)).toBe(WireErrorCode.ERR_PROFILE_UNSUPPORTED);
+    const device = "device-" + "v".repeat(43);
+    const ownerCall = (v: number, mask: bigint) => {
+      const session: Partial<Session> = {
+        localId: "hub", peer: "host", role: PeerRole.gateway, peerRole: PeerRole.owner,
+        features: CORE_NATIVE, profiles: new Map([[13, v]]), receiveScopes: grant, peerReceiveScopes: grant,
+      };
+      return decodeNativeRequest(session as Session, "outgoing", method, request, tuple("host", [device, "hub"], mask, "phone:" + device));
+    };
+    expect(ownerCall(floor - 1, grant).ok).toBe(false);
+    expect(ownerCall(floor, grant).ok).toBe(true);
+    expect(ownerCall(floor, grant >> 1n)).toMatchObject({ ok: false, error: { code: WireErrorCode.ERR_SCOPE_DENIED } });
+  } else {
+    expect(gate(floor)).toBeUndefined();
+    expect(gate(floor, grant >> 1n)).toBe(514);
+  }
   if (w.features) expect(gate(floor, grant, true, 5, 0n)).toBe(771);
   if (w.change === "factoryFeed") expect(gate(floor, grant, true, 5, 0n, 4)).toBe(771);
   if (relay) expect(connectCallVersion(method, request)).toBe(floor);
@@ -247,7 +270,8 @@ function probe(w: Witness) {
   if (profile === 11) expect(gate(floor, grant, false, 4)).toBe(771);
   if (ingress) {
     if (method !== "thread.history") expect(gate(floor, grant, false)).toBe(514);
-    expect(connectCallVersion(method, request)).toBe(method === "connect.voice" ? undefined : w.plain && method === "connect.inbox" ? 11 : floor);
+    expect(connectCallVersion(method, request)).toBe(method === "connect.voice" || method === "connect.computers" ? undefined
+      : w.plain && method === "connect.inbox" ? 11 : floor);
   }
   validatePwf3Response(method, request, reply, CORE_NATIVE | (w.features ?? 0n));
   if (w.stream) validatePwf3StreamItem(method, request, decode(wire(w.stream)), CORE_NATIVE);

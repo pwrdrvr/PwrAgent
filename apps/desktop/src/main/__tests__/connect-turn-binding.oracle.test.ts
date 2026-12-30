@@ -30,6 +30,9 @@ const phoneConsumers = new Map<string, "direct" | "direct and delegated" | "dele
   ["connect.voice/push", "direct"],
   ["connect.voice/resume", "direct"],
   ["connect.voice/end", "direct"],
+  // ConnectCatalog binds both reads to the verified gateway session.
+  ["connect.computers/scan", "direct"],
+  ["connect.computers/threads", "direct"],
   // ConnectDashboard aggregates the owner's summaries on the gateway.
   ["events.subscribe/dashboard", "direct"],
   // ConnectImages and ConnectInbox also serve a delegated phone.
@@ -90,6 +93,14 @@ it("requires a consumer decision for every registered variant", () => {
   expect(() => consumers({ ...pwf3Operations[0]!, method: "future.read" })).toThrow("no consumer");
 });
 
+it.each(["scan", "threads"])("keeps computer %s on direct verified ingress", variant => {
+  const op = getPwf3Operation("connect.computers", variant)!;
+  expect(consumers(op).delegatedPhone).toBe("outside delegated unary RPCs");
+  expect(() => consumers({ ...op, requiresConnectIngress: false })).toThrow("wrong phone ingress");
+  const grant = getPwf3Operation("connect.phoneGrant")!.variants[0]!;
+  expect(() => consumers({ ...op, phoneRoute: grant.phoneRoute })).toThrow("wrong delegated RPC consumer");
+});
+
 it("accepts only the delegated grant probe and denies direct phone ingress", () => {
   const grant = pwf3Operations.find(op => op.method === "connect.phoneGrant" && op.variant === undefined)!;
   expect(consumers(grant).delegatedPhone).toBe("ConnectDelegation");
@@ -125,6 +136,7 @@ it("delegates attached review reads and keeps general forge reads on desktop", (
 
 it.each([
   ["connect.image", "put"], ["connect.link", "open"], ["connect.inbox", "decide"], ["connect.voice", "status"],
+  ["connect.computers", "scan"], ["connect.computers", "threads"],
 ] as const)("requires a consumer for a new tag within %s", (method, tag) => {
   const known = getPwf3Operation(method, tag)!;
   expect(() => consumers(known)).not.toThrow();

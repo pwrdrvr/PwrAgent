@@ -124,6 +124,41 @@ summaries. A partial response is marked as catching up. Remote rows include
 the federation instance ID, so they never open the gateway’s similarly named
 threads, reviews, drafts or reply routes.
 
+The dashboard can list 31 other computers through a gateway. With CONNECT
+v25 on the phone and gateway, the live computer count stays visible above
+the list. Tap it or focus it with the keyboard and press Return, then
+choose **Other computers…** under the connection you want to use. Each tap
+checks up to 16 more candidates. **Keep looking** checks the next batch.
+A batch can be empty even when there are more batches to check. A short
+code beside each name helps distinguish computers with the same name.
+Match it with the code in Federation settings. The code is a display hint
+only. It cannot verify identity or direct a request.
+
+Choose a computer to see up to 25 of its threads at a time, including their
+project names. Tap a thread to open it, or **New thread** to choose a project
+and confirm a start on that computer if permitted. The picker leaves the
+combined dashboard unchanged. It does not refresh in the background or add
+these threads to saved lists. Use **Refresh** in a thread to see new messages.
+To select a second thread, go back and tap the status again. The picker
+rechecks the same computer. Use **Other computers** to start a new scan.
+The picker supports reading, replies and new threads within the computer's
+permissions. It does not offer terminal, file
+transfer or attached review tools. If the connection passes through another
+computer beyond the gateway, messages are text only. Pictures, uploads and
+the activity details that travel with pictures are unavailable on that route.
+Check again if the connection changes, a scan takes longer than two
+minutes or the selected view expires after about 15
+minutes. Keep **New thread** open until Start finishes. If the connection
+drops, the computer may have started the thread. Check its list again
+before sending the first message. Older phones and gateways keep the
+existing dashboard.
+
+The gateway verifies each candidate before returning its name. It checks
+the selected route and access again on use. An unavailable computer cannot
+be distinguished in the list from one that is not shared with this phone.
+The continuation can reveal roughly how many candidates remain to check.
+It gives neither their identities nor a count of accessible computers.
+
 On CONNECT v5 a remote row opens its own thread through the gateway. Pairing
 the phone is the only approval: Read only or Read and send applies to every
 connected computer, within the access that computer already gives the
@@ -497,7 +532,15 @@ and says nothing about those the computer queued, also when that computer is slo
 or away later. It lists the rest as **Reply
 not confirmed**, or says that the turn failed, by machine and thread, and a tap
 opens that thread. It asks about those again by itself, at most a minute apart.
-**Resolve** stays available there while a check runs or the computer is away.
+
+For replies sent through **Other computers**, the dashboard also shows
+**Reply queued**. Once the selection ends, automatic checks stop. Tap
+**Find computer** and choose the same computer through the original gateway
+to check the receipt. If the computer has moved onto that gateway's dashboard
+and still allows replies, tap **Open thread** instead. Neither action resends
+the reply.
+
+**Resolve** stays available in the thread while a check runs or the computer is away.
 A thread opened again while its reply is still being sent says **Sending…** and
 offers it once that ends.
 Only the matching composer waits for resolution. **Resolve** lets
@@ -744,7 +787,9 @@ recover automatically before pairing. It uses an isolated CA and a local TLS fix
 place of Cloudflare and the browser tap. It checks anonymous HTTP and
 upgrade rejection with zero origin requests, a denied bearer, reauthentication,
 PKCE, the loopback callback and token rotation. The app pairs with two PWF3
-owners with colliding thread IDs, opens the read-only copy first, then reads an automated message, recovers a refused submission, taps Send
+owners with colliding thread IDs. It checks the live count's touch target
+and keyboard focus, the rows immediately below it and the bottom dock.
+It opens the read-only copy first, then reads an automated message, recovers a refused submission, taps Send
 twice and loses the connection after dispatch. The owner reopens the SQLite
 ledger. The fixture models provisional and queued receipts before returning
 the saved dispatch result. The phone receives an update, opens a localhost page through its own listener with
@@ -758,7 +803,9 @@ Chromium at iPhone sizes and saves screenshots. The page is the real one; only t
 computers are made up. Add `--webkit` to measure in Playwright's WebKit, which is
 closer to the iPhone and finds overflow that Chromium does not.
 
-`node scripts/ios-workflow-geometry.mjs` does the same for every other workflow:
+`node scripts/ios-workflow-geometry.mjs` also checks that with an older
+gateway the first row of a fully live list starts within five points of
+the top. It checks the other workflows, including
 the lists, a thread, its to-dos, an approval, questions, a review and a merge, with
 larger text, a narrow phone and an open keyboard. It also takes `--webkit`, and
 `--source` measures an older page to compare.

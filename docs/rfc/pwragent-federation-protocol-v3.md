@@ -555,7 +555,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
 | Current desktop | `0x7ded` | `{1:2,2:22,3:1,4:1,5:4,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:24}` | 8191 |
-| Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:4,10:1,13:21}` | 639 |
+| Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:4,10:1,13:25}` | 639 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x7dec`). Set bit 9 only while a native QUIC link is available (`0x7fed` with compression).
 - *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. Unverified ingress and initial pairing omit bits 7, 12 and 14 and profiles 5 and 10 and offer THREADS_CORE 1 with a scope ceiling of 15. Dashboard coverage key 7 is true only for a reachable, authorized thread owner when both legs negotiate bit 12. Each device starts with read (3) or read and send (15). The offered mask is a ceiling. Only a local operator on the paired computer can add optional permissions to a sending phone.
@@ -654,7 +654,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
 | 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |
 | 12 RESOURCE_CHECKOUTS | — | 1024 | Q, D | R→O | authority v2 state / allocation and generation |
-| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 action inbox, v12 steering, v13 transcript pictures, v14 turn activity, v15 live voice (phone ingress only), v16 taking back a dismissed to-do, v17 authorized viewer services and durable inbox decisions (§6.1), v18 steps of a slow thread start, v19 voice playback completion (phone ingress only), v20 Dreaming and Factory summaries, v21 attached review pages, v22 voice start admission and v23 sibling phone grants (desktop only) | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
+| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 action inbox, v12 steering, v13 transcript pictures, v14 turn activity, v15 live voice (phone ingress only), v16 taking back a dismissed to-do, v17 authorized viewer services and durable inbox decisions (§6.1), v18 steps of a slow thread start, v19 voice playback completion (phone ingress only), v20 Dreaming and Factory summaries, v21 attached review pages, v22 voice start admission, v23 sibling phone grants and v24 placement (desktop only), v25 computer picker (phone ingress only) | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
 | 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration, including shutdown and update snapshots |
 
 Every collection additionally requires profile 1. Bit 2 gates RangeUnchanged and Delta for all collections. Without it return Page or Unchanged. Require bit 5 for cancellable operations and propagate RPC_CANCEL with the original route. Composite operations require the union of prerequisites, e.g. Git write for a Factory PR, profile 2 v2 and blob-write for attached files, transcript access for transcript media. Preserve stricter operation-specific policy. The table assigns **new** native semantics to existing numbers. No grant is inferred from a legacy capability.
@@ -1426,6 +1426,39 @@ Lane 4 type 7 on stream 1 stays reserved and must not be reused. Those builds ca
 Pair once at the trusted gateway. The phone connects through verified Cloudflare Access and pins the gateway on an encrypted PWF3 session. That session negotiates the verified phone offer in §6.1, a subset of this same protocol. The gateway can read requested content. The phone requests the dashboard without a second switch, an owner list or per-owner phone enrollment. Negotiate CONNECT v2 only where this contract is implemented. The unshipped v2 proposal for Lane 4 kinds 7–12 is retired.
 
 Derive the caller from the authenticated device and its live gateway binding. Resolve exactly one authorized federation principal under existing policy. Neither an ordinary desktop identity nor the gateway’s privileges can stand in for that principal. Missing, revoked, conflicting or ambiguous bindings fail closed. Never infer additional rights from profile negotiation. Local-only grants stay local. Preserve existing pairing identities, local drafts and pending receipts.
+
+**Other computers (CONNECT v25, verified phone ingress only).** An explicit
+`connect.computers` read requires mask 3 and no route. Desktop-only revisions
+22–24 remain unavailable on this leg. The dashboard retains its own coverage,
+revision, cursors and 31 remote slots. The picker uses two request variants
+with integer keys in the following order.
+
+- `scan`, optionally followed by the current scan revision and cursor together.
+  Check up to 16 candidates outside dashboard coverage, at most four at a time.
+  One gateway directory snapshot supplies identity order. Only a live direct
+  summary read or successful sibling grant probe can expose an entry. Each
+  entry carries the federation ID, optional display name, ordinary rights
+  (3, 7 or 15), shared CONNECT version capped at 20, a display code and
+  a boolean for image calls. A sibling route never advertises images.
+  Without image support, omit named pictures and their activity extension.
+  The code is the first eight uppercase hexadecimal digits of SHA-256 over
+  the exact UTF-8 federation ID. For `00000000-0000-4000-8000-000000000001`
+  it is `11E594F4`. For `pwr_00000000-0000-4000-8000-000000000001` it is
+  `CF6930EE`. Codes may collide. Never route or authorize by code or name.
+- `threads`, revision, selected federation ID and optional cursor. Select only
+  from the last scan page or refresh the same live selection. Recheck discovery,
+  binding and read permission for each page of at most 25 summary rows.
+  Use explicit history reads. There is no standing subscription.
+
+Both replies carry a revision, rows and an optional next cursor. Revisions and
+single-use cursors are opaque 16-byte values bound to one session. A scan lasts
+up to two minutes. Selection replaces the page and expires after 15 minutes
+without another thread-list read. A continuation may reveal coarse directory
+size or response timing, even on an empty page. It promises no reachable
+computer. Withhold missing, ambiguous, offline and denied entries alike.
+Invalid or expired selections return the same unavailable result. Disconnect,
+pairing, scope or route changes fence prior work. A choice never grants access.
+Recheck every ordinary routed operation at the gateway and destination.
 
 **Phone placement (CONNECT v24, desktop legs only).** The voice gateway sends
 `connect.placement` with an empty map on behalf of an authenticated phone with

@@ -77,7 +77,15 @@ const lens = name => page => page.locator(`[data-tab=${name}]`).click();
 const thread = text => page => page.locator("#main .thread", { hasText: text }).first().click();
 const item = text => async page => { await lens("Inbox")(page); await page.locator(".inbox-row", { hasText: text }).first().click(); };
 const screens = {
-  async threads() {},
+  async threads(page) {
+    // This fixture uses CONNECT 16. A healthy dashboard without a
+    // catalog must still give the first row the top of the screen.
+    await page.locator("#status.live").waitFor({ state: "attached" });
+    return page.evaluate(() => {
+      const top = document.querySelector("#main .thread").getBoundingClientRect().top;
+      if (document.querySelector("#status.has-catalog") || top < 0 || top > 5) return "Legacy first row at " + top;
+    });
+  },
   attention: lens("Attention"), inbox: lens("Inbox"), reviews: lens("Reviews"),
   projects: page => page.locator("#projects").click(),
   filters: page => page.locator("#options").click(),

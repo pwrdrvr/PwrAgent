@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import { Pwf3CollectionId as Id, Pwf3ConnectVersion, Pwf3FrameType, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId as Id, Pwf3ConnectVersion, Pwf3FrameType, Pwf3ProfileId, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
+import { dashboardRemoteSlots } from "@pwragent/federation/pwf3-transport/connect-bridge";
+import { ConnectCatalog } from "./connect-catalog";
 import { phoneRouteVersion } from "@pwragent/shared/contracts/pwf3-phone";
 import { inventoryScope, project, threadRow, withInbox } from "./connect-inventory";
 import { encodeCbor, failure } from "@pwragent/federation/pwf3/cbor";
@@ -29,7 +31,7 @@ import { createCollectionService, MAX_PWF3_PROJECTION_BYTES, projectCollection }
 
 interface Owner extends ConnectThreadOwner, ConnectActionsPort {
   ownerName?(): string;
-  gateway?: DashboardGateway;
+  gateway?: DashboardGateway & { candidates?(): ReadonlyMap<string, string | undefined> };
   starts?: import("./connect-start-admission").ConnectStartAdmissions;
   operations?(): ConnectOperations | undefined;
   links?: ConnectLinksPort;
@@ -49,6 +51,7 @@ export class ConnectReads {
 
   private readonly aggregate?: DashboardStreams;
   private readonly relay?: ConnectRelay;
+  private readonly catalog?: ConnectCatalog;
   private readonly links?: ConnectLinks;
   private readonly images?: ConnectImages;
   private readonly pictures?: ConnectPictures;
@@ -63,7 +66,20 @@ export class ConnectReads {
     const { gateway } = owner;
     this.actions = new ConnectActions(owner, (backend, threadId) =>
       this.invalidate(backend && threadId ? new Set([JSON.stringify([backend, threadId])]) : undefined));
+    if (gateway?.candidates && gateway.discover && gateway.summaryReader && gateway.listed && gateway.threads) {
+      this.catalog = new ConnectCatalog({
+        local: () => gateway.local(), candidates: () => gateway.candidates!(),
+        dashboard(phone) {
+          const direct = gateway.dashboard ? gateway.dashboard(phone)?.owners : gateway.owners(phone);
+          if (direct && !direct.has(gateway.local())) return new Set([...direct.keys()].slice(0, dashboardRemoteSlots));
+        },
+        discover: (phone, id, incomplete, picker) => gateway.discover!(phone, id, incomplete, picker),
+        summaryReader: (phone, id) => gateway.summaryReader!(phone, id),
+        threads: (phone, id) => gateway.threads!(phone, id),
+      });
+    }
     if (gateway?.threads) this.relay = new ConnectRelay({
+      admit: (phone, owner) => this.catalog?.admit(phone, owner),
       listed: gateway.listed, local: () => gateway.local(), threads: (phone, target) => gateway.threads!(phone, target), resources: () => owner.resources?.(),
       operations: () => owner.operations?.(),
     });
@@ -144,13 +160,18 @@ export class ConnectReads {
     }
   }
 
-  invalidateLabels() { this.aggregate?.relabel(); }
+  invalidateLabels() {
+    this.catalog?.refresh(this.feeds.keys());
+    this.aggregate?.relabel();
+  }
   invalidateRemote(owner: string) { this.aggregate?.invalidate(owner); }
   refreshDashboard() {
+    this.catalog?.refresh(this.feeds.keys());
     this.relay?.refresh();
     this.aggregate?.refresh();
   }
   dispose() {
+    this.catalog?.invalidate();
     this.aggregate?.dispose();
     this.links?.dispose();
     this.stopLive?.();
@@ -162,6 +183,7 @@ export class ConnectReads {
   }
 
   closed = (session: Session) => {
+    this.catalog?.close(session);
     this.feeds.get(session)?.close();
     this.feeds.delete(session);
     this.relay?.closed(session);
@@ -216,13 +238,20 @@ export class ConnectReads {
     if (method === "connect.link" && this.links) return this.links.handle(frame, signal, session);
     if (method === "connect.voice" && this.voice) return this.voice.handle(frame, signal, session);
     const service = viewerService(method, envelope.get(3));
-    if (!service && method !== "collection.read" && method !== "thread.history" && method !== "thread.window"
+    if (!service && method !== "collection.read" && method !== "thread.history" && method !== "thread.window" && method !== "connect.computers"
       && method !== "command.dispatch" && method !== "command.receipt"
       && !(method === "connect.image" && (this.images || this.pictures))
       && !isResourceMethod(method) && !(method === "connect.inbox" && this.inbox)) return refuse(E.ERR_SCOPE_DENIED);
     if (this.busy >= 8) return refuse(E.ERR_OVERLOADED_BUSY);
     this.busy++;
     try {
+      if (method === "connect.computers") {
+        if ((session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < Pwf3ConnectVersion.computers) return refuse(E.ERR_PROFILE_UNSUPPORTED);
+        const page = await this.catalog?.read(session, record(envelope.get(3)), signal).catch(() => undefined);
+        if (!page) return refuse(E.ERR_PEER_OFFLINE);
+        if (!signal.aborted) session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(page) });
+        return;
+      }
       const caller = this.caller(session);
       if (service && typeof method === "string") {
         const operations = this.owner.operations?.();

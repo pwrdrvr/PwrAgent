@@ -2,6 +2,7 @@
 // tests and screenshots. A test sets `slow` or `fail` on a machine to see what
 // a person sees while it waits and when it goes wrong.
 import { ReadError, todoRevision, tuple } from "../packages/federation/relay/viewer";
+import { historyWorkingField, workingField } from "../packages/federation/src/pwf3-transport/connect-route";
 import { WireErrorCode } from "../packages/shared/src/contracts/pwf3";
 import { inboxFleet } from "./ios-inbox-fixture.mjs";
 
@@ -81,7 +82,7 @@ export function workflowFleet(machines, options = {}) {
     const turns = thread.turns ?? [], before = params.get(3), end = before ? turns.findIndex(({ id }) => id === before) : turns.length;
     const from = Math.max(0, end - 10);
     const reply = tuple(turns.slice(from, end).map(turn), from ? turns[from].id : undefined, undefined, tuple(1n, 1n));
-    if (params.get(7)) reply.set(7, !!thread.working);
+    if (params.get(historyWorkingField)) reply.set(workingField, !!thread.working);
     return reply;
   }
 

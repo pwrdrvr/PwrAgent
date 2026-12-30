@@ -92,7 +92,7 @@ export async function computer(id: string, extend: Partial<ConnectThreadOwner & 
       runAction: async () => ({ updatedAt: 2 }),
     },
     read: async () => ({ replay: {
-      messages: [{ id: "m", role: "assistant", text: state.text }], pagination: { hasPreviousPage: false },
+      entries: [], messages: [{ id: "m", role: "assistant", text: state.text }], pagination: { hasPreviousPage: false },
     } }) as unknown as Awaited<ReturnType<ConnectThreadOwner["read"]>>,
     replies: {
       ownerId: () => id,
@@ -234,14 +234,16 @@ export async function topology(id = gatewayId, ids: readonly string[] = ownerIds
   const gateway = await computer(id, extend?.(id), !!preview, saved?.get(id));
   const owners = await Promise.all(ids.map((owner, index) => computer(owner, extend?.(owner), preview === "launch" || preview && index === 0, saved?.get(owner))));
   const { connectBridge: bridge } = gateway;
+  const candidates = new Map(owners.map(({ id: owner }, i) => [owner, names?.[i]]));
   const reads = new ConnectReads({
     ...gateway.owner, starts: startsFor(bridge),
     resources: () => gateway.app.resources, operations: () => gateway.app.operations,
     gateway: {
       dashboard: active => bridge.dashboard(active),
+      candidates: () => new Map(candidates),
       summaryReader: (active, owner) => bridge.summaryReader(active, owner),
       listed: (active, owner) => bridge.listed(active, owner),
-      discover: (active, owner, incomplete) => bridge.discover(active, owner, incomplete),
+      discover: (active, owner, incomplete, picker) => bridge.discover(active, owner, incomplete, picker),
       local: () => gateway.id, owners: active => bridge.summaryOwners(active),
       access: (active, siblings) => bridge.threadAccess(active, siblings), threads: (active, owner) => bridge.ownerThreads(active, owner),
       version: (active, owner) => bridge.ownerVersion(active, owner),
@@ -250,7 +252,7 @@ export async function topology(id = gatewayId, ids: readonly string[] = ownerIds
     ...extra,
   });
   onTestFinished(() => reads.dispose());
-  return { gateway, owners, reads,
+  return { gateway, owners, reads, candidates,
     // The runtime calls these when any policy or link changes.
     refresh() {
       for (const { app, connectBridge } of [gateway, ...owners]) {

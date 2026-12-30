@@ -5,6 +5,8 @@ export type Pending = {
   id: string; created: number; text: string; images?: StoredAttachment[]; thread: Thread; device: string; host: string;
   /** Join the running turn instead of waiting for one of its own. */
   steer?: true;
+  /** A receipt from Other computers waits for an explicit selection. */
+  catalog?: true;
   /** Previous receipts can reconstruct this from the stored text, images and delivery. */
   payloadHash?: string;
 };
