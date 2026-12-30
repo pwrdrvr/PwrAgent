@@ -101,6 +101,14 @@ export class FactoryBoardChecks {
     for (const [key, checks] of this.projects) if (!this.enrolled.has(key)) delete checks.delivery;
   }
 
+  policyChanged() {
+    // Pending callbacks retain their old records. Only a new check can publish
+    // a record under the current policy, even if the lease hasn't changed.
+    this.projects.clear();
+    this.enrollmentPartial = true;
+    this.invalidate("launch");
+  }
+
   invalidate(channel: Scheduler, key?: string) {
     if (channel === "launch") {
       this.launchGeneration++;

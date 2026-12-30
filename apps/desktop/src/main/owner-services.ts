@@ -2152,8 +2152,8 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       await appServerService.mutateThreadReactions(request),
   });
 
-wireAppServerOwnerServices();
-wireOwnerRendererEvents();
+  wireAppServerOwnerServices(boardChecks);
+  wireOwnerRendererEvents();
   const messagingRuntime = initializeDesktopMessagingRuntime(
     (options) => loadDesktopMessagingConfigFromSettings(
       getDesktopSettingsService(),
@@ -2503,11 +2503,6 @@ wireOwnerRendererEvents();
         polling: key => settings.isForgeEnabled("github") && service.factoryAllowsBackgroundPolling(key),
         delivery: key => deliveryLoopStore.readConfig(key),
         runs: (key, limit) => factoryAutopilot.engine.listRuns(key, limit),
-      }));
-      ownerSubscriptions.add(config.subscribe(["factory"], () => {
-        boardChecks.invalidate("inventory");
-        boardChecks.invalidate("launch");
-        boardChecks.invalidate("delivery");
       }));
     }
     const { pool, recoverPool, unsubscribe } = wireFactoryWorktreePool({
@@ -3220,7 +3215,7 @@ function factoryHeldWork(
 }
 
 /** Owner bindings shared by the composition root and service contract tests. */
-export function wireAppServerOwnerServices(): void {
+export function wireAppServerOwnerServices(boardChecks?: FactoryBoardChecks): void {
   setBundledGitLfsAdvisory((repositoryPath) => {
     appServerService.publishBundledGitLfsAdvisory(repositoryPath);
   });
@@ -3350,6 +3345,8 @@ export function wireAppServerOwnerServices(): void {
     onFactoryWorkflowRevision,
     listener => getDesktopConfigStore().subscribe(["factory"], listener),
     kind => {
+      // Invalidate the old policy's results before publishing the new revision.
+      if (kind === "policies") boardChecks?.policyChanged();
       federationRuntime.factoryRevision(kind);
       // Tracking and setup decide whether Auto-fix is held, so open windows re-list it.
       if (kind === "policies") appServerService.refreshPrAutoFixStates();

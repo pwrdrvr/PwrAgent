@@ -64,6 +64,27 @@ it("retires the previous inventory after discovery fails, then recovers on a fre
   } finally { scheduler.stop(); }
 });
 
+it("a policy change retires completed and pending checks on the same lease", () => {
+  const key = "directory:/local";
+  for (const mask of [0, 1, 2, 3, 4, 5, 6, 7]) {
+    const checks = new FactoryBoardChecks(() => "lease");
+    checks.observeEnrollment([]);
+    const launch = checks.beginLaunch();
+    const inventory = checks.begin(key, "inventory", 100);
+    const delivery = checks.begin(key, "delivery", 100);
+    const finish = [() => launch([]), () => inventory("clear"), () => delivery("clear")];
+    finish.forEach((done, i) => { if (mask & (1 << i)) done(); });
+    checks.policyChanged();
+    finish.forEach((done, i) => { if (!(mask & (1 << i))) done(); });
+    expect(checks.emptyProjectLaunch("lease")).toBeUndefined();
+    expect(checks.read(key, "inventory", "lease")).toBeUndefined();
+    expect(checks.read(key, "delivery", "lease")).toBeUndefined();
+    expect(checks.enrollmentPartial).toBe(true);
+    checks.begin(key, "inventory", 100)("clear");
+    expect(checks.read(key, "inventory", "lease")?.state).toBe("clear");
+  }
+});
+
 it("a launch discovery cannot restore evidence after a configuration change in the same lease", () => {
   const checks = new FactoryBoardChecks(() => "lease");
   const key = "directory:/local";
