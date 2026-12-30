@@ -1,4 +1,5 @@
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { connectFactoryBoardRow, connectFactoryMetadata, type ConnectFactoryBoardRow } from "@pwragent/shared/contracts/pwf3-registry";
 import { decodeValue } from "@pwragent/shared/contracts/pwf3-schema";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
@@ -18,18 +19,19 @@ const evidence = (id: string) => ({
   todoId: "visible", steps: ["Investigate", "Review"], partial: false,
 } satisfies Required<ConnectFactoryBoardRow>);
 
-async function setup(version = 21, phoneVersion = 21) {
+async function setup(version = 21, phoneVersion = 21, scopes = 3n) {
   const reads = vi.fn((id: string) => ({ rows: [evidence(id)], total: 1 }));
+  const desks = new Map([gatewayId, ...ownerIds].map(id => [id, desk()]));
   const voice = fakeVoice();
   const federation = await topology(gatewayId, ownerIds, id => ({
-    inbox: desk().inbox, factoryBoard: () => reads(id),
+    inbox: desks.get(id)!.inbox, factoryBoard: () => reads(id),
   }), { voice: voice.port, ownerName: () => "M4" }, ["M2", "M5"]);
   const owner = federation.owners[0]!;
   federation.gateway.grants.set(m2, 3);
   owner.grants.set(gatewayId, 3);
   const peer = await link(federation.gateway, owner, version);
-  const phone = await connectPhone(federation.gateway, federation.reads, 3n, undefined, true, phoneVersion);
-  return { ...federation, reads, voice, phone, peer, owner };
+  const phone = await connectPhone(federation.gateway, federation.reads, scopes, undefined, true, phoneVersion);
+  return { ...federation, reads, voice, phone, peer, owner, desks };
 }
 
 it("delivers the same Factory fields directly and through a gateway with an unrelated laptop absent", async () => {
@@ -67,15 +69,87 @@ it("keeps voice useful on M4 and M2 while M5 is away, even with a read-only pair
   expect(line.asks()).toEqual([]);
 });
 
-it("keeps an old owner and a denied owner distinct from a successful empty read", async () => {
-  const { phone, reads, voice, refresh, owner } = await setup(20);
+it("keeps a downlevel owner distinct from a successful empty read", async () => {
+  const { phone, reads, voice } = await setup(20);
   await talk(phone);
   expect((await voice.tool("factory_status", { instanceId: m2 })).value.computers)
     .toMatchObject([{ status: "update" }]);
+  await expect(phone.viewer.read("collection.read", request, m2)).rejects.toThrow();
+  expect(reads).not.toHaveBeenCalled();
+});
+
+it("does not disclose a denied peer or confuse loss of permission with a version mismatch", async () => {
+  const { phone, reads, voice, refresh, owner } = await setup();
+  const line = await talk(phone);
   owner.grants.set(gatewayId, 0);
   refresh();
   await expect(phone.viewer.read("collection.read", request, m2)).rejects.toThrow();
+  const { value } = await voice.tool("factory_status", { instanceId: m2 });
+  expect(value.computers).toEqual([{ status: "denied" }]);
+  expect(value.items).toEqual([]);
+  expect(value.complete).toBe(false);
   expect(reads).not.toHaveBeenCalled();
+  await vi.waitFor(() => expect(line.events.some(event => event.kind === "tool" && event.state === "done")).toBe(true));
+  expect(line.events.filter(event => event.kind === "tool").map(event => event.computer)).not.toContain("M2");
+});
+
+it("follows a real laptop disconnect and return without substituting the gateway in one call", async () => {
+  const { gateway, phone, reads, voice, refresh, owners } = await setup();
+  const laptop = owners[1]!;
+  gateway.grants.set(m5, 3);
+  laptop.grants.set(gatewayId, 3);
+  const peer = await link(gateway, laptop, 21);
+  await talk(phone);
+  expect((await voice.tool("factory_status")).value.complete).toBe(true);
+  peer.close();
+  refresh();
+  reads.mockClear();
+  const away = await voice.tool("factory_status", { instanceId: m5 });
+  expect(away.value.computers).toMatchObject([{ computer: "M5", status: "offline" }]);
+  expect(away.value.items).toHaveLength(0);
+  expect(reads).not.toHaveBeenCalled();
+  expect((await voice.tool("factory_status")).value.items).toHaveLength(2);
+  await link(gateway, laptop, 21);
+  refresh();
+  const back = await voice.tool("factory_status", { instanceId: m5 });
+  expect(back.value.items).toMatchObject([{ instanceId: m5, state: "held" }]);
+  expect(reads.mock.calls.map(([id]) => id).sort()).toEqual([gatewayId, m2, m5]);
+});
+
+it("reopens the exact native Factory card, reads the prompt and waits for fresh spoken consent", async () => {
+  vi.useFakeTimers({ toFake: ["performance"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  const { gateway, phone, voice, desks, owner } = await setup(21, 21, 15n);
+  for (const id of [gatewayId, m2]) desks.get(id)!.state.todos = [{
+    id: "visible", backend: thread.backend, threadId: thread.id, title: "Check the run", kind: "handoff",
+    status: "open", createdAt: 1, updatedAt: 1, action: {
+      type: "start_thread", prompt: id === m2 ? "Remote only." : "Check the failing test.", executionMode: "default",
+    },
+  } as ThreadTodo];
+  const start = vi.spyOn(gateway.owner.todos!, "runAction");
+  const remote = vi.spyOn(owner.owner.todos!, "runAction");
+  const line = await talk(phone);
+  const { value } = await voice.tool("factory_status", { instanceId: gatewayId });
+  const args = { key: value.items[0].inboxKey, instanceId: value.items[0].instanceId };
+  expect(args).toMatchObject({ key: expect.any(String), instanceId: gatewayId });
+  expect((await voice.tool("ask_for_approval", args)).value.message).toContain("Read this card");
+  expect((await voice.tool("read_waiting", args)).value.prompt).toBe("Check the failing test.");
+  const question = await voice.tool("ask_for_approval", args);
+  expect(start).not.toHaveBeenCalled();
+  await line.say({ speaking: true });
+  voice.said("assistant", question.value.say);
+  vi.advanceTimersByTime(9_000);
+  await line.say({ speaking: false });
+  await vi.waitFor(() => expect(line.state()).toBe("listening"));
+  await line.say({ hearing: true });
+  vi.advanceTimersByTime(400);
+  await line.say({ hearing: false });
+  voice.said("user", "Go ahead and approve it.");
+  await vi.waitFor(() => expect(line.state()).toBe("allowed"));
+  expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    id: "visible", actionId: "start_thread", start: expect.objectContaining({ executionMode: "default" }),
+  }));
+  expect(remote).not.toHaveBeenCalled();
 });
 
 it("leaves an older phone on its prior set of voice tools", async () => {

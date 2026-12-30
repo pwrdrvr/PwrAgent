@@ -287,8 +287,10 @@ export class PhoneVoiceCall {
     // Bind the allow to the exclusion and hardware observed before any discovery.
     const applyAllow = own && tool === "set_computer_use" && args.use === "allow" && typeof args.instanceId === "string"
       ? this.placement.prepareAllow(args.instanceId.trim()) : undefined;
+    // Only the phone's current board read can introduce a computer's name.
+    const board = tool === "factory_status";
     // Excluding an ID must stay synchronous even when it is offline.
-    if (owner && this.reach.discover && !(tool === "set_computer_use" && args.use === "exclude")) {
+    if (owner && !board && this.reach.discover && !(tool === "set_computer_use" && args.use === "exclude")) {
       const epoch = this.startEpoch;
       let found = false;
       try { found = await this.reach.discover(owner); } catch { /* unknown is offline */ }
@@ -297,8 +299,8 @@ export class PhoneVoiceCall {
         return reply(false, "This phone can’t reach that computer now.");
       }
     }
-    const computer = owner === undefined || tool === "set_computer_use" ? undefined : units(this.label(owner), 100);
-    const event = { kind: "tool" as const, use, tool: units(tool, 80), target: this.target(owner, args), computer };
+    const computer = owner === undefined || tool === "set_computer_use" || board ? undefined : units(this.label(owner), 100);
+    const event = { kind: "tool" as const, use, tool: units(tool, 80), target: board ? undefined : this.target(owner, args), computer };
     this.port.emit({ ...event, state: "running" });
     let ok = false;
     try {
@@ -669,7 +671,7 @@ export class PhoneVoiceCall {
     const thread: VoiceThread = {
       ...place, computer: units(label(owner), 100), title: units(typeof title === "string" && title.trim() ? title.trim() : known?.title ?? "Untitled thread", 200),
       ...(value.running === true ? { running: true as const } : {}), ...(value.unread === true ? { unread: true as const } : {}),
-      ...(value.needsInput === true || known?.waiting ? { waiting: true as const } : {}),
+      ...(value.needsInput === true || (value.needsInput === undefined && known?.waiting) ? { waiting: true as const } : {}),
     };
     this.titles.delete(placeKey(place));
     this.titles.set(placeKey(place), thread);
@@ -678,8 +680,9 @@ export class PhoneVoiceCall {
   }
 
   /** The list on the phone holds everything this one answer is about. */
-  private show(title: string, threads: VoiceThread[]) {
-    if (!threads.length || this.ended) return;
+  private show(title: string, threads: VoiceThread[], replace = false) {
+    if ((!threads.length && !replace) || this.ended) return;
+    if (replace) this.shown = undefined;
     this.shown ??= { title, threads: new Map() };
     for (const thread of threads) this.shown.threads.set(placeKey(thread), thread);
     const all = [...this.shown.threads.values()].sort((left, right) => Number(!!right.waiting) - Number(!!left.waiting));
@@ -726,10 +729,18 @@ export class PhoneVoiceCall {
     if (tool === "factory_status") {
       const result = await this.factory.read(this.reach, args);
       if (this.ended) throw new Refusal("The call ended.");
-      const labels = this.labels();
-      this.show("Factory", result.items.flatMap(item => this.row({
-        ...item, running: item.state === "working", needsInput: item.state === "needs_you",
-      }, labels)));
+      // Keep the most urgent row for each exact owner/thread, and remove
+      // previous answers even when the refreshed board is now empty.
+      const threads = new Map<string, VoiceThread>();
+      for (const item of result.items) {
+        if (!item.backend || !item.threadId) continue;
+        const key = placeKey({ owner: this.owner(item.instanceId), backend: item.backend, threadId: item.threadId });
+        if (threads.has(key)) continue;
+        const [thread] = this.row({ ...item, running: item.state === "working", needsInput: item.state === "needs_you" },
+          () => item.computer);
+        if (thread) threads.set(key, thread);
+      }
+      this.show("Factory", [...threads.values()], true);
       return result;
     }
     if (tool === "list_waiting") return await this.waiting();

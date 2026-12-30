@@ -61,7 +61,8 @@ export class PhoneFactory {
     this.active?.abort();
     const active = this.active = new AbortController();
     const local = reach.local();
-    const known = new Map(reach.computers().map(({ owner, label }) => [owner, label]));
+    const visible = new Map(reach.computers().map(({ owner, label }) => [owner, label]));
+    const known = new Map(visible);
     if (!id) {
       for (const [owner, label] of this.seen) if (!known.has(owner)) known.set(owner, label);
     } else if (!known.has(id === local ? undefined : id)) {
@@ -84,6 +85,9 @@ export class PhoneFactory {
     const worker = async () => {
       while (next < selected.length && !signal.aborted) {
         const source = selected[next++]!;
+        // Previously seen names explain gaps, never authorize a new read.
+        // A caller-supplied ID cannot discover an unlisted computer either.
+        if (!visible.has(source.owner)) continue;
         const access = reach.access(source.owner);
         if (!available(access)) {
           source.result = { status: access === "offline" ? "offline" : "denied" };
@@ -94,13 +98,16 @@ export class PhoneFactory {
       }
     };
     try {
+      const interrupted = new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
       await Promise.race([
         Promise.all(Array.from({ length: Math.min(4, selected.length) }, worker)),
-        new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true })),
+        interrupted,
       ]);
       if (active.signal.aborted || !available(reach.access(undefined))) throw new Error("The phone connection changed. Ask again.");
       const matches: ReturnType<typeof item>[] = [];
       const computers = selected.map(({ owner, label, result }) => {
+        if (!visible.has(owner)) return { instanceId: owner, computer: label,
+          status: owner && this.seen.has(owner) ? "offline" as const : "unavailable" as const };
         const access = reach.access(owner);
         const status = access === "offline" ? "offline" : !available(access) ? "denied" : result?.status ?? "unavailable";
         if (status === "denied") {
@@ -126,7 +133,7 @@ export class PhoneFactory {
       });
       matches.sort((a, b) => priority[a.state] - priority[b.state] || (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0));
       return {
-        scope: "Only computers visible to this phone. Other computers may be offline or not shared.",
+        scope: id ? "Only the requested computer." : "Only computers visible to this phone. Other computers may be offline or not shared.",
         complete: computers.length > 0 && !omitted && computers.every(row => row.status === "ok" && !row.partial),
         computers, omitted, items: matches.slice(0, limit), more: Math.max(0, matches.length - limit),
       };
