@@ -89,14 +89,15 @@ export type PrReviewOfferPorts = {
    * the same evaluator Factory merge readiness uses, so thread PR chips and
    * the Factory board agree. Absent, only the reviewed change counts.
    * "pending" means a Decision Model answer is still running: the PR's offer
-   * cards stay as they are, and the port re-evaluates the PR (`reevaluate`)
-   * once the answer lands, so no reconcile ever waits on a model.
+   * cards stay as they are. Offer evaluations supply a wakeup in their
+   * original mode. A read-only assessment never requests a card change.
    */
   substantialCoverage?(
     thread: PrReviewOfferThread,
     pr: PrSummary,
     review: ThreadReview,
     reviewedTreeMatches: boolean,
+    listener?: { onSettledKey: string; onSettled: () => void },
   ): Promise<boolean | "pending" | "unavailable">;
   cards: PrOfferCardPort;
   identity: PrChangeIdentitySource;
@@ -385,10 +386,9 @@ export class PrReviewOfferCoordinator {
     const key = JSON.stringify([thread.backend, thread.threadId, prKey]);
     const running = this.inFlight.get(key);
     if (running) {
-      if (!recoveryOnly) {
-        running.recoveryOnly = false;
-        running.again = true;
-      }
+      // A model answer can land before the pending pass returns.
+      if (!recoveryOnly || running.recoveryOnly) running.again = true;
+      if (!recoveryOnly) running.recoveryOnly = false;
       return running.done;
     }
     const entry = { again: false, recoveryOnly, done: Promise.resolve() };
@@ -444,7 +444,7 @@ export class PrReviewOfferCoordinator {
     const lowerSequence = this.lowerChangeSequence;
     // Restart recovery also needs the change ID when the offer is closed.
     const assessment = await this.readCurrent(prKey, (current) =>
-      this.assessPr(thread, current, withdrawable, !recoveryOnly || !open));
+      this.assessPr(thread, current, withdrawable, !recoveryOnly || !open, recoveryOnly));
     const latest = this.ports.getPr(prKey);
     if (!assessment || this.closed || !latest || !sameReadinessInputs(pr, latest)) return undefined;
     if (!assessment.retryOnObservation || assessment.stackHold) {
@@ -499,6 +499,8 @@ export class PrReviewOfferCoordinator {
     }
     const plan = readiness !== "closed" && withdrawMerge && open
       ? { retire: { cardId: open.cardId, reason: neverMerge ? "never_merge" as const : "no_permission" as const }, raise: desired }
+      : staleMerge && open
+      ? { retire: { cardId: open.cardId, reason: "uncovered" as const }, raise: undefined }
       : assessment.stackHold && open
       ? { retire: { cardId: open.cardId, reason: "stale" as const }, raise: undefined } : planPrOffer({
       open,
@@ -604,6 +606,7 @@ export class PrReviewOfferCoordinator {
     pr: PrSummary,
     coverageWhileWaiting: boolean,
     forOffer: boolean,
+    recoveryOnly?: boolean,
   ): Promise<PrReviewAssessment & { lowerKeys?: string[]; retryOnObservation?: boolean; stackHold?: string; confirmedUncovered?: boolean }> {
     const gate = prGateReadiness(pr);
     const head = pr.headSha;
@@ -616,7 +619,7 @@ export class PrReviewOfferCoordinator {
     if (gate && (!coverageWhileWaiting || !head || gate === "closed" || gate === "no_head")) {
       return { readiness: gate, ...(head ? { headSha: head } : {}), headCovered: false };
     }
-    const coverage = await this.reviewCoverage(thread, pr, forOffer && !gate);
+    const coverage = await this.reviewCoverage(thread, pr, forOffer && !gate, recoveryOnly);
     // The review side holds while CI runs, so the merge-card gate still sees
     // open findings then.
     const standing = deriveReviewStanding(coverage.reviews);
@@ -647,6 +650,7 @@ export class PrReviewOfferCoordinator {
     thread: PrReviewOfferThread,
     pr: PrSummary,
     keyUncoveredHead: boolean,
+    recoveryOnly?: boolean,
   ): Promise<{ reviews: PrReviewCoverage[]; headContentId?: string; pending?: boolean; confirmedUncovered?: boolean }> {
     const head = pr.headSha!.toLowerCase();
     const reviews = this.ports.listReviews(thread, pr)
@@ -734,7 +738,15 @@ export class PrReviewOfferCoordinator {
         && openFindingCount(review) === 0
         && this.ports.substantialCoverage
       ) {
-        const substantial = await this.ports.substantialCoverage(thread, pr, review, coversHead).catch(() => "unavailable");
+        const prKey = buildPullRequestStatusKey(pr);
+        const listener = recoveryOnly === undefined ? undefined : {
+          onSettledKey: recoveryOnly ? "pr-review-recovery" : "pr-review-offer",
+          onSettled: () => {
+            if (!this.closed) this.track(this.reconcile([prKey], recoveryOnly));
+          },
+        };
+        const substantial = await this.ports.substantialCoverage(thread, pr, review, coversHead, listener)
+          .catch(() => "unavailable");
         pending = substantial === "pending";
         confirmedUncovered = substantial === false;
         coversHead = substantial === true;

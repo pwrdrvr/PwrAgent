@@ -16951,7 +16951,7 @@ class DesktopAppServerService {
       recordFixedThrough: (reviewId, commit, settledAt) => {
         reviews.recordFixedThrough(reviewId, commit, settledAt);
       },
-      substantialCoverage: async (thread, pr, review, reviewedTreeMatches) => {
+      substantialCoverage: async (thread, pr, review, reviewedTreeMatches, listener) => {
         const anchor = selectReviewCoverageAnchor([review]);
         if (!anchor || !pr.headSha) return false;
         const prKey = getPrStatusKey(pr);
@@ -16969,8 +16969,7 @@ class DesktopAppServerService {
           // which leaves the PR's cards alone, and lands as a re-evaluation.
           agentRunning: false,
           waitUntil: Date.now(),
-          onSettledKey: "pr-review-offer",
-          onSettled: () => this.prReviewOfferCoordinator?.reevaluate([prKey]),
+          ...listener,
           ...this.reviewCoverageThreads(prKey, [thread]),
         });
         if (coverage.judgedBy === "pending") return "pending";

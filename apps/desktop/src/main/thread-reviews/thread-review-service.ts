@@ -350,7 +350,8 @@ export class ThreadReviewService {
       const resolution: ThreadReviewResolution | undefined = request.status === "open" ? undefined : {
         note: request.note!.trim(), ...(request.url ? { url: request.url } : {}),
         ...(request.status === "deferred" && todo ? { todo: { id: todo.id, title: todo.title } } : {}),
-        actor, at: now,
+        // A note edit changes updatedAt, not the settlement a fix belongs to.
+        actor, at: !item && review.status === request.status ? review.resolution?.at ?? now : now,
       };
       if (item) {
         addressedFinding = item.status !== "addressed" && request.status === "addressed";
@@ -409,12 +410,13 @@ export class ThreadReviewService {
     const settles = (itemAt: ReturnType<typeof lookup>) => outcomes.some(({ index }) => itemAt(index)?.status === "open");
     const snapshot = this.get(id);
     if (!snapshot || !settles(lookup(snapshot))) return snapshot;
-    let changed = false;
+    let previousStatus: ThreadReview["status"] | undefined;
     const review = this.storage.runExclusive(() => {
       const review = this.get(id);
       if (!review) return review;
       const itemAt = lookup(review);
       if (!settles(itemAt)) return review;
+      previousStatus = review.status;
       const now = this.now();
       for (const { index, outcome } of outcomes) {
         const item = itemAt(index);
@@ -433,10 +435,9 @@ export class ThreadReviewService {
       }
       review.updatedAt = nextRevision(review, now);
       this.storage.update(review);
-      changed = true;
       return review;
     });
-    if (changed && review) this.emit(review);
+    if (previousStatus && review) this.emit(review, previousStatus);
     return review;
   }
 

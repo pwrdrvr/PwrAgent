@@ -180,7 +180,7 @@ export type OpenPrOffer = {
   headSha?: string;
 };
 
-export type PrOfferRetireReason = "superseded" | "reviewed" | "review_running" | "stale" | "closed" | "never_merge" | "no_permission" | "not_offered";
+export type PrOfferRetireReason = "superseded" | "reviewed" | "review_running" | "stale" | "uncovered" | "closed" | "never_merge" | "no_permission" | "not_offered";
 
 export type PrOfferPlan = {
   retire?: { cardId: string; reason: PrOfferRetireReason };
@@ -267,6 +267,7 @@ export const PR_OFFER_RETIRE_RESULTS: Record<PrOfferRetireReason, string> = {
   superseded: "Replaced by a newer offer",
   reviewed: "Reviewed",
   review_running: "Withdrawn: a review is already running for this head",
+  uncovered: "Withdrawn: the review does not cover this head",
   stale: "Withdrawn: the head changed since this was offered",
   closed: "The pull request closed",
   never_merge: "Withdrawn: this project never merges its pull requests",

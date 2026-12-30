@@ -192,7 +192,7 @@ function createHarness(
   ownerThread: (world: World) => Promise<PrReviewOfferThread | undefined> = async () => THREAD,
   neverMerge: () => boolean = () => false,
   ineligibleThreads?: () => PrReviewOfferThread[],
-  substantialCoverage?: (review: ThreadReview) => Promise<boolean | "pending">,
+  substantialCoverage?: (review: ThreadReview, listener?: { onSettledKey: string; onSettled: () => void }) => Promise<boolean | "pending" | "unavailable">,
 ): Harness {
   const world = new World();
   let ids = 0;
@@ -234,8 +234,8 @@ function createHarness(
     identity: identity(world),
     ...(substantialCoverage
       ? {
-        substantialCoverage: async (_thread: PrReviewOfferThread, _pr: PrSummary, review: ThreadReview) =>
-          await substantialCoverage(review),
+        substantialCoverage: async (_thread, _pr, review, _same, listener) =>
+          await substantialCoverage(review, listener),
       }
       : {}),
   });
@@ -1295,6 +1295,36 @@ describe("PR review and merge offers", () => {
     } finally {
       harness.close();
       removeTempStateDbDir(temp.tempDir);
+    }
+  });
+
+  it.each([false, "unavailable", true] as const)("preserves recovery mode when coverage settles as %s", async (result) => {
+    let answer: boolean | "pending" | "unavailable" = true;
+    let settled: (() => void) | undefined;
+    const harness = createHarness(undefined, undefined, undefined, undefined, async (_review, listener) => {
+      if (answer === "pending") settled = listener?.onSettled;
+      return answer;
+    });
+    const { world, todos } = harness;
+    try {
+      const reviewed = world.head;
+      world.head = world.commit(world.newChange());
+      world.ci = "passing";
+      recordReview(world, 0, reviewed);
+      await harness.coordinator.evaluate(THREAD, PR_KEY);
+      const [merge] = openOfferCards(todos);
+      expect(merge?.action?.type).toBe("merge_pull_request");
+      answer = "pending";
+      harness.restart();
+      harness.coordinator.handleObservations([world.pr()]);
+      await harness.coordinator.idle();
+      expect(openOfferCards(todos)).toEqual([merge]);
+      answer = result;
+      settled!();
+      await harness.coordinator.idle();
+      expect(openOfferCards(todos)).toEqual(result === false ? [] : [merge]);
+    } finally {
+      harness.close();
     }
   });
 

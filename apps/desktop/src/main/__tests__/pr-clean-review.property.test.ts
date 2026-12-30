@@ -127,6 +127,28 @@ it("does not treat a handled note edit as settlement, but still captures after a
   }
 });
 
+it("keeps a settlement and its fix paired through note edits and late reported outcomes", () => {
+  const temp = createTempStateDb("pwragent-late-outcome-");
+  const db = StateDb.open(temp.dbPath);
+  try {
+    let now = 1000;
+    const reviews = new ThreadReviewService(new SqliteThreadReviewStorage(db), () => {}, () => ++now);
+    const finding = reviews.record(thread, { ...input, clean: false, items: [{ title: "Fix" }] }, "automatic");
+    const dismissed = reviews.update({ id: finding.id, status: "dismissed", note: "Not applicable" }, "user");
+    reviews.recordFixedThrough(finding.id, next, dismissed.resolution!.at);
+    const prior: (string | undefined)[] = [];
+    reviews.addChangeListener((_review, previousStatus) => prior.push(previousStatus));
+    reviews.update({ id: finding.id, status: "dismissed", note: "Not applicable here" }, "user");
+    const final = reviews.applyReportedOutcomes(thread, finding.sourceKey, [{ index: 0, outcome: "fixed" }])!;
+    expect([prior, final.fixedThroughCommit, final.resolution?.at]).toEqual([
+      ["dismissed", "dismissed"], next, final.fixedThroughAt,
+    ]);
+  } finally {
+    db.close();
+    removeTempStateDbDir(temp.tempDir);
+  }
+});
+
 it("ignores an old automatic clean marker on read while preserving explicit and legacy settlements", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const temp = createTempStateDb("pwragent-clean-marker-");
