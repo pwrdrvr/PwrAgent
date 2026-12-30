@@ -25,7 +25,7 @@ import { buildDeliveryLoopDispatchPrompt } from "../../factory/factory-delivery-
 import { createFactoryDispatchHost } from "../../factory/factory-dispatch-host";
 import { createFactoryFederationPlacementService, factoryPeerLoad } from "../../factory/factory-federation-placement";
 import { createFactoryFleetCommands } from "../../factory/factory-fleet-command";
-import { createDesktopFactoryFleet } from "../../factory/factory-fleet-wiring";
+import { createDesktopFactoryFleet, placementAvailability } from "../../factory/factory-fleet-wiring";
 import { createFactoryHeldWork } from "../../factory/factory-held-work";
 import { factoryLaunchAuthority } from "../../factory/factory-launch-authority";
 import { createFactoryRemoteDispatch } from "../../factory/factory-peer-dispatch";
@@ -378,7 +378,7 @@ tracked = true
       probeLocalLoadStatus: async () => factoryPeerLoad(load()),
       probePeerLoadStatus: async (peer) => factoryPeerLoad(await remote(peer).getLoadStatus()),
       readLocalAvailability: () => fleet.localAvailability(),
-      readPeerAvailability: async (peer) => await fleet.peerAvailability(peer),
+      peerAvailabilityFor: placementAvailability(fleet),
       projectMembers: (repositoryKey) => fleet.projectMembers(repositoryKey),
       localEnrolled: () => fleet.localEnrolled(),
       dispatchLocal: async ({ prompt, existingThreadId }) => {

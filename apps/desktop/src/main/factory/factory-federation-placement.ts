@@ -162,6 +162,18 @@ const REFUSAL_BLOCK_REASON: Record<
 /** What a peer's owner decided: when it takes work, and whether this coordinator may manage it. */
 type FactoryPeerWillingness = FactoryAvailabilitySnapshot & { enrolled?: boolean };
 
+type ReadPeerAvailability = (instanceId: string) => Promise<FactoryPeerWillingness | undefined>;
+
+/** An empty capability list means the directory has no version information yet. */
+export function canReadFactoryPlan(peer: FactoryPlacementPeerInfo): boolean {
+  return !peer.capabilities.length || peer.capabilities.includes(FACTORY_FEDERATION_V3_CAPABILITY);
+}
+
+interface AvailabilityConnection {
+  supportsPlans: boolean;
+  pending?: Promise<ResolvedFactoryAvailability | undefined>;
+}
+
 export interface FactoryFederationPlacementDeps {
   localIdentity: () => FactoryPlacementLocalIdentity;
   resolveRepositoryKey: (projectKey: string) => Promise<string | undefined>;
@@ -177,8 +189,8 @@ export interface FactoryFederationPlacementDeps {
   probePeerLoadStatus?: (instanceId: string) => Promise<FactoryPeerLoad | undefined>;
   probeLocalLoadStatus?: () => Promise<FactoryPeerLoad | undefined>;
   readLocalAvailability?: () => FactoryAvailabilitySnapshot | undefined;
-  /** Undefined means the peer's version has no availability plan. Throw when it did not answer. */
-  readPeerAvailability?: (instanceId: string) => Promise<FactoryPeerWillingness | undefined>;
+  /** Scope the reader to this discovery listing. Undefined answers mean unsupported, silence rejects. */
+  peerAvailabilityFor?: (peers: readonly FactoryPlacementPeerInfo[]) => ReadPeerAvailability;
   /** The machines of a shared project. Undefined when the project is not shared. */
   projectMembers?: (repositoryKey: string) => readonly string[] | undefined;
   localEnrolled?: () => boolean;
@@ -441,9 +453,9 @@ export function createFactoryFederationPlacementService(
   /** Kept after a peer disconnects, so a planned departure still explains its absence. */
   const lastPeerAvailability = new Map<
     string,
-    { fetchedAt: number; snapshot?: FactoryPeerWillingness; silent?: boolean }
+    { connection: AvailabilityConnection; fetchedAt: number; snapshot?: FactoryPeerWillingness; silent?: boolean }
   >();
-  const inFlightPeerAvailability = new Map<string, Promise<ResolvedFactoryAvailability | undefined>>();
+  let availabilityConnections = new Map<string, AvailabilityConnection>();
   /** When each host last failed to say what became of a dispatch. */
   const unconfirmedHosts = new Map<string, number>();
   /**
@@ -574,6 +586,18 @@ export function createFactoryFederationPlacementService(
     return await probeLoadCached(instanceId, probe ? async () => await probe(instanceId) : undefined);
   }
 
+  /** A disconnected or removed peer loses both its TTL and its outstanding read. */
+  function observeConnections(peers: readonly FactoryPlacementPeerInfo[]): void {
+    const current = new Map<string, AvailabilityConnection>();
+    for (const peer of peers) {
+      if (peer.status !== "connected") continue;
+      const supportsPlans = canReadFactoryPlan(peer);
+      const previous = availabilityConnections.get(peer.instanceId);
+      current.set(peer.instanceId, previous?.supportsPlans === supportsPlans ? previous : { supportsPlans });
+    }
+    availabilityConnections = current;
+  }
+
   /**
    * The owner's plan, resolved with this machine's clock. Silence from a peer
    * that has a plan never reads as willingness: it falls back to the last plan
@@ -581,45 +605,51 @@ export function createFactoryFederationPlacementService(
    */
   async function resolvePeerAvailability(
     instanceId: string,
-    connected: boolean,
+    connection: AvailabilityConnection | undefined,
+    read: ReadPeerAvailability | undefined,
   ): Promise<ResolvedFactoryAvailability | undefined> {
-    const read = deps.readPeerAvailability;
     if (!read) return undefined;
-    const known = lastPeerAvailability.get(instanceId);
+    const last = lastPeerAvailability.get(instanceId);
+    const known = !connection || last?.connection === connection ? last : undefined;
     const resolveKnown = (): ResolvedFactoryAvailability | undefined =>
       known?.snapshot ? resolveFactoryAvailability(known.snapshot, now()) : undefined;
     const resolveSilent = (): ResolvedFactoryAvailability =>
       resolveKnown() ?? unknownFactoryAvailability("It did not report whether it is accepting work.");
-    if (!connected) return resolveKnown();
+    if (!connection) return resolveKnown();
+    const current = () => availabilityConnections.get(instanceId) === connection;
+    const retired = () => unknownFactoryAvailability("The connection changed during placement.");
+    if (!current()) return retired();
     if (known && isFresh(known.fetchedAt, known.silent ? PEER_FAILURE_CACHE_TTL_MS : PEER_LOAD_CACHE_TTL_MS)) {
       return known.silent ? resolveSilent() : resolveKnown();
     }
-    const existingInFlight = inFlightPeerAvailability.get(instanceId);
-    if (existingInFlight) return await existingInFlight;
-    const readPromise = (async () => {
+    if (connection.pending) return await connection.pending;
+    connection.pending = (async () => {
       try {
         const snapshot = await read(instanceId);
+        if (!current()) return retired();
         setBoundedCacheEntry(
           lastPeerAvailability,
           instanceId,
-          { fetchedAt: now(), ...(snapshot ? { snapshot } : {}) },
+          { connection, fetchedAt: now(), ...(snapshot ? { snapshot } : {}) },
           MAX_PEER_LOAD_CACHE_ENTRIES,
         );
         return snapshot ? resolveFactoryAvailability(snapshot, now()) : undefined;
       } catch {
+        if (!current()) return retired();
         setBoundedCacheEntry(
           lastPeerAvailability,
           instanceId,
-          { fetchedAt: now(), silent: true, ...(known?.snapshot ? { snapshot: known.snapshot } : {}) },
+          { connection, fetchedAt: now(), silent: true, ...(known?.snapshot ? { snapshot: known.snapshot } : {}) },
           MAX_PEER_LOAD_CACHE_ENTRIES,
         );
         return resolveSilent();
-      } finally {
-        inFlightPeerAvailability.delete(instanceId);
       }
     })();
-    inFlightPeerAvailability.set(instanceId, readPromise);
-    return await readPromise;
+    try {
+      return await connection.pending;
+    } finally {
+      delete connection.pending;
+    }
   }
 
   async function probeCandidateCpuCapacity(input: {
@@ -752,9 +782,12 @@ export function createFactoryFederationPlacementService(
     ];
 
     const peers = deps.listPlacementPeers();
+    const readAvailability = deps.peerAvailabilityFor?.(peers);
+    if (readAvailability) observeConnections(peers);
     const peerCandidates = await Promise.all(
       peers.map(async (peer): Promise<FactoryPlacementCandidateHost | undefined> => {
         if (!peer.instanceId || peer.instanceId === local.instanceId) return undefined;
+        const connection = availabilityConnections.get(peer.instanceId);
         const connected = peer.status === "connected";
         const canDispatch = connected
           && peer.capabilities.includes("turn_control")
@@ -763,7 +796,7 @@ export function createFactoryFederationPlacementService(
         const lookup = await lookUpPeerProject(peer, normalizedRepoKey, canDispatch);
         const peerProject = lookup.reach === "ready" ? lookup.project : undefined;
         const [availability, load] = await Promise.all([
-          resolvePeerAvailability(peer.instanceId, connected && lookup.reach !== "denied"),
+          resolvePeerAvailability(peer.instanceId, lookup.reach !== "denied" ? connection : undefined, readAvailability),
           peerProject ? probePeerLoadCached(peer.instanceId) : undefined,
         ]);
         const resources = hostResources(load, now());

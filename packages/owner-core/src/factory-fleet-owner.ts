@@ -800,6 +800,15 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     return { readAt: ports.now(), hosts, projects };
   }
 
+  /** Undefined when the peer has no plan to read. Rejects when it did not answer. */
+  async function peerAvailability(peer: ListedPeer | undefined): Promise<(FactoryAvailabilitySnapshot & { enrolled: boolean }) | undefined> {
+    if (!peer) throw new Error("This machine is not connected.");
+    const read = await readPeer(peer, { repositoryKeys: [] });
+    if (read.reach === "ready") return { ...read.status.availability, enrolled: read.status.enrollment !== undefined };
+    if (read.reach === "unsupported") return undefined;
+    throw new Error(read.detail);
+  }
+
   return {
     status,
     configure,
@@ -816,14 +825,18 @@ export function createFactoryFleetOwner(ports: FactoryFleetOwnerPorts) {
     admitsCoordinator: (instanceId: string): boolean => !ports.readState().enrollment || isManager(instanceId),
     projectMembers: (repositoryKey: string): readonly string[] | undefined => recordFor(repositoryKey)?.workflow.members,
     localEnrolled: (): boolean => ports.readState().enrollment !== undefined,
-    /** Undefined when the peer has no plan to read. Rejects when it did not answer. */
-    async peerAvailability(instanceId: string): Promise<(FactoryAvailabilitySnapshot & { enrolled: boolean }) | undefined> {
-      const peer = ports.peers().find((entry) => entry.instanceId === instanceId);
-      if (!peer) throw new Error("This machine is not connected.");
-      const read = await readPeer(peer, { repositoryKeys: [] });
-      if (read.reach === "ready") return { ...read.status.availability, enrolled: read.status.enrollment !== undefined };
-      if (read.reach === "unsupported") return undefined;
-      throw new Error(read.detail);
+    async peerAvailability(instanceId: string) {
+      return await peerAvailability(ports.peers().find((entry) => entry.instanceId === instanceId));
+    },
+    /** Only discovery shares a directory. Each status request still goes through the live owner. */
+    placementAvailability(peers: readonly ListedPeer[]) {
+      const directory = new Map(peers.map(peer => [peer.instanceId, peer]));
+      // Placement skips disconnected peers, so readPeer won't see those losses itself.
+      for (const id of reads.keys()) {
+        const peer = directory.get(id);
+        if (!peer || peer.unavailable) reads.delete(id);
+      }
+      return (instanceId: string) => peerAvailability(directory.get(instanceId));
     },
   };
 }

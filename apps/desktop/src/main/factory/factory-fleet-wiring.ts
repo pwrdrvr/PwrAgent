@@ -5,7 +5,6 @@ import {
   type FactoryFleetOwnerPorts,
   type FactoryFleetPeerRead,
 } from "@pwragent/owner-core/factory-fleet-owner";
-import { FACTORY_FEDERATION_V3_CAPABILITY } from "@pwragent/shared/factory-fleet";
 import { BUILTIN_PR_EARLY_WORKFLOW_ID } from "@pwragent/shared/factory-workflow";
 import type { getDesktopAppServerService } from "../app-server/desktop-app-server-service";
 import type { FactoryFleetFederation } from "../federation/owner-access";
@@ -14,6 +13,8 @@ import type { DesktopSettingsService } from "../settings/desktop-settings-servic
 import { factorySettingsRevision } from "../settings/factory-project-automation";
 import {
   FactoryPeerUnsupportedError,
+  type FactoryPlacementPeerInfo,
+  canReadFactoryPlan,
   classifyFactoryPeerFailure,
 } from "./factory-federation-placement";
 import { parseFactoryPeerConfigureResponse, parseFactoryPeerStatusResponse } from "./factory-federation-peer";
@@ -42,6 +43,24 @@ export interface DesktopFactoryFleetDeps {
   isOnBattery?: () => boolean;
   now(): number;
   onError(message: string, error: unknown): void;
+}
+
+function listedPeer(peer: FactoryPlacementPeerInfo): ReturnType<FactoryFleetOwnerPorts["peers"]>[number] {
+  return {
+    instanceId: peer.instanceId,
+    label: peer.label,
+    ...(peer.machineId ? { machineId: peer.machineId } : {}),
+    isContainedOutpost: peer.effectiveRole === "contained",
+    unavailable: peer.status !== "connected"
+      ? { reach: "disconnected", detail: "This machine is not connected." }
+      : !canReadFactoryPlan(peer)
+        ? classifyFactoryPeerFailure(new FactoryPeerUnsupportedError())
+        : undefined,
+  };
+}
+
+export function placementAvailability(fleet: FactoryFleetOwner) {
+  return (peers: readonly FactoryPlacementPeerInfo[]) => fleet.placementAvailability(peers.map(listedPeer));
 }
 
 export function createDesktopFactoryFleet(deps: DesktopFactoryFleetDeps): FactoryFleetOwner {
@@ -136,17 +155,7 @@ export function createDesktopFactoryFleet(deps: DesktopFactoryFleetDeps): Factor
       evaluateAuthority,
     }, repositoryKey, coordinatorId, epoch),
     conditions: () => readFactoryHostConditions(deps.now(), deps.isOnBattery),
-    peers: () => federation.listFactoryPlacementPeers().map((peer) => ({
-      instanceId: peer.instanceId,
-      label: peer.label,
-      ...(peer.machineId ? { machineId: peer.machineId } : {}),
-      isContainedOutpost: peer.effectiveRole === "contained",
-      unavailable: peer.status !== "connected"
-        ? { reach: "disconnected", detail: "This machine is not connected." }
-        : peer.capabilities.length && !peer.capabilities.includes(FACTORY_FEDERATION_V3_CAPABILITY)
-          ? classifyFactoryPeerFailure(new FactoryPeerUnsupportedError())
-          : undefined,
-    })),
+    peers: () => federation.listFactoryPlacementPeers().map(listedPeer),
     repositoryHosts: (repositoryKey) => service.factoryRepositoryHosts(repositoryKey),
     readPeer,
     async configurePeer(instanceId, request) {
