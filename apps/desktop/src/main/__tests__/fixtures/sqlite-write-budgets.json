@@ -1,4 +1,6 @@
 {
+  "pr-clean-review-moved-head": {"commits": 2, "note": "One clean result and one review offer for a new change. No fixed-through write.", "observedWalBytes": 53560, "rowsChanged": 2, "statements": 2},
+  "pr-review-recover-uncovered-merge": {"commits": 1, "note": "Withdraw a proven stale automatic merge once on recovery. Repeat observations write nothing.", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1},
   "correction-recurrence": {"commits": 17, "note": "One model-free review and generation receipt", "observedWalBytes": 333720, "rowsChanged": 32, "statements": 33},
   "tool-family-success": {"commits": 0, "note": "One ordinary successful family with settlement", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "tool-family-retry": {"commits": 1, "note": "One failed family and its repeated completion", "observedWalBytes": 8272, "rowsChanged": 1, "statements": 1},

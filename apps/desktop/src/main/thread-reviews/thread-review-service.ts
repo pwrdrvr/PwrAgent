@@ -15,6 +15,7 @@ import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-
 import {
   THREAD_REVIEW_ITEM_STATUSES,
   THREAD_REVIEW_TEXT_LIMITS,
+  isAutomaticCleanReview,
   reviewTextExcerpt,
   normalizeThreadReviewItemStatus,
 } from "@pwragent/shared/contracts/thread-reviews";
@@ -73,7 +74,7 @@ function isFailedAutomaticReview(review: ThreadReview): boolean {
 export class ThreadReviewService {
   private readonly trackingStartedAt: number;
   private onUpdated: (review: ThreadReview) => void = () => {};
-  private readonly changeListeners = new Set<(review: ThreadReview) => void>();
+  private readonly changeListeners = new Set<(review: ThreadReview, previousStatus?: ThreadReview["status"]) => void>();
 
   constructor(
     private readonly storage: ThreadReviewStorage,
@@ -303,6 +304,7 @@ export class ThreadReviewService {
     }
     let changed = false;
     let addressedFinding = false;
+    let previousStatus: ThreadReview["status"] | undefined;
     const review = this.storage.runExclusive(() => {
       const review = this.get(request.id);
       if (!review || (identity && (review.backend !== identity.backend || review.threadId !== identity.threadId))) {
@@ -318,6 +320,7 @@ export class ThreadReviewService {
           : "A review's status is open, handled, or dismissed.");
       }
       if (unchanged(item ?? review)) return review;
+      previousStatus = review.status;
       if (request.status !== "open" && !request.note?.trim()) {
         throw new ThreadReviewError("invalid_arguments", item
           ? "Add a note: what changed for addressed, or the reason for declined or deferred."
@@ -347,7 +350,8 @@ export class ThreadReviewService {
       const resolution: ThreadReviewResolution | undefined = request.status === "open" ? undefined : {
         note: request.note!.trim(), ...(request.url ? { url: request.url } : {}),
         ...(request.status === "deferred" && todo ? { todo: { id: todo.id, title: todo.title } } : {}),
-        actor, at: now,
+        // A note edit changes updatedAt, not the settlement a fix belongs to.
+        actor, at: !item && review.status === request.status ? review.resolution?.at ?? now : now,
       };
       if (item) {
         addressedFinding = item.status !== "addressed" && request.status === "addressed";
@@ -374,7 +378,7 @@ export class ThreadReviewService {
       return review;
     });
     if (changed) {
-      this.emit(review);
+      this.emit(review, previousStatus);
       this.onUpdated(review);
     }
     return { review, addressedFinding };
@@ -406,12 +410,13 @@ export class ThreadReviewService {
     const settles = (itemAt: ReturnType<typeof lookup>) => outcomes.some(({ index }) => itemAt(index)?.status === "open");
     const snapshot = this.get(id);
     if (!snapshot || !settles(lookup(snapshot))) return snapshot;
-    let changed = false;
+    let previousStatus: ThreadReview["status"] | undefined;
     const review = this.storage.runExclusive(() => {
       const review = this.get(id);
       if (!review) return review;
       const itemAt = lookup(review);
       if (!settles(itemAt)) return review;
+      previousStatus = review.status;
       const now = this.now();
       for (const { index, outcome } of outcomes) {
         const item = itemAt(index);
@@ -430,10 +435,9 @@ export class ThreadReviewService {
       }
       review.updatedAt = nextRevision(review, now);
       this.storage.update(review);
-      changed = true;
       return review;
     });
-    if (changed && review) this.emit(review);
+    if (previousStatus && review) this.emit(review, previousStatus);
     return review;
   }
 
@@ -445,7 +449,8 @@ export class ThreadReviewService {
    */
   recordFixedThrough(id: string, commit: string, settledAt: number, expectedUpdate?: number): ThreadReview | undefined {
     const stale = (review: ThreadReview): boolean =>
-      (review.fixedThroughAt !== undefined && review.fixedThroughAt >= settledAt)
+      isAutomaticCleanReview(review)
+      || (review.fixedThroughAt !== undefined && review.fixedThroughAt >= settledAt)
       || (expectedUpdate !== undefined && (review.updatedAt !== expectedUpdate || review.status !== "handled"
         || review.resolution?.at !== settledAt));
     const snapshot = this.get(id);
@@ -464,7 +469,7 @@ export class ThreadReviewService {
    * Called with every review whose record changed: recorded, imported,
    * settled, or reopened, whoever did it. Returns an unsubscribe function.
    */
-  addChangeListener(listener: (review: ThreadReview) => void): () => void {
+  addChangeListener(listener: (review: ThreadReview, previousStatus?: ThreadReview["status"]) => void): () => void {
     this.changeListeners.add(listener);
     return () => {
       this.changeListeners.delete(listener);
@@ -479,11 +484,11 @@ export class ThreadReviewService {
     this.onUpdated = listener;
   }
 
-  private emit(review: ThreadReview): void {
+  private emit(review: ThreadReview, previousStatus?: ThreadReview["status"]): void {
     this.onChanged({ backend: review.backend, threadId: review.threadId, at: this.now() });
     for (const listener of this.changeListeners) {
       try {
-        listener(review);
+        listener(review, previousStatus);
       } catch {
         // A listener's failure must not fail the review write it observes.
       }

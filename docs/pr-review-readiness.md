@@ -16,6 +16,8 @@ change** as any of them.
 | Readiness | When | Offer |
 | --- | --- | --- |
 | `needs_review` | CI is green, no review covers the head, and the latest review has no unsettled findings. | **Review #N** (`start_review`) |
+| `coverage_pending` | PwrAgent is still recording the fix commit or checking substantial coverage. | Wait for the result. |
+| `status_changed` | A tool's PR snapshot and the polling registry disagree on the head, base or merge gates. | The snapshot cannot authorize an offer. |
 | `findings_open` | The newest covering review has unsettled findings. Or no review covers the head while the latest review has unsettled findings: the new commits are its fixes. | None. The review offer is withdrawn. |
 | `ready_to_merge` | The newest covering review is settled, and CI is green. | **Merge #N** (`merge_pull_request`) |
 | `stack_parent_open` | A lower stack layer is still outstanding, the PR still targets a parent, or GitHub cannot verify stack order. | No new merge offer. |
@@ -51,6 +53,12 @@ the eight newest reviews are read.
   findings settle. Commit and push a fix **before** marking its finding
   `addressed`. A fix committed after settlement is a new change, so PwrAgent
   offers another review.
+- **Clean results.** A review that reports no findings settles automatically.
+  It covers the change it read. If the checkout advances while the review is
+  running, the new commit still has to pass the usual coverage checks. An
+  older automatic clean result's fix marker is ignored on read. Editing a
+  note on a settled review does not record another fix. An explicit settlement
+  after reopening a review still counts.
 
 - **Committing reviewed uncommitted changes.** A review whose target is the
   checkout's uncommitted changes records the tree a commit of everything
@@ -173,9 +181,14 @@ received before acceptance is applied once the owner knows the child turn.
 
 ### Agents
 
-`get_thread_status` and `check_thread_pull_request_status` return
+`get_thread_status`, `get_forge_status` and `check_thread_pull_request_status` return
 `prAutomation.reviewReadiness` for up to three primary PRs. They also add
-one guidance sentence for each PR. `add_todo` refuses a `merge_pull_request`
+one guidance sentence for each PR. An explicit forge refresh is read-only.
+It cannot replace the polling registry or apply a cached verdict to another
+head. When a review changes during an assessment, the status reader, offer
+coordinator and merge-card check all read the evidence again. This includes
+the moment Git finishes identifying the commit that settled the findings.
+`add_todo` refuses a `merge_pull_request`
 card for a head with no covering review, or one with unsettled findings,
 even while CI is still running.
 The direct `merge_pull_request` tool is not gated. It asks the operator to
@@ -212,6 +225,11 @@ separate poll or repository scan for merge offers.
   That observation can also reopen a card withdrawn for a running review
   when the current change still needs review and the owner has no live
   review for that head. Recovery only reopens the exact existing offer.
+  It can also withdraw an automatic merge offer for the same head when
+  the coverage check confirms that the review no longer covers it. This
+  creates no replacement, even when CI has stopped passing. Missing or
+  pending evidence leaves the card alone. An unchanged green poll can
+  retry unavailable coverage for that card at most once every five minutes.
   A tracked lower PR's lifecycle change reconciles only its indexed green
   children. If a held child has an unknown or unpolled lower layer, an
   unchanged child poll may recheck the hold at most once every five minutes.
