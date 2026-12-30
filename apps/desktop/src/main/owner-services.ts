@@ -13,7 +13,7 @@ import { factoryOpenPrAuthority, resolveEffectiveProjectWorkflow } from "@pwrage
 import { createFactoryRemoteDispatch } from "./factory/factory-peer-dispatch";
 import { createFactoryDispatchHost } from "./factory/factory-dispatch-host";
 import { createFactoryHeldWork, factoryProjectKeysHere } from "./factory/factory-held-work";
-import { createDesktopFactoryFleet } from "./factory/factory-fleet-wiring";
+import { createDesktopFactoryFleet, placementAvailability } from "./factory/factory-fleet-wiring";
 import { createFactoryFleetCommands } from "./factory/factory-fleet-command";
 import type { FactoryDispatchOwner } from "@pwragent/owner-core/factory-dispatch-owner";
 import type { FactoryFleetOwner } from "@pwragent/owner-core/factory-fleet-owner";
@@ -2545,7 +2545,7 @@ wireOwnerRendererEvents();
       },
       probeLocalLoadStatus: async () => factoryPeerLoad(await collectFederationLoadStatus()),
       readLocalAvailability: () => factoryFleet.localAvailability(),
-      readPeerAvailability: async (instanceId) => await factoryFleet.peerAvailability(instanceId),
+      peerAvailabilityFor: placementAvailability(factoryFleet),
       projectMembers: (repositoryKey) => factoryFleet.projectMembers(repositoryKey),
       localEnrolled: () => factoryFleet.localEnrolled(),
       ...(resourceCheckouts ? {
