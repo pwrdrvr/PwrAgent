@@ -898,6 +898,9 @@ describe("Tangerine Terminal theme contract", () => {
       // band's own surface token.
       "rail-band-gap",
       "rail-band-fade-color",
+      // The Updates tray's and popover's edge fades, defined on each scroller
+      // and set only from that surface's own theme tokens.
+      "updates-fade-color",
       // A queued message row's surface, defined on `.composer__queued--message`
       // so the hover actions' fade matches each row tone. Every value it
       // resolves to is a theme token.
@@ -1270,7 +1273,10 @@ describe("Tangerine Terminal theme contract", () => {
     const noticeRule = extractRuleBody(css, ".app-notice-toast");
     const contentRule = extractRuleBody(css, ".app-notice-toast__content");
     expect(noticeRule).toContain("width: fit-content;");
-    expect(noticeRule).toContain("max-height: min(360px, calc(100vh - 96px));");
+    // The lift clears the Updates tray, so a raised card has less room.
+    expect(noticeRule).toContain(
+      "max-height: min(360px, calc(100vh - 96px - var(--app-toast-stack-lift, 0px)));",
+    );
     expect(noticeRule).not.toContain("height: min(208px");
     expect(css).not.toContain('.app-notice-toast[data-navigable="true"] {');
     expect(contentRule).toContain("min-height: 0;");
@@ -2053,14 +2059,17 @@ describe("Tangerine Terminal theme contract", () => {
 
   it("anchors both toast stack edges to the properties the placement hook reads", () => {
     // `useToastStackPlacement` works out where the stack would sit on the
-    // other edge from `--app-toast-stack-edge` and `--chrome-band-h`. A
+    // other edge from `--app-toast-stack-edge`, `--chrome-band-h` and the
+    // `--app-toast-stack-lift` that `useToastStackLift` writes inline. A
     // renamed property reads as 0 there, and jsdom lays nothing out to
     // notice. The top edge stays under the chrome band, because macOS draws
     // the traffic lights inside the window's top-left.
     const toastStackRule = extractRuleBody(css, ".app-toast-stack");
     expect(toastStackRule).toContain("--app-toast-stack-edge: 16px;");
     expect(toastStackRule).toContain("left: var(--app-toast-stack-edge);");
-    expect(toastStackRule).toContain("bottom: var(--app-toast-stack-edge);");
+    expect(toastStackRule).toContain(
+      "bottom: calc(var(--app-toast-stack-edge) + var(--app-toast-stack-lift, 0px));",
+    );
     const topRule = extractRuleBody(css, '.app-toast-stack[data-placement="top"]');
     expect(topRule).toContain(
       "top: calc(var(--chrome-band-h) + var(--app-toast-stack-edge));",
