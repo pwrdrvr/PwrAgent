@@ -153,7 +153,7 @@ export class PhoneVoiceCall {
   private placementLine = new AbortController();
   private readonly factory = new PhoneFactory();
   private shown: { title: string; threads: Map<string, VoiceThread> } | undefined;
-  private readonly read = new Map<string, Detail>();
+  private readonly read = new Map<string, { detail: Detail; current?: () => boolean }>();
 
   constructor(private readonly reach: PhoneReach, private readonly port: {
     emit(event: VoiceEvent): void;
@@ -181,6 +181,7 @@ export class PhoneVoiceCall {
   end() {
     if (this.ended) return;
     this.ended = true;
+    this.read.clear();
     this.placementLine.abort();
     this.factory.cancel();
     this.inboxLife.abort();
@@ -768,6 +769,7 @@ export class PhoneVoiceCall {
     }
     if (typeof args.key !== "string" || !args.key) throw new Refusal("Pass the item’s key from list_waiting.");
     const { key } = args;
+    const slot = JSON.stringify([owner ?? null, key]);
     if (tool === "read_waiting") {
       this.allow(owner, READ);
       const { signal } = this.inboxLife;
@@ -778,17 +780,22 @@ export class PhoneVoiceCall {
       const description = await this.describe(detail, owner);
       if (signal.aborted || current?.() === false) throw new Refusal("The connection changed. Read this item again.");
       this.allow(owner, READ);
-      this.read.set(JSON.stringify([owner ?? null, key]), detail);
+      // Each pin retains its original route. Keep at most one page per call.
+      this.read.delete(slot);
+      this.read.set(slot, { detail, current });
+      if (this.read.size > MAX_WAITING) this.read.delete(this.read.keys().next().value!);
       return description;
     }
     if (!this.port.acts) throw new Refusal("This phone was paired to read only.");
     this.allow(owner, MANAGE);
     if (tool === "ask_for_approval") return await this.askFor(owner, key);
-    const seen = this.read.get(JSON.stringify([owner ?? null, key]));
-    if (!seen) throw new Refusal("Read this item with read_waiting first, and read it to the person.");
+    const cached = this.currentRead(slot);
+    if (!cached) throw new Refusal("Read this item with read_waiting first, and read it to the person.");
+    const { detail: seen, current } = cached;
     if (tool === "mark_todo_done") {
       if (!seen.todo) throw new Refusal("This is not a to-do card.");
-      await this.surely(as => this.reach.todo(owner, seen, "done", as), this.reach.inboxCurrent?.(owner));
+      this.read.delete(slot);
+      await this.surely(as => this.reach.todo(owner, seen, "done", as), current);
       return { done: true, title: seen.item.title };
     }
     if (tool === "answer_question") {
@@ -799,13 +806,19 @@ export class PhoneVoiceCall {
         return { id: String(id ?? ""), values: Array.isArray(values) ? values.map(String) : [], ...(typeof text === "string" && text.trim() ? { text } : {}) };
       });
       if (!answers.length) throw new Refusal("Pass the person’s answer.");
+      this.read.delete(slot);
       const { outcome } = await this.surely(attempt => this.reach.inbox(owner, {
         tag: "decide", attempt, item: seen.item, answer: { key, digest: seen.digest, choice: "submit", answers },
-      }), this.reach.inboxCurrent?.(owner));
-      this.read.delete(JSON.stringify([owner ?? null, key]));
+      }), current);
       return { outcome, thread: seen.item.threadTitle ?? "Untitled thread" };
     }
     throw new Refusal("This tool is unavailable to a phone’s voice call.");
+  }
+
+  private currentRead(slot: string) {
+    const saved = this.read.get(slot);
+    if (saved?.current?.() !== false) return saved;
+    this.read.delete(slot);
   }
 
   /** Reuse the same action ID only while the original connection is intact. */
@@ -957,7 +970,7 @@ export class PhoneVoiceCall {
     const { signal } = this.mergeLife;
     const line = this.inboxLife.signal;
     const sameRoute = this.reach.inboxCurrent?.(owner);
-    const before = this.read.get(JSON.stringify([owner ?? null, key]));
+    const before = this.currentRead(JSON.stringify([owner ?? null, key]))?.detail;
     // Revalidation cannot stand in for an explicit read of the current card.
     const detail = await this.reach.inbox(owner, { tag: "item", key }, line);
     if (this.ended) throw new Refusal("The call ended.");

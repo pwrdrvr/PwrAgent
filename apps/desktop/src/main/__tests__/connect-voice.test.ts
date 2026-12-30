@@ -346,6 +346,33 @@ it("reads a card before its action can be asked for, and runs exactly that actio
   expect((await gateway.voice.tool("ask_for_approval", { key })).value).toMatchObject({ needsTap: true });
 });
 
+it.each([false, true])("keeps a spoken answer local to the connection that read the request, owner changed %s", async replaced => {
+  const rig = await voiceGateway(7, 26);
+  const { state, answer } = rig.desks.get(rig.remote)!;
+  state.questions.push({ backend: "codex", threadId: "same", messageId: "ask", createdAt: 1,
+    questions: [{ title: "Which release?", options: ["Beta", "Stable"] }] });
+  const laptop = rig.owners[1]!;
+  rig.gateway.grants.set(laptop.id, 7);
+  laptop.grants.set(gatewayId, 7);
+  const other = await link(rig.gateway, laptop, 26);
+  await talk(await rig.dial());
+  const key = await waitingKey(rig, "question");
+  const args = { key, instanceId: rig.remote, answers: [{ id: "0", values: ["Beta"] }] };
+  expect((await rig.voice.tool("read_waiting", args)).ok).toBe(true);
+  other.close();
+  if (replaced) {
+    rig.peer.close();
+    await link(rig.gateway, rig.owners[0]!, 26);
+    const stale = await rig.voice.tool("answer_question", args);
+    expect(stale.ok).toBe(false);
+    expect(stale.value.message).toContain("read_waiting");
+    expect(answer).not.toHaveBeenCalled();
+    expect((await rig.voice.tool("read_waiting", args)).ok).toBe(true);
+  }
+  expect((await rig.voice.tool("answer_question", args)).value).toMatchObject({ outcome: "replied" });
+  expect(answer).toHaveBeenCalledOnce();
+});
+
 it("sends the person’s own answer to an agent’s question", async () => {
   const gateway = await voiceGateway();
   const { state, answer } = gateway.desks.get(gateway.remote)!;

@@ -26,8 +26,8 @@ function call(reach: PhoneReach, tool = "factory_status") {
   const line = new PhoneVoiceCall(reach, {
     emit: event => events.push(event), device: "phone", approvals: true, acts: true, speak: async () => {},
   });
-  const read = async (args: object = {}) => {
-    const reply = await line.director().call({ own: true, tool, arguments: args },
+  const read = async (args: object = {}, name = tool) => {
+    const reply = await line.director().call({ own: true, tool: name, arguments: args },
       async () => { throw new Error("Unexpected forwarding"); }) as { success: boolean; contentItems: { text: string }[] };
     return { success: reply.success, value: JSON.parse(reply.contentItems[0]!.text) };
   };
@@ -212,6 +212,30 @@ it.each(["read_waiting", "ask_for_approval"])("discards late %s results when the
     expect(result.value.message).toMatch(/changed|may only read|can’t read/);
     expect(JSON.stringify(result)).not.toContain("Stale");
     expect(events.some(event => event.kind === "ask")).toBe(false);
+    line.end();
+  }
+});
+
+it("keeps only one Inbox page of connection pins and consumes a card read once", async () => {
+  const done = vi.fn(async () => {});
+  const { read, line } = call(world({
+    access: () => 15, todo: done,
+    inbox: (async (_owner: Owner, { key }: { key: string }) => ({
+      item: { ...waiting("mini").items[0], key, kind: "todo" }, digest: new Uint8Array([1]),
+      todo: { todo: { action: { type: "send_message" } }, prompt: key, sections: [] },
+    })) as unknown as PhoneReach["inbox"],
+  }), "read_waiting");
+  try {
+    const card = (i: number) => ({ instanceId: "mini", key: "todo-" + i });
+    for (let i = 0; i < 41; i++) expect((await read(card(i))).success).toBe(true);
+    expect.soft((await read(card(0), "mark_todo_done")).success).toBe(false);
+    expect.soft(done).not.toHaveBeenCalled();
+    const calls = await Promise.all([read(card(40), "mark_todo_done"), read(card(40), "mark_todo_done")]);
+    expect(calls.filter(result => result.success)).toHaveLength(1);
+    expect(done).toHaveBeenCalledOnce();
+    expect((await read(card(1), "mark_todo_done")).success).toBe(true);
+    expect(done).toHaveBeenCalledTimes(2);
+  } finally {
     line.end();
   }
 });
