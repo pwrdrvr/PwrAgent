@@ -31,6 +31,7 @@ function fleet(computers: Computer[], localThreads = 1, version?: number) {
       })) };
     },
     gateway: {
+      dashboard: phone => bridge.dashboard(phone),
       local: () => gatewayId, owners: phone => bridge.summaryOwners(phone),
       setEventSubscriptions() {}, retained: (_device, _grants, owners) => bridge.remainingSummaryOwners(owners),
       access: phone => bridge.threadAccess(phone), version: (phone, owner) => bridge.ownerVersion(phone, owner),
@@ -106,6 +107,38 @@ it("shows a partial signed dashboard without reading owners beyond its 31 remote
   first.connect(t.bridge);
   expect(t.bridge.listed(t.phone.session, first.id)).toBe(true);
   expect(t.bridge.listed(t.phone.session, t.computers[31]!.id)).toBe(false);
+});
+
+it("updates partial coverage for a summary-only overflow peer without extra reads", async () => {
+  const t = fleet(Array.from({ length: 31 }, (_, i) => new Computer(name(i), 1)));
+  await t.dial();
+  await t.listed(32);
+  expect(t.shown?.partial).toBeFalsy();
+  // Wait for each feed's initial catch-up read before measuring amendments.
+  await vi.waitFor(() => expect(t.ownerReads()).toBe(62));
+  const extra = new Computer(name(40), 1);
+  extra.profile = 4;
+  const before = t.ownerReads();
+  extra.connect(t.bridge);
+  await vi.waitFor(() => expect(t.shown?.partial).toBe(true));
+  extra.link!.abort();
+  await vi.waitFor(() => expect(t.shown?.partial).toBeFalsy());
+  expect(t.ownerReads()).toBe(before);
+  expect(extra.reads).toBe(0);
+});
+
+it("does not check rights beyond the overflow sentinel to deliver a dashboard", async () => {
+  const computers = Array.from({ length: 100 }, (_, i) => new Computer(name(i), 1));
+  let checks = 0;
+  for (const computer of computers.slice(32)) Object.defineProperty(computer, "grant", { get() { checks++; return 7; } });
+  const t = fleet(computers);
+  await t.dial();
+  await t.listed(32);
+  expect(checks).toBe(0);
+  const last = computers.at(-1)!;
+  expect(await t.bridge.discover(t.phone.session, last.id)).toBe(true);
+  expect(t.bridge.summaryReader(t.phone.session, last.id)).toBeDefined();
+  expect(checks).toBeGreaterThan(0);
 });
 
 async function reconnect(count: number, gap: number) {

@@ -72,20 +72,25 @@ export class ConnectBridge {
   /** A link, its grant or this gateway's policy changed. */
   refresh() {
     this.generation++;
+    this.refreshSiblings();
+    for (const listener of this.summaryListeners) listener();
+  }
+
+  // A competing claim can leave the preferred desktop route unchanged.
+  refreshSiblings(changed?: ReadonlySet<string>) {
     // Drop retired identities even if the same route becomes eligible again
     // before the next phone call. Repeated scans retain at most one reader
     // per phone and currently eligible directory entry.
     for (const phone of this.phones) {
       const routes = this.verified.get(phone);
       if (routes) for (const [owner, route] of routes) {
-        if ((this.current(phone, owner, route) & route.grant) !== route.grant) routes.delete(owner);
+        if ((!changed || changed.has(owner)) && (this.current(phone, owner, route) & route.grant) !== route.grant) routes.delete(owner);
       }
       const pending = this.probing.get(phone);
       if (pending) for (const [owner, probe] of pending) {
-        if ((this.current(phone, owner, probe) & probe.grant) !== probe.grant) probe.withdrawn = true;
+        if ((!changed || changed.has(owner)) && (this.current(phone, owner, probe) & probe.grant) !== probe.grant) probe.withdrawn = true;
       }
     }
-    for (const listener of this.summaryListeners) listener();
   }
 
   private readonly peers = new Set<Link>();
@@ -280,6 +285,21 @@ export class ConnectBridge {
     return this.summaryLinks(dashboardRemoteSlots).has(owner);
   }
 
+  /** Authorize only the visible slots and one eligible overflow sentinel.
+   * Voice and exact catalog reads do not use this projection. */
+  dashboard(phone: Session) {
+    if (!phone.authenticatedConnectIngress || !this.phones.has(phone)) return;
+    const allowed = this.phoneGrant(phone);
+    const access = new Map<string, number>();
+    const owners = this.summaryLinks(dashboardRemoteSlots + 1, (id, link, current) => {
+      const grant = this.threadGrant(link, current) & allowed & ~8;
+      if ((grant & 3) === 3) access.set(id, grant);
+    });
+    const partial = owners.size > dashboardRemoteSlots;
+    if (partial) owners.delete([...owners.keys()].at(-1)!);
+    return { owners, access, partial };
+  }
+
   summaryOwners(phone: Session) {
     if (!phone.authenticatedConnectIngress || !this.phones.has(phone)) return;
     return this.summaryLinks();
@@ -288,8 +308,12 @@ export class ConnectBridge {
   // A detached phone has no authority to discover readers or perform a
   // read. Return only the links it already had, and never a new one.
   remainingSummaryOwners(previous: ReadonlyMap<string, SummaryReader>) {
-    const current = this.summaryLinks();
-    return current && new Map([...previous].filter(([id, read]) => current.get(id) === read));
+    return new Map([...previous].filter(([id, read]) => {
+      const links = this.byOwner.get(id);
+      if (links?.size !== 1) return false;
+      const link = links.values().next().value!;
+      return link.summaries === read && supported(link, 2) && (link.grant() & 3) === 3;
+    }));
   }
 
   // What this phone may do on other owners. Pairing it with this gateway is
@@ -381,7 +405,7 @@ export class ConnectBridge {
     return this.threadGrant(link) ? "open" : "list";
   }
 
-  private summaryLinks(limit = Infinity) {
+  private summaryLinks(limit = Infinity, selected?: (id: string, link: Link, grant: number) => void) {
     const owners = new Map<string, SummaryReader>();
     // Reconnecting the same owners must not exchange their dashboard slots.
     const ids = this.ordered ??= [...this.byOwner.keys()].sort();
@@ -391,7 +415,11 @@ export class ConnectBridge {
       // even when the two links disagree about rights or protocol support.
       if (links.size !== 1) continue;
       const link = links.values().next().value!;
-      if (link.summaries && supported(link, 2) && (link.grant() & 3) === 3) owners.set(id, link.summaries);
+      if (!link.summaries || !supported(link, 2)) continue;
+      const grant = link.grant();
+      if ((grant & 3) !== 3) continue;
+      if (owners.size < dashboardRemoteSlots) selected?.(id, link, grant);
+      owners.set(id, link.summaries);
       if (owners.size >= limit) break;
     }
     return owners;

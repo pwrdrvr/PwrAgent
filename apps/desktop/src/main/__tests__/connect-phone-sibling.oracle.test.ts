@@ -1,5 +1,7 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import { Pwf3ConnectVersion, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
+import { turnCommand, validatePwf3Response } from "@pwragent/shared/contracts/pwf3-registry";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { record, tuple } from "@pwragent/federation/pwf3-navigation/wire";
@@ -168,6 +170,102 @@ it("requires the sibling's own live grant for the exact device and gateway", asy
   }
 });
 
+async function siblingCall() {
+  const rig = await voiceGateway(7, Pwf3ConnectVersion.phoneRelay);
+  const { gateway, voice } = rig;
+  const hub = rig.owners[0]!, sibling = rig.owners[1]!;
+  for (const a of [gateway, hub, sibling]) {
+    for (const b of [gateway, hub, sibling]) if (a !== b) a.grants.set(b.id, 7);
+  }
+  const version = Pwf3ConnectVersion.phoneRelay;
+  const hop = await link(hub, sibling, version);
+  onTestFinished(() => hop.close());
+  gateway.routes.set(sibling.id, { via: hub.id, version, revision: "a" });
+  sibling.routes.set(gateway.id, { via: hub.id, version, revision: "b" });
+  const phone = await rig.dial();
+  const pairing = gateway.id + "/" + phone.user.id;
+  sibling.phoneGrants.set(pairing, 7);
+  await talk(phone);
+  return { gateway, sibling, voice, pairing, phone };
+}
+
+it.each(["send_message_to_thread", "steer_thread"])("rechecks the sibling grant before %s commits", async tool => {
+  const { gateway, sibling, voice, pairing, phone } = await siblingCall();
+  const desktop = vi.fn(async () => ({ success: true, contentItems: [{ type: "inputText", text: "{}" }] }));
+  const args = { instanceId: sibling.id, backend: "codex", threadId: "same", prompt: "first",
+    ...(tool === "steer_thread" ? { requestId: "correction-1" } : { delivery: "new_turn" }) };
+  const replies = sibling.owner.replies!;
+  const original = replies.submit;
+  const submit = vi.spyOn(replies, "submit");
+  const first = await voice.tool(tool, args, desktop);
+  expect(desktop).not.toHaveBeenCalled();
+  expect(first.ok, JSON.stringify(first)).toBe(true);
+  expect(sibling.submitted).toEqual(["first"]);
+  expect(submit.mock.calls[0]![1].request.delivery).toBe(tool === "steer_thread" ? "steer" : undefined);
+  expect(submit.mock.calls[0]![0]).toContain(gateway.id);
+  const route = gateway.connectBridge.ownerThreads(phone.session, sibling.id);
+  if (typeof route === "string") throw new Error("Missing owner route");
+  const requestId = submit.mock.calls[0]![1].clientRequest.id;
+  const lookup = encodeValue(turnCommand.lookup, { tag: "turn.start", owner: sibling.id, requestId,
+    target: { backend: args.backend, threadId: args.threadId } });
+  const found = await route.call("command.receipt", lookup, 5000, phone.session.signal, {
+    destination: sibling.id, path: [phone.user.id, gateway.id], effectiveScopeMask: 7n, delegatedCaller: "phone:" + phone.user.id,
+  });
+  expect(found.ok && validatePwf3Response("command.receipt", lookup, found.value))
+    .toMatchObject({ tag: "turn.start", requestId, owner: sibling.id, state: "dispatched" });
+  submit.mockImplementationOnce(async (...params) => {
+    sibling.phoneGrants.delete(pairing);
+    if (!params[3]()) throw new Error("No longer authorized");
+    return original(...params);
+  });
+  const next = await voice.tool(tool, { ...args, prompt: "second", requestId: "correction-2" }, desktop);
+  expect(next.ok).toBe(false);
+  expect(submit).toHaveBeenCalledTimes(2);
+  expect(sibling.submitted).toEqual(["first"]);
+  expect(desktop).not.toHaveBeenCalled();
+});
+
+it("leaves a lost sibling message result unconfirmed after one submission", async () => {
+  const { voice, sibling } = await siblingCall();
+  const replies = sibling.owner.replies!;
+  const submit = replies.submit;
+  const attempted = vi.spyOn(replies, "submit").mockImplementation(async (...params) => {
+    await submit(...params);
+    throw new Error("Reply lost");
+  });
+  const desktop = vi.fn();
+  const answer = await voice.tool("send_message_to_thread", {
+    backend: "codex", threadId: "same", instanceId: sibling.id, prompt: "once",
+  }, desktop);
+  expect(answer).toMatchObject({ ok: false, value: { message: expect.stringContaining("unconfirmed") } });
+  expect(attempted).toHaveBeenCalledTimes(1);
+  expect(sibling.submitted).toEqual(["once"]);
+  expect(desktop).not.toHaveBeenCalled();
+});
+
+it("does not report a complete inbox after dropping a replaced sibling reply", async () => {
+  const { voice, sibling, gateway, phone } = await siblingCall();
+  expect(await gateway.connectBridge.discover(phone.session, sibling.id)).toBe(true);
+  sibling.state.indexed = async () => { gateway.routes.delete(sibling.id); };
+  const waiting = await voice.tool("list_waiting");
+  expect(waiting.value).toMatchObject({ incomplete: true });
+  expect(waiting.value.total).toBeUndefined();
+  expect(JSON.stringify(waiting.value)).not.toContain(sibling.id);
+});
+
+it("cannot undo a later exclusion across an allow lookup", async () => {
+  const rig = await voiceGateway(7, Pwf3ConnectVersion.phoneRelay);
+  await talk(await rig.dial());
+  const gate = Promise.withResolvers<boolean>();
+  const probe = vi.spyOn(rig.gateway.connectBridge, "discover").mockImplementationOnce(() => gate.promise);
+  const toggle = (use: string) => rig.voice.tool("set_computer_use", { instanceId: rig.remote, use });
+  const pending = toggle("allow");
+  expect(probe).toHaveBeenCalled();
+  expect((await toggle("exclude")).ok).toBe(true);
+  gate.resolve(true);
+  expect((await pending).ok).toBe(false);
+});
+
 it("withholds sibling approvals and never asks for a spoken answer it cannot deliver", async () => {
   const version = Pwf3ConnectVersion.phoneRelay;
   const rig = await voiceGateway(7, version);
@@ -186,7 +284,6 @@ it("withholds sibling approvals and never asks for a spoken answer it cannot del
   state.serverRequests.push(approval("withheld"));
   state.questions.push({ backend: "codex", threadId: "same", messageId: "ask", createdAt: 1,
     questions: [{ title: "Which release?", options: ["Beta", "Stable"] }] });
-  expect(await gateway.connectBridge.discover(phone.session, sibling.id)).toBe(true);
   await talk(phone);
   const waiting = await voice.tool("list_waiting");
   expect(waiting.value.items).toMatchObject([{ kind: "question", instanceId: sibling.id }]);

@@ -19,6 +19,7 @@ import {
 export interface DashboardGateway {
   local(): string;
   owners: ConnectBridge["summaryOwners"];
+  dashboard?: ConnectBridge["dashboard"];
   // Live per-owner thread rights for this phone, and this computer's own
   // display names for owners it already lists.
   access?(phone: Session, includeSiblings?: boolean): ReadonlyMap<string, number>;
@@ -159,13 +160,14 @@ export class ConnectDashboard {
 
   binding(phone: Session): Binding | undefined {
     if (!allowed(phone)) return;
-    const available = this.gateway.owners(phone);
+    const projection = this.gateway.dashboard?.(phone);
+    const available = this.gateway.dashboard ? projection?.owners : this.gateway.owners(phone);
     if (!available) return;
-    const partial = available.size > dashboardRemoteSlots;
-    const owners = partial ? new Map([...available].slice(0, dashboardRemoteSlots)) : available;
+    const partial = projection?.partial ?? available.size > dashboardRemoteSlots;
+    const owners = partial && !projection ? new Map([...available].slice(0, dashboardRemoteSlots)) : available;
     const local = this.gateway.local();
     if (local && !available.has(local)) return { owners, partial, local, grants: phone.receiveScopes,
-      profile: phone.profiles?.get(Profile.CONNECT), access: this.gateway.access?.(phone),
+      profile: phone.profiles?.get(Profile.CONNECT), access: projection?.access ?? this.gateway.access?.(phone),
       services: !!((phone.features ?? 0n) & Pwf3CoreFeature.CORE_PHONE_OPERATIONS),
       historyWindow: !!((phone.features ?? 0n) & Pwf3CoreFeature.CORE_HISTORY_WINDOW) };
   }

@@ -596,6 +596,7 @@ class ManagedConnect {
       gateway: {
         local: () => runtime.localFederationInstanceId(),
         owners: phone => runtime.connectBridge.summaryOwners(phone),
+        dashboard: phone => runtime.connectBridge.dashboard(phone),
         access: (phone, siblings) => runtime.connectBridge.threadAccess(phone, siblings),
         version: (phone, owner) => runtime.connectBridge.ownerVersion(phone, owner),
         discover: (phone, owner, incomplete) => runtime.connectBridge.discover(phone, owner, incomplete),

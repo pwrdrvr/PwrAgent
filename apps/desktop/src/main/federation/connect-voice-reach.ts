@@ -1,13 +1,15 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { encodeCbor } from "@pwragent/federation/pwf3/cbor";
 import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import { prepareCommand } from "@pwragent/federation/pwf3-client/commands";
+import { messageCommand, messageDecision } from "@pwragent/federation/pwf3-client/messages";
 import { bindDecision, decideOperator, type ViewerInboxCall } from "@pwragent/federation/pwf3-client/operator";
 import { Pwf3ConnectVersion, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import { phoneMerge, phoneRouteVersion } from "@pwragent/shared/contracts/pwf3-phone";
 import { encodeValue } from "@pwragent/shared/contracts/pwf3-schema";
-import { commandSchemas, voiceStart, decodeInboxReply, encodeInboxCall, validatePwf3Response, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
+import { commandSchemas, turnCommand, voiceStart, decodeInboxReply, encodeInboxCall, validatePwf3Response, type InboxCall, type InboxReply } from "@pwragent/shared/contracts/pwf3-registry";
 import { UnansweredError, type PhoneReach } from "../native-voice/phone-voice-call";
 import { prepareVoiceMerge, supportsVoiceMerge, VoiceMergeNotSent } from "./connect-voice-merge";
 import { denyStart, destinationRef, startRoute, supportsStart, type ConnectStartAdmissions } from "./connect-start-admission";
@@ -135,6 +137,39 @@ export function phoneReach({ session, mergeCompatible, gateway, inbox, relay, st
         destination.check();
         live();
       });
+    },
+    candidates: () => [{ label: name() }, ...[...gateway.labels?.() ?? []].map(([owner, label]) => ({ owner, label }))],
+    sendSibling: async (owner, target, prompt, join, key, current) => {
+      const phone = session(), gatewayId = gateway.local(), device = phone.peer;
+      const link = gateway.threads?.(phone, owner);
+      if (!gatewayId || !device || !link || typeof link === "string" || !link.via || (link.grant & 7) !== 7
+        || join && link.version < Pwf3ConnectVersion.steer) throw new Error(refused(E.ERR_PEER_OFFLINE));
+      // Preserve a steering request's identity in the owner's durable phone
+      // receipt namespace, which requires a UUID even for opaque tool IDs.
+      let requestId: string = randomUUID();
+      if (key) {
+        const digest = createHash("sha256").update(JSON.stringify(["voice-steer", owner, target, key])).digest("hex");
+        requestId = [digest.slice(0, 8), digest.slice(8, 12), "4" + digest.slice(13, 16),
+          "8" + digest.slice(17, 20), digest.slice(20, 32)].join("-");
+      }
+      const command = await prepareCommand(messageCommand({ owner, target, requestId, createdAtMs: BigInt(Date.now()) },
+        { input: prompt }, join ? { kind: "join" } : { kind: "submit", busy: "queue" }));
+      const params = encodeValue(turnCommand.dispatch, command);
+      if (!current() || phone !== session() || ((link.currentGrant?.() ?? 0) & 7) !== 7) throw new Error(refused(E.ERR_PEER_OFFLINE));
+      // Exactly one submission. The owner rechecks this pairing through
+      // replyConnect's current callback at durable admission.
+      const unknown = "Delivery is unconfirmed. Check the thread when parked. Do not send another copy.";
+      const result = await link.call("command.dispatch", params, BUDGET_MS,
+        AbortSignal.any([phone.signal, AbortSignal.timeout(BUDGET_MS)]), {
+          destination: owner, path: [device, gatewayId], effectiveScopeMask: 7n, delegatedCaller: "phone:" + device,
+        }).catch(() => undefined);
+      if (!result?.ok || !current()) throw new UnansweredError(unknown);
+      const receipt = validatePwf3Response("command.dispatch", params, result.value);
+      if (receipt.tag !== "turn.start" || !Buffer.from(receipt.payloadHash).equals(command.payloadHash)) throw new UnansweredError(unknown);
+      const { kind } = messageDecision(receipt);
+      if (kind === "unknown") throw new UnansweredError(unknown);
+      if (kind === "cancelled" || kind === "failed") throw new Error("The computer reported that delivery " + kind + ".");
+      return kind;
     },
     computers: () => [{ label: name() }, ...[...gateway.labels?.() ?? []].flatMap(([owner, label]) =>
       typeof gateway.threads?.(session(), owner) === "object" ? [{ owner, label }] : [])],

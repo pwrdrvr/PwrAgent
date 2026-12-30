@@ -238,6 +238,7 @@ export async function topology(id = gatewayId, ids: readonly string[] = ownerIds
     ...gateway.owner, starts: startsFor(bridge),
     resources: () => gateway.app.resources, operations: () => gateway.app.operations,
     gateway: {
+      dashboard: active => bridge.dashboard(active),
       summaryReader: (active, owner) => bridge.summaryReader(active, owner),
       listed: (active, owner) => bridge.listed(active, owner),
       discover: (active, owner, incomplete) => bridge.discover(active, owner, incomplete),

@@ -37,6 +37,10 @@ export type PhoneReach = {
   /** Establish the live owner grant before using its name, data or tools. */
   discover?(owner: string, incomplete?: () => void): Promise<boolean>;
   pin?(owner: string): (() => boolean) | undefined;
+  /** Raw IDs and labels stay private until the bounded scan verifies the owner. */
+  candidates?(): PhoneComputer[];
+  sendSibling?(owner: string, target: { backend: string; threadId: string }, prompt: string,
+    join: boolean, requestId: string | undefined, current: () => boolean): Promise<string>;
   /** This computer first, then computers visible to this phone. */
   computers(): PhoneComputer[];
   /** The phone's live grant on a computer. */
@@ -263,6 +267,9 @@ export class PhoneVoiceCall {
     this.running++;
     const use = ++this.uses;
     const owner = this.owner(args.instanceId);
+    // Bind the allow to the exclusion and hardware observed before any discovery.
+    const applyAllow = own && tool === "set_computer_use" && args.use === "allow" && typeof args.instanceId === "string"
+      ? this.placement.prepareAllow(args.instanceId.trim()) : undefined;
     // Excluding an ID must stay synchronous even when it is offline.
     if (owner && this.reach.discover && !(tool === "set_computer_use" && args.use === "exclude")) {
       const epoch = this.startEpoch;
@@ -279,7 +286,7 @@ export class PhoneVoiceCall {
     let ok = false;
     try {
       if (this.ended) throw new Refusal("The call ended.");
-      if (own) return { ...reply(true, await this.own(tool, args, owner)), ...(ok = true, {}) };
+      if (own) return { ...reply(true, await this.own(tool, args, owner, applyAllow)), ...(ok = true, {}) };
       if (tool === "open_thread") return { ...reply(true, await this.open(args, owner)), ...(ok = true, {}) };
       if (tool === "read_operator_focus") return { ...reply(true, this.focus()), ...(ok = true, {}) };
       const result = await this.ordinary(tool, args, owner, forward, operation);
@@ -387,7 +394,20 @@ export class PhoneVoiceCall {
     let result: Record<string, unknown>;
     try {
       await this.shared(owner);
-      result = await this.forwardOrdinary(tool, args, owner, forward, known, instanceId, need, guard?.start);
+      if (owner && need === SEND && current) {
+        const { backend, threadId, prompt, requestId, delivery } = args;
+        const steer = tool === "steer_thread";
+        if (typeof backend !== "string" || !backend.trim() || typeof threadId !== "string" || !threadId.trim()
+          || typeof prompt !== "string" || !prompt.trim() || delivery !== undefined && delivery !== "new_turn"
+          || steer && (typeof requestId !== "string" || !requestId.trim())) throw new Refusal("Check the thread and message.");
+        if (!current() || !this.reach.sendSibling) throw new Refusal("This phone can’t reach that computer now.");
+        const status = await this.reach.sendSibling(owner, { backend, threadId }, prompt, steer || delivery !== "new_turn",
+          steer ? String(requestId) : undefined, () => !this.ended && current());
+        result = reply(true, { instanceId: owner, backend, threadId, status });
+      } else {
+        if (owner && need === SEND && this.reach.pin?.(owner)) throw new Refusal("The computer changed. Check again.");
+        result = await this.forwardOrdinary(tool, args, owner, forward, known, instanceId, need, guard?.start);
+      }
     } finally {
       guard?.close();
     }
@@ -624,7 +644,7 @@ export class PhoneVoiceCall {
       instanceId: this.viewing.owner ?? this.reach.local(), computer: this.label(this.viewing.owner), ...(known ? { title: known.title } : {}) } };
   }
 
-  private async own(tool: string, args: Record<string, unknown>, owner: string | undefined): Promise<unknown> {
+  private async own(tool: string, args: Record<string, unknown>, owner: string | undefined, applyAllow?: () => boolean): Promise<unknown> {
     if (tool === "list_waiting") return await this.waiting();
     if (tool === "set_computer_use") {
       if (!this.port.acts) throw new Refusal("This phone was paired to read only.");
@@ -639,11 +659,10 @@ export class PhoneVoiceCall {
         return { use: "exclude" };
       }
       this.allow(owner, READ);
-      const applyAllow = this.placement.prepareAllow(args.instanceId.trim());
       await this.shared(owner);
       if (this.ended) throw new Refusal("The call ended.");
       this.allow(owner, READ);
-      if (!applyAllow()) throw new Refusal("The computer or its exclusion changed while checking access. This request was cancelled.");
+      if (!applyAllow?.()) throw new Refusal("The computer or its exclusion changed while checking access. This request was cancelled.");
       return { computer: this.label(owner), use: args.use };
     }
     if (typeof args.key !== "string" || !args.key) throw new Refusal("Pass the item’s key from list_waiting.");
@@ -700,17 +719,20 @@ export class PhoneVoiceCall {
   }
 
   private async waitingPages() {
-    const computers = this.reach.computers().filter(({ owner }) => {
-      const access = this.reach.access(owner);
-      return access === "offline" || (access & READ) === READ;
-    });
+    const computers = this.reach.candidates?.() ?? this.reach.computers();
+    let discarded = false;
+    const incomplete = () => { discarded = true; };
     const read = async ({ owner, label }: PhoneComputer) => {
+      if (owner && this.reach.discover && !await this.reach.discover(owner, incomplete).catch(incomplete)) return;
+      const access = this.reach.access(owner);
+      if (access === "offline" || (access & READ) !== READ) return;
       const current = owner && this.reach.pin?.(owner);
       try {
         const page = await this.reach.inbox(owner, { tag: "list" });
         return { owner, label, page, current };
       } catch (error) {
         if (!current || current()) return { owner, label, error: reason(error), current };
+        incomplete();
       }
     };
     const pages = new Map<PhoneComputer, Awaited<ReturnType<typeof read>>>();
@@ -719,10 +741,14 @@ export class PhoneVoiceCall {
     });
     const visible = computers.flatMap(computer => {
       const result = pages.get(computer);
-      if (!result || (result.current && !result.current())) return [];
+      if (!result) return [];
+      if (result.current && !result.current()) {
+        incomplete();
+        return [];
+      }
       return [result];
     });
-    return { pages: visible, complete: complete && visible.every(result => !!result.page) };
+    return { pages: visible, complete: complete && !discarded && visible.every(result => !!result.page) };
   }
 
   private async waiting() {

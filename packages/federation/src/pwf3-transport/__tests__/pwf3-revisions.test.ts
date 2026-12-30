@@ -318,6 +318,16 @@ it("never turns next-hop Git, attached review, merge or terminal support into si
       tuple("card", new Uint8Array(16), type));
     expect(connectLeg(session, false, "command.dispatch", params, route("sibling")), type).toBeUndefined();
   }
+  for (const [method, params] of [
+    ["command.dispatch", tuple("turn.start", "sibling", "request", 10, new Uint8Array(32), thread, tuple("hello", undefined, "queue"))],
+    ["command.receipt", tuple("turn.start", "sibling", "request", thread)],
+    ["thread.window", windowPlain],
+  ] as const) {
+    expect(connectLeg(session, false, method, params, route("sibling"))?.version, method).toBe(23);
+    profiles.set(13, 22);
+    expect(connectLeg(session, false, method, params, route("sibling")), method).toBeUndefined();
+    profiles.set(13, 23);
+  }
   profiles.set(13, 22);
   expect(connectLeg(session, false, "connect.phoneGrant", tuple(), route("sibling"))).toBeUndefined();
 });

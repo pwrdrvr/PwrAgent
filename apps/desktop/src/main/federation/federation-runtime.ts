@@ -10557,6 +10557,8 @@ export class DesktopFederationRuntime {
     if (nativeGrantsChanged) {
       this.application?.refreshNative();
       this.connectBridge.refresh();
+    } else {
+      this.connectBridge.refreshSiblings(changedIds);
     }
 
     // Disconnect or retire relayed peers only after the complete directory
