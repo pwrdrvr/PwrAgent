@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { Pwf3CollectionId as Id, Pwf3FrameType, WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { CORE_NATIVE, PeerRole, dashboardChange, eventBatch } from "@pwragent/shared/contracts/pwf3-registry";
@@ -12,6 +13,7 @@ import { eventFields, eventFrame, openParams } from "@pwragent/federation/pwf3-t
 import { ConnectReads } from "../federation/connect-reads";
 import { DashboardHistory } from "../federation/connect-dashboard-history";
 import type { DashboardGateway } from "../federation/connect-dashboard";
+import { dstRunCount } from "./helpers/dst-kit";
 
 const { SUB_OPEN, SUB_ACK, EVENT_BATCH, SUB_RESET } = Pwf3FrameType.EventStream;
 afterEach(() => vi.useRealTimers());
@@ -38,8 +40,8 @@ function model(owners: DashboardGateway["owners"] = () => new Map(), options: Pa
     } as unknown as Session;
     return {
       replies, phone, close: () => { life.abort(); reads.closed(phone); },
-      async read(cursor?: Uint8Array) {
-        const params = tuple(Id.THREAD_LIST, tuple("gateway", "summary"), cursor, 50);
+      async read(cursor?: Uint8Array, limit = 50) {
+        const params = tuple(Id.THREAD_LIST, tuple("gateway", "summary"), cursor, limit);
         await reads.handle({ lane: 2, streamId: 1, frameType: 1, flags: 0,
           payload: fields("collection.read", 10000, params) }, life.signal, phone);
         const reply = replies.pop()!;
@@ -221,6 +223,131 @@ it("fences the disconnect timer on reattach and resets on expiry even with an un
   expect(eventFields(expired.replies[0]!).get(3)).toBe(E.ERR_CURSOR_EXPIRED);
   expect((await expired.read()).epoch).not.toBe(initial.epoch);
   expired.close();
+});
+
+it.each([25, 50])("recovers a processed page after detach with limit %i, including the terminal page", async limit => {
+  const m = model();
+  const phone = m.connect();
+  const head = await phone.read(undefined, limit);
+  await phone.open(head);
+  const cursor = head.page.next_cursor!;
+  const lost = await phone.read(cursor, limit);
+  phone.close();
+  // A second break can lose the retry request itself.
+  const retry = m.connect();
+  expect(await retry.open(head)).toEqual([SUB_ACK]);
+  retry.close();
+  const again = m.connect();
+  expect(await again.open(head)).toEqual([SUB_ACK]);
+  await expect(again.read(cursor, limit - 1)).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  for (let i = 0; i < 2; i++) {
+    const { page } = await again.read(cursor, limit);
+    expect(page.items).toEqual(lost.page.items);
+    expect(page.next_cursor).toEqual(lost.page.next_cursor);
+  }
+  if (limit === 25) {
+    const last = await again.read(lost.page.next_cursor!, limit);
+    expect(last.page.items).toHaveLength(1);
+    expect(last.page.next_cursor).toBeUndefined();
+    await expect(again.read(cursor, limit)).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  } else expect(lost.page.next_cursor).toBeUndefined();
+  m.reads.dispose();
+});
+
+it("replays the same owner cursors and merge offsets across a short owner page", async () => {
+  const inputs: (number | undefined)[] = [];
+  const readers: NonNullable<ReturnType<DashboardGateway["owners"]>> = new Map();
+  readers.set("alpha", async (_phone, _limit, cursor) => {
+    inputs.push(cursor?.[0]);
+    const n = cursor?.[0] ?? 0;
+    const result = remotePage(1);
+    result.value.items[0]!.set(1, "remote-" + n).set(8, 101 - 2 * n);
+    return { ok: true, value: { ...result.value, next_cursor: n < 2 ? Buffer.from([n + 1]) : undefined } };
+  });
+  const m = model(() => new Map(readers));
+  const phone = m.connect();
+  const head = await phone.read();
+  const lost = await phone.read(head.page.next_cursor);
+  const repeated = await phone.read(head.page.next_cursor);
+  expect(repeated.page.items).toEqual(lost.page.items);
+  expect(repeated.page.next_cursor).toEqual(lost.page.next_cursor);
+  const next = await phone.read(lost.page.next_cursor);
+  expect(inputs).toEqual([undefined, 1, 1, 2]);
+  expect(next.page.items[0] instanceof Map && next.page.items[0].get(1)).toBe("gateway");
+  m.reads.dispose();
+});
+
+it("never extends the input cursor lifetime or lends it to a different device", async () => {
+  const m = model();
+  const phone = m.connect();
+  const head = await phone.read(undefined, 20);
+  const cursor = head.page.next_cursor!;
+  await vi.advanceTimersByTimeAsync(85000);
+  const lost = await phone.read(cursor, 20);
+  const other = m.connect("device-b");
+  await other.read(undefined, 20);
+  await expect(other.read(cursor, 20)).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  await vi.advanceTimersByTimeAsync(4999);
+  expect((await phone.read(cursor, 20)).page.next_cursor).toEqual(lost.page.next_cursor);
+  await vi.advanceTimersByTimeAsync(1);
+  await expect(phone.read(cursor, 20)).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  // The owner stops at its own 50-row boundary.
+  const boundary = await phone.read(lost.page.next_cursor, 20);
+  expect(boundary.page.items).toHaveLength(10);
+  expect((await phone.read(boundary.page.next_cursor, 20)).page.items).toHaveLength(1);
+  m.reads.dispose();
+});
+
+it("checks a lost page against the live owner revision before returning it", async () => {
+  let revision = 0;
+  const owner = vi.fn(async () => {
+    const result = remotePage(1);
+    result.value.collection_rev.fill(revision);
+    return result;
+  });
+  const m = model(() => new Map([["alpha", owner]]));
+  const phone = m.connect();
+  const head = await phone.read();
+  await phone.read(head.page.next_cursor);
+  revision++;
+  await expect(phone.read(head.page.next_cursor)).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
+  expect(owner).toHaveBeenCalledTimes(3);
+  m.reads.dispose();
+});
+
+it("delivers the ordered suffix once across generated lost requests, lost replies and reconnects", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.array(fc.constantFrom("request", "reply", "deliver"), { minLength: 1, maxLength: 6, size: "max" }),
+    async steps => {
+      const m = model();
+      let phone = m.connect();
+      try {
+        const head = await phone.read(undefined, 10);
+        await phone.open(head);
+        let cursor = head.page.next_cursor;
+        const rows = [...head.page.items];
+        // Process the first request, drop its reply, then eventually allow
+        // five successful reads to drain the remaining 41 rows.
+        for (const step of ["reply", ...steps, ...Array<string>(5).fill("deliver")]) {
+          if (!cursor) break;
+          if (step === "deliver") {
+            const { page } = await phone.read(cursor, 10);
+            rows.push(...page.items);
+            cursor = page.next_cursor;
+          } else {
+            if (step === "reply") await phone.read(cursor, 10);
+            phone.close();
+            phone = m.connect();
+            expect(await phone.open(head)).toEqual([SUB_ACK]);
+          }
+        }
+        expect(cursor).toBeUndefined();
+        expect(rows.map(row => row instanceof Map && row.get(2).get(1))).toEqual(Array.from({ length: 51 }, (_, i) => String(i)));
+      } finally {
+        m.reads.dispose();
+      }
+    },
+  ), { numRuns: dstRunCount(5) });
 });
 
 it("does no detached reads and rejects cross-device, future and changed-grant cursors", async () => {
@@ -746,7 +873,7 @@ it("never replays a computer that left while the phone was away", async () => {
   t.reads.dispose();
 });
 
-it("removes only the owner that refuses a later page", async () => {
+it.each([false, true])("removes only the owner that refuses a later page (replay=%s)", async replay => {
   const readers: NonNullable<ReturnType<DashboardGateway["owners"]>> = new Map();
   let allowed = true;
   readers.set("alpha", async () => allowed ? remotePage(1) : failure(E.ERR_SCOPE_DENIED));
@@ -755,6 +882,8 @@ it("removes only the owner that refuses a later page", async () => {
   (client.phone.profiles as Map<number, number>).set(13, 6);
   const initial = await client.read();
   await client.open(initial);
+  // The page was processed, but never reached the phone. Reauthorize its retry.
+  if (replay) await client.read(initial.page.next_cursor);
   allowed = false;
   await expect(client.read(initial.page.next_cursor)).rejects.toMatchObject({ code: E.ERR_CURSOR_EXPIRED });
   await vi.advanceTimersByTimeAsync(0);

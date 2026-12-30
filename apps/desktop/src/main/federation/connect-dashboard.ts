@@ -35,14 +35,17 @@ type Page = Extract<CollectionResponse, { kind: "Page" }>;
 type Contribution = Extract<CollectionResponse, { kind: "Page" | "Unchanged" }>;
 type Readers = NonNullable<ReturnType<DashboardGateway["owners"]>>;
 type Position = { cursor?: Uint8Array; offset: number };
+const cursorLifetime = 90000;
+type Continuation = { token: Buffer; positions: ReadonlyMap<string, Position>; expires: number };
 type Checkpoint = {
-  token: Buffer;
+  next?: Continuation;
+  // The last successful continuation can lose its reply, even at the end.
+  // Keep only its input positions, never a prior checkpoint or any rows.
+  replay?: Continuation & { limit: number; range: Uint8Array };
   grants: bigint;
   timer: NodeJS.Timeout;
-  expires: number;
   owners: Readers;
   rev: Buffer;
-  positions: Map<string, Position>;
   silent: ReadonlySet<string>;
 };
 export type Binding = { owners: Readers; local: string; grants: bigint; profile: number | undefined;
@@ -190,15 +193,18 @@ export class ConnectDashboard {
     const { owners, local } = binding;
     const key = history ?? phone;
     const prior = request.cursor ? this.checkpoints.get(key) : undefined;
+    const limit = request.page_limit ?? 50;
+    const replay = request.cursor && prior?.replay?.token.equals(request.cursor) ? prior.replay : undefined;
+    const start = replay ?? prior?.next;
     // Contributors alone decide whether a continuation is still current. It
     // neither reads nor waits for a computer that is not in the list.
-    if (request.cursor && (!prior || prior.grants !== binding.grants || prior.expires <= performance.now()
-      || !prior.token.equals(request.cursor) || !prior.positions.has(local)
-      || [...prior.positions.keys()].some(id => id !== local && prior.owners.get(id) !== owners.get(id)))) {
+    if (request.cursor && (!prior || !start || prior.grants !== binding.grants || start.expires <= performance.now()
+      || !start.token.equals(request.cursor) || replay && replay.limit !== limit || !start.positions.has(local)
+      || [...start.positions.keys()].some(id => id !== local && prior.owners.get(id) !== owners.get(id)))) {
       return failure(E.ERR_CURSOR_EXPIRED);
     }
     const ids = only ? [...only].filter(id => owners.has(id))
-      : prior ? [...prior.positions.keys()] : [local, ...owners.keys()];
+      : start ? [...start.positions.keys()] : [local, ...owners.keys()];
     const results = new Map<string, Result>();
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(), 4500);
@@ -208,7 +214,7 @@ export class ConnectDashboard {
       while (next < ids.length && !upstream.aborted && allowed(phone)) {
         const i = next++;
         const id = ids[i]!;
-        const cursor = prior?.positions.get(id)?.cursor;
+        const cursor = start?.positions.get(id)?.cursor;
         // A continuation can still be partway through the first owner
         // page. Never apply a head hint to any leg of a continuation.
         const known = prior ? undefined : history?.knownRevision(id);
@@ -246,7 +252,7 @@ export class ConnectDashboard {
         this.close(key);
         return failure(E.ERR_SCOPE_DENIED);
       }
-      if (prior && (prior.expires <= performance.now() || this.checkpoints.get(key) !== prior)) {
+      if (start && (start.expires <= performance.now() || this.checkpoints.get(key) !== prior)) {
         return failure(E.ERR_CURSOR_EXPIRED);
       }
       const pages = new Map<string, Contribution>();
@@ -282,7 +288,7 @@ export class ConnectDashboard {
           kind: "Unchanged", collection_rev: history!.revision!, resume_epoch: epoch, resume_seq: seq,
         } };
       }
-      return this.merge(phone, now, pages, silent, request.page_limit ?? 50, prior, capture, history);
+      return this.merge(phone, now, pages, silent, limit, prior, replay, capture, history);
     } finally {
       clearTimeout(timer);
       this.reading = undefined;
@@ -322,12 +328,16 @@ export class ConnectDashboard {
     return { rev: digest.digest(), metadata };
   }
 
-  private checkpoint(key: Session | DashboardHistory, token: Buffer, entry: Omit<Checkpoint, "token" | "timer" | "expires">) {
+  private checkpoint(key: Session | DashboardHistory, token: Buffer | undefined, positions: ReadonlyMap<string, Position>,
+    entry: Omit<Checkpoint, "timer" | "next">) {
+    this.close(key);
+    if (!token && !entry.replay) return;
+    const next = token ? { token, positions, expires: performance.now() + cursorLifetime } : undefined;
     if (this.checkpoints.size >= 8) this.close(this.checkpoints.keys().next().value!);
     const timer = setTimeout(() => {
-      if (this.checkpoints.get(key)?.token === token) this.close(key);
-    }, 90000).unref();
-    this.checkpoints.set(key, { ...entry, token, expires: performance.now() + 90000, timer });
+      if (this.checkpoints.get(key)?.timer === timer) this.close(key);
+    }, next ? cursorLifetime : Math.ceil(entry.replay!.expires - performance.now())).unref();
+    this.checkpoints.set(key, { ...entry, next, timer });
   }
 
   // Rewrite the installed head for the computers that changed. Every other
@@ -383,12 +393,12 @@ export class ConnectDashboard {
     if (code !== undefined) return code;
     history.short = short;
     history.update(new Map([...changed].filter(([id]) => owners.get(id)?.supportsKnownRev !== false)));
-    this.close(history);
-    if (token) this.checkpoint(history, token, { grants: binding.grants, owners, rev, positions, silent });
+    this.checkpoint(history, token, positions, { grants: binding.grants, owners, rev, silent });
   }
 
   private merge(phone: Session, binding: Binding, contributions: ReadonlyMap<string, Contribution>, silent: ReadonlySet<string>,
-    limit: number, prior: Checkpoint | undefined, capture: (bytes: Uint8Array) => void, history?: DashboardHistory): Result {
+    limit: number, prior: Checkpoint | undefined, replay: Checkpoint["replay"],
+    capture: (bytes: Uint8Array) => void, history?: DashboardHistory): Result {
     const { owners, local, grants } = binding;
     const contributors = new Map([...contributions].map(([id, page]) => [id, contributor(page,
       id === local ? undefined : owners.get(id), history?.baseline(id, page.collection_rev))]));
@@ -403,6 +413,7 @@ export class ConnectDashboard {
         kind: "Unchanged", collection_rev: rev, resume_epoch: cursor.epoch, resume_seq: cursor.seq,
       } };
     }
+    const start = replay ?? prior?.next;
     const positions = new Map<string, Position>();
     const rows: Candidate[] = [];
     const pages = new Map<string, Page | Baseline>();
@@ -411,7 +422,7 @@ export class ConnectDashboard {
       const page = reply.kind === "Page" ? reply : history?.baseline(id, reply.collection_rev);
       if (!page) return failure(E.ERR_CURSOR_EXPIRED);
       pages.set(id, page);
-      const position = { ...prior?.positions.get(id), offset: prior?.positions.get(id)?.offset ?? 0 };
+      const position = { offset: 0, ...start?.positions.get(id) };
       positions.set(id, position);
       if (position.offset > page.items.length) return failure(E.ERR_CURSOR_EXPIRED);
       if (!("times" in page) && !ranked(id, page)) return failure(E.ERR_INVALID_REQUEST);
@@ -436,11 +447,11 @@ export class ConnectDashboard {
       }
     }
     let page!: Page;
-    const token = randomBytes(32);
+    const token = replay ? prior?.next?.token : randomBytes(32);
+    let more = false;
     const encoded = encodeCollectionPage(rankedItems(), count => {
       items.length = count;
       for (const { owner } of rows.slice(0, count)) positions.get(owner)!.offset++;
-      let more = false;
       for (const [owner, position] of positions) {
         const source = pages.get(owner)!;
         if (position.offset < source.items.length) more = true;
@@ -470,8 +481,14 @@ export class ConnectDashboard {
       // the bounded cache for the local index and conditional owner links.
       history.retain(new Map([...pages].filter(([id]) => id === local || owners.get(id)?.supportsKnownRev !== false)));
     }
-    this.close(key);
-    if (page.next_cursor) this.checkpoint(key, token, { grants, owners, rev, positions, silent });
+    if (replay) {
+      // Return the same successor even if the first reply eventually arrives.
+      // A retry neither advances the checkpoint nor renews either deadline.
+      if (more !== !!prior?.next || !Buffer.from(page.range_rev).equals(replay.range)) return failure(E.ERR_CURSOR_EXPIRED);
+    } else {
+      const last = history && prior?.next ? { ...prior.next, limit, range: page.range_rev } : undefined;
+      this.checkpoint(key, more ? token : undefined, positions, { grants, owners, rev, silent, replay: last });
+    }
     capture(encoded.value.bytes);
     return { ok: true, value: page };
   }
