@@ -43,10 +43,10 @@ export async function launchInputs(
   const { worktreePath: cwd, headOid, baseOid } = input;
   try {
     const fork = await launchFork(cwd, input, git);
-    const branch = await launchDelta(cwd, fork, headOid, git);
+    const branch = await launchDelta(cwd, fork, headOid, git, "name-status");
     const changed = [...branch.keys()];
     assertLaunchPaths(changed);
-    const upstream = fork === baseOid ? [] : [...(await launchDelta(cwd, fork, baseOid, git)).keys()];
+    const upstream = fork === baseOid ? [] : [...(await launchDelta(cwd, fork, baseOid, git, "name-status")).keys()];
     return {
       changed,
       staleConfiguration: upstream.some(isVerificationInput),

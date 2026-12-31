@@ -10,6 +10,29 @@ const ordinary = ["src/main.ts", "docs/package.json.md", "scripts-old/a.js", "sr
 const files = [...inputFiles, ...ordinary];
 type Edit = { side: "branch" | "base"; path: string; value: number };
 
+it("bounds both verification diffs to path and status bytes", async () => {
+  const paths = [" src/main.ts", "pnpm-lock.yaml"];
+  const sizes: number[] = [];
+  const inputs = await launchInputs(target, async (_, args) => {
+    if (args[0] === "merge-base") return fork;
+    const tip = args.at(-2);
+    const file = paths[tip === target.headOid ? 0 : 1];
+    const status = args.includes("--name-status") ? "M" : ":100644 100644 " + fork + " " + tip + " M";
+    const row = status + "\0" + file + "\0";
+    sizes.push(Buffer.byteLength(row));
+    return row;
+  });
+  expect(inputs).toEqual({ changed: [paths[0]], staleConfiguration: true, overlap: false });
+  expect(sizes).toEqual(paths.map(path => Buffer.byteLength(path) + 3));
+});
+
+it("holds a missing path in the upstream delta", async () => {
+  await expect(launchInputs(target, async (_, args) => {
+    if (args[0] === "merge-base") return fork;
+    return args.at(-2) === target.headOid ? "M\0src/main.ts\0" : "D\0\0";
+  })).rejects.toThrow(/complete branch history/);
+});
+
 async function replay(edits: Edit[]) {
   // Start with identical trees. Reverting, deleting and re-adding a file
   // matter only through its final value on each side of the fork.
@@ -27,9 +50,7 @@ async function replay(edits: Edit[]) {
     return files.map(file => {
       const value = tree.get(file);
       if (value === 1) return "";
-      const mode = file === "app/scripts" ? "120000" : "100644";
-      const row = value ? mode + " " + fork + " " + String(value).repeat(40) + " M" : "000000 " + fork + " " + "0".repeat(40) + " D";
-      return ":" + mode + " " + row + "\0" + file + "\0";
+      return (value ? "M" : "D") + "\0" + file + "\0";
     }).join("");
   });
   const changed = files.filter(path => branch.get(path) !== initial.get(path));

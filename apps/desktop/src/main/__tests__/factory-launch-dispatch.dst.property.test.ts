@@ -34,7 +34,7 @@ async function replay(change: Change, at: number, schedule: Tick = async () => {
   const authorized: boolean[] = [];
   const work = { starts: 0, deltaRows: 0, inventories: 0 };
   const size = 8;
-  const rows = Array.from({ length: size }, (_, i) => `:100644 100644 ${base} ${head} M\0src/${i}.ts\0`).join("");
+  const rows = Array.from({ length: size }, (_, i) => "M\0src/" + i + ".ts\0").join("");
   vi.mocked(localDeliveryGit).mockReset().mockImplementation(async (_, args) => {
     work.starts++;
     await tick(args[0]!);

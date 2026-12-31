@@ -67,7 +67,7 @@ it("keeps protected paths on either side out of automatic script execution and s
           const head = args.at(-2) === target.headOid;
           const paths = [head ? source : "unrelated.md"];
           if (head ? branchOwns : baseOwns) paths.push(file);
-          return paths.map(path => `:100644 100644 ${fork} ${target.headOid} M\0${path}\0`).join("");
+          return paths.map(path => `M\0${path}\0`).join("");
         });
         if (branchOwns) {
           await expect(inputs).rejects.toThrow("branch changes verification");

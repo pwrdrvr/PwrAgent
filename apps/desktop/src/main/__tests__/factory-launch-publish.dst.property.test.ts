@@ -55,7 +55,7 @@ function simulation(schedule = async (_label: string) => {}, input = checkpoint(
       case "status": return `# branch.oid ${input.headOid}\n# branch.head topic\n` + (model.dirty ? "? mine" : "");
       case "--no-replace-objects":
         if (args[1] === "merge-base") return model.base;
-        if (args[1] === "diff") return ":100644 100644 " + model.base + " " + input.headOid + " M\0topic.txt\0";
+        if (args[1] === "diff") return "M\0topic.txt\0";
         return "G";
       case "show": return "fix(tests): cover publication";
       case "ls-tree": return "";

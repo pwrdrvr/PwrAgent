@@ -46,7 +46,7 @@ async function replay(change: Change, schedule: (label: string) => Promise<void>
         if (args[1] === "log") return changeSettled && change === "signature invalid" ? "B" : "G";
         if (args[1] === "diff") {
           const file = args.at(-2) === base ? "pnpm-lock.yaml" : "src/main.ts";
-          return `:100644 100644 ${fork} ${args.at(-2)} M\0${file}\0`;
+          return `M\0${file}\0`;
         }
         break;
       case "-c":
