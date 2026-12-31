@@ -63,6 +63,32 @@ Seven mutations require a stable call ID for admission or receipts. They are
   within the same turn to preserve the call identity.
 - **Codex dynamic tools** supply their own call IDs.
 
+### Codex Code Mode retries
+
+Check `tools/list` for `idempotencyKey` on the tool's input schema. When
+advertised, pass it alongside the other arguments in the single object that
+Code Mode forwards. Use the tool names returned by tool search, including
+any connector prefix.
+
+```js
+const child = { task: "Check the parser tests", idempotencyKey: "parser-check-1" };
+await tools.handoff_task(child);
+// If the reply was lost in this turn, retry with the same child object.
+
+await tools.start_review({
+  target: { type: "uncommittedChanges" },
+  idempotencyKey: "parser-review-1",
+});
+```
+
+Code Mode does not forward a second metadata argument. An `_meta` property
+inside the tool input fails schema validation. The Codex MCP server removes
+only `idempotencyKey` before checking permissions and validating the operation.
+It uses the same receipt identity as the envelope key. If both are present,
+they must match exactly. Keep the tool, arguments, registration, thread and
+turn unchanged on retry. A new key does not override tool-specific limits
+such as one managed review per turn.
+
 ## Frozen Legacy Dynamic Namespaces
 
 Codex persists dynamic tool definitions when a thread is created. PwrAgent

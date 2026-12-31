@@ -10,7 +10,7 @@ import { expect, it, vi } from "vitest";
 import { agentToolSuccess } from "../agent-tools/agent-tool-definition";
 import { AgentToolMcpServer, type AgentToolHttpMcpServerConfig } from "../agent-tools/agent-tool-mcp-server";
 import { buildAgentToolStdioServer } from "../agent-tools/agent-tool-mcp-stdio";
-import { AgentToolRouter } from "../agent-tools/agent-tool-router";
+import { AgentToolRouter, type AgentMcpTool } from "../agent-tools/agent-tool-router";
 import { buildCurrentTurnInputSourceTool } from "../agent-tools/current-turn-input-source-tool";
 import { buildResearchToolDefinitions } from "../agent-tools/pwragent-research-agent-tools";
 import { buildPwrAgentFederationToolDefinitions } from "../agent-tools/pwragent-federation-agent-tools";
@@ -21,7 +21,14 @@ import {
 import { buildPwrAgentToolGuideDefinition } from "../agent-tools/pwragent-tool-guide";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import { buildRedirectTodoDedupeKey } from "../app-server/provider-automation-todo-redirect";
-import { MockBackendClient, createOverlayStoreMock } from "./helpers/backend-registry-fixture";
+import { prepareJsonSchemaValidator } from "../mcp-connections/mcp-gateway-catalog";
+import {
+  createAgentOverlay,
+  createOverlayStoreMock,
+  emitStartedTurn,
+  MockBackendClient,
+  nonRepositoryCwd,
+} from "./helpers/backend-registry-fixture";
 
 const revision = "2026-07-28";
 const protocol = "io.modelcontextprotocol/protocolVersion";
@@ -406,6 +413,86 @@ it("advertises an argument key only for receipt tools and gives both key carrier
   }
 });
 
+it("retries Code Mode handoffs through the registered MCP endpoint without duplicate work", async () => {
+  const codexClient = new MockBackendClient({
+    initializeResult: { methods: ["thread/start", "thread/list", "turn/start"] },
+    threads: [{
+      id: identity.threadId, title: "Fixture", titleSource: "explicit", source: "codex",
+      linkedDirectories: [], updatedAt: 1000,
+    }],
+  });
+  const registry = createDesktopBackendRegistry({
+    codexClient,
+    overlayStore: createOverlayStoreMock({ overlays: { "codex:parent": createAgentOverlay(identity.threadId) } }),
+    createScratchProjectDirectory: async () => nonRepositoryCwd,
+    threadTitleGenerationService: null,
+    pdfToolMcpServer: null,
+  });
+  try {
+    await emitStartedTurn(registry, identity.backend, identity.threadId, identity.turnId);
+    const { server } = await registry["agentToolMcpServer"]!.registerClient(identity);
+    const listing = await post(server, request("tools/list"));
+    const tools: AgentMcpTool[] = listing.reply.result.tools;
+    const name = "handoff_task";
+    const tool = tools.find(candidate => candidate.name === name);
+    if (!tool) throw new Error("Missing handoff_task");
+    const validate = await prepareJsonSchemaValidator(tool.inputSchema);
+    // Code Mode supplies only the arguments. The connector owns the envelope
+    // and assigns each attempt a new JSON-RPC ID.
+    let id = 0;
+    const call = async (args: object, key?: string) => {
+      const response = await post(server, request("tools/call", {
+        name, arguments: args, _meta: { ...meta, "com.pwrdrvr.pwragent/idempotencyKey": key },
+      }, ++id), { "Mcp-Name": name });
+      return response.reply.result.structuredContent;
+    };
+    const args = { task: "Inspect fixture", workspaceMode: "none" };
+    const handoff = { ...args, idempotencyKey: "child-1" };
+    expect(validate(handoff)).toBeUndefined();
+    // A raw MCP caller can skip client validation. A valid key must not
+    // admit unknown fields or reserve a receipt for a malformed handoff.
+    const malformed = { ...handoff, unexpected: true };
+    expect(validate(malformed)).toBeDefined();
+    expect(await call(malformed)).toMatchObject({ code: "invalid_arguments" });
+    expect(await call({ ...args, unexpected: true }, handoff.idempotencyKey)).toMatchObject({ code: "invalid_arguments" });
+    expect(codexClient.startTurnCalls).toHaveLength(0);
+    const child = await call(handoff);
+    expect(child).toMatchObject({ threadId: expect.any(String), handoffId: expect.any(String) });
+    expect(await call(handoff)).toEqual(child);
+    expect(await call({ ...handoff, task: "Different task" })).toMatchObject({ code: "invalid_arguments" });
+    expect(codexClient.startTurnCalls).toHaveLength(1);
+  } finally {
+    await registry.close();
+  }
+});
+
+it("preserves receipt identity across Codex stdio retries with new request IDs", async () => {
+  const calls: Array<string | undefined> = [];
+  const router = buildPwrAgentThreadOrchestrationToolRouter(({ context }) => {
+    calls.push(context.callId);
+    return { ok: true, data: { ...identity, assigned: true } };
+  });
+  const owner = new AgentToolMcpServer({
+    verifyCodexThreadId: true,
+    resolveCallContext: () => identity,
+    resolveCatalogs: () => [{ id: "thread_orchestration", router }],
+  });
+  const { socket, replies, send } = await openStdio(owner);
+  try {
+    const args = { task: "Inspect fixture", idempotencyKey: "child-1" };
+    for (const id of [1, 2]) {
+      send(request("tools/call", { name: "handoff_task", arguments: args }, id));
+      await vi.waitFor(() => expect(replies.at(-1)).toMatchObject({
+        id, result: { structuredContent: { assigned: true } },
+      }));
+    }
+    expect(calls).toEqual([expect.any(String), calls[0]]);
+  } finally {
+    socket.destroy();
+    await owner.close();
+  }
+});
+
 it("admits one auto-fix review across concurrent and later single-object Code Mode retries", async () => {
   const { threadId, turnId } = identity;
   const codexClient = new MockBackendClient({
@@ -451,6 +538,7 @@ it("admits one auto-fix review across concurrent and later single-object Code Mo
       expect(await call({ ...args, idempotencyKey: invalid })).toMatchObject({ code: "forbidden" });
     }
     expect(await call(keyed, "different")).toMatchObject({ code: "invalid_arguments" });
+    expect(await call({ ...keyed, unexpected: true })).toMatchObject({ code: "invalid_arguments" });
     expect(await call({ ...keyed, ...nested })).toMatchObject({ code: "invalid_arguments" });
     expect(admit).not.toHaveBeenCalled();
     expect(turnState.reviewQueue.list(identity)).toHaveLength(0);

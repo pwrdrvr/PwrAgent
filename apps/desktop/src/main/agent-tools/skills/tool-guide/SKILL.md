@@ -6,6 +6,7 @@ description: Choose PwrAgent tools for threads, delegation, machines, messaging,
 # PwrAgent tool guide
 
 Use the advertised tool description and input schema for each call.
+In Codex Code Mode, when a tool such as handoff_task or start_review lists idempotencyKey, pass a unique nonblank string of up to 256 characters in the same object as task or target. Reuse it only to retry the same call in this turn. A second argument is ignored and _meta inside the input is invalid.
 Use search_threads with contentMode=metadata to find a thread by title, project, or recent activity.
 Set contentMode=available when the lookup depends on text inside a local transcript.
 Use get_thread_status for compact state.
