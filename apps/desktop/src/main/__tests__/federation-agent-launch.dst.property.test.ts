@@ -86,6 +86,7 @@ it("shares a pending launch only within the same phone grant", async () => {
   const start = (token: string) => {
     const phoneStart: PhoneStart = {
       ref: { operation: launchOperation(context)!, gateway: "gateway", device: "phone", source: "viewer", destination, token },
+      mode: "default",
       check: () => { checked.push(token); },
       admit: async () => {},
     };
