@@ -1,15 +1,18 @@
-import { statSync } from "node:fs";
-import { lstat, readFile } from "node:fs/promises";
+import { realpathSync, statSync } from "node:fs";
+import { lstat, readFile, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
+import { wellKnownAgentBinDirs } from "@pwrdrvr/agent-acp/discovery";
 import { parseFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { OwnedCommandCleanupError, runOwnedTextCommand } from "../owned-text-command";
+import { pathIsExecutable } from "../settings/command-discovery";
 import { windowsJobLauncherPath } from "../windows-job-launcher-path";
 import { wrapCommandInWindowsJob } from "../windows-job-wrapper";
 import { readFactoryDeliveryRemote } from "./factory-branch-evidence";
 import {
   assertLaunchPaths, assertTrustedLaunchSigner, FactoryCheckError, hasIgnoredVerificationInput,
-  isVerificationInput, launchInputs, verificationInventory,
+  insideDirectory, isVerificationInput, launchInputs, verificationInventory,
 } from "./factory-launch-inputs";
 import { localDeliveryGit } from "./factory-local-delivery";
 
@@ -34,7 +37,7 @@ export interface FactoryCheckPorts {
     commands: string[][];
     confirm: () => Promise<void>;
   }>;
-  run: (cwd: string, args: string[], signal?: AbortSignal) => Promise<FactoryCheckOutput>;
+  run: (cwd: string, args: string[], signal?: AbortSignal, baseOid?: string) => Promise<FactoryCheckOutput>;
 }
 
 const testFile = /(?:^|\/)[\w.-]+\.(?:test|spec)\.[cm]?[jt]sx?$/;
@@ -216,16 +219,122 @@ export function windowsPnpmInvocation(
       if (exists(cli)) return { command: node, args: [cli, ...args] };
     }
   }
-  throw new FactoryCheckError("Install pnpm or Corepack on the owner before verifying.");
+  throw new FactoryCheckError(toolchainError);
 }
 
-async function run(cwd: string, args: string[], signal?: AbortSignal): Promise<FactoryCheckOutput> {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:GIT_|NODE_OPTIONS$|MBT_RUNS$)/i.test(key)));
+export async function verificationWorktree(cwd: string): Promise<string> {
   try {
-    const invocation = process.platform === "win32"
-      ? windowsPnpmInvocation(process.env.PATH ?? "", args, (file) => statSync(file, { throwIfNoEntry: false })?.isFile() === true)
-      : { command: "pnpm", args };
-    const launch = { ...invocation, env };
+    const root = await realpath(cwd);
+    if ((await stat(root)).isDirectory()) return root;
+  } catch {
+    // Filesystem errors can include private paths.
+  }
+  throw new FactoryCheckError("Verification worktree is missing or inaccessible. Restore it on the owner and retry Verify.");
+}
+
+function verificationEnv(searchPath: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { PATH: searchPath, COREPACK_ENV_FILE: "0", COREPACK_ENABLE_NETWORK: "0" };
+  for (const key of [
+    "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP", "SystemRoot", "ComSpec",
+    "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramFiles", "ProgramData",
+  ]) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  return env;
+}
+
+const toolchainError = "Factory needs pnpm and Node.js on the owner. Check the project's Node version and enable pnpm through Corepack, then retry Verify.";
+
+function outsideCheckout(root: string, file: string) {
+  return !insideDirectory(root, file) && !file.split(path.sep).some(part => part.toLowerCase() === ".bin");
+}
+
+async function ownerExecutable(root: string, bin: string, name: string) {
+  const file = path.join(bin, name);
+  if (!await pathIsExecutable(file)) return undefined;
+  const target = await realpath(file).catch(() => undefined);
+  // A rejected sibling would still shadow a trusted executable in a split
+  // installation's PATH. In that case exclude the entire bin directory.
+  if (!target || !outsideCheckout(root, target) || !(await stat(target)).isFile()) return null;
+  return { bin, target };
+}
+
+async function posixPnpmInvocation(root: string, args: string[], baseOid?: string, signal?: AbortSignal) {
+  const home = homedir();
+  const nvm = path.join(home, ".nvm/versions/node");
+  // Only an exact version from the verified base can prefer an installation.
+  // Never source nvm.sh, run setup or evaluate the candidate's .nvmrc.
+  let preferred: string | undefined;
+  if (baseOid && isGitObjectId(baseOid) && await localDeliveryGit(root, ["ls-tree", baseOid, "--", ".nvmrc"])) {
+    const version = await localDeliveryGit(root, ["show", baseOid + ":.nvmrc"]);
+    const exact = /^v?(\d+\.\d+\.\d+)$/.exec(version);
+    if (exact) preferred = path.join(nvm, "v" + exact[1], "bin");
+  }
+
+  const system = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+  const bins = wellKnownAgentBinDirs(home).filter(dir =>
+    /^v\d+\.\d+\.\d+\/bin$/.test(path.relative(nvm, dir))
+    || ["/opt/homebrew/bin", "/usr/local/bin", path.join(home, ".local/bin"), path.join(home, ".npm-global/bin")].includes(dir));
+  const trusted = new Set([...bins, ...system]);
+  // PATH can order known locations, never introduce one. Manager shims that
+  // dispatch on project files (e.g. asdf) are deliberately excluded.
+  const ordered = new Set([preferred, ...(process.env.PATH ?? "").split(":"), ...trusted]);
+  let node: { bin: string; target: string } | undefined;
+  let pnpm: { bin: string; target: string } | undefined;
+  for (const dir of ordered) {
+    signal?.throwIfAborted();
+    if (!dir || !trusted.has(dir) || dir.includes(":")) continue;
+    const bin = await realpath(dir).catch(() => undefined);
+    if (!bin || bin.includes(":") || !outsideCheckout(root, bin)) continue;
+    const interpreter = await ownerExecutable(root, bin, "node");
+    const cli = await ownerExecutable(root, bin, "pnpm");
+    if (interpreter === null || cli === null) continue;
+    if (interpreter && cli) {
+      node = interpreter;
+      pnpm = cli;
+      break;
+    }
+    node ??= interpreter;
+    pnpm ??= cli;
+  }
+  if (!pnpm || !node) throw new FactoryCheckError(toolchainError);
+  const env = verificationEnv([...new Set([node.bin, pnpm.bin, ...system])].join(":"));
+  // Pin the interpreter for Corepack and npm-installed pnpm. The same Node
+  // must also be visible to shebangs and nested package scripts.
+  return /\/pnpm\.(?:c?js|mjs)$/.test(pnpm.target)
+    ? { command: node.target, args: [pnpm.target, ...args], env }
+    : { command: pnpm.target, args, env };
+}
+
+function windowsLaunch(root: string, args: string[]) {
+  const trustedFile = (file: string) => {
+    try {
+      return outsideCheckout(root, realpathSync(file)) && statSync(file).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const dirs = (process.env.PATH ?? "").split(";").map(dir => dir.replace(/^"|"$/g, ""))
+    .filter(dir => path.isAbsolute(dir) && outsideCheckout(root, dir))
+    .flatMap(dir => {
+      try {
+        const bin = realpathSync(dir);
+        return outsideCheckout(root, bin) && !bin.includes(";") ? [bin] : [];
+      } catch {
+        return [];
+      }
+    });
+  const searchPath = dirs.join(";");
+  return { ...windowsPnpmInvocation(searchPath, args, trustedFile), env: verificationEnv(searchPath) };
+}
+
+async function run(cwd: string, args: string[], signal?: AbortSignal, baseOid?: string): Promise<FactoryCheckOutput> {
+  signal?.throwIfAborted();
+  const root = await verificationWorktree(cwd);
+  try {
+    const launch = process.platform === "win32"
+      ? windowsLaunch(root, args)
+      : await posixPnpmInvocation(root, args, baseOid, signal);
     const job = process.platform === "win32" ? wrapCommandInWindowsJob({
       ...launch, cwd, keepDrainEvidenceOnStop: true, compiledLauncher: windowsJobLauncherPath(),
     }) : undefined;
@@ -241,6 +350,12 @@ async function run(cwd: string, args: string[], signal?: AbortSignal): Promise<F
   } catch (error) {
     if (error instanceof OwnedCommandCleanupError) {
       throw new FactoryCheckError("Cannot confirm verification process cleanup. Preserve the worktree.", { cause: error });
+    }
+    if (signal?.aborted) throw new FactoryCheckError("Verification was cancelled.");
+    if (error instanceof FactoryCheckError) throw error;
+    if (["ENOENT", "ENOTDIR", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+      await verificationWorktree(cwd);
+      throw new FactoryCheckError(toolchainError, { cause: error });
     }
     const failure = error as { code?: number; stdout?: string; stderr?: string; message: string };
     return {
