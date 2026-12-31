@@ -11,6 +11,23 @@ const off: CloudflareSetupStatus = {
   connect: { linked: false, state: "off" },
 };
 
+it("offers a Tailscale QR without a Cloudflare gateway", async () => {
+  let state = off;
+  const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
+    if (request.action === "connect-tailscale") state = { ...off, connect: { linked: true, state: "online", tailscale: true } };
+    if (request.action === "connect-pair") state = { ...off, connect: { linked: true, state: "online", tailscale: true,
+      invite: { url: "pwragent-mobile://pair?access=tailscale", nonce: "token", expires: Date.now() + 300000 } } };
+    return state;
+  });
+  render(<ConnectSetup enabled={false} api={{ configureFederationCloudflare: configure } as DesktopApi} />);
+  const button = screen.getByRole("button", { name: "Pair iPhone over Tailscale" });
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+  await screen.findByText(/Connect your iPhone to Tailscale/);
+  expect(configure.mock.calls.map(([call]) => call.action).filter(name => name !== "connect-status"))
+    .toEqual(["connect-tailscale", "connect-pair"]);
+});
+
 it("uses an existing protected gateway and unlinks only phone access", async () => {
   let state = off;
   const configure = vi.fn(async (request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {

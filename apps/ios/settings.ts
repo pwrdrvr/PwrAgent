@@ -236,9 +236,9 @@ export function space(bytes: number) {
 }
 
 /** What Forget deletes, said before it does. */
-export function forgets(name: string, { drafts, replies, watched }: Kept) {
+export function forgets(name: string, { drafts, replies, watched }: Kept, tailscale = false) {
   return [
-    "This iPhone’s key for " + name + " and its Cloudflare sign-in",
+    "This iPhone’s key for " + name + (tailscale ? "" : " and its Cloudflare sign-in"),
     drafts ? counted(drafts, "unsent draft") + ", with any images" : "",
     replies ? counted(replies, "reply", "replies") + " that " + name + " has not confirmed. They may still arrive there" : "",
     watched ? "The star on " + counted(watched, "watched thread") : "",
@@ -262,7 +262,7 @@ export function diagnostics(app: AppFacts, computers: readonly SettingsComputer[
       lines.push("  Connected since: " + new Date(session.since).toISOString(), "  Route: " + route(session.way).value + " (" + session.way + ")", "  Access: " + (grant(session.scopes) || "None") + " (" + session.scopes + ")",
         "  Protocol: CONNECT " + session.connect + ", NAVIGATION " + session.navigation);
     } else if (until) lines.push("  Last connected: " + new Date(until).toISOString());
-    lines.push("  Cloudflare Access: " + signedIn(connection).value, "  Address: " + hostname, "  Team: " + team,
+    lines.push(team === "tailscale" ? "  Tailscale Serve" : "  Cloudflare Access: " + signedIn(connection).value, "  Address: " + hostname, "  Team: " + team,
       "  Phone " + phone + ", computer key " + key);
     if (problem) lines.push("  Last problem: " + problem.reason + " at " + new Date(problem.at).toISOString());
     for (const other of behind(id) ?? []) {
@@ -567,7 +567,11 @@ export class SettingsScreen {
     }
     const connecting = state === "Connecting";
     const confirming = this.confirming === "forget";
-    const protection: Section = {
+    const protection: Section = computer.team === "tailscale" ? {
+      key: "access", title: "Tailscale Serve",
+      foot: "Keep Tailscale connected to this computer’s tailnet.",
+      rows: [["host", { kind: "fact", label: "Address", value: computer.hostname }]],
+    } : {
       key: "access", title: "Cloudflare Access",
       foot: "Cloudflare decides when you sign in again and does not tell this iPhone."
         + (access.can === "sign-out" ? " Signing out keeps the pairing and your drafts." : ""),
@@ -630,7 +634,7 @@ export class SettingsScreen {
       key: "forget", title: confirming ? "Forget " + name + "?" : undefined,
       foot: confirming ? name + " keeps this iPhone in its list until you choose Revoke " + computer.phone + " there. To use it here again, pair it again." : undefined,
       rows: confirming ? [
-        ["what", { kind: "text", text: ["This deletes from this iPhone:", ...forgets(name, port.kept(id)).map(text => "• " + text + ".")].join("\n") }],
+        ["what", { kind: "text", text: ["This deletes from this iPhone:", ...forgets(name, port.kept(id), computer.team === "tailscale").map(text => "• " + text + ".")].join("\n") }],
         port.preferences.current.voiceComputer?.id === id && ["voice", { kind: "text", text: "Start calls on will return to Automatic." }],
         ["yes", { kind: "action", label: "Forget " + name, danger: true, run: () => void port.forget(id).catch(() => port.storageFailed()) }],
         ["no", { kind: "action", label: "Keep " + name, run: () => this.confirm("forget", false) }],

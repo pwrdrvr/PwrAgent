@@ -1,7 +1,7 @@
 /** The ways to a paired computer: its address behind Cloudflare Access, or the account at PwrDrvr Connect. */
 export type Carrier = "cloudflare" | "connect";
 /** What carries a session now. Connect's relay can hand it to a direct link. */
-export type Way = "cloudflare" | "relay" | "direct-lan" | "direct-wan";
+export type Way = "tailscale" | "cloudflare" | "relay" | "direct-lan" | "direct-wan";
 
 /** What Swift says of one try: "ready" or "sign-in". A failure is thrown, as a word for `failure`. */
 type Open = (carrier: Carrier) => Promise<string>;

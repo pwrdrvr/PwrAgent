@@ -3291,9 +3291,9 @@ export class DesktopFederationRuntime {
   phoneResources() { return this.application?.resources; }
   phoneOperations() { return this.application?.operations; }
 
-  connectGateway(listenPort: number) {
+  connectGateway(listenPort: number, tailscale = false) {
     if (this.stopping || this.loopbackListenPort() !== listenPort
-      || getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled === false) return undefined;
+      || (!tailscale && getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled === false)) return undefined;
     return this.server;
   }
 

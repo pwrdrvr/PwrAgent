@@ -123,7 +123,7 @@ function RouteNode({ glyph, label, node: [tone, note] }: { glyph: ReactNode; lab
   </div>;
 }
 
-export function ConnectSetup({ api, enabled = true, checking = false, repair = false, renewBy, canRepair = false, showToken, onRepaired, pairRef }: {
+export function ConnectSetup({ api, enabled: gatewayEnabled = true, checking = false, repair: gatewayRepair = false, renewBy: gatewayRenewBy, canRepair = false, showToken, onRepaired, pairRef }: {
   api?: DesktopApi;
   enabled?: boolean;
   checking?: boolean;
@@ -138,6 +138,10 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
 }) {
   const configure = api?.configureFederationCloudflare;
   const [status, setStatus] = useState<Status>();
+  const tailscale = status?.tailscale === true;
+  const enabled = tailscale || gatewayEnabled;
+  const repair = !tailscale && gatewayRepair;
+  const renewBy = tailscale ? undefined : gatewayRenewBy;
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState<Action>();
   const [confirmUnlink, setConfirmUnlink] = useState(false);
@@ -283,7 +287,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
   // Only focus it once, so a recheck never takes focus back from Cancel.
   const focusedNonce = useRef<string | undefined>(undefined);
   const qrNonce = candidate ? undefined : invite?.nonce;
-  const checkingQr = checking && status?.invite && !status.invite.candidate;
+  const checkingQr = !tailscale && checking && status?.invite && !status.invite.candidate;
   useEffect(() => {
     const node = qr.current;
     if (!node || !qrNonce || focusedNonce.current === qrNonce) return;
@@ -296,10 +300,19 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
   }, [qrNonce]);
   const repairing = busy === "connect-repair";
   const showRepair = available && ((repair && !repaired) || readiness === "verification-metadata" || expired || !!stopped || repairing);
+  const tailnetPair = <div className="settings-button-row">
+    <button type="button" className="button button--secondary" disabled={!configure || !status || !!busy}
+      onClick={() => void run({ action: "connect-tailscale" }, true)}>Pair iPhone over Tailscale</button>
+  </div>;
   if (!enabled && !showRepair && !status?.linked) {
     if (repair) return <p role="status">Repair and pair iPhone appears here once the gateway checks pass.</p>;
     // Unlinking a legacy tunnel leaves the DNS record and tunnel to remove.
-    return status?.detail ? <p role="status">{status.detail}</p> : null;
+    return <div className="cloudflare-setup">
+      {tailnetPair}
+      <p>Use Tailscale Serve with Funnel off. Connect your iPhone to the same tailnet.</p>
+      {status?.detail && <p role="status">{status.detail}</p>}
+      {error && <p role="alert">{error}</p>}
+    </div>;
   }
   // Renewing only extends a token. The saved Access values are complete.
   const renewing = !repair && (expired || !!renewBy);
@@ -363,6 +376,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
   </div>;
   return <div className="cloudflare-setup">
       <strong>iPhones{status && " · " + (repairing ? "Repairing" : stopped ? "Stopped" : states[status.state])}</strong>
+      {!status?.linked && !stopped && !repairing && tailnetPair}
       {repairView}
       {!status?.linked ? !showRepair && <>
         <p>Cloudflare checks sign-in before traffic reaches this computer. You approve each phone here.</p>
@@ -371,7 +385,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
             onClick={() => void run({ action: "connect-gateway" }, true)}>Pair iPhone</button>
         </div>
       </> : <>
-        <p>End-to-end encrypted · {status.hostname}</p>
+        <p>{tailscale && "Tailscale · "}End-to-end encrypted · {status.hostname}</p>
         {status.state === "online" && !showRepair && available && renewBy && Date.parse(renewBy) > Date.now() && <>
           <p role="note">This gateway’s Cloudflare token expires {new Date(renewBy).toLocaleDateString()}. After that, iPhones cannot reconnect until it is renewed.</p>
           <div className="settings-button-row">
@@ -409,7 +423,7 @@ export function ConnectSetup({ api, enabled = true, checking = false, repair = f
         {status.omitted?.length ? <Omitted computers={status.omitted} /> : null}
         {!enabled && status.invite && !checkingQr && <p role="status">Pairing is paused until gateway checks pass.</p>}
         {(checkingQr || (invite && !candidate)) && <>
-          <p>Scan with the iPhone Camera, then sign in through Cloudflare Access. This code expires in five minutes.</p>
+          <p>{tailscale ? "Connect your iPhone to Tailscale, then scan with Camera." : "Scan with the iPhone Camera, then sign in through Cloudflare Access."} This code expires in five minutes.</p>
           {invite ? <div className="connect-qr" tabIndex={-1} ref={qr}><QRCodeSVG title="Pair this computer with PwrAgent on iPhone" value={invite.url} size={216} marginSize={4} /></div>
             : <div className="connect-qr-paused" role="status">Pairing is paused while the gateway is checked.</div>}
           <div className="settings-button-row">

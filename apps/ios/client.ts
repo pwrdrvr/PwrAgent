@@ -4410,6 +4410,7 @@ function storageFailure() {
 }
 
 const accessTeam = /^[a-z0-9-]+\.cloudflareaccess\.com$/;
+const tailnetHost = (name: string) => name.length <= 253 && /^[a-z0-9-]{1,63}\.[a-z0-9-]{1,63}\.ts\.net$/.test(name);
 const accessHost = (name: string) => name.length <= 253 && /^(?:[a-z0-9-]+\.)+[a-z]{2,63}$/.test(name);
 
 function savedComputers(value: string): Computer[] {
@@ -4425,7 +4426,7 @@ function savedComputers(value: string): Computer[] {
       && host.protocol === 3 && host.provisioned === true && typeof host.label === "string"
       && typeof host.hostname === "string" && typeof host.team === "string");
     ids.add(host.id);
-    if (host.hostname) check(accessHost(host.hostname) && accessTeam.test(host.team));
+    if (host.hostname) check(host.team === "tailscale" ? tailnetHost(host.hostname) : accessHost(host.hostname) && accessTeam.test(host.team));
     else check(host.team === "" && host.via);
   }
   // Builds 1.6.32 to 1.6.35 could save a computer reached only through
@@ -4564,8 +4565,10 @@ function reviewLink(link: string, initial = false) {
     const id = get("id"), key = get("key"), nonce = get("nonce"), hostname = get("host");
     const expires = Number(get("expires"));
     check(hostId.test(id) && connectKey.test(key) && /^[\w-]{32}$/.test(nonce));
-    const team = get("team");
-    check(get("access") === "oauth" && accessTeam.test(team) && accessHost(hostname));
+    const tailscale = get("access") === "tailscale";
+    const team = tailscale ? "tailscale" : get("team");
+    check(tailscale ? !url.searchParams.has("team") && tailnetHost(hostname)
+      : get("access") === "oauth" && accessTeam.test(team) && accessHost(hostname));
     check(expires > Date.now() && expires <= Date.now() + 600000);
     const previous = computers.find(item => item.id === id);
     if (previous && (previous.key !== key || (previous.hostname && (previous.hostname !== hostname || previous.team !== team)))) {
@@ -4591,8 +4594,9 @@ function reviewLink(link: string, initial = false) {
       connect(host, undefined, { expires, nonce, code });
     };
     detailContent.append(element("h1", hostname), element("p", "Pairing with " + label),
-      element("p", "Sign in through Cloudflare Access, then compare the code on both screens."),
-      button("Sign in and pair", () => void pair().catch(storageFailure), "primary"));
+      element("p", tailscale ? "Connect to Tailscale and compare the code on both screens."
+        : "Sign in through Cloudflare Access, then compare the code on both screens."),
+      button(tailscale ? "Pair over Tailscale" : "Sign in and pair", () => void pair().catch(storageFailure), "primary"));
   } catch {
     const error = "Invalid, expired or changed link. Scan a new code on your computer.";
     if (initial) {

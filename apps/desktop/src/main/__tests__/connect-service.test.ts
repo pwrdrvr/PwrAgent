@@ -20,6 +20,13 @@ import type { PhoneIngress } from "../federation/pwrdrvr-connect";
 import { PhoneRelay } from "@pwragent/federation/pwf3-transport/phone-relay";
 import { phoneGatewayTag } from "@pwragent/federation/pwr-connect/phone";
 
+const tailHost = "studio.example.ts.net";
+const tailHeaders = { host: tailHost, "tailscale-user-login": "operator@example.com" };
+const serve = vi.hoisted(() => vi.fn(async () => ({
+  connected: true, dnsName: "studio.example.ts.net", serve: { state: "on", proxyPort: 12345, funnel: false },
+})));
+vi.mock("../federation/federation-tailscale", () => ({ getFederationTailscaleService: () => ({ readStatus: serve }) }));
+
 const deviceHeaders = { "x-pwragent-device": "1" };
 const desktopUpgrade = vi.fn();
 const desktopPairing = vi.fn();
@@ -412,10 +419,36 @@ it("requires the exact host and a validated Access assertion even during pairing
   }
 });
 
-it.each([false, true])("restores only explicitly approved phone keys and persists revocation (send=%s)", async send => {
+it("admits only tailnet Serve upgrades for a Tailscale phone", async () => {
+  await prepare();
+  const service = getManagedConnect();
+  await service.run({ action: "connect-tailscale" });
+  expect(service.status.state).toBe("online");
+  await service.run({ action: "connect-pair" });
+  for (const host of [hostname, tailHost]) for (const user of ["", "operator"]) for (const cloudflare of [false, true]) {
+    const socket = new WebSocket(endpoint, subprotocol, { headers: {
+      ...deviceHeaders, host, "tailscale-user-login": user, ...(cloudflare && { "cf-ray": "ray" }),
+    } });
+    if (host === tailHost && user && !cloudflare) {
+      await once(socket, "open");
+      socket.close();
+    } else await expect(once(socket, "open")).rejects.toThrow("403");
+  }
+});
+
+it.each([false, true])("refuses a stale listener or Funnel (funnel=%s)", async funnel => {
+  await prepare();
+  serve.mockResolvedValueOnce({ connected: true, dnsName: tailHost,
+    serve: { state: funnel ? "on" : "stale-port", proxyPort: 12345, funnel } });
+  await getManagedConnect().run({ action: "connect-tailscale" });
+  expect(getManagedConnect().status.state).toBe("failed");
+  expect(state.saved).toBeUndefined();
+});
+
+it.each([[false, false], [true, false], [false, true], [true, true]])("restores only explicitly approved phone keys and persists revocation (send=%s, tailscale=%s)", async (send, tailscale) => {
   await prepare();
   const ingress = vi.spyOn(connectBridge, "phone");
-  await getManagedConnect().run({ action: "connect-gateway" });
+  await getManagedConnect().run({ action: tailscale ? "connect-tailscale" : "connect-gateway" });
   const phone = Pwf3IdentityKeyStore.fromPem("test", generateFederationIdentityKeyPair().privateKeyPem);
   const key = Buffer.from(phone.key).toString("base64url");
   const restore = async () => {
@@ -430,12 +463,13 @@ it.each([false, true])("restores only explicitly approved phone keys and persist
   const params = new URL(invitation.url).searchParams;
   const pin = { id: params.get("id")!, key: Buffer.from(params.get("key")!, "base64url"), scopes: 7n };
   const read = Promise.withResolvers<number>();
-  expect(params.get("access")).toBe("oauth");
-  expect(params.get("host")).toBe(hostname);
+  expect(params.get("access")).toBe(tailscale ? "tailscale" : "oauth");
+  expect(params.get("host")).toBe(tailscale ? tailHost : hostname);
   expect(params.get("name")).toBe("Studio");
-  expect(params.get("team")).toBe(setup.teamDomain);
+  expect(params.get("team")).toBe(tailscale ? null : setup.teamDomain);
   const connect = async (id: string) => {
-    const socket = new WebSocket(endpoint, subprotocol, { headers: { ...deviceHeaders, host: hostname, "cf-access-jwt-assertion": "valid" } });
+    const headers = tailscale ? tailHeaders : { host: hostname, "cf-access-jwt-assertion": "valid" };
+    const socket = new WebSocket(endpoint, subprotocol, { headers: { ...deviceHeaders, ...headers } });
     await once(socket, "open");
     const closed = once(socket, "close");
     const ready = Promise.withResolvers<void>();
