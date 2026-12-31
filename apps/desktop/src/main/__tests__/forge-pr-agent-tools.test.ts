@@ -505,10 +505,13 @@ describe("GitHub attachments", () => {
     const runGh = vi.fn<GhRunner>(async (args) => {
       bodyText = readFileSync(args[args.indexOf("--body-file") + 1]!, "utf8");
       uploaded = readFileSync(args[args.indexOf("--attach") + 1]!, "utf8");
-      const url = "https://github.com/fixture/project/pull/44";
-      return { stdout: `${url}\n`, stderr: `hint: instead of polling:\n    gh event listen --resource ${url}\n`, exitCode: 0 };
+      return {
+        stdout: "https://github.com/fixture/project/pull/44\n",
+        stderr: "hint: instead of polling:\n    gh event listen --resource https://github.com/fixture/project/pull/99\n",
+        exitCode: 0,
+      };
     });
-    const { client } = harness(() => json(pull(44)), runGh);
+    const { client, calls } = harness(() => json(pull(44)), runGh);
     const result = await client.execute("create_pull_request", { title: "With screenshot", base: "main", body: `![After](${image})`, attachments: [{ path: image }] }, ctx({ directories: [root] })) as Record<string, unknown>;
     const args = runGh.mock.calls[0]![0];
     expect(args.slice(0, 7)).toEqual(["pr", "create", "--head", "topic", "--base", "main", "--title"]);
@@ -519,7 +522,9 @@ describe("GitHub attachments", () => {
     expect(path.basename(copy)).toBe("after.png");
     expect(uploaded).toBe("png");
     expect(bodyText).toBe(`![After](${copy})`);
+    expect(calls[0]).toMatchObject({ method: "GET", url: "https://api.github.com/repos/fixture/project/pulls/44" });
     expect(result).toMatchObject({ created: true, url: "https://github.com/fixture/project/pull/44" });
+    expect(result).not.toHaveProperty("attachmentWarning");
   });
 
   it("refuses a link whose target is not an image", async () => {

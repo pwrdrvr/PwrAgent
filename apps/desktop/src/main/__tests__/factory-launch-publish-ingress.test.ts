@@ -65,11 +65,12 @@ it.each(["preflight", "dispatch"] as const)("reports Factory ownership at create
     repository, head: "topic", base: "main", title: "Updates", body: "Private body", addLabels: ["ci:a11y"],
     ...(gate === "dispatch" ? { head: "sample:topic", draft: true } : {}),
     attachments: Array.from({ length: 8 }, (_, i) => ({ path: `/controlled/wt/${i}.png`, alt: `After: image, ${i}` })),
-  }, gate === "preflight" ? context : { ...context, threadId: "parallel" });
+  }, gate === "preflight" ? context : { ...context, threadId: "parallel", source: "script" });
   expect(prepare).not.toHaveBeenCalled();
   expect(execute).not.toHaveBeenCalled();
   expect(result).toMatchObject({ ok: false, code: "forbidden", message: expect.stringMatching(/PR Late.*Factory/) });
-  expect(JSON.stringify(result)).not.toMatch(/controlled|Private body|After:|providerFailure/);
+  expect(result).not.toHaveProperty("data.providerFailure");
+  expect(JSON.stringify(result)).not.toMatch(/controlled|Private body|After:/);
 });
 
 it("preserves a PR Late refusal discovered during final GitHub admission", async () => {
