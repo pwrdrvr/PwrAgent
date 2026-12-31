@@ -481,6 +481,10 @@ vi.mock("../shell/ipc/operator-requests-ipc", () => ({
   registerOperatorRequestIpcHandlers: vi.fn(),
 }));
 
+vi.mock("../shell/ipc/project-search-ipc", () => ({
+  registerProjectSearchIpcHandlers: vi.fn(),
+}));
+
 vi.mock("../shell/ipc/resource-checkout-ipc", () => ({
   registerResourceCheckoutIpcHandlers: vi.fn(),
 }));
@@ -884,6 +888,7 @@ vi.mock("../app-server/backend-registry", () => { const mocked = {
     setMessagingAgentToolService: setMessagingAgentToolServiceMock,
     setKnowledgeService: vi.fn(),
     setEmbeddingAgentTool: vi.fn(),
+    setProjectSearchTool: vi.fn(),
     setMessagingWorkingUpdatesSettings: setMessagingWorkingUpdatesSettingsMock,
     setPwrAgentAppManagementHandler: setPwrAgentAppManagementHandlerMock,
     getAppManagementRuntimeId: vi.fn(() => "fixture-runtime"),
@@ -1087,6 +1092,7 @@ describe("bootstrapApp", async () => {
     const handlers = [
       "registry.setKnowledgeService",
       "registry.setEmbeddingAgentTool",
+      "registry.setProjectSearchTool",
       "registry.setCreationNavigationReader",
       "federation.setRemoteProjectService",
       ...coreHandlers,

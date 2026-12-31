@@ -1854,6 +1854,7 @@ export class DesktopBackendRegistry {
   workflowHandler?: WorkflowHandler;
   scriptHandler?: ScriptHandler;
   private readEmbeddingAgentTool?: () => import("../agent-tools/agent-tool-definition").AgentToolDefinition | undefined;
+  private projectSearchTool?: import("../agent-tools/agent-tool-definition").AgentToolDefinition;
   private openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
   private factoryHandler?: PwrAgentFactoryHandler;
   private researchHandler?: ResearchAgentHandler;
@@ -3244,6 +3245,7 @@ export class DesktopBackendRegistry {
       get scriptSdk() { return registry.scriptSdk; },
       get knowledgeTools() { return registry.knowledgeTools; },
       get embeddingAgentTool() { return registry.readEmbeddingAgentTool?.(); },
+      get projectSearchTool() { return registry.projectSearchTool; },
       get openAIDecisionsHandler() { return registry.openAIDecisionsHandler; },
       get factoryHandler() { return registry.factoryHandler; },
       get checkoutHandler() { return registry.checkoutHandler; },
@@ -4057,6 +4059,10 @@ export class DesktopBackendRegistry {
     read: () => import("../agent-tools/agent-tool-definition").AgentToolDefinition | undefined,
   ): void {
     this.readEmbeddingAgentTool = read;
+  }
+
+  setProjectSearchTool(tool: import("../agent-tools/agent-tool-definition").AgentToolDefinition): void {
+    this.projectSearchTool = tool;
   }
 
   // Installed by the owner once the profile state database is open.
@@ -12811,6 +12817,7 @@ export class DesktopBackendRegistry {
       routingTools: this.routingTools,
       knowledgeTools: this.knowledgeTools,
       embeddingAgentTool: this.readEmbeddingAgentTool?.(),
+      projectSearchTool: this.projectSearchTool,
       openAIDecisionsHandler: this.openAIDecisionsHandler,
       factoryHandler: this.factoryHandler,
       researchHandler: this.advertisedResearchHandler,
@@ -23453,6 +23460,7 @@ export class DesktopBackendRegistry {
         routingTools: this.routingTools,
         knowledgeTools: this.knowledgeTools,
         embeddingAgentTool: this.readEmbeddingAgentTool?.(),
+        projectSearchTool: this.projectSearchTool,
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         factoryHandler: this.factoryHandler,
         researchHandler: this.advertisedResearchHandler,
@@ -27832,6 +27840,7 @@ export class DesktopBackendRegistry {
         routingTools: this.routingTools,
         knowledgeTools: this.knowledgeTools,
         embeddingAgentTool: this.readEmbeddingAgentTool?.(),
+        projectSearchTool: this.projectSearchTool,
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         factoryHandler: this.factoryHandler,
         researchHandler: this.advertisedResearchHandler,

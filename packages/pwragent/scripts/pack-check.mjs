@@ -34,7 +34,7 @@ try {
   const files = new Set(packed.files.map((file) => file.path));
   for (const required of ["package.json", "bin/pwragent.js", "src/cli.js", "src/daemon.js", "dist/index.js", "dist/runtime.json",
     "dist/script-executor.js",
-    "dist/file-outline-worker.js", "dist/automation-savings-worker.js", "dist/storage-maintenance-worker.js",
+    "dist/file-outline-worker.js", "dist/project-search-worker.js", "dist/automation-savings-worker.js", "dist/storage-maintenance-worker.js",
     "dist/claude-session-reader-worker.js", "dist/mcp-connection-bridge.js", "dist/token-miser-hook.js", "dist/outpost-codex-sandbox.js",
     "dist/chunks.json", "dist/THIRD_PARTY_LICENSES", "resources/custom-git-runtime.json", "native/mcp-ipc-relay/main.c",
     "native/mcp-stdio-relay/Cargo.lock", "native/mcp-stdio-relay/Cargo.toml", "native/mcp-stdio-relay/src/main.rs",

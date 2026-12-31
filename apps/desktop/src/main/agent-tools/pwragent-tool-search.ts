@@ -132,6 +132,7 @@ const SEARCH_ALIASES: Record<string, string> = {
   knowledge_note: "remember lesson share note save record edit remove project role fact",
   dreaming_preview: "dreaming preview show scan repeating recurring failures retries errors costly tokens waste tool calls scripts repairs savings improvements",
   workflow_trigger: "start run now dreaming workflow trigger",
+  project_search: "project code codebase repository repo search find where symbol definition function class file grep semantic meaning natural language question docs citations line range",
   decisions_list: "decision decisions registered existing available show prompts models",
   decisions_invoke: "decision decisions decide run evaluate classify classifier judge grade score answer test new input inputsFile outputFile jsonl file batch jev typesafe clef factory PR risk impact evidence coverage",
   decisions_update: "decision decisions edit change revise rubric prompt version",

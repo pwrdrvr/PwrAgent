@@ -53,6 +53,7 @@ import { disposeThreadTodoIpcHandlers, registerThreadTodoIpcHandlers } from "./i
 import { registerThreadPullRequestMergeIpcHandlers } from "./ipc/thread-pull-request-merge-ipc";
 import { registerCodexEnvironmentEditorIpcHandlers } from "./ipc/codex-environment-editor-ipc";
 import { registerResourceCheckoutIpcHandlers } from "./ipc/resource-checkout-ipc";
+import { registerProjectSearchIpcHandlers } from "./ipc/project-search-ipc";
 import { registerOperatorRequestIpcHandlers } from "./ipc/operator-requests-ipc";
 
 import {
@@ -1498,6 +1499,7 @@ function wireOwnerBoundIpcHandlers(ownerServices: OwnerServices): void {
   if (ownerServices.resourceCheckouts && !applicationMenuOffersResources) {
     installApplicationMenu();
   }
+  registerProjectSearchIpcHandlers(ownerServices.searchProject);
   registerFederationIpcHandlers();
   registerIntegratedTerminalIpcHandlers();
   registerMcpConnectionIpcHandlers();
