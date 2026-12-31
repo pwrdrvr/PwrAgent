@@ -35,7 +35,10 @@ export class AntigravityPeerSnapshots {
 
   read(address: string, older: boolean, load: () => Promise<AppServerThreadReplay>) {
     const current = this.views.get(address);
-    if (current) return current.view.read(older, load);
+    if (current) {
+      current.timer.refresh();
+      return current.view.read(older, load);
+    }
     const view = new AntigravityTranscriptView(async () => false);
     if (this.views.size >= 4) {
       const [oldest, entry] = this.views.entries().next().value!;
@@ -78,7 +81,7 @@ export class AntigravityLaunchLinks {
   }
 
   private flush(): void {
-    for (const match of this.message.matchAll(/\[([^\[\]\n]{1,360})\]\(conversation:\/\/([a-fA-F0-9-]{36})\)/gu)) {
+    for (const match of this.message.matchAll(/\[([^[\]\n]{1,360})\]\(conversation:\/\/([a-fA-F0-9-]{36})\)/gu)) {
       if (match[1] === this.role && ACP_CHILD_CONVERSATION_ID.test(match[2]!)) this.links.add(match[2]!);
     }
     this.message = "";
@@ -152,6 +155,10 @@ export async function readAntigravityWorker(params: {
   const replay = normalizer.replay();
   if (!replay.entries.length) throw new Error("Antigravity returned no transcript for this sub-agent.");
   for (const entry of replay.entries) {
+    if (entry.type === "reasoning") {
+      if (entry.createdAt === 0 || entry.completedAt === 0) delete entry.durationMs;
+      if (entry.completedAt === 0) delete entry.completedAt;
+    }
     if (entry.createdAt === 0) delete entry.createdAt;
   }
   for (const message of replay.messages) {

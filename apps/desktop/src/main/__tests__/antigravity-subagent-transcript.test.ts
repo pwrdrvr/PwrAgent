@@ -82,6 +82,19 @@ describe("Antigravity transcript reads", () => {
     expect(replay.entries[0]?.createdAt).toBeUndefined();
   });
 
+  it.each([undefined, 1_798_675_200_000])("never measures an untimed thought from the epoch when the next step is at %s", async (createdAt) => {
+    const load = async (_id: string, observe: (update: Record<string, unknown>) => void) => {
+      observe({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Consider" } });
+      observe({ ...message("Maple"), ...(createdAt ? { createdAt } : {}) });
+    };
+    const replay = await readAntigravityWorker({ ...fixture(), load, conversationId: child });
+    const thought = replay.entries.find(entry => entry.type === "reasoning");
+    expect(thought).toMatchObject({ status: "completed" });
+    expect(thought).not.toHaveProperty("createdAt");
+    expect(thought).not.toHaveProperty("durationMs");
+    expect(thought?.completedAt).toBe(createdAt);
+  });
+
   it("allows a repeated, split link only after local confirmation", async () => {
     const input = fixture([start, message(link(child).slice(0, 15)), message(link(child).slice(15)), message(link(child))]);
     const confirmLink = vi.fn(async () => true);
