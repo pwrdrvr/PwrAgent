@@ -1,29 +1,43 @@
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
+import type { ThreadGitRunner } from "../app-server/thread-git-actions";
 import type { FactoryLaunchInput } from "../factory-automatic-scheduler";
 import { localDeliveryGit, rawDeliveryGit } from "./factory-local-delivery";
 
 type Range = { headOid: string; baseOid: string };
 type Target = Range & Pick<FactoryLaunchInput, "worktreePath">;
 
-export async function launchFork(cwd: string, { headOid, baseOid }: Range) {
+export async function launchFork(cwd: string, { headOid, baseOid }: Range, git: ThreadGitRunner = localDeliveryGit) {
   if (!isGitObjectId(headOid) || !isGitObjectId(baseOid)) throw new Error("Invalid Factory commit range.");
-  const fork = await localDeliveryGit(cwd, ["merge-base", "--all", baseOid, headOid]);
+  const fork = (await git(cwd, ["merge-base", "--all", baseOid, headOid])).trim();
   if (!isGitObjectId(fork) || fork === headOid) throw new Error("Confirm a unique merge base with work ahead.");
   return fork;
 }
 
 // Raw tree deltas include both blob IDs and modes. Whitespace, binary, rename,
 // symlink and submodule changes must not disappear into a stable patch ID.
-export async function launchDelta(cwd: string, from: string, to: string) {
+export async function launchDelta(
+  cwd: string, from: string, to: string, git: ThreadGitRunner = localDeliveryGit,
+  format: "raw" | "name-status" = "raw",
+) {
   if (!isGitObjectId(from) || !isGitObjectId(to)) throw new Error("Invalid Factory commit range.");
-  const raw = await localDeliveryGit(cwd, [
-    "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--raw", "--no-abbrev",
+  // Verification only needs paths. Keep a status before each NUL-delimited
+  // name so trimming Git output cannot strip a leading space from a path.
+  const details = format === "raw" ? ["--raw", "--no-abbrev"] : ["--name-status"];
+  const raw = await git(cwd, [
+    "diff", "--no-ext-diff", "--no-textconv", "--no-renames", ...details,
     "--ignore-submodules=none", "-z", from, to, "--",
   ]);
   const fields = raw.split("\0");
   if (fields.pop() !== "" || fields.length % 2 || raw.includes("\ufffd")) throw new Error("Cannot prove the branch delta.");
   const changes = new Map<string, string>();
-  for (let i = 0; i < fields.length; i += 2) changes.set(fields[i + 1]!, fields[i]!);
+  for (let i = 0; i < fields.length; i += 2) {
+    const detail = fields[i]!;
+    const path = fields[i + 1]!;
+    if (!detail || !path || changes.has(path) || (format === "name-status" && !/^[ADMT]$/.test(detail))) {
+      throw new Error("Cannot prove the branch delta.");
+    }
+    changes.set(path, detail);
+  }
   return changes;
 }
 

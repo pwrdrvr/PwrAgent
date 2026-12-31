@@ -49,6 +49,8 @@ export interface FactoryLaunchInput {
   reconcileOnly?: boolean;
   /** Check immediately before every effect. Rejects if this observation is stale. */
   authorize: () => Promise<void>;
+  /** Recheck the local lease and durable claim synchronously after awaited validation. */
+  assertClaim?: () => void;
   authorizeReserved?: (reservation: FactoryLaunchReservation) => Promise<void>;
 }
 
@@ -417,6 +419,16 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
       if (!run || !isDeepStrictEqual(run, read(item))) return;
       const claimed = run;
       let waiting: FactoryLaunchHeld | undefined;
+      const assertClaim = (live: FactoryProjectSetupSnapshot, reservation?: FactoryLaunchReservation) => {
+        const latest = read(item);
+        if (held({ ...item, run: latest }, now())) {
+          waiting = new FactoryLaunchHeld("Factory was paused during this step.");
+          throw waiting;
+        }
+        if (disposed || !ports.ready(item, live, reservation) || !sameWork(latest, claimed)) {
+          throw new Error("The thread or its Factory claim changed. Refresh the workflow.");
+        }
+      };
       const authorize = async (reservation?: FactoryLaunchReservation) => {
         try {
           await authorizeStep(reservation);
@@ -455,17 +467,14 @@ export function createFactoryAutomaticScheduler(ports: FactoryAutomaticScheduler
         const blocked = await ports.confirm(item, selection, reservation);
         if (blocked) throw new Error(blocked.reason);
         checkReservation();
-        const latest = read(item);
-        if (held({ ...item, run: latest }, now())) throw new FactoryLaunchHeld("Factory was paused during this step.");
-        if (disposed || !ports.ready(item, live, reservation) || !sameWork(latest, claimed)) {
-          throw new Error("The thread or its Factory claim changed. Refresh the workflow.");
-        }
+        assertClaim(live, reservation);
       };
       const input: FactoryLaunchInput = {
         item: { ...item, run }, backend, threadId, projectKey, ownerProjectKey: projectKey, baseBranch,
         step, approved, branch, worktreePath, headOid, baseOid, policyKey, reconcileOnly: selection.reconcileOnly,
         automation: setup.automation, codingBudget: setup.codingBudget, openPrAuthority: setup.openPrAuthority, planDigest,
         claimId: claim.claimId, resume: Boolean(previous),
+        assertClaim: () => assertClaim(setup),
         authorize: () => authorize(), authorizeReserved: (reservation) => authorize(reservation),
       };
       const result = failure || (selection.reconcileOnly && step.kind === "verify"

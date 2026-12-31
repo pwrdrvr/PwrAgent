@@ -8,7 +8,8 @@ import {
   type FactoryWorkflowCompletedStep,
 } from "@pwragent/shared/factory-workflow";
 import type { FactoryLaunchInput, FactoryLaunchResult } from "../factory-automatic-scheduler";
-import { FactoryCheckError, factoryLaunchChecks, insideDirectory, type FactoryCheckPorts, type FactoryCheckTarget } from "./factory-launch-checks";
+import { factoryLaunchChecks, type FactoryCheckPorts, type FactoryCheckTarget } from "./factory-launch-checks";
+import { FactoryCheckError, insideDirectory } from "./factory-launch-inputs";
 
 export interface FactoryRecoveryVerifyInput extends FactoryCheckTarget {
   claimId: string;
@@ -123,6 +124,22 @@ function checkCancellation(input: FactoryCheckTarget) {
   if (input.signal?.aborted) throw new FactoryCheckError("Verification was cancelled.");
 }
 
+async function prepareChecks(input: FactoryCheckTarget & { authorize: () => Promise<void> }, checks: FactoryCheckPorts) {
+  checkCancellation(input);
+  const { commands, confirm } = await checks.prepare(input);
+  return {
+    commands,
+    authorize: async () => {
+      await input.authorize();
+      checkCancellation(input);
+      // Owner validation can await review and reservation. Reconfirm every
+      // mutable input afterwards, even when reopening a signed receipt.
+      await confirm();
+      checkCancellation(input);
+    },
+  };
+}
+
 /** Each subprocess requires current authority. Re-read the Git and check
  * inputs after every exit, including the last one, before issuing a proof. */
 export async function runFactoryChecks(
@@ -130,12 +147,11 @@ export async function runFactoryChecks(
   checks: FactoryCheckPorts,
   record: (entry: CheckLog) => void,
 ) {
-  checkCancellation(input);
-  const commands = await checks.inspect(input);
+  const { commands, authorize } = await prepareChecks(input, checks);
   if (!commands.length) throw new FactoryCheckError("No trusted verification commands.");
   for (const args of commands) {
-    await input.authorize();
-    checkCancellation(input);
+    await authorize();
+    input.assertClaim?.();
     const output = await checks.run(input.worktreePath, args, input.signal);
     const command = ["pnpm", ...args].join(" ");
     record({
@@ -144,10 +160,9 @@ export async function runFactoryChecks(
     });
     checkCancellation(input);
     if (output.exitCode !== 0) throw new FactoryCheckError(command + " failed (exit " + output.exitCode + ").");
-    if (!isDeepStrictEqual(commands, await checks.inspect(input))) throw new FactoryCheckError("Verification policy changed.");
   }
-  await input.authorize();
-  checkCancellation(input);
+  await authorize();
+  input.assertClaim?.();
   return commands;
 }
 
@@ -160,6 +175,7 @@ export function createFactoryLaunchVerify(options: { evidenceDir: string; checks
       checkCancellation(input);
       const result = await verifyClaim(input, existing);
       checkCancellation(input);
+      input.assertClaim?.();
       return result;
     } catch (error) {
       if (error instanceof FactoryCheckError) throw error;
@@ -194,13 +210,15 @@ export function createFactoryLaunchVerify(options: { evidenceDir: string; checks
       });
       const { body, signature } = JSON.parse(raw) as { body: RecordBody; signature: string };
       if (sign(body, key) !== signature) throw new FactoryCheckError("The local verification signature is invalid.");
-      const result = completion(input, body, signature, await checks.inspect(input));
+      const { commands, authorize } = await prepareChecks(input, checks);
+      const result = completion(input, body, signature, commands);
       if (existing && (!isDeepStrictEqual(result.verification, existing.verification)
         || existing.headOid !== result.headOid || existing.baseOid !== result.baseOid
         || existing.policyKey !== result.policyKey || existing.reviewedHeadOid !== result.reviewedHeadOid)) {
         throw new FactoryCheckError("The verification receipt no longer matches this launch.");
       }
-      await input.authorize();
+      await authorize();
+      input.assertClaim?.();
       return result;
     }
 
@@ -208,6 +226,7 @@ export function createFactoryLaunchVerify(options: { evidenceDir: string; checks
     let commands: string[][] = [];
     try {
       commands = await runFactoryChecks(input, checks, (log) => body.logs.push(log));
+      input.assertClaim?.();
     } catch (error) {
       body.failure = error instanceof FactoryCheckError ? error.message : "Verification could not finish.";
       body.failure += " See verification " + path.basename(claim) + ".";

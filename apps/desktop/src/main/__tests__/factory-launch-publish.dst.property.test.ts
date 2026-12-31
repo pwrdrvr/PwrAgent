@@ -24,6 +24,10 @@ vi.mock("node:fs/promises", async (original) => {
   const fs = await original<typeof import("node:fs/promises")>();
   return {
     ...fs,
+    unlink: async (path: string) => {
+      if (!String(path).replaceAll("\\", "/").startsWith("/profile/publication/")) return fs.unlink(path);
+      if (!files.delete(path)) throw new Error("missing");
+    },
     mkdir: async (path: string) => String(path).replaceAll("\\", "/") === "/profile/publication" ? undefined : fs.mkdir(path),
     readFile: async (path: string) => {
       if (!String(path).replaceAll("\\", "/").startsWith("/profile/publication/")) return fs.readFile(path);
@@ -40,6 +44,42 @@ vi.mock("node:fs/promises", async (original) => {
 
 beforeEach(() => files.clear());
 
+it("retries a pre-dispatch disconnect once and retains an uncertain rewrite", async () => {
+  const input = checkpoint();
+  input.step = { id: "rebase", kind: "rebase", gate: "auto", label: "Refresh" };
+  const { ports } = recordingForge(input, "/profile");
+  let reads = 0;
+  let writes = 0;
+  const git: ThreadGitRunner = async (_, args) => {
+    switch (args[0]) {
+      case "remote": return "https://github.com/test/demo.git";
+      case "status": return "# branch.oid " + input.headOid + "\n# branch.head topic\n";
+      case "fetch": case "config": case "rev-list": return "";
+      case "rev-parse": return input.baseOid;
+      case "ls-remote":
+        if (++reads === 2) throw new Error("offline");
+        return input.baseOid + "\trefs/heads/main";
+      case "--no-replace-objects":
+        if (args[1] === "merge-base") return "c".repeat(40);
+        if (args[1] === "log") return "G";
+        if (args[1] === "diff") return args.at(-2) === input.baseOid ? "M\0package.json\0" : "M\0topic.txt\0";
+        break;
+      case "-c":
+        if (!args.includes("rebase")) break;
+        writes++;
+        throw new Error("lost reply");
+    }
+    throw new Error(args.join(" "));
+  };
+  const attempt = (claimId: string) => createFactoryLaunchPublisher({ ...ports, git }).advance({ ...input, claimId });
+  expect(await attempt("first")).toMatchObject({ status: "blocked", reason: "offline" });
+  expect(writes).toBe(0);
+  expect(await attempt("retry")).toMatchObject({ status: "blocked", reason: expect.stringContaining("Local rebase stopped") });
+  expect(writes).toBe(1);
+  expect(await attempt("uncertain")).toMatchObject({ status: "blocked", reason: expect.stringContaining("already started") });
+  expect(writes).toBe(1);
+});
+
 function simulation(schedule = async (_label: string) => {}, input = checkpoint()) {
   const { state, ports } = recordingForge(input, "/profile");
   const model = { remote: "", base: input.baseOid, pushes: 0, starts: 0, revoked: false, dirty: false };
@@ -50,11 +90,13 @@ function simulation(schedule = async (_label: string) => {}, input = checkpoint(
       case "remote": return "https://github.com/test/demo.git";
       case "fetch": return "";
       case "rev-parse": return model.base;
-      case "merge-base": return model.base;
       case "diff": return "topic.txt\0";
       case "ls-remote": return (args.includes("refs/heads/main") ? `${model.base}\trefs/heads/main\n` : "") + (model.remote ? `${model.remote}\trefs/heads/topic` : "");
       case "status": return `# branch.oid ${input.headOid}\n# branch.head topic\n` + (model.dirty ? "? mine" : "");
-      case "--no-replace-objects": return "G";
+      case "--no-replace-objects":
+        if (args[1] === "merge-base") return model.base;
+        if (args[1] === "diff") return "M\0topic.txt\0";
+        return "G";
       case "show": return "fix(tests): cover publication";
       case "ls-tree": return "";
       case "push":
@@ -79,6 +121,14 @@ function simulation(schedule = async (_label: string) => {}, input = checkpoint(
   });
   return { publisher, input, state, model, ports };
 }
+
+it.each(["investigate", "review"])("holds refresh without current %s evidence before touching Git", async (stepId) => {
+  const { input, publisher, model } = simulation();
+  input.step = { id: "rebase", kind: "rebase", label: "Refresh", gate: "auto" };
+  input.item.run!.done = input.item.run!.done.filter(row => row.stepId !== stepId);
+  await expect(publisher().advance(input)).resolves.toMatchObject({ status: "blocked", reason: expect.stringContaining(stepId) });
+  expect(model.starts).toBe(0);
+});
 
 it.each(["open_pr", "rebase", "uncertain"] as const)("reads only the original claim after a policy and base change (%s)", async (kind) => {
   const { publisher, input, state, model } = simulation();
