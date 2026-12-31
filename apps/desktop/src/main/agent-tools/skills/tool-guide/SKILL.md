@@ -6,7 +6,8 @@ description: Choose PwrAgent tools for threads, delegation, machines, messaging,
 # PwrAgent tool guide
 
 Use the advertised tool description and input schema for each call.
-In Codex Code Mode, when a tool such as handoff_task or start_review lists idempotencyKey, pass a unique nonblank string of up to 256 characters in the same object as task or target. Reuse it only to retry the same call in this turn. A second argument is ignored and _meta inside the input is invalid.
+In Codex Code Mode, this retry rule applies only to create_instance_thread, handoff_task, move_thread_workspace, research_assign, research_start, research_update and start_review. Pass a unique nonblank idempotencyKey of up to 256 characters in the same object as the other arguments. Reuse it only to retry that operation in this turn. Code Mode ignores a second argument and these tools reject _meta inside the input.
+For resource_checkout_status, pass the original request's resourceId and idempotencyKey to look up the existing receipt. Checkout keys are limited to 160 characters.
 Use search_threads with contentMode=metadata to find a thread by title, project, or recent activity.
 Set contentMode=available when the lookup depends on text inside a local transcript.
 Use get_thread_status for compact state.
