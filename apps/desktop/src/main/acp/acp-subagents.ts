@@ -114,6 +114,15 @@ function readToolCallId(update: Record<string, unknown>): string | undefined {
   return readTrimmedString(update, "toolCallId", "tool_call_id", "id", "itemId", "item_id");
 }
 
+/** Tool calls from a worker are relayed on the parent's session. */
+export function antigravityWorkerConversationId(update: Record<string, unknown>): string | undefined {
+  const id = readToolCallId(update);
+  const separator = id?.lastIndexOf(":") ?? -1;
+  if (!id || separator < 0) return undefined;
+  const conversation = id.slice(0, separator);
+  return ACP_CHILD_CONVERSATION_ID.test(conversation) ? conversation : undefined;
+}
+
 function readToolName(update: Record<string, unknown>): string | undefined {
   const direct = readTrimmedString(update, "name");
   if (direct) {
@@ -807,13 +816,8 @@ export class AcpSubAgentTracker {
    */
   observeStep(update: Record<string, unknown>): boolean {
     if (readUpdateKind(update) !== "tool_call") return false;
-    const toolCallId = readToolCallId(update);
-    const separator = toolCallId?.lastIndexOf(":") ?? -1;
-    if (!toolCallId || separator < 0) return false;
-    const conversationId = toolCallId.slice(0, separator);
-    // Antigravity names a child conversation by UUID; a parent call id that
-    // merely contains a colon is the parent's own step.
-    if (!ACP_CHILD_CONVERSATION_ID.test(conversationId)) return false;
+    const conversationId = antigravityWorkerConversationId(update);
+    if (!conversationId) return false;
     let agentId = this.byConversationId.get(conversationId) ?? this.stepConversations.get(conversationId);
     if (!agentId) {
       // Only running launches are candidates: a scan of the running set, not

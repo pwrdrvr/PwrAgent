@@ -1,5 +1,7 @@
 import { CompactTurnSteerDeferred } from "@pwragent/owner-core/thread-steer-submission-lifecycle";
 import { acpTurnError } from "./acp-turn-error.js";
+import { AntigravityExecutorError, AntigravityExecutorWatch } from "./antigravity-executor-watch.js";
+import { antigravityWorkerConversationId } from "./acp-subagents.js";
 import { AntigravitySchedules, type ScheduleView } from "./antigravity-schedules.js";
 import { GrokSessionPrompts, GrokTurnTargetChanged, isGrokWakeFailure, isGrokWakePrompt } from "./grok-native-turn.js";
 import { ThreadTurnQueueDispatchBusy } from "@pwragent/owner-core/thread-turn-queue";
@@ -550,6 +552,7 @@ type AcpActiveTurn = {
   cancelBeforePrompt?: () => void;
   cancelDelivery?: Promise<void>;
   cancelDelivered?: true;
+  executor?: AntigravityExecutorWatch;
   onTerminalUpdate?: (error?: Error) => void;
   openCodeProviderError?: Error;
   openCodePromptId?: string;
@@ -657,6 +660,7 @@ export type AcpAgentClientOptions = {
   store: AcpSessionStoreLike;
   transport: AcpJsonRpcTransport;
   now?: () => number;
+  scheduleExecutorExpiry?: (expire: () => void) => () => void;
   onUnknownModel?: () => void;
   onSessionStartError?: (error: unknown) => Promise<void>;
   onAntigravitySchedules?: (sessionId: string, view: ScheduleView, navigationChanged: boolean) => void;
@@ -2067,6 +2071,7 @@ export class AcpAgentClient {
     this.sessionAdditionalDirectories.clear();
     this.openUrlElicitations.clear();
     for (const activeTurn of this.activeTurns.values()) {
+      activeTurn.executor?.pause();
       if (activeTurn.terminalResponseGraceTimer) {
         clearTimeout(activeTurn.terminalResponseGraceTimer);
         activeTurn.terminalResponseGraceTimer = undefined;
@@ -2385,7 +2390,7 @@ export class AcpAgentClient {
     interjectionId: string;
   }): Promise<{ delivery: "currentTurn" }> {
     const activeTurn = this.activeTurns.get(params.sessionId);
-    if (!activeTurn || !activeTurn.promptDispatched) {
+    if (!activeTurn || !activeTurn.promptDispatched || activeTurn.executor?.error) {
       throw new Error("The Antigravity turn finished before steering was accepted");
     }
     if (params.expectedTurnId && activeTurn.turnId !== params.expectedTurnId) {
@@ -2482,6 +2487,9 @@ export class AcpAgentClient {
       replacementReady: replacementReady.promise,
       accept: () => {
         replacementReady.resolve(true);
+        activeTurn.executor?.pause();
+        activeTurn.executor = new AntigravityExecutorWatch(this.options.scheduleExecutorExpiry);
+        nextPrompt = Promise.race([nextPrompt, activeTurn.executor.expired]);
         adoptSteer();
       },
       reject: (error) => {
@@ -2950,8 +2958,12 @@ export class AcpAgentClient {
         onDispatch: () => { observeQuota = this.options.observePromptQuota?.(params.sessionId); },
       });
       result = await promptRequest;
+      if (activeTurn.cancelDelivery && activeTurn.executor?.error) result = { stopReason: "cancelled" };
       const responseError = this.promptResponseError(params.sessionId, result);
       if (responseError) {
+        if (promptMayStillBeRunning(responseError)) {
+          await this.cancelSessionOperation(params.sessionId).catch(() => undefined);
+        }
         throw responseError;
       }
     } catch (error) {
@@ -3521,11 +3533,11 @@ export class AcpAgentClient {
         ) {
           return;
         }
-        const cancelled = promptWasCancelled(result);
+        let cancelled = promptWasCancelled(result) || Boolean(activeTurn.cancelDelivery && activeTurn.executor?.error);
         if (cancelled) this.schedules.get(params.sessionId)?.cancelPrompt();
         if (activeTurn.pendingSteerHandoff) {
           const handoff = activeTurn.pendingSteerHandoff;
-          if (!activeTurn.terminalResponseGraceStarted && isAntigravityPromptEndTurn(result)) {
+          if (!cancelled && !activeTurn.terminalResponseGraceStarted && isAntigravityPromptEndTurn(result)) {
             // Natural completion and a handoff can have the same response.
             // Adopt synchronously before applying the replacement's first update.
             handoff.confirm = () => {
@@ -3537,7 +3549,22 @@ export class AcpAgentClient {
               activeTurn.promptGeneration = handoff.nextGeneration;
               handoff.accept();
             };
-            if (await handoff.replacementReady) {
+            // The old RPC has already resolved. Keep the warning deadline
+            // live until the replacement actually takes ownership.
+            const outgoingError = activeTurn.executor?.error;
+            const ready = activeTurn.executor
+              ? await Promise.race([handoff.replacementReady, activeTurn.executor.expired])
+              : await handoff.replacementReady;
+            const warning = activeTurn.executor?.error;
+            // Read Stop first. Rejecting the handoff can send its own cancel.
+            cancelled = Boolean(warning && activeTurn.cancelDelivery);
+            if (warning && activeTurn.pendingSteerHandoff === handoff
+              && (ready === "expired" || warning !== outgoingError)) {
+              activeTurn.pendingSteerHandoff = undefined;
+              // The replacement was dispatched. A diagnostic cannot prove it
+              // was refused, so hold the message for review instead of resending.
+              handoff.reject(warning);
+            } else if (ready === true) {
               if (
                 !this.disposed
                 && this.activeTurns.get(sessionId) === activeTurn
@@ -3545,6 +3572,9 @@ export class AcpAgentClient {
                 && activeTurn.pendingSteerHandoff === handoff
               ) {
                 handoff.confirm();
+                // The replacement settled without an update, so the warning
+                // is still the last thing this turn reported.
+                if (activeTurn.executor) activeTurn.executor.error = warning;
               }
               return;
             }
@@ -3555,10 +3585,11 @@ export class AcpAgentClient {
             ) {
               return;
             }
+            if (cancelled) this.schedules.get(sessionId)?.cancelPrompt();
           } else {
             activeTurn.pendingSteerHandoff = undefined;
             handoff.reject(
-              new Error(cancelled
+              activeTurn.executor?.error ?? new Error(cancelled
                 ? "The active Antigravity turn was cancelled before steering was accepted"
                 : "The active Antigravity turn finished before steering was accepted"),
             );
@@ -3595,7 +3626,8 @@ export class AcpAgentClient {
             : undefined;
           throw activeTurn.openCodeSteerFailure;
         }
-        const responseError = activeTurn.openCodeProviderError ?? this.promptResponseError(sessionId, result)
+        const responseError = activeTurn.openCodeProviderError
+          ?? (cancelled ? undefined : this.promptResponseError(sessionId, result))
           ?? openCodeSteerResults.reduce<Error | undefined>(
             (first, steerResult) => first ?? this.promptResponseError(sessionId, steerResult),
             undefined,
@@ -3669,6 +3701,7 @@ export class AcpAgentClient {
               clearTimeout(activeTurn.terminalResponseGraceTimer);
               activeTurn.terminalResponseGraceTimer = undefined;
             }
+            activeTurn.executor?.pause();
             this.activeTurns.delete(sessionId);
             this.resolveReadyTransfer(sessionId);
             if (!this.disposed) {
@@ -3706,6 +3739,7 @@ export class AcpAgentClient {
           ) {
             return;
           }
+          if (error instanceof AntigravityExecutorError) this.schedules.get(sessionId)?.cancelPrompt();
         }
         while (activeTurn.pendingOpenCodeSteerPrompts?.size) {
           const batch = [...activeTurn.pendingOpenCodeSteerPrompts];
@@ -4475,12 +4509,37 @@ export class AcpAgentClient {
     }
     if (this.dialect.id === "grok" && this.routeGrokPromptUpdate(sessionId, params, update, updateKind, fromSessionLoad, loadState)) return;
     const activeTurn = fromSessionLoad && this.dialect.id === "grok" ? undefined : this.activeTurns.get(sessionId);
-    if (!fromSessionLoad && (
+    const liveExecutor = fromSessionLoad ? undefined : activeTurn?.executor;
+    const executorChunk = liveExecutor && updateKind === "agent_message_chunk" ? readUpdateText(update) : undefined;
+    let confirmsSteer = true;
+    if (liveExecutor) {
+      if (updateKind === "agent_message_chunk") {
+        if (executorChunk) confirmsSteer = liveExecutor.append(update.messageId ?? update.message_id, executorChunk);
+        if (this.pendingPermissionRequests.has(sessionId)) liveExecutor.pause();
+      } else if (updateKind === "agent_thought_chunk") {
+        liveExecutor.progress();
+      } else if (updateKind === "tool_call" || updateKind === "tool_call_update") {
+        // A worker's calls arrive on its parent's session, and a call that
+        // ends says nothing about the executor. Neither proves recovery.
+        if (antigravityWorkerConversationId(update)) {
+          confirmsSteer = false;
+        } else if (updateKind === "tool_call" || update.status === "in_progress") {
+          liveExecutor.progress();
+        } else {
+          liveExecutor.extend();
+        }
+      }
+    }
+    if (!fromSessionLoad && confirmsSteer && (
       updateKind === "agent_message_chunk"
       || updateKind === "agent_thought_chunk"
       || updateKind === "tool_call"
     )) {
       activeTurn?.pendingSteerHandoff?.confirm?.();
+      // The replacement's watch must know this message has already started.
+      if (executorChunk && activeTurn?.executor !== liveExecutor) {
+        activeTurn?.executor?.append(update.messageId ?? update.message_id, executorChunk);
+      }
     }
     if (loadState?.restoringAntigravityMode
       && (updateKind === "current_mode_update" || updateKind === "config_option_update")) {
@@ -5854,6 +5913,7 @@ export class AcpAgentClient {
     if (this.disposed) {
       throw new Error("ACP client has been disposed.");
     }
+    this.activeTurns.get(sessionId)?.executor?.pause();
     this.pendingPermissionRequests.set(
       sessionId,
       (this.pendingPermissionRequests.get(sessionId) ?? 0) + 1,
@@ -5864,7 +5924,10 @@ export class AcpAgentClient {
     } finally {
       const remaining = (this.pendingPermissionRequests.get(sessionId) ?? 1) - 1;
       if (remaining > 0) this.pendingPermissionRequests.set(sessionId, remaining);
-      else this.pendingPermissionRequests.delete(sessionId);
+      else {
+        this.pendingPermissionRequests.delete(sessionId);
+        this.activeTurns.get(sessionId)?.executor?.arm();
+      }
       if (!this.disposed) this.touchSession(sessionId);
       this.resolveReadyTransfer(sessionId);
     }
@@ -6865,6 +6928,9 @@ export class AcpAgentClient {
     }
     const activeTurn: AcpActiveTurn = {
       reply: new AcpAssistantReply(),
+      executor: this.options.backendId === "acp:antigravity"
+        ? new AntigravityExecutorWatch(this.options.scheduleExecutorExpiry)
+        : undefined,
       turnId,
       promptGeneration: 1,
     };
@@ -7049,6 +7115,7 @@ export class AcpAgentClient {
     return Promise.race([
       sendPrompt(),
       terminalResponseGuard,
+      ...(activeTurn?.executor ? [activeTurn.executor.expired] : []),
       localCancellation,
     ]);
   }
@@ -7070,6 +7137,7 @@ export class AcpAgentClient {
     turnId?: string;
   } {
     const activeTurn = this.activeTurns.get(sessionId);
+    activeTurn?.executor?.pause();
     if (activeTurn?.terminalResponseGraceTimer) {
       clearTimeout(activeTurn.terminalResponseGraceTimer);
       activeTurn.terminalResponseGraceTimer = undefined;
@@ -7129,6 +7197,7 @@ export class AcpAgentClient {
       return;
     }
     const activeTurn = this.activeTurns.get(sessionId);
+    if (activeTurn?.executor?.error) return activeTurn.executor.error;
     if (activeTurn?.reply.hasText) {
       return acpAssistantTextError(this.options.backendId, activeTurn.reply.finalMessage);
     }
@@ -8146,6 +8215,7 @@ class AcpPromptNotClosedError extends Error {}
  */
 function promptMayStillBeRunning(error: unknown): boolean {
   return error instanceof AcpPromptNotClosedError
+    || (error instanceof AntigravityExecutorError && error.promptStillOpen)
     || (error instanceof Error
       && error.message.startsWith("json-rpc timeout: session/prompt"));
 }

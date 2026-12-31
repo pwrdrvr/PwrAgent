@@ -2,7 +2,7 @@ import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-ser
 
 export class AcpAssistantTextError extends Error {
   // The original line belongs in notifications and rollout history only.
-  readonly sessionMessage = "Antigravity reported an API error.";
+  readonly sessionMessage: string = "Antigravity reported an API error.";
 }
 
 // The final message can start a warning even when padding at a message
