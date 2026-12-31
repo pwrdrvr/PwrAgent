@@ -8,6 +8,7 @@ import * as settings from "../settings/desktop-settings-singleton";
 import { buildForgePrToolDefinitions } from "../agent-tools/pwragent-forge-pr-agent-tools";
 import { prepareFactoryLaunchCreate } from "../factory-launch-ingress";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
+import { ctx, harness, json } from "./github-pr-tool-test-fixture";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -85,6 +86,20 @@ it("keeps private enrollment read errors out of the final create check", async (
     async () => undefined, async () => [])).rejects.toMatchObject({
     code: "cancelled", message: "Cannot confirm PR Late enrollment.",
   });
+});
+
+it("cancels a failed enrollment reread without putting GitHub on cooldown", async () => {
+  const { client, calls } = harness(() => json([]));
+  let reads = 0;
+  const prepareCreate = () => prepareFactoryLaunchCreate(() => {
+    if (++reads === 2) throw new Error("private config path");
+    return undefined;
+  }, { ...context, repository, head: "topic" }, async () => undefined, async () => []);
+  const scope = ctx({ repository, prepareCreate });
+  const create = client.execute("create_pull_request", { title: "Fix", base: "main", head: "topic" }, scope);
+  await expect.soft(create).rejects.toMatchObject({ code: "cancelled", message: "Cannot confirm PR Late enrollment." });
+  expect(calls).toHaveLength(0);
+  await expect(client.execute("list_pull_requests", {}, scope)).resolves.toMatchObject({ pullRequests: [] });
 });
 
 it("preserves ordinary create_pull_request for a project in observation mode", async () => {

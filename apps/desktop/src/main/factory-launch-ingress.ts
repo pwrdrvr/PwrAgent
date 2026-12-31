@@ -25,6 +25,10 @@ function enrollmentSnapshot(config: Config | undefined) {
   }));
 }
 
+function enrollmentFailure() {
+  return new ForgeReadError("cancelled", "Cannot confirm PR Late enrollment.");
+}
+
 export async function prepareFactoryLaunchCreate(
   read: () => Config | undefined,
   target: CreateTarget,
@@ -36,13 +40,21 @@ export async function prepareFactoryLaunchCreate(
     const expected = enrollmentSnapshot(config);
     await guardFactoryLaunchCreatePullRequest(config, target, canonicalKey, items);
     return () => {
-      if (enrollmentSnapshot(read()) !== expected) {
+      // This runs after preparation, inside forge admission. A local read
+      // failure must not start the provider's outage cooldown.
+      let current: string;
+      try {
+        current = enrollmentSnapshot(read());
+      } catch {
+        throw enrollmentFailure();
+      }
+      if (current !== expected) {
         throw new ForgeReadError("cancelled", "PR Late enrollment changed. Refresh the workflow before publishing.");
       }
     };
   } catch (error) {
     if (error instanceof ForgeReadError) throw error;
-    throw new ForgeReadError("cancelled", "Cannot confirm PR Late enrollment.");
+    throw enrollmentFailure();
   }
 }
 
