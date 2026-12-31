@@ -1,7 +1,9 @@
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import * as git from "../app-server/git-executable";
+import { createFactoryAutomaticScheduler } from "../factory-automatic-scheduler";
 import { equivalentLaunchChange } from "../factory/factory-launch-change";
+import { automaticFixture } from "./helpers/factory-automatic-fixture";
 
 const source = { baseOid: "a".repeat(40), headOid: "b".repeat(40) };
 const target = { baseOid: "c".repeat(40), headOid: "d".repeat(40), worktreePath: "/fixture" };
@@ -116,11 +118,45 @@ it.each([
   expect(stream).toHaveBeenCalledOnce();
 });
 
-it("rejects even a newline-aligned prefix when Git stopped or failed after writing it", async () => {
-  const { send, stream } = fixture();
+it.each(["", "diff --git", rebased])("propagates a Git deadline regardless of how much output arrived (%#)", async text => {
+  const { send } = fixture();
   send(branch);
-  send(rebased, 7, true);
-  expect(await compare()).toBe(false);
+  send(text, 7, true);
+  await expect(compare()).rejects.toThrow(/timed out/i);
+});
+
+it("keeps paid receipts and starts no replacement work when the last upstream diff times out", async () => {
+  const { send } = fixture();
+  const { ports, checkout, git: state, item, events } = automaticFixture("ask");
+  ports.owner.reuse = equivalentLaunchChange;
+  const scheduler = createFactoryAutomaticScheduler(ports);
+  try {
+    checkout.headOid = source.headOid;
+    state.baseTipCommit = source.baseOid;
+    scheduler.request();
+    await scheduler.drain();
+    const receipts = item().run?.done;
+    expect(receipts?.map(row => row.stepId)).toEqual(expect.arrayContaining(["investigate", "review"]));
+    const started = events.length;
+
+    checkout.headOid = target.headOid;
+    state.baseTipCommit = target.baseOid;
+    send(branch);
+    send(rebased);
+    send(upstream);
+    send(carried, 7, true);
+    scheduler.request();
+    await scheduler.drain();
+    expect(events).toHaveLength(started);
+    expect(item().run?.done).toEqual(receipts);
+    expect(item().run?.failed?.reason).toMatch(/timed out/i);
+  } finally {
+    scheduler.dispose();
+  }
+});
+
+it("propagates a Git failure after a newline-aligned prefix", async () => {
+  const { send, stream } = fixture();
   send(branch);
   stream.mockImplementationOnce(async (_, __, { onStdout }) => {
     onStdout(rebased);

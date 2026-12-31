@@ -19,8 +19,20 @@ export const rawDeliveryGit: ThreadGitRunner = async (cwd, args, options) => (
 export const localDeliveryGit: ThreadGitRunner = async (cwd, args, options) =>
   (await rawDeliveryGit(cwd, args, options)).trim();
 
-export function streamDeliveryGit(cwd: string, args: string[], onStdout: (chunk: string) => boolean) {
-  return streamGitCommand(cwd, args, { env: gitEnv(), timeout: 10_000, onStdout });
+export async function streamDeliveryGit(cwd: string, args: string[], acceptChunk: (chunk: string) => boolean) {
+  let consumerStopped = false;
+  const result = await streamGitCommand(cwd, args, {
+    env: gitEnv(), timeout: 10_000,
+    onStdout(chunk) {
+      const accepted = acceptChunk(chunk);
+      if (!accepted) consumerStopped = true;
+      return accepted;
+    },
+  });
+  // Git and launcher deadlines also stop the stream. Propagate them so
+  // the scheduler retains paid receipts until it can compare the evidence.
+  if (result.stopped && !consumerStopped) throw new Error("Git timed out while comparing Factory evidence.");
+  return result;
 }
 
 export async function readFactoryLocalBaseRef(git: ThreadGitRunner, projectPath: string): Promise<string | undefined> {
