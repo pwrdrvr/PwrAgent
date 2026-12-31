@@ -211,6 +211,21 @@ wait, with an optional questions tool absent on stock 0.179.0. Set
 `PWRAGENT_MODEL_BENCH_CODEX_DISCOVERY_RESULT` to a new local file to export
 the startup and follow-up byte counts as JSON lines.
 
+The model request lane also runs a separate Codex Code Mode handoff check.
+Run `node scripts/probe-codex-handoff.mjs /absolute/path/to/codex` from the
+repository root with the full Codex installation, including its Code Mode
+host. CI pins `@openai/codex@0.180.0` separately because the 0.169.0 byte
+benchmark client does not expose the modern retry argument. The driver
+starts the real app-server outside the guarded Vitest
+worker. It uses a temporary home, a loopback Responses provider, and a
+disposable desktop registry with a mock Claude backend.
+
+The check reads the generated `handoff_task` declaration and retry instructions
+from `tools.tool_search`, then calls the returned function with one object.
+Repeating the call and replaying the key through MCP metadata must return the
+same child and start one turn. Changed arguments and conflicting keys must
+fail before another child starts.
+
 To measure the Codex agent-tool transport, set `PWRAGENT_MODEL_BENCH_CODEX` to the pinned executable and
 `PWRAGENT_MODEL_BENCH_CODEX_TRANSPORT_RESULT` to a new JSONL file. Run the same test file with
 `-t "over Dynamic Tools and MCP"`. GPT-5.5 uses fresh threads in one checkout in off/on/on/off order.
