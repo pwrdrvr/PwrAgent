@@ -14,7 +14,7 @@ import {
   type ThreadStartupStageChange,
 } from "@pwragent/shared/thread-startup-stages";
 
-const RECEIPT_RETENTION_MS = 24 * 60 * 60 * 1000;
+export const LAUNCH_RECEIPT_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 export class LaunchpadCreationCancelledError extends Error {
   constructor() {
@@ -120,7 +120,7 @@ export class LaunchpadCreationOperations {
   }
 
   private prune(): void {
-    const expiredBefore = this.elapsedNow() - RECEIPT_RETENTION_MS;
+    const expiredBefore = this.elapsedNow() - LAUNCH_RECEIPT_RETENTION_MS;
     for (const [key, at] of this.finishedOperations) {
       if (at >= expiredBefore) break;
       this.finishedOperations.delete(key);

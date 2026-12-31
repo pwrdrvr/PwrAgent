@@ -7,6 +7,7 @@ import { json } from "node:stream/consumers";
 import { setImmediate } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import type { MaterializeDirectoryLaunchpadRequest } from "@pwragent/shared/contracts/agent";
 import { expect, it, vi } from "vitest";
 import { agentToolSuccess } from "../agent-tools/agent-tool-definition";
 import { AgentToolMcpServer, type AgentToolHttpMcpServerConfig } from "../agent-tools/agent-tool-mcp-server";
@@ -23,7 +24,7 @@ import { buildPwrAgentToolGuideDefinition } from "../agent-tools/pwragent-tool-g
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import { LaunchpadCreationOperations } from "../app-server/launchpad-creation-operations";
 import { buildRedirectTodoDedupeKey } from "../app-server/provider-automation-todo-redirect";
-import { launchOperation } from "../federation/connect-start-admission";
+import { createFederationAgentToolsHandler } from "../federation/federation-agent-tools-service";
 import { prepareJsonSchemaValidator } from "../mcp-connections/mcp-gateway-catalog";
 import { createRemoteMcpTransport, listUpstreamTools } from "../mcp-connections/mcp-modern-transport";
 import { MockBackendClient, createOverlayStoreMock } from "./helpers/backend-registry-fixture";
@@ -444,7 +445,7 @@ it("rechecks Codex authority before replaying handoff and instance creation rece
   const { threadWorkspaceService } = registryModules(registry);
   const handoff = vi.fn(async () => ({ ok: true, data: { ...identity, assigned: true } } as const));
   threadWorkspaceService["performHandoffTaskToThread"] = handoff;
-  const operations = new LaunchpadCreationOperations();
+  const owners = new Map(["pwr_a", "pwr_b"].map(id => [id, new LaunchpadCreationOperations()]));
   const create = vi.fn(async () => ({
     backend: "codex", threadId: "child", workMode: "local", executionMode: "default",
   } as const));
@@ -452,15 +453,24 @@ it("rechecks Codex authority before replaying handoff and instance creation rece
     if (request.operation !== "handoff_task") throw new Error("Unexpected operation");
     return threadWorkspaceService.handoffTaskToThread(request);
   });
-  const federation = buildPwrAgentFederationToolRouter(async request => {
-    if (request.operation !== "create_instance_thread") throw new Error("Unexpected operation");
-    const operationId = launchOperation(request.context);
-    if (!operationId) throw new Error("Missing creation identity");
-    const result = await operations.run({ operationId, directoryKey: request.args.projectKey }, undefined, create);
-    return { ok: true, data: {
-      ...result, instanceId: request.args.instanceId, instanceLabel: "Fixture", isLocal: true, groupingMode: "none", message: "Created",
-    } };
-  });
+  const directory = { key: "dir:/repo", kind: "directory", label: "Repo", path: "/repo", threadKeys: [], needsAttentionCount: 0 };
+  const federation = buildPwrAgentFederationToolRouter(createFederationAgentToolsHandler({
+    runtime: () => ({
+      health: async () => ({
+        instanceId: "pwr_viewer",
+        peers: [...owners.keys()].map(id => ({ id, status: "connected", label: id, capabilities: ["thread_navigation"] })),
+      }),
+      remoteNavigationQueryPage: async () => ({ protocol: 2, complete: true, directories: [directory] }),
+      remoteNavigationLaunchpadConfig: async () => ({
+        protocol: 2, directoryKey: directory.key, defaults: { backend: "codex", executionMode: "default", workMode: "local" },
+      }),
+      remoteBackend: ({ instanceId }: { instanceId: string }) => ({
+        materializeDirectoryLaunchpad: (request: MaterializeDirectoryLaunchpadRequest) =>
+          owners.get(instanceId)!.run(request, "pwr_viewer", create),
+      }),
+      mountCreatedThreadOnTurnViewers: async () => [],
+    }) as never,
+  }));
   let allowed = true;
   const owner = new AgentToolMcpServer({
     verifyCodexThreadId: true, resolveCallContext: () => identity,
@@ -479,7 +489,7 @@ it("rechecks Codex authority before replaying handoff and instance creation rece
     await connectClient(client, (await owner.registerClient(identity)).server);
     for (const [name, args, work] of [
       ["handoff_task", { task: "Inspect fixture" }, handoff],
-      ["create_instance_thread", { instanceId: "fixture", projectKey: "repo" }, create],
+      ["create_instance_thread", { instanceId: "pwr_a", projectKey: directory.key, input: "Inspect fixture" }, create],
     ] as const) {
       const call = async (key: string, extra: object = {}, metadata: Record<string, unknown> = { threadId }) => (await client.callTool({
         name, arguments: { ...args, ...extra, idempotencyKey: key }, _meta: metadata,
@@ -497,6 +507,9 @@ it("rechecks Codex authority before replaying handoff and instance creation rece
       expect(await call("first")).toEqual(first);
       if (name === "handoff_task") {
         expect(await call("first", { task: "Different" })).toMatchObject({ code: "invalid_arguments" });
+      } else {
+        expect(await call("first", { input: "Different" })).toMatchObject({ code: "invalid_arguments" });
+        expect(await call("first", { instanceId: "pwr_b" })).toMatchObject({ code: "invalid_arguments" });
       }
       expect(work).toHaveBeenCalledOnce();
       expect(await call("second")).toMatchObject({ threadId: expect.any(String) });

@@ -64,10 +64,10 @@ function placement(peerCount: number, step: (label: string) => Promise<void> = a
       return [];
     },
   });
-  const launch = (callId = "call", input = "go") => handler({
+  const launch = (callId = "call", input = "go", instanceId = "pwr_owner") => handler({
     context: { backend: "codex", threadId: "parent", turnId: "turn", callId },
     operation: "create_instance_thread",
-    args: { instanceId: "pwr_owner", projectKey: directory.key, input,
+    args: { instanceId, projectKey: directory.key, input,
       attachments: [{ sourcePath: path.resolve("example.txt") }] },
   });
   return { state, work, admissions, launch };
@@ -87,10 +87,24 @@ it.each(["fullAccess", "active"] as const)("rechecks %s after file staging and u
   }
 });
 
-it("shares the work of concurrent redeliveries, without combining different calls or prompts", async () => {
+it("binds one operation to one prompt and owner across concurrent and later deliveries", async () => {
   const model = placement(16);
-  const results = await Promise.all([model.launch(), model.launch(), model.launch("other"), model.launch("call", "different")]);
-  expect(results.every(result => result.ok)).toBe(true);
+  const conflict = { ok: false, error: { code: "invalid_arguments" } };
+  const [first, retry, changed, moved] = await Promise.all([
+    model.launch(), model.launch(), model.launch("call", "different"), model.launch("call", "go", "pwr_1"),
+  ]);
+  expect(first.ok).toBe(true);
+  expect(retry).toEqual(first);
+  expect(changed).toMatchObject(conflict);
+  expect(moved).toMatchObject(conflict);
+  expect(await model.launch("call", "different")).toMatchObject(conflict);
+  expect(await model.launch("call", "go", "pwr_1")).toMatchObject(conflict);
+  expect(model.work).toMatchObject({ projects: 1, uploads: 1, launches: 1 });
+  expect(await model.launch()).toEqual(first);
+  expect((await model.launch("other")).ok).toBe(true);
+  const ids = model.admissions.map(row => row.request.operationId);
+  expect(ids[0]).toBe(ids[1]);
+  expect(ids[0]).not.toBe(ids[2]);
   expect(model.work).toMatchObject({ projects: 3, configs: 3, uploads: 3, launches: 3 });
   expect(model.work.peers).toBeLessThanOrEqual(3 * (16 + 2));
 });
@@ -105,6 +119,7 @@ it("rechecks access and retains call identity after 512 intervening launches", a
   });
   expect(await model.launch()).toMatchObject({ ok: false, error: { code: "outcome_unknown" } });
   for (let i = 0; i < 512; i++) expect((await model.launch("other-" + i)).ok).toBe(true);
+  expect(await model.launch("call", "different")).toMatchObject({ ok: false, error: { code: "invalid_arguments" } });
   model.state.active = false;
   expect(await model.launch()).toMatchObject({ ok: false, error: { code: "forbidden" } });
   model.state.active = true;

@@ -362,7 +362,7 @@ it("uses the project catalog and replaces saved speed before creating the thread
       materializeDirectoryLaunchpad,
     })) as never }),
   });
-  const create = (serviceTier: string) => handler({ operation: "create_instance_thread", context,
+  const create = (serviceTier: string) => handler({ operation: "create_instance_thread", context: { ...context, callId: "options-" + serviceTier },
     args: { instanceId: "pwr_local", projectKey: directory.key, model: "Sample model", modelOptions: { serviceTier } } });
   const direct = (serviceTier: string, modelOptions?: { serviceTier: string }) => handler({
     operation: "create_instance_thread", context,
@@ -1783,9 +1783,10 @@ describe("federation agent tools service", () => {
         })) as never,
       }),
     });
+    let call = 0;
     const create = async (args: Partial<CreateInstanceThreadToolArgs>) => await handler({
       operation: "create_instance_thread",
-      context,
+      context: { ...context, callId: "base-" + ++call },
       args: { instanceId: "pwr_studio", projectKey: "dir:/repo", workMode: "worktree", ...args },
     });
 

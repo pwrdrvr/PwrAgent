@@ -1,10 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE } from "@pwragent/shared/provider-automation-policy";
 import { isProviderAutomationRestrictedError } from "../settings/provider-automation-policy-service";
 import { hasFederationErrorCode } from "./federation-rpc";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { launchOperation } from "./connect-start-admission";
+import { InstanceLaunchBindings } from "./instance-launch-bindings";
 import { isOutcomeUnknown } from "./pwf3-command-outcome";
 import { threadTodoStartUnconfirmedMessage } from "@pwragent/shared/contracts/thread-todos";
 import type {
@@ -234,7 +235,7 @@ export function createFederationAgentToolsHandler(
     options.collectLoadStatus ?? collectFederationLoadStatus;
   const cursors = new Map<string, InstanceListCursorEntry>();
   const publications = new Map<string, LaunchPublication>();
-  const pendingLaunches = new Map<string, Promise<PwrAgentFederationResponse>>();
+  const launches = new InstanceLaunchBindings();
   return async (request, pageOptions) => {
     try {
       const normalized = normalizePwrAgentFederationRequest(request);
@@ -297,17 +298,12 @@ export function createFederationAgentToolsHandler(
               "Propose a start_thread card with add_todo. Pass instanceId, the exact project key as project, and the requested action.executionMode so the operator can review and start it.");
         const explicitRefusal = args.executionMode && await checkAccess(args.executionMode);
         if (explicitRefusal) return failure(explicitRefusal.code, explicitRefusal.message);
-        // The owner deduplicates by operation id. Share concurrent deliveries
-        // here too, before project reads and file staging. A changed request
-        // or attribution must still pass through admission independently.
         const operationId = launchOperation(caller) ?? pageOptions?.phoneStart?.ref.operation;
         if (pageOptions?.phoneStart && operationId !== pageOptions.phoneStart.ref.operation) {
           return failure("forbidden", "The phone launch request changed.");
         }
-        const key = operationId && createHash("sha256").update(JSON.stringify([operationId, args, messageOrigin, pageOptions?.phoneStart?.ref])).digest("hex");
-        const pending = key && pendingLaunches.get(key);
-        if (pending) return await pending;
-        const launch = createInstanceThread(
+        const input = { args, messageOrigin, phone: pageOptions?.phoneStart?.ref };
+        return await launches.run(operationId, input, onDispatch => createInstanceThread(
           runtime(),
           { ...args, cyberAccessProgram: options.cyberAccessProgram },
           caller,
@@ -323,6 +319,7 @@ export function createFederationAgentToolsHandler(
           options.operatorApproved === true,
           publications,
           pageOptions?.phoneStart,
+          onDispatch,
           async (effectiveArgs, origin) => {
             const usesOperatorDefaults = options.operatorProjectDefaults && args.executionMode === undefined;
             const denial = options.operatorApproved ? undefined : await options.placementDenial?.(caller, effectiveArgs, origin);
@@ -330,14 +327,7 @@ export function createFederationAgentToolsHandler(
             const accessRefusal = !usesOperatorDefaults && effectiveArgs.executionMode && await checkAccess(effectiveArgs.executionMode);
             return accessRefusal ? failure(accessRefusal.code, accessRefusal.message) : undefined;
           },
-        );
-        if (!key) return await launch;
-        pendingLaunches.set(key, launch);
-        try {
-          return await launch;
-        } finally {
-          pendingLaunches.delete(key);
-        }
+        ));
       }
       return await searchFederationThreads(
         runtime(),
@@ -791,6 +781,7 @@ async function createInstanceThread(
   operatorApproved: boolean,
   publications: Map<string, LaunchPublication>,
   phoneStart: import("./connect-start-admission").PhoneStart | undefined,
+  onDispatch: () => void,
   validatePlacement: (args: CreateInstanceThreadToolArgs, origin: AppServerThreadMessageOrigin) => Promise<PwrAgentFederationResponse | undefined>,
 ): Promise<PwrAgentFederationResponse> {
   const resolved = await resolveInstance(runtime, args.instanceId, collectHostInfo);
@@ -971,6 +962,7 @@ async function createInstanceThread(
       if (draft.executionMode !== "default") return failure("forbidden", "The phone cannot raise access.");
       phoneStart.check();
     }
+    onDispatch();
     response = await backend.materializeDirectoryLaunchpad(
       {
         ...(operationId ? { operationId } : {}),
