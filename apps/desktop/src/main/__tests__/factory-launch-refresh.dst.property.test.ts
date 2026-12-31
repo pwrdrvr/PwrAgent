@@ -5,7 +5,9 @@ import { refreshFactoryLaunchBase } from "../factory-launch-git";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { checkpoint, origin } from "./helpers/factory-publish-fixture";
 
-const changes = ["published", "base moved", "dirty", "offline", "checkout signer", "signature invalid", "unchanged"] as const;
+const changes = [
+  "published", "base moved", "dirty", "offline", "checkout signer", "signature invalid", "head replaced", "unchanged",
+] as const;
 type Change = typeof changes[number];
 
 // A delivery change that settles before reservation completes must fence
@@ -13,6 +15,7 @@ type Change = typeof changes[number];
 async function replay(change: Change, schedule: (label: string) => Promise<void>, delay = 0) {
   const input = checkpoint();
   const fork = "c".repeat(40);
+  const refreshed = "e".repeat(40);
   let head = input.headOid;
   let base = input.baseOid;
   let published = false;
@@ -28,6 +31,7 @@ async function replay(change: Change, schedule: (label: string) => Promise<void>
     if (change === "base moved") base = "d".repeat(40);
     if (change === "dirty") dirty = true;
     if (change === "offline") offline = true;
+    if (change === "head replaced") head = "f".repeat(40);
     changeSettled = true;
   };
   const git: ThreadGitRunner = async (_, args) => {
@@ -42,7 +46,7 @@ async function replay(change: Change, schedule: (label: string) => Promise<void>
         if (offline) throw new Error("disconnected");
         return base + "\trefs/heads/main\n" + (published ? head + "\trefs/heads/topic" : "");
       case "--no-replace-objects":
-        if (args[1] === "merge-base") return fork;
+        if (args[1] === "merge-base") return args.includes(refreshed) ? input.baseOid : fork;
         if (args[1] === "log") return changeSettled && change === "signature invalid" ? "B" : "G";
         if (args[1] === "diff") {
           const file = args.at(-2) === base ? "pnpm-lock.yaml" : "src/main.ts";
@@ -52,23 +56,35 @@ async function replay(change: Change, schedule: (label: string) => Promise<void>
       case "-c":
         if (!args.includes("rebase")) break;
         writes++;
-        head = "e".repeat(40);
+        head = refreshed;
+        // A different clean, signed head can replace the checkout before
+        // Git's successful exit reaches the owner.
+        if (change === "head replaced") concurrent = update();
+        await schedule("rewrite exit");
         return "";
     }
     throw new Error("Unexpected Git call " + args.join(" "));
   };
   const target = { ...input, origin, remote: "delivery", authorize: () => schedule("authorize") };
+  let refusal = "";
   const result = await refreshFactoryLaunchBase(target, git, async () => {
-    concurrent = update();
+    if (change !== "head replaced") concurrent = update();
     await schedule("review");
     await schedule("reserve");
     settledBeforeReservation = changeSettled;
-  }).catch(() => undefined);
+  }).catch((error: Error) => {
+    refusal = error.message;
+    return undefined;
+  });
   await concurrent;
   expect(writes).toBeLessThanOrEqual(1);
   if (change === "unchanged") {
     expect(writes).toBe(1);
     expect(result).toEqual({ headOid: head, baseOid: base });
+  } else if (change === "head replaced") {
+    expect(writes).toBe(1);
+    if (result) expect(result.headOid).toBe(refreshed);
+    if (!delay) expect(refusal).toMatch(/trusted base/);
   } else if (settledBeforeReservation || !delay) {
     expect({ change, writes, completed: Boolean(result) }).toEqual({ change, writes: 0, completed: false });
   }

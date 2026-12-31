@@ -1,5 +1,6 @@
 import { isAcceptableBranchName } from "./app-server/thread-git-action-rules";
 import { defaultThreadGitRunner, type ThreadGitRunner } from "./app-server/thread-git-actions";
+import { launchFork } from "./factory/factory-launch-change";
 import { assertTrustedLaunchSigner, launchInputs } from "./factory/factory-launch-inputs";
 import { createScopedSshResolver, resolveGitHubFetchUrl, type GitHubRepoRef } from "./pr-status/git-remote";
 
@@ -116,7 +117,8 @@ export async function refreshFactoryLaunchBase(
   const baseOid = await fetchBase(input, git);
   const { worktreePath: cwd, headOid } = input;
   if (baseOid !== input.baseOid) return { headOid, baseOid };
-  const { staleConfiguration, overlap } = await launchInputs(input, (path, args) => git(path, ["--no-replace-objects", ...args]));
+  const history: ThreadGitRunner = (path, args) => git(path, ["--no-replace-objects", ...args]);
+  const { staleConfiguration, overlap } = await launchInputs(input, history);
   if (!staleConfiguration && !overlap) return { headOid, baseOid };
 
   // Do not re-sign unsigned work or silently discard merge resolutions.
@@ -149,8 +151,13 @@ export async function refreshFactoryLaunchBase(
   }
   const after = (await git(cwd, ["rev-parse", "--verify", "HEAD"])).trim();
   if (!oid.test(after) || after === baseOid) throw new Error("No work remains after refreshing the branch.");
-  await cleanHead({ ...input, headOid: after }, git);
+  // A clean signed checkout can still have moved off the refreshed base.
+  const fork = await launchFork(cwd, { headOid: after, baseOid }, history).catch(() => undefined);
+  if (fork !== baseOid) {
+    throw new Error("Could not confirm the refreshed branch contains the trusted base. Inspect the checkout and repeat the refresh.");
+  }
   await requireSignedWork(after);
+  await cleanHead({ ...input, headOid: after }, git);
   return { headOid: after, baseOid };
 }
 
