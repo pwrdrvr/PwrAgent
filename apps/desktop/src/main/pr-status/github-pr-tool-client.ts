@@ -31,6 +31,7 @@ const execFileAsync = promisify(execFile);
 export type GhRunResult = { stdout: string; stderr: string; exitCode: number };
 export type GhRunner = (args: string[], options: {
   cwd?: string; signal?: AbortSignal; timeoutMs: number; beforeDispatch?: () => void;
+  createRepository?: ForgeRepository;
 }) => Promise<GhRunResult>;
 
 const object = (value: unknown) => payloadObject(value, "GitHub");
@@ -139,7 +140,7 @@ export function parseGhPrArtifactPublishOutput(stdout: string): GhPrArtifactPubl
 }
 
 async function defaultGhRunner(args: string[], options: Parameters<GhRunner>[1]): Promise<GhRunResult> {
-  const creating = args[0] === "pr" && args[1] === "create";
+  const creating = options.createRepository;
   let discovery;
   try {
     discovery = await discoverGhCommands({ configuredCommand: getDesktopSettingsService().resolveGhCommandPreference() });
@@ -164,8 +165,15 @@ async function defaultGhRunner(args: string[], options: Parameters<GhRunner>[1])
     });
     return { stdout, stderr, exitCode: 0 };
   } catch (error) {
-    if (options.signal?.aborted) throw new ForgeReadError("cancelled", "GitHub request cancelled.");
     const failure = error as { stdout?: string; stderr?: string; code?: unknown };
+    if (options.signal?.aborted) {
+      // execFile can receive the receipt before an abort. A final partial
+      // line could end halfway through the number of a different PR.
+      const output = failure.stdout ?? "";
+      const receipt = creating && createdPullUrl(output.slice(0, output.lastIndexOf("\n") + 1), creating);
+      if (receipt) return { stdout: receipt, stderr: "", exitCode: 1 };
+      throw new ForgeReadError("cancelled", "GitHub request cancelled.");
+    }
     if (creating && (failure.code === "ENOENT" || failure.code === "EACCES" || failure.code === "ENOTDIR")) {
       throw new ForgeReadError("unavailable", "GitHub CLI could not start. Check its executable path and permissions in Settings → Git.");
     }
@@ -573,10 +581,16 @@ export class GithubPrToolClient {
         staged = true;
         providerRequests++;
         const result = await this.options.ci.withGithubAdmission(r, ctx.signal, async () => {
-          const beforeDispatch = createHead ? await ctx.prepareCreate?.(r, createHead) : undefined;
+          const check = createHead ? await ctx.prepareCreate?.(r, createHead) : undefined;
+          // Both enrollment and CLI discovery may outlive the request.
+          const beforeDispatch = createHead ? () => {
+            ctx.signal?.throwIfAborted();
+            check?.();
+          } : undefined;
           beforeDispatch?.();
           return await run([...ghArgs, "-R", repoSpec, "--body-file", bodyFile, ...attachArgs], {
             cwd, signal: ctx.signal, timeoutMs: 120_000, beforeDispatch,
+            createRepository: createHead ? r : undefined,
           });
         });
         const url = createHead ? createdPullUrl(result.stdout, r) : lastUrl(result.stdout, r.host);
@@ -1062,6 +1076,10 @@ export class GithubPrToolClient {
         let rawPr;
         try {
           rawPr = await readPullRequest(number, false);
+          if (args.attachments?.length && (rawPr.number !== number
+            || rawPr.url.toLowerCase() !== `${repositoryUrl(r)}/pull/${number}`.toLowerCase())) {
+            throw new ForgeReadError("invalid_response", "GitHub returned a different pull request.");
+          }
         } catch (error) {
           if (!args.attachments?.length) throw error;
           const url = `${repositoryUrl(r)}/pull/${number}`;

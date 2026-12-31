@@ -84,16 +84,16 @@ function fixture(runGh?: GhRunner, readback = () => json(pull(44)), count = 1) {
     remotes: [repo, { ...repo, repo: "other" }], attached: [], privateRoots: [],
     directories: [path.join(root, "stale-parent"), worktree],
   };
-  const execute = async (args: ForgePrToolArgs) => {
+  const execute = async (args: ForgePrToolArgs, signal?: AbortSignal) => {
     const operation = "create_pull_request";
     const prepared = await service.prepare(operation, args, scope);
-    return service.execute(operation, prepared.args, scope);
+    return service.execute(operation, prepared.args, scope, signal);
   };
   const args = { repository: repo, title: "Eight screenshots", head: "topic", base: "main", body, attachments, registerStack: false };
   const tool = buildForgePrToolDefinitions((_operation, input) => execute(input)).find((t) => t.name === "create_pull_request")!;
   const dispatch = () => tool.dispatch(args, { backend: "codex", threadId: "parent", transport: "codex_dynamic_tool" });
   // Exercise the service directly with native paths, including Windows drive letters.
-  const create = (overrides: Partial<ForgePrToolArgs> = {}) => execute({ ...args, ...overrides });
+  const create = (overrides: Partial<ForgePrToolArgs> = {}, signal?: AbortSignal) => execute({ ...args, ...overrides }, signal);
   return { create, dispatch, takeToken, fence };
 }
 
@@ -195,4 +195,29 @@ it("explains how to finish stack registration without creating a second PR after
     created: true, url, stackWarning: expect.stringMatching(/not attempted.*create_pull_request_stack/i),
   });
   expect(run).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["number", pull(45)],
+  ["repository", pull(44, { html_url: "https://github.com/fixture/other/pull/44" })],
+] as const)("keeps the CLI receipt when readback disagrees on the PR %s", async (_field, response) => {
+  const run = vi.fn<GhRunner>(async () => ({ stdout: url, stderr: "", exitCode: 0 }));
+  const { create } = fixture(run, () => json(response));
+  const result = await create();
+  expect(result).toMatchObject({ created: true, url, pullRequest: { number: 44, url } });
+  expect(result).toHaveProperty("followUpErrors");
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+it("stops before spawn when cancelled during CLI discovery", async () => {
+  const controller = new AbortController();
+  const spawn = vi.fn();
+  const { create } = fixture(async (_args, options) => {
+    controller.abort();
+    options.beforeDispatch?.();
+    spawn();
+    return { stdout: url, stderr: "", exitCode: 0 };
+  });
+  await expect(create({}, controller.signal)).rejects.toMatchObject({ code: "cancelled" });
+  expect(spawn).not.toHaveBeenCalled();
 });
