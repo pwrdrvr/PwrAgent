@@ -12,7 +12,7 @@ import { readRendererFederationTarget } from "../../lib/federation-window";
  * `launchpad:<directoryKey>` is the directory's one editable draft. Once a
  * draft is submitted it starts a thread, which can take minutes while a
  * worktree and environment setup run. The starting thread moves to its own
- * scope, `launchpad:starting:<creationId>:<directoryKey>`, so follow-ups typed
+ * scope, `launchpad:starting:<creationId>:<storageKey>`, so follow-ups typed
  * while it starts stay with it and the directory's draft is free for the next
  * thread.
  *
@@ -29,24 +29,35 @@ import { readRendererFederationTarget } from "../../lib/federation-window";
 const LAUNCHPAD_SCOPE_PREFIX = "launchpad:";
 const STARTING_LAUNCHPAD_SCOPE_PREFIX = "launchpad:starting:";
 
-/**
- * The editable draft scope for a directory. With no `owner`, the owner is the
- * peer this window fronts, so a remote window's drafts always name it.
- */
-export function buildLaunchpadComposerScopeKey(
+/** With no explicit owner, a remote window's drafts name the peer it fronts. */
+function composerStorageKey(
   directoryKey: string,
   owner?: FederationTarget,
 ): string {
   const resolvedOwner = owner
     ?? (typeof window === "undefined" ? undefined : readRendererFederationTarget());
-  return `${LAUNCHPAD_SCOPE_PREFIX}${launchpadStorageKey(directoryKey, resolvedOwner)}`;
+  return launchpadStorageKey(directoryKey, resolvedOwner);
+}
+
+export function buildLaunchpadComposerScopeKey(
+  directoryKey: string,
+  owner?: FederationTarget,
+): string {
+  return `${LAUNCHPAD_SCOPE_PREFIX}${composerStorageKey(directoryKey, owner)}`;
 }
 
 export function buildStartingLaunchpadComposerScopeKey(
   creationId: string,
   directoryKey: string,
+  owner?: FederationTarget,
 ): string {
-  return `${STARTING_LAUNCHPAD_SCOPE_PREFIX}${creationId}:${directoryKey}`;
+  return `${STARTING_LAUNCHPAD_SCOPE_PREFIX}${creationId}:${composerStorageKey(directoryKey, owner)}`;
+}
+
+export function startsFromLaunchpad(starting: string, editable: string): boolean {
+  const source = getEditableLaunchpadStorageKey(editable);
+  return source !== undefined && isStartingLaunchpadComposerScopeKey(starting)
+    && getLaunchpadScopeStorageKey(starting) === source;
 }
 
 export function isStartingLaunchpadComposerScopeKey(scopeKey: string): boolean {
@@ -60,10 +71,7 @@ export function isStartingLaunchpadComposerScopeKey(scopeKey: string): boolean {
 export function getEditableLaunchpadDirectoryKey(
   scopeKey: string,
 ): string | undefined {
-  const storageKey = getEditableLaunchpadStorageKey(scopeKey);
-  return storageKey === undefined
-    ? undefined
-    : parseRemoteLaunchpadStorageKey(storageKey)?.directoryKey ?? storageKey;
+  return isStartingLaunchpadComposerScopeKey(scopeKey) ? undefined : getLaunchpadScopeDirectoryKey(scopeKey);
 }
 
 /**
@@ -82,15 +90,16 @@ export function getEditableLaunchpadOwner(
   return peer ? { scope: "remote", instanceId: peer.instanceId } : { scope: "local" };
 }
 
-/**
- * The key a launchpad scope's draft is stored under: the owner-scoped key for
- * an editable draft, the directory key for a starting one.
- */
+/** Recovery keeps the directory's owner across submission. */
 export function getLaunchpadScopeStorageKey(
   scopeKey: string,
 ): string | undefined {
-  return getEditableLaunchpadStorageKey(scopeKey)
-    ?? getLaunchpadScopeDirectoryKey(scopeKey);
+  if (isStartingLaunchpadComposerScopeKey(scopeKey)) {
+    const rest = scopeKey.slice(STARTING_LAUNCHPAD_SCOPE_PREFIX.length);
+    const separator = rest.indexOf(":");
+    return separator < 0 ? undefined : rest.slice(separator + 1);
+  }
+  return getEditableLaunchpadStorageKey(scopeKey);
 }
 
 function getEditableLaunchpadStorageKey(scopeKey: string): string | undefined {
@@ -104,10 +113,8 @@ function getEditableLaunchpadStorageKey(scopeKey: string): string | undefined {
 export function getLaunchpadScopeDirectoryKey(
   scopeKey: string,
 ): string | undefined {
-  if (isStartingLaunchpadComposerScopeKey(scopeKey)) {
-    const rest = scopeKey.slice(STARTING_LAUNCHPAD_SCOPE_PREFIX.length);
-    const separator = rest.indexOf(":");
-    return separator < 0 ? undefined : rest.slice(separator + 1);
-  }
-  return getEditableLaunchpadDirectoryKey(scopeKey);
+  const storageKey = getLaunchpadScopeStorageKey(scopeKey);
+  return storageKey === undefined
+    ? undefined
+    : parseRemoteLaunchpadStorageKey(storageKey)?.directoryKey ?? storageKey;
 }

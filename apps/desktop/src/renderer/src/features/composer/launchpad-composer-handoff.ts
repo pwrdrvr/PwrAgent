@@ -11,7 +11,7 @@ import {
   type ComposerQueuedTurnSnapshot,
 } from "./useComposerDraftStore";
 
-type ComposerDestination = { scopeKey: string };
+type ComposerDestination = { scopeKey: string; submitting?: boolean };
 const handoffTargets = new WeakMap<ComposerDraftStore, Map<string, ComposerDestination>>();
 const draftHandoffListeners = new WeakMap<ComposerDraftStore, Set<(scopeKey: string) => void>>();
 const composerHandoffListeners = new WeakMap<ComposerDraftStore, Set<(source: string, target: string) => void>>();
@@ -105,6 +105,60 @@ export function beginLaunchpadComposition(store: ComposerDraftStore, scopeKey: s
 
 export function resolveLaunchpadComposerScope(store: ComposerDraftStore, scopeKey: string): string {
   return handoffTargets.get(store)?.get(scopeKey)?.scopeKey ?? scopeKey;
+}
+
+function moveLaunchpadQueue(
+  store: ComposerDraftStore,
+  from: string,
+  to: string,
+  phase: "start" | "rollback",
+): void {
+  const queued = store.getQueuedTurns(from);
+  if (queued.length === 0) return;
+  // A retry may use a different prompt. Require Resume before delivery.
+  const moved = phase === "rollback" ? queued.map((turn) => ({ ...turn, paused: true })) : queued;
+  store.setQueuedTurns(to, [...store.getQueuedTurns(to), ...moved]);
+  store.deleteQueuedTurn(from);
+}
+
+/** Claim the cleared editor before navigation can render or the owner can reply. */
+export function startLaunchpadComposer(
+  store: ComposerDraftStore,
+  editable: string,
+  starting: string,
+): (() => void) | undefined {
+  const destination = getLaunchpadComposerDestination(store, editable);
+  if (!destination.submitting) return;
+  destination.submitting = false;
+  destination.scopeKey = starting;
+  // Attachment preparation that began after Send follows both handoffs.
+  handoffTargets.get(store)!.set(starting, destination);
+  const followUp = store.get(editable);
+  if (followUp) {
+    store.set(starting, followUp);
+    store.delete(editable);
+  }
+  moveLaunchpadQueue(store, editable, starting, "start");
+  const parked = store.popDraft(editable);
+  if (parked) store.set(editable, parked);
+  const restored = store.get(editable);
+
+  // No thread was created. Keep a newer launchpad visit intact and return
+  // unsent work to the original project before the starting editor unmounts.
+  return () => {
+    destination.scopeKey = editable;
+    const current = store.get(editable);
+    if (current && current === restored) {
+      store.pushDraft(editable, current);
+      store.delete(editable);
+    }
+    const pending = store.get(starting);
+    if (pending) {
+      store.pushDraft(editable, pending);
+      store.delete(starting);
+    }
+    moveLaunchpadQueue(store, starting, editable, "rollback");
+  };
 }
 
 /**

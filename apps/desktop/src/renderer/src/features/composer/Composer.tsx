@@ -118,8 +118,7 @@ import {
   buildLaunchpadComposerScopeKey,
   getEditableLaunchpadDirectoryKey,
   getEditableLaunchpadOwner,
-  getLaunchpadScopeDirectoryKey,
-  isStartingLaunchpadComposerScopeKey,
+  startsFromLaunchpad,
 } from "./launchpad-composer-scope";
 import {
   QueuedMessageInspector,
@@ -5258,17 +5257,8 @@ function useComposerController(props: ComposerProps) {
   };
   const beginLaunchpadSubmission = (scopeKey: string): ComposerDraftSnapshot => {
     const submitted = latestDraftSnapshotRef.current.snapshot;
+    getLaunchpadComposerDestination(draftStore, scopeKey).submitting = true;
     resetComposerDraftAndState(scopeKey);
-    const parked = draftStore.popDraft(scopeKey);
-    if (parked) {
-      draftStore.set(scopeKey, parked);
-      latestDraftSnapshotRef.current = { scopeKey, snapshot: parked };
-      setDraft(parked.draft);
-      setEditorDocument(parked.editorDocument);
-      setImageAttachments(parked.imageAttachments);
-      setFileAttachments(parked.fileAttachments ?? []);
-      setSkillTokens(parked.skillTokens);
-    }
     requestAnimationFrame(() => inputRef.current?.focus());
     return submitted;
   };
@@ -5696,6 +5686,9 @@ function useComposerController(props: ComposerProps) {
     scopeKey: string,
     snapshot: ComposerDraftSnapshot,
   ): boolean => {
+    if (getEditableLaunchpadDirectoryKey(scopeKey)) {
+      getLaunchpadComposerDestination(draftStore, scopeKey).submitting = false;
+    }
     if (isLiveComposerScope(scopeKey)) {
       return recoverSubmittedComposerDraft(snapshot);
     }
@@ -5719,10 +5712,11 @@ function useComposerController(props: ComposerProps) {
         draftStore.set(target, snapshot);
         notifyLaunchpadDraftHandoff(draftStore, target);
       }
-    } else if (draftStore.hasDraftContent(source)) {
+    } else if (hasComposerDraftContent(draftStore.get(source))) {
+      getLaunchpadComposerDestination(draftStore, source).submitting = false;
       draftStore.pushDraft(source, snapshot);
-    } else {
-      restoreSubmittedComposerDraftInScope(source, snapshot);
+    } else if (restoreSubmittedComposerDraftInScope(source, snapshot)) {
+      notifyLaunchpadDraftHandoff(draftStore, source);
     }
   };
   const clearRecoveredComposerDraft = (): void => {
@@ -7298,9 +7292,7 @@ function useComposerController(props: ComposerProps) {
     // typed straight after Enter. Anything after that remounts again, even
     // back to the scope key the editor was mounted under.
     const followsSubmission =
-      isStartingLaunchpadComposerScopeKey(composerScopeKey)
-      && getLaunchpadScopeDirectoryKey(composerScopeKey)
-        === getEditableLaunchpadDirectoryKey(previousScopeKey)
+      startsFromLaunchpad(composerScopeKey, previousScopeKey)
       && !hasComposerDraftSnapshotContent(previousSnapshot)
       // Nothing to load into it. Returning to a starting thread that holds
       // a follow-up swaps content, which needs the remount.
