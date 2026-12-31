@@ -202,6 +202,14 @@ it("re-evaluates main drift and a signed refresh without replaying paid turns or
   expect(execute).toHaveBeenCalledTimes(2);
 });
 
+it("refuses to start a check when a script changes during command authorization", async () => {
+  const { target, cwd } = fixture({ "package.json": manifest, "scripts/test.js": "trusted" }, "origin");
+  const execute = vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" }));
+  target.authorize = async () => { writeFileSync(join(cwd, "scripts/test.js"), "edited"); };
+  await expect(runFactoryChecks(target, { ...factoryLaunchChecks, run: execute }, () => {})).rejects.toThrow("clean worktree");
+  expect(execute).not.toHaveBeenCalled();
+});
+
 it("checks out disjoint main-only scripts, lockfile and nested manifest before verification", async () => {
   const inputs = { "pnpm-lock.yaml": "old lock", "scripts/test.js": "old script", "app/package.json": "{}" };
   const { target, git, run, commit, cwd, commands } = verificationFixture(inputs);

@@ -8,6 +8,27 @@ import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigat
 import { collectFactoryLocalItems, type FactoryLocalItemsPorts } from "../factory/factory-local-threads";
 import { factoryLaunchChecks } from "../factory/factory-launch-checks";
 import { localDeliveryGit } from "../factory/factory-local-delivery";
+import { verificationInventory } from "../factory/factory-launch-inputs";
+
+it("bounds verification inventory to test and configuration candidates", async () => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "factory-inventory-"));
+  try {
+    await localDeliveryGit(cwd, ["init", "--initial-branch=main"]);
+    const paths = [
+      ".dependency-cruiser.cjs", ".oxlintrc.json", "oxlint.typed.json", "package.json", "pnpm-workspace.yaml",
+      "pnpm-lock.yaml", ".npmrc", ".pnpmfile.cjs", ".yarnrc.yml", ".env.local", "VITEST.CONFIG.TS",
+      "vitest.workspace.mts", "tsconfig.test.json", "scripts/build.js", "a.test.ts", "b.spec.ts",
+    ].map(name => "nested/" + name);
+    await mkdir(path.join(cwd, "nested", "scripts"), { recursive: true });
+    await Promise.all([...paths, "main.ts", "README.md"].map(name => writeFile(path.join(cwd, name), "")));
+    await localDeliveryGit(cwd, ["add", "-f", "."]);
+    await localDeliveryGit(cwd, ["update-index", "--assume-unchanged", "nested/scripts/build.js"]);
+    const inventory = await verificationInventory(cwd);
+    expect(inventory.sort()).toEqual(paths.map(name => (name.includes("/scripts/") ? "h " : "H ") + name).sort());
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
 
 it("uses the trusted delivery ref and holds on unsigned commits or candidate-supplied signers", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "factory-signed-"));

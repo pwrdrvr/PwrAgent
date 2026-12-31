@@ -8,7 +8,7 @@ import { windowsJobLauncherPath } from "../windows-job-launcher-path";
 import { wrapCommandInWindowsJob } from "../windows-job-wrapper";
 import { readFactoryDeliveryRemote } from "./factory-branch-evidence";
 import {
-  assertLaunchPaths, assertTrustedLaunchSigner, FactoryCheckError, isVerificationInput, launchInputs,
+  assertLaunchPaths, assertTrustedLaunchSigner, FactoryCheckError, isVerificationInput, launchInputs, verificationInventory,
 } from "./factory-launch-inputs";
 import { localDeliveryGit } from "./factory-local-delivery";
 
@@ -29,6 +29,7 @@ export interface FactoryCheckOutput {
 
 export interface FactoryCheckPorts {
   inspect: (target: FactoryCheckTarget) => Promise<string[][]>;
+  confirmCheckout?: (target: FactoryCheckTarget) => Promise<void>;
   run: (cwd: string, args: string[], signal?: AbortSignal) => Promise<FactoryCheckOutput>;
 }
 
@@ -112,7 +113,7 @@ async function verifySignatures(target: FactoryCheckTarget) {
   }
 }
 
-async function inspect(target: FactoryCheckTarget): Promise<string[][]> {
+async function confirmCheckout(target: FactoryCheckTarget) {
   const { worktreePath: cwd, headOid, baseOid, branch, baseBranch } = target;
   const git = (...args: string[]) => localDeliveryGit(cwd, args);
   if (!isGitObjectId(headOid) || !isGitObjectId(baseOid) || headOid === baseOid) {
@@ -136,6 +137,13 @@ async function inspect(target: FactoryCheckTarget): Promise<string[][]> {
   if (await git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")) {
     throw new FactoryCheckError("Verification needs a clean worktree. Unfinished edits were left in place.");
   }
+  return ref;
+}
+
+async function inspect(target: FactoryCheckTarget): Promise<string[][]> {
+  const { worktreePath: cwd, baseOid } = target;
+  const git = (...args: string[]) => localDeliveryGit(cwd, args);
+  const ref = await confirmCheckout(target);
   await verifySignatures(target);
   const { changed, staleConfiguration } = await launchInputs(target);
   if (staleConfiguration) {
@@ -156,7 +164,7 @@ async function inspect(target: FactoryCheckTarget): Promise<string[][]> {
   if (policy.warnings.length) throw new FactoryCheckError("Resolve default-branch Factory policy warnings before verifying.");
   // Status omits assume-unchanged (lowercase) and skip-worktree (S) entries.
   const tests: string[] = [];
-  for (const entry of (await git("ls-files", "-v", "-z")).split("\0")) {
+  for (const entry of await verificationInventory(cwd)) {
     const name = entry.slice(2);
     if (!entry.startsWith("H ") && isVerificationInput(name)) {
       throw new FactoryCheckError("Git skips verification configuration. Restore a full checkout and clear assume-unchanged flags before verifying.");
@@ -216,4 +224,9 @@ async function run(cwd: string, args: string[], signal?: AbortSignal): Promise<F
   }
 }
 
-export const factoryLaunchChecks: FactoryCheckPorts = { inspect, run };
+export const factoryLaunchChecks: FactoryCheckPorts = {
+  inspect, run,
+  async confirmCheckout(target) {
+    await confirmCheckout(target);
+  },
+};

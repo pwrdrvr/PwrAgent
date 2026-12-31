@@ -132,11 +132,17 @@ export async function runFactoryChecks(
   record: (entry: CheckLog) => void,
 ) {
   checkCancellation(input);
+  const authorize = async () => {
+    await input.authorize();
+    checkCancellation(input);
+    // A review or reservation can outlive the checkout inspected above.
+    await checks.confirmCheckout?.(input);
+    checkCancellation(input);
+  };
   const commands = await checks.inspect(input);
   if (!commands.length) throw new FactoryCheckError("No trusted verification commands.");
   for (const args of commands) {
-    await input.authorize();
-    checkCancellation(input);
+    await authorize();
     const output = await checks.run(input.worktreePath, args, input.signal);
     const command = ["pnpm", ...args].join(" ");
     record({
@@ -147,8 +153,7 @@ export async function runFactoryChecks(
     if (output.exitCode !== 0) throw new FactoryCheckError(command + " failed (exit " + output.exitCode + ").");
     if (!isDeepStrictEqual(commands, await checks.inspect(input))) throw new FactoryCheckError("Verification policy changed.");
   }
-  await input.authorize();
-  checkCancellation(input);
+  await authorize();
   return commands;
 }
 

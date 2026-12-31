@@ -7,7 +7,21 @@ import { localDeliveryGit } from "./factory-local-delivery";
 /** These messages are metadata suitable for the workflow log. */
 export class FactoryCheckError extends Error {}
 
-const executionConfig = /(?:^|\/)(?:\.dependency-cruiser\.[cm]?js|\.oxlintrc\.[\w.]+|oxlint\.[\w.]+|package\.json|pnpm-(?:workspace|lock)\.yaml|\.npmrc|\.?pnpmfile\.[cm]?js|\.yarnrc.*|\.env(?:\..+)?|(?:[\w.-]+\.)?(?:config|workspace)\.[\w.]+|tsconfig[\w.-]*\.json|scripts\/.*)$/i;
+const executionConfig = /(?:^|\/)(?:\.dependency-cruiser\.[cm]?js|\.oxlintrc\.[\w.]+|oxlint\.[\w.]+|package\.json|pnpm-(?:workspace|lock)\.yaml|\.npmrc|\.?pnpmfile\.[cm]?js|\.yarnrc.*|\.env(?:\..+)?|(?:[\w.-]+\.)?(?:config|workspace)\.[\w.]+|tsconfig[\w.-]*\.json|scripts(?:\/.*)?)$/is;
+
+// Git's ordinary wildcards span directory separators. Ask for a superset
+// of the paths above so unrelated source files never fill the Git buffer.
+const verificationInputPathspecs = [
+  "*.dependency-cruiser.*", "*oxlint.*", "*oxlintrc.*", "*package.json", "*pnpm-*", "*.npmrc",
+  "*pnpmfile.*", "*.yarnrc*", "*.env*", "*config.*", "*workspace.*", "*tsconfig*.json", "*scripts", "*scripts/*",
+].map(pattern => ":(icase)" + pattern);
+
+export async function verificationInventory(cwd: string) {
+  const raw = await localDeliveryGit(cwd, [
+    "ls-files", "-v", "-z", "--", "*.test.*", "*.spec.*", ...verificationInputPathspecs,
+  ]);
+  return raw.split("\0").filter(Boolean);
+}
 
 export function isVerificationInput(file: string): boolean {
   return executionConfig.test(file);
