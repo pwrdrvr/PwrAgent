@@ -71,6 +71,27 @@ function acpNativeSubAgentProviderLabel(backend?: string): string {
   return "ACP agent";
 }
 
+// The viewer can name a launch, never supply the child session to load.
+const ANTIGRAVITY_TRANSCRIPT_PREFIX = "antigravity-subagent:";
+const ANTIGRAVITY_LAUNCH = /^call_[A-Za-z0-9_-]+$/u;
+
+export function antigravityTranscriptId(backend: string, parentThreadId: string, monitorId: string): string | undefined {
+  if (backend !== "acp:antigravity" || !parentThreadId || !monitorId.startsWith(ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX)) {
+    return undefined;
+  }
+  const launch = monitorId.slice(ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX.length);
+  return ANTIGRAVITY_LAUNCH.test(launch) ? `${ANTIGRAVITY_TRANSCRIPT_PREFIX}${parentThreadId}:${launch}` : undefined;
+}
+
+export function parseAntigravityTranscriptId(threadId: string) {
+  if (!threadId.startsWith(ANTIGRAVITY_TRANSCRIPT_PREFIX)) return undefined;
+  const split = threadId.lastIndexOf(":");
+  const parentThreadId = threadId.slice(ANTIGRAVITY_TRANSCRIPT_PREFIX.length, split);
+  const launch = threadId.slice(split + 1);
+  if (!parentThreadId || !ANTIGRAVITY_LAUNCH.test(launch)) return undefined;
+  return { parentThreadId, launch, monitorId: ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX + launch };
+}
+
 const CLAUDE_SUBAGENT_TRANSCRIPT_THREAD_ID_PREFIX = "claude-subagent:";
 /** Claude's task ids are alphanumeric. Claude Code names the sub-agent's file after one. */
 const CLAUDE_TASK_ID = /^[A-Za-z0-9_-]+$/u;

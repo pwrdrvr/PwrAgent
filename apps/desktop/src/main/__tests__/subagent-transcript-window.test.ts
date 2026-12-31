@@ -23,12 +23,13 @@ const mocks = vi.hoisted(() => {
   return {
     applyWindowSecurityHardening: vi.fn(),
     BrowserWindow,
+    showMessageBox: vi.fn(),
     registerWindowChannels: vi.fn(),
     windows,
   };
 });
 
-vi.mock("electron", () => ({ BrowserWindow: mocks.BrowserWindow }));
+vi.mock("electron", () => ({ BrowserWindow: mocks.BrowserWindow, dialog: { showMessageBox: mocks.showMessageBox } }));
 vi.mock("../log", () => ({
   getMainLogger: () => ({ debug: vi.fn() }),
 }));
@@ -67,6 +68,25 @@ describe("sub-agent transcript window", () => {
     mocks.windows.length = 0;
     mocks.applyWindowSecurityHardening.mockClear();
     mocks.registerWindowChannels.mockClear();
+  });
+
+  it("limits link confirmations to the matching local transcript window", async () => {
+    const { localAntigravityTranscriptView, showSubAgentTranscriptWindow } = await import("../shell/subagent-transcript-window");
+    const threadId = "antigravity-subagent:parent:call_1";
+    const target = { backend: "acp:antigravity" as const, threadId, title: "Reader" };
+    showSubAgentTranscriptWindow(target);
+    showSubAgentTranscriptWindow({ ...target, federationTarget: { scope: "remote", instanceId: "peer-instance" } });
+    const sender = mocks.windows[0]!.webContents as Electron.WebContents;
+    expect(localAntigravityTranscriptView(mocks.windows[1]!.webContents as Electron.WebContents, threadId)).toBeUndefined();
+    expect(localAntigravityTranscriptView(sender, threadId + "2")).toBeUndefined();
+    const view = localAntigravityTranscriptView(sender, threadId)!;
+    mocks.showMessageBox.mockResolvedValueOnce({ response: 0 }).mockResolvedValueOnce({ response: 1 });
+    expect(await view.confirmLink("child", "Reader", "Test")).toBe(false);
+    expect(view.confirmedId).toBeUndefined();
+    expect(await view.confirmLink("child", "Reader", "Test")).toBe(true);
+    expect(localAntigravityTranscriptView(sender, threadId)?.confirmedId).toBe("child");
+    mocks.windows[0]!.isDestroyed.mockReturnValue(true);
+    expect(localAntigravityTranscriptView(sender, threadId)).toBeUndefined();
   });
 
   it("routes a peer child to its owner without colliding with a local child id", async () => {

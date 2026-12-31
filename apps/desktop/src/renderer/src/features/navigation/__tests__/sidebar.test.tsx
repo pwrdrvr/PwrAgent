@@ -2319,9 +2319,10 @@ describe("Sidebar", () => {
         ],
       },
     }));
+    const openSubAgentTranscriptWindow = vi.fn();
     Object.defineProperty(window, "pwragent", {
       configurable: true,
-      value: { getNavigationSelectedDetail },
+      value: { getNavigationSelectedDetail, openSubAgentTranscriptWindow },
     });
     try {
       const directory: NavigationDirectorySummary = {
@@ -2359,7 +2360,12 @@ describe("Sidebar", () => {
       expect(within(workerList).getByText("PwrAgent Transcript Auditor")).toBeInTheDocument();
       expect(within(workerList).getByText("t3code Transcript Auditor")).toBeInTheDocument();
       expect(within(workerList).getAllByText("research")).toHaveLength(2);
-      expect(within(workerList).queryByRole("button")).not.toBeInTheDocument();
+      fireEvent.click(within(workerList).getByRole("button", { name: "Open transcript for PwrAgent Transcript Auditor" }));
+      expect(openSubAgentTranscriptWindow).toHaveBeenCalledWith(expect.objectContaining({
+        backend: "acp:antigravity",
+        threadId: "antigravity-subagent:thread-ag-child:call_1",
+        title: "PwrAgent Transcript Auditor",
+      }));
 
       // Also verify the Directories lens renders the same nested disclosure on child rows.
       rerender(

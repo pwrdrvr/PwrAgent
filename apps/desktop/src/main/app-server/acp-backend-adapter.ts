@@ -2,6 +2,7 @@ import { acpTurnError } from "../acp/acp-turn-error";
 import type { ScheduleView } from "../acp/antigravity-schedules";
 import { isGrokWakePrompt } from "../acp/grok-native-turn";
 import { readAcpClientInfo } from "../acp/acp-client-info";
+import { type AntigravityTranscriptView, loadAntigravitySnapshot, readAntigravityWorker } from "../acp/antigravity-subagent-transcript";
 import { buildAgentToolStdioServer } from "../agent-tools/agent-tool-mcp-stdio";
 import { applicationHost as app } from "../owner-host";
 import { ACP_LIVE_HANDOFF_UNSUPPORTED_ERROR, acpSessionHasConversationHistory, projectAcpSessionThread } from "@pwragent/owner-core/acp-thread-projection";
@@ -4872,6 +4873,53 @@ export class AcpBackendAdapter {
     } finally {
       await this.drainEphemeralRun(run, drained.resolve);
     }
+  }
+
+  private snapshotReaders = 0;
+
+  async readAntigravitySubAgent(
+    parentThreadId: string,
+    launch: string,
+    card: { agentName?: string; monitorThreadId?: string },
+    view?: AntigravityTranscriptView,
+  ): Promise<AppServerThreadReplay> {
+    const backend = "acp:antigravity";
+    const parent = this.getSession(backend, parentThreadId);
+    const cwd = parent?.antigravityPrimaryCwd ?? parent?.cwd;
+    if (!parent || parent.hidden || !cwd || this.closed) throw new Error("The parent conversation is unavailable.");
+    const tracker = this.subAgentSessions.get(`${backend}:${parentThreadId}`)?.tracker;
+    return readAntigravityWorker({
+      parent: parent.agentSessionId ?? parentThreadId,
+      launch,
+      role: card.agentName,
+      parentTitle: parent.title,
+      cwd,
+      conversationId: card.monitorThreadId ?? tracker?.transcriptIdForLaunch(launch) ?? view?.confirmedId,
+      registered: id => !!this.getSession(backend, this.resolveSessionIdForProtocolSessionId(backend, id)),
+      confirmLink: view?.confirmLink,
+      load: async (id, observe) => {
+        if (this.closed) throw new Error("ACP backend adapter is closed");
+        if (this.snapshotReaders >= 2) throw new Error("Antigravity is loading other transcripts. Try again shortly.");
+        this.options.assertOwnerAdmission?.();
+        this.snapshotReaders++;
+        const drained = Promise.withResolvers<{ error?: unknown }>();
+        const run: AcpEphemeralRun = { drained: drained.promise };
+        this.ephemeralRuns.add(run);
+        try {
+          const agent = withAntigravityAccess(await this.resolveInstalledAgent(backend), "default");
+          if (this.closed || !agent.launchDescriptor) throw new Error("Antigravity is unavailable.");
+          run.transport = this.createAcpTransport?.(agent) ?? new AcpStdioJsonRpcTransport({
+            launchDescriptor: agent.launchDescriptor,
+            ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
+            ...this.providerEnvTransportOptions(backend, true),
+          });
+          await loadAntigravitySnapshot(run.transport, cwd, id, observe);
+        } finally {
+          this.snapshotReaders--;
+          await this.drainEphemeralRun(run, drained.resolve);
+        }
+      },
+    });
   }
 
   private async drainEphemeralRun(
