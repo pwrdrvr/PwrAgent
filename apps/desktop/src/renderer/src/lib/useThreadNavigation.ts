@@ -60,6 +60,7 @@ import {
   projectDisclosedNavigationParents,
   type ReactionFilterLens,
 } from "./navigation-window-demand";
+import { startLaunchpadComposer } from "../features/composer/launchpad-composer-handoff";
 import { buildThreadComposerScopeKey, type ComposerDraftStore } from "../features/composer/useComposerDraftStore";
 import { useRecoverableRef, useRecoverableState } from "./RendererRecoveryState";
 import {
@@ -9851,6 +9852,11 @@ export function useThreadNavigation(
           ?? launchpad.prompt ?? "New thread",
         input: input ?? [],
       };
+      const rollbackComposer = draftStore && startLaunchpadComposer(
+        draftStore,
+        buildLaunchpadComposerScopeKey(directoryKey, submittedFederationTarget),
+        composerScopeKey,
+      );
       pendingLaunchpadCreationsRef.current.set(launchpadSelectionKey, pendingCreation);
       setPendingLaunchpadCreations([...pendingLaunchpadCreationsRef.current.values()]);
       if (releasesLaunchpad) {
@@ -10243,6 +10249,7 @@ export function useThreadNavigation(
           const landedAt = performance.now();
           setLandingLaunchpadRows((current) => [...current, { ...landing, input: [], onCancel: undefined, landedAt }]);
         }
+        if (!materialized) rollbackComposer?.();
         pendingLaunchpadCreationsRef.current.delete(launchpadSelectionKey);
         setPendingLaunchpadCreations([...pendingLaunchpadCreationsRef.current.values()]);
         if (releasesLaunchpad && !materialized) {

@@ -26,6 +26,7 @@ import type { NavigationResumeState } from "@pwragent/shared/navigation-resume-s
 import { useMemo } from "react";
 import { useComposerDraftStore } from "../../features/composer/useComposerDraftStore";
 import { useComposerProjectFolders } from "../../features/composer/useComposerProjectFolders";
+import { getLaunchpadComposerDestination } from "../../features/composer/launchpad-composer-handoff";
 import { buildLaunchpadComposerScopeKey, getLaunchpadScopeStorageKey } from "../../features/composer/launchpad-composer-scope";
 import { navigationOwnerApiFixture, type NavigationOwnerFixtureApi as DesktopApi } from "../../test/navigation-owner-api-fixture";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -6091,12 +6092,19 @@ describe("useThreadNavigation", () => {
       onAgentEvent: () => () => undefined,
     };
 
-    const { result } = renderHook(() => useThreadNavigation(desktopApi));
+    const { result: { current: composerDraftStore } } = renderHook(useComposerDraftStore);
+    const { result } = renderHook(() => useThreadNavigation(desktopApi, { composerDraftStore }));
 
     await waitFor(() => {
       expect(result.current.selectedLaunchpad?.prompt).toBe("Submitted remotely");
     });
 
+    const editable = buildLaunchpadComposerScopeKey(directoryKey, federationTarget);
+    act(() => {
+      getLaunchpadComposerDestination(composerDraftStore, editable).submitting = true;
+      composerDraftStore.pushDraft(editable, { draft: "Previous draft", imageAttachments: [], skillTokens: [] });
+      composerDraftStore.set(editable, { draft: "Follow-up", imageAttachments: [], skillTokens: [] });
+    });
     const onMaterialized = vi.fn();
     let pending!: Promise<void>;
     act(() => {
@@ -6106,9 +6114,9 @@ describe("useThreadNavigation", () => {
     });
     const starting = result.current.pendingLaunchpadCreations[0]?.composerScopeKey;
     expect(starting).toMatch(/^launchpad:starting:/);
-    expect(getLaunchpadScopeStorageKey(starting!)).toBe(
-      getLaunchpadScopeStorageKey(buildLaunchpadComposerScopeKey(directoryKey, federationTarget)),
-    );
+    expect(getLaunchpadScopeStorageKey(starting!)).toBe(getLaunchpadScopeStorageKey(editable));
+    expect(composerDraftStore.get(editable)?.draft).toBe("Previous draft");
+    expect(composerDraftStore.get(starting!)?.draft).toBe("Follow-up");
     await act(async () => { await pending; });
     expect(onMaterialized).toHaveBeenCalledWith(expect.objectContaining({ id: "remote-thread-new" }), starting);
     expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith(

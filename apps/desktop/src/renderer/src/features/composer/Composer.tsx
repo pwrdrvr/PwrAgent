@@ -5255,10 +5255,9 @@ function useComposerController(props: ComposerProps) {
     setImageAttachments([]);
     setFileAttachments([]);
   };
-  const submittedLaunchpadScopeRef = useRef<string | undefined>(undefined);
   const beginLaunchpadSubmission = (scopeKey: string): ComposerDraftSnapshot => {
     const submitted = latestDraftSnapshotRef.current.snapshot;
-    submittedLaunchpadScopeRef.current = scopeKey;
+    getLaunchpadComposerDestination(draftStore, scopeKey).submitting = true;
     resetComposerDraftAndState(scopeKey);
     requestAnimationFrame(() => inputRef.current?.focus());
     return submitted;
@@ -5687,8 +5686,8 @@ function useComposerController(props: ComposerProps) {
     scopeKey: string,
     snapshot: ComposerDraftSnapshot,
   ): boolean => {
-    if (submittedLaunchpadScopeRef.current === scopeKey) {
-      submittedLaunchpadScopeRef.current = undefined;
+    if (getEditableLaunchpadDirectoryKey(scopeKey)) {
+      getLaunchpadComposerDestination(draftStore, scopeKey).submitting = false;
     }
     if (isLiveComposerScope(scopeKey)) {
       return recoverSubmittedComposerDraft(snapshot);
@@ -5713,10 +5712,11 @@ function useComposerController(props: ComposerProps) {
         draftStore.set(target, snapshot);
         notifyLaunchpadDraftHandoff(draftStore, target);
       }
-    } else if (draftStore.hasDraftContent(source)) {
+    } else if (hasComposerDraftContent(draftStore.get(source))) {
+      getLaunchpadComposerDestination(draftStore, source).submitting = false;
       draftStore.pushDraft(source, snapshot);
-    } else {
-      restoreSubmittedComposerDraftInScope(source, snapshot);
+    } else if (restoreSubmittedComposerDraftInScope(source, snapshot)) {
+      notifyLaunchpadDraftHandoff(draftStore, source);
     }
   };
   const clearRecoveredComposerDraft = (): void => {
@@ -6448,27 +6448,6 @@ function useComposerController(props: ComposerProps) {
     if (resolveLaunchpadComposerScope(draftStore, scopeKey) !== scopeKey) return;
     saveComposerDraftSnapshot(scopeKey, snapshot);
     persistLaunchpadDraftSnapshot(scopeKey, snapshot);
-  };
-  const leaveComposerScope = (
-    scopeKey: string,
-    snapshot: ComposerDraftSnapshot,
-    nextScopeKey?: string,
-  ): void => {
-    if (submittedLaunchpadScopeRef.current === scopeKey) {
-      submittedLaunchpadScopeRef.current = undefined;
-      // During payload preparation the editor is already accepting follow-ups.
-      // Restore the project's parked draft in its store only after leaving it.
-      if (nextScopeKey && startsFromLaunchpad(nextScopeKey, scopeKey)) {
-        if (hasComposerDraftSnapshotContent(snapshot)) {
-          saveComposerDraftSnapshot(nextScopeKey, snapshot);
-        }
-        snapshot = createEmptyComposerDraftSnapshot();
-      }
-      if (!hasComposerDraftSnapshotContent(snapshot)) {
-        snapshot = draftStore.popDraft(scopeKey) ?? snapshot;
-      }
-    }
-    flushComposerDraftSnapshot(scopeKey, snapshot);
   };
   const withoutReviewPlaceholder = (snapshot: ComposerDraftSnapshot): ComposerDraftSnapshot => ({
     ...snapshot,
@@ -7231,7 +7210,7 @@ function useComposerController(props: ComposerProps) {
         discardReviewPlaceholder(latest.scopeKey, latest.snapshot);
         return;
       }
-      leaveComposerScope(latest.scopeKey, latest.snapshot);
+      flushComposerDraftSnapshot(latest.scopeKey, latest.snapshot);
     };
   }, []);
 
@@ -7300,7 +7279,7 @@ function useComposerController(props: ComposerProps) {
     } else if (hasReviewPlaceholder && draftStore.get(previousScopeKey)?.tokenMiserSend?.kind !== "review") {
       discardReviewPlaceholder(previousScopeKey, previousSnapshot);
     } else {
-      leaveComposerScope(previousScopeKey, previousSnapshot, composerScopeKey);
+      flushComposerDraftSnapshot(previousScopeKey, previousSnapshot);
     }
     if (!props.thread && previousScopeKey.startsWith("thread:")) {
       globalQueuedTurnReleaseScopeKeys.delete(previousScopeKey);

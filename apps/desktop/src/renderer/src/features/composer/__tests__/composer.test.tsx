@@ -21,7 +21,7 @@ import * as composerMentionSources from "../useComposerMentionSources";
 import { buildThreadComposerScopeKey } from "../useComposerDraftStore";
 import { buildLaunchpadComposerScopeKey, buildStartingLaunchpadComposerScopeKey } from "../launchpad-composer-scope";
 import { LaunchpadFirstTurnError } from "../../../lib/launchpad-creation-client";
-import { handoffLaunchpadComposer } from "../launchpad-composer-handoff";
+import { handoffLaunchpadComposer, startLaunchpadComposer } from "../launchpad-composer-handoff";
 import { hydrateComposerDraft } from "../composer-draft-hydration";
 import * as rateLimitSchedule from "../rate-limit-schedule";
 import { buildDirectoryReferenceMarkdown } from "../../../lib/directory-references";
@@ -537,6 +537,7 @@ function DraftRetargetingHarness(props: {
     typeof Composer
   >["onMaterializeLaunchpad"];
 }) {
+  const draftStore = useComposerDraftStore();
   const [selectedDirectoryKey, setSelectedDirectoryKey] = useState(
     retargetingPwrSnap.key,
   );
@@ -576,7 +577,13 @@ function DraftRetargetingHarness(props: {
         directories={retargetingDirectories}
         directory={selectedDirectory}
         launchpad={launchpads.get(selectedDirectoryKey)!}
-        onMaterializeLaunchpad={props.onMaterializeLaunchpad}
+        draftStore={draftStore}
+        onMaterializeLaunchpad={async (key, ...args) => {
+          startLaunchpadComposer(
+            draftStore, buildLaunchpadComposerScopeKey(key), buildStartingLaunchpadComposerScopeKey("start", key),
+          );
+          await props.onMaterializeLaunchpad?.(key, ...args);
+        }}
         onPickAndRegisterDirectory={() => undefined}
         onSelectDirectoryFromPicker={(directory) => {
           setSelectedDirectoryKey(directory.key);
@@ -26102,6 +26109,47 @@ describe("Composer", () => {
     ).not.toBeInTheDocument();
   });
 
+  it.each(["configuration", "startup", "with follow-up"])("restores a rejected remote prompt over parked drafts (%s)", async (stage) => {
+    const { result: { current: store } } = renderHook(useComposerDraftStore);
+    const owner = { scope: "remote" as const, instanceId: "peer" };
+    const launchpad = {
+      ...createRetargetingLaunchpad(retargetingPwrGit, "Retry this prompt"),
+      federationTarget: owner,
+    };
+    const editable = buildLaunchpadComposerScopeKey(launchpad.directoryKey, owner);
+    const starting = buildStartingLaunchpadComposerScopeKey("creation", launchpad.directoryKey, owner);
+    store.pushDraft(editable, { draft: "Older draft", skillTokens: [], imageAttachments: [] });
+    const response = createDeferred<void>();
+    const props = {
+      backends: [backendSummary("codex")], draftStore: store, skills: [], directory: retargetingPwrGit,
+      launchpad, onMaterializeLaunchpad: () => response.promise,
+    };
+    const view = render(<Composer {...props} />);
+    await clickButton("Start thread");
+    const rollback = stage === "configuration" ? undefined : startLaunchpadComposer(store, editable, starting);
+    if (stage !== "configuration") {
+      view.rerender(<Composer {...props} launchpadComposerScopeKey={starting} launchpadMaterializing />);
+    }
+    if (stage === "with follow-up") {
+      fireEvent.change(screen.getByLabelText("New thread"), { target: { value: "Queued" } });
+      await clickButton("Queue");
+      fireEvent.change(screen.getByLabelText("New thread"), { target: { value: "Still writing" } });
+    }
+    await act(async () => {
+      rollback?.();
+      response.reject(new Error("Startup refused"));
+      view.rerender(<Composer {...props} />);
+    });
+    expect(screen.getByLabelText("New thread")).toHaveValue("Retry this prompt");
+    expect(store.get(starting)).toBeUndefined();
+    expect(store.getQueuedTurns(starting)).toEqual([]);
+    if (stage === "with follow-up") {
+      expect(store.getQueuedTurns(editable)).toMatchObject([{ text: "Queued", paused: true }]);
+      expect(store.popDraft(editable)?.draft).toBe("Still writing");
+    }
+    expect(store.popDraft(editable)?.draft).toBe("Older draft");
+  });
+
   it.each(["none", "before startup", "during startup"])("only carries post-submit edits into a remote Reply (%s)", async (timing) => {
     const followUp = timing === "none" ? "" : "Still typing";
     const { result: { current: store } } = renderHook(useComposerDraftStore);
@@ -26132,6 +26180,7 @@ describe("Composer", () => {
     expect(screen.getByLabelText("New thread")).toHaveValue("");
     const edit = () => fireEvent.change(screen.getByLabelText("New thread"), { target: { value: followUp } });
     if (timing === "before startup") edit();
+    startLaunchpadComposer(store, editable, starting);
     view.rerender(<Composer {...props} directory={retargetingPwrGit} launchpad={launchpad}
       launchpadComposerScopeKey={starting} launchpadMaterializing />);
     expect(screen.getByLabelText("New thread")).toHaveValue(timing === "before startup" ? followUp : "");
