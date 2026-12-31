@@ -3,7 +3,7 @@ import { realpath, stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import type { FactoryLocalGitSummary, FactoryLocalLandingMethod } from "@pwragent/shared/factory-workflow";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
-import { runGitCommand } from "../app-server/git-executable";
+import { runGitCommand, streamGitCommand } from "../app-server/git-executable";
 import type { ThreadGitRunner } from "../app-server/thread-git-actions";
 
 const execCommand = promisify(exec);
@@ -18,6 +18,10 @@ export const rawDeliveryGit: ThreadGitRunner = async (cwd, args, options) => (
 
 export const localDeliveryGit: ThreadGitRunner = async (cwd, args, options) =>
   (await rawDeliveryGit(cwd, args, options)).trim();
+
+export function streamDeliveryGit(cwd: string, args: string[], onStdout: (chunk: string) => boolean) {
+  return streamGitCommand(cwd, args, { env: gitEnv(), timeout: 10_000, onStdout });
+}
 
 export async function readFactoryLocalBaseRef(git: ThreadGitRunner, projectPath: string): Promise<string | undefined> {
   const exists = (ref: string) => git(projectPath, ["show-ref", "--verify", "--quiet", ref]).then(() => true, () => false);
