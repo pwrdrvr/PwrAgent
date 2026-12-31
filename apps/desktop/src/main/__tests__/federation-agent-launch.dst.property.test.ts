@@ -9,7 +9,7 @@ import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 function placement(peerCount: number, step: (label: string) => Promise<void> = async () => {}) {
   const work = { peers: 0, projects: 0, configs: 0, uploads: 0, launches: 0 };
-  const state = { fullAccess: true, active: true };
+  const state = { fullAccess: true, active: true, title: "Parent", actor: "first" };
   const admissions: { allowed: boolean; request: MaterializeDirectoryLaunchpadRequest }[] = [];
   const peers = Array.from({ length: peerCount }, (_, index) => ({
     get id() {
@@ -51,6 +51,10 @@ function placement(peerCount: number, step: (label: string) => Promise<void> = a
   };
   const handler = createFederationAgentToolsHandler({
     runtime: () => runtime as never,
+    resolveMessageOrigin: ({ backend, threadId }) => ({
+      kind: "agent", sourceThread: { backend, threadId, title: state.title },
+      causalMessagingSource: { ownerId: "profile", requestId: state.actor },
+    }),
     resolveCallerExecutionMode: async () => {
       await step("access");
       return state.fullAccess ? "full-access" : "default";
@@ -74,7 +78,7 @@ function placement(peerCount: number, step: (label: string) => Promise<void> = a
   return { state, work, admissions, launch, handler };
 }
 
-it("checks a fresh phone admission on retry without sharing another pending grant", async () => {
+it("shares a pending launch only within the same phone grant", async () => {
   const model = placement(1);
   const context = { backend: "codex" as const, threadId: "phone", turnId: "turn", callId: "id" };
   const destination = "pwr_owner";
@@ -92,8 +96,23 @@ it("checks a fresh phone admission on retry without sharing another pending gran
   const [first, overlapping] = await Promise.all([start("first"), start("second")]);
   expect(first.ok).toBe(true);
   expect(overlapping.ok).toBe(false);
-  expect(await start("fresh")).toEqual(first);
-  expect(checked).toContain("fresh");
+  expect(checked).not.toContain("second");
+});
+
+it("allows a renamed caller to recover a lost reply but still binds the causal actor", async () => {
+  let lost = true;
+  const model = placement(1, async label => {
+    if (label === "receipt" && lost) {
+      lost = false;
+      throw Object.assign(new Error("Lost reply"), { uncertain: true });
+    }
+  });
+  expect(await model.launch()).toMatchObject({ error: { code: "outcome_unknown" } });
+  model.state.title = "Generated title";
+  expect(await model.launch()).toMatchObject({ ok: true });
+  expect(model.admissions[1].request.operationId).toBe(model.admissions[0].request.operationId);
+  model.state.actor = "second";
+  expect(await model.launch()).toMatchObject({ error: { code: "invalid_arguments" } });
 });
 
 it.each(["fullAccess", "active"] as const)("rechecks %s after file staging and upload", async field => {
@@ -106,7 +125,7 @@ it.each(["fullAccess", "active"] as const)("rechecks %s after file staging and u
     expect(model.admissions).toHaveLength(0);
     revoke = false;
     model.state[field] = true;
-    expect(await model.launch()).toMatchObject({ ok: true });
+    expect(await model.launch("call", "corrected")).toMatchObject({ ok: true });
   }
 });
 

@@ -1717,6 +1717,7 @@ describe("federation agent tools service", () => {
       }),
       {
         beforeDispatch: expect.any(Function),
+        onDispatch: expect.any(Function),
         messageOrigin: {
           kind: "agent",
           sourceThread: {

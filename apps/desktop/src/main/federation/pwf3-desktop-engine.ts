@@ -2393,7 +2393,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
         throw error;
       }
     },
-    async command(input: Dispatch, signal?: AbortSignal, beforeDispatch?: () => Promise<void> | void) {
+    async command(input: Dispatch, signal?: AbortSignal, beforeDispatch?: () => Promise<void> | void, onDispatch?: () => void) {
       const long = ["handoff.import", "handoff.send", "thread.create", "thread.fork", "thread.hibernate",
         "launchpad.materialize"].includes(input.tag)
         || input.tag === "todo.change" && (input.typedInput.kind === "runAction" || input.typedInput.kind === "reviewCiDeployment")
@@ -2417,7 +2417,10 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
       const abortCode = () => active.reason?.name === "TimeoutError" ? E.ERR_DEADLINE_EXCEEDED : E.ERR_CANCELLED;
       if (active.aborted) throw new CommandError(abortCode());
       const result = await deliverCommand(request, {
-        dispatch: command => domain.dispatch(command, budget, active),
+        dispatch: command => {
+          onDispatch?.();
+          return domain.dispatch(command, budget, active);
+        },
         receipt: (key, ms) => domains()?.receipt(key, ms, active),
       }, {
         kind: "deadline", long, signal: active, remaining: () => budget - (performance.now() - started),
@@ -2954,7 +2957,9 @@ class SubmissionDigests {
     const expires = Number(command.createdAtMs) + DURABLE_TURN_REQUEST_RETENTION_MS;
     const temp = join(folder, randomUUID());
     await writeFile(temp, JSON.stringify({ hash, native, expires, ...(command.tag === "turn.start" && command.target.durableFiles && { files: true }) }), { mode: 0o600, flag: "wx" });
-    await rename(temp, join(folder, id));
+    const path = join(folder, id);
+    await rename(temp, path);
+    return path;
   }
 
   async run(id: string, hash: string, submit: () => Promise<Receipt>) {
@@ -3600,39 +3605,59 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
     };
     const { owner, tag, target, requestId } = base;
     const lookup = { owner, tag, target, requestId };
-    // Agent calls recreate their draft at redelivery. Only the two local clock
-    // fields and temporary transfer handles may differ for the same call.
+    // Compare stable inputs for redelivery. The native hash below still binds
+    // the receipt to the exact original command, including its one-use grant.
     const agentCall = settings.operationId?.startsWith("create-instance-thread:");
     const record = agentCall ? client.digests.key(lookup) : undefined;
-    const hash = record && digest([{
+    const submitted = {
       ...typedInput,
       launchpad: typedInput.launchpad && { ...typedInput.launchpad, createdAt: undefined, updatedAt: undefined },
-    }, staged?.fingerprints ?? []]);
+    };
+    const fingerprints = staged?.fingerprints ?? [];
+    const source = messageOrigin && "sourceThread" in messageOrigin && messageOrigin.sourceThread;
+    const hash = record && digest([{
+      ...submitted,
+      messageOrigin: source ? { ...messageOrigin, sourceThread: { ...source, title: undefined } } : typedInput.messageOrigin,
+      voiceStart: typedInput.voiceStart && { ...typedInput.voiceStart, token: undefined },
+    }, fingerprints]);
     const upload = async () => staged?.fingerprints.length
       ? staged.upload(client.resources, client.peer, directoryKey) : undefined;
     let resources: Awaited<ReturnType<typeof upload>>;
     const send = async () => {
-      if (record && hash) {
-        const saved = await client.digests.read(record);
-        if (saved) {
-          if (saved.hash !== hash) throw new CommandError(E.ERR_CONFLICT);
-          const result = await client.domain.receipt(lookup, 5000, signal);
-          if (result.ok || result.error.code !== E.ERR_RESOURCE_NOT_FOUND) {
-            const prior = unwrap(result);
-            if (prior.tag !== tag || saved.native !== Buffer.from(prior.payloadHash).toString("hex")) {
-              throw new CommandError(E.ERR_CONFLICT);
-            }
-            return prior;
+      const saved = record && await client.digests.read(record);
+      if (saved) {
+        // Older clients included the display title and grant token. Only
+        // an exact match can recover one of those existing submissions.
+        if (saved.hash !== hash && saved.hash !== digest([submitted, fingerprints])) throw new CommandError(E.ERR_CONFLICT);
+        const result = await client.domain.receipt(lookup, 5000, signal);
+        if (result.ok || result.error.code !== E.ERR_RESOURCE_NOT_FOUND) {
+          const prior = unwrap(result);
+          if (prior.tag !== tag || saved.native !== Buffer.from(prior.payloadHash).toString("hex")) {
+            throw new CommandError(E.ERR_CONFLICT);
           }
+          await options?.beforeDispatch?.();
+          return prior;
         }
       }
       resources = await upload();
       const command = { ...base, typedInput: { ...typedInput, ...(resources && { resources }) } };
-      if (record && hash) await client.digests.save(record, hash, command);
-      return client.command(command, signal, options?.beforeDispatch);
+      const path = record && hash && await client.digests.save(record, hash, command);
+      let dispatched = false;
+      try {
+        return await client.command(command, signal, options?.beforeDispatch, () => {
+          dispatched = true;
+          options?.onDispatch?.();
+        });
+      } finally {
+        // Only a new, unsent submission is safe to forget. An older attempt
+        // may have reached the owner even if we couldn't recover its receipt.
+        if (path && !saved && !dispatched) await rm(path, { force: true });
+      }
     };
     try {
-      const receipt = record && hash ? await client.digests.run(record, hash, send) : await send();
+      // Different live grants cannot share an in-flight admission.
+      const pendingHash = options?.voiceStart ? digest([hash, options.voiceStart.token]) : hash;
+      const receipt = record && pendingHash ? await client.digests.run(record, pendingHash, send) : await send();
       if (options?.voiceStart && (receipt.outcome === "failed" || receipt.outcome === "cancelled")) {
         throw new CommandError(E.ERR_SCOPE_DENIED, "The destination refused this phone launch.");
       }

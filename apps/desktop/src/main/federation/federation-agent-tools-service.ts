@@ -305,7 +305,15 @@ export function createFederationAgentToolsHandler(
         // Phone grants are single-use. Bind the route and device across
         // retries, but require each fresh grant to run its own admission.
         const phone = pageOptions?.phoneStart?.ref;
-        const input = { args, messageOrigin, phone: phone && { ...phone, token: undefined } };
+        const source = messageOrigin.sourceThread;
+        const input = {
+          args,
+          messageOrigin: {
+            ...messageOrigin,
+            sourceThread: source && { ...source, title: undefined, instanceLabel: undefined, celestialIcon: undefined },
+          },
+          phone: phone && { ...phone, token: undefined },
+        };
         return await launches.run(operationId, input, onDispatch => createInstanceThread(
           runtime(),
           { ...args, cyberAccessProgram: options.cyberAccessProgram },
@@ -784,7 +792,7 @@ async function createInstanceThread(
   operatorApproved: boolean,
   publications: Map<string, LaunchPublication>,
   phoneStart: import("./connect-start-admission").PhoneStart | undefined,
-  onDispatch: () => void,
+  onDispatch: (destination: "local" | "remote") => void,
   validatePlacement: (args: CreateInstanceThreadToolArgs, origin: AppServerThreadMessageOrigin) => Promise<PwrAgentFederationResponse | undefined>,
 ): Promise<PwrAgentFederationResponse> {
   const resolved = await resolveInstance(runtime, args.instanceId, collectHostInfo);
@@ -965,7 +973,7 @@ async function createInstanceThread(
       if (draft.executionMode !== "default") return failure("forbidden", "The phone cannot raise access.");
       phoneStart.check();
     }
-    onDispatch();
+    if (instance.isLocal) onDispatch("local");
     response = await backend.materializeDirectoryLaunchpad(
       {
         ...(operationId ? { operationId } : {}),
@@ -998,6 +1006,7 @@ async function createInstanceThread(
           },
         } : { voiceStart: phoneStart.ref })),
         ...(!instance.isLocal && {
+          onDispatch: () => onDispatch("remote"),
           beforeDispatch: async () => {
             const refusal = await validatePlacement(effectiveArgs, messageOrigin);
             phoneStart?.check();
@@ -1008,6 +1017,8 @@ async function createInstanceThread(
         }),
       },
     );
+    // Recovering an existing remote receipt does not send another command.
+    if (!instance.isLocal) onDispatch("remote");
   } catch (error) {
     if (!admittedLocally && !isOutcomeUnknown(error)) {
       if (error instanceof Error && "code" in error && error.code === E.ERR_RESOURCE_NOT_FOUND) {
@@ -1015,6 +1026,7 @@ async function createInstanceThread(
       }
       throw error;
     }
+    if (!instance.isLocal) onDispatch("remote");
     // Never report this as a failed start: a retry could create a second thread.
     log.warn("create_instance_thread outcome unknown", {
       instanceId: instance.instanceId, error: error instanceof Error ? error.message : String(error),

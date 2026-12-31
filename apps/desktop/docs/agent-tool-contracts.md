@@ -61,8 +61,10 @@ Seven mutations require a stable call ID for admission or receipts. They are
   For `create_instance_thread`, the sending handler binds the operation to
   the normalized launch arguments and caller attribution before routing.
   Changing the prompt or destination on a retry returns `invalid_arguments`.
-  After dispatch, even a lost reply retains that binding in memory for the
-  owner's 24-hour receipt window. Matching retries still require permission.
+  After dispatch, even a lost reply retains that binding in memory for 24 hours
+  for a local launch or seven days for a remote command. Changing a thread's
+  display title does not change its identity. Matching retries still require
+  permission, including a live grant for phone requests.
   The metadata key is optional for `send_message_to_thread`, which does not
   expose the argument. If operator policy
   redirects the message to a To-do card, a keyed retry updates the same open card.
