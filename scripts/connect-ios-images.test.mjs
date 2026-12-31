@@ -1254,9 +1254,9 @@ const catalog = [
   { id: "claude", label: "Claude", defaultModel: "calm", models: [{ id: "calm", label: "Calm one" }] },
 ];
 const sheetShows = page => Object.fromEntries(["Model", "Reasoning", "Speed", "Access", "Workspace"].map(name => [name, page.shown(name)]));
-async function launchSheet(net, { computer, version } = {}) {
+async function launchSheet(net, { computer, version, now } = {}) {
   for (const desk of [net.studio, net.box]) desk.backends = catalog;
-  const page = await launch(net, { version });
+  const page = await launch(net, { version, now });
   await page.newThread(computer);
   await page.pick("Project", [...page.menu("Project").options].find(option => option.text === "App").value);
   return { page, desk: computer ? net.box : net.studio };
@@ -2122,11 +2122,26 @@ it("closes the previous phone's connection when switching networks and before re
   expect(closed).toEqual([{ phone: 1, simulated: true }, { phone: 2, simulated: true }]);
 });
 
+it("reuses the filters when a computer goes offline during startup", async () => {
+  const { page } = await slowStart(await network());
+  page.$("#back").click();
+  const filters = page.$$("#filters button");
+  expect(filters.length).toBeGreaterThan(0);
+  const drawn = vi.spyOn(page.window.document, "createElement");
+  page.drop();
+  await soon(() => expect(page.$("#main .thread.offline")).toBeTruthy());
+  const retained = page.$$("#filters button");
+  expect(retained).toHaveLength(filters.length);
+  filters.forEach((button, i) => expect(retained[i]).toBe(button));
+  expect(drawn).not.toHaveBeenCalledWith("button");
+});
+
 it.each(["as they began", "after a restart"])("does the same small work for each slow start while it runs, %s", async when => {
   const work = [];
   for (const count of [1, 2, 4]) {
     const net = await network();
-    let { page, desk, setup } = await slowStart(net);
+    // Advance the row clocks along with the polling timers, including across a restart.
+    let { page, desk, setup } = await slowStart(net, { now: Date.UTC(2026, 11, 30, 12) });
     for (let i = 1; i < count; i++) {
       page.$("#back").click();
       page.type(await page.newThread(), "Fix " + i);
@@ -2134,10 +2149,13 @@ it.each(["as they began", "after a restart"])("does the same small work for each
       await soon(() => expect(state(page)).toContain("Setting up on"));
     }
     page.$("#back").click();
-    if (when !== "as they began") page = await launch(net);
+    if (when !== "as they began") page = await launch(net, { now: Date.now() });
     await soon(() => expect(starting(page).filter(row => row.textContent.includes("Setting up"))).toHaveLength(count));
     // Past the first seconds, in which it asks more often.
     await pass(20_000);
+    const ages = () => starting(page).map(row => row.querySelector(".row-age").textContent);
+    const beforeTick = ages();
+    expect(beforeTick).toEqual(Array(count).fill(expect.stringMatching(/^0:\d\d$/)));
     const { posted } = page, looked = desk.looked, before = posted.length;
     let rebuilt = 0;
     const observer = new page.window.MutationObserver(changes => { for (const { addedNodes } of changes) rebuilt += [...addedNodes].filter(node => node.nodeType === 1).length; });
@@ -2146,6 +2164,7 @@ it.each(["as they began", "after a restart"])("does the same small work for each
     setup.steps(["worktree", 9, 4], ["setup", 4]);
     await pass(60_000);
     observer.disconnect();
+    expect(ages()).toEqual(beforeTick.map(age => "1:" + age.slice(2)));
     work.push({ asks: desk.looked - looked, rebuilt, drawn: drawn.mock.calls.length, writes: posted.slice(before).filter(({ action }) => action === "writeLocal").length });
   }
   for (const [i, { asks, drawn, ...rest }] of work.entries()) {

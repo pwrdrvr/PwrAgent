@@ -3253,9 +3253,11 @@ function openDashboard(returnTo?: ReviewReturn) {
     const items = all();
     receiptsDirty = false;
     const pending = owners.filter(owner => owner.pending && owner.viewer && (owner.viewer.scopes & 7) === 7);
+    const signature = JSON.stringify([tab, scope, filter]);
     const chips: HTMLElement[] = [];
     const nodes: HTMLElement[] = [];
     const choices = (options: string[]) => {
+      if (selection === signature) return;
       for (const name of options) {
         const pick = button(name, () => { show(tab, { scope: name, filter }); });
         pick.setAttribute("aria-pressed", String(scope === name));
@@ -3579,7 +3581,6 @@ function openDashboard(returnTo?: ReviewReturn) {
     }
     filters.hidden = false;
     // Keep filters in place while events arrive, including an open picker.
-    const signature = JSON.stringify([tab, scope, filter]);
     if (selection !== signature) {
       selection = signature;
       if (picker) chips.push(picker);
