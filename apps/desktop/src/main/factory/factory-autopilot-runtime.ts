@@ -1312,8 +1312,12 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   }
 
   async function readPolicy(projectKey: string): Promise<ParsedFactoryPolicy> {
+    return (await readPolicyRevision(projectKey)).result;
+  }
+
+  async function readPolicyRevision(projectKey: string) {
     const read = ++policyReadCount;
-    const [result, shared, repositoryKey] = await Promise.all([
+    const [{ result, local }, shared, repositoryKey] = await Promise.all([
       readProjectPolicy(projectKey),
       // An unreadable project must not lose its isolation.
       options.isSharedProject?.(projectKey).catch(() => true),
@@ -1321,7 +1325,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     ]);
     // Reads can finish out of order. An older one must not bring back an older limit.
     if (read > (policyReads.get(projectKey)?.read ?? 0)) policyReads.set(projectKey, { read, policy: result.policy, repositoryKey });
-    return shared ? { ...result, policy: requireSharedProjectIsolation(result.policy) } : result;
+    return { local, result: shared ? { ...result, policy: requireSharedProjectIsolation(result.policy) } : result };
   }
 
   async function readBudget(projectKey: string): Promise<FactoryDayBudget> {
@@ -1337,8 +1341,9 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     return factoryDayBudget(engine.readDayCost(projectKey), dailyLimits(projectKey));
   }
 
-  async function readProjectPolicy(projectKey: string): Promise<ParsedFactoryPolicy> {
+  async function readProjectPolicy(projectKey: string) {
     if (isRemoteFactoryProjectKey(projectKey)) {
+      const local = options.readLocalPolicy?.(projectKey);
       const result = parseFactoryPolicy(
         undefined,
         {
@@ -1346,10 +1351,9 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
           commitOid: "0000000000000000000000000000000000000000",
           found: false,
         },
-        options.readLocalPolicy?.(projectKey),
+        local,
       );
-      if (!options.requireExactHeadReview?.()) return result;
-      return { ...result, policy: { ...result.policy, review: { ...result.policy.review, coverage: "exact_head" } } };
+      return { result: applyReviewRequirement(result), local };
     }
     const projectDir = await resolveProjectDir(projectKey);
     if (!projectDir) {
@@ -1362,7 +1366,11 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     const parsed = selection
       ? await policyReader.readDefaultBranchPolicy(projectDir, selection)
       : await policyReader.readDefaultBranchPolicy(projectDir);
-    const result = effectiveFactoryPolicy(parsed, options.readLocalPolicy?.(projectKey));
+    const local = options.readLocalPolicy?.(projectKey);
+    return { result: applyReviewRequirement(effectiveFactoryPolicy(parsed, local)), local };
+  }
+
+  function applyReviewRequirement(result: ParsedFactoryPolicy): ParsedFactoryPolicy {
     if (!options.requireExactHeadReview?.()) return result;
     return { ...result, policy: { ...result.policy, review: { ...result.policy.review, coverage: "exact_head" } } };
   }
@@ -1379,7 +1387,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     repository?: string,
     inventorySource?: "snapshot" | "sync_inventory",
   ): Promise<FactoryAutopilotProjectSnapshot> {
-    const { policy, warnings } = await readPolicy(projectKey);
+    const { result: { policy, warnings }, local } = await readPolicyRevision(projectKey);
     // syncInventory already recorded its scope. A late response must leave
     // a repository selected by a newer request in place.
     const project = inventorySource === "sync_inventory"
@@ -1419,7 +1427,6 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         ...(linked ? { linkedThreadEstimateUsd: readThreadEstimateUsd(linked) } : {}),
       };
     });
-    const local = options.readLocalPolicy?.(projectKey);
     snapshot.localMode = local?.autopilotMode ?? null;
     snapshot.prImport = normalizeFactoryPrImportPolicy(local?.prImport);
     return snapshot;

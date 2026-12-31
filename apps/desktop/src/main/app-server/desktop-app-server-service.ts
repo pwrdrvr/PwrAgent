@@ -128,6 +128,7 @@ import {
   projectPersistedRemotePinForFactory,
   type FactoryLiveReviewRef,
 } from "../factory/factory-local-pr-state";
+import type { ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { effectiveFactoryPolicy, createGitDefaultBranchPolicyReader } from "../factory/factory-autopilot-runtime";
 import type { FactoryReviewCoverageSummary } from "@pwragent/shared/factory-review-coverage";
 import {
@@ -8480,18 +8481,29 @@ class DesktopAppServerService {
     });
   }
 
+  // Fleet inventory includes untracked checkouts. Resolving by tracked project key
+  // would silently fall back to origin or local main for those directories.
+  private async readFleetCheckoutPolicy(project: FactoryProjectOption, repositoryKey: string, fresh = false) {
+    const resolveSsh = createScopedSshResolver();
+    const origin = fresh
+      ? await readFactoryDeliveryRemote(project.path, resolveSsh)
+      : await this.readCachedFactoryOrigin(project.path, resolveSsh);
+    if (!origin || normalizeCanonicalRepositoryKey(`${origin.host}/${origin.owner}/${origin.repo}`) !== repositoryKey) {
+      return undefined;
+    }
+    return this.factoryPolicyReader.readDefaultBranchPolicy(project.path, { remote: origin.remoteName ?? "origin" });
+  }
+
   private async readLocalProjectPolicyStatus(
     project: FactoryProjectOption,
     repositoryKey: string,
+    verifiedPolicy?: ParsedFactoryPolicy,
   ): Promise<FactoryPeerProjectPolicyStatus> {
     const config = getExistingDesktopConfigStore();
     const factoryConfig = config?.read("factory");
     const localPolicy = factoryConfig?.projectPolicies?.[project.key];
     const localMode = localPolicy?.autopilotMode ?? "off";
-    const selection = await this.resolveFactoryPolicySelection(project.key);
-    const parsedRepo = await this.factoryPolicyReader
-      .readDefaultBranchPolicy(project.path, selection)
-      .catch(() => undefined);
+    const parsedRepo = verifiedPolicy ?? await this.readFleetCheckoutPolicy(project, repositoryKey).catch(() => undefined);
     const effective = parsedRepo
       ? effectiveFactoryPolicy(parsedRepo, localPolicy)
       : undefined;
@@ -8625,9 +8637,8 @@ class DesktopAppServerService {
     if (!request.ownerProjectKey) throw new Error("Select a checkout on the owning machine.");
     const targetProject = await this.findFactoryFleetCheckout(request.repositoryKey, request.ownerProjectKey);
     if (!targetProject) throw new Error("The selected Factory checkout is no longer available.");
-    const selection = await this.resolveFactoryPolicySelection(targetProject.key);
-    const parsed = await this.factoryPolicyReader.readDefaultBranchPolicy(targetProject.path, selection);
-    if (parsed.policy.source.found || /^0+$/.test(parsed.policy.source.commitOid)) {
+    const parsed = await this.readFleetCheckoutPolicy(targetProject, request.repositoryKey, true);
+    if (!parsed || parsed.policy.source.found || /^0+$/.test(parsed.policy.source.commitOid)) {
       throw new Error("Check repository policy on the owning machine before changing Autopilot there.");
     }
     if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) {
@@ -8642,7 +8653,7 @@ class DesktopAppServerService {
       },
     });
     this.invalidateFactoryReviewPolicy(targetProject.key);
-    const policy = await this.readLocalProjectPolicyStatus(targetProject, request.repositoryKey);
+    const policy = await this.readLocalProjectPolicyStatus(targetProject, request.repositoryKey, parsed);
     return { ok: true, policy };
   }
 

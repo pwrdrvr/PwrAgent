@@ -618,10 +618,46 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     expect(screen.getByRole("region", { name: "Stuck" })).toHaveTextContent("Mac Mini");
   });
 
-  it("saves other setup controls without rewriting an unchanged, repository-limited local grant", async () => {
-    const snapshot = makeAutopilotSnapshot(LOCAL_PROJECT.key, "observe");
+  it("can reverse a confirmed peer change when the policy refresh fails", async () => {
+    const repositoryKey = "github.com/acme/app";
+    const summary = makeOfflineRefineryPolicy(repositoryKey);
+    const peer = summary.hosts[1]!;
+    peer.status = "connected";
+    peer.localMode = "off";
+    peer.effectiveMode = "off";
+    const setFactoryPeerAutopilotMode = vi.fn(async ({ mode }: { mode: string }) => ({
+      ok: true,
+      policy: { repositoryKey, ownerProjectKey: peer.ownerProjectKey, localMode: mode, effectiveMode: mode },
+    }));
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [LOCAL_PROJECT],
+      readFactoryProject: async () => makeEmptyProjection(LOCAL_PROJECT.key),
+      readFactoryLocalItems: async () => [],
+      readFactoryWorkflowLibrary: async () => ({ workflows: [], snippets: [], assignments: {} }),
+      openFactoryThread: async () => undefined,
+      readFactoryFederationPolicies: async () => {
+        if (setFactoryPeerAutopilotMode.mock.calls.length) throw new Error("Refresh unavailable");
+        return { repositories: { [repositoryKey]: summary } };
+      },
+      setFactoryPeerAutopilotMode,
+      factoryAutopilot: async () => makeAutopilotSnapshot(LOCAL_PROJECT.key, "off"),
+      factoryDeliveryLoop: async () => makeDryRunSnapshot(),
+    });
+    render(<FactoryWindow />);
+    fireEvent.click(await screen.findByTestId("factory-autopilot-pill"));
+    const group = await screen.findByRole("radiogroup", { name: "Autopilot mode on Mac Mini" });
+    for (const label of ["Semi-auto", "Off"]) {
+      const radio = within(group).getByRole("radio", { name: label });
+      await act(async () => { fireEvent.click(radio); });
+      expect(radio).toHaveAttribute("aria-checked", "true");
+    }
+    expect(setFactoryPeerAutopilotMode.mock.calls.map(([request]) => request.mode)).toEqual(["semi_auto", "off"]);
+  });
+
+  it.each(["off", "observe"] as const)("saves other setup controls under a repository ceiling of %s", async (ceiling) => {
+    const snapshot = makeAutopilotSnapshot(LOCAL_PROJECT.key, ceiling);
     snapshot.localMode = "semi_auto";
-    snapshot.policy.autopilot.repoMode = "observe";
+    snapshot.policy.autopilot.repoMode = ceiling;
     snapshot.repoPolicyFound = true;
     const factoryAutopilot = vi.fn(async () => snapshot);
     const factoryDeliveryLoop = vi.fn(async () => makeDryRunSnapshot());
@@ -637,13 +673,27 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     render(<FactoryWindow />);
     const checklist = await screen.findByTestId("factory-setup-checklist");
     fireEvent.click(within(checklist).getByRole("button", { name: /Enable scoped authority/i }));
-    const save = await screen.findByRole("button", { name: /^Save:.*Autopilot Semi-auto/i });
+    const step = within(await screen.findByTestId("factory-setup-step-authority"));
+    const plan = step.getByRole("row", { name: /Plan and suggest/ });
+    expect(within(plan).getByRole("cell")).toHaveTextContent(ceiling === "off" ? "No" : "Yes");
+    const stored = step.getByRole("radio", { name: /Semi-auto/i });
+    expect(stored).toHaveAttribute("aria-checked", "true");
+    expect(stored).toHaveAttribute("aria-disabled", "true");
+    const save = step.getByRole("button", { name: /^Save/ });
     await act(async () => { fireEvent.click(save); });
     expect(factoryDeliveryLoop).toHaveBeenCalledWith(expect.objectContaining({ action: "set_mode", completeAuthoritySetup: true }));
     expect(factoryAutopilot).not.toHaveBeenCalledWith(expect.objectContaining({ action: "update_local_policy" }));
+    fireEvent.click(within(screen.getByTestId("factory-setup-checklist")).getByRole("button", { name: /Enable scoped authority/i }));
+    const reopened = within(await screen.findByTestId("factory-setup-step-authority"));
+    const limited = reopened.getByRole("radio", { name: /Semi-auto/i });
+    fireEvent.keyDown(limited, { key: "End" });
+    expect(reopened.getByRole("radio", { name: ceiling === "off" ? /Off/i : /Observe/i })).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(limited);
+    expect(limited).toHaveAttribute("aria-checked", "false");
   });
 
-  it.each([false, true])("routes guided authority to a single named peer or requires a choice (multiple=%s)", async (multiple) => {
+  it.each(["single", "multiple", "all off"])("routes guided authority without choosing a peer implicitly (%s)", async (scenario) => {
+    const multiple = scenario !== "single";
     const saveFactoryWorkflowLibrary = vi.fn(async (next) => next);
     const liveSnap = {
       ...makeDryRunSnapshot(REMOTE_PROJECT.key),
@@ -693,11 +743,13 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
                 refineryEligible: true,
                 hasCheckout: true,
                 ownerProjectKey: "directory:/srv/remote-app",
+                localMode: "off", effectiveMode: "off",
               },
               ...(multiple ? [{
                 instanceId: "second", instanceLabel: "Studio", isLocal: false, status: "connected",
-                supportsRemotePolicy: true, canTogglePolicy: true, hasCheckout: true, localMode: "observe",
-                effectiveMode: "observe", ownerProjectKey: "directory:/studio/remote-app",
+                supportsRemotePolicy: true, canTogglePolicy: true, hasCheckout: true,
+                localMode: scenario === "all off" ? "off" : "observe",
+                effectiveMode: scenario === "all off" ? "off" : "observe", ownerProjectKey: "directory:/studio/remote-app",
               }] : []),
             ],
             assignment: undefined,
@@ -751,6 +803,17 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     await act(async () => {
       fireEvent.click(within(screen.getByTestId("factory-setup-checklist")).getByRole("button", { name: /Enable scoped authority/i }));
     });
+    if (scenario === "all off") {
+      const loop = screen.getByRole("switch", { name: /Delivery loop live/i });
+      if (loop.getAttribute("aria-checked") === "true") fireEvent.click(loop);
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Save setup" })); });
+      expect(factoryDeliveryLoop).toHaveBeenCalledWith({
+        action: "set_mode", projectKey: REMOTE_PROJECT.key, mode: "dry_run", completeAuthoritySetup: true,
+      });
+      expect(setFactoryPeerAutopilotMode).not.toHaveBeenCalled();
+      expect(factoryAutopilot).not.toHaveBeenCalledWith(expect.objectContaining({ action: "update_local_policy" }));
+      return;
+    }
     if (multiple) {
       expect(checklist).toHaveTextContent("Varies by machine");
       fireEvent.click(screen.getByRole("button", { name: "Choose a peer in Autopilot" }));
