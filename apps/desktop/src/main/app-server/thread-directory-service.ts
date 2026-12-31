@@ -1843,7 +1843,7 @@ export class ThreadDirectoryService {
     }
     // Admission precedes the first effect, including worktree creation and environment setup.
     if (options?.admitPhoneStart) {
-      if (launchpad.executionMode !== "default") throw new Error("The phone cannot raise access.");
+      if (launchpad.executionMode !== (options.phoneStartMode ?? "default")) throw new Error("The phone launch access changed.");
       await options.admitPhoneStart();
       operation?.check();
     }

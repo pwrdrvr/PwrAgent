@@ -33,6 +33,10 @@ describe("ACP sub-agent step lines", () => {
 
     tracker.settleTurn({ turnId: "turn-1", outcome: "completed" });
     expect(tracker.subAgentActivities()).toEqual([]);
+    expect(tracker.takeDirtySubAgentCards()[0]).toMatchObject({
+      monitorId: "acp-native:call_2077",
+      antigravityConversationId: "32e00c43-8734-4a37-be08-6f79fda02d23",
+    });
   });
 
   it("shows no line when it cannot tell which running worker a conversation belongs to", () => {
@@ -41,6 +45,27 @@ describe("ACP sub-agent step lines", () => {
     tracker.apply({ backendId: "acp:antigravity", turnId: "turn-1", update: launch("call_b", "Writer", "in_progress") });
     expect(tracker.observeStep(step("11111111-aaaa-4bbb-8ccc-dddddddddddd", "call_1", "ls -la"))).toBe(false);
     expect(tracker.subAgentActivities()).toEqual([]);
+  });
+
+  it("never assigns a late first step to a new worker after an untied launch settles", () => {
+    const tracker = new AcpSubAgentTracker();
+    tracker.apply({ turnId: "1", update: launch("call_a", "Reader", "in_progress") });
+    tracker.settleTurn({ turnId: "1", outcome: "completed" });
+    tracker.apply({ turnId: "2", update: launch("call_b", "Writer", "in_progress") });
+    tracker.observeStep(step("11111111-aaaa-4bbb-8ccc-dddddddddddd", "call_1", "pwd"));
+    expect(tracker.transcriptIdForLaunch("call_b")).toBeUndefined();
+  });
+
+  it("excludes failed launches and rejects a second claim on a child UUID", () => {
+    const tracker = new AcpSubAgentTracker();
+    const child = "11111111-aaaa-4bbb-8ccc-dddddddddddd";
+    tracker.apply({ update: { ...launch("call_a", "Failed", "completed"), status: "failed" } });
+    tracker.apply({ update: launch("call_b", "Reader", "in_progress") });
+    tracker.observeStep(step(child, "call_1", "pwd"));
+    expect(tracker.transcriptIdForLaunch("call_b")).toBe(child);
+    tracker.apply({ update: { ...launch("call_c", "Writer", "completed"), rawOutput: { conversationId: child } } });
+    tracker.observeStep(step(child, "call_2", "pwd"));
+    expect(tracker.transcriptIdForLaunch("call_c")).toBeUndefined();
   });
 
   it("ignores the parent's own tool calls", () => {

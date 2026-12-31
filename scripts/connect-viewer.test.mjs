@@ -61,7 +61,7 @@ async function handshake(grantReduced, navigation = 4, git, connect = 17) {
   expect(init.profiles.get(3)).toBe(1);
   // Every view of a paired computer offers CONNECT. A thread view that did not
   // told the reader to update a current computer to open its localhost links.
-  expect(init.profiles.get(13)).toBe(26);
+  expect(init.profiles.get(13)).toBe(27);
   expect(init.pq).toBeUndefined();
   // Default to the original navigation and thread dialect. A Git owner can
   // select an earlier Git revision independently of the viewer's offer.
@@ -452,7 +452,7 @@ it.each([1, 2, 3, 4])("uses the owner's selected WORKSPACE_GIT v%i for ordinary 
   }
 });
 
-it.each([19, 20, 21, 22, 23, 24, 25, 26])("keeps the negotiated CONNECT %i independent of the Git offer", async connect => {
+it.each([19, 20, 21, 22, 23, 24, 25, 26, 27])("keeps the negotiated CONNECT %i independent of the Git offer", async connect => {
   const { send, opening } = await handshake(undefined, 5, 4, connect);
   send(message(1, 11, 2, 55));
   const viewer = await opening;

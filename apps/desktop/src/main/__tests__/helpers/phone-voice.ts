@@ -113,17 +113,23 @@ export async function send<K extends VoiceCall["tag"]>(phone: Phone, call: Extra
 }
 
 /** The phone's side of one call: it fetches every event, in order, once. */
-export async function talk(phone: Phone, call: string = randomUUID(), start = true, after = 0, approvals = true) {
+export async function talk(phone: Phone, call: string = randomUUID(), start = true, after = 0, approvals = true, full = false) {
   const events: VoiceEvent[] = [];
   const line = { phone, call, events, after, on: true, dials: 1,
     say: (push: Omit<Extract<VoiceCall, { tag: "push" }>, "tag" | "call" | "line">) => send(line.phone, { tag: "push", call, line: line.dials, ...push }),
+    answerLaunch: true, launch: undefined as string | undefined,
+    decide: (request: string, allow: boolean) => send(line.phone, { tag: "decideLaunch", call, line: line.dials, request, allow }),
     end: () => send(line.phone, { tag: "end", call }),
     asks: () => events.flatMap(event => event.kind === "ask" ? [event.ask] : []),
     state: (): VoiceAsk["state"] | undefined => line.asks().at(-1)?.state,
     async listen() {
       while (line.on) {
-        const { events: next } = await send(line.phone, { tag: line.phone.viewer.connect >= Pwf3ConnectVersion.voiceEnding ? "listen" : "pull", call, line: line.dials, after: line.after });
-        for (const { seq, event } of next) {
+        const reply = await send(line.phone, { tag: full ? "listenLaunch" : line.phone.viewer.connect >= Pwf3ConnectVersion.voiceEnding ? "listen" : "pull", call, line: line.dials, after: line.after });
+        if ("launch" in reply && reply.launch) {
+          line.launch = reply.launch.request;
+          if (line.answerLaunch) await line.decide(line.launch, true);
+        }
+        for (const { seq, event } of reply.events) {
           if (seq <= line.after) throw new Error("An event came twice.");
           line.after = seq;
           events.push(event);
@@ -132,7 +138,7 @@ export async function talk(phone: Phone, call: string = randomUUID(), start = tr
       }
     },
   };
-  if (start) await send(phone, { tag: phone.viewer.connect >= Pwf3ConnectVersion.voiceEnding ? "startPlayback" : "start", call, sdp: offer, ...(approvals ? { approvals: true } : {}) });
+  if (start) await send(phone, { tag: full ? "startLaunch" : phone.viewer.connect >= Pwf3ConnectVersion.voiceEnding ? "startPlayback" : "start", call, sdp: offer, ...(approvals ? { approvals: true } : {}) });
   const heard = line.listen().catch(() => {});
   onTestFinished(async () => {
     line.on = false;

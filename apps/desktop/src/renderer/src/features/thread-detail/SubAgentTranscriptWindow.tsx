@@ -157,7 +157,9 @@ export function SubAgentTranscriptWindow() {
 
   const threadStatus = state.response?.threadStatus ?? state.response?.replay.threadStatus;
   const failure = typeof state.error === "object" ? state.error : undefined;
-  const isLive = threadStatus === "active" && (!failure || failure.action === "latest");
+  // An Antigravity snapshot starts a separate provider process. Only refresh on demand.
+  const snapshot = target?.backend === "acp:antigravity";
+  const isLive = !snapshot && threadStatus === "active" && (!failure || failure.action === "latest");
   const retry = failure?.action && !state.loadingMore ? async () => {
     if (failure.action === "older") return loadOlder();
     if (failure.action === "restart") loadedOlderRef.current = false;
@@ -212,6 +214,21 @@ export function SubAgentTranscriptWindow() {
             </div>
             <div className="subagent-transcript-window__actions">
               {isLive ? <span className="subagent-transcript-window__live">Live</span> : null}
+              {snapshot && threadStatus === "active" ? <span>Snapshot · still running</span> : null}
+              {snapshot && state.response && !failure ? (
+                <button
+                  className="button button--ghost"
+                  type="button"
+                  disabled={state.loading || state.loadingMore}
+                  onClick={() => {
+                    loadedOlderRef.current = false;
+                    setState(current => ({ ...current, loading: true }));
+                    void refresh();
+                  }}
+                >
+                  Refresh
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="subagent-transcript-window__close"

@@ -73,7 +73,7 @@ import { ModelPicker } from "./model-picker";
 import { recentRows, rememberRecent, storedRecents, type Recent } from "./recents";
 import { appFacts, type PhoneApp } from "./build";
 import { failure, type ConnectAccount, type ConnectionState, type Problem, type SavedSignIn } from "./connection-facts";
-import { applyTextSize, callComputer, openingPicks, PreferenceStore, voiceApprovals } from "./preferences";
+import { applyTextSize, callComputer, LaunchPermission, openingPicks, PreferenceStore, voiceApprovals } from "./preferences";
 import { SettingsScreen, type SettingsPage, type SettingsPort } from "./settings";
 import { decodeLaunchTargets, decodeTodos, refusalText, type ConnectLaunchOptions, type ConnectLaunchTargets, type ConnectTodo } from "./todos";
 import { from64, PhoneSocket, to64, ways } from "./phone-socket";
@@ -105,6 +105,10 @@ function vault(action: string, slot: string, data = "", extra: Record<string, st
 const preferences = new PreferenceStore(window.phoneApp?.preferences,
   json => window.webkit.messageHandlers.phone.postMessage({ action: "writePreferences", data: json }),
   () => voice.approvalChanged());
+const launchPermission = new LaunchPermission(choice => window.webkit.messageHandlers.phone.postMessage({ voiceLaunch: choice }), () => {
+  voice.launchChanged();
+  activeDashboard?.launchChanged();
+});
 applyTextSize(preferences.current.text);
 
 // The one page open behind a localhost link. Swift numbers its connections
@@ -257,6 +261,8 @@ type ActiveDashboard = {
   reopenReview(target: ReviewReturn): void;
   openSettings(page?: SettingsPage): void;
   voiceHostChanged(): void;
+  /** Voice may start Full Access threads for longer, or no longer. */
+  launchChanged(): void;
   openInbox(from: InboxReturn): void;
   /** A to-do is open again. Read it wherever it is listed. */
   todoReopened(todo: ConnectTodo): void;
@@ -3033,6 +3039,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     },
     openSettings,
     voiceHostChanged,
+    launchChanged: () => settingsScreen.update(),
     dismissControls: () => controls.dismiss(),
     refreshAges,
     retry() { for (const owner of owners) owner.retry?.(); },
@@ -3253,9 +3260,11 @@ function openDashboard(returnTo?: ReviewReturn) {
     const items = all();
     receiptsDirty = false;
     const pending = owners.filter(owner => owner.pending && owner.viewer && (owner.viewer.scopes & 7) === 7);
+    const signature = JSON.stringify([tab, scope, filter]);
     const chips: HTMLElement[] = [];
     const nodes: HTMLElement[] = [];
     const choices = (options: string[]) => {
+      if (selection === signature) return;
       for (const name of options) {
         const pick = button(name, () => { show(tab, { scope: name, filter }); });
         pick.setAttribute("aria-pressed", String(scope === name));
@@ -3579,7 +3588,6 @@ function openDashboard(returnTo?: ReviewReturn) {
     }
     filters.hidden = false;
     // Keep filters in place while events arrive, including an open picker.
-    const signature = JSON.stringify([tab, scope, filter]);
     if (selection !== signature) {
       selection = signature;
       if (picker) chips.push(picker);
@@ -4345,6 +4353,11 @@ const settingsPort = {
   preferences,
   app: appFacts(window.phoneApp),
   voice: true,
+  voiceLaunch: () => ({ scope: launchPermission.always ? "always" : voice.launchForCall ? "call" : "ask", unsaved: launchPermission.unsaved }),
+  askLaunch() {
+    voice.askLaunch();
+    return launchPermission.ask();
+  },
   invitation,
   kept(id: string) {
     const mine = (key: string) => JSON.parse(key)[0] === id;
@@ -4489,6 +4502,7 @@ async function start(attempt = 0) {
     startupFailure("Couldn’t load your computers", "The saved list has an unexpected format. No changes were made.");
     return;
   }
+  void launchPermission.load();
   const last = await showSaved();
   startup = "ready";
   refreshNames();
@@ -6976,6 +6990,9 @@ const voice = new VoiceScreen({
     activeDashboard?.openInbox({ owner: owner ?? activeDashboard.gateway(host).id, item, answers: new Map() });
   },
   approvals: voiceApprovals,
+  alwaysLaunch: () => launchPermission.always,
+  rememberLaunch: () => launchPermission.allow(),
+  launchChanged: () => activeDashboard?.launchChanged(),
 }, action => window.webkit.messageHandlers.phone.postMessage({ voice: action }));
 
 document.addEventListener("visibilitychange", () => {

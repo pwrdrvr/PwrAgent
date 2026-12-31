@@ -18,10 +18,13 @@ vi.mock("../app-server/navigation-query-source", () => ({ loadLocalNavigationQue
 
 // #5990. The desktop can still launch after a phone loses permission.
 for (const local of [true, false]) {
-  it.each(["lock", "exclude", "disconnect", "changed", "revoke", "lost", "accepted"])("checks the phone after project preparation (" + (local ? "local" : "peer") + ", %s)", async change => {
+  it.each(["lock", "exclude", "disconnect", "changed", "revoke", "lost", "accepted", "full", "full-locked", "full-omitted"])("checks the phone after project preparation (" + (local ? "local" : "peer") + ", %s)", async change => {
     const gateway = await voiceGateway(7, 22, undefined, true);
     const pairing = "00000000-0000-4000-8000-000000000400";
-    const line = await talk(await gateway.dial(15n, undefined, undefined, pairing));
+    const full = change.startsWith("full");
+    const mode = full && change !== "full-omitted" ? "full-access" : "default";
+    const line = await talk(await gateway.dial(15n, undefined, undefined, pairing), undefined, true, 0, true, full);
+    if (full) await line.say({ visible: true });
     expect(line.phone.session.localId).toBe(pairing);
     expect(line.phone.session.localId).not.toBe(gatewayId);
     const instanceId = local ? gatewayId : gateway.remote;
@@ -37,19 +40,20 @@ for (const local of [true, false]) {
         }
         return { protocol: 2, directoryKey: directory.key, defaults: { backend: "codex", executionMode: "full-access", workMode: "local" } };
       },
-      materializeDirectoryLaunchpad: async (_request: unknown, options: MaterializeDirectoryLaunchpadOptions) => {
+      materializeDirectoryLaunchpad: async (request: { launchpad: { executionMode: string } }, options: MaterializeDirectoryLaunchpadOptions) => {
         if (!local) {
           waiting.resolve();
           await ready.promise;
         }
         if (!options.admitPhoneStart) throw new Error("Missing admission at destination");
+        expect(request.launchpad.executionMode).toBe(mode);
         await options.admitPhoneStart();
         launches.push(instanceId);
         if (change === "lost") {
           gateway.gateway.grants.set(gateway.remote, 3);
           throw new Error("provider reply lost");
         }
-        return { backend: "codex", threadId: "new", executionMode: "default", workMode: "local" };
+        return { backend: "codex", threadId: "new", executionMode: mode, workMode: "local" };
       },
     };
     Object.assign(gateway.owners[0]!.backend, backend);
@@ -67,7 +71,7 @@ for (const local of [true, false]) {
     };
     const handler = createFederationAgentToolsHandler({ runtime: () => runtime as never, collectHostInfo: async () => ({}) as never });
     const context = { backend: "codex" as const, threadId: "worker", turnId: "turn", callId: "call" };
-    const action = gateway.voice.tool("create_instance_thread", { instanceId, projectKey: directory.key, input: "go" }, async (args, phoneStart) => {
+    const action = gateway.voice.tool("create_instance_thread", { instanceId, projectKey: directory.key, input: "go", ...(mode === "full-access" && { executionMode: mode }) }, async (args, phoneStart) => {
       const response = await handler({
         context, operation: "create_instance_thread",
         args: args as never,
@@ -75,7 +79,7 @@ for (const local of [true, false]) {
       return { success: response.ok, contentItems: [{ type: "inputText", text: JSON.stringify(response.ok ? response.data : response.error) }] };
     });
     await Promise.race([waiting.promise, action.then(result => { throw new Error(JSON.stringify(result)); })]);
-    if (change === "lock") await line.say({ visible: false });
+    if (change === "lock" || change === "full-locked") await line.say({ visible: false });
     if (change === "exclude") await gateway.voice.tool("set_computer_use", { instanceId, use: "exclude" });
     if (change === "disconnect") line.phone.close();
     if (change === "changed") {
@@ -88,7 +92,7 @@ for (const local of [true, false]) {
     }
     ready.resolve();
     const result = await action;
-    const permitted = change === "accepted";
+    const permitted = change === "accepted" || change === "full" || change === "full-omitted";
     if (change === "lost") {
       expect(result.value.code).toBe("outcome_unknown");
       const retry = vi.fn();

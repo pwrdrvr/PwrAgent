@@ -1,10 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE } from "@pwragent/shared/provider-automation-policy";
 import { isProviderAutomationRestrictedError } from "../settings/provider-automation-policy-service";
 import { hasFederationErrorCode } from "./federation-rpc";
 import { WireErrorCode as E } from "@pwragent/shared/contracts/pwf3";
 import { launchOperation } from "./connect-start-admission";
+import { InstanceLaunchBindings } from "./instance-launch-bindings";
 import { isOutcomeUnknown } from "./pwf3-command-outcome";
 import { threadTodoStartUnconfirmedMessage } from "@pwragent/shared/contracts/thread-todos";
 import type {
@@ -234,7 +235,7 @@ export function createFederationAgentToolsHandler(
     options.collectLoadStatus ?? collectFederationLoadStatus;
   const cursors = new Map<string, InstanceListCursorEntry>();
   const publications = new Map<string, LaunchPublication>();
-  const pendingLaunches = new Map<string, Promise<PwrAgentFederationResponse>>();
+  const launches = new InstanceLaunchBindings();
   return async (request, pageOptions) => {
     try {
       const normalized = normalizePwrAgentFederationRequest(request);
@@ -291,23 +292,31 @@ export function createFederationAgentToolsHandler(
         const messageOrigin: AppServerThreadMessageOrigin = options.resolveMessageOrigin
           ? await options.resolveMessageOrigin(caller)
           : { kind: "agent", sourceThread: { backend: caller.backend, threadId: caller.threadId } };
+        // Only this operation can spend the phone's confirmed launch permission.
+        // The Director's sandbox and every other tool keep their original ceiling.
         const checkAccess = async (executionMode: ThreadExecutionMode) => options.operatorApproved
           ? undefined
-          : checkAgentAccessRequest(await options.resolveCallerExecutionMode?.(caller) ?? "default", { executionMode }, "caller",
+          : checkAgentAccessRequest(pageOptions?.phoneStart?.mode ?? await options.resolveCallerExecutionMode?.(caller) ?? "default", { executionMode }, "caller",
               "Propose a start_thread card with add_todo. Pass instanceId, the exact project key as project, and the requested action.executionMode so the operator can review and start it.");
         const explicitRefusal = args.executionMode && await checkAccess(args.executionMode);
         if (explicitRefusal) return failure(explicitRefusal.code, explicitRefusal.message);
-        // The owner deduplicates by operation id. Share concurrent deliveries
-        // here too, before project reads and file staging. A changed request
-        // or attribution must still pass through admission independently.
         const operationId = launchOperation(caller) ?? pageOptions?.phoneStart?.ref.operation;
         if (pageOptions?.phoneStart && operationId !== pageOptions.phoneStart.ref.operation) {
           return failure("forbidden", "The phone launch request changed.");
         }
-        const key = operationId && createHash("sha256").update(JSON.stringify([operationId, args, messageOrigin, pageOptions?.phoneStart?.ref])).digest("hex");
-        const pending = key && pendingLaunches.get(key);
-        if (pending) return await pending;
-        const launch = createInstanceThread(
+        // Phone grants are single-use. Bind the route and device across
+        // retries, but require each fresh grant to run its own admission.
+        const phone = pageOptions?.phoneStart?.ref;
+        const source = messageOrigin.sourceThread;
+        const input = {
+          args,
+          messageOrigin: {
+            ...messageOrigin,
+            sourceThread: source && { ...source, title: undefined, instanceLabel: undefined, celestialIcon: undefined },
+          },
+          phone: phone && { ...phone, token: undefined },
+        };
+        return await launches.run(operationId, input, onDispatch => createInstanceThread(
           runtime(),
           { ...args, cyberAccessProgram: options.cyberAccessProgram },
           caller,
@@ -323,6 +332,7 @@ export function createFederationAgentToolsHandler(
           options.operatorApproved === true,
           publications,
           pageOptions?.phoneStart,
+          onDispatch,
           async (effectiveArgs, origin) => {
             const usesOperatorDefaults = options.operatorProjectDefaults && args.executionMode === undefined;
             const denial = options.operatorApproved ? undefined : await options.placementDenial?.(caller, effectiveArgs, origin);
@@ -330,14 +340,7 @@ export function createFederationAgentToolsHandler(
             const accessRefusal = !usesOperatorDefaults && effectiveArgs.executionMode && await checkAccess(effectiveArgs.executionMode);
             return accessRefusal ? failure(accessRefusal.code, accessRefusal.message) : undefined;
           },
-        );
-        if (!key) return await launch;
-        pendingLaunches.set(key, launch);
-        try {
-          return await launch;
-        } finally {
-          pendingLaunches.delete(key);
-        }
+        ), pageOptions?.phoneStart);
       }
       return await searchFederationThreads(
         runtime(),
@@ -791,6 +794,7 @@ async function createInstanceThread(
   operatorApproved: boolean,
   publications: Map<string, LaunchPublication>,
   phoneStart: import("./connect-start-admission").PhoneStart | undefined,
+  onDispatch: (destination: "local" | "remote") => void,
   validatePlacement: (args: CreateInstanceThreadToolArgs, origin: AppServerThreadMessageOrigin) => Promise<PwrAgentFederationResponse | undefined>,
 ): Promise<PwrAgentFederationResponse> {
   const resolved = await resolveInstance(runtime, args.instanceId, collectHostInfo);
@@ -798,7 +802,7 @@ async function createInstanceThread(
     return resolved.response;
   }
   const instance = resolved.instance;
-  if (phoneStart && (instance.instanceId !== phoneStart.ref.destination || args.executionMode !== "default" || args.attachments)) {
+  if (phoneStart && (instance.instanceId !== phoneStart.ref.destination || args.executionMode !== phoneStart.mode || args.attachments)) {
     return failure("forbidden", "The phone’s selected destination or access changed.");
   }
   if (args.attachments && !instance.isLocal) {
@@ -968,9 +972,10 @@ async function createInstanceThread(
   let admittedLocally = false;
   try {
     if (phoneStart) {
-      if (draft.executionMode !== "default") return failure("forbidden", "The phone cannot raise access.");
+      if (draft.executionMode !== phoneStart.mode) return failure("forbidden", "The phone cannot raise access.");
       phoneStart.check();
     }
+    if (instance.isLocal) onDispatch("local");
     response = await backend.materializeDirectoryLaunchpad(
       {
         ...(operationId ? { operationId } : {}),
@@ -995,6 +1000,7 @@ async function createInstanceThread(
       {
         messageOrigin,
         ...(phoneStart && (instance.isLocal ? {
+          phoneStartMode: phoneStart.mode,
           admitPhoneStart: async () => {
             const refusal = await validatePlacement(effectiveArgs, messageOrigin);
             if (refusal && !refusal.ok) throw Object.assign(new Error(refusal.error.message), { code: E.ERR_SCOPE_DENIED });
@@ -1003,6 +1009,7 @@ async function createInstanceThread(
           },
         } : { voiceStart: phoneStart.ref })),
         ...(!instance.isLocal && {
+          onDispatch: () => onDispatch("remote"),
           beforeDispatch: async () => {
             const refusal = await validatePlacement(effectiveArgs, messageOrigin);
             phoneStart?.check();
@@ -1013,6 +1020,8 @@ async function createInstanceThread(
         }),
       },
     );
+    // Recovering an existing remote receipt does not send another command.
+    if (!instance.isLocal) onDispatch("remote");
   } catch (error) {
     if (!admittedLocally && !isOutcomeUnknown(error)) {
       if (error instanceof Error && "code" in error && error.code === E.ERR_RESOURCE_NOT_FOUND) {
@@ -1020,6 +1029,7 @@ async function createInstanceThread(
       }
       throw error;
     }
+    if (!instance.isLocal) onDispatch("remote");
     // Never report this as a failed start: a retry could create a second thread.
     log.warn("create_instance_thread outcome unknown", {
       instanceId: instance.instanceId, error: error instanceof Error ? error.message : String(error),

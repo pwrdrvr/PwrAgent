@@ -6,6 +6,8 @@ import { Duplex, PassThrough } from "node:stream";
 import { json } from "node:stream/consumers";
 import { setImmediate } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import type { MaterializeDirectoryLaunchpadRequest } from "@pwragent/shared/contracts/agent";
 import { expect, it, vi } from "vitest";
 import { agentToolSuccess } from "../agent-tools/agent-tool-definition";
 import { AgentToolMcpServer, type AgentToolHttpMcpServerConfig } from "../agent-tools/agent-tool-mcp-server";
@@ -13,15 +15,18 @@ import { buildAgentToolStdioServer } from "../agent-tools/agent-tool-mcp-stdio";
 import { AgentToolRouter, type AgentMcpTool } from "../agent-tools/agent-tool-router";
 import { buildCurrentTurnInputSourceTool } from "../agent-tools/current-turn-input-source-tool";
 import { buildResearchToolDefinitions } from "../agent-tools/pwragent-research-agent-tools";
-import { buildPwrAgentFederationToolDefinitions } from "../agent-tools/pwragent-federation-agent-tools";
+import { buildPwrAgentFederationToolDefinitions, buildPwrAgentFederationToolRouter } from "../agent-tools/pwragent-federation-agent-tools";
 import {
   buildPwrAgentThreadOrchestrationToolDefinitions,
   buildPwrAgentThreadOrchestrationToolRouter,
 } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
 import { buildPwrAgentToolGuideDefinition } from "../agent-tools/pwragent-tool-guide";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
+import { LaunchpadCreationOperations } from "../app-server/launchpad-creation-operations";
 import { buildRedirectTodoDedupeKey } from "../app-server/provider-automation-todo-redirect";
+import { createFederationAgentToolsHandler } from "../federation/federation-agent-tools-service";
 import { prepareJsonSchemaValidator } from "../mcp-connections/mcp-gateway-catalog";
+import { createRemoteMcpTransport, listUpstreamTools } from "../mcp-connections/mcp-modern-transport";
 import {
   createAgentOverlay,
   createOverlayStoreMock,
@@ -364,7 +369,17 @@ it("keeps the authenticated stdio channel open for version recovery, inline call
   }
 });
 
-it("advertises an argument key only for receipt tools and gives both key carriers the same call identity", async () => {
+async function connectClient(client: Client, server: AgentToolHttpMcpServerConfig) {
+  const transport = await createRemoteMcpTransport(new URL(server.url), (url, init) => {
+    const headers = new Headers(init?.headers);
+    for (const { name, value } of server.headers) headers.set(name, value);
+    return fetch(url, { ...init, headers });
+  }, "Fixture", new AbortController().signal);
+  await client.connect(transport);
+  return (await listUpstreamTools(client)).tools;
+}
+
+it("binds argument-only client retries to the same operation as native MCP metadata", async () => {
   const inputs: Record<string, Record<string, unknown>> = {
     create_instance_thread: { instanceId: "instance", projectKey: "project" },
     handoff_task: { task: "Inspect fixture" },
@@ -383,13 +398,14 @@ it("advertises an argument key only for receipt tools and gives both key carrier
     ...tool, dispatch: (args, context) => agentToolSuccess({ args, callId: context.callId }),
   })));
   const owner = new AgentToolMcpServer({
+    verifyCodexThreadId: true,
     resolveCallContext: () => identity,
     resolveCatalogs: () => [{ id: "thread_orchestration", router }],
   });
+  const client = new Client({ name: "Fixture", version: "1" });
   try {
     const { server } = await owner.registerClient(identity);
-    const listing = await post(server, request("tools/list"));
-    const tools: ReturnType<typeof router.buildMcpTools> = listing.reply.result.tools;
+    const tools = await connectClient(client, server);
     const keyed = tools.filter(tool => Object.hasOwn(tool.inputSchema.properties as object, "idempotencyKey"));
     expect(keyed.map(tool => tool.name)).toEqual(Object.keys(inputs));
     const ids = new Set<string>();
@@ -402,13 +418,26 @@ it("advertises an argument key only for receipt tools and gives both key carrier
       const idempotencyKey = "a".repeat(256);
       const native = await call({ arguments: args, _meta: { ...meta, "com.pwrdrvr.pwragent/idempotencyKey": idempotencyKey } }, 2);
       expect(native).toEqual({ args, callId: expect.any(String) });
-      expect(await call({ arguments: { ...args, idempotencyKey } }, 3)).toEqual(native);
+      const validate = await prepareJsonSchemaValidator(inputSchema);
+      expect(validate(args), name).toBeUndefined();
+      expect(validate({ ...args, idempotencyKey: " \t" }), name).toBeDefined();
+      const fromClient = async (key: string) => {
+        const input = { ...args, idempotencyKey: key };
+        expect(validate(input), name).toBeUndefined();
+        return (await client.callTool({ name, arguments: input, _meta: { threadId: identity.threadId } })).structuredContent;
+      };
+      expect(await fromClient(idempotencyKey)).toEqual(native);
+      const independent = await fromClient("second");
+      expect(independent).toEqual({ args, callId: expect.any(String) });
+      expect(independent).not.toEqual(native);
+      expect(await fromClient("second")).toEqual(independent);
       ids.add(native.callId);
     }
     expect(ids.size).toBe(keyed.length);
     // A modern listing must not mutate the shared legacy and script definitions.
     expect(router.buildMcpTools().some(tool => Object.hasOwn(tool.inputSchema.properties as object, "idempotencyKey"))).toBe(false);
   } finally {
+    await client.close();
     await owner.close();
   }
 });
@@ -466,6 +495,93 @@ it("retries Code Mode handoffs through the registered MCP endpoint without dupli
   }
 });
 
+it("rechecks Codex authority before replaying handoff and instance creation receipts", async () => {
+  const codexClient = new MockBackendClient({});
+  const registry = createDesktopBackendRegistry({
+    codexClient, overlayStore: createOverlayStoreMock(), pdfToolMcpServer: null, threadTitleGenerationService: null,
+  });
+  // Keep real handoff admission and owner receipts, replacing the work behind them.
+  const { threadWorkspaceService } = registryModules(registry);
+  const handoff = vi.fn(async () => ({ ok: true, data: { ...identity, assigned: true } } as const));
+  threadWorkspaceService["performHandoffTaskToThread"] = handoff;
+  const owners = new Map(["pwr_a", "pwr_b"].map(id => [id, new LaunchpadCreationOperations()]));
+  const create = vi.fn(async () => ({
+    backend: "codex", threadId: "child", workMode: "local", executionMode: "default",
+  } as const));
+  const orchestration = buildPwrAgentThreadOrchestrationToolRouter(request => {
+    if (request.operation !== "handoff_task") throw new Error("Unexpected operation");
+    return threadWorkspaceService.handoffTaskToThread(request);
+  });
+  const directory = { key: "dir:/repo", kind: "directory", label: "Repo", path: "/repo", threadKeys: [], needsAttentionCount: 0 };
+  const federation = buildPwrAgentFederationToolRouter(createFederationAgentToolsHandler({
+    runtime: () => ({
+      health: async () => ({
+        instanceId: "pwr_viewer",
+        peers: [...owners.keys()].map(id => ({ id, status: "connected", label: id, capabilities: ["thread_navigation"] })),
+      }),
+      remoteNavigationQueryPage: async () => ({ protocol: 2, complete: true, directories: [directory] }),
+      remoteNavigationLaunchpadConfig: async () => ({
+        protocol: 2, directoryKey: directory.key, defaults: { backend: "codex", executionMode: "default", workMode: "local" },
+      }),
+      remoteBackend: ({ instanceId }: { instanceId: string }) => ({
+        materializeDirectoryLaunchpad: (request: MaterializeDirectoryLaunchpadRequest) =>
+          owners.get(instanceId)!.run(request, "pwr_viewer", create),
+      }),
+      mountCreatedThreadOnTurnViewers: async () => [],
+    }) as never,
+  }));
+  let allowed = true;
+  const owner = new AgentToolMcpServer({
+    verifyCodexThreadId: true, resolveCallContext: () => identity,
+    resolveCatalogs: () => [
+      { id: "thread_orchestration", router: orchestration },
+      { id: "federation", router: federation },
+    ],
+    authorizeToolCall: () => allowed ? undefined : "Denied by policy",
+  });
+  const client = new Client({ name: "Fixture", version: "1" });
+  const { threadId, turnId } = identity;
+  try {
+    await registry.publishLocalEvent({
+      backend: "codex", notification: { method: "turn/started", params: { threadId, turnId, turn: { id: turnId } } },
+    });
+    await connectClient(client, (await owner.registerClient(identity)).server);
+    for (const [name, args, work] of [
+      ["handoff_task", { task: "Inspect fixture" }, handoff],
+      ["create_instance_thread", { instanceId: "pwr_a", projectKey: directory.key, input: "Inspect fixture" }, create],
+    ] as const) {
+      const call = async (key: string, extra: object = {}, metadata: Record<string, unknown> = { threadId }) => (await client.callTool({
+        name, arguments: { ...args, ...extra, idempotencyKey: key }, _meta: metadata,
+      })).structuredContent;
+      expect(await call("first", {}, { threadId: "other" })).toMatchObject({ code: "forbidden" });
+      expect(await call("first", {}, { ...meta, "com.pwrdrvr.pwragent/idempotencyKey": "other" }))
+        .toMatchObject({ code: "invalid_arguments" });
+      expect(work).not.toHaveBeenCalled();
+      const [first, concurrent] = await Promise.all([call("first"), call("first")]);
+      expect(first).toMatchObject({ threadId: expect.any(String) });
+      expect(concurrent).toEqual(first);
+      allowed = false;
+      expect(await call("first")).toMatchObject({ code: "forbidden" });
+      allowed = true;
+      expect(await call("first")).toEqual(first);
+      if (name === "handoff_task") {
+        expect(await call("first", { task: "Different" })).toMatchObject({ code: "invalid_arguments" });
+      } else {
+        expect(await call("first", { input: "Different" })).toMatchObject({ code: "invalid_arguments" });
+        expect(await call("first", { instanceId: "pwr_b" })).toMatchObject({ code: "invalid_arguments" });
+      }
+      expect(work).toHaveBeenCalledOnce();
+      expect(await call("second")).toMatchObject({ threadId: expect.any(String) });
+      expect(work).toHaveBeenCalledTimes(2);
+    }
+    expect(codexClient.lastStartTurnParams).toBeUndefined();
+  } finally {
+    await client.close();
+    await owner.close();
+    await registry.close();
+  }
+});
+
 it("preserves receipt identity across Codex stdio retries with new request IDs", async () => {
   const calls: Array<string | undefined> = [];
   const router = buildPwrAgentThreadOrchestrationToolRouter(({ context }) => {
@@ -512,6 +628,7 @@ it("admits one auto-fix review across concurrent and later single-object Code Mo
     continuation: "Finish verification and open the PR.",
   };
   const authorized: unknown[] = [];
+  const client = new Client({ name: "Fixture", version: "1" });
   const owner = new AgentToolMcpServer({
     verifyCodexThreadId: true,
     resolveCallContext: () => identity,
@@ -526,10 +643,10 @@ it("admits one auto-fix review across concurrent and later single-object Code Mo
       backend: "codex", notification: { method: "turn/started", params: { threadId, turnId, turn: { id: turnId } } },
     });
     const { server } = await owner.registerClient(identity);
-    let id = 0;
-    const call = async (input: object, key?: unknown) => (await post(server, request("tools/call", {
-      name: "start_review", arguments: input, _meta: { ...meta, "com.pwrdrvr.pwragent/idempotencyKey": key },
-    }, ++id), { "Mcp-Name": "start_review" })).reply.result.structuredContent;
+    await connectClient(client, server);
+    const call = async (input: Record<string, unknown>, key?: string) => (await client.callTool({
+      name: "start_review", arguments: input, _meta: { threadId, "com.pwrdrvr.pwragent/idempotencyKey": key },
+    })).structuredContent;
     const keyed = { ...args, idempotencyKey: "review-1" };
     const nested = { _meta: { "com.pwrdrvr.pwragent/idempotencyKey": "nested" } };
     expect(await call(args)).toMatchObject({ code: "forbidden", message: expect.stringContaining("idempotencyKey") });
@@ -549,12 +666,15 @@ it("admits one auto-fix review across concurrent and later single-object Code Mo
     expect(await call(keyed)).toEqual(first);
     expect(await call(keyed, "review-1")).toEqual(first);
     expect(await call({ ...keyed, continuation: "Different" })).toMatchObject({ code: "forbidden" });
-    expect(turnState.reviewQueue.list(identity)).toMatchObject([
-      { status: "scheduled", pendingReviewId: first.pendingReviewId, request: args },
+    const queue = turnState.reviewQueue.list(identity);
+    expect(queue).toMatchObject([
+      { status: "scheduled", pendingReviewId: expect.any(String), request: args },
     ]);
+    expect(first).toMatchObject({ pendingReviewId: queue[0].pendingReviewId });
     expect(codexClient.lastStartReviewParams).toBeUndefined();
     expect(codexClient.lastStartTurnParams).toBeUndefined();
   } finally {
+    await client.close();
     await owner.close();
     await registry.publishLocalEvent({
       backend: "codex",

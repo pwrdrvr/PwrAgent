@@ -155,8 +155,8 @@ function withMcpReceiptKey(tool: AgentMcpTool): AgentMcpTool {
       properties: {
         ...tool.inputSchema.properties as Record<string, unknown>,
         idempotencyKey: {
-          type: "string", minLength: 1, maxLength: 256,
-          description: "Required unless supplied in MCP request metadata. Use a unique key per operation and reuse it only for retries in this turn.",
+          type: "string", minLength: 1, maxLength: 256, pattern: "\\S",
+          description: "Use a unique nonblank key per operation. Reuse it only for retries with the same arguments in this turn. Omit only if supplied in MCP request metadata.",
         },
       },
     },

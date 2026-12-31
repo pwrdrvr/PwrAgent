@@ -17,6 +17,10 @@ export type VoiceScreenPort = {
   openThread(host: Computer, thread: VoiceThread): string | undefined;
   openTodo(host: Computer, ask: VoiceAsk, item: InboxReply<"item">["item"]): void;
   approvals(): boolean;
+  alwaysLaunch?(): boolean;
+  rememberLaunch?(): Promise<boolean>;
+  /** The call may start Full Access threads for longer, or no longer. */
+  launchChanged?(): void;
 };
 type Native = (action: "begin" | "end" | "latency" | "settings") => Promise<string>;
 
@@ -43,6 +47,7 @@ const TOOLS: Record<string, string> = {
   list_waiting: "Checking what waits on you", read_waiting: "Reading a request", ask_for_approval: "Preparing a question", answer_question: "Sending your answer",
   mark_todo_done: "Closing a to-do", list_attention_threads: "Checking your threads", search_threads: "Looking for a thread", search_federation_threads: "Looking for a thread",
   read_thread: "Reading the thread", get_thread_status: "Checking the thread", open_thread: "Opening the thread", send_message_to_thread: "Sending your message",
+  mutate_thread: "Updating the thread",
   steer_thread: "Guiding the thread", create_instance_thread: "Starting a thread", list_instance_projects: "Checking projects", list_federation_instances: "Checking your computers",
 };
 /** A second drop this soon means that the network cannot hold a call. */
@@ -129,9 +134,13 @@ export class VoiceScreen {
   private previous?: string;
   /** `sent` is the person's own tap. After it, nothing that the voice says about this request counts. */
   private request?: { ask: number; element: HTMLElement; busy: boolean; sent?: DecisionAttempt & { choice: string } };
-  private drawn: { threads?: unknown; words?: unknown; state?: string } = {};
+  private drawn: { threads?: unknown; words?: unknown; state?: string; access?: string } = {};
   private readonly threads = el("section", "", "voice-threads");
   private readonly words = el("section", "", "voice-words");
+  private readonly launches = el("section", "", "voice-asks");
+  private launch?: VoiceView["launch"];
+  private readonly access = el("p", "", "voice-access");
+  private readonly launchNote = el("p", "", "voice-launch-note");
   private readonly asks = el("section", "", "voice-asks");
   private readonly hints = el("section", "", "voice-hints");
   private returnFocus?: HTMLElement;
@@ -143,7 +152,9 @@ export class VoiceScreen {
     this.words.setAttribute("role", "log");
     this.words.setAttribute("aria-label", "What was said");
     this.hints.append(el("h2", "Try saying"), ...["What needs my attention?", "Open the checkout thread.", "Tell it to run the tests again.", "Start a thread on my laptop."].map(text => el("p", "“" + text + "”")));
-    this.feed.append(this.asks, this.threads, this.hints, this.words);
+    this.launchNote.setAttribute("role", "status");
+    this.microphone.after(this.access);
+    this.feed.append(this.launches, this.launchNote, this.asks, this.threads, this.hints, this.words);
     this.part("hide").onclick = () => this.hide();
     this.page.addEventListener("cancel", event => { event.preventDefault(); this.hide(); });
     for (const button of this.starters) button.onclick = () => { this.returnFocus = button; this.start(); };
@@ -165,6 +176,9 @@ export class VoiceScreen {
   private shownHost?: Computer;
 
   approvalChanged() { this.call?.approvalChanged(); }
+  get launchForCall() { return this.running && !!this.call!.view.launchForCall; }
+  askLaunch() { this.call?.askLaunch(); }
+  launchChanged() { if (this.view) this.paint(this.view); }
 
   /** Whether the buttons that start a call are there. */
   offer(on: boolean) {
@@ -211,7 +225,8 @@ export class VoiceScreen {
       return this.paint({ state: "ended", microphone: "off", muted: false, words: [], reason: host });
     }
     this.host = host;
-    const call: PhoneCall = this.call = new PhoneCall({ ...this.platform, dial: (signal, lost) => this.port.dial(host, signal, lost), approvals: this.port.approvals },
+    const call: PhoneCall = this.call = new PhoneCall({ ...this.platform, dial: (signal, lost) => this.port.dial(host, signal, lost), approvals: this.port.approvals,
+      alwaysLaunch: this.port.alwaysLaunch, rememberLaunch: this.port.rememberLaunch },
       view => { if (this.call === call) this.changed(view); }, thread => this.open(thread));
     if (earlier) call.view.words = earlier.words.map(word => ({ ...word, done: true }));
     else this.show();
@@ -266,7 +281,7 @@ export class VoiceScreen {
     const { state, tool } = view, over = state === "ended";
     const name = this.host ? this.port.name(this.host) : "";
     this.part("computer").textContent = name && "Through " + name;
-    const label = state === "tool" && tool ? TOOLS[tool.name] ?? STATES.tool : STATES[state];
+    const label = view.launch ? "Waiting for permission" : state === "tool" && tool ? TOOLS[tool.name] ?? STATES.tool : STATES[state];
     if (this.drawn.state !== label) this.heading.textContent = this.drawn.state = label;
     this.page.dataset.state = this.strip.dataset.state = state;
     const about = over ? view.reason ?? "" : state === "tool" ? [tool?.target, tool?.computer].filter(Boolean).join(" · ")
@@ -276,8 +291,17 @@ export class VoiceScreen {
     // The one line that must never be wrong.
     this.microphone.textContent = view.microphone === "on" ? "Microphone is on" : view.microphone === "muted" ? "Microphone is off. The call goes on." : over ? "Microphone is off" : "Microphone is off until the call starts";
     this.microphone.dataset.on = String(view.microphone === "on");
-    this.hints.hidden = over || state === "connecting" || view.words.length > 0 || !!view.ask;
-    this.page.toggleAttribute("data-asks", !!view.ask && !settled(view.ask));
+    const lasts = over || !view.launches ? "" : this.port.alwaysLaunch?.() ? "always" : view.launchForCall ? "this call" : "";
+    if (this.drawn.access !== lasts) {
+      this.drawn.access = lasts;
+      this.access.textContent = lasts && "Full Access: " + lasts + ". Change in Settings → Voice.";
+      this.port.launchChanged?.();
+    }
+    const note = view.launch ? "" : view.launchNote ?? "";
+    if (this.launchNote.textContent !== note) this.launchNote.textContent = note;
+    this.hints.hidden = over || state === "connecting" || view.words.length > 0 || !!view.ask || !!view.launch;
+    this.page.toggleAttribute("data-asks", !!view.launch || !!view.ask && !settled(view.ask));
+    this.paintLaunch(view.launch);
     this.paintAsk(view.ask);
     this.paintThreads(view.threads);
     this.paintWords(view.words);
@@ -309,10 +333,10 @@ export class VoiceScreen {
     this.strip.hidden = !shown;
     document.body.classList.toggle("has-voice-strip", shown);
     if (!shown) return;
-    const key = label + view.microphone + (view.ask && !settled(view.ask) ? view.ask.ask : "");
+    const key = label + view.microphone + (view.launch?.request ?? "") + (view.ask && !settled(view.ask) ? view.ask.ask : "");
     if (this.strip.dataset.key === key) return;
     this.strip.dataset.key = key;
-    const waits = view.ask && !settled(view.ask);
+    const waits = view.launch || view.ask && !settled(view.ask);
     const back = press("", () => this.show(), "voice-back");
     back.append(el("b", waits ? "Needs your answer" : label), el("small", view.microphone === "on" ? "Microphone on" : "Microphone off"));
     back.setAttribute("aria-label", (waits ? "Needs your answer. " : label + ". ") + (view.microphone === "on" ? "Microphone on." : "Microphone off.") + " Show the call");
@@ -346,8 +370,47 @@ export class VoiceScreen {
     }), ...threads.more ? [el("p", "More are in the list.", "voice-more")] : []]);
   }
 
-  // A request, with the same words and buttons as in the inbox
+  private paintLaunch(launch: VoiceView["launch"]) {
+    if (this.launch === launch) return;
+    this.launch = launch;
+    const had = this.launches.contains(document.activeElement);
+    this.launches.replaceChildren();
+    if (!launch) {
+      if (had && this.page.open) this.heading.focus({ preventScroll: true });
+      return;
+    }
+    const call = this.call!;
+    const card = el("article", "", "voice-ask voice-launch");
+    const heading = el("strong", "Allow Full Access?");
+    const parked = el("p", "Answer only when parked. Without an answer, nothing starts.", "voice-launch-parked");
+    const about = el("p", "Voice can mishear you. This thread can run commands and change files anywhere on that computer without asking, even after the call.", "voice-ask-body");
+    const later = el("p", "The choices below start more threads without this question. Always covers later calls, on every computer this iPhone can manage, including ones you pair later. Undo either in Settings → Voice.", "voice-ask-body");
+    heading.id = "voice-launch-title";
+    parked.id = "voice-launch-parked";
+    about.id = "voice-launch-about";
+    later.id = "voice-launch-later";
+    heading.tabIndex = -1;
+    heading.setAttribute("role", "heading");
+    heading.setAttribute("aria-level", "2");
+    heading.setAttribute("aria-describedby", parked.id);
+    card.setAttribute("role", "group");
+    card.setAttribute("aria-labelledby", heading.id);
+    card.setAttribute("aria-describedby", parked.id + " " + about.id);
+    // What lasts comes after its own words, and never beside the refusal.
+    const now = el("div", "", "voice-ask-choices"), lasting = el("div", "", "voice-ask-choices voice-launch-lasting");
+    now.append(press("Don’t allow", () => call.decideLaunch(launch, "deny"), "voice-launch-deny"),
+      press("Allow once", () => call.decideLaunch(launch, "once")));
+    lasting.append(press("Allow for this call", () => call.decideLaunch(launch, "call")),
+      press("Always allow", () => call.decideLaunch(launch, "always")));
+    for (const button of lasting.children) button.setAttribute("aria-describedby", later.id);
+    card.append(heading, el("small", launch.computer + " · " + launch.project), parked, about, now, later, lasting);
+    this.launches.append(card);
+    if (!this.page.open) this.show();
+    this.feed.scrollTop = 0;
+    heading.focus({ preventScroll: true });
+  }
 
+  // A request, with the same words and buttons as in the inbox
   private paintAsk(ask: VoiceAsk | undefined) {
     if (!ask) {
       if (this.request) this.asks.replaceChildren();

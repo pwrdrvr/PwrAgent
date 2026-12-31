@@ -46,6 +46,7 @@ type Live = {
   session: Session;
   /** A replacement line cannot supply missing evidence for an earlier one. */
   mergeCompatible: boolean;
+  fullLaunch: boolean;
   /** Its number, which the phone counts up each time it connects again. */
   line: number;
   /** Last event already queued when the phone reconnected. */
@@ -99,7 +100,7 @@ export class ConnectVoice {
     const request = validatePwf3Request("connect.voice", params) as VoiceCall;
     const device = this.authorize(session);
     if (request.tag === "status") return encodeVoiceReply("status", await this.status(device, session));
-    if (request.tag === "start" || request.tag === "startPlayback") {
+    if (request.tag === "start" || request.tag === "startPlayback" || request.tag === "startLaunch") {
       await this.start(request, device, session);
       return encodeVoiceReply(request.tag, {});
     }
@@ -119,6 +120,10 @@ export class ConnectVoice {
     live.line = request.line;
     live.session = session;
     live.usedAt = this.now();
+    if (request.tag === "decideLaunch") {
+      const accepted = live.fullLaunch && live.brain.decideLaunch(request.request, request.allow);
+      return encodeVoiceReply("decideLaunch", { accepted });
+    }
     if (request.tag === "resume") {
       live.brain.interruptEnding(request.request);
       return encodeVoiceReply("resume", {});
@@ -128,6 +133,14 @@ export class ConnectVoice {
       return encodeVoiceReply("push", {});
     }
     const { events } = await this.pull(live, request.after, signal, session);
+    if (request.tag === "listenLaunch") {
+      const pending = live.brain.launchPrompt;
+      // Send only alongside the original running event, never as a stored decision.
+      const launch = pending && session === live.session && request.line === live.line
+        && events.some(({ event }) => event.kind === "tool" && event.use === pending.use && event.state === "running")
+        ? wellFormed(pending) : undefined;
+      return encodeVoiceReply("listenLaunch", { events, ...(launch && { launch }) });
+    }
     if (request.tag === "listen") return encodeVoiceReply("listen", { events });
     // A returning phone may have negotiated an older profile on its new line.
     if (events.some(entry => entry.event.kind === "closing")) {
@@ -159,11 +172,16 @@ export class ConnectVoice {
     }
   }
 
-  private async start({ tag, call, sdp, approvals }: VoiceCall<"start" | "startPlayback">, device: string, session: Session): Promise<void> {
+  private async start({ tag, call, sdp, approvals }: VoiceCall<"start" | "startPlayback" | "startLaunch">, device: string, session: Session): Promise<void> {
     if (!sdp.startsWith("v=0")) throw new VoiceRefusal(E.ERR_INVALID_REQUEST, "The phone’s audio offer was not valid.");
     const previous = this.calls.get(device);
-    const mergeCompatible = supportsVoiceMerge(session.profiles, tag === "startPlayback");
+    const fullLaunch = tag === "startLaunch";
+    if (fullLaunch && ((session.scopes & 15n) !== 15n || (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < Pwf3ConnectVersion.voiceLaunch)) {
+      throw new VoiceRefusal(E.ERR_SCOPE_DENIED, "This pairing cannot request Full Access.");
+    }
+    const mergeCompatible = supportsVoiceMerge(session.profiles, tag !== "start");
     if (previous?.id === call) {
+      if (previous.fullLaunch !== fullLaunch) throw new VoiceRefusal(E.ERR_SCOPE_DENIED, "Start a new call to change access.");
       // The reply to the first one was lost. Its events are all still here.
       if (previous.session !== session) previous.brain.reconnect();
       else if (previous.mergeCompatible && !mergeCompatible) previous.brain.cancelMerge();
@@ -180,12 +198,12 @@ export class ConnectVoice {
     if (this.calls.has(device) || this.port.busy()) throw new VoiceRefusal(E.ERR_OVERLOADED_BUSY, this.inUse(device));
     if (session.signal.aborted) throw new VoiceRefusal(E.ERR_SCOPE_DENIED, "The phone disconnected.");
     const acts = (session.scopes & 15n) === 15n;
-    const canEnd = tag === "startPlayback" && (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) >= Pwf3ConnectVersion.voiceEnding;
-    const live: Live = { id: call, device, owner: --owners, session, mergeCompatible,
+    const canEnd = tag !== "start" && (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) >= Pwf3ConnectVersion.voiceEnding;
+    const live: Live = { id: call, device, owner: --owners, session, mergeCompatible, fullLaunch,
       line: 0, log: [], seq: 0, sent: 0, usedAt: this.now(), started: Promise.resolve(), brain: undefined! };
     live.brain = new PhoneVoiceCall(this.reach(() => live.session, () => live.mergeCompatible), {
       emit: event => this.emit(live, event), speak: text => this.port.sessions.speak(live.owner, call, text),
-      acts, canEnd, approvals: approvals === true, device: createHash("sha256").update(device).digest("hex").slice(0, 8),
+      acts, canEnd, fullLaunch, approvals: approvals === true, device: createHash("sha256").update(device).digest("hex").slice(0, 8),
     });
     this.calls.set(device, live);
     this.timer ??= setInterval(() => this.reap(), 1_000);
@@ -277,7 +295,9 @@ export class ConnectVoice {
     // Once per reconnect, confirm a live call without waiting for a quiet
     // long poll. Return all replay batches first, including any terminal event.
     // Events arriving since the reconnect stay queued for the next pull.
-    if (!live.over && live.resumeThrough !== undefined && after >= live.resumeThrough) {
+    // Coalescing a transcript can remove the exact sequence at the boundary.
+    const through = live.over ? undefined : live.resumeThrough;
+    if (through !== undefined && (!live.log.length || live.log[0]!.seq > through)) {
       live.resumeThrough = undefined;
       return { events: [] };
     }
@@ -301,6 +321,7 @@ export class ConnectVoice {
     const events: VoiceReply<"listen">["events"] = [];
     let room = REPLY_CHARS;
     for (const entry of live.log) {
+      if (through !== undefined && entry.seq > through) break;
       room -= JSON.stringify(entry.event).length;
       if (events.length && (room < 0 || events.length === 64)) break;
       events.push(entry);

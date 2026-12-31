@@ -512,8 +512,11 @@ function bindWorkspacePorts(desktop: DesktopEngineServices, owner: string): Desk
         const sourceInstanceId = caller.authenticatedOrigin;
         if (voiceStart && (!desktop.starts || voiceStart.source !== sourceInstanceId || voiceStart.destination !== owner
           || settings.operationId !== voiceStart.operation
-          || launchpad?.executionMode !== "default" || _fullAccess || settings.scheduledFor !== undefined)) return false;
+          || settings.scheduledFor !== undefined)) return false;
         const phone = voiceStart && desktop.starts!.bind(voiceStart, sourceInstanceId, () => caller.recheck?.());
+        if (phone && (phone.mode === "full-access"
+          ? launchpad?.executionMode !== "auto" || !_fullAccess
+          : launchpad?.executionMode !== "default" || _fullAccess)) return false;
         const text = input === undefined ? undefined : [{ type: "text" as const, text: input }];
         const result = await requireFn(backend.materializeDirectoryLaunchpad)({
           ...settings, directoryKey: dirId, input: text,
@@ -531,7 +534,7 @@ function bindWorkspacePorts(desktop: DesktopEngineServices, owner: string): Desk
           },
         }, {
           ...desktop.launchpadAuthority.launchpad(caller.threadAuthority),
-          ...(phone && { admitPhoneStart: () => phone.admit() }),
+          ...(phone && { phoneStartMode: phone.mode, admitPhoneStart: () => phone.admit() }),
           sourceInstanceId, messageOrigin, resolveInput: resolveInput ?? (text && (async () => text)),
           turnInputSource: federationTurnInputSource(sourceInstanceId, messageOrigin, true),
         }).catch(error => {

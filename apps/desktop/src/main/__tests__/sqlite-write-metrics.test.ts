@@ -1041,6 +1041,7 @@ describe("sqlite write metrics", () => {
             sessionUpdate: "tool_call_update",
             toolCallId: `call-${index}`,
             status: "completed",
+            rawOutput: { conversationId: `10000000-aaaa-4bbb-8ccc-ddddddddddd${index}` },
           });
         }
         const monitorIds = [1, 2, 3, 4].map((index) => `acp-native:call-${index}`);
@@ -1068,6 +1069,7 @@ describe("sqlite write metrics", () => {
           });
           expect(cards).toHaveLength(4);
           expect(cards.every((c) => c.status === "success")).toBe(true);
+          expect(cards.every((c) => c.monitorThreadId?.endsWith(c.monitorId.slice(-1)))).toBe(true);
         });
       });
 

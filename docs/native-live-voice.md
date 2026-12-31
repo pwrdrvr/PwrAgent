@@ -290,8 +290,38 @@ The phone's worker differs from the desktop Director's:
   A phone paired to read only gets no tool that acts.
 - Every call passes [`PhoneVoiceCall`](../apps/desktop/src/main/native-voice/phone-voice-call.ts).
   It checks the phone's live grant on the named computer, passes only listed
-  arguments, starts threads with default access, and leaves out computers that
-  do not share their threads with this phone.
+  arguments, and leaves out computers that do not share their threads with this phone.
+- The private Director uses Codex dynamic tools even when ordinary agents
+  connect to PwrAgent through MCP. The phone gets `create_instance_thread`
+  for both the gateway and its peers. It never needs a second local handoff tool.
+  It gets a narrow `mutate_thread` for settling and bringing back an identified
+  thread. The phone must have looked it up, confirmed visibility and retained
+  manage access to that exact owner. The owner still refuses busy settlements.
+
+| Operation | Messaging agent | Phone Director |
+| --- | --- | --- |
+| Search and read | Agent tools and contact permissions | Read tools on shared computers |
+| Send and steer | Messaging origin and turn permissions | Acting pairing plus destination send grant |
+| Start a thread | Handoff or federation creation, subject to the agent ceiling and contact permissions | Exact project and manage grant, with one-use owner admission |
+| Full Access | Contact policy, escalation warning and caller ceiling | Explicit Full Access argument, visible phone and a matching phone decision on CONNECT 27 |
+| Settle or unsettle | Thread organization permission | Exact thread and owner, manage grant, visible phone |
+| Archive, unlock or change an existing mode | Separate tool permissions | Unavailable |
+
+A phone launch without an explicit Full Access request uses Default Access,
+even on a project configured for Full Access. The phone can authorize one
+launch, the current call, or future Mobile Voice requests on this iPhone.
+Settings → Voice revokes both longer choices. Always is a device-only
+Keychain entry. A failed deletion disables it for this run and offers
+a retry before the next app restart. Every launch still needs the
+destination’s manage grant. Only the phone remembers the choice. The
+gateway waits up to 30 seconds for a one-use answer and cancels on lock,
+reconnect or hang-up. A replacement call drops call-only permission.
+The worker sandbox, spoken approvals, existing threads and start cards
+are unchanged. Both phone and gateway need CONNECT 27. A destination
+running the previous admission code rejects a Full Access launch.
+
+Computer selection and placement work as follows.
+
 - An exclusion applies to new starts on every known profile of that machine
   for the call, including a brief reconnect. The final page of a machine
   listing recommends one eligible profile per host. A missing measurement

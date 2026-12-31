@@ -4025,6 +4025,7 @@ export class FederationRemoteBackendClient extends BoundClient implements Federa
       ? await this.prepareTurnInput(qualified)
       : qualified;
     if (options?.beforeDispatch) await options.beforeDispatch();
+    options?.onDispatch?.();
     return await this.rpc.request<MaterializeDirectoryLaunchpadResponse>({
       method: FEDERATION_BACKEND_METHODS.materializeDirectoryLaunchpad,
       timeoutMs: null,

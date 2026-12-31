@@ -48,7 +48,28 @@ function webkitSound({ platform }) {
   return engine;
 }
 
-async function phone({ preferences, paired, ...options } = {}) {
+/** Swift's side of the permission for later calls. It acts on each message at once, and `wait` holds up only its answers. */
+function launchVault(saved) {
+  const vault = { saved, fails: false, wait: undefined };
+  let revoked = false;
+  vault.handle = async choice => {
+    const { fails, wait } = vault;
+    if (choice === "ask") revoked = true;
+    if (!fails && choice === "ask") vault.saved = undefined;
+    if (!fails && choice === "always") {
+      vault.saved = choice;
+      revoked = false;
+    }
+    const answer = choice !== "read" ? choice : vault.saved !== "always" ? "ask" : revoked ? "revoked" : "always";
+    await wait;
+    if (fails) throw new Error("storage-error");
+    return answer;
+  };
+  return vault;
+}
+
+async function phone({ preferences, paired, launch, ...options } = {}) {
+  const vault = launchVault(launch);
   const fleet = voiceFleet(machines(), options), sound = phoneSound();
   const engine = webkitSound(sound);
   const other = paired && voiceFleet([machines()[1]], { ...options, ...paired });
@@ -64,7 +85,8 @@ async function phone({ preferences, paired, ...options } = {}) {
   window.HTMLDialogElement.prototype.close ??= function() { this.open = false; this.dispatchEvent(new window.Event("close")); };
   vi.useFakeTimers({ now: start, toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "performance"] });
   const host = { id: studio, hostname: "studio.example.com", label: "Studio", key, team: "team.cloudflareaccess.com", device: key, protocol: 3, provisioned: true };
-  window.webkit = { messageHandlers: { phone: { postMessage: vi.fn(async ({ action, slot, voice }) =>
+  window.webkit = { messageHandlers: { phone: { postMessage: vi.fn(async ({ action, slot, voice, voiceLaunch }) =>
+    voiceLaunch ? vault.handle(voiceLaunch) :
     voice ? sound.platform.native(voice) :
     action === "read" && slot === "hosts" ? JSON.stringify(other ? [host, { ...host, id: mini, hostname: "mini.example.com", label: "Mini" }] : [host]) : action === "public" ? key : action === "open" ? slot === mini && paired?.signedOut ? "sign-in" : "ready" : action === "accessStatus" ? JSON.stringify({ saved: true }) : "") } } };
   // Each test loads the app anew, so a refusal must be of the class that its copy knows.
@@ -84,7 +106,10 @@ async function phone({ preferences, paired, ...options } = {}) {
     await tick();
   };
   return {
-    fleet, other, line: fleet.line, sound, engine, window, document, at, voice, strip, talk, tick, press,
+    fleet, other, line: fleet.line, sound, engine, window, document, at, voice, strip, talk, tick, press, vault,
+    /** What the call says of Full Access: how far it goes now, and what became of the last request. */
+    access: () => voice.querySelector(".voice-access").textContent,
+    note: () => voice.querySelector(".voice-launch-note").textContent,
     state: () => voice.querySelector("[data-part=state]").textContent,
     microphone: () => voice.querySelector("[data-part=microphone]").textContent,
     async tell(...events) { fleet.line.tell(...events); await tick(); },
@@ -135,6 +160,260 @@ it("starts with one tap, and says the truth about the microphone until the call 
   expect([page.sound.live, page.engine.running, page.strip.hidden, page.talk.hidden]).toEqual([0, false, true, false]);
   await page.tick(1_000);
   expect([page.line.ended, page.line.open]).toEqual([true, 0]);
+});
+
+async function askLaunch(page, use) {
+  page.line.launch = { use, request: "request-" + use, computer: "Studio", project: "Checkout" };
+  await page.tell({ kind: "tool", tool: "create_instance_thread", use, state: "running" });
+}
+
+it.each(["Allow once", "Allow for this call", "Always allow", "Don’t allow"])("limits Full Access to the tapped scope (%s)", async choice => {
+  const page = await phone({ version: 27, preferences: { voiceApproval: "tap" } });
+  await page.call();
+  expect(page.line.tags).toContain("startLaunch");
+  expect(page.line.approvals).toBe(false);
+  await askLaunch(page, 1);
+  expect(page.voice.textContent).toContain("Checkout");
+  expect(page.line.decisions).toEqual([]);
+  await page.press(choice);
+  expect(page.line.decisions.map(d => d.allow)).toEqual([choice !== "Don’t allow"]);
+  const always = choice.startsWith("Always"), call = choice.includes("call");
+  expect(page.note()).toBe("Checkout on Studio: " + (always ? "allowed. Always is on for all computers this iPhone can manage."
+    : call ? "allowed, and for the rest of this call." : choice === "Allow once" ? "allowed once." : "not allowed."));
+  expect(page.access()).toBe(always || call ? "Full Access: " + (always ? "always" : "this call") + ". Change in Settings → Voice." : "");
+  // The button that was tapped is gone, so the state of the call takes the focus.
+  expect(page.document.activeElement.id).toBe("voice-state");
+  await askLaunch(page, 2);
+  expect(page.line.decisions.length).toBe(always || call ? 2 : 1);
+  expect(page.note()).toBe(always || call ? "Checkout on Studio: Full Access allowed without asking." : "");
+  await page.press("End call");
+  await page.call();
+  await askLaunch(page, 3);
+  expect(page.voice.textContent.includes("Allow once")).toBe(!always);
+  expect(page.vault.saved).toBe(always ? "always" : undefined);
+  const writes = page.window.webkit.messageHandlers.phone.postMessage.mock.calls.filter(([m]) => m.action === "writePreferences");
+  expect(writes).toEqual([]);
+});
+
+it("keeps long launch results in the scrolling feed so they cannot push End call off a small screen", async () => {
+  const page = await phone({ version: 27 }), project = "a".repeat(159);
+  await page.call();
+  page.line.launch = { use: 1, request: "request-1", computer: "Studio", project };
+  await page.tell({ kind: "tool", tool: "create_instance_thread", use: 1, state: "running" });
+  await page.press("Always allow");
+  expect(page.note()).toContain(project);
+  expect(page.voice.querySelector(".voice-launch-note").closest(".voice-feed")).not.toBeNull();
+  expect(page.voice.querySelector(".voice-now .voice-access").textContent).toContain("always");
+  expect(page.voice.querySelector(".voice-controls .voice-end")).not.toBeNull();
+  await page.press("End call");
+});
+
+it("explains Full Access before the lasting choices, and keeps them away from the refusal", async () => {
+  const page = await phone({ version: 27 });
+  await page.call();
+  await askLaunch(page, 1);
+  const card = page.voice.querySelector(".voice-launch"), buttons = [...card.querySelectorAll("button")];
+  const described = node => node.getAttribute("aria-describedby").split(" ").map(id => page.at(id).textContent).join(" ");
+  expect(buttons.map(node => node.textContent)).toEqual(["Don’t allow", "Allow once", "Allow for this call", "Always allow"]);
+  expect(buttons[0].parentElement).not.toBe(buttons[3].parentElement);
+  expect(card.getAttribute("role")).toBe("group");
+  expect(page.at(card.getAttribute("aria-labelledby")).textContent).toBe("Allow Full Access?");
+  expect(page.document.activeElement).toBe(page.at("voice-launch-title"));
+  for (const text of ["only when parked", "nothing starts", "mishear", "without asking", "after the call"]) expect(described(card)).toContain(text);
+  for (const button of buttons.slice(2)) {
+    expect(described(button)).toContain("without this question");
+    expect(described(button)).toContain("pair later");
+  }
+});
+
+it("honors saved Mobile Voice permission on a fresh page until revoked", async () => {
+  const page = await phone({ version: 27, launch: "always" });
+  await page.call();
+  await askLaunch(page, 1);
+  expect(page.line.decisions.map(d => d.allow)).toEqual([true]);
+  await page.press("End call");
+  await page.settings("Ask before Full Access");
+  expect(page.vault.saved).toBeUndefined();
+  await page.call();
+  await askLaunch(page, 2);
+  expect(page.voice.textContent).toContain("Allow once");
+  expect(page.line.decisions).toHaveLength(1);
+});
+
+it("takes no permission from the general preferences, which a backup can bring to another iPhone", async () => {
+  const page = await phone({ version: 27, preferences: { voiceLaunch: "always" } });
+  await page.call();
+  expect(page.access()).toBe("");
+  await askLaunch(page, 1);
+  expect(page.line.decisions).toEqual([]);
+  expect(page.voice.textContent).toContain("Allow once");
+});
+
+const voiceRows = page => [...page.document.querySelectorAll("[data-section=voice] .set-row")].map(row => (row.querySelector(".set-label") ?? row).textContent);
+
+it.each(["Allow for this call", "Always allow"])("takes a running permission back at once in Settings (%s)", async choice => {
+  const page = await phone({ version: 27 });
+  await page.call();
+  await page.settings();
+  expect(voiceRows(page)).not.toContain("Ask before Full Access");
+  await askLaunch(page, 1);
+  await page.press(choice);
+  // Settings was open below the call, and says the same.
+  expect(voiceRows(page)).toContain("Ask before Full Access");
+  await page.settings("Ask before Full Access");
+  expect([page.access(), page.vault.saved]).toEqual(["", undefined]);
+  expect(page.note()).toBe("");
+  expect(voiceRows(page)).not.toContain("Ask before Full Access");
+  expect(page.document.activeElement.textContent).toContain("Asks each time");
+  expect(page.document.querySelector("#detail-main .set-live").textContent).toBe("Voice will ask before Full Access");
+  await askLaunch(page, 2);
+  expect(page.voice.textContent).toContain("Allow once");
+  expect(page.line.decisions).toHaveLength(1);
+});
+
+it("stops using a permission that it cannot delete, and offers to delete it again", async () => {
+  const page = await phone({ version: 27, launch: "always" });
+  await page.call();
+  expect(page.access()).toContain("always");
+  page.vault.fails = true;
+  await page.settings("Ask before Full Access");
+  expect([page.access(), page.vault.saved]).toEqual(["", "always"]);
+  expect(page.document.querySelector("#detail-main .set-live").textContent).toContain("couldn’t delete");
+  expect(page.document.activeElement.textContent).toContain("can return when the app restarts");
+  await askLaunch(page, 1);
+  expect(page.line.decisions).toEqual([]);
+  await page.press("Don’t allow");
+  page.vault.fails = false;
+  await page.settings("Delete saved permission");
+  expect(page.vault.saved).toBeUndefined();
+  expect(voiceRows(page)).not.toContain("Delete saved permission");
+});
+
+function holdLaunchAnswer(page) {
+  const gate = Promise.withResolvers(), { openViewer: open } = page.fleet;
+  page.fleet.openViewer = async (...args) => {
+    const viewer = await open(...args);
+    return { ...viewer, read(...call) {
+      const reply = viewer.read(...call);
+      return call[0] === "connect.voice" && page.line.tags.at(-1) === "decideLaunch" ? gate.promise.then(() => reply) : reply;
+    } };
+  };
+  return gate;
+}
+
+// The computer's answer and the Keychain's can each come after the person changed their mind.
+it.each([["Allow for this call", "computer"], ["Always allow", "computer"], ["Always allow", "Keychain"]])("never brings a permission back with a late answer (%s, %s)", async (choice, late) => {
+  const page = await phone({ version: 27, launch: "always" });
+  const gate = late === "computer" ? holdLaunchAnswer(page) : Promise.withResolvers();
+  await page.call();
+  page.vault.fails = true;
+  await page.settings("Ask before Full Access");
+  page.vault.fails = false;
+  await askLaunch(page, 1);
+  if (late === "Keychain") page.vault.wait = gate.promise;
+  await page.press(choice);
+  expect(page.line.decisions.map(d => d.allow)).toEqual([true]);
+  // Nothing is claimed before both have answered.
+  expect([page.note(), page.access()]).toEqual(["", ""]);
+  await page.settings("Delete saved permission");
+  gate.resolve();
+  await page.tick();
+  expect([page.access(), page.vault.saved]).toEqual(["", undefined]);
+  expect(page.note()).toBe("Checkout on Studio: allowed once. The longer choice wasn’t kept.");
+  await askLaunch(page, 2);
+  expect(page.voice.textContent).toContain("Allow once");
+});
+
+it.each(["lock", "interruption"])("keeps a late decision one-use after a brief %s", async reason => {
+  const page = await phone({ version: 27 }), gate = holdLaunchAnswer(page);
+  await page.call();
+  await askLaunch(page, 1);
+  await page.press("Always allow");
+  if (reason === "lock") {
+    await page.leave(true);
+    await page.leave(false);
+  } else {
+    for (const interrupted of [true, false]) {
+      page.window.dispatchEvent(new page.window.CustomEvent("pwragent-audio", { detail: { source: "audio", interrupted } }));
+    }
+  }
+  gate.resolve();
+  await page.tick();
+  expect(page.vault.saved).toBeUndefined();
+  await askLaunch(page, 2);
+  expect(page.line.decisions).toHaveLength(1);
+  expect(page.voice.textContent).toContain("Allow once");
+});
+
+it.each(["error", "no confirmation"])("says that Always was not saved, and asks again (%s)", async reason => {
+  const page = await phone({ version: 27 });
+  await page.call();
+  await askLaunch(page, 1);
+  if (reason === "error") page.vault.fails = true;
+  else page.vault.handle = async () => "";
+  await page.press("Always allow");
+  expect(page.note()).toBe("Checkout on Studio: allowed once. This iPhone couldn’t save Always, so voice asks again.");
+  expect(page.access()).toBe("");
+  await askLaunch(page, 2);
+  expect(page.voice.textContent).toContain("Allow once");
+});
+
+it("says so when a request closes before anybody answers it", async () => {
+  const page = await phone({ version: 27 });
+  await page.call();
+  await askLaunch(page, 1);
+  await page.tell({ kind: "tool", tool: "create_instance_thread", use: 1, state: "failed" });
+  expect(page.voice.querySelector(".voice-launch")).toBeNull();
+  expect(page.note()).toBe("Checkout on Studio: the request closed, so nothing was allowed.");
+  expect(page.document.activeElement.id).toBe("voice-state");
+  expect(page.line.decisions).toEqual([]);
+});
+
+it("never saves a rejected decision or retries it when the event repeats", async () => {
+  const page = await phone({ version: 27 });
+  await page.call();
+  await askLaunch(page, 1);
+  page.line.launch = undefined;
+  page.line.repeats = 1;
+  await page.press("Always allow");
+  expect(page.note()).toBe("Checkout on Studio: the request closed, so nothing was allowed.");
+  expect([page.access(), page.vault.saved]).toEqual(["", undefined]);
+  await page.tell({ kind: "tool", tool: "create_instance_thread", use: 1, state: "failed" });
+  await askLaunch(page, 2);
+  expect(page.voice.textContent).toContain("Allow once");
+  expect(page.line.decisions).toHaveLength(1);
+});
+
+it("doesn’t use a persistent permission with the phone hidden", async () => {
+  const page = await phone({ version: 27, launch: "always" });
+  await page.call();
+  await page.leave(true);
+  await askLaunch(page, 1);
+  expect(page.line.decisions.map(d => d.allow)).toEqual([false]);
+  await page.leave(false);
+  await askLaunch(page, 2);
+  expect(page.line.decisions.map(d => d.allow)).toEqual([false, true]);
+});
+
+it("retires the entire launch prompt on lock, even after unlocking", async () => {
+  const page = await phone({ version: 27 });
+  await page.call();
+  await askLaunch(page, 1);
+  const button = [...page.voice.querySelectorAll("button")].find(b => b.textContent === "Always allow");
+  await page.leave(true);
+  await page.leave(false);
+  button.click();
+  await page.tick();
+  expect(page.line.decisions.some(d => d.allow)).toBe(false);
+  expect(page.voice.textContent).not.toContain("Allow once");
+  expect(page.note()).toContain("nothing was allowed");
+});
+
+it.each([[26, true], [27, false]])("keeps ordinary calls at version %i with acting permission %s", async (version, acts) => {
+  const page = await phone({ version, status: { state: "ready", ...(acts && { acts }) }, launch: "always" });
+  await page.call();
+  expect(page.line.tags).toContain("startPlayback");
+  expect(page.access()).toBe("");
 });
 
 it("asks for no spoken approvals when Settings has them off", async () => {

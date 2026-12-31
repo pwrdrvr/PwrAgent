@@ -19,6 +19,7 @@ export function launchOperation(caller: import("@pwragent/shared/contracts/feder
 
 export interface PhoneStart {
   ref: VoiceStart;
+  mode: "default" | "full-access";
   check(): void;
   admit(): Promise<void>;
 }
@@ -50,9 +51,12 @@ export class ConnectStartAdmissions {
   private readonly pending = new Map<string, { ref: VoiceStart; session?: Session; check(): void }>();
   owner?: OwnerPort;
 
-  issue(ref: Omit<VoiceStart, "token">, session: Session | undefined, live: () => void) {
+  issue(ref: Omit<VoiceStart, "token">, session: Session | undefined, live: () => void, fullLaunch = false) {
     if (this.pending.size >= 64) denyStart();
-    const token = randomUUID();
+    // The mode is bound to the exact one-use capability redeemed by the owner.
+    // Changing the prefix invalidates the lookup. Existing tokens always mean Default.
+    if (fullLaunch && ref.source !== ref.gateway) denyStart();
+    const token = (fullLaunch ? "full:" : "") + randomUUID();
     const until = performance.now() + 120_000;
     const check = () => {
       if (!this.pending.has(token) || performance.now() >= until) denyStart();
@@ -106,7 +110,7 @@ export class ConnectStartAdmissions {
       check();
       if (!authorized()) denyStart();
     };
-    return { ref, check, admit: async () => {
+    return { ref, mode: ref.token.startsWith("full:") ? "full-access" : "default", check, admit: async () => {
       try { await admit(); }
       catch { denyStart(); }
     } };
