@@ -58,6 +58,11 @@ Seven mutations require a stable call ID for admission or receipts. They are
   Retry with the same arguments and key on the same registration, thread and
   turn. A new request ID is fine. Choose a new key for each independent call,
   even when its arguments are identical. There is no MCP session header.
+  For `create_instance_thread`, the sending handler binds the operation to
+  the normalized launch arguments and caller attribution before routing.
+  Changing the prompt or destination on a retry returns `invalid_arguments`.
+  After dispatch, even a lost reply retains that binding in memory for the
+  owner's 24-hour receipt window. Matching retries still require permission.
   The metadata key is optional for `send_message_to_thread`, which does not
   expose the argument. If operator policy
   redirects the message to a To-do card, a keyed retry updates the same open card.

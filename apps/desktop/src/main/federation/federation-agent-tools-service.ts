@@ -302,7 +302,10 @@ export function createFederationAgentToolsHandler(
         if (pageOptions?.phoneStart && operationId !== pageOptions.phoneStart.ref.operation) {
           return failure("forbidden", "The phone launch request changed.");
         }
-        const input = { args, messageOrigin, phone: pageOptions?.phoneStart?.ref };
+        // Phone grants are single-use. Bind the route and device across
+        // retries, but require each fresh grant to run its own admission.
+        const phone = pageOptions?.phoneStart?.ref;
+        const input = { args, messageOrigin, phone: phone && { ...phone, token: undefined } };
         return await launches.run(operationId, input, onDispatch => createInstanceThread(
           runtime(),
           { ...args, cyberAccessProgram: options.cyberAccessProgram },
@@ -327,7 +330,7 @@ export function createFederationAgentToolsHandler(
             const accessRefusal = !usesOperatorDefaults && effectiveArgs.executionMode && await checkAccess(effectiveArgs.executionMode);
             return accessRefusal ? failure(accessRefusal.code, accessRefusal.message) : undefined;
           },
-        ));
+        ), pageOptions?.phoneStart);
       }
       return await searchFederationThreads(
         runtime(),

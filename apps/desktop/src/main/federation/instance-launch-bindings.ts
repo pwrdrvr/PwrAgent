@@ -2,13 +2,14 @@ import { createHash } from "node:crypto";
 import type { PwrAgentFederationResponse } from "@pwragent/shared/contracts/federation-tools";
 import { canonicalJson } from "@pwragent/shared/openai-decisions";
 import { LAUNCH_RECEIPT_RETENTION_MS } from "../app-server/launchpad-creation-operations";
+import type { PhoneStart } from "./connect-start-admission";
 
 type Launch = (onDispatch: () => void) => Promise<PwrAgentFederationResponse>;
 
 // Each destination owns a separate receipt table. Bind the operation on the
 // sending instance before selecting a destination or preparing any files.
 export class InstanceLaunchBindings {
-  private readonly pending = new Map<string, { digest: string; result: Promise<PwrAgentFederationResponse> }>();
+  private readonly pending = new Map<string, { digest: string; result: Promise<PwrAgentFederationResponse>; grant?: PhoneStart }>();
   private readonly finished = new Map<string, { digest: string; at: number }>();
 
   constructor(
@@ -16,7 +17,7 @@ export class InstanceLaunchBindings {
     private readonly capacity = 65_536,
   ) {}
 
-  async run(operationId: string | undefined, input: object, launch: Launch): Promise<PwrAgentFederationResponse> {
+  async run(operationId: string | undefined, input: object, launch: Launch, grant?: PhoneStart): Promise<PwrAgentFederationResponse> {
     if (!operationId) return await launch(() => {});
     const digest = createHash("sha256").update(canonicalJson(input)).digest("hex");
     const cutoff = this.elapsedNow() - LAUNCH_RECEIPT_RETENTION_MS;
@@ -32,6 +33,9 @@ export class InstanceLaunchBindings {
         message: "This create_instance_thread operation was already used with different inputs.",
       } };
     }
+    if (pending && pending.grant !== grant) {
+      return { ok: false, error: { code: "forbidden", message: "Another phone admission is still pending." } };
+    }
     if (pending) return await pending.result;
     // Never evict a live binding to make room for a new operation.
     if (!previous && this.pending.size + this.finished.size >= this.capacity) {
@@ -43,7 +47,7 @@ export class InstanceLaunchBindings {
     let dispatched = false;
     const result = Promise.resolve().then(() => launch(() => { dispatched = true; }));
     this.finished.delete(operationId);
-    this.pending.set(operationId, { digest, result });
+    this.pending.set(operationId, { digest, result, grant });
     try {
       return await result;
     } finally {

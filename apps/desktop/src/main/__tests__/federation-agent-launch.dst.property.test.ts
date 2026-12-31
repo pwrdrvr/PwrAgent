@@ -4,6 +4,7 @@ import fc from "fast-check";
 import path from "node:path";
 import { expect, it } from "vitest";
 import { createFederationAgentToolsHandler } from "../federation/federation-agent-tools-service";
+import { launchOperation, type PhoneStart } from "../federation/connect-start-admission";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 function placement(peerCount: number, step: (label: string) => Promise<void> = async () => {}) {
@@ -70,8 +71,30 @@ function placement(peerCount: number, step: (label: string) => Promise<void> = a
     args: { instanceId, projectKey: directory.key, input,
       attachments: [{ sourcePath: path.resolve("example.txt") }] },
   });
-  return { state, work, admissions, launch };
+  return { state, work, admissions, launch, handler };
 }
+
+it("checks a fresh phone admission on retry without sharing another pending grant", async () => {
+  const model = placement(1);
+  const context = { backend: "codex" as const, threadId: "phone", turnId: "turn", callId: "id" };
+  const destination = "pwr_owner";
+  const checked: string[] = [];
+  const start = (token: string) => {
+    const phoneStart: PhoneStart = {
+      ref: { operation: launchOperation(context)!, gateway: "gateway", device: "phone", source: "viewer", destination, token },
+      check: () => { checked.push(token); },
+      admit: async () => {},
+    };
+    return model.handler({ operation: "create_instance_thread", context,
+      args: { instanceId: destination, projectKey: "dir:/repo", executionMode: "default" },
+    }, { phoneStart });
+  };
+  const [first, overlapping] = await Promise.all([start("first"), start("second")]);
+  expect(first.ok).toBe(true);
+  expect(overlapping.ok).toBe(false);
+  expect(await start("fresh")).toEqual(first);
+  expect(checked).toContain("fresh");
+});
 
 it.each(["fullAccess", "active"] as const)("rechecks %s after file staging and upload", async field => {
   for (const boundary of ["files", "upload"]) {
