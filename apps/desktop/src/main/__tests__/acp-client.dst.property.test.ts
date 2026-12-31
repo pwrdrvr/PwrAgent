@@ -513,6 +513,7 @@ describe("AcpAgentClient DST", () => {
   it.each([
     "end_turn", "silent", "steered", "recovered", "cancelled", "stop",
     "handoff", "unconfirmed", "unconfirmed-end", "tool-progress",
+    "handoff-silent", "unconfirmed-stop", "worker-progress", "steered-quote",
   ] as const)(
     "settles an Antigravity executor warning according to subsequent progress (%s)",
     async (outcome) => {
@@ -550,7 +551,10 @@ describe("AcpAgentClient DST", () => {
         await client.startPrompt({ sessionId, prompt: "first", turnId: "first" });
         const steered = outcome === "steered";
         const unconfirmed = outcome === "unconfirmed" || outcome === "unconfirmed-end";
-        const handoff = outcome === "handoff" || unconfirmed;
+        const stopped = outcome === "unconfirmed-stop";
+        const quoted = outcome === "steered-quote";
+        const accepted = outcome === "handoff" || outcome === "handoff-silent" || quoted;
+        const handoff = accepted || unconfirmed || stopped;
         const steer = () => client.steerSession({
           sessionId, text: "second", content: [{ type: "text", text: "second" }], interjectionId: "next",
         });
@@ -562,13 +566,16 @@ describe("AcpAgentClient DST", () => {
           await expect(receipt).resolves.toEqual({ delivery: "currentTurn" });
         }
         emit({ sessionUpdate: "tool_call", toolCallId: "done", title: "Saved", status: "completed" });
-        const receipt = handoff ? steer().then(() => "accepted", () => "rejected") : undefined;
+        const receipt = handoff ? steer().then(() => "accepted", (error: Error) => error.message) : undefined;
         if (handoff) await drain();
-        if (unconfirmed) {
+        if (unconfirmed || stopped || quoted) {
           original.resolve({ stopReason: "end_turn" });
           await drain();
         }
         const index = steered ? 632 : 625;
+        if (quoted) {
+          emit({ sessionUpdate: "agent_message_chunk", messageId: `step-${index + 1}`, content: { type: "text", text: "The log said:\n" } });
+        }
         const warning = `⚠ agent executor error: expected pending tool step at index ${index}, got status CORTEX_STEP_STATUS_CANCELED`;
         for (const text of [warning.slice(0, 24), warning.slice(24)]) {
           emit({ sessionUpdate: "agent_message_chunk", messageId: `step-${index + 1}`, content: { type: "text", text } });
@@ -581,14 +588,31 @@ describe("AcpAgentClient DST", () => {
           emit({ sessionUpdate: "tool_call_update", toolCallId: "active", status: "in_progress" });
           expect(timers.size).toBe(0);
         }
+        if (outcome === "worker-progress" || unconfirmed) {
+          const [deadline] = timers;
+          emit({
+            sessionUpdate: "tool_call", toolCallId: "0c0b1a2e-1111-4222-8333-444455556666:ls",
+            title: "ls", status: "in_progress",
+          });
+          expect([...timers]).toEqual([deadline]);
+          emit({ sessionUpdate: "tool_call_update", toolCallId: "done", status: "completed" });
+          expect(timers.size).toBe(1);
+          expect(timers.has(deadline!)).toBe(false);
+        }
         const silent = steered || outcome === "silent";
-        if (outcome === "stop") await client.cancelSession(sessionId);
+        if (outcome === "stop" || stopped) await client.cancelSession(sessionId);
         if (outcome === "handoff") {
           original.resolve({ stopReason: "end_turn" });
           await drain();
           emit({ sessionUpdate: "agent_message_chunk", messageId: "step-630", content: { type: "text", text: "Recovered" } });
           replacement.resolve({ stopReason: "end_turn" });
-        } else if (outcome === "unconfirmed-end") {
+        } else if (outcome === "handoff-silent") {
+          original.resolve({ stopReason: "end_turn" });
+          await drain();
+          replacement.resolve({ stopReason: "end_turn" });
+        } else if (stopped) {
+          replacement.reject(new Error("the running prompt is being cancelled"));
+        } else if (outcome === "unconfirmed-end" || quoted) {
           replacement.resolve({ stopReason: "end_turn" });
         } else if (silent || outcome === "stop" || outcome === "unconfirmed") {
           expect(timers.size).toBe(1);
@@ -597,12 +621,17 @@ describe("AcpAgentClient DST", () => {
           original.resolve({ stopReason: outcome === "cancelled" ? "cancelled" : "end_turn" });
         }
         await drain();
-        const failed = silent || outcome === "end_turn" || unconfirmed;
-        const cancelled = outcome === "cancelled" || outcome === "stop";
-        if (handoff) expect(await receipt).toBe(outcome === "handoff" ? "accepted" : "rejected");
+        const failed = silent || outcome === "end_turn" || unconfirmed
+          || outcome === "handoff-silent" || outcome === "worker-progress";
+        const cancelled = outcome === "cancelled" || outcome === "stop" || stopped;
+        if (handoff) {
+          // Only explicit refusals permit automatic redelivery.
+          expect(await receipt).toBe(accepted ? "accepted"
+            : stopped ? "the running prompt is being cancelled" : warning);
+        }
         expect(events).toEqual([failed ? warning : cancelled ? "cancelled" : "completed"]);
         expect(client.hasActiveTurns()).toBe(false);
-        const sentCancel = silent || outcome === "stop" || outcome === "unconfirmed";
+        const sentCancel = silent || outcome === "stop" || stopped || outcome === "unconfirmed";
         expect(transport.requestLog.filter(({ method }) => method === "session/cancel")).toHaveLength(sentCancel ? 1 : 0);
         expect(client.readReplay(sessionId).entries).toContainEqual(expect.objectContaining({ id: "done", status: "completed" }));
         if (failed) {

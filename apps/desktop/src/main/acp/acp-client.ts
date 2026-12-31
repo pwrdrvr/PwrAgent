@@ -1,6 +1,7 @@
 import { CompactTurnSteerDeferred } from "@pwragent/owner-core/thread-steer-submission-lifecycle";
 import { acpTurnError } from "./acp-turn-error.js";
 import { AntigravityExecutorError, AntigravityExecutorWatch } from "./antigravity-executor-watch.js";
+import { antigravityWorkerConversationId } from "./acp-subagents.js";
 import { AntigravitySchedules, type ScheduleView } from "./antigravity-schedules.js";
 import { GrokSessionPrompts, GrokTurnTargetChanged, isGrokWakeFailure, isGrokWakePrompt } from "./grok-native-turn.js";
 import { ThreadTurnQueueDispatchBusy } from "@pwragent/owner-core/thread-turn-queue";
@@ -3555,10 +3556,13 @@ export class AcpAgentClient {
               ? await Promise.race([handoff.replacementReady, activeTurn.executor.expired])
               : await handoff.replacementReady;
             const warning = activeTurn.executor?.error;
+            // Read Stop first. Rejecting the handoff can send its own cancel.
+            cancelled = Boolean(warning && activeTurn.cancelDelivery);
             if (warning && activeTurn.pendingSteerHandoff === handoff
               && (ready === "expired" || warning !== outgoingError)) {
               activeTurn.pendingSteerHandoff = undefined;
-              cancelled = Boolean(activeTurn.cancelDelivery);
+              // The replacement was dispatched. A diagnostic cannot prove it
+              // was refused, so hold the message for review instead of resending.
               handoff.reject(warning);
             } else if (ready === true) {
               if (
@@ -3568,6 +3572,9 @@ export class AcpAgentClient {
                 && activeTurn.pendingSteerHandoff === handoff
               ) {
                 handoff.confirm();
+                // The replacement settled without an update, so the warning
+                // is still the last thing this turn reported.
+                if (activeTurn.executor) activeTurn.executor.error = warning;
               }
               return;
             }
@@ -3578,6 +3585,7 @@ export class AcpAgentClient {
             ) {
               return;
             }
+            if (cancelled) this.schedules.get(sessionId)?.cancelPrompt();
           } else {
             activeTurn.pendingSteerHandoff = undefined;
             handoff.reject(
@@ -3731,6 +3739,7 @@ export class AcpAgentClient {
           ) {
             return;
           }
+          if (error instanceof AntigravityExecutorError) this.schedules.get(sessionId)?.cancelPrompt();
         }
         while (activeTurn.pendingOpenCodeSteerPrompts?.size) {
           const batch = [...activeTurn.pendingOpenCodeSteerPrompts];
@@ -4501,15 +4510,24 @@ export class AcpAgentClient {
     if (this.dialect.id === "grok" && this.routeGrokPromptUpdate(sessionId, params, update, updateKind, fromSessionLoad, loadState)) return;
     const activeTurn = fromSessionLoad && this.dialect.id === "grok" ? undefined : this.activeTurns.get(sessionId);
     const liveExecutor = fromSessionLoad ? undefined : activeTurn?.executor;
+    const executorChunk = liveExecutor && updateKind === "agent_message_chunk" ? readUpdateText(update) : undefined;
     let confirmsSteer = true;
     if (liveExecutor) {
       if (updateKind === "agent_message_chunk") {
-        const chunk = readUpdateText(update);
-        if (chunk) confirmsSteer = liveExecutor.append(update.messageId ?? update.message_id, chunk);
+        if (executorChunk) confirmsSteer = liveExecutor.append(update.messageId ?? update.message_id, executorChunk);
         if (this.pendingPermissionRequests.has(sessionId)) liveExecutor.pause();
-      } else if (updateKind === "agent_thought_chunk" || updateKind === "tool_call"
-        || (updateKind === "tool_call_update" && update.status === "in_progress")) {
+      } else if (updateKind === "agent_thought_chunk") {
         liveExecutor.progress();
+      } else if (updateKind === "tool_call" || updateKind === "tool_call_update") {
+        // A worker's calls arrive on its parent's session, and a call that
+        // ends says nothing about the executor. Neither proves recovery.
+        if (antigravityWorkerConversationId(update)) {
+          confirmsSteer = false;
+        } else if (updateKind === "tool_call" || update.status === "in_progress") {
+          liveExecutor.progress();
+        } else {
+          liveExecutor.extend();
+        }
       }
     }
     if (!fromSessionLoad && confirmsSteer && (
@@ -4518,6 +4536,10 @@ export class AcpAgentClient {
       || updateKind === "tool_call"
     )) {
       activeTurn?.pendingSteerHandoff?.confirm?.();
+      // The replacement's watch must know this message has already started.
+      if (executorChunk && activeTurn?.executor !== liveExecutor) {
+        activeTurn?.executor?.append(update.messageId ?? update.message_id, executorChunk);
+      }
     }
     if (loadState?.restoringAntigravityMode
       && (updateKind === "current_mode_update" || updateKind === "config_option_update")) {

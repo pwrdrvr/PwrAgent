@@ -59,6 +59,13 @@ export class AntigravityExecutorWatch {
     this.disarm();
   }
 
+  // Activity that does not prove recovery only restarts a running deadline.
+  extend(): void {
+    if (!this.clear) return;
+    this.pause();
+    this.arm();
+  }
+
   private disarm(): void {
     this.pause();
     this.error = undefined;
