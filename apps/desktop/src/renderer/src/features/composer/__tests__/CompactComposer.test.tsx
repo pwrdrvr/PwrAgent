@@ -608,6 +608,40 @@ describe("CompactComposer", () => {
       return { onSend, onSteer };
     }
 
+    it.each([false, true])("steer by default respects Ctrl on Windows (ctrlKey=%s)", async (ctrlKey) => {
+      (window as PwrWindow).pwragent = { platform: "win32" };
+      localStorage.setItem("pwragent.composer.steerByDefault", "1");
+      try {
+        const { onSend, onSteer } = await pressEnter({ ctrlKey });
+        expect(onSend).toHaveBeenCalledTimes(ctrlKey ? 1 : 0);
+        expect(onSteer).toHaveBeenCalledTimes(ctrlKey ? 0 : 1);
+      } finally {
+        localStorage.removeItem("pwragent.composer.steerByDefault");
+      }
+    });
+
+    it("updates the primary action and tooltip when another window enables steering", async () => {
+      (window as PwrWindow).pwragent = { platform: "darwin" };
+      const onSteer = vi.fn();
+      const { onSend } = renderComposer({ busy: true, onSteer });
+      typeDraft();
+      const key = "pwragent.composer.steerByDefault";
+      localStorage.setItem(key, "1");
+      try {
+        fireEvent(window, new StorageEvent("storage", { key }));
+        const button = screen.getByRole("button", { name: "Steer" });
+        fireEvent.mouseEnter(button);
+        expect((await screen.findByRole("tooltip")).textContent).toBe(
+          "Steer this turn · ⌘↵ to queue after it",
+        );
+        await act(async () => { fireEvent.click(button); });
+        expect(onSteer).toHaveBeenCalledWith("after this, deploy");
+        expect(onSend).not.toHaveBeenCalled();
+      } finally {
+        localStorage.removeItem(key);
+      }
+    });
+
     it("steers on Cmd+Enter on macOS, as the main composer does", async () => {
       (window as PwrWindow).pwragent = { platform: "darwin" };
       const { onSend, onSteer } = await pressEnter({ metaKey: true });

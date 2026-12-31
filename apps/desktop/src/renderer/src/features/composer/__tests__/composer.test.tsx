@@ -16426,6 +16426,21 @@ describe("Composer", () => {
       };
     }
 
+    it.each(["Enter", "button", "accelerator"])("steer by default routes %s to the displayed action", async (input) => {
+      localStorage.setItem("pwragent.composer.steerByDefault", "1");
+      try {
+        const { startTurn, steerTurn, textarea } = renderSteerable("darwin");
+        const button = screen.getByRole("button", { name: "Steer" });
+        if (input === "button") fireEvent.click(button);
+        else fireEvent.keyDown(textarea, { key: "Enter", metaKey: input === "accelerator" });
+        const queue = input === "accelerator";
+        await waitFor(() => expect(queue ? startTurn : steerTurn).toHaveBeenCalledTimes(1));
+        expect(queue ? steerTurn : startTurn).not.toHaveBeenCalled();
+      } finally {
+        localStorage.removeItem("pwragent.composer.steerByDefault");
+      }
+    });
+
     it("steers on Ctrl+Enter on Windows", async () => {
       const { startTurn, steerTurn, textarea } = renderSteerable("win32");
       fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });

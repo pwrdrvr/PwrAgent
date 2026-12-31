@@ -87,6 +87,19 @@ afterEach(() => {
 });
 
 describe("KeyboardSettings", () => {
+  it("keeps steer by default off until enabled and remembers it across mounts", async () => {
+    installKeybindingsApi();
+    await renderPage();
+    const toggle = () => screen.getByRole("switch", { name: "Steer by default" });
+    expect(toggle()).not.toBeChecked();
+    await act(async () => { fireEvent.click(toggle()); });
+    cleanup();
+    await renderPage();
+    expect(toggle()).toBeChecked();
+    await act(async () => { fireEvent.click(toggle()); });
+    expect(toggle()).not.toBeChecked();
+  });
+
   it("lists every action with its chords in macOS notation", async () => {
     installKeybindingsApi();
     await renderPage();

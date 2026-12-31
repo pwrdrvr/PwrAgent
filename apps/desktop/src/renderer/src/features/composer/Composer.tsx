@@ -1,3 +1,5 @@
+import { useSteerByDefault } from "../../lib/steer-by-default";
+import { isPlatformPrimaryAccel } from "../../lib/keyboard-accel";
 import { parseArtifactSlashCommand } from "@pwragent/shared/artifact-review";
 import { useAccessReset } from "./CyberAccess";
 import { cyberProgramStanding, isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, reviewCyberProgram, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
@@ -532,9 +534,8 @@ import {
 } from "./useComposerDraftStore";
 import { useComposerMentionSources } from "./useComposerMentionSources";
 import {
-  formatQueueShortcut,
-  formatSteerShortcut,
-  isSteerShortcut,
+  formatEnterShortcut,
+  formatModifiedEnterShortcut,
   useQueueSteerTooltip,
 } from "./steer-shortcut";
 import { useComposerPopoverClamp } from "./useComposerPopoverClamp";
@@ -12646,6 +12647,7 @@ function useComposerController(props: ComposerProps) {
     scheduleToggleVisible,
     effectiveScheduledSendAt,
     submitButtonLabel,
+    steerFirst,
     forkInlineHint,
     forkInlineCompletion,
     commandChip,
@@ -13262,11 +13264,6 @@ function useComposerController(props: ComposerProps) {
       && autocompleteKind !== "slash" && goalControls.state?.supported
       ? GOAL_ARGUMENT_HINT
       : providerCommandInlineHint;
-    // Queue is the primary mid-turn; the steer chord is its keyboard-only
-    // sibling, so the button is where it gets named.
-    const submitButtonSteerHint =
-      submitButtonLabel === "Queue" && Boolean(activeTurnId) && supportsSteering;
-    const submitTooltip = useQueueSteerTooltip(submitButtonSteerHint, submitButtonLabel);
     // Mid-turn the send menu also names how this message can meet the running
     // turn. Steer stays listed where the provider or model cannot do it,
     // dimmed with the reason, so the menu explains the gap. Interrupt is
@@ -13299,6 +13296,10 @@ function useComposerController(props: ComposerProps) {
     const pendingSteerReason = pendingSteer
       ? "Another message is already steering in"
       : undefined;
+    const preferSteer = useSteerByDefault();
+    const canSteerNow = turnSendActionsVisible && supportsSteering && !pendingSteer;
+    const steerFirst = preferSteer && canSteerNow && !effectiveScheduledSendAt;
+    const submitTooltip = useQueueSteerTooltip(canSteerNow, steerFirst, submitButtonLabel);
     const launchpadWorkspaceOptions = props.launchpad
       ? buildLaunchpadWorkspaceOptions(props.launchpad, props.directory)
       : [];
@@ -14112,7 +14113,7 @@ function useComposerController(props: ComposerProps) {
 
         if (event.key === "Enter" && !event.shiftKey && !event.altKey) {
           event.preventDefault();
-          void submitTurn(isSteerShortcut(event) ? "steer" : "default", {
+          void submitTurn(isPlatformPrimaryAccel(event) !== steerFirst ? "steer" : "default", {
             restoreComposerFocus: true,
           });
         }
@@ -14365,6 +14366,7 @@ function useComposerController(props: ComposerProps) {
       scheduleToggleVisible,
       effectiveScheduledSendAt,
       submitButtonLabel,
+      steerFirst,
       forkInlineHint,
       forkInlineCompletion,
       commandChip,
@@ -18083,7 +18085,7 @@ function useComposerController(props: ComposerProps) {
                 ) : (
                   <ArrowUpIcon aria-hidden="true" size={14} />
                 )}
-                <span className="composer__send-label">{submitButtonLabel}</span>
+                <span className="composer__send-label">{steerFirst ? "Steer" : submitButtonLabel}</span>
               </button>
               {submitTooltip.tooltipNode}
             </div>
@@ -18120,7 +18122,7 @@ function useComposerController(props: ComposerProps) {
                       shortcut={
                         steerUnavailableReason ?? pendingSteerReason
                           ? undefined
-                          : formatSteerShortcut()
+                          : steerFirst ? formatEnterShortcut() : formatModifiedEnterShortcut()
                       }
                       onSelect={() => {
                         setScheduleMenuOpen(false);
@@ -18155,7 +18157,7 @@ function useComposerController(props: ComposerProps) {
                     <ComposerSendMenuItem
                       description="Behind any messages already queued"
                       label="Queue"
-                      shortcut={formatQueueShortcut()}
+                      shortcut={steerFirst ? formatModifiedEnterShortcut() : formatEnterShortcut()}
                       onSelect={() => {
                         setScheduleMenuOpen(false);
                         void submitTurn("default", { restoreComposerFocus: true });
@@ -18650,7 +18652,7 @@ function useComposerController(props: ComposerProps) {
             if (isReviewComposerOpen) {
               void submitConfiguredReviewComposer();
             } else {
-              void submitTurn();
+              void submitTurn(steerFirst ? "steer" : "default");
             }
           }}
         >

@@ -21,6 +21,8 @@ import {
 } from "../../../../shared/keybindings";
 import { SearchIcon } from "../../icons";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { formatPrimaryAccel } from "../../lib/keyboard-accel";
+import { setSteerByDefault, useSteerByDefault } from "../../lib/steer-by-default";
 import { useKeybindings, writeKeybindings } from "../../lib/keybindings-store";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useModalDialog } from "../../lib/useModalDialog";
@@ -30,6 +32,7 @@ import {
   SettingsPanelHead,
   SettingsSection,
   SettingsSectionStack,
+  ToggleField,
 } from "./SettingsLayout";
 
 type ShowFilter = "all" | "changed";
@@ -65,6 +68,7 @@ type Recording = {
  * every profile reads, so the page says so instead of naming a profile.
  */
 export function KeyboardSettings(props: { desktopApi?: DesktopApi }) {
+  const steerFirst = useSteerByDefault();
   const { bindings, platform, snapshot } = useKeybindings();
   const mac = platform === "darwin";
   const [filter, setFilter] = useState("");
@@ -297,6 +301,15 @@ export function KeyboardSettings(props: { desktopApi?: DesktopApi }) {
           </span>
         </p>
       ) : null}
+
+      <SettingsSection title="Composer" sectionId="keyboard-composer">
+        <ToggleField
+          label="Steer by default"
+          checked={steerFirst}
+          onChange={setSteerByDefault}
+          sub={`While a turn is running, use Enter to steer it and ${formatPrimaryAccel("Enter")} to queue a follow-up.`}
+        />
+      </SettingsSection>
 
       <div className="settings-archive-toolbar settings-keyboard__toolbar">
         <div className="settings-archive-filter" role="search" aria-label="Shortcut search">
