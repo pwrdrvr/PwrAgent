@@ -1438,6 +1438,8 @@ export type MaterializeDirectoryLaunchpadOptions = {
   phoneStartMode?: "default" | "full-access";
   /** Sender only. Revalidate the caller after staging remote input, immediately before sending. */
   beforeDispatch?: () => Promise<void>;
+  /** Sender only. The prepared command is about to leave for the owner. */
+  onDispatch?: () => void;
   /** Local host hook for the effective parent, after resolving the draft and before preparing a workspace. */
   authorizeParent?: (backend: AppServerBackendKind, threadId: ThreadIdentifier) => void;
   /** Owner-side attachment preparation runs only after startup registration. */

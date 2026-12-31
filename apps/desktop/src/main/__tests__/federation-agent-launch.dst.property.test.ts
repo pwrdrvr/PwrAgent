@@ -4,11 +4,12 @@ import fc from "fast-check";
 import path from "node:path";
 import { expect, it } from "vitest";
 import { createFederationAgentToolsHandler } from "../federation/federation-agent-tools-service";
+import { launchOperation, type PhoneStart } from "../federation/connect-start-admission";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
 function placement(peerCount: number, step: (label: string) => Promise<void> = async () => {}) {
   const work = { peers: 0, projects: 0, configs: 0, uploads: 0, launches: 0 };
-  const state = { fullAccess: true, active: true };
+  const state = { fullAccess: true, active: true, title: "Parent", actor: "first" };
   const admissions: { allowed: boolean; request: MaterializeDirectoryLaunchpadRequest }[] = [];
   const peers = Array.from({ length: peerCount }, (_, index) => ({
     get id() {
@@ -50,6 +51,10 @@ function placement(peerCount: number, step: (label: string) => Promise<void> = a
   };
   const handler = createFederationAgentToolsHandler({
     runtime: () => runtime as never,
+    resolveMessageOrigin: ({ backend, threadId }) => ({
+      kind: "agent", sourceThread: { backend, threadId, title: state.title },
+      causalMessagingSource: { ownerId: "profile", requestId: state.actor },
+    }),
     resolveCallerExecutionMode: async () => {
       await step("access");
       return state.fullAccess ? "full-access" : "default";
@@ -64,14 +69,51 @@ function placement(peerCount: number, step: (label: string) => Promise<void> = a
       return [];
     },
   });
-  const launch = (callId = "call", input = "go") => handler({
+  const launch = (callId = "call", input = "go", instanceId = "pwr_owner") => handler({
     context: { backend: "codex", threadId: "parent", turnId: "turn", callId },
     operation: "create_instance_thread",
-    args: { instanceId: "pwr_owner", projectKey: directory.key, input,
+    args: { instanceId, projectKey: directory.key, input,
       attachments: [{ sourcePath: path.resolve("example.txt") }] },
   });
-  return { state, work, admissions, launch };
+  return { state, work, admissions, launch, handler };
 }
+
+it("shares a pending launch only within the same phone grant", async () => {
+  const model = placement(1);
+  const context = { backend: "codex" as const, threadId: "phone", turnId: "turn", callId: "id" };
+  const destination = "pwr_owner";
+  const checked: string[] = [];
+  const start = (token: string) => {
+    const phoneStart: PhoneStart = {
+      ref: { operation: launchOperation(context)!, gateway: "gateway", device: "phone", source: "viewer", destination, token },
+      check: () => { checked.push(token); },
+      admit: async () => {},
+    };
+    return model.handler({ operation: "create_instance_thread", context,
+      args: { instanceId: destination, projectKey: "dir:/repo", executionMode: "default" },
+    }, { phoneStart });
+  };
+  const [first, overlapping] = await Promise.all([start("first"), start("second")]);
+  expect(first.ok).toBe(true);
+  expect(overlapping.ok).toBe(false);
+  expect(checked).not.toContain("second");
+});
+
+it("allows a renamed caller to recover a lost reply but still binds the causal actor", async () => {
+  let lost = true;
+  const model = placement(1, async label => {
+    if (label === "receipt" && lost) {
+      lost = false;
+      throw Object.assign(new Error("Lost reply"), { uncertain: true });
+    }
+  });
+  expect(await model.launch()).toMatchObject({ error: { code: "outcome_unknown" } });
+  model.state.title = "Generated title";
+  expect(await model.launch()).toMatchObject({ ok: true });
+  expect(model.admissions[1].request.operationId).toBe(model.admissions[0].request.operationId);
+  model.state.actor = "second";
+  expect(await model.launch()).toMatchObject({ error: { code: "invalid_arguments" } });
+});
 
 it.each(["fullAccess", "active"] as const)("rechecks %s after file staging and upload", async field => {
   for (const boundary of ["files", "upload"]) {
@@ -83,14 +125,28 @@ it.each(["fullAccess", "active"] as const)("rechecks %s after file staging and u
     expect(model.admissions).toHaveLength(0);
     revoke = false;
     model.state[field] = true;
-    expect(await model.launch()).toMatchObject({ ok: true });
+    expect(await model.launch("call", "corrected")).toMatchObject({ ok: true });
   }
 });
 
-it("shares the work of concurrent redeliveries, without combining different calls or prompts", async () => {
+it("binds one operation to one prompt and owner across concurrent and later deliveries", async () => {
   const model = placement(16);
-  const results = await Promise.all([model.launch(), model.launch(), model.launch("other"), model.launch("call", "different")]);
-  expect(results.every(result => result.ok)).toBe(true);
+  const conflict = { ok: false, error: { code: "invalid_arguments" } };
+  const [first, retry, changed, moved] = await Promise.all([
+    model.launch(), model.launch(), model.launch("call", "different"), model.launch("call", "go", "pwr_1"),
+  ]);
+  expect(first.ok).toBe(true);
+  expect(retry).toEqual(first);
+  expect(changed).toMatchObject(conflict);
+  expect(moved).toMatchObject(conflict);
+  expect(await model.launch("call", "different")).toMatchObject(conflict);
+  expect(await model.launch("call", "go", "pwr_1")).toMatchObject(conflict);
+  expect(model.work).toMatchObject({ projects: 1, uploads: 1, launches: 1 });
+  expect(await model.launch()).toEqual(first);
+  expect((await model.launch("other")).ok).toBe(true);
+  const ids = model.admissions.map(row => row.request.operationId);
+  expect(ids[0]).toBe(ids[1]);
+  expect(ids[0]).not.toBe(ids[2]);
   expect(model.work).toMatchObject({ projects: 3, configs: 3, uploads: 3, launches: 3 });
   expect(model.work.peers).toBeLessThanOrEqual(3 * (16 + 2));
 });
@@ -105,6 +161,7 @@ it("rechecks access and retains call identity after 512 intervening launches", a
   });
   expect(await model.launch()).toMatchObject({ ok: false, error: { code: "outcome_unknown" } });
   for (let i = 0; i < 512; i++) expect((await model.launch("other-" + i)).ok).toBe(true);
+  expect(await model.launch("call", "different")).toMatchObject({ ok: false, error: { code: "invalid_arguments" } });
   model.state.active = false;
   expect(await model.launch()).toMatchObject({ ok: false, error: { code: "forbidden" } });
   model.state.active = true;

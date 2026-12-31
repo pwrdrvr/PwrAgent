@@ -128,16 +128,22 @@ it("requires the sibling's own live grant for the exact device and gateway", asy
     };
     const handler = createFederationAgentToolsHandler({ runtime: () => runtime as never, collectHostInfo: async () => ({}) as never });
     const context = { backend: "codex" as const, threadId: "worker", turnId: "turn", callId: "call" };
+    const grants = new Set<string>();
     const start = () => voice.tool("create_instance_thread", {
       instanceId: sibling.id, projectKey: key, input: "go",
     }, async (args, phoneStart) => {
       expect(args).toMatchObject({ instanceId: sibling.id, projectKey: key, executionMode: "default" });
       expect(phoneStart?.ref).toMatchObject({ destination: sibling.id, device: phone.user.id, gateway: gateway.id });
+      grants.add(phoneStart!.ref.token);
       const response = await handler({ context, operation: "create_instance_thread", args: args as never }, { phoneStart });
       return { success: response.ok, contentItems: [{ type: "inputText", text: JSON.stringify(response.ok ? response.data : response.error) }] };
     }, context.callId);
     const accepted = await start();
     expect(accepted.ok, JSON.stringify(accepted)).toBe(true);
+    // A new one-use grant must reach the original PWF3 receipt without
+    // submitting another materialization to the sibling.
+    expect(await start()).toEqual(accepted);
+    expect(grants.size).toBe(2);
     expect(confirmed).toEqual([key]);
     expect(legacy).not.toHaveBeenCalled();
     revoke = true;

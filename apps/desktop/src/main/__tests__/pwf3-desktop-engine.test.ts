@@ -1158,6 +1158,29 @@ it("gives a turn start the owner's full launch budget", async () => {
   expect(dispatch.mock.calls[0][1]).toBe(START_TURN_TIMEOUT_MS);
 });
 
+it("allows corrections after refused preparation and replays a receipt after a caller rename", async () => {
+  const { owner, backend } = await network(false);
+  owner.caps.push("launchpad_metadata");
+  const create = vi.fn(async () => ({ ...thread, threadId: "new", executionMode: "default", workMode: "local" }));
+  Object.assign(owner.desktop.backend, { materializeDirectoryLaunchpad: create });
+  const request = { directoryKey: "dir", operationId: "create-instance-thread:retry" };
+  const onDispatch = vi.fn();
+  const submit = (text: string, title: string, beforeDispatch?: () => Promise<void>) =>
+    backend.materializeDirectoryLaunchpad({ ...request, input: [{ type: "text", text }] }, {
+      messageOrigin: { kind: "agent", sourceThread: { ...thread, title } }, beforeDispatch, onDispatch,
+    });
+  await expect(submit("original", "Source", async () => { throw new Error("Revoked"); })).rejects.toThrow("Revoked");
+  expect(onDispatch).not.toHaveBeenCalled();
+  expect(create).not.toHaveBeenCalled();
+  const result = await submit("corrected", "Source");
+  expect(result.threadId).toBe("new");
+  await expect(submit("corrected", "Renamed", async () => { throw new Error("Revoked"); })).rejects.toThrow("Revoked");
+  expect(await submit("corrected", "Renamed")).toEqual(result);
+  await expect(submit("changed", "Renamed")).rejects.toMatchObject({ code: E.ERR_CONFLICT });
+  expect(onDispatch).toHaveBeenCalledOnce();
+  expect(create).toHaveBeenCalledOnce();
+});
+
 it("returns only schedule metadata for a deferred launchpad", async () => {
   const { owner, backend, last } = await network(false);
   owner.caps.push("launchpad_metadata", "scheduled_actions");
