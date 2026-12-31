@@ -125,21 +125,16 @@ export async function runAcpEphemeralPrompt(
       tokenUsage = foldAcpTurnUsage(tokenUsage, envelope);
       usageModel = envelope.model ?? usageModel;
     }
+    const content = asRecord(update?.content);
+    const text = content?.type === "text" && typeof content.text === "string" ? content.text : undefined;
     if (executor && update) {
       const meta = asRecord(update._meta);
-      if (meta?.isReplay !== true && meta?.is_replay !== true) {
-        const text = asRecord(update.content)?.text;
-        executor.observe(update.sessionUpdate, update, typeof text === "string" ? text : undefined);
-      }
+      if (meta?.isReplay !== true && meta?.is_replay !== true) executor.observe(update.sessionUpdate, update, text);
     }
-    if (update?.sessionUpdate !== "agent_message_chunk") {
+    if (update?.sessionUpdate !== "agent_message_chunk" || text === undefined) {
       return;
     }
-    const content = asRecord(update.content);
-    if (content?.type !== "text" || typeof content.text !== "string") {
-      return;
-    }
-    reply.appendHelperChunk(update, content.text);
+    reply.appendHelperChunk(update, text);
     if (reply.text.length > request.maxOutputChars) {
       fail(new AcpEphemeralPromptError(
         "output_limit",

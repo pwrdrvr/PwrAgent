@@ -1698,7 +1698,9 @@ describe("AcpAgentClient", () => {
     const response = createDeferred<unknown>();
     const transport = new FakeAcpAgentTransport({ "session/prompt": response.promise });
     let expire: (() => void) | undefined;
+    const permission = createDeferred<unknown>();
     const client = new AcpAgentClient({
+      onRequest: async () => await permission.promise,
       backendId, store, transport,
       scheduleExecutorExpiry: callback => {
         expire = callback;
@@ -1722,15 +1724,49 @@ describe("AcpAgentClient", () => {
         });
         expect(expire).toBeUndefined();
       }
-      if (kind === "silent") expire!();
-      else response.resolve({ stopReason: kind === "cancelled" ? "cancelled" : "end_turn" });
+      if (kind === "silent") {
+        const answer = transport.emitRequest("session/request_permission", {
+          sessionId,
+          toolCall: { toolCallId: "tc-1", title: "Confirm" },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+        }, 1);
+        await vi.waitFor(() => expect(expire).toBeUndefined());
+        permission.resolve({ outcome: { outcome: "selected", optionId: "allow" } });
+        await answer;
+        expect(expire).toBeDefined();
+        expire!();
+        await vi.waitFor(() => expect(transport.notifications.some(item => item.method === "session/cancel")).toBe(true));
+        expect(client.hasActiveSessionWork(sessionId)).toBe(true);
+        transport.emitSessionUpdate(sessionId, {
+          sessionUpdate: "agent_message_chunk", messageId: "step-634", content: { type: "text", text: "Late" },
+        });
+        response.resolve({ stopReason: "cancelled" });
+      } else response.resolve({ stopReason: kind === "cancelled" ? "cancelled" : "end_turn" });
       if (kind === "silent" || kind === "end_turn") await expect(result).rejects.toThrow(warning);
       else await expect(result).resolves.toMatchObject({ text: kind === "continued" ? warning + " is quoted." : warning });
       expect(expire).toBeUndefined();
       expect(transport.notifications.filter(item => item.method === "session/cancel")).toHaveLength(kind === "silent" ? 1 : 0);
-      response.resolve({ stopReason: "end_turn" });
+      expect(client.hasActiveSessionWork(sessionId)).toBe(false);
       expect(client.readReplay(sessionId).messages).toEqual([]);
       expect(JSON.stringify(store.getSession(backendId, sessionId))).not.toContain("CORTEX_STEP");
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("cancels a timed-out Antigravity control prompt and preserves the transport error", async () => {
+    const timeout = new Error("json-rpc timeout: session/prompt");
+    const response = createDeferred<unknown>();
+    const transport = new FakeAcpAgentTransport({ "session/prompt": response.promise });
+    const client = new AcpAgentClient({ backendId: "acp:antigravity", store, transport });
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ cwd: "/repo", executionMode: "default" });
+      const result = client.sendControlPrompt({ sessionId, prompt: "/test" });
+      response.reject(timeout);
+      await expect(result).rejects.toBe(timeout);
+      expect(transport.notifications).toContainEqual({ method: "session/cancel", params: { sessionId } });
+      expect(client.hasActiveSessionWork(sessionId)).toBe(false);
     } finally {
       await client.dispose();
     }

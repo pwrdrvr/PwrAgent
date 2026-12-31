@@ -737,6 +737,11 @@ export class AcpSessionReplayNormalizer {
    */
   private readonly fileReads = new Map<string, AcpFileRead>();
   private readonly invokeSubAgents = new Map<string, AcpInvokeSubAgentDetails>();
+  /**
+   * Each launch's role, for as long as its row is in the transcript. A worker
+   * can be opened many turns after the call details above are cleared.
+   */
+  private readonly invokeSubAgentRoles = new Map<string, string>();
   /** The retry run whose row is still in progress, if any. */
   private openRetry?: { id: string; attempts: number };
   /** The automatic compaction whose row is still in progress, if any. */
@@ -1195,6 +1200,9 @@ export class AcpSessionReplayNormalizer {
     this.reasoningSequence = 0;
     this.knownToolCallIds.clear();
     this.invokeSubAgents.clear();
+    for (const launch of this.invokeSubAgentRoles.keys()) {
+      if (!this.typedEntryIndexes.has(`activity:${launch}`)) this.invokeSubAgentRoles.delete(launch);
+    }
     this.openRetry = undefined;
     this.openCompactionId = undefined;
     this.streamedCompactionIds.clear();
@@ -1531,9 +1539,9 @@ export class AcpSessionReplayNormalizer {
   // Only the owner has both the launch's structured role and the ordered
   // assistant messages. A suggested link still requires local confirmation.
   antigravityLaunchLink(launch: string, role: string): string | undefined {
-    if (this.invokeSubAgents.get(launch)?.role !== role) return undefined;
-    for (const [id, details] of this.invokeSubAgents) {
-      if (id !== launch && details.role === role) return undefined;
+    if (this.invokeSubAgentRoles.get(launch) !== role) return undefined;
+    for (const [id, launchedRole] of this.invokeSubAgentRoles) {
+      if (id !== launch && launchedRole === role) return undefined;
     }
     const start = this.typedEntryIndexes.get(`activity:${launch}`);
     if (start === undefined) return undefined;
@@ -2941,6 +2949,7 @@ export class AcpSessionReplayNormalizer {
       : previousInvokeSubAgent;
     if (toolCallId && invokeSubAgent) {
       this.invokeSubAgents.set(toolCallId, invokeSubAgent);
+      if (invokeSubAgent.role) this.invokeSubAgentRoles.set(toolCallId, invokeSubAgent.role);
     }
     this.upsertActivity(
       toolActivity(

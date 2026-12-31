@@ -123,6 +123,7 @@ import {
 import {
   AcpSubAgentTracker,
   isAcpSubAgentRelevantUpdate,
+  isTerminalStatus,
   type AcpSubAgentCard,
 } from "../acp/acp-subagents";
 import {
@@ -4883,7 +4884,8 @@ export class AcpBackendAdapter {
     parentThreadId: string,
     launch: string,
     card: Pick<AcpSubAgentCard, "status" | "agentName"> & { monitorThreadId?: string },
-    view?: AntigravityTranscriptView,
+    view: AntigravityTranscriptView | undefined,
+    readCard: () => Promise<typeof card>,
   ): Promise<AppServerThreadReplay> {
     const backend = "acp:antigravity";
     const parent = this.getSession(backend, parentThreadId);
@@ -4903,22 +4905,28 @@ export class AcpBackendAdapter {
       }
       const entry = owner();
       if ((current.status !== "idle" && current.status !== "failed")
-        || (card.status !== "success" && card.status !== "failure" && card.status !== "cancelled")
+        || !isTerminalStatus(card.status)
         || tracker()?.activeCount() || entry?.leases?.has(parentThreadId)
         || entry?.client.hasActiveSessionWork?.(parentThreadId)
         || (workerId && entry?.client.hasActiveAntigravityWorker?.(parentThreadId, workerId))) {
         throw new Error("The parent or sub-agent is active. Try again when both are idle.");
       }
     };
-    assertIdle();
+    // Reading or loading the parent's transcript holds this lock and a session
+    // lease. Wait for it here, so that it doesn't count as an active turn.
+    const whenIdle = <T>(task: () => T): Promise<T> =>
+      this.environmentClientLocks.run(JSON.stringify([backend, parentThreadId]), async () => {
+        assertIdle();
+        return task();
+      });
+    await whenIdle(() => undefined);
     return readAntigravityWorker({
       parent: parentId,
       ownerLink: async role => {
         // Warm owners already hold the launch evidence. Cold history belongs
         // to the regular owner too, never to a second transcript process.
         await this.readReplay(backend, parentThreadId);
-        assertIdle();
-        return owner()?.client.antigravityLaunchLink?.(parentThreadId, launch, role);
+        return await whenIdle(() => owner()?.client.antigravityLaunchLink?.(parentThreadId, launch, role));
       },
       role: card.agentName,
       parentTitle: parent.title,
@@ -4944,7 +4952,14 @@ export class AcpBackendAdapter {
             ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
             ...this.providerEnvTransportOptions(backend, true),
           });
-          await loadAntigravitySnapshot(run.transport, cwd, id, observe, () => {
+          await loadAntigravitySnapshot(run.transport, cwd, id, observe, async () => {
+            // The operator prompt and process initialization can both outlive
+            // the original card. Recheck its binding and current activity.
+            const latest = await readCard();
+            if (!isTerminalStatus(latest.status)) throw new Error("The sub-agent is active. Try again when it is idle.");
+            if (latest.agentName !== card.agentName || latest.monitorThreadId?.toLowerCase() !== card.monitorThreadId?.toLowerCase()) {
+              throw new Error("The sub-agent changed. Open its transcript again.");
+            }
             assertIdle(id);
             if (registered(id)) throw new Error("This conversation is now a separate thread.");
           });

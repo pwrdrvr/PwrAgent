@@ -125,6 +125,24 @@ describe("Antigravity transcript reads", () => {
     expect(input.load.mock.calls.map(([id]) => id)).toEqual([]);
   });
 
+  it("keeps each launch's evidence across later prompts, and drops it on rewind", () => {
+    const normalizer = new AcpSessionReplayNormalizer(acpSessionReplayNormalizerOptions("acp:antigravity", "/fixture"));
+    const apply = (update: Record<string, unknown>) => normalizer.apply({ sessionId: parent, update, receivedAt: 1 });
+    const prompt = (turnId: string) => normalizer.recordUserPrompt({ sessionId: parent, prompt: turnId, turnId, receivedAt: 1 });
+    prompt("first");
+    apply(start);
+    apply(message(link(child)));
+    prompt("second");
+    expect(normalizer.antigravityLaunchLink(launch, role)).toBe(child);
+    apply({ ...start, toolCallId: "call_7" });
+    apply(message(link(child)));
+    // The second launch's only link names the first worker.
+    expect(normalizer.antigravityLaunchLink("call_7", role)).toBeUndefined();
+    expect(normalizer.antigravityLaunchLink(launch, role)).toBeUndefined();
+    normalizer.rewindToPromptIndex(1);
+    expect(normalizer.antigravityLaunchLink(launch, role)).toBe(child);
+  });
+
   it("rechecks registration when a thread appears before confirmation returns", async () => {
     const input = fixture();
     let registered = false;
@@ -157,7 +175,7 @@ describe("Antigravity transcript reads", () => {
       }
     };
     const observe = vi.fn();
-    await expect(loadAntigravitySnapshot(transport, "/fixture", child, observe, () => {})).rejects.toThrow("closed");
+    await expect(loadAntigravitySnapshot(transport, "/fixture", child, observe, async () => {})).rejects.toThrow("closed");
     transport.emitSessionUpdate(child, message("late"));
     expect(observe.mock.calls).toEqual([[message("worker")]]);
     expect(transport.requests.map(request => request.method)).toEqual(["initialize", "session/load"]);

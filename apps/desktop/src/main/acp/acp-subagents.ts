@@ -199,7 +199,7 @@ function acpStepLine(update: Record<string, unknown>): string | undefined {
   return points.length > ACP_STEP_MAX_LENGTH ? `${points.slice(0, ACP_STEP_MAX_LENGTH - 1).join("")}…` : line;
 }
 
-function isTerminalStatus(status: ThreadSubAgentStatus): boolean {
+export function isTerminalStatus(status: ThreadSubAgentStatus): boolean {
   return status === "success" || status === "failure" || status === "cancelled";
 }
 

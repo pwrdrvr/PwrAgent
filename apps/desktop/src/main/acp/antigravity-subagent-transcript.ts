@@ -61,7 +61,7 @@ export async function loadAntigravitySnapshot(
   cwd: string,
   sessionId: string,
   observe: (update: Update) => void,
-  assertIdle: () => void,
+  assertIdle: () => Promise<void>,
 ): Promise<void> {
   transport.disableReconnect?.();
   const unsubscribe = transport.onNotification((method, params) => {
@@ -77,7 +77,7 @@ export async function loadAntigravitySnapshot(
       clientInfo: readAcpClientInfo(),
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
     }, 15_000);
-    assertIdle();
+    await assertIdle();
     await transport.request("session/load", { sessionId, cwd, mcpServers: [] }, 30_000);
   } finally {
     unsubscribe();

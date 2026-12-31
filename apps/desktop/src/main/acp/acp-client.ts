@@ -3889,8 +3889,9 @@ export class AcpAgentClient {
       ...(selectedModel ? { model: selectedModel } : {}),
     };
     this.suppressedControlPromptSessions.set(protocolSessionId, suppression);
+    let prompt: Promise<unknown> | undefined;
     try {
-      const prompt = this.options.transport.request(
+      prompt = this.options.transport.request(
         "session/prompt",
         {
           sessionId: protocolSessionId,
@@ -3924,14 +3925,29 @@ export class AcpAgentClient {
           : {}),
       };
     } catch (error) {
-      if (error instanceof AntigravityExecutorError && error.promptStillOpen) {
-        await this.options.transport.notify?.("session/cancel", { sessionId: protocolSessionId }).catch(() => undefined);
+      if (executor && prompt && promptMayStillBeRunning(error)) {
+        // Keep late updates private and the operation busy while cancellation
+        // drains. Neither a blocked write nor a lost reply may strand the owner.
+        executor.pause();
+        suppression.executor = undefined;
+        const cancel = this.options.transport.notify?.("session/cancel", { sessionId: protocolSessionId });
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            Promise.allSettled([cancel, prompt]),
+            new Promise<void>(resolve => { timer = setTimeout(resolve, 1_500); }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
       }
       observeQuota?.({ error });
       throw error;
     } finally {
       executor?.pause();
-      this.suppressedControlPromptSessions.delete(protocolSessionId);
+      if (this.suppressedControlPromptSessions.get(protocolSessionId) === suppression) {
+        this.suppressedControlPromptSessions.delete(protocolSessionId);
+      }
     }
   }
 
@@ -4342,6 +4358,7 @@ export class AcpAgentClient {
   }
 
   hasActiveAntigravityWorker(sessionId: string, id: string): boolean {
+    if (this.disposed || this.disconnected || this.idleClosedSessions.get(sessionId)?.closeConfirmed) return false;
     return this.normalizers.get(sessionId)?.hasActiveAntigravityWorker(id) ?? false;
   }
 
@@ -5916,8 +5933,10 @@ export class AcpAgentClient {
     if (this.disposed) {
       throw new Error("ACP client has been disposed.");
     }
-    const control = this.suppressedControlPromptSessions.get(this.protocolSessionIdFor(sessionId));
-    control?.executor?.pause();
+    // Read the known ID directly. protocolSessionIdFor checks ownership and can
+    // throw, which must not replace the operator's answer below.
+    const protocolSessionId = this.agentSessionIdsByAppSessionId.get(sessionId) ?? sessionId;
+    this.suppressedControlPromptSessions.get(protocolSessionId)?.executor?.pause();
     this.activeTurns.get(sessionId)?.executor?.pause();
     this.pendingPermissionRequests.set(
       sessionId,
@@ -5932,7 +5951,7 @@ export class AcpAgentClient {
       else {
         this.pendingPermissionRequests.delete(sessionId);
         this.activeTurns.get(sessionId)?.executor?.arm();
-        this.suppressedControlPromptSessions.get(this.protocolSessionIdFor(sessionId))?.executor?.arm();
+        this.suppressedControlPromptSessions.get(protocolSessionId)?.executor?.arm();
       }
       if (!this.disposed) this.touchSession(sessionId);
       this.resolveReadyTransfer(sessionId);
