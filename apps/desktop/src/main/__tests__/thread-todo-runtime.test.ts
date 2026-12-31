@@ -1600,7 +1600,7 @@ it("rechecks the registered builder project after preflight and claims immediate
     sourceBackend: "codex", sourceThreadId: "source", cwd: project.path, project, crossProject: false,
     todo: CARD, action: { type: "start_thread", workMode: "worktree", executionMode: "default", prompt: "Fix" },
     claimBuilder,
-    ...(admit && { phoneStart: { admit, check() {}, ref: {
+    ...(admit && { phoneStart: { mode: "default" as const, admit, check() {}, ref: {
       gateway: "gateway", device: "phone", source: "owner", destination: "owner", token: "nonce", operation: "start",
     } } }),
   });

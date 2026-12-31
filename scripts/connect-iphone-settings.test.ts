@@ -97,6 +97,15 @@ ${hook}`));
         }
         q("#settings").click();
         await until("both computers", () => row("Studio") && row("Office"));
+        // Seed only the fixture phone's Keychain. The relaunched page must
+        // discover the choice there and actually remove it through Settings.
+        report.voiceBefore = await native({ voiceLaunch: "read" });
+        if (!restarted) await native({ voiceLaunch: "always" });
+        else {
+          (await until("the saved voice choice", () => row("Ask before Full Access"))).click();
+          await until("revocation", () => !row("Ask before Full Access"));
+        }
+        report.voiceAfter = await native({ voiceLaunch: "read" });
         const pick = (label, value) => {
           const field = row(label).querySelector("select");
           field.value = value;
@@ -160,6 +169,7 @@ ${hook}`));
 
   const first = await run("chosen");
   assert.equal(first.restarted, false);
+  assert.deepEqual([first.voiceBefore, first.voiceAfter], ["ask", "always"]);
   assert.equal(first.facts.version, info("CFBundleShortVersionString"));
   assert.equal(first.facts.build, info("CFBundleVersion"));
   assert.ok(first.version.includes(first.facts.version), first.version);
@@ -181,6 +191,8 @@ ${hook}`));
 
   const second = await run("restarted");
   assert.equal(second.restarted, true);
+  assert.equal("voiceLaunch" in JSON.parse(second.facts.preferences), false);
+  assert.deepEqual([second.voiceBefore, second.voiceAfter], ["always", "ask"]);
   assert.equal(second.size, first.larger);
   assert.equal(second.tab, "Inbox");
   assert.equal(second.enter, true);

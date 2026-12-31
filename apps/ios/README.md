@@ -294,6 +294,19 @@ names appear on the screen to tap. It can open a thread, read where it stands, r
 steer, start a thread, answer an agent’s question and close a to-do. It can do only
 what this iPhone’s pairing allows on each computer.
 
+Ask to settle an idle thread by name or bring it back. New threads start at
+Default Access unless you explicitly ask for Full Access. On an updated
+phone and gateway, the first such request shows the computer and project.
+When parked, choose **Allow once**, **Allow for this call**, **Always allow**
+or **Don’t allow**. Always applies to Mobile Voice requests from this iPhone
+on every computer it can manage, including future pairings. The iPhone keeps
+this choice in a device-only Keychain item. **Settings → Voice → Ask before
+Full Access** revokes either the current call’s permission or Always. If the
+Keychain cannot delete the choice, it stays off for this run. Retry **Delete
+saved permission** before restarting the app, or the choice can return.
+Threads already started keep their access.
+**Approve by voice** is independent. A spoken answer cannot grant this permission.
+
 With multiple Macs paired, open **Settings → Voice → Start calls on**.
 **Automatic** prefers a connected Mac with voice that can reach the most
 other computers. Pick a directly paired Mac to keep calls there. If it
@@ -657,7 +670,7 @@ port types observed during capture don't prove which microphone WebKit used.
 Share just the voice section for audio troubleshooting. The rest includes
 computer names and addresses.
 
-Preferences are kept in the app’s user defaults, which updates keep. Without a
+Ordinary preferences are saved in the app’s user defaults, which updates keep. Without a
 saved choice, everything behaves as it did before Settings had them. They cover the
 computer, model and access that a new thread starts on, Steer or Queue, what Return
 does, a tab to open on instead of where you left off, text size, and where web links open. Full Access is not

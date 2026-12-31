@@ -3,9 +3,9 @@ import { requestsCallEnd } from "@pwragent/shared/voice-end-request";
 import type { ViewerInboxCall as InboxCall } from "@pwragent/federation/pwf3-client/operator";
 import type { PlacementReport } from "@pwragent/shared/contracts/pwf3-phone-placement";
 import type { FederationInstanceDescriptor } from "@pwragent/shared/contracts/federation-tools";
-import type { InboxReply, InboxWireItem, VoiceAsk, VoiceEvent, VoiceThread } from "@pwragent/shared/contracts/pwf3-registry";
+import type { InboxReply, InboxWireItem, VoiceAsk, VoiceEvent, VoiceReply, VoiceThread } from "@pwragent/shared/contracts/pwf3-registry";
 import { getMainLogger } from "../log";
-import { phoneDirectorInstructions, phoneDirectorSpec, phoneDirectorTools, PHONE_VOICE_LABEL, type PhoneDirector, type PhoneToolCall } from "./phone-director";
+import { phoneDirectorInstructions, phoneDirectorSpec, phoneDirectorTools, PHONE_LAUNCH_FIELDS, PHONE_VOICE_LABEL, type PhoneDirector, type PhoneToolCall } from "./phone-director";
 import { SpokenConsent, type ConsentEffect, type PhoneSound } from "./spoken-consent";
 import { isVoiceApproval, planVoiceRequest } from "./voice-request";
 import { mergeCard, mergeQuestion, sameMergeCard, type MergeTarget, type VoiceMerge } from "./voice-merge";
@@ -38,7 +38,7 @@ export type PhoneReach = {
   startDestination?(owner: string | undefined, card: NonNullable<Detail["todo"]>): string | undefined;
   supportsStart?(destination: string): boolean;
   canStart?(destination: string): Promise<boolean>;
-  prepareStart?(id: string, owner: string | undefined, operation: string, live: () => void): {
+  prepareStart?(id: string, owner: string | undefined, operation: string, live: () => void, fullLaunch?: boolean): {
     start: import("../federation/connect-start-admission").PhoneStart;
     close(): void;
   };
@@ -81,15 +81,16 @@ const ARGUMENTS: Record<string, readonly string[]> = {
   list_attention_threads: ["instanceId", "limit"],
   search_threads: ["query", "backend", "instanceId", "includeRemote", "includeArchived", "updatedAfter", "updatedBefore", "contentMode", "limit"],
   get_thread_status: ["backend", "threadId", "instanceId"],
+  mutate_thread: ["backend", "threadId", "instanceId", "settled"],
   read_thread: ["backend", "threadId", "instanceId", "before", "verbatim", "itemId", "textOffset", "textCursor", "limit"],
   list_federation_instances: ["query", "limit", "cursor", "includeLoad"],
   list_instance_projects: ["instanceId", "projectKey", "cursor", "limit"],
   send_message_to_thread: ["backend", "threadId", "instanceId", "prompt", "delivery"],
   steer_thread: ["backend", "threadId", "instanceId", "prompt", "requestId"],
-  create_instance_thread: ["instanceId", "projectKey", "input", "backend", "model", "reasoningEffort", "fastMode", "workMode", "requiredWorkMode", "branchName", "worktreeBase", "environment"],
+  create_instance_thread: PHONE_LAUNCH_FIELDS,
 };
-const THREAD_TOOLS = new Set(["get_thread_status", "read_thread", "send_message_to_thread", "steer_thread"]);
-const NEEDS: Record<string, number> = { send_message_to_thread: SEND, steer_thread: SEND, create_instance_thread: MANAGE };
+const THREAD_TOOLS = new Set(["get_thread_status", "read_thread", "send_message_to_thread", "steer_thread", "mutate_thread"]);
+const NEEDS: Record<string, number> = { send_message_to_thread: SEND, steer_thread: SEND, create_instance_thread: MANAGE, mutate_thread: MANAGE };
 const HIDDEN_FIELDS = new Set(["path", "checkoutPaths", "cwd", "worktreePath", "hostname"]);
 
 class Refusal extends Error {}
@@ -148,6 +149,7 @@ export class PhoneVoiceCall {
   private readonly firstCode = randomInt(9000);
   private mergeCount = 0;
   private readonly watchers = new Set<() => void>();
+  /** Only successful owner results and opens confirmed by the phone identify a thread for settlement. */
   private readonly titles = new Map<string, VoiceThread>();
   private readonly placement = new PhonePlacement();
   private placementLine = new AbortController();
@@ -161,6 +163,7 @@ export class PhoneVoiceCall {
     speak(text: string): Promise<void>;
     /** Whether this pairing may act at all. */
     acts: boolean;
+    fullLaunch?: boolean;
     /** Both ends negotiated the playback-aware event stream. */
     canEnd?: boolean;
     /** The person's own switch for spoken approvals, as the call starts. */
@@ -174,13 +177,15 @@ export class PhoneVoiceCall {
   director(): PhoneDirector {
     const { acts, canEnd } = this.port;
     const board = !!this.reach.factory;
-    return { instructions: phoneDirectorInstructions(acts, canEnd, board), tools: phoneDirectorTools(acts), spec: phoneDirectorSpec(acts, canEnd, board),
+    const full = acts && this.port.fullLaunch === true;
+    return { fullLaunch: full, instructions: phoneDirectorInstructions(acts, canEnd, board, full), tools: phoneDirectorTools(acts), spec: phoneDirectorSpec(acts, canEnd, board),
       label: PHONE_VOICE_LABEL, call: (call, forward) => this.tool(call, forward) };
   }
 
   end() {
     if (this.ended) return;
     this.ended = true;
+    this.launch?.resolve(false);
     this.read.clear();
     this.placementLine.abort();
     this.factory.cancel();
@@ -200,6 +205,7 @@ export class PhoneVoiceCall {
       // Keep only the fact that a spoken card decision was open. Its
       // question and any one-use confirmation must never reach the summary.
       const openDecision = (this.asked?.what === "merge" || this.asked?.what === "todo") && this.asked.consent?.open === true;
+      this.launch?.resolve(false);
       this.endRequest = { seq, openDecision };
       // Even “yes, end the call” isn't a reply to a pending approval.
       // Retire only the spoken prompt. Its Inbox item remains unanswered.
@@ -221,7 +227,7 @@ export class PhoneVoiceCall {
     Object.assign(this.sound, change);
     if (change.visible !== undefined) this.visibleConfirmed = change.visible;
     this.finish(this.asked?.consent?.changed(before, performance.now()) ?? []);
-    if (change.visible === false) { this.startEpoch++; this.cancelMerge(); }
+    if (change.visible === false) { this.launch?.resolve(false); this.startEpoch++; this.cancelMerge(); }
   }
 
   mute(muted: boolean) {
@@ -231,6 +237,7 @@ export class PhoneVoiceCall {
 
   /** New lines must report their own visibility and mic. No pending read or answer transfers. */
   reconnect() {
+    this.launch?.resolve(false);
     this.startEpoch++;
     this.placementLine.abort();
     this.factory.cancel();
@@ -319,7 +326,7 @@ export class PhoneVoiceCall {
       if (own) return { ...reply(true, await this.own(tool, args, owner, applyAllow)), ...(ok = true, {}) };
       if (tool === "open_thread") return { ...reply(true, await this.open(args, owner)), ...(ok = true, {}) };
       if (tool === "read_operator_focus") return { ...reply(true, this.focus()), ...(ok = true, {}) };
-      const result = await this.ordinary(tool, args, owner, forward, operation);
+      const result = await this.ordinary(tool, args, owner, forward, use, operation);
       ok = record(result).success === true;
       return result;
     } catch (error) {
@@ -390,16 +397,47 @@ export class PhoneVoiceCall {
     }
   }
 
+  // Only a decision from the paired phone can release this exact tool call.
+  // A transcript, a prior tap and a replayed tool event carry no authority.
+  private launch?: {
+    prompt: NonNullable<VoiceReply<"listenLaunch">["launch"]>;
+    resolve(allow: boolean): void;
+  };
+
+  get launchPrompt() { return this.launch?.prompt; }
+
+  decideLaunch(request: string, allow: boolean) {
+    if (!this.launch || this.launch.prompt.request !== request) return false;
+    this.launch.resolve(allow);
+    return true;
+  }
+
+  private requestLaunch(use: number, owner: string | undefined, project: unknown) {
+    if (this.launch || this.endRequest) throw new Refusal("Another decision is pending. Don’t retry.");
+    const prompt = { use, request: randomUUID(), computer: units(this.label(owner), 100),
+      project: units(typeof project === "string" && project.trim() ? project.trim() : "New thread", 160) };
+    return new Promise<boolean>(resolve => {
+      const timer = setTimeout(() => this.decideLaunch(prompt.request, false), 30_000);
+      this.launch = { prompt, resolve: allow => {
+        clearTimeout(timer);
+        this.launch = undefined;
+        resolve(allow);
+      } };
+    });
+  }
+
   /** An ordinary tool uses this computer's own link, which may see more than a phone may. */
   private async shared(owner: string | undefined) {
     if (owner !== undefined && !await this.reach.shares(owner)) throw new Refusal(`${this.label(owner)} doesn’t share its threads with this phone.`);
   }
 
-  private async ordinary(tool: string, args: Record<string, unknown>, owner: string | undefined, forward: Parameters<PhoneDirector["call"]>[1], operation?: string) {
+  private async ordinary(tool: string, args: Record<string, unknown>, owner: string | undefined, forward: Parameters<PhoneDirector["call"]>[1], use: number, operation?: string) {
     const line = this.placementLine.signal;
     const known = ARGUMENTS[tool];
     if (!known || !phoneDirectorTools(this.port.acts).includes(tool)) throw new Refusal("This tool is unavailable to a phone’s voice call.");
-    if (args.executionMode !== undefined && args.executionMode !== "default") {
+    const full = tool === "create_instance_thread" && this.port.fullLaunch === true && args.executionMode === "full-access";
+    if (full && !this.visibleConfirmed) throw new Refusal("The phone hasn’t confirmed it’s unlocked. This can wait until parked.");
+    if (!full && args.executionMode !== undefined && args.executionMode !== "default") {
       throw new Refusal("More access needs a tap, so it can wait until you’re parked.");
     }
     if (args.attachments !== undefined) throw new Refusal("A voice call can’t attach files.");
@@ -411,13 +449,35 @@ export class PhoneVoiceCall {
     const need = NEEDS[tool] ?? READ;
     this.allow(owner, need);
     const epoch = this.startEpoch;
+    if (tool === "mutate_thread") {
+      const { backend, threadId, settled } = args;
+      if (!instanceId || typeof settled !== "boolean" || typeof backend !== "string" || typeof threadId !== "string"
+        || Object.keys(args).some(name => !known.includes(name))
+        || !this.titles.has(placeKey({ owner, backend, threadId }))) {
+        throw new Refusal("Look up the exact computer and thread first. Only settle and unsettle are available.");
+      }
+      const current = this.reach.inboxCurrent?.(owner);
+      if (!current || !this.visibleConfirmed || !await this.reach.canStart?.(instanceId)
+        || !current() || this.startEpoch !== epoch || this.ended || !this.sound.visible) {
+        throw new Refusal("I couldn’t verify access to that thread.");
+      }
+    }
     if (tool === "create_instance_thread" && this.uncertainStart) throw new Refusal("I didn’t start this one. An earlier start is still unconfirmed.");
     const current = owner && this.reach.pin?.(owner);
     const guard = tool === "create_instance_thread" && instanceId
-      ? this.reach.prepareStart?.(instanceId, undefined, operation ?? randomUUID(), () => this.checkStart(instanceId, epoch)) : undefined;
+      ? this.reach.prepareStart?.(instanceId, undefined, operation ?? randomUUID(), () => this.checkStart(instanceId, epoch), full) : undefined;
     let result: Record<string, unknown>;
     try {
-      await this.shared(owner);
+      if (full && instanceId) {
+        // Pin the original route before showing its name. Redeem only after the tap.
+        if (guard?.start.mode !== "full-access") throw new Refusal("Full Access isn’t available for this destination.");
+        guard.start.check();
+        if (!await this.requestLaunch(use, owner, args.projectKey)) {
+          throw new Refusal("Full Access wasn’t authorized. Don’t retry or substitute another access level.");
+        }
+        guard.start.check();
+      }
+      if (tool !== "mutate_thread") await this.shared(owner);
       if (owner && need === SEND && current) {
         const { backend, threadId, prompt, requestId, delivery } = args;
         const steer = tool === "steer_thread";
@@ -473,8 +533,8 @@ export class PhoneVoiceCall {
     start?: import("../federation/connect-start-admission").PhoneStart) {
     const passed: Record<string, unknown> = Object.fromEntries(known.filter(name => args[name] !== undefined).map(name => [name, args[name]]));
     // An omitted mode inherits the project's preset, which may be Full Access.
-    // Phone launches always request Default Access, even if the model left it out.
-    if (tool === "create_instance_thread") passed.executionMode = "default";
+    // Pin the authorized mode even if the model left it out.
+    if (tool === "create_instance_thread") passed.executionMode = start?.mode ?? "default";
     if (THREAD_TOOLS.has(tool)) {
       // Without an owner the tool may find the thread on a computer that this phone may not reach.
       if (owner === undefined) {
@@ -677,10 +737,15 @@ export class PhoneVoiceCall {
       ...(value.running === true ? { running: true as const } : {}), ...(value.unread === true ? { unread: true as const } : {}),
       ...(value.needsInput === true || (value.needsInput === undefined && known?.waiting) ? { waiting: true as const } : {}),
     };
-    this.titles.delete(placeKey(place));
-    this.titles.set(placeKey(place), thread);
-    if (this.titles.size > 400) this.titles.delete(this.titles.keys().next().value!);
+    this.remember(thread);
     return [thread];
+  }
+
+  private remember(thread: VoiceThread) {
+    const key = placeKey(thread);
+    this.titles.delete(key);
+    this.titles.set(key, thread);
+    if (this.titles.size > 400) this.titles.delete(this.titles.keys().next().value!);
   }
 
   /** The list on the phone holds everything this one answer is about. */
@@ -704,9 +769,12 @@ export class PhoneVoiceCall {
     if (typeof backend !== "string" || typeof threadId !== "string") throw new Refusal("open_thread needs a backend and a threadId.");
     this.allow(owner, READ);
     if (!this.sound.visible) throw new Refusal("The phone is locked or shows another app, so it can’t open a thread now.");
-    const [thread] = this.row({ backend, threadId, instanceId: owner });
-    this.port.emit({ kind: "open", thread: thread! });
-    const shows = () => !!this.viewing && placeKey(this.viewing) === placeKey(thread!);
+    const place = { ...(owner ? { owner } : {}), backend, threadId };
+    const key = placeKey(place);
+    // A requested destination is not evidence that the phone found it.
+    const thread = this.titles.get(key) ?? { ...place, computer: units(this.label(owner), 100), title: "Untitled thread" };
+    this.port.emit({ kind: "open", thread });
+    const shows = () => !!this.viewing && placeKey(this.viewing) === key;
     if (!shows()) await new Promise<void>(resolve => {
       const done = () => {
         clearTimeout(timer);
@@ -718,7 +786,9 @@ export class PhoneVoiceCall {
       this.watchers.add(check);
     });
     if (!shows()) throw new Refusal("The phone did not open that thread. Do not say that it is open.");
-    return { opened: true, title: thread!.title, computer: thread!.computer };
+    // A parallel lookup may have learned the title while we waited.
+    if (!this.titles.has(key)) this.remember(thread);
+    return { opened: true, title: thread.title, computer: thread.computer };
   }
 
   private focus() {

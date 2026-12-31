@@ -27,6 +27,22 @@ it("a different device, operation, source, destination, gateway, token or sessio
   }
 });
 
+it.each([true, false])("binds the exact access level to the one-use admission (full=%s)", full => {
+  const gateway = new ConnectStartAdmissions();
+  const link = session("work", "home");
+  const issued = gateway.issue({ ...request, source: request.gateway }, link, () => {}, full);
+  const { ref, mode } = issued.start;
+  try {
+    expect(mode).toBe(full ? "full-access" : "default");
+    const changed = { ...ref, token: full ? ref.token.slice(5) : "full:" + ref.token };
+    expect(gateway.accept(link, changed)).toBe(false);
+    expect(gateway.accept(link, ref)).toBe(true);
+    expect(gateway.accept(link, ref)).toBe(false);
+  } finally {
+    issued.close();
+  }
+});
+
 it("requires both grants at admission and the same link after a deferred gateway answer", async () => {
   for (const change of ["none", "grant", "route", "cancel", "lost", "phone", "closed"] as const) {
     const gateway = new ConnectStartAdmissions(), owner = new ConnectStartAdmissions();
@@ -67,7 +83,7 @@ it("expires abandoned starts and checks only the selected operation at capacity"
       const link = session("work", "home");
       let checks = 0;
       const open = Array.from({ length: size }, (_, i) =>
-        gateway.issue({ ...request, operation: String(i) }, link, () => { checks++; }));
+        gateway.issue({ ...request, source: request.gateway, operation: String(i) }, link, () => { checks++; }, i % 2 === 1));
       if (size === 64) expect(() => gateway.issue(request, link, () => {})).toThrow(PhoneStartRefused);
       for (const { start } of open.slice(1)) {
         expect(gateway.accept(link, start.ref)).toBe(true);
@@ -85,17 +101,17 @@ it("expires abandoned starts and checks only the selected operation at capacity"
 });
 
 it("admits exactly one delivered reverse answer while phone and owner authority overlap", async () => {
-  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.boolean(), fc.boolean(), fc.boolean(), fc.boolean(),
-    async (scheduler, revoke, cancel, lose, duplicate) => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.boolean(), fc.boolean(), fc.boolean(), fc.boolean(), fc.boolean(),
+    async (scheduler, revoke, cancel, lose, duplicate, full) => {
       const gateway = new ConnectStartAdmissions(), owner = new ConnectStartAdmissions();
       const link = session("work", "home"), destination = session("home", "work");
       let live = true, allowed = true, spent = false;
       let checks = 0, replies = 0, effects = 0;
       const actual: boolean[] = [], expected: boolean[] = [];
-      const issued = gateway.issue(request, link, () => {
+      const issued = gateway.issue({ ...request, source: request.gateway }, link, () => {
         checks++;
         if (!live) throw new Error("phone retired");
-      });
+      }, full);
       owner.owner = {
         session: () => destination, grant: () => allowed,
         async ask() {
@@ -111,7 +127,8 @@ it("admits exactly one delivered reverse answer while phone and owner authority 
         },
       };
       try {
-        const start = owner.bind(issued.start.ref, request.source, () => {});
+        const start = owner.bind(issued.start.ref, request.gateway, () => {});
+        expect(start.mode).toBe(full ? "full-access" : "default");
         const run = () => start.admit().then(() => { effects++; }, error => expect(error).toBeInstanceOf(PhoneStartRefused));
         const jobs = [run()];
         if (duplicate) jobs.push(run());

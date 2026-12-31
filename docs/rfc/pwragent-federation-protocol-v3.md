@@ -555,7 +555,7 @@ Operation **support** comes from intersected profiles and features. **Authorizat
 |---|---|---|---:|
 | Phase 1 desktop (baseline, §6.1.1) | `0x1e9` | `{1:2,2:4,3:1,4:1,5:1,6:1,7:1,8:1,9:1,10:1,11:1,12:1,13:3}` | 8191 |
 | Current desktop | `0x7ded` | `{1:2,2:24,3:1,4:1,5:4,6:1,7:3,8:1,9:1,10:1,11:4,12:1,13:26}` | 8191 |
-| Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:4,10:1,13:26}` | 639 |
+| Verified phone | `0x51a0` | `{1:5,2:2,3:1,5:4,10:1,13:27}` | 639 |
 
 - *Desktop.* Clear bit 0 when compression is disabled (`0x7dec`). Set bit 9 only while a native QUIC link is available (`0x7fed` with compression).
 - *Verified phone.* The iPhone and the gateway's phone ingress each make this offer. The gateway includes profile 13 only after it verifies Cloudflare Access (§11.3.2), and the phone omits it while pairing. Unverified ingress and initial pairing omit bits 7, 12 and 14 and profiles 5 and 10 and offer THREADS_CORE 1 with a scope ceiling of 15. Dashboard coverage key 7 is true only for a reachable, authorized thread owner when both legs negotiate bit 12. Each device starts with read (3) or read and send (15). The offered mask is a ceiling. Only a local operator on the paired computer can add optional permissions to a sending phone.
@@ -654,7 +654,7 @@ T3Code's `orchestrationV2.ts`, `rpc.ts` and `orchestrationV2ShellWire.ts` demons
 | 10 REALTIME_PTY | 7 for relay or rebind | 64 | Q, D, `relay.pty` | R→O via optional G | §8.8 terminal control and Lane 4 |
 | 11 REALTIME_TCP | 7 for relay | 128 | Q, D, `relay.tcp` | R→O via optional G | §8.8 service lease and Lane 4 |
 | 12 RESOURCE_CHECKOUTS | — | 1024 | Q, D | R→O | authority v2 state / allocation and generation |
-| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 action inbox, v12 steering, v13 transcript pictures, v14 turn activity, v15 live voice (phone ingress only), v16 taking back a dismissed to-do, v17 authorized viewer services and durable inbox decisions (§6.1), v18 steps of a slow thread start, v19 voice playback completion (phone ingress only), v20 Dreaming and Factory summaries, v21 attached review pages, v22 voice start admission, v23 sibling phone grants and v24 placement (desktop only), v25 computer picker (phone ingress only), v26 Factory board | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
+| 13 CONNECT | — | 3, 7 or 15 within current grants | v2 Lanes 2–3, v3 conditional owner head reads, v5 routed thread access, v6 removal of one owner’s dashboard rows (phone ingress only), v7 routed actions, v8 localhost pages (phone ingress only), v9 message images, v10 new-thread settings, v11 action inbox, v12 steering, v13 transcript pictures, v14 turn activity, v15 live voice (phone ingress only), v16 taking back a dismissed to-do, v17 authorized viewer services and durable inbox decisions (§6.1), v18 steps of a slow thread start, v19 voice playback completion (phone ingress only), v20 Dreaming and Factory summaries, v21 attached review pages, v22 voice start admission, v23 sibling phone grants and v24 placement (desktop only), v25 computer picker (phone ingress only), v26 Factory board, v27 Full Access voice launch (phone ingress only) | client↔gateway↔owner | trusted dashboard and thread access (§11.3.2) |
 | 1 NAVIGATION + admin policy | — | 4096 | Q, D | R→O/G | host, peer and Outpost administration, including shutdown and update snapshots |
 
 Every collection additionally requires profile 1. Bit 2 gates RangeUnchanged and Delta for all collections. Without it return Page or Unchanged. Require bit 5 for cancellable operations and propagate RPC_CANCEL with the original route. Composite operations require the union of prerequisites, e.g. Git write for a Factory PR, profile 2 v2 and blob-write for attached files, transcript access for transcript media. Preserve stricter operation-specific policy. The table assigns **new** native semantics to existing numbers. No grant is inferred from a legacy capability.
@@ -1559,7 +1559,7 @@ A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. 
 * *Lifetime.* A link belongs to one session and is never resumed. It ends on `close`, when the session ends, or after 45 seconds without a call. A phone may hold two.
 * *Versions.* Desktop links never carry `connect.link`, whichever version they negotiate. A gateway on v8 opens pages from any owner that can forward a port to it. The gateway terminates phone calls locally. On a native owner leg it uses profile 11 controls and Lane 4 data, including through a relay. Only the standalone legacy transport uses service RPC envelopes.
 
-**Live voice (CONNECT ≥15, verified phone ingress).** A phone holds a voice call with the gateway it is paired with. Audio never crosses PWF3: it travels between the phone and the realtime service over WebRTC. `connect.voice` (mask 3, Lane 2, gateway-terminated like `connect.link`) carries the rest.
+**Live voice (CONNECT ≥15, verified phone ingress).** A phone holds a voice call with the gateway it is paired with. Audio never crosses PWF3: it travels between the phone and the realtime service over WebRTC. `connect.voice` (mask 3 except for the three v27 variants, Lane 2, gateway-terminated like `connect.link`) carries the rest.
 
 | Tag | Params | Result |
 |---|---|---|
@@ -1569,6 +1569,9 @@ A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. 
 | `push` | call ID, connection number and exactly one change: speaker, microphone, mute, screen, thread on screen, typed text, a dismissed question, or the switch for spoken approvals | Empty |
 | `end` | call ID | Empty |
 | `startPlayback` (v19) | Same fields as `start` | Empty. Opts this call into spoken hang-up |
+| `startLaunch` (v27) | Same fields as `startPlayback`, requires 15 | Empty. Enables requests for launch permission |
+| `listenLaunch` (v27) | Same fields as `listen`, requires 15 | Same events plus optional pending launch with tool use number, random request ID, computer and project |
+| `decideLaunch` (v27) | Call ID, connection number, request ID and allow flag, requires 15 | Whether the answer matched a pending launch |
 | `listen` (v19) | Same fields as `pull` | Same events plus `closing` with the request sequence and final summary |
 | `resume` (v19) | Call ID, connection number, request sequence | Empty. Cancels that request only. Safe to repeat after a lost reply |
 
@@ -1578,6 +1581,7 @@ A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. 
 * *Loss.* While no connection speaks for the phone, the call holds no rights. After 20 s without a phone it ends. The gateway stops the service session on every end, and repeats a stop that failed.
 * *Rights.* A tool acts with the live pairing grant on the named computer. Another computer's rows are passed on only while that computer itself answers this phone's summary read. Approvals and to-do actions on another computer are the phone's own `connect.inbox` and `command.dispatch` calls, so that computer's checks apply unchanged.
 * *Consent.* The voice cannot approve. It can only have one request read out. [Phone voice](../native-live-voice.md#phone-voice) gives the rules for the spoken yes.
+* *Launch permission.* Only a verified phone using `startLaunch` may answer a Full Access request. A retry must retain the call’s capabilities. The phone applies its own tap, call or saved preference to each request. A matching `decideLaunch` consumes the request once. A denial, timeout after 30 seconds, lock, reconnect or end cancels it. Ordinary launches stay at Default Access. The gateway binds the selected mode to the existing one-use admission token. For Full Access the token is `full:` followed by a random UUID. The owner checks the requested access against that mode and redeems the complete token over the authenticated return path before any workspace effect. A modified token fails redemption. Previous owners refuse elevated starts.
 * *Spoken hang-up.* Both peers must support `startPlayback`. A legacy `start` keeps manual hang-up. Only an explicit request in the person's finished speech can authorize `closing`. The request sequence names that `said` event. The phone checks playback of the matching response and sends `end` after the last audio or a 35-second deadline. An interruption cancels the pending request. During the final summary a broken control line stays down unless the person interrupts.
 * *Versions.* Desktop links never carry `connect.voice`, whatever version they select. A phone on v15 that finds an older gateway says that PwrAgent on the computer needs an update.
 

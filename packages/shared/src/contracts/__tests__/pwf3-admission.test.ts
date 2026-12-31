@@ -35,7 +35,7 @@ it("pins every registered variant's declared and minimum-request admission at ap
     "connect.link": "VcPlIIwV7tzEmcjKH1s4CzOChRlAU5nUS3XZ7qUTH10=",
     "connect.phoneGrant": "VAMhRiss/5krlujNFWtZMaX8tyShKTfO8fNU03k3K4Q=",
     "connect.placement": "zmr/DX0MCPBphYBXQC4TCj5EYUW9NFODdnyvt1MbRew=",
-    "connect.voice": "xI9D+2bNPQlOwOtOsWTcOCeKMAfkcAwSdjMlGCkHVn4=",
+    "connect.voice": "RB1yODYYdyxCqJp9jSFfV8g/t0zXdCNuasbuGlGRyfA=",
     "directory": "ICikzB7Vr9DpGCs/Gu5ST3o4PEqeCrU3J1g3xig6tcs=",
     "domain.read": "cBZDNge9vmepe2//d65ctzIj3dn3HFUn7iOgImh/AtQ=",
     // Dashboard batches now select their coverage schema using negotiated features.
