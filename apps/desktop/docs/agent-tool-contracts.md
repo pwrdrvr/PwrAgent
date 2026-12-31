@@ -45,11 +45,16 @@ Seven mutations require a stable call ID for admission or receipts. They are
 
 - **2026-07-28** allows JSON-RPC IDs to be reused after a reply. For these
   mutations, give each operation a unique nonblank string of up to 256
-  characters in `params._meta["com.pwrdrvr.pwragent/idempotencyKey"]`.
-  This PwrAgent convention also applies to calls through `call_pwragent_tool`.
+  characters in `params._meta["com.pwrdrvr.pwragent/idempotencyKey"]` or the
+  tool's top-level `idempotencyKey` argument. Code Mode callers can pass
+  `idempotencyKey` alongside `target` in `start_review`. For calls through
+  `call_pwragent_tool`, put the argument inside the target's `arguments` object.
+  If both forms are present, their values must match. The server removes the
+  argument before authorizing and dispatching the target tool.
   Reuse the key only for a retry of the same operation on the same registration,
   thread and turn. A new request ID is fine. There is no MCP session header.
-  This field is optional for `send_message_to_thread`. If operator policy
+  The metadata key is optional for `send_message_to_thread`, which does not
+  expose the argument. If operator policy
   redirects the message to a To-do card, a keyed retry updates the same open card.
   Each unkeyed send is independent. Direct delivery has no deduplication
   guarantee.
