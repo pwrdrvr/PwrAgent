@@ -221,3 +221,34 @@ it("stops before spawn when cancelled during CLI discovery", async () => {
   await expect(create({}, controller.signal)).rejects.toMatchObject({ code: "cancelled" });
   expect(spawn).not.toHaveBeenCalled();
 });
+
+it("rewrites overlapping attachment targets once using the complete original path", async () => {
+  const first = path.join(worktree, ".local", "shot-0.png");
+  const second = first + ").png";
+  writeFileSync(second, png(2));
+  let staged = "";
+  let expected = "";
+  const { create } = fixture(async (args) => {
+    const index = args.indexOf("--attach");
+    staged = readFileSync(args[args.indexOf("--body-file") + 1]!, "utf8");
+    expected = `![two](${args[index + 3]}) ![one](${args[index + 1]})`;
+    return { stdout: url, stderr: "", exitCode: 0 };
+  });
+  await create({ attachments: [{ path: first }, { path: second }], body: `![two](${second}) ![one](${first})` });
+  expect(staged).toBe(expected);
+});
+
+it("scans the Markdown body at most once across eight attachments", async () => {
+  const { create } = fixture(async () => ({ stdout: url, stderr: "", exitCode: 0 }), () => json(pull(44)), 8);
+  const body = "Body scan fixture".padEnd(16_000, ".");
+  const split = vi.spyOn(String.prototype, "split");
+  const replace = vi.spyOn(String.prototype, "replace");
+  try {
+    await create({ body });
+    const scans = [...split.mock.contexts, ...replace.mock.contexts].filter((input) => String(input) === body);
+    expect(scans.length).toBeLessThanOrEqual(1);
+  } finally {
+    split.mockRestore();
+    replace.mockRestore();
+  }
+});

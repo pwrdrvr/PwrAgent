@@ -202,6 +202,16 @@ function stagingFailure(error: unknown): ForgeReadError {
   return new ForgeReadError(code, `PR creation stopped before dispatch while staging attachments. ${advice}`);
 }
 
+// Match the original body once. A filename can itself contain a shorter
+// target's closing parenthesis, so match longer literals first.
+function stageBodyReferences(body: string, targets: Map<string, string>): string {
+  if (!targets.size || !body) return body;
+  const literals = [...targets.keys()]
+    .sort((a, b) => b.length - a.length)
+    .map((target) => target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return body.replace(new RegExp(literals.join("|"), "g"), (match) => targets.get(match)!);
+}
+
 function firstLine(value: string): string {
   return redactForgeLog(value.trim().split("\n").find((line) => line.trim()) ?? "").slice(0, 500);
 }
@@ -563,16 +573,18 @@ export class GithubPrToolClient {
         // only when it equals the --attach path byte-for-byte, so references
         // move to the copy.
         const attachArgs: string[] = [];
+        const targets = new Map<string, string>();
         for (const [index, attachment] of validated.entries()) {
           const copyDir = path.join(dir, String(index));
           await fs.mkdir(copyDir, { mode: 0o700 });
           const copy = path.join(copyDir, path.basename(attachment.path));
           await fs.writeFile(copy, await readValidatedAttachment(attachment), { mode: 0o600 });
-          body = body.split(`](${attachment.path})`).join(`](${copy})`);
+          const target = `](${attachment.path})`;
+          if (!targets.has(target)) targets.set(target, `](${copy})`);
           attachArgs.push("--attach", attachment.alt ? `${copy}#${attachment.alt}` : copy);
         }
         const bodyFile = path.join(dir, "body.md");
-        await fs.writeFile(bodyFile, body, { encoding: "utf8", mode: 0o600 });
+        await fs.writeFile(bodyFile, stageBodyReferences(body, targets), { encoding: "utf8", mode: 0o600 });
         const repoSpec = r.host === "github.com" ? `${r.owner}/${r.repo}` : `${r.host}/${r.owner}/${r.repo}`;
         const run = this.options.runGh ?? defaultGhRunner;
         // With an explicit repo and pushed head, create needs no local Git
