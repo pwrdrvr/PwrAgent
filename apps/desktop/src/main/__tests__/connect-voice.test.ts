@@ -523,6 +523,31 @@ describe("ordinary tools", () => {
     expect(forward).toHaveBeenCalledTimes(2);
   });
 
+  it("requires phone confirmation before an open can identify a thread for settlement", async () => {
+    const gateway = await voiceGateway(7, 22, undefined, true);
+    const line = await talk(await gateway.dial());
+    await line.say({ visible: true });
+    const target = { backend: "codex", threadId: "same", instanceId: gatewayId };
+    const forward = vi.fn(async () => result({ changed: true }));
+    const settle = () => gateway.voice.tool("mutate_thread", { ...target, settled: true }, forward);
+    // Expire only the open deadline. The encrypted connection keeps its own clock.
+    const { setTimeout: wait } = globalThis;
+    const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms?: number) =>
+      wait(run, ms === 6_000 ? 0 : ms)) as typeof setTimeout);
+    const failed = await gateway.voice.tool("open_thread", target);
+    timer.mockRestore();
+    expect(failed.value.message).toContain("did not open");
+    expect((await settle()).ok).toBe(false);
+    const pending = gateway.voice.tool("open_thread", target);
+    await vi.waitFor(() => expect(line.events.filter(event => event.kind === "open")).toHaveLength(2));
+    expect((await settle()).ok).toBe(false);
+    expect(forward).not.toHaveBeenCalled();
+    await line.say({ viewing: { thread: { backend: target.backend, threadId: target.threadId } } });
+    expect((await pending).ok).toBe(true);
+    expect((await settle()).ok).toBe(true);
+    expect(forward).toHaveBeenCalledOnce();
+  });
+
   it("opens a thread on the phone and says so only when the phone shows it", async () => {
     const gateway = await voiceGateway();
     const line = await talk(await gateway.dial());
@@ -557,6 +582,49 @@ describe("the phone’s connection", () => {
     const again = await talk(await gateway.dial(15n, user), line.call, false, line.after);
     await vi.waitFor(() => expect(again.events.map(({ kind }) => kind)).toEqual(["said"]));
     expect(gateway.voice.state).toMatchObject({ live: 1, started: 1 });
+  });
+
+  it("keeps a fresh launch prompt behind the empty replay boundary after a multi-batch reconnect", async () => {
+    const gateway = await voiceGateway(7, 22, undefined, true);
+    const phone = await gateway.dial(), call = randomUUID();
+    await send(phone, { tag: "startLaunch", call, sdp: offer });
+    const initial = await send(phone, { tag: "listenLaunch", call, line: 1, after: 0 });
+    for (let i = 0; i < 70; i++) gateway.voice.said("assistant", "Backlog " + i);
+    await send(phone, { tag: "push", call, line: 2, visible: true });
+    const listen = (after: number) => send(phone, { tag: "listenLaunch", call, line: 2, after });
+    const first = await listen(initial.events.at(-1)!.seq);
+    expect(first.events).toHaveLength(64);
+    const forward = vi.fn(async () => ({ success: true, contentItems: [{ type: "inputText", text: "{}" }] }));
+    const pending = gateway.voice.tool("create_instance_thread", {
+      instanceId: gatewayId, projectKey: "p", input: "go", executionMode: "full-access",
+    }, forward);
+    const last = await listen(first.events.at(-1)!.seq);
+    expect(last.events).toHaveLength(6);
+    expect(last.launch).toBeUndefined();
+    const after = last.events.at(-1)!.seq;
+    expect(await listen(after)).toEqual({ events: [] });
+    const fresh = await listen(after);
+    expect(fresh.launch).toMatchObject({ project: "p" });
+    expect(fresh.events[0]?.event).toMatchObject({ kind: "tool", state: "running", use: fresh.launch!.use });
+    expect(forward).not.toHaveBeenCalled();
+    await send(phone, { tag: "decideLaunch", call, line: 2, request: fresh.launch!.request, allow: true });
+    expect((await pending).ok).toBe(true);
+    expect(forward).toHaveBeenCalledOnce();
+    await send(phone, { tag: "end", call });
+  });
+
+  it("ends replay even if a finished sentence replaced its last pending fragment", async () => {
+    const gateway = await voiceGateway();
+    const phone = await gateway.dial(), call = randomUUID();
+    await send(phone, { tag: "start", call, sdp: offer });
+    const first = await send(phone, { tag: "pull", call, line: 1, after: 0 });
+    gateway.voice.notify("transcript/delta", { role: "assistant", delta: "The" });
+    await send(phone, { tag: "push", call, line: 2, visible: true });
+    gateway.voice.said("assistant", "The end.");
+    const next = () => send(phone, { tag: "pull", call, line: 2, after: first.events.at(-1)!.seq });
+    expect((await next()).events).toEqual([]);
+    expect((await next()).events).toMatchObject([{ event: { kind: "said", text: "The end." } }]);
+    await send(phone, { tag: "end", call });
   });
 
   it("gives each piece of a sentence once, and nothing after the end", async () => {

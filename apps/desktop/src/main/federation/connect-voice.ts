@@ -295,7 +295,9 @@ export class ConnectVoice {
     // Once per reconnect, confirm a live call without waiting for a quiet
     // long poll. Return all replay batches first, including any terminal event.
     // Events arriving since the reconnect stay queued for the next pull.
-    if (!live.over && live.resumeThrough !== undefined && after >= live.resumeThrough) {
+    // Coalescing a transcript can remove the exact sequence at the boundary.
+    const through = live.over ? undefined : live.resumeThrough;
+    if (through !== undefined && (!live.log.length || live.log[0]!.seq > through)) {
       live.resumeThrough = undefined;
       return { events: [] };
     }
@@ -319,6 +321,7 @@ export class ConnectVoice {
     const events: VoiceReply<"listen">["events"] = [];
     let room = REPLY_CHARS;
     for (const entry of live.log) {
+      if (through !== undefined && entry.seq > through) break;
       room -= JSON.stringify(entry.event).length;
       if (events.length && (room < 0 || events.length === 64)) break;
       events.push(entry);

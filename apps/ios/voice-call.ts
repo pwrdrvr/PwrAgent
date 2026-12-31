@@ -67,6 +67,7 @@ export type VoiceView = {
   launchNote?: string;
 };
 type Launch = NonNullable<VoiceView["launch"]>;
+type LaunchAnswer = { launch: Launch; choice: "deny" | "closed" | "automatic" | "once" | "call" | "always"; turn: number };
 
 const launchNote = ({ project, computer }: Launch, text: string) => project + " on " + computer + ": " + text;
 const LAUNCH_CLOSED = "the request closed, so nothing was allowed.";
@@ -108,6 +109,8 @@ export class PhoneCall {
   private launchCapable = false;
   /** A lock, interruption or revocation invalidates any outstanding request to remember a choice. */
   private launchTurn = 0;
+  /** The gateway has one pending launch at a time. Its answer never moves to a new line. */
+  private launchAnswer?: LaunchAnswer;
   private cueing = false;
   private resumeRequest?: number;
   private resuming?: VoiceLine;
@@ -143,6 +146,7 @@ export class PhoneCall {
   private place: VoicePlace = {};
   private readonly changes: Change[] = [];
   private sending = 0;
+  private locksInFlight = 0;
   private thinking = false;
   private readonly tools = new Map<number, NonNullable<VoiceView["tool"]>>();
   /** Who holds the sound instead: a phone call, or whatever took the audio. */
@@ -328,6 +332,7 @@ export class PhoneCall {
     const { line } = this;
     this.route.remember(line?.way?.());
     this.line = undefined;
+    this.launchAnswer = undefined;
     // The computer also ends a call whose phone stays away.
     void Promise.race([line?.call({ tag: "end", call: this.id }).catch(() => {}), pause(END_MS, this.wire.signal)]).finally(() => {
       line?.close();
@@ -607,6 +612,7 @@ export class PhoneCall {
     if (this.over || this.line !== line) return;
     this.route.remember(line.way?.());
     this.line = undefined;
+    this.launchAnswer = undefined;
     const { launch } = this.view;
     if (launch) this.publish({ launch: undefined, launchNote: launchNote(launch, LAUNCH_CLOSED) });
     line.close();
@@ -730,13 +736,22 @@ export class PhoneCall {
    * Send only a one-use answer. Neither the gateway nor the model stores the
    * preference. `closed` and `automatic` are answers that nobody tapped.
    */
-  decideLaunch(launch: Launch, choice: "deny" | "closed" | "automatic" | "once" | "call" | "always") {
-    const line = this.line, turn = this.launchTurn;
-    if (this.over || !line || this.view.launch !== launch) return;
-    const allow = choice !== "deny" && choice !== "closed" && this.canAnswerLaunch();
+  decideLaunch(launch: Launch, choice: LaunchAnswer["choice"]) {
+    if (this.over || !this.line || this.view.launch !== launch) return;
+    // A delayed prompt can arrive after unlock but before we have sent the lock.
+    if (!this.canAnswerLaunch() || this.locksInFlight || this.changes.some(change => change.visible === false)) choice = "closed";
+    this.launchAnswer = { launch, choice, turn: this.launchTurn };
+    const message = choice === "deny" ? "not allowed." : choice === "closed" ? LAUNCH_CLOSED : undefined;
+    this.publish({ launch: undefined, launchNote: message && launchNote(launch, message) });
+    this.flush();
+  }
+
+  private sendLaunch(line: VoiceLine, { launch, choice, turn }: LaunchAnswer) {
     const note = (text: string) => { if (!this.over) this.publish({ launchNote: launchNote(launch, text) }); };
-    this.publish({ launch: undefined, launchNote: allow ? undefined : launchNote(launch, choice === "deny" ? "not allowed." : LAUNCH_CLOSED) });
-    void line.call({ tag: "decideLaunch", call: this.id, line: this.dials, request: launch.request, allow }).then(async ({ accepted }) => {
+    const positive = choice !== "deny" && choice !== "closed";
+    const allow = positive && turn === this.launchTurn && this.canAnswerLaunch();
+    if (positive && !allow) note(LAUNCH_CLOSED);
+    return line.call({ tag: "decideLaunch", call: this.id, line: this.dials, request: launch.request, allow }).then(async ({ accepted }) => {
       if (!allow || this.over) return;
       if (!accepted) return note(LAUNCH_CLOSED);
       if (choice === "automatic") return note("Full Access allowed without asking.");
@@ -793,6 +808,10 @@ export class PhoneCall {
         else {
           this.tools.delete(event.use);
           const { launch } = this.view;
+          if (this.launchAnswer?.launch.use === event.use) {
+            this.view.launchNote = launchNote(this.launchAnswer.launch, LAUNCH_CLOSED);
+            this.launchAnswer = undefined;
+          }
           if (launch?.use === event.use) {
             this.view.launch = undefined;
             this.view.launchNote = launchNote(launch, LAUNCH_CLOSED);
@@ -850,8 +869,8 @@ export class PhoneCall {
   private flush() {
     const { line } = this;
     if (!line || !this.listening) return;
-    // Reserve one slot each for listen and end. A cancellation shares two slots
-    // with pushes and survives a broken line until its own acknowledgement.
+    // Reserve one slot each for listen and end. Pushes, launch answers and
+    // cancellation share the other two slots. Launch answers never retry.
     const slots = 2;
     if (line.canEnd && this.sending < slots && this.resumeRequest && this.resuming !== line) {
       const request = this.resumeRequest;
@@ -871,6 +890,7 @@ export class PhoneCall {
     }
     while (line === this.line && this.sending < slots && this.changes.length) {
       const change = this.changes.shift()!;
+      if (change.visible === false) this.locksInFlight++;
       this.sending++;
       void line.call({ tag: "push", call: this.id, line: this.dials, ...change }).catch((error: unknown) => {
         if (this.over || error instanceof VoiceRefused) return;
@@ -878,6 +898,16 @@ export class PhoneCall {
         if (change.dismiss !== undefined) this.changes.push(change);
         if (line === this.line) this.lostLine(line);
       }).finally(() => {
+        if (change.visible === false) this.locksInFlight--;
+        this.sending--;
+        this.flush();
+      });
+    }
+    if (line === this.line && this.sending < slots && !this.locksInFlight && this.launchAnswer) {
+      const answer = this.launchAnswer;
+      this.launchAnswer = undefined;
+      this.sending++;
+      void this.sendLaunch(line, answer).finally(() => {
         this.sending--;
         this.flush();
       });

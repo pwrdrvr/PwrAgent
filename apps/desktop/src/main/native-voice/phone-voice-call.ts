@@ -149,6 +149,7 @@ export class PhoneVoiceCall {
   private readonly firstCode = randomInt(9000);
   private mergeCount = 0;
   private readonly watchers = new Set<() => void>();
+  /** Only successful owner results and opens confirmed by the phone identify a thread for settlement. */
   private readonly titles = new Map<string, VoiceThread>();
   private readonly placement = new PhonePlacement();
   private placementLine = new AbortController();
@@ -736,10 +737,15 @@ export class PhoneVoiceCall {
       ...(value.running === true ? { running: true as const } : {}), ...(value.unread === true ? { unread: true as const } : {}),
       ...(value.needsInput === true || (value.needsInput === undefined && known?.waiting) ? { waiting: true as const } : {}),
     };
-    this.titles.delete(placeKey(place));
-    this.titles.set(placeKey(place), thread);
-    if (this.titles.size > 400) this.titles.delete(this.titles.keys().next().value!);
+    this.remember(thread);
     return [thread];
+  }
+
+  private remember(thread: VoiceThread) {
+    const key = placeKey(thread);
+    this.titles.delete(key);
+    this.titles.set(key, thread);
+    if (this.titles.size > 400) this.titles.delete(this.titles.keys().next().value!);
   }
 
   /** The list on the phone holds everything this one answer is about. */
@@ -763,9 +769,12 @@ export class PhoneVoiceCall {
     if (typeof backend !== "string" || typeof threadId !== "string") throw new Refusal("open_thread needs a backend and a threadId.");
     this.allow(owner, READ);
     if (!this.sound.visible) throw new Refusal("The phone is locked or shows another app, so it can’t open a thread now.");
-    const [thread] = this.row({ backend, threadId, instanceId: owner });
-    this.port.emit({ kind: "open", thread: thread! });
-    const shows = () => !!this.viewing && placeKey(this.viewing) === placeKey(thread!);
+    const place = { ...(owner ? { owner } : {}), backend, threadId };
+    const key = placeKey(place);
+    // A requested destination is not evidence that the phone found it.
+    const thread = this.titles.get(key) ?? { ...place, computer: units(this.label(owner), 100), title: "Untitled thread" };
+    this.port.emit({ kind: "open", thread });
+    const shows = () => !!this.viewing && placeKey(this.viewing) === key;
     if (!shows()) await new Promise<void>(resolve => {
       const done = () => {
         clearTimeout(timer);
@@ -777,7 +786,9 @@ export class PhoneVoiceCall {
       this.watchers.add(check);
     });
     if (!shows()) throw new Refusal("The phone did not open that thread. Do not say that it is open.");
-    return { opened: true, title: thread!.title, computer: thread!.computer };
+    // A parallel lookup may have learned the title while we waited.
+    if (!this.titles.has(key)) this.remember(thread);
+    return { opened: true, title: thread.title, computer: thread.computer };
   }
 
   private focus() {

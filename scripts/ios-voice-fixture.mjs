@@ -24,6 +24,9 @@ export function voiceFleet(machines, { voice = true, status = { state: "ready", 
   async function answer(params, closed) {
     const call = validatePwf3Request("connect.voice", params);
     line.tags.push(call.tag);
+    // Keep delayed requests inside the viewer's count of live RPCs.
+    const delay = line.hold?.(call);
+    if (delay) await Promise.race([closed, delay]);
     if (call.tag === "status") return encodeVoiceReply("status", line.status);
     if (call.tag === "start" || call.tag === "startPlayback" || call.tag === "startLaunch") {
       if (call.tag === "startPlayback" && options.noPlayback) throw new ReadError(WireErrorCode.ERR_INVALID_REQUEST, "Unsupported voice request.");
