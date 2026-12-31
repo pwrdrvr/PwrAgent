@@ -1,4 +1,3 @@
-import { realpathSync, statSync } from "node:fs";
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -203,21 +202,63 @@ async function prepare(target: FactoryCheckTarget) {
   };
 }
 
-/** Never pass a .cmd file or command string to a shell. Resolve the
- * corresponding Corepack/npm CLI on the owner's executable search path. */
-export function windowsPnpmInvocation(
-  searchPath: string, args: string[], exists: (file: string) => boolean,
-): { command: string; args: string[] } {
-  const dirs = searchPath.split(";").map((dir) => dir.replace(/^"|"$/g, "")).filter((dir) => path.win32.isAbsolute(dir));
-  const node = dirs.map((dir) => path.win32.join(dir, "node.exe")).find(exists);
-  for (const dir of dirs) {
-    const native = path.win32.join(dir, "pnpm.exe");
-    if (exists(native)) return { command: native, args };
-    if (!node || !exists(path.win32.join(dir, "pnpm.cmd"))) continue;
-    for (const entry of ["node_modules/pnpm/bin/pnpm.cjs", "node_modules/corepack/dist/pnpm.js", "../pnpm/bin/pnpm.cjs"]) {
-      const cli = path.win32.join(dir, entry);
-      if (exists(cli)) return { command: node, args: [cli, ...args] };
+type OwnerPathKind = "directory" | "file";
+type OwnerPathLookup = (file: string, kind: OwnerPathKind) => Promise<string | undefined>;
+
+async function resolveOwnerPath(root: string, file: string, kind: OwnerPathKind) {
+  if (!path.isAbsolute(file) || !outsideCheckout(root, file)) return undefined;
+  try {
+    const target = await realpath(file);
+    if (!outsideCheckout(root, target)) return undefined;
+    const info = await stat(target);
+    return (kind === "directory" ? info.isDirectory() : info.isFile()) ? target : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// Node cannot cancel realpath on a disconnected drive. Stop waiting immediately
+// and never schedule the next probe or start a command after cancellation.
+async function discoveryLookup(lookup: OwnerPathLookup, file: string, kind: OwnerPathKind, signal?: AbortSignal) {
+  if (!signal) return lookup(file, kind);
+  signal.throwIfAborted();
+  const { promise, reject } = Promise.withResolvers<never>();
+  const cancel = () => reject(signal.reason);
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    return await Promise.race([lookup(file, kind), promise]);
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
+}
+
+/** Resolve a native executable or the CLI behind a .cmd shim, without a shell.
+ * Only put checked directories on PATH. Stop once the toolchain is complete. */
+export async function windowsPnpmInvocation(
+  searchPath: string, args: string[], lookup: OwnerPathLookup, signal?: AbortSignal,
+) {
+  const bins = new Set<string>();
+  let node: string | undefined;
+  let cli: string | undefined;
+  for (const entry of searchPath.split(";")) {
+    const dir = entry.replace(/^"|"$/g, "");
+    if (!path.win32.isAbsolute(dir)) continue;
+    const bin = await discoveryLookup(lookup, dir, "directory", signal);
+    if (!bin || bin.includes(";") || bins.has(bin)) continue;
+    bins.add(bin);
+    const find = (name: string) => discoveryLookup(lookup, path.win32.join(bin, name), "file", signal);
+    node ??= await find("node.exe");
+    if (!node || !cli) {
+      const native = await find("pnpm.exe");
+      if (native) return { command: native, args, searchPath: [...bins].join(";") };
     }
+    if (!cli && await find("pnpm.cmd")) {
+      for (const script of ["node_modules/pnpm/bin/pnpm.cjs", "node_modules/corepack/dist/pnpm.js", "../pnpm/bin/pnpm.cjs"]) {
+        cli = await find(script);
+        if (cli) break;
+      }
+    }
+    if (node && cli) return { command: node, args: [cli, ...args], searchPath: [...bins].join(";") };
   }
   throw new FactoryCheckError(toolchainError);
 }
@@ -232,13 +273,21 @@ export async function verificationWorktree(cwd: string): Promise<string> {
   throw new FactoryCheckError("Verification worktree is missing or inaccessible. Restore it on the owner and retry Verify.");
 }
 
-function verificationEnv(searchPath: string): NodeJS.ProcessEnv {
+async function verificationEnv(root: string, searchPath: string, signal?: AbortSignal): Promise<NodeJS.ProcessEnv> {
   const env: NodeJS.ProcessEnv = { PATH: searchPath, COREPACK_ENV_FILE: "0", COREPACK_ENABLE_NETWORK: "0" };
   for (const key of [
     "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP", "SystemRoot", "ComSpec",
     "PATHEXT", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramFiles", "ProgramData",
   ]) {
     if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  // Forward just Corepack's effective cache. Validate the final subdirectory
+  // too, since an external XDG root can contain a symlink into the checkout.
+  const xdg = process.env.XDG_CACHE_HOME;
+  const cache = process.env.COREPACK_HOME ?? (xdg && path.join(xdg, "node/corepack"));
+  if (cache) {
+    const target = await discoveryLookup(resolveOwnerPath.bind(null, root), cache, "directory", signal);
+    if (target) env.COREPACK_HOME = target;
   }
   return env;
 }
@@ -252,10 +301,10 @@ function outsideCheckout(root: string, file: string) {
 async function ownerExecutable(root: string, bin: string, name: string) {
   const file = path.join(bin, name);
   if (!await pathIsExecutable(file)) return undefined;
-  const target = await realpath(file).catch(() => undefined);
+  const target = await resolveOwnerPath(root, file, "file");
   // A rejected sibling would still shadow a trusted executable in a split
   // installation's PATH. In that case exclude the entire bin directory.
-  if (!target || !outsideCheckout(root, target) || !(await stat(target)).isFile()) return null;
+  if (!target) return null;
   return { bin, target };
 }
 
@@ -275,12 +324,14 @@ async function posixPnpmInvocation(root: string, args: string[], baseOid?: strin
   const bins = wellKnownAgentBinDirs(home).filter(dir =>
     /^v\d+\.\d+\.\d+\/bin$/.test(path.relative(nvm, dir))
     || ["/opt/homebrew/bin", "/usr/local/bin", path.join(home, ".local/bin"), path.join(home, ".npm-global/bin")].includes(dir));
-  const trusted = new Set([...bins, ...system]);
+  const trusted = new Set([...bins, path.join(home, "Library/pnpm"), path.join(home, ".local/share/pnpm"), ...system]);
   // PATH can order known locations, never introduce one. Manager shims that
   // dispatch on project files (e.g. asdf) are deliberately excluded.
   const ordered = new Set([preferred, ...(process.env.PATH ?? "").split(":"), ...trusted]);
-  let node: { bin: string; target: string } | undefined;
-  let pnpm: { bin: string; target: string } | undefined;
+  type Executable = { bin: string; target: string };
+  let preferredNode: Executable | undefined;
+  let node: Executable | undefined;
+  let pnpm: Executable | undefined;
   for (const dir of ordered) {
     signal?.throwIfAborted();
     if (!dir || !trusted.has(dir) || dir.includes(":")) continue;
@@ -289,8 +340,10 @@ async function posixPnpmInvocation(root: string, args: string[], baseOid?: strin
     const interpreter = await ownerExecutable(root, bin, "node");
     const cli = await ownerExecutable(root, bin, "pnpm");
     if (interpreter === null || cli === null) continue;
-    if (interpreter && cli) {
-      node = interpreter;
+    // The base's Node pin takes precedence over a co-located interpreter.
+    if (dir === preferred) preferredNode = interpreter;
+    if (cli && (preferredNode || interpreter)) {
+      node = preferredNode ?? interpreter;
       pnpm = cli;
       break;
     }
@@ -298,7 +351,7 @@ async function posixPnpmInvocation(root: string, args: string[], baseOid?: strin
     pnpm ??= cli;
   }
   if (!pnpm || !node) throw new FactoryCheckError(toolchainError);
-  const env = verificationEnv([...new Set([node.bin, pnpm.bin, ...system])].join(":"));
+  const env = await verificationEnv(root, [...new Set([node.bin, pnpm.bin, ...system])].join(":"), signal);
   // Pin the interpreter for Corepack and npm-installed pnpm. The same Node
   // must also be visible to shebangs and nested package scripts.
   return /\/pnpm\.(?:c?js|mjs)$/.test(pnpm.target)
@@ -306,26 +359,20 @@ async function posixPnpmInvocation(root: string, args: string[], baseOid?: strin
     : { command: pnpm.target, args, env };
 }
 
-function windowsLaunch(root: string, args: string[]) {
-  const trustedFile = (file: string) => {
-    try {
-      return outsideCheckout(root, realpathSync(file)) && statSync(file).isFile();
-    } catch {
-      return false;
+async function windowsLaunch(root: string, args: string[], signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(10_000);
+  const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  try {
+    const { searchPath, ...invocation } = await windowsPnpmInvocation(
+      process.env.PATH ?? "", args, resolveOwnerPath.bind(null, root), stop,
+    );
+    return { ...invocation, env: await verificationEnv(root, searchPath, stop) };
+  } catch (error) {
+    if (timeout.aborted) {
+      throw new FactoryCheckError("Tool discovery timed out. Check the owner's PATH for unavailable drives and retry Verify.", { cause: error });
     }
-  };
-  const dirs = (process.env.PATH ?? "").split(";").map(dir => dir.replace(/^"|"$/g, ""))
-    .filter(dir => path.isAbsolute(dir) && outsideCheckout(root, dir))
-    .flatMap(dir => {
-      try {
-        const bin = realpathSync(dir);
-        return outsideCheckout(root, bin) && !bin.includes(";") ? [bin] : [];
-      } catch {
-        return [];
-      }
-    });
-  const searchPath = dirs.join(";");
-  return { ...windowsPnpmInvocation(searchPath, args, trustedFile), env: verificationEnv(searchPath) };
+    throw error;
+  }
 }
 
 async function run(cwd: string, args: string[], signal?: AbortSignal, baseOid?: string): Promise<FactoryCheckOutput> {
@@ -333,7 +380,7 @@ async function run(cwd: string, args: string[], signal?: AbortSignal, baseOid?: 
   const root = await verificationWorktree(cwd);
   try {
     const launch = process.platform === "win32"
-      ? windowsLaunch(root, args)
+      ? await windowsLaunch(root, args, signal)
       : await posixPnpmInvocation(root, args, baseOid, signal);
     const job = process.platform === "win32" ? wrapCommandInWindowsJob({
       ...launch, cwd, keepDrainEvidenceOnStop: true, compiledLauncher: windowsJobLauncherPath(),

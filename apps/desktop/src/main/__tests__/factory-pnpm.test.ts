@@ -39,6 +39,8 @@ describe.skipIf(process.platform === "win32")("Factory Verify in a GUI owner", (
     bin = path.join(home, ".nvm/versions/node/v24.24.0/bin");
     await mkdir(bin, { recursive: true });
     await mkdir(cwd);
+    vi.stubEnv("COREPACK_HOME", undefined);
+    vi.stubEnv("XDG_CACHE_HOME", undefined);
     vi.stubEnv("HOME", home);
     vi.stubEnv("PATH", "/usr/bin:/bin");
   });
@@ -47,14 +49,15 @@ describe.skipIf(process.platform === "win32")("Factory Verify in a GUI owner", (
     await rm(home, { recursive: true, force: true });
   });
 
-  async function corepack() {
-    const cli = path.join(bin, "../lib/node_modules/corepack/dist/pnpm.js");
+  async function corepack(dir = bin) {
+    const cli = path.join(dir, "../lib/node_modules/corepack/dist/pnpm.js");
     await mkdir(path.dirname(cli), { recursive: true });
     await writeFile(cli, `#!/usr/bin/env node
 console.log(JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), path: process.env.PATH,
+  cache: process.env.COREPACK_HOME, xdg: process.env.XDG_CACHE_HOME, network: process.env.COREPACK_ENABLE_NETWORK,
   leaked: Object.keys(process.env).filter(key => /SECRET|TOKEN|NODE_OPTIONS|BASH_ENV|NPM_CONFIG|^GIT_|MBT_RUNS/i.test(key)) }));
 `, { mode: 0o755 });
-    await symlink(path.relative(bin, cli), path.join(bin, "pnpm"));
+    await symlink(path.relative(dir, cli), path.join(dir, "pnpm"));
   }
 
   it("runs the installed Corepack shim with its Node from a Finder PATH and only approved environment keys", async () => {
@@ -82,6 +85,60 @@ console.log(JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), pa
     vi.stubEnv("PATH", other + ":/usr/bin:/bin");
     const output = await factoryLaunchChecks.run(cwd, ["lint"], undefined, "b".repeat(40));
     expect(JSON.parse(output.stdout).path.split(":")[0]).toBe(bin);
+  });
+
+  it("keeps the base Node when only a different NVM version has Corepack", async () => {
+    await symlink(process.execPath, path.join(bin, "node"));
+    const other = path.join(home, ".nvm/versions/node/v22.0.0/bin");
+    await mkdir(other, { recursive: true });
+    await writeFile(path.join(other, "node"), "#!/bin/sh\nexit 22\n", { mode: 0o755 });
+    await corepack(other);
+    vi.stubEnv("PATH", other + ":/usr/bin:/bin");
+    const output = await factoryLaunchChecks.run(cwd, ["test"], undefined, "b".repeat(40));
+    expect(output.exitCode).toBe(0);
+    expect(JSON.parse(output.stdout).path.split(":").slice(0, 2)).toEqual([bin, other]);
+  });
+
+  it.each(["Library/pnpm", ".local/share/pnpm"])("finds standalone pnpm in ~/%s", async (location) => {
+    const dir = path.join(home, location);
+    await mkdir(dir, { recursive: true });
+    await symlink(process.execPath, path.join(bin, "node"));
+    await writeFile(path.join(dir, "pnpm"), "#!/usr/bin/env node\nconsole.log(process.argv[2])\n", { mode: 0o755 });
+    vi.stubEnv("PATH", dir + ":/usr/bin:/bin");
+    expect(await factoryLaunchChecks.run(cwd, ["lint"])).toMatchObject({ exitCode: 0, stdout: "lint\n" });
+  });
+
+  it("rejects a standalone pnpm directory pointing into the worktree", async () => {
+    await mkdir(path.join(home, "Library"));
+    await symlink(cwd, path.join(home, "Library/pnpm"));
+    await symlink(process.execPath, path.join(bin, "node"));
+    await writeFile(path.join(cwd, "pnpm"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await expect(factoryLaunchChecks.run(cwd, ["test"])).rejects.toThrow(/pnpm.*owner/i);
+  });
+
+  it.each(["COREPACK_HOME", "XDG_CACHE_HOME"])("uses only the validated Corepack cache from %s", async (key) => {
+    await corepack();
+    await symlink(process.execPath, path.join(bin, "node"));
+    const cache = path.join(home, "owner cache");
+    const expected = key === "COREPACK_HOME" ? cache : path.join(cache, "node/corepack");
+    await mkdir(expected, { recursive: true });
+    vi.stubEnv("XDG_CACHE_HOME", home);
+    vi.stubEnv(key, cache);
+    const output = await factoryLaunchChecks.run(cwd, ["test"]);
+    expect(JSON.parse(output.stdout)).toMatchObject({ cache: expected, network: "0", leaked: [] });
+    expect(JSON.parse(output.stdout)).not.toHaveProperty("xdg");
+  });
+
+  it("rejects a cache symlink into the checkout even below an external XDG root", async () => {
+    await corepack();
+    await symlink(process.execPath, path.join(bin, "node"));
+    await mkdir(path.join(home, "node"));
+    await symlink(cwd, path.join(home, "node/corepack"));
+    vi.stubEnv("XDG_CACHE_HOME", home);
+    const output = await factoryLaunchChecks.run(cwd, ["test"]);
+    const data = JSON.parse(output.stdout);
+    expect(data).not.toHaveProperty("cache");
+    expect(data).not.toHaveProperty("xdg");
   });
 
   it("does not select checkout tools directly, through PATH aliases or through owner bin symlinks", async () => {

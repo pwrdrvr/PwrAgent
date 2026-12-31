@@ -173,8 +173,44 @@ it("resolves the Windows pnpm shim to a trusted Node entry point without a shell
   const bin = "C:\\Program Files\\nodejs";
   const cli = path.win32.join(bin, "node_modules", "corepack", "dist", "pnpm.js");
   const files = new Set([bin + "\\pnpm.cmd", bin + "\\node.exe", cli]);
-  expect(windowsPnpmInvocation(bin, ["lint"], (name) => files.has(name)))
-    .toEqual({ command: bin + "\\node.exe", args: [cli, "lint"] });
+  const lookup = vi.fn(async (name: string) => name === bin || files.has(name) ? name : undefined);
+  const launch = await windowsPnpmInvocation(bin + ";Z:\\offline", ["lint"], lookup);
+  expect(launch).toEqual({ command: bin + "\\node.exe", args: [cli, "lint"], searchPath: bin });
+  expect(lookup.mock.calls.some(([name]) => name.startsWith("Z:"))).toBe(false);
+});
+
+it("uses a Windows shim before a separate Node directory, omitting rejected PATH entries", async () => {
+  const { windowsPnpmInvocation } = await import("../factory/factory-launch-checks");
+  const shim = "C:\\pnpm";
+  const node = "C:\\node";
+  const cli = path.win32.join(shim, "node_modules/pnpm/bin/pnpm.cjs");
+  const files = new Set([shim, node, shim + "\\pnpm.cmd", cli, node + "\\node.exe"]);
+  const result = await windowsPnpmInvocation(
+    'relative;C:\\rejected;"' + shim + '";' + node, ["test"], async file => files.has(file) ? file : undefined,
+  );
+  expect(result).toEqual({ command: node + "\\node.exe", args: [cli, "test"], searchPath: shim + ";" + node });
+});
+
+it("falls back to native Windows pnpm when an earlier shim has no Node", async () => {
+  const { windowsPnpmInvocation } = await import("../factory/factory-launch-checks");
+  const shim = "C:\\shim";
+  const native = "C:\\standalone";
+  const exe = native + "\\pnpm.exe";
+  const files = new Set([shim, shim + "\\pnpm.cmd", shim + "\\node_modules\\corepack\\dist\\pnpm.js", native, exe]);
+  const result = await windowsPnpmInvocation(shim + ";" + native, ["test"], async file => files.has(file) ? file : undefined);
+  expect(result).toMatchObject({ command: exe, args: ["test"] });
+});
+
+it("cancels Windows discovery while a mapped drive lookup is pending", async () => {
+  const { windowsPnpmInvocation } = await import("../factory/factory-launch-checks");
+  const controller = new AbortController();
+  const lookup = vi.fn(async () => {
+    queueMicrotask(() => controller.abort());
+    return new Promise<undefined>(() => {});
+  });
+  await expect(windowsPnpmInvocation("Z:\\offline;C:\\bin", ["test"], lookup, controller.signal))
+    .rejects.toMatchObject({ name: "AbortError" });
+  expect(lookup).toHaveBeenCalledTimes(1);
 });
 
 it("does not send inspection stderr into the scheduler or SQLite on failure", async () => {
