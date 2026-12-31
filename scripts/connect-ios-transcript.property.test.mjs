@@ -136,3 +136,8 @@ it("matches a picture to the place its message wrote, however the address is spe
     ["https://example.com/a.png", "file:///work/a.png", false], ["/work/a.png", undefined, false],
   ]) expect(embeds(wrote, at(source)), wrote + " → " + source).toBe(same);
 });
+
+it("shows a Codex file citation as its file name", () => {
+  const text = 'Report: :codex-file-citation{path="/work/out/play test_1.pdf" purpose="output"}';
+  expect(body(text).textContent).toBe("Report: play test_1.pdf");
+});

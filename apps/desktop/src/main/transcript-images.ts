@@ -20,6 +20,7 @@ import {
 } from "@pwragent/shared/path-display";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { encodeTranscriptImagePreview } from "./transcript-image-preview";
+import { renderCodexFileCitations } from "@pwragent/shared/codex-file-citations";
 import { splitFileLineSuffix } from "@pwragent/shared/transcript-file-reference";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
@@ -1877,7 +1878,9 @@ async function appendMarkdownLinkImageParts<T extends AppServerThreadMessage>(
     (part): part is Extract<AppServerThreadMessagePart, { type: "text" }> =>
       part.type === "text",
   ) ?? (message.text ? [{ type: "text", text: message.text }] : []);
-  const linkedImages = textParts.flatMap((part) => extractMarkdownLinkedImageParts(part.text));
+  const linkedImages = textParts.flatMap((part) => extractMarkdownLinkedImageParts(
+    message.role === "assistant" ? renderCodexFileCitations(part.text) : part.text,
+  ));
   if (linkedImages.length === 0) {
     return message;
   }

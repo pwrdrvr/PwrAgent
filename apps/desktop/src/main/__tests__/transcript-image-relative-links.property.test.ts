@@ -114,6 +114,20 @@ describe("relative Markdown image links", () => {
     expect(imageSourceUrls(result)).toEqual([pathToFileURL(file).toString()]);
   });
 
+  it("materializes an image named by a Codex file citation", async () => {
+    const file = path.join(worktree, "ci", "scheduler", "target", "burst.svg");
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, SAMPLE_SVG);
+
+    const result = await materializeTranscriptImageUrlsForRenderer(
+      readResponse(`:codex-file-citation{path="${file}" purpose="output"}`),
+      { resolveRoot: () => cacheRoot, retainLocalImage: async () => undefined },
+      { approvedLocalImageRoots: [worktree] },
+    );
+
+    expect(imageSourceUrls(result)).toEqual([pathToFileURL(file).toString()]);
+  });
+
   it("materializes a relative link in a remote viewer's read from the owner's working directory", async () => {
     // The reported case: a remote viewer reads the thread through its owner.
     const file = path.join(worktree, "ci", "scheduler", "target", "burst.svg");
