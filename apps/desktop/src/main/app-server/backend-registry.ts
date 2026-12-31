@@ -532,7 +532,8 @@ import { materializeNavigationThreads, mergeThreadLinkedDirectories } from "@pwr
 import { isToolManagedWorktreePath } from "@pwragent/shared/worktree-paths";
 import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
-import { isTokenMiserSubAgent, parseClaudeSubAgentTranscriptThreadId } from "@pwragent/shared/subagent-kind";
+import { isTokenMiserSubAgent, parseAntigravityTranscriptId, parseClaudeSubAgentTranscriptThreadId } from "@pwragent/shared/subagent-kind";
+import type { ConfirmAntigravityLink } from "../acp/antigravity-subagent-transcript";
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
 import { type FederationInstanceId, federatedThreadIdentityKey, isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import {
@@ -8709,6 +8710,27 @@ export class DesktopBackendRegistry {
     return thread.linkedDirectories;
   }
 
+  async readAntigravityTranscript(
+    request: AppServerReadThreadRequest,
+    confirmLink?: ConfirmAntigravityLink,
+  ): Promise<AppServerReadThreadResponse> {
+    this.assertNotBootstrap("readThread");
+    const backend = "acp:antigravity";
+    const target = parseAntigravityTranscriptId(request.threadId);
+    if (request.backend !== backend || !target || request.allowProviderWake === false || request.includeTurns === false) {
+      throw new Error("Antigravity transcripts require an explicit history read.");
+    }
+    const { parentThreadId, monitorId, launch } = target;
+    this.assertOrdinaryThread(backend, parentThreadId);
+    const card = await this.overlayStore.getThreadSubAgent({ backend, threadId: parentThreadId, monitorId });
+    if (!card || card.backend !== backend) throw new Error("This Antigravity sub-agent is unavailable.");
+    const replay = pageNormalizedReplay(
+      await this.acpBackend.readAntigravitySubAgent(parentThreadId, launch, card, confirmLink),
+      { ...request, backend },
+    );
+    return { backend, threadId: request.threadId, fetchedAt: Date.now(), replay, threadStatus: replay.threadStatus };
+  }
+
   private async readAcpThread(
     request: AppServerReadThreadRequest,
     backend: AcpBackendId,
@@ -10659,6 +10681,9 @@ export class DesktopBackendRegistry {
       if (!this.codexClient.readHistoryTail) return { kind: "unavailable", reason: "unsupported" };
       return withCodexRequestActivity({ countsAsActivity: false }, () => this.codexClient.readHistoryTail!(request));
     }
+    if (backend === "acp:antigravity" && parseAntigravityTranscriptId(threadId)) {
+      return { kind: "unavailable", reason: "unsupported" };
+    }
     if (isAcpBackendId(backend)) return this.acpBackend.readHistoryTail(backend, request);
     // A subagent transcript may need a separate SDK reader process. It
     // remains on its existing explicit read path.
@@ -11073,6 +11098,9 @@ export class DesktopBackendRegistry {
         ...(last && !request.before ? { lastError: recordedTurnError(last) } : {}),
         pendingRequest, threadStatus: replay.threadStatus,
         ...tokenMiserState, ...(pricing ? { pricing } : {}), ...(toolAccounting ? { toolAccounting } : {}) };
+    }
+    if (backend === "acp:antigravity" && parseAntigravityTranscriptId(request.threadId)) {
+      return this.readAntigravityTranscript(request);
     }
     if (isAcpBackendId(backend)) {
       const response = await this.readAcpThread(request, backend);

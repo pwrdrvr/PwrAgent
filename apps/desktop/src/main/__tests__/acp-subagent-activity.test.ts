@@ -33,6 +33,10 @@ describe("ACP sub-agent step lines", () => {
 
     tracker.settleTurn({ turnId: "turn-1", outcome: "completed" });
     expect(tracker.subAgentActivities()).toEqual([]);
+    expect(tracker.takeDirtySubAgentCards()[0]).toMatchObject({
+      monitorId: "acp-native:call_2077",
+      antigravityConversationId: "32e00c43-8734-4a37-be08-6f79fda02d23",
+    });
   });
 
   it("shows no line when it cannot tell which running worker a conversation belongs to", () => {

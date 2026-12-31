@@ -13,6 +13,7 @@ import { truncateSubAgentText } from "../app-server/codex-native-subagents.js";
 export type AcpSubAgentCard = {
   monitorId: string;
   subAgentId: string;
+  antigravityConversationId?: string;
   task: string;
   displayTitle?: string;
   status: ThreadSubAgentStatus;
@@ -30,6 +31,8 @@ type AcpTrackedSubAgent = {
   toolCallId?: string;
   /** Conversation/child ID if reported by the provider. */
   conversationId?: string;
+  /** Only structured provider evidence can identify a transcript. */
+  transcriptId?: string;
   /** Active turn ID that launched an implicit-completion tool-call sub-agent. */
   turnId?: string;
   /**
@@ -171,7 +174,7 @@ const ACP_STEP_VERBS: Record<string, string> = {
 };
 const ACP_STEP_MAX_LENGTH = 240;
 /** A child conversation id, which prefixes a worker's tool-call ids. */
-const ACP_CHILD_CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const ACP_CHILD_CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * A worker's tool call as one line, in the words Claude's progress frames use
@@ -300,6 +303,7 @@ function buildCard(agent: AcpTrackedSubAgent): AcpSubAgentCard {
   return {
     monitorId: `${ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX}${agent.id}`,
     subAgentId: agent.id,
+    ...(agent.transcriptId && isTerminalStatus(agent.status) ? { antigravityConversationId: agent.transcriptId } : {}),
     task,
     ...(displayTitle && displayTitle !== task ? { displayTitle } : {}),
     status: agent.status,
@@ -348,7 +352,14 @@ export class AcpSubAgentTracker {
    * conversation to the next untied launch and show under the wrong card.
    */
   private readonly stepTiedAgents = new Set<string>();
+  // A previously untied worker can outlive its parent turn. Its late first
+  // step must never grant a later launch access to that conversation.
+  private unresolvedLaunches = 0;
   private stepLinesRevision = 0;
+
+  transcriptIdForLaunch(launch: string): string | undefined {
+    return this.agents.get(launch)?.transcriptId;
+  }
 
   constructor(private readonly now: () => number = Date.now) {}
 
@@ -661,6 +672,7 @@ export class AcpSubAgentTracker {
       this.agents.set(id, agent);
       this.runningIds.add(id);
       this.activeTurnBoundIds.add(id);
+      this.unresolvedLaunches++;
       if (details.conversationId) {
         this.byConversationId.set(details.conversationId, id);
       }
@@ -689,6 +701,12 @@ export class AcpSubAgentTracker {
       if (turnId && !agent.turnId) {
         agent.turnId = turnId;
       }
+    }
+
+    const child = readTrimmedString(asRecord(update.rawOutput), "conversationId", "conversation_id", "child_session_id");
+    if (child && ACP_CHILD_CONVERSATION_ID.test(child) && !agent.transcriptId) {
+      agent.transcriptId = child;
+      this.unresolvedLaunches--;
     }
 
     if (failedLaunch || cancelledLaunch) {
@@ -801,6 +819,11 @@ export class AcpSubAgentTracker {
       agentId = untied[0]!;
       this.stepConversations.set(conversationId, agentId);
       this.stepTiedAgents.add(agentId);
+    }
+    const agent = this.agents.get(agentId);
+    if (agent?.toolCallId && !agent.transcriptId && this.runningIds.has(agentId) && this.unresolvedLaunches === 1) {
+      agent.transcriptId = conversationId;
+      this.unresolvedLaunches--;
     }
     const line = acpStepLine(update);
     if (!line || !this.runningIds.has(agentId) || this.stepLines.get(agentId) === line) return false;

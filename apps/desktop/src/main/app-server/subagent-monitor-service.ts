@@ -4301,6 +4301,8 @@ export class SubAgentMonitorService {
         backend: params.backend,
         ...(card.agentName ? { agentName: card.agentName } : {}),
         ...(card.agentRole ? { agentRole: card.agentRole } : {}),
+        ...(params.backend === "acp:antigravity" && card.antigravityConversationId
+          ? { antigravityConversationId: card.antigravityConversationId } : {}),
         ...(card.preferredModel ? { preferredModel: card.preferredModel } : {}),
         ...(card.lastMessage ? { lastMessage: truncateSubAgentText(card.lastMessage, 360) } : {}),
         ...(outcome ? { outcome, completedAt } : {}),

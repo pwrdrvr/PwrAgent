@@ -4,6 +4,7 @@ import { memo, useId, useState } from "react";
 import { isAcpBackendId } from "@pwragent/shared/contracts/navigation";
 import {
   CODEX_NATIVE_SUBAGENT_MONITOR_ID_PREFIX,
+  antigravityTranscriptId,
   claudeSubAgentTranscriptThreadIdForMonitor,
 } from "@pwragent/shared/subagent-kind";
 import { SubAgentsIcon } from "../../icons";
@@ -151,10 +152,11 @@ export const NativeSubAgentsDisclosure = memo(function NativeSubAgentsDisclosure
                 : subAgent.agentRole;
             // A Claude sub-agent is a task in its parent's session, not a
             // thread; its transcript is read from the parent by the task id.
-            // ACP native sub-agents do not yet expose a separate transcript.
+            // Antigravity's owner resolves a launch inside the parent session.
             const transcriptThreadId = claude
               ? claudeSubAgentTranscriptThreadIdForMonitor(subAgent.threadId, props.thread.id)
-              : props.thread.source === "codex" ? subAgent.threadId : undefined;
+              : props.thread.source === "codex" ? subAgent.threadId
+              : antigravityTranscriptId(props.thread.source, props.thread.id, subAgent.threadId);
             // What a working sub-agent is doing now, keyed by its card. A
             // Claude or ACP row is its card; a Codex row names the worker
             // thread its card is named for.
