@@ -310,8 +310,10 @@ The phone's worker differs from the desktop Director's:
 A phone launch without an explicit Full Access request uses Default Access,
 even on a project configured for Full Access. The phone can authorize one
 launch, the current call, or future Mobile Voice requests on this iPhone.
-The last option is reversible in Settings → Voice. Every launch still needs
-the destination’s manage grant. Only the phone remembers the choice. The
+Settings → Voice revokes both longer choices. Always is a device-only
+Keychain entry. A failed deletion disables it for this run and offers
+a retry before the next app restart. Every launch still needs the
+destination’s manage grant. Only the phone remembers the choice. The
 gateway waits up to 30 seconds for a one-use answer and cancels on lock,
 reconnect or hang-up. A replacement call drops call-only permission.
 The worker sandbox, spoken approvals, existing threads and start cards

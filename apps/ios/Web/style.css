@@ -966,6 +966,8 @@ button.voice-end { flex: none; padding: 0 16px; border-radius: 24px; color: #ffd
 .voice-now p:empty { display: none; }
 .voice-now .voice-microphone { font-size: .82rem; color: var(--muted); }
 .voice-microphone[data-on=true] { color: var(--bright); font-weight: 600; }
+.voice-now :is(.voice-access, .voice-launch-note) { font-size: .82rem; }
+.voice-now .voice-access { color: var(--bright); }
 #voice[data-state=listening] .voice-mark { color: #120800; background: var(--accent); }
 #voice[data-state=speaking] .voice-mark { color: var(--bright); background: var(--soft); }
 #voice:is([data-state=thinking], [data-state=tool], [data-state=connecting], [data-state=lost]) .voice-mark { animation: writing 1s ease-in-out infinite alternate; }
@@ -979,7 +981,12 @@ button.voice-end { flex: none; padding: 0 16px; border-radius: 24px; color: #ffd
 .voice-ask-body p { margin: 8px 0; }
 .voice-launch { overflow-wrap: anywhere; }
 .voice-launch p { margin: 6px 0; line-height: 1.3; }
+.voice-launch .voice-launch-parked { color: var(--bright); font-size: .92rem; font-weight: 600; }
+.voice-launch .voice-ask-choices { margin: 10px 0; }
 .voice-launch .voice-ask-choices button { flex-basis: 42%; padding: 6px; }
+.voice-launch .voice-launch-lasting { margin-bottom: 0; }
+.voice-launch .voice-launch-lasting button { flex-basis: 100%; }
+.voice-launch .voice-launch-deny { color: inherit; }
 .voice-ask-body .inbox-code { max-height: 30dvh; overflow-y: auto; }
 .voice-ask-choices { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .voice-ask-choices:empty { display: none; }

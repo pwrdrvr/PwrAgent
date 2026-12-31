@@ -43,6 +43,10 @@ export interface SettingsPort {
   app: AppFacts;
   /** Whether this build has voice. Its settings do nothing without it. */
   voice?: boolean;
+  /** How long voice may start Full Access threads without a tap. `unsaved` is an older permission that may still be saved. */
+  voiceLaunch?(): { scope: "ask" | "call" | "always"; unsaved: boolean };
+  /** Ask again from now on, in a running call too. False when the saved permission could not be deleted. */
+  askLaunch?(): Promise<boolean>;
   /** Computers that can start a thread now. */
   launchable(): readonly { id: string; name: string }[];
   invitation(target: HTMLElement): void;
@@ -452,6 +456,19 @@ export class SettingsScreen {
     saved.catch(() => this.port.storageFailed());
   }
 
+  /** The button goes with the permission, so what is true now takes the focus. */
+  private async askLaunch() {
+    const signal = this.lifetime, asked = this.port.askLaunch!();
+    this.update();
+    const deleted = await asked;
+    this.update();
+    if (this.lifetime !== signal) return;
+    if (this.live) this.live.textContent = deleted ? "Voice will ask before Full Access" : "This iPhone couldn’t delete the saved Full Access permission";
+    const place = this.port.target.querySelector<HTMLElement>("[data-section=voice] .set-text");
+    place?.setAttribute("tabindex", "-1");
+    place?.focus();
+  }
+
   private copy(computers: readonly SettingsComputer[]) {
     void this.port.copy(diagnostics(this.port.app, computers, id => this.port.others(id))).then(() => {
       this.copied = "Copied";
@@ -466,7 +483,7 @@ export class SettingsScreen {
   private root(computers: readonly SettingsComputer[]): Section[] {
     const { port } = this, { current } = port.preferences;
     const launchable = port.launchable(), chosen = current.computer;
-    const voice = current.voiceComputer;
+    const voice = current.voiceComputer, launch = port.voiceLaunch?.() ?? { scope: "ask", unsaved: false };
     const missing = voice && !computers.some(({ id }) => id === voice.id);
     const away = chosen && !launchable.some(({ id }) => id === chosen.id);
     return [{
@@ -539,11 +556,14 @@ export class SettingsScreen {
             this.choose({ voiceComputer: picked && { id, name: picked.name } });
             port.voiceHostChanged?.();
           } }],
-        ["launch", { kind: "text", text: current.voiceLaunch === "always"
-          ? "Mobile Voice can start Full Access threads without another tap. Changing this won’t affect existing threads."
-          : "Ask for a Full Access thread during a call to choose how long to allow it." }],
-        current.voiceLaunch === "always" && ["elevate", { kind: "action", label: "Ask before Full Access",
-          run: () => this.choose({ voiceLaunch: "ask" }) }],
+        launch.unsaved && ["unsaved", { kind: "text", tone: "warn",
+          text: "A saved Full Access permission may still be on this iPhone. It is off now, but can return when the app restarts. Delete it before then." }],
+        ["launch", { kind: "text", text: launch.scope === "always"
+          ? "Full Access: always. Voice starts these threads without asking, on every computer this iPhone can manage. Asking again won’t change existing threads."
+          : launch.scope === "call" ? "Full Access: this call. Voice starts these threads without asking until it ends. Asking again won’t change existing threads."
+          : "Full Access: Asks each time. Ask for a Full Access thread during a call to choose how long to allow it." }],
+        (launch.scope !== "ask" || launch.unsaved) && ["elevate", { kind: "action",
+          label: launch.scope === "ask" ? "Delete saved permission" : "Ask before Full Access", run: () => void this.askLaunch() }],
         ["approve", { kind: "switch", label: "Approve by voice", on: current.voiceApproval === "voice",
           note: "Off: approvals always need a tap.", set: on => this.choose({ voiceApproval: on ? "voice" : "tap" }) }],
       ],

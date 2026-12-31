@@ -18,7 +18,9 @@ export type VoiceScreenPort = {
   openTodo(host: Computer, ask: VoiceAsk, item: InboxReply<"item">["item"]): void;
   approvals(): boolean;
   alwaysLaunch?(): boolean;
-  rememberLaunch?(): void;
+  rememberLaunch?(): Promise<boolean>;
+  /** The call may start Full Access threads for longer, or no longer. */
+  launchChanged?(): void;
 };
 type Native = (action: "begin" | "end" | "latency" | "settings") => Promise<string>;
 
@@ -132,11 +134,13 @@ export class VoiceScreen {
   private previous?: string;
   /** `sent` is the person's own tap. After it, nothing that the voice says about this request counts. */
   private request?: { ask: number; element: HTMLElement; busy: boolean; sent?: DecisionAttempt & { choice: string } };
-  private drawn: { threads?: unknown; words?: unknown; state?: string } = {};
+  private drawn: { threads?: unknown; words?: unknown; state?: string; access?: string } = {};
   private readonly threads = el("section", "", "voice-threads");
   private readonly words = el("section", "", "voice-words");
   private readonly launches = el("section", "", "voice-asks");
   private launch?: VoiceView["launch"];
+  private readonly access = el("p", "", "voice-access");
+  private readonly launchNote = el("p", "", "voice-launch-note");
   private readonly asks = el("section", "", "voice-asks");
   private readonly hints = el("section", "", "voice-hints");
   private returnFocus?: HTMLElement;
@@ -148,6 +152,8 @@ export class VoiceScreen {
     this.words.setAttribute("role", "log");
     this.words.setAttribute("aria-label", "What was said");
     this.hints.append(el("h2", "Try saying"), ...["What needs my attention?", "Open the checkout thread.", "Tell it to run the tests again.", "Start a thread on my laptop."].map(text => el("p", "“" + text + "”")));
+    this.launchNote.setAttribute("role", "status");
+    this.microphone.after(this.access, this.launchNote);
     this.feed.append(this.launches, this.asks, this.threads, this.hints, this.words);
     this.part("hide").onclick = () => this.hide();
     this.page.addEventListener("cancel", event => { event.preventDefault(); this.hide(); });
@@ -170,6 +176,9 @@ export class VoiceScreen {
   private shownHost?: Computer;
 
   approvalChanged() { this.call?.approvalChanged(); }
+  get launchForCall() { return this.running && !!this.call!.view.launchForCall; }
+  askLaunch() { this.call?.askLaunch(); }
+  launchChanged() { if (this.view) this.paint(this.view); }
 
   /** Whether the buttons that start a call are there. */
   offer(on: boolean) {
@@ -271,7 +280,7 @@ export class VoiceScreen {
     this.view = view;
     const { state, tool } = view, over = state === "ended";
     const name = this.host ? this.port.name(this.host) : "";
-    this.part("computer").textContent = name && "Through " + name + (view.launchForCall && !over ? " · Full Access for this call" : "");
+    this.part("computer").textContent = name && "Through " + name;
     const label = view.launch ? "Waiting for permission" : state === "tool" && tool ? TOOLS[tool.name] ?? STATES.tool : STATES[state];
     if (this.drawn.state !== label) this.heading.textContent = this.drawn.state = label;
     this.page.dataset.state = this.strip.dataset.state = state;
@@ -282,6 +291,14 @@ export class VoiceScreen {
     // The one line that must never be wrong.
     this.microphone.textContent = view.microphone === "on" ? "Microphone is on" : view.microphone === "muted" ? "Microphone is off. The call goes on." : over ? "Microphone is off" : "Microphone is off until the call starts";
     this.microphone.dataset.on = String(view.microphone === "on");
+    const lasts = over || !view.launches ? "" : this.port.alwaysLaunch?.() ? "always" : view.launchForCall ? "this call" : "";
+    if (this.drawn.access !== lasts) {
+      this.drawn.access = lasts;
+      this.access.textContent = lasts && "Full Access: " + lasts + ". Change in Settings → Voice.";
+      this.port.launchChanged?.();
+    }
+    const note = view.launch ? "" : view.launchNote ?? "";
+    if (this.launchNote.textContent !== note) this.launchNote.textContent = note;
     this.hints.hidden = over || state === "connecting" || view.words.length > 0 || !!view.ask || !!view.launch;
     this.page.toggleAttribute("data-asks", !!view.launch || !!view.ask && !settled(view.ask));
     this.paintLaunch(view.launch);
@@ -356,20 +373,37 @@ export class VoiceScreen {
   private paintLaunch(launch: VoiceView["launch"]) {
     if (this.launch === launch) return;
     this.launch = launch;
+    const had = this.launches.contains(document.activeElement);
     this.launches.replaceChildren();
-    if (!launch) return;
+    if (!launch) {
+      if (had && this.page.open) this.heading.focus({ preventScroll: true });
+      return;
+    }
     const call = this.call!;
     const card = el("article", "", "voice-ask voice-launch");
     const heading = el("strong", "Allow Full Access?");
+    const parked = el("p", "Answer only when parked. Without an answer, nothing starts.", "voice-launch-parked");
+    const about = el("p", "Voice can mishear you. This thread can run commands and change files anywhere on that computer without asking, even after the call.", "voice-ask-body");
+    const later = el("p", "The choices below start more threads without this question. Always covers later calls, on every computer this iPhone can manage, including ones you pair later. Undo either in Settings → Voice.", "voice-ask-body");
+    heading.id = "voice-launch-title";
+    parked.id = "voice-launch-parked";
+    about.id = "voice-launch-about";
+    later.id = "voice-launch-later";
     heading.tabIndex = -1;
-    const choices = el("div", "", "voice-ask-choices");
-    choices.append(press("Allow once", () => call.decideLaunch(launch, "once")),
-      press("Allow for this call", () => call.decideLaunch(launch, "call")),
-      press("Always allow", () => call.decideLaunch(launch, "always")),
-      press("Don’t allow", () => call.decideLaunch(launch, "deny")));
-    card.append(heading, el("small", launch.computer + " · " + launch.project),
-      el("p", "Threads can run commands and edit files outside the project, even after the call.", "voice-ask-body"),
-      el("p", "Always covers Mobile Voice on all computers this iPhone can manage. Reset in Settings → Voice.", "voice-ask-body"), choices);
+    heading.setAttribute("role", "heading");
+    heading.setAttribute("aria-level", "2");
+    heading.setAttribute("aria-describedby", parked.id);
+    card.setAttribute("role", "group");
+    card.setAttribute("aria-labelledby", heading.id);
+    card.setAttribute("aria-describedby", parked.id + " " + about.id);
+    // What lasts comes after its own words, and never beside the refusal.
+    const now = el("div", "", "voice-ask-choices"), lasting = el("div", "", "voice-ask-choices voice-launch-lasting");
+    now.append(press("Don’t allow", () => call.decideLaunch(launch, "deny"), "voice-launch-deny"),
+      press("Allow once", () => call.decideLaunch(launch, "once")));
+    lasting.append(press("Allow for this call", () => call.decideLaunch(launch, "call")),
+      press("Always allow", () => call.decideLaunch(launch, "always")));
+    for (const button of lasting.children) button.setAttribute("aria-describedby", later.id);
+    card.append(heading, el("small", launch.computer + " · " + launch.project), parked, about, now, later, lasting);
     this.launches.append(card);
     if (!this.page.open) this.show();
     this.feed.scrollTop = 0;

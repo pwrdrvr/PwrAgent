@@ -215,6 +215,7 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
   private let saved = Saved(folder: URL.applicationSupportDirectory.appendingPathComponent("Saved", isDirectory: true))
   private let voice = VoiceAudio()
   private let connect = ConnectBridge()
+  private var launchRevoked = false
   private var page: URL { Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "Web")! }
 
   override init() {
@@ -293,6 +294,26 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
   private func saved(_ input: [String: String]) async throws -> String {
     guard UIApplication.shared.isProtectedDataAvailable else { throw Vault.Failure.protectedDataUnavailable }
     return try await withCheckedThrowingContinuation { done in saved.perform(input) { done.resume(with: $0) } }
+  }
+
+  /// Whether later voice calls may start Full Access threads without a tap.
+  /// It stays on this iPhone. Taking it back holds for this run, even when the
+  /// Keychain cannot delete it or the page starts again.
+  private func voiceLaunch(_ choice: String) throws -> String {
+    if choice == "ask" { launchRevoked = true }
+    guard UIApplication.shared.isProtectedDataAvailable else { throw Vault.Failure.protectedDataUnavailable }
+    let name = "voice-launch"
+    switch choice {
+    case "read":
+      guard try Vault.read(name) == Data("always".utf8) else { return "ask" }
+      return launchRevoked ? "revoked" : "always"
+    case "always":
+      try Vault.write(name, Data(choice.utf8))
+      launchRevoked = false
+    case "ask": try Vault.delete(name)
+    default: throw Vault.Failure.invalid
+    }
+    return choice
   }
 
   private func deliver() {
@@ -445,6 +466,10 @@ private final class PhoneBridge: NSObject, ObservableObject, WKNavigationDelegat
     }
     if let action = input["voice"] {
       Task { @MainActor in replyHandler(await self.voice.handle(action, in: message.webView!), nil) }
+      return
+    }
+    if let choice = input["voiceLaunch"] {
+      do { replyHandler(try voiceLaunch(choice), nil) } catch { replyHandler(nil, "storage-error") }
       return
     }
     if let action = input["page"], let window = view?.window {

@@ -25,8 +25,6 @@ export type Preferences = {
   links: "browser" | "app";
   /** Whether a spoken answer can approve a request. Off means that approvals need a tap. */
   voiceApproval: "voice" | "tap";
-  /** Only for explicit requests to start new threads from Mobile Voice. */
-  voiceLaunch: "ask" | "always";
 };
 
 const choices = {
@@ -38,14 +36,12 @@ const choices = {
   text: ["system", "small", "large", "largest"],
   links: ["browser", "app"],
   voiceApproval: ["voice", "tap"],
-  voiceLaunch: ["ask", "always"],
 } as const satisfies { [Key in Exclude<keyof Preferences, "computer" | "voiceComputer">]: readonly Preferences[Key][] };
 
 /** What the app did before it had Settings, so an update changes nothing. */
 export const defaultPreferences: Preferences = {
   opens: "last", model: "computer", access: "computer", delivery: "steer", enter: "line", text: "system", links: "browser",
   voiceApproval: "voice",
-  voiceLaunch: "ask",
 };
 
 /** Read saved preferences. Another build can have written them, so each value that does not fit is its default. */
@@ -129,5 +125,53 @@ export class PreferenceStore {
     if ("voiceApproval" in change) this.voiceApprovalChanged?.();
     if ("text" in change) applyTextSize(this.current.text);
     await this.write(JSON.stringify(this.current));
+  }
+}
+
+/**
+ * Whether later Mobile Voice calls may start Full Access threads without a tap.
+ * It stays in this iPhone's Keychain and out of the preferences, which a backup
+ * can bring to another iPhone. Until it is read, voice asks.
+ */
+export class LaunchPermission {
+  always = false;
+  /** The Keychain can still hold a permission that this run does not use. */
+  unsaved = false;
+  /** Only the latest choice counts, whatever order the answers come in. */
+  private turn = 0;
+
+  constructor(private readonly vault: (action: "read" | "always" | "ask") => Promise<string>, private readonly changed: () => void) {}
+
+  async load() {
+    const { turn } = this;
+    const saved = await this.vault("read").catch(() => "revoked");
+    if (turn !== this.turn) return;
+    this.always = saved === "always";
+    this.unsaved = saved === "revoked";
+    this.changed();
+  }
+
+  /** Counts only once it is saved. */
+  async allow() {
+    const turn = ++this.turn;
+    const saved = await this.vault("always").then(reply => reply === "always", () => false);
+    if (!saved || turn !== this.turn) return false;
+    this.always = true;
+    this.unsaved = false;
+    this.changed();
+    return true;
+  }
+
+  /** Counts at once. False when the saved permission could not be deleted. */
+  async ask() {
+    const turn = ++this.turn;
+    this.always = false;
+    this.changed();
+    const deleted = await this.vault("ask").then(reply => reply === "ask", () => false);
+    if (turn === this.turn) {
+      this.unsaved = !deleted;
+      this.changed();
+    }
+    return deleted;
   }
 }
