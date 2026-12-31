@@ -28,6 +28,7 @@ it("restarts with a lower profile mode, the default-branch budget and the same P
       saveRunAndObserveEntries: () => { throw new Error("Unexpected run write"); }, resolveObserveEntry: () => undefined,
     },
     readLocalPolicy: (key) => profile()?.projectPolicies?.[key],
+    readSpendingAuthority: () => ({ setupUsd: 100 }),
     updateLocalPolicy: async (key, patch) => {
       applyDesktopSettingsPatch(config, { factory: { projectPolicy: { projectKey: key, patch } } });
     },
@@ -58,6 +59,7 @@ automation_spend_usd = 100
     const snapshot = { action: "snapshot", projectKey };
     expect(await runtime.command(snapshot)).toMatchObject({
       localMode: "semi_auto", policy: { autopilot: { mode: "semi_auto", dailySpendUsd: 500 } },
+      budget: { limitUsd: 100, limits: [{ source: "setup", usd: 100 }, { source: "repository", usd: 500 }] },
     });
     const save = (autopilotMode: string) => runtime.command({
       action: "update_local_policy", projectKey, patch: { autopilotMode },
@@ -139,7 +141,7 @@ it("reports the declared mode separately from the lower of the repository and lo
       const ceiling = declared === "invalid" ? "observe" : declared ?? "enforce";
       const expected = modes[Math.min(modes.indexOf(ceiling), modes.indexOf(autopilotMode))];
       expect(policy.autopilot.mode).toBe(expected);
-      expect(policy.autopilot.repoMode).toBe(declared === "invalid" ? undefined : declared);
+      expect(policy.autopilot.repoMode).toBe(declared === "invalid" ? undefined : declared ?? null);
       if (declared === "invalid") expect(warnings.length).toBeGreaterThan(0);
     }
   }

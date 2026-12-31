@@ -30,6 +30,15 @@ async function createTempDb() {
   return { dir, db, store: new SqliteFactoryAutopilotStore(db) };
 }
 
+it("an oversized policy may restrict Semi-auto to Observe but cannot raise a local Off", () => {
+  const parsed = {
+    policy: defaultFactoryPolicy({ ref: "refs/heads/main", commitOid: "a".repeat(40), found: true }),
+    warnings: ["FACTORY.md exceeds 128 KiB"],
+  };
+  expect(effectiveFactoryPolicy(parsed, { autopilotMode: "off" }).policy.autopilot.mode).toBe("off");
+  expect(effectiveFactoryPolicy(parsed, { autopilotMode: "semi_auto" }).policy.autopilot.mode).toBe("observe");
+});
+
 it("fences a policy write when project resolution outlives Factory ownership", async () => {
   const { store } = await createTempDb();
   let held = true;

@@ -186,7 +186,9 @@ it("a repository budget leaves the operator free to lower local Semi-auto by mou
   snapshot.policySource = "repo";
   snapshot.policy.source.found = true;
   snapshot.policy.source.rawMarkdown = "---\nautopilot:\n  daily_spend_usd: 500\n---\n";
-  snapshot.policy.autopilot.dailySpendUsd = 500;
+  snapshot.policy.autopilot.dailySpendUsd = 60;
+  snapshot.policyWarnings = ["daily_spend_usd exceeds the local ceiling."];
+  snapshot.policy.autopilot.repoMode = null;
   const writes: unknown[] = [];
   const view = render(
     <FactoryLocalAutopilotPanel
@@ -199,6 +201,7 @@ it("a repository budget leaves the operator free to lower local Semi-auto by mou
     />,
   );
   const modes = within(view.getByRole("radiogroup", { name: "Autopilot mode" }));
+  expect(modes.getByRole("radio", { name: "Semi-auto" })).not.toHaveAttribute("aria-disabled", "true");
   fireEvent.click(modes.getByRole("radio", { name: "Observe" }));
   fireEvent.keyDown(modes.getByRole("radio", { name: "Semi-auto" }), { key: "Home" });
   expect(writes).toEqual([

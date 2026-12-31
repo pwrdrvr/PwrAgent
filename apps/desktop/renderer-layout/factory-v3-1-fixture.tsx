@@ -432,7 +432,7 @@ const snapshots: Record<string, FactoryAutopilotProjectSnapshot> = {
         ref: "refs/remotes/origin/main", commitOid: BASE_OID, path: ".pwragent/FACTORY.md", found: budgetOnly,
         rawMarkdown: budgetOnly ? "---\nautopilot:\n  daily_spend_usd: 500\n---\n" : undefined,
       },
-      autopilot: { mode: localMode, dailySpendUsd: budgetOnly ? 500 : 60, maxConcurrentRuns: 3 },
+      autopilot: { mode: localMode, repoMode: budgetOnly ? null : undefined, dailySpendUsd: budgetOnly ? 500 : 60, maxConcurrentRuns: 3 },
       intake: { label: "factory", redMain: true, linearTeam: "PWR" },
       triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
       verify: { commands: [], uiPaths: [] },
@@ -443,7 +443,11 @@ const snapshots: Record<string, FactoryAutopilotProjectSnapshot> = {
     },
     policyWarnings: [],
     todaySpendUsd: 0,
-    dailySpendCapUsd: 60,
+    dailySpendCapUsd: budgetOnly ? 100 : 60,
+    budget: budgetOnly ? {
+      day: new Date(NOW).toISOString().slice(0, 10), spentUsd: 0, heldUsd: 0, usedUsd: 0,
+      limitUsd: 100, remainingUsd: 100, limits: [{ source: "setup", usd: 100 }, { source: "repository", usd: 500 }],
+    } : undefined,
     activeRunCount: 0,
     maxConcurrentRuns: 3,
     linkedThreadsByPrUrl: {},
@@ -610,6 +614,15 @@ const localItems: FactoryLocalItem[] = [
 ];
 
 const api: Partial<DesktopApi> = {
+  readFactoryWorkflowLibrary: budgetOnly ? async () => ({
+    workflows: [], snippets: [],
+    assignments: {
+      [pwrAgnt.key]: {
+        workflowId: "pr-late",
+        automation: { ...resolveFactoryProjectAutomation(), mode: "live", spendUsd: 100 },
+      },
+    },
+  }) : undefined,
   getNavigationLaunchpadConfig: async () => ({
     protocol: NAVIGATION_QUERY_PROTOCOL_VERSION,
     revision: "fixture",

@@ -638,7 +638,6 @@ export function FactoryLocalAutopilotPanel(props: {
 
       {hasRepoPolicy && !isRemoteOnly ? (
         <p className="factory-ap-override-note">
-          {repoBudget ? `Repository budget · $${repoBudget.usd} per day. ` : ""}
           {repoMode ? `FACTORY.md limits mode to ${modeLabels[repoMode]}.`
             : modes?.unknown ? "Repository mode could not be verified. Only lower settings are available."
               : "FACTORY.md sets no mode limit."}
@@ -673,6 +672,9 @@ export function FactoryLocalAutopilotPanel(props: {
         ) : (
           <div className="factory-ap-help" id={modeDisabledReasonId}>
             <div>Owner · {props.ownerUnavailable ?? localHostRef.label}</div>
+            {repoBudget && snapshot ? (
+              <div>Repository budget · ${repoBudget.usd} per day · Effective limit · ${snapshot.dailySpendCapUsd}</div>
+            ) : null}
             <div>Effective mode · {modes && rawMode ? modeLabels[rawMode] : "Checking…"}</div>
             <div>Local profile · {snapshot?.localMode ? modeLabels[snapshot.localMode]
               : snapshot?.localMode === null ? "Not set" : snapshot ? "Unknown" : "Checking…"}</div>

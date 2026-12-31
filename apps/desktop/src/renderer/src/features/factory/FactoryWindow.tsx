@@ -4927,8 +4927,9 @@ function FactoryWorkspace(props: {
                         void (async () => {
                           try {
                             const snapshot = autopilotSnapshots[primaryProject.key];
+                            const modeChanged = mode !== snapshot?.localMode;
                             if (!primaryProject.remoteOnly && (!props.autopilot || ownership.holder || !snapshot
-                              || !localModeControls(snapshot).allowed.includes(mode))) {
+                              || (modeChanged && !localModeControls(snapshot).allowed.includes(mode)))) {
                               showToast("Check the project owner and mode in Autopilot before saving.");
                               return;
                             }
@@ -4949,7 +4950,7 @@ function FactoryWorkspace(props: {
                                 mode,
                                 ownerProjectKey: setupPeer.ownerProjectKey,
                               });
-                            } else if (props.autopilot) {
+                            } else if (props.autopilot && modeChanged) {
                               policyOk = await handleUpdateLocalPolicy(primaryProject.key, { autopilotMode: mode });
                             }
                             if (!policyOk) {

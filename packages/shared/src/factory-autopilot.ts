@@ -156,8 +156,8 @@ export interface FactoryPolicy {
   source: FactoryPolicySource;
   autopilot: {
     mode: FactoryAutopilotMode;
-    /** Valid explicit repository declaration, before applying the local ceiling. */
-    repoMode?: FactoryAutopilotMode;
+    /** Before applying the local ceiling. Null means verified absent, undefined means unknown. */
+    repoMode?: FactoryAutopilotMode | null;
     dailySpendUsd: number;
     maxConcurrentRuns: number;
     autoContinueAfterMerge?: boolean;

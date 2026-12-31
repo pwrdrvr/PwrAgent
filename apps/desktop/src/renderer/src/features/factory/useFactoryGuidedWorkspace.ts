@@ -1,4 +1,4 @@
-import { remoteModeOwner } from "./factory-mode-controls";
+import { modeLabels, remoteModeOwner } from "./factory-mode-controls";
 import { factoryFirstWorkItem } from "./FactoryFirstWork";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FactoryAutopilotProjectSnapshot } from "@pwragent/shared/factory-autopilot";
@@ -259,7 +259,10 @@ export function useFactoryGuidedWorkspace(
     const workflowConfigured = workflowSavedAt !== undefined || Boolean(config?.enrolled || autopilotSnapshot?.repoPolicyFound);
     const dispatchCount = setupPlan?.rows.filter((r) => r.decision === "dispatch").length ?? 0;
     const mode = (remote ? remote.host?.effectiveMode : autopilotSnapshot?.policy.autopilot.mode) ?? "off";
-    const modeLabel = mode === "semi_auto" ? "Semi-auto" : mode === "observe" ? "Observe" : mode === "enforce" ? "Enforce" : "Off";
+    const peers = remote && !remote.host
+      ? federationPolicy?.hosts.filter((host) => !host.isLocal && host.hasCheckout) ?? []
+      : [];
+    const multiple = peers.length > 1;
     const timingLabel = localOnly ? "Local delivery" : prTiming === "late" ? "PR Late" : "PR Early";
 
     return deriveFactorySetupProgress({
@@ -272,7 +275,7 @@ export function useFactoryGuidedWorkspace(
         : `${repoSlug} · main`,
       workflowConfigured,
       localOnly,
-      authoritySaved: config?.authoritySaved,
+      authoritySaved: config?.authoritySaved || (multiple && peers.some((host) => host.effectiveMode && host.effectiveMode !== "off")),
       firstWorkStarted: Boolean(factoryFirstWorkItem(deliveryLoopSnapshot)),
       remoteOnly: primaryProject.remoteOnly,
       workflowSummary: `${timingLabel} · ${enabledCount} ${enabledCount === 1 ? "source" : "sources"}`,
@@ -282,13 +285,14 @@ export function useFactoryGuidedWorkspace(
       planReviewedAt: localState?.planReviewedRevision === planRevision ? localState.planReviewedAt : undefined,
       dryRunSummary: `${dispatchCount} would dispatch`,
       autopilotMode: mode,
-      authoritySummary: `${modeLabel} · ${actingOwner.label}`,
+      authoritySummary: multiple ? "Varies by machine" : `${modeLabels[mode]} · ${actingOwner.label}`,
       dismissedAt: localState?.dismissedAt,
       previousDoneCount: localState?.lastDoneCount,
     });
   }, [
     actingOwner.label,
     remote,
+    federationPolicy,
     autopilotSnapshot?.policy.autopilot.mode,
     autopilotSnapshot?.repoPolicyFound,
     config?.enrolled,

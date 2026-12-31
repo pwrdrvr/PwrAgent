@@ -15,8 +15,7 @@ export function localModeControls(snapshot: FactoryAutopilotProjectSnapshot) {
   const repo = snapshot.repoPolicyFound || policy.source.found || snapshot.policySource === "repo" || policy.policySource === "repo";
   // An older owner's effective value can establish a safe downgrade, never a new grant.
   const unknown = /^0+$/.test(policy.source.commitOid)
-    || (repo && (localMode === undefined || policy.source.rawMarkdown === undefined
-      || (!repoMode && snapshot.policyWarnings.length > 0)));
+    || (repo && (localMode === undefined || repoMode === undefined));
   const ceiling = unknown ? mode : repoMode;
   const saved = localMode === undefined && !repo ? mode : localMode;
   const allowed = localModes.filter((value) => {

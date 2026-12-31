@@ -618,6 +618,31 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     expect(screen.getByRole("region", { name: "Stuck" })).toHaveTextContent("Mac Mini");
   });
 
+  it("saves other setup controls without rewriting an unchanged, repository-limited local grant", async () => {
+    const snapshot = makeAutopilotSnapshot(LOCAL_PROJECT.key, "observe");
+    snapshot.localMode = "semi_auto";
+    snapshot.policy.autopilot.repoMode = "observe";
+    snapshot.repoPolicyFound = true;
+    const factoryAutopilot = vi.fn(async () => snapshot);
+    const factoryDeliveryLoop = vi.fn(async () => makeDryRunSnapshot());
+    vi.stubGlobal("pwragent", {
+      listFactoryProjects: async () => [LOCAL_PROJECT],
+      readFactoryProject: async () => makeEmptyProjection(LOCAL_PROJECT.key),
+      readFactoryLocalItems: async () => [],
+      readFactoryWorkflowLibrary: async () => ({ workflows: [], snippets: [], assignments: {} }),
+      openFactoryThread: async () => undefined,
+      factoryAutopilot,
+      factoryDeliveryLoop,
+    });
+    render(<FactoryWindow />);
+    const checklist = await screen.findByTestId("factory-setup-checklist");
+    fireEvent.click(within(checklist).getByRole("button", { name: /Enable scoped authority/i }));
+    const save = await screen.findByRole("button", { name: /^Save:.*Autopilot Semi-auto/i });
+    await act(async () => { fireEvent.click(save); });
+    expect(factoryDeliveryLoop).toHaveBeenCalledWith(expect.objectContaining({ action: "set_mode", completeAuthoritySetup: true }));
+    expect(factoryAutopilot).not.toHaveBeenCalledWith(expect.objectContaining({ action: "update_local_policy" }));
+  });
+
   it.each([false, true])("routes guided authority to a single named peer or requires a choice (multiple=%s)", async (multiple) => {
     const saveFactoryWorkflowLibrary = vi.fn(async (next) => next);
     const liveSnap = {
@@ -727,6 +752,7 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
       fireEvent.click(within(screen.getByTestId("factory-setup-checklist")).getByRole("button", { name: /Enable scoped authority/i }));
     });
     if (multiple) {
+      expect(checklist).toHaveTextContent("Varies by machine");
       fireEvent.click(screen.getByRole("button", { name: "Choose a peer in Autopilot" }));
       const studio = await screen.findByRole("radiogroup", { name: "Autopilot mode on Studio" });
       expect(setFactoryPeerAutopilotMode).not.toHaveBeenCalled();

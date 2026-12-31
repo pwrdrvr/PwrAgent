@@ -13,6 +13,9 @@ test("budget-only policy lets an operator lower Semi-auto in the Autopilot drawe
     await page.getByTestId("factory-autopilot-pill").click();
     const group = page.getByRole("radiogroup", { name: "Autopilot mode", exact: true });
     await expect(group.getByRole("radio", { checked: true })).toHaveAccessibleName("Semi-auto");
+    const panel = page.getByTestId("factory-local-autopilot");
+    await expect(panel).toContainText("PR Late · Assigned · Live");
+    await expect(panel).toContainText("Repository budget · $500 per day");
     await page.evaluate(() => window.factoryInvariants!.waitSettled());
     const check = await page.evaluate(() => window.factoryInvariants!.checkPopover(
       "[data-testid='factory-policy-slideover']", { surface: "factory-local-autopilot" },
@@ -21,6 +24,11 @@ test("budget-only policy lets an operator lower Semi-auto in the Autopilot drawe
     expect(check.violations).toEqual([]);
     await group.getByRole("radio", { name: "Observe" }).click();
     await expect(group.getByRole("radio", { checked: true })).toHaveAccessibleName("Observe");
+    await expect(panel).toContainText("PR Late still controls publication");
+    if (process.env.FACTORY_V31_SCREENSHOTS === "1") {
+      await group.scrollIntoViewIfNeeded();
+      await page.locator("#factory-ap-sec-mode").screenshot({ path: resolve(SCREENSHOT_DIR, `profile-mode-${theme}.png`) });
+    }
     await page.keyboard.press("Home");
     await expect(group.getByRole("radio", { checked: true })).toHaveAccessibleName("Off");
     await expect(group.getByRole("radio", { name: "Off" })).toBeFocused();

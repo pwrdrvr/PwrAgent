@@ -206,7 +206,12 @@ async function readGitBlobsBatch(
 
 export function effectiveFactoryPolicy(parsed: ParsedFactoryPolicy, local?: FactoryLocalProjectPolicy): ParsedFactoryPolicy {
   const source = parsed.policy.source;
-  if (!local || /^0+$/.test(source.commitOid) || (source.found && source.rawMarkdown === undefined)) return parsed;
+  if (!local || /^0+$/.test(source.commitOid)) return parsed;
+  if (source.found && source.rawMarkdown === undefined) {
+    // Preserve the reader's fallback and warnings without mutating its cached policy.
+    if (local.autopilotMode !== "off") return parsed;
+    return { ...parsed, policy: { ...parsed.policy, autopilot: { ...parsed.policy.autopilot, mode: "off" } } };
+  }
   const reparsed = parseFactoryPolicy(source.rawMarkdown, source, local);
   if (parsed.policy.repoWorkflows && parsed.policy.repoWorkflows.length > 0) {
     reparsed.policy.repoWorkflows = parsed.policy.repoWorkflows;

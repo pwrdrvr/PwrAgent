@@ -754,6 +754,11 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
   const rows: FactoryAuthorityRow[] = [];
   const remoteOnly = input.remoteOwner;
   const actingOwner = remoteOnly ?? input.localHost;
+  const peerHosts = (input.federationPolicy?.hosts ?? []).filter((host) => !host.isLocal && host.hasCheckout);
+  const activePeer = remoteOnly
+    ? peerHosts.find((host) => host.instanceId === remoteOnly.hostId)
+    : peerHosts.find((host) => host.effectiveMode === "semi_auto" || host.effectiveMode === "enforce");
+  const perMachine = remoteOnly && !activePeer && peerHosts.length > 1;
 
   if (remoteOnly) {
     rows.push({
@@ -762,18 +767,10 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
       value: remoteOnly.label,
       owner: remoteOnly,
       health: remoteOnly.online ? "ok" : "fail",
-      note: remoteOnly.online
-        ? `This Mac views this repo only. Steps run on ${remoteOnly.label}.`
-        : `This Mac views this repo only. Steps run on ${remoteOnly.label}.`,
+      note: perMachine ? "Each machine runs its own threads." : `This machine views this repo only. Steps run on ${remoteOnly.label}.`,
       action: remoteOnly.online ? undefined : { id: "reconnect_owner", label: "Reconnect" },
     });
   }
-
-  // Peers with semi-auto enabled
-  const peerHosts = (input.federationPolicy?.hosts ?? []).filter((h) => !h.isLocal && h.hasCheckout);
-  const activePeer = remoteOnly
-    ? peerHosts.find((host) => host.instanceId === remoteOnly.hostId)
-    : peerHosts.find((host) => host.effectiveMode === "semi_auto" || host.effectiveMode === "enforce");
 
   if (!remoteOnly) {
     const modeNote = input.autopilotMode === "off"
@@ -788,6 +785,11 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
       owner: input.localHost,
       health: "ok",
       note: modeNote,
+    });
+  } else if (perMachine) {
+    rows.push({
+      id: "mode", label: "Autopilot", value: "Varies by machine", health: "ok",
+      note: "Check each checkout in Peers.",
     });
   } else {
     const peerOnline = remoteOnly.online;
@@ -924,7 +926,9 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
       wipCap: loop?.wipCap ?? 2,
       autopilotMode: remoteOnly ? activePeer?.effectiveMode ?? input.autopilotMode : input.autopilotMode,
       openPrAuthority: input.openPrAuthority,
-    }),
+    }).map((grant) => perMachine && grant.id === "plan"
+      ? { ...grant, answer: "Varies by machine", source: "Peers" }
+      : grant),
     observedAt: input.now,
   };
 }
