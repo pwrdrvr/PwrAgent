@@ -183,6 +183,22 @@ export function authorizeAdminRequest(
     && (context.grants & Pwf3GrantScope.SCOPE_PEER_ADMIN) === Pwf3GrantScope.SCOPE_PEER_ADMIN;
 }
 
+// Read selectors that accept AppServerBackendScope ("all" or a concrete backend).
+// Concrete-thread queries and all commands still require an AppServerBackendKind.
+const allBackendScopeReadTags: ReadonlySet<string> = new Set<keyof typeof queries>([
+  "search.metadata",
+  "navigation.workspace",
+]);
+
+export function allowsTargetBackend(
+  tag: (DomainRead | Dispatch | Lookup)["tag"],
+  backend: unknown,
+): boolean {
+  if (typeof backend !== "string") return false;
+  if (isAppServerBackendKind(backend)) return true;
+  return backend === "all" && allBackendScopeReadTags.has(tag);
+}
+
 // A command here changes a thread, so a viewer without broader authority may
 // send it only for a thread its own origin created. The names are typed
 // because an unknown one would silently fence nothing.
@@ -975,7 +991,7 @@ export function bindDesktopEngine(policy: Binding[0], carrier: Binding[1], host:
           }
           if ("prKey" in target && !caps.includes("thread_pull_request_auto_fix_v1")) return false;
         }
-        if ("backend" in target && (typeof target.backend !== "string" || !isAppServerBackendKind(target.backend))) return false;
+        if ("backend" in target && !allowsTargetBackend(request.tag, target.backend)) return false;
         if ("thread" in target && (!target.thread || typeof target.thread !== "object" || !("backend" in target.thread)
           || typeof target.thread.backend !== "string" || !isAppServerBackendKind(target.thread.backend))) return false;
         if (request.tag === "queue.edit" && "typedInput" in request && "replacement" in request.typedInput
@@ -2112,7 +2128,7 @@ function desktopClient(app: Application, peer: string, localInstanceId: string, 
           retainedRange: request.retainedRange,
           query: wireWorkspaceQuery(request.query),
           consumer: request.consumer,
-          backend: request.backend,
+          backend: request.backend === "all" ? undefined : request.backend,
           readReason: request.readReason,
           pageSize: request.pageSize,
           cursor: request.cursor,
@@ -4305,7 +4321,7 @@ export class DesktopRemoteBackend extends FederationRemoteBackendClient {
         ...(client.threadsVersion >= 5 && { rankedMetadata: true as const }),
         query: request.query,
         limit: Number.isFinite(request.limit) ? Math.max(1, Math.min(200, Math.floor(request.limit))) : 50,
-        backend: request.backend,
+        backend: request.backend === "all" ? undefined : request.backend,
         includeArchived: request.includeArchived,
         projectKeys: request.projectKeys,
         threadFilter: request.threadFilter,
