@@ -33,6 +33,43 @@ it("holds a missing path in the upstream delta", async () => {
   })).rejects.toThrow(/complete branch history/);
 });
 
+// Each side independently creates files in an empty tree. A file in the
+// combined tree cannot also be a directory, even with no same-name edits.
+async function additions(branch: string[], base: string[]) {
+  const inputs = launchInputs(target, async (_, args) => {
+    if (args[0] === "merge-base") return fork;
+    const paths = args.at(-2) === target.headOid ? branch : base;
+    return paths.map(path => "A\0" + path + "\0").join("");
+  });
+  const conflict = branch.some(a => base.some(b => a.startsWith(b + "/") || b.startsWith(a + "/")));
+  if (conflict) {
+    await expect(inputs).rejects.toThrow(/file and directory/i);
+  } else {
+    await expect(inputs).resolves.toEqual({
+      changed: branch, overlap: branch.some(file => base.includes(file)), staleConfiguration: false,
+    });
+  }
+}
+
+it("holds a branch file blocking a new upstream directory", () => additions(["src/tools"], ["src/tools/bin/run"]));
+it("holds an upstream file blocking a new branch directory", () => additions(["src/tools/run"], ["src/tools"]));
+
+it("allows replacing a file both sides deleted with a directory", async () => {
+  const inputs = await launchInputs(target, async (_, args) => {
+    if (args[0] === "merge-base") return fork;
+    return "D\0src/tools\0" + (args.at(-2) === target.headOid ? "A\0src/tools/run\0" : "");
+  });
+  expect(inputs.overlap).toBe(true);
+});
+
+it("agrees with the combined file tree for independent additions", async () => {
+  const path = fc.constantFrom("tools", "toolshed/run", "tools/main", "tools/main/run", "tools/readme");
+  const trees = fc.array(fc.tuple(path, path), { minLength: 1, maxLength: 8, size: "max" });
+  await fc.assert(fc.asyncProperty(trees, pairs =>
+    additions(pairs.map(([a], i) => i + "/" + a), pairs.map(([, b], i) => i + "/" + b))),
+    { numRuns: Number(process.env.MBT_RUNS ?? 5), seed: 11594 });
+});
+
 async function replay(edits: Edit[]) {
   // Start with identical trees. Reverting, deleting and re-adding a file
   // matter only through its final value on each side of the fork.

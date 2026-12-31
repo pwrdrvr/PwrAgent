@@ -34,6 +34,19 @@ export function assertLaunchPaths(changed: string[]) {
   }
 }
 
+// Git lists files, not their containing directories. Check each parent
+// against the other delta without comparing every pair of changed paths.
+function hasBlockingFile(paths: Map<string, string>, other: Map<string, string>) {
+  for (const [file, status] of paths) {
+    if (status === "D") continue;
+    for (let end = file.indexOf("/"); end !== -1; end = file.indexOf("/", end + 1)) {
+      const parent = other.get(file.slice(0, end));
+      if (parent && parent !== "D") return true;
+    }
+  }
+  return false;
+}
+
 // Only the branch delta selects tests. Both sides must agree with the fork
 // on execution inputs until an authorized refresh brings the base into HEAD.
 export async function launchInputs(
@@ -46,7 +59,12 @@ export async function launchInputs(
     const branch = await launchDelta(cwd, fork, headOid, git, "name-status");
     const changed = [...branch.keys()];
     assertLaunchPaths(changed);
-    const upstream = fork === baseOid ? [] : [...(await launchDelta(cwd, fork, baseOid, git, "name-status")).keys()];
+    if (fork === baseOid) return { changed, staleConfiguration: false, overlap: false };
+    const base = await launchDelta(cwd, fork, baseOid, git, "name-status");
+    if (hasBlockingFile(branch, base) || hasBlockingFile(base, branch)) {
+      throw new FactoryCheckError("The branch and base need the same path as a file and directory. Resolve the conflict before refreshing.");
+    }
+    const upstream = [...base.keys()];
     return {
       changed,
       staleConfiguration: upstream.some(isVerificationInput),
