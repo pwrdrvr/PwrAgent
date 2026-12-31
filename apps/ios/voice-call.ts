@@ -749,7 +749,7 @@ export class PhoneCall {
         return note("allowed, and for the rest of this call.");
       }
       const saved = await this.platform.rememberLaunch?.();
-      note(saved ? "always allowed on this iPhone."
+      note(saved ? "allowed. Always is on for all computers this iPhone can manage."
         : turn !== this.launchTurn ? once : "allowed once. This iPhone couldn’t save Always, so voice asks again.");
     }).catch(() => {
       // Never send a decision twice. An unanswered request expires at the gateway.

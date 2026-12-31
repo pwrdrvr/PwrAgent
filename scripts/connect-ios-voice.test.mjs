@@ -178,7 +178,7 @@ it.each(["Allow once", "Allow for this call", "Always allow", "Don’t allow"])(
   await page.press(choice);
   expect(page.line.decisions.map(d => d.allow)).toEqual([choice !== "Don’t allow"]);
   const always = choice.startsWith("Always"), call = choice.includes("call");
-  expect(page.note()).toBe("Checkout on Studio: " + (always ? "always allowed on this iPhone."
+  expect(page.note()).toBe("Checkout on Studio: " + (always ? "allowed. Always is on for all computers this iPhone can manage."
     : call ? "allowed, and for the rest of this call." : choice === "Allow once" ? "allowed once." : "not allowed."));
   expect(page.access()).toBe(always || call ? "Full Access: " + (always ? "always" : "this call") + ". Change in Settings → Voice." : "");
   // The button that was tapped is gone, so the state of the call takes the focus.
