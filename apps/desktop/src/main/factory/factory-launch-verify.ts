@@ -124,6 +124,22 @@ function checkCancellation(input: FactoryCheckTarget) {
   if (input.signal?.aborted) throw new FactoryCheckError("Verification was cancelled.");
 }
 
+async function prepareChecks(input: FactoryCheckTarget & { authorize: () => Promise<void> }, checks: FactoryCheckPorts) {
+  checkCancellation(input);
+  const { commands, confirm } = await checks.prepare(input);
+  return {
+    commands,
+    authorize: async () => {
+      await input.authorize();
+      checkCancellation(input);
+      // Owner validation can await review and reservation. Reconfirm every
+      // mutable input afterwards, even when reopening a signed receipt.
+      await confirm();
+      checkCancellation(input);
+    },
+  };
+}
+
 /** Each subprocess requires current authority. Re-read the Git and check
  * inputs after every exit, including the last one, before issuing a proof. */
 export async function runFactoryChecks(
@@ -131,15 +147,7 @@ export async function runFactoryChecks(
   checks: FactoryCheckPorts,
   record: (entry: CheckLog) => void,
 ) {
-  checkCancellation(input);
-  const authorize = async () => {
-    await input.authorize();
-    checkCancellation(input);
-    // A review or reservation can outlive the checkout inspected above.
-    await checks.confirmCheckout?.(input);
-    checkCancellation(input);
-  };
-  const commands = await checks.inspect(input);
+  const { commands, authorize } = await prepareChecks(input, checks);
   if (!commands.length) throw new FactoryCheckError("No trusted verification commands.");
   for (const args of commands) {
     await authorize();
@@ -151,7 +159,6 @@ export async function runFactoryChecks(
     });
     checkCancellation(input);
     if (output.exitCode !== 0) throw new FactoryCheckError(command + " failed (exit " + output.exitCode + ").");
-    if (!isDeepStrictEqual(commands, await checks.inspect(input))) throw new FactoryCheckError("Verification policy changed.");
   }
   await authorize();
   return commands;
@@ -200,13 +207,14 @@ export function createFactoryLaunchVerify(options: { evidenceDir: string; checks
       });
       const { body, signature } = JSON.parse(raw) as { body: RecordBody; signature: string };
       if (sign(body, key) !== signature) throw new FactoryCheckError("The local verification signature is invalid.");
-      const result = completion(input, body, signature, await checks.inspect(input));
+      const { commands, authorize } = await prepareChecks(input, checks);
+      const result = completion(input, body, signature, commands);
       if (existing && (!isDeepStrictEqual(result.verification, existing.verification)
         || existing.headOid !== result.headOid || existing.baseOid !== result.baseOid
         || existing.policyKey !== result.policyKey || existing.reviewedHeadOid !== result.reviewedHeadOid)) {
         throw new FactoryCheckError("The verification receipt no longer matches this launch.");
       }
-      await input.authorize();
+      await authorize();
       return result;
     }
 

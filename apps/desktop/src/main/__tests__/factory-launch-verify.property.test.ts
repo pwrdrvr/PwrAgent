@@ -46,7 +46,7 @@ async function fixture() {
     },
   };
   const checks: FactoryCheckPorts = {
-    inspect: async () => [["test"], ["lint"], ["build"]],
+    prepare: async () => ({ commands: [["test"], ["lint"], ["build"]], confirm: async () => {} }),
     run: vi.fn(async () => ({ exitCode: 0, stdout: "Passed", stderr: "" })),
   };
   const file = path.join(evidenceDir, "verify", createHash("sha256").update(input.claimId).digest("hex"), "result.json");
@@ -179,7 +179,7 @@ it("resolves the Windows pnpm shim to a trusted Node entry point without a shell
 
 it("does not send inspection stderr into the scheduler or SQLite on failure", async () => {
   const { input, checks, open, file } = await fixture();
-  checks.inspect = async () => { throw new Error("Command failed: git show\nprivate fixture stderr"); };
+  checks.prepare = async () => { throw new Error("Command failed: git show\nprivate fixture stderr"); };
   const result = await open().advance(input);
   expect(result.status).toBe("blocked");
   expect(JSON.stringify(result)).not.toContain("private fixture");
@@ -205,12 +205,15 @@ it.each([0, 1, 3])("dismissal after %i checks prevents further commands and a Ve
   const { owner } = automaticFixture().ports;
   let dismissed = false;
   const ran: string[] = [];
-  checks.inspect = async () => {
-    if (ran.length === after) dismissed = true;
-    return [["test"], ["lint"], ["build"]];
+  const prepare = checks.prepare;
+  checks.prepare = async target => {
+    const plan = await prepare(target);
+    if (after === 0) dismissed = true;
+    return plan;
   };
   checks.run = async (_cwd, args) => {
     ran.push(args[0]!);
+    if (ran.length === after) dismissed = true;
     return { exitCode: 0, stdout: "Passed", stderr: "" };
   };
   const validated: (string | undefined)[] = [];

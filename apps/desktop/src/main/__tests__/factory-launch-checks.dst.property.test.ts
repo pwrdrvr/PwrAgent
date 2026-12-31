@@ -27,9 +27,9 @@ it("never certifies partial commands or a revocation observed before the final a
           approvedAt = started.length;
         },
       }, {
-        inspect: async () => {
+        prepare: async () => {
           await tick("inspect");
-          return plan;
+          return { commands: plan, confirm: () => tick("confirm checkout") };
         },
         run: async (_cwd, [arg]) => {
           started.push(arg);
