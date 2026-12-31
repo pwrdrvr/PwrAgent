@@ -1256,15 +1256,19 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     // A message redirected by operator policy uses the call ID to identify
     // its To-do card. Unkeyed messages remain independent sends.
     const useRetryKey = needsReceipt || (name === "send_message_to_thread" && key !== undefined);
-    if (modern && useRetryKey && (typeof key !== "string" || !key.trim() || key.length > 256)) {
-      // A deferred call can have both invalid arguments and no retry key.
-      // Report the authorized target's input error without dispatching it.
+    const invalidRetryKey = modern && useRetryKey && (typeof key !== "string" || !key.trim() || key.length > 256);
+    // Validate the authorized operation after removing the transport key.
+    // A client can skip local validation, and normalization can drop unknown
+    // fields before the owner compares a retry with its original operation.
+    if ((modern && needsReceipt) || invalidRetryKey) {
       const [tool] = catalog.router.buildMcpTools(new Set([name]));
       if (tool) {
         const validate = await prepareJsonSchemaValidator(tool.inputSchema);
         const problem = validate(args ?? {});
         if (problem) return invalidMcpArguments(`Invalid arguments for ${name}: ${problem}`);
       }
+    }
+    if (invalidRetryKey) {
       const field = `params._meta["${MCP_IDEMPOTENCY_KEY}"]`;
       return forbiddenMcpResponse(
         `Pass a unique nonblank string of up to 256 characters in ${needsReceipt ? "the idempotencyKey argument or " : ""}${field}. Reuse it only to retry the same operation.`,
