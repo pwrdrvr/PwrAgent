@@ -5,6 +5,13 @@ says when to read this document. Relative links were updated for this location.
 
 ## Capturing ACP Protocol Transcripts
 
+For Antigravity, use a new disposable conversation for protocol experiments.
+To inspect an operator's active parent or worker, use the owning instance's
+existing replay and logs. A separate `agy acp` process can resume a conversation
+on `session/load` even when the client sends no prompt. During a December 31
+investigation, those loads overlapped two canceled tool steps in the original
+executor. The logs establish the overlap but cannot establish causation.
+
 `scripts/capture-acp-transcript.mjs` drives a real ACP agent over stdio the
 way `AcpAgentClient` does — same `initialize` params, `session/new`, one
 `session/prompt` — and writes every JSON-RPC frame in both directions to

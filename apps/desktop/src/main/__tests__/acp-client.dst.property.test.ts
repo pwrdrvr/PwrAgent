@@ -508,6 +508,119 @@ describe("AcpAgentClient DST", () => {
     expect(runtimeStateCallbacksAfterDispose).toBe(0);
   });
 
+  // A provider failure must settle the owning turn exactly once, even if the
+  // RPC stays open. A late reply cannot complete a different turn.
+  it.each([
+    "end_turn", "silent", "steered", "recovered", "cancelled", "stop",
+    "handoff", "unconfirmed", "unconfirmed-end", "tool-progress",
+  ] as const)(
+    "settles an Antigravity executor warning according to subsequent progress (%s)",
+    async (outcome) => {
+      const store = new MemoryAcpSessionStore();
+      const original = deferred<unknown>();
+      const replacement = deferred<unknown>();
+      const prompts = [original, replacement, deferred<unknown>()];
+      const transport = new ScheduledAcpTransport({
+        onRequest: (method) => method === "session/prompt" ? prompts.shift()?.promise : undefined,
+      });
+      const events: string[] = [];
+      const timers = new Set<() => void>();
+      const client = new AcpAgentClient({
+        backendId: "acp:antigravity",
+        store,
+        transport,
+        supportsTurnSteering: true,
+        scheduleExecutorExpiry: (expire) => {
+          timers.add(expire);
+          return () => timers.delete(expire);
+        },
+        onPromptError: ({ error }) => { events.push((error as Error).message); },
+        onSessionUpdate: ({ update }) => {
+          if (update.kind === "turn_finished") events.push(String(update.stopReason ?? "completed"));
+        },
+      });
+      const drain = () => new Promise<void>((resolve) => setImmediate(resolve));
+      try {
+        await client.initialize();
+        const session = await client.startSession({ cwd: "/tmp/dst-acp", executionMode: "default" });
+        const { sessionId } = session;
+        const emit = (update: Record<string, unknown>) => transport.emitNotification("session/update", {
+          sessionId: session.agentSessionId ?? sessionId, update,
+        });
+        await client.startPrompt({ sessionId, prompt: "first", turnId: "first" });
+        const steered = outcome === "steered";
+        const unconfirmed = outcome === "unconfirmed" || outcome === "unconfirmed-end";
+        const handoff = outcome === "handoff" || unconfirmed;
+        const steer = () => client.steerSession({
+          sessionId, text: "second", content: [{ type: "text", text: "second" }], interjectionId: "next",
+        });
+        if (steered) {
+          const receipt = steer();
+          original.resolve({ stopReason: "end_turn" });
+          await drain();
+          emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Working" } });
+          await expect(receipt).resolves.toEqual({ delivery: "currentTurn" });
+        }
+        emit({ sessionUpdate: "tool_call", toolCallId: "done", title: "Saved", status: "completed" });
+        const receipt = handoff ? steer().then(() => "accepted", () => "rejected") : undefined;
+        if (handoff) await drain();
+        if (unconfirmed) {
+          original.resolve({ stopReason: "end_turn" });
+          await drain();
+        }
+        const index = steered ? 632 : 625;
+        const warning = `⚠ agent executor error: expected pending tool step at index ${index}, got status CORTEX_STEP_STATUS_CANCELED`;
+        for (const text of [warning.slice(0, 24), warning.slice(24)]) {
+          emit({ sessionUpdate: "agent_message_chunk", messageId: `step-${index + 1}`, content: { type: "text", text } });
+        }
+        if (outcome === "recovered") {
+          emit({ sessionUpdate: "tool_call", toolCallId: "later", title: "Recovered", status: "completed" });
+          expect(timers.size).toBe(0);
+        }
+        if (outcome === "tool-progress") {
+          emit({ sessionUpdate: "tool_call_update", toolCallId: "active", status: "in_progress" });
+          expect(timers.size).toBe(0);
+        }
+        const silent = steered || outcome === "silent";
+        if (outcome === "stop") await client.cancelSession(sessionId);
+        if (outcome === "handoff") {
+          original.resolve({ stopReason: "end_turn" });
+          await drain();
+          emit({ sessionUpdate: "agent_message_chunk", messageId: "step-630", content: { type: "text", text: "Recovered" } });
+          replacement.resolve({ stopReason: "end_turn" });
+        } else if (outcome === "unconfirmed-end") {
+          replacement.resolve({ stopReason: "end_turn" });
+        } else if (silent || outcome === "stop" || outcome === "unconfirmed") {
+          expect(timers.size).toBe(1);
+          for (const expire of [...timers]) expire();
+        } else {
+          original.resolve({ stopReason: outcome === "cancelled" ? "cancelled" : "end_turn" });
+        }
+        await drain();
+        const failed = silent || outcome === "end_turn" || unconfirmed;
+        const cancelled = outcome === "cancelled" || outcome === "stop";
+        if (handoff) expect(await receipt).toBe(outcome === "handoff" ? "accepted" : "rejected");
+        expect(events).toEqual([failed ? warning : cancelled ? "cancelled" : "completed"]);
+        expect(client.hasActiveTurns()).toBe(false);
+        const sentCancel = silent || outcome === "stop" || outcome === "unconfirmed";
+        expect(transport.requestLog.filter(({ method }) => method === "session/cancel")).toHaveLength(sentCancel ? 1 : 0);
+        expect(client.readReplay(sessionId).entries).toContainEqual(expect.objectContaining({ id: "done", status: "completed" }));
+        if (failed) {
+          expect(store.getSession("acp:antigravity", sessionId)?.lastError).toBe("Antigravity reported an executor error.");
+        }
+        if (silent) {
+          await client.startPrompt({ sessionId, prompt: "continue", turnId: "next" });
+          (steered ? replacement : original).resolve({ stopReason: "end_turn" });
+          await drain();
+          expect(events).toEqual([warning]);
+          expect(client.hasActiveTurns()).toBe(true);
+        }
+      } finally {
+        await client.dispose();
+      }
+    },
+  );
+
   it("rejects pending Antigravity steerSession handoff on dispose() instead of hanging forever", async () => {
     const store = new MemoryAcpSessionStore();
     const clock = 1_700_000_000_000;

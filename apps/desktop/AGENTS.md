@@ -146,6 +146,8 @@ Answer agent wire-behavior questions with a capture, not source reading or the
 committed `*-build.json` fixtures. Keep raw account captures under `.local/` and
 never commit them. Before capturing ACP or Codex account protocol, or changing
 ACP session lifetime, read [docs/protocol-captures.md](docs/protocol-captures.md).
+For Antigravity diagnostics, never run a separate `session/load` against a
+live parent or worker. Read the owner's replay or use a disposable session.
 
 ## Thread Row Density and X-ray
 
