@@ -578,6 +578,19 @@ describe("a budget hold against the live budget", () => {
     }));
   });
 
+  it.each([
+    [465, "room"], [465.01, "short"], [500, "short"],
+  ])("agrees with the ledger when $%s of $500 is used and the turn needs exactly $35", (usedUsd, state) => {
+    const refused = hold(factoryDailyLimitRefusalReason({ needUsd: 35, remainingUsd: 25, limitUsd: 60, source: "default" }, true));
+    expect(factoryBudgetHold(refused, { budget: budget(0, usedUsd, [{ source: "repository", usd: 500 }]) }, NOW)?.state).toBe(state);
+  });
+
+  it("treats a turn that needs the whole limit as one that fits a new day", () => {
+    const refused = hold(factoryDailyLimitRefusalReason({ needUsd: 35, remainingUsd: 25, limitUsd: 60, source: "default" }, true));
+    expect(factoryBudgetHold(refused, { budget: budget(0, 1, [{ source: "machine", usd: 35 }]) }, NOW)?.state).toBe("short");
+    expect(factoryBudgetHold(refused, { budget: budget(0, 0, [{ source: "machine", usd: 35 }]) }, NOW)?.state).toBe("room");
+  });
+
   it("does not compare a peer's branch with this machine's budget", () => {
     const run: FactoryWorkflowRun = { backend: "codex", threadId: "t", workflowId: "pr-late", done: [], resumedGates: [], updatedAt: NOW,
       heldUntil: MIDNIGHT, log: [{ at: NOW, stepId: "review", stepLabel: "/review", event: "note",
