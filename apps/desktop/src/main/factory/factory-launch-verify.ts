@@ -8,7 +8,8 @@ import {
   type FactoryWorkflowCompletedStep,
 } from "@pwragent/shared/factory-workflow";
 import type { FactoryLaunchInput, FactoryLaunchResult } from "../factory-automatic-scheduler";
-import { FactoryCheckError, factoryLaunchChecks, insideDirectory, type FactoryCheckPorts, type FactoryCheckTarget } from "./factory-launch-checks";
+import { factoryLaunchChecks, type FactoryCheckPorts, type FactoryCheckTarget } from "./factory-launch-checks";
+import { FactoryCheckError, insideDirectory } from "./factory-launch-inputs";
 
 export interface FactoryRecoveryVerifyInput extends FactoryCheckTarget {
   claimId: string;

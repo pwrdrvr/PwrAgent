@@ -50,11 +50,13 @@ function simulation(schedule = async (_label: string) => {}, input = checkpoint(
       case "remote": return "https://github.com/test/demo.git";
       case "fetch": return "";
       case "rev-parse": return model.base;
-      case "merge-base": return model.base;
       case "diff": return "topic.txt\0";
       case "ls-remote": return (args.includes("refs/heads/main") ? `${model.base}\trefs/heads/main\n` : "") + (model.remote ? `${model.remote}\trefs/heads/topic` : "");
       case "status": return `# branch.oid ${input.headOid}\n# branch.head topic\n` + (model.dirty ? "? mine" : "");
-      case "--no-replace-objects": return "G";
+      case "--no-replace-objects":
+        if (args[1] === "merge-base") return model.base;
+        if (args[1] === "diff") return ":100644 100644 " + model.base + " " + input.headOid + " M\0topic.txt\0";
+        return "G";
       case "show": return "fix(tests): cover publication";
       case "ls-tree": return "";
       case "push":
@@ -79,6 +81,14 @@ function simulation(schedule = async (_label: string) => {}, input = checkpoint(
   });
   return { publisher, input, state, model, ports };
 }
+
+it.each(["investigate", "review"])("holds refresh without current %s evidence before touching Git", async (stepId) => {
+  const { input, publisher, model } = simulation();
+  input.step = { id: "rebase", kind: "rebase", label: "Refresh", gate: "auto" };
+  input.item.run!.done = input.item.run!.done.filter(row => row.stepId !== stepId);
+  await expect(publisher().advance(input)).resolves.toMatchObject({ status: "blocked", reason: expect.stringContaining(stepId) });
+  expect(model.starts).toBe(0);
+});
 
 it.each(["open_pr", "rebase", "uncertain"] as const)("reads only the original claim after a policy and base change (%s)", async (kind) => {
   const { publisher, input, state, model } = simulation();

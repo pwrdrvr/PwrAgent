@@ -1,5 +1,6 @@
 import { isAcceptableBranchName } from "./app-server/thread-git-action-rules";
 import { defaultThreadGitRunner, type ThreadGitRunner } from "./app-server/thread-git-actions";
+import { assertTrustedLaunchSigner, launchInputs } from "./factory/factory-launch-inputs";
 import { createScopedSshResolver, resolveGitHubFetchUrl, type GitHubRepoRef } from "./pr-status/git-remote";
 
 interface LaunchHead {
@@ -103,7 +104,7 @@ export async function readFactoryLaunchRemote(input: FactoryLaunchTarget, git: T
 }
 
 // Refresh the configured remote even when the local tracking ref appears current.
-// Unrelated upstream changes invalidate evidence but do not justify rewriting the branch.
+// A new base first invalidates the claim. Rewriting requires review of that exact range.
 export async function refreshFactoryLaunchBase(
   input: FactoryLaunchTarget,
   git: ThreadGitRunner = defaultThreadGitRunner,
@@ -115,23 +116,17 @@ export async function refreshFactoryLaunchBase(
   const baseOid = await fetchBase(input, git);
   const { worktreePath: cwd, headOid } = input;
   if (baseOid !== input.baseOid) return { headOid, baseOid };
-  const fork = (await git(cwd, ["merge-base", headOid, baseOid])).trim();
-  if (fork === headOid || !oid.test(fork)) throw new Error("No work commits ahead of the delivery base.");
-  const paths = async (tip: string) => (await git(cwd, [
-    "diff", "--no-renames", "--name-only", "-z", fork, tip, "--",
-  ])).split("\0").filter(Boolean);
-  const changed = new Set(await paths(headOid));
-  if (!changed.size) throw new Error("There are no changes to publish on this branch.");
-  if (fork === baseOid) return { headOid, baseOid };
-  if (!(await paths(baseOid)).some((path) => changed.has(path))) return { headOid, baseOid };
+  const { staleConfiguration, overlap } = await launchInputs(input, (path, args) => git(path, ["--no-replace-objects", ...args]));
+  if (!staleConfiguration && !overlap) return { headOid, baseOid };
 
   // Do not re-sign unsigned work or silently discard merge resolutions.
+  await assertTrustedLaunchSigner(cwd, git);
   await assertFactoryLaunchSignatures(input, git);
   if ((await git(cwd, ["rev-list", "--merges", "--max-count=1", `${baseOid}..${headOid}`])).trim()) {
     throw new Error("Preserve local merge resolutions by refreshing this branch manually.");
   }
   if (await readFactoryLaunchRemote(input, git)) {
-    throw new Error("This branch is already on the remote. Reconcile it before rewriting any commits.");
+    throw new Error("This branch is already on the remote. Have the owner integrate the trusted base without rewriting published history, then repeat the checks.");
   }
   await input.authorize();
   await beforeRebase?.();
@@ -146,6 +141,7 @@ export async function refreshFactoryLaunchBase(
   const after = (await git(cwd, ["rev-parse", "--verify", "HEAD"])).trim();
   if (!oid.test(after) || after === baseOid) throw new Error("No work remains after refreshing the branch.");
   await cleanHead({ ...input, headOid: after }, git);
+  await assertFactoryLaunchSignatures({ ...input, headOid: after }, git);
   return { headOid: after, baseOid };
 }
 
