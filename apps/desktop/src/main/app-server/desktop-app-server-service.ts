@@ -6352,6 +6352,7 @@ class DesktopAppServerService {
       acceptStoppedTurn: ({ backend, threadId }, turnId) =>
         this.factoryStoppedTurns.accept(buildThreadIdentityKey(backend, threadId), turnId),
       confirm: (item, selected, reservation) => this.confirmFactoryLaunch(item, selected, reservation),
+      notifyFailure: notice => getThreadTodoService().raiseFactoryNotice(notice),
       failed: (error) => logDebug("Factory launch observation failed", { error: String(error) }),
     });
     this.factoryLaunchScheduler = scheduler;

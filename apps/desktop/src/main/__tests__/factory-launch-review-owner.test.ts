@@ -216,6 +216,32 @@ it("honors a saved review opt-out before admitting any repair", async () => {
   } finally { await close(); }
 });
 
+it.each(["repair", "limit"])("keeps a refused %s receipt without rearming, resubmitting or retaining busy state", async kind => {
+  const { registry, owner, input, overlayStore, spend, codexClient, close, reservations } = await ownerFixture();
+  try {
+    if (kind === "repair") overlayStore.recordAgentReviewRepair(thread, "fix");
+    else for (const turnId of ["one", "two", "three"]) expect(overlayStore.claimAgentReview({ ...thread, turnId })).toBeUndefined();
+    const budget = overlayStore.readAgentReviewBudget(thread);
+    const claim = vi.spyOn(overlayStore, "claimAgentReview");
+    const settle = vi.fn(async (_actualUsd: number) => {});
+    spend.reserveSpend.mockResolvedValue(settle);
+    const first = await owner().advance(input);
+    expect(first).toMatchObject({ status: "blocked", reason: expect.stringContaining(kind === "repair" ? "after a review-fix" : "limit") });
+    expect(registry.threadSettleBusy(thread)).toBeFalsy();
+    expect(reservations.some(reservation => reservation.ownsReservation())).toBe(false);
+    expect(await owner().advance({ ...input, resume: true })).toEqual(first);
+    expect(claim).toHaveBeenCalledOnce();
+    expect(claim.mock.calls[0]![0]).toEqual({
+      ...thread, turnId: "audit", diff: JSON.stringify([input.worktreePath, input.baseOid, input.headOid]),
+    });
+    expect(overlayStore.readAgentReviewBudget(thread)).toEqual(budget);
+    expect(settle.mock.calls).toEqual([[0]]);
+    expect(spend.reserveSpend).toHaveBeenCalledOnce();
+    expect(codexClient.lastStartThreadParams).toBeUndefined();
+    expect(codexClient.startTurnCallCount).toBe(0);
+  } finally { await close(); }
+});
+
 it.each([false, true])("only a review against the requested base covers the same head (moved=%s)", async (moved) => {
   const { registry, reviews, owner, input, cwd, codexClient, close } = await ownerFixture();
   try {
@@ -228,7 +254,13 @@ it.each([false, true])("only a review against the requested base covers the same
       context: { workspacePath: cwd, headCommit: input.headOid, baseCommit: input.baseOid,
         baseBranch: moved ? "a".repeat(40) : input.baseOid },
     });
-    expect(await owner().advance(input)).toMatchObject({ status: moved ? "running" : "blocked" });
+    const first = await owner().advance(input);
+    expect(first).toMatchObject({ status: moved ? "running" : "blocked" });
+    if (!moved) {
+      expect(first).toMatchObject({ reason: expect.stringContaining("already covered") });
+      expect(await owner().advance({ ...input, resume: true })).toEqual(first);
+      expect(registry.threadSettleBusy(thread)).toBeFalsy();
+    }
     expect(codexClient.startTurnCallCount).toBe(moved ? 1 : 0);
   } finally { await close(); }
 });

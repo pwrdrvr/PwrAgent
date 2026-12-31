@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import { isPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import type { FactoryLaunchInput } from "../factory-automatic-scheduler";
+import { FactoryReviewRefused } from "./factory-launch-failure";
 import type { LaunchAttempt, LaunchTerminal } from "./factory-launch-review-ports";
 
 interface Settlement {
@@ -70,6 +71,9 @@ export function launchJournal(evidenceDir: string) {
       while (refunded && !record(`${id}.unsent-${refunds}`, true)) refunds++;
       rmSync(file(id));
     },
+    refuse(input: FactoryLaunchInput, refusal: FactoryReviewRefused) {
+      record(key(input, 0) + ".refused", { headOid: input.headOid, refusal: refusal.refusal });
+    },
     accept(input: FactoryLaunchInput, attempt: LaunchAttempt) {
       if (!attempt.turnId || isPendingTurnId(input.threadId, attempt.turnId)
         || (attempt.reviewThreadId && isPendingTurnId(attempt.reviewThreadId, attempt.turnId))
@@ -83,6 +87,10 @@ export function launchJournal(evidenceDir: string) {
       const claim = read<string>(id);
       if (claim === undefined) return undefined;
       const receipt = read<LaunchAttempt & { models?: FactoryLaunchInput["automation"]["models"] }>(id + ".start");
+      if (!receipt && round === 0 && input.step.kind === "review" && claim === binding(input)) {
+        const denied = read<{ headOid: string; refusal: FactoryReviewRefused["refusal"] }>(id + ".refused");
+        if (denied?.headOid === input.headOid) throw new FactoryReviewRefused(denied.refusal);
+      }
       const models = input.reconcileOnly ? receipt?.models : input.automation.models;
       if (claim !== binding(input, input.step.id, models) || receipt?.id !== id || receipt.claimId !== input.claimId
         || receipt.round !== round || !receipt.turnId) {

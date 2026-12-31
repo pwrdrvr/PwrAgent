@@ -85,7 +85,7 @@ async function readState(m: BudgetMachine, items: FactoryLocalItem[]) {
   if (!response.ok) throw new Error(response.error.message);
   return response.data as {
     budget: ReturnType<typeof factoryBudgetOutlook>;
-    queue: { needsYou: Record<string, unknown>[]; summary: Record<string, number> };
+    queue: { prePr: Record<string, unknown>[]; needsYou: Record<string, unknown>[]; summary: Record<string, number> };
   };
 }
 
@@ -234,6 +234,9 @@ describe("a branch held by the daily limit", () => {
     const state = await readState(m, [runningItem]);
     expect(state.queue.summary.heldCount).toBe(0);
     expect(state.queue.needsYou).toEqual([]);
+    expect(state.queue.prePr[0]).toMatchObject({
+      agentRunning: true, hold: { step: "/review", until: new Date(MIDNIGHT).toISOString(), reason: run.log![0]!.detail },
+    });
   });
 
   it("keeps hold metadata and heldCount when a review repair round is budget-held while retaining run.running", async () => {

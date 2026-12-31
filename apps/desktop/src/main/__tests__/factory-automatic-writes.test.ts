@@ -1,5 +1,7 @@
 import { expect, it } from "vitest";
 import { SqliteFactoryWorkflowRunStore } from "@pwragent/sqlite-storage/factory-workflow-run-store";
+import { ThreadTodoStore } from "@pwragent/sqlite-storage/thread-todo-store";
+import { ThreadTodoService } from "../thread-todos/thread-todo-service";
 import { reserveFactoryLaunchControl } from "../factory/factory-launch-controls";
 import { createFactoryAutomaticScheduler } from "../factory-automatic-scheduler";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
@@ -58,6 +60,50 @@ it("claims one running turn across two WAL connections, replay and a restart wit
   } finally {
     db.close();
     peer.close();
+    if (previous === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = previous;
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("writes one passive owner notice for a failed launch across duplicate delivery and restart", async () => {
+  const previous = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const { dbPath, tempDir } = createTempStateDb("factory-failure-");
+  const db = StateDb.open(dbPath);
+  try {
+    const { ports, identity, errors } = automaticFixture();
+    const todos = new ThreadTodoService({ store: new ThreadTodoStore(db) });
+    ports.store = new SqliteFactoryWorkflowRunStore(db);
+    const complete = ports.owner.advance;
+    ports.owner.advance = async input => input.step.kind === "review"
+      ? { status: "blocked", reason: "Review refused." } : complete(input);
+    ports.notifyFailure = notice => {
+      todos.raiseFactoryNotice(notice);
+      todos.raiseFactoryNotice(notice);
+    };
+    const { writes } = await measureSqliteWrites(async () => {
+      const owner = createFactoryAutomaticScheduler(ports);
+      owner.request();
+      await owner.drain();
+      owner.dispose();
+      const restart = createFactoryAutomaticScheduler(ports);
+      restart.request();
+      await restart.drain();
+      restart.dispose();
+    });
+    expect(errors).toEqual([]);
+    const cards = todos.list({ status: "open" });
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ ...identity, detail: expect.stringContaining("Review refused.") });
+    expect(cards[0]?.action).toBeUndefined();
+    expectSqliteWriteBudget({
+      scenario: "factory-launch-failure-notice",
+      note: "Investigation and review claim/settlement pairs plus one owner notice. Duplicate delivery and restart write nothing.",
+      writes,
+    });
+  } finally {
+    db.close();
     if (previous === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
     else process.env[SQLITE_WRITE_METRICS_ENV] = previous;
     removeTempStateDbDir(tempDir);

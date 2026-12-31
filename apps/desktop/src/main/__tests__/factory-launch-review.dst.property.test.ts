@@ -29,6 +29,7 @@ it("admits at most one investigation through duplicate delivery, owner restart a
         },
         charge: () => "attempt",
         release() { reserved = false; },
+        refuse() { throw new Error("Unexpected review refusal during investigation"); },
         accept(_input, attempt) { accepted = attempt; },
         attempt: () => accepted,
         terminal: () => callback,

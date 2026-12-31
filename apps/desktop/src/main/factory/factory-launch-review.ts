@@ -4,6 +4,7 @@ import { FactoryLaunchHeld, type FactoryLaunchInput, type FactoryLaunchResult } 
 import { FactoryDispatchRefused, factoryReasoningEffort } from "../app-server/factory-turn-pin";
 import { capableCodingModel } from "./factory-selection-policy";
 import { investigationPrompt, investigationProof } from "./factory-launch-investigation";
+import { FactoryReviewRefused } from "./factory-launch-failure";
 import { launchJournal } from "./factory-launch-review-journal";
 import type { LaunchAttempt, LaunchReviewPorts, LaunchRole } from "./factory-launch-review-ports";
 
@@ -157,6 +158,7 @@ async function dispatch(
       } else {
         await settle(0);
       }
+      if (role === "review" && cause instanceof FactoryReviewRefused) journal.refuse(input, cause);
       // A pause can offer the same claim again. A denial stays denied.
       if (cause instanceof FactoryLaunchHeld) {
         journal.release(input, round, true);
