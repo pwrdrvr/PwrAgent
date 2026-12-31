@@ -206,8 +206,8 @@ it.runIf(process.env.PWF3_ADMISSION_SWEEP === "1")("reproduces the conditional w
   // THREADS_CORE 24 adds one MCP Events selector, 23 one usage window selector, and 22 one saved chart selector.
   // Git 4 / CONNECT 21 add six review selectors.
   // A marked materialization, a voice start action, an identified card and a thread-page cursor.
-  // CONNECT 26 adds a read-only Factory board request.
-  expect(nonMinimal).toBe(4388);
+  // CONNECT 26 adds a read-only Factory board request. CONNECT 27 adds the opted-in call.
+  expect(nonMinimal).toBe(4389);
   expect(result).toEqual(baseline);
 });
 

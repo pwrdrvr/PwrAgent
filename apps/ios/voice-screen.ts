@@ -43,6 +43,7 @@ const TOOLS: Record<string, string> = {
   list_waiting: "Checking what waits on you", read_waiting: "Reading a request", ask_for_approval: "Preparing a question", answer_question: "Sending your answer",
   mark_todo_done: "Closing a to-do", list_attention_threads: "Checking your threads", search_threads: "Looking for a thread", search_federation_threads: "Looking for a thread",
   read_thread: "Reading the thread", get_thread_status: "Checking the thread", open_thread: "Opening the thread", send_message_to_thread: "Sending your message",
+  mutate_thread: "Updating the thread",
   steer_thread: "Guiding the thread", create_instance_thread: "Starting a thread", list_instance_projects: "Checking projects", list_federation_instances: "Checking your computers",
 };
 /** A second drop this soon means that the network cannot hold a call. */
@@ -197,10 +198,19 @@ export class VoiceScreen {
     if (this.host?.id === host.id) this.call?.end();
   }
 
-  private start(earlier?: Pick<VoiceView, "words" | "muted">) {
+  /** Confirm the actual gateway. A change in automatic selection cannot redirect this call. */
+  fullCall() {
+    const host = this.port.computer();
+    if (this.running || typeof host === "string") return;
+    return { name: this.port.name(host), start: () => {
+      if (!this.running && !this.platform.hidden() && this.port.computer() === host) this.start(undefined, host);
+    } };
+  }
+
+  private start(earlier?: Pick<VoiceView, "words" | "muted">, authorized?: Computer) {
     if (this.running) return this.show();
     this.previous = earlier ? this.call?.diagnostics() : undefined;
-    const host = earlier && this.host ? this.host : this.port.computer();
+    const host = earlier && this.host ? this.host : authorized ?? this.port.computer();
     this.request = this.problem = undefined;
     this.drawn = {};
     this.asks.replaceChildren();
@@ -219,7 +229,7 @@ export class VoiceScreen {
     if (earlier?.muted) call.mute(true);
     this.paint(call.view);
     call.viewing(this.placeNow());
-    void call.start(!!earlier);
+    void call.start(!!earlier, !!authorized);
   }
 
   private changed(view: VoiceView) {
@@ -265,7 +275,7 @@ export class VoiceScreen {
     this.view = view;
     const { state, tool } = view, over = state === "ended";
     const name = this.host ? this.port.name(this.host) : "";
-    this.part("computer").textContent = name && "Through " + name;
+    this.part("computer").textContent = name && "Through " + name + (view.fullLaunch && !over ? " · Full Access" : "");
     const label = state === "tool" && tool ? TOOLS[tool.name] ?? STATES.tool : STATES[state];
     if (this.drawn.state !== label) this.heading.textContent = this.drawn.state = label;
     this.page.dataset.state = this.strip.dataset.state = state;

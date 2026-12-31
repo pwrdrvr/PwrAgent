@@ -290,8 +290,32 @@ The phone's worker differs from the desktop Director's:
   A phone paired to read only gets no tool that acts.
 - Every call passes [`PhoneVoiceCall`](../apps/desktop/src/main/native-voice/phone-voice-call.ts).
   It checks the phone's live grant on the named computer, passes only listed
-  arguments, starts threads with default access, and leaves out computers that
-  do not share their threads with this phone.
+  arguments, and leaves out computers that do not share their threads with this phone.
+- The private Director uses Codex dynamic tools even when ordinary agents
+  connect to PwrAgent through MCP. The phone gets `create_instance_thread`
+  for both the gateway and its peers. It never needs a second local handoff tool.
+  It gets a narrow `mutate_thread` for settling and bringing back an identified
+  thread. The phone must have looked it up, confirmed visibility and retained
+  manage access to that exact owner. The owner still refuses busy settlements.
+
+| Operation | Messaging agent | Phone Director |
+| --- | --- | --- |
+| Search and read | Agent tools and contact permissions | Read tools on shared computers |
+| Send and steer | Messaging origin and turn permissions | Acting pairing plus destination send grant |
+| Start a thread | Handoff or federation creation, subject to the agent ceiling and contact permissions | Exact project and manage grant, with one-use owner admission |
+| Full Access | Contact policy, escalation warning and caller ceiling | Confirmed call on CONNECT 27, explicit Full Access argument, visible phone |
+| Settle or unsettle | Thread organization permission | Exact thread and owner, manage grant, visible phone |
+| Archive, unlock or change an existing mode | Separate tool permissions | Unavailable |
+
+The normal phone call always chooses Default Access, even on a project
+configured for Full Access. An elevated call only raises the ceiling for
+individual new thread requests. It leaves the worker sandbox, approvals,
+existing thread modes and start cards alone. A new call after a drop uses
+Default Access. Both the phone and gateway need CONNECT 27. A destination
+running the previous admission code rejects a Full Access launch.
+
+Computer selection and placement work as follows.
+
 - An exclusion applies to new starts on every known profile of that machine
   for the call, including a brief reconnect. The final page of a machine
   listing recommends one eligible profile per host. A missing measurement

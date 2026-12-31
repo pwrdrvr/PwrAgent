@@ -2445,6 +2445,7 @@ const voiceCalls = {
   end: [row({ tag: lit("end"), call: voiceCallId }), empty],
   // Both peers must recognize this offer. A matching profile number alone
   // cannot opt a development build into an unfamiliar playback contract.
+  startFullAccess: [row({ tag: lit("startFullAccess"), call: voiceCallId, sdp: voiceSdp, approvals: opt(lit(true)) }), empty],
   startPlayback: [row({ tag: lit("startPlayback"), call: voiceCallId, sdp: voiceSdp, approvals: opt(lit(true)) }), empty],
   resume: [row({ tag: lit("resume"), call: voiceCallId, line: u32, request: integer(1, 0xffffffff) }), empty],
   listen: [row({ tag: lit("listen"), call: voiceCallId, line: u32, after: u32 }), row({
@@ -3445,8 +3446,9 @@ function buildRegistry() {
   // Direct only, like connect.link. A phone that can only read may still talk.
   // The gateway checks this phone's grant again for everything the voice does.
   for (const [tag, [request, response]] of Object.entries(voiceCalls)) {
-    register<unknown>("connect.voice", ProfileId.CONNECT, 3n, request, response, {
-      variant: tag, profileVersion: tag === "startPlayback" || tag === "listen" || tag === "resume" ? Connect.voiceEnding : Connect.voice, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
+    register<unknown>("connect.voice", ProfileId.CONNECT, tag === "startFullAccess" ? 15n : 3n, request, response, {
+      variant: tag, profileVersion: tag === "startFullAccess" ? Connect.voiceLaunch
+        : tag === "startPlayback" || tag === "listen" || tag === "resume" ? Connect.voiceEnding : Connect.voice, requiresConnectIngress: true, allowedCallerRoles: [PeerRole.client],
     });
   }
   const dashboardStream = (event: typeof dashboardChange) => dashboardBatch(refine(event, "matching dashboard", change =>

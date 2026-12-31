@@ -5,7 +5,7 @@ import type { PlacementReport } from "@pwragent/shared/contracts/pwf3-phone-plac
 import type { FederationInstanceDescriptor } from "@pwragent/shared/contracts/federation-tools";
 import type { InboxReply, InboxWireItem, VoiceAsk, VoiceEvent, VoiceThread } from "@pwragent/shared/contracts/pwf3-registry";
 import { getMainLogger } from "../log";
-import { phoneDirectorInstructions, phoneDirectorSpec, phoneDirectorTools, PHONE_VOICE_LABEL, type PhoneDirector, type PhoneToolCall } from "./phone-director";
+import { phoneDirectorInstructions, phoneDirectorSpec, phoneDirectorTools, PHONE_LAUNCH_FIELDS, PHONE_VOICE_LABEL, type PhoneDirector, type PhoneToolCall } from "./phone-director";
 import { SpokenConsent, type ConsentEffect, type PhoneSound } from "./spoken-consent";
 import { isVoiceApproval, planVoiceRequest } from "./voice-request";
 import { mergeCard, mergeQuestion, sameMergeCard, type MergeTarget, type VoiceMerge } from "./voice-merge";
@@ -38,7 +38,7 @@ export type PhoneReach = {
   startDestination?(owner: string | undefined, card: NonNullable<Detail["todo"]>): string | undefined;
   supportsStart?(destination: string): boolean;
   canStart?(destination: string): Promise<boolean>;
-  prepareStart?(id: string, owner: string | undefined, operation: string, live: () => void): {
+  prepareStart?(id: string, owner: string | undefined, operation: string, live: () => void, fullLaunch?: boolean): {
     start: import("../federation/connect-start-admission").PhoneStart;
     close(): void;
   };
@@ -81,15 +81,16 @@ const ARGUMENTS: Record<string, readonly string[]> = {
   list_attention_threads: ["instanceId", "limit"],
   search_threads: ["query", "backend", "instanceId", "includeRemote", "includeArchived", "updatedAfter", "updatedBefore", "contentMode", "limit"],
   get_thread_status: ["backend", "threadId", "instanceId"],
+  mutate_thread: ["backend", "threadId", "instanceId", "settled"],
   read_thread: ["backend", "threadId", "instanceId", "before", "verbatim", "itemId", "textOffset", "textCursor", "limit"],
   list_federation_instances: ["query", "limit", "cursor", "includeLoad"],
   list_instance_projects: ["instanceId", "projectKey", "cursor", "limit"],
   send_message_to_thread: ["backend", "threadId", "instanceId", "prompt", "delivery"],
   steer_thread: ["backend", "threadId", "instanceId", "prompt", "requestId"],
-  create_instance_thread: ["instanceId", "projectKey", "input", "backend", "model", "reasoningEffort", "fastMode", "workMode", "requiredWorkMode", "branchName", "worktreeBase", "environment"],
+  create_instance_thread: PHONE_LAUNCH_FIELDS,
 };
-const THREAD_TOOLS = new Set(["get_thread_status", "read_thread", "send_message_to_thread", "steer_thread"]);
-const NEEDS: Record<string, number> = { send_message_to_thread: SEND, steer_thread: SEND, create_instance_thread: MANAGE };
+const THREAD_TOOLS = new Set(["get_thread_status", "read_thread", "send_message_to_thread", "steer_thread", "mutate_thread"]);
+const NEEDS: Record<string, number> = { send_message_to_thread: SEND, steer_thread: SEND, create_instance_thread: MANAGE, mutate_thread: MANAGE };
 const HIDDEN_FIELDS = new Set(["path", "checkoutPaths", "cwd", "worktreePath", "hostname"]);
 
 class Refusal extends Error {}
@@ -161,6 +162,7 @@ export class PhoneVoiceCall {
     speak(text: string): Promise<void>;
     /** Whether this pairing may act at all. */
     acts: boolean;
+    fullLaunch?: boolean;
     /** Both ends negotiated the playback-aware event stream. */
     canEnd?: boolean;
     /** The person's own switch for spoken approvals, as the call starts. */
@@ -174,7 +176,8 @@ export class PhoneVoiceCall {
   director(): PhoneDirector {
     const { acts, canEnd } = this.port;
     const board = !!this.reach.factory;
-    return { instructions: phoneDirectorInstructions(acts, canEnd, board), tools: phoneDirectorTools(acts), spec: phoneDirectorSpec(acts, canEnd, board),
+    const full = acts && this.port.fullLaunch === true;
+    return { fullLaunch: full, instructions: phoneDirectorInstructions(acts, canEnd, board, full), tools: phoneDirectorTools(acts), spec: phoneDirectorSpec(acts, canEnd, board),
       label: PHONE_VOICE_LABEL, call: (call, forward) => this.tool(call, forward) };
   }
 
@@ -399,7 +402,9 @@ export class PhoneVoiceCall {
     const line = this.placementLine.signal;
     const known = ARGUMENTS[tool];
     if (!known || !phoneDirectorTools(this.port.acts).includes(tool)) throw new Refusal("This tool is unavailable to a phone’s voice call.");
-    if (args.executionMode !== undefined && args.executionMode !== "default") {
+    const full = tool === "create_instance_thread" && this.port.fullLaunch === true && args.executionMode === "full-access";
+    if (full && !this.visibleConfirmed) throw new Refusal("The phone hasn’t confirmed it’s unlocked. This can wait until parked.");
+    if (!full && args.executionMode !== undefined && args.executionMode !== "default") {
       throw new Refusal("More access needs a tap, so it can wait until you’re parked.");
     }
     if (args.attachments !== undefined) throw new Refusal("A voice call can’t attach files.");
@@ -411,13 +416,26 @@ export class PhoneVoiceCall {
     const need = NEEDS[tool] ?? READ;
     this.allow(owner, need);
     const epoch = this.startEpoch;
+    if (tool === "mutate_thread") {
+      const { backend, threadId, settled } = args;
+      if (!instanceId || typeof settled !== "boolean" || typeof backend !== "string" || typeof threadId !== "string"
+        || Object.keys(args).some(name => !known.includes(name))
+        || !this.titles.has(placeKey({ owner, backend, threadId }))) {
+        throw new Refusal("Look up the exact computer and thread first. Only settle and unsettle are available.");
+      }
+      const current = this.reach.inboxCurrent?.(owner);
+      if (!current || !this.visibleConfirmed || !await this.reach.canStart?.(instanceId)
+        || !current() || this.startEpoch !== epoch || this.ended || !this.sound.visible) {
+        throw new Refusal("I couldn’t verify access to that thread.");
+      }
+    }
     if (tool === "create_instance_thread" && this.uncertainStart) throw new Refusal("I didn’t start this one. An earlier start is still unconfirmed.");
     const current = owner && this.reach.pin?.(owner);
     const guard = tool === "create_instance_thread" && instanceId
-      ? this.reach.prepareStart?.(instanceId, undefined, operation ?? randomUUID(), () => this.checkStart(instanceId, epoch)) : undefined;
+      ? this.reach.prepareStart?.(instanceId, undefined, operation ?? randomUUID(), () => this.checkStart(instanceId, epoch), full) : undefined;
     let result: Record<string, unknown>;
     try {
-      await this.shared(owner);
+      if (tool !== "mutate_thread") await this.shared(owner);
       if (owner && need === SEND && current) {
         const { backend, threadId, prompt, requestId, delivery } = args;
         const steer = tool === "steer_thread";
@@ -473,8 +491,8 @@ export class PhoneVoiceCall {
     start?: import("../federation/connect-start-admission").PhoneStart) {
     const passed: Record<string, unknown> = Object.fromEntries(known.filter(name => args[name] !== undefined).map(name => [name, args[name]]));
     // An omitted mode inherits the project's preset, which may be Full Access.
-    // Phone launches always request Default Access, even if the model left it out.
-    if (tool === "create_instance_thread") passed.executionMode = "default";
+    // Pin the authorized mode even if the model left it out.
+    if (tool === "create_instance_thread") passed.executionMode = start?.mode ?? "default";
     if (THREAD_TOOLS.has(tool)) {
       // Without an owner the tool may find the thread on a computer that this phone may not reach.
       if (owner === undefined) {

@@ -1435,6 +1435,7 @@ export type MaterializeDirectoryLaunchpadOptions = {
   /** Only the desktop gateway can supply a phone start. Never accepted from tool arguments. */
   voiceStart?: import("./pwf3-registry").VoiceStart;
   admitPhoneStart?: () => Promise<void>;
+  phoneStartMode?: "default" | "full-access";
   /** Sender only. Revalidate the caller after staging remote input, immediately before sending. */
   beforeDispatch?: () => Promise<void>;
   /** Local host hook for the effective parent, after resolving the draft and before preparing a workspace. */

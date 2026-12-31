@@ -137,6 +137,29 @@ it("starts with one tap, and says the truth about the microphone until the call 
   expect([page.line.ended, page.line.open]).toEqual([true, 0]);
 });
 
+it("requires an explicit choice for this call only, independent of spoken approvals", async () => {
+  const page = await phone({ version: 27, preferences: { voiceApproval: "tap" } });
+  await page.settings("Call with Full Access…", "Cancel");
+  expect(page.line.tags).toEqual([]);
+  await page.press("Call with Full Access…", page.document);
+  expect(page.line.tags).toEqual([]);
+  await page.press("Allow and start call", page.document);
+  expect(page.line.tags).toContain("startFullAccess");
+  expect(page.line.approvals).toBe(false);
+  await page.tell({ kind: "answer", sdp: "v=0\\r\\n" }, { kind: "live" });
+  expect(page.voice.textContent).toContain("Full Access");
+  await page.press("End call");
+  await page.call();
+  expect(page.line.tags.filter(tag => tag.startsWith("start"))).toEqual(["startFullAccess", "startPlayback"]);
+});
+
+it.each([[26, true], [27, false]])("refuses an elevated call at version %i with acting permission %s", async (version, acts) => {
+  const page = await phone({ version, status: { state: "ready", ...(acts && { acts }) } });
+  await page.settings("Call with Full Access…", "Allow and start call");
+  expect(page.line.tags).toEqual(["status", "end"]);
+  expect(page.voice.textContent).toContain("Full Access");
+});
+
 it("asks for no spoken approvals when Settings has them off", async () => {
   const page = await phone({ preferences: { voiceApproval: "tap" } });
   await page.call();

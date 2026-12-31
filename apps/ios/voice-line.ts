@@ -41,6 +41,7 @@ export function voiceLine(viewer: Viewer, version?: (owner: string) => number | 
   }
   return {
     voice: viewer.voice,
+    canLaunchFull: viewer.connect >= Pwf3ConnectVersion.voiceLaunch,
     canEnd: viewer.connect >= Pwf3ConnectVersion.voiceEnding,
     call: async (call: VoiceCall) => decodeVoiceReply(call.tag, await read("connect.voice", encodeVoiceCall(call) as Map<number, DetCbor>)) as never,
     inbox: async <K extends InboxCall["tag"]>(owner: string | undefined, call: Extract<InboxCall, { tag: K }>) =>

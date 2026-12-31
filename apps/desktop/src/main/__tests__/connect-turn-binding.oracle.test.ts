@@ -24,6 +24,7 @@ const phoneConsumers = new Map<string, "direct" | "direct and delegated" | "dele
   // ConnectVoice handles the call and its playback controls at the paired gateway.
   ["connect.voice/status", "direct"],
   ["connect.voice/start", "direct"],
+  ["connect.voice/startFullAccess", "direct"],
   ["connect.voice/startPlayback", "direct"],
   ["connect.voice/pull", "direct"],
   ["connect.voice/listen", "direct"],

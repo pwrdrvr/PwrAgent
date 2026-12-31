@@ -183,7 +183,7 @@ import {
 import { supportsNativeVoice, type NativeVoiceBackend, type NativeVoiceToolCall } from "../codex-app-server/native-voice-protocol";
 import type { DirectorVoiceBackend, NativeVoiceEventPayload } from "../codex-app-server/native-voice-session";
 import { launchOperation } from "../federation/connect-start-admission";
-import type { PhoneDirector } from "../native-voice/phone-director";
+import { phoneToolSpec, type PhoneDirector } from "../native-voice/phone-director";
 import { DirectorVoiceTurn, retireLegacyVoiceManager, VOICE_MANAGER_AGENT_INSTRUCTIONS } from "../native-voice/voice-manager-thread";
 import type { NativeVoiceCapability } from "../../shared/native-voice";
 import { analyzeUsageActivity, usageAnalysisModelBackend } from "./usage-activity-analysis";
@@ -26135,7 +26135,7 @@ export class DesktopBackendRegistry {
       if (!client.startDirectorWorker) throw new Error("This backend does not support Director voice.");
       await this.migrateLegacyVoiceManager();
       const defaults = await this.overlayStore.getLaunchpadDefaults();
-      // A phone's voice starts work with ordinary access, whatever this computer's default is.
+      // A phone's tools-only worker stays sandboxed even when the operator authorized new Full Access threads.
       const mode = phone ? "default" : defaults.executionMode ?? "default";
       const settings = await this.resolveModelSettings("codex", defaults.backend === "codex" ? defaults : {});
       const cwd = resolveActiveProfilePath("director-voice");
@@ -26148,7 +26148,12 @@ export class DesktopBackendRegistry {
         jobMonitorCreationEnabled: false,
         tokenMiserOverride: false,
       }));
-      if (phone) dynamicTools.push(phone.spec);
+      if (phone) {
+        for (const entry of dynamicTools) {
+          if (entry.type === "namespace" && entry.name === PWRAGENT_TOOL_NAMESPACE) entry.tools = entry.tools.map(spec => phoneToolSpec(spec, phone.fullLaunch));
+        }
+        dynamicTools.push(phone.spec);
+      }
       const turn = new DirectorVoiceTurn(emit);
       const handle = await client.startDirectorWorker({
         ...settings,

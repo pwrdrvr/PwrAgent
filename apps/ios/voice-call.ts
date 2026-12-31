@@ -9,6 +9,7 @@ export type VoiceLine = {
   /** Whether that computer knows voice at all. */
   readonly voice: boolean;
   readonly canEnd?: boolean;
+  readonly canLaunchFull?: boolean;
   way?(): Way;
   call<K extends VoiceCall["tag"]>(call: Extract<VoiceCall, { tag: K }>): Promise<VoiceReply<K>>;
   /** The same reads and answers as the inbox on this phone. */
@@ -55,6 +56,7 @@ export type VoiceView = {
   /** The sound broke in a running call. A new call can carry on. */
   dropped?: boolean;
   acts?: boolean;
+  fullLaunch?: boolean;
 };
 
 const ANSWER_MS = 25_000, ICE_MS = 1_500, SOUNDLESS_MS = 15_000, END_MS = 2_000, DIAL_MS = 6_000;
@@ -146,7 +148,7 @@ export class PhoneCall {
   diagnostics() { return this.route.describe(this.platform.now(), this.line?.way?.()); }
 
   /** A tap starts the first call. Only a dropped live call can request a replacement. */
-  async start(replacement = false): Promise<void> {
+  async start(replacement = false, fullLaunch = false): Promise<void> {
     this.replacement = replacement;
     try {
       this.facts.visible = !this.platform.hidden();
@@ -168,12 +170,16 @@ export class PhoneCall {
       const status = await line.call({ tag: "status" });
       if (this.over) return;
       if (status.state !== "ready") return this.finish(status.detail ?? "Voice isn’t available on that computer.");
-      this.publish({ acts: status.acts === true });
+      if (fullLaunch && (replacement || !line.canLaunchFull || !status.acts)) {
+        return this.finish("Full Access needs an updated computer and permission to start threads.");
+      }
+      this.publish({ acts: status.acts === true, ...(fullLaunch && { fullLaunch }) });
       // Gather fresh candidates after a replacement actually has a network.
       const sdp = await (offered ?? this.offer());
       if (this.over) return;
       this.playback = !!line.canEnd;
-      await line.call({ tag: this.playback ? "startPlayback" : "start", call: this.id, sdp, ...(this.facts.approvals ? { approvals: true as const } : {}) });
+      if (fullLaunch && this.platform.hidden()) return this.finish("Start a new call with Full Access when you’re ready.");
+      await line.call({ tag: fullLaunch ? "startFullAccess" : this.playback ? "startPlayback" : "start", call: this.id, sdp, ...(this.facts.approvals ? { approvals: true as const } : {}) });
       if (this.over) return;
       this.timer(() => { if (!this.attached) this.finish("Voice didn’t connect. Check the phone’s connection and try again."); }, ANSWER_MS);
       this.sample();

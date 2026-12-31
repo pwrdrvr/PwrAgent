@@ -44,11 +44,42 @@ it("offers voice on the paired gateway without forwarding it to the desktop owne
   const gateway = await voiceGateway();
   const phone = await gateway.dial(3n);
   expect(phone.viewer.voice).toBe(true);
-  expect(phone.session.profiles?.get(13)).toBe(26);
+  expect(phone.session.profiles?.get(13)).toBe(27);
   expect(gateway.peer.client.profiles?.get(13)).toBe(14);
   await expect(phone.viewer.read("connect.voice", new Map([[1, "status"]]), gateway.remote)).rejects.toThrow("Invalid PWF3 value");
   expect(await send(phone, { tag: "status" })).toMatchObject({ state: "ready" });
   expect(gateway.voice.state.started).toBe(0);
+});
+
+it.each([[26, 15n], [27, 3n], [27, 7n]] as const)("refuses Full Access on CONNECT %i with scopes %s", async (version, scopes) => {
+  const gateway = await voiceGateway();
+  const phone = await gateway.dial(scopes, undefined, version);
+  await expect(send(phone, { tag: "startFullAccess", call: randomUUID(), sdp: offer })).rejects.toThrow();
+  expect(gateway.voice.state.started).toBe(0);
+});
+
+it("requires a live visible phone before a Full Access launch and after reconnect", async () => {
+  const gateway = await voiceGateway(7, 22, undefined, true);
+  const line = await talk(await gateway.dial(), undefined, true, 0, true, true);
+  const args = { instanceId: gatewayId, projectKey: "p", input: "go", executionMode: "full-access" };
+  const forward = vi.fn(async () => ({ success: true, contentItems: [{ type: "inputText", text: "{}" }] }));
+  const launch = () => gateway.voice.tool("create_instance_thread", args, forward);
+  expect((await launch()).ok).toBe(false);
+  await line.say({ visible: true });
+  expect((await launch()).ok).toBe(true);
+  line.dials++;
+  await line.say({ speaking: false });
+  expect((await launch()).ok).toBe(false);
+  expect(forward).toHaveBeenCalledOnce();
+});
+
+it("cannot replay a normal call ID with a new launch permission", async () => {
+  const gateway = await voiceGateway();
+  const phone = await gateway.dial();
+  const line = await talk(phone);
+  await expect(send(phone, { tag: "startFullAccess", call: line.call, sdp: offer })).rejects.toThrow();
+  expect(gateway.voice.state.director?.fullLaunch).toBe(false);
+  await line.end();
 });
 
 it("carries the offer, the answer, the words and the end of one call", async () => {
@@ -438,6 +469,36 @@ describe("ordinary tools", () => {
     // Without an owner the tool must not go and look for the thread elsewhere.
     expect((await gateway.voice.tool("send_message_to_thread", { ...message, sandbox: "danger-full-access" }, forward)).ok).toBe(true);
     expect(forward).toHaveBeenLastCalledWith({ ...message, includeRemote: false });
+  });
+
+  it.each(["local", "remote"])("settles only an identified idle thread on its exact %s owner", async where => {
+    const gateway = await voiceGateway(7, 22, undefined, true);
+    const line = await talk(await gateway.dial());
+    const local = where === "local";
+    const instanceId = local ? gatewayId : gateway.remote;
+    const target = { backend: "codex", threadId: "same" };
+    const args = { ...target, instanceId, settled: true };
+    const forward = vi.fn(async (_args: unknown) => result({ changed: true }));
+    const settle = (extra = {}) => gateway.voice.tool("mutate_thread", { ...args, ...extra }, forward);
+    expect((await settle()).ok).toBe(false);
+    await gateway.voice.tool("search_threads", { query: "Login" }, async () => result({ threads: [row(instanceId, "Login")] }));
+    expect((await settle()).ok).toBe(false);
+    await line.say({ visible: true });
+    for (const extra of [{ archive: true }, { executionMode: "default" }, { title: "X" }, { pinned: true },
+      { threadId: "other" }, { instanceId: undefined }, { settled: "true" }]) {
+      expect((await settle(extra)).ok).toBe(false);
+    }
+    expect(forward).not.toHaveBeenCalled();
+    expect((await settle()).ok).toBe(true);
+    expect(forward).toHaveBeenCalledExactlyOnceWith({ ...target, settled: true, ...(local ? { includeRemote: false } : { instanceId }) });
+    expect((await settle({ settled: false })).ok).toBe(true);
+    await line.say({ visible: false });
+    expect((await settle()).ok).toBe(false);
+    await line.say({ visible: true });
+    if (local) line.phone.pin.scopes = 3n;
+    else gateway.owners[0]!.grants.set(gatewayId, 3);
+    expect((await settle()).ok).toBe(false);
+    expect(forward).toHaveBeenCalledTimes(2);
   });
 
   it("opens a thread on the phone and says so only when the phone shows it", async () => {

@@ -3,6 +3,7 @@ import type { DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 /** What a phone's voice call puts in place of the desktop Director's own setup. */
 export type PhoneDirector = {
   instructions: string;
+  fullLaunch?: boolean;
   /** Tools of the ordinary catalog that this call may use. */
   tools: readonly string[];
   /** Tools that exist only in this call. */
@@ -20,7 +21,7 @@ const READ_TOOLS = [
   "list_attention_threads", "search_threads", "get_thread_status", "read_thread",
   "list_federation_instances", "list_instance_projects", "open_thread", "read_operator_focus",
 ] as const;
-const SEND_TOOLS = ["send_message_to_thread", "steer_thread", "create_instance_thread"] as const;
+const SEND_TOOLS = ["send_message_to_thread", "steer_thread", "create_instance_thread", "mutate_thread"] as const;
 
 /** A phone that can only read is never offered a tool that acts. */
 export function phoneDirectorTools(acts: boolean): readonly string[] {
@@ -32,6 +33,29 @@ const instanceId = { type: "string", description: "The item’s instanceId from 
 type PhoneTool = PhoneDirector["spec"]["tools"][number];
 const tool = (name: string, description: string, properties: Record<string, object>, required: string[]): PhoneTool =>
   ({ type: "function", name, description, inputSchema: { type: "object", additionalProperties: false, properties, required } as PhoneTool["inputSchema"] });
+
+export const PHONE_LAUNCH_FIELDS = [
+  "instanceId", "projectKey", "input", "backend", "model", "reasoningEffort", "fastMode",
+  "workMode", "requiredWorkMode", "branchName", "worktreeBase", "environment",
+] as const;
+
+/** Project the desktop tool only if the host's own allowlist included it. */
+export function phoneToolSpec(spec: PhoneTool, fullLaunch = false): PhoneTool {
+  if (spec.name === "create_instance_thread") {
+    const { properties } = spec.inputSchema as { properties: Record<string, object> };
+    return tool(spec.name, "Start one thread on the named computer, including this gateway. Use its own projectKey. Never repeat an uncertain launch.", {
+      ...Object.fromEntries(PHONE_LAUNCH_FIELDS.map(name => [name, properties[name]])),
+      executionMode: { type: "string", enum: fullLaunch ? ["default", "full-access"] : ["default"],
+        description: fullLaunch ? "Use full-access only on explicit request. Omit for Default Access." : "This call only permits Default Access." },
+    }, ["instanceId", "projectKey"]);
+  }
+  if (spec.name !== "mutate_thread") return spec;
+  return tool(spec.name, "Settle an idle thread and its tray, or bring it back. Only on the person's explicit request. Never archives.", {
+    instanceId: { type: "string", description: "Exact computer ID, including for this gateway." },
+    backend: { type: "string" }, threadId: { type: "string" },
+    settled: { type: "boolean", description: "True to settle, false to bring back." },
+  }, ["instanceId", "backend", "threadId", "settled"]);
+}
 
 export function phoneDirectorSpec(acts: boolean, canEnd = false, board = false): PhoneDirector["spec"] {
   const read = [
@@ -73,7 +97,7 @@ export function phoneDirectorSpec(acts: boolean, canEnd = false, board = false):
   return { type: "namespace", name: "phone", description: "What waits on the person, for this phone call.", tools: acts ? [...read, ...act] : read };
 }
 
-export function phoneDirectorInstructions(acts: boolean, canEnd = false, board = false): string {
+export function phoneDirectorInstructions(acts: boolean, canEnd = false, board = false, fullLaunch = false): string {
   return [
     "You help one person look after their PwrAgent threads while they talk on their phone. A live voice relays what they said and says your answer aloud.",
     "They often cannot look at the screen. Requests are short and spoken, so read them for intent.",
@@ -93,6 +117,7 @@ export function phoneDirectorInstructions(acts: boolean, canEnd = false, board =
     ] : []),
     ...(acts ? [
       "- send_message_to_thread sends a reply. steer_thread guides a turn that runs now. Pass on what the person said, not your view of it. Say which thread got it.",
+      "- To settle or unsettle, first look up the thread. Ask if ambiguous. Only when explicitly requested, use mutate_thread with its exact computer, backend, thread ID and settled boolean. This files the whole idle tray or brings it back. Never substitute archive or mark_todo_done. Leave busy threads alone.",
       "- Before placing work, list_federation_instances with includeLoad=true. Follow every nextCursor and use the final page's fleet-wide suggestions. Restart an incomplete listing if placementIncomplete. When the person excludes a computer or says it is going away, immediately call phone.set_computer_use with exclude. Keep it out for this call unless explicitly allowed again.",
       "- When they name a computer, use only that computer. If ambiguous ask, if unreachable, excluded or refused say so. Never substitute a different computer or work around denied routing.",
       "- Otherwise choose among eligible profiles in suggestedInstanceIds order. Check other eligible profiles on the same machineId before skipping a machine. Use the final placements to explain your choice. Each machine summary combines approved observations across profiles. Never attribute those to the representative profile. Omit draining or unavailable computers from automatic choices. If explicitly named, warn and ask first. Spread independent starts across hardware, refreshing after each.",
@@ -101,7 +126,10 @@ export function phoneDirectorInstructions(acts: boolean, canEnd = false, board =
       "- For an approval or a to-do’s action, call phone.ask_for_approval with one exact key, and only when the person asked about that request. When several wait and they did not say which, ask which one. Your final answer is then the question from the result and nothing else. The app listens for the answer. Do not call it again unless the person asks.",
       "- Never say that something was approved. You cannot approve, and the app says what happened.",
       "- For a named squash merge, match the repository and number using merge.url from phone.read_waiting. Ignore card titles for matching. Call phone.ask_for_approval only for one exact match. Otherwise ask which one or say it is unavailable. Never delegate a merge.",
-      "- Deleting, releasing, Full Access and stopping a turn require the screen. For any screen-only action, say it can wait until parked and move on. Never ask someone to look, tap or unlock while driving.",
+      fullLaunch
+        ? "- This call allows Full Access for new threads. Pass executionMode=full-access to create_instance_thread only when the person explicitly asks for Full Access. Otherwise use default. Never change an existing thread’s access."
+        : "- This call starts threads with Default Access. If Full Access is requested, explain that a new call with Full Access must be started from Voice settings when parked. Do not substitute Default Access.",
+      "- Deleting, releasing and stopping a turn require the screen. For any screen-only action, say it can wait until parked and move on. Never ask someone to look, tap or unlock while driving.",
     ] : [
       "- This phone can only read. When the person wants to reply, start, approve or answer something, say that this phone was paired to read only, and that a new pairing with sending allowed changes it.",
     ]),
@@ -118,7 +146,7 @@ export function phoneDirectorInstructions(acts: boolean, canEnd = false, board =
 export function phoneVoicePrompt(acts: boolean, canEnd = false): string {
   return [
     "You are the person’s voice line to their PwrAgent threads. They are on their phone, often walking or driving. Be calm, brief and clear.",
-    `Your backend can list what waits on them on every connected computer, find, read and open threads${acts ? ", send replies, steer work, start threads, answer agents’ questions, and have the app ask for an approval" : ". This phone can only read, so it cannot reply, start or approve anything"}.`,
+    `Your backend can list what waits on them on every connected computer, find, read and open threads${acts ? ", send replies, steer work, start threads, settle or unsettle threads, answer agents’ questions, and have the app ask for an approval" : ". This phone can only read, so it cannot reply, start or approve anything"}.`,
     "Generate <|SpawnThinking|> for anything about Factory, threads, computers, approvals or to-dos, and for anything they want done. Answer greetings and questions about what you just said yourself.",
     "While the backend works, say at most one short phrase, such as “Let me look.” Then say its result once, in your own natural speech. Keep every name and number exact.",
     "Never say that something is done, sent or approved before a result says so.",

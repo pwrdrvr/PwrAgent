@@ -291,9 +291,11 @@ export function createFederationAgentToolsHandler(
         const messageOrigin: AppServerThreadMessageOrigin = options.resolveMessageOrigin
           ? await options.resolveMessageOrigin(caller)
           : { kind: "agent", sourceThread: { backend: caller.backend, threadId: caller.threadId } };
+        // Only this operation can spend the phone's confirmed launch permission.
+        // The Director's sandbox and every other tool keep their original ceiling.
         const checkAccess = async (executionMode: ThreadExecutionMode) => options.operatorApproved
           ? undefined
-          : checkAgentAccessRequest(await options.resolveCallerExecutionMode?.(caller) ?? "default", { executionMode }, "caller",
+          : checkAgentAccessRequest(pageOptions?.phoneStart?.mode ?? await options.resolveCallerExecutionMode?.(caller) ?? "default", { executionMode }, "caller",
               "Propose a start_thread card with add_todo. Pass instanceId, the exact project key as project, and the requested action.executionMode so the operator can review and start it.");
         const explicitRefusal = args.executionMode && await checkAccess(args.executionMode);
         if (explicitRefusal) return failure(explicitRefusal.code, explicitRefusal.message);
@@ -798,7 +800,7 @@ async function createInstanceThread(
     return resolved.response;
   }
   const instance = resolved.instance;
-  if (phoneStart && (instance.instanceId !== phoneStart.ref.destination || args.executionMode !== "default" || args.attachments)) {
+  if (phoneStart && (instance.instanceId !== phoneStart.ref.destination || args.executionMode !== phoneStart.mode || args.attachments)) {
     return failure("forbidden", "The phone’s selected destination or access changed.");
   }
   if (args.attachments && !instance.isLocal) {
@@ -968,7 +970,7 @@ async function createInstanceThread(
   let admittedLocally = false;
   try {
     if (phoneStart) {
-      if (draft.executionMode !== "default") return failure("forbidden", "The phone cannot raise access.");
+      if (draft.executionMode !== phoneStart.mode) return failure("forbidden", "The phone cannot raise access.");
       phoneStart.check();
     }
     response = await backend.materializeDirectoryLaunchpad(
@@ -995,6 +997,7 @@ async function createInstanceThread(
       {
         messageOrigin,
         ...(phoneStart && (instance.isLocal ? {
+          phoneStartMode: phoneStart.mode,
           admitPhoneStart: async () => {
             const refusal = await validatePlacement(effectiveArgs, messageOrigin);
             if (refusal && !refusal.ok) throw Object.assign(new Error(refusal.error.message), { code: E.ERR_SCOPE_DENIED });

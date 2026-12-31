@@ -2532,6 +2532,7 @@ function openDashboard(returnTo?: ReviewReturn) {
     ...settingsPort,
     behind: () => tab === "Inbox" && board.active ? "Factory" : tab,
     voiceHostChanged,
+    fullCall: () => voice.fullCall(),
     computers: () => owners.map(owner => {
       const { host, viewer } = owner, { since, until, problem, way = "cloudflare" } = connectionOf(host);
       return {
