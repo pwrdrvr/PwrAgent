@@ -1159,6 +1159,48 @@ describe("PluginsSettings", () => {
       });
     });
 
+    it.each([false, true])("checks an Events command only on request when saving an edit (tested %s)", async (tested) => {
+      const game = managed({
+        id: "game", displayName: "Game", serverUrl: "", kind: "stdio", authMode: "none",
+        stdio: { command: "/opt/game", args: [], env: [] },
+      });
+      const api = managedApi([game]);
+      const updated = { ...game, updatedAt: 2, stdio: { ...game.stdio!, mcpEvents: true },
+        discovery: { state: "untested" as const, revision: 2 } };
+      api.updateMcpConnection = vi.fn(async () => {
+        vi.mocked(api.listMcpConnections!).mockResolvedValue({ connections: [updated] });
+        return { connectionId: game.id, connection: updated };
+      });
+      api.testMcpStdioConnection = vi.fn(async () => ({
+        ok: true as const, command: "/opt/game", elapsedMs: 100, eventDiscovery: "available" as const, toolCount: 2,
+      }));
+      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
+      await openRowDrawers();
+      fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+      const dialog = within(screen.getByRole("dialog", { name: "Edit connection" }));
+      fireEvent.click(dialog.getByRole("switch", { name: "MCP Events" }));
+      vi.mocked(api.listMcpConnectionTools!).mockClear();
+      if (tested) {
+        fireEvent.click(dialog.getByRole("button", { name: "Test" }));
+        await dialog.findByText(/MCP Events is available/);
+      }
+      fireEvent.click(dialog.getByRole("button", { name: "Save" }));
+      const notice = await screen.findByText(/Game was updated/);
+      expect(api.testMcpStdioConnection).toHaveBeenCalledTimes(tested ? 1 : 0);
+      expect(api.listMcpConnectionTools).not.toHaveBeenCalled();
+      expect(notice).toHaveTextContent(tested ? "MCP Events is available." : /MCP Events.*Test connection/);
+      expect(await screen.findByText(/test to list tools/)).toBeInTheDocument();
+      expect(screen.getByText(/Choose Test connection to list/)).toBeInTheDocument();
+      expect(screen.queryByText(/reading tools/i)).not.toBeInTheDocument();
+      vi.mocked(api.listMcpConnectionTools!).mockResolvedValueOnce({
+        connectionId: game.id, tools: ["look"], fetchedAt: 1, eventDiscovery: "late",
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+      await screen.findByText(/Connection test passed.*MCP Events too late/);
+      expect(api.listMcpConnectionTools).toHaveBeenCalledExactlyOnceWith({ connectionId: game.id, refresh: true });
+      expect(screen.queryByText(/Game was updated/)).not.toBeInTheDocument();
+    });
+
     it("tests a collapsed connection, shows progress, and retries a failure", async () => {
       const api = managedApi([managed()], ["search"]);
       render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);

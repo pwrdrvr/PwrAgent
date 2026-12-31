@@ -6724,10 +6724,20 @@ it.each([
     queuedReply, { op: "settle" }, queuedReply, { op: "link" }, { op: "wait" }, { op: "settle" }]],
   ["a lookup from before an access change answers after it", [
     queuedReply, { op: "settle" }, { op: "refresh" }, { op: "access", access: 3 }, { op: "access", access: 7 }, { op: "type" }, { op: "step" }]],
+  ["the owner goes away while the first of two receipts is being cleared", [
+    queuedReply, { op: "settle" }, queuedReply, { op: "settle" }, { op: "type" },
+    { op: "owner", nth: 0, state: "dispatched" }, { op: "refresh" },
+    { op: "step" }, { op: "step" }, { op: "step" }, { op: "away", away: true }, { op: "settle" }, { op: "away", away: false }]],
   ["the owner was away behind a live gateway", [
     queuedReply, { op: "settle" }, { op: "type" }, { op: "away", away: true }, { op: "away", away: false }]],
 ])("asks again before it sends more when %s", async (_, steps) => {
   await replayFaults(steps, inOrder());
+});
+
+it.each(["missing", "failed", "dispatched"])("stops the next send when a queued reply becomes %s during the save", async state => {
+  // The refresh starts a quiet lookup. Its answer arrives while the second
+  // reply's receipt is being written, before that reply can leave the phone.
+  await replayFaults([queuedReply, { op: "settle" }, { op: "owner", nth: 0, state }, { op: "refresh" }, queuedReply], inOrder());
 });
 
 // DST across the list and the threads: a send, the lookups of a thread and those

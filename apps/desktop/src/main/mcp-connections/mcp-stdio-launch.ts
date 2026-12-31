@@ -599,6 +599,8 @@ export function describeStdioStartFailure(params: {
   timedOut: boolean;
   /** The connection's MCP Events switch. Omit where the operator has none. */
   mcpEvents?: boolean;
+  /** The server advertised Events after fallback, then refused initialize. */
+  lateEvents?: "thread" | "test";
   /** The handshake succeeded, so a later request is what failed. */
   connected?: boolean;
 }): McpStdioLaunchError {
@@ -616,6 +618,18 @@ export function describeStdioStartFailure(params: {
   }
   if (code === "ENOTDIR" || code === "ENOEXEC") {
     return new McpStdioLaunchError("spawn_failed", `${params.command} could not be started (${code}).`);
+  }
+  // The SDK may already have closed stdin and observed exit code 0 by the
+  // time the rejected initialize reaches us. The reply is stronger evidence.
+  if (params.lateEvents && !params.connected && !params.timedOut && answeredWithError(params.error)) {
+    const retry = params.lateEvents === "thread"
+      ? "Ask the user to choose Reconnect in the thread’s PwrAgent MCPs panel, then search again."
+      : "Test again to allow more startup time.";
+    return new McpStdioLaunchError(
+      "no_handshake",
+      `${params.displayName} offered MCP Events too late and rejected the earlier MCP version. ${retry}`,
+      output,
+    );
   }
   const exit = params.transport?.exitStatus;
   if (exit) {

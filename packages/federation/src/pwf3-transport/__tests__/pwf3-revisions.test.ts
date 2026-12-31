@@ -117,6 +117,9 @@ const windowReplyPlain = tuple("replace", windowDigest, undefined, tuple(1, 2), 
 const windowReplySummary = tuple("replace", windowDigest, undefined, tuple(1, 2), [windowDeferredSummary]);
 const preview = { change: "visualizationPreview", profile: 2, floor: 21, grant: 259n, method: "resource.prepare" };
 const snapshot = { ...preview, change: "visualizationSnapshot", floor: 22 };
+const mcpEventDiscovery = { change: "mcpEventDiscovery", profile: 2, floor: 24, grant: 3n, method: "domain.read" };
+const mcpConnection = tuple("game", "Game", undefined, "ready", true, true, tuple("ready", "ready"), 1);
+const mcpReply = (entry: DetCbor) => tuple([]).set(3, tuple(true, "next_turn", undefined, undefined, true, [entry]));
 const previewTarget = tuple("thread", thread);
 const previewReply = tuple(tuple("id", new Uint8Array(32), 1, "chart.html", "text/plain", "owner", 30000, "preview"),
   tuple("prepared", 0));
@@ -166,6 +169,10 @@ const witnesses: Witness[] = [
   { ...snapshot, request: tuple("download", "preview", previewTarget, tuple().set(8, "/chart.html").set(9, "message").set(10, "turn")),
     reply: tuple(tuple("id", new Uint8Array(32), 1, "chart.html", "application/vnd.pwragent.visualization+html", "owner", 30000, "preview"),
       tuple("prepared", 0)) },
+  { ...mcpEventDiscovery, request: decode(conditional["domain.read/mcp.describe"][1]!), reply: tuple([]), plain: true },
+  { ...mcpEventDiscovery, request: decode(conditional["domain.read/mcp.describe"][4]!), reply: tuple([]) },
+  { ...mcpEventDiscovery, request: tuple("mcp.describe", tuple(thread).set(4, true).set(5, true).set(6, true)),
+    reply: mcpReply(new Map(mcpConnection).set(9, tuple("late", "available"))) },
   voiceMerge(false), voiceMerge(true),
   { change: "placement", profile: 13, floor: 24, grant: 15n, method: "connect.placement",
     features: Pwf3CoreFeature.CORE_PHONE_OPERATIONS, request: tuple(), reply: tuple(1, tuple(8, 3, 1), "draining", "wifi") },

@@ -88,17 +88,35 @@ Remote URLs use [Streamable HTTP discovery](mcp-streamable-http.md) independentl
 The **MCP Events** switch on a local command sets `mcp_events = true`.
 It defaults off. With the switch on, **Test** reports whether the server
 offers Events, omits the extension or uses the legacy handshake. **Add server**
-without a prior test reports the same outcome after the form closes. With the
-switch off, a server that rejects `initialize` gets a message naming the switch,
+without a prior test reports the same outcome after the form closes. Saving
+an edit with Events enabled does not start a command to verify it. The row
+waits for **Test connection** to list tools and report the result for that
+test session. With the switch off, a server that rejects `initialize` gets a message naming the switch,
 since a server that speaks only 2026-07-28 needs it even without Events.
 The Settings test, inventory and thread sessions all
 use the same [stdio discovery probe](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio).
 An ordinary probe error or two seconds of silence sends the original SDK
 `initialize`. A distinct request ID isolates late replies. An incompatible
-modern version fails the connection. A package still installing can outlast the
-probe, so an earlier-version result suggests testing again. A successful [server/discover](https://modelcontextprotocol.io/specification/2026-07-28/server/discover)
+modern version fails the connection. A successful [server/discover](https://modelcontextprotocol.io/specification/2026-07-28/server/discover)
 selects 2026-07-28 and puts the version, client identity and capabilities
 on each upstream request. The agent-facing bridge keeps its SDK handshake.
+
+The first install or a slow startup can outlast discovery. A valid Events
+offer, including a late one, gives that launch up to ten seconds to answer
+on its next use. The owner remembers up to 64 launch fingerprints for one
+hour after the last offer. The fingerprint covers the resolved command,
+arguments, working directory and environment entries without secret values.
+It works before a saved connection has an ID. The only shared fact is how
+long to wait. Every process negotiates for itself within its caller's deadline.
+
+Once `initialize` has gone out, a late offer can explain missing tools but
+cannot change the session. **PwrAgent MCPs** identifies which of the thread's
+native MCP and tool search sessions missed the offer. After **Reconnect**,
+the next use opens a new session. Reconnect retires the thread's sessions
+and approvals for that connection and never replays a call. An ACP native
+bridge may only return when the session next loads. A server that ignores
+the probe gets no retry prompt in the thread. Explicit Events searches
+report the missing check alongside any tools the server did offer.
 
 The bridge keeps object outputs intact and wraps other JSON results in
 `structuredContent.value` for the object-only SDK. For example, an array

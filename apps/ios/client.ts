@@ -5349,6 +5349,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     tell = tapped || !!unsettled();
     if (tell) showChecking();
     updateSend();
+    const checkEra = era;
     asking = session;
     askedAt = Date.now();
     clearTimeout(nextCheck);
@@ -5356,8 +5357,16 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     // What arrived must not be offered as a draft again, so an answer closes
     // the panel of its reply at once.
     let known: (() => void) | undefined;
+    let withdrawn = false;
     const answers = await inLanes(items, threadLanes, async item => {
       const answer = await ask(session, item, false);
+      // A quiet lookup can finish while the next reply is being saved.
+      // Revoke permission to send past this receipt immediately, even if
+      // applying the answer must wait for that save or another lookup.
+      if (answer && answer !== "queued" && queued.delete(item.id)) {
+        if (!withdrawn && !submitting) updateSend();
+        withdrawn = true;
+      }
       if (resolving?.id !== item.id || submitting || answer !== "sent" && answer !== "queued") return answer;
       submitting = true;
       try {
@@ -5384,6 +5393,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       let notice = known;
       for (const [i, item] of items.entries()) {
         const answer = answers[i];
+        // Clearing an earlier receipt can outlast the connection that
+        // confirmed this one. Never restore a queue entry after forget().
+        if (answer === "queued" && checkEra !== era) continue;
         // A receipt that could not be saved or cleared stays, and blocks Send.
         if (answer && replies(host).has(item)) notice = await applyAnswer(item, answer).catch(() => undefined) ?? notice;
         if (signal.aborted) return;

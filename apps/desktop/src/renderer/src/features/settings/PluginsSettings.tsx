@@ -14,6 +14,7 @@ import type {
   AgentMcpImportCandidate,
   McpConnectionSetupState,
   McpConnectionStatus,
+  McpStdioEventDiscovery,
   McpConnectionToolApproval,
   PwrSnapConnectionStatus,
   PwrGitConnectionStatus,
@@ -59,6 +60,7 @@ import {
 import {
   LocalCommandFields,
   LocalCommandTestResult,
+  eventDiscoveryMessage,
   localCommandDraftFromImportPreview,
   localCommandDraftFromLaunch,
   localCommandDraftReady,
@@ -149,6 +151,8 @@ function mcpConnectionIconRequestKey(connection: McpConnectionStatus): string | 
 type ActionNotice = {
   kind: "error" | "info" | "success" | "working";
   text: string;
+  /** A fresh test of this command supersedes its add or edit result. */
+  testedConnectionId?: string;
 };
 
 type PendingAction = {
@@ -268,6 +272,7 @@ type ConnectionEditDraft = {
   /** Present for a local command, which has a launch instead of a URL. */
   local?: {
     draft: LocalCommandDraft;
+    original: LocalCommandDraft;
     /** Threads running it now; saving a changed launch restarts them. */
     runningIn: number;
   };
@@ -282,6 +287,15 @@ type ConnectionEditDraft = {
 function editDraftRepointsServer(draft: ConnectionEditDraft): boolean {
   if (draft.local || draft.github) return false;
   return draft.serverUrl.trim() !== draft.originalServerUrl.trim();
+}
+
+function localEventsEditNotice(
+  local: ConnectionEditDraft["local"], test: TestMcpStdioConnectionResponse | undefined,
+): string | undefined {
+  if (!local?.draft.mcpEvents) return undefined;
+  if (JSON.stringify(localCommandLaunchInput(local.original)) === JSON.stringify(localCommandLaunchInput(local.draft))) return undefined;
+  if (test?.ok && test.eventDiscovery) return eventDiscoveryMessage(test.eventDiscoveryDelay ?? test.eventDiscovery);
+  return "To check MCP Events, choose Test connection next to the server name.";
 }
 
 /** Take one from `key`'s count, dropping the key at zero. Returns the count before. */
@@ -1419,7 +1433,7 @@ export function PluginsSettings(props: {
   const handleServerAdded = async (connection: McpConnectionStatus, notice?: string) => {
     await loadConnections();
     revealConnection(connection.id);
-    if (notice) setConnectionNotice({ kind: "success", text: notice });
+    if (notice) setConnectionNotice({ kind: "success", text: notice, testedConnectionId: connection.id });
     if (connection.authMode === "oauth") await authorizeConnection(connection);
   };
 
@@ -1780,12 +1794,17 @@ export function PluginsSettings(props: {
         setAuthorizationError(draft.connectionId);
       }
       await loadConnections();
+      const events = localEventsEditNotice(draft.local, connectionEditTest);
       setConnectionNotice({
         kind: "success",
+        ...(events ? { testedConnectionId: draft.connectionId } : {}),
         // Re-pointing drops the credentials the old server issued, so say so
         // rather than letting the row look merely renamed.
         text: editDraftRepointsServer(draft)
           ? `${draft.displayName} now points at a different server.${isMcpIpcUrl(draft.serverUrl) ? " Approve a new session in the server app if required." : " Authorize it again."}`
+          : events
+            ? `${draft.displayName} was updated. ${events}`
+              + (draft.local?.runningIn ? " Threads using it start the new command on their next message or tool search." : "")
           : (draft.local?.runningIn ?? draft.github?.runningIn ?? 0) > 0
             ? `${draft.displayName} was updated. Threads using it get the new version on their next tool call.`
             : `${draft.displayName} was updated.`,
@@ -2057,6 +2076,7 @@ export function PluginsSettings(props: {
       signIns={signIns[connection.id] ?? 0}
       onAuthorize={() => void authorizeConnection(connection)}
       onCancelAuthorization={() => void cancelAuthorization(connection)}
+      onTestStarted={connectionNotice?.testedConnectionId === connection.id ? () => setConnectionNotice(undefined) : undefined}
       onAvailabilityChange={
         props.desktopApi?.setMcpConnectionEnabled
           ? (enabled) =>
@@ -2112,6 +2132,7 @@ export function PluginsSettings(props: {
         const initialRemoteDraft = isRemoteHttp
           ? remoteConnectionDraftFromRecord(connection)
           : undefined;
+        const initialLocalDraft = connection.stdio ? localCommandDraftFromLaunch(connection.stdio) : undefined;
         setConnectionEditOAuthExpanded(Boolean(connection.oauthClient));
         if (connection.github) {
           githubInspectSeqRef.current += 1;
@@ -2138,10 +2159,11 @@ export function PluginsSettings(props: {
                 },
               }
             : {}),
-          ...(connection.stdio
+          ...(initialLocalDraft
             ? {
                 local: {
-                  draft: localCommandDraftFromLaunch(connection.stdio),
+                  draft: initialLocalDraft,
+                  original: initialLocalDraft,
                   runningIn: connection.localProcesses ?? 0,
                 },
               }
@@ -3424,7 +3446,7 @@ function chipToneClass(tone: "ok" | "warn" | "err" | "idle" | "neutral"): string
 
 type ManagedConnectionTestResult =
   | { status: "testing" }
-  | { status: "passed"; elapsedMs: number; toolCount: number }
+  | { status: "passed"; elapsedMs: number; toolCount: number; eventDiscovery?: McpStdioEventDiscovery }
   | { status: "failed"; elapsedMs: number };
 
 /**
@@ -3488,7 +3510,10 @@ function useManagedConnectionTools(params: {
         ...(response.serverName ? { serverName: response.serverName } : {}),
         ...(response.access ? { access: response.access } : {}),
       });
-      if (testing) setTestResult({ status: "passed", elapsedMs: performance.now() - startedAt, toolCount: response.tools.length });
+      if (testing) setTestResult({
+        status: "passed", elapsedMs: performance.now() - startedAt, toolCount: response.tools.length,
+        eventDiscovery: response.eventDiscovery,
+      });
     } catch (cause) {
       if (latestRead.current !== sequence) return;
       setInventory({
@@ -3503,7 +3528,7 @@ function useManagedConnectionTools(params: {
   useEffect(() => {
     if (!listable || !list || !autoRead) {
       latestRead.current += 1;
-      setInventory(listable && autoRead ? { status: "unavailable" } : undefined);
+      setInventory(listable ? { status: list ? "unchecked" : "unavailable" } : undefined);
       setTestResult(undefined);
       return;
     }
@@ -3560,6 +3585,7 @@ function AddServerHeadButton(props: { disabled: boolean; onOpen: () => void }) {
 }
 
 function ManagedMcpConnectionRow(props: {
+  onTestStarted?: () => void;
   /** Why this connection's last sign-in failed, until it is tried again. */
   authorizationError?: string;
   /** A sign-in for this connection is waiting on the browser. */
@@ -3679,7 +3705,9 @@ function ManagedMcpConnectionRow(props: {
     listable,
     // Opening a session can consume a ticket approved in the native app.
     // Only an explicit test or a selected thread may do that for IPC.
-    autoRead: !ipc,
+    // Saving a launch changes its revision. Listening to that change must
+    // not start an Events command merely to populate the Settings row.
+    autoRead: !ipc && !(stdio && connection.stdio?.mcpEvents),
     signIns: followsRevision ? 0 : props.signIns,
     onFailure: refreshStatus,
   });
@@ -3942,7 +3970,10 @@ function ManagedMcpConnectionRow(props: {
                   : `Verify ${connection.displayName} by connecting and reading its available tools.`
                 : setup.detail}
               type="button"
-              onClick={testConnection}
+              onClick={() => {
+                props.onTestStarted?.();
+                testConnection();
+              }}
             >
               {testResult?.status === "testing" ? "Testing..." : "Test connection"}
             </button>
@@ -4175,7 +4206,9 @@ function ManagedMcpConnectionRow(props: {
             {testResult.status === "testing"
               ? `Testing ${connection.displayName}...`
               : testResult.status === "passed"
-                ? `Connection test passed · ${testResult.toolCount} ${testResult.toolCount === 1 ? "tool" : "tools"} · ${(testResult.elapsedMs / 1_000).toFixed(1)} s. Tested a separate session; existing thread sessions were not reconnected.`
+                ? `Connection test passed · ${testResult.toolCount} ${testResult.toolCount === 1 ? "tool" : "tools"} · ${(testResult.elapsedMs / 1_000).toFixed(1)} s. `
+                  + (testResult.eventDiscovery ? `${eventDiscoveryMessage(testResult.eventDiscovery)} ` : "")
+                  + "Tested a separate session. Existing thread sessions are unchanged."
                 : `Connection test failed after ${(testResult.elapsedMs / 1_000).toFixed(1)} s.`}
           </p>
         ) : null}
@@ -4297,6 +4330,8 @@ function ManagedMcpConnectionRow(props: {
                   ? "PwrAgent could not read this server's tools."
                   : inventory?.status === "unavailable"
                     ? "Tool lists aren't available for this connection."
+                  : inventory?.status === "unchecked"
+                    ? "Choose Test connection to list this server's tools."
                     : "Reading tools..."}
             </p>
           )}

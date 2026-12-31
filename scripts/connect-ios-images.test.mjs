@@ -30,10 +30,16 @@ vi.mock("../apps/desktop/src/main/storage/desktop-overlay-store", () => ({ getDe
 // Swift, the image codec and the model provider are stand-ins.
 const boxId = "00000000-0000-4000-8000-000000000001";
 vi.setConfig({ testTimeout: 20000 });
-let dom;
-// A page's timers end with it. Its globals stay until the next page replaces
-// them, because an answer can still be on its way.
-function quit() {
+let dom, endPage;
+async function quit() {
+  // Close this phone's sessions on its own clock, even when the next launch
+  // uses a different network. Otherwise teardown can schedule a real reconnect
+  // that draws into the next page's document.
+  if (endPage) {
+    endPage();
+    endPage = undefined;
+    await pass(100);
+  }
   vi.useRealTimers();
   dom?.window.close();
   dom = undefined;
@@ -175,12 +181,7 @@ async function network({ box = 14, attachments = false, shells = false, git = fa
 
 /** The page, on one launch of the app. Swift's storage outlives it. */
 async function launch(net, { frame, version, now } = {}) {
-  // iOS closes the connection of an app it ends. The computer clears up on this clock.
-  if (net.ended) {
-    net.ended();
-    await pass(100);
-  }
-  quit();
+  await quit();
   const timers = ["setTimeout", "clearTimeout", "setInterval", "clearInterval"];
   vi.useFakeTimers({ now, toFake: now === undefined ? timers : [...timers, "Date"] });
   const source = path => readFileSync(new URL("../apps/ios/" + path, import.meta.url), "utf8");
@@ -217,6 +218,11 @@ async function launch(net, { frame, version, now } = {}) {
   };
   const life = new AbortController();
   const sockets = new Map();
+  const drop = () => { for (const socket of sockets.values()) socket.session.close(); };
+  // A retry can fire on the computer's cleanup tick. The terminated phone
+  // must be unable to open another socket, even if this network is reused.
+  endPage = () => { life.abort(); drop(); };
+  net.ended = endPage;
   const host = { id: gatewayId, hostname: "studio.example.com", label: "Studio", team: "team.cloudflareaccess.com",
     key: Buffer.from(net.gateway.identity.key).toString("base64url"), device: net.user.key.toString("base64url"), protocol: 3, provisioned: true };
   const { keychain, files, user } = net;
@@ -302,14 +308,13 @@ async function launch(net, { frame, version, now } = {}) {
     return "";
   }
   window.webkit = { messageHandlers: { phone: { postMessage: native } } };
-  onTestFinished(() => life.abort());
   await import("../apps/ios/client");
   const $ = selector => window.document.querySelector(selector);
   const $$ = selector => [...window.document.querySelectorAll(selector)];
   const page = {
     $, $$, posted, urls, blobs, window,
     dials: () => sockets.size,
-    drop() { for (const socket of sockets.values()) socket.session.close(); },
+    drop,
     refresh: () => { for (const socket of sockets.values()) socket.session.refresh(); },
     /** What WebKit dispatches: one file per clipboard item, then its text. */
     paste(target, { files = [], text = "", uri = "" }) {
@@ -392,12 +397,6 @@ async function launch(net, { frame, version, now } = {}) {
       await vi.waitFor(() => expect($(".model-pill .name").textContent).not.toMatch(/^(Loading models…|—)?$/), 3000);
       return $("#new-thread-form textarea");
     },
-  };
-  // During the computer's cleanup tick an old retry timer can still fire.
-  // A terminated app no longer has a native bridge to open a new socket.
-  net.ended = () => {
-    life.abort();
-    page.drop();
   };
   return page;
 }
@@ -2105,6 +2104,22 @@ it.each(["still going", "over"])("comes back to a start that is %s after iOS end
   expect(starting(again)).toEqual([]);
   expect(desk.created).toHaveLength(1);
   expect(desk.turns).toHaveLength(1);
+});
+
+it("closes the previous phone's connection when switching networks and before restoring real timers", async () => {
+  const closed = [];
+  const connect = async phone => {
+    let link;
+    const page = await launch(await network(), { frame: socket => { link = socket; } });
+    await soon(() => expect(page.$("#main").textContent).toContain("same on " + gatewayId));
+    expect(link.closed).toBe(false);
+    link.session.signal.addEventListener("abort", () => closed.push({ phone, simulated: vi.isFakeTimers() }));
+  };
+  await connect(1);
+  await connect(2);
+  expect(closed).toEqual([{ phone: 1, simulated: true }]);
+  await quit();
+  expect(closed).toEqual([{ phone: 1, simulated: true }, { phone: 2, simulated: true }]);
 });
 
 it.each(["as they began", "after a restart"])("does the same small work for each slow start while it runs, %s", async when => {

@@ -117,7 +117,7 @@ async function reconnect(sequence: readonly number[], pick: (bound: number) => n
     const current = pwf3ProfileOffers("desktop");
     const [left, right] = step % 2 ? [peer, current] : [current, peer];
     const expected = new Map<number, number>();
-    for (const [id, ceiling] of [[1, 2], [2, 23], [5, 3], [11, 4], [13, 18]]) {
+    for (const [id, ceiling] of [[1, 2], [2, 24], [5, 3], [11, 4], [13, 18]]) {
       for (let v = 1; v <= ceiling && v <= peer.get(id)!; v++) expected.set(id, v);
     }
     const grant = step % 2 ? 1n : 129n | 259n;

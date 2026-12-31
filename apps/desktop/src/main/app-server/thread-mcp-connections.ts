@@ -797,6 +797,9 @@ export class ThreadMcpConnections {
           ? toolCounts.get(serverNameInAgent)
           : undefined;
         const sessionStates = sessions?.[connectionId];
+        const eventDiscovery = viaGateway
+          ? sessionStates?.eventDiscovery?.gateway ? { gateway: sessionStates.eventDiscovery.gateway } : undefined
+          : sessionStates?.eventDiscovery;
         const ended = (!viaGateway && sessionStates?.native === "ended") || sessionStates?.gateway === "ended";
         return {
           connectionId,
@@ -809,6 +812,7 @@ export class ThreadMcpConnections {
             native: viaGateway ? "not_started" : sessionStates.native,
             gateway: sessionStates.gateway,
           } } : {}),
+          ...(eventDiscovery ? { eventDiscovery } : {}),
           ...(toolCount === undefined ? {} : { toolCount }),
         } satisfies ThreadMcpConnectionReport;
       });

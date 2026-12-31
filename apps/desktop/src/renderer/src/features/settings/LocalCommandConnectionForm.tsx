@@ -6,6 +6,7 @@ import {
   type AgentMcpImportCandidate,
   type McpStdioLaunch,
   type McpStdioLaunchInput,
+  type McpStdioEventDiscovery,
   type TestMcpStdioConnectionResponse,
 } from "@pwragent/shared/contracts/mcp-connections";
 import type { ParsedMcpStdioDraft } from "@pwragent/shared/mcp-paste-parser";
@@ -411,13 +412,13 @@ export function LocalCommandWhereItRuns() {
 }
 
 /** What the opt-in probe found. Test shows it, and so does an untested add. */
-export function eventDiscoveryMessage(
-  outcome: Extract<TestMcpStdioConnectionResponse, { ok: true }>["eventDiscovery"] & string,
-): string {
+export function eventDiscoveryMessage(outcome: McpStdioEventDiscovery): string {
   switch (outcome) {
     case "available": return "MCP Events is available.";
     case "unavailable": return "The server does not offer MCP Events. Its own tools still work.";
-    // A slow first start, such as npx installing a package, looks the same.
+    case "late": return "The server offered MCP Events too late for this session. Test again.";
+    case "timed_out": return "The MCP Events check timed out. If the command was still starting, test again.";
+    // Older owners do not distinguish a slow first start from an earlier version.
     case "legacy": return "MCP Events was not found. The server connected with an earlier MCP version."
       + " If it was still installing or starting, test again.";
   }
@@ -434,7 +435,7 @@ export function LocalCommandTestResult(props: { result: TestMcpStdioConnectionRe
       <p className="settings-mcp-probe settings-mcp-probe--ok" role="status">
         Started {name} in {(result.elapsedMs / 1_000).toFixed(1)} s and read {result.toolCount}{" "}
         {result.toolCount === 1 ? "tool" : "tools"}, then stopped it. Nothing is saved yet.
-        {result.eventDiscovery ? ` ${eventDiscoveryMessage(result.eventDiscovery)}` : null}
+        {result.eventDiscovery ? ` ${eventDiscoveryMessage(result.eventDiscoveryDelay ?? result.eventDiscovery)}` : null}
         {result.eventDiscovery === "available"
           ? " The count includes pwragent_events_list and pwragent_events_poll, which agents use to read events."
           : null}

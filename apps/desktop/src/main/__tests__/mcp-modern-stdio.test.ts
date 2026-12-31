@@ -46,6 +46,7 @@ describe("opt-in MCP discovery", () => {
     const { host, sent, received, id, expire, reply, discover } = await probe();
     if (typeof code === "number") reply({ jsonrpc: "2.0", id, error: { code, message: "Initialize first" } });
     expire();
+    expect(host.eventDiscovery).toBe(code === "silent" ? "timed_out" : "legacy");
     discover({ extensions: { [events]: {} } });
     expect(received).toEqual([]);
     const legacy = { jsonrpc: "2.0", id: 0, result: { capabilities: { tools: { listChanged: true } } } } as const;
@@ -54,6 +55,8 @@ describe("opt-in MCP discovery", () => {
     await host.send(initialized);
     const notification = { jsonrpc: "2.0", method: "notifications/tools/list_changed" } as const;
     reply(notification);
+    expect(host.eventDiscovery).toBe(code === "silent" ? "late" : "legacy");
+    expect(host.usesModernProtocol).toBe(false);
     expect(sent.slice(1)).toEqual([initialize, initialized]);
     expect(received).toEqual([legacy, notification]);
   });

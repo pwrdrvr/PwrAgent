@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import type { McpStdioEventDiscovery, McpStdioLaunch } from "@pwragent/shared/contracts/mcp-connections";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { Transport, TransportSendOptions } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage, JSONRPCRequest, ListToolsResult, RequestId, Result, Tool } from "@modelcontextprotocol/sdk/types.js";
@@ -64,7 +66,7 @@ export async function listUpstreamTools(
   client: Client, ...[params, options]: Parameters<Client["listTools"]>
 ): ReturnType<Client["listTools"]> {
   const transport = client.transport instanceof McpInitializationTransport ? client.transport.inner : client.transport;
-  if (transport instanceof McpModernTransport && transport.eventDiscovery !== "legacy") {
+  if (transport instanceof McpModernTransport && transport.usesModernProtocol) {
     // The transport parses with ListToolsResultSchema before publishing its
     // validators. Avoid parsing and copying every tool a second time here.
     return await client.request({ method: "tools/list", params }, loadedMcpTypes().ResultSchema, options) as ListToolsResult;
@@ -173,9 +175,31 @@ function eventResult(id: RequestId, read: EventRead, result: Record<string, unkn
   return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text }], structuredContent: result } };
 }
 
-function probeDeadline(expire: () => void): () => void {
-  const timer = setTimeout(expire, 2_000);
+function probeDeadline(expire: () => void, timeoutMs = 2_000): () => void {
+  const timer = setTimeout(expire, timeoutMs);
   return () => clearTimeout(timer);
+}
+
+/** A proven Events offer earns more startup time on the next use.
+ * This hint is local to one gateway. No credentials, capabilities, session
+ * state or command text are retained, and every launch still negotiates. */
+export class McpStdioEventProbes {
+  private readonly offers = new Map<string, number>();
+
+  wrap(transport: Transport, launch: McpStdioLaunch): McpModernTransport {
+    // Test before Add has no ID. Use the launch fields as persisted, with
+    // stable ordering independent of how the configuration was decoded.
+    const key = createHash("sha256").update(JSON.stringify([
+      launch.command, launch.args, launch.cwd,
+      launch.env.map((entry) => [entry.name, entry.secret, entry.secret ? undefined : entry.value]),
+    ])).digest("hex");
+    const extended = (this.offers.get(key) ?? 0) > performance.now();
+    return new McpModernTransport(transport, (expire) => probeDeadline(expire, extended ? 10_000 : undefined), () => {
+      this.offers.delete(key);
+      this.offers.set(key, performance.now() + 60 * 60_000);
+      if (this.offers.size > 64) this.offers.delete(this.offers.keys().next().value!);
+    });
+  }
 }
 
 export async function createRemoteMcpTransport(
@@ -204,6 +228,7 @@ export class McpModernTransport implements Transport {
   onerror?: Transport["onerror"];
   onmessage?: Transport["onmessage"];
   private probe?: { request: JSONRPCRequest; stop: () => void };
+  private probeDelay?: "timed_out" | "late";
   private modern = false;
   private events = false;
   private upstreamTools = false;
@@ -217,7 +242,11 @@ export class McpModernTransport implements Transport {
   private catalogGeneration = 0;
   private continuation?: CatalogRead;
 
-  constructor(private readonly inner: Transport, private readonly deadline = probeDeadline) {}
+  constructor(
+    private readonly inner: Transport,
+    private readonly deadline = probeDeadline,
+    private readonly onEventsOffer?: () => void,
+  ) {}
 
   get credentialGeneration(): number | undefined {
     return this.inner instanceof McpModernHttpTransport ? this.inner.credentialGeneration : undefined;
@@ -243,8 +272,13 @@ export class McpModernTransport implements Transport {
     return approved === current || isDeepStrictEqual(approved, current);
   }
 
-  get eventDiscovery(): "legacy" | "unavailable" | "available" {
-    return !this.modern ? "legacy" : this.events ? "available" : "unavailable";
+  get usesModernProtocol(): boolean {
+    return this.modern;
+  }
+
+  get eventDiscovery(): McpStdioEventDiscovery | undefined {
+    if (this.inner instanceof McpModernHttpTransport) return undefined;
+    return this.probeDelay ?? (!this.modern ? "legacy" : this.events ? "available" : "unavailable");
   }
 
   async start(): Promise<void> {
@@ -258,6 +292,7 @@ export class McpModernTransport implements Transport {
   private clear(): void {
     this.probe?.stop();
     this.probe = undefined;
+    if (this.probeDelay === "timed_out") this.probeDelay = undefined;
     this.pending.clear();
     this.toolMetadata.clear();
     this.partialHttpCatalog = undefined;
@@ -270,15 +305,28 @@ export class McpModernTransport implements Transport {
     await this.inner.close();
   }
 
-  private fallback(): void {
+  private fallback(timedOut = false): void {
     if (!this.probe) return;
     const { request } = this.probe;
     this.clear();
+    if (timedOut) this.probeDelay = "timed_out";
     void this.inner.send(request).catch(() => this.onmessage?.(failure(request.id, "Could not initialize legacy MCP server.")));
   }
 
   private discover(message: JSONRPCMessage): void {
-    if (!this.probe) return;
+    if (!this.probe) {
+      // Never change protocols or deliver the probe as an SDK reply after
+      // initialize. A late offer can still explain why this session lacks Events.
+      if (this.probeDelay === "timed_out") {
+        this.probeDelay = undefined;
+        const extensions = "result" in message ? modernServer(message.result)?.capabilities.extensions : undefined;
+        if (record(extensions) && record(extensions[MCP_EVENTS_EXTENSION])) {
+          this.probeDelay = "late";
+          this.onEventsOffer?.();
+        }
+      }
+      return;
+    }
     const { request } = this.probe;
     const id = request.id;
     if ("error" in message) {
@@ -304,6 +352,7 @@ export class McpModernTransport implements Transport {
     this.upstreamTools = record(caps.tools);
     const extensions = record(caps.extensions) ? caps.extensions : {};
     this.events = record(extensions[MCP_EVENTS_EXTENSION]);
+    if (this.events) this.onEventsOffer?.();
     // Do not promise subscriptions/listen, server requests, or native Events
     // to legacy clients. Skills and resources keep their existing read paths.
     const skills = extensions[MCP_SKILLS_EXTENSION];
@@ -462,7 +511,7 @@ export class McpModernTransport implements Transport {
     if ("method" in message && message.method === "initialize" && "id" in message) {
       this.metadata = modernMcpMetadata(message.params?.clientInfo);
       if (this.inner instanceof McpModernHttpTransport) return this.initializeModern(message, this.inner.discovery);
-      this.probe = { request: message, stop: this.deadline(() => this.fallback()) };
+      this.probe = { request: message, stop: this.deadline(() => this.fallback(true)) };
       try {
         await this.inner.send({ jsonrpc: "2.0", id: PROBE, method: "server/discover", params: { _meta: this.metadata } });
       } catch (error) {

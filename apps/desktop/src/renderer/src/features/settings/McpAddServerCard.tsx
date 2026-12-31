@@ -983,7 +983,7 @@ export function McpAddServerCard(props: {
       const response = await api({ displayName, stdio: localCommandLaunchInput(localDraft) });
       if (submitSeq !== submitSeqRef.current) return;
       setPending(undefined);
-      const events = tested?.eventDiscovery;
+      const events = tested?.eventDiscoveryDelay ?? tested?.eventDiscovery;
       await finishAdded(response.connection, !events ? undefined
         : events === "available"
           ? `${displayName} was added with MCP Events.`

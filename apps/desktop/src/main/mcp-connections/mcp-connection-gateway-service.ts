@@ -33,7 +33,7 @@ import { isMcpError, isStreamableHttpError, loadedMcpTypes, mcpClient, mcpClient
 import { McpInitializationTransport } from "./mcp-initialization-transport";
 import { McpDiscovery, discoveryFailure, isMcpDiscoveryError, mcpDiscoveryContext, mcpDiscoveryPhaseContext, mcpRequestSignalContext, waitForMcp } from "./mcp-discovery";
 import { listedMcpSkills, offersMcpSkills, skillsAwareInstructions } from "./mcp-skills-relay";
-import { createRemoteMcpTransport, listUpstreamTools, McpModernTransport } from "./mcp-modern-transport";
+import { createRemoteMcpTransport, listUpstreamTools, McpModernTransport, McpStdioEventProbes } from "./mcp-modern-transport";
 import { MAX_MCP_CONTEXT_RESULT_BYTES, mcpContextMethods, parseMcpContextRequest, type McpContextRequest } from "./mcp-gateway-context";
 import { unrelayedMcpCapabilities } from "./mcp-bridge-capabilities";
 import { createBoatHttpFetch } from "./boat-api";
@@ -93,7 +93,7 @@ import {
   UpstreamElicitationRoutes,
   verbatimElicitRequestSchema,
 } from "./mcp-upstream-elicitation";
-import { gatewayToolRevision, validateGatewayArguments, type McpGatewayCatalog, type McpGatewayTool, type McpGatewayInvocation } from "./mcp-gateway-catalog";
+import { eventDiscoveryDelayNotice, gatewayToolRevision, validateGatewayArguments, type McpGatewayCatalog, type McpGatewayTool, type McpGatewayInvocation } from "./mcp-gateway-catalog";
 import {
   McpGatewayCatalogCache,
   isGatewayCatalogInvalidatedError,
@@ -139,6 +139,7 @@ import {
   type McpConnectionRecord,
   type McpConnectionStatus,
   type McpThreadSessionState,
+  type McpThreadEventDiscovery,
   type McpThreadSessionStates,
   type McpConnectionsChangedEvent,
   type McpConnectionToolApproval,
@@ -378,7 +379,13 @@ type UpstreamSession = {
 
 type ThreadSessionObservation = McpThreadSessionStates & {
   denied?: Array<keyof McpThreadSessionStates>;
+  eventDiscovery?: McpThreadEventDiscovery;
 };
+
+function stdioEventDiscovery(client: Client) {
+  const upstream = client.transport instanceof McpInitializationTransport ? client.transport.inner : client.transport;
+  return upstream instanceof McpModernTransport ? upstream.eventDiscovery : undefined;
+}
 
 /** Answers an upstream server's form for a thread session. */
 type UpstreamElicitHandler = (
@@ -938,6 +945,7 @@ export class McpConnectionGatewayService {
   private readonly stdioSpawn?: StdioSpawn;
   private readonly resolveStdioSearchEnv: () => Promise<NodeJS.ProcessEnv>;
   private readonly stdioTestTimeoutMs: number;
+  private readonly stdioEventProbes = new McpStdioEventProbes();
   private readonly findGh: () => Promise<string | undefined>;
   private readonly readGhToken: (command: string, host: string) => Promise<string | null>;
   private readonly discoverEnterpriseAccounts: () => Promise<GithubEnterpriseDiscovery>;
@@ -1376,6 +1384,7 @@ export class McpConnectionGatewayService {
     }
     let command: string | undefined;
     let transport: OwnedStdioClientTransport | undefined;
+    let probe: McpModernTransport | undefined;
     const startedAt = Date.now();
     const controller = new AbortController();
     const timer = setTimeout(
@@ -1396,18 +1405,21 @@ export class McpConnectionGatewayService {
       const abort = (): void => { void transport?.close().catch(() => undefined); };
       controller.signal.addEventListener("abort", abort, { once: true });
       try {
-        const upstream = launch.mcpEvents ? new McpModernTransport(transport) : transport;
-        await client.connect(upstream, { timeout: this.stdioTestTimeoutMs, signal: controller.signal });
+        if (launch.mcpEvents) probe = this.stdioEventProbes.wrap(transport, launch);
+        await client.connect(probe ?? transport, { timeout: this.stdioTestTimeoutMs, signal: controller.signal });
         connected = true;
         const toolCount = await countSettingsTestTools(client, () => ({
           timeout: this.stdioTestTimeoutMs,
           signal: controller.signal,
         }));
         const version = client.getServerVersion();
+        const outcome = stdioEventDiscovery(client);
         return {
           ok: true,
           command: launch.command,
-          ...(upstream instanceof McpModernTransport ? { eventDiscovery: upstream.eventDiscovery } : {}),
+          ...(outcome === "timed_out" || outcome === "late"
+            ? { eventDiscovery: "legacy" as const, eventDiscoveryDelay: outcome }
+            : outcome ? { eventDiscovery: outcome } : {}),
           ...(version?.name ? { serverName: version.name } : {}),
           ...(version?.version ? { serverVersion: version.version } : {}),
           toolCount,
@@ -1423,6 +1435,7 @@ export class McpConnectionGatewayService {
         displayName,
         command: command ?? request.stdio?.command ?? "The command",
         mcpEvents: request.stdio?.mcpEvents === true,
+        ...(probe?.eventDiscovery === "late" ? { lateEvents: "test" as const } : {}),
         connected,
         timedOut: controller.signal.aborted
           || (isMcpError(error) && error.code === loadedMcpTypes().ErrorCode.RequestTimeout),
@@ -3262,8 +3275,10 @@ export class McpConnectionGatewayService {
       const skillCount = await this.countMcpSkills(session.client, discovery);
       const serverName = mcpServerInfoDisplayName(session.client.getServerVersion?.());
       const access = await this.readConnectionAccess(connection, session.client, definitions, discovery.deadlineAt, readAccess);
+      const eventDiscovery = stdioEventDiscovery(session.client);
       const inventory: ListMcpConnectionToolsResponse = {
         scriptPins,
+        ...(eventDiscovery ? { eventDiscovery } : {}),
         connectionId: connection.id,
         tools,
         ...(skillCount ? { skillCount } : {}),
@@ -3572,6 +3587,8 @@ export class McpConnectionGatewayService {
     contextRequest?: McpContextRequest;
     /** A list also reads the server's skills, and answers as a `McpGatewayCatalog`. */
     skills?: boolean;
+    /** An Events search can request the envelope even without a resource reader. */
+    eventDiscovery?: boolean;
     contextOnToolListError?: boolean;
     /** A call's preapproval list shares its cancellation and interactive timeout. */
     preparingCall?: true;
@@ -3603,7 +3620,7 @@ export class McpConnectionGatewayService {
         params.operation,
         call ? params.invocation : params.contextRequest ?? (params.skills ? {
           skills: true, ...(params.contextOnToolListError ? { contextOnToolListError: true } : {}),
-        } : preparingCall ? { preparingCall: true } : undefined),
+        } : preparingCall ? { preparingCall: true } : params.eventDiscovery ? { eventDiscovery: true } : undefined),
         params.signal, discovery.deadlineAt, discovery.id,
         call || preparingCall ? MCP_CONNECTION_TOOL_TIMEOUT_MS : undefined,
         call ? params.elicit : params.onSignInRequired,
@@ -5103,6 +5120,7 @@ export class McpConnectionGatewayService {
   ): Promise<UpstreamSession> {
     if (!launch) throw new Error(`${connection.displayName} has no command to run.`);
     let transport: OwnedStdioClientTransport | undefined;
+    let probe: McpModernTransport | undefined;
     const client = await this.createUpstreamClient(
       connection,
       options.clientName,
@@ -5134,9 +5152,10 @@ export class McpConnectionGatewayService {
       );
       const onClose = options.onClose;
       if (onClose) client.onclose = () => onClose(client);
-      const upstream = connection.kind === "stdio" && launch.mcpEvents
-        ? new McpModernTransport(transport) : transport;
-      const observed = new McpInitializationTransport(upstream);
+      if (connection.kind === "stdio" && launch.mcpEvents) {
+        probe = this.stdioEventProbes.wrap(transport, launch);
+      }
+      const observed = new McpInitializationTransport(probe ?? transport);
       await client.connect(observed, {
         timeout: options.discovery.remaining(), signal: options.discovery.signal,
       });
@@ -5167,6 +5186,7 @@ export class McpConnectionGatewayService {
         displayName: options.failureName ?? connection.displayName,
         command: launch.command,
         ...(connection.kind === "stdio" ? { mcpEvents: launch.mcpEvents === true } : {}),
+        ...(probe?.eventDiscovery === "late" ? { lateEvents: options.threadSession ? "thread" as const : "test" as const } : {}),
         timedOut: options.discovery.signal.aborted
           || (isMcpError(error) && error.code === loadedMcpTypes().ErrorCode.RequestTimeout),
       });
@@ -5536,6 +5556,14 @@ export class McpConnectionGatewayService {
       const native = observedToken(connection.id, threadId, backend);
       const gateway = observedToken(connection.id, gatewayScope);
       const observation: ThreadSessionObservation = { native: state(native), gateway: state(gateway) };
+      if (connection.kind === "stdio" && connection.stdio?.mcpEvents) {
+        for (const route of ["native", "gateway"] as const) {
+          const token = route === "native" ? native : gateway;
+          const session = token && observation[route] === "ready" && this.upstreamSessions.get(token);
+          const outcome = session && stdioEventDiscovery(session.client);
+          if (outcome) (observation.eventDiscovery ??= {})[route] = outcome;
+        }
+      }
       if (connection.id === BOAT_MCP_CONNECTION_ID) {
         for (const route of ["native", "gateway"] as const) {
           const token = route === "native" ? native : gateway;
@@ -6650,6 +6678,7 @@ export class McpConnectionGatewayService {
       tools,
       serverName: connection.displayName,
       serverIdentity,
+      ...(modern?.eventDiscovery ? { eventDiscovery: modern.eventDiscovery } : {}),
       contextMethods,
       ...(toolListError !== undefined ? { toolListError } : {}),
       ...(serverSkills && serverSkills.skills.length > 0 ? { serverSkills } : {}),
@@ -6903,15 +6932,16 @@ export class McpConnectionGatewayService {
         const { ErrorCode, McpError } = await mcpTypes.load();
         switch (operation) {
           case "gateway/tools/list": {
-            // Only a caller that asked for skills knows the envelope.
+            // Older callers expect a bare list, even if it is empty.
             const catalog = await this.readGatewayCatalog(
               token, grant, client, discovery,
               values.skills === true ? { signal, contextOnToolListError: values.contextOnToolListError === true } : undefined,
             );
-            if (attemptedSignIn && previousSession && values.skills !== true) {
+            if (values.skills === true || values.eventDiscovery === true) return catalog;
+            if (attemptedSignIn && previousSession) {
               return catalog.tools.map((tool) => ({ ...tool, priorSchemaRevision: priorRevision(tool) }));
             }
-            return values.skills === true ? catalog : catalog.tools;
+            return catalog.tools;
           }
           case "gateway/tools/call": {
             const { tools: catalog } = await this.readGatewayCatalog(token, grant, client, discovery);
@@ -6964,6 +6994,12 @@ export class McpConnectionGatewayService {
             const skills = offersMcpSkills(capabilities);
             const instructions = client.getInstructions?.();
             this.logUnrelayedCapabilities(grant, capabilities);
+            // The Skills index has its own budget and closing line. Do not
+            // cut it down to the shorter server instruction limit.
+            const guide = skills && capabilities?.resources && !instructions?.trim()
+              ? skillsAwareInstructions({ instructions, listed: await this.listSkillsForIndex(grant, client, discovery, signal) })
+              : boundNativeBridgeInstructions(instructions);
+            const delay = eventDiscoveryDelayNotice(stdioEventDiscovery(client));
             return {
               tools: Boolean(capabilities?.tools),
               resources: Boolean(capabilities?.resources),
@@ -6975,9 +7011,7 @@ export class McpConnectionGatewayService {
               // resource, so it is built only when the bridge can serve one.
               // Bound raw upstream instructions so verbose servers do not bloat
               // Turn-1 mcp_instructions on every Claude/Codex session.
-              instructions: skills && capabilities?.resources && !instructions?.trim()
-                ? skillsAwareInstructions({ instructions, listed: await this.listSkillsForIndex(grant, client, discovery, signal) })
-                : boundNativeBridgeInstructions(instructions),
+              instructions: delay ? [delay, guide].filter(Boolean).join("\n\n") : guide,
               metadata: this.initializations.get(client)?._meta,
             };
           }
