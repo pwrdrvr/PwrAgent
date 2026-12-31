@@ -125,12 +125,17 @@ export async function refreshFactoryLaunchBase(
   if ((await git(cwd, ["rev-list", "--merges", "--max-count=1", `${baseOid}..${headOid}`])).trim()) {
     throw new Error("Preserve local merge resolutions by refreshing this branch manually.");
   }
-  if (await readFactoryLaunchRemote(input, git)) {
-    throw new Error("This branch is already on the remote. Have the owner integrate the trusted base without rewriting published history, then repeat the checks.");
-  }
+  const requireLocalBranch = async () => {
+    if (await readFactoryLaunchRemote(input, git)) {
+      throw new Error("This branch is already on the remote. Have the owner integrate the trusted base without rewriting published history, then repeat the checks.");
+    }
+  };
+  // Avoid reserving a rewrite for published work. Review and reservation can
+  // race a push or base advance, so recheck both remote refs and the checkout.
+  await requireLocalBranch();
   await input.authorize();
   await beforeRebase?.();
-  await cleanHead(input, git);
+  await requireLocalBranch();
   try {
     await git(cwd, [
       "-c", "rebase.updateRefs=false", "rebase", "--no-autostash", "--gpg-sign", baseOid,
