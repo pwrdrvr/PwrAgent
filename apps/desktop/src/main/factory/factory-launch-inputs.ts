@@ -55,6 +55,24 @@ function hasBlockingFile(paths: Map<string, string>, other: Map<string, string>)
   return false;
 }
 
+// Ordinary status omits ignored files. Collapse ignored directories so a
+// dependency tree costs one entry, and protect paths in either direction.
+export async function preserveIgnoredFiles(cwd: string, additions: string[], git: ThreadGitRunner) {
+  if (!additions.length) return;
+  const raw = await git(cwd, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]);
+  if (!raw) return;
+  if (!raw.endsWith("\0") || raw.includes("\ufffd")) throw new Error("Inspect ignored files before refreshing.");
+  const incoming = new Map(additions.map(file => [file.toLowerCase(), "A"]));
+  const ignored = new Map<string, string>();
+  for (const file of raw.split("\0")) {
+    if (file) ignored.set(file.replace(/\/$/, "").toLowerCase(), "A");
+  }
+  if ([...ignored.keys()].some(file => incoming.has(file))
+    || hasBlockingFile(ignored, incoming) || hasBlockingFile(incoming, ignored)) {
+    throw new Error("An ignored path overlaps a new file on the trusted base. Move it outside the checkout before refreshing.");
+  }
+}
+
 // Only the branch delta selects tests. Both sides must agree with the fork
 // on execution inputs until an authorized refresh brings the base into HEAD.
 export async function launchInputs(
@@ -67,7 +85,7 @@ export async function launchInputs(
     const branch = await launchDelta(cwd, fork, headOid, git, "name-status");
     const changed = [...branch.keys()];
     assertLaunchPaths(changed);
-    if (fork === baseOid) return { changed, staleConfiguration: false, overlap: false };
+    if (fork === baseOid) return { changed, staleConfiguration: false, overlap: false, additions: [] };
     const base = await launchDelta(cwd, fork, baseOid, git, "name-status");
     if (hasBlockingFile(branch, base) || hasBlockingFile(base, branch)) {
       throw new FactoryCheckError("The branch and base need the same path as a file and directory. Resolve the conflict before refreshing.");
@@ -75,6 +93,7 @@ export async function launchInputs(
     const upstream = [...base.keys()];
     return {
       changed,
+      additions: upstream.filter(file => base.get(file) === "A"),
       staleConfiguration: upstream.some(isVerificationInput),
       overlap: upstream.some(file => branch.has(file)),
     };

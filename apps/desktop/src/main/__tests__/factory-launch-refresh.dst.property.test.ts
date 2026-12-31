@@ -6,7 +6,8 @@ import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { checkpoint, origin } from "./helpers/factory-publish-fixture";
 
 const changes = [
-  "published", "base moved", "dirty", "offline", "checkout signer", "signature invalid", "head replaced", "unchanged",
+  "published", "base moved", "dirty", "offline", "checkout signer", "signature invalid", "head replaced",
+  "same base replacement", "claim revoked", "unchanged",
 ] as const;
 type Change = typeof changes[number];
 
@@ -16,12 +17,16 @@ async function replay(change: Change, schedule: (label: string) => Promise<void>
   const input = checkpoint();
   const fork = "c".repeat(40);
   const refreshed = "e".repeat(40);
+  const replacement = "f".repeat(40);
+  const replacing = change === "head replaced" || change === "same base replacement";
+  let remoteReads = 0;
   let head = input.headOid;
   let base = input.baseOid;
   let published = false;
   let dirty = false;
   let offline = false;
   let writes = 0;
+  let staleWrite = false;
   let changeSettled = false;
   let settledBeforeReservation = false;
   let concurrent: Promise<void> | undefined;
@@ -31,10 +36,12 @@ async function replay(change: Change, schedule: (label: string) => Promise<void>
     if (change === "base moved") base = "d".repeat(40);
     if (change === "dirty") dirty = true;
     if (change === "offline") offline = true;
-    if (change === "head replaced") head = "f".repeat(40);
+    if (replacing) head = replacement;
     changeSettled = true;
   };
   const git: ThreadGitRunner = async (_, args) => {
+    if (args.includes("rebase") && change === "claim revoked" && changeSettled) staleWrite = true;
+    if (args[0] === "ls-remote" && ++remoteReads === 2 && change === "claim revoked") concurrent = update();
     await schedule(args.join(" "));
     switch (args[0]) {
       case "remote": return "https://github.com/test/demo.git";
@@ -46,7 +53,14 @@ async function replay(change: Change, schedule: (label: string) => Promise<void>
         if (offline) throw new Error("disconnected");
         return base + "\trefs/heads/main\n" + (published ? head + "\trefs/heads/topic" : "");
       case "--no-replace-objects":
-        if (args[1] === "merge-base") return args.includes(refreshed) ? input.baseOid : fork;
+        if (args[1] === "merge-base") {
+          return args.includes(refreshed) || (args.includes(replacement) && change === "same base replacement")
+            ? input.baseOid : fork;
+        }
+        if (args[1] === "reflog") {
+          const finish = refreshed + "\0rebase (finish): refs/heads/topic onto " + input.baseOid;
+          return head === replacement ? replacement + "\0reset: moving to other\n" + finish : finish + "\n" + input.headOid + "\0commit: topic";
+        }
         if (args[1] === "log") return changeSettled && change === "signature invalid" ? "B" : "G";
         if (args[1] === "diff") {
           const file = args.at(-2) === base ? "pnpm-lock.yaml" : "src/main.ts";
@@ -59,16 +73,19 @@ async function replay(change: Change, schedule: (label: string) => Promise<void>
         head = refreshed;
         // A different clean, signed head can replace the checkout before
         // Git's successful exit reaches the owner.
-        if (change === "head replaced") concurrent = update();
+        if (replacing) concurrent = update();
         await schedule("rewrite exit");
         return "";
     }
     throw new Error("Unexpected Git call " + args.join(" "));
   };
-  const target = { ...input, origin, remote: "delivery", authorize: () => schedule("authorize") };
+  const target = {
+    ...input, origin, remote: "delivery", authorize: () => schedule("authorize"),
+    assertClaim() { if (change === "claim revoked" && changeSettled) throw new Error("paused"); },
+  };
   let refusal = "";
   const result = await refreshFactoryLaunchBase(target, git, async () => {
-    if (change !== "head replaced") concurrent = update();
+    if (!replacing && change !== "claim revoked") concurrent = update();
     await schedule("review");
     await schedule("reserve");
     settledBeforeReservation = changeSettled;
@@ -77,14 +94,15 @@ async function replay(change: Change, schedule: (label: string) => Promise<void>
     return undefined;
   });
   await concurrent;
+  expect(staleWrite).toBe(false);
   expect(writes).toBeLessThanOrEqual(1);
   if (change === "unchanged") {
     expect(writes).toBe(1);
     expect(result).toEqual({ headOid: head, baseOid: base });
-  } else if (change === "head replaced") {
+  } else if (replacing) {
     expect(writes).toBe(1);
     if (result) expect(result.headOid).toBe(refreshed);
-    if (!delay) expect(refusal).toMatch(/trusted base/);
+    if (!delay) expect(refusal).toMatch(change === "head replaced" ? /trusted base/ : /ref update/);
   } else if (settledBeforeReservation || !delay) {
     expect({ change, writes, completed: Boolean(result) }).toEqual({ change, writes: 0, completed: false });
   }

@@ -1,6 +1,6 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { launchInputs } from "../factory/factory-launch-inputs";
+import { launchInputs, preserveIgnoredFiles } from "../factory/factory-launch-inputs";
 
 const target = { worktreePath: "/fixture", headOid: "b".repeat(40), baseOid: "c".repeat(40) };
 const fork = "a".repeat(40);
@@ -9,6 +9,24 @@ const inputFiles = ["package.json", "app/package.json", "scripts/check.js", "nes
 const ordinary = ["src/main.ts", "docs/package.json.md", "scripts-old/a.js", "src/main.test.ts"];
 const files = [...inputFiles, ...ordinary];
 type Edit = { side: "branch" | "base"; path: string; value: number };
+
+it("protects ignored files and directories intersecting incoming additions in one Git read", async () => {
+  const entry = fc.constantFrom(".npmrc", "app", "app/config", "app/config/local", "apple", "app/local");
+  const trees = fc.array(fc.tuple(entry, entry), { minLength: 1, maxLength: 12, size: "max" });
+  await fc.assert(fc.asyncProperty(trees, async pairs => {
+    const local = pairs.map(([file], i) => i + "/" + file);
+    const incoming = pairs.map(([, file], i) => i + "/" + file);
+    const collision = local.some(a => incoming.some(b => a === b || a.startsWith(b + "/") || b.startsWith(a + "/")));
+    let calls = 0;
+    const result = preserveIgnoredFiles("/fixture", incoming, async () => {
+      calls++;
+      return local.map(file => file + (file.endsWith("/app") ? "/\0" : "\0")).join("");
+    });
+    if (collision) await expect(result).rejects.toThrow(/ignored path/);
+    else await expect(result).resolves.toBeUndefined();
+    expect(calls).toBe(1);
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 5), seed: 3709 });
+});
 
 it("bounds both verification diffs to path and status bytes", async () => {
   const paths = [" src/main.ts", "pnpm-lock.yaml"];
@@ -22,7 +40,7 @@ it("bounds both verification diffs to path and status bytes", async () => {
     sizes.push(Buffer.byteLength(row));
     return row;
   });
-  expect(inputs).toEqual({ changed: [paths[0]], staleConfiguration: true, overlap: false });
+  expect(inputs).toEqual({ changed: [paths[0]], staleConfiguration: true, overlap: false, additions: [] });
   expect(sizes).toEqual(paths.map(path => Buffer.byteLength(path) + 3));
 });
 
@@ -46,7 +64,7 @@ async function additions(branch: string[], base: string[]) {
     await expect(inputs).rejects.toThrow(/file and directory/i);
   } else {
     await expect(inputs).resolves.toEqual({
-      changed: branch, overlap: branch.some(file => base.includes(file)), staleConfiguration: false,
+      changed: branch, overlap: branch.some(file => base.includes(file)), staleConfiguration: false, additions: base,
     });
   }
 }
@@ -96,6 +114,7 @@ async function replay(edits: Edit[]) {
   } else {
     await expect(result).resolves.toEqual({
       changed,
+      additions: [],
       staleConfiguration: inputFiles.some(path => branch.get(path) !== base.get(path)),
       overlap: changed.some(path => base.get(path) !== initial.get(path)),
     });

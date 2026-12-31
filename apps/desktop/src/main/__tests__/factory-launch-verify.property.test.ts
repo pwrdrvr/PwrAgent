@@ -73,7 +73,7 @@ it("keeps protected paths on either side out of automatic script execution and s
           await expect(inputs).rejects.toThrow("branch changes verification");
         } else {
           const result = await inputs;
-          expect(result).toEqual({ changed: [source], overlap: false, staleConfiguration: baseOwns });
+          expect(result).toEqual({ changed: [source], overlap: false, staleConfiguration: baseOwns, additions: [] });
           expect(factoryLaunchCommands(scripts, result.changed, ["src/a.test.ts"], [])[0]).toEqual(["test", "src/a.test.ts"]);
         }
       }

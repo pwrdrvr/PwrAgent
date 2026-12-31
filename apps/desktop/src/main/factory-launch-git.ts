@@ -1,7 +1,7 @@
 import { isAcceptableBranchName } from "./app-server/thread-git-action-rules";
 import { defaultThreadGitRunner, type ThreadGitRunner } from "./app-server/thread-git-actions";
 import { launchFork } from "./factory/factory-launch-change";
-import { assertTrustedLaunchSigner, launchInputs } from "./factory/factory-launch-inputs";
+import { assertTrustedLaunchSigner, launchInputs, preserveIgnoredFiles } from "./factory/factory-launch-inputs";
 import { createScopedSshResolver, resolveGitHubFetchUrl, type GitHubRepoRef } from "./pr-status/git-remote";
 
 interface LaunchHead {
@@ -10,6 +10,7 @@ interface LaunchHead {
   headOid: string;
   remote: string;
   authorize(): Promise<void>;
+  assertClaim?(): void;
 }
 
 export type FactoryLaunchTarget = LaunchHead & {
@@ -109,7 +110,7 @@ export async function readFactoryLaunchRemote(input: FactoryLaunchTarget, git: T
 export async function refreshFactoryLaunchBase(
   input: FactoryLaunchTarget,
   git: ThreadGitRunner = defaultThreadGitRunner,
-  beforeRebase?: () => Promise<void>,
+  beforeRebase?: () => Promise<void | (() => Promise<void>)>,
 ) {
   await checkRemote(input, git);
   await cleanHead(input, git);
@@ -118,7 +119,7 @@ export async function refreshFactoryLaunchBase(
   const { worktreePath: cwd, headOid } = input;
   if (baseOid !== input.baseOid) return { headOid, baseOid };
   const history: ThreadGitRunner = (path, args) => git(path, ["--no-replace-objects", ...args]);
-  const { staleConfiguration, overlap } = await launchInputs(input, history);
+  const { staleConfiguration, overlap, additions } = await launchInputs(input, history);
   if (!staleConfiguration && !overlap) return { headOid, baseOid };
 
   // Do not re-sign unsigned work or silently discard merge resolutions.
@@ -134,17 +135,25 @@ export async function refreshFactoryLaunchBase(
     if (await readFactoryLaunchRemote(input, git)) {
       throw new Error("This branch is already on the remote. Have the owner integrate the trusted base without rewriting published history, then repeat the checks.");
     }
+    await preserveIgnoredFiles(cwd, additions, git);
   };
   // Avoid reserving a rewrite for published work. Review and reservation can
   // race changes to the refs, checkout or signing trust.
   await requireLocalBranch();
   await input.authorize();
-  await beforeRebase?.();
-  await requireSignedWork(headOid);
-  await requireLocalBranch();
+  const release = await beforeRebase?.();
+  try {
+    await requireSignedWork(headOid);
+    await requireLocalBranch();
+    input.assertClaim?.();
+  } catch (error) {
+    await release?.();
+    throw error;
+  }
+  // From this point on, even a rejected Git call may have changed the ref.
   try {
     await git(cwd, [
-      "-c", "rebase.updateRefs=false", "rebase", "--no-autostash", "--gpg-sign", baseOid,
+      "-c", "rebase.updateRefs=false", "rebase", "--no-autostash", "--reapply-cherry-picks", "--gpg-sign", baseOid,
     ], { timeoutMs: 120_000 });
   } catch {
     throw new Error("Local rebase stopped. Inspect signing and resolve or abort any conflicts before resuming.");
@@ -156,8 +165,17 @@ export async function refreshFactoryLaunchBase(
   if (fork !== baseOid) {
     throw new Error("Could not confirm the refreshed branch contains the trusted base. Inspect the checkout and repeat the refresh.");
   }
+  // An unrelated reset can also leave a signed descendant of the base.
+  // Require the branch's most recent update to be this exact transition.
+  const ref = "refs/heads/" + input.branch;
+  const log = await history(cwd, ["reflog", "show", "-2", "--format=%H%x00%gs", ref, "--"]).catch(() => "");
+  const [finish, previous] = log.split("\n");
+  if (finish !== after + "\0rebase (finish): " + ref + " onto " + baseOid || !previous?.startsWith(headOid + "\0")) {
+    throw new Error("Could not confirm the rebase ref update. Inspect the branch reflog and recheck the refreshed head.");
+  }
   await requireSignedWork(after);
   await cleanHead({ ...input, headOid: after }, git);
+  input.assertClaim?.();
   return { headOid: after, baseOid };
 }
 

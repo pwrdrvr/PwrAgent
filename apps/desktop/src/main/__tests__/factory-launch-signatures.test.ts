@@ -10,6 +10,8 @@ import { factoryLaunchChecks } from "../factory/factory-launch-checks";
 import { localDeliveryGit } from "../factory/factory-local-delivery";
 import { verificationInventory } from "../factory/factory-launch-inputs";
 import { createFactoryLaunchVerify, runFactoryChecks } from "../factory/factory-launch-verify";
+import { refreshFactoryLaunchBase } from "../factory-launch-git";
+import { origin } from "./helpers/factory-publish-fixture";
 
 it("bounds verification inventory to test and configuration candidates", async () => {
   const cwd = await mkdtemp(path.join(tmpdir(), "factory-inventory-"));
@@ -125,6 +127,66 @@ it.each(["prepare", "authorize"])("refuses a skipped selected test at %s", async
     .rejects.toThrow(/skips/);
   expect(authorize).toHaveBeenCalledTimes(phase === "prepare" ? 0 : 1);
   expect(run).not.toHaveBeenCalled();
+});
+
+// Construct signed sibling history without switching the topic checkout.
+// Intercept the rewrite. Only the history case models its completed ref
+// transaction, using a signed commit and the real branch reflog.
+async function refreshFixture(file: string, reverted: boolean) {
+  const { cwd, git, baseOid, headOid, target } = await signedFixture();
+  let parent = baseOid;
+  if (reverted) {
+    const pick = await git("commit-tree", "-S", "HEAD^{tree}", "-p", baseOid, "-m", "Picked");
+    parent = await git("commit-tree", "-S", baseOid + "^{tree}", "-p", pick, "-m", "Reverted");
+    await writeFile(path.join(cwd, "second.ts"), "second");
+    await git("add", "second.ts");
+    await git("commit", "-S", "-m", "Second");
+    target.headOid = await git("rev-parse", "HEAD");
+  }
+  await git("read-tree", baseOid);
+  await writeFile(path.join(cwd, file), "upstream");
+  await git("add", "-f", file);
+  target.baseOid = await git("commit-tree", "-S", await git("write-tree"), "-p", parent, "-m", "New input");
+  await git("read-tree", "HEAD");
+  await rm(path.join(cwd, file));
+  await git("update-ref", "refs/remotes/origin/main", target.baseOid);
+  if (reverted) expect(await git("cherry", target.baseOid, "HEAD")).toBe("- " + headOid + "\n+ " + target.headOid);
+  const writes: string[][] = [];
+  const refresh = (reserve: () => Promise<void>) => refreshFactoryLaunchBase({
+    ...target, remote: "origin", origin, authorize: async () => {},
+  }, async (_, args) => {
+    if (args[0] === "remote") return "https://github.com/test/demo.git";
+    if (args[0] === "fetch") return "";
+    if (args[0] === "ls-remote") return target.baseOid + "\trefs/heads/main";
+    if (args.includes("rebase")) {
+      writes.push(args);
+      if (!reverted) throw new Error("intercepted");
+      await writeFile(path.join(cwd, file), "upstream");
+      await git("add", file);
+      const next = await git("commit-tree", "-S", await git("write-tree"), "-p", target.baseOid, "-m", "Replayed");
+      const ref = "refs/heads/feature";
+      await git("update-ref", "-m", "rebase (finish): " + ref + " onto " + target.baseOid, ref, next, target.headOid);
+      return "";
+    }
+    return git(...args);
+  }, reserve);
+  return { cwd, refresh, writes, git };
+}
+
+it("preserves an ignored file added upstream even when created during reservation", async () => {
+  const { cwd, refresh, writes } = await refreshFixture(".npmrc", false);
+  await writeFile(path.join(cwd, ".git", "info", "exclude"), ".npmrc\n");
+  const file = path.join(cwd, ".npmrc");
+  await expect(refresh(() => writeFile(file, "owner"))).rejects.toThrow(/ignored/);
+  expect(writes).toEqual([]);
+  expect(await readFile(file, "utf8")).toBe("owner");
+});
+
+it("reapplies a reverted upstream pick alongside a second topic commit", async () => {
+  const { refresh, writes, git } = await refreshFixture("pnpm-lock.yaml", true);
+  const result = await refresh(async () => {});
+  expect(writes).toEqual([expect.arrayContaining(["--reapply-cherry-picks", "--gpg-sign"])]);
+  expect(result.headOid).toBe(await git("rev-parse", "HEAD"));
 });
 
 it("uses the trusted delivery ref and holds on unsigned commits or candidate-supplied signers", async () => {
