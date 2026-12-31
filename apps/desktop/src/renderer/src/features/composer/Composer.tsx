@@ -118,8 +118,7 @@ import {
   buildLaunchpadComposerScopeKey,
   getEditableLaunchpadDirectoryKey,
   getEditableLaunchpadOwner,
-  getLaunchpadScopeDirectoryKey,
-  isStartingLaunchpadComposerScopeKey,
+  startsFromLaunchpad,
 } from "./launchpad-composer-scope";
 import {
   QueuedMessageInspector,
@@ -5256,19 +5255,11 @@ function useComposerController(props: ComposerProps) {
     setImageAttachments([]);
     setFileAttachments([]);
   };
+  const submittedLaunchpadScopeRef = useRef<string | undefined>(undefined);
   const beginLaunchpadSubmission = (scopeKey: string): ComposerDraftSnapshot => {
     const submitted = latestDraftSnapshotRef.current.snapshot;
+    submittedLaunchpadScopeRef.current = scopeKey;
     resetComposerDraftAndState(scopeKey);
-    const parked = draftStore.popDraft(scopeKey);
-    if (parked) {
-      draftStore.set(scopeKey, parked);
-      latestDraftSnapshotRef.current = { scopeKey, snapshot: parked };
-      setDraft(parked.draft);
-      setEditorDocument(parked.editorDocument);
-      setImageAttachments(parked.imageAttachments);
-      setFileAttachments(parked.fileAttachments ?? []);
-      setSkillTokens(parked.skillTokens);
-    }
     requestAnimationFrame(() => inputRef.current?.focus());
     return submitted;
   };
@@ -5696,6 +5687,9 @@ function useComposerController(props: ComposerProps) {
     scopeKey: string,
     snapshot: ComposerDraftSnapshot,
   ): boolean => {
+    if (submittedLaunchpadScopeRef.current === scopeKey) {
+      submittedLaunchpadScopeRef.current = undefined;
+    }
     if (isLiveComposerScope(scopeKey)) {
       return recoverSubmittedComposerDraft(snapshot);
     }
@@ -6454,6 +6448,27 @@ function useComposerController(props: ComposerProps) {
     if (resolveLaunchpadComposerScope(draftStore, scopeKey) !== scopeKey) return;
     saveComposerDraftSnapshot(scopeKey, snapshot);
     persistLaunchpadDraftSnapshot(scopeKey, snapshot);
+  };
+  const leaveComposerScope = (
+    scopeKey: string,
+    snapshot: ComposerDraftSnapshot,
+    nextScopeKey?: string,
+  ): void => {
+    if (submittedLaunchpadScopeRef.current === scopeKey) {
+      submittedLaunchpadScopeRef.current = undefined;
+      // During payload preparation the editor is already accepting follow-ups.
+      // Restore the project's parked draft in its store only after leaving it.
+      if (nextScopeKey && startsFromLaunchpad(nextScopeKey, scopeKey)) {
+        if (hasComposerDraftSnapshotContent(snapshot)) {
+          saveComposerDraftSnapshot(nextScopeKey, snapshot);
+        }
+        snapshot = createEmptyComposerDraftSnapshot();
+      }
+      if (!hasComposerDraftSnapshotContent(snapshot)) {
+        snapshot = draftStore.popDraft(scopeKey) ?? snapshot;
+      }
+    }
+    flushComposerDraftSnapshot(scopeKey, snapshot);
   };
   const withoutReviewPlaceholder = (snapshot: ComposerDraftSnapshot): ComposerDraftSnapshot => ({
     ...snapshot,
@@ -7216,7 +7231,7 @@ function useComposerController(props: ComposerProps) {
         discardReviewPlaceholder(latest.scopeKey, latest.snapshot);
         return;
       }
-      flushComposerDraftSnapshot(latest.scopeKey, latest.snapshot);
+      leaveComposerScope(latest.scopeKey, latest.snapshot);
     };
   }, []);
 
@@ -7285,7 +7300,7 @@ function useComposerController(props: ComposerProps) {
     } else if (hasReviewPlaceholder && draftStore.get(previousScopeKey)?.tokenMiserSend?.kind !== "review") {
       discardReviewPlaceholder(previousScopeKey, previousSnapshot);
     } else {
-      flushComposerDraftSnapshot(previousScopeKey, previousSnapshot);
+      leaveComposerScope(previousScopeKey, previousSnapshot, composerScopeKey);
     }
     if (!props.thread && previousScopeKey.startsWith("thread:")) {
       globalQueuedTurnReleaseScopeKeys.delete(previousScopeKey);
@@ -7298,9 +7313,7 @@ function useComposerController(props: ComposerProps) {
     // typed straight after Enter. Anything after that remounts again, even
     // back to the scope key the editor was mounted under.
     const followsSubmission =
-      isStartingLaunchpadComposerScopeKey(composerScopeKey)
-      && getLaunchpadScopeDirectoryKey(composerScopeKey)
-        === getEditableLaunchpadDirectoryKey(previousScopeKey)
+      startsFromLaunchpad(composerScopeKey, previousScopeKey)
       && !hasComposerDraftSnapshotContent(previousSnapshot)
       // Nothing to load into it. Returning to a starting thread that holds
       // a follow-up swaps content, which needs the remount.

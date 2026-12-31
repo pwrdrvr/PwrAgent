@@ -7,6 +7,7 @@ import {
   getLaunchpadScopeDirectoryKey,
   getLaunchpadScopeStorageKey,
   isStartingLaunchpadComposerScopeKey,
+  startsFromLaunchpad,
 } from "../launchpad-composer-scope";
 
 describe("launchpad composer scopes", () => {
@@ -49,6 +50,13 @@ describe("launchpad composer scopes", () => {
     const local = buildLaunchpadComposerScopeKey(directoryKey, { scope: "local" });
     const remote = buildLaunchpadComposerScopeKey(directoryKey, owner);
     const starting = buildStartingLaunchpadComposerScopeKey("abc1", directoryKey);
+    const remoteStart = buildStartingLaunchpadComposerScopeKey("abc2", directoryKey, owner);
+
+    expect(startsFromLaunchpad(remoteStart, remote)).toBe(true);
+    expect(startsFromLaunchpad(remoteStart, local)).toBe(false);
+    expect(startsFromLaunchpad(starting, remote)).toBe(false);
+    expect(getLaunchpadScopeDirectoryKey(remoteStart)).toBe(directoryKey);
+    expect(getEditableLaunchpadDirectoryKey(remoteStart)).toBeUndefined();
 
     expect(getEditableLaunchpadOwner(local)).toEqual({ scope: "local" });
     expect(getEditableLaunchpadOwner(remote)).toEqual(owner);

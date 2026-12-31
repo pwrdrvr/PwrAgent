@@ -26,7 +26,7 @@ import type { NavigationResumeState } from "@pwragent/shared/navigation-resume-s
 import { useMemo } from "react";
 import { useComposerDraftStore } from "../../features/composer/useComposerDraftStore";
 import { useComposerProjectFolders } from "../../features/composer/useComposerProjectFolders";
-import { buildLaunchpadComposerScopeKey } from "../../features/composer/launchpad-composer-scope";
+import { buildLaunchpadComposerScopeKey, getLaunchpadScopeStorageKey } from "../../features/composer/launchpad-composer-scope";
 import { navigationOwnerApiFixture, type NavigationOwnerFixtureApi as DesktopApi } from "../../test/navigation-owner-api-fixture";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
@@ -6097,10 +6097,20 @@ describe("useThreadNavigation", () => {
       expect(result.current.selectedLaunchpad?.prompt).toBe("Submitted remotely");
     });
 
-    await act(async () => {
-      await result.current.materializeDirectoryLaunchpad(directoryKey);
+    const onMaterialized = vi.fn();
+    let pending!: Promise<void>;
+    act(() => {
+      pending = result.current.materializeDirectoryLaunchpad(
+        directoryKey, undefined, undefined, undefined, undefined, undefined, undefined, onMaterialized,
+      );
     });
-
+    const starting = result.current.pendingLaunchpadCreations[0]?.composerScopeKey;
+    expect(starting).toMatch(/^launchpad:starting:/);
+    expect(getLaunchpadScopeStorageKey(starting!)).toBe(
+      getLaunchpadScopeStorageKey(buildLaunchpadComposerScopeKey(directoryKey, federationTarget)),
+    );
+    await act(async () => { await pending; });
+    expect(onMaterialized).toHaveBeenCalledWith(expect.objectContaining({ id: "remote-thread-new" }), starting);
     expect(materializeDirectoryLaunchpad).toHaveBeenCalledWith(
       expect.objectContaining({ federationTarget }),
     );
@@ -6239,6 +6249,11 @@ describe("useThreadNavigation", () => {
 
     let materializing!: Promise<void>;
     act(() => { materializing = result.current.materializeDirectoryLaunchpad(project.key); });
+    const starting = result.current.pendingLaunchpadCreations[0]?.composerScopeKey;
+    expect(starting).toMatch(/^launchpad:starting:/);
+    expect(getLaunchpadScopeStorageKey(starting!)).toBe(
+      getLaunchpadScopeStorageKey(buildLaunchpadComposerScopeKey(project.key, federationTarget)),
+    );
     await waitFor(() => expect(resetDirectoryLaunchpad).toHaveBeenCalled());
     expect(result.current.selectedThread?.id).toBe("remote-thread-new");
     expect(addRemoteThreadPin).not.toHaveBeenCalled();

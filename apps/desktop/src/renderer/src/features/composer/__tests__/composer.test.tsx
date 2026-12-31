@@ -26102,6 +26102,53 @@ describe("Composer", () => {
     ).not.toBeInTheDocument();
   });
 
+  it.each(["none", "before startup", "during startup"])("only carries post-submit edits into a remote Reply (%s)", async (timing) => {
+    const followUp = timing === "none" ? "" : "Still typing";
+    const { result: { current: store } } = renderHook(useComposerDraftStore);
+    const owner = { scope: "remote" as const, instanceId: "peer" };
+    const launchpad = {
+      ...createRetargetingLaunchpad(retargetingPwrGit, "Send this instead"),
+      federationTarget: owner,
+    };
+    const editable = buildLaunchpadComposerScopeKey(launchpad.directoryKey, owner);
+    const starting = buildStartingLaunchpadComposerScopeKey("creation", launchpad.directoryKey, owner);
+    const thread: NavigationThreadSummary = {
+      id: "created", source: "codex", title: "New thread", titleSource: "explicit",
+      linkedDirectories: [], inbox: { inInbox: false },
+      federation: { ref: { backend: "codex", threadId: "created", target: owner }, instanceLabel: "Peer" },
+    };
+    const target = buildThreadComposerScopeKey(thread.source, thread.id, owner);
+    const parked = {
+      draft: "Older project draft", skillTokens: [], imageAttachments: [],
+      fileAttachments: [{ id: "old", label: "old.txt", path: "/repo/old.txt" }],
+    };
+    store.pushDraft(editable, parked);
+    const response = createDeferred<void>();
+    const props = { backends: [backendSummary("codex")], draftStore: store, skills: [] };
+    const editor = <Composer {...props} directory={retargetingPwrGit} launchpad={launchpad}
+      onMaterializeLaunchpad={() => response.promise} />;
+    const view = render(editor);
+    await clickButton("Start thread");
+    expect(screen.getByLabelText("New thread")).toHaveValue("");
+    const edit = () => fireEvent.change(screen.getByLabelText("New thread"), { target: { value: followUp } });
+    if (timing === "before startup") edit();
+    view.rerender(<Composer {...props} directory={retargetingPwrGit} launchpad={launchpad}
+      launchpadComposerScopeKey={starting} launchpadMaterializing />);
+    expect(screen.getByLabelText("New thread")).toHaveValue(timing === "before startup" ? followUp : "");
+    expect(store.hasDraftContent(starting)).toBe(timing === "before startup");
+    if (timing === "during startup") edit();
+    act(() => handoffLaunchpadComposer(store, starting, thread));
+    view.rerender(<Composer {...props} thread={thread} />);
+    await act(async () => { response.resolve(); });
+    expect(screen.getByLabelText("Reply")).toHaveValue(followUp);
+    expect(store.get(target)?.draft ?? "").toBe(followUp);
+    expect(store.get(target)?.fileAttachments ?? []).toEqual([]);
+    expect(store.popDraft(target)).toBeUndefined();
+    expect(store.get(editable)).toMatchObject(parked);
+    await act(async () => { view.rerender(editor); });
+    expect(screen.getByLabelText("New thread")).toHaveValue(parked.draft);
+  });
+
   it("reveals a project's previous draft after submitting the retargeted top draft", async () => {
     const onMaterializeLaunchpad = vi.fn(async () => undefined);
     render(
@@ -26130,6 +26177,7 @@ describe("Composer", () => {
       undefined,
       [],
     );
+    expect(screen.getByLabelText("New thread")).toHaveValue("");
 
     fireEvent.click(
       screen.getByRole("button", { name: "Navigate to PwrSnap launchpad" }),

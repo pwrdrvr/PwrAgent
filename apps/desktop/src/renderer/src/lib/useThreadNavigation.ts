@@ -3387,10 +3387,7 @@ export type PendingLaunchpadCreation = {
   directoryLabel: string;
   /** The submitted draft, which the starting view renders from. */
   launchpad: NavigationLaunchpadDraft;
-  /**
-   * Draft scope for follow-ups typed while the thread starts. Absent when the
-   * creation still occupies the directory's own launchpad (federated).
-   */
+  /** Follow-ups belong to this start even when it retains the peer's launchpad selection. */
   composerScopeKey?: string;
   /** Matches this creation's setup progress events. */
   setupProgressKey: string;
@@ -9790,9 +9787,10 @@ export function useThreadNavigation(
       if (pendingLaunchpadCreationsRef.current.has(launchpadSelectionKey)) {
         throw new Error("This thread is already starting.");
       }
-      const composerScopeKey = releasesLaunchpad
-        ? buildStartingLaunchpadComposerScopeKey(creationId, directoryKey)
-        : undefined;
+      // Sharing a selection with a remote launchpad must never share its drafts.
+      const composerScopeKey = buildStartingLaunchpadComposerScopeKey(
+        creationId, directoryKey, submittedFederationTarget,
+      );
       const operationId = crypto.randomUUID();
       const submittedAt = Date.now();
       const setupProgressKey = `${STARTING_LAUNCHPAD_SELECTION_PREFIX}${operationId}`;
@@ -10078,13 +10076,7 @@ export function useThreadNavigation(
           });
           setPendingLaunchpadCreations([...pendingLaunchpadCreationsRef.current.values()]);
         }
-        onMaterialized?.(
-          namedOptimisticMaterializedThread,
-          composerScopeKey ?? buildLaunchpadComposerScopeKey(
-            directoryKey,
-            submittedFederationTarget,
-          ),
-        );
+        onMaterialized?.(namedOptimisticMaterializedThread, composerScopeKey);
         const shouldSelectMaterializedThread =
           selectedItemKeyRef.current === selectionKeyAtMaterializationStart;
         const shouldProjectOptimisticThread =
