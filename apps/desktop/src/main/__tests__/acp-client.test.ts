@@ -1693,6 +1693,49 @@ describe("AcpAgentClient", () => {
     }
   });
 
+  it.each(["end_turn", "silent", "cancelled", "continued"])("keeps a split executor notice private in a control reply (%s)", async (kind) => {
+    const backendId = "acp:antigravity";
+    const response = createDeferred<unknown>();
+    const transport = new FakeAcpAgentTransport({ "session/prompt": response.promise });
+    let expire: (() => void) | undefined;
+    const client = new AcpAgentClient({
+      backendId, store, transport,
+      scheduleExecutorExpiry: callback => {
+        expire = callback;
+        return () => { expire = undefined; };
+      },
+    });
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ cwd: "/repo", executionMode: "default" });
+      const result = client.sendControlPrompt({ sessionId, prompt: "/test" });
+      const warning = "⚠️ agent executor error: expected pending tool step at index 632, got status CORTEX_STEP_STATUS_CANCELED";
+      for (const text of [warning.slice(0, 4), warning.slice(4)]) {
+        transport.emitSessionUpdate(sessionId, {
+          sessionUpdate: "agent_message_chunk", messageId: "step-633", content: { type: "text", text },
+        });
+      }
+      expect(expire).toBeDefined();
+      if (kind === "continued") {
+        transport.emitSessionUpdate(sessionId, {
+          sessionUpdate: "agent_message_chunk", messageId: "step-633", content: { type: "text", text: " is quoted." },
+        });
+        expect(expire).toBeUndefined();
+      }
+      if (kind === "silent") expire!();
+      else response.resolve({ stopReason: kind === "cancelled" ? "cancelled" : "end_turn" });
+      if (kind === "silent" || kind === "end_turn") await expect(result).rejects.toThrow(warning);
+      else await expect(result).resolves.toMatchObject({ text: kind === "continued" ? warning + " is quoted." : warning });
+      expect(expire).toBeUndefined();
+      expect(transport.notifications.filter(item => item.method === "session/cancel")).toHaveLength(kind === "silent" ? 1 : 0);
+      response.resolve({ stopReason: "end_turn" });
+      expect(client.readReplay(sessionId).messages).toEqual([]);
+      expect(JSON.stringify(store.getSession(backendId, sessionId))).not.toContain("CORTEX_STEP");
+    } finally {
+      await client.dispose();
+    }
+  });
+
   it("sends control prompts without recording transcript updates", async () => {
     const promptResponse = createDeferred<unknown>();
     const transport = new FakeAcpAgentTransport({

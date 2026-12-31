@@ -1,6 +1,7 @@
 import { ThreadTurnQueueDispatchDeferred } from "@pwragent/owner-core/thread-turn-queue";
 import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
 import { AcpAssistantReply, AcpAssistantTextError, acpAssistantTextError } from "./acp-assistant-text-error.js";
+import { AntigravityExecutorError, AntigravityExecutorWatch } from "./antigravity-executor-watch.js";
 import { readAcpClientInfo } from "./acp-client-info.js";
 import { foldAcpTurnUsage, readAcpUsageEnvelope, type AcpTokenUsage } from "./acp-usage.js";
 import type { AcpJsonRpcTransport } from "./acp-client.js";
@@ -74,6 +75,7 @@ const CLEANUP_REQUEST_TIMEOUT_MS = 5_000;
 export async function runAcpEphemeralPrompt(
   transport: AcpJsonRpcTransport,
   request: AcpEphemeralPromptRequest & { backend: AcpBackendId },
+  scheduleExecutorExpiry?: (expire: () => void) => () => void,
 ): Promise<AcpEphemeralPromptResult> {
   if (request.signal?.aborted) throw new AcpEphemeralPromptError("stopped", "The helper was cancelled.");
   if (!transport.onRequest) {
@@ -92,6 +94,7 @@ export async function runAcpEphemeralPrompt(
   let submitted = false;
   let collecting = false;
   const reply = new AcpAssistantReply();
+  const executor = request.backend === "acp:antigravity" ? new AntigravityExecutorWatch(scheduleExecutorExpiry) : undefined;
   // Set once the race is lost, so a late `session/new` goes no further.
   let abandoned = false;
   let sessionSettled: () => void = () => undefined;
@@ -121,6 +124,13 @@ export async function runAcpEphemeralPrompt(
     if (envelope) {
       tokenUsage = foldAcpTurnUsage(tokenUsage, envelope);
       usageModel = envelope.model ?? usageModel;
+    }
+    if (executor && update) {
+      const meta = asRecord(update._meta);
+      if (meta?.isReplay !== true && meta?.is_replay !== true) {
+        const text = asRecord(update.content)?.text;
+        executor.observe(update.sessionUpdate, update, typeof text === "string" ? text : undefined);
+      }
     }
     if (update?.sessionUpdate !== "agent_message_chunk") {
       return;
@@ -217,11 +227,12 @@ export async function runAcpEphemeralPrompt(
     }
     submitted = true;
     collecting = true;
-    const prompted = asRecord(await transport.request(
+    const prompt = transport.request(
       "session/prompt",
       { sessionId, prompt: [{ type: "text", text: request.prompt }] },
       request.timeoutMs,
-    ));
+    );
+    const prompted = asRecord(await (executor ? executor.guard(prompt) : prompt));
     collecting = false;
     const stopReason = prompted?.stopReason;
     if (stopReason !== "end_turn") {
@@ -230,7 +241,7 @@ export async function runAcpEphemeralPrompt(
         `The agent stopped the turn (${typeof stopReason === "string" ? stopReason : "no reason"}).`,
       );
     }
-    const error = acpAssistantTextError(request.backend, reply.finalMessage);
+    const error = executor?.error ?? acpAssistantTextError(request.backend, reply.finalMessage);
     if (error) throw error;
     const reportedModel = asRecord(prompted?._meta)?.modelId ?? usageModel;
     return {
@@ -257,8 +268,9 @@ export async function runAcpEphemeralPrompt(
     }
     if (
       sessionId
-      && error instanceof AcpEphemeralPromptError
-      && (error.failure === "timeout" || error.failure === "output_limit" || error.failure === "stopped")
+      && ((error instanceof AcpEphemeralPromptError
+        && (error.failure === "timeout" || error.failure === "output_limit" || error.failure === "stopped"))
+        || (error instanceof AntigravityExecutorError && error.promptStillOpen))
     ) {
       await bounded(transport.notify?.("session/cancel", { sessionId }));
     }
@@ -270,6 +282,7 @@ export async function runAcpEphemeralPrompt(
     ) throw error;
     throw new AcpEphemeralPromptError("protocol", error instanceof Error ? error.message : String(error));
   } finally {
+    executor?.pause();
     request.signal?.removeEventListener("abort", abort);
     clearTimeout(timer);
     collecting = false;

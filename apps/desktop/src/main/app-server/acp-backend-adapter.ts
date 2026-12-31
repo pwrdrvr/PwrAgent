@@ -408,6 +408,8 @@ export type AcpRuntimeClient = Pick<
   Partial<
     Pick<
       AcpAgentClient,
+      | "hasActiveAntigravityWorker"
+      | "antigravityLaunchLink"
       | "antigravityWorkspaceMatches"
       | "closeIdleSessions"
       | "closeSessionForArchive"
@@ -4880,25 +4882,54 @@ export class AcpBackendAdapter {
   async readAntigravitySubAgent(
     parentThreadId: string,
     launch: string,
-    card: { agentName?: string; monitorThreadId?: string },
+    card: Pick<AcpSubAgentCard, "status" | "agentName"> & { monitorThreadId?: string },
     view?: AntigravityTranscriptView,
   ): Promise<AppServerThreadReplay> {
     const backend = "acp:antigravity";
     const parent = this.getSession(backend, parentThreadId);
     const cwd = parent?.antigravityPrimaryCwd ?? parent?.cwd;
     if (!parent || parent.hidden || !cwd || this.closed) throw new Error("The parent conversation is unavailable.");
-    const tracker = this.subAgentSessions.get(`${backend}:${parentThreadId}`)?.tracker;
+    const parentId = parent.agentSessionId ?? parentThreadId;
+    const tracker = () => this.subAgentSessions.get(`${backend}:${parentThreadId}`)?.tracker;
+    const owner = () => this.findSessionOwner(backend, parentThreadId) ?? this.acpClients.get(backend);
+    const registered = (id: string) => !!this.getSession(backend, id)
+      || !!this.acpSessionStore?.listSessions?.(backend).some(session =>
+        session.agentSessionId?.toLowerCase() === id || session.sessionId.toLowerCase() === id);
+    const assertIdle = (workerId?: string) => {
+      const current = this.getSession(backend, parentThreadId);
+      if (this.closed || !current || current.hidden || (current.agentSessionId ?? parentThreadId) !== parentId
+        || (current.antigravityPrimaryCwd ?? current.cwd) !== cwd) {
+        throw new Error("The parent conversation is unavailable.");
+      }
+      const entry = owner();
+      if ((current.status !== "idle" && current.status !== "failed")
+        || (card.status !== "success" && card.status !== "failure" && card.status !== "cancelled")
+        || tracker()?.activeCount() || entry?.leases?.has(parentThreadId)
+        || entry?.client.hasActiveSessionWork?.(parentThreadId)
+        || (workerId && entry?.client.hasActiveAntigravityWorker?.(parentThreadId, workerId))) {
+        throw new Error("The parent or sub-agent is active. Try again when both are idle.");
+      }
+    };
+    assertIdle();
     return readAntigravityWorker({
-      parent: parent.agentSessionId ?? parentThreadId,
-      launch,
+      parent: parentId,
+      ownerLink: async role => {
+        // Warm owners already hold the launch evidence. Cold history belongs
+        // to the regular owner too, never to a second transcript process.
+        await this.readReplay(backend, parentThreadId);
+        assertIdle();
+        return owner()?.client.antigravityLaunchLink?.(parentThreadId, launch, role);
+      },
       role: card.agentName,
       parentTitle: parent.title,
       cwd,
-      conversationId: card.monitorThreadId ?? tracker?.transcriptIdForLaunch(launch) ?? view?.confirmedId,
-      registered: id => !!this.getSession(backend, this.resolveSessionIdForProtocolSessionId(backend, id)),
+      conversationId: card.monitorThreadId ?? tracker()?.transcriptIdForLaunch(launch) ?? view?.confirmedId,
+      registered,
       confirmLink: view?.confirmLink,
-      load: async (id, observe) => {
-        if (this.closed) throw new Error("ACP backend adapter is closed");
+      // A new turn takes this same lock before acquiring its session lease.
+      // Keep it through transport close, never across operator confirmation.
+      load: (id, observe) => this.environmentClientLocks.run(JSON.stringify([backend, parentThreadId]), async () => {
+        assertIdle(id);
         if (this.snapshotReaders >= 2) throw new Error("Antigravity is loading other transcripts. Try again shortly.");
         this.options.assertOwnerAdmission?.();
         this.snapshotReaders++;
@@ -4913,12 +4944,15 @@ export class AcpBackendAdapter {
             ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
             ...this.providerEnvTransportOptions(backend, true),
           });
-          await loadAntigravitySnapshot(run.transport, cwd, id, observe);
+          await loadAntigravitySnapshot(run.transport, cwd, id, observe, () => {
+            assertIdle(id);
+            if (registered(id)) throw new Error("This conversation is now a separate thread.");
+          });
         } finally {
           this.snapshotReaders--;
           await this.drainEphemeralRun(run, drained.resolve);
         }
-      },
+      }),
     });
   }
 

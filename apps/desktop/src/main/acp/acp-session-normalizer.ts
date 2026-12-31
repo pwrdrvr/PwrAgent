@@ -66,6 +66,7 @@ import {
 import { sanitizeAcpToolOutput } from "./acp-tool-output.js";
 import { extractAcpContentImageParts, extractAcpToolImageParts } from "./acp-tool-images.js";
 import {
+  ACP_CHILD_CONVERSATION_ID,
   formatAcpInvokeSubAgentLabel,
   readAcpInvokeSubAgentDetails,
   type AcpInvokeSubAgentDetails,
@@ -1517,6 +1518,37 @@ export class AcpSessionReplayNormalizer {
   /** Same last error as the ordered replay, without scanning it on every inspection. */
   readLastTurnError() {
     return this.lastErrorIndex === undefined ? undefined : this.entries[this.lastErrorIndex]?.turn?.error;
+  }
+
+  // A relayed worker tool can still be running after the parent settles.
+  // Inspect existing activities on demand, without tracking a second set.
+  hasActiveAntigravityWorker(id: string): boolean {
+    const prefix = id + ":";
+    return this.entries.some(entry => entry.type === "activity" && entry.status === "in_progress"
+      && entry.id.slice(0, prefix.length).toLowerCase() === prefix);
+  }
+
+  // Only the owner has both the launch's structured role and the ordered
+  // assistant messages. A suggested link still requires local confirmation.
+  antigravityLaunchLink(launch: string, role: string): string | undefined {
+    if (this.invokeSubAgents.get(launch)?.role !== role) return undefined;
+    for (const [id, details] of this.invokeSubAgents) {
+      if (id !== launch && details.role === role) return undefined;
+    }
+    const start = this.typedEntryIndexes.get(`activity:${launch}`);
+    if (start === undefined) return undefined;
+    let candidate: string | undefined;
+    for (let index = start + 1; index < this.entries.length; index++) {
+      const entry = this.entries[index]!;
+      if (entry.type !== "message" || entry.role !== "assistant") continue;
+      for (const match of entry.text.matchAll(/\[([^[\]\n]{1,360})\]\(conversation:\/\/([a-fA-F0-9-]{36})\)/gu)) {
+        const id = match[2]!.toLowerCase();
+        if (match[1] !== role || !ACP_CHILD_CONVERSATION_ID.test(id)) continue;
+        if (candidate && candidate !== id) return undefined;
+        candidate = id;
+      }
+    }
+    return candidate;
   }
 
   replay(): AppServerThreadReplay {
