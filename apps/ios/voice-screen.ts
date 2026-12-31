@@ -153,8 +153,8 @@ export class VoiceScreen {
     this.words.setAttribute("aria-label", "What was said");
     this.hints.append(el("h2", "Try saying"), ...["What needs my attention?", "Open the checkout thread.", "Tell it to run the tests again.", "Start a thread on my laptop."].map(text => el("p", "“" + text + "”")));
     this.launchNote.setAttribute("role", "status");
-    this.microphone.after(this.access, this.launchNote);
-    this.feed.append(this.launches, this.asks, this.threads, this.hints, this.words);
+    this.microphone.after(this.access);
+    this.feed.append(this.launches, this.launchNote, this.asks, this.threads, this.hints, this.words);
     this.part("hide").onclick = () => this.hide();
     this.page.addEventListener("cancel", event => { event.preventDefault(); this.hide(); });
     for (const button of this.starters) button.onclick = () => { this.returnFocus = button; this.start(); };

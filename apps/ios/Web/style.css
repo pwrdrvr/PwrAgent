@@ -966,8 +966,9 @@ button.voice-end { flex: none; padding: 0 16px; border-radius: 24px; color: #ffd
 .voice-now p:empty { display: none; }
 .voice-now .voice-microphone { font-size: .82rem; color: var(--muted); }
 .voice-microphone[data-on=true] { color: var(--bright); font-weight: 600; }
-.voice-now :is(.voice-access, .voice-launch-note) { font-size: .82rem; }
-.voice-now .voice-access { color: var(--bright); }
+.voice-now .voice-access { color: var(--bright); font-size: .82rem; }
+.voice-launch-note { margin: 4px 0 12px; font-size: .9rem; line-height: 1.35; text-align: center; color: var(--secondary); }
+.voice-launch-note:empty { display: none; }
 #voice[data-state=listening] .voice-mark { color: #120800; background: var(--accent); }
 #voice[data-state=speaking] .voice-mark { color: var(--bright); background: var(--soft); }
 #voice:is([data-state=thinking], [data-state=tool], [data-state=connecting], [data-state=lost]) .voice-mark { animation: writing 1s ease-in-out infinite alternate; }

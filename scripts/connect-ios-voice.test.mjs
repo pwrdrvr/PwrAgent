@@ -195,6 +195,19 @@ it.each(["Allow once", "Allow for this call", "Always allow", "Don’t allow"])(
   expect(writes).toEqual([]);
 });
 
+it("keeps long launch results in the scrolling feed so they cannot push End call off a small screen", async () => {
+  const page = await phone({ version: 27 }), project = "a".repeat(159);
+  await page.call();
+  page.line.launch = { use: 1, request: "request-1", computer: "Studio", project };
+  await page.tell({ kind: "tool", tool: "create_instance_thread", use: 1, state: "running" });
+  await page.press("Always allow");
+  expect(page.note()).toContain(project);
+  expect(page.voice.querySelector(".voice-launch-note").closest(".voice-feed")).not.toBeNull();
+  expect(page.voice.querySelector(".voice-now .voice-access").textContent).toContain("always");
+  expect(page.voice.querySelector(".voice-controls .voice-end")).not.toBeNull();
+  await page.press("End call");
+});
+
 it("explains Full Access before the lasting choices, and keeps them away from the refusal", async () => {
   const page = await phone({ version: 27 });
   await page.call();
