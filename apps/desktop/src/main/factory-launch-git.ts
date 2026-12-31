@@ -120,8 +120,11 @@ export async function refreshFactoryLaunchBase(
   if (!staleConfiguration && !overlap) return { headOid, baseOid };
 
   // Do not re-sign unsigned work or silently discard merge resolutions.
-  await assertTrustedLaunchSigner(cwd, git);
-  await assertFactoryLaunchSignatures(input, git);
+  const requireSignedWork = async (head: string) => {
+    await assertTrustedLaunchSigner(cwd, git);
+    await assertFactoryLaunchSignatures({ ...input, headOid: head }, git);
+  };
+  await requireSignedWork(headOid);
   if ((await git(cwd, ["rev-list", "--merges", "--max-count=1", `${baseOid}..${headOid}`])).trim()) {
     throw new Error("Preserve local merge resolutions by refreshing this branch manually.");
   }
@@ -131,10 +134,11 @@ export async function refreshFactoryLaunchBase(
     }
   };
   // Avoid reserving a rewrite for published work. Review and reservation can
-  // race a push or base advance, so recheck both remote refs and the checkout.
+  // race changes to the refs, checkout or signing trust.
   await requireLocalBranch();
   await input.authorize();
   await beforeRebase?.();
+  await requireSignedWork(headOid);
   await requireLocalBranch();
   try {
     await git(cwd, [
@@ -146,7 +150,7 @@ export async function refreshFactoryLaunchBase(
   const after = (await git(cwd, ["rev-parse", "--verify", "HEAD"])).trim();
   if (!oid.test(after) || after === baseOid) throw new Error("No work remains after refreshing the branch.");
   await cleanHead({ ...input, headOid: after }, git);
-  await assertFactoryLaunchSignatures({ ...input, headOid: after }, git);
+  await requireSignedWork(after);
   return { headOid: after, baseOid };
 }
 

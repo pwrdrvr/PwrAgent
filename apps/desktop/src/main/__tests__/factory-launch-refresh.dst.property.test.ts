@@ -5,7 +5,7 @@ import { refreshFactoryLaunchBase } from "../factory-launch-git";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 import { checkpoint, origin } from "./helpers/factory-publish-fixture";
 
-const changes = ["published", "base moved", "dirty", "offline", "unchanged"] as const;
+const changes = ["published", "base moved", "dirty", "offline", "checkout signer", "signature invalid", "unchanged"] as const;
 type Change = typeof changes[number];
 
 // A delivery change that settles before reservation completes must fence
@@ -35,14 +35,15 @@ async function replay(change: Change, schedule: (label: string) => Promise<void>
     switch (args[0]) {
       case "remote": return "https://github.com/test/demo.git";
       case "status": return `# branch.oid ${head}\n# branch.head topic\n` + (dirty ? "? edit" : "");
-      case "fetch": case "rev-list": case "config": return "";
+      case "fetch": case "rev-list": return "";
+      case "config": return changeSettled && change === "checkout signer" ? "candidate-signers" : "";
       case "rev-parse": return args.at(-1) === "HEAD" ? head : base;
       case "ls-remote":
         if (offline) throw new Error("disconnected");
         return base + "\trefs/heads/main\n" + (published ? head + "\trefs/heads/topic" : "");
       case "--no-replace-objects":
         if (args[1] === "merge-base") return fork;
-        if (args[1] === "log") return "G";
+        if (args[1] === "log") return changeSettled && change === "signature invalid" ? "B" : "G";
         if (args[1] === "diff") {
           const file = args.at(-2) === base ? "pnpm-lock.yaml" : "src/main.ts";
           return `:100644 100644 ${fork} ${args.at(-2)} M\0${file}\0`;
