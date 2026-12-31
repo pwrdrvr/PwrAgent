@@ -232,7 +232,8 @@ export interface FactoryDailyLimitRefusal {
   source?: FactoryDailyLimitSource;
 }
 
-const raiseHeldLimit: Record<FactoryDailyLimitSource, string> = {
+/** What raises each limit, as the end of a sentence. */
+export const raiseHeldLimit: Record<FactoryDailyLimitSource, string> = {
   setup: "raise the daily limit in Project setup",
   repository: "raise autopilot.daily_spend_usd in .pwragent/FACTORY.md",
   machine: "raise daily_spend_usd in this machine’s config.toml",
@@ -242,7 +243,7 @@ const raiseHeldLimit: Record<FactoryDailyLimitSource, string> = {
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 /** A shortfall never reads as enough: what is needed rounds up and what is left rounds down. */
-const cents = (value: number, round: (value: number) => number) => usd(round(Math.round(value * 1_000_000) / 10_000) / 100);
+export const factoryBudgetCents = (value: number, round: (value: number) => number) => usd(round(Math.round(value * 1_000_000) / 10_000) / 100);
 
 /**
  * Why a request was refused and what admits it, within `FACTORY_RUN_NOTE_MAX_LENGTH`.
@@ -252,17 +253,48 @@ const cents = (value: number, round: (value: number) => number) => usd(round(Mat
 export function factoryDailyLimitRefusalReason(refusal: FactoryDailyLimitRefusal, waits: boolean, then = ""): string {
   const { source } = refusal;
   const from = source ? ` (${factoryDailyLimitSources[source]})` : "";
-  const need = cents(refusal.needUsd, Math.ceil);
-  const limit = cents(refusal.limitUsd, Math.floor);
+  const need = factoryBudgetCents(refusal.needUsd, Math.ceil);
+  const limit = factoryBudgetCents(refusal.limitUsd, Math.floor);
   const action = source ? raiseHeldLimit[source] : "raise the daily limit";
   const amounts = waits
-    ? `Needs ${need}; ${cents(refusal.remainingUsd, Math.floor)} left of ${limit}${from}.`
+    ? `Needs ${need}; ${factoryBudgetCents(refusal.remainingUsd, Math.floor)} left of ${limit}${from}.`
     : `One turn needs ${need}, over the ${limit} daily limit${from}.`;
   const advice = (suffix: string) => waits
     ? `${amounts} Held until 00:00 UTC, or ${action}${suffix}.`
     : `${amounts} ${sentence(action)}${suffix}.`;
   return [advice(then), advice("")].find((text) => text.length <= FACTORY_RUN_NOTE_MAX_LENGTH)
     ?? (waits ? `${amounts} Held until 00:00 UTC.` : amounts);
+}
+
+/** What a stored refusal compared, read back from the note that `factoryDailyLimitRefusalReason` wrote. */
+export interface FactoryRecordedRefusal {
+  needUsd?: number;
+  /** The comparison alone, in the past tense. The advice in the note belonged to that moment and is left out. */
+  text: string;
+}
+
+const refusedWaiting = /^Needs \$(\d+\.\d\d); \$(\d+\.\d\d) left of \$(\d+\.\d\d)( \([^)]*\))?\./u;
+const refusedTurn = /^One turn needs \$(\d+\.\d\d), over the \$(\d+\.\d\d) daily limit( \([^)]*\))?\./u;
+
+/**
+ * Undefined for a note that is not a dollar refusal, such as an operator's pause
+ * or a daily count limit. A run keeps only this text, so holds from before this
+ * reading existed are recognized too.
+ */
+export function readFactoryDailyLimitRefusal(note: string | undefined): FactoryRecordedRefusal | undefined {
+  if (!note) return undefined;
+  const waiting = refusedWaiting.exec(note);
+  if (waiting) {
+    const [, need, left, limit, from = ""] = waiting;
+    return { needUsd: Number(need), text: `needed $${need} with $${left} left of $${limit}${from}` };
+  }
+  const turn = refusedTurn.exec(note);
+  if (turn) {
+    const [, need, limit, from = ""] = turn;
+    return { needUsd: Number(need), text: `one turn needed $${need}, over the $${limit} daily limit${from}` };
+  }
+  // Refusals without amounts, as earlier versions wrote all of them.
+  return note.startsWith("Factory daily budget exceeded") ? { text: "the daily budget was exceeded" } : undefined;
 }
 
 /** How the limit in force divides into coding turns, for setup and queue readback. */

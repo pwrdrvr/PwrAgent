@@ -107,6 +107,9 @@ describe("a branch held by the daily limit", () => {
     expect(run.log!.at(-1)).toMatchObject({ stepLabel: "/review", detail: reason });
     expect(reason.length).toBeLessThanOrEqual(FACTORY_RUN_NOTE_MAX_LENGTH);
 
+    // The stored note is evidence. What a reader sees is the same comparison, made now.
+    const current = "Held until 00:00 UTC. The budget now has $25.00 left of $60.00 (PwrAgent’s default), less than the $35.00 this step "
+      + "needs. Resuming now would hold it again. To continue sooner, set autopilot.daily_spend_usd in .pwragent/FACTORY.md, then resume.";
     const state = await readState(m, [localItem(run, base)]);
     expect(state.budget).toMatchObject({
       limitUsd: 60, limitSource: "default", chargedUsd: 0, heldUsd: 35, remainingUsd: 25,
@@ -114,9 +117,12 @@ describe("a branch held by the daily limit", () => {
     });
     expect(state.queue.summary.heldCount).toBe(1);
     expect(state.queue.needsYou).toEqual([expect.objectContaining({
-      title: "PWR-1044", reason: "/review · " + reason,
+      title: "PWR-1044", reason: "/review · " + current,
       nextStep: { id: "review", label: "/review", status: "current", detail: "Not run", reservesUsd: 35 },
-      hold: { step: "/review", until: new Date(MIDNIGHT).toISOString(), reason },
+      hold: { step: "/review", until: new Date(MIDNIGHT).toISOString(), reason: current, budgetState: "short",
+        budgetNow: { limitUsd: 60, limitSource: "default", remainingUsd: 25, needUsd: 35 },
+        recorded: { at: new Date(T0).toISOString(),
+          text: "Refused 2026-12-26 00:05 UTC: needed $35.00 with $25.00 left of $60.00 (PwrAgent’s default)." } },
     })]);
   });
 
@@ -126,7 +132,7 @@ describe("a branch held by the daily limit", () => {
     const run = holdReview(m, await refusal(m.reserve("review", TURN_USD, "pwr-1044", "review")));
     const [item] = (await readState(m, [localItem(run, "c".repeat(40))])).queue.needsYou;
     // Before the fix this read "Investigate · Factory daily budget exceeded…", as if Investigate had been refused.
-    expect(item!.reason).toMatch(/^Investigate is next \(Re-run · new work\) · \/review was held: Needs \$35\.00; \$25\.00 left of \$60\.00/);
+    expect(item!.reason).toMatch(/^Investigate is next \(Re-run · new work\) · \/review held until 00:00 UTC\. The budget now has \$25\.00 left of \$60\.00/);
     expect(item).toMatchObject({
       nextStep: {
         id: "investigate", label: "Investigate", status: "current", reservesUsd: 35,
@@ -261,7 +267,8 @@ describe("a branch held by the daily limit", () => {
     const heldEntry = [...state.queue.needsYou, ...((state.queue as { prePr?: Record<string, unknown>[] }).prePr ?? [])]
       .find((entry) => entry.title === "PWR-1044");
     expect(heldEntry).toMatchObject({
-      hold: { step: "/review", until: new Date(MIDNIGHT).toISOString(), reason },
+      hold: { step: "/review", until: new Date(MIDNIGHT).toISOString(), budgetState: "short",
+        reason: expect.stringContaining("$25.00 left of $60.00") },
     });
   });
 

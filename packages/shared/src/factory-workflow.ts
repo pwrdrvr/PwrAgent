@@ -12,6 +12,10 @@ import {
   type FactoryCodingBudgetMode,
   type FactoryDailyLimitRefusal,
 } from "./factory-budget";
+import {
+  factoryBudgetHold, type FactoryBudgetHold, type FactoryBudgetHoldContext, type FactoryLocalHold,
+} from "./factory-budget-hold";
+export type { FactoryLocalHold } from "./factory-budget-hold";
 export {
   FACTORY_CODING_BUDGET_MODES,
   resolveFactoryCodingBudgetMode,
@@ -181,14 +185,6 @@ function factoryHoldNote(run?: Pick<FactoryWorkflowRun, "log">): FactoryWorkflow
   return note?.stepLabel === "Autopilot" ? undefined : note;
 }
 
-/** A hold in force on a thread. `stepLabel` is the step Factory refused, absent for an operator's own pause. */
-export interface FactoryLocalHold {
-  until: number;
-  stepId?: string;
-  stepLabel?: string;
-  reason?: string;
-}
-
 /**
  * A hold's reason for display. It is led by the step that was refused once the
  * plan has moved to another, so a reader never takes it for that step's refusal.
@@ -222,7 +218,7 @@ export function factoryLocalHold(run: Pick<FactoryWorkflowRun, "log" | "heldUnti
   const note = factoryHoldNote(run);
   return {
     until: run.heldUntil,
-    ...(note ? { stepId: note.stepId, stepLabel: note.stepLabel } : {}),
+    ...(note ? { at: note.at, stepId: note.stepId, stepLabel: note.stepLabel } : {}),
     ...(note?.detail ? { reason: note.detail } : {}),
   };
 }
@@ -1733,6 +1729,39 @@ function decisionPillForStep(step: FactoryWorkflowStep): string {
   }
 }
 
+/** Names the refused step apart from the next one once the plan has moved. */
+function budgetHoldLine(next: FactoryPlannedStep, hold: FactoryLocalHold | undefined, { summary }: FactoryBudgetHold): string {
+  if (!hold?.stepLabel || hold.stepId === next.step.id) return `${next.step.label} · ${summary}`;
+  return `${next.step.label} is next${next.subLabel ? ` (${next.subLabel})` : ""} · ${hold.stepLabel} h${summary.slice(1)}`;
+}
+
+/**
+ * The daily-limit hold on a branch, against the owner's live budget and setup.
+ * A peer's branch is compared with nothing, because its limits are not these.
+ */
+export function factoryItemBudgetHold(
+  item: Pick<FactoryLocalItem, "run" | "peer" | "threadRef" | "git" | "continuation">,
+  context: FactoryBudgetHoldContext, now: number,
+): FactoryBudgetHold | undefined {
+  const finished = item.continuation ? "The pull request for this branch merged"
+    : item.git.baseAheadCommitCount === 0 ? "This branch has no commits left to merge" : undefined;
+  return factoryBudgetHold(factoryLocalHold(item.run, now), {
+    ...(item.peer ? {} : { ...context, threadRef: item.threadRef }), ...(finished ? { finished } : {}),
+  }, now);
+}
+
+/** The same item, with a budget hold's line saying what is true now. Its lane, step and permissions do not change. */
+export function withCurrentFactoryBudgetHold(item: FactoryLocalItem, context: FactoryBudgetHoldContext, now: number): FactoryLocalItem {
+  const { disposition, run } = item;
+  const next = disposition.nextStep;
+  // Only a step that waits for the hold shows its line. A running, blocked, paused or merged branch says something else.
+  if (item.peer || !next || disposition.pillKind !== "decision" || item.continuation) return item;
+  const current = factoryItemBudgetHold(item, context, now);
+  if (!current) return item;
+  const reasonLine = budgetHoldLine(next, factoryLocalHold(run, now), current);
+  return reasonLine === disposition.reasonLine ? item : { ...item, disposition: { ...disposition, reasonLine } };
+}
+
 export function disposeLocalThread(params: {
   plan: readonly FactoryPlannedStep[];
   autopilotMode: FactoryAutopilotMode;
@@ -1918,6 +1947,8 @@ export function disposeLocalThread(params: {
   const pill = decisionPillForStep(nextStep.step);
   // Without its reason, a waiting branch looks like one Factory ignored.
   const hold = factoryLocalHold(run, now);
+  // This reads no budget. Its line only says when the refusal happened, and `withCurrentFactoryBudgetHold` adds what is true now.
+  const budgetHold = factoryBudgetHold(hold, {}, now);
   // The reason belongs to the step that was refused. New commits or a newer base can
   // send the plan back to an earlier step, which must not be shown as the one refused.
   const held = factoryHeldStepReason(hold, nextStep.step.id);
@@ -1926,7 +1957,7 @@ export function disposeLocalThread(params: {
     reasonRank: 2,
     pill,
     pillKind: "decision",
-    reasonLine: held && held !== hold?.reason
+    reasonLine: budgetHold ? budgetHoldLine(nextStep, hold, budgetHold) : held && held !== hold?.reason
       ? `${nextStep.step.label} is next${nextStep.subLabel ? ` (${nextStep.subLabel})` : ""} · ${held}`
       : held ? `${nextStep.step.label} · ${held}`
         : nextStep.subLabel ? `${nextStep.step.label} · ${nextStep.subLabel}` : `Next: ${nextStep.step.label}`,

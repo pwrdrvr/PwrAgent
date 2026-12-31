@@ -2,6 +2,7 @@ import { useId, useMemo, useRef, useState, type RefObject } from "react";
 import type { FactoryContinuationControlAction } from "@pwragent/shared/factory-continuation";
 import {
   factoryHeldStepReason,
+  factoryItemBudgetHold,
   factoryLocalHold,
   inspectOpenPrNowOverride,
   resolveStepPromptText,
@@ -12,6 +13,7 @@ import {
   type FactoryProjectSkill,
   type FactoryPromptSnippet,
 } from "@pwragent/shared/factory-workflow";
+import type { FactoryBudgetHoldContext } from "@pwragent/shared/factory-budget-hold";
 import { BranchIcon, CloseIcon, ThreadIcon } from "../../icons";
 import { nextRovingIndex } from "../../lib/roving-index";
 import { formatRelativeTime } from "../navigation/thread-time";
@@ -42,6 +44,8 @@ export function FactoryLocalDrawer(props: Parameters<typeof FactoryLocalDrawerSh
 
 function FactoryLocalDrawerSheet(props: {
   item: FactoryLocalItem;
+  /** This machine's live budget and setup for the project. Never applied to a peer's branch. */
+  budgetContext?: FactoryBudgetHoldContext;
   showRepo: boolean;
   closable?: boolean;
   autopilotOff?: boolean;
@@ -118,6 +122,7 @@ function FactoryLocalDrawerSheet(props: {
   const now = Date.now();
   const localHold = factoryLocalHold(item.run, now);
   const isHeld = Boolean(localHold);
+  const budgetHold = factoryItemBudgetHold(item, props.budgetContext ?? {}, now);
   const continuation = item.continuation;
   const continuationLoopEnabled = continuation?.loopEnabled ?? item.continuationLoopEnabled ?? false;
   const continuationPaused = Boolean(continuation?.pausedUntil && continuation.pausedUntil > now);
@@ -700,13 +705,19 @@ function FactoryLocalDrawerSheet(props: {
           <div className="factory-decision-card__autopilot">
             {protectedLate ? (
               <>
-                <span>
+                {budgetHold ? <span data-testid="factory-budget-hold">
+                  {localHold?.stepLabel && localHold.stepId !== nextStep?.step.id ? `${localHold.stepLabel} was refused. ` : ""}
+                  {budgetHold.summary}
+                  {item.peer ? ` Check the budget and resume on ${item.peer.instanceLabel || "the owning machine"}.` : ""}
+                  {budgetHold.summary.includes(budgetHold.recorded.text) ? null
+                    : <><br />{budgetHold.recorded.text}</>}
+                </span> : <span>
                   {isHeld ? factoryHeldStepReason(localHold, nextStep?.step.id) ?? "This thread is paused."
                     : stoppedTurn && nextStep
                       ? `The last turn in this thread ${stoppedTurn.status === "failed" ? "failed" : "was stopped"}, so Factory is waiting. `
                         + `It continues after another turn completes${decision ? `, or ${item.run?.running ? "continue" : "start"} ${nextStep.step.label} now` : ""}.`
                       : "Manage eligibility and permissions on the owning machine."}
-                </span>
+                </span>}
                 {isHeld && !item.peer && <button type="button" className="factory-link-btn" disabled={busy}
                   onClick={() => onAdvanceStep({ stepId: nextStep?.step.id ?? "commit", override: "release_hold" })}>
                   Resume for this thread

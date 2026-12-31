@@ -10,11 +10,13 @@ import {
   factoryDailyLimitRefusalReason,
   factoryDailyLimitSources,
   factoryDailyTurnsNote,
+  readFactoryDailyLimitRefusal,
   resolveFactoryCodingBudgetMode,
   type FactoryDailyLimit,
   type FactoryDailyLimitSource,
   type FactoryDayBudget,
 } from "../factory-budget";
+import { factoryBudgetHold } from "../factory-budget-hold";
 import {
   BUILTIN_FACTORY_WORKFLOWS,
   BUILTIN_PR_LATE_WORKFLOW_ID,
@@ -22,6 +24,7 @@ import {
   disposeLocalThread,
   FactoryDailyLimitReached,
   factoryDailyLimitReason,
+  factoryItemBudgetHold,
   factoryLaunchTurnsPerBranch,
   factoryLocalHold,
   factoryReceiptStaleReason,
@@ -190,6 +193,8 @@ describe("a held PR Late branch", () => {
   const late = BUILTIN_FACTORY_WORKFLOWS.find((workflow) => workflow.id === BUILTIN_PR_LATE_WORKFLOW_ID)!;
   const reason = "Needs $35.00; $25.00 left of $60.00 (PwrAgent’s default). Held until 00:00 UTC, "
     + "or set autopilot.daily_spend_usd in .pwragent/FACTORY.md, then resume.";
+  /** Without a live budget the line only says what happened, and when. */
+  const recorded = "Refused 2026-12-28 00:05 UTC: needed $35.00 with $25.00 left of $60.00 (PwrAgent’s default).";
   /** Investigation passed at `base`, then review was refused and held until midnight. */
   const run: FactoryWorkflowRun = {
     backend: "codex", threadId: "pwr-1044", workflowId: BUILTIN_PR_LATE_WORKFLOW_ID, resumedGates: [], updatedAt: NOW,
@@ -211,10 +216,10 @@ describe("a held PR Late branch", () => {
     return disposeLocalThread({ plan, autopilotMode: "semi_auto", headOid, agentRunning: false, now: NOW, run });
   }
 
-  it("shows the refused step and its whole reason while the plan still stands at it", () => {
+  it("shows the refused step and its dated refusal while the plan still stands at it", () => {
     const disposition = read(base);
     expect(disposition.nextStep?.step.id).toBe("review");
-    expect(disposition.reasonLine).toBe("/review · " + reason);
+    expect(disposition.reasonLine).toBe("/review · Held until 00:00 UTC. " + recorded);
   });
 
   // The report: the base moved after review was held, so the plan returned to Investigate
@@ -225,13 +230,13 @@ describe("a held PR Late branch", () => {
   ])("names the held step apart from the next one after %s", (_case, baseOid, headOid, why) => {
     const disposition = read(baseOid, headOid);
     expect(disposition.nextStep?.step.id).toBe("investigate");
-    expect(disposition.reasonLine).toBe("Investigate is next (Re-run · new work) · /review was held: " + reason);
+    expect(disposition.reasonLine).toBe("Investigate is next (Re-run · new work) · /review held until 00:00 UTC. " + recorded);
     expect(disposition.reasonLine).not.toContain("Investigate · Needs");
     expect(factoryReceiptStaleReason(run.done[0], { headOid, baseOid, policyKey })).toBe(why);
   });
 
   it("reads the hold from the run until it ends", () => {
-    expect(factoryLocalHold(run, NOW)).toEqual({ until: MIDNIGHT, stepId: "review", stepLabel: "/review", reason });
+    expect(factoryLocalHold(run, NOW)).toEqual({ until: MIDNIGHT, at: NOW, stepId: "review", stepLabel: "/review", reason });
     expect(factoryLocalHold(run, MIDNIGHT)).toBeUndefined();
     expect(factoryLocalHold({ ...run, heldUntil: NOW + DAY, log: [{ at: NOW, stepId: "review", stepLabel: "Autopilot", event: "note",
       detail: "Paused Autopilot for this thread" }] }, NOW)).toEqual({ until: NOW + DAY });
@@ -516,5 +521,82 @@ describe("subscription unlimited coding mode", () => {
         || rows.some(row => row.kind === "paid" && (!("usedPercent" in row) || row.usedPercent !== 0));
       expect(result.eligible).toBe(!mustReject);
     }), { numRuns: Number(process.env.MBT_RUNS ?? 60) });
+  });
+});
+
+describe("a budget hold against the live budget", () => {
+  const amounts = fc.integer({ min: 1, max: 600_000_000 }).map((value) => value / 1_000_000);
+  const automation = { mode: "live" as const, paused: false, excludedThreadRefs: [] as string[], spendUsd: 500 };
+  const hold = (reason: string) => ({ until: MIDNIGHT, at: NOW, stepId: "review", stepLabel: "/review", reason });
+
+  it("recognizes every refusal the ledger can write, and nothing else", () => {
+    fc.assert(fc.property(amounts, amounts, amounts, fc.option(fc.constantFrom(...sources), { nil: undefined }), fc.boolean(),
+      fc.constantFrom("", ", then resume"), (needUsd, remainingUsd, limitUsd, source, waits, then) => {
+        const note = factoryDailyLimitRefusalReason({ needUsd, remainingUsd, limitUsd, source }, waits, then);
+        const read = readFactoryDailyLimitRefusal(note)!;
+        expect(read.needUsd).toBeCloseTo(needUsd, 1);
+        // The evidence keeps the amounts and drops advice that belonged to that moment.
+        for (const amount of note.match(/\$\d+\.\d\d/gu)!) expect(read.text).toContain(amount);
+        expect(read.text).not.toMatch(/raise|resume|FACTORY\.md|Held/u);
+      }));
+    expect(readFactoryDailyLimitRefusal("Factory daily budget exceeded. Continues after 00:00 UTC.")).toEqual({ text: "the daily budget was exceeded" });
+    for (const note of [undefined, "", "Factory daily thread limit reached. Continues after 00:00 UTC.", "Paused Autopilot for this thread",
+      "Factory was paused during this step.", "Private budget accounting"]) expect(readFactoryDailyLimitRefusal(note)).toBeUndefined();
+  });
+
+  it("offers Resume exactly when the live budget covers the turn and nothing else stops the thread", () => {
+    fc.assert(fc.property(fc.record({
+      usedUsd: amounts, turnMaxUsd: amounts, limits: fc.array(fc.record({ source: fc.constantFrom(...sources), usd: amounts }), { minLength: 1, maxLength: 4 }),
+      // Weighted, so that most cases reach the comparison.
+      stop: fc.oneof({ weight: 3, arbitrary: fc.constant(undefined) },
+        { weight: 1, arbitrary: fc.constantFrom("paused", "excluded", "merged", "observe", "unattested") }),
+      reading: fc.oneof({ weight: 4, arbitrary: fc.constant("current") }, { weight: 1, arbitrary: fc.constantFrom("older", "yesterday") }),
+    }), ({ stop, reading, ...rest }) => {
+      const at = { ...rest, paused: stop === "paused", excluded: stop === "excluded", merged: stop === "merged",
+        observe: stop === "observe", attested: stop !== "unattested", old: reading === "older",
+        day: reading === "yesterday" ? "2026-12-27" : "2026-12-28" };
+      const live = { ...budget(0, at.usedUsd, at.limits), day: at.day };
+      const status = factoryBudgetHold(hold(factoryDailyLimitRefusalReason({ needUsd: 35, remainingUsd: 25, limitUsd: 60, source: "default" }, true)), {
+        budget: live, budgetReadAt: at.old ? NOW - 1 : NOW, threadRef: "thread",
+        assignment: { ...(at.attested ? { attestedPlanDigest: "plan" } : {}), automation: { ...automation, turnMaxUsd: at.turnMaxUsd,
+          paused: at.paused, mode: at.observe ? "observe" : "live", excludedThreadRefs: at.excluded ? ["thread"] : [] } },
+        ...(at.merged ? { finished: "The pull request for this branch merged" } : {}),
+      }, NOW)!;
+      const stopped = at.paused || at.excluded || at.merged || at.observe || !at.attested;
+      const current = !at.old && at.day === "2026-12-28";
+      // The ledger's own comparison, in micros.
+      const fits = Math.round(at.usedUsd * 1e6) + Math.round(at.turnMaxUsd * 1e6) <= Math.round(live.limitUsd * 1e6);
+      expect(status.state === "room").toBe(!stopped && current && fits);
+      expect(status.summary.includes("Resume for this thread")).toBe(status.state === "room");
+      expect(status.state === "no_effect").toBe(stopped);
+      expect(status.state === "unknown").toBe(!stopped && !current);
+      // The recorded amounts reach the summary only as a dated refusal.
+      if (status.state !== "unknown") expect(status.summary).not.toContain("Refused");
+      expect(status.recorded.text).toContain("Refused 2026-12-28 00:05 UTC");
+      expect(status.summary.startsWith("Held until 00:00 UTC. ")).toBe(true);
+      expect(status.summary.length).toBeLessThanOrEqual(300);
+    }));
+  });
+
+  it("does not compare a peer's branch with this machine's budget", () => {
+    const run: FactoryWorkflowRun = { backend: "codex", threadId: "t", workflowId: "pr-late", done: [], resumedGates: [], updatedAt: NOW,
+      heldUntil: MIDNIGHT, log: [{ at: NOW, stepId: "review", stepLabel: "/review", event: "note",
+        detail: factoryDailyLimitRefusalReason({ needUsd: 35, remainingUsd: 25, limitUsd: 60, source: "default" }, true) }] };
+    const git = { dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 1, baseAheadCommitCount: 1 };
+    const context = { budget: budget(0, 35, [{ source: "repository", usd: 500 }]) };
+    const local = { run, git, threadRef: "thread" };
+    expect(factoryItemBudgetHold(local, context, NOW)?.state).toBe("room");
+    expect(factoryItemBudgetHold({ ...local, peer: { instanceId: "m2", instanceLabel: "M2" } }, context, NOW))
+      .toMatchObject({ state: "unknown", summary: expect.stringContaining("Refused 2026-12-28 00:05 UTC") });
+    expect(factoryItemBudgetHold(local, context, MIDNIGHT)).toBeUndefined();
+  });
+
+  it("follows subscription coding only when the owner says that it skips the limit", () => {
+    const note = hold(factoryDailyLimitRefusalReason({ needUsd: 35, remainingUsd: 25, limitUsd: 60, source: "default" }, true));
+    const assignment = { attestedPlanDigest: "plan", automation: { ...automation, codingBudgetMode: "unlimited" as const } };
+    const live = budget(0, 0, [{ source: "setup", usd: 500 }]);
+    expect(factoryBudgetHold(note, { budget: live, assignment }, NOW)?.state).toBe("unknown");
+    expect(factoryBudgetHold(note, { budget: live, assignment, unlimitedCoding: true }, NOW))
+      .toMatchObject({ state: "room", summary: expect.stringContaining("no longer use the daily dollar limit") });
   });
 });

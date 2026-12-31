@@ -825,11 +825,14 @@ export function wireOwnerFactoryTools(options: WireOwnerFactoryToolsOptions): {
       if (!factoryAutopilot) return undefined;
       const budget = await factoryAutopilot.readBudget(projectKey);
       const assignment = getDesktopConfigStore().read("factory").workflowLibrary?.assignments[projectKey];
-      return resolveOwnerFactoryBudgetRead(
-        budget,
-        assignment,
-        () => service.factoryProjectSetup({ projectKey }, { explainDispatch: false }),
-      );
+      return {
+        ...await resolveOwnerFactoryBudgetRead(
+          budget,
+          assignment,
+          () => service.factoryProjectSetup({ projectKey }, { explainDispatch: false }),
+        ),
+        ...(assignment ? { assignment } : {}),
+      };
     },
     readProject: (request) => service.readFactoryProject(request),
     readFocus: () => host.factory?.readFocus() ?? host.starMap.readFocus(),

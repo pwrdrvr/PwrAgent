@@ -1,4 +1,5 @@
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
+import type { FactoryDayBudget } from "@pwragent/shared/factory-budget";
 import {
   FACTORY_DELIVERY_LOOP_TERMINAL_STATES as terminal, factoryPlacementBlockCheck,
   type FactoryDeliveryLoopConfig, type FactoryDeliveryLoopSnapshot,
@@ -34,6 +35,8 @@ export interface FactoryBoardSource {
   polling(key: string): boolean;
   delivery(key: string): FactoryDeliveryLoopConfig | undefined;
   runs(key: string, limit: number): readonly FactoryRun[];
+  /** Today's cost against the limits in force. Undefined until a policy was read. It never starts a read of Git. */
+  budget?(key: string): FactoryDayBudget | undefined;
 }
 
 let source: FactoryBoardSource | undefined;
