@@ -11,6 +11,7 @@ type Config = FactoryTrackingConfigSlice & { workflowLibrary?: FactoryWorkflowLi
 type CreateTarget = { repository: ForgeRepository; head?: string; backend: string; threadId: string };
 type CanonicalKey = (project: string) => Promise<string | undefined>;
 type LocalItems = (projects: string[]) => Promise<FactoryLocalItem[]>;
+type LocalPrTarget = Pick<FactoryLocalItem, "ownerProjectKey" | "projectKey" | "threadRef">;
 
 function enrolled(config: Config | undefined, key: string) {
   const assignment = config?.workflowLibrary?.assignments[key];
@@ -58,13 +59,27 @@ export async function prepareFactoryLaunchCreate(
   }
 }
 
-export function guardFactoryLaunchLocalPr(
-  config: Config | undefined, item: Pick<FactoryLocalItem, "ownerProjectKey" | "projectKey" | "threadRef">,
+export function guardFactoryLaunchLocalPr(config: Config | undefined, item: LocalPrTarget) {
+  checkLocalPr(config, item);
+}
+
+function checkLocalPr(
+  config: Config | undefined, item: LocalPrTarget, exclusions?: Map<string, ReadonlySet<string>>,
 ) {
-  const automation = enrolled(config, item.ownerProjectKey ?? item.projectKey);
-  if (automation && !automation.excludedThreadRefs.includes(item.threadRef)) {
-    throw new ForgeReadError("forbidden", "PR Late owns publication for this branch. Let Factory open the PR after review and checks. Do not use gh to bypass this workflow.");
+  const project = item.ownerProjectKey ?? item.projectKey;
+  const automation = enrolled(config, project);
+  if (!automation) return;
+  if (exclusions) {
+    let refs = exclusions.get(project);
+    if (!refs) {
+      refs = new Set(automation.excludedThreadRefs);
+      exclusions.set(project, refs);
+    }
+    if (refs.has(item.threadRef)) return;
+  } else if (automation.excludedThreadRefs.includes(item.threadRef)) {
+    return;
   }
+  throw new ForgeReadError("forbidden", "PR Late owns publication for this branch. Let Factory open the PR after review and checks. Do not use gh to bypass this workflow.");
 }
 
 // A second thread can target the same branch. Check the target, including owner:branch,
@@ -88,9 +103,12 @@ export async function guardFactoryLaunchCreatePullRequest(
   }
   if (!projects.length) return;
   const branch = head?.replace(/^[^:]+:/, "").replace(/^refs\/heads\//, "");
+  // Multiple threads can share a checkout. Index each matching project once
+  // for this inventory only, never across approval and dispatch.
+  const exclusions = new Map<string, ReadonlySet<string>>();
   for (const item of await items(projects)) {
     if (item.branch === branch || (item.backend === target.backend && item.threadId === target.threadId)) {
-      guardFactoryLaunchLocalPr(config, item);
+      checkLocalPr(config, item, exclusions);
     }
   }
 }

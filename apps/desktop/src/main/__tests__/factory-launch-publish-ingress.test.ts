@@ -6,7 +6,7 @@ import {
 } from "../app-server/desktop-app-server-service";
 import * as settings from "../settings/desktop-settings-singleton";
 import { buildForgePrToolDefinitions } from "../agent-tools/pwragent-forge-pr-agent-tools";
-import { prepareFactoryLaunchCreate } from "../factory-launch-ingress";
+import { guardFactoryLaunchCreatePullRequest, guardFactoryLaunchLocalPr, prepareFactoryLaunchCreate } from "../factory-launch-ingress";
 import { automaticFixture } from "./helpers/factory-automatic-fixture";
 import { ctx, harness, json } from "./github-pr-tool-test-fixture";
 
@@ -100,6 +100,41 @@ it("cancels a failed enrollment reread without putting GitHub on cooldown", asyn
   await expect.soft(create).rejects.toMatchObject({ code: "cancelled", message: "Cannot confirm PR Late enrollment." });
   expect(calls).toHaveLength(0);
   await expect(client.execute("list_pull_requests", {}, scope)).resolves.toMatchObject({ pullRequests: [] });
+});
+
+it("checks the current owner exclusions on every single-thread publication", () => {
+  const { library, item } = automaticFixture("auto_ready", projectKey);
+  const config = { tracking: { [projectKey]: false }, workflowLibrary: library };
+  const target = { ...item(), projectKey: "directory:/alias" };
+  const check = () => guardFactoryLaunchLocalPr(config, target);
+  expect(check).not.toThrow();
+  config.tracking[projectKey] = true;
+  const exclusions = library.assignments[projectKey]!.automation.excludedThreadRefs;
+  exclusions.push(target.threadRef);
+  expect(check).not.toThrow();
+  exclusions.pop();
+  expect(check).toThrow("PR Late");
+});
+
+it("reads each project's exclusions once for threads sharing a branch", async () => {
+  const { library, item } = automaticFixture("auto_ready", projectKey);
+  const first = item();
+  const second = { ...first, threadId: "second", threadRef: "pwragent://thread/second?backend=codex" };
+  const refs = [first.threadRef, second.threadRef];
+  let visits = 0;
+  const exclusions = library.assignments[projectKey]!.automation.excludedThreadRefs;
+  refs.forEach((ref, index) => Object.defineProperty(exclusions, index, {
+    configurable: true, get: () => { visits++; return ref; },
+  }));
+  const check = () => guardFactoryLaunchCreatePullRequest(
+    { tracking: { [projectKey]: true }, workflowLibrary: library }, { ...context, repository, head: "topic" },
+    async () => "github.com/sample/project", async () => [first, second],
+  );
+  await check();
+  expect(visits).toBeLessThanOrEqual(refs.length);
+  // A new approval or dispatch must see a withdrawn exclusion.
+  exclusions.pop();
+  await expect(check()).rejects.toMatchObject({ code: "forbidden" });
 });
 
 it("preserves ordinary create_pull_request for a project in observation mode", async () => {
