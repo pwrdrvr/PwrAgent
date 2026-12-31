@@ -438,6 +438,7 @@ export interface FactorySetupStepPaneProps {
   planBusy?: boolean;
   saving?: boolean;
   autopilotMode: FactoryAutopilotMode;
+  onChoosePeer?: () => void;
   loopLive: boolean;
   wipCap: number;
   stageWipCap?: number;
@@ -848,6 +849,18 @@ export function FactorySetupStepPane(props: FactorySetupStepPaneProps) {
     return (
       <div className="factory-setup-step" data-testid="factory-setup-step-first-work">
         {props.firstWork}
+      </div>
+    );
+  }
+
+  if (props.onChoosePeer) {
+    return (
+      <div className="factory-setup-step" data-testid="factory-setup-step-authority">
+        <h2>Choose a checkout</h2>
+        <p>Each machine manages its own mode. Check access and choose a machine in Peers.</p>
+        <button type="button" className="button button--secondary" onClick={props.onChoosePeer}>
+          Choose a peer in Autopilot
+        </button>
       </div>
     );
   }

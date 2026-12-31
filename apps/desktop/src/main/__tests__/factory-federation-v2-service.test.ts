@@ -680,6 +680,38 @@ describe("DesktopAppServerService factory_federation_v2 integration", () => {
       expect(keys).toEqual(expect.arrayContaining(everyMachine));
     });
 
+    it.each([
+      ["disconnected", V2_FULL_CAPS, /offline/],
+      ["connected", ["turn_control"], /update/],
+      ["connected", [FACTORY_FEDERATION_V2_CAPABILITY], /turn control/],
+    ] as const)("never redirects a denied mode change to another owner (%s, %j)", async (status, caps, message) => {
+      const setFactoryPeerAutopilotMode = vi.fn();
+      state.peers = [
+        makePeer("other", "Other", { backend: { setFactoryPeerAutopilotMode } }),
+        makePeer("target", "Target", { status, capabilities: [...caps], backend: { setFactoryPeerAutopilotMode } }),
+      ];
+      await expect(appServerService.setFactoryPeerAutopilotMode({
+        instanceId: "target", repositoryKey: REPO_A, ownerProjectKey: "directory:/target/project", mode: "off",
+      })).rejects.toThrow(message);
+      expect(setFactoryPeerAutopilotMode).not.toHaveBeenCalled();
+      expect(state.writeConfigPatchTargeted).not.toHaveBeenCalled();
+    });
+
+    it("refuses stale checkout keys and repository-controlled peer writes on the receiving owner", async () => {
+      const internals = appServerService as unknown as ServiceInternals;
+      const project = makeLocalProject("directory:/local/pwragent", "pwrdrvr", "PwrAgent");
+      vi.spyOn(internals, "listLocalFactoryProjects").mockResolvedValue([project]);
+      vi.spyOn(internals.factoryPolicyReader, "readDefaultBranchPolicy").mockResolvedValue({
+        policy: { source: { found: true, commitOid: "a".repeat(40) }, autopilot: { mode: "observe" } },
+      });
+      const set = (ownerProjectKey: string) => appServerService.setFactoryPeerAutopilotModeForFederation({
+        repositoryKey: REPO_A, ownerProjectKey, mode: "off",
+      });
+      await expect(set("directory:/gone")).rejects.toThrow(/checkout/);
+      await expect(set(project.key)).rejects.toThrow(/repository policy/i);
+      expect(state.writeConfigPatchTargeted).not.toHaveBeenCalled();
+    });
+
     it("reads cross-machine Semi-auto policies, marks repoPolicyFound peers non-toggleable, and routes toggles to peers", async () => {
       const internals = appServerService as unknown as ServiceInternals;
       vi.spyOn(internals, "listLocalFactoryProjects").mockResolvedValue([

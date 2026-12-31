@@ -16,13 +16,14 @@ const context = { backend: "codex", threadId: "coding", transport: "mcp" } as co
 const repository = { provider: "github", host: "github.com", owner: "sample", repo: "project" } as const;
 const projectKey = "directory:/controlled/project";
 
-function owner(mode: "live" | "observe", workflowId = "pr-late", excluded = false) {
+function owner(mode: "live" | "observe", workflowId = "pr-late", excluded = false, autopilotMode = "semi_auto") {
   resetAppServerServiceForTests();
   const threadRef = "pwragent://thread/coding?backend=codex";
   const assignment = { workflowId, automation: { mode, excludedThreadRefs: excluded ? [threadRef] : [] } };
   vi.spyOn(settings, "getExistingDesktopConfigStore").mockReturnValue({
     read: () => ({
       tracking: { [projectKey]: true },
+      projectPolicies: { [projectKey]: { autopilotMode } },
       workflowLibrary: { assignments: { [projectKey]: assignment } },
     }),
   } as unknown as ReturnType<typeof settings.getExistingDesktopConfigStore>);
@@ -43,12 +44,16 @@ function owner(mode: "live" | "observe", workflowId = "pr-late", excluded = fals
   return { execute, prepare, resolveProject };
 }
 
-it("blocks an early Factory draft even with ignoreBehindBase before the legacy publisher", async () => {
-  const { resolveProject } = owner("live");
+it.each(["semi_auto", "observe", "off"])("live PR Late retains publication for local %s", async (mode) => {
+  const { resolveProject, execute } = owner("live", "pr-late", false, mode);
   await expect(appServerService.openFactoryLocalPullRequestForOwner({
     ...context, projectKey, draft: true, ignoreBehindBase: true,
   })).rejects.toThrow("PR Late");
   expect(resolveProject).not.toHaveBeenCalled();
+  await expect(appServerService.runForgePrToolForAgent("create_pull_request", {
+    repository, head: "topic",
+  }, context)).rejects.toThrow("PR Late");
+  expect(execute).not.toHaveBeenCalled();
 });
 
 it("refuses create_pull_request before approval and again at dispatch after enrollment", async () => {

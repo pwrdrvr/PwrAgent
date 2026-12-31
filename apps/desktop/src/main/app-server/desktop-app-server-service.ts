@@ -8488,8 +8488,9 @@ class DesktopAppServerService {
     const factoryConfig = config?.read("factory");
     const localPolicy = factoryConfig?.projectPolicies?.[project.key];
     const localMode = localPolicy?.autopilotMode ?? "off";
+    const selection = await this.resolveFactoryPolicySelection(project.key);
     const parsedRepo = await this.factoryPolicyReader
-      .readDefaultBranchPolicy(project.path)
+      .readDefaultBranchPolicy(project.path, selection)
       .catch(() => undefined);
     const effective = parsedRepo
       ? effectiveFactoryPolicy(parsedRepo, localPolicy)
@@ -8621,34 +8622,16 @@ class DesktopAppServerService {
   async setFactoryPeerAutopilotModeForFederation(
     request: FactorySetPeerAutopilotModeRequest,
   ): Promise<FactorySetPeerAutopilotModeResponse> {
-    const localProjects = await this.listLocalFactoryProjects(true).catch(
-      () => [] as FactoryProjectOption[],
-    );
-    const matched = matchOwnerProjectsByRepositoryKeys(localProjects, [request.repositoryKey]);
-    if (matched.size === 0) {
-      throw new Error(`This machine has no checkout for ${request.repositoryKey}.`);
+    if (!request.ownerProjectKey) throw new Error("Select a checkout on the owning machine.");
+    const targetProject = await this.findFactoryFleetCheckout(request.repositoryKey, request.ownerProjectKey);
+    if (!targetProject) throw new Error("The selected Factory checkout is no longer available.");
+    const selection = await this.resolveFactoryPolicySelection(targetProject.key);
+    const parsed = await this.factoryPolicyReader.readDefaultBranchPolicy(targetProject.path, selection);
+    if (parsed.policy.source.found || /^0+$/.test(parsed.policy.source.commitOid)) {
+      throw new Error("Check repository policy on the owning machine before changing Autopilot there.");
     }
-    const projectByKey = new Map(localProjects.map((project) => [project.key, project]));
-    let targetProject: FactoryProjectOption | undefined;
-    if (request.ownerProjectKey && matched.has(request.ownerProjectKey)) {
-      targetProject = projectByKey.get(request.ownerProjectKey);
-    }
-    if (!targetProject) {
-      // Pick best matched local project (tracked primary clone preferred).
-      for (const projectKey of matched.keys()) {
-        const candidate = projectByKey.get(projectKey);
-        if (!candidate) continue;
-        if (!targetProject) {
-          targetProject = candidate;
-          continue;
-        }
-        const candTracked = Boolean(candidate.tracked ?? !candidate.requiresRegistration);
-        const curTracked = Boolean(targetProject.tracked ?? !targetProject.requiresRegistration);
-        if (candTracked && !curTracked) targetProject = candidate;
-      }
-    }
-    if (!targetProject) {
-      throw new Error(`This machine has no accessible checkout for ${request.repositoryKey}.`);
+    if (!getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld) {
+      throw new Error("Changing Autopilot requires the active Factory owner.");
     }
     await getDesktopSettingsService().writeConfigPatchTargeted({
       factory: {
@@ -8909,7 +8892,7 @@ class DesktopAppServerService {
           canTogglePolicy: Boolean(
             peer.status === "connected"
             && supportsV2
-            && hasCheckout
+            && fetchedPolicy?.ownerProjectKey
             && peer.capabilities.includes("turn_control")
             && !fetchedPolicy?.repoPolicyFound,
           ),
@@ -8970,13 +8953,7 @@ class DesktopAppServerService {
       throw new Error("Invalid repositoryKey.");
     }
     const { instanceId: localId } = this.localFactoryIdentity();
-    if (!request.instanceId || request.instanceId === localId) {
-      return await this.setFactoryPeerAutopilotModeForFederation({
-        repositoryKey: repoKey,
-        mode: request.mode,
-        ...(request.ownerProjectKey ? { ownerProjectKey: request.ownerProjectKey } : {}),
-      });
-    }
+    if (!request.instanceId || request.instanceId === localId) throw new Error("Select a remote machine.");
     const federation = existingThreadOwner();
     if (!federation) throw new Error("Federation runtime is unavailable.");
     const peer = federation.connectedPeerTargets().find(

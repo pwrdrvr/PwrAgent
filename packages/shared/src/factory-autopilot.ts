@@ -156,6 +156,8 @@ export interface FactoryPolicy {
   source: FactoryPolicySource;
   autopilot: {
     mode: FactoryAutopilotMode;
+    /** Valid explicit repository declaration, before applying the local ceiling. */
+    repoMode?: FactoryAutopilotMode;
     dailySpendUsd: number;
     maxConcurrentRuns: number;
     autoContinueAfterMerge?: boolean;
@@ -655,6 +657,8 @@ export interface FactoryAutopilotProjectSnapshot {
   policy: FactoryPolicy;
   policySource?: "local" | "repo" | "default";
   repoPolicyFound?: boolean;
+  /** Saved profile setting. Null when unset, absent from older owners. */
+  localMode?: NonNullable<FactoryLocalProjectPolicy["autopilotMode"]> | null;
   policyWarnings: string[];
   /** Everything the daily cap compares, reservations included. Equals `budget.usedUsd`. */
   todaySpendUsd: number;

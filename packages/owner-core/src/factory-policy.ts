@@ -280,6 +280,7 @@ export function parseFactoryPolicy(
   }
   if (autopilot) {
     const mode = parseMode(autopilot.mode, warnings);
+    if (mode) base.autopilot.repoMode = mode;
     if (autopilot.mode !== undefined) {
       const repoMode = mode ?? "observe";
       if (local?.autopilotMode && AUTOPILOT_MODE_RANK[repoMode] > AUTOPILOT_MODE_RANK[local.autopilotMode]) {

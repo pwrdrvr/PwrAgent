@@ -21,12 +21,12 @@ import {
 import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import type {
   FactoryFederationRepositoryPolicySummary,
-  FactoryPeerConfigurableAutopilotMode,
   FactoryRefineryMode,
   FactoryViewerSetPeerAutopilotModeRequest,
   FactoryViewerSetRefineryHostRequest,
 } from "@pwragent/shared/factory-refinery";
 import {
+  BUILTIN_PR_LATE_WORKFLOW_ID,
   factoryOpenPrAuthority,
   FACTORY_OPEN_PR_AUTHORITY_LABELS,
   withProjectOpenPrAuthority,
@@ -38,6 +38,7 @@ import {
 import { Select, type SelectOption } from "../../components/Select";
 import { nextRovingIndex } from "../../lib/roving-index";
 import { OutpostHostPolicy, OutpostHostPolicyRead } from "../../components/OutpostHostPolicy";
+import { canEditPeerMode, localModeControls, modeLabels, remoteModeOwner } from "./factory-mode-controls";
 import { FactoryBudgetSummary } from "./FactoryBudgetSummary";
 import { FactoryPrImportControl } from "./FactoryRemotePrs";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -52,23 +53,14 @@ import {
   type PlacementHostUiOption,
 } from "./FactoryPlacementControls";
 
-type AutopilotRung = "off" | "observe" | "semi_auto" | "enforce";
+type AutopilotRung = NonNullable<FactoryLocalProjectPolicy["autopilotMode"]>;
 
-/**
- * The Autopilot ladder, lowest authority first. Each rung says what it adds to
- * the one below, so the operator can see what a step up changes before taking
- * it. Enforce is the repository's to grant (.pwragent/FACTORY.md); the panel
- * shows it but never sets it.
- */
+// Enforce can only come from the repository. Show it in the effective mode readout.
 const AUTOPILOT_RUNGS: readonly { mode: AutopilotRung; label: string; change: string }[] = [
   { mode: "off", label: "Off", change: "Factory reads PRs, checks and intake. It plans nothing." },
   { mode: "observe", label: "Observe", change: "Adds planning: agents propose fixes and reviews in the Observe ledger. Nothing is pushed." },
   { mode: "semi_auto", label: "Semi-auto", change: "Agents also fix CI, start reviews and push to their own branches. Merging stays with you." },
-  { mode: "enforce", label: "Enforce", change: "Agents also address review findings and queue passing PRs to merge. Set only in .pwragent/FACTORY.md." },
 ];
-
-/** The rungs this panel can set; Enforce comes from repository policy. */
-const SETTABLE_AUTOPILOT_RUNGS: readonly Exclude<AutopilotRung, "enforce">[] = ["off", "observe", "semi_auto"];
 
 type ReviewPolicyPreset = "every" | "risky" | "github";
 
@@ -180,6 +172,7 @@ export function FactoryLocalAutopilotPanel(props: {
   selectedPrNumber?: number;
   snapshot?: FactoryAutopilotProjectSnapshot;
   busy?: boolean;
+  ownerUnavailable?: string;
   error?: string;
   localMachineLabel?: string;
   backendOptions?: readonly SelectOption<string>[];
@@ -273,9 +266,9 @@ export function FactoryLocalAutopilotPanel(props: {
   const policySource = snapshot?.policySource
     ?? snapshot?.policy.policySource
     ?? (snapshot?.repoPolicyFound || snapshot?.policy.source.found ? "repo" : "local");
-  const isRepoOverride = policySource === "repo" || Boolean(snapshot?.repoPolicyFound) || Boolean(snapshot?.policy.source.found);
+  const hasRepoPolicy = policySource === "repo" || Boolean(snapshot?.repoPolicyFound) || Boolean(snapshot?.policy.source.found);
   const isRemoteOnly = Boolean(selectedProject.remoteOnly);
-  const controlsDisabled = Boolean(busy || isRepoOverride || isRemoteOnly);
+  const controlsDisabled = Boolean(busy || hasRepoPolicy || isRemoteOnly);
 
   const refinerySelectOptions = useMemo<SelectOption<string>[]>(() => {
     const opts: SelectOption<string>[] = [
@@ -346,31 +339,15 @@ export function FactoryLocalAutopilotPanel(props: {
 
   const localHostRef = useMemo<FactoryHostRef>(() => ({
     hostId: "local",
-    label: localMachineLabel || "This Mac",
+    label: localMachineLabel || "This machine",
     local: true,
     online: true,
   }), [localMachineLabel]);
 
-  const remoteOwnerRef = useMemo<FactoryHostRef | undefined>(() => {
-    if (!isRemoteOnly) return undefined;
-    const remoteHost = federationPolicySummary?.hosts.find((h) => !h.isLocal && h.hasCheckout)
-      ?? federationPolicySummary?.hosts.find((h) => !h.isLocal);
-    if (remoteHost) {
-      return {
-        hostId: remoteHost.instanceId,
-        label: remoteHost.instanceLabel,
-        local: false,
-        online: remoteHost.status === "connected",
-      };
-    }
-    const projectPeer = selectedProject.peers?.[0];
-    return {
-      hostId: projectPeer?.instanceId ?? "remote",
-      label: projectPeer?.instanceLabel ?? "Remote peer",
-      local: false,
-      online: Boolean(projectPeer),
-    };
-  }, [federationPolicySummary?.hosts, isRemoteOnly, selectedProject.peers]);
+  const remoteOwnerRef = useMemo(
+    () => remoteModeOwner(selectedProject, federationPolicySummary)?.ref,
+    [selectedProject, federationPolicySummary],
+  );
 
   const openPrPolicy = useMemo(() => {
     if (isRemoteOnly || !selectedProject.origin || !workflowLibrary) return undefined;
@@ -408,14 +385,14 @@ export function FactoryLocalAutopilotPanel(props: {
       requiredCheckCount: deliveryLoopSnapshot?.config.requiredChecks.length || undefined,
       managedReviewEnabled,
       requiredHumanApprovals: requiredApprovals,
-      policySource: isRepoOverride ? "factory-md" : "defaults",
+      policySource: hasRepoPolicy ? "factory-md" : "defaults",
       refinery: {
         enabled: refineryDesc.enabled,
         hostLabel: refineryDesc.hostLabel,
         online: refineryDesc.healthy,
       },
     });
-  }, [allowGithubApproved, deliveryLoopSnapshot?.config.requiredChecks.length, federationPolicySummary, isRepoOverride, localHostRef, remoteOwnerRef, snapshot?.policy.review.maxRounds]);
+  }, [allowGithubApproved, deliveryLoopSnapshot?.config.requiredChecks.length, federationPolicySummary, hasRepoPolicy, localHostRef, remoteOwnerRef, snapshot?.policy.review.maxRounds]);
 
   const handleAuthorityAction = (actionId: string) => {
     if (actionId === "review_plan") {
@@ -539,17 +516,24 @@ export function FactoryLocalAutopilotPanel(props: {
   const applyPatch = (patch: FactoryLocalProjectPolicy): Promise<unknown> | void =>
     onUpdateLocalPolicy(selectedProject.key, patch);
 
-  // The checked rung is the stored mode itself, Enforce included.
-  const checkedRung: AutopilotRung = rawMode === "enforce" ? "enforce" : effectiveMode;
-  // A radiogroup holds one tab stop; the arrows move it and select as they go.
+  const modes = snapshot?.projectKey === selectedProject.key && !isRemoteOnly ? localModeControls(snapshot) : undefined;
+  const checkedRung = modes?.saved;
+  const modeDisabled = !modes || busy || Boolean(props.ownerUnavailable);
+  const modeOptions = modes?.allowed ?? [];
+  const repoMode = snapshot?.policy.autopilot.repoMode;
+  const repoBudget = snapshot?.budget?.limits.find((limit) => limit.source === "repository");
+  const assignment = workflowLibrary?.assignments[selectedProject.key];
+  const late = assignment?.workflowId === BUILTIN_PR_LATE_WORKFLOW_ID;
+  const live = late && assignment.automation?.mode === "live";
+  const lateHeld = live && (checkedRung !== "semi_auto" || effectiveMode !== "semi_auto" || assignment.automation?.paused);
   const onModeKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (controlsDisabled) return;
-    const current = SETTABLE_AUTOPILOT_RUNGS.indexOf(effectiveMode);
-    const next = nextRovingIndex(current, SETTABLE_AUTOPILOT_RUNGS.length, event.key, "both");
-    const mode = next === undefined ? undefined : SETTABLE_AUTOPILOT_RUNGS[next];
+    if (modeDisabled) return;
+    const current = modeOptions.findIndex((mode) => mode === checkedRung);
+    const next = nextRovingIndex(current, modeOptions.length, event.key, "both");
+    const mode = next === undefined ? undefined : modeOptions[next];
     if (!mode) return;
     event.preventDefault();
-    if (mode !== effectiveMode) void applyPatch({ autopilotMode: mode });
+    if (mode !== checkedRung) void applyPatch({ autopilotMode: mode });
     modeRungRefs.current[mode]?.focus();
   };
   // The grant table answers what each rung allows; take the operator there.
@@ -623,10 +607,10 @@ export function FactoryLocalAutopilotPanel(props: {
           <label htmlFor={projectSelectId}>Project</label>
           <span
             className="factory-ap-source-pill"
-            data-source={isRemoteOnly ? "remote" : isRepoOverride ? "repo" : "local"}
+            data-source={isRemoteOnly ? "remote" : hasRepoPolicy ? "repo" : "local"}
             data-testid="factory-policy-source"
           >
-            {isRemoteOnly ? "Remote peer" : isRepoOverride ? "Repo .pwragent/FACTORY.md" : "Profile"}
+            {isRemoteOnly ? "Remote peer" : hasRepoPolicy ? "Repo .pwragent/FACTORY.md" : "Profile"}
           </span>
         </div>
         <Select
@@ -640,7 +624,7 @@ export function FactoryLocalAutopilotPanel(props: {
         <div className="factory-ap-help">
           {selectedPrNumber !== undefined
             ? `Defaults to the selected PR’s project (#${selectedPrNumber}).`
-            : "Applies to this project in your local profile."}
+            : isRemoteOnly ? "Choose a machine in Peers to change its mode." : "Applies to this project in your local profile."}
         </div>
       </div>
 
@@ -652,17 +636,15 @@ export function FactoryLocalAutopilotPanel(props: {
         />
       </div>
 
-      {isRepoOverride ? (
-        <p className="factory-ap-override-note" role="status">
-          {rawMode === "enforce"
-            ? <>Repo policy sets <code>mode: enforce</code> in <code>.pwragent/FACTORY.md</code>. Edit that file in the repository to change these settings.</>
-            : <>Team override in <code>.pwragent/FACTORY.md</code> takes precedence over local profile settings. Edit that file in the repository to change these controls.</>}
+      {hasRepoPolicy && !isRemoteOnly ? (
+        <p className="factory-ap-override-note">
+          {repoBudget ? `Repository budget · $${repoBudget.usd} per day. ` : ""}
+          {repoMode ? `FACTORY.md limits mode to ${modeLabels[repoMode]}.`
+            : modes?.unknown ? "Repository mode could not be verified. Only lower settings are available."
+              : "FACTORY.md sets no mode limit."}
         </p>
       ) : null}
 
-      {/* A rejected or partly invalid repo file still reads as an override above,
-          so the reason Factory fell back to defaults has to be visible here. The
-          list also carries repo workflow-document warnings, each naming its path. */}
       {snapshot?.policyWarnings.length ? (
         <div
           className="factory-ap-policy-warnings"
@@ -686,19 +668,33 @@ export function FactoryLocalAutopilotPanel(props: {
             What Factory may do
           </button>
         </div>
-        <div
+        {isRemoteOnly ? (
+          <div className="factory-ap-help">Remote checkout · {remoteOwnerRef?.label}. Each peer manages its own mode.</div>
+        ) : (
+          <div className="factory-ap-help" id={modeDisabledReasonId}>
+            <div>Owner · {props.ownerUnavailable ?? localHostRef.label}</div>
+            <div>Effective mode · {modes && rawMode ? modeLabels[rawMode] : "Checking…"}</div>
+            <div>Local profile · {snapshot?.localMode ? modeLabels[snapshot.localMode]
+              : snapshot?.localMode === null ? "Not set" : snapshot ? "Unknown" : "Checking…"}</div>
+            <div>PR Late · {!workflowLibrary ? "Unknown" : !late ? "Not assigned" : !live ? "Assigned · Observe only"
+              : assignment.automation?.paused ? "Assigned · Live · Paused" : "Assigned · Live"}</div>
+            {lateHeld ? <div>Automatic steps are held. PR Late still controls publication for enrolled branches.</div> : null}
+            {props.ownerUnavailable ? <div>Change mode on the owning machine.</div> : null}
+          </div>
+        )}
+        {!isRemoteOnly && <div
           className="factory-ap-rungs"
           role="radiogroup"
           aria-label="Autopilot mode"
-          aria-disabled={isRemoteOnly ? "true" : undefined}
-          aria-describedby={isRemoteOnly || rawMode === "enforce" ? modeDisabledReasonId : undefined}
+          aria-disabled={modeDisabled || undefined}
+          aria-describedby={modeDisabledReasonId}
           onKeyDown={onModeKeyDown}
         >
           {AUTOPILOT_RUNGS.map(({ mode, label, change }) => {
             const checked = checkedRung === mode;
             // aria-disabled, not disabled: a save sets busy, and a disabled
             // radio would drop the operator's focus mid-arrow.
-            const locked = mode === "enforce" || controlsDisabled;
+            const locked = modeDisabled || !modeOptions.includes(mode);
             return (
               <button
                 key={mode}
@@ -709,7 +705,7 @@ export function FactoryLocalAutopilotPanel(props: {
                 aria-checked={checked}
                 aria-describedby={`${modeRungIdPrefix}-${mode}`}
                 aria-disabled={locked ? "true" : undefined}
-                tabIndex={checked ? 0 : -1}
+                tabIndex={checked || ((!checkedRung || checkedRung === "enforce") && mode === "off") ? 0 : -1}
                 onClick={() => {
                   if (!locked && mode !== checkedRung) void applyPatch({ autopilotMode: mode });
                 }}
@@ -721,14 +717,7 @@ export function FactoryLocalAutopilotPanel(props: {
               </button>
             );
           })}
-        </div>
-        {isRemoteOnly || rawMode === "enforce" ? (
-          <div id={modeDisabledReasonId} className="factory-ap-help">
-            {isRemoteOnly
-              ? `Disabled while owned by ${remoteOwnerRef?.label ?? "a remote peer"}. ${remoteOwnerRef?.online ? "Configure peer policy below." : "Changes apply on its next heartbeat."}`
-              : "Enforce mode is active via .pwragent/FACTORY.md."}
-          </div>
-        ) : null}
+        </div>}
       </div>
 
       {effectiveMode === "semi_auto" || autoContinueAfterMerge ? (
@@ -961,30 +950,23 @@ export function FactoryLocalAutopilotPanel(props: {
                 <span className="factory-ap-field__label">Connected peers · Semi-auto</span>
               </div>
               <div className="factory-ap-help">
-                Each machine runs Semi-auto only for its own locally owned threads.
+                Each machine runs Semi-auto for its own threads. Changing mode or stopping tracking here leaves peer automation unchanged.
               </div>
               <div className="factory-ap-federation-list">
                 {peerPolicyHosts.map((host) => {
-                  const hostMode: FactoryPeerConfigurableAutopilotMode =
-                    host.effectiveMode === "observe"
-                      ? "observe"
-                      : host.effectiveMode === "semi_auto" || host.effectiveMode === "enforce"
-                        ? "semi_auto"
-                        : "off";
                   const hostDisabled = Boolean(
                     busy
                     || federationPolicyBusy
-                    || host.repoPolicyFound
-                    || !host.canTogglePolicy
+                    || !canEditPeerMode(host)
                     || !onSetPeerAutopilotMode,
                   );
                   const statusText = host.status !== "connected"
                     ? host.status
                     : !host.supportsRemotePolicy
                       ? "Update required"
-                      : host.repoPolicyFound
+                      : host.repoPolicyFound || host.policySource === "repo"
                         ? "Repo policy"
-                        : !host.canTogglePolicy
+                        : !canEditPeerMode(host)
                           ? "Read-only"
                           : "Connected";
                   const livePeer = livePolicyPeers.get(host.instanceId);
@@ -1000,6 +982,11 @@ export function FactoryLocalAutopilotPanel(props: {
                         <span className="factory-ap-federation-row__host">{host.instanceLabel}</span>
                         <span className="factory-ap-federation-row__meta">{statusText}</span>
                       </div>
+                      <div className="factory-ap-help">
+                        Effective mode · {host.effectiveMode ? modeLabels[host.effectiveMode] : "Unknown"}
+                        {" · "}Peer profile · {host.localMode === "off" ? "Off or unset" : host.localMode ? modeLabels[host.localMode] : "Unknown"}
+                        {host.tracked === false ? " · Untracked" : null}
+                      </div>
                       {livePeer && livePeer.status !== "revoked" && props.desktopApi?.readOutpostHostPolicy ? (
                         <OutpostHostPolicyRead instanceId={host.instanceId} connected={connected} supported={supportsHostPolicy}
                           connectedAt={livePeer.lastConnectedAt} role={livePeer.permissionRole}
@@ -1012,7 +999,7 @@ export function FactoryLocalAutopilotPanel(props: {
                         className="factory-segmented factory-segmented--wide"
                         role="radiogroup"
                         aria-label={`Autopilot mode on ${host.instanceLabel}`}
-                        title={host.repoPolicyFound ? "Mode is governed by .pwragent/FACTORY.md on this machine." : undefined}
+                        title={host.repoPolicyFound ? "Change mode on the owning machine when FACTORY.md is present." : undefined}
                       >
                         {([
                           ["off", "Off"],
@@ -1023,9 +1010,10 @@ export function FactoryLocalAutopilotPanel(props: {
                             key={value}
                             type="button"
                             role="radio"
-                            aria-checked={hostMode === value}
+                            aria-checked={host.localMode === value}
                             disabled={hostDisabled}
                             onClick={() => {
+                              if (value === host.localMode) return;
                               void onSetPeerAutopilotMode?.({
                                 instanceId: host.instanceId,
                                 repositoryKey: federationPolicySummary.repositoryKey,

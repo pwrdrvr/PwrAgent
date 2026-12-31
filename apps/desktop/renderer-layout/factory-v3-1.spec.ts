@@ -6,6 +6,27 @@ import type { FactoryFaultInjectionKind } from "./factory-v3-1-fixture";
 
 const SCREENSHOT_DIR = resolve(import.meta.dirname, "../../../.local/factory-v3-1-screenshots");
 
+test("budget-only policy lets an operator lower Semi-auto in the Autopilot drawer", async ({ page }) => {
+  for (const [width, theme] of [[420, "dark"], [1200, "light"]] as const) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto(`/factory-v3-1.html?theme=${theme}&autopilot=semi-auto&budget-only`);
+    await page.getByTestId("factory-autopilot-pill").click();
+    const group = page.getByRole("radiogroup", { name: "Autopilot mode", exact: true });
+    await expect(group.getByRole("radio", { checked: true })).toHaveAccessibleName("Semi-auto");
+    await page.evaluate(() => window.factoryInvariants!.waitSettled());
+    const check = await page.evaluate(() => window.factoryInvariants!.checkPopover(
+      "[data-testid='factory-policy-slideover']", { surface: "factory-local-autopilot" },
+    ));
+    expect(check.hitTestedControls).toBeGreaterThan(0);
+    expect(check.violations).toEqual([]);
+    await group.getByRole("radio", { name: "Observe" }).click();
+    await expect(group.getByRole("radio", { checked: true })).toHaveAccessibleName("Observe");
+    await page.keyboard.press("Home");
+    await expect(group.getByRole("radio", { checked: true })).toHaveAccessibleName("Off");
+    await expect(group.getByRole("radio", { name: "Off" })).toBeFocused();
+  }
+});
+
 const FACTORY_VIEWPORT_MATRIX: ReadonlyArray<{ label: string; width: number; height: number }> = [
   { label: "wide-1440", width: 1440, height: 900 },
   { label: "standard-1200", width: 1200, height: 840 },

@@ -618,7 +618,7 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     expect(screen.getByRole("region", { name: "Stuck" })).toHaveTextContent("Mac Mini");
   });
 
-  it("wires Guided Setup Step 2 prTiming persistence and Step 4 remote-only peer authority saves", async () => {
+  it.each([false, true])("routes guided authority to a single named peer or requires a choice (multiple=%s)", async (multiple) => {
     const saveFactoryWorkflowLibrary = vi.fn(async (next) => next);
     const liveSnap = {
       ...makeDryRunSnapshot(REMOTE_PROJECT.key),
@@ -633,7 +633,10 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
         ? makeDryRunSnapshot(cmd.projectKey)
         : liveSnap
     ));
-    const setFactoryPeerAutopilotMode = vi.fn(async () => ({ ok: true }));
+    const setFactoryPeerAutopilotMode = vi.fn(async () => ({
+      ok: true,
+      policy: { ownerProjectKey: "directory:/srv/remote-app", repositoryKey: "github.com/acme/remote-app", localMode: "semi_auto" },
+    }));
     const factoryAutopilot = vi.fn(async (cmd: { projectKey: string }) => makeAutopilotSnapshot(cmd.projectKey, "off"));
 
     vi.stubGlobal("pwragent", {
@@ -666,6 +669,11 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
                 hasCheckout: true,
                 ownerProjectKey: "directory:/srv/remote-app",
               },
+              ...(multiple ? [{
+                instanceId: "second", instanceLabel: "Studio", isLocal: false, status: "connected",
+                supportsRemotePolicy: true, canTogglePolicy: true, hasCheckout: true, localMode: "observe",
+                effectiveMode: "observe", ownerProjectKey: "directory:/studio/remote-app",
+              }] : []),
             ],
             assignment: undefined,
             authority: {
@@ -718,6 +726,17 @@ describe("Factory Guided Setup & Recovery workspace integration", () => {
     await act(async () => {
       fireEvent.click(within(screen.getByTestId("factory-setup-checklist")).getByRole("button", { name: /Enable scoped authority/i }));
     });
+    if (multiple) {
+      fireEvent.click(screen.getByRole("button", { name: "Choose a peer in Autopilot" }));
+      const studio = await screen.findByRole("radiogroup", { name: "Autopilot mode on Studio" });
+      expect(setFactoryPeerAutopilotMode).not.toHaveBeenCalled();
+      await act(async () => { fireEvent.click(within(studio).getByRole("radio", { name: "Off" })); });
+      expect(setFactoryPeerAutopilotMode).toHaveBeenCalledExactlyOnceWith({
+        repositoryKey: "github.com/acme/remote-app", instanceId: "second", mode: "off", ownerProjectKey: "directory:/studio/remote-app",
+      });
+      expect(await screen.findByText(/Could not confirm the change on this peer/)).toBeVisible();
+      return;
+    }
     await act(async () => {
       fireEvent.click(screen.getByRole("radio", { name: /Semi-auto/i }));
     });

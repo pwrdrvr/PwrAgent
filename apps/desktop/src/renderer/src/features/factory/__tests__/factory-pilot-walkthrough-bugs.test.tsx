@@ -690,6 +690,7 @@ describe("Factory pilot walkthrough fixes (Bugs 1–8)", () => {
                 instanceLabel: "Lab Outpost",
                 isLocal: false,
                 status: "connected",
+                ownerProjectKey: "directory:/srv/harbor",
                 hasCheckout: true,
                 supportsRemotePolicy: true,
                 canTogglePolicy: true,

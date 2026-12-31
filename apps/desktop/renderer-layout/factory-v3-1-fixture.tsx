@@ -418,15 +418,21 @@ const specRuns = (policy: FactoryAutopilotProjectSnapshot["policy"]): FactoryRun
   }]
   : [];
 
+const budgetOnly = params.has("budget-only");
+const localMode = params.get("autopilot") === "semi-auto" ? "semi_auto" : "off";
 const snapshots: Record<string, FactoryAutopilotProjectSnapshot> = {
   [pwrAgnt.key]: {
     projectKey: pwrAgnt.key,
     repository: "pwrdrvr/PwrAgnt",
-    policySource: "local",
-    repoPolicyFound: false,
+    policySource: budgetOnly ? "repo" : "local",
+    repoPolicyFound: budgetOnly,
+    localMode,
     policy: {
-      source: { ref: "refs/remotes/origin/main", commitOid: BASE_OID, path: ".pwragent/FACTORY.md", found: false },
-      autopilot: { mode: params.get("autopilot") === "semi-auto" ? "semi_auto" : "off", dailySpendUsd: 60, maxConcurrentRuns: 3 },
+      source: {
+        ref: "refs/remotes/origin/main", commitOid: BASE_OID, path: ".pwragent/FACTORY.md", found: budgetOnly,
+        rawMarkdown: budgetOnly ? "---\nautopilot:\n  daily_spend_usd: 500\n---\n" : undefined,
+      },
+      autopilot: { mode: localMode, dailySpendUsd: budgetOnly ? 500 : 60, maxConcurrentRuns: 3 },
       intake: { label: "factory", redMain: true, linearTeam: "PWR" },
       triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
       verify: { commands: [], uiPaths: [] },
@@ -683,6 +689,7 @@ const api: Partial<DesktopApi> = {
       const nextMode = req.patch.autopilotMode ?? existing.policy.autopilot.mode;
       const updated: FactoryAutopilotProjectSnapshot = {
         ...existing,
+        localMode: req.patch.autopilotMode ?? existing.localMode,
         policy: {
           ...existing.policy,
           autopilot: {

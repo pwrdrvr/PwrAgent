@@ -464,6 +464,12 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
     });
     expect(await screen.findByText(/Saved to profile/)).toBeVisible();
 
+    autopilot.mockResolvedValueOnce(makeSnapshot(pwrAgntProject.key, "off"));
+    await act(async () => { fireEvent.click(within(drawer).getByRole("radio", { name: "Off" })); });
+    expect(await within(drawer).findByRole("alert")).toHaveTextContent("Could not confirm the saved mode");
+    expect(within(drawer).getByRole("radio", { name: "Semi-auto" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByText(/Saved to profile/)).toBeNull();
+
     // Open Backlog -> unified Delivery loop card is at the top with the running count, and WIP-full Linear item shows Dispatch now.
     await act(async () => {
       fireEvent.click(within(drawer).getByRole("button", { name: "Backlog" }));
@@ -543,7 +549,7 @@ describe("Factory v3.1 — Real-World Usability Overhaul", () => {
           },
         };
       }
-      return pwrSnap;
+      return { ...pwrSnap, projectKey: req.projectKey ?? pwrSnap.projectKey };
     });
 
     const deliveryLoopCommands: unknown[] = [];

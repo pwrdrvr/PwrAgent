@@ -156,6 +156,12 @@ export function factoryProjectSettingsEdit(
   const index = rows.findIndex((row) => row.project_key === projectKey);
   const row: ProjectRow = { ...rows[index], project_key: projectKey };
   const patch = parseFactoryProjectPolicy(local ?? {});
+  // Older profiles inferred tracking from the mode. Preserve that membership
+  // when the last non-default setting goes away, without overriding untracking.
+  if (patch.autopilotMode === "off" && row.tracked === undefined
+    && (row.autopilot_mode === "observe" || row.autopilot_mode === "semi_auto")) {
+    row.tracked = true;
+  }
   for (const [field, key] of fields) if (patch[field] !== undefined) row[key] = patch[field];
   for (const [field, key] of reviewFields) if (patch.reviewPolicy?.[field] !== undefined) row[key] = patch.reviewPolicy[field];
   for (const [field, key] of riskFields) if (patch.riskRouting?.[field] !== undefined) row[key] = patch.riskRouting[field];

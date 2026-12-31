@@ -771,8 +771,9 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
 
   // Peers with semi-auto enabled
   const peerHosts = (input.federationPolicy?.hosts ?? []).filter((h) => !h.isLocal && h.hasCheckout);
-  const activePeer = peerHosts.find((h) => h.effectiveMode === "semi_auto" || h.effectiveMode === "enforce")
-    ?? (remoteOnly ? peerHosts[0] : undefined);
+  const activePeer = remoteOnly
+    ? peerHosts.find((host) => host.instanceId === remoteOnly.hostId)
+    : peerHosts.find((host) => host.effectiveMode === "semi_auto" || host.effectiveMode === "enforce");
 
   if (!remoteOnly) {
     const modeNote = input.autopilotMode === "off"

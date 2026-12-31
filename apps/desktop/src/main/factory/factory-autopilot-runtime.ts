@@ -1414,7 +1414,9 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         ...(linked ? { linkedThreadEstimateUsd: readThreadEstimateUsd(linked) } : {}),
       };
     });
-    snapshot.prImport = normalizeFactoryPrImportPolicy(options.readLocalPolicy?.(projectKey)?.prImport);
+    const local = options.readLocalPolicy?.(projectKey);
+    snapshot.localMode = local?.autopilotMode ?? null;
+    snapshot.prImport = normalizeFactoryPrImportPolicy(local?.prImport);
     return snapshot;
   }
 
@@ -1597,6 +1599,9 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
       }
       case "update_local_policy":
         requireLease();
+        if (parsed.patch.autopilotMode !== undefined && isRemoteFactoryProjectKey(parsed.projectKey)) {
+          throw new Error("A local checkout is required to change this profile’s Autopilot mode.");
+        }
         if (
           !options.updateLocalPolicy
           || (!isRemoteFactoryProjectKey(parsed.projectKey) && !await resolveProjectDir(parsed.projectKey))
