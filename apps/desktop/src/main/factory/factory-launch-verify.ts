@@ -151,6 +151,7 @@ export async function runFactoryChecks(
   if (!commands.length) throw new FactoryCheckError("No trusted verification commands.");
   for (const args of commands) {
     await authorize();
+    input.assertClaim?.();
     const output = await checks.run(input.worktreePath, args, input.signal);
     const command = ["pnpm", ...args].join(" ");
     record({
@@ -161,6 +162,7 @@ export async function runFactoryChecks(
     if (output.exitCode !== 0) throw new FactoryCheckError(command + " failed (exit " + output.exitCode + ").");
   }
   await authorize();
+  input.assertClaim?.();
   return commands;
 }
 
@@ -173,6 +175,7 @@ export function createFactoryLaunchVerify(options: { evidenceDir: string; checks
       checkCancellation(input);
       const result = await verifyClaim(input, existing);
       checkCancellation(input);
+      input.assertClaim?.();
       return result;
     } catch (error) {
       if (error instanceof FactoryCheckError) throw error;
@@ -215,6 +218,7 @@ export function createFactoryLaunchVerify(options: { evidenceDir: string; checks
         throw new FactoryCheckError("The verification receipt no longer matches this launch.");
       }
       await authorize();
+      input.assertClaim?.();
       return result;
     }
 
@@ -222,6 +226,7 @@ export function createFactoryLaunchVerify(options: { evidenceDir: string; checks
     let commands: string[][] = [];
     try {
       commands = await runFactoryChecks(input, checks, (log) => body.logs.push(log));
+      input.assertClaim?.();
     } catch (error) {
       body.failure = error instanceof FactoryCheckError ? error.message : "Verification could not finish.";
       body.failure += " See verification " + path.basename(claim) + ".";

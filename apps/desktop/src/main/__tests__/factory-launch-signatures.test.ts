@@ -31,7 +31,7 @@ it("bounds verification inventory to test and configuration candidates", async (
   }
 });
 
-async function signedFixture() {
+async function signedFixture(withTest = false) {
   const root = await mkdtemp(path.join(tmpdir(), "factory-signed-"));
   const cwd = path.join(root, "repo");
   const git = (...args: string[]) => localDeliveryGit(cwd, args);
@@ -51,6 +51,7 @@ async function signedFixture() {
   const scripts = { test: "node check.js", lint: "node check.js", typecheck: "node check.js", "lint:boundaries": "node check.js", build: "node check.js" };
   await writeFile(path.join(cwd, "package.json"), JSON.stringify({ scripts }));
   await writeFile(path.join(cwd, "check.js"), "console.log('check passed')");
+  if (withTest) await writeFile(path.join(cwd, "change.test.ts"), "test()");
   await git("add", ".");
   await git("commit", "-S", "-m", "Base");
   const baseOid = await git("rev-parse", "HEAD");
@@ -78,21 +79,52 @@ it("holds an ignored manifest edit made during authorization even when status st
   expect(run).not.toHaveBeenCalled();
 });
 
-it("rechecks ignored configuration after authorizing receipt replay without repeating commands", async () => {
+it.each([".npmrc", "nested/vitest.config.ts"])("rechecks ignored configuration after authorizing receipt replay (%s)", async file => {
   const { root, target, cwd, headOid } = await signedFixture();
   const run = vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" }));
   const open = () => createFactoryLaunchVerify({ evidenceDir: path.join(root, "proof"), checks: { ...factoryLaunchChecks, run } });
   const input = { ...target, policyKey: "policy", projectKey: "directory:" + cwd, claimId: "verify", reviewedHeadOid: headOid };
   await open().verifyRecovery({ ...input, authorize: async () => {} });
-  await writeFile(path.join(cwd, ".git", "info", "exclude"), ".npmrc\n");
+  await mkdir(path.join(cwd, "nested"));
+  await writeFile(path.join(cwd, ".git", "info", "exclude"), file + "\n");
   let calls = 0;
   await expect(open().verifyRecovery({
     ...input, resume: true,
     async authorize() {
-      if (++calls === 2) await writeFile(path.join(cwd, ".npmrc"), "audit=false");
+      if (++calls === 2) await writeFile(path.join(cwd, file), "local");
     },
   })).rejects.toThrow("configuration");
   expect(run).toHaveBeenCalledTimes(5);
+});
+
+it("holds an ignored Vitest config created during authorization outside dependencies", async () => {
+  const { cwd, target } = await signedFixture();
+  await writeFile(path.join(cwd, ".git", "info", "exclude"), "node_modules/\nvitest.config.ts\n");
+  await mkdir(path.join(cwd, "app/node_modules/lib"), { recursive: true });
+  await writeFile(path.join(cwd, "app/node_modules/lib/package.json"), "{}");
+  const run = vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" }));
+  const authorize = vi.fn(() => writeFile(path.join(cwd, "vitest.config.ts"), "local"));
+  await expect(runFactoryChecks({ ...target, authorize }, { ...factoryLaunchChecks, run }, () => {}))
+    .rejects.toThrow(/configuration/);
+  expect(authorize).toHaveBeenCalledOnce();
+  expect(run).not.toHaveBeenCalled();
+});
+
+it.each(["prepare", "authorize"])("refuses a skipped selected test at %s", async phase => {
+  const { cwd, git, target } = await signedFixture(true);
+  expect((await factoryLaunchChecks.inspect(target))[0]).toEqual(["test", "change.test.ts"]);
+  const hide = async () => {
+    await git("update-index", phase === "prepare" ? "--assume-unchanged" : "--skip-worktree", "change.test.ts");
+    await writeFile(path.join(cwd, "change.test.ts"), "edited");
+    expect(await git("status", "--porcelain")).toBe("");
+  };
+  if (phase === "prepare") await hide();
+  const authorize = vi.fn(async () => { if (phase === "authorize") await hide(); });
+  const run = vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" }));
+  await expect(runFactoryChecks({ ...target, authorize }, { ...factoryLaunchChecks, run }, () => {}))
+    .rejects.toThrow(/skips/);
+  expect(authorize).toHaveBeenCalledTimes(phase === "prepare" ? 0 : 1);
+  expect(run).not.toHaveBeenCalled();
 });
 
 it("uses the trusted delivery ref and holds on unsigned commits or candidate-supplied signers", async () => {

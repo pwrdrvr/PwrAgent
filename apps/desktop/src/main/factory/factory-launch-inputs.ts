@@ -16,11 +16,19 @@ const verificationInputPathspecs = [
   "*pnpmfile.*", "*.yarnrc*", "*.env*", "*config.*", "*workspace.*", "*tsconfig*.json", "*scripts", "*scripts/*",
 ].map(pattern => ":(icase)" + pattern);
 
-export async function verificationInventory(cwd: string, includeTests = true) {
+export async function verificationInventory(cwd: string) {
   const raw = await localDeliveryGit(cwd, [
-    "ls-files", "-v", "-z", "--", ...(includeTests ? ["*.test.*", "*.spec.*"] : []), ...verificationInputPathspecs,
+    "ls-files", "-v", "-z", "--", "*.test.*", "*.spec.*", ...verificationInputPathspecs,
   ]);
   return raw.split("\0").filter(Boolean);
+}
+
+export async function hasIgnoredVerificationInput(cwd: string) {
+  const raw = await localDeliveryGit(cwd, [
+    "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--",
+    ...verificationInputPathspecs, ":(exclude,glob,icase)**/node_modules/**",
+  ]);
+  return raw.split("\0").some(isVerificationInput);
 }
 
 export function isVerificationInput(file: string): boolean {

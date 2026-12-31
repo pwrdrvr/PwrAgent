@@ -8,7 +8,8 @@ import { windowsJobLauncherPath } from "../windows-job-launcher-path";
 import { wrapCommandInWindowsJob } from "../windows-job-wrapper";
 import { readFactoryDeliveryRemote } from "./factory-branch-evidence";
 import {
-  assertLaunchPaths, assertTrustedLaunchSigner, FactoryCheckError, isVerificationInput, launchInputs, verificationInventory,
+  assertLaunchPaths, assertTrustedLaunchSigner, FactoryCheckError, hasIgnoredVerificationInput,
+  isVerificationInput, launchInputs, verificationInventory,
 } from "./factory-launch-inputs";
 import { localDeliveryGit } from "./factory-local-delivery";
 
@@ -19,6 +20,7 @@ export interface FactoryCheckTarget {
   baseBranch: string;
   baseOid: string;
   signal?: AbortSignal;
+  assertClaim?: () => void;
 }
 
 export interface FactoryCheckOutput {
@@ -143,24 +145,23 @@ async function confirmCheckout(target: FactoryCheckTarget) {
 }
 
 async function checkWorkingConfiguration(cwd: string, manifest: string) {
-  const git = (...args: string[]) => localDeliveryGit(cwd, args);
   const file = path.join(cwd, "package.json");
   if (!(await lstat(file)).isFile() || (await readFile(file, "utf8")).trim() !== manifest
-    || await git("ls-files", "--others", "--ignored", "--exclude-standard", "--",
-      ".npmrc", "pnpm-workspace.yaml", ".pnpmfile.cjs", "pnpmfile.cjs", ".pnpmfile.mjs", "pnpmfile.mjs")) {
-    throw new FactoryCheckError("Working package configuration differs from the trusted default branch.");
+    || await hasIgnoredVerificationInput(cwd)) {
+    throw new FactoryCheckError("Restore the trusted manifest and move ignored verification configuration outside the checkout.");
   }
 }
 
-async function checkInventory(cwd: string, includeTests: boolean) {
+async function checkInventory(cwd: string, collectTests: boolean) {
   // Status omits assume-unchanged (lowercase) and skip-worktree (S) entries.
   const tests: string[] = [];
-  for (const entry of await verificationInventory(cwd, includeTests)) {
+  for (const entry of await verificationInventory(cwd)) {
     const name = entry.slice(2);
-    if (!entry.startsWith("H ") && isVerificationInput(name)) {
-      throw new FactoryCheckError("Git skips verification configuration. Restore a full checkout and clear assume-unchanged flags before verifying.");
+    const test = testFile.test(name);
+    if (!entry.startsWith("H ") && (test || isVerificationInput(name))) {
+      throw new FactoryCheckError("Git skips tests or verification configuration. Restore a full checkout and clear assume-unchanged flags before verifying.");
     }
-    if (includeTests && testFile.test(name)) tests.push(name);
+    if (collectTests && test) tests.push(name);
   }
   return tests;
 }
