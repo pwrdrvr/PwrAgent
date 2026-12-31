@@ -533,7 +533,7 @@ import { isToolManagedWorktreePath } from "@pwragent/shared/worktree-paths";
 import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import { isTokenMiserSubAgent, parseAntigravityTranscriptId, parseClaudeSubAgentTranscriptThreadId } from "@pwragent/shared/subagent-kind";
-import type { AntigravityTranscriptView } from "../acp/antigravity-subagent-transcript";
+import { AntigravityPeerSnapshots, type AntigravityTranscriptView } from "../acp/antigravity-subagent-transcript";
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
 import { type FederationInstanceId, federatedThreadIdentityKey, isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import {
@@ -1463,6 +1463,7 @@ export class DesktopBackendRegistry {
   private readonly worktreeArchiveService: WorktreeArchiveService;
   private readonly worktreeRecoveryService: WorktreeRecoveryService;
   private readonly acpBackend: AcpBackendAdapter;
+  private readonly antigravityPeerSnapshots = new AntigravityPeerSnapshots();
   private readonly acpSessionRuntimeOptions: AcpSessionRuntimeOptions;
   private readonly threadModelSettings: ThreadModelSettings;
   private readonly claudeBackend: ClaudeBackend;
@@ -8725,7 +8726,10 @@ export class DesktopBackendRegistry {
     const card = await this.overlayStore.getThreadSubAgent({ backend, threadId: parentThreadId, monitorId });
     if (!card || card.backend !== backend) throw new Error("This Antigravity sub-agent is unavailable.");
     const load = () => this.acpBackend.readAntigravitySubAgent(parentThreadId, launch, card, view);
-    const snapshot = await (view ? view.read(request.before !== undefined, load) : load());
+    const older = request.before !== undefined;
+    const snapshot = await (view
+      ? view.read(older, load)
+      : this.antigravityPeerSnapshots.read(request.threadId, older, load));
     const replay = pageNormalizedReplay({
       ...snapshot,
       threadStatus: card.status === "running" ? "active" : "idle",
@@ -8737,6 +8741,9 @@ export class DesktopBackendRegistry {
     request: AppServerReadThreadRequest,
     backend: AcpBackendId,
   ): Promise<AppServerReadThreadResponse> {
+    if (backend === "acp:antigravity" && parseAntigravityTranscriptId(request.threadId)) {
+      return this.readAntigravityTranscript(request);
+    }
     const session = this.acpBackend.getSession(backend, request.threadId);
     if (!session) {
       throw new Error(`ACP session not found: ${request.threadId}`);

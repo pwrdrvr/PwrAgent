@@ -9,21 +9,43 @@ export type ConfirmAntigravityLink = (conversationId: string, role: string, pare
 // Hold one snapshot only as long as its local window. Paging must not
 // respawn Antigravity or splice pages from different points in time.
 export class AntigravityTranscriptView {
-  private snapshot?: Promise<AppServerThreadReplay>;
+  private snapshot?: AppServerThreadReplay;
+  private pending?: Promise<AppServerThreadReplay>;
 
   confirmedId?: string;
 
   constructor(readonly confirmLink: ConfirmAntigravityLink) {}
 
   read(older: boolean, load: () => Promise<AppServerThreadReplay>): Promise<AppServerThreadReplay> {
-    if (!older || !this.snapshot) {
-      const pending = load();
-      this.snapshot = pending;
-      void pending.catch(() => {
-        if (this.snapshot === pending) this.snapshot = undefined;
-      });
+    if (older && this.snapshot) return Promise.resolve(this.snapshot);
+    if (!this.pending) {
+      this.pending = load().then(snapshot => {
+        this.snapshot = snapshot;
+        return snapshot;
+      }).finally(() => { this.pending = undefined; });
     }
-    return this.snapshot;
+    return this.pending;
+  }
+}
+
+// A peer has no local BrowserWindow. Keep only recent, owner-verified
+// snapshots for older pages. No link confirmations are available here.
+export class AntigravityPeerSnapshots {
+  private readonly views = new Map<string, { view: AntigravityTranscriptView; timer: NodeJS.Timeout }>();
+
+  read(address: string, older: boolean, load: () => Promise<AppServerThreadReplay>) {
+    const current = this.views.get(address);
+    if (current) return current.view.read(older, load);
+    const view = new AntigravityTranscriptView(async () => false);
+    if (this.views.size >= 4) {
+      const [oldest, entry] = this.views.entries().next().value!;
+      clearTimeout(entry.timer);
+      this.views.delete(oldest);
+    }
+    const timer = setTimeout(() => { this.views.delete(address); }, 60_000);
+    timer.unref();
+    this.views.set(address, { view, timer });
+    return view.read(older, load);
   }
 }
 
@@ -124,8 +146,16 @@ export async function readAntigravityWorker(params: {
   }
   const sessionId = id;
   const normalizer = new AcpSessionReplayNormalizer(acpSessionReplayNormalizerOptions("acp:antigravity", params.cwd));
-  await load(sessionId, update => normalizer.apply({ sessionId, update }));
+  // Antigravity 1.6.5 omits most historical timestamps. Never present
+  // the time of a refresh as the time of the worker's actions.
+  await load(sessionId, update => normalizer.apply({ sessionId, update, receivedAt: 0 }));
   const replay = normalizer.replay();
   if (!replay.entries.length) throw new Error("Antigravity returned no transcript for this sub-agent.");
+  for (const entry of replay.entries) {
+    if (entry.createdAt === 0) delete entry.createdAt;
+  }
+  for (const message of replay.messages) {
+    if (message.createdAt === 0) delete message.createdAt;
+  }
   return { ...replay, threadStatus: "idle" };
 }

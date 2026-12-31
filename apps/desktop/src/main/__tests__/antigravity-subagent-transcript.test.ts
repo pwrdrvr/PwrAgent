@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { antigravityTranscriptId, parseAntigravityTranscriptId } from "@pwragent/shared/subagent-kind";
-import { AntigravityTranscriptView, loadAntigravitySnapshot, readAntigravityWorker } from "../acp/antigravity-subagent-transcript";
+import {
+  AntigravityPeerSnapshots,
+  AntigravityTranscriptView,
+  loadAntigravitySnapshot,
+  readAntigravityWorker,
+} from "../acp/antigravity-subagent-transcript";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 
 const parent = "10000000-aaaa-4bbb-8ccc-dddddddddddd";
@@ -41,11 +46,40 @@ describe("Antigravity transcript reads", () => {
     expect(load).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps the displayed snapshot for older pages when Refresh fails", async () => {
+    const view = new AntigravityTranscriptView(async () => false);
+    const load = vi.fn(() => readAntigravityWorker({ ...fixture(), conversationId: child }));
+    const first = await view.read(false, load);
+    await expect(view.read(false, async () => { throw new Error("offline"); })).rejects.toThrow("offline");
+    expect(await view.read(true, load)).toBe(first);
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it("bounds peer snapshots and shares a cold read without crossing addresses", async () => {
+    vi.useFakeTimers();
+    try {
+      const cache = new AntigravityPeerSnapshots();
+      const load = vi.fn(() => readAntigravityWorker({ ...fixture(), conversationId: child }));
+      const first = cache.read("one", false, load);
+      expect(cache.read("one", false, load)).toBe(first);
+      expect(await cache.read("one", true, load)).toBe(await first);
+      expect(load).toHaveBeenCalledTimes(1);
+      for (const key of ["two", "three", "four", "five"]) await cache.read(key, false, load);
+      expect(await cache.read("one", true, load)).not.toBe(await first);
+      vi.advanceTimersByTime(60_001);
+      await cache.read("five", true, load);
+      expect(load).toHaveBeenCalledTimes(7);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("reads a known child directly without consulting the parent or asking about a link", async () => {
     const input = fixture();
     const replay = await readAntigravityWorker({ ...input, conversationId: child });
     expect(input.load.mock.calls.map(([id]) => id)).toEqual([child]);
     expect(replay.lastAssistantMessage).toBe("Maple");
+    expect(replay.entries[0]?.createdAt).toBeUndefined();
   });
 
   it("allows a repeated, split link only after local confirmation", async () => {
