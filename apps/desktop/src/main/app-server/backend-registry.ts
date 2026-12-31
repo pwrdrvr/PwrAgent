@@ -533,7 +533,7 @@ import { isToolManagedWorktreePath } from "@pwragent/shared/worktree-paths";
 import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import { isTokenMiserSubAgent, parseAntigravityTranscriptId, parseClaudeSubAgentTranscriptThreadId } from "@pwragent/shared/subagent-kind";
-import type { ConfirmAntigravityLink } from "../acp/antigravity-subagent-transcript";
+import type { AntigravityTranscriptView } from "../acp/antigravity-subagent-transcript";
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
 import { type FederationInstanceId, federatedThreadIdentityKey, isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import {
@@ -8712,7 +8712,7 @@ export class DesktopBackendRegistry {
 
   async readAntigravityTranscript(
     request: AppServerReadThreadRequest,
-    confirmLink?: ConfirmAntigravityLink,
+    view?: AntigravityTranscriptView,
   ): Promise<AppServerReadThreadResponse> {
     this.assertNotBootstrap("readThread");
     const backend = "acp:antigravity";
@@ -8724,10 +8724,12 @@ export class DesktopBackendRegistry {
     this.assertOrdinaryThread(backend, parentThreadId);
     const card = await this.overlayStore.getThreadSubAgent({ backend, threadId: parentThreadId, monitorId });
     if (!card || card.backend !== backend) throw new Error("This Antigravity sub-agent is unavailable.");
-    const replay = pageNormalizedReplay(
-      await this.acpBackend.readAntigravitySubAgent(parentThreadId, launch, card, confirmLink),
-      { ...request, backend },
-    );
+    const load = () => this.acpBackend.readAntigravitySubAgent(parentThreadId, launch, card, view);
+    const snapshot = await (view ? view.read(request.before !== undefined, load) : load());
+    const replay = pageNormalizedReplay({
+      ...snapshot,
+      threadStatus: card.status === "running" ? "active" : "idle",
+    }, { ...request, backend });
     return { backend, threadId: request.threadId, fetchedAt: Date.now(), replay, threadStatus: replay.threadStatus };
   }
 

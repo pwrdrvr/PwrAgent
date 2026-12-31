@@ -37,6 +37,7 @@ import {
   CLAUDE_NATIVE_SUBAGENT_MONITOR_ID_PREFIX,
   CODEX_GUARDIAN_SUBAGENT_MONITOR_ID_PREFIX,
   CODEX_REVIEW_SUBAGENT_MONITOR_ID_PREFIX,
+  antigravityTranscriptId,
   isAcpNativeSubAgent,
   isClaudeNativeSubAgent,
 } from "@pwragent/shared/subagent-kind";
@@ -4302,7 +4303,7 @@ export class SubAgentMonitorService {
         ...(card.agentName ? { agentName: card.agentName } : {}),
         ...(card.agentRole ? { agentRole: card.agentRole } : {}),
         ...(params.backend === "acp:antigravity" && card.antigravityConversationId
-          ? { antigravityConversationId: card.antigravityConversationId } : {}),
+          ? { monitorThreadId: card.antigravityConversationId } : {}),
         ...(card.preferredModel ? { preferredModel: card.preferredModel } : {}),
         ...(card.lastMessage ? { lastMessage: truncateSubAgentText(card.lastMessage, 360) } : {}),
         ...(outcome ? { outcome, completedAt } : {}),
@@ -4349,7 +4350,9 @@ export class SubAgentMonitorService {
     });
     return threads.map((thread) => {
       const agents = (cardsByThreadId[thread.id] ?? [])
-        .map((card) => nativeSubAgentRowFromCard(card, card.monitorId))
+        .map((card) => nativeSubAgentRowFromCard(card, card.monitorThreadId
+          ? antigravityTranscriptId(backend, thread.id, card.monitorId) ?? card.monitorId
+          : card.monitorId))
         .filter((agent) => isCodexNativeSubAgentVisibleInNavigation(agent, now))
         .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0)
           || left.threadId.localeCompare(right.threadId));

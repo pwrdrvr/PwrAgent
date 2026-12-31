@@ -1069,7 +1069,7 @@ describe("sqlite write metrics", () => {
           });
           expect(cards).toHaveLength(4);
           expect(cards.every((c) => c.status === "success")).toBe(true);
-          expect(cards.every((c) => c.antigravityConversationId?.endsWith(c.monitorId.slice(-1)))).toBe(true);
+          expect(cards.every((c) => c.monitorThreadId?.endsWith(c.monitorId.slice(-1)))).toBe(true);
         });
       });
 

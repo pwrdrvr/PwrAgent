@@ -1,4 +1,5 @@
 import { BrowserWindow, dialog, type WebContents } from "electron";
+import { AntigravityTranscriptView } from "../acp/antigravity-subagent-transcript";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { type OpenSubAgentTranscriptWindowRequest } from "@pwragent/shared/contracts/subagent-transcript";
 import { getMainLogger } from "../log";
@@ -38,28 +39,31 @@ const SUB_AGENT_TRANSCRIPT_WINDOW_HEIGHT = 780;
 const SUB_AGENT_TRANSCRIPT_HASH_TITLE_MAX_LENGTH = 240;
 
 const transcriptWindows = new Map<string, BrowserWindow>();
-const confirmedLinks = new WeakMap<BrowserWindow, string>();
+const transcriptViews = new WeakMap<BrowserWindow, AntigravityTranscriptView>();
 
 // Only the dedicated local window can ask the operator about an unverified
 // parent link. Never send a confirmation callback over IPC or federation.
-export function localAntigravityLinkConfirmation(sender: WebContents, threadId: string) {
+export function localAntigravityTranscriptView(sender: WebContents, threadId: string) {
   const window = transcriptWindows.get(`local:${buildThreadIdentityKey("acp:antigravity", threadId)}`);
   if (!window || window.isDestroyed() || window.webContents !== sender) return undefined;
-  return async (id: string): Promise<boolean> => {
+  const existing = transcriptViews.get(window);
+  if (existing) return existing;
+  const view = new AntigravityTranscriptView(async (id, role, parentTitle) => {
     if (window.isDestroyed()) return false;
-    if (confirmedLinks.get(window) === id) return true;
     const { response } = await dialog.showMessageBox(window, {
       type: "question",
       message: "Open the conversation linked by the parent agent?",
-      detail: `Antigravity didn’t identify the worker directly. The parent linked this conversation, which may belong to another task.\n\n${id}`,
+      detail: `Antigravity didn’t identify the worker directly. This link may belong to another task.\n\nWorker: ${role.slice(0, 120)}\nParent: ${parentTitle.slice(0, 120)}\n\n${id}`,
       buttons: ["Cancel", "Open conversation"],
       defaultId: 0,
       cancelId: 0,
     });
     if (response !== 1 || window.isDestroyed()) return false;
-    confirmedLinks.set(window, id);
+    view.confirmedId = id;
     return true;
-  };
+  });
+  transcriptViews.set(window, view);
+  return view;
 }
 
 /**

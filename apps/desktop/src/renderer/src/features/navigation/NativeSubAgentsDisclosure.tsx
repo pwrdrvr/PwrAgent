@@ -6,6 +6,7 @@ import {
   CODEX_NATIVE_SUBAGENT_MONITOR_ID_PREFIX,
   antigravityTranscriptId,
   claudeSubAgentTranscriptThreadIdForMonitor,
+  parseAntigravityTranscriptId,
 } from "@pwragent/shared/subagent-kind";
 import { SubAgentsIcon } from "../../icons";
 import { formatBackendLabel } from "../../lib/backend-label";
@@ -153,9 +154,14 @@ export const NativeSubAgentsDisclosure = memo(function NativeSubAgentsDisclosure
             // A Claude sub-agent is a task in its parent's session, not a
             // thread; its transcript is read from the parent by the task id.
             // Antigravity's owner resolves a launch inside the parent session.
+            const federationTarget = props.thread.federation?.ref.target ?? readRendererFederationTarget();
+            const linked = props.thread.source === "acp:antigravity"
+              ? parseAntigravityTranscriptId(subAgent.threadId) : undefined;
             const transcriptThreadId = claude
               ? claudeSubAgentTranscriptThreadIdForMonitor(subAgent.threadId, props.thread.id)
               : props.thread.source === "codex" ? subAgent.threadId
+              : linked?.parentThreadId === props.thread.id ? subAgent.threadId
+              : federationTarget?.scope === "remote" ? undefined
               : antigravityTranscriptId(props.thread.source, props.thread.id, subAgent.threadId);
             // What a working sub-agent is doing now, keyed by its card. A
             // Claude or ACP row is its card; a Codex row names the worker
@@ -217,9 +223,7 @@ export const NativeSubAgentsDisclosure = memo(function NativeSubAgentsDisclosure
                     }
                     void openSubAgentTranscriptWindow({
                       backend: props.thread.source,
-                      federationTarget:
-                        props.thread.federation?.ref.target
-                        ?? readRendererFederationTarget(),
+                      federationTarget,
                       threadId: transcriptThreadId,
                       title: label,
                     });

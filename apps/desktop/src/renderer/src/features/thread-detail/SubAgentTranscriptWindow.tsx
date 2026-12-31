@@ -214,12 +214,14 @@ export function SubAgentTranscriptWindow() {
             </div>
             <div className="subagent-transcript-window__actions">
               {isLive ? <span className="subagent-transcript-window__live">Live</span> : null}
+              {snapshot && threadStatus === "active" ? <span>Snapshot · still running</span> : null}
               {snapshot && state.response && !failure ? (
                 <button
                   className="button button--ghost"
                   type="button"
                   disabled={state.loading || state.loadingMore}
                   onClick={() => {
+                    loadedOlderRef.current = false;
                     setState(current => ({ ...current, loading: true }));
                     void refresh();
                   }}

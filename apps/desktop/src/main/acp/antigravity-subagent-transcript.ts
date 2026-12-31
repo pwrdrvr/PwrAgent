@@ -4,7 +4,28 @@ import { readAcpClientInfo } from "./acp-client-info";
 import { AcpSessionReplayNormalizer, acpSessionReplayNormalizerOptions } from "./acp-session-normalizer";
 import { ACP_CHILD_CONVERSATION_ID, readAcpInvokeSubAgentDetails } from "./acp-subagents";
 
-export type ConfirmAntigravityLink = (conversationId: string) => Promise<boolean>;
+export type ConfirmAntigravityLink = (conversationId: string, role: string, parentTitle: string) => Promise<boolean>;
+
+// Hold one snapshot only as long as its local window. Paging must not
+// respawn Antigravity or splice pages from different points in time.
+export class AntigravityTranscriptView {
+  private snapshot?: Promise<AppServerThreadReplay>;
+
+  confirmedId?: string;
+
+  constructor(readonly confirmLink: ConfirmAntigravityLink) {}
+
+  read(older: boolean, load: () => Promise<AppServerThreadReplay>): Promise<AppServerThreadReplay> {
+    if (!older || !this.snapshot) {
+      const pending = load();
+      this.snapshot = pending;
+      void pending.catch(() => {
+        if (this.snapshot === pending) this.snapshot = undefined;
+      });
+    }
+    return this.snapshot;
+  }
+}
 
 type Update = Record<string, unknown>;
 
@@ -81,6 +102,7 @@ export async function readAntigravityWorker(params: {
   role?: string;
   cwd: string;
   parent: string;
+  parentTitle?: string;
   conversationId?: string;
   confirmLink?: ConfirmAntigravityLink;
   registered: (id: string) => boolean;
@@ -96,8 +118,9 @@ export async function readAntigravityWorker(params: {
   if (!id || !ACP_CHILD_CONVERSATION_ID.test(id) || id === parent || params.registered(id)) {
     throw new Error("Antigravity didn’t identify a unique conversation for this sub-agent.");
   }
-  if (!params.conversationId && !await confirmLink?.(id)) {
-    throw new Error("The linked conversation wasn’t opened.");
+  if (!params.conversationId) {
+    if (!role || !await confirmLink?.(id, role, params.parentTitle ?? parent)) throw new Error("The linked conversation wasn’t opened.");
+    if (params.registered(id)) throw new Error("This conversation is now a separate thread.");
   }
   const sessionId = id;
   const normalizer = new AcpSessionReplayNormalizer(acpSessionReplayNormalizerOptions("acp:antigravity", params.cwd));

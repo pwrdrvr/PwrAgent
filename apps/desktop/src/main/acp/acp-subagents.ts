@@ -354,7 +354,16 @@ export class AcpSubAgentTracker {
   private readonly stepTiedAgents = new Set<string>();
   // A previously untied worker can outlive its parent turn. Its late first
   // step must never grant a later launch access to that conversation.
-  private unresolvedLaunches = 0;
+  private readonly unresolvedLaunches = new Set<string>();
+  private readonly transcriptClaims = new Map<string, string>();
+
+  private claimTranscript(agent: AcpTrackedSubAgent, id: string): void {
+    const child = id.toLowerCase();
+    if (!this.unresolvedLaunches.has(agent.id) || this.transcriptClaims.has(child)) return;
+    this.transcriptClaims.set(child, agent.id);
+    agent.transcriptId = child;
+    this.unresolvedLaunches.delete(agent.id);
+  }
   private stepLinesRevision = 0;
 
   transcriptIdForLaunch(launch: string): string | undefined {
@@ -672,7 +681,7 @@ export class AcpSubAgentTracker {
       this.agents.set(id, agent);
       this.runningIds.add(id);
       this.activeTurnBoundIds.add(id);
-      this.unresolvedLaunches++;
+      this.unresolvedLaunches.add(id);
       if (details.conversationId) {
         this.byConversationId.set(details.conversationId, id);
       }
@@ -704,12 +713,10 @@ export class AcpSubAgentTracker {
     }
 
     const child = readTrimmedString(asRecord(update.rawOutput), "conversationId", "conversation_id", "child_session_id");
-    if (child && ACP_CHILD_CONVERSATION_ID.test(child) && !agent.transcriptId) {
-      agent.transcriptId = child;
-      this.unresolvedLaunches--;
-    }
+    if (child && ACP_CHILD_CONVERSATION_ID.test(child)) this.claimTranscript(agent, child);
 
     if (failedLaunch || cancelledLaunch) {
+      this.unresolvedLaunches.delete(id);
       const errorText = readContentText(update.content) ?? readTrimmedString(update, "error", "output");
       this.settleAgent(
         agent,
@@ -820,10 +827,11 @@ export class AcpSubAgentTracker {
       this.stepConversations.set(conversationId, agentId);
       this.stepTiedAgents.add(agentId);
     }
-    const agent = this.agents.get(agentId);
-    if (agent?.toolCallId && !agent.transcriptId && this.runningIds.has(agentId) && this.unresolvedLaunches === 1) {
-      agent.transcriptId = conversationId;
-      this.unresolvedLaunches--;
+    // A conversation parsed from output prose can guide a status line,
+    // but cannot establish a transcript binding.
+    if (this.stepConversations.get(conversationId) === agentId && this.runningIds.has(agentId)
+      && this.unresolvedLaunches.size === 1) {
+      this.claimTranscript(this.agents.get(agentId)!, conversationId);
     }
     const line = acpStepLine(update);
     if (!line || !this.runningIds.has(agentId) || this.stepLines.get(agentId) === line) return false;

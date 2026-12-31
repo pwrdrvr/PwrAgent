@@ -698,6 +698,24 @@ links them; with several untied launches it shows no line. Grok's
 `duration_ms`), so Grok workers have no activity line. Raw capture (ignored):
 `apps/desktop/.local/protocol-captures/antigravity-subagent-activity/capture.json`.
 
+### Antigravity sub-agent transcripts
+
+On December 31, 2026, Antigravity 1.6.5 replayed a worker through
+`session/load` in a separate `agy acp --process-per-session` process with
+no MCP servers. The parent and worker were still active during the first
+read and continued working afterwards. The worker replay included assistant
+messages and tool calls but no initial user prompt. A later reload returned
+more entries. The workspace's `session/list` included only the parent.
+The parent replay had the original `invoke_subagent` call ID and role but
+no child ID on that call. An assistant message named the role in a
+`conversation://` link. A disposable Sample Reader run omitted even that
+link and did not relay any child calls. Availability varies by run.
+
+PwrAgent resolves a launch against the owner's card. A unique relayed
+worker ID can be saved with settlement. A matching assistant link alone
+requires confirmation in the local transcript window and cannot be used
+by peers. Refresh reads another snapshot without starting a prompt.
+
 ### Antigravity sub-agent token usage
 
 The November 29, 2026 capture of Antigravity CLI `1.5.19` (`agy acp --process-per-session`,

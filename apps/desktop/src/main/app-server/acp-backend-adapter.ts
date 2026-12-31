@@ -2,7 +2,7 @@ import { acpTurnError } from "../acp/acp-turn-error";
 import type { ScheduleView } from "../acp/antigravity-schedules";
 import { isGrokWakePrompt } from "../acp/grok-native-turn";
 import { readAcpClientInfo } from "../acp/acp-client-info";
-import { type ConfirmAntigravityLink, loadAntigravitySnapshot, readAntigravityWorker } from "../acp/antigravity-subagent-transcript";
+import { type AntigravityTranscriptView, loadAntigravitySnapshot, readAntigravityWorker } from "../acp/antigravity-subagent-transcript";
 import { buildAgentToolStdioServer } from "../agent-tools/agent-tool-mcp-stdio";
 import { applicationHost as app } from "../owner-host";
 import { ACP_LIVE_HANDOFF_UNSUPPORTED_ERROR, acpSessionHasConversationHistory, projectAcpSessionThread } from "@pwragent/owner-core/acp-thread-projection";
@@ -4880,8 +4880,8 @@ export class AcpBackendAdapter {
   async readAntigravitySubAgent(
     parentThreadId: string,
     launch: string,
-    card: { agentName?: string; antigravityConversationId?: string },
-    confirmLink?: ConfirmAntigravityLink,
+    card: { agentName?: string; monitorThreadId?: string },
+    view?: AntigravityTranscriptView,
   ): Promise<AppServerThreadReplay> {
     const backend = "acp:antigravity";
     const parent = this.getSession(backend, parentThreadId);
@@ -4892,10 +4892,11 @@ export class AcpBackendAdapter {
       parent: parent.agentSessionId ?? parentThreadId,
       launch,
       role: card.agentName,
+      parentTitle: parent.title,
       cwd,
-      conversationId: card.antigravityConversationId ?? tracker?.transcriptIdForLaunch(launch),
+      conversationId: card.monitorThreadId ?? tracker?.transcriptIdForLaunch(launch) ?? view?.confirmedId,
       registered: id => !!this.getSession(backend, this.resolveSessionIdForProtocolSessionId(backend, id)),
-      confirmLink,
+      confirmLink: view?.confirmLink,
       load: async (id, observe) => {
         if (this.closed) throw new Error("ACP backend adapter is closed");
         if (this.snapshotReaders >= 2) throw new Error("Antigravity is loading other transcripts. Try again shortly.");

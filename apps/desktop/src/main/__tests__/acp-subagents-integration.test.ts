@@ -167,6 +167,39 @@ describe("ACP sub-agent cards persistence & navigation projection", () => {
     );
   });
 
+  it("projects a settled worker address and resolves it only through its parent card", async () => {
+    const { subAgentMonitorService } = registryModules(registry);
+    const backend = "acp:antigravity";
+    const child = "aaaa1111-aaaa-4bbb-8ccc-dddddddddddd";
+    const parent = "ag-parent";
+    const address = "antigravity-subagent:ag-parent:call_7";
+    await subAgentMonitorService.recordAcpSubAgents({
+      backend, threadId: parent,
+      subAgents: [{
+        monitorId: "acp-native:call_7", subAgentId: "call_7", task: "Read",
+        status: "success", antigravityConversationId: child,
+      }],
+    });
+    const [row] = await subAgentMonitorService.withAcpNativeSubAgents(backend, [{
+      id: parent, source: backend, title: "Parent", titleSource: "explicit", threadStatus: "idle", linkedDirectories: [],
+    }]);
+    expect(row?.codexNativeSubAgents?.[0]?.threadId).toBe(address);
+    const read = vi.spyOn(AcpBackendAdapter.prototype, "readAntigravitySubAgent").mockResolvedValue({
+      entries: [], messages: [], pagination: { hasPreviousPage: false, supportsPagination: false },
+    });
+    try {
+      await expect(registry.readThread({ backend, threadId: address, viewOnly: true })).resolves.toMatchObject({
+        backend, threadId: address, threadStatus: "idle",
+      });
+      expect(read).toHaveBeenCalledWith(parent, "call_7", expect.objectContaining({ monitorThreadId: child }), undefined);
+      await expect(registry.readThread({ backend, threadId: address.replace(parent, "other") })).rejects.toThrow();
+      await expect(registry.readThread({ backend, threadId: address, allowProviderWake: false })).rejects.toThrow();
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      read.mockRestore();
+    }
+  });
+
   it("records Antigravity invoke_subagent launches live and settles them when the turn finishes", async () => {
     const backendId: AcpBackendId = "acp:antigravity";
     const agent = buildInstalledAgent(backendId, "antigravity");

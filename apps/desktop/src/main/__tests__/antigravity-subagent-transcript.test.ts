@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { antigravityTranscriptId, parseAntigravityTranscriptId } from "@pwragent/shared/subagent-kind";
-import { loadAntigravitySnapshot, readAntigravityWorker } from "../acp/antigravity-subagent-transcript";
+import { AntigravityTranscriptView, loadAntigravitySnapshot, readAntigravityWorker } from "../acp/antigravity-subagent-transcript";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 
 const parent = "10000000-aaaa-4bbb-8ccc-dddddddddddd";
@@ -30,6 +30,17 @@ describe("Antigravity transcript reads", () => {
     expect(parseAntigravityTranscriptId(address + "/../bad")).toBeUndefined();
   });
 
+  it("loads one snapshot for the initial and older pages, then reloads on Refresh", async () => {
+    const view = new AntigravityTranscriptView(async () => false);
+    const load = vi.fn(() => readAntigravityWorker({ ...fixture(), conversationId: child }));
+    const first = await view.read(false, load);
+    expect(await view.read(true, load)).toBe(first);
+    expect(await view.read(true, load)).toBe(first);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(await view.read(false, load)).not.toBe(first);
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
   it("reads a known child directly without consulting the parent or asking about a link", async () => {
     const input = fixture();
     const replay = await readAntigravityWorker({ ...input, conversationId: child });
@@ -41,7 +52,7 @@ describe("Antigravity transcript reads", () => {
     const input = fixture([start, message(link(child).slice(0, 15)), message(link(child).slice(15)), message(link(child))]);
     const confirmLink = vi.fn(async () => true);
     await readAntigravityWorker({ ...input, confirmLink });
-    expect(confirmLink).toHaveBeenCalledWith(child);
+    expect(confirmLink).toHaveBeenCalledWith(child, role, parent);
     expect(input.load.mock.calls.map(([id]) => id)).toEqual([parent, child]);
   });
 
@@ -57,6 +68,17 @@ describe("Antigravity transcript reads", () => {
     const confirmLink = vi.fn(async () => true);
     await expect(readAntigravityWorker({ ...input, confirmLink })).rejects.toThrow(/unique/);
     expect(confirmLink).not.toHaveBeenCalled();
+    expect(input.load.mock.calls.map(([id]) => id)).toEqual([parent]);
+  });
+
+  it("rechecks registration when a thread appears before confirmation returns", async () => {
+    const input = fixture();
+    let registered = false;
+    await expect(readAntigravityWorker({
+      ...input,
+      registered: () => registered,
+      confirmLink: async () => { registered = true; return true; },
+    })).rejects.toThrow(/separate thread/);
     expect(input.load.mock.calls.map(([id]) => id)).toEqual([parent]);
   });
 

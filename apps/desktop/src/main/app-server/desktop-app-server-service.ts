@@ -2196,7 +2196,7 @@ class DesktopAppServerService {
 
   async readThread(
     request: AppServerReadThreadRequest,
-    confirmLink?: import("../acp/antigravity-subagent-transcript").ConfirmAntigravityLink,
+    view?: import("../acp/antigravity-subagent-transcript").AntigravityTranscriptView,
   ): Promise<AppServerReadThreadResponse> {
     if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
       return await getThreadOwner()
@@ -2205,8 +2205,8 @@ class DesktopAppServerService {
     }
     const backend = request.backend ?? "codex";
     const registry = getDesktopBackendRegistry();
-    const response = confirmLink
-      ? await registry.readAntigravityTranscript(request, confirmLink)
+    const response = view
+      ? await registry.readAntigravityTranscript(request, view)
       : await localEngine("local", ownerCapabilities(registry)).history({
           ...pickRegistryReadThreadRequest(request),
           backend,

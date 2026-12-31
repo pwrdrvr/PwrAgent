@@ -84,7 +84,9 @@ export function SubAgentDetailsModal(props: SubAgentDetailsModalProps) {
   const transcriptThreadId = isClaudeNativeSubAgent(subAgent)
     ? claudeSubAgentTranscriptThreadIdForMonitor(subAgent.monitorId, props.parentThreadId)
     : isAcpNativeSubAgent(subAgent)
-      ? antigravityTranscriptId(subAgent.backend ?? props.defaultBackend, props.parentThreadId, subAgent.monitorId)
+      ? props.federationTarget?.scope === "remote" && !subAgent.monitorThreadId
+        ? undefined
+        : antigravityTranscriptId(subAgent.backend ?? props.defaultBackend, props.parentThreadId, subAgent.monitorId)
       : hasDurableTranscript &&
         subAgent.monitorThreadId &&
         subAgent.monitorThreadId !== props.parentThreadId

@@ -35,6 +35,21 @@ describe("SubAgentTranscriptWindow", () => {
     });
   });
 
+  it("refreshes an active Antigravity snapshot on demand without polling", async () => {
+    const readThread = vi.fn(async () => ({
+      backend: "acp:antigravity", threadId: "antigravity-subagent:parent:call_1", threadStatus: "active",
+      fetchedAt: 123, replay: { entries: [], messages: [], pagination: { hasPreviousPage: false } },
+    }));
+    (window as Window & { pwragent?: unknown }).pwragent = { readThread };
+    window.location.hash = "#sub-agent/acp%3Aantigravity/antigravity-subagent%3Aparent%3Acall_1/Reader";
+    const interval = vi.spyOn(window, "setInterval");
+    render(<SubAgentTranscriptWindow />);
+    expect(await screen.findByText("Snapshot · still running")).toBeInTheDocument();
+    expect(interval.mock.calls.some(([, ms]) => ms === 2_000)).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(readThread).toHaveBeenCalledTimes(2));
+  });
+
   it("opens a Claude child transcript instead of rejecting its address", async () => {
     const readThread = vi.fn(async () => ({
       backend: "claude" as const,
