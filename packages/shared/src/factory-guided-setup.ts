@@ -759,6 +759,8 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
     ? peerHosts.find((host) => host.instanceId === remoteOnly.hostId)
     : peerHosts.find((host) => host.effectiveMode === "semi_auto" || host.effectiveMode === "enforce");
   const perMachine = remoteOnly && !activePeer && peerHosts.length > 1;
+  const unresolved = remoteOnly && !activePeer?.effectiveMode;
+  const unresolvedLabel = perMachine ? "Varies by machine" : "Unknown";
 
   if (remoteOnly) {
     rows.push({
@@ -786,9 +788,9 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
       health: "ok",
       note: modeNote,
     });
-  } else if (perMachine) {
+  } else if (unresolved) {
     rows.push({
-      id: "mode", label: "Autopilot", value: "Varies by machine", health: "ok",
+      id: "mode", label: "Autopilot", value: unresolvedLabel, health: perMachine ? "ok" : "stale",
       note: "Check each checkout in Peers.",
     });
   } else {
@@ -926,8 +928,8 @@ export function deriveFactoryAuthoritySummary(input: FactoryAuthoritySummaryInpu
       wipCap: loop?.wipCap ?? 2,
       autopilotMode: remoteOnly ? activePeer?.effectiveMode ?? input.autopilotMode : input.autopilotMode,
       openPrAuthority: input.openPrAuthority,
-    }).map((grant) => perMachine && grant.id === "plan"
-      ? { ...grant, answer: "Varies by machine", source: "Peers" }
+    }).map((grant) => unresolved && grant.id === "plan"
+      ? { ...grant, answer: unresolvedLabel, source: "Peers" }
       : grant),
     observedAt: input.now,
   };

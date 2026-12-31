@@ -258,7 +258,7 @@ export function useFactoryGuidedWorkspace(
     const workflowSavedAt = config?.workflowSavedAt ?? localState?.workflowSavedAt;
     const workflowConfigured = workflowSavedAt !== undefined || Boolean(config?.enrolled || autopilotSnapshot?.repoPolicyFound);
     const dispatchCount = setupPlan?.rows.filter((r) => r.decision === "dispatch").length ?? 0;
-    const mode = (remote ? remote.host?.effectiveMode : autopilotSnapshot?.policy.autopilot.mode) ?? "off";
+    const mode = remote ? remote.host?.effectiveMode : autopilotSnapshot?.policy.autopilot.mode;
     const peers = remote && !remote.host
       ? federationPolicy?.hosts.filter((host) => !host.isLocal && host.hasCheckout) ?? []
       : [];
@@ -284,8 +284,8 @@ export function useFactoryGuidedWorkspace(
       workflowSavedAt,
       planReviewedAt: localState?.planReviewedRevision === planRevision ? localState.planReviewedAt : undefined,
       dryRunSummary: `${dispatchCount} would dispatch`,
-      autopilotMode: mode,
-      authoritySummary: multiple ? "Varies by machine" : `${modeLabels[mode]} · ${actingOwner.label}`,
+      autopilotMode: mode ?? "off",
+      authoritySummary: multiple ? "Varies by machine" : `${mode ? modeLabels[mode] : "Unknown"} · ${actingOwner.label}`,
       dismissedAt: localState?.dismissedAt,
       previousDoneCount: localState?.lastDoneCount,
     });
