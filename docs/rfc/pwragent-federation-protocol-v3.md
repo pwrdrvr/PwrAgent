@@ -1559,7 +1559,7 @@ A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. 
 * *Lifetime.* A link belongs to one session and is never resumed. It ends on `close`, when the session ends, or after 45 seconds without a call. A phone may hold two.
 * *Versions.* Desktop links never carry `connect.link`, whichever version they negotiate. A gateway on v8 opens pages from any owner that can forward a port to it. The gateway terminates phone calls locally. On a native owner leg it uses profile 11 controls and Lane 4 data, including through a relay. Only the standalone legacy transport uses service RPC envelopes.
 
-**Live voice (CONNECT ≥15, verified phone ingress).** A phone holds a voice call with the gateway it is paired with. Audio never crosses PWF3: it travels between the phone and the realtime service over WebRTC. `connect.voice` (mask 3, Lane 2, gateway-terminated like `connect.link`) carries the rest.
+**Live voice (CONNECT ≥15, verified phone ingress).** A phone holds a voice call with the gateway it is paired with. Audio never crosses PWF3: it travels between the phone and the realtime service over WebRTC. `connect.voice` (mask 3 except for the three v27 variants, Lane 2, gateway-terminated like `connect.link`) carries the rest.
 
 | Tag | Params | Result |
 |---|---|---|
@@ -1569,7 +1569,9 @@ A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. 
 | `push` | call ID, connection number and exactly one change: speaker, microphone, mute, screen, thread on screen, typed text, a dismissed question, or the switch for spoken approvals | Empty |
 | `end` | call ID | Empty |
 | `startPlayback` (v19) | Same fields as `start` | Empty. Opts this call into spoken hang-up |
-| `startFullAccess` (v27) | Same fields as `startPlayback`, requires 15 | Empty. Enables explicitly requested Full Access launches for this call |
+| `startLaunch` (v27) | Same fields as `startPlayback`, requires 15 | Empty. Enables requests for launch permission |
+| `listenLaunch` (v27) | Same fields as `listen`, requires 15 | Same events plus optional pending launch with tool use number, random request ID, computer and project |
+| `decideLaunch` (v27) | Call ID, connection number, request ID and allow flag, requires 15 | Whether the answer matched a pending launch |
 | `listen` (v19) | Same fields as `pull` | Same events plus `closing` with the request sequence and final summary |
 | `resume` (v19) | Call ID, connection number, request sequence | Empty. Cancels that request only. Safe to repeat after a lost reply |
 
@@ -1579,7 +1581,7 @@ A stream change is `{stream: u32, data?: bstr 1–32768, end?, reset?, hold?}`. 
 * *Loss.* While no connection speaks for the phone, the call holds no rights. After 20 s without a phone it ends. The gateway stops the service session on every end, and repeats a stop that failed.
 * *Rights.* A tool acts with the live pairing grant on the named computer. Another computer's rows are passed on only while that computer itself answers this phone's summary read. Approvals and to-do actions on another computer are the phone's own `connect.inbox` and `command.dispatch` calls, so that computer's checks apply unchanged.
 * *Consent.* The voice cannot approve. It can only have one request read out. [Phone voice](../native-live-voice.md#phone-voice) gives the rules for the spoken yes.
-* *Launch permission.* Only the verified phone can select `startFullAccess`, after confirmation. A retry must retain the call’s access. Ordinary starts and replacement calls stay at Default Access. The gateway binds the selected mode to the existing one-use admission token. For Full Access the token is `full:` followed by a random UUID. The owner checks the requested access against that mode and redeems the complete token over the authenticated return path before any workspace effect. A modified token fails redemption. Previous owners refuse elevated starts.
+* *Launch permission.* Only a verified phone using `startLaunch` may answer a Full Access request. A retry must retain the call’s capabilities. The phone applies its own tap, call or saved preference to each request. A matching `decideLaunch` consumes the request once. A denial, timeout after 30 seconds, lock, reconnect or end cancels it. Ordinary launches stay at Default Access. The gateway binds the selected mode to the existing one-use admission token. For Full Access the token is `full:` followed by a random UUID. The owner checks the requested access against that mode and redeems the complete token over the authenticated return path before any workspace effect. A modified token fails redemption. Previous owners refuse elevated starts.
 * *Spoken hang-up.* Both peers must support `startPlayback`. A legacy `start` keeps manual hang-up. Only an explicit request in the person's finished speech can authorize `closing`. The request sequence names that `said` event. The phone checks playback of the matching response and sends `end` after the last audio or a 35-second deadline. An interruption cancels the pending request. During the final summary a broken control line stays down unless the person interrupts.
 * *Versions.* Desktop links never carry `connect.voice`, whatever version they select. A phone on v15 that finds an older gateway says that PwrAgent on the computer needs an update.
 

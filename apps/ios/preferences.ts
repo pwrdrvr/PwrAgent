@@ -25,6 +25,8 @@ export type Preferences = {
   links: "browser" | "app";
   /** Whether a spoken answer can approve a request. Off means that approvals need a tap. */
   voiceApproval: "voice" | "tap";
+  /** Only for explicit requests to start new threads from Mobile Voice. */
+  voiceLaunch: "ask" | "always";
 };
 
 const choices = {
@@ -36,12 +38,14 @@ const choices = {
   text: ["system", "small", "large", "largest"],
   links: ["browser", "app"],
   voiceApproval: ["voice", "tap"],
+  voiceLaunch: ["ask", "always"],
 } as const satisfies { [Key in Exclude<keyof Preferences, "computer" | "voiceComputer">]: readonly Preferences[Key][] };
 
 /** What the app did before it had Settings, so an update changes nothing. */
 export const defaultPreferences: Preferences = {
   opens: "last", model: "computer", access: "computer", delivery: "steer", enter: "line", text: "system", links: "browser",
   voiceApproval: "voice",
+  voiceLaunch: "ask",
 };
 
 /** Read saved preferences. Another build can have written them, so each value that does not fit is its default. */

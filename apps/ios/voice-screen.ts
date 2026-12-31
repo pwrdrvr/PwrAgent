@@ -17,6 +17,8 @@ export type VoiceScreenPort = {
   openThread(host: Computer, thread: VoiceThread): string | undefined;
   openTodo(host: Computer, ask: VoiceAsk, item: InboxReply<"item">["item"]): void;
   approvals(): boolean;
+  alwaysLaunch?(): boolean;
+  rememberLaunch?(): void;
 };
 type Native = (action: "begin" | "end" | "latency" | "settings") => Promise<string>;
 
@@ -133,6 +135,8 @@ export class VoiceScreen {
   private drawn: { threads?: unknown; words?: unknown; state?: string } = {};
   private readonly threads = el("section", "", "voice-threads");
   private readonly words = el("section", "", "voice-words");
+  private readonly launches = el("section", "", "voice-asks");
+  private launch?: VoiceView["launch"];
   private readonly asks = el("section", "", "voice-asks");
   private readonly hints = el("section", "", "voice-hints");
   private returnFocus?: HTMLElement;
@@ -144,7 +148,7 @@ export class VoiceScreen {
     this.words.setAttribute("role", "log");
     this.words.setAttribute("aria-label", "What was said");
     this.hints.append(el("h2", "Try saying"), ...["What needs my attention?", "Open the checkout thread.", "Tell it to run the tests again.", "Start a thread on my laptop."].map(text => el("p", "“" + text + "”")));
-    this.feed.append(this.asks, this.threads, this.hints, this.words);
+    this.feed.append(this.launches, this.asks, this.threads, this.hints, this.words);
     this.part("hide").onclick = () => this.hide();
     this.page.addEventListener("cancel", event => { event.preventDefault(); this.hide(); });
     for (const button of this.starters) button.onclick = () => { this.returnFocus = button; this.start(); };
@@ -198,19 +202,10 @@ export class VoiceScreen {
     if (this.host?.id === host.id) this.call?.end();
   }
 
-  /** Confirm the actual gateway. A change in automatic selection cannot redirect this call. */
-  fullCall() {
-    const host = this.port.computer();
-    if (this.running || typeof host === "string") return;
-    return { name: this.port.name(host), start: () => {
-      if (!this.running && !this.platform.hidden() && this.port.computer() === host) this.start(undefined, host);
-    } };
-  }
-
-  private start(earlier?: Pick<VoiceView, "words" | "muted">, authorized?: Computer) {
+  private start(earlier?: Pick<VoiceView, "words" | "muted">) {
     if (this.running) return this.show();
     this.previous = earlier ? this.call?.diagnostics() : undefined;
-    const host = earlier && this.host ? this.host : authorized ?? this.port.computer();
+    const host = earlier && this.host ? this.host : this.port.computer();
     this.request = this.problem = undefined;
     this.drawn = {};
     this.asks.replaceChildren();
@@ -221,7 +216,8 @@ export class VoiceScreen {
       return this.paint({ state: "ended", microphone: "off", muted: false, words: [], reason: host });
     }
     this.host = host;
-    const call: PhoneCall = this.call = new PhoneCall({ ...this.platform, dial: (signal, lost) => this.port.dial(host, signal, lost), approvals: this.port.approvals },
+    const call: PhoneCall = this.call = new PhoneCall({ ...this.platform, dial: (signal, lost) => this.port.dial(host, signal, lost), approvals: this.port.approvals,
+      alwaysLaunch: this.port.alwaysLaunch, rememberLaunch: this.port.rememberLaunch },
       view => { if (this.call === call) this.changed(view); }, thread => this.open(thread));
     if (earlier) call.view.words = earlier.words.map(word => ({ ...word, done: true }));
     else this.show();
@@ -229,7 +225,7 @@ export class VoiceScreen {
     if (earlier?.muted) call.mute(true);
     this.paint(call.view);
     call.viewing(this.placeNow());
-    void call.start(!!earlier, !!authorized);
+    void call.start(!!earlier);
   }
 
   private changed(view: VoiceView) {
@@ -275,8 +271,8 @@ export class VoiceScreen {
     this.view = view;
     const { state, tool } = view, over = state === "ended";
     const name = this.host ? this.port.name(this.host) : "";
-    this.part("computer").textContent = name && "Through " + name + (view.fullLaunch && !over ? " · Full Access" : "");
-    const label = state === "tool" && tool ? TOOLS[tool.name] ?? STATES.tool : STATES[state];
+    this.part("computer").textContent = name && "Through " + name + (view.launchForCall && !over ? " · Full Access for this call" : "");
+    const label = view.launch ? "Waiting for permission" : state === "tool" && tool ? TOOLS[tool.name] ?? STATES.tool : STATES[state];
     if (this.drawn.state !== label) this.heading.textContent = this.drawn.state = label;
     this.page.dataset.state = this.strip.dataset.state = state;
     const about = over ? view.reason ?? "" : state === "tool" ? [tool?.target, tool?.computer].filter(Boolean).join(" · ")
@@ -286,8 +282,9 @@ export class VoiceScreen {
     // The one line that must never be wrong.
     this.microphone.textContent = view.microphone === "on" ? "Microphone is on" : view.microphone === "muted" ? "Microphone is off. The call goes on." : over ? "Microphone is off" : "Microphone is off until the call starts";
     this.microphone.dataset.on = String(view.microphone === "on");
-    this.hints.hidden = over || state === "connecting" || view.words.length > 0 || !!view.ask;
-    this.page.toggleAttribute("data-asks", !!view.ask && !settled(view.ask));
+    this.hints.hidden = over || state === "connecting" || view.words.length > 0 || !!view.ask || !!view.launch;
+    this.page.toggleAttribute("data-asks", !!view.launch || !!view.ask && !settled(view.ask));
+    this.paintLaunch(view.launch);
     this.paintAsk(view.ask);
     this.paintThreads(view.threads);
     this.paintWords(view.words);
@@ -319,10 +316,10 @@ export class VoiceScreen {
     this.strip.hidden = !shown;
     document.body.classList.toggle("has-voice-strip", shown);
     if (!shown) return;
-    const key = label + view.microphone + (view.ask && !settled(view.ask) ? view.ask.ask : "");
+    const key = label + view.microphone + (view.launch?.request ?? "") + (view.ask && !settled(view.ask) ? view.ask.ask : "");
     if (this.strip.dataset.key === key) return;
     this.strip.dataset.key = key;
-    const waits = view.ask && !settled(view.ask);
+    const waits = view.launch || view.ask && !settled(view.ask);
     const back = press("", () => this.show(), "voice-back");
     back.append(el("b", waits ? "Needs your answer" : label), el("small", view.microphone === "on" ? "Microphone on" : "Microphone off"));
     back.setAttribute("aria-label", (waits ? "Needs your answer. " : label + ". ") + (view.microphone === "on" ? "Microphone on." : "Microphone off.") + " Show the call");
@@ -356,8 +353,30 @@ export class VoiceScreen {
     }), ...threads.more ? [el("p", "More are in the list.", "voice-more")] : []]);
   }
 
-  // A request, with the same words and buttons as in the inbox
+  private paintLaunch(launch: VoiceView["launch"]) {
+    if (this.launch === launch) return;
+    this.launch = launch;
+    this.launches.replaceChildren();
+    if (!launch) return;
+    const call = this.call!;
+    const card = el("article", "", "voice-ask voice-launch");
+    const heading = el("strong", "Allow Full Access?");
+    heading.tabIndex = -1;
+    const choices = el("div", "", "voice-ask-choices");
+    choices.append(press("Allow once", () => call.decideLaunch(launch, "once")),
+      press("Allow for this call", () => call.decideLaunch(launch, "call")),
+      press("Always allow", () => call.decideLaunch(launch, "always")),
+      press("Don’t allow", () => call.decideLaunch(launch, "deny")));
+    card.append(heading, el("small", launch.computer + " · " + launch.project),
+      el("p", "Threads can run commands and edit files outside the project, even after the call.", "voice-ask-body"),
+      el("p", "Always covers Mobile Voice on all computers this iPhone can manage. Reset in Settings → Voice.", "voice-ask-body"), choices);
+    this.launches.append(card);
+    if (!this.page.open) this.show();
+    this.feed.scrollTop = 0;
+    heading.focus({ preventScroll: true });
+  }
 
+  // A request, with the same words and buttons as in the inbox
   private paintAsk(ask: VoiceAsk | undefined) {
     if (!ask) {
       if (this.request) this.asks.replaceChildren();

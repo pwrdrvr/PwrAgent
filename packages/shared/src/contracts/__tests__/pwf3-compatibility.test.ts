@@ -23,7 +23,7 @@ it("preserves v1.6.32 with the three published v1.6.33 Connect changes after rem
     "connect.link/open", "connect.link/pull", "connect.link/push", "connect.link/close",
     "connect.image/check", "connect.image/put", "connect.image/get", "connect.inbox/list", "connect.inbox/item", "connect.inbox/decide",
     "connect.computers/scan", "connect.computers/threads",
-    "connect.voice/status", "connect.voice/start", "connect.voice/pull", "connect.voice/push", "connect.voice/end", "connect.voice/startFullAccess", "connect.voice/startPlayback", "connect.voice/resume", "connect.voice/listen",
+    "connect.voice/status", "connect.voice/start", "connect.voice/pull", "connect.voice/push", "connect.voice/end", "connect.voice/startLaunch", "connect.voice/listenLaunch", "connect.voice/decideLaunch", "connect.voice/startPlayback", "connect.voice/resume", "connect.voice/listen",
   ]);
   const serverOps = pwf3Operations.filter(op => op.variant === "tcp.servers" || op.variant === "tcp.stopServer");
   expect(serverOps.map(op => [op.method, op.variant, op.profileId, op.profileVersion, op.requiredGrantScopes])).toEqual([

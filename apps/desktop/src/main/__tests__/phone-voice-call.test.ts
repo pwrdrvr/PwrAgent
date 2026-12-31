@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { VoiceEvent } from "@pwragent/shared/contracts/pwf3-registry";
 import { PhoneVoiceCall, type PhoneComputer, type PhoneReach } from "../native-voice/phone-voice-call";
 
@@ -34,4 +34,41 @@ it.each(["list_waiting", "list_attention_threads"] as const)("looks up each comp
   const many = await answer(tool, 16, 20);
   expect(many.computers).toBe(few.computers);
   expect(many.access).toBeLessThanOrEqual(few.access * 4);
+});
+
+it.each([1, 16, 64])("keeps one expiring launch prompt across %i competing requests", async size => {
+  vi.useFakeTimers();
+  const close = vi.fn(), forward = vi.fn();
+  const local = id(0);
+  const call = new PhoneVoiceCall({
+    local: () => local, computers: () => [{ label: "Studio" }], access: () => 15, shares: async () => true,
+    todo: async () => {}, inbox: async () => { throw new Error("unexpected inbox read"); },
+    prepareStart: (_, __, operation, check) => ({
+      start: { mode: "full-access", check, admit: async () => {},
+        ref: { gateway: local, destination: local, source: local, device: "phone", token: "fixture", operation } },
+      close,
+    }),
+  }, { acts: true, fullLaunch: true, approvals: true, device: "phone", emit: () => {}, speak: async () => {} });
+  try {
+    call.phone({ visible: true });
+    const start = () => call.director().call({ own: false, tool: "create_instance_thread",
+      arguments: { instanceId: local, projectKey: "p", executionMode: "full-access" } }, forward);
+    const first = start(), prompt = call.launchPrompt!;
+    expect(prompt.computer).toBe("Studio");
+    await Promise.all(Array.from({ length: size }, start));
+    call.person("Yes, always allow");
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(call.launchPrompt).toBe(prompt);
+    expect(close).toHaveBeenCalledTimes(size);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await first).toMatchObject({ success: false });
+    expect(call.decideLaunch(prompt.request, true)).toBe(false);
+    expect(close).toHaveBeenCalledTimes(size + 1);
+    expect(forward).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    call.end();
+    vi.useRealTimers();
+  }
 });

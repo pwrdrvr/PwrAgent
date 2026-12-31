@@ -38,7 +38,6 @@ export interface SettingsPort {
   leave(): void;
   behind(): string;
   voiceHostChanged?(): void;
-  fullCall?(): { name: string; start(): void } | undefined;
   target: HTMLElement;
   preferences: PreferenceStore;
   app: AppFacts;
@@ -279,8 +278,7 @@ export class SettingsScreen {
   private groups?: Groups;
   private lifetime?: AbortSignal;
   private hero?: { name: HTMLElement; state: HTMLElement; note: HTMLElement };
-  private confirming?: "forget" | "saved" | "voice";
-  private authorizedCall?: { name: string; start(): void };
+  private confirming?: "forget" | "saved";
   /** What the phone saved. The size is absent while it is first read, and null when it could not be. */
   private saved: { size?: SavedSize | null; at: number; clearing?: boolean } = { at: -Infinity };
   /** The account is absent while it is first read. */
@@ -305,7 +303,6 @@ export class SettingsScreen {
     this.page = page;
     this.lifetime = signal;
     this.confirming = undefined;
-    this.authorizedCall = undefined;
     // Leaving the page can take long enough to make an old size wrong.
     if (!this.saved.clearing) this.saved = { at: -Infinity };
     this.copied = "";
@@ -367,8 +364,7 @@ export class SettingsScreen {
   }
 
   /** Ask for confirmation, or stop asking. The button that was tapped is gone, so its place takes the focus. */
-  private confirm(section: "forget" | "saved" | "voice", asking = true) {
-    this.authorizedCall = asking && section === "voice" ? this.port.fullCall?.() : undefined;
+  private confirm(section: "forget" | "saved", asking = true) {
     this.confirming = asking ? section : undefined;
     this.update();
     const place = this.port.target.querySelector<HTMLElement>("[data-section=" + section + "] " + (asking ? ".set-text" : ".danger"));
@@ -471,7 +467,6 @@ export class SettingsScreen {
     const { port } = this, { current } = port.preferences;
     const launchable = port.launchable(), chosen = current.computer;
     const voice = current.voiceComputer;
-    const call = this.authorizedCall;
     const missing = voice && !computers.some(({ id }) => id === voice.id);
     const away = chosen && !launchable.some(({ id }) => id === chosen.id);
     return [{
@@ -531,15 +526,7 @@ export class SettingsScreen {
       ],
     }, ...(port.voice ? [{
       key: "voice", title: "Voice",
-      rows: call ? [
-        ["what", { kind: "text", text: "Allow Full Access for this call through " + call.name + "? During this call, voice can start threads that run commands and change files outside the project. Those threads keep Full Access after the call." }],
-        ["yes", { kind: "action", label: "Allow and start call", danger: true, run: () => {
-          if (this.authorizedCall !== call || !this.open) return;
-          this.confirm("voice", false);
-          call.start();
-        } }],
-        ["no", { kind: "action", label: "Cancel", run: () => this.confirm("voice", false) }],
-      ] : [
+      rows: [
         (computers.length > 1 || !!voice) && ["host", { kind: "choice", label: "Start calls on", value: voice?.id ?? "",
           note: missing ? "No longer paired. Choose a computer before calling."
             : voice ? "Applies to the next call. Calls won’t switch to another computer."
@@ -552,8 +539,11 @@ export class SettingsScreen {
             this.choose({ voiceComputer: picked && { id, name: picked.name } });
             port.voiceHostChanged?.();
           } }],
-        this.port.fullCall && ["elevate", { kind: "action", label: "Call with Full Access…", danger: true,
-          disabled: !this.port.fullCall(), run: () => this.confirm("voice") }],
+        ["launch", { kind: "text", text: current.voiceLaunch === "always"
+          ? "Mobile Voice can start Full Access threads without another tap. Changing this won’t affect existing threads."
+          : "Ask for a Full Access thread during a call to choose how long to allow it." }],
+        current.voiceLaunch === "always" && ["elevate", { kind: "action", label: "Ask before Full Access",
+          run: () => this.choose({ voiceLaunch: "ask" }) }],
         ["approve", { kind: "switch", label: "Approve by voice", on: current.voiceApproval === "voice",
           note: "Off: approvals always need a tap.", set: on => this.choose({ voiceApproval: on ? "voice" : "tap" }) }],
       ],

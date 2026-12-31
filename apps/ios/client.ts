@@ -2532,7 +2532,6 @@ function openDashboard(returnTo?: ReviewReturn) {
     ...settingsPort,
     behind: () => tab === "Inbox" && board.active ? "Factory" : tab,
     voiceHostChanged,
-    fullCall: () => voice.fullCall(),
     computers: () => owners.map(owner => {
       const { host, viewer } = owner, { since, until, problem, way = "cloudflare" } = connectionOf(host);
       return {
@@ -6977,6 +6976,13 @@ const voice = new VoiceScreen({
     activeDashboard?.openInbox({ owner: owner ?? activeDashboard.gateway(host).id, item, answers: new Map() });
   },
   approvals: voiceApprovals,
+  alwaysLaunch: () => preferences.current.voiceLaunch === "always",
+  rememberLaunch: () => {
+    void preferences.set({ voiceLaunch: "always" }).catch(() => {
+      void preferences.set({ voiceLaunch: "ask" }).catch(() => {});
+      storageFailure();
+    });
+  },
 }, action => window.webkit.messageHandlers.phone.postMessage({ voice: action }));
 
 document.addEventListener("visibilitychange", () => {

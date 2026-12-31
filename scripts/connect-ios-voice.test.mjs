@@ -137,27 +137,86 @@ it("starts with one tap, and says the truth about the microphone until the call 
   expect([page.line.ended, page.line.open]).toEqual([true, 0]);
 });
 
-it("requires an explicit choice for this call only, independent of spoken approvals", async () => {
+async function askLaunch(page, use) {
+  page.line.launch = { use, request: "request-" + use, computer: "Studio", project: "Checkout" };
+  await page.tell({ kind: "tool", tool: "create_instance_thread", use, state: "running" });
+}
+
+it.each(["Allow once", "Allow for this call", "Always allow", "Don’t allow"])("limits Full Access to the tapped scope (%s)", async choice => {
   const page = await phone({ version: 27, preferences: { voiceApproval: "tap" } });
-  await page.settings("Call with Full Access…", "Cancel");
-  expect(page.line.tags).toEqual([]);
-  await page.press("Call with Full Access…", page.document);
-  expect(page.line.tags).toEqual([]);
-  await page.press("Allow and start call", page.document);
-  expect(page.line.tags).toContain("startFullAccess");
+  await page.call();
+  expect(page.line.tags).toContain("startLaunch");
   expect(page.line.approvals).toBe(false);
-  await page.tell({ kind: "answer", sdp: "v=0\\r\\n" }, { kind: "live" });
-  expect(page.voice.textContent).toContain("Full Access");
+  await askLaunch(page, 1);
+  expect(page.voice.textContent).toContain("Checkout");
+  expect(page.line.decisions).toEqual([]);
+  await page.press(choice);
+  expect(page.line.decisions.map(d => d.allow)).toEqual([choice !== "Don’t allow"]);
+  await askLaunch(page, 2);
+  const always = choice.startsWith("Always");
+  expect(page.line.decisions.length).toBe(always || choice.includes("call") ? 2 : 1);
   await page.press("End call");
   await page.call();
-  expect(page.line.tags.filter(tag => tag.startsWith("start"))).toEqual(["startFullAccess", "startPlayback"]);
+  await askLaunch(page, 3);
+  expect(page.voice.textContent.includes("Allow once")).toBe(!always);
+  const writes = page.window.webkit.messageHandlers.phone.postMessage.mock.calls.filter(([m]) => m.action === "writePreferences");
+  expect(writes.some(([m]) => JSON.parse(m.data).voiceLaunch === "always")).toBe(always);
 });
 
-it.each([[26, true], [27, false]])("refuses an elevated call at version %i with acting permission %s", async (version, acts) => {
-  const page = await phone({ version, status: { state: "ready", ...(acts && { acts }) } });
-  await page.settings("Call with Full Access…", "Allow and start call");
-  expect(page.line.tags).toEqual(["status", "end"]);
-  expect(page.voice.textContent).toContain("Full Access");
+it("honors saved Mobile Voice permission on a fresh page until revoked", async () => {
+  const page = await phone({ version: 27, preferences: { voiceLaunch: "always" } });
+  await page.call();
+  await askLaunch(page, 1);
+  expect(page.line.decisions.map(d => d.allow)).toEqual([true]);
+  await page.press("End call");
+  await page.settings("Ask before Full Access");
+  await page.call();
+  await askLaunch(page, 2);
+  expect(page.voice.textContent).toContain("Allow once");
+  expect(page.line.decisions).toHaveLength(1);
+});
+
+it("never saves a rejected decision or retries it when the event repeats", async () => {
+  const page = await phone({ version: 27 });
+  await page.call();
+  await askLaunch(page, 1);
+  page.line.launch = undefined;
+  page.line.repeats = 1;
+  await page.press("Always allow");
+  await page.tell({ kind: "tool", tool: "create_instance_thread", use: 1, state: "failed" });
+  await askLaunch(page, 2);
+  expect(page.voice.textContent).toContain("Allow once");
+  expect(page.line.decisions).toHaveLength(1);
+});
+
+it("doesn’t use a persistent permission with the phone hidden", async () => {
+  const page = await phone({ version: 27, preferences: { voiceLaunch: "always" } });
+  await page.call();
+  await page.leave(true);
+  await askLaunch(page, 1);
+  expect(page.line.decisions.map(d => d.allow)).toEqual([false]);
+  await page.leave(false);
+  await askLaunch(page, 2);
+  expect(page.line.decisions.map(d => d.allow)).toEqual([false, true]);
+});
+
+it("retires the entire launch prompt on lock, even after unlocking", async () => {
+  const page = await phone({ version: 27 });
+  await page.call();
+  await askLaunch(page, 1);
+  const button = [...page.voice.querySelectorAll("button")].find(b => b.textContent === "Always allow");
+  await page.leave(true);
+  await page.leave(false);
+  button.click();
+  await page.tick();
+  expect(page.line.decisions.some(d => d.allow)).toBe(false);
+  expect(page.voice.textContent).not.toContain("Allow once");
+});
+
+it.each([[26, true], [27, false]])("keeps ordinary calls at version %i with acting permission %s", async (version, acts) => {
+  const page = await phone({ version, status: { state: "ready", ...(acts && { acts }) }, preferences: { voiceLaunch: "always" } });
+  await page.call();
+  expect(page.line.tags).toContain("startPlayback");
 });
 
 it("asks for no spoken approvals when Settings has them off", async () => {

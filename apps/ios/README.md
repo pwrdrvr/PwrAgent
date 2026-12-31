@@ -294,12 +294,14 @@ names appear on the screen to tap. It can open a thread, read where it stands, r
 steer, start a thread, answer an agent’s question and close a to-do. It can do only
 what this iPhone’s pairing allows on each computer.
 
-Ask to settle an idle thread by name or bring it back. A normal call starts
-new work with Default Access. To request more, choose **Settings → Voice →
-Call with Full Access…** and check the computer before confirming. Ask for
-Full Access when you name the task. You need a current phone, gateway and
-destination with permission to start work. A new call needs its own confirmation.
-Threads already started keep their access. **Approve by voice** is independent.
+Ask to settle an idle thread by name or bring it back. New threads start at
+Default Access unless you explicitly ask for Full Access. On an updated
+phone and gateway, the first such request shows the computer and project.
+When parked, choose **Allow once**, **Allow for this call**, **Always allow**
+or **Don’t allow**. Always applies to Mobile Voice requests from this iPhone
+on all computers it can manage. To revoke it, open **Settings → Voice →
+Ask before Full Access**. Threads already started keep their access.
+**Approve by voice** is independent. A spoken answer cannot grant this permission.
 
 With multiple Macs paired, open **Settings → Voice → Start calls on**.
 **Automatic** prefers a connected Mac with voice that can reach the most

@@ -12,6 +12,7 @@ export function voiceFleet(machines, { voice = true, status = { state: "ready", 
   /** What the computer knows of the call. `pushes` keeps the order in which they arrived. */
   const line = { status, call: undefined, sdp: undefined, approvals: undefined, pushes: [], tags: [], seq: 0, log: [], all: [], waiting: undefined, opened: 0, open: 0, ended: false };
   line.resumed = [];
+  line.decisions = [];
   line.maxCalls = 0;
   const wake = () => { line.waiting?.(); };
   /** The computer has something for the phone. */
@@ -24,7 +25,7 @@ export function voiceFleet(machines, { voice = true, status = { state: "ready", 
     const call = validatePwf3Request("connect.voice", params);
     line.tags.push(call.tag);
     if (call.tag === "status") return encodeVoiceReply("status", line.status);
-    if (call.tag === "start" || call.tag === "startPlayback" || call.tag === "startFullAccess") {
+    if (call.tag === "start" || call.tag === "startPlayback" || call.tag === "startLaunch") {
       if (call.tag === "startPlayback" && options.noPlayback) throw new ReadError(WireErrorCode.ERR_INVALID_REQUEST, "Unsupported voice request.");
       Object.assign(line, { call: call.call, sdp: call.sdp, approvals: call.approvals === true, seq: 0, log: [], all: [], ended: false });
       return encodeVoiceReply(call.tag, {});
@@ -45,7 +46,11 @@ export function voiceFleet(machines, { voice = true, status = { state: "ready", 
       line.resumed.push(call.request);
     }
     if (call.tag === "end") line.ended = true;
-    if (call.tag !== "pull" && call.tag !== "listen") {
+    if (call.tag === "decideLaunch") {
+      line.decisions.push(call);
+      return encodeVoiceReply(call.tag, { accepted: call.request === line.launch?.request });
+    }
+    if (call.tag !== "pull" && call.tag !== "listen" && call.tag !== "listenLaunch") {
       if (call.tag === "push") line.pushes.push(Object.fromEntries(Object.entries(call).filter(([name, value]) => name !== "tag" && name !== "call" && name !== "line" && value !== undefined)));
       return encodeVoiceReply(call.tag, {});
     }
@@ -53,7 +58,9 @@ export function voiceFleet(machines, { voice = true, status = { state: "ready", 
     line.log = (line.repeats ? line.all : line.log).filter(({ seq }) => seq > call.after - (line.repeats ?? 0));
     line.repeats = 0;
     if (!line.log.length) await Promise.race([closed, new Promise(resolve => { line.waiting = resolve; })]);
-    return encodeVoiceReply(call.tag, { events: line.log.slice(0, 64) });
+    const events = line.log.slice(0, 64);
+    const launch = call.tag === "listenLaunch" && events.some(({ event }) => event.kind === "tool" && event.use === line.launch?.use) ? line.launch : undefined;
+    return encodeVoiceReply(call.tag, { events, ...(launch && { launch }) });
   }
   const { openViewer } = fleet;
   return Object.assign(fleet, {

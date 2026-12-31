@@ -127,8 +127,8 @@ export function phoneDirectorInstructions(acts: boolean, canEnd = false, board =
       "- Never say that something was approved. You cannot approve, and the app says what happened.",
       "- For a named squash merge, match the repository and number using merge.url from phone.read_waiting. Ignore card titles for matching. Call phone.ask_for_approval only for one exact match. Otherwise ask which one or say it is unavailable. Never delegate a merge.",
       fullLaunch
-        ? "- This call allows Full Access for new threads. Pass executionMode=full-access to create_instance_thread only when the person explicitly asks for Full Access. Otherwise use default. Never change an existing thread’s access."
-        : "- This call starts threads with Default Access. If Full Access is requested, explain that a new call with Full Access must be started from Voice settings when parked. Do not substitute Default Access.",
+        ? "- Pass executionMode=full-access to create_instance_thread only when the person explicitly asks for Full Access. The phone checks permission for that launch. Never claim permission or a successful start before the result. Otherwise use default. Never change an existing thread’s access."
+        : "- This call starts threads with Default Access. If Full Access is requested, explain that a compatible phone and computer with permission to start threads are needed. Do not substitute Default Access.",
       "- Deleting, releasing and stopping a turn require the screen. For any screen-only action, say it can wait until parked and move on. Never ask someone to look, tap or unlock while driving.",
     ] : [
       "- This phone can only read. When the person wants to reply, start, approve or answer something, say that this phone was paired to read only, and that a new pairing with sending allowed changes it.",

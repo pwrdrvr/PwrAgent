@@ -3,7 +3,7 @@ import { requestsCallEnd } from "@pwragent/shared/voice-end-request";
 import type { ViewerInboxCall as InboxCall } from "@pwragent/federation/pwf3-client/operator";
 import type { PlacementReport } from "@pwragent/shared/contracts/pwf3-phone-placement";
 import type { FederationInstanceDescriptor } from "@pwragent/shared/contracts/federation-tools";
-import type { InboxReply, InboxWireItem, VoiceAsk, VoiceEvent, VoiceThread } from "@pwragent/shared/contracts/pwf3-registry";
+import type { InboxReply, InboxWireItem, VoiceAsk, VoiceEvent, VoiceReply, VoiceThread } from "@pwragent/shared/contracts/pwf3-registry";
 import { getMainLogger } from "../log";
 import { phoneDirectorInstructions, phoneDirectorSpec, phoneDirectorTools, PHONE_LAUNCH_FIELDS, PHONE_VOICE_LABEL, type PhoneDirector, type PhoneToolCall } from "./phone-director";
 import { SpokenConsent, type ConsentEffect, type PhoneSound } from "./spoken-consent";
@@ -184,6 +184,7 @@ export class PhoneVoiceCall {
   end() {
     if (this.ended) return;
     this.ended = true;
+    this.launch?.resolve(false);
     this.read.clear();
     this.placementLine.abort();
     this.factory.cancel();
@@ -203,6 +204,7 @@ export class PhoneVoiceCall {
       // Keep only the fact that a spoken card decision was open. Its
       // question and any one-use confirmation must never reach the summary.
       const openDecision = (this.asked?.what === "merge" || this.asked?.what === "todo") && this.asked.consent?.open === true;
+      this.launch?.resolve(false);
       this.endRequest = { seq, openDecision };
       // Even “yes, end the call” isn't a reply to a pending approval.
       // Retire only the spoken prompt. Its Inbox item remains unanswered.
@@ -224,7 +226,7 @@ export class PhoneVoiceCall {
     Object.assign(this.sound, change);
     if (change.visible !== undefined) this.visibleConfirmed = change.visible;
     this.finish(this.asked?.consent?.changed(before, performance.now()) ?? []);
-    if (change.visible === false) { this.startEpoch++; this.cancelMerge(); }
+    if (change.visible === false) { this.launch?.resolve(false); this.startEpoch++; this.cancelMerge(); }
   }
 
   mute(muted: boolean) {
@@ -234,6 +236,7 @@ export class PhoneVoiceCall {
 
   /** New lines must report their own visibility and mic. No pending read or answer transfers. */
   reconnect() {
+    this.launch?.resolve(false);
     this.startEpoch++;
     this.placementLine.abort();
     this.factory.cancel();
@@ -322,7 +325,7 @@ export class PhoneVoiceCall {
       if (own) return { ...reply(true, await this.own(tool, args, owner, applyAllow)), ...(ok = true, {}) };
       if (tool === "open_thread") return { ...reply(true, await this.open(args, owner)), ...(ok = true, {}) };
       if (tool === "read_operator_focus") return { ...reply(true, this.focus()), ...(ok = true, {}) };
-      const result = await this.ordinary(tool, args, owner, forward, operation);
+      const result = await this.ordinary(tool, args, owner, forward, use, operation);
       ok = record(result).success === true;
       return result;
     } catch (error) {
@@ -393,12 +396,41 @@ export class PhoneVoiceCall {
     }
   }
 
+  // Only a decision from the paired phone can release this exact tool call.
+  // A transcript, a prior tap and a replayed tool event carry no authority.
+  private launch?: {
+    prompt: NonNullable<VoiceReply<"listenLaunch">["launch"]>;
+    resolve(allow: boolean): void;
+  };
+
+  get launchPrompt() { return this.launch?.prompt; }
+
+  decideLaunch(request: string, allow: boolean) {
+    if (!this.launch || this.launch.prompt.request !== request) return false;
+    this.launch.resolve(allow);
+    return true;
+  }
+
+  private requestLaunch(use: number, owner: string | undefined, project: unknown) {
+    if (this.launch || this.endRequest) throw new Refusal("Another decision is pending. Don’t retry.");
+    const prompt = { use, request: randomUUID(), computer: units(this.label(owner), 100),
+      project: units(typeof project === "string" && project.trim() ? project.trim() : "New thread", 160) };
+    return new Promise<boolean>(resolve => {
+      const timer = setTimeout(() => this.decideLaunch(prompt.request, false), 30_000);
+      this.launch = { prompt, resolve: allow => {
+        clearTimeout(timer);
+        this.launch = undefined;
+        resolve(allow);
+      } };
+    });
+  }
+
   /** An ordinary tool uses this computer's own link, which may see more than a phone may. */
   private async shared(owner: string | undefined) {
     if (owner !== undefined && !await this.reach.shares(owner)) throw new Refusal(`${this.label(owner)} doesn’t share its threads with this phone.`);
   }
 
-  private async ordinary(tool: string, args: Record<string, unknown>, owner: string | undefined, forward: Parameters<PhoneDirector["call"]>[1], operation?: string) {
+  private async ordinary(tool: string, args: Record<string, unknown>, owner: string | undefined, forward: Parameters<PhoneDirector["call"]>[1], use: number, operation?: string) {
     const line = this.placementLine.signal;
     const known = ARGUMENTS[tool];
     if (!known || !phoneDirectorTools(this.port.acts).includes(tool)) throw new Refusal("This tool is unavailable to a phone’s voice call.");
@@ -435,6 +467,15 @@ export class PhoneVoiceCall {
       ? this.reach.prepareStart?.(instanceId, undefined, operation ?? randomUUID(), () => this.checkStart(instanceId, epoch), full) : undefined;
     let result: Record<string, unknown>;
     try {
+      if (full && instanceId) {
+        // Pin the original route before showing its name. Redeem only after the tap.
+        if (guard?.start.mode !== "full-access") throw new Refusal("Full Access isn’t available for this destination.");
+        guard.start.check();
+        if (!await this.requestLaunch(use, owner, args.projectKey)) {
+          throw new Refusal("Full Access wasn’t authorized. Don’t retry or substitute another access level.");
+        }
+        guard.start.check();
+      }
       if (tool !== "mutate_thread") await this.shared(owner);
       if (owner && need === SEND && current) {
         const { backend, threadId, prompt, requestId, delivery } = args;

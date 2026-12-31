@@ -100,7 +100,7 @@ export class ConnectVoice {
     const request = validatePwf3Request("connect.voice", params) as VoiceCall;
     const device = this.authorize(session);
     if (request.tag === "status") return encodeVoiceReply("status", await this.status(device, session));
-    if (request.tag === "start" || request.tag === "startPlayback" || request.tag === "startFullAccess") {
+    if (request.tag === "start" || request.tag === "startPlayback" || request.tag === "startLaunch") {
       await this.start(request, device, session);
       return encodeVoiceReply(request.tag, {});
     }
@@ -120,6 +120,10 @@ export class ConnectVoice {
     live.line = request.line;
     live.session = session;
     live.usedAt = this.now();
+    if (request.tag === "decideLaunch") {
+      const accepted = live.fullLaunch && live.brain.decideLaunch(request.request, request.allow);
+      return encodeVoiceReply("decideLaunch", { accepted });
+    }
     if (request.tag === "resume") {
       live.brain.interruptEnding(request.request);
       return encodeVoiceReply("resume", {});
@@ -129,6 +133,14 @@ export class ConnectVoice {
       return encodeVoiceReply("push", {});
     }
     const { events } = await this.pull(live, request.after, signal, session);
+    if (request.tag === "listenLaunch") {
+      const pending = live.brain.launchPrompt;
+      // Send only alongside the original running event, never as a stored decision.
+      const launch = pending && session === live.session && request.line === live.line
+        && events.some(({ event }) => event.kind === "tool" && event.use === pending.use && event.state === "running")
+        ? wellFormed(pending) : undefined;
+      return encodeVoiceReply("listenLaunch", { events, ...(launch && { launch }) });
+    }
     if (request.tag === "listen") return encodeVoiceReply("listen", { events });
     // A returning phone may have negotiated an older profile on its new line.
     if (events.some(entry => entry.event.kind === "closing")) {
@@ -160,12 +172,12 @@ export class ConnectVoice {
     }
   }
 
-  private async start({ tag, call, sdp, approvals }: VoiceCall<"start" | "startPlayback" | "startFullAccess">, device: string, session: Session): Promise<void> {
+  private async start({ tag, call, sdp, approvals }: VoiceCall<"start" | "startPlayback" | "startLaunch">, device: string, session: Session): Promise<void> {
     if (!sdp.startsWith("v=0")) throw new VoiceRefusal(E.ERR_INVALID_REQUEST, "The phone’s audio offer was not valid.");
     const previous = this.calls.get(device);
-    const fullLaunch = tag === "startFullAccess";
+    const fullLaunch = tag === "startLaunch";
     if (fullLaunch && ((session.scopes & 15n) !== 15n || (session.profiles?.get(Pwf3ProfileId.CONNECT) ?? 0) < Pwf3ConnectVersion.voiceLaunch)) {
-      throw new VoiceRefusal(E.ERR_SCOPE_DENIED, "This pairing cannot start a call with Full Access.");
+      throw new VoiceRefusal(E.ERR_SCOPE_DENIED, "This pairing cannot request Full Access.");
     }
     const mergeCompatible = supportsVoiceMerge(session.profiles, tag !== "start");
     if (previous?.id === call) {

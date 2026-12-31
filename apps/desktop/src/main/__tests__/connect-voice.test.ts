@@ -54,7 +54,7 @@ it("offers voice on the paired gateway without forwarding it to the desktop owne
 it.each([[26, 15n], [27, 3n], [27, 7n]] as const)("refuses Full Access on CONNECT %i with scopes %s", async (version, scopes) => {
   const gateway = await voiceGateway();
   const phone = await gateway.dial(scopes, undefined, version);
-  await expect(send(phone, { tag: "startFullAccess", call: randomUUID(), sdp: offer })).rejects.toThrow();
+  await expect(send(phone, { tag: "startLaunch", call: randomUUID(), sdp: offer })).rejects.toThrow();
   expect(gateway.voice.state.started).toBe(0);
 });
 
@@ -73,11 +73,33 @@ it("requires a live visible phone before a Full Access launch and after reconnec
   expect(forward).toHaveBeenCalledOnce();
 });
 
+it("does not admit Full Access on the model request alone, or after a lock and delayed tap", async () => {
+  const gateway = await voiceGateway(7, 22, undefined, true);
+  const line = await talk(await gateway.dial(), undefined, true, 0, true, true);
+  line.answerLaunch = false;
+  await line.say({ visible: true });
+  const forward = vi.fn(async () => ({ success: true, contentItems: [{ type: "inputText", text: "{}" }] }));
+  const launch = () => gateway.voice.tool("create_instance_thread", { instanceId: gatewayId, projectKey: "p", input: "go", executionMode: "full-access" }, forward);
+  const first = launch();
+  await vi.waitFor(() => expect(line.events.some(e => e.kind === "tool")).toBe(true));
+  expect(forward).not.toHaveBeenCalled();
+  const request = line.launch!;
+  await line.say({ visible: false });
+  await line.say({ visible: true });
+  expect((await first).ok).toBe(false);
+  const second = launch();
+  await vi.waitFor(() => expect(line.launch).not.toBe(request));
+  expect(await line.decide(request, true)).toEqual({ accepted: false });
+  expect(await line.decide(line.launch!, false)).toEqual({ accepted: true });
+  expect((await second).ok).toBe(false);
+  expect(forward).not.toHaveBeenCalled();
+});
+
 it("cannot replay a normal call ID with a new launch permission", async () => {
   const gateway = await voiceGateway();
   const phone = await gateway.dial();
   const line = await talk(phone);
-  await expect(send(phone, { tag: "startFullAccess", call: line.call, sdp: offer })).rejects.toThrow();
+  await expect(send(phone, { tag: "startLaunch", call: line.call, sdp: offer })).rejects.toThrow();
   expect(gateway.voice.state.director?.fullLaunch).toBe(false);
   await line.end();
 });

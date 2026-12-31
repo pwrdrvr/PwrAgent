@@ -303,15 +303,19 @@ The phone's worker differs from the desktop Director's:
 | Search and read | Agent tools and contact permissions | Read tools on shared computers |
 | Send and steer | Messaging origin and turn permissions | Acting pairing plus destination send grant |
 | Start a thread | Handoff or federation creation, subject to the agent ceiling and contact permissions | Exact project and manage grant, with one-use owner admission |
-| Full Access | Contact policy, escalation warning and caller ceiling | Confirmed call on CONNECT 27, explicit Full Access argument, visible phone |
+| Full Access | Contact policy, escalation warning and caller ceiling | Explicit Full Access argument, visible phone and a matching phone decision on CONNECT 27 |
 | Settle or unsettle | Thread organization permission | Exact thread and owner, manage grant, visible phone |
 | Archive, unlock or change an existing mode | Separate tool permissions | Unavailable |
 
-The normal phone call always chooses Default Access, even on a project
-configured for Full Access. An elevated call only raises the ceiling for
-individual new thread requests. It leaves the worker sandbox, approvals,
-existing thread modes and start cards alone. A new call after a drop uses
-Default Access. Both the phone and gateway need CONNECT 27. A destination
+A phone launch without an explicit Full Access request uses Default Access,
+even on a project configured for Full Access. The phone can authorize one
+launch, the current call, or future Mobile Voice requests on this iPhone.
+The last option is reversible in Settings → Voice. Every launch still needs
+the destination’s manage grant. Only the phone remembers the choice. The
+gateway waits up to 30 seconds for a one-use answer and cancels on lock,
+reconnect or hang-up. A replacement call drops call-only permission.
+The worker sandbox, spoken approvals, existing threads and start cards
+are unchanged. Both phone and gateway need CONNECT 27. A destination
 running the previous admission code rejects a Full Access launch.
 
 Computer selection and placement work as follows.
