@@ -16,6 +16,7 @@ import {
   THREAD_HANDOFF_WRAP_UP_STEER_TEXT,
 } from "@pwragent/shared/thread-handoff-continuation";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { latestRequestedTurnId } from "../app-server/causal-messaging-context";
 import { HANDOFF_ORIGIN } from "../app-server/host-notice-steer-origins";
 import { buildWorktreeLinkedDirectory } from "../app-server/linked-directory-identity";
 
@@ -31,7 +32,7 @@ const HANDOFF_IDLE_POLL_MS = 250;
 export type ContinuationHandoffRegistry = Pick<DesktopBackendRegistry,
   | "withThreadHandoff" | "resolveHandoffSourceCwd" | "readThread" | "getCachedThreadSummary"
   | "getActiveTurnForThread" | "steerTurn" | "interruptTurn" | "startTurn" | "waitForThreadTurnsToEnd"
-  | "isThreadTurnOccupied" | "listBackends" | "startThread" | "renameThread" | "setThreadLock">;
+  | "continuationMessageOrigin" | "isThreadTurnOccupied" | "listBackends" | "startThread" | "renameThread" | "setThreadLock">;
 
 export function handoffBackendLabel(backend: AppServerBackendKind): string {
   if (backend === "codex") return "Codex";
@@ -222,7 +223,8 @@ export function createContinuationHandoffBackend(deps: {
         if (signal?.aborted) throw abortError();
         if (!summary && mode === "agent" && !stopRequested) {
           onState("agent");
-          const before = lastAssistant(await readReplay(backend, threadId))?.id;
+          const replay = await readReplay(backend, threadId);
+          const before = lastAssistant(replay)?.id;
           if (signal?.aborted) throw abortError();
           if (!stopRequested) {
             try {
@@ -230,7 +232,9 @@ export function createContinuationHandoffBackend(deps: {
                 backend, threadId,
                 input: [{ type: "text", text: THREAD_HANDOFF_SUMMARY_PROMPT }],
                 clientUserMessageId: `handoff-summary:${handoffId}`,
-                messageOrigin: HANDOFF_ORIGIN,
+                messageOrigin: await registry.continuationMessageOrigin(HANDOFF_ORIGIN, {
+                  ...thread, turnId: latestRequestedTurnId(replay.entries),
+                }),
               });
               if (await waitIdle(thread, now() + summaryTimeoutMs, signal, stopNow, isStopped)) {
                 summary = await newReply(backend, threadId, before);

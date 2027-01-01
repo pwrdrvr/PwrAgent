@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
-import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AcpBackendId, AppServerThreadMessageOrigin } from "@pwragent/shared/contracts/normalized-app-server";
 import type { DesktopAutoCompactionRule } from "@pwragent/shared/auto-compaction";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { ThreadCorrespondenceStore } from "../app-server/thread-correspondence-store";
@@ -65,6 +65,7 @@ function fakeRegistry(options: {
     ),
     steerTurn: vi.fn(async (): Promise<{ disposition: "steered" | "queued" | "held" }> => ({ disposition: "steered" })),
     submitTurnIfIdle: vi.fn(async () => ({ status: "started" })),
+    continuationMessageOrigin: async (notice: AppServerThreadMessageOrigin) => notice,
     publishLocalEvent: vi.fn(async (event: AgentEvent) => { published.push(event); }),
   } satisfies AutoCompactionRegistry;
   const backend = (options.backend ?? "acp:antigravity") as AgentEvent["backend"];
@@ -733,7 +734,8 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
           messageIds: [messageOriginId],
         }),
       ).toEqual({
-        [messageOriginId]: AUTO_COMPACTION_ORIGIN,
+        // No turn was seen before this compaction, so nobody can be named for it.
+        [messageOriginId]: { ...AUTO_COMPACTION_ORIGIN, causalMessagingAmbiguous: true },
       });
     } finally {
       monitor.dispose();

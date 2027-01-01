@@ -114,6 +114,15 @@ in `host-notice-steer-origins.ts`, recognized by object and never by metadata.
 Every other steer without the turn's contact still makes the turn ambiguous,
 and it stays refused until a fresh turn.
 
+A turn PwrAgent starts by itself to carry on an earlier turn's work takes that
+turn's source, through `continuationMessageOrigin`. This covers a recovery, an
+auto-compaction and its continuation, a quiet-restart continuation, a workspace
+move, a Continue After notice to a prerequisite thread, and a handoff summary.
+The source comes from the exact earlier turn, never from the thread's latest
+message. Any new automatic turn start must do the same or name the source
+captured when its work was registered: a turn without a source reads as the
+local operator's and is unrestricted.
+
 `list_messaging_surfaces` returns authorized candidates ordered by descending
 human interaction time, with a separate causal recommendation, stable selectors,
 revision, route, conversation hierarchy and operation capabilities. Newer traffic

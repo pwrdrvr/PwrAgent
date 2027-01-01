@@ -165,6 +165,10 @@ export interface RegistryHostPorts {
   liveSubAgentMonitorIds(backend: AppServerBackendKind, threadId: string): string[];
   prepareTokenMiserRuntime(): Promise<void>;
   publishLocalEvent(event: AgentEvent): Promise<void>;
+  continuationMessageOrigin(
+    notice: AppServerThreadMessageOrigin,
+    earlier: { backend: AppServerBackendKind; threadId: string; turnId?: string },
+  ): Promise<AppServerThreadMessageOrigin>;
   readCausalMessagingContext(
     context: { backend: AppServerBackendKind; threadId: string; turnId?: string },
   ): Promise<

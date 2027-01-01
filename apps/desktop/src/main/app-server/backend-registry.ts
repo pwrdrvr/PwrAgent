@@ -270,7 +270,7 @@ import type { StackNotice } from "@pwragent/shared/contracts/thread-system-messa
 import type { StackThreadRef } from "@pwragent/owner-core/stacks/stack-coordinator";
 import type { StackThreadActivity } from "../stacks/stack-reader";
 import { PendingEnvironmentLaunchStore } from "./pending-environment-launch-store";
-import { mergeCausalMessagingContext } from "./causal-messaging-context";
+import { downstreamCausalMessagingContext, mergeCausalMessagingContext } from "./causal-messaging-context";
 import { isHostNoticeSteer, QUIET_RESTART_STEER_ORIGIN } from "./host-notice-steer-origins";
 import { rememberBoundedMap } from "../bounded-map";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -1975,6 +1975,46 @@ export class DesktopBackendRegistry {
   }
 
   /**
+   * The origin of a turn PwrAgent starts by itself to carry on an earlier
+   * turn's work. The new turn keeps acting for whoever the earlier turn acted
+   * for: its contact, nobody while it was ambiguous, or the local operator.
+   * Without this the new turn has no contact, which reads as the operator's.
+   * A turn that cannot be named cannot be attributed, so it is ambiguous.
+   */
+  async continuationMessageOrigin(
+    notice: AppServerThreadMessageOrigin,
+    earlier: { backend: AppServerBackendKind; threadId: string; turnId?: string },
+  ): Promise<AppServerThreadMessageOrigin> {
+    const turnId = this.requestedTurnId(earlier);
+    if (!turnId) return { ...notice, causalMessagingAmbiguous: true };
+    const turn = { backend: earlier.backend, threadId: earlier.threadId, turnId };
+    // A steer accepted as the turn ended can still be merging into its source.
+    const origin = await this.turnCausalContextLocks.run(`${turn.backend}:${turn.threadId}:${turnId}`,
+      () => this.readTurnCausalMessagingOrigin(turn, false));
+    return { ...notice, ...downstreamCausalMessagingContext(origin, this.currentTurnInputSource(turn) === "messaging") };
+  }
+
+  /**
+   * Codex runs a compaction between turns as its own turn with no origin. Per
+   * thread: the last turn somebody requested, and a compaction that followed it.
+   */
+  private readonly codexRequestedTurns = new Map<string, { requested?: string; compaction?: string }>();
+
+  private observeCodexRequestedTurn(threadId: string, turnId: string, compaction: boolean): void {
+    if (isPendingTurnId(threadId, turnId)) return;
+    const requested = compaction ? this.codexRequestedTurns.get(threadId)?.requested : turnId;
+    this.codexRequestedTurns.set(threadId, { requested, ...(compaction ? { compaction: turnId } : {}) });
+  }
+
+  /** The turn whose request `turn` served, or undefined when nothing names it. */
+  private requestedTurnId(turn: { backend: AppServerBackendKind; threadId: string; turnId?: string }): string | undefined {
+    if (!turn.turnId || turn.backend !== "codex") return turn.turnId;
+    if (isPendingTurnId(turn.threadId, turn.turnId)) return undefined;
+    const observed = this.codexRequestedTurns.get(turn.threadId);
+    return observed?.compaction === turn.turnId ? observed.requested : turn.turnId;
+  }
+
+  /**
    * A causal steer writes the turn's routing record under its own key.
    * Until one does, the turn's first prompt origin is the record. While the
    * turn is starting, that origin is in memory before its row is written.
@@ -3092,6 +3132,7 @@ export class DesktopBackendRegistry {
       publishLiveTokenMiserLedgerEntryInOrder: (...args: Parameters<ThreadUsageLedger["publishLiveTokenMiserLedgerEntryInOrder"]>) => this.threadUsageLedger.publishLiveTokenMiserLedgerEntryInOrder(...args),
       publishLocalEvent: (...args: Parameters<typeof this.publishLocalEvent>) => this.publishLocalEvent(...args),
       publishNativeVoiceMcpToolCall: (call: CodexAgentToolMcpResult) => this.publishNativeVoiceMcpToolCall(call),
+      continuationMessageOrigin: (...args: Parameters<typeof this.continuationMessageOrigin>) => this.continuationMessageOrigin(...args),
       readCausalMessagingContext: (...args: Parameters<typeof this.readCausalMessagingContext>) => this.readCausalMessagingContext(...args),
       factoryRoutingAccess: async (caller: import("../agent-tools/agent-tool-definition").AgentToolCallContext) => {
         if (!caller.turnId || caller.source === "script" || !this.isLiveDynamicToolCall(caller.backend, caller)) return false;
@@ -15196,15 +15237,21 @@ export class DesktopBackendRegistry {
       threads.set(buildThreadIdentityKey(target.backend, target.threadId), target);
     }
     const text = buildRestartContinuationText(stoppedAt);
-    const continuations: StoredRestartContinuation[] = [...threads.values()].map((target, index) => ({
-      id: `restart-continuation:${randomUUID()}`,
-      backend: target.backend,
-      threadId: target.threadId,
-      messageOrigin: { kind: "pwragent", systemReason: "app-restart" },
-      input: [{ type: "text", text }],
-      // Keeps the stop order stable when the next launch sorts by time.
-      createdAt: stoppedAt + index,
-    }));
+    const continuations = [...threads.values()].map((target, index): StoredRestartContinuation => {
+      const continuesTurnId = this.requestedTurnId(target);
+      return {
+        id: `restart-continuation:${randomUUID()}`,
+        backend: target.backend,
+        threadId: target.threadId,
+        messageOrigin: {
+          kind: "pwragent", systemReason: "app-restart", ...(continuesTurnId ? {} : { causalMessagingAmbiguous: true }),
+        },
+        ...(continuesTurnId ? { continuesTurnId } : {}),
+        input: [{ type: "text", text }],
+        // Keeps the stop order stable when the next launch sorts by time.
+        createdAt: stoppedAt + index,
+      };
+    });
     // Messages waiting in queues live only in memory; carry them across too.
     const queued = [...this.restartQueuedSnapshot(), ...(this.appRestartVerification ? [this.appRestartVerification] : [])];
     try {
@@ -16889,6 +16936,12 @@ export class DesktopBackendRegistry {
     try {
       assertOwnerExecutionPolicy(getOwnerHostServices().runtimePolicy, params);
       await this.assertThreadCodexInferenceAvailable(params);
+      const interruptedTurnId = params.id && this.durableRestartContinuations.get(params.id)?.continuesTurnId;
+      if (interruptedTurnId && params.messageOrigin) {
+        params = { ...params, messageOrigin: await this.continuationMessageOrigin(params.messageOrigin, {
+          backend: params.backend, threadId: params.threadId, turnId: interruptedTurnId,
+        }) };
+      }
       if (params.id && scheduledActionIdFromTurnQueueEntry(params.id)
         && this.durableRestartContinuations.has(params.id)) {
         await this.assertThreadNotLocked(params.backend, params.threadId);
@@ -25132,6 +25185,7 @@ export class DesktopBackendRegistry {
             const started = notification as Extract<AppServerNotification, { method: "turn/started" }>;
             void this.guardLockedGoalTurn(started);
             const candidate = this.context.turnState.retryOperation(started.params.threadId);
+            this.observeCodexRequestedTurn(started.params.threadId, turnIdFromStartedNotification(started), candidate?.kind === "compact");
             if (candidate?.kind === "compact") {
               this.context.turnState.updateRetry(candidate, {
                 lifecycleStarted: true,
@@ -29521,13 +29575,10 @@ export class DesktopBackendRegistry {
 
   async buildAgentFederationMessageOrigin(params: PwrAgentFederationContext): Promise<AppServerThreadMessageOrigin> {
     const origin = await this.readTurnCausalMessagingOrigin(params);
-    const liveMessaging = origin?.kind === "messaging" || this.currentTurnInputSource(params) === "messaging";
     // Live-only providers authorize the caller on its owner. Leave a durable
     // denial marker on the child rather than transferring an unverified actor.
-    return this.buildAgentMessageOrigin(params, {
-      ...(origin?.causalMessagingSource ? { causalMessagingSource: origin.causalMessagingSource } : {}),
-      ...(origin?.causalMessagingAmbiguous || (liveMessaging && !origin?.causalMessagingSource) ? { causalMessagingAmbiguous: true } : {}),
-    });
+    return this.buildAgentMessageOrigin(params,
+      downstreamCausalMessagingContext(origin, this.currentTurnInputSource(params) === "messaging"));
   }
 
   async buildAgentMessageOrigin(params: {

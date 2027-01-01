@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { AppServerThreadMessage } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerThreadMessage, AppServerThreadMessageOrigin } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   THREAD_HANDOFF_SUMMARY_PROMPT,
   THREAD_HANDOFF_WRAP_UP_STEER_TEXT,
@@ -57,6 +57,7 @@ function harness(options: { running?: boolean; respond?: string | undefined; ste
       return "ended" as const;
     }),
     isThreadTurnOccupied: vi.fn(() => occupied),
+    continuationMessageOrigin: vi.fn(async (notice: AppServerThreadMessageOrigin) => notice),
     listBackends: vi.fn(async () => ({ backends: [{ kind: "codex", available: true }, { kind: "claude", available: false }] })),
     startThread: vi.fn(async () => ({ backend: "claude", threadId: "new-thread", executionMode: "default" })),
     renameThread: vi.fn(async () => ({})),

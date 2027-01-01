@@ -266,6 +266,17 @@ review from messaging keeps the contact through its queue and uses a dedicated
 Federation route. The review is refused when the connection or peer cannot
 preserve the contact.
 
+A turn PwrAgent starts to carry on an earlier turn (a recovery, an
+auto-compaction, a quiet restart, a workspace move, a Continue After notice or
+a handoff summary) keeps whoever that turn acted for. An ambiguous turn's
+continuation is ambiguous too. So is the continuation when the earlier turn
+cannot be named, or when its contact came through a provider that cannot verify
+a saved request (every provider except Telegram and Slack). A new message from
+the contact restores their tools. When the operator retries a failed turn, the
+retry approves running that request again and grants it nothing new: the
+contact's limits still apply. To continue with the operator's own authority,
+the operator sends a message in the thread.
+
 Render-time filtering shares the same command/action → permission lookup
 tables from the shared contract, so what a user *sees* and what the
 controller *enforces* cannot drift.
