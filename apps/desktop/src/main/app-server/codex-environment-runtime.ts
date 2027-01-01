@@ -1794,7 +1794,13 @@ function wrapShellCommand(
     ...(captureEnvPath
       // A setup export must not make the snapshot process try to load a library.
       // The subshell keeps these changes scoped to capture.
-      ? [`(unset DYLD_INSERT_LIBRARIES LD_PRELOAD LD_AUDIT; /usr/bin/env || /bin/env || env) > ${quoteShellArg(captureEnvPath)} || true`]
+      ? [
+        // A failed left operand of a final && list is exempt from errexit.
+        // Check its status before the snapshot can replace it with success.
+        'pwragent_setup_status=$?',
+        '[ "$pwragent_setup_status" -eq 0 ] || exit "$pwragent_setup_status"',
+        `(unset DYLD_INSERT_LIBRARIES LD_PRELOAD LD_AUDIT; /usr/bin/env || /bin/env || env) > ${quoteShellArg(captureEnvPath)} || true`,
+      ]
       : []),
   ].join("\n");
 }

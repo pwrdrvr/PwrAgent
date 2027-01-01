@@ -87,6 +87,18 @@ console.log(JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), pa
     expect(JSON.parse(output.stdout).path.split(":")[0]).toBe(bin);
   });
 
+  it("uses the first prepared Node even when pnpm has a different sibling Node", async () => {
+    await symlink(process.execPath, path.join(bin, "node"));
+    const other = path.join(home, "other/bin");
+    await mkdir(other, { recursive: true });
+    await writeFile(path.join(other, "node"), "#!/bin/sh\nexit 22\n", { mode: 0o755 });
+    await corepack(other);
+    const PATH = bin + ":" + other;
+    const output = await factoryLaunchChecks.run(cwd, ["test"], undefined, undefined, undefined, { PATH });
+    expect(output.exitCode).toBe(0);
+    expect(JSON.parse(output.stdout).path).toBe(PATH);
+  });
+
   it("keeps the base Node when only a different NVM version has Corepack", async () => {
     await symlink(process.execPath, path.join(bin, "node"));
     const other = path.join(home, ".nvm/versions/node/v22.0.0/bin");

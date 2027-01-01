@@ -8,7 +8,7 @@ type Verify = FactoryPolicy["verify"];
 export function verifyEnvironmentLabel(verify?: Verify) {
   if (!verify) return "Not reported";
   if (verify.environmentError) return "Needs attention";
-  if (!verify.environment) return verify.availableEnvironments ? "Owner tools" : "Not reported";
+  if (!verify.environment) return verify.availableEnvironments || verify.environmentListingFailed ? "Owner tools" : "Not reported";
   return verify.environmentName && verify.environmentName !== verify.environment
     ? verify.environmentName + " · " + verify.environment + ".toml" : verify.environment + ".toml";
 }
@@ -21,25 +21,51 @@ function description(verify: Verify, branch: string, commit: string) {
     case "no_setup": return verify.environment + ".toml has no setup script for this machine.";
   }
   if (verify.environment) return "Verify runs setup once from " + branch + " at " + commit + " before running checks.";
-  if (!verify.availableEnvironments) return "Update the owner to report the Verify environment.";
+  if (!verify.availableEnvironments && !verify.environmentListingFailed) return "Update the owner to report the Verify environment.";
   return "Verify uses the tools installed on the owner.";
+}
+
+function environmentEdit(source: FactoryPolicy["source"], verify: Verify, id: string) {
+  const file = ".pwragent/FACTORY.md";
+  const field = "environment: " + JSON.stringify(id);
+  const block = "verify:\n  " + field;
+  const markdown = source.rawMarkdown?.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  if (!source.found || (markdown !== undefined && !/^---[ \t]*(?:\n|$)/.test(markdown))) {
+    return {
+      yaml: "---\n" + block + "\n---\n",
+      instruction: source.found ? "Insert this frontmatter at the top of " + file : "Create " + file + " with this frontmatter",
+    };
+  }
+  if (!verify.hasVerifyBlock) {
+    return { yaml: block, instruction: "Add this block to the frontmatter in " + file };
+  }
+
+  // Only offer a direct insertion when we can identify a block and its
+  // child indentation. Never replace an inline mapping and lose its siblings.
+  const frontmatter = markdown?.split(/\n(?:---|\.\.\.)[ \t]*(?:\n|$)/, 1)[0];
+  const lines = frontmatter?.split("\n").slice(1);
+  const header = lines?.findIndex(line => /^(?:verify|"verify"|'verify') *: *(?:#.*)?$/.test(line)) ?? -1;
+  const child = header >= 0 ? lines?.slice(header + 1).find(line => !/^ *(?:#|$)/.test(line)) : undefined;
+  const indent = child?.match(/^( +)(?=[^ {])/)?.[1];
+  if (!indent) {
+    return {
+      yaml: "  " + field,
+      instruction: "Convert verify to a two-space block in " + file + ". Keep its other keys and set this line once",
+    };
+  }
+  const edit = verify.environment || verify.environmentError ? "Replace the environment line" : "Add this line";
+  return { yaml: indent + field, instruction: edit + " under verify in " + file };
 }
 
 // Draft only a repository edit. Choosing a snippet never switches the
 // running project's toolchain or writes to the worktree.
-function EnvironmentSnippet({ verify, branch, found }: { verify: Verify; branch: string; found: boolean }) {
+function EnvironmentSnippet({ verify, branch, source }: { verify: Verify; branch: string; source: FactoryPolicy["source"] }) {
   const [selected, select] = useState("");
   const [feedback, report] = useState("");
   const ids = verify.availableEnvironments?.filter(id => id !== verify.environment);
   if (!ids?.length) return null;
   const id = ids.includes(selected) ? selected : ids[0]!;
-  const line = "  environment: " + JSON.stringify(id);
-  const block = "verify:\n" + line;
-  const yaml = !found ? "---\n" + block + "\n---\n" : verify.hasVerifyBlock ? line : block;
-  const instruction = !found ? "Create .pwragent/FACTORY.md with this frontmatter"
-    : verify.hasVerifyBlock && (verify.environment || verify.environmentError) ? "Replace the environment line under verify in .pwragent/FACTORY.md"
-      : verify.hasVerifyBlock ? "Add this line under verify in .pwragent/FACTORY.md"
-        : "Add this block to the frontmatter in .pwragent/FACTORY.md";
+  const { yaml, instruction } = environmentEdit(source, verify, id);
   return (
     <details>
       <summary>{verify.environment ? "Change environment" : "Use a Codex environment"}</summary>
@@ -82,10 +108,11 @@ export function FactoryVerifyEnvironment({ policy, pending }: {
         {verify ? description(verify, branch, commit.slice(0, 8)) : !pending && "Refresh to check the default branch."}
         {verify?.environmentError && " Fix the selection on " + branch + "."}
         {verify?.environment && !verify.environmentError && <> Remove <code>verify.environment</code> to use owner tools.</>}
+        {verify?.environmentListingFailed && " Could not list other environments. Refresh to retry."}
         {verify?.availableEnvironments?.length === 0 && !verify.environment &&
           <> Add a setup file under <code>.codex/environments/</code> on {branch} to use a project environment.</>}
       </span>
-      {verify && <EnvironmentSnippet key={policy?.source.commitOid} verify={verify} branch={branch} found={Boolean(policy?.source.found)} />}
+      {verify && policy && <EnvironmentSnippet key={commit} verify={verify} branch={branch} source={policy.source} />}
     </section>
   );
 }
