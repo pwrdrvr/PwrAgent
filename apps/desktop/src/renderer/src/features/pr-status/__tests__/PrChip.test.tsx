@@ -1,10 +1,21 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+import type {
+  NavigationThreadSummary,
+  PrSummary,
+  PullRequestPollingHealthSnapshot,
+} from "@pwragent/shared/contracts/navigation";
+import type { DesktopApi } from "../../../lib/desktop-api";
+import { PullRequestLinkProvider } from "../../../lib/pull-request-links";
 import { TOOLTIP_HOVER_DELAY_MS } from "../../../lib/useViewportTooltip";
 import { PrChip } from "../PrChip";
 import { pullRequestCopyTargets } from "../PrChipContextMenu";
+import {
+  PullRequestPollingHealthProvider,
+  PullRequestPollingHealthStore,
+  usePullRequestPollingHealth,
+} from "../pull-request-polling-health";
 
 const copyText = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock("../../../lib/copy-text", () => ({ copyText }));
@@ -520,5 +531,245 @@ describe("PrChip", () => {
     }));
     fireEvent.contextMenu(gitlabChip);
     expect(screen.queryByRole("menuitem", { name: "Open Artifacts Tab" })).toBeNull();
+  });
+
+  it("renders an attach-stub PR with the unknown gray dot and status unknown label", () => {
+    const stub = basePr({
+      state: "pending",
+      checkState: "pending",
+      lifecycleState: "open",
+      reviewState: "ready_for_review",
+      mergeState: "unknown",
+    });
+    const chip = renderChip(stub);
+    expect(chip).toHaveClass("pr-chip--unknown");
+    expect(chip).not.toHaveClass("pr-chip--pending");
+    expect(chip).toHaveAttribute(
+      "aria-label",
+      "Open pwrdrvr/PwrAgent#743 (status unknown) in browser",
+    );
+  });
+
+  it("updates an open hover card in place when polling health changes and exposes the notice via aria-describedby", () => {
+    const pr = basePr({
+      title: "feat: improve polling",
+      headRefName: "feat/polling",
+      additions: 14,
+      deletions: 2,
+    });
+    const now = Date.parse("2026-12-31T20:00:00Z");
+    vi.useFakeTimers({ now });
+    const healthy: PullRequestPollingHealthSnapshot = {
+      outagesByHost: {},
+      checkedAtByPrKey: {},
+    };
+    const outageSnapshot: PullRequestPollingHealthSnapshot = {
+      outagesByHost: {
+        "github.com": { host: "github.com", reason: "unreachable", startedAt: now - 60_000 },
+      },
+      checkedAtByPrKey: {
+        "github.com/pwrdrvr/pwragent#743": now - (12 * 60_000),
+      },
+    };
+    const { container, rerender } = render(
+      <PullRequestPollingHealthProvider snapshot={healthy}>
+        <PrChip pr={pr} showRepoPrefix={false} onOpen={vi.fn()} />
+      </PullRequestPollingHealthProvider>,
+    );
+    const chip = container.querySelector(".pr-chip") as HTMLElement;
+    fireEvent.focus(chip);
+
+    const cardId = chip.getAttribute("aria-describedby")!;
+    expect(cardId).toBeTruthy();
+    expect(document.getElementById(cardId)?.querySelector(".pr-status-card__notice")).toBeNull();
+
+    // Outage arrives while the card is open.
+    rerender(
+      <PullRequestPollingHealthProvider snapshot={outageSnapshot}>
+        <PrChip pr={pr} showRepoPrefix={false} onOpen={vi.fn()} />
+      </PullRequestPollingHealthProvider>,
+    );
+    const notice = document.getElementById(cardId)?.querySelector(".pr-status-card__notice");
+    expect(notice?.textContent).toBe("Can't reach GitHub. Last checked 12 minutes ago.");
+
+    // Outage clears while the card is still open.
+    rerender(
+      <PullRequestPollingHealthProvider snapshot={healthy}>
+        <PrChip pr={pr} showRepoPrefix={false} onOpen={vi.fn()} />
+      </PullRequestPollingHealthProvider>,
+    );
+    expect(document.getElementById(cardId)?.querySelector(".pr-status-card__notice")).toBeNull();
+  });
+
+  it("does not let a slow initial polling-health read overwrite a newer live push", async () => {
+    let resolveInitial!: (snapshot: PullRequestPollingHealthSnapshot) => void;
+    let pushListener: ((snapshot: PullRequestPollingHealthSnapshot) => void) | undefined;
+    const mockApi = {
+      getPullRequestPollingHealth: () =>
+        new Promise<PullRequestPollingHealthSnapshot>((resolve) => {
+          resolveInitial = resolve;
+        }),
+      onPullRequestPollingHealth: (listener: (snapshot: PullRequestPollingHealthSnapshot) => void) => {
+        pushListener = listener;
+        return () => {
+          pushListener = undefined;
+        };
+      },
+    } as unknown as DesktopApi;
+
+    const store = new PullRequestPollingHealthStore(mockApi);
+    const onChange = vi.fn();
+    const unsubscribe = store.subscribe(onChange);
+
+    // Live outage push arrives before the initial IPC fetch resolves.
+    const liveOutage: PullRequestPollingHealthSnapshot = {
+      outagesByHost: {
+        "github.com": { host: "github.com", reason: "rate_limited", startedAt: 1000 },
+      },
+      checkedAtByPrKey: {},
+    };
+    pushListener?.(liveOutage);
+    expect(store.getSnapshot()).toEqual(liveOutage);
+
+    // Stale initial fetch resolves with empty health — must NOT clobber liveOutage.
+    resolveInitial({ outagesByHost: {}, checkedAtByPrKey: {} });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(store.getSnapshot()).toEqual(liveOutage);
+
+    unsubscribe();
+  });
+
+  it("re-renders only chips affected by a polling-health update and shares one IPC subscription", () => {
+    let pushListener: ((snapshot: PullRequestPollingHealthSnapshot) => void) | undefined;
+    const getPullRequestPollingHealth = vi.fn(async () => ({
+      outagesByHost: {},
+      checkedAtByPrKey: {},
+    }));
+    const onPullRequestPollingHealth = vi.fn(
+      (listener: (snapshot: PullRequestPollingHealthSnapshot) => void) => {
+        pushListener = listener;
+        return () => {
+          pushListener = undefined;
+        };
+      },
+    );
+    const originalApi = (window as Window & { pwragent?: DesktopApi }).pwragent;
+    (window as Window & { pwragent?: DesktopApi }).pwragent = {
+      getPullRequestPollingHealth,
+      onPullRequestPollingHealth,
+    } as unknown as DesktopApi;
+
+    try {
+      let rendersTarget = 0;
+      let rendersSibling = 0;
+      let rendersOtherHost = 0;
+      const targetPr = basePr({ number: 1, url: "https://github.com/pwrdrvr/PwrAgent/pull/1" });
+      const siblingPr = basePr({ number: 2, url: "https://github.com/pwrdrvr/PwrAgent/pull/2" });
+      const otherHostPr = basePr({
+        provider: "github.corp.example",
+        number: 3,
+        url: "https://github.corp.example/pwrdrvr/PwrAgent/pull/3",
+      });
+      function TrackedChip(props: { pr: PrSummary; onRender: () => void }) {
+        usePullRequestPollingHealth(props.pr);
+        props.onRender();
+        return <PrChip pr={props.pr} showRepoPrefix={false} onOpen={vi.fn()} />;
+      }
+      render(
+        <>
+          <TrackedChip pr={targetPr} onRender={() => { rendersTarget += 1; }} />
+          <TrackedChip pr={siblingPr} onRender={() => { rendersSibling += 1; }} />
+          <TrackedChip pr={otherHostPr} onRender={() => { rendersOtherHost += 1; }} />
+        </>,
+      );
+
+      // All 3 chips share ONE initial read and ONE IPC subscription.
+      expect(getPullRequestPollingHealth).toHaveBeenCalledTimes(1);
+      expect(onPullRequestPollingHealth).toHaveBeenCalledTimes(1);
+
+      // Outage starts on github.com -> github.com chips update; unaffected host chip stays idle.
+      const beforeOutage = { rendersTarget, rendersSibling, rendersOtherHost };
+      act(() => {
+        pushListener?.({
+          outagesByHost: {
+            "github.com": { host: "github.com", reason: "unreachable", startedAt: 1000 },
+          },
+          checkedAtByPrKey: {},
+        });
+      });
+      expect(rendersOtherHost).toBe(beforeOutage.rendersOtherHost);
+
+      // Checked-at advances for PR #1 only -> PR #2 and other-host PR #3 do NOT re-render.
+      const beforeCheckedAt = { rendersTarget, rendersSibling, rendersOtherHost };
+      act(() => {
+        pushListener?.({
+          outagesByHost: {
+            "github.com": { host: "github.com", reason: "unreachable", startedAt: 1000 },
+          },
+          checkedAtByPrKey: { "github.com/pwrdrvr/pwragent#1": 5000 },
+        });
+      });
+      expect(rendersTarget).toBeGreaterThan(beforeCheckedAt.rendersTarget);
+      expect(rendersSibling).toBe(beforeCheckedAt.rendersSibling);
+      expect(rendersOtherHost).toBe(beforeCheckedAt.rendersOtherHost);
+    } finally {
+      (window as Window & { pwragent?: DesktopApi }).pwragent = originalApi;
+    }
+  });
+
+  it("suppresses local outages for remote PRs outside PullRequestLinkProvider's indexed preview and for explicit remote chips", () => {
+    const now = Date.parse("2026-12-31T20:00:00Z");
+    vi.useFakeTimers({ now });
+    const localOutage: PullRequestPollingHealthSnapshot = {
+      outagesByHost: {
+        "github.com": { host: "github.com", reason: "unreachable", startedAt: now - 60_000 },
+      },
+      checkedAtByPrKey: {},
+    };
+    const remoteThread: NavigationThreadSummary = {
+      id: "remote-1",
+      title: "Remote thread",
+      titleSource: "explicit",
+      source: "codex",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+      prs: [], // Off-preview PR #901 is absent from PullRequestLinkProvider's sidebar index.
+      federation: {
+        instanceLabel: "Peer",
+        ref: { backend: "codex", threadId: "remote-1", target: { scope: "remote", instanceId: "peer_1" } },
+      },
+    };
+    const unindexedRemotePr = basePr({
+      number: 901,
+      title: "Remote PR beyond compact preview",
+      url: "https://github.com/pwrdrvr/PwrAgent/pull/901",
+    });
+
+    // 1. Inside PullRequestLinkProvider with empty sidebar index: falls back to stackThread's remote scope.
+    const { container } = render(
+      <PullRequestLinkProvider threads={[remoteThread]}>
+        <PullRequestPollingHealthProvider snapshot={localOutage}>
+          <PrChip pr={unindexedRemotePr} stackThread={remoteThread} showRepoPrefix={false} onOpen={vi.fn()} />
+        </PullRequestPollingHealthProvider>
+      </PullRequestLinkProvider>,
+    );
+    const chip = container.querySelector(".pr-chip") as HTMLElement;
+    fireEvent.focus(chip);
+    const cardId = chip.getAttribute("aria-describedby")!;
+    expect(document.getElementById(cardId)?.querySelector(".pr-status-card__notice")).toBeNull();
+    fireEvent.blur(chip);
+    cleanup();
+
+    // 2. Explicit remote prop (used by FactoryPrChip for peer-owned items) without PullRequestLinkProvider or stackThread.
+    const factoryRendered = render(
+      <PullRequestPollingHealthProvider snapshot={localOutage}>
+        <PrChip pr={unindexedRemotePr} remote showRepoPrefix={false} onOpen={vi.fn()} />
+      </PullRequestPollingHealthProvider>,
+    );
+    const factoryChip = factoryRendered.container.querySelector(".pr-chip") as HTMLElement;
+    fireEvent.focus(factoryChip);
+    const factoryCardId = factoryChip.getAttribute("aria-describedby")!;
+    expect(document.getElementById(factoryCardId)?.querySelector(".pr-status-card__notice")).toBeNull();
   });
 });

@@ -2,6 +2,8 @@ import type { Context } from "@opentelemetry/api";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   installRecorder,
+  type GithubHostKind,
+  type GithubPollingTelemetryEvent,
   type Operation,
   type Outcome,
   type QueueMode,
@@ -209,6 +211,7 @@ export class Pwf3OtlpExporter {
     ["pwf3", 0],
     ["legacy", 0],
   ]);
+  private readonly githubSlowModeHosts = new Map<GithubHostKind, number>();
 
   private readonly windows = new Map<number, WindowGauges>();
   private readonly live: WindowGauges = { transcripts: 0, items: 0, retained_bytes: 0 };
@@ -606,6 +609,48 @@ export class Pwf3OtlpExporter {
     this.revision += 1;
   }
 
+  recordGithubPolling(event: GithubPollingTelemetryEvent): void {
+    if (this.stopped) return;
+    this.metrics.recordGithubPolling(event);
+    if (event.kind === "slow_mode") {
+      this.githubSlowModeHosts.set(event.hostKind, safeNonNegInt(event.activeHosts));
+      this.recordLogEvent({
+        severity: event.transition === "exited" ? "INFO" : "WARN",
+        body: `github.polling.slow_mode.${event.transition}`,
+        attributes: {
+          "host.kind": event.hostKind,
+          "failure.kind": event.failureKind,
+          ...(event.waitMs !== undefined ? { wait_ms: safeNonNegInt(event.waitMs) } : {}),
+          ...(event.durationMs !== undefined ? { duration_ms: safeNonNegInt(event.durationMs) } : {}),
+          ...(event.consecutiveFailures !== undefined
+            ? { consecutive_failures: safeNonNegInt(event.consecutiveFailures) }
+            : {}),
+          ...(event.failedCycles !== undefined ? { failed_cycles: safeNonNegInt(event.failedCycles) } : {}),
+          active_hosts: safeNonNegInt(event.activeHosts),
+        },
+      });
+    } else {
+      if (!this.githubSlowModeHosts.has(event.hostKind)) {
+        this.githubSlowModeHosts.set(event.hostKind, 0);
+      }
+      if (event.outcome === "error") {
+        this.recordLogEvent({
+          severity: "WARN",
+          body: "github.polling.poll.failed",
+          attributes: {
+            "host.kind": event.hostKind,
+            operation: event.operation,
+            "failure.kind": event.failureKind ?? "server_error",
+            ...(event.attempts !== undefined ? { attempts: safeNonNegInt(event.attempts) } : {}),
+            ...(event.retryable !== undefined ? { retryable: event.retryable } : {}),
+            ...(event.reconnectBypass !== undefined ? { reconnect_bypass: event.reconnectBypass } : {}),
+          },
+        });
+      }
+    }
+    this.revision += 1;
+  }
+
   recordLogEvent(params: {
     severity: "INFO" | "WARN";
     body: string;
@@ -623,12 +668,16 @@ export class Pwf3OtlpExporter {
   }
 
   private captureSnapshot(lagValue: number): MetricsSnapshot {
+    const githubSlowModeHosts = this.githubSlowModeHosts.size > 0
+      ? Object.fromEntries(this.githubSlowModeHosts.entries()) as Partial<Record<GithubHostKind, number>>
+      : undefined;
     return {
       started: Boolean(this.detach),
       pwf3Connections: this.activeConnections.get("pwf3") ?? 0,
       legacyConnections: this.activeConnections.get("legacy") ?? 0,
       live: { ...this.live },
       lag: lagValue,
+      ...(githubSlowModeHosts ? { githubSlowModeHosts } : {}),
     };
   }
 

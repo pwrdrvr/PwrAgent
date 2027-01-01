@@ -15,6 +15,7 @@ import {
 import type { PrAutoFixBlock } from "../../pr-watches/useThreadPrWatchIndicators";
 import type { PrBranchDrift } from "../pr-branch-drift";
 import { PrStatusCard } from "../PrStatusCard";
+import { PullRequestPollingHealthProvider } from "../pull-request-polling-health";
 
 afterEach(cleanup);
 
@@ -309,7 +310,7 @@ describe("PrStatusCard", () => {
     expect(withPills.querySelector(".pr-status-card__dot--conflicting")).toBeNull();
   });
 
-  it("renders a never-polled PR as identity plus status, nothing more", () => {
+  it("renders a never-polled PR as identity, status unknown, and unloaded notice", () => {
     const container = renderCard({
       provider: "github.com",
       number: 1401,
@@ -323,6 +324,201 @@ describe("PrStatusCard", () => {
     expect(container.querySelector(".pr-status-card__phase")).toBeNull();
     expect(container.querySelector(".pr-status-card__title")).toBeNull();
     expect(container.querySelector(".pr-status-card__section")).toBeNull();
+    expect(text(container, ".pr-status-card__notice")).toBe(
+      "This PR's details haven't loaded yet.",
+    );
+    expect(container.querySelector(".pr-status-card__notice--outage")).toBeNull();
+    expect(container.querySelector(".pr-status-card__notice-icon")).toBeNull();
+  });
+});
+
+describe("PrStatusCard outage and unloaded notices", () => {
+  const MINUTE = 60_000;
+
+  function attachStub(overrides: Partial<PrSummary> = {}): PrSummary {
+    return {
+      provider: "github.com",
+      number: 6052,
+      org: "pwrdrvr",
+      repo: "PwrAgent",
+      state: "pending",
+      checkState: "pending",
+      lifecycleState: "open",
+      reviewState: "ready_for_review",
+      mergeState: "unknown",
+      url: "https://github.com/pwrdrvr/PwrAgent/pull/6052",
+      ...overrides,
+    };
+  }
+
+  it.each([
+    ["unreachable", "Can't reach GitHub."],
+    ["rate_limited", "GitHub is limiting requests."],
+    ["server_error", "GitHub is returning errors."],
+  ] as const)(
+    "shows a %s outage notice with Last checked age for a previously read open PR",
+    (reason, expectedLead) => {
+      const { container } = render(
+        <div className="pr-status-card">
+          <PrStatusCard
+            pr={basePr({ headRefName: "feat/x", additions: 10, deletions: 4 })}
+            now={NOW}
+            outage={{ host: "github.com", reason, startedAt: NOW - (2 * MINUTE) }}
+            checkedAt={NOW - (12 * MINUTE)}
+          />
+        </div>,
+      );
+
+      const notice = container.querySelector(".pr-status-card__notice--outage");
+      expect(notice).not.toBeNull();
+      // Static hover-card copy, not a live region.
+      expect(notice).not.toHaveAttribute("role", "alert");
+      expect(notice).not.toHaveAttribute("role", "status");
+      expect(notice?.querySelector(".pr-status-card__notice-icon")).toHaveAttribute(
+        "aria-hidden",
+        "true",
+      );
+      expect(text(container, ".pr-status-card__notice-lead")).toBe(expectedLead);
+      expect(text(container, ".pr-status-card__notice-detail")).toBe(
+        "Last checked 12 minutes ago.",
+      );
+      // Literal space between lead and detail for accessible reading order.
+      expect(notice?.textContent).toBe(`${expectedLead} Last checked 12 minutes ago.`);
+    },
+  );
+
+  it("falls back to plain staleness copy when no in-memory check happened this session", () => {
+    const { container } = render(
+      <div className="pr-status-card">
+        <PrStatusCard
+          pr={basePr()}
+          now={NOW}
+          outage={{ host: "github.com", reason: "unreachable", startedAt: NOW - MINUTE }}
+        />
+      </div>,
+    );
+    expect(text(container, ".pr-status-card__notice-lead")).toBe("Can't reach GitHub.");
+    expect(text(container, ".pr-status-card__notice-detail")).toBe(
+      "This status may be out of date.",
+    );
+  });
+
+  it("shows status unknown, hides phase badge, and explains unloaded details for attach stubs", () => {
+    const withOutage = render(
+      <div className="pr-status-card">
+        <PrStatusCard
+          pr={attachStub({ title: "Caller title before read" })}
+          now={NOW}
+          outage={{ host: "github.com", reason: "unreachable", startedAt: NOW - MINUTE }}
+        />
+      </div>,
+    );
+    expect(withOutage.container.querySelector(".pr-status-card__dot--unknown")).not.toBeNull();
+    expect(withOutage.container.querySelector(".pr-status-card__phase")).toBeNull();
+    expect(text(withOutage.container, ".pr-status-card__status")).toContain("status unknown");
+    expect(text(withOutage.container, ".pr-status-card__notice--outage")).toBe(
+      "Can't reach GitHub. This PR's details haven't loaded yet.",
+    );
+    cleanup();
+
+    const withoutOutage = render(
+      <div className="pr-status-card">
+        <PrStatusCard pr={attachStub()} now={NOW} />
+      </div>,
+    );
+    expect(withoutOutage.container.querySelector(".pr-status-card__dot--unknown")).not.toBeNull();
+    expect(withoutOutage.container.querySelector(".pr-status-card__phase")).toBeNull();
+    expect(text(withoutOutage.container, ".pr-status-card__status")).toContain("status unknown");
+    expect(withoutOutage.container.querySelector(".pr-status-card__notice-icon")).toBeNull();
+    expect(text(withoutOutage.container, ".pr-status-card__notice")).toBe(
+      "This PR's details haven't loaded yet.",
+    );
+    expect(withoutOutage.container.querySelector(".pr-status-card__notice--outage")).toBeNull();
+  });
+
+  it("suppresses outage notices on cached merged and closed PRs", () => {
+    for (const lifecycleState of ["merged", "closed"] as const) {
+      const { container } = render(
+        <div className="pr-status-card">
+          <PrStatusCard
+            pr={basePr({ lifecycleState, state: lifecycleState })}
+            now={NOW}
+            outage={{ host: "github.com", reason: "unreachable", startedAt: NOW - MINUTE }}
+            checkedAt={NOW - (12 * MINUTE)}
+          />
+        </div>,
+      );
+      expect(container.querySelector(".pr-status-card__notice")).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("names the canonical hostname for GitHub Enterprise outages", () => {
+    const { container } = render(
+      <div className="pr-status-card">
+        <PrStatusCard
+          pr={basePr({
+            provider: "github.corp.example",
+            url: "https://github.corp.example/acme/widgets/pull/1372",
+          })}
+          now={NOW}
+          outage={{ host: "github.corp.example", reason: "unreachable", startedAt: NOW - MINUTE }}
+          checkedAt={NOW - (3 * MINUTE)}
+        />
+      </div>,
+    );
+    expect(text(container, ".pr-status-card__notice--outage")).toBe(
+      "Can't reach github.corp.example. Last checked 3 minutes ago.",
+    );
+  });
+
+  it("never applies a local host outage to a peer-owned remote PR", () => {
+    const activeLocalOutage = {
+      outagesByHost: {
+        "github.com": { host: "github.com", reason: "unreachable" as const, startedAt: NOW - MINUTE },
+      },
+      checkedAtByPrKey: {
+        "github.com/pwrdrvr/pwragent#1372": NOW - (12 * MINUTE),
+      },
+    };
+    // Sanity check: the same local outage DOES appear when the PR is local.
+    const localCard = render(
+      <PullRequestPollingHealthProvider snapshot={activeLocalOutage}>
+        <div className="pr-status-card">
+          <PrStatusCard pr={basePr()} now={NOW} />
+        </div>
+      </PullRequestPollingHealthProvider>,
+    );
+    expect(text(localCard.container, ".pr-status-card__notice--outage")).toBe(
+      "Can't reach GitHub. Last checked 12 minutes ago.",
+    );
+    cleanup();
+
+    // Loaded open remote PR suppresses the local outage completely.
+    const remoteLoaded = render(
+      <PullRequestPollingHealthProvider snapshot={activeLocalOutage}>
+        <div className="pr-status-card">
+          <PrStatusCard pr={basePr()} now={NOW} remote />
+        </div>
+      </PullRequestPollingHealthProvider>,
+    );
+    expect(remoteLoaded.container.querySelector(".pr-status-card__notice")).toBeNull();
+    cleanup();
+
+    // Old-peer titled attach stub also suppresses local outage and keeps loaded presentation.
+    const remoteStub = render(
+      <PullRequestPollingHealthProvider snapshot={activeLocalOutage}>
+        <div className="pr-status-card">
+          <PrStatusCard
+            pr={attachStub({ title: "Peer PR on older build" })}
+            now={NOW}
+            remote
+          />
+        </div>
+      </PullRequestPollingHealthProvider>,
+    );
+    expect(remoteStub.container.querySelector(".pr-status-card__notice")).toBeNull();
+    expect(text(remoteStub.container, ".pr-status-card__status")).toContain("ready for review");
   });
 });
 

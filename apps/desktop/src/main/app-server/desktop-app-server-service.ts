@@ -507,6 +507,7 @@ import {
   type RefreshThreadPullRequestsRequest,
   type SetPullRequestPollingFocusRequest,
   type SetTranscriptPullRequestsRequest,
+  type PullRequestPollingHealthSnapshot,
   type TranscriptPullRequestStatuses,
   buildPullRequestStatusKey,
   type RefreshThreadPullRequestsResponse,
@@ -737,6 +738,7 @@ import {
   PR_AUTO_DISPATCH_BUDGET_CHANGED_EVENT_CHANNEL,
   BUNDLED_GIT_LFS_ADVISORY_EVENT_CHANNEL,
   GITHUB_PR_AUTHENTICATION_FAILURE_EVENT_CHANNEL,
+  GITHUB_PR_POLLING_HEALTH_EVENT_CHANNEL,
   GITHUB_PR_SAML_ENFORCEMENT_EVENT_CHANNEL,
   NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL,
 } from "../../shared/ipc";
@@ -10514,7 +10516,7 @@ class DesktopAppServerService {
                 : `PR #${candidatePr.number} (${prRepo}) cannot be watched because this thread does not have a primary workspace repository.`;
             } else {
               const fetchedAt = this.nextPrObservationTimestamp();
-              const { accepted } = this.rememberPrStatuses([candidatePr], fetchedAt, "pr-watch-auto-attach");
+              const { accepted } = this.rememberPrStatuses([candidatePr], fetchedAt, "pr-watch-auto-attach", { liveRead: true });
               void this.writePrStatusesToCache(accepted, fetchedAt).catch(() => undefined);
               overlay = await this.getOverlayStore().addThreadPullRequestReference({
                 backend,
@@ -10602,7 +10604,7 @@ class DesktopAppServerService {
           ...(attachedPr.explicitlyAttached ? { explicitlyAttached: true } : {}),
           ...(attachedPr.linkedDirectoryPaths?.length ? { linkedDirectoryPaths: attachedPr.linkedDirectoryPaths } : {}),
         }));
-        const { accepted } = this.rememberPrStatuses([canonicalHydrated], fetchedAt, "pr-watch-hydrate");
+        const { accepted } = this.rememberPrStatuses([canonicalHydrated], fetchedAt, "pr-watch-hydrate", { liveRead: true });
         void this.writePrStatusesToCache(accepted, fetchedAt).catch(() => undefined);
         const canonicalKey = getPrStatusKey(canonicalHydrated);
         currentPrEntry = this.prStatusRegistry.get(canonicalKey) ?? currentPrEntry;
@@ -11720,6 +11722,7 @@ class DesktopAppServerService {
       fetchedAtByKey?: ReadonlyMap<string, number>;
       transcriptOnlyPrs?: PrSummary[];
       deferTerminalTodoDismissal?: boolean;
+      liveRead?: boolean;
     } = {},
   ): PrStatusObservations {
     const accepted: PrSummary[] = [];
@@ -11732,6 +11735,7 @@ class DesktopAppServerService {
     const staleKeys: string[] = [];
     const labelChangedKeys: string[] = [];
     const endedChanged = new Set<string>();
+    let outageCheckedAtAdvanced = false;
     for (const observed of prs) {
       const normalized = stripPrLinkedDirectoryPaths(observed);
       const key = getPrStatusKey(normalized);
@@ -11778,10 +11782,22 @@ class DesktopAppServerService {
         // The cached ancestry proof for native stacks uses the exact base.
         if (pr.lifecycleState === "open" && pr.githubStack) stackBaseChanged.push(pr);
       }
+      const checkedAt = options.liveRead && prFetchedAt > 0
+        ? Math.max(current?.checkedAt ?? 0, prFetchedAt)
+        : current?.checkedAt;
+      if (
+        options.liveRead
+        && prFetchedAt > 0
+        && checkedAt !== current?.checkedAt
+        && this.prGraphqlClient?.getHostOutage(pr.provider)
+      ) {
+        outageCheckedAtAdvanced = true;
+      }
       this.prStatusRegistry.set(key, {
         ...current,
         pr,
         fetchedAt: prFetchedAt,
+        ...(checkedAt !== undefined ? { checkedAt } : {}),
       });
       accepted.push(pr);
     }
@@ -11791,7 +11807,29 @@ class DesktopAppServerService {
         .catch((error: unknown) => appServerLog.warn("thread dependency evaluation failed", { error: String(error) }));
     }
     const transcriptPrs = options.transcriptOnlyPrs ? [...accepted, ...options.transcriptOnlyPrs] : accepted;
-    this.transcriptPrSubscriptions.observe(transcriptPrs, fetchedAt, options.fetchedAtByKey);
+    if (options.liveRead && !outageCheckedAtAdvanced && options.transcriptOnlyPrs?.length) {
+      for (const pr of options.transcriptOnlyPrs) {
+        const key = getPrStatusKey(pr);
+        const prFetchedAt = options.fetchedAtByKey?.get(key) ?? fetchedAt;
+        if (
+          prFetchedAt > 0
+          && prFetchedAt > (this.transcriptPrSubscriptions.getCachedCheckedAt(key) ?? 0)
+          && this.prGraphqlClient?.getHostOutage(pr.provider)
+        ) {
+          outageCheckedAtAdvanced = true;
+          break;
+        }
+      }
+    }
+    this.transcriptPrSubscriptions.observe(transcriptPrs, fetchedAt, options.fetchedAtByKey, {
+      liveRead: options.liveRead,
+    });
+    if (outageCheckedAtAdvanced) {
+      // A poll that partially succeeded (for example batch 1 succeeded and batch 2
+      // or a status-context follow-up failed) triggers onOutageStateChange before
+      // rememberPrStatuses updates checkedAt. Republish once with the new times.
+      this.publishPullRequestPollingHealth();
+    }
     if (!options.deferTerminalTodoDismissal) {
       this.dismissTerminalPullRequestTodos(transcriptPrs);
     }
@@ -12472,7 +12510,9 @@ class DesktopAppServerService {
     if (attachment) this.prPollBackendByKey.set(target.prKey, attachment.backend);
     const known = this.prStatusRegistry.get(target.prKey);
     if (known && known.fetchedAt > (target.fetchedAt ?? 0)) {
-      this.transcriptPrSubscriptions.observe([known.pr], known.fetchedAt);
+      this.transcriptPrSubscriptions.observe([known.pr], known.fetchedAt, undefined, {
+        checkedAt: known.checkedAt,
+      });
       return { ...target, pr: known.pr, fetchedAt: known.fetchedAt };
     }
     return target;
@@ -12556,6 +12596,9 @@ class DesktopAppServerService {
               )),
           );
         },
+        onOutageStateChange: () => {
+          this.publishPullRequestPollingHealth();
+        },
         onRepositoryAccess: (event) => {
           const target = {
             kind: "github-repository" as const,
@@ -12587,6 +12630,42 @@ class DesktopAppServerService {
       });
     }
     return this.prGraphqlClient;
+  }
+
+  getPullRequestPollingHealth(): PullRequestPollingHealthSnapshot {
+    const outages = this.prGraphqlClient?.getActiveOutages() ?? [];
+    if (outages.length === 0) {
+      return { outagesByHost: {}, checkedAtByPrKey: {} };
+    }
+    const outagesByHost: PullRequestPollingHealthSnapshot["outagesByHost"] = {};
+    const affectedHosts = new Set<string>();
+    for (const outage of outages) {
+      const host = outage.host.toLowerCase();
+      outagesByHost[host] = outage;
+      affectedHosts.add(host);
+    }
+    const checkedAtByPrKey: Record<string, number> = this.transcriptPrSubscriptions.getCheckedAtByPrKey(
+      affectedHosts,
+    );
+    for (const [key, entry] of this.prStatusRegistry.entries()) {
+      if (entry.checkedAt === undefined || entry.checkedAt <= 0) continue;
+      const host = normalizePullRequestProvider(entry.pr.provider);
+      if (!affectedHosts.has(host)) continue;
+      const existing = checkedAtByPrKey[key] ?? 0;
+      if (entry.checkedAt > existing) {
+        checkedAtByPrKey[key] = entry.checkedAt;
+      }
+    }
+    return { outagesByHost, checkedAtByPrKey };
+  }
+
+  private publishPullRequestPollingHealth(): void {
+    const snapshot = this.getPullRequestPollingHealth();
+    for (const webContents of subscribersForChannel(GITHUB_PR_POLLING_HEALTH_EVENT_CHANNEL)) {
+      if (!webContents.isDestroyed()) {
+        webContents.send(GITHUB_PR_POLLING_HEALTH_EVENT_CHANNEL, snapshot);
+      }
+    }
   }
 
   private async readPrAutoDispatchBudgetConfig(): Promise<PrAutoDispatchBudgetConfig> {
@@ -13900,6 +13979,7 @@ class DesktopAppServerService {
       refreshed,
       fetchedAt,
       "auto-fix-enable",
+      { liveRead: true },
     );
     await this.writePrStatusesToCache(accepted, fetchedAt);
     await this.publishPullRequestStatusUpdates({
@@ -14000,7 +14080,7 @@ class DesktopAppServerService {
       return commitShas.length > 0 ? { ...pr, commitShas } : pr;
     });
 
-    const { changed, cacheChanged, stackBaseChanged } = this.rememberPrStatuses(merged, fetchedAt, "background-poll", { fetchedAtByKey, transcriptOnlyPrs });
+    const { changed, cacheChanged, stackBaseChanged } = this.rememberPrStatuses(merged, fetchedAt, "background-poll", { fetchedAtByKey, transcriptOnlyPrs, liveRead: true });
     const canonical = this.canonicalizePrs(merged);
     const changedKeys = new Set(changed.map(getPrStatusKey));
     const hasCurrentObservation = (pr: PrSummary) => {
@@ -16922,7 +17002,23 @@ class DesktopAppServerService {
     fetchedAt: number,
     fetchedAtByKey?: ReadonlyMap<string, number>,
   ): void {
-    this.transcriptPrSubscriptions.observe(prs, fetchedAt, fetchedAtByKey);
+    let outageCheckedAtAdvanced = false;
+    for (const pr of prs) {
+      const key = getPrStatusKey(pr);
+      const prFetchedAt = fetchedAtByKey?.get(key) ?? fetchedAt;
+      if (
+        prFetchedAt > 0
+        && prFetchedAt > (this.transcriptPrSubscriptions.getCachedCheckedAt(key) ?? 0)
+        && this.prGraphqlClient?.getHostOutage(pr.provider)
+      ) {
+        outageCheckedAtAdvanced = true;
+        break;
+      }
+    }
+    this.transcriptPrSubscriptions.observe(prs, fetchedAt, fetchedAtByKey, { liveRead: true });
+    if (outageCheckedAtAdvanced) {
+      this.publishPullRequestPollingHealth();
+    }
     this.dismissTerminalPullRequestTodos(prs);
   }
 

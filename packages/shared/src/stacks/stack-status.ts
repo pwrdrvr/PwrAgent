@@ -28,7 +28,8 @@ export type StackLayerBinding =
   | { role: "ambiguous" | "unbound" };
 
 export type StackLayerPullRequest = Pick<PrSummary, "number" | "lifecycleState" | "title" | "url"
-  | "state" | "checkState" | "checksStillRunning" | "reviewState" | "mergeState" | "mergeQueue" | "mergedAt">;
+  | "headRefName" | "createdAt" | "state" | "checkState" | "checksStillRunning" | "reviewState"
+  | "mergeState" | "mergeQueue" | "mergedAt">;
 
 export type StackLayer = {
   branch: string;

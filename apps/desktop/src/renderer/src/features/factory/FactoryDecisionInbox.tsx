@@ -131,7 +131,7 @@ function FactoryMergeLane(props: {
                     {stale ? `Stale · ${hostLabel} offline` : hostLabel}
                   </span>
                 ) : null}
-                {pr ? <FactoryPrChip url={pr[0]} number={Number(pr[4])} /> : null}
+                {pr ? <FactoryPrChip url={pr[0]} number={Number(pr[4])} remote={Boolean(hostLabel)} /> : null}
                 <strong className="factory-decision-card__title">{card.title}</strong>
                 {card.updatedAt ? (
                   <time className="factory-context" dateTime={new Date(card.updatedAt).toISOString()}>
@@ -352,7 +352,12 @@ function FactoryHandoffsSection(props: {
                 ) : isPolicy ? (
                   <span className="factory-preparation-num">Policy</span>
                 ) : item.prUrl ? (
-                  <FactoryPrChip url={item.prUrl} number={item.number} title={item.title} />
+                  <FactoryPrChip
+                    url={item.prUrl}
+                    number={item.number}
+                    title={item.title}
+                    remote={Boolean(item.hostLabel)}
+                  />
                 ) : (
                   <span className="factory-preparation-num">#{item.number}</span>
                 )}

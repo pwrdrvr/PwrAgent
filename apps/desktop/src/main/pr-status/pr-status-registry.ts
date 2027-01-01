@@ -3,6 +3,12 @@ import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 export type PrStatusRegistryEntry = {
   pr: PrSummary;
   fetchedAt: number;
+  /**
+   * In-memory timestamp (epoch ms) of the last successful live provider read
+   * in this session. Never seeded from persisted cache or overlay rows, so
+   * "Last checked …" reflects an actual check rather than the last status change.
+   */
+  checkedAt?: number;
   lastScheduledRefreshRequestedAt?: number;
   lastUserRefreshRequestedAt?: number;
 };

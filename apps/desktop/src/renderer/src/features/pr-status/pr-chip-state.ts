@@ -1,12 +1,20 @@
 import { describeMergeQueueState, isMergeQueueActive } from "@pwragent/shared/pr-merge-queue";
 import {
+  isPrDetailsUnloaded,
   isPrStatusUnknown,
   resolveCheckState,
   resolveLifecycleState,
+  type PrDetailsUnloadedOptions,
 } from "@pwragent/shared/pull-request-rollup";
 import { type PrSummary } from "@pwragent/shared/contracts/navigation";
 
-export { isPrStatusUnknown, resolveCheckState, resolveLifecycleState };
+export {
+  isPrDetailsUnloaded,
+  isPrStatusUnknown,
+  resolveCheckState,
+  resolveLifecycleState,
+  type PrDetailsUnloadedOptions,
+};
 
 /**
  * Shared reading of a `PrSummary`'s display state.
@@ -22,12 +30,18 @@ export type PrChipDotState =
   | "merged"
   | "closed";
 
-export function resolveChipState(pr: PrSummary): PrChipDotState {
+export function resolveChipState(
+  pr: PrSummary,
+  options?: PrDetailsUnloadedOptions,
+): PrChipDotState {
+  if (isPrDetailsUnloaded(pr, options)) {
+    return "unknown";
+  }
   const lifecycleState = resolveLifecycleState(pr);
   if (lifecycleState === "merged" || lifecycleState === "closed") {
     return lifecycleState;
   }
-  return resolveCheckState(pr);
+  return resolveCheckState(pr, options);
 }
 
 /**
@@ -53,8 +67,16 @@ export function resolvePrChipPresentation(
      * draft + merge conflict belong to those pills and are dropped here.
      */
     withStatusPills?: boolean;
-  },
+  } & PrDetailsUnloadedOptions,
 ): PrChipPresentation {
+  if (isPrDetailsUnloaded(pr, options)) {
+    return {
+      chipState: "unknown",
+      hasFailingChecksStillRunning: false,
+      isConflicting: false,
+      isDraft: false,
+    };
+  }
   // Draft and merge-conflict ride ALONGSIDE the check-state dot color rather
   // than replacing it: an OPEN draft keeps its real status color and gains a
   // separate affordance bar, and a conflict recolors the dot red (see the
@@ -63,10 +85,10 @@ export function resolvePrChipPresentation(
   const isOpen = resolveLifecycleState(pr) === "open";
   const surfaceAffordances = isOpen && !options?.withStatusPills;
   return {
-    chipState: resolveChipState(pr),
+    chipState: resolveChipState(pr, options),
     hasFailingChecksStillRunning:
       isOpen
-      && resolveCheckState(pr) === "failing"
+      && resolveCheckState(pr, options) === "failing"
       && pr.checksStillRunning === true,
     isConflicting: surfaceAffordances && pr.mergeState === "conflicting",
     isDraft: surfaceAffordances && pr.reviewState === "draft",
@@ -101,8 +123,11 @@ export function readPrChipModifierClasses(className: string): string[] {
  * separated by middots. Used verbatim as the chip's accessible name and as the
  * hover card's status line.
  */
-export function prStatusLabel(pr: PrSummary): string {
-  if (isPrStatusUnknown(pr)) {
+export function prStatusLabel(
+  pr: PrSummary,
+  options?: PrDetailsUnloadedOptions,
+): string {
+  if (isPrDetailsUnloaded(pr, options)) {
     return "status unknown";
   }
 
@@ -127,7 +152,7 @@ export function prStatusLabel(pr: PrSummary): string {
     parts.push(queue);
   }
 
-  parts.push(checkStateTooltipLabel(resolveCheckState(pr), pr.checksStillRunning));
+  parts.push(checkStateTooltipLabel(resolveCheckState(pr, options), pr.checksStillRunning));
   return parts.join(" · ");
 }
 
@@ -157,8 +182,11 @@ export function resolvePrChipQueueBadge(pr: PrSummary): PrChipQueueBadge | undef
  * The one-word lifecycle the dot color cannot say out loud. Draft outranks
  * "open" because it is the more specific fact about an open PR.
  */
-export function prPhaseLabel(pr: PrSummary): string | undefined {
-  if (isPrStatusUnknown(pr)) {
+export function prPhaseLabel(
+  pr: PrSummary,
+  options?: PrDetailsUnloadedOptions,
+): string | undefined {
+  if (isPrDetailsUnloaded(pr, options)) {
     return undefined;
   }
   const lifecycleState = resolveLifecycleState(pr);

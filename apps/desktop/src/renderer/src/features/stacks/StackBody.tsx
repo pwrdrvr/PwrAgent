@@ -4,8 +4,8 @@ import type { StackLayer, StackSummary } from "@pwragent/shared/stacks/stack-sta
 import { ThreadIcon } from "../../icons";
 import { PrChipFace } from "../pr-status/PrChipFace";
 import { prNumberLabel, prStackTimeLabel } from "../pr-status/pr-rollup";
+import { isPrDetailsUnloaded } from "@pwragent/shared/pull-request-rollup";
 import {
-  isPrStatusUnknown,
   prChipModifierClasses,
   prStatusLabel,
   resolveLifecycleState,
@@ -83,7 +83,7 @@ function readLayerPr(stack: StackSummary, layer: StackLayer, candidates: readonl
   const snapshot = layer.pullRequest;
   if (!snapshot) return undefined;
   const live = candidates.find((pr) => pr.number === snapshot.number && stackRepository(pr) === stack.repository);
-  if (live && (!isPrStatusUnknown(live) || !snapshot.lifecycleState)) return reconcileStackMerge(live, snapshot);
+  if (live && (!isPrDetailsUnloaded(live) || !snapshot.lifecycleState)) return reconcileStackMerge(live, snapshot);
   const [provider, repository] = stack.repository.split(":");
   const [org, repo] = repository?.split("/") ?? [];
   if (!provider || !org || !repo) return undefined;

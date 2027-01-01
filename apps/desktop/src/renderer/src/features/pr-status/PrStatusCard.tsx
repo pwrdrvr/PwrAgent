@@ -3,8 +3,13 @@ import type { CompactStackMembership } from "@pwragent/shared/stacks/stack-statu
 import { StackNavigationContext, StackNode } from "../stacks/StackBody";
 import { stackHoldLabel, stackRepository } from "../stacks/stack-pr-data";
 import { describeMergeQueueRemoval, mergeQueueNoun } from "@pwragent/shared/pr-merge-queue";
-import { buildPullRequestStatusKey, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
-import { BranchIcon } from "../../icons";
+import {
+  buildPullRequestStatusKey,
+  type NavigationThreadSummary,
+  type PrSummary,
+  type PullRequestHostOutage,
+} from "@pwragent/shared/contracts/navigation";
+import { AlertCircleIcon, BranchIcon } from "../../icons";
 import { DiffStat } from "../../lib/DiffStat";
 import { formatRunningDurationMs } from "../../lib/format-duration";
 import type { PrChipWatch } from "../pr-watches/useThreadPrWatchIndicators";
@@ -15,11 +20,15 @@ import { useForgeAutomationOpener, useThreadPrHandsOffMatch } from "../forge-aut
 import { splitPrBranch } from "./pr-branch-split";
 import { resolveThreadPrBranchDrifts } from "./thread-pr-branch-drift";
 import {
+  isPrDetailsUnloaded,
   prPhaseLabel,
   prStatusLabel,
   resolveChipState,
   resolveLifecycleState,
+  type PrDetailsUnloadedOptions,
 } from "./pr-chip-state";
+import { resolvePrStatusCardNotice } from "./pr-status-notice";
+import { usePullRequestPollingHealth } from "./pull-request-polling-health";
 
 /**
  * The PR chip's hover card.
@@ -28,15 +37,13 @@ import {
  * column, same eyebrow / headline / meter / section-row rhythm, same tokens.
  * Two structured hover cards in one app should read as one family.
  *
- * EVERY section below is conditional, and that is load-bearing rather than
- * defensive. Diff stats and timestamps are optional on `PrSummary` because a
- * federated peer may run a build that predates them, and because a PR that
- * reached a terminal lifecycle before this shipped will never gain them —
- * `collectPrPollTargets` drops terminal PRs from the poll rotation, so its
- * cached row is frozen. The card therefore has to look finished with any
- * subset present: no dashes, no "unknown", no empty section headers. Missing
- * counts are never rendered as zero; "not known" and "changes nothing" are
- * different claims and we only ever have evidence for the first.
+ * Sections below remain conditional because diff stats and timestamps are
+ * optional on `PrSummary` (an older federated peer or a pre-upgrade frozen
+ * terminal PR may legitimately omit them without being unread). Missing counts
+ * are never rendered as zero. When a PR has never been read in full from its
+ * forge, or its forge host is currently in an outage, the notice directly
+ * under the status line says so plainly instead of leaving the operator to
+ * wonder why data is missing or stale.
  */
 export type PrStatusCardBodyProps = {
   pr: PrSummary;
@@ -57,6 +64,12 @@ export type PrStatusCardBodyProps = {
   watchStopHint?: boolean;
   /** Injected by tests so age rows are deterministic. */
   now?: number;
+  /** Explicit outage override for tests/fixtures; defaults to polling health context/store. */
+  outage?: PullRequestHostOutage;
+  /** Explicit in-memory live check timestamp override; defaults to polling health context/store. */
+  checkedAt?: number;
+  /** Explicit peer-ownership override; defaults to PR status authority resolution. */
+  remote?: boolean;
   stack?: CompactStackMembership;
   stackThread?: NavigationThreadSummary;
   /**
@@ -73,9 +86,19 @@ export type PrStatusCardBodyProps = {
 export function PrStatusCardBody(props: PrStatusCardBodyProps) {
   const { pr } = props;
   const now = props.now ?? Date.now();
+  const pollingHealth = usePullRequestPollingHealth(pr, {
+    stackThread: props.stackThread,
+    remote: props.remote,
+  });
+  const remote = props.remote ?? pollingHealth.remote;
+  const outage = props.outage !== undefined ? props.outage : pollingHealth.outage;
+  const checkedAt = props.checkedAt !== undefined ? props.checkedAt : pollingHealth.checkedAt;
+  const unloadedOptions: PrDetailsUnloadedOptions = { checkedAt, remote };
   const title = pr.title?.trim();
-  const phase = prPhaseLabel(pr);
-  const dotState = resolveDotState(pr, props.withStatusPills === true);
+  const phase = prPhaseLabel(pr, unloadedOptions);
+  const dotState = resolveDotState(pr, props.withStatusPills === true, unloadedOptions);
+  const statusText = prStatusLabel(pr, unloadedOptions);
+  const notice = resolvePrStatusCardNotice({ pr, outage, checkedAt, remote, now });
   const changes = readPrChanges(pr);
   const timeline = readPrTimeline(pr, now);
   const branch = splitPrBranch(pr.headRefName);
@@ -128,8 +151,33 @@ export function PrStatusCardBody(props: PrStatusCardBodyProps) {
           aria-hidden="true"
           className={`pr-status-card__dot pr-status-card__dot--${dotState}`}
         />
-        <span>{prStatusLabel(pr)}</span>
+        <span>{statusText}</span>
       </div>
+      {notice ? (
+        <div
+          className={`pr-status-card__notice${
+            notice.kind === "outage" ? " pr-status-card__notice--outage" : ""
+          }`}
+        >
+          {notice.kind === "outage" ? (
+            <AlertCircleIcon
+              aria-hidden="true"
+              className="pr-status-card__notice-icon"
+              size={11}
+            />
+          ) : null}
+          <span className="pr-status-card__notice-text">
+            {notice.kind === "outage" ? (
+              <>
+                <span className="pr-status-card__notice-lead">{notice.lead}</span>{" "}
+                <span className="pr-status-card__notice-detail">{notice.detail}</span>
+              </>
+            ) : (
+              <span className="pr-status-card__notice-detail">{notice.detail}</span>
+            )}
+          </span>
+        </div>
+      ) : null}
       {labels.length > 0 ? (
         <ul className="pr-status-card__labels" aria-label="Labels">
           {labels.map((label) => {
@@ -267,8 +315,15 @@ export function PrStatusCard(props: PrStatusCardBodyProps) {
   return <PrStatusCardBody {...props} />;
 }
 
-function resolveDotState(pr: PrSummary, withStatusPills: boolean): string {
-  const chipState = resolveChipState(pr);
+function resolveDotState(
+  pr: PrSummary,
+  withStatusPills: boolean,
+  options?: PrDetailsUnloadedOptions,
+): string {
+  if (isPrDetailsUnloaded(pr, options)) {
+    return "unknown";
+  }
+  const chipState = resolveChipState(pr, options);
   const isOpen = resolveLifecycleState(pr) === "open";
   if (isOpen && !withStatusPills && pr.mergeState === "conflicting") {
     return "conflicting";

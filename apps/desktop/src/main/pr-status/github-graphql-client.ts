@@ -8,12 +8,20 @@ import {
 } from "@pwragent/shared/forge-hosts";
 import { isGithubEnterpriseLogin } from "@pwragent/shared/github-enterprise-hosts";
 import {
+  recorder as appObservabilityRecorder,
+  type GithubHostKind,
+  type GithubPollingOperation,
+  type GithubPollingTelemetryEvent,
+  type GithubSlowModeFailureKind,
+} from "@pwragent/shared/app-observability";
+import {
   resolvePullRequestIdentity,
   type PrLifecycleState,
   type PrGithubStack,
   type PrMergeMethod,
   type PrMergeQueueStatus,
   type PrSummary,
+  type PullRequestHostOutage,
 } from "@pwragent/shared/contracts/navigation";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { getMainLogger } from "../log";
@@ -1002,6 +1010,37 @@ function isTransportFailure(error: unknown): boolean {
   return !candidate?.response && !candidate?.headers && !candidate?.errors;
 }
 
+/**
+ * Classify a retryable GitHub GraphQL failure into one of three content-free
+ * causes: dropped connection / unreachable, rate limit, or server error.
+ * Transport failures are checked first because Octokit stamps them status 500.
+ */
+export function classifyGithubPollingFailure(error: unknown): GithubSlowModeFailureKind {
+  if (isTransportFailure(error)) {
+    return "unreachable";
+  }
+  const status = readErrorStatus(error);
+  const headers = readErrorHeaders(error);
+  if (status === 429) {
+    return "rate_limited";
+  }
+  if (status === 403 && headers["x-ratelimit-remaining"] === "0") {
+    return "rate_limited";
+  }
+  if (status !== undefined && status >= 500) {
+    return "server_error";
+  }
+  const retryAfter = Number(headers["retry-after"]);
+  if (Number.isFinite(retryAfter) && retryAfter > 0) {
+    return "rate_limited";
+  }
+  return status === undefined ? "unreachable" : "server_error";
+}
+
+function githubHostKind(host: string): GithubHostKind {
+  return normalizeGithubHost(host) === "github.com" ? "github.com" : "github_enterprise";
+}
+
 function readErrorHeaders(error: unknown): Record<string, string> {
   const candidate = error as
     | {
@@ -1080,6 +1119,10 @@ export type GithubGraphqlPrClientOptions = {
   batchSize?: number;
   onRepositoryAccess?: (event: GithubRepositoryAccessEvent) => void;
   onAuthenticationFailure?: (event: GithubAuthenticationFailureEvent) => void;
+  /** Fired whenever a host enters an outage, changes outage reason, or recovers. */
+  onOutageStateChange?: (outages: PullRequestHostOutage[]) => void;
+  /** Content-free polling/slow-mode telemetry sink; defaults to the installed OTLP recorder. */
+  onTelemetry?: (event: GithubPollingTelemetryEvent) => void;
 };
 
 export type GithubRepositoryAccessEvent = {
@@ -1115,6 +1158,15 @@ type HostClientState = {
    * of the same outage and must not lengthen the wait again.
    */
   outageEpoch: number;
+  /**
+   * Steady outage record for UI notices: starts at the first failed request
+   * cycle and ends only on `recordRequestSuccess`, so retries and reconnect
+   * probes do not flicker the notice off between attempts.
+   */
+  outage?: {
+    reason: GithubSlowModeFailureKind;
+    startedAt: number;
+  };
   reconnectBypassAvailable: boolean;
   lastNetworkReconnectAt: number;
   repositoryNameTokenRetryAt: number;
@@ -1146,6 +1198,12 @@ export class GithubGraphqlPrClient {
   private readonly onAuthenticationFailure:
     | NonNullable<GithubGraphqlPrClientOptions["onAuthenticationFailure"]>
     | undefined;
+  private readonly onOutageStateChange:
+    | NonNullable<GithubGraphqlPrClientOptions["onOutageStateChange"]>
+    | undefined;
+  private readonly onTelemetry:
+    | NonNullable<GithubGraphqlPrClientOptions["onTelemetry"]>
+    | undefined;
   private readonly hostStates = new Map<string, HostClientState>();
   private readonly repositoryNameLookups = new Map<string, Promise<void>>();
 
@@ -1160,6 +1218,8 @@ export class GithubGraphqlPrClient {
     this.batchSize = Math.max(1, options.batchSize ?? GITHUB_PR_BATCH_SIZE);
     this.onRepositoryAccess = options.onRepositoryAccess;
     this.onAuthenticationFailure = options.onAuthenticationFailure;
+    this.onOutageStateChange = options.onOutageStateChange;
+    this.onTelemetry = options.onTelemetry;
   }
 
   private stateForHost(host: string): HostClientState {
@@ -1204,6 +1264,28 @@ export class GithubGraphqlPrClient {
     return remainingMs > 0
       ? { until: this.now() + remainingMs, unanswered: state.consecutiveTransportFailures > 0 }
       : undefined;
+  }
+
+  /**
+   * Steady outage state for `host`, or undefined when healthy. Unlike
+   * `getCooldown()`, this remains active across retry windows and reconnect
+   * probes until a real GitHub response clears it.
+   */
+  getHostOutage(host?: string): PullRequestHostOutage | undefined {
+    const canonical = normalizeGithubHost(host);
+    const outage = this.hostStates.get(canonical)?.outage;
+    return outage ? { host: canonical, reason: outage.reason, startedAt: outage.startedAt } : undefined;
+  }
+
+  /** Every GitHub host currently in an outage. */
+  getActiveOutages(): PullRequestHostOutage[] {
+    const outages: PullRequestHostOutage[] = [];
+    for (const [host, state] of this.hostStates.entries()) {
+      if (state.outage) {
+        outages.push({ host, reason: state.outage.reason, startedAt: state.outage.startedAt });
+      }
+    }
+    return outages;
   }
 
   /** No cooldown is ever set longer than the maximum; more means the clock went back. */
@@ -1277,12 +1359,13 @@ export class GithubGraphqlPrClient {
       if (requireReconnectBypass && !bypassFailureBackoff) {
         continue;
       }
-      if (!bypassFailureBackoff && this.deferForFailureBackoff(host, "PR poll")) {
+      if (!bypassFailureBackoff && this.deferForFailureBackoff(host, "PR poll", "pr_poll")) {
         continue;
       }
       const token = await this.resolveToken(host);
       if (!token) {
         state.reconnectBypassAvailable ||= bypassFailureBackoff;
+        this.emitPollTelemetry(host, "pr_poll", "no_token");
         graphqlLog.debug("skipping PR poll: no GitHub token from gh", { host });
         continue;
       }
@@ -1307,7 +1390,10 @@ export class GithubGraphqlPrClient {
   ): Promise<GithubTerminalNode | undefined> {
     const host = normalizeGithubHost(ref.host);
     const token = await this.resolveToken(host);
-    if (!token) return undefined;
+    if (!token) {
+      this.emitPollTelemetry(host, "terminal_details", "no_token");
+      return undefined;
+    }
     const data = await this.runBatchQuery(
       {
         query: PR_TERMINAL_DETAILS_QUERY,
@@ -1317,6 +1403,8 @@ export class GithubGraphqlPrClient {
       host,
       1,
       [ref],
+      false,
+      "terminal_details",
     );
     const repository = data?.repository as
       | { pullRequest?: GithubTerminalNode | null }
@@ -1341,6 +1429,7 @@ export class GithubGraphqlPrClient {
     return this.fetchAliasedPullRequestLists({
       refs,
       label: "branch PR lookup",
+      telemetryOperation: "branch_lookup",
       buildQuery: buildBranchPrQuery,
       keyFor: branchRefKey,
       readNodes: (repository) =>
@@ -1359,6 +1448,7 @@ export class GithubGraphqlPrClient {
     return this.fetchAliasedPullRequestLists({
       refs,
       label: "commit PR lookup",
+      telemetryOperation: "commit_lookup",
       buildQuery: buildCommitPrQuery,
       keyFor: commitRefKey,
       readNodes: (repository) =>
@@ -1415,12 +1505,13 @@ export class GithubGraphqlPrClient {
     host: string,
     refs: Array<Pick<BranchRef, "host" | "owner" | "repo">>,
   ): Promise<void> {
-    if (this.deferForFailureBackoff(host, "repository name lookup")) {
+    if (this.deferForFailureBackoff(host, "repository name lookup", "repository_names")) {
       return;
     }
     const token = await this.resolveToken(host);
     if (!token) {
       this.stateForHost(host).repositoryNameTokenRetryAt = this.now() + REPOSITORY_NAME_TOKEN_RETRY_MS;
+      this.emitPollTelemetry(host, "repository_names", "no_token");
       graphqlLog.debug("skipping repository name lookup: no GitHub token from gh", { host });
       return;
     }
@@ -1431,6 +1522,8 @@ export class GithubGraphqlPrClient {
         host,
         batch.length,
         batch,
+        false,
+        "repository_names",
       );
       if (!data) continue;
       batch.forEach((ref, index) => {
@@ -1450,6 +1543,7 @@ export class GithubGraphqlPrClient {
   private async fetchAliasedPullRequestLists<R extends Pick<BranchRef, "host" | "owner" | "repo">>(params: {
     refs: R[];
     label: string;
+    telemetryOperation: GithubPollingOperation;
     buildQuery: (refs: R[]) => { query: string; variables: Record<string, string | number> };
     keyFor: (ref: R) => string;
     readNodes: (repository: object) => (GraphqlPrNode | null)[] | null | undefined;
@@ -1464,13 +1558,14 @@ export class GithubGraphqlPrClient {
       const bypassFailureBackoff = this.consumeReconnectBypass(host);
       if (
         !bypassFailureBackoff
-        && this.deferForFailureBackoff(host, params.label)
+        && this.deferForFailureBackoff(host, params.label, params.telemetryOperation)
       ) {
         continue;
       }
       const token = await this.resolveToken(host);
       if (!token) {
         state.reconnectBypassAvailable ||= bypassFailureBackoff;
+        this.emitPollTelemetry(host, params.telemetryOperation, "no_token");
         graphqlLog.debug(`skipping ${params.label}: no GitHub token from gh`, { host });
         continue;
       }
@@ -1484,6 +1579,7 @@ export class GithubGraphqlPrClient {
           batch.length,
           batch,
           bypassNextBatchBackoff,
+          params.telemetryOperation,
         );
         bypassNextBatchBackoff = false;
         if (!data) {
@@ -1610,6 +1706,9 @@ export class GithubGraphqlPrClient {
           token,
           host,
           batch.length,
+          undefined,
+          false,
+          "status_contexts",
         );
         if (!data) {
           continue;
@@ -1676,10 +1775,11 @@ export class GithubGraphqlPrClient {
     refCount: number,
     repositoryRefs?: Array<Pick<BranchRef, "host" | "owner" | "repo"> & { branch?: string }>,
     bypassFailureBackoff = false,
+    telemetryOperation: GithubPollingOperation = "branch_lookup",
   ): Promise<Record<string, unknown> | undefined> {
     if (
       !bypassFailureBackoff
-      && this.deferForFailureBackoff(host, "PR batch")
+      && this.deferForFailureBackoff(host, "PR batch", telemetryOperation)
     ) {
       return undefined;
     }
@@ -1697,12 +1797,20 @@ export class GithubGraphqlPrClient {
           unknown
         >;
         this.recordRequestSuccess(host);
+        this.emitPollTelemetry(host, telemetryOperation, "ok", {
+          attempts: attempt,
+          ...(bypassFailureBackoff ? { reconnectBypass: true } : {}),
+        });
         return data;
       } catch (error) {
         const partial = (error as { data?: Record<string, unknown> } | null)?.data;
         this.notifySamlEnforcement(error, repositoryRefs, partial);
         if (partial) {
           this.recordRequestSuccess(host);
+          this.emitPollTelemetry(host, telemetryOperation, "partial", {
+            attempts: attempt,
+            ...(bypassFailureBackoff ? { reconnectBypass: true } : {}),
+          });
           graphqlLog.debug("PR batch returned partial data", {
             host,
             refCount,
@@ -1713,6 +1821,13 @@ export class GithubGraphqlPrClient {
 
         const delay = retryDelayMs(error, attempt);
         if (delay === null || attempt === maxAttempts) {
+          const failureKind = delay === null ? "non_retryable" : classifyGithubPollingFailure(error);
+          this.emitPollTelemetry(host, telemetryOperation, "error", {
+            failureKind,
+            attempts: attempt,
+            retryable: delay !== null,
+            ...(bypassFailureBackoff ? { reconnectBypass: true } : {}),
+          });
           const failureBackoff = this.recordRequestCompletion(host, delay, error, startedEpoch);
           graphqlLog.warn("PR batch failed", {
             host,
@@ -1738,7 +1853,7 @@ export class GithubGraphqlPrClient {
   ): Promise<PrSummary[]> {
     if (
       !bypassFailureBackoff
-      && this.deferForFailureBackoff(host, "PR poll batch")
+      && this.deferForFailureBackoff(host, "PR poll batch", "pr_poll")
     ) {
       return [];
     }
@@ -1751,6 +1866,10 @@ export class GithubGraphqlPrClient {
       try {
         data = (await this.runRequest(query, variables, token, host)) as BatchedPrResponse;
         this.recordRequestSuccess(host);
+        this.emitPollTelemetry(host, "pr_poll", "ok", {
+          attempts: attempt,
+          ...(bypassFailureBackoff ? { reconnectBypass: true } : {}),
+        });
         break;
       } catch (error) {
         // A GraphQL-level error still carries whatever aliases DID resolve.
@@ -1759,6 +1878,10 @@ export class GithubGraphqlPrClient {
         this.notifySamlEnforcement(error, refs, partial);
         if (partial) {
           this.recordRequestSuccess(host);
+          this.emitPollTelemetry(host, "pr_poll", "partial", {
+            attempts: attempt,
+            ...(bypassFailureBackoff ? { reconnectBypass: true } : {}),
+          });
           graphqlLog.debug("PR poll batch returned partial data", {
             host,
             refCount: refs.length,
@@ -1771,6 +1894,13 @@ export class GithubGraphqlPrClient {
 
         const delay = retryDelayMs(error, attempt);
         if (delay === null || attempt === maxAttempts) {
+          const failureKind = delay === null ? "non_retryable" : classifyGithubPollingFailure(error);
+          this.emitPollTelemetry(host, "pr_poll", "error", {
+            failureKind,
+            attempts: attempt,
+            retryable: delay !== null,
+            ...(bypassFailureBackoff ? { reconnectBypass: true } : {}),
+          });
           const failureBackoff = this.recordRequestCompletion(host, delay, error, startedEpoch);
           graphqlLog.warn("PR poll batch failed", {
             host,
@@ -1828,12 +1958,17 @@ export class GithubGraphqlPrClient {
     return prs;
   }
 
-  private deferForFailureBackoff(host: string, operation: string): boolean {
+  private deferForFailureBackoff(
+    host: string,
+    operation: string,
+    telemetryOperation: GithubPollingOperation,
+  ): boolean {
     const state = this.stateForHost(host);
     const retryInMs = this.cooldownRemainingMs(state);
     if (retryInMs <= 0) {
       return false;
     }
+    this.emitPollTelemetry(host, telemetryOperation, "deferred");
     graphqlLog.debug("GitHub request deferred during slow mode", {
       host,
       operation,
@@ -1868,7 +2003,12 @@ export class GithubGraphqlPrClient {
     const state = this.stateForHost(host);
     const now = this.now();
     const transport = isTransportFailure(error);
-    if (state.outageEpoch === startedEpoch) {
+    const reason = classifyGithubPollingFailure(error);
+    const hadOutage = state.outage !== undefined;
+    const previousReason = state.outage?.reason;
+    const previousUntil = state.failureBackoffUntil;
+    const epochAdvanced = state.outageEpoch === startedEpoch;
+    if (epochAdvanced) {
       state.outageEpoch += 1;
       if (transport) {
         state.consecutiveTransportFailures += 1;
@@ -1886,13 +2026,48 @@ export class GithubGraphqlPrClient {
         retryDelay,
         exponentialDelay,
       );
-    } else if (!transport) {
-      // Same outage, but GitHub's own requested wait still has to be honored.
+      state.outage = state.outage
+        ? { ...state.outage, reason }
+        : { reason, startedAt: now };
+    } else if (!transport && state.outage) {
+      // Same outage, and GitHub's own requested wait still has to be honored.
+      // Never resurrect an outage that a newer request already cleared.
       state.failureBackoffUntil = now + Math.max(this.cooldownRemainingMs(state), retryDelay);
+      state.outage = { ...state.outage, reason };
+    }
+    const backoffMs = this.cooldownRemainingMs(state);
+    const consecutiveFailures = state.consecutiveRetryableFailures + state.consecutiveTransportFailures;
+    const hostKind = githubHostKind(host);
+    if (!hadOutage && state.outage) {
+      this.emitTelemetry({
+        kind: "slow_mode",
+        hostKind,
+        transition: "entered",
+        failureKind: state.outage.reason,
+        waitMs: backoffMs,
+        consecutiveFailures,
+        activeHosts: this.activeSlowModeHostCount(hostKind),
+      });
+      this.notifyOutageStateChange();
+    } else if (hadOutage && state.outage) {
+      if (epochAdvanced || state.failureBackoffUntil > previousUntil) {
+        this.emitTelemetry({
+          kind: "slow_mode",
+          hostKind,
+          transition: "extended",
+          failureKind: state.outage.reason,
+          waitMs: backoffMs,
+          consecutiveFailures,
+          activeHosts: this.activeSlowModeHostCount(hostKind),
+        });
+      }
+      if (previousReason !== state.outage.reason) {
+        this.notifyOutageStateChange();
+      }
     }
     return {
-      backoffMs: this.cooldownRemainingMs(state),
-      consecutiveFailures: state.consecutiveRetryableFailures + state.consecutiveTransportFailures,
+      backoffMs,
+      consecutiveFailures,
     };
   }
 
@@ -1900,7 +2075,8 @@ export class GithubGraphqlPrClient {
     const state = this.stateForHost(host);
     state.reconnectBypassAvailable = false;
     const failedCycles = state.consecutiveRetryableFailures + state.consecutiveTransportFailures;
-    if (failedCycles === 0 && state.failureBackoffUntil === 0) {
+    const previousOutage = state.outage;
+    if (failedCycles === 0 && state.failureBackoffUntil === 0 && !previousOutage) {
       return;
     }
     graphqlLog.info("GitHub requests leaving slow mode", {
@@ -1910,7 +2086,69 @@ export class GithubGraphqlPrClient {
     state.consecutiveRetryableFailures = 0;
     state.consecutiveTransportFailures = 0;
     state.failureBackoffUntil = 0;
+    state.outage = undefined;
     state.outageEpoch += 1;
+    if (previousOutage) {
+      const hostKind = githubHostKind(host);
+      this.emitTelemetry({
+        kind: "slow_mode",
+        hostKind,
+        transition: "exited",
+        failureKind: previousOutage.reason,
+        durationMs: Math.max(0, this.now() - previousOutage.startedAt),
+        failedCycles,
+        activeHosts: this.activeSlowModeHostCount(hostKind),
+      });
+      this.notifyOutageStateChange();
+    }
+  }
+
+  private activeSlowModeHostCount(hostKind: GithubHostKind): number {
+    let count = 0;
+    for (const [host, state] of this.hostStates.entries()) {
+      if (state.outage && githubHostKind(host) === hostKind) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private emitPollTelemetry(
+    host: string,
+    operation: GithubPollingOperation,
+    outcome: Extract<GithubPollingTelemetryEvent, { kind: "poll" }>["outcome"],
+    extra?: Omit<Extract<GithubPollingTelemetryEvent, { kind: "poll" }>, "kind" | "hostKind" | "operation" | "outcome">,
+  ): void {
+    this.emitTelemetry({
+      kind: "poll",
+      hostKind: githubHostKind(host),
+      operation,
+      outcome,
+      ...extra,
+    });
+  }
+
+  private emitTelemetry(event: GithubPollingTelemetryEvent): void {
+    try {
+      if (this.onTelemetry) {
+        this.onTelemetry(event);
+      } else {
+        appObservabilityRecorder?.recordGithubPolling?.(event);
+      }
+    } catch {
+      // Telemetry failures must never disrupt GitHub polling.
+    }
+  }
+
+  private notifyOutageStateChange(): void {
+    if (!this.onOutageStateChange) return;
+    try {
+      this.onOutageStateChange(this.getActiveOutages());
+    } catch (error) {
+      graphqlLog.warn("failed to publish GitHub outage state", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   private notifySamlEnforcement(

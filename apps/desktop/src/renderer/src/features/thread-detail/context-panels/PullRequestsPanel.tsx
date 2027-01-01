@@ -17,6 +17,7 @@ import {
 } from "../../pr-status/DetachPullRequestWarning";
 import { WorkflowNavigation } from "../../workflows/workflow-navigation";
 import { PrChip } from "../../pr-status/PrChip";
+import { usePullRequestPollingHealth } from "../../pr-status/pull-request-polling-health";
 import { PullRequestArtifactsSection } from "../../pr-status/PullRequestArtifactsSection";
 import { useThreadPullRequestMerge } from "../../pr-status/pull-request-merge-context";
 import { openExternalUrl } from "../../../lib/open-external-url";
@@ -32,6 +33,7 @@ import {
 } from "../../pr-watches/useThreadPrWatchIndicators";
 import { RailStatusChip, type RailChipTone } from "./RailStatusChip";
 import { orderPullRequestSet } from "@pwragent/shared/pull-request-review";
+import { resolveCheckState, resolveLifecycleState } from "@pwragent/shared/pull-request-rollup";
 import { StackRailCard } from "../../stacks/StackBody";
 import { useSelectedStackDetails } from "../../stacks/useSelectedStackDetails";
 
@@ -229,7 +231,6 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
           {prs.map((pr) => {
             const lifecycle = resolveLifecycleState(pr);
             const isOpen = lifecycle === "open";
-            const checkState = resolveCheckState(pr);
             const statusKey = buildPullRequestStatusKey(pr);
             const prWatches = watches?.filter((watch) => watch.prKey === statusKey) ?? NO_WATCHES;
             const stackMember = stackIndex?.forPr(pr);
@@ -272,16 +273,7 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
                   ) : null}
                   {held ? <RailStatusChip tone="warning">{describeStackAutomationBlock(held, " · ")}</RailStatusChip> : null}
                   {isOpen && !held ? (
-                    <RailStatusChip
-                      tone={checkTone(checkState)}
-                      alert={checkState === "failing"}
-                      blink={
-                        checkState === "failing"
-                        && pr.checksStillRunning === true
-                      }
-                    >
-                      {checkLabel(checkState, pr.checksStillRunning)}
-                    </RailStatusChip>
+                    <PullRequestCheckStatusPill pr={pr} thread={props.thread} />
                   ) : null}
                 </p>
                 <p className="rail-card__title" title={prTitle(pr)}>
@@ -352,6 +344,25 @@ export const PullRequestsPanel = memo(function PullRequestsPanel(props: PullRequ
   );
 });
 
+function PullRequestCheckStatusPill(props: {
+  pr: PrSummary;
+  thread: NavigationThreadSummary;
+}) {
+  const { checkedAt, remote } = usePullRequestPollingHealth(props.pr, {
+    stackThread: props.thread,
+  });
+  const checkState = resolveCheckState(props.pr, { checkedAt, remote });
+  return (
+    <RailStatusChip
+      tone={checkTone(checkState)}
+      alert={checkState === "failing"}
+      blink={checkState === "failing" && props.pr.checksStillRunning === true}
+    >
+      {checkLabel(checkState, props.pr.checksStillRunning)}
+    </RailStatusChip>
+  );
+}
+
 function prKey(pr: PrSummary): string {
   return `${pr.provider}/${pr.org}/${pr.repo}#${pr.number}`;
 }
@@ -393,27 +404,4 @@ function checkLabel(
     case "unknown":
       return "Status unknown";
   }
-}
-
-function resolveLifecycleState(pr: PrSummary): NonNullable<PrSummary["lifecycleState"]> {
-  if (pr.lifecycleState) {
-    return pr.lifecycleState;
-  }
-  if (pr.state === "merged" || pr.state === "closed") {
-    return pr.state;
-  }
-  return "open";
-}
-
-function resolveCheckState(pr: PrSummary): CheckState {
-  const state = pr.checkState ?? pr.state;
-  if (
-    state === "passing"
-    || state === "failing"
-    || state === "pending"
-    || state === "unknown"
-  ) {
-    return state;
-  }
-  return "unknown";
 }

@@ -16,6 +16,8 @@ const REFRESH_RETRY_MS = 15_000;
 type CachedPr = {
   pr: PrSummary;
   fetchedAt: number;
+  /** In-memory timestamp of the last live provider read for this PR in this session. */
+  checkedAt?: number;
   subscribers: Map<number, boolean>;
   visibleCount: number;
   eviction?: ReturnType<typeof setTimeout>;
@@ -161,6 +163,25 @@ export class TranscriptPrSubscriptions {
     return cached && cached.fetchedAt > 0 ? { pr: cached.pr, fetchedAt: cached.fetchedAt } : undefined;
   }
 
+  /** In-memory timestamp of the last live provider read for this PR in this session. */
+  getCachedCheckedAt(prKey: string): number | undefined {
+    const cached = this.cache.get(prKey);
+    return cached && !cached.notPullRequest && cached.checkedAt !== undefined && cached.checkedAt > 0
+      ? cached.checkedAt
+      : undefined;
+  }
+
+  /** In-memory live check timestamps for subscribed/cached transcript PRs on the given hosts. */
+  getCheckedAtByPrKey(hosts?: ReadonlySet<string>): Record<string, number> {
+    const checkedAtByPrKey: Record<string, number> = {};
+    for (const [key, cached] of this.cache.entries()) {
+      if (cached.checkedAt === undefined || cached.checkedAt <= 0 || cached.notPullRequest) continue;
+      if (hosts && !hosts.has(cached.pr.provider.toLowerCase())) continue;
+      checkedAtByPrKey[key] = cached.checkedAt;
+    }
+    return checkedAtByPrKey;
+  }
+
   /** The scheduler's normal linear pass over distinct active PRs, never DOM nodes. */
   targets(): PrPollTarget[] {
     const targets: PrPollTarget[] = [];
@@ -227,13 +248,25 @@ export class TranscriptPrSubscriptions {
     };
   }
 
-  observe(prs: PrSummary[], fetchedAt: number, fetchedAtByKey?: ReadonlyMap<string, number>): void {
+  observe(
+    prs: PrSummary[],
+    fetchedAt: number,
+    fetchedAtByKey?: ReadonlyMap<string, number>,
+    options?: { liveRead?: boolean; checkedAt?: number },
+  ): void {
     const updates = new Map<number, TranscriptPullRequestStatuses>();
     for (const pr of prs) {
       const key = buildPullRequestStatusKey(pr);
       const prFetchedAt = fetchedAtByKey?.get(key) ?? fetchedAt;
       const cached = this.cache.get(key);
-      if (!cached || prFetchedAt <= cached.fetchedAt) continue;
+      if (!cached) continue;
+      const liveCheckedAt = options?.liveRead
+        ? (prFetchedAt > 0 ? prFetchedAt : undefined)
+        : (options?.checkedAt !== undefined && options.checkedAt > 0 ? options.checkedAt : undefined);
+      if (liveCheckedAt !== undefined && liveCheckedAt > (cached.checkedAt ?? 0)) {
+        cached.checkedAt = liveCheckedAt;
+      }
+      if (prFetchedAt <= cached.fetchedAt) continue;
       cached.pr = pr;
       cached.fetchedAt = prFetchedAt;
       // Inverted ownership index: touch only windows subscribed to this PR.

@@ -50,6 +50,7 @@ function useStablePrSummary(pr: PrSummary | undefined): PrSummary | undefined {
  */
 function FactoryOffboardPrChip(props: {
   fallback: PrSummary;
+  remote?: boolean;
   onHoverChange?: (hovered: boolean) => void;
 }) {
   const statusKey = buildPullRequestStatusKey(props.fallback);
@@ -79,6 +80,7 @@ function FactoryOffboardPrChip(props: {
         pr={stablePr}
         showRepoPrefix={false}
         onOpen={openExternalUrl}
+        remote={props.remote}
         onVisibilityChange={onVisibilityChange}
       />
     </span>
@@ -104,6 +106,8 @@ export function FactoryPrChip(props: {
   number?: number;
   title?: string;
   summary?: PrSummary;
+  /** True when the item is owned by a remote federation peer (never apply local outage state). */
+  remote?: boolean;
   /** Observation timestamp (epoch ms) for independent non-board surfaces such as Delivery Loop reads. */
   observedAt?: number;
   /** The pointer moved onto or off the chip: a row with its own hover card yields to the PR card. */
@@ -143,7 +147,13 @@ export function FactoryPrChip(props: {
     if (!fallback) {
       return props.number !== undefined ? <span className="factory-pr-ref">#{props.number}</span> : null;
     }
-    return <FactoryOffboardPrChip fallback={fallback} onHoverChange={props.onHoverChange} />;
+    return (
+      <FactoryOffboardPrChip
+        fallback={fallback}
+        remote={props.remote}
+        onHoverChange={props.onHoverChange}
+      />
+    );
   }
 
   const onHoverChange = props.onHoverChange;
@@ -157,13 +167,26 @@ export function FactoryPrChip(props: {
       onMouseEnter={onHoverChange ? () => onHoverChange(true) : undefined}
       onMouseLeave={onHoverChange ? () => onHoverChange(false) : undefined}
     >
-      <PrChip pr={stablePr} showRepoPrefix={false} onOpen={openExternalUrl} />
+      <PrChip pr={stablePr} showRepoPrefix={false} onOpen={openExternalUrl} remote={props.remote} />
     </span>
   );
 }
 
 function stopPropagation(event: MouseEvent): void {
   event.stopPropagation();
+}
+
+/**
+ * True when a Factory row belongs solely to a federated remote peer (never
+ * apply this machine's local GitHub polling outage to its PR hover card).
+ */
+export function isFactoryRowRemotePeer(row: {
+  pr?: { localState?: { threads: readonly { instanceId?: string }[] } };
+}): boolean {
+  const threads = row.pr?.localState?.threads;
+  if (!threads?.length) return false;
+  return threads.some((thread) => Boolean(thread.instanceId))
+    && !threads.some((thread) => !thread.instanceId);
 }
 
 /**
