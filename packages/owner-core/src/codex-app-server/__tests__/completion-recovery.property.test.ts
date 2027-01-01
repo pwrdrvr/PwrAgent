@@ -105,7 +105,11 @@ describe("Codex completion recovery pure invariants", () => {
               || turn.status === "failed"
               || turn.status === "interrupted"
               || turn.status === "cancelled";
-            if (!settled || (turn.hasEnteredReview && !turn.hasExitedReview)) {
+            const terminalAborted =
+              turn.status === "failed"
+              || turn.status === "interrupted"
+              || turn.status === "cancelled";
+            if (!settled || (!terminalAborted && turn.hasEnteredReview && !turn.hasExitedReview)) {
               open.add(turn.id);
             }
           }
@@ -277,5 +281,67 @@ describe("Codex completion recovery pure invariants", () => {
       workersRepaired: true,
     });
     expect(next).toBe("turn-0");
+  });
+
+  it("does not permanently pin cursor on failed, interrupted, or cancelled native reviews without exitedReviewMode", () => {
+    for (const status of ["failed", "interrupted", "cancelled"] as const) {
+      const next = computeNextCodexArtifactCursor({
+        previousCoveredTurnId: "turn-0",
+        coverage: {
+          complete: true,
+          matchedCursor: true,
+          scannedTurns: [
+            {
+              id: "turn-aborted-review",
+              status,
+              hasEnteredReview: true,
+              hasExitedReview: false,
+            },
+            {
+              id: "turn-after",
+              status: "completed",
+              hasEnteredReview: false,
+              hasExitedReview: false,
+            },
+          ],
+          alreadyCoveredTurnIds: [],
+        },
+        failedReviewTurnIds: new Set(),
+        failedReviewWithoutTurnId: false,
+        usagePersisted: true,
+        workersRepaired: true,
+      });
+      expect(next).toBe("turn-after");
+    }
+
+    // A non-aborted completed turn with enteredReviewMode and no exitedReviewMode
+    // still holds the cursor open (e.g., split native review awaiting exit).
+    const openNext = computeNextCodexArtifactCursor({
+      previousCoveredTurnId: "turn-0",
+      coverage: {
+        complete: true,
+        matchedCursor: true,
+        scannedTurns: [
+          {
+            id: "turn-open-review",
+            status: "completed",
+            hasEnteredReview: true,
+            hasExitedReview: false,
+          },
+          {
+            id: "turn-after",
+            status: "completed",
+            hasEnteredReview: false,
+            hasExitedReview: false,
+          },
+        ],
+        alreadyCoveredTurnIds: [],
+      },
+      failedReviewTurnIds: new Set(),
+      failedReviewWithoutTurnId: false,
+      usagePersisted: true,
+      workersRepaired: true,
+    });
+    expect(openNext).toBe("turn-0");
   });
 });

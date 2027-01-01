@@ -8763,6 +8763,7 @@ async function listCodexThreadItems(params: {
   turnId: string;
   itemId?: string;
   deferCommandOutput?: boolean;
+  onDeferOutputFallback?: () => void;
 }): Promise<ListedCodexThreadItem[]> {
   const items: ListedCodexThreadItem[] = [];
   const seenCursors = new Set<string>();
@@ -8791,7 +8792,10 @@ async function listCodexThreadItems(params: {
         throw error;
       }
       // Retry this cursor and continue the walk with the supported shape.
-      deferCommandOutput = false;
+      if (deferCommandOutput) {
+        deferCommandOutput = false;
+        params.onDeferOutputFallback?.();
+      }
       continue;
     }
     // Newer servers wrap thread-wide item pages in { turnId, item }, while
@@ -13962,6 +13966,8 @@ export class CodexAppServerClient {
       let headerTurnsRead = 0;
       let matchedCursor = false;
       let cursorTurn: CodexTurn | undefined;
+      let recoveredCoveredTurn: CodexTurn | undefined;
+      let sawRecoverTurn = false;
       let repeatedCursor = false;
       let malformedPage = false;
 
@@ -13998,10 +14004,24 @@ export class CodexAppServerClient {
             continue;
           }
           seenTurnIds.add(turn.id);
+          if (matchedCursor) {
+            if (turn.id === params.recoverTurnId) {
+              recoveredCoveredTurn = turn;
+              sawRecoverTurn = true;
+              break;
+            }
+            continue;
+          }
+          if (turn.id === params.recoverTurnId) {
+            sawRecoverTurn = true;
+          }
           if (params.coveredTurnId !== undefined && turn.id === params.coveredTurnId) {
             matchedCursor = true;
             cursorTurn = turn;
-            break;
+            if (sawRecoverTurn) {
+              break;
+            }
+            continue;
           }
           uncoveredDesc.push(turn);
         }
@@ -14021,6 +14041,7 @@ export class CodexAppServerClient {
         uncoveredAsc: uncoveredDesc.reverse(),
         matchedCursor,
         cursorTurn,
+        recoveredCoveredTurn,
         nextCursor,
         headerTurnsRead,
         complete: !repeatedCursor && !malformedPage,
@@ -14053,9 +14074,38 @@ export class CodexAppServerClient {
     ): Promise<CodexCompletionRecoveryResult> => {
       const alreadyCoveredTurnIds: string[] = [];
       const extraAsc: CodexTurn[] = [];
-      if (currentScan.cursorTurn && params.recoverTurnId === currentScan.cursorTurn.id) {
-        extraAsc.push(currentScan.cursorTurn);
-        alreadyCoveredTurnIds.push(currentScan.cursorTurn.id);
+      let directRecoverPlaceholder = false;
+      if (currentScan.matchedCursor) {
+        const inUncovered = currentScan.uncoveredAsc.some(
+          (turn) => turn.id === params.recoverTurnId,
+        );
+        if (!inUncovered) {
+          if (currentScan.cursorTurn && params.recoverTurnId === currentScan.cursorTurn.id) {
+            extraAsc.push(currentScan.cursorTurn);
+            alreadyCoveredTurnIds.push(currentScan.cursorTurn.id);
+          } else if (currentScan.recoveredCoveredTurn) {
+            extraAsc.push(currentScan.recoveredCoveredTurn);
+            alreadyCoveredTurnIds.push(currentScan.recoveredCoveredTurn.id);
+          } else {
+            // `coveredTurnId` is already more than one page ahead of
+            // `recoverTurnId`; hydrate `recoverTurnId` directly so
+            // `emitCompletedTurnFromReplay` still delivers its assistant reply
+            // without re-scanning older history.
+            directRecoverPlaceholder = true;
+            extraAsc.push({
+              id: params.recoverTurnId,
+              status: "completed",
+              error: null,
+              items: [],
+              itemsView: "notLoaded",
+              rootTurnId: null,
+              startedAt: null,
+              completedAt: null,
+              durationMs: null,
+            });
+            alreadyCoveredTurnIds.push(params.recoverTurnId);
+          }
+        }
       }
 
       const selectedTurns = [...extraAsc, ...currentScan.uncoveredAsc];
@@ -14102,16 +14152,23 @@ export class CodexAppServerClient {
               return { index, turn, skippedInProgress: true };
             }
             hydratedTurnsCount += 1;
-            if (deferCommandOutput) {
-              usedDeferredCommandOutput = true;
-            }
+            let turnUsedDeferredOutput = deferCommandOutput;
             const items = await listCodexThreadItems({
               client: this.connection,
               threadId: params.threadId,
               timeoutMs,
               turnId: turn.id,
               deferCommandOutput,
+              onDeferOutputFallback: () => {
+                turnUsedDeferredOutput = false;
+              },
             });
+            if (turnUsedDeferredOutput) {
+              usedDeferredCommandOutput = true;
+            }
+            if (directRecoverPlaceholder && turn.id === params.recoverTurnId && items.length === 0) {
+              return { index, turn: undefined, skippedInProgress: false };
+            }
             return {
               index,
               turn: {
@@ -14140,11 +14197,18 @@ export class CodexAppServerClient {
             || isMethodUnavailableError(error, "thread/turns/items/list")
           )
         ) {
-          const fullScan = await walkTurns("full");
-          const stillUnloaded = [
+          const fullScan = await walkTurns("full", CODEX_THREAD_HISTORY_PAGE_SIZE);
+          const fullHasRecoverTurn =
+            !fullScan.matchedCursor
+            || fullScan.uncoveredAsc.some((turn) => turn.id === params.recoverTurnId)
+            || fullScan.cursorTurn?.id === params.recoverTurnId
+            || fullScan.recoveredCoveredTurn?.id === params.recoverTurnId;
+          const stillUnloaded = !fullHasRecoverTurn || [
             ...(fullScan.cursorTurn && params.recoverTurnId === fullScan.cursorTurn.id
               ? [fullScan.cursorTurn]
-              : []),
+              : fullScan.recoveredCoveredTurn
+                ? [fullScan.recoveredCoveredTurn]
+                : []),
             ...fullScan.uncoveredAsc,
           ].some(
             (turn) =>

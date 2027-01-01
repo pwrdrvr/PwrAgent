@@ -170,6 +170,7 @@ describe("Codex bounded completion recovery DST", () => {
             rewindGeneration: number;
             coveredTurnId: string;
             indexAtCommit: number;
+            rewoundBeforeCommit: boolean;
           }> = [];
           let rewindGeneration = 0;
 
@@ -217,6 +218,7 @@ describe("Codex bounded completion recovery DST", () => {
                   rewindGeneration,
                   coveredTurnId: cursor.coveredTurnId,
                   indexAtCommit: idx,
+                  rewoundBeforeCommit: rewoundTurnIds.has(cursor.coveredTurnId),
                 });
                 return changed;
               }),
@@ -447,6 +449,14 @@ describe("Codex bounded completion recovery DST", () => {
               await drainSchedulerUntil(scheduler, () => scheduler.count() === 0, 400);
             }
 
+            // Before running finalTurn, verify that rewinds and serialized
+            // cursor mutations never left a rewound turn resurrected in
+            // storedCursor.
+            if (storedCursor !== undefined) {
+              expect(rewoundTurnIds.has(storedCursor.coveredTurnId)).toBe(false);
+              expect(providerTurns.some((turn) => turn.id === storedCursor!.coveredTurnId)).toBe(true);
+            }
+
             // Close any remaining open/in-progress turns, reconcile thread
             // status to idle, and run one final settled accepted turn so we
             // verify complete catch-up after arbitrary races and rewinds.
@@ -487,16 +497,17 @@ describe("Codex bounded completion recovery DST", () => {
 
             // Invariant 1: Every persisted cursor was a real provider turn ID
             // (never synthetic managed-review-overlay-only / managed-synthetic-turn-id),
-            // and never regressed within the same rewind generation.
+            // never committed a rewound turn, and never regressed within the
+            // same rewind generation.
             for (let i = 0; i < cursorHistory.length; i += 1) {
               const entry = cursorHistory[i]!;
               expect(validProviderTurnIds.has(entry.coveredTurnId)).toBe(true);
               expect(entry.coveredTurnId).not.toBe("managed-synthetic-turn-id");
+              expect(entry.rewoundBeforeCommit).toBe(false);
+              expect(entry.indexAtCommit).toBeGreaterThanOrEqual(0);
               if (i > 0 && cursorHistory[i - 1]!.rewindGeneration === entry.rewindGeneration) {
                 const prevIdx = cursorHistory[i - 1]!.indexAtCommit;
-                if (prevIdx >= 0 && entry.indexAtCommit >= 0) {
-                  expect(entry.indexAtCommit).toBeGreaterThanOrEqual(prevIdx);
-                }
+                expect(entry.indexAtCommit).toBeGreaterThanOrEqual(prevIdx);
               }
             }
 
@@ -602,6 +613,162 @@ describe("Codex bounded completion recovery DST", () => {
       await registry.readThread({ backend: "codex", threadId });
       expect(storedCursor?.coveredTurnId).toBe("t-3");
       expect(setCalls).toEqual(["t-3"]);
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("evicts cursor cache on transient write failure, serializes set/clear across rewind, and avoids stale load or active/entryless readThreadData regressions", async () => {
+    const threadId = "dst-cursor-edge-guards";
+    let storedCursor: CodexArtifactRecoveryCursor | undefined = {
+      v: 1,
+      coveredTurnId: "t-entryless",
+      coveredAt: 1_700_000_000_000,
+    };
+    const storeLog: string[] = [];
+    let failNextSet = false;
+    let holdFirstRead = true;
+    const readStarted = Promise.withResolvers<void>();
+    const releaseRead = Promise.withResolvers<void>();
+
+    const overlayStore = createOverlayStoreMock({ executionMode: "default" });
+    overlayStore.readCodexArtifactCursor = async () => {
+      if (holdFirstRead) {
+        holdFirstRead = false;
+        readStarted.resolve();
+        await releaseRead.promise;
+      }
+      return storedCursor;
+    };
+    overlayStore.setCodexArtifactCursor = async (_id, cursor) => {
+      if (failNextSet) {
+        failNextSet = false;
+        storeLog.push(`set-fail:${cursor.coveredTurnId}`);
+        throw new Error("SQLITE_BUSY");
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 5));
+      storedCursor = cursor;
+      storeLog.push(`set:${cursor.coveredTurnId}`);
+      return true;
+    };
+    overlayStore.clearCodexArtifactCursor = async () => {
+      storedCursor = undefined;
+      storeLog.push("clear");
+      return true;
+    };
+
+    const turns: SimTurn[] = [
+      { id: "t-1", kind: "ordinary", status: "completed", text: "One" },
+      { id: "t-2", kind: "ordinary", status: "completed", text: "Two" },
+    ];
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "thread/read", "thread/turns/list"] },
+      replay: buildReplayForTurns(turns, false),
+    });
+
+    const deltaSeenCoveredTurnIds: Array<string | undefined> = [];
+    (codexClient as unknown as {
+      readThreadCompletionDelta: (req: CodexCompletionRecoveryRequest) => Promise<CodexCompletionRecoveryResult>;
+    }).readThreadCompletionDelta = async (req) => {
+      deltaSeenCoveredTurnIds.push(req.coveredTurnId);
+      const cursorIndex = req.coveredTurnId !== undefined
+        ? turns.findIndex((turn) => turn.id === req.coveredTurnId)
+        : -1;
+      const matchedCursor = cursorIndex >= 0;
+      const uncovered = matchedCursor ? turns.slice(cursorIndex + 1) : turns;
+      return {
+        replay: buildReplayForTurns(uncovered, matchedCursor),
+        coverage: {
+          complete: true,
+          matchedCursor,
+          scannedTurns: uncovered.map((turn) => ({
+            id: turn.id,
+            status: turn.status,
+            hasEnteredReview: false,
+            hasExitedReview: false,
+          })),
+          alreadyCoveredTurnIds: [],
+        },
+        metrics: {
+          headerTurnsRead: uncovered.length,
+          hydratedTurns: uncovered.length,
+          projectedTurns: uncovered.length,
+          usedInlineFallback: false,
+          usedDeferredCommandOutput: true,
+        },
+      };
+    };
+
+    let nextStartTurnId = "t-2";
+    vi.spyOn(codexClient, "startTurn").mockImplementation(async (params) => ({
+      threadId: params.threadId,
+      turnId: nextStartTurnId,
+    }));
+
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore,
+      threadTitleGenerationService: null,
+    });
+
+    try {
+      // 1. Concurrent rewind invalidation during loadCodexArtifactCursor must
+      //    NOT hand the stale pre-rewind cursor ("t-entryless") to delta read.
+      nextStartTurnId = "t-2";
+      await registry.startTurn({ backend: "codex", threadId, input: [{ type: "text", text: "Stale load race" }] });
+      await readStarted.promise;
+      await codexClient.emit({
+        method: "thread/rewound",
+        params: { threadId, updatedAt: Date.now() },
+      });
+      releaseRead.resolve();
+      await vi.waitFor(() => expect(deltaSeenCoveredTurnIds.length).toBe(1));
+      expect(deltaSeenCoveredTurnIds[0]).toBeUndefined();
+      await vi.waitFor(() => expect(storedCursor?.coveredTurnId).toBe("t-2"));
+
+      // 2. Entryless previousCoveredTurnId must NOT be regressed by readThreadData.
+      storedCursor = { v: 1, coveredTurnId: "t-entryless", coveredAt: 1_700_000_000_000 };
+      const entrylessThreadId = "dst-entryless-thread";
+      await registry.readThread({ backend: "codex", threadId: entrylessThreadId });
+      expect(storedCursor.coveredTurnId).toBe("t-entryless");
+
+      // 3. Active thread readThreadData must NOT advance cursor (could hide an
+      //    entryless in_progress turn).
+      const activeThreadId = "dst-active-thread";
+      const activeTurns: SimTurn[] = [
+        { id: "a-1", kind: "ordinary", status: "completed", text: "Done" },
+      ];
+      const activeReplay = { ...buildReplayForTurns(activeTurns, false), threadStatus: "active" as const };
+      storedCursor = undefined;
+      vi.spyOn(codexClient, "readThread").mockResolvedValueOnce(activeReplay);
+      await registry.readThread({ backend: "codex", threadId: activeThreadId });
+      expect(storedCursor).toBeUndefined();
+
+      // 4. Transient setCodexArtifactCursor failure must evict cache so a
+      //    subsequent recovery retries and persists cleanly.
+      const retryThreadId = "dst-write-retry-thread";
+      storedCursor = undefined;
+      failNextSet = true;
+      nextStartTurnId = "t-2";
+      await registry.startTurn({ backend: "codex", threadId: retryThreadId, input: [{ type: "text", text: "Attempt 1" }] });
+      await vi.waitFor(() => expect(storeLog).toContain("set-fail:t-2"));
+      expect(storedCursor).toBeUndefined();
+
+      await registry.startTurn({ backend: "codex", threadId: retryThreadId, input: [{ type: "text", text: "Attempt 2" }] });
+      await vi.waitFor(() => expect(storedCursor?.coveredTurnId).toBe("t-2"));
+
+      // 5. Serialized set -> clear: start a slow set for t-3, immediately
+      //    deliver thread/rewound -> clear MUST finish after set and win!
+      turns.push({ id: "t-3", kind: "ordinary", status: "completed", text: "Three" });
+      nextStartTurnId = "t-3";
+      await registry.startTurn({ backend: "codex", threadId: retryThreadId, input: [{ type: "text", text: "Attempt 3" }] });
+      await vi.waitFor(() => expect(deltaSeenCoveredTurnIds.at(-1)).toBe("t-2"));
+      await codexClient.emit({
+        method: "thread/rewound",
+        params: { threadId: retryThreadId, updatedAt: Date.now() },
+      });
+      await vi.waitFor(() => expect(storeLog.at(-1)).toBe("clear"));
+      expect(storedCursor).toBeUndefined();
     } finally {
       await registry.close();
     }

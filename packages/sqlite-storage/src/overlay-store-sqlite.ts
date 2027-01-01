@@ -14602,8 +14602,12 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     if (!records.length) return;
     this.stateDb.raw.transaction(() => {
       const remove = this.stateDb.raw.prepare("DELETE FROM threads WHERE thread_id = ?");
+      const removeCodexCursor = this.stateDb.raw.prepare("DELETE FROM codex_artifact_cursors WHERE thread_id = ?");
       const storageKeys = records.map((record) => encodeThreadIdentityKeyForStorage(buildThreadIdentityKey(record.backend, record.threadId)));
       for (const storageKey of storageKeys) remove.run(storageKey);
+      for (const record of records) {
+        if (record.backend === "codex") removeCodexCursor.run(record.threadId);
+      }
       // Explicit, not a trigger: with recursive_triggers on, INSERT OR REPLACE
       // fires delete triggers, which would erase a live thread's cards.
       this.subAgentTable.deleteForThreads(storageKeys);

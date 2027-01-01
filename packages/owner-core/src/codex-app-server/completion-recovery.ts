@@ -95,9 +95,13 @@ export function computeNextCodexArtifactCursor(params: {
       }
       children.push(turn.id);
     }
+    const isTerminalAborted =
+      turn.status === "failed"
+      || turn.status === "interrupted"
+      || turn.status === "cancelled";
     if (
       !isCodexTurnStatusSettled(turn.status)
-      || (turn.hasEnteredReview && !turn.hasExitedReview)
+      || (!isTerminalAborted && turn.hasEnteredReview && !turn.hasExitedReview)
     ) {
       openTurnIds.add(turn.id);
     }

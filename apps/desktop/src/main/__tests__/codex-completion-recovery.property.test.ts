@@ -1131,6 +1131,9 @@ describe("Codex bounded completion recovery", () => {
       expect(result.coverage.complete).toBe(expectComplete);
       expect(result.coverage.matchedCursor).toBe(true);
       expect(result.metrics.usedInlineFallback).toBe(expectInlineFallback);
+      if (mode.rejectDeferOutput) {
+        expect(result.metrics.usedDeferredCommandOutput).toBe(false);
+      }
       expect(result.metrics.projectedTurns).toBe(1);
       expect(result.replay.entries.some(
         (entry) => entry.type === "message" && entry.role === "assistant" && entry.text === "Reply 20",
@@ -1250,5 +1253,66 @@ describe("Codex bounded completion recovery", () => {
     } finally {
       await client.close();
     }
+  });
+
+  it("recovers recoverTurnId on paginated path even when coveredTurnId is already ahead of it (same page and >1 page ahead)", async () => {
+    const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+    const threadId = "cursor-ahead-of-recover";
+    const turns = Array.from({ length: 25 }, (_, i) =>
+      makeOrdinaryTurn(`t-${i + 1}`, `Reply ${i + 1}`),
+    );
+    FakeCodexWireTransport.mode = { serverVersion: "0.174.0" };
+    FakeCodexWireTransport.threads.set(threadId, { id: threadId, status: "idle", turns });
+
+    const client = new CodexAppServerClient({ directoryResolver: async () => [] });
+    try {
+      // Case A: coveredTurnId is 3 turns ahead of recoverTurnId (within first page of 8).
+      FakeCodexWireTransport.stats = emptyWireStats();
+      const samePage = await client.readThreadCompletionDelta({
+        threadId,
+        recoverTurnId: "t-22",
+        coveredTurnId: "t-25",
+      });
+      expect(samePage.coverage.complete).toBe(true);
+      expect(samePage.coverage.matchedCursor).toBe(true);
+      expect(samePage.coverage.alreadyCoveredTurnIds).toEqual(["t-22"]);
+      expect(samePage.replay.entries.some(
+        (entry) => entry.type === "message" && entry.role === "assistant" && entry.text === "Reply 22",
+      )).toBe(true);
+      expect(FakeCodexWireTransport.stats.turnsListCalls).toBe(1);
+      expect(FakeCodexWireTransport.stats.turnIdsHydrated).toEqual(["t-22"]);
+
+      // Case B: coveredTurnId is 15 turns ahead of recoverTurnId (>1 page ahead).
+      // Must hydrate t-10 directly via thread/items/list without walking older pages.
+      FakeCodexWireTransport.stats = emptyWireStats();
+      const olderPage = await client.readThreadCompletionDelta({
+        threadId,
+        recoverTurnId: "t-10",
+        coveredTurnId: "t-25",
+      });
+      expect(olderPage.coverage.complete).toBe(true);
+      expect(olderPage.coverage.matchedCursor).toBe(true);
+      expect(olderPage.coverage.alreadyCoveredTurnIds).toEqual(["t-10"]);
+      expect(olderPage.replay.entries.some(
+        (entry) => entry.type === "message" && entry.role === "assistant" && entry.text === "Reply 10",
+      )).toBe(true);
+      expect(FakeCodexWireTransport.stats.turnsListCalls).toBe(1);
+      expect(FakeCodexWireTransport.stats.turnIdsHydrated).toEqual(["t-10"]);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("removes codex_artifact_cursors rows when forgetThreadArchiveStates purges a Codex thread", async () => {
+    await store.setCodexArtifactCursor("purge-me", { v: 1, coveredTurnId: "t-5", coveredAt: 1_000 });
+    await store.setCodexArtifactCursor("keep-me", { v: 1, coveredTurnId: "t-9", coveredAt: 1_000 });
+
+    await store.forgetThreadArchiveStates([
+      { backend: "codex", threadId: "purge-me" },
+      { backend: "claude", threadId: "keep-me" },
+    ]);
+
+    expect(await store.readCodexArtifactCursor("purge-me")).toBeUndefined();
+    expect((await store.readCodexArtifactCursor("keep-me"))?.coveredTurnId).toBe("t-9");
   });
 });

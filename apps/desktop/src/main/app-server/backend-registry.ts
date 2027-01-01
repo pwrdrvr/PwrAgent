@@ -1706,6 +1706,7 @@ export class DesktopBackendRegistry {
   private readonly pendingTranscriptRepairCallbacks = new Map<string, Array<(workersRepaired: boolean) => void>>();
   private readonly codexArtifactCursors = new Map<string, CodexArtifactRecoveryCursor | null>();
   private readonly codexArtifactCursorEpochs = new Map<string, number>();
+  private readonly codexArtifactCursorWrites = new Map<string, Promise<void>>();
   private readonly inboxSweepTimer: NodeJS.Timeout;
   private readonly taskMonitorWatchdogTimer?: NodeJS.Timeout;
   private readonly runtimeInstanceId: string;
@@ -6771,6 +6772,9 @@ export class DesktopBackendRegistry {
   }
 
   private async deleteOwnedThreadAssets(owner: ThreadAssetOwner): Promise<void> {
+    if (owner.backend === "codex") {
+      this.invalidateCodexArtifactCursor(owner.threadId);
+    }
     await this.agentMemory.purge(owner);
     await deleteThreadAssets(owner);
   }
@@ -11035,9 +11039,30 @@ export class DesktopBackendRegistry {
     return this.codexArtifactCursorEpochs.get(threadId) ?? 0;
   }
 
-  private async loadCodexArtifactCursor(threadId: string): Promise<string | undefined> {
+  private enqueueCodexArtifactCursorWrite(
+    threadId: string,
+    task: () => Promise<void>,
+  ): Promise<void> {
+    const previous = this.codexArtifactCursorWrites.get(threadId) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(task);
+    const tracked = next.finally(() => {
+      if (this.codexArtifactCursorWrites.get(threadId) === tracked) {
+        this.codexArtifactCursorWrites.delete(threadId);
+      }
+    });
+    this.codexArtifactCursorWrites.set(threadId, tracked);
+    return tracked;
+  }
+
+  private async loadCodexArtifactCursor(threadId: string): Promise<{
+    coveredTurnId: string | undefined;
+    epoch: number;
+  }> {
     if (this.codexArtifactCursors.has(threadId)) {
-      return this.codexArtifactCursors.get(threadId)?.coveredTurnId;
+      return {
+        coveredTurnId: this.codexArtifactCursors.get(threadId)?.coveredTurnId,
+        epoch: this.codexArtifactCursorEpoch(threadId),
+      };
     }
     const epoch = this.codexArtifactCursorEpoch(threadId);
     let persisted: CodexArtifactRecoveryCursor | undefined;
@@ -11048,12 +11073,22 @@ export class DesktopBackendRegistry {
         threadId,
         error: error instanceof Error ? error.message : String(error),
       });
-      return undefined;
+      return {
+        coveredTurnId: this.codexArtifactCursors.get(threadId)?.coveredTurnId,
+        epoch: this.codexArtifactCursorEpoch(threadId),
+      };
     }
-    if (this.codexArtifactCursorEpoch(threadId) === epoch && !this.codexArtifactCursors.has(threadId)) {
-      this.codexArtifactCursors.set(threadId, persisted ?? null);
+    if (this.codexArtifactCursorEpoch(threadId) !== epoch || this.codexArtifactCursors.has(threadId)) {
+      return {
+        coveredTurnId: this.codexArtifactCursors.get(threadId)?.coveredTurnId,
+        epoch: this.codexArtifactCursorEpoch(threadId),
+      };
     }
-    return persisted?.coveredTurnId;
+    this.codexArtifactCursors.set(threadId, persisted ?? null);
+    return {
+      coveredTurnId: persisted?.coveredTurnId,
+      epoch,
+    };
   }
 
   private async commitCodexArtifactCursor(
@@ -11064,33 +11099,44 @@ export class DesktopBackendRegistry {
     if (!coveredTurnId || this.closed) return;
     if (this.codexArtifactCursorEpoch(threadId) !== expectedEpoch) return;
     if (this.codexArtifactCursors.get(threadId)?.coveredTurnId === coveredTurnId) return;
-    this.codexArtifactCursorEpochs.set(threadId, expectedEpoch + 1);
+    const nextEpoch = expectedEpoch + 1;
+    this.codexArtifactCursorEpochs.set(threadId, nextEpoch);
     const next: CodexArtifactRecoveryCursor = {
       v: 1,
       coveredTurnId,
       coveredAt: Date.now(),
     };
     this.codexArtifactCursors.set(threadId, next);
-    try {
-      await this.overlayStore.setCodexArtifactCursor?.(threadId, next);
-    } catch (error) {
-      backendRegistryLog.warn("failed to persist codex artifact cursor", {
-        threadId,
-        coveredTurnId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
+    await this.enqueueCodexArtifactCursorWrite(threadId, async () => {
+      if (this.closed || this.codexArtifactCursorEpoch(threadId) !== nextEpoch) return;
+      try {
+        await this.overlayStore.setCodexArtifactCursor?.(threadId, next);
+      } catch (error) {
+        if (this.codexArtifactCursorEpoch(threadId) === nextEpoch) {
+          this.codexArtifactCursors.delete(threadId);
+        }
+        backendRegistryLog.warn("failed to persist codex artifact cursor", {
+          threadId,
+          coveredTurnId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    });
   }
 
   private invalidateCodexArtifactCursor(threadId: string): void {
     this.codexArtifactCursorEpochs.set(threadId, this.codexArtifactCursorEpoch(threadId) + 1);
     this.codexArtifactCursors.set(threadId, null);
     if (typeof this.overlayStore.clearCodexArtifactCursor === "function") {
-      void this.overlayStore.clearCodexArtifactCursor(threadId).catch((error: unknown) => {
-        backendRegistryLog.warn("failed to clear codex artifact cursor", {
-          threadId,
-          error: error instanceof Error ? error.message : String(error),
-        });
+      void this.enqueueCodexArtifactCursorWrite(threadId, async () => {
+        try {
+          await this.overlayStore.clearCodexArtifactCursor?.(threadId);
+        } catch (error) {
+          backendRegistryLog.warn("failed to clear codex artifact cursor", {
+            threadId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
       });
     }
   }
@@ -11234,9 +11280,11 @@ export class DesktopBackendRegistry {
       };
     }
 
-    const codexCursorEpoch = backend === "codex"
-      ? this.codexArtifactCursorEpoch(request.threadId)
-      : 0;
+    const codexCursorBeforeRead =
+      backend === "codex" && !request.viewOnly && !request.before && request.includeTurns !== false
+        ? await this.loadCodexArtifactCursor(request.threadId)
+        : { coveredTurnId: undefined, epoch: 0 };
+    const codexCursorEpoch = codexCursorBeforeRead.epoch;
     const codexStatusObservationSequence =
       this.reserveCodexThreadStatusObservationSequence();
 
@@ -11393,8 +11441,13 @@ export class DesktopBackendRegistry {
         await this.threadUsageLedger.flushLiveThreadUsageLines({ durabilityOnly: true });
         await this.threadUsageLedger.persistReplayUsageLines(replayWithEnvironment);
       });
-      if (backend === "codex" && !replay.pagination.hasPreviousPage) {
-        const previousCoveredTurnId = await this.loadCodexArtifactCursor(request.threadId);
+      if (
+        backend === "codex"
+        && !replay.pagination.hasPreviousPage
+        && replay.threadStatus !== "active"
+        && !this.threadHasActiveTurn(request.threadId)
+      ) {
+        const previousCoveredTurnId = codexCursorBeforeRead.coveredTurnId;
         // Summarize only provider-owned turns from the raw Codex replay so
         // overlay-merged managed reviews or environment setup entries can never
         // be persisted as the Codex turn cursor.
@@ -11434,10 +11487,16 @@ export class DesktopBackendRegistry {
         const candidateIndex = candidateCursor !== undefined
           ? scannedTurns.findIndex((turn) => turn.id === candidateCursor)
           : -1;
+        // When `previousCoveredTurnId` is absent from rendered `replay.entries`
+        // (e.g., an entryless settled turn), refuse to overwrite it from
+        // `readThreadData`; `readThreadCompletionDelta` verifies raw headers.
         const shouldCommitCursor =
           candidateCursor !== undefined
           && candidateCursor !== previousCoveredTurnId
-          && (previousIndex < 0 || candidateIndex > previousIndex);
+          && (
+            previousCoveredTurnId === undefined
+            || (previousIndex >= 0 && candidateIndex > previousIndex)
+          );
         if (shouldCommitCursor) {
           if (replayContainsCodexNativeSubAgent(replay) && codexRepairSettled) {
             void codexRepairSettled.then((workersRepaired) => {
@@ -18090,8 +18149,10 @@ export class DesktopBackendRegistry {
     this.assertOrdinaryThread(params.backend, params.threadId);
     this.threadArchiveCoordinator.cancelAutomaticArchive(params.backend, params.threadId);
 
-    const previousCoveredTurnId = await this.loadCodexArtifactCursor(params.threadId);
-    const cursorEpoch = this.codexArtifactCursorEpoch(params.threadId);
+    const {
+      coveredTurnId: previousCoveredTurnId,
+      epoch: cursorEpoch,
+    } = await this.loadCodexArtifactCursor(params.threadId);
     const codexStatusObservationSequence =
       this.reserveCodexThreadStatusObservationSequence();
 
