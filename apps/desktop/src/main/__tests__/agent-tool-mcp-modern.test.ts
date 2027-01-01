@@ -414,7 +414,14 @@ it("binds argument-only client retries to the same operation as native MCP metad
       const args = inputs[name];
       const call = async (params: object, id: number) => (await post(server,
         request("tools/call", { name, ...params }, id), { "Mcp-Name": name })).reply.result.structuredContent;
-      expect(await call({ arguments: args }, 1)).toMatchObject({ code: "forbidden" });
+      const unkeyedFirst = await call({ arguments: args }, 1);
+      const unkeyedSecond = await call({ arguments: args }, 1);
+      expect(unkeyedFirst).toEqual({ args, callId: expect.any(String) });
+      expect(unkeyedSecond).toEqual({ args, callId: expect.any(String) });
+      expect(unkeyedSecond.callId).not.toBe(unkeyedFirst.callId);
+      expect(await call({ arguments: { ...args, idempotencyKey: " \t" } }, 1)).toMatchObject({ code: "forbidden" });
+      expect(await call({ arguments: { ...args, idempotencyKey: "😀".repeat(257) } }, 1)).toMatchObject({ code: "forbidden" });
+      expect(await call({ arguments: { ...args, idempotencyKey: null } }, 1)).toMatchObject({ code: "forbidden" });
       const idempotencyKey = "a".repeat(256);
       const native = await call({ arguments: args, _meta: { ...meta, "com.pwrdrvr.pwragent/idempotencyKey": idempotencyKey } }, 2);
       expect(native).toEqual({ args, callId: expect.any(String) });
@@ -649,7 +656,6 @@ it("admits one auto-fix review across concurrent and later single-object Code Mo
     })).structuredContent;
     const keyed = { ...args, idempotencyKey: "review-1" };
     const nested = { _meta: { "com.pwrdrvr.pwragent/idempotencyKey": "nested" } };
-    expect(await call(args)).toMatchObject({ code: "forbidden", message: expect.stringContaining("idempotencyKey") });
     expect(await call({ ...args, ...nested })).toMatchObject({ code: "invalid_arguments" });
     for (const invalid of ["", " ", "x".repeat(257), 1, null]) {
       expect(await call({ ...args, idempotencyKey: invalid })).toMatchObject({ code: "forbidden" });
@@ -715,12 +721,14 @@ it("reports invalid deferred handoff arguments before requiring a retry key, aft
       inputSchema: expect.objectContaining({ properties: expect.objectContaining({ idempotencyKey: expect.any(Object) }) }),
     }));
     expect(await call(8)).toMatchObject({ code: "invalid_arguments", message: expect.stringContaining("task") });
-    expect(await call("Inspect the fixture")).toMatchObject({ code: "forbidden", message: expect.stringContaining("idempotencyKey") });
+    expect(await call("Inspect the fixture", " ")).toMatchObject({ code: "forbidden", message: expect.stringContaining("idempotencyKey") });
     expect(handoff).not.toHaveBeenCalled();
-    expect(await call("Inspect the fixture", "one")).toMatchObject({ assigned: true });
+    expect(await call("Inspect the fixture")).toMatchObject({ assigned: true });
     expect(handoff).toHaveBeenCalledOnce();
-    expect(await call("Inspect the fixture", undefined, "two")).toMatchObject({ assigned: true });
+    expect(await call("Inspect the fixture", "one")).toMatchObject({ assigned: true });
     expect(handoff).toHaveBeenCalledTimes(2);
+    expect(await call("Inspect the fixture", undefined, "two")).toMatchObject({ assigned: true });
+    expect(handoff).toHaveBeenCalledTimes(3);
   } finally {
     await owner.close();
   }
@@ -797,7 +805,6 @@ it("scopes explicit receipt keys to an authorized turn even when JSON-RPC IDs ch
       name: "research_update", arguments: { runId: "run", command: { action: "finish" } },
       _meta: { ...meta, "com.pwrdrvr.pwragent/idempotencyKey": key },
     }, id), { "Mcp-Name": "research_update" });
-    expect(await update(1)).toMatchObject({ reply: { result: { isError: true } } });
     for (const invalid of ["", " ", "a".repeat(257)]) {
       expect(await update(1, invalid)).toMatchObject({ reply: { result: { isError: true } } });
     }
@@ -809,12 +816,13 @@ it("scopes explicit receipt keys to an authorized turn even when JSON-RPC IDs ch
     await update(2, "operation-two");
     const replacement = await owner.registerClient({ ...identity, sessionRegistration: true });
     await update(2, "operation-two", replacement.server);
+    await update(2);
     turn = "ending";
     expect(await update(3, "operation-three")).toMatchObject({ reply: { result: { isError: true } } });
-    expect(calls).toHaveLength(5);
+    expect(calls).toHaveLength(6);
     expect(calls[0]).toEqual(expect.any(String));
     expect(calls[0]).toBe(calls[1]);
-    expect(new Set(calls).size).toBe(4);
+    expect(new Set(calls).size).toBe(5);
   } finally {
     await owner.close();
   }
